@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [改进] 首次运行配置检查（设置页/首页）在英文界面下显示英文标题、状态说明与下一步提示：`/api/v1/system/config/setup/status` 每项新增可选字段 `title_en` / `message_en` / `next_step_en`，原中文字段不变。
 - [新功能] Futu OpenD 数据源扩展至港股 + 沪深 A 股 + 美股：新增 `HK./SH./SZ./US.` 三市场符号映射与按市场区分的时间戳（美股按 America/New_York，DST 自适应）、交易日历、静态信息与证券类型查询；`FutuFetcher` 进入美股日 K 与美股实时行情链路，A 股日 K 启用前复权并补齐 A 股实时行情分派分支；数据中心能力声明与美股实时优先级视图同步更新；增加符号映射与时区单元测试。美股/A 股日 K 统一使用前复权（Futu `AuType.QFQ`，避免拆股被当作暴跌），A 股实时行情传入归一化代码并支持 `SH600519` / `600519.SS` 等既有别名；Futu 仅以 `FUTU_PRIORITY` 数值参与美股日 K 排序（不再抢占锚定首位），美股实时快照过期时自动回退并记录真实 `fallback_from`，成功后仍走原有补字段链；数据中心对美股日 K/实时的声明与实际路由保持一致。
 - [修复] 让 `FUTU_PRIORITY` 的美股实时语义与文档一致：美股实时行情改为与日 K 共用同一套数值优先级排序（仅在 Longbridge preferred 时锚定 Longbridge 首位，其余成员按 `fetcher.priority` 稳定排序），把该值调大即可把 Futu 退到实时链末位，不再出现"文档说能调、运行时仍抢先"的偏差；数据中心的美股日 K/实时优先级视图同步改为按各源当前 `*_PRIORITY` 数值复现运行时链路，未配置 Longbridge 时不再把它声明为次选来源；港股实时仍由 `FUTU_HK_REALTIME_SOURCE_PRIORITY`、A 股实时仍由 `REALTIME_SOURCE_PRIORITY` 控制，并补充对应用例。
+- [修复] IBKR 账本同步：若目标账户在待导入日期上已有该标的的账本成交，同步会显式报错拒绝写入（`(trade_date, id)` 重放无法保证同日成交顺序），而不是按错误的顺序入账；纯重复导入仍保持幂等。
 - [改进] CI 瘦身：PR 仅改文档或 `tests/fixtures/**` 时以 `docs-contract-tests` 替代三分片后端全量测试；`docker-build` 保留运行时输入触发并排除前端测试与 Markdown 改动；前端仅改单元测试文件时 `web-gate` 跳过构建与 Playwright（非 PR 事件触发 `web-gate` 时仍执行完整构建与 Playwright，`docker-build` 与文档契约后端全量在非 PR 事件下保持兜底）。
 
 - [修复] IBKR 账本同步：CashTransactions 的 `Date/Time`（或 `Report Date`）改为 fail-closed 必填，缺少时直接报错而不是把每笔存取款静默记为 bad date 后仍报成功；Trades 的 `Date/Time` 解析兼容 Flex 可配置的逗号/空格/无分隔符格式，避免整批成交被当作 bad time 跳过。
