@@ -738,30 +738,27 @@ def test_chat_failure_persistence_localized_across_executors(
     expected_unknown: str,
 ) -> None:
     DatabaseManager.reset_instance()
-    _ = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'chat_i18n.db'}")
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'chat_i18n.db'}")
     try:
         orch = _make_orchestrator()
         for err, expected in (("boom", expected_boom), (None, expected_unknown)):
             ctx = AgentContext(query="test", stock_code="AAPL")
             ctx.meta["report_language"] = lang
-            turn_with_snapshot = PreparedOrchestratorChatTurn(
+            turn = PreparedOrchestratorChatTurn(
                 session_id="s-orch",
                 context=ctx,
                 accepted_snapshot={"user_message_id": 1},
-            )
-            turn_without_snapshot = PreparedOrchestratorChatTurn(
-                session_id="s-orch-legacy",
-                context=ctx,
-                accepted_snapshot=None,
+                db_manager=db,
             )
             fake_result = OrchestratorResult(success=False, error=err)
             with patch.object(orch, "_execute_pipeline", return_value=fake_result), patch(
                 "src.agent.conversation.conversation_manager.add_message"
             ) as add_msg:
-                orch.execute_turn(turn_with_snapshot)
-                assert add_msg.call_args.args == ("s-orch", "assistant", expected)
-                orch.execute_turn(turn_without_snapshot)
-                assert add_msg.call_args.args == ("s-orch-legacy", "assistant", expected)
+                orch.execute_turn(turn)
+                add_msg.assert_called_once_with(
+                    "s-orch", "assistant", expected,
+                    accepted_turn=turn.accepted_snapshot, db_manager=db, backend=None,
+                )
 
         mock_adapter = MagicMock()
         executor = AgentExecutor(tool_registry=MagicMock(), llm_adapter=mock_adapter)
@@ -1230,25 +1227,23 @@ def test_round4_generated_skill_headings_localized_and_runtime_switched() -> Non
             assert "**Applicability**:" in sys_prompt
             assert not _HAN_RE.search(_strip_authored_skill_fields(sys_prompt, manager))
 
-            with patch("src.agent.executor.build_agent_chat_context_bundle", return_value=SimpleNamespace(context_messages=[])), patch(
-                "src.agent.executor.build_visible_chat_history",
-                return_value=[],
-            ):
-                prepared = prepare_agent_chat(
-                    message="Ask AAPL",
-                    session_id="s-r4",
-                    context={"stock_code": "AAPL", "report_language": lang},
-                    config=base_cfg,
-                    context_llm_adapter=mock_adapter,
-                    skill_instructions=chat_exec.skill_instructions,
-                    default_skill_policy=chat_exec.default_skill_policy,
-                    use_legacy_default_prompt=chat_exec.use_legacy_default_prompt,
-                    include_provider_trace=False,
-                    skill_manager=chat_exec.skill_manager,
-                )
-                assert "### Skill 1:" in prepared.system_prompt
-                assert "**Applicability**:" in prepared.system_prompt
-                assert not _HAN_RE.search(_strip_authored_skill_fields(prepared.system_prompt, manager))
+            prepared = prepare_agent_chat(
+                message="Ask AAPL",
+                session_id="s-r4",
+                context={"stock_code": "AAPL", "report_language": lang},
+                config=base_cfg,
+                context_llm_adapter=mock_adapter,
+                skill_instructions=chat_exec.skill_instructions,
+                default_skill_policy=chat_exec.default_skill_policy,
+                use_legacy_default_prompt=chat_exec.use_legacy_default_prompt,
+                include_provider_trace=False,
+                confirmed_history=[],
+                skill_manager=chat_exec.skill_manager,
+            )
+            assert prepared.report_language == lang
+            assert "### Skill 1:" in prepared.system_prompt
+            assert "**Applicability**:" in prepared.system_prompt
+            assert not _HAN_RE.search(_strip_authored_skill_fields(prepared.system_prompt, manager))
 
             ko_or_en_ctx = AgentContext(query="Analyze AAPL", stock_code="AAPL", meta={"report_language": lang})
             chain = multi_orch._build_agent_chain(ko_or_en_ctx)

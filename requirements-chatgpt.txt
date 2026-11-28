@@ -1,0 +1,2 @@
+# Optional ID token verification for ChatGPT authorization in the local Web app.
+PyJWT[crypto]>=2.13.0,<3

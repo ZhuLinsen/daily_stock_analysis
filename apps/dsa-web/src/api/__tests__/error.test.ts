@@ -29,6 +29,20 @@ describe('API error and stocksApi localization', () => {
       .toBe('问股后端已移除：Removed');
   });
 
+  it.each([
+    [503, 'chatgpt_store_unavailable', 'local ChatGPT credentials'],
+    [503, 'chatgpt_dependency_missing', 'requirements-chatgpt.txt'],
+    [429, 'chatgpt_usage_limit_paused', 'plan usage is paused'],
+    [409, 'chatgpt_target_changed', 'connection changed'],
+    [409, 'chatgpt_connection_busy', 'still in progress'],
+  ])('keeps ChatGPT HTTP %s errors actionable for %s', (status, code, message) => {
+    const parsed = parseApiError({ response: {
+      status, data: { detail: { error: code, message: 'OpenAI runtime error' } },
+    } }, 'en');
+    expect(parsed).toMatchObject({ status, code, category: 'http_error' });
+    expect(parsed.message).toContain(message);
+  });
+
   it('localizes all API error branches in English without CJK leakage', () => {
     window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
     const cjkPattern = /[\u4e00-\u9fff]/;

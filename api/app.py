@@ -295,9 +295,28 @@ async def app_lifespan(app: FastAPI):
     from src.services.name_to_code_resolver import warmup_akshare_cache
 
     warmup_akshare_cache()
+    from src.auth import is_auth_enabled
+
+    chatgpt_service = None
+    if getattr(app.state, "chatgpt_origin", None) and is_auth_enabled():
+        from src.services.chatgpt_oauth_service import (
+            ChatGPTError, DEPENDENCY_MISSING, STORE_UNAVAILABLE, start_chatgpt_service, stop_chatgpt_service,
+        )
+
+        app.state.chatgpt_start_error = None
+        try:
+            chatgpt_service = start_chatgpt_service(asyncio.get_running_loop())
+        except ChatGPTError as exc:
+            if exc.code != DEPENDENCY_MISSING:
+                raise
+            app.state.chatgpt_start_error = exc.code
+        except (OSError, ValueError):
+            app.state.chatgpt_start_error = STORE_UNAVAILABLE
     try:
         yield
     finally:
+        if chatgpt_service is not None:
+            await asyncio.to_thread(stop_chatgpt_service)
         refresh_task = getattr(app.state, "stock_index_refresh_task", None)
         if refresh_task is not None and not refresh_task.done():
             refresh_task.cancel()

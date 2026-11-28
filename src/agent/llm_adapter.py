@@ -95,6 +95,7 @@ class LLMResponse:
     provider: str = ""                     # which provider handled this call
     model: str = ""                        # full model name used (e.g. gemini/gemini-3.6-flash), for report meta
     raw: Any = None                        # raw provider response for debugging
+    error_code: Optional[str] = None
 
 
 # Models that auto-return reasoning_content; do NOT send extra_body (may cause 400).

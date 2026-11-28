@@ -100,7 +100,8 @@ class LiteLLMAgentBackend(AgentBackend):
     backend_id = "litellm"
     runtime_owns_loop = False
 
-    def __init__(self, tool_registry: ToolRegistry, llm_adapter: LLMToolAdapter) -> None:
+    def __init__(self, tool_registry: ToolRegistry, llm_adapter: LLMToolAdapter, *, backend_id: str = "litellm") -> None:
+        self.backend_id = backend_id
         self.tool_registry = tool_registry
         self.llm_adapter = llm_adapter
 
@@ -120,11 +121,9 @@ class LiteLLMAgentBackend(AgentBackend):
             stock_scope=request.stock_scope,
         )
         usage = {"total_tokens": loop_result.total_tokens} if loop_result.total_tokens > 0 else None
-        error_code = None
-        if not loop_result.success and "timed out" in str(loop_result.error or "").lower():
-            error_code = "timeout"
-        elif not loop_result.success:
-            error_code = "unknown_backend_error"
+        error_code = loop_result.error_code
+        if not loop_result.success and error_code is None:
+            error_code = "timeout" if "timed out" in str(loop_result.error or "").lower() else "unknown_backend_error"
         return AgentRunResult(
             success=loop_result.success,
             final_answer=loop_result.content,

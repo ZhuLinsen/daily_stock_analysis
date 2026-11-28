@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { UiLanguage } from '../i18n/uiText';
+import { UI_TEXT, type UiLanguage, type UiTextKey } from '../i18n/uiText';
 import { resolveActiveUiLanguage } from '../utils/format';
 
 const parsedErrorResolvers = new WeakMap<ParsedApiError, (language: UiLanguage) => ParsedApiError>();
@@ -164,7 +164,7 @@ function extractValidationDetail(detail: unknown): string | null {
   return parts.length > 0 ? parts.join('; ') : null;
 }
 
-function extractErrorCode(data: unknown): string | null {
+export function extractErrorCode(data: unknown): string | null {
   if (!isRecord(data)) {
     return null;
   }
@@ -347,6 +347,14 @@ export function isLocalConnectionFailure(error: unknown): boolean {
   return parseApiError(error).category === 'local_connection_failed';
 }
 
+const chatgptErrorMessages = new Map<string, UiTextKey>([
+  ['chatgpt_store_unavailable', 'chat.recheckUnavailableStorage'],
+  ['chatgpt_dependency_missing', 'chat.installChatGPTDependencies'],
+  ['chatgpt_usage_limit_paused', 'chat.usagePausedRecovery'],
+  ['chatgpt_target_changed', 'chat.chatGPTConnectionChanged'],
+  ['chatgpt_connection_busy', 'chat.chatGPTConnectionBusy'],
+]);
+
 function buildParsedApiError(error: unknown, activeLanguage: UiLanguage): ParsedApiError {
   const isEnglish = activeLanguage === 'en';
   const response = getResponse(error);
@@ -362,6 +370,19 @@ function buildParsedApiError(error: unknown, activeLanguage: UiLanguage): Parsed
   const rawMessage = pickString(payloadText, response?.statusText, errorMessage, causeMessage, code)
     ?? defaultFallbackMessage;
   const matchText = buildMatchText([rawMessage, errorMessage, causeMessage, code, errorCode, response?.statusText]);
+
+  const chatgptCode = errorCode ?? code;
+  const chatgptMessage = chatgptCode && chatgptErrorMessages.get(chatgptCode);
+  if (chatgptMessage) {
+    return createParsedApiError({
+      title: UI_TEXT[activeLanguage]['chat.chatgptBackendBadge'],
+      message: UI_TEXT[activeLanguage][chatgptMessage],
+      rawMessage,
+      status,
+      category: 'http_error',
+      code: chatgptCode,
+    });
+  }
 
   if (errorCode === 'validation_failed') {
     const issues = extractConfigValidationIssues(response?.data, activeLanguage);
@@ -626,6 +647,7 @@ function buildParsedApiError(error: unknown, activeLanguage: UiLanguage): Parsed
       rawMessage,
       status,
       category: 'http_error',
+      code: errorCode ?? undefined,
     });
   }
 

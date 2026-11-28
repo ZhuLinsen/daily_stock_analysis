@@ -36,6 +36,19 @@ Open **Settings → AI Model**, choose a preset under **Quick Add Channel**, ent
 
 ---
 
+## Use a ChatGPT plan for single-stock reports and Ask Stock
+
+1. On macOS, run `python -m pip install -r requirements-chatgpt.txt` in the DSA Python environment. Set `ADMIN_AUTH_ENABLED=true`, start `python main.py --serve-only --host 127.0.0.1`, open the local address shown in the terminal, and sign in to DSA. Restart DSA after installing the optional dependency.
+2. In Settings → AI Models, connect ChatGPT and grant permission to use your plan in the browser. If the page asks for plan permission after sign-in, complete that authorization first.
+3. On Home or Ask Stock, choose **ChatGPT plan** as the model source. Use the adjacent selector to pick or switch models from the current account. The browser restores your last choice when the connection still matches and its model list still contains that model.
+4. Ask Stock previews the target account and up to 20 visible messages above the input. **Confirm and send** approves that preview for the current turn. If the conversation or connection changes, review the refreshed preview before sending again. Opening Ask Stock from a report carries over the stock shown on the page. The previous report text stays out of the request.
+
+The ChatGPT source uses your plan allowance and reports failures on the page. Choose **Current configuration** for your existing API keys. This release supports local, manually submitted single-stock reports and single-agent Ask Stock. It sends no external notifications for ChatGPT reports.
+
+If usage is paused, check it in ChatGPT and choose **I checked usage. Try again** in DSA model settings. For credential storage errors, follow the prompt to check the local directory or restart DSA. **Recheck connection** contacts the local DSA service and can finish local recovery. Use **Refresh models** after recovery. Disconnect in Settings before disabling the integration. If remote revocation is unconfirmed, check that account's authorization in ChatGPT settings. Reauthorizing a verified account reuses its registration on the same host.
+
+---
+
 ## 2. Multi-Channel Mode (`LLM_CHANNELS`, Recommended for Multiple Models)
 
 Configure multiple providers, key rotation, and automatic fallbacks:
