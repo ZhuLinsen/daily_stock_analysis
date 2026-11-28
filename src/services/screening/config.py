@@ -26,6 +26,13 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_POST_ANALYZERS = ["scorecard"]
 DEFAULT_LLM_MODEL = "gemini/gemini-3.6-flash"
+# 30 个候选取值的完整排名 JSON 约需 6-7k 输出 token，推理型模型（如自动推断出的
+# deepseek-v4-flash）还会额外消耗 2-8k reasoning token；上限过小会把 JSON 截断成非法响应，
+# 整轮 LLM 重排降级为纯因子排序。
+DEFAULT_RANKING_MAX_TOKENS = 24576
+# 推理型模型单次要 40-80 秒才能输出完整排名 JSON，60 秒上限会把正常完成截断成超时。
+# 超时在 ranker 里不重试（直接判定失败），因此这里要给足单次预算。
+DEFAULT_RANKING_TIMEOUT_SEC = 120.0
 DEFAULT_SNAPSHOT_SOURCE_PRIORITY = ["sina", "efinance", "akshare_em", "em_datacenter"]
 TUSHARE_FIRST_SOURCE_PRIORITY = ["tushare", "sina", "efinance", "akshare_em", "em_datacenter"]
 _ENV_FILE_CACHE: dict[Path, tuple[tuple[int, int], dict[str, str]]] = {}
@@ -183,11 +190,11 @@ class Config:
     llm_rank_weight: float = 0.40
     llm_candidate_multiplier: int = 6
     llm_max_candidates: int = 30
-    llm_max_retries: int = 1
+    llm_max_retries: int = 2
     llm_min_coverage: float = 0.60
     llm_context_max_chars: int = 4000
-    llm_timeout_sec: float = 60.0
-    llm_max_tokens: int = 2048
+    llm_timeout_sec: float = DEFAULT_RANKING_TIMEOUT_SEC
+    llm_max_tokens: int = DEFAULT_RANKING_MAX_TOKENS
 
     # Snapshot data source priority
     snapshot_source_priority: list[str] = field(
@@ -318,11 +325,11 @@ class Config:
             llm_rank_weight=_parse_float_env("LLM_RANK_WEIGHT", 0.40),
             llm_candidate_multiplier=max(1, _parse_int_env("LLM_CANDIDATE_MULTIPLIER", 6)),
             llm_max_candidates=max(1, _parse_int_env("LLM_MAX_CANDIDATES", 30)),
-            llm_max_retries=max(0, _parse_int_env("LLM_MAX_RETRIES", 1)),
+            llm_max_retries=max(0, _parse_int_env("LLM_MAX_RETRIES", 2)),
             llm_min_coverage=_parse_float_env("LLM_MIN_COVERAGE", 0.60),
             llm_context_max_chars=max(500, _parse_int_env("LLM_CONTEXT_MAX_CHARS", 4000)),
-            llm_timeout_sec=max(1.0, _parse_float_env("LLM_TIMEOUT_SEC", 60.0)),
-            llm_max_tokens=max(1, _parse_int_env("LLM_MAX_TOKENS", 2048)),
+            llm_timeout_sec=max(1.0, _parse_float_env("LLM_TIMEOUT_SEC", DEFAULT_RANKING_TIMEOUT_SEC)),
+            llm_max_tokens=max(1, _parse_int_env("LLM_MAX_TOKENS", DEFAULT_RANKING_MAX_TOKENS)),
             snapshot_source_priority=_resolve_snapshot_source_priority(),
             fallback_snapshot_path=fallback_snapshot_path,
             snapshot_cache_ttl_seconds=max(
