@@ -174,7 +174,7 @@ DSA 中存在两类用途不同的策略文件：
 
 - 行情：日 K 优先调用 DSA `DataFetcherManager`，无结果才进入筛选模块自己的多源 fallback；最终候选继续补 DSA 实时行情。
 - 基本面与资讯：最终候选复用 DSA 基本面上下文和 `SearchService`；资本流向来自 DSA 基本面上下文，重要公告/业绩/减持事件调用 DSA `search_stock_events`，热点消息搜索沿用其数据源优先级、时效过滤、缓存和同请求合并，仅将真实供应商调用隔离到可终止子进程，不重复维护独立资讯入口。
-- 模型：沿用 DSA LiteLLM 模型、渠道、fallback、base URL、额外 headers、超时和 token 配置。
+- 模型：沿用 DSA LiteLLM 模型、渠道、fallback、base URL、额外 headers 和超时配置。输出上限使用选股专用 `LLM_MAX_TOKENS`（默认 24576，实际请求会按模型声明的输出上限裁剪）、单次超时使用 `LLM_TIMEOUT_SEC`（默认 120 秒）、覆盖率重试使用 `LLM_MAX_RETRIES`（默认 2），整轮重排共用 `LLM_RERANK_TOTAL_BUDGET_SEC`（默认 150 秒，低于同步选股客户端的 180 秒上限）总预算：30 个候选取值的完整排名 JSON 约需 6-7k 输出 token，推理型模型还会额外消耗 2-8k reasoning token，上限过小会把 JSON 截断成非法响应并整轮降级为纯因子排序。
 - 任务与页面：复用 DSA 后台任务队列、Web 轮询和桌面端同源 Web 资源。
 - 存储与后续分析：运行结果写入 DSA 数据库；候选可进入 DSA 原生单股分析并携带策略 skill。
 

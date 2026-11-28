@@ -6,6 +6,7 @@
 import copy
 import json
 import logging
+import time
 from dataclasses import dataclass
 
 from src.config import apply_litellm_api_surface, normalize_llm_channel_api_surface
@@ -35,6 +36,11 @@ def _normalize_code(value: object) -> str:
 
 logger = logging.getLogger(__name__)
 _DEFAULT_RANKING_PROMPT_MAX_CHARS = 24_000
+# 一次重排要跑多模型 × 多次重试，每次单独计时会让总耗时无上界；同步选股接口的
+# 客户端只等 180 秒，所以整轮重排必须共用一个总预算。
+_DEFAULT_RANKING_TOTAL_BUDGET_SEC = 150.0
+# 剩余预算低于这个值时不值得再发一次请求，直接降级。
+_MIN_ATTEMPT_BUDGET_SEC = 5.0
 _PROMPT_TRIM_MARKER = "[prompt_trimmed]"
 _RANKING_RETRY_INSTRUCTIONS = (
     "\n\n上一次输出没有满足结构化覆盖率要求。"
@@ -97,6 +103,7 @@ def rank_candidates(
     channels: list[dict[str, object]] | None = None,
     config_path: str = "",
     timeout_sec: float = 60.0,
+    total_budget_sec: float | None = _DEFAULT_RANKING_TOTAL_BUDGET_SEC,
     max_prompt_chars: int | None = _DEFAULT_RANKING_PROMPT_MAX_CHARS,
     max_tokens: int | None = 2048,
 ) -> list[Pick]:
@@ -121,6 +128,7 @@ def rank_candidates(
         channels=channels,
         config_path=config_path,
         timeout_sec=timeout_sec,
+        total_budget_sec=total_budget_sec,
         max_prompt_chars=max_prompt_chars,
         max_tokens=max_tokens,
     ).picks
@@ -144,6 +152,7 @@ def rank_candidates_with_metadata(
     channels: list[dict[str, object]] | None = None,
     config_path: str = "",
     timeout_sec: float = 60.0,
+    total_budget_sec: float | None = _DEFAULT_RANKING_TOTAL_BUDGET_SEC,
     max_prompt_chars: int | None = _DEFAULT_RANKING_PROMPT_MAX_CHARS,
     degradation: list[str] | None = None,
     max_tokens: int | None = 2048,
@@ -170,11 +179,24 @@ def rank_candidates_with_metadata(
     all_errors: list[str] = []
     last_coverage = 0.0
     failure_reason = "no_model_configured"
+    deadline = (
+        time.monotonic() + float(total_budget_sec)
+        if total_budget_sec is not None and float(total_budget_sec) > 0
+        else None
+    )
 
     for candidate_model in model_chain:
         attempted_models.append(candidate_model)
         model_errors: list[str] = []
         for attempt in range(max_retries + 1):
+            attempt_timeout = timeout_sec
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < _MIN_ATTEMPT_BUDGET_SEC:
+                    failure_reason = "timeout_budget_exhausted"
+                    model_errors.append(f"budget_exhausted:{remaining:.1f}s")
+                    break
+                attempt_timeout = min(float(timeout_sec), remaining)
             attempt_prompt = prompt
             if attempt:
                 attempt_prompt += _RANKING_RETRY_INSTRUCTIONS
@@ -193,7 +215,7 @@ def rank_candidates_with_metadata(
                     silent=silent,
                     channels=channels or [],
                     config_path=config_path,
-                    timeout_sec=timeout_sec,
+                    timeout_sec=attempt_timeout,
                     max_tokens=max_tokens,
                 )
             except Exception as exc:
@@ -619,7 +641,7 @@ def _call_llm(
             kwargs["timeout"] = timeout_sec
             kwargs["num_retries"] = 0
             if max_tokens is not None and int(max_tokens) > 0:
-                kwargs["max_tokens"] = int(max_tokens)
+                kwargs["max_tokens"] = _clamp_max_tokens_for_model(int(max_tokens), candidate_model)
             if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
             kwargs = _apply_screening_litellm_generation_params(
@@ -1027,7 +1049,7 @@ def _call_litellm_router(
                 "num_retries": 0,
             }
             if max_tokens is not None and int(max_tokens) > 0:
-                kwargs["max_tokens"] = int(max_tokens)
+                kwargs["max_tokens"] = _clamp_max_tokens_for_model(int(max_tokens), model)
             if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
             kwargs = _apply_screening_litellm_generation_params(
@@ -1060,6 +1082,35 @@ def _call_litellm_router(
             raise
         logger.warning("LiteLLM router config failed, falling back to direct calls: %s", exc)
     return None
+
+
+def _clamp_max_tokens_for_model(max_tokens: int, model: str) -> int:
+    """Never ask for more output tokens than the model declares.
+
+    The rerank budget is sized for reasoning models, so it is far above the
+    output cap of many smaller models. Sending the larger value makes those
+    providers reject the request outright; clamping keeps them working at
+    their own ceiling. Unknown models keep the requested budget.
+    """
+    cap = _model_output_token_cap(model)
+    if cap is None or cap <= 0:
+        return max_tokens
+    return min(max_tokens, cap)
+
+
+def _model_output_token_cap(model: str) -> int | None:
+    try:
+        import litellm
+
+        info = litellm.get_model_info(model)
+    except Exception:
+        return None
+    if not isinstance(info, dict):
+        return None
+    try:
+        return int(info.get("max_output_tokens") or 0) or None
+    except (TypeError, ValueError):
+        return None
 
 
 def _apply_screening_litellm_generation_params(
