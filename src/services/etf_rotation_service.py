@@ -152,6 +152,54 @@ def _close_series(code: str, df: Optional[pd.DataFrame], end_day: date) -> pd.Se
     return kept
 
 
+def _reject_unadjusted_jumps(code: str, closes: pd.Series) -> None:
+    """Refuse a series whose single-day move can only mean an unadjusted price.
+
+    A forward-adjusted A-share ETF cannot move more than ``SUSPICIOUS_DAILY_MOVE``
+    in one session, so such a bar means the source returned raw prices. Rescaling
+    the series would invent a split, and backtesting on it invents performance.
+    """
+    moves = closes.pct_change(fill_method=None)
+    jumps = moves[moves.abs() > SUSPICIOUS_DAILY_MOVE]
+    if jumps.empty:
+        return
+    listed = "、".join(f"{d:%Y-%m-%d}{v * 100:+.0f}%" for d, v in jumps.head(MAX_LISTED_JUMPS).items())
+    raise ValueError(f"非前复权数据（疑似拆分或复权缺失）: {listed}")
+
+
+def _source_validator(code: str, end_day: date):
+    def validate(df: pd.DataFrame) -> None:
+        closes = _close_series(code, df, end_day)
+        _jump_check_series(code, closes, end_day, aligned=False)
+
+    return validate
+
+
+def _jump_check_series(
+    code: str,
+    closes: pd.Series,
+    end_day: date,
+    *,
+    aligned: bool,
+) -> None:
+    """Reject ``closes`` when only raw (unadjusted) prices can explain a move.
+
+    ``aligned=False`` is used before a frame exists: the series is reindexed to
+    real A-share sessions here. ``aligned=True`` means the caller already did
+    that reindex and only gap days still need skipping.
+    """
+    if aligned:
+        series = closes.dropna()
+    else:
+        from src.core.trading_calendar import get_trading_dates
+
+        sessions = get_trading_dates(CALENDAR_MARKET, closes.index[0].date(), end_day)
+        # An unavailable calendar must not be reported as bad prices; the caller
+        # raises on it once the full frame is built.
+        series = closes.reindex(sessions).dropna() if sessions is not None else closes.dropna()
+    _reject_unadjusted_jumps(code, series)
+
+
 def load_closes(
     fetcher_manager,
     codes: Sequence[str],
@@ -199,11 +247,15 @@ def load_closes(
                 if adjusted_manager is None:
                     raise ValueError("no forward-adjusted ETF data source available")
             manager = adjusted_manager or fetcher_manager
-            df, source = manager.get_daily_data(
-                code,
-                start_date=start_day.isoformat(),
-                end_date=end_day.isoformat(),
-            )
+            fetch_kwargs = {
+                "start_date": start_day.isoformat(),
+                "end_date": end_day.isoformat(),
+            }
+            if isinstance(manager, DataFetcherManager):
+                # Let the manager move on to the next source instead of failing
+                # the whole code when the first source returns raw prices.
+                fetch_kwargs["daily_validator"] = _source_validator(code, end_day)
+            df, source = manager.get_daily_data(code, **fetch_kwargs)
             close_series = _close_series(code, df, end_day)
             if adjusted_manager is None and df.attrs.get("price_adjustment") != "forward":
                 raise ValueError("daily source does not confirm forward-adjusted prices")
@@ -225,7 +277,33 @@ def load_closes(
         # Keep sessions even when every source omits the date; otherwise missing
         # execution days become delayed trades and missing Fridays shift signals.
         frame = frame.reindex(sessions)
+        frame = _drop_unadjusted_jump_columns(frame, end_day=end_day, failed=failed, sources=sources)
     return LoadedPrices(closes=frame, requested_start=start_day, failed=failed, sources=sources)
+
+
+def _drop_unadjusted_jump_columns(
+    frame: pd.DataFrame,
+    *,
+    end_day: date,
+    failed: Dict[str, str],
+    sources: Dict[str, str],
+) -> pd.DataFrame:
+    """Drop codes whose aligned series only makes sense as raw prices.
+
+    Compare after trading-session alignment and after ``dropna()``: rows the
+    calendar discards must not be read as jumps, and a gap that resumes at a
+    much lower quote is still a jump because the backtest values the position
+    across the gap and books the full move on resumption.
+    """
+    for code in list(frame.columns):
+        try:
+            _jump_check_series(code, frame[code], end_day, aligned=True)
+        except ValueError as exc:
+            failed[code] = str(exc)
+            sources.pop(code, None)
+            frame = frame.drop(columns=[code])
+            logger.warning("[ETFRotation] %s dropped: %s", code, failed[code])
+    return frame
 
 
 def data_quality_warnings(loaded: LoadedPrices) -> List[str]:
@@ -253,11 +331,6 @@ def data_quality_warnings(loaded: LoadedPrices) -> List[str]:
                 f"{code} 历史起点为 {series.index[0]:%Y-%m-%d}（请求 {loaded.requested_start:%Y-%m-%d}），"
                 "可能是上市较晚，或回退数据源只返回了部分历史，回测区间会相应缩短"
             )
-        moves = series.pct_change(fill_method=None)
-        jumps = moves[moves.abs() > SUSPICIOUS_DAILY_MOVE]
-        if not jumps.empty:
-            listed = "、".join(f"{d:%Y-%m-%d} {v * 100:+.0f}%" for d, v in jumps.head(MAX_LISTED_JUMPS).items())
-            warnings.append(f"{code} 存在异常单日涨跌（{listed}），疑似拆分或复权缺失，回测结果可能失真")
     distinct = sorted(set(loaded.sources.values()))
     if len(distinct) > 1:
         detail = "、".join(f"{code}:{src}" for code, src in loaded.sources.items())
