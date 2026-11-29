@@ -2210,35 +2210,57 @@ class AnalysisResult:
 
     def get_core_conclusion(self) -> str:
         """获取核心结论（一句话）"""
-        if self.dashboard and 'core_conclusion' in self.dashboard:
-            return self.dashboard['core_conclusion'].get('one_sentence', self.analysis_summary)
+        if isinstance(self.dashboard, dict):
+            core = self.dashboard.get('core_conclusion')
+            if isinstance(core, dict):
+                one_sentence = core.get('one_sentence', self.analysis_summary)
+                if isinstance(one_sentence, str):
+                    return one_sentence
+                return self.analysis_summary if one_sentence is None else str(one_sentence)
         return self.analysis_summary
 
     def get_position_advice(self, has_position: bool = False) -> str:
         """获取持仓建议"""
-        if self.dashboard and 'core_conclusion' in self.dashboard:
-            pos_advice = self.dashboard['core_conclusion'].get('position_advice', {})
-            if has_position:
-                return pos_advice.get('has_position', self.operation_advice)
-            return pos_advice.get('no_position', self.operation_advice)
+        if isinstance(self.dashboard, dict):
+            core = self.dashboard.get('core_conclusion')
+            if isinstance(core, dict):
+                pos_advice = core.get('position_advice')
+                if isinstance(pos_advice, dict):
+                    key = 'has_position' if has_position else 'no_position'
+                    advice = pos_advice.get(key, self.operation_advice)
+                    if isinstance(advice, str):
+                        return advice
+                    return self.operation_advice if advice is None else str(advice)
         return self.operation_advice
 
     def get_sniper_points(self) -> Dict[str, str]:
         """获取狙击点位"""
-        if self.dashboard and 'battle_plan' in self.dashboard:
-            return self.dashboard['battle_plan'].get('sniper_points', {})
+        if isinstance(self.dashboard, dict):
+            battle_plan = self.dashboard.get('battle_plan')
+            if isinstance(battle_plan, dict):
+                sniper_points = battle_plan.get('sniper_points')
+                if isinstance(sniper_points, dict):
+                    return sniper_points
         return {}
 
     def get_checklist(self) -> List[str]:
         """获取检查清单"""
-        if self.dashboard and 'battle_plan' in self.dashboard:
-            return self.dashboard['battle_plan'].get('action_checklist', [])
+        if isinstance(self.dashboard, dict):
+            battle_plan = self.dashboard.get('battle_plan')
+            if isinstance(battle_plan, dict):
+                checklist = battle_plan.get('action_checklist')
+                if isinstance(checklist, list):
+                    return checklist
         return []
 
     def get_risk_alerts(self) -> List[str]:
         """获取风险警报"""
-        if self.dashboard and 'intelligence' in self.dashboard:
-            return self.dashboard['intelligence'].get('risk_alerts', [])
+        if isinstance(self.dashboard, dict):
+            intelligence = self.dashboard.get('intelligence')
+            if isinstance(intelligence, dict):
+                risk_alerts = intelligence.get('risk_alerts')
+                if isinstance(risk_alerts, list):
+                    return risk_alerts
         return []
 
     def get_emoji(self) -> str:
