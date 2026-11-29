@@ -6,10 +6,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 from src.llm.backend_registry import (  # noqa: E402
     AGENT_CAPABLE_BACKEND_IDS,
     GENERATION_ONLY_BACKEND_IDS,
@@ -336,7 +332,7 @@ def test_llm_tool_adapter_local_agent_backend_is_not_silent_litellm_fallback(
 ) -> None:
     from src.agent.llm_adapter import LLMToolAdapter
 
-    with patch("src.agent.llm_adapter.litellm.register_model", create=True):
+    with patch("src.agent.llm_adapter.register_model"):
         adapter = LLMToolAdapter(_config(agent_generation_backend=agent_backend))
 
     assert adapter.is_available is False
@@ -361,7 +357,7 @@ def test_agent_auto_with_local_generation_backend_returns_unsupported_when_litel
         llm_model_list=[],
     )
 
-    with patch("src.agent.llm_adapter.litellm.register_model", create=True):
+    with patch("src.agent.llm_adapter.register_model"):
         adapter = LLMToolAdapter(config)
 
     assert adapter.is_available is False

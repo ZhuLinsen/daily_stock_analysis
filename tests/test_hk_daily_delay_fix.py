@@ -7,9 +7,6 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from data_provider.yfinance_fetcher import YfinanceFetcher
 from src.core.pipeline import StockAnalysisPipeline

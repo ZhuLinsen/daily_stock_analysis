@@ -15,12 +15,6 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-
-    ensure_litellm_stub()
 
 from src.notification import NotificationService
 from src.report_language import get_report_labels

@@ -8,15 +8,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from tests.litellm_stub import ensure_litellm_stub, remove_litellm_stub
-
-remove_litellm_stub()
-try:
-    from litellm.types.utils import Usage
-except ModuleNotFoundError:
-    ensure_litellm_stub()
-    from litellm.types.utils import Usage
-
+from src.llm.native_types import NativeUsage as Usage  # noqa: E402
 from src.agent.llm_adapter import LLMToolAdapter  # noqa: E402
 
 

@@ -187,13 +187,14 @@ def test_daily_analysis_maps_custom_channel_and_accurate_ai_status_log() -> None
     run_script = analyze["run"]
     assert "AI 模型:" in run_script
     assert "✅ 已配置（传输模式: $TRANSPORT_LABEL）" in run_script
-    assert "resolve_llm_transport_mode" in run_script
     assert "LLM_CHANNELS" in run_script
     assert "LLM_CUSTOM_API_KEY" in run_script
     assert "LiteLLM: ❌ 未配置" not in run_script
+    assert "requirements-litellm.txt" not in run_script
+    assert "LLM_TRANSPORT_MODE" not in env
 
 
-def test_daily_analysis_status_logic_handles_lone_keys_and_trimmed_transport_mode() -> None:
+def test_daily_analysis_status_logic_handles_lone_keys_and_native_mode() -> None:
     import os
     from unittest.mock import patch
     from src.config import Config
@@ -205,7 +206,7 @@ def test_daily_analysis_status_logic_handles_lone_keys_and_trimmed_transport_mod
             cfg = Config._load_from_env()
             assert not (cfg.llm_model_list or cfg.litellm_model)
 
-        # Trimmed whitespace in LLM_TRANSPORT_MODE=" native " resolves accurately to "native".
+        # Deprecated LLM_TRANSPORT_MODE always resolves to "native".
         with patch.dict(
             os.environ,
             {
@@ -214,7 +215,7 @@ def test_daily_analysis_status_logic_handles_lone_keys_and_trimmed_transport_mod
                 "LLM_CUSTOM_BASE_URL": "https://relay.example/v1",
                 "LLM_CUSTOM_API_KEY": "sk-relay",
                 "LLM_CUSTOM_MODELS": "gpt-4o-mini",
-                "LLM_TRANSPORT_MODE": " native ",
+                "LLM_TRANSPORT_MODE": " litellm ",
             },
             clear=True,
         ):
@@ -223,7 +224,7 @@ def test_daily_analysis_status_logic_handles_lone_keys_and_trimmed_transport_mod
             assert resolve_llm_transport_mode(config=cfg) == "native"
 
 
-def test_daily_analysis_conditionally_installs_optional_litellm_extra(tmp_path: Path) -> None:
+def test_daily_analysis_runs_native_probe_without_optional_litellm_install(tmp_path: Path) -> None:
     import os
     import re
     import subprocess
@@ -232,9 +233,8 @@ def test_daily_analysis_conditionally_installs_optional_litellm_extra(tmp_path: 
     workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
     analyze = next(step for step in workflow["jobs"]["analyze"]["steps"] if step.get("name") == "执行股票分析")
     run_script = analyze["run"]
-    assert "_find_routes_requiring_litellm" in run_script
-    assert "pip install -r requirements-litellm.txt" in run_script
-    # P1-2: Do NOT swallow probe stderr or silently mask failures with fallback echo.
+    assert "_find_routes_requiring_litellm" not in run_script
+    assert "requirements-litellm.txt" not in run_script
     assert "2>/dev/null || echo" not in run_script
     assert "LLM_PROBE_OUTPUT=$(python -c \"" in run_script
 
@@ -247,7 +247,7 @@ def test_daily_analysis_conditionally_installs_optional_litellm_extra(tmp_path: 
     empty_env_file = tmp_path / "empty.env"
     empty_env_file.write_text("", encoding="utf-8")
 
-    def _run_real_probe(env_overrides: dict[str, str]) -> tuple[str, str, str]:
+    def _run_real_probe(env_overrides: dict[str, str]) -> tuple[str, str]:
         env = {
             key: val
             for key, val in os.environ.items()
@@ -265,6 +265,9 @@ def test_daily_analysis_conditionally_installs_optional_litellm_extra(tmp_path: 
                     "MODELFLARE_",
                     "AIHUBMIX_",
                     "ANSPIRE_",
+                    "AZURE_",
+                    "COHERE_",
+                    "VERTEXAI_",
                 )
             )
         }
@@ -283,39 +286,29 @@ def test_daily_analysis_conditionally_installs_optional_litellm_extra(tmp_path: 
         raw_lines = res.stdout.splitlines()
         assert len(raw_lines) == 1, f"Expected exact single-line probe output for Bash read, got: {res.stdout!r}"
         parts = raw_lines[0].split()
-        assert len(parts) == 3, f"Unexpected probe output: {res.stdout!r}"
-        return parts[0], parts[1], parts[2]
+        assert len(parts) == 2, f"Unexpected probe output: {res.stdout!r}"
+        return parts[0], parts[1]
 
-    # Standard native OpenAI-compatible relay -> ready=1, mode=auto, needs_litellm=0.
+    # Standard native OpenAI-compatible relay -> ready=1, mode=native.
     assert _run_real_probe({
         "LLM_CHANNELS": "custom",
         "LLM_CUSTOM_PROTOCOL": "openai",
         "LLM_CUSTOM_BASE_URL": "https://relay.example/v1",
         "LLM_CUSTOM_API_KEY": "sk-relay",
         "LLM_CUSTOM_MODELS": "gpt-4o-mini",
-    }) == ("1", "auto", "0")
+    }) == ("1", "native")
 
-    # P1-5 & P1-6: Direct relay VISION_MODEL=Qwen/Qwen-VL + OPENAI_BASE_URL stays native
-    # even when a shadowed legacy OPENAI_VISION_MODEL=bedrock/example is also set -> needs_litellm=0.
+    # Native Azure/Vertex env vars -> ready=1, mode=native.
     assert _run_real_probe({
-        "OPENAI_API_KEY": "sk-vision-relay-1234",
-        "OPENAI_BASE_URL": "https://relay.example/v1",
-        "OPENAI_MODEL": "Qwen/Qwen-VL",
-        "VISION_MODEL": "Qwen/Qwen-VL",
-        "OPENAI_VISION_MODEL": "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
-    }) == ("1", "auto", "0")
+        "LITELLM_MODEL": "azure/gpt-4o",
+        "AZURE_API_KEY": "az-key",
+        "AZURE_API_BASE": "https://my-resource.openai.azure.com",
+    }) == ("1", "native")
 
-    # Explicit rollback LLM_TRANSPORT_MODE=litellm -> needs_litellm=1.
-    assert _run_real_probe({
-        "LLM_TRANSPORT_MODE": "litellm",
-        "OPENAI_API_KEY": "sk-test-key-1234",
-    }) == ("1", "litellm", "1")
+    # Unconfigured env -> ready=0, mode=native.
+    assert _run_real_probe({}) == ("0", "native")
 
-    # Auto mode with Cloud IAM or non-native provider -> needs_litellm=1.
-    assert _run_real_probe({"LITELLM_MODEL": "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0"}) == ("1", "auto", "1")
-    assert _run_real_probe({"LITELLM_MODEL": "replicate/demo"}) == ("1", "auto", "1")
-
-    # Probe failure must fail loud with non-zero exit & visible stderr (not swallowed to "0 auto 0").
+    # Probe failure must fail loud with non-zero exit & visible stderr.
     broken_env = dict(os.environ)
     broken_env["PYTHONPATH"] = str(tmp_path)
     broken_res = subprocess.run(

@@ -299,48 +299,6 @@ def test_litellm_parameter_recovery_respects_stock_deadline():
     assert kwargs["num_retries"] == 2
 
 
-def test_litellm_router_retries_same_model_deployment_with_stock_deadline():
-    from tests.litellm_stub import is_real_package_installed
-
-    if not (is_real_package_installed("litellm") and is_real_package_installed("openai")):
-        pytest.skip("optional litellm/openai extra not installed (requirements-litellm.txt)")
-
-    # Agent unit tests can install a process-wide LiteLLM stub.
-    script = """
-import os
-import time
-from unittest.mock import patch
-
-os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
-import litellm
-from src.core.stock_execution_context import StockCancellationToken, set_current_stock_cancellation
-from src.llm.errors import call_litellm_with_param_recovery
-
-deployments = [
-    {"model_name": "fixture", "litellm_params": {"model": "openai/gpt-4o", "api_key": key}}
-    for key in ("sk-primary", "sk-backup")
-]
-router = litellm.Router(model_list=deployments, num_retries=2)
-available = router.get_model_list(model_name="fixture")
-response = litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "recovered"}}])
-failure = litellm.RateLimitError(message="fixture limit", llm_provider="openai", model="gpt-4o")
-set_current_stock_cancellation(StockCancellationToken(time.monotonic() + 10))
-with patch.object(router, "get_available_deployment", side_effect=available):
-    with patch.object(litellm, "completion", side_effect=[failure, response]) as completion:
-        result = call_litellm_with_param_recovery(
-            lambda kwargs: router.completion(**kwargs),
-            model="fixture",
-            call_kwargs={"model": "fixture", "messages": [{"role": "user", "content": "test"}]},
-        )
-
-assert result.choices[0].message.content == "recovered"
-assert [call.kwargs["api_key"] for call in completion.call_args_list] == ["sk-primary", "sk-backup"]
-assert all(0 < call.kwargs["timeout"] <= 10 for call in completion.call_args_list)
-"""
-    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=20)
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-
-
 def test_native_router_retries_same_model_deployment_with_stock_deadline():
     """Unconditional zero-litellm test: NativeUnifiedRouter retries same-model deployments within stock deadline."""
     import httpx

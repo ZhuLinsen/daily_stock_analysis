@@ -1217,22 +1217,21 @@ def resolve_deployment(
             )
         if candidate_prov in GATEWAY_REQUIRED_PROVIDERS:
             if candidate_prov.startswith("sagemaker"):
-                guidance = (
-                    "For SageMaker endpoints supporting OpenAI Chat, configure "
-                    "https://runtime.sagemaker.<region>.amazonaws.com/endpoints/<name>/openai/v1 "
-                    "(or an OpenAI-compatible gateway) via LLM_CHANNELS=custom "
-                    "(LLM_CUSTOM_BASE_URL, LLM_CUSTOM_API_KEY, LLM_CUSTOM_MODELS)."
+                detail = (
+                    f"Direct AWS IAM '{candidate_prov}' is not built-in. Configure an OpenAI-compatible "
+                    "endpoint or relay via LLM_CHANNELS=custom (LLM_CUSTOM_BASE_URL, "
+                    "LLM_CUSTOM_API_KEY, LLM_CUSTOM_MODELS)."
                 )
             else:
-                guidance = (
-                    "Direct AWS IAM Bedrock is not built-in. Configure an OpenAI-compatible "
+                detail = (
+                    f"Direct AWS IAM '{candidate_prov}' is not built-in. Configure an OpenAI-compatible "
                     "endpoint or relay via LLM_CHANNELS=custom (LLM_CUSTOM_BASE_URL, "
-                    "LLM_CUSTOM_API_KEY, LLM_CUSTOM_MODELS), or replace this YAML deployment."
+                    "LLM_CUSTOM_API_KEY, LLM_CUSTOM_MODELS)."
                 )
             return Unsupported(
                 reason="unsupported_provider_requires_gateway",
                 provider=candidate_prov,
-                detail=f"Provider '{candidate_prov}' requires an OpenAI-compatible endpoint or gateway. {guidance}",
+                detail=detail,
                 model=raw_model,
             )
 

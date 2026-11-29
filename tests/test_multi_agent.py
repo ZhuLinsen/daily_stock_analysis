@@ -20,11 +20,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-# Keep test runnable when optional LLM deps are missing
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.agent.orchestrator import _extract_stock_code, _COMMON_WORDS, AgentOrchestrator
 from src.agent.protocols import (

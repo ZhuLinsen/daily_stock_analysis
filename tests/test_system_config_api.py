@@ -12,9 +12,6 @@ from unittest.mock import patch
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from api.middlewares.auth import add_auth_middleware
 from api.middlewares.error_handler import add_error_handlers

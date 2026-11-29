@@ -16,7 +16,6 @@ class DesktopPackagingAssetsTestCase(unittest.TestCase):
         requirements_path = self.repo_root / "requirements.txt"
         optional_req_path = self.repo_root / "requirements-litellm.txt"
         requirements = requirements_path.read_text(encoding="utf-8")
-        optional_requirements = optional_req_path.read_text(encoding="utf-8")
         main = (self.repo_root / "main.py").read_text(encoding="utf-8")
         macos_script = (self.repo_root / "scripts" / "build-backend-macos.sh").read_text(
             encoding="utf-8"
@@ -25,8 +24,8 @@ class DesktopPackagingAssetsTestCase(unittest.TestCase):
             encoding="utf-8"
         )
 
-        # Optional LiteLLM stack lives strictly in ASCII-clean requirements-litellm.txt.
-        optional_req_path.read_bytes().decode("ascii")
+        # requirements-litellm.txt is completely removed in the zero-LiteLLM architecture.
+        self.assertFalse(optional_req_path.exists())
         core_pkg_lines = [
             line.split("#", 1)[0].strip().lower()
             for line in requirements.splitlines()
@@ -47,13 +46,6 @@ class DesktopPackagingAssetsTestCase(unittest.TestCase):
             )
         # tiktoken<0.12 remains pinned in requirements.txt for tavily-python runtime (#537).
         self.assertIn("tiktoken>=0.8.0,<0.12.0", requirements)
-
-        self.assertIn("orjson>=3.10,<4", optional_requirements)
-        self.assertIn("litellm>=1.80.10", optional_requirements)
-        self.assertIn("tiktoken>=0.8.0,<0.12.0", optional_requirements)
-        self.assertIn("openai>=1.0.0", optional_requirements)
-        self.assertIn("boto3>=1.34.0", optional_requirements)
-        self.assertIn("google-auth>=2.0.0", optional_requirements)
 
         for script_text in (macos_script, windows_script):
             self.assertNotIn("--collect-data litellm", script_text)

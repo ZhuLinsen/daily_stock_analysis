@@ -112,7 +112,6 @@ def test_pipeline_cross_asset_au_label_reaches_model_prompt(language, use_summar
     assert prompt.count('END_UNTRUSTED_CROSS_ASSET_SUMMARY') == 1
 
 
-
 @pytest.mark.parametrize('language,titles', [
     ('zh', ['日股市场复盘', '澳股市场复盘']),
     ('en', ['Japan Market Recap', 'Australian ASX Market Recap']),

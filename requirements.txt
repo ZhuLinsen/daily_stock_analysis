@@ -39,10 +39,8 @@ fin-primitives>=3.2.0       # Technical indicators (Wilder RSI, TA-Lib compatibl
 json-repair>=0.55.1         # JSON repair
 
 # AI analysis
-# Native 4-protocol HTTPX + SSE transport (OpenAI / Anthropic / Gemini / relays) uses httpx below.
-# For Cloud IAM providers (Bedrock / Vertex AI / Azure / SageMaker / Cohere) or legacy
-# LLM_TRANSPORT_MODE=litellm rollback, install optional dependencies:
-#   pip install -r requirements-litellm.txt
+# Pure native HTTPX + SSE transport (OpenAI / Anthropic / Gemini / Azure / Cohere / Vertex / relays) uses httpx below.
+# Optional: pip install google-auth only when using Vertex AI with GCP ADC (Express API key mode needs zero extra deps).
 PyYAML>=6.0                 # YAML parser for LITELLM_CONFIG / strategies / skills
 
 # Search engines for stock news

@@ -63,9 +63,18 @@ def test_synthesis_budget_reaches_model_calls_and_bounds_fallback(route, remaini
             raise TimeoutError("Synthetic primary request timed out")
         return response
 
+    direct_calls = 0
+
+    def dispatch(*, router=None, config=None, **kwargs):
+        nonlocal direct_calls
+        if router is not None:
+            return router.completion(**kwargs)
+        direct_calls += 1
+        return complete(**kwargs)
+
     # Keep the real adapter/routing/recovery stack; replace only model I/O and the clock.
     with patch("src.agent.llm_adapter.Router") as router, \
-         patch("src.agent.llm_adapter.litellm.completion", side_effect=complete) as direct, \
+         patch("src.agent.llm_adapter.dispatch_completion", side_effect=dispatch), \
          patch("src.agent.llm_adapter.time.time", side_effect=lambda: clock[0]):
         router.return_value.completion.side_effect = complete
         adapter = LLMToolAdapter(config=config)
@@ -77,12 +86,12 @@ def test_synthesis_budget_reaches_model_calls_and_bounds_fallback(route, remaini
     assert router.return_value.completion.call_count == (0 if route == "direct" else 1)
     if elapsed < budget:
         assert calls == [(primary, budget), (fallback, budget - elapsed)]
-        assert direct.call_count == (2 if route == "direct" else 1)
+        assert direct_calls == (2 if route == "direct" else 1)
         assert result["content"] == "Synthetic report"
         assert result["tokens"] == 11
     else:
         assert calls == [(primary, budget)]
-        assert direct.call_count == (1 if route == "direct" else 0)
+        assert direct_calls == (1 if route == "direct" else 0)
         assert result["timed_out"] is True
         assert "timed out before trying fallback" in result["error"]
 

@@ -5,12 +5,6 @@ import logging
 import unittest
 from unittest.mock import patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-
-    ensure_litellm_stub()
 
 from bot.commands.ask import AskCommand
 from src.agent.skills.aggregator import SkillAggregator

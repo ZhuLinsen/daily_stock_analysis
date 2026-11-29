@@ -8,9 +8,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.config import (
     ANSPIRE_LLM_BASE_URL_DEFAULT,

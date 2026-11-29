@@ -37,7 +37,6 @@ def test_litellm_status_uses_unsaved_model_draft() -> None:
     assert payload["available"] is True
 
 
-
 @pytest.mark.parametrize("value,code", [("codex_app_server", "backend_removed"), ("unknown", "capability_unsupported")])
 @pytest.mark.parametrize("arch", ["single", "multi"])
 def test_unsupported_status_never_starts_subprocess(monkeypatch, value, code, arch):

@@ -14,11 +14,6 @@ from dotenv import dotenv_values
 from fastapi.responses import Response
 from starlette.requests import Request
 
-# Keep this test runnable when optional LLM runtime deps are not installed.
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 import src.auth as auth
 from api.middlewares.auth import AuthMiddleware

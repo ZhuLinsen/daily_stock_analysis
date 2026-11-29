@@ -25,14 +25,11 @@ import pytest
 from src.agent import chat_context
 from src.agent.llm_adapter import LLMToolAdapter, register_fallback_model_pricing
 from src.analyzer import GeminiAnalyzer
-from src.config import Config, get_litellm_model_providers, normalize_llm_channel_model
+from src.config import Config, get_recognized_llm_model_providers, normalize_llm_channel_model
 from src.llm.transport import (
     DeploymentSpec,
     LLMTransport,
-    LiteLLMPatchProxy,
-    LiteLLMTransport,
     can_register_model,
-    create_litellm_compat_proxy,
     create_router,
     dispatch_completion,
     estimate_tokens,
@@ -50,7 +47,6 @@ from src.llm.transport import (
     resolve_exception_types,
     resolve_litellm_params_env,
     set_default_transport,
-    silence_litellm_logs,
     use_transport,
 )
 from src.services import image_stock_extractor, screening_service
@@ -315,7 +311,7 @@ def _find_litellm_boundary_violations(source: str, rel_path: str) -> List[str]:
 
 
 def test_repo_wide_ast_guard_forbids_direct_litellm_imports_and_calls() -> None:
-    """AST guard preventing direct litellm/tiktoken/orjson/openai coupling outside controlled lazy boundaries."""
+    """Zero-exemption AST guard preventing ANY runtime litellm/tiktoken/orjson/openai imports or calls."""
     scan_roots = [
         REPO_ROOT / "src",
         REPO_ROOT / "api",
@@ -325,8 +321,6 @@ def test_repo_wide_ast_guard_forbids_direct_litellm_imports_and_calls() -> None:
         REPO_ROOT / "main.py",
         REPO_ROOT / "server.py",
     ]
-    transport_file = (REPO_ROOT / "src" / "llm" / "transport.py").resolve()
-    hermes_file = (REPO_ROOT / "src" / "llm" / "hermes.py").resolve()
 
     py_files: List[Path] = []
     for root in scan_roots:
@@ -337,39 +331,18 @@ def test_repo_wide_ast_guard_forbids_direct_litellm_imports_and_calls() -> None:
 
     violations: List[str] = []
     for path in py_files:
-        resolved = path.resolve()
         rel = path.relative_to(REPO_ROOT).as_posix()
         source = path.read_text(encoding="utf-8")
 
-        # tiktoken/tiktoken_ext and orjson must NEVER be imported anywhere in runtime code.
-        violations.extend(
-            _find_optional_sdk_import_violations(
-                source,
-                rel,
-                forbidden_roots=frozenset({"tiktoken", "tiktoken_ext", "orjson"}),
-            )
-        )
-        # Top-level imports of any optional SDK package are forbidden everywhere (even transport.py / hermes.py).
+        # Zero exemptions: litellm, openai, orjson, tiktoken, tiktoken_ext must NEVER be imported anywhere in runtime code.
         violations.extend(
             _find_optional_sdk_import_violations(
                 source,
                 rel,
                 forbidden_roots=frozenset({"litellm", "tiktoken", "tiktoken_ext", "orjson", "openai"}),
-                top_level_only=True,
             )
         )
-        # litellm imports/calls are allowed lazily ONLY in src/llm/transport.py.
-        if resolved != transport_file:
-            violations.extend(_find_litellm_boundary_violations(source, rel))
-        # openai imports are allowed lazily ONLY in src/llm/transport.py and src/llm/hermes.py.
-        if resolved not in {transport_file, hermes_file}:
-            violations.extend(
-                _find_optional_sdk_import_violations(
-                    source,
-                    rel,
-                    forbidden_roots=frozenset({"openai"}),
-                )
-            )
+        violations.extend(_find_litellm_boundary_violations(source, rel))
 
     assert violations == []
 
@@ -493,210 +466,8 @@ for pkg in ("litellm", "tiktoken", "tiktoken_ext", "orjson", "openai"):
     assert proc_blocked.returncode == 0, f"stderr={proc_blocked.stderr}\nstdout={proc_blocked.stdout}"
 
 
-def test_load_litellm_sets_local_model_cost_map_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Lazy _load_litellm() sets LITELLM_LOCAL_MODEL_COST_MAP=True when unset and respects explicit values."""
-    seen_env: List[Optional[str]] = []
-    fake_mod = SimpleNamespace(disable_streaming_logging=False)
-
-    def _fake_import(name: str) -> Any:
-        assert name == "litellm"
-        seen_env.append(os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP"))
-        return fake_mod
-
-    monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
-    monkeypatch.delitem(sys.modules, "litellm", raising=False)
-    monkeypatch.setattr("src.llm.transport.importlib.import_module", _fake_import)
-
-    loaded = LiteLLMTransport._load_litellm()
-    assert loaded is fake_mod
-    assert seen_env == ["True"]
-    assert os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP") == "True"
-    assert fake_mod.disable_streaming_logging is True
-
-    # Explicit user configuration is preserved.
-    seen_env.clear()
-    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "False")
-    LiteLLMTransport._load_litellm()
-    assert seen_env == ["False"]
-    assert os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP") == "False"
-
-
-def test_load_litellm_is_thread_safe_during_slow_first_import(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Concurrent first _load_litellm() calls wait on Python's import lock instead of seeing half-init module."""
-    entered_exec = threading.Event()
-    allow_finish = threading.Event()
-    exec_count = 0
-
-    class _SlowFakeLoader(importlib.abc.Loader):
-        def create_module(self, spec: Any) -> Optional[ModuleType]:
-            return None
-
-        def exec_module(self, module: ModuleType) -> None:
-            nonlocal exec_count
-            exec_count += 1
-            entered_exec.set()
-            assert allow_finish.wait(timeout=5)
-            time.sleep(0.02)
-            module.completion = lambda **kw: kw  # type: ignore[attr-defined]
-            module.Router = object  # type: ignore[attr-defined]
-
-    class _SlowFakeFinder(importlib.abc.MetaPathFinder):
-        def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
-            if fullname == "litellm":
-                return importlib.machinery.ModuleSpec("litellm", _SlowFakeLoader())
-            return None
-
-    saved_litellm = sys.modules.pop("litellm", None)
-    finder = _SlowFakeFinder()
-    sys.meta_path.insert(0, finder)
-    results: List[Any] = []
-    errors: List[BaseException] = []
-
-    def _worker() -> None:
-        try:
-            mod = LiteLLMTransport._load_litellm()
-            assert callable(getattr(mod, "completion", None))
-            assert getattr(mod, "Router", None) is object
-            results.append(mod)
-        except BaseException as exc:  # pragma: no cover - diagnostic capture
-            errors.append(exc)
-
-    try:
-        t1 = threading.Thread(target=_worker)
-        t2 = threading.Thread(target=_worker)
-        t1.start()
-        assert entered_exec.wait(timeout=5)
-        t2.start()
-        time.sleep(0.03)
-        allow_finish.set()
-        t1.join(timeout=5)
-        t2.join(timeout=5)
-    finally:
-        sys.meta_path.remove(finder)
-        sys.modules.pop("litellm", None)
-        if saved_litellm is not None:
-            sys.modules["litellm"] = saved_litellm
-
-    assert errors == []
-    assert exec_count == 1
-    assert len(results) == 2
-    assert results[0] is results[1]
-
-
-def test_litellm_transport_encodes_responses_and_strips_metadata_across_direct_and_router() -> None:
-    """LiteLLMTransport encodes Responses wire model and strips api_surface/wire_protocol everywhere."""
-    captured: List[Dict[str, Any]] = []
-    router_init_lists: List[List[Dict[str, Any]]] = []
-    router_comp_calls: List[Dict[str, Any]] = []
-
-    class _FakeSDKRouter:
-        def __init__(self, *, model_list: List[Dict[str, Any]], **kwargs: Any) -> None:
-            router_init_lists.append(model_list)
-            self.kwargs = kwargs
-
-        def completion(self, **kwargs: Any) -> str:
-            router_comp_calls.append(dict(kwargs))
-            return "from-sdk-router"
-
-    def _fake_completion(**kwargs: Any) -> str:
-        captured.append(dict(kwargs))
-        return "ok"
-
-    fake_litellm = SimpleNamespace(
-        completion=_fake_completion,
-        Router=_FakeSDKRouter,
-        register_model=MagicMock(),
-        model_cost={"gpt-4o": {"input_cost_per_token": 0.1}},
-        set_verbose=True,
-        suppress_debug_info=False,
-        disable_streaming_logging=False,
-        token_counter=MagicMock(return_value=19),
-    )
-
-    transport = LiteLLMTransport()
-    assert isinstance(transport, LLMTransport)
-    with patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False):
-        # Chat surface is stripped cleanly without altering wire model.
-        assert (
-            transport.completion(
-                model="openai/gpt-5",
-                messages=[{"role": "user", "content": "hi"}],
-                api_surface="chat_completions",
-                wire_protocol="openai_chat",
-                extra_headers={"X-Relay": "1"},
-            )
-            == "ok"
-        )
-        assert captured[0] == {
-            "model": "openai/gpt-5",
-            "messages": [{"role": "user", "content": "hi"}],
-            "extra_headers": {"X-Relay": "1"},
-        }
-
-        # Responses surface is encoded onto wire model before stripping internal keys.
-        transport.completion(
-            model="openai/gpt-5",
-            messages=[{"role": "user", "content": "hi"}],
-            api_surface="responses",
-            wire_protocol="openai_responses",
-        )
-        assert captured[1]["model"] == "openai/responses/gpt-5"
-        assert "api_surface" not in captured[1]
-        assert "wire_protocol" not in captured[1]
-
-        # Router creation encodes both model_info.dsa_api_surface and litellm_params.api_surface.
-        router = transport.create_router(
-            [
-                {
-                    "model_name": "relay-resp",
-                    "litellm_params": {
-                        "model": "openai/gpt-5",
-                        "api_surface": "responses",
-                        "wire_protocol": "openai_responses",
-                    },
-                },
-                {
-                    "model_name": "yaml-resp",
-                    "litellm_params": {"model": "openai/gpt-5.6-sol"},
-                    "model_info": {"dsa_api_surface": "responses"},
-                },
-            ],
-            routing_strategy="simple-shuffle",
-            num_retries=2,
-        )
-        assert router_init_lists[0][0]["litellm_params"] == {"model": "openai/responses/gpt-5"}
-        assert router_init_lists[0][1]["litellm_params"] == {"model": "openai/responses/gpt-5.6-sol"}
-
-        # Prebuilt SDK router dispatch also strips internal api_surface/wire_protocol.
-        assert (
-            dispatch_completion(
-                router=router,
-                model="yaml-resp",
-                messages=[{"role": "user", "content": "hi"}],
-                api_surface="responses",
-                wire_protocol="openai_responses",
-            )
-            == "from-sdk-router"
-        )
-        assert router_comp_calls == [
-            {"model": "yaml-resp", "messages": [{"role": "user", "content": "hi"}]}
-        ]
-
-        assert transport.can_register_model() is True
-        transport.register_model({"x": {"max_tokens": 100}})
-        fake_litellm.register_model.assert_called_once_with({"x": {"max_tokens": 100}})
-        assert transport.get_model_cost() == {"gpt-4o": {"input_cost_per_token": 0.1}}
-        assert transport.estimate_tokens("hello", model="openai/gpt-4o") == 19
-
-        transport.silence_logs()
-        assert fake_litellm.set_verbose is False
-        assert fake_litellm.suppress_debug_info is True
-        assert fake_litellm.disable_streaming_logging is True
-        assert logging.getLogger("litellm").level == logging.WARNING
-
-
 def test_cjk_aware_token_estimation_and_zero_return_fallback() -> None:
-    """Token fallback preserves ceil(len/3) for ASCII, scales CJK, and catches 0-returning tokenizers."""
+    """Token fallback preserves ceil(len/3) for ASCII, scales CJK, and catches 0-returning transports."""
     assert estimate_tokens_fallback("") == 0
     assert estimate_tokens_fallback("abcdefg") == math.ceil(7 / 3)
     cjk_text = "贵州茅台业绩分析与风险评估"
@@ -704,17 +475,16 @@ def test_cjk_aware_token_estimation_and_zero_return_fallback() -> None:
     assert cjk_est == math.ceil(len(cjk_text) * 1.5)
     assert cjk_est > math.ceil(len(cjk_text) / 3) * 3
 
-    broken_litellm = SimpleNamespace(
-        token_counter=MagicMock(side_effect=RuntimeError("tokenizer offline"))
-    )
-    with patch.dict(sys.modules, {"litellm": broken_litellm}, clear=False):
-        assert estimate_tokens("", model="openai/gpt-4o") == 0
-        assert estimate_tokens(cjk_text, model="openai/gpt-4o") == cjk_est
-        assert estimate_tokens("abcdefg", model="openai/gpt-4o") == math.ceil(7 / 3)
+    assert estimate_tokens("", model="openai/gpt-4o") == 0
+    assert estimate_tokens(cjk_text, model="openai/gpt-4o") == cjk_est
+    assert estimate_tokens("abcdefg", model="openai/gpt-4o") == math.ceil(7 / 3)
 
-    # Disabled/stub tokenizer returning 0 for non-empty text must fall back to heuristic.
-    zero_litellm = SimpleNamespace(token_counter=MagicMock(return_value=0))
-    with patch.dict(sys.modules, {"litellm": zero_litellm}, clear=False):
+    class _ZeroTokenTransport(_RecordingTransport):
+        def estimate_tokens(self, text: str, *, model: Optional[str] = None) -> int:
+            del text, model
+            return 0
+
+    with use_transport(_ZeroTokenTransport()):
         assert estimate_tokens("", model="openai/gpt-4o") == 0
         assert estimate_tokens(cjk_text, model="openai/gpt-4o") == cjk_est
         assert estimate_tokens("abcdefg", model="openai/gpt-4o") == math.ceil(7 / 3)
@@ -757,58 +527,21 @@ def test_contextvar_transport_isolation_across_threads_and_async() -> None:
 
 
 def test_set_default_transport_invalidates_provider_and_pricing_caches() -> None:
-    """Changing the process-wide default transport clears provider and fallback pricing caches."""
+    """Changing the process-wide default transport updates get_model_providers() and resets pricing caches."""
     custom = _RecordingTransport()
     custom.providers = frozenset({"openai", "custom-default-provider"})
     try:
         set_default_transport(custom)
-        assert "custom-default-provider" in get_litellm_model_providers()
+        assert "custom-default-provider" in get_model_providers()
 
         custom2 = _RecordingTransport()
         custom2.providers = frozenset({"openai", "second-default-provider"})
         set_default_transport(custom2)
-        providers2 = get_litellm_model_providers()
+        providers2 = get_model_providers()
         assert "second-default-provider" in providers2
         assert "custom-default-provider" not in providers2
     finally:
         set_default_transport(None)
-
-
-def test_litellm_compat_proxy_backward_compatibility() -> None:
-    """LiteLLMPatchProxy supports legacy module.litellm.<attr> test monkey-patching."""
-    proxy = create_litellm_compat_proxy(disable_streaming_logging=True)
-    assert isinstance(proxy, LiteLLMPatchProxy)
-    assert proxy.disable_streaming_logging is True
-
-    mock_comp = MagicMock(return_value="patched-response")
-    mock_reg = MagicMock()
-    proxy.completion = mock_comp
-    proxy.register_model = mock_reg
-    proxy.model_cost = {"custom-m": {"max_tokens": 4096}}
-
-    class _FakeRateLimit(Exception):
-        pass
-
-    proxy.RateLimitError = _FakeRateLimit
-
-    assert dispatch_completion(compat_proxy=proxy, model="openai/gpt-4o") == "patched-response"
-    mock_comp.assert_called_once_with(model="openai/gpt-4o")
-    assert can_register_model(compat_proxy=proxy) is True
-    register_model({"m2": {}}, compat_proxy=proxy)
-    mock_reg.assert_called_once_with({"m2": {}})
-    assert get_model_cost(compat_proxy=proxy) == {"custom-m": {"max_tokens": 4096}}
-
-    fake_litellm = SimpleNamespace(RateLimitError=RuntimeError)
-    with patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False):
-        exc_types = resolve_exception_types("RateLimitError", compat_proxy=proxy)
-        assert _FakeRateLimit in exc_types
-        assert RuntimeError in exc_types
-
-    # ContextVar use_transport override takes precedence over compat_proxy.
-    fake = _RecordingTransport(response_text="override-wins")
-    with use_transport(fake):
-        resp = dispatch_completion(compat_proxy=proxy, model="openai/gpt-4o")
-        assert resp.choices[0].message.content == "override-wins"
 
 
 def test_deployment_spec_normalization_separation_single_pass_and_redacted_repr(
@@ -1415,11 +1148,8 @@ def test_use_transport_intercepts_all_runtime_entry_points(monkeypatch: pytest.M
 
     with use_transport(fake):
         assert "custom-transport" in get_model_providers()
-        assert "custom-transport" in get_litellm_model_providers()
+        assert "openai" in get_recognized_llm_model_providers()
         assert chat_context.estimate_text_tokens("hello", cfg) == 42
-
-        silence_litellm_logs()
-        assert fake.silence_calls == 1
 
         analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
         analyzer._router = None
@@ -1692,31 +1422,7 @@ model_list:
         def completion(self, **kwargs: Any) -> Any:
             return {"ok": True, "kwargs": kwargs}
 
-    fake_sdk = ModuleType("litellm")
-    fake_sdk.completion = lambda **kw: captured_completions.append(kw) or {"ok": True}  # type: ignore[attr-defined]
-    fake_sdk.Router = _DummyRouter  # type: ignore[attr-defined]
-    with patch.dict(sys.modules, {"litellm": fake_sdk}, clear=False):
-        transport = LiteLLMTransport()
-        transport.completion(model="openai/gpt-5", api_surface="responses-api", messages=[])
-        assert captured_completions[0]["model"] == "openai/responses/gpt-5"
-        assert "api_surface" not in captured_completions[0]
-
-        # Hand-written YAML with dsa_api_surface=responses on non-openai model logs warning instead of crashing Router init.
-        caplog.clear()
-        with caplog.at_level(logging.WARNING):
-            transport.create_router(
-                [
-                    {
-                        "model_name": "anthropic/claude-sonnet-4-6",
-                        "litellm_params": {"model": "anthropic/claude-sonnet-4-6", "api_key": "sk-ant"},
-                        "model_info": {"dsa_api_surface": "responses"},
-                    }
-                ]
-            )
-        assert captured_routers[0][0]["litellm_params"]["model"] == "anthropic/claude-sonnet-4-6"
-        assert "Skipping Responses wire-model encoding" in caplog.text
-
-    # Prebuilt SDK Router without Responses-encoded deployment raises ValueError on api_surface="responses".
+    # Prebuilt custom Router without Responses-encoded deployment raises ValueError on api_surface="responses".
     prebuilt_chat_router = _DummyRouter(
         model_list=[{"model_name": "openai/gpt-5", "litellm_params": {"model": "openai/gpt-5"}}]
     )
@@ -1808,10 +1514,10 @@ def _block_optional_deps(
     return finder
 
 
-def test_phase4_missing_litellm_ux_across_explicit_mode_cloud_iam_and_system_config(
+def test_phase4_zero_litellm_gateway_remediation_and_alias_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Phase 4: missing optional LiteLLM raises typed NativeConfigError with pip install remediation."""
+    """Zero-LiteLLM: Bedrock/SageMaker fail closed with gateway remediation while sibling native aliases succeed."""
     import httpx
     from src.llm import transport as llm_transport_mod
     from src.llm.native_types import NativeConfigError
@@ -1819,37 +1525,6 @@ def test_phase4_missing_litellm_ux_across_explicit_mode_cloud_iam_and_system_con
     _block_optional_deps(monkeypatch)
     reset_transport_cache()
     try:
-        # (i) Explicit LLM_TRANSPORT_MODE=litellm -> completion() & create_router() raise NativeConfigError.
-        lt = LiteLLMTransport()
-        with pytest.raises(NativeConfigError) as exc_comp:
-            lt.completion(model="openai/gpt-4o", messages=[{"role": "user", "content": "hi"}])
-        assert exc_comp.value.status_code == 400
-        assert exc_comp.value.error_code == "litellm_optional_dependency_missing"
-        assert "pip install -r requirements-litellm.txt" in str(exc_comp.value)
-        assert "LLM_TRANSPORT_MODE=litellm" in str(exc_comp.value)
-
-        with pytest.raises(NativeConfigError) as exc_router:
-            lt.create_router([{"model_name": "openai/gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}}])
-        assert exc_router.value.status_code == 400
-        assert exc_router.value.error_code == "litellm_optional_dependency_missing"
-        assert "pip install -r requirements-litellm.txt" in str(exc_router.value)
-
-        # Hidden bug fix: register_model() swallows missing litellm while updating _SHARED_MODEL_COSTS.
-        lt.register_model({"phase4-custom-model": {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}})
-        assert "phase4-custom-model" in lt.get_model_cost()
-        assert lt.can_register_model() is False
-
-        # _build_litellm_no_redirect_client() raises litellm_optional_dependency_missing when openai is missing.
-        with pytest.raises(NativeConfigError) as exc_no_redir:
-            llm_transport_mod._build_litellm_no_redirect_client(
-                {"model": "openai/gpt-4o-mini", "api_base": "https://relay.example/v1", "api_key": "sk-test"},
-                SimpleNamespace(route_all_chat_openai_to_responses=False),
-            )
-        assert exc_no_redir.value.error_code == "litellm_optional_dependency_missing"
-        assert "pip install -r requirements-litellm.txt" in str(exc_no_redir.value)
-
-        # (ii) LLM_TRANSPORT_MODE=auto Cloud IAM direct + hybrid router delegation -> actionable NativeConfigError,
-        # while sibling native aliases in the SAME router keep working with zero litellm import!
         def _native_mock(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 200,
@@ -1860,29 +1535,27 @@ def test_phase4_missing_litellm_ux_across_explicit_mode_cloud_iam_and_system_con
                 },
             )
 
-        auto_transport = llm_transport_mod.create_native_transport(
+        native_transport = llm_transport_mod.create_native_transport(
             http_transport=httpx.MockTransport(_native_mock),
-            fallback_to_litellm=True,
         )
-        for cloud_model, expected_provider in (
-            ("azure/gpt-4o", "azure"),
+        # Bedrock & SageMaker fail closed with gateway_required remediation (never requirements-litellm.txt).
+        for gateway_model, expected_provider in (
             ("bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0", "bedrock"),
-            ("vertex_ai/gemini-2.5-pro", "vertex_ai"),
             ("sagemaker/jumpstart-model", "sagemaker"),
-            ("cohere/command-r-plus", "cohere"),
         ):
-            with pytest.raises(NativeConfigError) as exc_cloud:
-                auto_transport.completion(
-                    model=cloud_model,
+            with pytest.raises(NativeConfigError) as exc_gw:
+                native_transport.completion(
+                    model=gateway_model,
                     messages=[{"role": "user", "content": "hi"}],
                 )
-            assert exc_cloud.value.status_code == 400
-            assert exc_cloud.value.error_code == "litellm_optional_dependency_missing"
-            assert exc_cloud.value.llm_provider == expected_provider
-            assert "pip install -r requirements-litellm.txt" in str(exc_cloud.value)
-            assert expected_provider in str(exc_cloud.value)
+            assert exc_gw.value.status_code == 400
+            assert exc_gw.value.error_code == "unsupported_provider_requires_gateway"
+            assert exc_gw.value.llm_provider == expected_provider
+            assert "LLM_CHANNELS=custom" in str(exc_gw.value)
+            assert "requirements-litellm.txt" not in str(exc_gw.value)
 
-        hybrid_router = auto_transport.create_router(
+        # Hybrid router keeps sibling native alias working while isolating invalid gateway alias per-alias.
+        hybrid_router = native_transport.create_router(
             [
                 {
                     "model_name": "openai/gpt-4o-mini",
@@ -1910,68 +1583,35 @@ def test_phase4_missing_litellm_ux_across_explicit_mode_cloud_iam_and_system_con
                 model="bedrock/claude-sonnet",
                 messages=[{"role": "user", "content": "hi"}],
             )
-        assert exc_hybrid.value.error_code == "litellm_optional_dependency_missing"
-        assert "bedrock" in str(exc_hybrid.value)
-        assert "pip install -r requirements-litellm.txt" in str(exc_hybrid.value)
+        assert exc_hybrid.value.error_code == "unsupported_provider_requires_gateway"
+        assert "LLM_CHANNELS=custom" in str(exc_hybrid.value)
 
-        # (iii) SystemConfigService._classify_llm_exception & test_llm_channel classify missing LiteLLM cleanly.
+        # SystemConfigService classifies gateway_required cleanly.
         diag = SystemConfigService._classify_llm_exception(exc_hybrid.value)
         assert diag.error_code == "config_error"
         assert diag.retryable is False
-        assert diag.reason == "litellm_optional_dependency_missing"
-        assert diag.details["hint_code"] == "litellm_optional_dependency_missing"
-
-        service = SystemConfigService()
-        monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
-        reset_transport_cache()
-        test_res = service.test_llm_channel(
-            name="vertex_cloud",
-            protocol="vertex_ai",
-            base_url="",
-            api_key="sk-test-vertex",
-            models=["vertex_ai/gemini-2.5-pro"],
-        )
-        assert test_res["success"] is False, test_res
-        assert test_res["error_code"] == "config_error", test_res
-        assert test_res["retryable"] is False
-        assert test_res["details"]["reason"] == "litellm_optional_dependency_missing"
-        assert test_res["details"]["hint_code"] == "litellm_optional_dependency_missing"
-        assert "pip install -r requirements-litellm.txt" in (test_res["error"] or "")
-
-        # Explicit LLM_TRANSPORT_MODE=litellm test_llm_channel also surfaces actionable config_error.
-        monkeypatch.setenv("LLM_TRANSPORT_MODE", "litellm")
-        reset_transport_cache()
-        litellm_mode_res = service.test_llm_channel(
-            name="custom",
-            protocol="openai",
-            base_url="http://127.0.0.1:9/v1",
-            api_key="sk-test-key",
-            models=["gpt-4o-mini"],
-        )
-        assert litellm_mode_res["success"] is False, litellm_mode_res
-        assert litellm_mode_res["error_code"] == "config_error", litellm_mode_res
-        assert litellm_mode_res["retryable"] is False
-        assert litellm_mode_res["details"]["reason"] == "litellm_optional_dependency_missing"
-        assert litellm_mode_res["details"]["hint_code"] == "litellm_optional_dependency_missing"
-        assert "pip install -r requirements-litellm.txt" in (litellm_mode_res["error"] or "")
+        assert diag.reason == "unsupported_provider_requires_gateway"
+        assert diag.details["hint_code"] == "gateway_required"
     finally:
-        monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
         reset_transport_cache()
 
 
-def test_phase4_hermes_no_proxy_client_works_without_openai_in_native_and_errors_cleanly_in_litellm(
+def test_phase4_hermes_no_proxy_client_always_works_without_openai(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Phase 4: Hermes uses native _HermesNoProxyClient with zero openai import in auto/native modes."""
+    """Zero-LiteLLM: Hermes always uses native _HermesNoProxyClient with zero openai import (even with deprecated env)."""
     import httpx
     from src.llm.hermes import _HermesNoProxyClient, open_hermes_no_proxy_client
-    from src.llm.native_types import NativeConfigError, extract_client_overrides
+    from src.llm.native_types import extract_client_overrides
 
     _block_optional_deps(monkeypatch, frozenset({"litellm", "tiktoken", "orjson", "openai"}))
     reset_transport_cache()
     try:
-        for mode in ("auto", "native"):
-            monkeypatch.setenv("LLM_TRANSPORT_MODE", mode)
+        for mode in ("", "native", "litellm"):
+            if mode:
+                monkeypatch.setenv("LLM_TRANSPORT_MODE", mode)
+            else:
+                monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
             reset_transport_cache()
             secret = "sk-hermes-super-secret-98765"
             with open_hermes_no_proxy_client(
@@ -1989,100 +1629,20 @@ def test_phase4_hermes_no_proxy_client_works_without_openai_in_native_and_errors
                 assert not ext_http.is_closed
                 assert "openai" not in sys.modules
             assert ext_http.is_closed
-
-        # Explicit LLM_TRANSPORT_MODE=litellm with openai blocked fails cleanly without creating/leaking httpx.Client.
-        monkeypatch.setenv("LLM_TRANSPORT_MODE", "litellm")
-        reset_transport_cache()
-        with patch("httpx.Client") as mock_httpx_client:
-            with pytest.raises(NativeConfigError) as exc_info:
-                with open_hermes_no_proxy_client(
-                    api_key="sk-hermes-secret",
-                    base_url="http://127.0.0.1:8642/v1",
-                    timeout=5.0,
-                ):
-                    pass
-        assert exc_info.value.status_code == 400
-        assert exc_info.value.error_code == "litellm_optional_dependency_missing"
-        assert "pip install -r requirements-litellm.txt" in str(exc_info.value)
-        mock_httpx_client.assert_not_called()
     finally:
         monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
         reset_transport_cache()
 
 
-def test_phase4_round2_hermes_router_adaptation_and_downstream_remediation(
+def test_phase4_round2_hermes_yaml_params_and_downstream_gateway_remediation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round 2 P1-3, P1-5, P1-6: Hermes fallback router adaptation/YAML params & remediation in Agent/Ranker/Analyzer/Vision."""
+    """Zero-LiteLLM: Hermes YAML params preserved; gateway remediation propagates in Ranker, Analyzer, Vision."""
     import httpx
     from src.llm import transport as llm_transport_mod
-    from src.llm.hermes import _HermesNoProxyClient
     from src.services.screening.models import Pick
 
-    # 1. P1-3a: Populated NativeUnifiedRouter fallback adapts _HermesNoProxyClient before SDK router dispatch.
-    captured_router_kwargs: List[Dict[str, Any]] = []
-
-    class _FakeLitellmSDKRouter:
-        __module__ = "litellm.router"
-
-        def completion(self, **kwargs: Any) -> Any:
-            captured_router_kwargs.append(dict(kwargs))
-            return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content="sdk-router-ok"))]
-            )
-
-    class _FakeOpenAIClient:
-        def __init__(self, *, api_key: str, base_url: Any, http_client: Any) -> None:
-            self.api_key = api_key
-            self.base_url = base_url
-            self._client = http_client
-
-    fake_openai_mod = ModuleType("openai")
-    fake_openai_mod.OpenAI = _FakeOpenAIClient  # type: ignore[attr-defined]
-
-    class _FallbackTransport:
-        transport_engine = "litellm"
-
-        def create_router(self, model_list: List[Dict[str, Any]], **kwargs: Any) -> Any:
-            return _FakeLitellmSDKRouter()
-
-        def can_register_model(self) -> bool:
-            return False
-
-    auto_t = llm_transport_mod.create_native_transport(fallback_transport=_FallbackTransport())
-    router = auto_t.create_router(
-        [
-            {
-                "model_name": "openai/hermes-org",
-                "litellm_params": {
-                    "model": "openai/hermes-agent",
-                    "api_base": "http://127.0.0.1:8642/v1",
-                    "api_key": "sk-hermes-key",
-                    "organization": "org-123",
-                },
-            }
-        ]
-    )
-    http_client = httpx.Client(trust_env=False, follow_redirects=False, timeout=5.0)
-    try:
-        hermes_wrapper = _HermesNoProxyClient(
-            api_key="sk-hermes-key",
-            base_url="http://127.0.0.1:8642/v1",
-            http_client=http_client,
-        )
-        with patch.dict(sys.modules, {"openai": fake_openai_mod}, clear=False):
-            resp = router.completion(
-                model="openai/hermes-org",
-                messages=[{"role": "user", "content": "hi"}],
-                client=hermes_wrapper,
-            )
-        assert resp.choices[0].message.content == "sdk-router-ok"
-        assert isinstance(captured_router_kwargs[0]["client"], _FakeOpenAIClient)
-        assert captured_router_kwargs[0]["client"]._client is http_client
-    finally:
-        http_client.close()
-
-    # 2. P1-3b: GeminiAnalyzer Hermes dispatch preserves YAML params (e.g. organization) instead of dropping them.
+    # 1. GeminiAnalyzer Hermes dispatch preserves YAML params instead of dropping them.
     hermes_yaml_cfg = Config(
         litellm_model="openai/hermes-agent",
         llm_model_list=[
@@ -2111,34 +1671,11 @@ def test_phase4_round2_hermes_router_adaptation_and_downstream_remediation(
         )
     assert recording.completion_calls[0]["organization"] == "org-hermes-yaml"
 
-    # 3. P1-5 & P1-6 with optional litellm/openai blocked:
+    # 2. Downstream gateway remediation with litellm/openai physically blocked:
     _block_optional_deps(monkeypatch)
     reset_transport_cache()
     try:
-        # 3a. Agent LLMToolAdapter preserves pip install remediation when router init fails in LLM_TRANSPORT_MODE=litellm.
-        monkeypatch.setenv("LLM_TRANSPORT_MODE", "litellm")
-        reset_transport_cache()
-        agent_cfg = Config(
-            litellm_model="openai/gpt-4o-mini",
-            llm_model_list=[
-                {
-                    "model_name": "openai/gpt-4o-mini",
-                    "litellm_params": {
-                        "model": "openai/gpt-4o-mini",
-                        "api_base": "https://relay.example/v1",
-                        "api_key": "sk-agent",
-                    },
-                }
-            ],
-        )
-        adapter = LLMToolAdapter(agent_cfg)
-        agent_resp = adapter.call_text([{"role": "user", "content": "ping"}])
-        assert agent_resp.provider == "error"
-        assert "pip install -r requirements-litellm.txt" in (agent_resp.content or "")
-
-        # 3b. Screening ranker preserves remediation when all models fail AND still falls back to native sibling!
-        monkeypatch.setenv("LLM_TRANSPORT_MODE", "auto")
-        reset_transport_cache()
+        # 2a. Screening ranker preserves gateway remediation AND still falls back to native sibling!
         picks = [Pick(rank=1, code="600519", name="贵州茅台", final_score=90.0, screen_score=90.0)]
         failed_rank = ranker.rank_candidates_with_metadata(
             picks,
@@ -2152,7 +1689,7 @@ def test_phase4_round2_hermes_router_adaptation_and_downstream_remediation(
         )
         assert failed_rank.ranked is False
         assert any(
-            "litellm_optional_dependency_missing" in err and "pip install -r requirements-litellm.txt" in err
+            "unsupported_provider_requires_gateway" in err and "LLM_CHANNELS=custom" in err
             for err in failed_rank.errors
         ), failed_rank.errors
 
@@ -2178,7 +1715,6 @@ def test_phase4_round2_hermes_router_adaptation_and_downstream_remediation(
         with use_transport(
             llm_transport_mod.create_native_transport(
                 http_transport=httpx.MockTransport(_rank_native_handler),
-                fallback_to_litellm=True,
             )
         ):
             recovered_rank = ranker.rank_candidates_with_metadata(
@@ -2194,7 +1730,7 @@ def test_phase4_round2_hermes_router_adaptation_and_downstream_remediation(
         assert recovered_rank.ranked is True
         assert recovered_rank.model_used == "openai/gpt-4o-mini"
 
-        # 3c. Market review / generate_text_with_metadata preserves remediation in diagnostics!
+        # 2b. Market review / generate_text_with_metadata preserves gateway remediation in diagnostics!
         review_cfg = Config(
             litellm_model="bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
             llm_model_list=[
@@ -2209,11 +1745,10 @@ def test_phase4_round2_hermes_router_adaptation_and_downstream_remediation(
         analyzer_rev = GeminiAnalyzer(config=review_cfg)
         gen_res = analyzer_rev.generate_text_with_metadata("Market review prompt")
         assert gen_res.text == ""
-        assert gen_res.diagnostics["reason"] == "litellm_optional_dependency_missing"
-        assert "pip install -r requirements-litellm.txt" in gen_res.diagnostics.get("message", "")
+        assert gen_res.diagnostics["reason"] == "unsupported_provider_requires_gateway"
+        assert "LLM_CHANNELS=custom" in gen_res.diagnostics.get("message", "")
 
-        # 3d. Vision extractor fails fast on NativeConfigError with zero sleep/retry and surfaces install instruction
-        # for BOTH Cloud IAM (auto mode, keyless) and explicit LLM_TRANSPORT_MODE=litellm (keyed OpenAI route).
+        # 2c. Vision extractor fails fast on NativeConfigError with zero sleep/retry and surfaces gateway remediation!
         vision_cfg = Config(
             vision_model="bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
             llm_model_list=[],
@@ -2226,27 +1761,9 @@ def test_phase4_round2_hermes_router_adaptation_and_downstream_remediation(
         ):
             image_stock_extractor.extract_stock_codes_from_image(png_bytes, "image/png")
         mock_sleep.assert_not_called()
-        assert "pip install -r requirements-litellm.txt" in str(vision_exc.value)
+        assert "LLM_CHANNELS=custom" in str(vision_exc.value)
         assert "请检查 API Key 与网络" not in str(vision_exc.value)
-
-        monkeypatch.setenv("LLM_TRANSPORT_MODE", "litellm")
-        reset_transport_cache()
-        vision_litellm_cfg = Config(
-            vision_model="openai/gpt-4o-mini",
-            openai_api_keys=["sk-vision-key-1234"],
-            llm_model_list=[],
-        )
-        monkeypatch.setattr(image_stock_extractor, "get_config", lambda: vision_litellm_cfg)
-        with (
-            patch.object(image_stock_extractor.time, "sleep") as mock_sleep_litellm,
-            pytest.raises(ValueError) as vision_litellm_exc,
-        ):
-            image_stock_extractor.extract_stock_codes_from_image(png_bytes, "image/png")
-        mock_sleep_litellm.assert_not_called()
-        assert "pip install -r requirements-litellm.txt" in str(vision_litellm_exc.value)
-        assert "请检查 API Key 与网络" not in str(vision_litellm_exc.value)
     finally:
-        monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
         reset_transport_cache()
 
 
@@ -2415,9 +1932,6 @@ def test_phase4_round3_hermes_base_url_vision_iam_anthropic_screening_and_market
     _block_optional_deps(monkeypatch)
     reset_transport_cache()
     try:
-        monkeypatch.setenv("LLM_TRANSPORT_MODE", "auto")
-        reset_transport_cache()
-
         # 4a. Default Anthropic screening (json_mode=True) succeeds natively on core-only install (direct + YAML router)!
         anthropic_requests: List[Dict[str, Any]] = []
 
@@ -2457,7 +1971,6 @@ model_list:
         with use_transport(
             llm_transport_mod.create_native_transport(
                 http_transport=httpx.MockTransport(_anthropic_mock),
-                fallback_to_litellm=True,
             )
         ):
             direct_res = ranker.rank_candidates_with_metadata(
@@ -2484,8 +1997,7 @@ model_list:
         assert len(anthropic_requests) == 2
         assert all("response_format" not in req for req in anthropic_requests)
 
-        # 4b. MarketAnalyzer records OptionalDependencyMissing with remediation preserved inside LLMRun.error_message_sanitized
-        # for BOTH auto-mode Cloud IAM failure AND explicit LLM_TRANSPORT_MODE=litellm analyzer init failure (P2-1)!
+        # 4b. MarketAnalyzer records NativeConfigError with gateway remediation preserved inside LLMRun.error_message_sanitized!
         from src.services.run_diagnostics import (
             activate_run_diagnostic_context,
             get_current_diagnostic_context,
@@ -2507,7 +2019,7 @@ model_list:
         market_analyzer = MarketAnalyzer(analyzer=analyzer_mr)
         market_analyzer.config = review_cfg
         overview = MarketOverview(date="2026-11-28")
-        token = activate_run_diagnostic_context(trace_id="trace-mr-auto")
+        token = activate_run_diagnostic_context(trace_id="trace-mr-native")
         diag_ctx = get_current_diagnostic_context()
         assert diag_ctx is not None
         try:
@@ -2520,55 +2032,13 @@ model_list:
         assert len(diag_ctx.llm_runs) == 1
         llm_run = diag_ctx.llm_runs[0]
         assert llm_run.success is False
-        assert llm_run.error_type == "OptionalDependencyMissing"
+        assert llm_run.error_type == "NativeConfigError"
         assert llm_run.error_message_sanitized is not None
-        assert "litellm_optional_dependency_missing" in llm_run.error_message_sanitized
-        assert "pip install -r requirements-litellm.txt" in llm_run.error_message_sanitized
-        assert "reason=litellm_optional_dependency_missing" in caplog.text
+        assert "unsupported_provider_requires_gateway" in llm_run.error_message_sanitized
+        assert "LLM_CHANNELS=custom" in llm_run.error_message_sanitized
+        assert "reason=unsupported_provider_requires_gateway" in caplog.text
         assert "reason=empty_llm_response" not in caplog.text
-
-        # Explicit LLM_TRANSPORT_MODE=litellm init failure records OptionalDependencyMissing before no_analyzer fallback.
-        monkeypatch.setenv("LLM_TRANSPORT_MODE", "litellm")
-        reset_transport_cache()
-        litellm_mode_cfg = Config(
-            litellm_model="openai/gpt-4o-mini",
-            llm_model_list=[
-                {
-                    "model_name": "openai/gpt-4o-mini",
-                    "litellm_params": {
-                        "model": "openai/gpt-4o-mini",
-                        "api_base": "https://relay.example/v1",
-                        "api_key": "sk-test-litellm-1234",
-                    },
-                }
-            ],
-            generation_backend="litellm",
-            generation_fallback_backend="",
-        )
-        analyzer_init_fail = GeminiAnalyzer(config=litellm_mode_cfg)
-        assert analyzer_init_fail.is_available() is False
-        market_analyzer_init = MarketAnalyzer(analyzer=analyzer_init_fail)
-        market_analyzer_init.config = litellm_mode_cfg
-        token_init = activate_run_diagnostic_context(trace_id="trace-mr-litellm-init")
-        diag_ctx_init = get_current_diagnostic_context()
-        assert diag_ctx_init is not None
-        try:
-            caplog.clear()
-            with caplog.at_level(logging.WARNING, logger="src.market_analyzer"):
-                template_report_init = market_analyzer_init.generate_market_review(overview, news=[])
-        finally:
-            reset_run_diagnostic_context(token_init)
-        assert template_report_init
-        assert len(diag_ctx_init.llm_runs) == 1
-        init_run = diag_ctx_init.llm_runs[0]
-        assert init_run.success is False
-        assert init_run.error_type == "OptionalDependencyMissing"
-        assert init_run.error_message_sanitized is not None
-        assert "pip install -r requirements-litellm.txt" in init_run.error_message_sanitized
-        assert "reason=litellm_optional_dependency_missing" in caplog.text
-        assert "reason=no_analyzer" not in caplog.text
     finally:
-        monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
         reset_transport_cache()
 
 
@@ -2728,7 +2198,6 @@ def test_phase4_round4_vision_alias_fail_closed_extra_body_hermes_env_ranker_res
     with use_transport(
         llm_transport_mod.create_native_transport(
             http_transport=httpx.MockTransport(_vision_http_mock),
-            fallback_to_litellm=True,
         )
     ):
         image_stock_extractor._call_litellm_vision("aGVsbG8=", "image/png")
@@ -2806,7 +2275,6 @@ model_list:
         with use_transport(
             llm_transport_mod.create_native_transport(
                 http_transport=httpx.MockTransport(_ant_handler),
-                fallback_to_litellm=True,
             )
         ):
             bare_ant_res = ranker.rank_candidates_with_metadata(
@@ -2863,7 +2331,6 @@ model_list:
         with use_transport(
             llm_transport_mod.create_native_transport(
                 http_transport=httpx.MockTransport(_relay_handler),
-                fallback_to_litellm=True,
             )
         ):
             relay_res = ranker.rank_candidates_with_metadata(

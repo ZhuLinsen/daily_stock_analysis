@@ -1,31 +1,44 @@
 # -*- coding: utf-8 -*-
-"""LiteLLM per-chunk streaming logging must stay disabled.
+"""Regression test: importing analyzer & llm_adapter never loads LiteLLM.
 
-LiteLLM submits an ``asyncio.run()`` logging task for every streamed chunk.
-On Windows each one builds a Proactor event loop plus a loopback socketpair;
-thousands per report wedged the global pool in ``accept()`` and kept the CLI
-process alive after "程序执行完成".
-
-Other tests may swap ``sys.modules["litellm"]`` for a lightweight stub, so the
-assertions read the litellm module object that ``llm_adapter`` itself holds.
+Previously LiteLLM spawned per-chunk asyncio.run() logging tasks on Windows,
+leaking Proactor socketpairs and hanging CLI exit. With the native HTTPX
+transport, LiteLLM is completely removed from the runtime dependency graph.
 """
 
+import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 
-class LiteLLMStreamingLoggingTestCase(unittest.TestCase):
-    def test_llm_adapter_disables_streaming_logging(self):
+class NativeTransportNoLiteLLMImportTestCase(unittest.TestCase):
+    def test_llm_adapter_and_analyzer_have_no_litellm_compat_proxy(self) -> None:
         from src.agent import llm_adapter
+        import src.analyzer
 
-        self.assertIs(getattr(llm_adapter.litellm, "disable_streaming_logging", None), True)
+        self.assertFalse(hasattr(llm_adapter, "litellm"))
+        self.assertFalse(hasattr(src.analyzer, "litellm"))
 
-    def test_analyzer_import_loads_llm_adapter(self):
-        import src.analyzer  # noqa: F401
-
-        self.assertIn("src.agent.llm_adapter", sys.modules)
-        adapter = sys.modules["src.agent.llm_adapter"]
-        self.assertIs(getattr(adapter.litellm, "disable_streaming_logging", None), True)
+    def test_fresh_process_import_never_loads_litellm(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, src.analyzer, src.agent.llm_adapter; "
+                    "assert 'litellm' not in sys.modules, 'litellm must not be imported'; "
+                    "assert 'openai' not in sys.modules, 'openai must not be imported'; "
+                    "assert 'orjson' not in sys.modules, 'orjson must not be imported'"
+                ),
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

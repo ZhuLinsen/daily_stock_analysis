@@ -7,12 +7,6 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-# Keep tests runnable when optional deps are missing.
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-    ensure_litellm_stub()
 
 from bot.commands.base import BotCommand
 from bot.dispatcher import CommandDispatcher

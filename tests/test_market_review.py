@@ -10,9 +10,6 @@ import unittest
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 def _build_optional_module_stubs() -> dict[str, ModuleType]:
     stubs: dict[str, ModuleType] = {}

@@ -5,9 +5,6 @@ import logging
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.llm.generation_backend import GenerationError, GenerationErrorCode
 from src.services.generation_backend_status_service import GenerationBackendStatusService

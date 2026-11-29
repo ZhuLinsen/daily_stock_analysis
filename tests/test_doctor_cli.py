@@ -536,39 +536,34 @@ raise SystemExit(main.main(["--doctor", "--json"]))
                 database_path=f"{tmpdir}/doctor.db",
                 log_dir=tmpdir,
             )
-            with (
-                patch.dict(os.environ, {}, clear=False),
-                patch("src.services.doctor_service.importlib.util.find_spec", return_value=None) as mock_find_spec,
-            ):
+            with patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("LLM_TRANSPORT_MODE", None)
                 native_report = run_doctor_diagnostics(native_cfg)
                 rendered_native = format_doctor_report(native_report)
-                mock_find_spec.assert_called_with("litellm")
 
             self.assertEqual(native_report["status"], "ok")
             self.assertTrue(native_report["checks"]["llm"]["ready"])
-            self.assertFalse(native_report["checks"]["llm"]["litellm_installed"])
-            self.assertIn("litellm_installed=False", rendered_native)
+            self.assertEqual(native_report["checks"]["llm"]["transport_engine"], "native")
+            self.assertEqual(native_report["checks"]["llm"]["llm_transport_mode"], "native")
+            self.assertIn("transport=native", rendered_native)
+            self.assertNotIn("litellm_installed", native_report["checks"]["llm"])
 
-            # Explicit LLM_TRANSPORT_MODE=litellm without litellm installed -> config error.
-            with (
-                patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "litellm"}, clear=False),
-                patch("src.services.doctor_service.importlib.util.find_spec", return_value=None),
-            ):
+            # Deprecated LLM_TRANSPORT_MODE=litellm emits a warning and stays native/ready.
+            with patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "litellm"}, clear=False):
                 litellm_mode_report = run_doctor_diagnostics(native_cfg)
-            self.assertEqual(litellm_mode_report["status"], "error")
-            self.assertFalse(litellm_mode_report["checks"]["llm"]["ready"])
-            self.assertFalse(litellm_mode_report["checks"]["llm"]["litellm_installed"])
+            self.assertEqual(litellm_mode_report["status"], "warn")
+            self.assertTrue(litellm_mode_report["checks"]["llm"]["ready"])
+            self.assertEqual(litellm_mode_report["checks"]["llm"]["llm_transport_mode"], "native")
             self.assertTrue(
                 any(
-                    err["field"] == "LLM_TRANSPORT_MODE"
-                    and "pip install -r requirements-litellm.txt" in err["message"]
-                    for err in litellm_mode_report["checks"]["config"]["errors"]
+                    warn["field"] == "LLM_TRANSPORT_MODE"
+                    and "已弃用" in warn["message"]
+                    for warn in litellm_mode_report["checks"]["config"]["warnings"]
                 ),
-                litellm_mode_report["checks"]["config"]["errors"],
+                litellm_mode_report["checks"]["config"]["warnings"],
             )
 
-            # Default auto mode with Cloud IAM deployment in llm_model_list -> config error.
+            # Bedrock IAM route -> fail-closed config error guiding user to OpenAI-compatible gateway.
             cloud_iam_cfg = Config(
                 stock_list=["600519"],
                 llm_model_list=[
@@ -585,25 +580,20 @@ raise SystemExit(main.main(["--doctor", "--json"]))
                 database_path=f"{tmpdir}/doctor.db",
                 log_dir=tmpdir,
             )
-            with (
-                patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "auto"}, clear=False),
-                patch("src.services.doctor_service.importlib.util.find_spec", return_value=None),
-            ):
-                cloud_report = run_doctor_diagnostics(cloud_iam_cfg)
+            cloud_report = run_doctor_diagnostics(cloud_iam_cfg)
             self.assertEqual(cloud_report["status"], "error")
             self.assertFalse(cloud_report["checks"]["llm"]["ready"])
-            self.assertFalse(cloud_report["checks"]["llm"]["litellm_installed"])
             self.assertTrue(
                 any(
-                    "pip install -r requirements-litellm.txt" in err["message"]
-                    and "bedrock/" in err["message"]
+                    "bedrock/" in err["message"]
+                    and "LLM_CHANNELS=custom" in err["message"]
                     for err in cloud_report["checks"]["config"]["errors"]
                 ),
                 cloud_report["checks"]["config"]["errors"],
             )
 
-            # Direct Cloud IAM litellm_model without llm_model_list -> config error.
-            direct_azure_cfg = Config(
+            # Native Azure route without base/key -> actionable native config error; WITH base/key -> ready!
+            direct_azure_missing_cfg = Config(
                 stock_list=["600519"],
                 litellm_model="azure/gpt-4o",
                 llm_model_list=[],
@@ -611,23 +601,43 @@ raise SystemExit(main.main(["--doctor", "--json"]))
                 database_path=f"{tmpdir}/doctor.db",
                 log_dir=tmpdir,
             )
-            with (
-                patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "auto"}, clear=False),
-                patch("src.services.doctor_service.importlib.util.find_spec", return_value=None),
-            ):
-                azure_report = run_doctor_diagnostics(direct_azure_cfg)
-            self.assertEqual(azure_report["status"], "error")
-            self.assertFalse(azure_report["checks"]["llm"]["ready"])
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AZURE_API_BASE", None)
+                os.environ.pop("AZURE_API_KEY", None)
+                os.environ.pop("AZURE_AD_TOKEN", None)
+                azure_missing_report = run_doctor_diagnostics(direct_azure_missing_cfg)
+            self.assertEqual(azure_missing_report["status"], "error")
+            self.assertFalse(azure_missing_report["checks"]["llm"]["ready"])
             self.assertTrue(
                 any(
-                    "pip install -r requirements-litellm.txt" in err["message"]
-                    and "azure/gpt-4o" in err["message"]
-                    for err in azure_report["checks"]["config"]["errors"]
+                    "azure/gpt-4o" in err["message"]
+                    for err in azure_missing_report["checks"]["config"]["errors"]
                 ),
-                azure_report["checks"]["config"]["errors"],
+                azure_missing_report["checks"]["config"]["errors"],
             )
 
-            # Direct non-Cloud-IAM fallback route (e.g. replicate/demo) -> also caught by Doctor (P1-4).
+            direct_azure_ready_cfg = Config(
+                stock_list=["600519"],
+                litellm_model="azure/gpt-4o",
+                llm_model_list=[
+                    {
+                        "model_name": "azure/gpt-4o",
+                        "litellm_params": {
+                            "model": "azure/gpt-4o",
+                            "api_base": "https://my-resource.openai.azure.com",
+                            "api_key": "az-test-key-1234",
+                        },
+                    }
+                ],
+                wechat_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+                database_path=f"{tmpdir}/doctor.db",
+                log_dir=tmpdir,
+            )
+            azure_ready_report = run_doctor_diagnostics(direct_azure_ready_cfg)
+            self.assertEqual(azure_ready_report["status"], "ok")
+            self.assertTrue(azure_ready_report["checks"]["llm"]["ready"])
+
+            # Direct unsupported provider route (e.g. replicate/demo) -> caught by Doctor.
             direct_replicate_cfg = Config(
                 stock_list=["600519"],
                 litellm_model="replicate/demo",
@@ -636,23 +646,18 @@ raise SystemExit(main.main(["--doctor", "--json"]))
                 database_path=f"{tmpdir}/doctor.db",
                 log_dir=tmpdir,
             )
-            with (
-                patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "auto"}, clear=False),
-                patch("src.services.doctor_service.importlib.util.find_spec", return_value=None),
-            ):
-                replicate_report = run_doctor_diagnostics(direct_replicate_cfg)
+            replicate_report = run_doctor_diagnostics(direct_replicate_cfg)
             self.assertEqual(replicate_report["status"], "error")
             self.assertFalse(replicate_report["checks"]["llm"]["ready"])
             self.assertTrue(
                 any(
-                    "pip install -r requirements-litellm.txt" in err["message"]
-                    and "replicate/demo" in err["message"]
+                    "replicate/demo" in err["message"]
                     for err in replicate_report["checks"]["config"]["errors"]
                 ),
                 replicate_report["checks"]["config"]["errors"],
             )
 
-            # P1-5 & P1-6: Direct relay VISION_MODEL=Qwen/Qwen-VL + OPENAI_BASE_URL aligns with Vision runtime -> native,
+            # Direct relay VISION_MODEL=Qwen/Qwen-VL + OPENAI_BASE_URL aligns with Vision runtime -> native,
             # AND shadowed legacy OPENAI_VISION_MODEL=bedrock/... is ignored because VISION_MODEL takes precedence!
             relay_vision_cfg = Config(
                 stock_list=["600519"],
@@ -675,20 +680,10 @@ raise SystemExit(main.main(["--doctor", "--json"]))
                 database_path=f"{tmpdir}/doctor.db",
                 log_dir=tmpdir,
             )
-            with (
-                patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "auto"}, clear=False),
-                patch("src.services.doctor_service.importlib.util.find_spec", return_value=None),
-            ):
-                relay_vision_report = run_doctor_diagnostics(relay_vision_cfg)
+            relay_vision_report = run_doctor_diagnostics(relay_vision_cfg)
             self.assertEqual(relay_vision_report["status"], "ok")
             self.assertTrue(relay_vision_report["checks"]["llm"]["ready"])
-            self.assertFalse(
-                any(
-                    "requirements-litellm.txt" in err["message"]
-                    for err in relay_vision_report["checks"]["config"]["errors"]
-                ),
-                relay_vision_report["checks"]["config"]["errors"],
-            )
+            self.assertEqual(relay_vision_report["checks"]["config"]["errors"], [])
 
 
 def _stub_notify(serp_secret: str, router_secret: str):

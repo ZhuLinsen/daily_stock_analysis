@@ -305,7 +305,6 @@ def test_anthropic_two_turn_thinking_and_visible_text_replay_through_llm_tool_ad
 
     transport = create_native_transport(
         http_transport=httpx.MockTransport(_handler),
-        fallback_to_litellm=False,
     )
     cfg = Config(
         litellm_model="anthropic/claude-sonnet-4-6",
@@ -444,7 +443,6 @@ def test_gemini_two_turn_replay_thought_signature_block_reason_schema_and_extra_
 
     transport = create_native_transport(
         http_transport=httpx.MockTransport(_handler),
-        fallback_to_litellm=False,
     )
     cfg = Config(
         litellm_model="gemini/gemini-2.5-flash",
@@ -582,7 +580,7 @@ def test_all_protocols_in_band_errors_html_200_and_waf_403_classification() -> N
         del request
         return httpx.Response(200, headers={"content-type": "text/html"}, text="<!DOCTYPE html><html><body>Landing Page</body></html>")
 
-    transport = create_native_transport(http_transport=httpx.MockTransport(_html_handler), fallback_to_litellm=False)
+    transport = create_native_transport(http_transport=httpx.MockTransport(_html_handler))
     with pytest.raises(NativeBadRequestError, match="text/html"):
         transport.completion(
             model="openai/gpt-4o",

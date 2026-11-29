@@ -7,9 +7,6 @@ import threading
 from datetime import date
 from unittest.mock import MagicMock
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.agent.agents.intel_agent import IntelAgent
 from src.agent.agents.technical_agent import TechnicalAgent

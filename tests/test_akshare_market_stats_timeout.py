@@ -6,9 +6,6 @@ from types import SimpleNamespace
 
 import pandas as pd
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from data_provider.akshare_fetcher import AkshareFetcher
 

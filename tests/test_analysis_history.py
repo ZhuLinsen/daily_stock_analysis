@@ -21,11 +21,6 @@ from unittest.mock import MagicMock, patch
 
 from sqlalchemy import event
 
-# Keep this test runnable when optional LLM runtime deps are not installed.
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 try:
     from fastapi.testclient import TestClient

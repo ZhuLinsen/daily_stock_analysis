@@ -14,9 +14,6 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 try:
     import json_repair  # noqa: F401
 except ImportError:
