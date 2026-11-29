@@ -27,6 +27,12 @@ function loadMainModule(t, options = {}) {
   };
   const fakeShell = {
     openExternal: async () => true,
+    openPath: async () => '',
+    ...(options.shell || {}),
+  };
+  const fakeClipboard = {
+    writeText: () => undefined,
+    ...(options.clipboard || {}),
   };
   const fakeIpcMain = {
     handle: (channel, handler) => {
@@ -61,6 +67,7 @@ function loadMainModule(t, options = {}) {
       return {
         app: fakeApp,
         BrowserWindow: fakeBrowserWindow,
+        clipboard: fakeClipboard,
         dialog: fakeDialog,
         ipcMain: fakeIpcMain,
         shell: fakeShell,
@@ -1677,4 +1684,332 @@ test('stopBackend uses taskkill on Windows and clears after backend exit', async
     },
   ]);
   assert.equal(mainModule.__getBackendProcessForTest(), null);
+});
+
+test('redactDiagnosticText masks API keys, bearer tokens, quoted keys, multi-key lists, and proxy credentials', (t) => {
+  const mainModule = loadMainModule(t);
+  const raw = [
+    'OPENAI_API_KEY=sk-proj-secretvalue123456',
+    'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload',
+    'HTTP_PROXY=http://alice:superpass@proxy.example.com:8080',
+    'SOCKS_PROXY=socks5://bob:sockspass@127.0.0.1:1080',
+    'GEMINI_API_KEY=AIzaSyDummyKeyValue1234567890',
+    'GEMINI_API_KEYS=custom_first_key,custom_second_key,custom_third_key',
+    'TAVILY_API_KEYS=first_tok, second_tok OTHER_SAFE=visible_ok',
+    '  api_key: "quoted-custom-yaml-key"',
+    "  api_key: 'single-quoted-yaml-key', model: 'gpt-4o'",
+    '{"api_key": "json-quoted-secret", "model": "deepseek-chat"}',
+    '  api_key: "unterminated-yaml-syntax-error-secret',
+    'https://api.example.com/v1/models?key=query_secret_999&format=json',
+    'Normal log line: Backend ready in 420ms',
+  ].join('\n');
+
+  const redacted = mainModule.redactDiagnosticText(raw);
+  for (const leaked of [
+    'secretvalue123456',
+    'eyJhbGciOiJIUzI1NiJ9',
+    'superpass',
+    'sockspass',
+    'AIzaSyDummyKeyValue1234567890',
+    'custom_first_key',
+    'custom_second_key',
+    'custom_third_key',
+    'first_tok',
+    'second_tok',
+    'quoted-custom-yaml-key',
+    'single-quoted-yaml-key',
+    'json-quoted-secret',
+    'unterminated-yaml-syntax-error-secret',
+    'query_secret_999',
+  ]) {
+    assert.equal(redacted.includes(leaked), false, `Expected secret to be redacted: ${leaked}\nOutput:\n${redacted}`);
+  }
+  assert.equal(redacted.includes('OTHER_SAFE=visible_ok'), true);
+  assert.equal(redacted.includes("model: 'gpt-4o'"), true);
+  assert.equal(redacted.includes('"model": "deepseek-chat"'), true);
+  assert.equal(redacted.includes('&format=json'), true);
+  assert.equal(redacted.includes('Normal log line: Backend ready in 420ms'), true);
+});
+
+test('startup diagnostic IPC handlers open logs dir, copy redacted report, and enforce window sender', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-diag-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  const logsDir = path.join(userDataDir, 'logs');
+  const desktopLog = path.join(logsDir, 'desktop.log');
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.writeFileSync(
+    desktopLog,
+    [
+      '[2026-11-28T00:00:00.000Z] Desktop app starting',
+      '[2026-11-28T00:00:01.000Z] DEEPSEEK_API_KEY=sk-live-verysecret999',
+      '[2026-11-28T00:00:02.000Z] Startup failed while waiting for health: timeout',
+    ].join('\n'),
+    'utf-8'
+  );
+
+  const openedPaths = [];
+  const copiedTexts = [];
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    app: {
+      isPackaged: true,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+    },
+    shell: {
+      openPath: async (targetPath) => {
+        openedPaths.push(targetPath);
+        return '';
+      },
+    },
+    clipboard: {
+      writeText: (text) => {
+        copiedTexts.push(text);
+      },
+    },
+  });
+
+  t.after(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const fakeMainWebContents = { id: 1, send: () => undefined };
+  mainModule.__setMainWindowForTest({
+    isDestroyed: () => false,
+    webContents: fakeMainWebContents,
+  });
+  mainModule.__setDesktopStartupStateForTest({
+    stage: mainModule.STARTUP_STAGE.ERROR,
+    failedStage: mainModule.STARTUP_STAGE.WAITING_HEALTH,
+    error: 'Health check timeout after 60000ms',
+    logDir: logsDir,
+    logFilePath: desktopLog,
+  });
+
+  const openHandler = mainModule.__getIpcMainHandler('desktop:open-logs-dir');
+  const copyHandler = mainModule.__getIpcMainHandler('desktop:copy-startup-diagnostics');
+
+  const openResult = await openHandler({ sender: fakeMainWebContents });
+  assert.equal(openResult.ok, true);
+  assert.deepEqual(openedPaths, [logsDir]);
+
+  const copyResult = await copyHandler({ sender: fakeMainWebContents });
+  assert.equal(copyResult.ok, true);
+  assert.equal(copiedTexts.length, 1);
+  assert.equal(copiedTexts[0].includes('Version: 3.36.0'), true);
+  assert.equal(copiedTexts[0].includes('Health check timeout after 60000ms'), true);
+  assert.equal(copiedTexts[0].includes('sk-live-verysecret999'), false);
+
+  await assert.rejects(
+    () => openHandler({ sender: { id: 999 } }),
+    /did not originate from the desktop window/
+  );
+});
+
+test('startup failure enters error stage and retry-startup recovers to ready', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-retry-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+
+  const sentEvents = [];
+  const loadedUrls = [];
+  let spawnCalls = 0;
+
+  const fakeNet = {
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (typeof cb === 'function') cb();
+      };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: (_url, callback) => {
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.setTimeout = () => undefined;
+      req.destroy = () => {
+        req.destroyed = true;
+      };
+      process.nextTick(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.resume = () => undefined;
+        callback(res);
+      });
+      return req;
+    },
+  };
+
+  function fakeBrowserWindow() {
+    return {
+      isDestroyed: () => false,
+      setBackgroundColor: () => undefined,
+      once: () => undefined,
+      webContents: {
+        id: 7,
+        on: () => undefined,
+        getURL: () => 'file:///loading.html',
+        send: (channel, payload) => {
+          sentEvents.push({ channel, payload });
+        },
+        setWindowOpenHandler: () => undefined,
+      },
+      loadFile: async () => undefined,
+      loadURL: async (url) => {
+        loadedUrls.push(url);
+      },
+    };
+  }
+  fakeBrowserWindow.getAllWindows = () => [];
+
+  let readyCallback = null;
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: fakeBrowserWindow,
+    http: fakeHttp,
+    net: fakeNet,
+    childProcess: {
+      spawn: () => {
+        spawnCalls += 1;
+        if (spawnCalls === 1) {
+          throw new Error('simulated backend launch failure');
+        }
+        const proc = new EventEmitter();
+        proc.pid = 7777;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        proc.kill = () => {
+          proc.exitCode = 0;
+          proc.emit('exit', 0, null);
+        };
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+    electronUpdater: {
+      autoDownload: false,
+      autoInstallOnAppQuit: false,
+      on: () => undefined,
+      checkForUpdates: async () => undefined,
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+
+  t.after(() => {
+    mainModule.__setDesktopUpdateCheckerForTest(null);
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  await readyCallback();
+
+  const getState = mainModule.__getIpcMainHandler('desktop:get-startup-state');
+  const retryHandler = mainModule.__getIpcMainHandler('desktop:retry-startup');
+
+  const failedState = await getState();
+  assert.equal(failedState.stage, mainModule.STARTUP_STAGE.ERROR);
+  assert.equal(failedState.failedStage, mainModule.STARTUP_STAGE.STARTING_BACKEND);
+  assert.match(failedState.error, /simulated backend launch failure/);
+  assert.equal(loadedUrls.length, 0);
+
+  const recoveredState = await retryHandler();
+  assert.equal(recoveredState.stage, mainModule.STARTUP_STAGE.READY);
+  assert.equal(loadedUrls.length, 1);
+  assert.match(loadedUrls[0], /^http:\/\/127\.0\.0\.1:\d+\/\?desktop_version=3\.36\.0&cache_bust=\d+$/);
+
+  const ignoredRetry = await retryHandler();
+  assert.equal(ignoredRetry.stage, mainModule.STARTUP_STAGE.READY);
+  assert.equal(spawnCalls, 2);
+  assert.equal(
+    sentEvents.some((item) => item.channel === 'desktop:startup-state' && item.payload.stage === 'error'),
+    true
+  );
+  assert.equal(
+    sentEvents.some((item) => item.channel === 'desktop:startup-state' && item.payload.stage === 'ready'),
+    true
+  );
+});
+
+test('stopBackend escalates SIGTERM to SIGKILL even when child.killed is true and retry refuses second spawn on timeout', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-stuck-retry-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+
+  const originalSetTimeout = global.setTimeout;
+  const killSignals = [];
+  let spawnCalls = 0;
+
+  const stuckBackend = new EventEmitter();
+  stuckBackend.pid = 8888;
+  stuckBackend.killed = false;
+  stuckBackend.exitCode = null;
+  stuckBackend.signalCode = null;
+  stuckBackend.stdout = new EventEmitter();
+  stuckBackend.stderr = new EventEmitter();
+  stuckBackend.kill = (signal) => {
+    killSignals.push(signal);
+    // Simulate real Node.js ChildProcess behavior: kill('SIGTERM') immediately sets killed = true.
+    stuckBackend.killed = true;
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    childProcess: {
+      spawn: () => {
+        spawnCalls += 1;
+        return stuckBackend;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+    },
+  });
+
+  global.setTimeout = (callback, delay, ...args) => (
+    originalSetTimeout(callback, delay >= 3000 ? 0 : delay, ...args)
+  );
+  mainModule.__setBackendProcessForTest(stuckBackend);
+  mainModule.__setDesktopStartupStateForTest({
+    stage: mainModule.STARTUP_STAGE.ERROR,
+    failedStage: mainModule.STARTUP_STAGE.WAITING_HEALTH,
+    error: 'Health check timeout',
+  });
+
+  t.after(() => {
+    global.setTimeout = originalSetTimeout;
+    mainModule.__setBackendProcessForTest(null);
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const retryHandler = mainModule.__getIpcMainHandler('desktop:retry-startup');
+  const retryState = await retryHandler();
+
+  assert.equal(killSignals.includes('SIGTERM'), true);
+  assert.equal(killSignals.includes('SIGKILL'), true);
+  assert.equal(spawnCalls, 0);
+  assert.equal(mainModule.__getBackendProcessForTest(), stuckBackend);
+  assert.equal(retryState.stage, mainModule.STARTUP_STAGE.ERROR);
+  assert.match(retryState.error, /did not exit/i);
 });
