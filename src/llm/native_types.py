@@ -193,30 +193,84 @@ def is_cross_origin_safe_header(name: str) -> bool:
     return str(name or "").strip().lower() in _CROSS_ORIGIN_SAFE_HEADERS
 
 
+_BENIGN_MEDIA_OR_FORMAT_HEADER_VALUES: frozenset[str] = frozenset(
+    {
+        "application/json",
+        "application/json; charset=utf-8",
+        "application/x-www-form-urlencoded",
+        "application/octet-stream",
+        "text/plain",
+        "text/plain; charset=utf-8",
+        "text/event-stream",
+        "text/html",
+        "*/*",
+        "gzip",
+        "deflate",
+        "br",
+        "identity",
+        "gzip, deflate",
+        "gzip, deflate, br",
+        "utf-8",
+        "no-cache",
+        "no-store",
+        "close",
+        "keep-alive",
+        "json",
+        "text",
+        "xml",
+        "yaml",
+    }
+)
+
+_BENIGN_ACCEPT_LANG_RE = re.compile(
+    r"^[a-z]{2,3}(?:-[a-z]{2,4})?(?:;q=(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?))?"
+    r"(?:\s*,\s*(?:\*|[a-z]{2,3}(?:-[a-z]{2,4})?)(?:;q=(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?))?)*$",
+    re.IGNORECASE,
+)
+
+
+def is_benign_header_value(value: Any) -> bool:
+    """Return True ONLY when a header value is a standard non-secret media/format/encoding literal."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return True
+    normalized = " ".join(text.split())
+    if normalized in _BENIGN_MEDIA_OR_FORMAT_HEADER_VALUES:
+        return True
+    if _BENIGN_ACCEPT_LANG_RE.fullmatch(normalized) and len(normalized) <= 32:
+        # Guard against single short opaque tokens like "tok" or "abc" matching 2-3 letters.
+        if "-" in normalized or "," in normalized or ";q=" in normalized:
+            return True
+    return False
+
+
 def collect_secret_values(
     *values: Any,
     headers: Optional[Mapping[str, Any]] = None,
+    extra_headers: Optional[Mapping[str, Any]] = None,
     url: Optional[str] = None,
 ) -> List[str]:
-    """Collect non-empty credential strings for redaction from keys, auth headers, and URL query params."""
+    """Collect non-empty credential strings for redaction from keys, auth headers, extra headers, and URL query params."""
     collected: List[str] = []
     seen: set[str] = set()
 
-    def _add(raw: Any) -> None:
+    def _add(raw: Any, *, min_len: int = 4) -> None:
         if raw is None:
             return
         text = str(raw).strip()
         if not text:
             return
         for candidate in (text, *(seg.strip() for seg in text.split(","))):
-            if len(candidate) >= 4 and candidate not in seen:
+            if len(candidate) >= min_len and candidate not in seen:
                 seen.add(candidate)
                 collected.append(candidate)
-            if candidate.lower().startswith("bearer "):
-                token = candidate[7:].strip()
-                if len(token) >= 4 and token not in seen:
-                    seen.add(token)
-                    collected.append(token)
+            for prefix in ("bearer ", "token ", "basic ", "apikey ", "api-key "):
+                if candidate.lower().startswith(prefix):
+                    token = candidate[len(prefix):].strip()
+                    if len(token) >= min_len and token not in seen:
+                        seen.add(token)
+                        collected.append(token)
+                    break
 
     for value in values:
         _add(value)
@@ -225,6 +279,11 @@ def collect_secret_values(
         for header_name, header_val in headers.items():
             if is_sensitive_header_name(str(header_name or "")):
                 _add(header_val)
+
+    if isinstance(extra_headers, Mapping):
+        for _, header_val in extra_headers.items():
+            if not is_benign_header_value(header_val):
+                _add(header_val, min_len=3)
 
     if url:
         try:
@@ -295,15 +354,15 @@ def sanitize_error_message(text: Any, secrets: Iterable[str] = ()) -> str:
     explicit: List[str] = []
     for secret in secrets:
         s = str(secret or "").strip()
-        if len(s) >= 4:
+        if len(s) >= 3:
             explicit.append(s)
             if s.lower().startswith("bearer "):
                 bare = s[7:].strip()
-                if len(bare) >= 4:
+                if len(bare) >= 3:
                     explicit.append(bare)
         for seg in s.split(","):
             seg_clean = seg.strip()
-            if len(seg_clean) >= 4:
+            if len(seg_clean) >= 3:
                 explicit.append(seg_clean)
 
     for secret in sorted(set(explicit), key=len, reverse=True):
@@ -529,6 +588,43 @@ def _extract_error_envelope(
     return parsed_body, error_message, error_param, error_type
 
 
+def _is_http_400_api_key_auth_error(
+    parsed_body: Any,
+    lowered_message: str,
+    *,
+    provider: str,
+) -> bool:
+    """Return True when an HTTP 400 payload actually signals an invalid/expired API key.
+
+    Google Gemini REST returns HTTP 400 (``INVALID_ARGUMENT``) with
+    ``error.details[].reason`` in ``{"API_KEY_INVALID", "API_KEY_EXPIRED"}`` and
+    message ``"API key not valid. Please pass a valid API key."`` instead of HTTP 401.
+    Classifying it as ``NativeAuthenticationError`` lets multi-key pools mark the bad
+    key and fail over to the next healthy key instead of aborting the pool.
+    """
+    if isinstance(parsed_body, Mapping):
+        err_obj = parsed_body.get("error")
+        if isinstance(err_obj, Mapping):
+            details = err_obj.get("details")
+            if isinstance(details, list):
+                for item in details:
+                    if isinstance(item, Mapping):
+                        reason = str(item.get("reason") or "").strip().upper()
+                        if reason in {"API_KEY_INVALID", "API_KEY_EXPIRED"}:
+                            return True
+    if str(provider or "").strip().lower() == "gemini":
+        return any(
+            marker in lowered_message
+            for marker in (
+                "api key not valid",
+                "api_key_invalid",
+                "api key expired",
+                "api_key_expired",
+            )
+        )
+    return False
+
+
 def classify_http_error(
     status_code: int,
     body_text: str,
@@ -631,6 +727,21 @@ def classify_http_error(
         )
 
     if code in (400, 413, 422):
+        if code == 400 and _is_http_400_api_key_auth_error(
+            parsed_body,
+            lowered,
+            provider=provider,
+        ):
+            return NativeAuthenticationError(
+                f"AuthenticationError: {error_message}",
+                status_code=code,
+                provider=provider,
+                body=parsed_body,
+                param=error_param,
+                secrets=secrets,
+                error_code="api_key_rejected",
+                content_type=ct,
+            )
         if any(marker in lowered for marker in _CONTEXT_WINDOW_MARKERS):
             return NativeContextWindowExceededError(
                 f"ContextWindowExceededError: {error_message}",
