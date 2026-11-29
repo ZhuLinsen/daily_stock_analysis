@@ -503,11 +503,19 @@ class NativeUnifiedRouter:
                 # Scan ALL entries in the alias group so a hard config error is never masked,
                 # and isolate broken aliases without taking down independent healthy aliases.
                 for idx, entry_dict in indexed_entries:
-                    res = resolve_deployment(
-                        entry_dict,
-                        deployment_id=f"{alias}:{idx}",
-                        alias=alias,
-                    )
+                    try:
+                        res = resolve_deployment(
+                            entry_dict,
+                            deployment_id=f"{alias}:{idx}",
+                            alias=alias,
+                        )
+                    except Exception as exc:
+                        res = Unsupported(
+                            reason="invalid_deployment_param",
+                            provider="",
+                            detail=f"Malformed deployment configuration: {exc}",
+                            model=alias,
+                        )
                     if isinstance(res, Unsupported):
                         if first_unsupported is None:
                             first_unsupported = res
@@ -526,12 +534,19 @@ class NativeUnifiedRouter:
 
                 chosen_err = hard_config_error or first_unsupported
                 if chosen_err is not None:
-                    self._alias_errors[alias] = NativeConfigError(
-                        f"Alias '{alias}' cannot run in native transport: {chosen_err.detail}",
+                    # P1-4: Put the short actionable detail first so truncation (<=240 chars)
+                    # preserves gateway remediation, and keep alias on structured metadata.
+                    err_message = chosen_err.detail
+                    if alias and alias not in err_message and len(err_message) + len(alias) + 10 <= 236:
+                        err_message = f"{err_message} (alias: {alias})"
+                    alias_exc = NativeConfigError(
+                        err_message,
                         status_code=400,
                         provider=chosen_err.provider,
                         error_code=chosen_err.reason,
                     )
+                    setattr(alias_exc, "alias", alias)
+                    self._alias_errors[alias] = alias_exc
                 else:
                     native_specs.extend(resolved_group)
                     self._deployment_clients.update(group_clients)
@@ -854,11 +869,17 @@ def resolve_llm_transport_mode(
     *,
     config: Optional[Any] = None,
 ) -> str:
-    """Deprecated compatibility helper: warns once if legacy ``LLM_TRANSPORT_MODE`` is set and returns ``native``."""
-    del config
-    candidate = raw if raw is not None else os.getenv("LLM_TRANSPORT_MODE")
+    """Deprecated compatibility helper: warns once per process if legacy ``LLM_TRANSPORT_MODE`` is set and returns ``native``."""
+    candidate: Optional[Any] = raw
+    if candidate is None and config is not None:
+        cfg_mode = getattr(config, "llm_transport_mode", None)
+        cfg_cleaned = str(cfg_mode or "").strip().lower()
+        if cfg_cleaned and cfg_cleaned not in {"native", "native_only", "httpx", "native_httpx"}:
+            candidate = cfg_mode
+    if candidate is None:
+        candidate = os.getenv("LLM_TRANSPORT_MODE")
     cleaned = str(candidate or "").strip().lower()
-    if cleaned and cleaned not in {"native", "native_only", "httpx", "auto", "native_httpx"}:
+    if cleaned and cleaned not in {"native", "native_only", "httpx", "native_httpx"}:
         with _WARNED_DEPRECATED_MODES_LOCK:
             if cleaned not in _WARNED_DEPRECATED_MODES:
                 _WARNED_DEPRECATED_MODES.add(cleaned)
@@ -901,8 +922,6 @@ def reset_transport_cache() -> None:
             reset_vertex()
     with _NATIVE_SINGLETON_LOCK:
         _NATIVE_SINGLETON = None
-    with _WARNED_DEPRECATED_MODES_LOCK:
-        _WARNED_DEPRECATED_MODES.clear()
     with _SHARED_MODEL_COSTS_LOCK:
         _SHARED_MODEL_COSTS.clear()
     adapter_mod = sys.modules.get("src.agent.llm_adapter")

@@ -23,7 +23,7 @@ from src.llm.local_cli_backend import (
     redact_diagnostic_text,
     resolve_local_cli_preset,
 )
-from src.llm.native_resolve import resolve_deployment
+from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
 from src.llm.native_types import Unsupported
 from src.llm.transport import resolve_llm_transport_mode
 from src.services.notification_diagnostics import (
@@ -276,6 +276,10 @@ def _find_invalid_native_routes(config: Config) -> List[Tuple[str, str, str]]:
         resolved = resolve_deployment(entry, deployment_id=f"doctor:{idx}", alias=alias)
         if isinstance(resolved, Unsupported):
             _add(alias or str(params.get("model") or resolved.provider or "unknown"), resolved.reason, resolved.detail)
+        else:
+            auth_err = check_deployment_auth_readiness(resolved)
+            if auth_err is not None:
+                _add(alias or resolved.alias, auth_err[0], auth_err[1])
 
     direct_candidates: List[tuple[str, bool]] = []
     for attr in ("litellm_model", "agent_litellm_model"):
@@ -321,6 +325,10 @@ def _find_invalid_native_routes(config: Config) -> List[Tuple[str, str, str]]:
         )
         if isinstance(resolved, Unsupported):
             _add(candidate, resolved.reason, resolved.detail)
+        else:
+            auth_err = check_deployment_auth_readiness(resolved)
+            if auth_err is not None:
+                _add(candidate, auth_err[0], auth_err[1])
 
     return invalid
 
@@ -388,8 +396,13 @@ def run_doctor_diagnostics(config: Config) -> Dict[str, Any]:
     )
     configured_models = get_configured_llm_models(getattr(config, "llm_model_list", []) or [])
     llm_transport_mode = resolve_llm_transport_mode(config=config)
-    raw_legacy_mode = os.getenv("LLM_TRANSPORT_MODE", "").strip().lower()
-    if raw_legacy_mode and raw_legacy_mode not in {"native", "native_only", "httpx", "auto", "native_httpx"}:
+    cfg_legacy_mode = str(getattr(config, "llm_transport_mode", "") or "").strip().lower()
+    raw_legacy_mode = (
+        cfg_legacy_mode
+        if cfg_legacy_mode and cfg_legacy_mode not in {"native", "native_only", "httpx", "native_httpx"}
+        else os.getenv("LLM_TRANSPORT_MODE", "").strip().lower()
+    )
+    if raw_legacy_mode and raw_legacy_mode not in {"native", "native_only", "httpx", "native_httpx"}:
         config_warnings.append({
             "field": "LLM_TRANSPORT_MODE",
             "message": _sanitize_text(

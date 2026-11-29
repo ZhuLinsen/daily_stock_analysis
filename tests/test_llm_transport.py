@@ -318,6 +318,7 @@ def test_repo_wide_ast_guard_forbids_direct_litellm_imports_and_calls() -> None:
         REPO_ROOT / "bot",
         REPO_ROOT / "data_provider",
         REPO_ROOT / "scripts",
+        REPO_ROOT / ".github" / "scripts",
         REPO_ROOT / "main.py",
         REPO_ROOT / "server.py",
     ]

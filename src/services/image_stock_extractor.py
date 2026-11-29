@@ -389,15 +389,24 @@ def _get_api_keys_for_model(model: str, cfg: Config) -> List[str]:
             deployment_keys.append(key)
     if deployment_keys:
         return deployment_keys
-    lower = (model or "").strip().lower()
-    prefix = lower.split("/", 1)[0].strip() if "/" in lower else ""
-    if prefix in _VISION_IAM_KEYLESS_PROVIDERS:
+    from src.config import get_explicit_llm_channel_model_provider
+
+    explicit_provider = get_explicit_llm_channel_model_provider(model)
+    if explicit_provider in _VISION_IAM_KEYLESS_PROVIDERS:
         return []
     bare_native = _uses_bare_native_pool(model, cfg)
-    if prefix == "gemini" or bare_native == "gemini":
+    if explicit_provider == "gemini" or bare_native == "gemini":
         return [k for k in cfg.gemini_api_keys if k and len(k) >= 8]
-    if prefix == "anthropic" or bare_native == "anthropic":
+    if explicit_provider == "anthropic" or bare_native == "anthropic":
         return [k for k in cfg.anthropic_api_keys if k and len(k) >= 8]
+    if explicit_provider == "deepseek":
+        return [k for k in cfg.deepseek_api_keys if k and len(k) >= 8]
+    # P0-5: Restrict the OpenAI key pool strictly to OpenAI-compatible Vision routes
+    # (openai/*, bare non-native models, or opaque org namespaces such as Qwen/Qwen-VL).
+    # Never leak OPENAI_API_KEY to recognized non-OpenAI providers (azure/*, azure_ai/*,
+    # cohere/*, vertex_ai/*, etc.).
+    if explicit_provider and explicit_provider != "openai":
+        return []
     return [k for k in cfg.openai_api_keys if k and len(k) >= 8]
 
 
@@ -407,11 +416,14 @@ def build_direct_vision_litellm_params(model: str, cfg: Config) -> Dict[str, Any
     params: Dict[str, Any] = {"model": normalized}
     if not normalized:
         return params
-    prefix = normalized.split("/", 1)[0].strip().lower() if "/" in normalized else ""
-    is_native_gemini_or_anthropic = prefix in {"gemini", "anthropic"} or (
-        _uses_bare_native_pool(normalized, cfg) is not None
+    from src.config import get_explicit_llm_channel_model_provider
+
+    explicit_provider = get_explicit_llm_channel_model_provider(normalized)
+    bare_native = _uses_bare_native_pool(normalized, cfg)
+    is_openai_compat_route = (explicit_provider == "openai") or (
+        not explicit_provider and bare_native is None
     )
-    if not is_native_gemini_or_anthropic and prefix not in _VISION_IAM_KEYLESS_PROVIDERS:
+    if is_openai_compat_route:
         if cfg.openai_base_url:
             params["api_base"] = cfg.openai_base_url
             if "/" not in normalized and normalized.lower().startswith(("claude", "gemini")):
@@ -425,10 +437,20 @@ def build_direct_vision_litellm_params(model: str, cfg: Config) -> Dict[str, Any
 
 
 def _deployment_allows_empty_api_key(deployment: Dict[str, Any]) -> bool:
-    """Return whether a configured vision deployment is a supported keyless endpoint."""
+    """Return whether a configured vision deployment is a supported keyless or alternate-auth endpoint."""
     params = resolve_litellm_params_env(deployment.get("litellm_params") or {})
     if str(params.get("api_key") or "").strip():
         return False
+    if str(params.get("azure_ad_token") or "").strip():
+        return True
+    raw_headers = params.get("extra_headers")
+    if isinstance(raw_headers, dict):
+        if any(
+            str(k).strip().lower() in {"authorization", "api-key", "x-api-key", "x-goog-api-key"}
+            and str(v or "").strip()
+            for k, v in raw_headers.items()
+        ):
+            return True
     raw_info = deployment.get("model_info")
     info = raw_info if isinstance(raw_info, dict) else {}
     custom_provider = str(params.get("custom_llm_provider") or "").strip().lower()
@@ -507,9 +529,24 @@ def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] 
                 if _has_deployment_endpoint_conflict(item):
                     raise ValueError("Vision deployment has conflicting api_base and base_url values")
             raise ValueError(f"No API key found for vision model {model}")
-    model_prefix = model.split("/", 1)[0].strip().lower() if "/" in model else ""
+    from src.config import get_explicit_llm_channel_model_provider
+
+    model_prefix = get_explicit_llm_channel_model_provider(model)
     if key is None and not deployment_params and model_prefix not in _VISION_IAM_KEYLESS_PROVIDERS:
-        raise ValueError(f"No API key found for vision model {model}")
+        # P0-5: Allow direct-env native providers (e.g. azure/*, azure_ai/*, cohere/*, ollama/*)
+        # to authenticate via the shared native resolver instead of failing prematurely.
+        direct_env_ready = False
+        if model_prefix and model_prefix not in {"openai", "gemini", "anthropic", "deepseek"}:
+            from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
+            from src.llm.native_types import Unsupported as _VisionUnsupported
+
+            direct_res = resolve_deployment(model, alias=model)
+            if isinstance(direct_res, _VisionUnsupported):
+                direct_env_ready = True  # Let dispatch_completion raise the exact NativeConfigError.
+            elif check_deployment_auth_readiness(direct_res) is None:
+                direct_env_ready = True
+        if not direct_env_ready:
+            raise ValueError(f"No API key found for vision model {model}")
     wire_model = str(deployment_params.get("model") or model).strip()
     raw_api_surface = str(
         deployment_info.get("dsa_api_surface")

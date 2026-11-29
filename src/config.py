@@ -485,19 +485,22 @@ def get_explicit_llm_channel_model_provider(model: str) -> str:
 
 
 def apply_litellm_api_surface(model: str, api_surface: Optional[str]) -> str:
-    """Encode an explicit API surface in a LiteLLM wire model.
+    """Encode an explicit API surface in a normalized wire model.
 
-    LiteLLM's ``provider/responses/model`` convention keeps the public Router
-    alias stable while letting ``completion()`` bridge messages, streaming,
-    tools, responses, and usage through the provider's Responses endpoint.
+    For ``openai/<model>``, encodes ``openai/responses/<model>`` so legacy and native
+    callers share one wire marker. For ``azure/<deployment>`` and ``azure_ai/<model>``,
+    preserves the provider prefix intact so ``api_surface="responses"`` resolves to
+    ``/openai/v1/responses`` with the deployment name in JSON body ``model``.
     """
     normalized_model = (model or "").strip()
     if not normalized_model or normalize_llm_channel_api_surface(api_surface) != "responses":
         return normalized_model
     provider = get_explicit_llm_channel_model_provider(normalized_model)
+    if provider in {"azure", "azure_ai"}:
+        return normalized_model
     if provider != "openai":
         raise ValueError(
-            "Responses API surface requires a normalized openai/<model> route; "
+            "Responses API surface requires a normalized openai/<model> or azure/<deployment> route; "
             f"got {normalized_model!r}"
         )
     provider, remainder = normalized_model.split("/", 1)
@@ -3859,9 +3862,24 @@ class Config:
             ))
 
         # llm_model_list is populated for YAML / channels / managed legacy keys.
-        # Other LiteLLM-native providers (for example cohere/*) run through the
-        # direct litellm env path and therefore do not populate llm_model_list.
-        has_direct_env_model = bool(self.litellm_model) and _uses_direct_env_provider(self.litellm_model)
+        # Direct native providers (e.g. vertex_ai/*, azure/*, cohere/*, huggingface/*, ollama/*)
+        # run through the direct env resolver and therefore do not populate llm_model_list.
+        has_direct_env_model = False
+        if self.litellm_model and not self.llm_model_list:
+            from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
+            from src.llm.native_types import Unsupported as _NativeUnsupported
+
+            _direct_prov = _get_litellm_provider(self.litellm_model)
+            if _uses_direct_env_provider(self.litellm_model) or _direct_prov in {"vertex_ai", "vertex_ai_beta"}:
+                _direct_res = resolve_deployment(self.litellm_model, alias=self.litellm_model)
+                if isinstance(_direct_res, _NativeUnsupported):
+                    # Let downstream route validation (Doctor / runtime) surface the exact
+                    # provider-specific diagnostic (e.g. gateway_required / missing_api_base)
+                    # instead of masking it with a generic "no AI access" error, except when
+                    # vertex_ai simply has no project/key configured at all.
+                    has_direct_env_model = _direct_res.reason != "missing_vertex_project"
+                else:
+                    has_direct_env_model = check_deployment_auth_readiness(_direct_res) is None
         local_generation_backend = generation_backend in LOCAL_CLI_GENERATION_BACKEND_IDS
         if not local_generation_backend and not self.llm_model_list and not has_direct_env_model:
             if self.litellm_config_path:
@@ -4254,8 +4272,12 @@ class Config:
         # Only warn when user explicitly set VISION_MODEL (or OPENAI_VISION_MODEL alias).
         # Skipped when vision_model is empty (Vision not intentionally configured).
         if self.vision_model:
-            _VISION_IAM_KEYLESS_PREFIXES = frozenset(
+            _VISION_DIRECT_ENV_PREFIXES = frozenset(
                 {
+                    "azure",
+                    "azure_ai",
+                    "cohere",
+                    "cohere_chat",
                     "bedrock",
                     "bedrock_mantle",
                     "vertex_ai",
@@ -4278,7 +4300,7 @@ class Config:
                 if "/" in self.vision_model
                 else "openai"
             )
-            if _primary_prefix not in _VISION_IAM_KEYLESS_PREFIXES:
+            if _primary_prefix not in _VISION_DIRECT_ENV_PREFIXES:
                 _priority_providers = [
                     p.strip().lower()
                     for p in self.vision_provider_priority.split(",")

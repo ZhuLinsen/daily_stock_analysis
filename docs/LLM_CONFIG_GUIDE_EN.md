@@ -175,14 +175,19 @@ AGENT_BACKEND=auto                          # Ask-Stock Agent supports auto | li
 ## 6. Parameter Adaptation, Context Compression & Telemetry
 
 - **Automatic strict-temperature handling**: `LLM_TEMPERATURE` (default `0.7`) is never rewritten in `.env`; at request time DSA adapts `kimi-k2.6` (`1.0`/`0.6`), omits `temperature` for `GPT-5`/`o`-series models, and repairs explicit upstream unsupported-parameter errors once per request.
-- **Ask-Stock visible context compression** (optional):
-
-  ```env
-  AGENT_CONTEXT_COMPRESSION_ENABLED=true
-  AGENT_CONTEXT_COMPRESSION_PROFILE=balanced   # cost | balanced | long_context_raw_first
-  ```
-
 - **Usage HMAC & Prompt Cache** (optional): `LLM_USAGE_HMAC_SECRET` (auto-generates `.llm_usage_hmac_secret` locally when unset), `LLM_PROMPT_CACHE_TELEMETRY_ENABLED=true`, `LLM_PROMPT_CACHE_HINTS_ENABLED=false`, `LLM_PROMPT_CACHE_DIAGNOSTICS_LEVEL=off`.
+
+### Ask-Stock Visible Context Compression
+
+By default, Ask-Stock injects the latest 20 visible messages. To reduce token usage on long sessions (compressing only visible `user`/`assistant` text turns without altering in-turn tool calls or thinking-block replay), enable:
+
+```env
+AGENT_CONTEXT_COMPRESSION_ENABLED=true
+AGENT_CONTEXT_COMPRESSION_PROFILE=balanced   # cost (6000/2) | balanced (12000/4) | long_context_raw_first (24000/6)
+# Leave blank to inherit the profile preset; set explicitly to override
+AGENT_CONTEXT_COMPRESSION_TRIGGER_TOKENS=
+AGENT_CONTEXT_PROTECTED_TURNS=
+```
 
 ---
 

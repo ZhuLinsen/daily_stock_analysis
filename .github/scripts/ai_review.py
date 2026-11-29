@@ -435,32 +435,51 @@ def review_with_gemini(prompt):
 
 
 def review_with_openai(prompt):
-    """Run review with OpenAI-compatible API as fallback."""
+    """Run review with OpenAI-compatible HTTP API as fallback (via native httpx)."""
     api_key = os.environ.get('OPENAI_API_KEY')
-    base_url = os.environ.get('OPENAI_BASE_URL', 'https://api.openai.com/v1')
-    model = os.environ.get('OPENAI_MODEL', 'gpt-6.1-sol')
+    base_url = (os.environ.get('OPENAI_BASE_URL') or 'https://api.openai.com/v1').strip()
+    model = (os.environ.get('OPENAI_MODEL') or 'gpt-6.1-sol').strip()
 
     if not api_key:
         print("❌ OpenAI API Key 未配置（检查 GitHub Secrets: OPENAI_API_KEY）")
         return None
 
+    endpoint = base_url.rstrip('/')
+    if not endpoint.lower().endswith('/chat/completions'):
+        endpoint = f"{endpoint}/chat/completions"
+
     print(f"🌐 Base URL: {base_url}")
     print(f"🤖 使用模型: {model}")
 
     try:
-        from openai import OpenAI
-        client = OpenAI(api_key=api_key, base_url=base_url)
-        response = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=2000,
-            temperature=0.3
-        )
+        import httpx
+
+        with httpx.Client(timeout=120.0, follow_redirects=False) as client:
+            resp = client.post(
+                endpoint,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 2000,
+                    "temperature": 0.3,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        choices = data.get("choices") or []
+        content = choices[0].get("message", {}).get("content") if choices else None
+        if not content:
+            print("❌ OpenAI 兼容接口返回空内容")
+            return None
         print(f"✅ OpenAI 兼容接口 ({model}) 审查成功")
-        return response.choices[0].message.content
+        return content
     except ImportError as e:
-        print(f"❌ OpenAI 依赖未安装: {e}")
-        print("   请确保安装了 openai: pip install openai")
+        print(f"❌ httpx 依赖未安装: {e}")
+        print("   请确保安装了 httpx: pip install httpx")
         return None
     except Exception as e:
         print(f"❌ OpenAI 兼容接口审查失败: {e}")

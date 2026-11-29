@@ -995,7 +995,11 @@ def prepare_anthropic_request(
     if is_vertex_claude:
         from src.llm.native_resolve import resolve_vertex_claude_endpoint_url
 
-        url = resolve_vertex_claude_endpoint_url(entry.endpoint_url or entry.api_base, stream=stream)
+        url = resolve_vertex_claude_endpoint_url(
+            entry.endpoint_url or entry.api_base,
+            wire_model=entry.wire_model,
+            stream=stream,
+        )
         headers: Dict[str, str] = {"Content-Type": "application/json"}
     else:
         url = entry.endpoint_url or resolve_anthropic_endpoint_url(entry.api_base)
@@ -1013,11 +1017,26 @@ def prepare_anthropic_request(
         safe_allowlist_only=skip_sensitive,
     )
 
-    if is_vertex_claude:
-        if not has_header_case_insensitive(headers, "authorization"):
-            from src.llm.vertex_auth import apply_vertex_adc_auth
+    req_timeout = kwargs.get("timeout")
+    if req_timeout is None:
+        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
+    auth_timeout = kwargs.get("_dsa_auth_timeout")
+    if auth_timeout is None and isinstance(req_timeout, (int, float)):
+        auth_timeout = float(req_timeout)
 
-            apply_vertex_adc_auth(headers, url=url, vertex_credentials=entry.vertex_credentials)
+    if is_vertex_claude:
+        if entry.auth_mode == "vertex_adc":
+            if not has_header_case_insensitive(headers, "authorization"):
+                from src.llm.vertex_auth import apply_vertex_adc_auth
+
+                apply_vertex_adc_auth(
+                    headers,
+                    url=url,
+                    vertex_credentials=entry.vertex_credentials,
+                    timeout=auth_timeout,
+                )
+        elif entry.api_key and not has_header_case_insensitive(headers, "authorization") and not has_header_case_insensitive(headers, "x-api-key"):
+            headers["Authorization"] = f"Bearer {entry.api_key}"
     else:
         api_key = entry.api_key or (None if skip_sensitive else kwargs.get("api_key"))
         if (
@@ -1038,7 +1057,6 @@ def prepare_anthropic_request(
     if is_vertex_claude:
         payload.pop("model", None)
         payload.setdefault("anthropic_version", "vertex-2023-10-16")
-    req_timeout = kwargs.get("timeout")
-    if req_timeout is None:
-        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
+        if not stream:
+            payload.pop("stream", None)
     return url, headers, payload, req_timeout

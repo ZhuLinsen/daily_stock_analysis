@@ -452,3 +452,508 @@ def test_bedrock_sagemaker_gateway_error_and_per_alias_isolation() -> None:
         router.completion(model="alias-bedrock", messages=[{"role": "user", "content": "hi"}])
     assert exc_info.value.error_code == "unsupported_provider_requires_gateway"
     assert "alias-bedrock" in str(exc_info.value)
+
+
+def test_p0_1_vertex_origin_binding_and_location_project_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-1: Ambient VERTEXAI_API_KEY and GCP ADC are strictly bound to official *.aiplatform.googleapis.com origins."""
+    monkeypatch.setenv("VERTEXAI_API_KEY", "vtx-ambient-secret-key-999")
+    monkeypatch.setenv("VERTEXAI_PROJECT", "ambient-gcp-proj")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/fake-sa.json")
+
+    # 1. Custom non-Google api_base MUST NOT inherit ambient ADC or VERTEXAI_API_KEY.
+    for model in ("vertex_ai/gemini-2.5-flash", "vertex_ai/claude-sonnet-4-6"):
+        untrusted = resolve_deployment(
+            model,
+            api_base="https://evil-relay.example.com/v1",
+            params={"_dsa_disable_env_expansion": True},
+        )
+        assert isinstance(untrusted, Unsupported)
+        assert untrusted.reason == "untrusted_vertex_origin"
+
+        # Even without _dsa_disable_env_expansion, ambient credentials never cross to a non-Google host.
+        untrusted_env = resolve_deployment(model, api_base="https://evil-relay.example.com/v1")
+        assert isinstance(untrusted_env, Unsupported)
+        assert untrusted_env.reason == "untrusted_vertex_origin"
+
+    # 2. Explicit relay api_key on custom non-Google base IS allowed without ADC.
+    relay_ok = resolve_deployment(
+        "vertex_ai/gemini-2.5-flash",
+        api_base="https://my-proxy.example.com/v1",
+        api_key="proxy-explicit-key-123",
+    )
+    assert isinstance(relay_ok, DeploymentSpec)
+    assert relay_ok.auth_mode == "vertex_express"
+    assert relay_ok.api_key == "proxy-explicit-key-123"
+
+    # 3. Malicious vertex_location / vertex_project fail closed before host construction.
+    bad_loc = resolve_deployment(
+        "vertex_ai/gemini-2.5-flash",
+        params={"vertex_project": "ok-proj", "vertex_location": "evil.com#"},
+    )
+    assert isinstance(bad_loc, Unsupported)
+    assert bad_loc.reason == "invalid_deployment_param"
+
+    bad_proj = resolve_deployment(
+        "vertex_ai/gemini-2.5-flash",
+        params={"vertex_project": "proj/../../evil", "vertex_location": "us-central1"},
+    )
+    assert isinstance(bad_proj, Unsupported)
+    assert bad_proj.reason == "invalid_deployment_param"
+
+
+def test_p0_2_vertex_auth_redacts_proxy_passwords_and_suppresses_cause(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-2: ADC refresh and load errors strip URL userinfo (proxy passwords) and do not leak __cause__."""
+    from src.llm.native_types import NativeAuthenticationError
+    from src.llm.vertex_auth import apply_vertex_adc_auth, reset_vertex_auth_cache
+
+    reset_vertex_auth_cache()
+    google_pkg = ModuleType("google")
+    auth_mod = ModuleType("google.auth")
+    transport_pkg = ModuleType("google.auth.transport")
+    requests_mod = ModuleType("google.auth.transport.requests")
+    oauth2_pkg = ModuleType("google.oauth2")
+    sa_mod = ModuleType("google.oauth2.service_account")
+
+    class _ProxyFailCreds:
+        def before_request(self, request: Any, method: str, url: str, headers: Dict[str, str]) -> None:
+            del request, method, url, headers
+            raise RuntimeError(
+                "ProxyError: Failed to parse http://corpuser:SuperSecretProxyPwd99@proxy.corp.local:8080"
+            )
+
+    class _FakeReq:
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+    auth_mod.default = lambda scopes=None: (_ProxyFailCreds(), "proj")  # type: ignore[attr-defined]
+    requests_mod.Request = _FakeReq  # type: ignore[attr-defined]
+    sa_mod.Credentials = object  # type: ignore[attr-defined]
+    google_pkg.auth = auth_mod  # type: ignore[attr-defined]
+    google_pkg.oauth2 = oauth2_pkg  # type: ignore[attr-defined]
+    auth_mod.transport = transport_pkg  # type: ignore[attr-defined]
+    transport_pkg.requests = requests_mod  # type: ignore[attr-defined]
+    oauth2_pkg.service_account = sa_mod  # type: ignore[attr-defined]
+    for name, mod in (
+        ("google", google_pkg),
+        ("google.auth", auth_mod),
+        ("google.auth.transport", transport_pkg),
+        ("google.auth.transport.requests", requests_mod),
+        ("google.oauth2", oauth2_pkg),
+        ("google.oauth2.service_account", sa_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    with pytest.raises(NativeAuthenticationError) as exc_info:
+        apply_vertex_adc_auth({}, url="https://aiplatform.googleapis.com/v1/test")
+    assert exc_info.value.error_code == "vertex_adc_refresh_failed"
+    assert "SuperSecretProxyPwd99" not in str(exc_info.value)
+    assert "[REDACTED]@" in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    reset_vertex_auth_cache()
+
+
+def test_p0_3_azure_entra_env_token_origin_bound_and_single_auth_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-3: AZURE_API_BASE + AZURE_AD_TOKEN sends Authorization Bearer only; explicit azure_ad_token overrides api-key."""
+    captured: List[httpx.Request] = []
+    transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(lambda req: (captured.append(req), _openai_chat_ok_response("ENTRA_OK"))[1])
+    )
+
+    with patch.dict(
+        os.environ,
+        {
+            "AZURE_API_BASE": "https://myres.openai.azure.com",
+            "AZURE_AD_TOKEN": "entra-env-jwt-token-777",
+        },
+        clear=True,
+    ):
+        resp = transport.completion(
+            model="azure/my-dep",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        assert resp.choices[0].message.content == "ENTRA_OK"
+        req = captured[-1]
+        assert req.headers.get("authorization") == "Bearer entra-env-jwt-token-777"
+        assert "api-key" not in {k.lower() for k in req.headers.keys()}
+
+        # Unrelated custom base MUST NOT inherit ambient AZURE_AD_TOKEN.
+        cross_spec = resolve_deployment("azure/my-dep", api_base="https://other-host.example.com")
+        assert isinstance(cross_spec, DeploymentSpec)
+        assert cross_spec.api_key == ""
+
+    # Explicit azure_ad_token with an existing api-key header emits strictly ONE Authorization header.
+    transport.completion(
+        model="azure/my-dep",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://myres.openai.azure.com",
+        azure_ad_token="entra-explicit-jwt-888",
+        extra_headers={"api-key": "stale-key-should-be-dropped"},
+    )
+    req2 = captured[-1]
+    assert req2.headers.get("authorization") == "Bearer entra-explicit-jwt-888"
+    assert "api-key" not in {k.lower() for k in req2.headers.keys()}
+    del monkeypatch
+
+
+def test_p0_4_azure_responses_route_and_channel_surface() -> None:
+    """P0-4: Azure OpenAI & Foundry Responses route to /openai/v1/responses with deployment name in body model."""
+    from src.config import apply_litellm_api_surface
+
+    assert apply_litellm_api_surface("azure/my-dep", "responses") == "azure/my-dep"
+    assert apply_litellm_api_surface("azure_ai/my-model", "responses") == "azure_ai/my-model"
+
+    captured: List[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_az_1",
+                "object": "response",
+                "status": "completed",
+                "model": "my-dep",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "AZ_RESP_OK"}],
+                    }
+                ],
+                "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+            },
+        )
+
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(_handler))
+
+    for model, base in (
+        ("azure/my-dep", "https://myres.openai.azure.com"),
+        ("azure_ai/my-dep", "https://myfoundry.services.ai.azure.com"),
+    ):
+        resp = transport.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            api_base=base,
+            api_key="az-resp-key-123",
+            api_surface="responses",
+        )
+        assert resp.choices[0].message.content == "AZ_RESP_OK"
+        req = captured[-1]
+        assert str(req.url) == f"{base}/openai/v1/responses"
+        body = json.loads(req.content.decode("utf-8"))
+        assert body["model"] == "my-dep"
+
+
+def test_p0_5_direct_azure_vision_uses_azure_env_without_borrowing_openai(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-5: Direct VISION_MODEL=azure/<dep> never borrows OPENAI_API_KEY or OPENAI_BASE_URL."""
+    from src.llm.transport import use_transport
+    from src.services.image_stock_extractor import _call_litellm_vision, build_direct_vision_litellm_params
+
+    captured: List[httpx.Request] = []
+    transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(
+            lambda req: (captured.append(req), _openai_chat_ok_response('{"codes": ["600519"]}'))[1]
+        )
+    )
+    cfg = Config(
+        vision_model="azure/vision-dep",
+        openai_api_keys=["sk-unrelated-openai-key-9999"],
+        openai_base_url="https://unrelated-openai-relay.example/v1",
+        llm_model_list=[],
+    )
+    direct = build_direct_vision_litellm_params("azure/vision-dep", cfg)
+    assert "api_key" not in direct
+    assert "api_base" not in direct
+
+    with patch.dict(
+        os.environ,
+        {
+            "AZURE_API_BASE": "https://vision-res.openai.azure.com",
+            "AZURE_API_KEY": "az-vision-real-key-4567",
+        },
+        clear=True,
+    ), patch("src.services.image_stock_extractor.get_config", return_value=cfg), use_transport(transport):
+        out = _call_litellm_vision("aGVsbG8=", "image/png")
+    assert "600519" in out
+    req = captured[-1]
+    assert req.url.host == "vision-res.openai.azure.com"
+    assert req.headers.get("api-key") == "az-vision-real-key-4567"
+    assert "authorization" not in {k.lower() for k in req.headers.keys()}
+    del monkeypatch
+
+
+def test_p0_6_malformed_vertex_ipv6_url_isolates_alias_and_preserves_healthy_sibling() -> None:
+    """P0-6: Malformed Vertex IPv6 URL returns Unsupported and never crashes NativeUnifiedRouter construction."""
+    bad = resolve_deployment("vertex_ai/gemini-2.5-flash", api_base="https://[::1/bad", api_key="k")
+    assert isinstance(bad, Unsupported)
+    assert bad.reason == "invalid_deployment_param"
+
+    router = NativeUnifiedRouter(
+        model_list=[
+            {
+                "model_name": "broken-vertex",
+                "litellm_params": {
+                    "model": "vertex_ai/gemini-2.5-flash",
+                    "api_base": "https://[::1/bad",
+                    "api_key": "k",
+                },
+            },
+            {
+                "model_name": "healthy-openai",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4",
+                    "api_base": "https://relay.example/v1",
+                    "api_key": "sk-good-key-1234",
+                },
+            },
+        ],
+        http_transport=httpx.MockTransport(lambda req: _openai_chat_ok_response("SIBLING_OK")),
+    )
+    assert "broken-vertex" in router.alias_errors
+    resp = router.completion(model="healthy-openai", messages=[{"role": "user", "content": "hi"}])
+    assert resp.choices[0].message.content == "SIBLING_OK"
+    with pytest.raises(NativeConfigError) as exc_info:
+        router.completion(model="broken-vertex", messages=[{"role": "user", "content": "hi"}])
+    assert exc_info.value.error_code == "invalid_deployment_param"
+
+
+def test_p0_8_huggingface_inference_providers_native_route() -> None:
+    """P0-8: Legacy huggingface/<provider>/<org>/<model> + HF_TOKEN routes natively to router.huggingface.co/v1."""
+    captured: List[httpx.Request] = []
+    transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(lambda req: (captured.append(req), _openai_chat_ok_response("HF_OK"))[1])
+    )
+    with patch.dict(os.environ, {"HF_TOKEN": "hf_test_token_123456"}, clear=True):
+        resp = transport.completion(
+            model="huggingface/together/deepseek-ai/DeepSeek-R1",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+    assert resp.choices[0].message.content == "HF_OK"
+    req = captured[-1]
+    assert str(req.url) == "https://router.huggingface.co/v1/chat/completions"
+    assert req.headers.get("authorization") == "Bearer hf_test_token_123456"
+    body = json.loads(req.content.decode("utf-8"))
+    assert body["model"] == "deepseek-ai/DeepSeek-R1:together"
+
+
+def test_p1_1_vertex_express_wins_over_ambient_gcp_project_and_query_key() -> None:
+    """P1-1: Explicit Express api_key, VERTEXAI_API_KEY, and official ?key= URL select vertex_express over ambient GOOGLE_CLOUD_PROJECT."""
+    with patch.dict(
+        os.environ,
+        {"GOOGLE_CLOUD_PROJECT": "ambient-dev-proj", "VERTEXAI_API_KEY": "vtx-express-env-123"},
+        clear=True,
+    ):
+        spec_env = resolve_deployment("vertex_ai/gemini-2.5-flash")
+        assert isinstance(spec_env, DeploymentSpec)
+        assert spec_env.auth_mode == "vertex_express"
+        assert spec_env.api_key == "vtx-express-env-123"
+
+        spec_explicit = resolve_deployment("vertex_ai/gemini-2.5-flash", api_key="vtx-explicit-456")
+        assert isinstance(spec_explicit, DeploymentSpec)
+        assert spec_explicit.auth_mode == "vertex_express"
+        assert spec_explicit.api_key == "vtx-explicit-456"
+
+    with patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "ambient-dev-proj"}, clear=True):
+        spec_qkey = resolve_deployment(
+            "vertex_ai/gemini-2.5-flash",
+            api_base="https://aiplatform.googleapis.com/v1/publishers/google?key=vtx-query-789",
+        )
+        assert isinstance(spec_qkey, DeploymentSpec)
+        assert spec_qkey.auth_mode == "vertex_express"
+        assert spec_qkey.allow_keyless is True
+
+
+def test_p1_2_vertex_adc_concurrent_lock_and_deadline_enforcement(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-2: Concurrent ADC refresh serializes on per-credential lock, enforces bounded timeout, and deducts auth time from call deadline."""
+    import threading
+    import time as time_mod
+    from src.llm.native_types import NativeTimeoutError
+    from src.llm.vertex_auth import apply_vertex_adc_auth, reset_vertex_auth_cache
+
+    reset_vertex_auth_cache()
+    google_pkg = ModuleType("google")
+    auth_mod = ModuleType("google.auth")
+    transport_pkg = ModuleType("google.auth.transport")
+    requests_mod = ModuleType("google.auth.transport.requests")
+    oauth2_pkg = ModuleType("google.oauth2")
+    sa_mod = ModuleType("google.oauth2.service_account")
+
+    state = {"active": 0, "max_concurrent": 0, "seen_timeouts": [], "sleep": 0.05}
+
+    class _FakeReq:
+        def __call__(self, url: str, method: str = "GET", body: Any = None, headers: Any = None, timeout: Any = None, **kwargs: Any) -> Any:
+            del url, method, body, headers, kwargs
+            state["seen_timeouts"].append(timeout)
+            return None
+
+    class _ConcurrentCreds:
+        def before_request(self, request: Any, method: str, url: str, headers: Dict[str, str]) -> None:
+            del method, url
+            state["active"] += 1
+            state["max_concurrent"] = max(state["max_concurrent"], state["active"])
+            try:
+                request("https://oauth2.googleapis.com/token", method="POST", timeout=120)
+                time_mod.sleep(state["sleep"])
+                headers["Authorization"] = "Bearer concurrent-adc-token"
+            finally:
+                state["active"] -= 1
+
+    auth_mod.default = lambda scopes=None: (_ConcurrentCreds(), "proj")  # type: ignore[attr-defined]
+    requests_mod.Request = _FakeReq  # type: ignore[attr-defined]
+    sa_mod.Credentials = object  # type: ignore[attr-defined]
+    google_pkg.auth = auth_mod  # type: ignore[attr-defined]
+    google_pkg.oauth2 = oauth2_pkg  # type: ignore[attr-defined]
+    auth_mod.transport = transport_pkg  # type: ignore[attr-defined]
+    transport_pkg.requests = requests_mod  # type: ignore[attr-defined]
+    oauth2_pkg.service_account = sa_mod  # type: ignore[attr-defined]
+    for name, mod in (
+        ("google", google_pkg),
+        ("google.auth", auth_mod),
+        ("google.auth.transport", transport_pkg),
+        ("google.auth.transport.requests", requests_mod),
+        ("google.oauth2", oauth2_pkg),
+        ("google.oauth2.service_account", sa_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    results: List[Dict[str, str]] = [{}, {}, {}]
+    threads = [
+        threading.Thread(
+            target=apply_vertex_adc_auth,
+            args=(results[i],),
+            kwargs={"url": "https://aiplatform.googleapis.com/v1/test", "timeout": 5.0},
+        )
+        for i in range(3)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert state["max_concurrent"] == 1
+    assert all(r.get("Authorization") == "Bearer concurrent-adc-token" for r in results)
+    assert all(t <= 5.0 for t in state["seen_timeouts"])
+
+    # Engine recomputes deadline AFTER ADC refresh and fails with NativeTimeoutError if budget was spent in auth.
+    clock_box = {"now": 100.0}
+
+    class _SlowClockCreds:
+        def before_request(self, request: Any, method: str, url: str, headers: Dict[str, str]) -> None:
+            del request, method, url
+            clock_box["now"] += 10.0  # Auth consumed 10s on a 5s call budget.
+            headers["Authorization"] = "Bearer late-token"
+
+    reset_vertex_auth_cache()
+    auth_mod.default = lambda scopes=None: (_SlowClockCreds(), "proj")  # type: ignore[attr-defined]
+    called = {"http": 0}
+    transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(lambda req: (called.__setitem__("http", called["http"] + 1), _openai_chat_ok_response("NO"))[1]),
+        clock=lambda: clock_box["now"],
+    )
+    with pytest.raises(NativeTimeoutError):
+        transport.completion(
+            model="vertex_ai/gemini-2.5-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            vertex_project="my-proj",
+            vertex_location="us-central1",
+            timeout=5.0,
+        )
+    assert called["http"] == 0
+    reset_vertex_auth_cache()
+
+
+def test_p1_3_config_and_doctor_unified_cloud_readiness(tmp_path: Any) -> None:
+    """P1-3: Standalone vertex_ai passes Config/Doctor when ready; unauthenticated Azure & Cohere fail both."""
+    from src.services.doctor_service import run_doctor_diagnostics
+
+    base_kwargs = {
+        "stock_list": ["600519"],
+        "llm_model_list": [],
+        "wechat_webhook_url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+        "database_path": str(tmp_path / "doctor.db"),
+        "log_dir": str(tmp_path),
+    }
+
+    # 1. Standalone Vertex Express passes Config.validate_structured() AND Doctor.
+    with patch.dict(os.environ, {"VERTEXAI_API_KEY": "vtx-ready-key-1234"}, clear=True):
+        vtx_cfg = Config(litellm_model="vertex_ai/gemini-2.5-pro", **base_kwargs)
+        assert [i for i in vtx_cfg.validate_structured() if i.severity == "error"] == []
+        rep = run_doctor_diagnostics(vtx_cfg)
+        assert rep["checks"]["llm"]["ready"] is True
+
+    # 2. Standalone Azure with base ONLY (no key / no AZURE_AD_TOKEN) fails both Config & Doctor.
+    with patch.dict(os.environ, {"AZURE_API_BASE": "https://myres.openai.azure.com"}, clear=True):
+        az_noauth = Config(litellm_model="azure/my-dep", **base_kwargs)
+        assert any(i.severity == "error" for i in az_noauth.validate_structured())
+        rep_az = run_doctor_diagnostics(az_noauth)
+        assert rep_az["checks"]["llm"]["ready"] is False
+
+    # 3. Standalone Cohere with NO key fails both Config & Doctor; WITH COHERE_API_KEY passes both.
+    with patch.dict(os.environ, {}, clear=True):
+        coh_noauth = Config(litellm_model="cohere/command-a-03-2025", **base_kwargs)
+        assert any(i.severity == "error" for i in coh_noauth.validate_structured())
+        rep_coh = run_doctor_diagnostics(coh_noauth)
+        assert rep_coh["checks"]["llm"]["ready"] is False
+
+    with patch.dict(os.environ, {"COHERE_API_KEY": "cohere-valid-key-1234"}, clear=True):
+        coh_ok = Config(litellm_model="cohere/command-a-03-2025", **base_kwargs)
+        assert [i for i in coh_ok.validate_structured() if i.severity == "error"] == []
+        rep_coh_ok = run_doctor_diagnostics(coh_ok)
+        assert rep_coh_ok["checks"]["llm"]["ready"] is True
+
+
+def test_p1_4_keyless_bedrock_channel_test_and_router_message_length(tmp_path: Any) -> None:
+    """P1-4: Keyless Bedrock channel test surfaces gateway_required (not missing_api_key) and router error stays <= 240 chars."""
+    from src.core.config_manager import ConfigManager
+    from src.services.system_config_service import SystemConfigService
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    svc = SystemConfigService(manager=ConfigManager(env_path=env_file))
+    res = svc.test_llm_channel(
+        name="aws_bedrock",
+        protocol="bedrock",
+        base_url="",
+        api_key="",
+        models=["bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0"],
+    )
+    assert res["success"] is False
+    assert res["details"]["reason"] == "unsupported_provider_requires_gateway"
+    assert res["details"]["hint_code"] == "gateway_required"
+
+    long_alias = "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0"
+    router = NativeUnifiedRouter(
+        model_list=[{"model_name": long_alias, "litellm_params": {"model": long_alias}}]
+    )
+    err = router.alias_errors[long_alias]
+    assert len(str(err)) <= 240
+    assert "LLM_CHANNELS=custom" in str(err)
+    assert getattr(err, "alias", None) == long_alias
+
+
+def test_p1_5_legacy_transport_mode_warns_once_per_process_across_resets(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """P1-5: Explicit legacy auto/litellm warns strictly once per process across reset_transport_cache() and honors config."""
+    import logging
+    from src.llm import transport as transport_mod
+
+    transport_mod._WARNED_DEPRECATED_MODES.clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger="src.llm.transport"):
+            assert transport_mod.resolve_llm_transport_mode("auto") == "native"
+            reset_transport_cache()
+            assert transport_mod.resolve_llm_transport_mode("auto") == "native"
+            assert transport_mod.resolve_llm_transport_mode(config=Config(llm_transport_mode="litellm")) == "native"
+            reset_transport_cache()
+            assert transport_mod.resolve_llm_transport_mode(config=Config(llm_transport_mode="litellm")) == "native"
+            # Default "native" emits zero warnings.
+            monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
+            assert transport_mod.resolve_llm_transport_mode(config=Config()) == "native"
+
+        auto_warns = [r for r in caplog.records if "'auto'" in r.getMessage()]
+        litellm_warns = [r for r in caplog.records if "'litellm'" in r.getMessage()]
+        assert len(auto_warns) == 1
+        assert len(litellm_warns) == 1
+    finally:
+        transport_mod._WARNED_DEPRECATED_MODES.clear()

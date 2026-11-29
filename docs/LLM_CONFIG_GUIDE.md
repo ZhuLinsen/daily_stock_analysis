@@ -175,14 +175,19 @@ AGENT_BACKEND=auto                          # 问股 Agent 仅支持 auto | lite
 ## 6. 参数适配、上下文压缩与遥测
 
 - **严格 `temperature` 自动适配**：`LLM_TEMPERATURE`（默认 `0.7`）不会在 `.env` 中被改写；运行时自动为 `kimi-k2.6` 适配 `1.0`/`0.6`、为 `GPT-5`/`o` 系列省略 `temperature`，遇上游明确的参数不支持报错会在当前请求内自动修复重试一次。
-- **问股对话压缩**（可选）：
-
-  ```env
-  AGENT_CONTEXT_COMPRESSION_ENABLED=true
-  AGENT_CONTEXT_COMPRESSION_PROFILE=balanced   # cost | balanced | long_context_raw_first
-  ```
-
 - **Usage HMAC 与 Prompt Cache**（可选）：`LLM_USAGE_HMAC_SECRET`（留空自动生成本地 `.llm_usage_hmac_secret`）、`LLM_PROMPT_CACHE_TELEMETRY_ENABLED=true`、`LLM_PROMPT_CACHE_HINTS_ENABLED=false`、`LLM_PROMPT_CACHE_DIAGNOSTICS_LEVEL=off`。
+
+### 问股可见对话上下文压缩
+
+默认情况下，问股注入最近 20 条可见对话；如需为长会话节省 token，可按需开启压缩（仅压缩用户可见的 `user`/`assistant` 文本历史，不改动同轮工具调用或思考块回放）：
+
+```env
+AGENT_CONTEXT_COMPRESSION_ENABLED=true
+AGENT_CONTEXT_COMPRESSION_PROFILE=balanced   # cost (6000/2) | balanced (12000/4) | long_context_raw_first (24000/6)
+# 留空则跟随 profile preset；显式填写时覆盖
+AGENT_CONTEXT_COMPRESSION_TRIGGER_TOKENS=
+AGENT_CONTEXT_PROTECTED_TURNS=
+```
 
 ---
 

@@ -141,11 +141,13 @@ jobs:
           ANTHROPIC_API_KEYS: ${{ secrets.ANTHROPIC_API_KEYS }}
           ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL || secrets.ANTHROPIC_MODEL || 'claude-sonnet-4-6' }}
 
-          # 原生云厂商直连（Azure OpenAI / Foundry、Cohere、Vertex AI Express/ADC）
+          # 原生云厂商直连（Azure OpenAI / Foundry、Cohere、Vertex AI Express/ADC、Hugging Face）
           AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+          AZURE_AD_TOKEN: ${{ secrets.AZURE_AD_TOKEN }}
           AZURE_API_BASE: ${{ vars.AZURE_API_BASE || secrets.AZURE_API_BASE }}
           AZURE_API_VERSION: ${{ vars.AZURE_API_VERSION || secrets.AZURE_API_VERSION }}
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
           VERTEXAI_PROJECT: ${{ vars.VERTEXAI_PROJECT || secrets.VERTEXAI_PROJECT }}
           VERTEXAI_LOCATION: ${{ vars.VERTEXAI_LOCATION || secrets.VERTEXAI_LOCATION }}
           VERTEXAI_API_KEY: ${{ secrets.VERTEXAI_API_KEY }}

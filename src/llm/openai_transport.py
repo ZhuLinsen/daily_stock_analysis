@@ -1356,12 +1356,24 @@ def prepare_openai_request(
         safe_allowlist_only=restrict_cross_origin,
     )
 
+    req_timeout = kwargs.get("timeout")
+    if req_timeout is None:
+        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
+    auth_timeout = kwargs.get("_dsa_auth_timeout")
+    if auth_timeout is None and isinstance(req_timeout, (int, float)):
+        auth_timeout = float(req_timeout)
+
     api_key = entry.api_key or (None if restrict_cross_origin else kwargs.get("api_key"))
     if entry.auth_mode == "vertex_adc":
         if not has_header_case_insensitive(headers, "authorization"):
             from src.llm.vertex_auth import apply_vertex_adc_auth
 
-            apply_vertex_adc_auth(headers, url=url, vertex_credentials=entry.vertex_credentials)
+            apply_vertex_adc_auth(
+                headers,
+                url=url,
+                vertex_credentials=entry.vertex_credentials,
+                timeout=auth_timeout,
+            )
     elif entry.auth_mode == "api_key":
         if (
             api_key
@@ -1369,6 +1381,15 @@ def prepare_openai_request(
             and not has_header_case_insensitive(headers, "authorization")
         ):
             headers["api-key"] = str(api_key)
+    elif entry.auth_mode == "bearer" and entry.provider in {"azure", "azure_ai"}:
+        # P0-3: Explicit Azure Entra Bearer token takes precedence and emits strictly ONE auth header.
+        if api_key and not has_header_case_insensitive(headers, "authorization"):
+            for existing_k in [k for k in list(headers.keys()) if k.lower() == "api-key"]:
+                headers.pop(existing_k, None)
+            headers["Authorization"] = f"Bearer {api_key}"
+        elif has_header_case_insensitive(headers, "authorization"):
+            for existing_k in [k for k in list(headers.keys()) if k.lower() == "api-key"]:
+                headers.pop(existing_k, None)
     else:
         if (
             api_key
@@ -1399,9 +1420,6 @@ def prepare_openai_request(
             **caller_kwargs,
         )
 
-    req_timeout = kwargs.get("timeout")
-    if req_timeout is None:
-        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
     return url, headers, payload, req_timeout
 
 

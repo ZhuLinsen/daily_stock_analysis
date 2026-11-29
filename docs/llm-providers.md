@@ -73,7 +73,7 @@ LLM_CUSTOM_MODELS=claude-sonnet-4-6,Qwen/Qwen3-235B
 
 `.github/workflows/00-daily-analysis.yml` 仅透传显式声明的字段：
 
-- **必须放 Secrets**：`MODELFLARE_KEY`、`*_API_KEY`、`*_API_KEYS`、`LLM_<CHANNEL>_API_KEY`、`LLM_<CHANNEL>_API_KEYS`、`AZURE_API_KEY`、`COHERE_API_KEY`、`VERTEXAI_API_KEY`、`LLM_USAGE_HMAC_SECRET`（含敏感值的 `LLM_<CHANNEL>_EXTRA_HEADERS` / `LITELLM_CONFIG_YAML` 也建议放 Secrets）。
+- **必须放 Secrets**：`MODELFLARE_KEY`、`*_API_KEY`、`*_API_KEYS`、`LLM_<CHANNEL>_API_KEY`、`LLM_<CHANNEL>_API_KEYS`、`AZURE_API_KEY`、`AZURE_AD_TOKEN`、`COHERE_API_KEY`、`HF_TOKEN`、`VERTEXAI_API_KEY`、`LLM_USAGE_HMAC_SECRET`（含敏感值的 `LLM_<CHANNEL>_EXTRA_HEADERS` / `LITELLM_CONFIG_YAML` 也建议放 Secrets）。
 - **可放 Variables 或 Secrets**：`LLM_CHANNELS`、`LLM_<CHANNEL>_PROTOCOL`、`LLM_<CHANNEL>_API_SURFACE`、`LLM_<CHANNEL>_BASE_URL`、`LLM_<CHANNEL>_MODELS`、`LLM_<CHANNEL>_ENABLED`、`LITELLM_MODEL`、`LITELLM_FALLBACK_MODELS`、`AGENT_LITELLM_MODEL`、`VISION_MODEL`、`AZURE_API_BASE`、`AZURE_API_VERSION`、`VERTEXAI_PROJECT`、`VERTEXAI_LOCATION`。
 - **内置渠道槽位**：`custom`、`modelflare`、`primary`、`secondary`、`x6ai`、`aihubmix`、`anspire`、`deepseek`、`dashscope`、`zhipu`、`moonshot`、`minimax`、`volcengine`、`siliconflow`、`openrouter`、`requesty`、`gemini`、`anthropic`、`openai`、`ollama`、`hermes`。任意自定义中转站直接使用 `LLM_CHANNELS=custom` 即可免改 workflow。
 

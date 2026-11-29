@@ -1782,6 +1782,50 @@ class SystemConfigService:
                     ),
                     redaction_values=redaction_values,
                 )
+        # P1-4: Detect gateway-required AWS routes (bedrock/*, sagemaker/*) BEFORE generic
+        # missing_api_key validation so keyless IAM channel tests surface gateway_required.
+        from src.llm.native_resolve import GATEWAY_REQUIRED_PROVIDERS
+
+        gateway_provider = ""
+        norm_proto_for_gw = (protocol or "").strip().lower()
+        if norm_proto_for_gw in GATEWAY_REQUIRED_PROVIDERS:
+            gateway_provider = norm_proto_for_gw
+        else:
+            for raw_m in raw_models:
+                if "/" in str(raw_m or ""):
+                    m_pref = str(raw_m).split("/", 1)[0].strip().lower()
+                    if m_pref in GATEWAY_REQUIRED_PROVIDERS:
+                        gateway_provider = m_pref
+                        break
+        if gateway_provider and not base_url.strip():
+            gw_msg = (
+                f"Provider '{gateway_provider}' requires an OpenAI-compatible gateway "
+                "(no built-in AWS IAM SigV4). Configure an OpenAI-compatible endpoint/relay via LLM_CHANNELS=custom."
+            )
+            return self._build_llm_channel_result(
+                success=False,
+                message="LLM channel configuration is invalid",
+                error=gw_msg,
+                stage=generation_stage,
+                error_code="invalid_config",
+                retryable=False,
+                details={
+                    "reason": "unsupported_provider_requires_gateway",
+                    "hint_code": "gateway_required",
+                    "provider": gateway_provider,
+                },
+                resolved_protocol=gateway_provider,
+                resolved_model=raw_models[0] if raw_models else None,
+                latency_ms=None,
+                capability_results=self._build_skipped_capability_results(
+                    requested_capabilities,
+                    "base_test_failed",
+                    "Skipped because the base channel test did not pass",
+                    redaction_values=redaction_values,
+                ),
+                redaction_values=redaction_values,
+            )
+
         validation_issues = self._validate_llm_channel_definition(
             channel_name=channel_name,
             protocol_value=protocol,
@@ -4229,7 +4273,7 @@ class SystemConfigService:
             return True
         if normalized == "gemini":
             return cls._has_any_config_value(effective_map, ("GEMINI_API_KEYS", "GEMINI_API_KEY"))
-        if normalized == "vertex_ai":
+        if normalized in {"vertex_ai", "vertex_ai_beta"}:
             return cls._has_any_config_value(
                 effective_map,
                 (
@@ -4239,6 +4283,21 @@ class SystemConfigService:
                     "GCLOUD_PROJECT",
                     "GOOGLE_APPLICATION_CREDENTIALS",
                 ),
+            )
+        if normalized == "azure":
+            return cls._has_any_config_value(
+                effective_map,
+                ("AZURE_API_KEYS", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN"),
+            )
+        if normalized == "azure_ai":
+            return cls._has_any_config_value(
+                effective_map,
+                ("AZURE_AI_API_KEY", "AZURE_API_KEY", "AZURE_AD_TOKEN"),
+            )
+        if normalized in {"cohere", "cohere_chat"}:
+            return cls._has_any_config_value(
+                effective_map,
+                ("COHERE_API_KEYS", "COHERE_API_KEY", "CO_API_KEY"),
             )
         if normalized == "anthropic":
             return cls._has_any_config_value(effective_map, ("ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY"))
@@ -5347,6 +5406,7 @@ class SystemConfigService:
             "vertex_auth_dependency_missing",
             "missing_vertex_project",
             "unsupported_vertex_model",
+            "untrusted_vertex_origin",
             "conflicting_api_version",
             "missing_api_base",
             "unknown_provider_without_api_base",

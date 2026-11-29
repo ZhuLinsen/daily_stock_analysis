@@ -302,7 +302,7 @@ OPENAI_MODEL=deepseek-flash
    - 若 Ollama 和程序不在同一主机，需将 `OLLAMA_API_BASE` 改为实际 IP，如 `http://192.168.1.100:11434`。
    - 确认防火墙已放行 11434 端口，且 Ollama 启动时绑定了正确地址（`OLLAMA_HOST=0.0.0.0:11434`）。
 
-> 完整配置示例见 [LLM 配置指南 → 示例 4（Ollama）](LLM_CONFIG_GUIDE.md#示例-4使用-ollama-本地模型)。
+> 完整配置示例见 [LLM 配置指南 → 本地模型（Ollama / Hermes）](LLM_CONFIG_GUIDE.md#本地模型ollama--hermes)。
 
 ---
 

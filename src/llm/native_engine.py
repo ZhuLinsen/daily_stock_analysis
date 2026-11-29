@@ -669,11 +669,21 @@ def execute_pooled_completion(
             attempt_kwargs: Dict[str, Any] = dict(kwargs)
             if restrict_cross_origin:
                 attempt_kwargs["_dsa_skip_sensitive_caller_headers"] = True
+            if remaining is not None:
+                attempt_kwargs["_dsa_auth_timeout"] = remaining
 
             url, headers, payload, prepared_timeout = prepare_request_fn(
                 entry, messages, False, attempt_kwargs
             )
             secrets = _entry_secrets(entry, attempt_kwargs, url=url, headers=headers)
+            if cancel_check is not None:
+                cancel_check()
+            remaining = _remaining_before_deadline(
+                deadline,
+                clock=clock,
+                provider=entry.provider,
+                secrets=secrets,
+            )
             attempt_timeout = build_attempt_httpx_timeout(
                 raw_timeout if raw_timeout is not None else prepared_timeout,
                 remaining,
@@ -1169,8 +1179,19 @@ def _open_stream_attempt(
     now_wall: Optional[Callable[[], float]],
 ) -> Tuple[Optional[Tuple[Any, httpx.Response, Iterator[bytes], Optional[_PooledClientEntry], List[str]]], Optional[Exception]]:
     """Open a single SSE stream attempt with bounded error/preamble reads and JSON/HTML 200 detection."""
-    url, headers, payload, prepared_timeout = prepare_request_fn(entry, messages, True, kwargs)
-    secrets = _entry_secrets(entry, kwargs, url=url, headers=headers)
+    stream_kwargs = dict(kwargs)
+    if remaining is not None:
+        stream_kwargs["_dsa_auth_timeout"] = remaining
+    url, headers, payload, prepared_timeout = prepare_request_fn(entry, messages, True, stream_kwargs)
+    secrets = _entry_secrets(entry, stream_kwargs, url=url, headers=headers)
+    if cancel_check is not None:
+        cancel_check()
+    remaining = _remaining_before_deadline(
+        deadline,
+        clock=clock,
+        provider=entry.provider,
+        secrets=secrets,
+    )
     attempt_timeout = build_attempt_httpx_timeout(
         raw_timeout if raw_timeout is not None else prepared_timeout,
         remaining,
