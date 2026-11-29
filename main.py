@@ -23,10 +23,49 @@ A股自选股智能分析系统 - 主调度程序
 """
 from __future__ import annotations
 
-import json
-import multiprocessing
 import os
 from pathlib import Path
+
+if os.getenv("DSA_SQLITE_BACKUP_HELPER") == "1":
+    import sqlite3
+    import sys
+
+    _src_path = os.getenv("DSA_SQLITE_BACKUP_SRC", "")
+    _dst_path = os.getenv("DSA_SQLITE_BACKUP_DST", "")
+    _read_only = os.getenv("DSA_SQLITE_BACKUP_READONLY") == "1"
+    if not _src_path or not _dst_path:
+        print(
+            "DSA_SQLITE_BACKUP_ERROR: missing DSA_SQLITE_BACKUP_SRC or DSA_SQLITE_BACKUP_DST",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    _src = None
+    _dst = None
+    try:
+        if _read_only:
+            _src_uri = f"{Path(os.path.abspath(_src_path)).as_uri()}?mode=ro"
+            _src = sqlite3.connect(_src_uri, uri=True, timeout=5.0)
+        else:
+            _src = sqlite3.connect(_src_path, timeout=5.0)
+        _dst = sqlite3.connect(_dst_path, timeout=5.0)
+        _src.backup(_dst)
+        _dst.commit()
+        _row = _dst.execute("PRAGMA integrity_check").fetchone()
+        if not _row or _row[0] != "ok":
+            raise RuntimeError(f"integrity_check failed: {_row}")
+    except Exception as _exc:
+        print(f"DSA_SQLITE_BACKUP_ERROR: {_exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if _dst is not None:
+            _dst.close()
+        if _src is not None:
+            _src.close()
+    sys.exit(0)
+
+import json
+import multiprocessing
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from dotenv import dotenv_values
