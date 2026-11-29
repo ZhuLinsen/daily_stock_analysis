@@ -67,7 +67,6 @@ jobs:
           # ==========================================
           GENERATION_BACKEND: ${{ vars.GENERATION_BACKEND || secrets.GENERATION_BACKEND }}
           GENERATION_FALLBACK_BACKEND: ${{ vars.GENERATION_FALLBACK_BACKEND || secrets.GENERATION_FALLBACK_BACKEND || 'litellm' }}
-          LLM_TRANSPORT_MODE: ${{ vars.LLM_TRANSPORT_MODE || secrets.LLM_TRANSPORT_MODE }}
           GENERATION_BACKEND_TIMEOUT_SECONDS: ${{ vars.GENERATION_BACKEND_TIMEOUT_SECONDS || secrets.GENERATION_BACKEND_TIMEOUT_SECONDS }}
           GENERATION_BACKEND_MAX_OUTPUT_BYTES: ${{ vars.GENERATION_BACKEND_MAX_OUTPUT_BYTES || secrets.GENERATION_BACKEND_MAX_OUTPUT_BYTES }}
           GENERATION_BACKEND_MAX_CONCURRENCY: ${{ vars.GENERATION_BACKEND_MAX_CONCURRENCY || secrets.GENERATION_BACKEND_MAX_CONCURRENCY }}
@@ -141,6 +140,17 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ANTHROPIC_API_KEYS: ${{ secrets.ANTHROPIC_API_KEYS }}
           ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL || secrets.ANTHROPIC_MODEL || 'claude-sonnet-4-6' }}
+
+          # 原生云厂商直连（Azure OpenAI / Foundry、Cohere、Vertex AI Express/ADC、Hugging Face）
+          AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+          AZURE_AD_TOKEN: ${{ secrets.AZURE_AD_TOKEN }}
+          AZURE_API_BASE: ${{ vars.AZURE_API_BASE || secrets.AZURE_API_BASE }}
+          AZURE_API_VERSION: ${{ vars.AZURE_API_VERSION || secrets.AZURE_API_VERSION }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          VERTEXAI_PROJECT: ${{ vars.VERTEXAI_PROJECT || secrets.VERTEXAI_PROJECT }}
+          VERTEXAI_LOCATION: ${{ vars.VERTEXAI_LOCATION || secrets.VERTEXAI_LOCATION }}
+          VERTEXAI_API_KEY: ${{ secrets.VERTEXAI_API_KEY }}
 
           # LLM 渠道模式（常见渠道名需显式映射，GitHub Actions 不会自动导入任意 Secret/Variable）
           LLM_PRIMARY_PROTOCOL: ${{ vars.LLM_PRIMARY_PROTOCOL || secrets.LLM_PRIMARY_PROTOCOL }}
@@ -509,14 +519,14 @@ jobs:
           echo "📋 配置检查"
           echo "=========================================="
           echo "【AI 配置】"
-          read -r AI_CONFIGURED TRANSPORT_LABEL < <(python -c "
+          LLM_PROBE_OUTPUT=$(python -c "
           from src.config import Config
           from src.llm.backend_registry import LOCAL_CLI_GENERATION_BACKEND_IDS
-          from src.llm.transport import resolve_llm_transport_mode
           cfg = Config._load_from_env()
           ready = bool(cfg.llm_model_list or cfg.litellm_model or (cfg.generation_backend in LOCAL_CLI_GENERATION_BACKEND_IDS))
-          print('1' if ready else '0', resolve_llm_transport_mode(config=cfg))
-          " 2>/dev/null || echo "0 auto")
+          print('1' if ready else '0', 'native')
+          ")
+          read -r AI_CONFIGURED TRANSPORT_LABEL <<< "$LLM_PROBE_OUTPUT"
           if [ "$AI_CONFIGURED" -eq 1 ]; then
             echo "  AI 模型:        ✅ 已配置（传输模式: $TRANSPORT_LABEL）"
           else

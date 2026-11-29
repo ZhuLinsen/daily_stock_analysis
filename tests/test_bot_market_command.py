@@ -7,11 +7,6 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-    ensure_litellm_stub()
 
 from bot.commands.market import MarketCommand
 from bot.models import BotMessage, ChatType
@@ -238,7 +233,6 @@ class MarketCommandRegionFilterTestCase(unittest.TestCase):
 
         release_market_review_lock.assert_called_once_with(lock_token)
         self.assertEqual(response.text, "❌ 错误：大盘复盘启动失败，已释放运行锁；请稍后重试")
-
 
 
 if __name__ == "__main__":

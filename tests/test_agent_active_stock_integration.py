@@ -1276,8 +1276,6 @@ def test_actual_multi_api_general_question_keeps_null_and_real_guard_denies_gues
     assert [row["role"] for row in current["messages"]] == ["user", "assistant"]
 
 
-
-
 @pytest.mark.parametrize("old_state_table", [False, True, "partial"])
 def test_chat_schema_database_default_supports_old_shape_insert(tmp_path, old_state_table):
     path = tmp_path / "upgrade.db"

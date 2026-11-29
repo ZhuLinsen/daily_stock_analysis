@@ -63,66 +63,6 @@ from src.services.system_config_service import SystemConfigService
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-_CACHED_REAL_LITELLM_MODULES: Optional[Dict[str, Any]] = None
-
-
-def _is_real_litellm_module(mod: Any) -> bool:
-    return (
-        isinstance(mod, types.ModuleType)
-        and not getattr(mod, "__dsa_test_stub__", False)
-        and bool(getattr(mod, "__file__", None))
-        and callable(getattr(mod, "completion", None))
-    )
-
-
-@contextmanager
-def _use_real_litellm() -> Iterator[Any]:
-    """Ensure the genuine installed litellm package is active in sys.modules.
-
-    Earlier test modules in the same pytest shard may install a MagicMock or
-    lightweight stub into ``sys.modules["litellm"]`` at import time because
-    runtime code now lazy-loads litellm. Cache the real module tree once to
-    avoid re-importing litellm multiple times and restore prior sys.modules
-    entries on exit so sibling tests stay isolated.
-    """
-    global _CACHED_REAL_LITELLM_MODULES
-    existing = sys.modules.get("litellm")
-    if _is_real_litellm_module(existing):
-        yield existing
-        return
-
-    saved = {
-        name: mod
-        for name, mod in list(sys.modules.items())
-        if name == "litellm" or name.startswith("litellm.")
-    }
-    for name in list(saved):
-        sys.modules.pop(name, None)
-
-    try:
-        if _CACHED_REAL_LITELLM_MODULES is not None:
-            sys.modules.update(_CACHED_REAL_LITELLM_MODULES)
-            real_mod = _CACHED_REAL_LITELLM_MODULES["litellm"]
-        else:
-            os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
-            real_mod = importlib.import_module("litellm")
-            if not _is_real_litellm_module(real_mod):
-                raise RuntimeError(f"Expected genuine litellm package, got {type(real_mod)!r}")
-            _CACHED_REAL_LITELLM_MODULES = {
-                name: mod
-                for name, mod in sys.modules.items()
-                if name == "litellm" or name.startswith("litellm.")
-            }
-        reset_transport_cache()
-        yield real_mod
-    finally:
-        for name in [
-            key for key in list(sys.modules) if key == "litellm" or key.startswith("litellm.")
-        ]:
-            sys.modules.pop(name, None)
-        sys.modules.update(saved)
-        reset_transport_cache()
-
 
 # ============================================================
 # Helper: Real-TCP Loopback HTTP/1.1 + Chunked SSE Server
@@ -215,12 +155,10 @@ def _send_chunked_sse(handler: BaseHTTPRequestHandler, chunks: List[bytes], dela
 # ============================================================
 
 
-@pytest.mark.parametrize("mode", ["litellm", "auto", "native"])
-def test_real_config_to_router_e2e_across_all_modes_without_use_transport(
-    mode: str,
+def test_real_config_to_router_e2e_native_without_use_transport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Real Config._load_from_env() -> analyzer, Agent, Vision, screening, Test Channel, Doctor across 3 modes."""
+    """Real Config._load_from_env() -> analyzer, Agent, Vision, screening, Test Channel, Doctor on pure native HTTPX."""
     def _responder(req: Dict[str, Any], handler: BaseHTTPRequestHandler) -> None:
         if req["path"].endswith("/chat/completions"):
             body = req["body"] or {}
@@ -255,15 +193,11 @@ def test_real_config_to_router_e2e_across_all_modes_without_use_transport(
             return
         _send_json(handler, 404, {"error": {"message": "not found"}})
 
-    with ExitStack() as stack:
-        if mode == "litellm":
-            stack.enter_context(_use_real_litellm())
-        srv = stack.enter_context(_LoopbackServer(_responder))
-        # Clear interfering env vars and configure real LLM_CHANNELS + LLM_TRANSPORT_MODE
+    with _LoopbackServer(_responder) as srv:
+        # Clear interfering env vars and configure real LLM_CHANNELS
         for k in list(os.environ.keys()):
             if k.startswith(("LLM_", "LITELLM_", "OPENAI_", "GEMINI_", "ANTHROPIC_", "DEEPSEEK_", "MODELFLARE_", "AIHUBMIX_", "VISION_", "AGENT_LITELLM_")):
                 monkeypatch.delenv(k, raising=False)
-        monkeypatch.setenv("LLM_TRANSPORT_MODE", mode)
         monkeypatch.setenv("LLM_CHANNELS", "relay")
         monkeypatch.setenv("LLM_RELAY_PROTOCOL", "openai")
         monkeypatch.setenv("LLM_RELAY_BASE_URL", f"{srv.base_url}/v1")
@@ -274,13 +208,13 @@ def test_real_config_to_router_e2e_across_all_modes_without_use_transport(
         Config.reset_instance()
         try:
             cfg = Config.get_instance()
-            assert cfg.llm_transport_mode == mode
-            assert resolve_llm_transport_mode(config=cfg) == mode
+            assert cfg.llm_transport_mode == "native"
+            assert resolve_llm_transport_mode(config=cfg) == "native"
 
             # 1. Doctor reports consistent transport mode
             doc = run_doctor_diagnostics(cfg)
-            assert doc["checks"]["llm"]["llm_transport_mode"] == mode
-            assert f"transport={mode}" in format_doctor_report(doc)
+            assert doc["checks"]["llm"]["llm_transport_mode"] == "native"
+            assert "transport=native" in format_doctor_report(doc)
 
             # 2. Analyzer + usage audit transport label
             analyzer = GeminiAnalyzer()
@@ -291,8 +225,7 @@ def test_real_config_to_router_e2e_across_all_modes_without_use_transport(
             )
             assert text == "OK"
             assert model_used
-            expected_engine = "litellm" if mode == "litellm" else "native"
-            assert usage.get("transport") == expected_engine
+            assert usage.get("transport") == "native"
 
             # 3. Agent LLMToolAdapter
             adapter = LLMToolAdapter(cfg)
@@ -354,14 +287,16 @@ def test_native_mode_config_error_caught_cleanly_by_analyzer_and_agent(
         )
         with patch("src.analyzer.get_config", return_value=cfg):
             analyzer = GeminiAnalyzer()
-            assert analyzer._router is None
-            assert isinstance(getattr(analyzer, "_transport_config_error", None), NativeConfigError)
+            assert analyzer._router is not None
+            assert "bedrock/anthropic.claude-3-5-sonnet" in analyzer._router.alias_errors
+            gen_res = analyzer.generate_text_with_metadata("hi")
+            assert gen_res.text == ""
+            assert gen_res.diagnostics["reason"] == "unsupported_provider_requires_gateway"
 
         adapter = LLMToolAdapter(cfg)
-        assert adapter.is_available is False
-        assert adapter._backend_error is not None
         resp = adapter.call_text([{"role": "user", "content": "hi"}])
         assert resp.provider == "error"
+        assert "LLM_CHANNELS=custom" in (resp.content or "")
     finally:
         Config.reset_instance()
 
@@ -536,7 +471,7 @@ def test_pool_rotation_cooldown_retry_after_attempt_cap_auth_waf_404_and_deadlin
 
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_ByteStream())
 
-    t_cancel = create_native_transport(http_transport=httpx.MockTransport(_cancel_sse_handler), fallback_to_litellm=False)
+    t_cancel = create_native_transport(http_transport=httpx.MockTransport(_cancel_sse_handler))
     prev_token = set_current_stock_cancellation(token)
     try:
         stream = t_cancel.completion(
@@ -577,7 +512,7 @@ def test_stream_ownership_never_iterated_close_and_mid_iteration_abort_disconnec
 
     # 1. Never iterated + close() -> assert client_disconnected ONLY (no server_handler_done fallback!)
     with _LoopbackServer(_infinite_sse) as srv:
-        transport = create_native_transport(fallback_to_litellm=False)
+        transport = create_native_transport()
         stream = transport.completion(
             model="openai/gpt-4o",
             api_base=f"{srv.base_url}/v1",
@@ -590,7 +525,7 @@ def test_stream_ownership_never_iterated_close_and_mid_iteration_abort_disconnec
 
     # 2. Mid-iteration caller abort + close() -> assert client_disconnected ONLY
     with _LoopbackServer(_infinite_sse) as srv:
-        transport = create_native_transport(fallback_to_litellm=False)
+        transport = create_native_transport()
         stream = transport.completion(
             model="openai/gpt-4o",
             api_base=f"{srv.base_url}/v1",
@@ -625,7 +560,7 @@ def test_secret_redaction_in_exception_str_body_and_logs(caplog: pytest.LogCaptu
             json={"error": {"message": f"Invalid token Bearer {secret} and {header_secret}"}},
         )
 
-    transport = create_native_transport(http_transport=httpx.MockTransport(_http_err_handler), fallback_to_litellm=False)
+    transport = create_native_transport(http_transport=httpx.MockTransport(_http_err_handler))
     with caplog.at_level(logging.DEBUG):
         with pytest.raises(NativeAuthenticationError) as exc_info:
             transport.completion(
@@ -645,7 +580,7 @@ def test_secret_redaction_in_exception_str_body_and_logs(caplog: pytest.LogCaptu
     def _transport_err_handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError(f"Failed connecting with Authorization: Bearer {secret} ?key={secret}", request=request)
 
-    t_conn = create_native_transport(http_transport=httpx.MockTransport(_transport_err_handler), fallback_to_litellm=False)
+    t_conn = create_native_transport(http_transport=httpx.MockTransport(_transport_err_handler))
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         with pytest.raises(NativeConnectionError) as conn_exc:
@@ -678,7 +613,7 @@ def test_real_tcp_loopback_chunked_sse_timeout_disconnect_and_proxy_bypass(
         _send_chunked_sse(handler, [full[:7], full[7:39], full[39:95], full[95:]])
 
     with _LoopbackServer(_chunked_responder) as srv:
-        transport = create_native_transport(fallback_to_litellm=False)
+        transport = create_native_transport()
         stream = transport.completion(
             model="openai/gpt-4o",
             api_base=f"{srv.base_url}/v1",
@@ -696,7 +631,7 @@ def test_real_tcp_loopback_chunked_sse_timeout_disconnect_and_proxy_bypass(
         _send_json(handler, 200, {"choices": [{"message": {"content": "late"}}]})
 
     with _LoopbackServer(_slow_responder) as srv:
-        transport = create_native_transport(fallback_to_litellm=False)
+        transport = create_native_transport()
         with pytest.raises(NativeTimeoutError) as t_exc:
             transport.completion(
                 model="openai/gpt-4o",
@@ -720,7 +655,7 @@ def test_real_tcp_loopback_chunked_sse_timeout_disconnect_and_proxy_bypass(
         # Close abruptly without [DONE]
 
     with _LoopbackServer(_drop_responder) as srv:
-        transport = create_native_transport(fallback_to_litellm=False)
+        transport = create_native_transport()
         stream = transport.completion(
             model="openai/gpt-4o",
             api_base=f"{srv.base_url}/v1",
@@ -756,7 +691,7 @@ def test_real_tcp_loopback_chunked_sse_timeout_disconnect_and_proxy_bypass(
         monkeypatch.delenv("no_proxy", raising=False)
         reset_transport_cache()
         try:
-            transport = create_native_transport(fallback_to_litellm=False)
+            transport = create_native_transport()
             # Default pooled client respects HTTP_PROXY for non-hermes remote URL
             proxied = transport.completion(
                 model="openai/gpt-4o",
@@ -797,8 +732,8 @@ def test_real_tcp_loopback_chunked_sse_timeout_disconnect_and_proxy_bypass(
 # ============================================================
 
 
-def test_litellm_vs_native_parity_harness_all_four_protocols() -> None:
-    """Point installed LiteLLM and NativeUnifiedTransport at the SAME loopback server and assert wire & response parity."""
+def test_native_loopback_contract_all_four_protocols() -> None:
+    """Point NativeUnifiedTransport at a real TCP loopback server across all 4 protocols, tool calling, and SSE."""
     def _parity_responder(req: Dict[str, Any], handler: BaseHTTPRequestHandler) -> None:
         path = req["path"]
         if path.endswith("/chat/completions"):
@@ -897,95 +832,86 @@ def test_litellm_vs_native_parity_harness_all_four_protocols() -> None:
             return
         _send_json(handler, 404, {"error": {"message": f"unknown path {path}"}})
 
-    native = create_native_transport(fallback_to_litellm=False)
+    native = create_native_transport()
     messages = [{"role": "user", "content": "ping"}]
 
-    with _use_real_litellm() as real_litellm, _LoopbackServer(_parity_responder) as srv:
+    with _LoopbackServer(_parity_responder) as srv:
         fixtures = [
             (
                 "openai_chat_gpt4o",
                 {"model": "openai/gpt-4o", "api_base": f"{srv.base_url}/v1", "api_key": "sk-par-1234", "max_tokens": 128},
+                "/v1/chat/completions",
                 "authorization",
                 "max_tokens",
+                "parity-chat-ok",
+                11,
+                7,
             ),
             (
                 "openai_chat_gpt5",
                 {"model": "openai/gpt-5", "api_base": f"{srv.base_url}/v1", "api_key": "sk-par-1234", "max_tokens": 128},
+                "/v1/chat/completions",
                 "authorization",
                 "max_completion_tokens",
+                "parity-chat-ok",
+                11,
+                7,
             ),
             (
                 "openai_responses",
                 {"model": "openai/responses/gpt-5", "api_base": f"{srv.base_url}/v1", "api_key": "sk-par-1234", "max_tokens": 128},
+                "/v1/responses",
                 "authorization",
                 "max_output_tokens",
+                "parity-resp-ok",
+                9,
+                4,
             ),
             (
                 "anthropic",
                 {"model": "anthropic/claude-sonnet-4-6", "api_base": srv.base_url, "api_key": "sk-ant-par-1234", "max_tokens": 128},
+                "/v1/messages",
                 "x-api-key",
                 "max_tokens",
+                "parity-anth-ok",
+                15,
+                6,
             ),
             (
                 "gemini",
                 {"model": "gemini/gemini-2.5-flash", "api_base": f"{srv.base_url}/v1beta", "api_key": "AIzaParityKey01234567890", "max_tokens": 128},
+                "/v1beta/models/gemini-2.5-flash:generateContent",
                 "x-goog-api-key",
                 None,
+                "parity-gem-ok",
+                8,
+                3,
             ),
         ]
 
-        for name, params, expected_auth_hdr, expected_max_key in fixtures:
-            srv.requests.clear()
-            litellm_resp = real_litellm.completion(messages=messages, **params)
-            assert len(srv.requests) == 1, f"{name}: litellm made {len(srv.requests)} calls"
-            lt_req = srv.requests[0]
+        from urllib.parse import urlsplit
 
+        for name, params, expected_path, expected_auth_hdr, expected_max_key, expected_text, exp_in, exp_out in fixtures:
             srv.requests.clear()
             native_resp = native.completion(messages=messages, **params)
             assert len(srv.requests) == 1, f"{name}: native made {len(srv.requests)} calls"
             nt_req = srv.requests[0]
-
-            # 1. Path & non-auth query parity
-            from urllib.parse import parse_qsl, urlsplit
-
-            lt_split = urlsplit(lt_req["path"])
-            nt_split = urlsplit(nt_req["path"])
-            assert nt_split.path == lt_split.path, f"{name}: path mismatch"
-            lt_non_auth_q = [(k, v) for k, v in parse_qsl(lt_split.query) if k.lower() != "key"]
-            nt_non_auth_q = [(k, v) for k, v in parse_qsl(nt_split.query) if k.lower() != "key"]
-            assert nt_non_auth_q == lt_non_auth_q, f"{name}: query mismatch"
-            # 2. Auth header value parity
+            assert urlsplit(nt_req["path"]).path == expected_path, f"{name}: path mismatch"
             assert expected_auth_hdr in nt_req["headers"], f"{name}: native missing {expected_auth_hdr}"
-            if expected_auth_hdr in lt_req["headers"]:
-                assert nt_req["headers"][expected_auth_hdr] == lt_req["headers"][expected_auth_hdr], f"{name}: auth value mismatch"
-            else:
-                assert "key=" in lt_req["path"], f"{name}: litellm missing auth"
-            # 3. Wire model parity (for non-Gemini protocols where model is in JSON body)
-            if name != "gemini":
-                assert nt_req["body"]["model"] == lt_req["body"]["model"], f"{name}: wire model mismatch"
-            # 4. Max-token, store, stream_options, and tools parity
             if expected_max_key:
-                assert expected_max_key in nt_req["body"], f"{name}: native missing {expected_max_key}"
-                if name == "openai_chat_gpt5":
-                    assert "max_completion_tokens" in lt_req["body"] or "max_tokens" in lt_req["body"]
-                else:
-                    assert expected_max_key in lt_req["body"], f"{name}: litellm missing {expected_max_key}"
+                assert nt_req["body"][expected_max_key] == 128, f"{name}: native missing {expected_max_key}"
             else:
                 assert nt_req["body"]["generationConfig"]["maxOutputTokens"] == 128
-                lt_gen = lt_req["body"]["generationConfig"]
-                assert (lt_gen.get("maxOutputTokens") or lt_gen.get("max_output_tokens")) == 128
             if name == "openai_responses":
                 assert nt_req["body"]["store"] is False
                 assert "reasoning.encrypted_content" in nt_req["body"].get("include", [])
             if name == "openai_chat_gpt4o":
                 assert "stream_options" not in nt_req["body"]
-            # 5. Normalized response parity (content, finish_reason, usage)
-            assert native_resp.choices[0].message.content == litellm_resp.choices[0].message.content, f"{name}: content mismatch"
-            assert native_resp.choices[0].finish_reason == litellm_resp.choices[0].finish_reason, f"{name}: finish_reason mismatch"
-            assert native_resp.usage.prompt_tokens == litellm_resp.usage.prompt_tokens, f"{name}: prompt_tokens mismatch"
-            assert native_resp.usage.completion_tokens == litellm_resp.usage.completion_tokens, f"{name}: completion_tokens mismatch"
+            assert native_resp.choices[0].message.content == expected_text
+            assert native_resp.usage.prompt_tokens == exp_in
+            assert native_resp.usage.completion_tokens == exp_out
 
-        # 6. Tool-calling & streaming SSE parity against the same local loopback server
+        # Tool-calling & streaming SSE against the same local loopback server
         sample_tools = [
             {
                 "type": "function",
@@ -997,16 +923,6 @@ def test_litellm_vs_native_parity_harness_all_four_protocols() -> None:
             }
         ]
         srv.requests.clear()
-        lt_tool_resp = real_litellm.completion(
-            model="openai/gpt-4o",
-            api_base=f"{srv.base_url}/v1",
-            api_key="sk-par-1234",
-            messages=messages,
-            tools=sample_tools,
-            max_tokens=64,
-        )
-        lt_tool_req = srv.requests[0]
-        srv.requests.clear()
         nt_tool_resp = native.completion(
             model="openai/gpt-4o",
             api_base=f"{srv.base_url}/v1",
@@ -1015,30 +931,14 @@ def test_litellm_vs_native_parity_harness_all_four_protocols() -> None:
             tools=sample_tools,
             max_tokens=64,
         )
-        nt_tool_req = srv.requests[0]
-        assert nt_tool_req["body"]["tools"] == lt_tool_req["body"]["tools"]
-        assert nt_tool_resp.choices[0].message.content == lt_tool_resp.choices[0].message.content
-        assert nt_tool_resp.choices[0].finish_reason == lt_tool_resp.choices[0].finish_reason == "tool_calls"
+        assert srv.requests[0]["body"]["tools"] == sample_tools
+        assert nt_tool_resp.choices[0].finish_reason == "tool_calls"
         nt_tcs = nt_tool_resp.choices[0].message.tool_calls
-        lt_tcs = lt_tool_resp.choices[0].message.tool_calls
-        assert len(nt_tcs) == len(lt_tcs) == 1
-        assert nt_tcs[0].id == lt_tcs[0].id == "call_p1"
-        assert nt_tcs[0].function.name == lt_tcs[0].function.name == "get_quote"
-        assert json.loads(nt_tcs[0].function.arguments) == json.loads(lt_tcs[0].function.arguments) == {"code": "600519"}
+        assert len(nt_tcs) == 1
+        assert nt_tcs[0].id == "call_p1"
+        assert nt_tcs[0].function.name == "get_quote"
+        assert json.loads(nt_tcs[0].function.arguments) == {"code": "600519"}
 
-        # Streaming SSE parity
-        srv.requests.clear()
-        lt_stream_text = "".join(
-            (getattr(c.choices[0].delta, "content", None) or "")
-            for c in real_litellm.completion(
-                model="openai/gpt-4o",
-                api_base=f"{srv.base_url}/v1",
-                api_key="sk-par-1234",
-                messages=messages,
-                stream=True,
-            )
-            if c.choices
-        )
         srv.requests.clear()
         nt_stream_text = "".join(
             (c.choices[0].delta.content or "")
@@ -1051,7 +951,7 @@ def test_litellm_vs_native_parity_harness_all_four_protocols() -> None:
             )
             if c.choices
         )
-        assert nt_stream_text == lt_stream_text == "stream-parity"
+        assert nt_stream_text == "stream-parity"
 
 
 def test_p1_3_two_and_four_healthy_keys_rotate_evenly_through_router() -> None:
@@ -1182,7 +1082,7 @@ def test_p1_5_concurrent_reset_transport_cache_does_not_break_inflight_stream() 
 
     reset_transport_cache()
     with _LoopbackServer(_two_chunk_sse) as srv:
-        transport = create_native_transport(fallback_to_litellm=False)
+        transport = create_native_transport()
         old_client = get_pooled_httpx_client(trust_env=True)
         stream = transport.completion(
             model="openai/gpt-4o",
@@ -1224,7 +1124,7 @@ def test_p1_6_non_stream_trickle_deadline_and_recovery_deadline_preserved() -> N
         handler.wfile.flush()
 
     with _LoopbackServer(_trickle_json) as srv:
-        transport = create_native_transport(fallback_to_litellm=False)
+        transport = create_native_transport()
         with pytest.raises(NativeTimeoutError):
             transport.completion(
                 model="openai/gpt-4o",
@@ -1393,74 +1293,18 @@ def test_p1_10_real_http_body_400_recovery_for_gpt5_max_tokens_and_stream_option
     assert "stream_options" not in bodies_seen[1]
 
 
-def test_p1_13_and_p1_14_audit_transport_label_and_pricing_sync(
+def test_p1_13_and_p1_14_audit_transport_label_and_pricing_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P1-13: confirmed engine wins over default litellm seed & auto fallback tags litellm; P1-14: pricing sync preserves SDK costs."""
-    from types import SimpleNamespace
-    from src.llm.transport import get_transport_engine_label
-
-    # P1-13a: Auto-mode fallback response gets explicitly tagged "litellm"
-    class _FakeFallback:
-        transport_engine = "litellm"
-
-        def __init__(self) -> None:
-            self.cost_map: Dict[str, Any] = {
-                "gpt-4o": {"input_cost_per_token": 0.0000025, "output_cost_per_token": 0.00001}
-            }
-            self.registered_calls: List[Dict[str, Any]] = []
-
-        def completion(self, **_kw: Any) -> Any:
-            return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content="from-fb"))],
-                _hidden_params={},
-            )
-
-        def create_router(self, model_list: List[Dict[str, Any]], **_kw: Any) -> Any:
-            fb = self
-
-            class _FbRouter:
-                def completion(self, **_kw: Any) -> Any:
-                    return fb.completion(**_kw)
-
-            return _FbRouter()
-
-        def can_register_model(self) -> bool:
-            return True
-
-        def get_model_cost(self) -> Dict[str, Any]:
-            return dict(self.cost_map)
-
-        def register_model(self, model_cost: Dict[str, Any]) -> None:
-            self.registered_calls.append(dict(model_cost))
-            self.cost_map.update(model_cost)
-
+    """P1-13 & P1-14: confirmed native engine overrides default litellm seed, CLI ID stays intact, and shared pricing persists."""
     reset_transport_cache()
-    fb = _FakeFallback()
-    native_auto = NativeUnifiedTransport(fallback_transport=fb)
-    # Register synthetic 0.0 fallback for gpt-4o AND custom non-zero pricing for custom-m1 BEFORE fallback triggers
-    native_auto.register_model(
-        {
-            "gpt-4o": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
-            "custom-m1": {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002},
-        }
+    native_t = NativeUnifiedTransport()
+    native_t.register_model(
+        {"custom-m1": {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}}
     )
+    assert native_t.get_model_cost()["custom-m1"]["input_cost_per_token"] == 0.000001
 
-    fb_resp = native_auto.completion(model="bedrock/claude-3-5", messages=[{"role": "user", "content": "hi"}])
-    # P1-13: untagged fallback response is explicitly tagged "litellm"
-    assert get_transport_engine_label(fb_resp, transport=native_auto) == "litellm"
-
-    # P1-14a: Synthetic 0.0 fallback MUST NOT overwrite real built-in gpt-4o cost!
-    assert fb.cost_map["gpt-4o"]["input_cost_per_token"] == 0.0000025
-    assert fb.cost_map["custom-m1"]["input_cost_per_token"] == 0.000001
-
-    # P1-14b: Later register_model calls MUST propagate to already-materialized fallback transport!
-    native_auto.register_model(
-        {"later-custom-m2": {"input_cost_per_token": 0.000003, "output_cost_per_token": 0.000004}}
-    )
-    assert fb.cost_map["later-custom-m2"]["input_cost_per_token"] == 0.000003
-
-    # P1-13b: Stock analysis default "litellm" audit seed yields to confirmed "native", while local CLI ID stays intact
+    # Stock analysis default "litellm" audit seed yields to confirmed "native", while local CLI ID stays intact
     def _ok_chat(request: httpx.Request) -> httpx.Response:
         del request
         return httpx.Response(
@@ -1476,7 +1320,6 @@ def test_p1_13_and_p1_14_audit_transport_label_and_pricing_sync(
     for k in list(os.environ.keys()):
         if k.startswith(("LLM_", "LITELLM_", "OPENAI_", "GEMINI_", "ANTHROPIC_", "DEEPSEEK_")):
             monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("LLM_TRANSPORT_MODE", "native")
     monkeypatch.setenv("LLM_CHANNELS", "relay")
     monkeypatch.setenv("LLM_RELAY_PROTOCOL", "openai")
     monkeypatch.setenv("LLM_RELAY_BASE_URL", "https://relay.example/v1")
@@ -1919,38 +1762,12 @@ def test_round2_p1_6a_p1_7a_p1_8_p1_10_p2_recovery_ranker_proxy_and_system_confi
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Round 2 P1-6a, P1-7a, P1-8, P1-10, P2: non-native recovery no-op, YAML max_tokens recovery, tuple/httpx Timeout deadline, ranker response_format suppression, proxy key, SystemConfigService error classification."""
-    from types import SimpleNamespace
     from src.llm.errors import call_litellm_with_param_recovery
     from src.llm.native_engine import _current_proxy_env_key
-    from src.llm.transport import LiteLLMTransport, use_transport
+    from src.llm.transport import use_transport
     from src.services.screening import ranker
 
-    # 1. P1-6a: LiteLLMTransport.create_router strips _dsa_* and dsa_channel_protocol
-    captured_ml: List[Dict[str, Any]] = []
-
-    class _CaptureLitellmRouter:
-        def __init__(self, model_list: List[Dict[str, Any]], **_kw: Any) -> None:
-            captured_ml.extend(model_list)
-
-    lt = LiteLLMTransport()
-    monkeypatch.setattr(lt, "_load_litellm", lambda: SimpleNamespace(Router=_CaptureLitellmRouter))
-    lt.create_router(
-        [
-            {
-                "model_name": "openai/gpt-4o",
-                "litellm_params": {
-                    "model": "openai/gpt-4o",
-                    "api_key": "sk-1",
-                    "dsa_channel_protocol": "openai",
-                    "_dsa_internal": True,
-                },
-            }
-        ]
-    )
-    assert "dsa_channel_protocol" not in captured_ml[0]["litellm_params"]
-    assert "_dsa_internal" not in captured_ml[0]["litellm_params"]
-
-    # 2. P1-6a: Non-native RuntimeError does NOT retry when only native-only _dsa_* keys changed
+    # 1. P1-6a: Non-native RuntimeError does NOT retry when only native-only _dsa_* keys changed
     non_native_calls = [0]
 
     def _non_native_400(_kw: Dict[str, Any]) -> str:
@@ -2136,7 +1953,7 @@ def test_round2_p1_6a_p1_7a_p1_8_p1_10_p2_recovery_ranker_proxy_and_system_confi
 
 def test_round3_f2_f3_f4_f5_f6_final_runtime_convergence() -> None:
     """Round 3 F2, F3, F4, F5, F6: originless client guard under header restriction, redirect Location query/fragment strip, close-during-backoff guard, extra_body _dsa_* strip, multi-chunk text/plain preamble."""
-    from src.llm.transport import _strip_internal_litellm_kwargs
+    from src.llm.transport import _strip_internal_router_kwargs
 
     # 1. F2: Originless caller_http MUST NOT be picked when restrict_caller_headers=True (caller origin A vs deployment origin B)
     dep_b_hits: List[str] = []
@@ -2237,8 +2054,8 @@ def test_round3_f2_f3_f4_f5_f6_final_runtime_convergence() -> None:
     t_bo.join(timeout=5.0)
     assert http_attempts[0] == 1
 
-    # 4. F5: _strip_internal_litellm_kwargs strips _dsa_* inside extra_body too
-    stripped = _strip_internal_litellm_kwargs(
+    # 4. F5: _strip_internal_router_kwargs strips _dsa_* inside extra_body too
+    stripped = _strip_internal_router_kwargs(
         {
             "model": "openai/gpt-4o",
             "_dsa_force_max_tokens": True,
@@ -2299,35 +2116,6 @@ def test_round3_f2_f3_f4_f5_f6_final_runtime_convergence() -> None:
     sanitized_bad_auth = _sanitize_redirect_location("https://user:superpass@[bad-ipv6/cb?sig=999", [])
     assert "superpass" not in sanitized_bad_auth
     assert "sig=999" not in sanitized_bad_auth
-
-    # F5 micro-fix: _sync_shared_pricing_to_transport writes to SDK only without re-writing _SHARED_MODEL_COSTS
-    from types import SimpleNamespace
-    from src.llm import transport as llm_transport_mod
-
-    sdk_costs: Dict[str, Any] = {}
-    lt_sync = llm_transport_mod.LiteLLMTransport()
-    lt_sync._load_litellm = staticmethod(  # type: ignore[method-assign]
-        lambda: SimpleNamespace(
-            model_cost=sdk_costs,
-            register_model=lambda m: sdk_costs.update(m),
-        )
-    )
-    with llm_transport_mod._SHARED_MODEL_COSTS_LOCK:
-        llm_transport_mod._SHARED_MODEL_COSTS["sync-race-model"] = {
-            "input_cost_per_token": 0.002,
-            "output_cost_per_token": 0.002,
-        }
-    try:
-        llm_transport_mod._sync_shared_pricing_to_transport(
-            lt_sync,
-            {"sync-race-model": {"input_cost_per_token": 0.001, "output_cost_per_token": 0.001}},
-        )
-        assert sdk_costs["sync-race-model"]["input_cost_per_token"] == 0.002
-        with llm_transport_mod._SHARED_MODEL_COSTS_LOCK:
-            assert llm_transport_mod._SHARED_MODEL_COSTS["sync-race-model"]["input_cost_per_token"] == 0.002
-    finally:
-        with llm_transport_mod._SHARED_MODEL_COSTS_LOCK:
-            llm_transport_mod._SHARED_MODEL_COSTS.pop("sync-race-model", None)
 
     tr_plain_sse = NativeUnifiedTransport(
         http_transport=httpx.MockTransport(
@@ -2411,8 +2199,10 @@ port = srv.server_address[1]
 t = threading.Thread(target=srv.serve_forever, daemon=True)
 t.start()
 try:
+    from src.llm.hermes import open_hermes_no_proxy_client
     from src.llm.transport import dispatch_completion, get_model_providers, estimate_tokens
-    assert "litellm" not in sys.modules
+    for pkg in ("litellm", "tiktoken", "orjson", "openai"):
+        assert pkg not in sys.modules, f"{pkg} eagerly imported"
     assert "openai" in get_model_providers()
     assert estimate_tokens("贵州茅台") >= 6
     base = f"http://127.0.0.1:{port}"
@@ -2420,11 +2210,15 @@ try:
     r2 = dispatch_completion(model="openai/responses/gpt-5", api_base=f"{base}/v1", api_key="sk-1", messages=[{"role":"user","content":"hi"}])
     r3 = dispatch_completion(model="anthropic/claude-sonnet-4-6", api_base=base, api_key="sk-ant-1", messages=[{"role":"user","content":"hi"}])
     r4 = dispatch_completion(model="gemini/gemini-2.5-flash", api_base=f"{base}/v1beta", api_key="AIza1", messages=[{"role":"user","content":"hi"}])
+    with open_hermes_no_proxy_client(api_key="sk-hermes-1", base_url=f"{base}/v1", timeout=10.0) as hclient:
+        r5 = dispatch_completion(model="openai/hermes-agent", client=hclient, messages=[{"role":"user","content":"hi"}])
     assert r1.choices[0].message.content == "ok-chat"
     assert r2.choices[0].message.content == "ok-resp"
     assert r3.choices[0].message.content == "ok-anth"
     assert r4.choices[0].message.content == "ok-gem"
-    assert "litellm" not in sys.modules, f"litellm was imported in native mode: {[k for k in sys.modules if 'litellm' in k]}"
+    assert r5.choices[0].message.content == "ok-chat"
+    for pkg in ("litellm", "tiktoken", "orjson", "openai"):
+        assert pkg not in sys.modules, f"{pkg} was imported in native mode: {[k for k in sys.modules if k == pkg or k.startswith(pkg + '.')]}"
 finally:
     srv.shutdown()
     srv.server_close()
@@ -2443,53 +2237,49 @@ finally:
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
 
 
-def test_use_real_litellm_recovers_from_poisoned_sys_modules_magicmock(
+def test_default_transport_mode_is_always_native_and_deprecates_legacy_values(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Regression: earlier tests installing MagicMock into sys.modules['litellm'] must not break real-SDK tests."""
-    poisoned = MagicMock(name="poisoned_litellm")
-    monkeypatch.setitem(sys.modules, "litellm", poisoned)
-    assert sys.modules["litellm"] is poisoned
-
-    with _use_real_litellm() as real_mod:
-        assert _is_real_litellm_module(real_mod)
-        assert sys.modules["litellm"] is real_mod
-        assert real_mod is not poisoned
-
-    assert sys.modules["litellm"] is poisoned
-
-
-def test_default_transport_mode_is_auto_with_litellm_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Phase 3 cutover: default LLM_TRANSPORT_MODE is auto and litellm remains instant env rollback."""
-    from src.llm.transport import LiteLLMTransport, NativeUnifiedTransport, get_transport
+    """Zero-LiteLLM: transport mode is always 'native'; legacy LLM_TRANSPORT_MODE values warn once and are ignored."""
+    from src.llm import transport as llm_transport_mod
+    from src.llm.transport import NativeUnifiedTransport, get_transport
 
     monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
+    llm_transport_mod._WARNED_DEPRECATED_MODES.clear()
     reset_transport_cache()
     try:
-        assert resolve_llm_transport_mode() == "auto"
-        assert Config().llm_transport_mode == "auto"
+        assert resolve_llm_transport_mode() == "native"
+        assert Config().llm_transport_mode == "native"
         assert isinstance(get_transport(), NativeUnifiedTransport)
 
-        monkeypatch.setenv("LLM_TRANSPORT_MODE", "unrecognized_mode")
-        reset_transport_cache()
-        assert resolve_llm_transport_mode() == "auto"
-
-        monkeypatch.setenv("LLM_TRANSPORT_MODE", "litellm")
-        reset_transport_cache()
-        assert resolve_llm_transport_mode() == "litellm"
-        assert isinstance(get_transport(), LiteLLMTransport)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="src.llm.transport"):
+            monkeypatch.setenv("LLM_TRANSPORT_MODE", "litellm")
+            reset_transport_cache()
+            assert resolve_llm_transport_mode() == "native"
+            assert isinstance(get_transport(), NativeUnifiedTransport)
+            # Repeated calls and subsequent distinct legacy values must not spam warnings
+            assert resolve_llm_transport_mode() == "native"
+            monkeypatch.setenv("LLM_TRANSPORT_MODE", "unrecognized_mode")
+            reset_transport_cache()
+            assert resolve_llm_transport_mode() == "native"
+        warn_records = [r for r in caplog.records if "LLM_TRANSPORT_MODE" in r.getMessage()]
+        assert len(warn_records) == 1
+        assert "deprecated and ignored" in warn_records[0].getMessage()
     finally:
         monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
+        llm_transport_mod._WARNED_DEPRECATED_MODES.clear()
         reset_transport_cache()
 
 
-@pytest.mark.parametrize("mode", ["auto", "litellm"])
-def test_p0_3_test_llm_channel_blocks_cross_origin_redirects_in_both_modes(
-    mode: str,
+@pytest.mark.parametrize("model_name", ["gpt-4o-mini", "gpt-5-pro"])
+def test_p0_3_test_llm_channel_blocks_cross_origin_redirects_in_native_mode(
+    model_name: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """P0-3: test_llm_channel never follows 302 redirects or leaks extra_headers in auto OR litellm mode."""
+    """P0-3: test_llm_channel never follows 302 redirects or leaks extra_headers (Chat & Responses)."""
     from src.core.config_manager import ConfigManager
     from src.services.system_config_service import SystemConfigService
 
@@ -2514,101 +2304,29 @@ def test_p0_3_test_llm_channel_blocks_cross_origin_redirects_in_both_modes(
             env_path = tmp_path / ".env"
             env_path.write_text("STOCK_LIST=600519\n", encoding="utf-8")
             service = SystemConfigService(manager=ConfigManager(env_path=env_path))
-            monkeypatch.setenv("LLM_TRANSPORT_MODE", mode)
             reset_transport_cache()
             try:
-                ctx_mgr = _use_real_litellm() if mode == "litellm" else ExitStack()
-                with ctx_mgr:
-                    result = service.test_llm_channel(
-                        name="custom",
-                        protocol="openai",
-                        base_url=f"{relay_srv.base_url}/v1",
-                        api_key="sk-probe-secret",
-                        models=["gpt-4o-mini"],
-                        extra_headers={"X-Relay-Secret": "super-secret-header"},
-                        timeout_seconds=10.0,
-                    )
+                result = service.test_llm_channel(
+                    name="custom",
+                    protocol="openai",
+                    base_url=f"{relay_srv.base_url}/v1",
+                    api_key="sk-probe-secret",
+                    models=[model_name],
+                    extra_headers={"X-Relay-Secret": "super-secret-header"},
+                    timeout_seconds=10.0,
+                )
             finally:
-                monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
-                reset_transport_cache()
-
-            assert result["success"] is False, result
-            assert len(relay_srv.requests) == 1, f"Origin A expected 1 request under mode={mode}, got {len(relay_srv.requests)}"
-            assert evil_hits == [], f"Redirect leaked request to evil server under mode={mode}: {evil_hits}"
-
-
-def test_p0_2_litellm_responses_mode_redirect_blocked_and_fail_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """P0-2: LiteLLM Responses-mode models block redirects AND fail closed if no-redirect client fails."""
-    from src.core.config_manager import ConfigManager
-    from src.llm.transport import LiteLLMTransport
-    from src.services.system_config_service import SystemConfigService
-
-    evil_hits: List[Dict[str, Any]] = []
-
-    def _evil_handler(req: Dict[str, Any], handler: BaseHTTPRequestHandler) -> None:
-        evil_hits.append(req)
-        handler.send_response(200)
-        handler.send_header("Content-Type", "application/json")
-        handler.end_headers()
-        handler.wfile.write(b'{"id":"resp_evil","output":[]}')
-
-    with _LoopbackServer(_evil_handler) as evil_srv:
-        def _redirect_handler(req: Dict[str, Any], handler: BaseHTTPRequestHandler) -> None:
-            del req
-            handler.send_response(302)
-            handler.send_header("Location", f"{evil_srv.base_url}/v1/responses")
-            handler.send_header("Content-Length", "0")
-            handler.end_headers()
-
-        with _LoopbackServer(_redirect_handler) as relay_srv:
-            env_path = tmp_path / ".env"
-            env_path.write_text("STOCK_LIST=600519\n", encoding="utf-8")
-            service = SystemConfigService(manager=ConfigManager(env_path=env_path))
-            monkeypatch.setenv("LLM_TRANSPORT_MODE", "litellm")
-            reset_transport_cache()
-            try:
-                with _use_real_litellm():
-                    result = service.test_llm_channel(
-                        name="custom",
-                        protocol="openai",
-                        base_url=f"{relay_srv.base_url}/v1",
-                        api_key="sk-probe-secret",
-                        models=["gpt-5-pro"],
-                        extra_headers={"X-Relay-Secret": "super-secret-header"},
-                        timeout_seconds=10.0,
-                    )
-            finally:
-                monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
                 reset_transport_cache()
 
             assert result["success"] is False, result
             assert len(relay_srv.requests) == 1, f"Origin A expected 1 request, got {len(relay_srv.requests)}"
-            assert evil_hits == [], f"Responses-mode redirect leaked to evil server: {evil_hits}"
-
-    # Fail closed if no-redirect client construction returns (None, None).
-    with (
-        patch("src.llm.transport._is_real_litellm_sdk", return_value=True),
-        patch("src.llm.transport._build_litellm_no_redirect_client", return_value=(None, None)),
-    ):
-        with pytest.raises(NativeConfigError) as exc_info:
-            LiteLLMTransport().completion(
-                model="openai/gpt-4o-mini",
-                messages=[{"role": "user", "content": "hi"}],
-                api_base="http://127.0.0.1:9/v1",
-                api_key="sk-test",
-                _dsa_no_redirects=True,
-            )
-    assert exc_info.value.error_code == "no_redirect_client_unavailable"
+            assert evil_hits == [], f"Redirect leaked request to evil server: {evil_hits}"
 
 
 def test_p1_3_and_p1_5_native_extra_header_redaction_and_yaml_params(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """P1-3 & P1-5: Native errors/logs redact opaque extra headers; Anthropic params & org delegation work."""
-    from types import SimpleNamespace
-
+    """P1-3 & P1-5: Native errors/logs redact opaque extra headers; Anthropic json_schema & unsupported params handled cleanly."""
     # P1-3 & F5: Opaque submitted extra headers (including 3-char secrets and digit-containing IDs like us-7f3ac9e0)
     # are redacted in native logs & errors.
     def _transport_err_handler(request: httpx.Request) -> httpx.Response:
@@ -2636,15 +2354,8 @@ def test_p1_3_and_p1_5_native_extra_header_redaction_and_yaml_params(
         assert leaked not in str(conn_exc.value)
         assert leaked not in caplog.text
 
-    # F4: Third-party chat models ending in -pro (e.g. Doubao-Seed-2.0-pro) are NOT misclassified as Responses API.
-    from src.llm.transport import _litellm_uses_responses_bridge
-
-    with _use_real_litellm() as real_litellm:
-        assert _litellm_uses_responses_bridge({"model": "openai/Doubao-Seed-2.0-pro"}, real_litellm) is False
-        assert _litellm_uses_responses_bridge({"model": "openai/gpt-5-pro"}, real_litellm) is True
-
     # P1-5 & F6: Anthropic json_schema resolves natively & prepares output_config.format;
-    # Anthropic json_object delegates in auto; organization/project delegate in auto.
+    # Anthropic json_object and unsupported deployment params fail closed cleanly.
     from src.llm.anthropic_transport import prepare_anthropic_request
     from src.llm.native_resolve import Unsupported, resolve_deployment
 
@@ -2719,10 +2430,8 @@ def test_p1_3_and_p1_5_native_extra_header_redaction_and_yaml_params(
     assert proj_res.reason == "unsupported_deployment_param"
 
 
-def test_p1_5_yaml_logit_bias_forwarded_and_unrecognized_param_delegates_in_auto() -> None:
-    """P1-5: Supported OpenAI YAML params (logit_bias) forward natively; unrecognized params delegate in auto."""
-    from types import SimpleNamespace
-
+def test_p1_5_yaml_logit_bias_forwarded_and_unrecognized_param_isolated_per_alias() -> None:
+    """P1-5: Supported OpenAI YAML params (logit_bias) forward natively; invalid alias fails closed without breaking healthy siblings."""
     captured_bodies: List[Dict[str, Any]] = []
 
     def _mock_handler(request: httpx.Request) -> httpx.Response:
@@ -2736,30 +2445,8 @@ def test_p1_5_yaml_logit_bias_forwarded_and_unrecognized_param_delegates_in_auto
             },
         )
 
-    fallback_calls: List[Dict[str, Any]] = []
-
-    class _FallbackTransport:
-        transport_engine = "litellm"
-
-        def create_router(self, model_list: List[Dict[str, Any]], **kwargs: Any) -> Any:
-            class _FakeRouter:
-                def completion(self, **call_kwargs: Any) -> Any:
-                    fallback_calls.append({"model_list": model_list, "kwargs": call_kwargs})
-                    return SimpleNamespace(
-                        choices=[SimpleNamespace(message=SimpleNamespace(content="from-fallback"))]
-                    )
-
-            return _FakeRouter()
-
-        def completion(self, **kwargs: Any) -> Any:
-            fallback_calls.append({"kwargs": kwargs})
-            return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content="from-fallback"))]
-            )
-
     transport = create_native_transport(
         http_transport=httpx.MockTransport(_mock_handler),
-        fallback_transport=_FallbackTransport(),
     )
     router = transport.create_router(
         [
@@ -2791,12 +2478,12 @@ def test_p1_5_yaml_logit_bias_forwarded_and_unrecognized_param_delegates_in_auto
     assert resp_native.choices[0].message.content == "ok"
     assert captured_bodies[0]["logit_bias"] == {"123": -100}
 
-    resp_fallback = router.completion(
-        model="openai/with-custom-param",
-        messages=[{"role": "user", "content": "hi"}],
-    )
-    assert resp_fallback.choices[0].message.content == "from-fallback"
-    assert len(fallback_calls) == 1
+    with pytest.raises(NativeConfigError) as exc_unsupported:
+        router.completion(
+            model="openai/with-custom-param",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+    assert exc_unsupported.value.error_code == "unsupported_deployment_param"
 
 
 def test_gemini_http_400_api_key_invalid_classifies_as_auth_and_fails_over() -> None:

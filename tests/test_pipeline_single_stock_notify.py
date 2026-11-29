@@ -16,9 +16,6 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 import src.notification as notification_module
 from src.analyzer import AnalysisResult

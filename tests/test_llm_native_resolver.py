@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
-from src.config import Config, get_litellm_model_providers, normalize_llm_channel_model
+from src.config import Config, get_recognized_llm_model_providers, normalize_llm_channel_model
 from src.llm.native_resolve import (
     CANONICAL_LITELLM_PROVIDERS,
     normalize_endpoint_url,
@@ -318,13 +318,13 @@ _GOLDEN_RESOLVED_ROWS: List[Dict[str, Any]] = [
 ]
 
 _GOLDEN_UNSUPPORTED_ROWS: List[Dict[str, Any]] = [
-    # --- R1 step 1: Cloud-IAM fallback providers FIRST (even with wire_protocol!) ---
-    {"id": "azure_fallback", "model": "azure/my-deployment", "params": {"api_key": "k-12345678"}, "reason": "fallback_only_provider"},
-    {"id": "azure_overrides_wire_protocol", "model": "azure/my-deployment", "params": {"wire_protocol": "openai_chat", "api_base": "https://my.openai.azure.com"}, "reason": "fallback_only_provider"},
-    {"id": "bedrock_fallback", "model": "bedrock/anthropic.claude-3-5-sonnet", "params": {}, "reason": "fallback_only_provider"},
-    {"id": "vertex_ai_fallback", "model": "vertex_ai/gemini-2.5-flash", "params": {}, "reason": "fallback_only_provider"},
-    {"id": "sagemaker_fallback", "model": "sagemaker/my-ep", "params": {}, "reason": "fallback_only_provider"},
-    {"id": "cohere_chat_fallback", "model": "cohere_chat/command-r", "params": {}, "reason": "fallback_only_provider"},
+    # --- R1 step 1: Gateway-required / unsupported legacy cloud providers FIRST (even with wire_protocol!) ---
+    {"id": "azure_missing_base", "model": "azure/my-deployment", "params": {"api_key": "k-12345678"}, "reason": "missing_api_base"},
+    {"id": "azure_text_unsupported", "model": "azure_text/davinci-002", "params": {"api_base": "https://my.openai.azure.com"}, "reason": "unsupported_text_completions"},
+    {"id": "bedrock_requires_gateway", "model": "bedrock/anthropic.claude-3-5-sonnet", "params": {}, "reason": "unsupported_provider_requires_gateway"},
+    {"id": "bedrock_overrides_wire_protocol", "model": "bedrock/anthropic.claude-3-5-sonnet", "params": {"wire_protocol": "openai_chat", "api_base": "https://example.com/v1"}, "reason": "unsupported_provider_requires_gateway"},
+    {"id": "vertex_ai_missing_project", "model": "vertex_ai/gemini-2.5-flash", "params": {}, "reason": "missing_vertex_project"},
+    {"id": "sagemaker_requires_gateway", "model": "sagemaker/my-ep", "params": {}, "reason": "unsupported_provider_requires_gateway"},
     # --- R2: Fail-closed missing api_base (ZERO calls to api.openai.com!) ---
     {"id": "custom_without_base_fails_closed", "model": "custom/my-model", "params": {"api_key": "sk-12345678"}, "reason": "missing_api_base"},
     {"id": "openai_compatible_without_base_fails_closed", "model": "openai_compatible/my-model", "params": {"api_key": "sk-12345678"}, "reason": "missing_api_base"},
@@ -416,7 +416,6 @@ def test_resolver_golden_table_fail_closed_zero_http_calls(
 
     transport = create_native_transport(
         http_transport=_fail_if_called_transport(),
-        fallback_to_litellm=False,
     )
     with pytest.raises(NativeConfigError):
         transport.completion(
@@ -554,35 +553,29 @@ def test_r6_exact_alias_matching_and_r7_per_alias_hybrid_routing() -> None:
         },
     ]
 
-    # Auto mode: hybrid per-alias router keeps alias-native on HTTPX and delegates alias-bedrock.
-    auto_router = NativeUnifiedRouter(
+    # Pure native router isolates bad alias-bedrock per alias while keeping alias-native healthy!
+    native_router = NativeUnifiedRouter(
         model_list=model_list,
-        fallback_transport=_FakeFallbackTransport(),
+        fallback_transport=None,
         http_transport=httpx.MockTransport(_native_handler),
     )
-    assert auto_router.fallback_aliases == frozenset({"alias-bedrock"})
-    resp_native = auto_router.completion(model="alias-native", messages=[{"role": "user", "content": "hi"}])
+    assert "alias-bedrock" in native_router.alias_errors
+    assert native_router.alias_errors["alias-bedrock"].error_code == "unsupported_provider_requires_gateway"
+
+    resp_native = native_router.completion(model="alias-native", messages=[{"role": "user", "content": "hi"}])
     assert resp_native.choices[0].message.content == "native-ok"
     assert len(native_hits) == 1
     assert fallback_hits == []
 
-    resp_fb = auto_router.completion(model="alias-bedrock", messages=[{"role": "user", "content": "hi"}])
-    assert resp_fb["choices"][0]["message"]["content"] == "fallback-ok"
-    assert fallback_hits == ["alias-bedrock"]
+    with pytest.raises(NativeConfigError) as exc_bedrock:
+        native_router.completion(model="alias-bedrock", messages=[{"role": "user", "content": "hi"}])
+    assert exc_bedrock.value.error_code == "unsupported_provider_requires_gateway"
 
     # R6: wire_model ("gpt-4o" / "openai/gpt-4o") does NOT match "alias-native"; populated router raises!
     with pytest.raises(NativeBadRequestError):
-        auto_router.completion(model="openai/gpt-4o", messages=[{"role": "user", "content": "hi"}])
+        native_router.completion(model="openai/gpt-4o", messages=[{"role": "user", "content": "hi"}])
     with pytest.raises(NativeBadRequestError):
-        auto_router.completion(model="nonexistent-alias", messages=[{"role": "user", "content": "hi"}])
-
-    # Strict native mode: fails closed on construction with NativeConfigError.
-    with pytest.raises(NativeConfigError):
-        NativeUnifiedRouter(
-            model_list=model_list,
-            fallback_transport=None,
-            http_transport=_fail_if_called_transport(),
-        )
+        native_router.completion(model="nonexistent-alias", messages=[{"role": "user", "content": "hi"}])
 
 
 def test_r9_provider_registry_is_mode_independent_and_excludes_org_prefixes(
@@ -596,15 +589,13 @@ def test_r9_provider_registry_is_mode_independent_and_excludes_org_prefixes(
     assert native_transport.get_model_providers() == CANONICAL_LITELLM_PROVIDERS
     assert native_transport.get_model_providers().isdisjoint(forbidden_org_prefixes)
 
-    monkeypatch.setenv("LLM_TRANSPORT_MODE", "native")
     reset_transport_cache()
     try:
-        providers = get_litellm_model_providers()
+        providers = get_recognized_llm_model_providers()
         assert providers.isdisjoint(forbidden_org_prefixes)
         assert normalize_llm_channel_model("Qwen/Qwen3-235B", "openai") == "openai/Qwen/Qwen3-235B"
         assert normalize_llm_channel_model("deepseek-ai/DeepSeek-V3", "openai") == "openai/deepseek-ai/DeepSeek-V3"
     finally:
-        monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
         reset_transport_cache()
 
 
@@ -782,24 +773,17 @@ def test_p0_3_strict_bool_store_env_expansion_and_invalid_rejection(
     assert isinstance(res_bad, Unsupported)
     assert res_bad.reason == "invalid_deployment_param"
 
-    # P1-5: Both strict native AND auto routers raise NativeConfigError (never NativeBadRequestError).
-    with pytest.raises(NativeConfigError):
-        NativeUnifiedRouter(
-            model_list=[bad_dep],
-            fallback_transport=None,
-            http_transport=_fail_if_called_transport(),
-        )
-
-    class _NeverUsedFallback:
-        def create_router(self, *_a: Any, **_kw: Any) -> Any:
-            raise AssertionError("invalid_deployment_param must fail fast with NativeConfigError, not fallback")
-
-    with pytest.raises(NativeConfigError):
-        NativeUnifiedRouter(
-            model_list=[bad_dep],
-            fallback_transport=_NeverUsedFallback(),
-            http_transport=_fail_if_called_transport(),
-        )
+    # P1-5: Invalid deployment bool fails closed with NativeConfigError (isolated per alias on pure native router).
+    isolated_router = NativeUnifiedRouter(
+        model_list=[bad_dep],
+        fallback_transport=None,
+        http_transport=_fail_if_called_transport(),
+    )
+    assert "openai/responses/gpt-5" in isolated_router.alias_errors
+    assert isolated_router.alias_errors["openai/responses/gpt-5"].error_code == "invalid_deployment_param"
+    with pytest.raises(NativeConfigError) as exc_bad_bool:
+        isolated_router.completion(model="openai/responses/gpt-5", messages=[{"role": "user", "content": "hi"}])
+    assert exc_bad_bool.value.error_code == "invalid_deployment_param"
 
 
 def test_p1_1_p1_2_p1_11_default_litellm_and_strict_screening_regressions(
@@ -883,7 +867,7 @@ def test_p1_1_p1_2_p1_11_default_litellm_and_strict_screening_regressions(
         ),
         encoding="utf-8",
     )
-    strict_transport = NativeUnifiedTransport(fallback_transport=None, http_transport=_fail_if_called_transport())
+    strict_transport = NativeUnifiedTransport(http_transport=_fail_if_called_transport())
     with use_transport(strict_transport):
         with pytest.raises(NativeConfigError):
             ranker._call_litellm_router(
@@ -932,7 +916,7 @@ def test_p1_12_vision_metadata_and_p2_gemini_alt_override_generic_env_base_and_p
 ) -> None:
     """P1-12: Vision preserves wire_protocol/custom_llm_provider/dsa_channel_protocol; P2: alt=json->sse & unified providers."""
     from types import SimpleNamespace
-    from src.llm.transport import LiteLLMTransport, use_transport
+    from src.llm.transport import use_transport
 
     # 1. Gemini ?alt=json overrides cleanly to alt=sse on stream=True
     gem_stream_url = resolve_gemini_endpoint_url(
@@ -950,8 +934,8 @@ def test_p1_12_vision_metadata_and_p2_gemini_alt_override_generic_env_base_and_p
     assert isinstance(novita_spec, DeploymentSpec)
     assert novita_spec.endpoint_url == "https://api.novita.ai/v3/openai/chat/completions"
 
-    # 3. Unified get_model_providers() across LiteLLMTransport and NativeUnifiedTransport
-    assert LiteLLMTransport().get_model_providers() == NativeUnifiedTransport().get_model_providers()
+    # 3. Unified get_model_providers() is a subset of static recognized providers
+    assert NativeUnifiedTransport().get_model_providers() <= get_recognized_llm_model_providers()
 
     # 4. Vision forwards wire_protocol, custom_llm_provider, dsa_channel_protocol
     captured: Dict[str, Any] = {}
@@ -1090,37 +1074,28 @@ def test_round3_f1_ark_channel_and_hard_config_errors_in_auto_mode(
     assert bare_resp_spec.provider == "openai"
     assert bare_resp_spec.endpoint_url == "https://api.openai.com/v1/responses"
 
-    class _FailIfFallbackCalled:
-        def create_router(self, *_a: Any, **_kw: Any) -> Any:
-            raise AssertionError("Hard config error must NEVER delegate to fallback transport in auto mode")
-
-        def completion(self, *_a: Any, **_kw: Any) -> Any:
-            raise AssertionError("Hard config error must NEVER delegate to fallback transport in auto mode")
-
-    fb = _FailIfFallbackCalled()
-
-    # 2. Populated alias group where entry 0 is delegatable (bedrock) and entry 1 has a hard config error (store="maybe")
-    # MUST scan ALL entries and raise NativeConfigError even in auto mode!
-    with pytest.raises(NativeConfigError) as exc_order:
-        NativeUnifiedRouter(
-            model_list=[
-                {"model_name": "mixed-alias", "litellm_params": {"model": "bedrock/anthropic.claude-3-5-sonnet"}},
-                {
-                    "model_name": "mixed-alias",
-                    "litellm_params": {
-                        "model": "openai/gpt-4o",
-                        "api_base": "https://relay.example/v1",
-                        "api_key": "sk-1",
-                        "store": "maybe",
-                    },
+    # 2. Populated alias group where entry 0 is gateway-required (bedrock) and entry 1 has a hard config error (store="maybe")
+    # MUST scan ALL entries so the hard config error is never masked, isolated per-alias without crashing sibling aliases!
+    mixed_router = NativeUnifiedRouter(
+        model_list=[
+            {"model_name": "mixed-alias", "litellm_params": {"model": "bedrock/anthropic.claude-3-5-sonnet"}},
+            {
+                "model_name": "mixed-alias",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_base": "https://relay.example/v1",
+                    "api_key": "sk-1",
+                    "store": "maybe",
                 },
-            ],
-            fallback_transport=fb,
-            http_transport=_fail_if_called_transport(),
-        )
+            },
+        ],
+        http_transport=_fail_if_called_transport(),
+    )
+    with pytest.raises(NativeConfigError) as exc_order:
+        mixed_router.completion(model="mixed-alias", messages=[{"role": "user", "content": "hi"}])
     assert exc_order.value.error_code == "invalid_deployment_param"
 
-    # 3. Every hard config error reason fails closed in auto mode across populated router, empty router, AND direct completion!
+    # 3. Every hard config error reason fails closed across populated router, empty router, AND direct completion!
     monkeypatch.delenv("UNSET_HARD_CFG_BASE_XYZ", raising=False)
     hard_cases = [
         ("invalid_deployment_param", "openai/gpt-4o", {"api_base": "https://relay.example/v1", "store": "not-a-bool"}),
@@ -1129,28 +1104,26 @@ def test_round3_f1_ark_channel_and_hard_config_errors_in_auto_mode(
         ("conflicting_api_base", "openai/gpt-4o", {"api_base": "https://a.example/v1", "base_url": "https://b.example/v1"}),
         ("endpoint_surface_mismatch", "anthropic/claude-sonnet-4-6", {"wire_protocol": "gemini"}),
     ]
-    empty_auto_router = NativeUnifiedRouter(
+    empty_router = NativeUnifiedRouter(
         model_list=[],
-        fallback_transport=fb,
         http_transport=_fail_if_called_transport(),
     )
-    direct_auto_transport = NativeUnifiedTransport(
-        fallback_transport=fb,
+    direct_transport = NativeUnifiedTransport(
         http_transport=_fail_if_called_transport(),
     )
     for expected_reason, model, params in hard_cases:
+        pop_router = NativeUnifiedRouter(
+            model_list=[{"model_name": model, "litellm_params": {"model": model, **params}}],
+            http_transport=_fail_if_called_transport(),
+        )
         with pytest.raises(NativeConfigError) as exc_pop:
-            NativeUnifiedRouter(
-                model_list=[{"model_name": model, "litellm_params": {"model": model, **params}}],
-                fallback_transport=fb,
-                http_transport=_fail_if_called_transport(),
-            )
+            pop_router.completion(model=model, messages=[{"role": "user", "content": "hi"}])
         assert exc_pop.value.error_code == expected_reason
 
         with pytest.raises(NativeConfigError) as exc_empty:
-            empty_auto_router.completion(model=model, messages=[{"role": "user", "content": "hi"}], **params)
+            empty_router.completion(model=model, messages=[{"role": "user", "content": "hi"}], **params)
         assert exc_empty.value.error_code == expected_reason
 
         with pytest.raises(NativeConfigError) as exc_direct:
-            direct_auto_transport.completion(model=model, messages=[{"role": "user", "content": "hi"}], **params)
+            direct_transport.completion(model=model, messages=[{"role": "user", "content": "hi"}], **params)
         assert exc_direct.value.error_code == expected_reason

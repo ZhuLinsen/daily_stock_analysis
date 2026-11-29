@@ -11,9 +11,6 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from api.v1.endpoints.analysis import get_task_run_flow
 from api.v1.endpoints.history import get_history_run_flow

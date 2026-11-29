@@ -435,12 +435,28 @@ def filter_non_hermes_deployments(model_list: Sequence[Dict[str, Any]]) -> List[
     return [deployment for deployment in (model_list or []) if not is_hermes_deployment(deployment)]
 
 
+class _HermesNoProxyClient:
+    """Lightweight native no-proxy HTTPX client duck-typed for ``extract_client_overrides``."""
+
+    _dsa_hermes_no_proxy = True
+
+    def __init__(self, *, api_key: str, base_url: str, http_client: Any) -> None:
+        self.api_key = api_key
+        self.base_url = base_url
+        self._client = http_client
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __repr__(self) -> str:
+        return f"_HermesNoProxyClient(base_url={self.base_url!r}, api_key='[REDACTED]')"
+
+
 @contextmanager
 def open_hermes_no_proxy_client(*, api_key: str, base_url: str, timeout: float) -> Iterator[Any]:
-    """Yield an OpenAI client with a no-proxy httpx transport and close it."""
+    """Yield a no-proxy native HTTPX Hermes client and close its underlying ``httpx.Client`` on exit."""
 
     import httpx
-    import openai
 
     canonical_base_url = canonicalize_hermes_base_url(base_url)
     http_client = httpx.Client(
@@ -448,7 +464,7 @@ def open_hermes_no_proxy_client(*, api_key: str, base_url: str, timeout: float) 
         follow_redirects=False,
         timeout=timeout,
     )
-    client = openai.OpenAI(
+    client = _HermesNoProxyClient(
         api_key=api_key,
         base_url=canonical_base_url,
         http_client=http_client,

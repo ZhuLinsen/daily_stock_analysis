@@ -7,7 +7,6 @@ from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-sys.modules.setdefault("litellm", MagicMock())
 
 from src.agent.agents.base_agent import BaseAgent
 from src.agent.executor import AgentExecutor

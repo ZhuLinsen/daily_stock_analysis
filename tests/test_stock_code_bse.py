@@ -14,8 +14,6 @@ from unittest.mock import MagicMock
 
 # Provide lightweight stubs so importing data_provider.base does not require
 # full LLM runtime dependencies in minimal CI.
-if "litellm" not in sys.modules:
-    sys.modules["litellm"] = MagicMock()
 if "json_repair" not in sys.modules:
     sys.modules["json_repair"] = MagicMock()
 

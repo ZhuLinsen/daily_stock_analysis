@@ -6,9 +6,6 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.litellm_route_resolution import resolve_agent_litellm_route

@@ -43,26 +43,31 @@ NATIVE_PROTOCOLS: frozenset[str] = frozenset(
     }
 )
 
-# Cloud-IAM / SDK-specific providers delegated to LiteLLM in ``auto`` mode and
-# rejected with NativeConfigError in strict ``native`` mode (R1 step 1).
-FALLBACK_ONLY_PROVIDERS: frozenset[str] = frozenset(
+# Providers whose direct cloud IAM or proprietary inference APIs are not built-in.
+# Users configure an OpenAI-compatible endpoint or relay (LLM_CHANNELS=custom) instead.
+GATEWAY_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
     {
-        "azure",
-        "azure_ai",
-        "azure_text",
         "bedrock",
         "bedrock_mantle",
-        "vertex_ai",
-        "vertex_ai_beta",
         "sagemaker",
         "sagemaker_chat",
         "sagemaker_nova",
-        "cohere",
-        "cohere_chat",
     }
 )
 
-# Canonical LiteLLM wire prefixes that speak native OpenAI-compatible wire protocol.
+# Deprecated alias retained during Phase 4 transition; only non-native providers remain.
+FALLBACK_ONLY_PROVIDERS: frozenset[str] = GATEWAY_REQUIRED_PROVIDERS | frozenset({"azure_text"})
+
+# Native Vertex AI provider prefixes (Gemini REST + Anthropic rawPredict + OpenAI-compat).
+NATIVE_VERTEX_WIRE_PROVIDERS: frozenset[str] = frozenset({"vertex_ai", "vertex_ai_beta"})
+
+# Native Azure OpenAI / Foundry provider prefixes (reusing OpenAI Chat/Responses wire codec).
+NATIVE_AZURE_WIRE_PROVIDERS: frozenset[str] = frozenset({"azure", "azure_ai"})
+
+# Native Cohere OpenAI-compatibility provider prefixes.
+NATIVE_COHERE_WIRE_PROVIDERS: frozenset[str] = frozenset({"cohere", "cohere_chat"})
+
+# Canonical wire prefixes that speak native OpenAI-compatible wire protocol.
 # NEVER includes org/vendor namespace prefixes such as qwen, glm, zhipu, ark,
 # siliconflow, google, or claude (R1, R4, R9).
 NATIVE_OPENAI_WIRE_PROVIDERS: frozenset[str] = frozenset(
@@ -72,6 +77,10 @@ NATIVE_OPENAI_WIRE_PROVIDERS: frozenset[str] = frozenset(
         "openai_like",
         "custom",
         "custom_openai",
+        "azure",
+        "azure_ai",
+        "cohere",
+        "cohere_chat",
         "deepseek",
         "moonshot",
         "dashscope",
@@ -99,9 +108,41 @@ NATIVE_OPENAI_WIRE_PROVIDERS: frozenset[str] = frozenset(
         "nebius",
         "hyperbolic",
         "featherless_ai",
+        "friendliai",
+        "huggingface",
+        "chutes",
         "xiaomi_mimo",
     }
 )
+
+_HF_INFERENCE_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "together",
+        "fireworks-ai",
+        "novita",
+        "nebius",
+        "sambanova",
+        "cerebras",
+        "deepinfra",
+        "featherless-ai",
+        "hyperbolic",
+        "hf-inference",
+        "groq",
+        "cohere",
+        "replicate",
+        "nscale",
+        "publicai",
+        "scaleway",
+        "ovhcloud",
+        "wavespeed",
+        "zai-org",
+        "black-forest-labs",
+        "fal-ai",
+    }
+)
+
+_VERTEX_LOCATION_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_VERTEX_PROJECT_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 
 NATIVE_ANTHROPIC_WIRE_PROVIDERS: frozenset[str] = frozenset({"anthropic"})
 NATIVE_GEMINI_WIRE_PROVIDERS: frozenset[str] = frozenset({"gemini"})
@@ -251,14 +292,19 @@ CANONICAL_LITELLM_PROVIDERS: frozenset[str] = frozenset(
 DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
 DEFAULT_ANTHROPIC_BASE = "https://api.anthropic.com"
 DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_COHERE_COMPAT_BASE = "https://api.cohere.ai/compatibility/v1"
+DEFAULT_AZURE_API_VERSION = "2024-10-21"
+DEFAULT_AZURE_AI_API_VERSION = "2024-05-01-preview"
 
-# Verified official default bases aligned with installed LiteLLM (R2).
+# Verified official default bases (R2).
 # Providers omitted here (e.g. custom, openai_compatible, vllm, hosted_vllm,
-# lm_studio) MUST provide an explicit api_base or env base and fail closed otherwise.
+# lm_studio, azure, azure_ai) MUST provide an explicit api_base or env base and fail closed otherwise.
 VERIFIED_DEFAULT_PROVIDER_BASES: Dict[str, str] = {
     "openai": DEFAULT_OPENAI_BASE,
     "anthropic": DEFAULT_ANTHROPIC_BASE,
     "gemini": DEFAULT_GEMINI_BASE,
+    "cohere": DEFAULT_COHERE_COMPAT_BASE,
+    "cohere_chat": DEFAULT_COHERE_COMPAT_BASE,
     "deepseek": "https://api.deepseek.com/v1",
     "moonshot": "https://api.moonshot.ai/v1",
     "dashscope": "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -277,6 +323,15 @@ VERIFIED_DEFAULT_PROVIDER_BASES: Dict[str, str] = {
     "perplexity": "https://api.perplexity.ai",
     "cerebras": "https://api.cerebras.ai/v1",
     "deepinfra": "https://api.deepinfra.com/v1/openai",
+    "huggingface": "https://router.huggingface.co/v1",
+    "sambanova": "https://api.sambanova.ai/v1",
+    "novita": "https://api.novita.ai/v3/openai",
+    "nebius": "https://api.studio.nebius.com/v1",
+    "nvidia_nim": "https://integrate.api.nvidia.com/v1",
+    "hyperbolic": "https://api.hyperbolic.xyz/v1",
+    "featherless_ai": "https://api.featherless.ai/v1",
+    "friendliai": "https://api.friendli.ai/serverless/v1",
+    "chutes": "https://llm.chutes.ai/v1",
 }
 
 # Standard provider env base URL lookup order (R2).
@@ -284,6 +339,10 @@ PROVIDER_ENV_BASES: Dict[str, Tuple[str, ...]] = {
     "openai": ("OPENAI_API_BASE", "OPENAI_BASE_URL"),
     "anthropic": ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE"),
     "gemini": ("GEMINI_API_BASE", "GOOGLE_API_BASE"),
+    "azure": ("AZURE_API_BASE", "AZURE_OPENAI_ENDPOINT"),
+    "azure_ai": ("AZURE_AI_API_BASE", "AZURE_API_BASE"),
+    "cohere": ("COHERE_API_BASE",),
+    "cohere_chat": ("COHERE_API_BASE",),
     "ollama": ("OLLAMA_API_BASE",),
     "ollama_chat": ("OLLAMA_API_BASE",),
     "openrouter": ("OPENROUTER_API_BASE",),
@@ -302,13 +361,27 @@ PROVIDER_ENV_BASES: Dict[str, Tuple[str, ...]] = {
     "perplexity": ("PERPLEXITYAI_API_BASE",),
     "cerebras": ("CEREBRAS_API_BASE",),
     "deepinfra": ("DEEPINFRA_API_BASE",),
+    "huggingface": ("HUGGINGFACE_API_BASE", "HF_API_BASE"),
+    "sambanova": ("SAMBANOVA_API_BASE",),
+    "novita": ("NOVITA_API_BASE",),
+    "nebius": ("NEBIUS_API_BASE",),
+    "nvidia_nim": ("NVIDIA_NIM_API_BASE",),
+    "hyperbolic": ("HYPERBOLIC_API_BASE",),
+    "featherless_ai": ("FEATHERLESS_AI_API_BASE",),
+    "friendliai": ("FRIENDLI_API_BASE",),
+    "chutes": ("CHUTES_API_BASE",),
+    "github": ("GITHUB_API_BASE",),
 }
 
-# Standard LiteLLM-named provider env API key lookup order (R3).
+# Standard provider env API key lookup order (R3).
 PROVIDER_ENV_KEYS: Dict[str, Tuple[str, ...]] = {
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "azure": ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY"),
+    "azure_ai": ("AZURE_AI_API_KEY", "AZURE_API_KEY"),
+    "cohere": ("COHERE_API_KEY", "CO_API_KEY"),
+    "cohere_chat": ("COHERE_API_KEY", "CO_API_KEY"),
     "deepseek": ("DEEPSEEK_API_KEY",),
     "moonshot": ("MOONSHOT_API_KEY",),
     "dashscope": ("DASHSCOPE_API_KEY",),
@@ -325,6 +398,16 @@ PROVIDER_ENV_KEYS: Dict[str, Tuple[str, ...]] = {
     "perplexity": ("PERPLEXITYAI_API_KEY", "PERPLEXITY_API_KEY"),
     "cerebras": ("CEREBRAS_API_KEY",),
     "deepinfra": ("DEEPINFRA_API_KEY",),
+    "huggingface": ("HF_TOKEN", "HUGGINGFACE_API_KEY"),
+    "sambanova": ("SAMBANOVA_API_KEY",),
+    "novita": ("NOVITA_API_KEY",),
+    "nebius": ("NEBIUS_API_KEY",),
+    "nvidia_nim": ("NVIDIA_NIM_API_KEY",),
+    "hyperbolic": ("HYPERBOLIC_API_KEY",),
+    "featherless_ai": ("FEATHERLESS_AI_API_KEY",),
+    "friendliai": ("FRIENDLI_TOKEN", "FRIENDLIAI_API_KEY"),
+    "chutes": ("CHUTES_API_KEY",),
+    "github": ("GITHUB_API_KEY", "GITHUB_TOKEN"),
     "ollama": (),
     "ollama_chat": (),
 }
@@ -397,6 +480,25 @@ _KNOWN_DEPLOYMENT_OR_CALL_KEYS: frozenset[str] = frozenset(
         "tags",
         "stream_timeout",
         "api_version",
+        "azure_ad_token",
+        "vertex_project",
+        "vertex_location",
+        "vertex_credentials",
+    }
+)
+
+_COHERE_UNSUPPORTED_REQUEST_DEFAULT_KEYS: frozenset[str] = frozenset(
+    {
+        "parallel_tool_calls",
+        "n",
+        "store",
+        "stream_options",
+        "logit_bias",
+        "logprobs",
+        "top_logprobs",
+        "service_tier",
+        "prompt_cache_key",
+        "prompt_cache_retention",
     }
 )
 
@@ -481,7 +583,7 @@ _PROTOCOL_SUPPORTED_REQUEST_DEFAULT_KEYS: Dict[str, frozenset[str]] = {
 }
 
 _LOCALHOST_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
-_GEMINI_VERSION_SEGMENT_RE = re.compile(r"/(?:v1|v1beta|v1alpha)(?:/|$)", re.IGNORECASE)
+_GEMINI_VERSION_SEGMENT_RE = re.compile(r"/(?:v1|v1beta1|v1beta|v1alpha)(?:/|$)", re.IGNORECASE)
 
 
 # ============================================================
@@ -644,6 +746,162 @@ def resolve_openai_endpoint_url(
     return urlunsplit((split.scheme, split.netloc, path, split.query, split.fragment))
 
 
+def _is_official_vertex_origin(url: str) -> bool:
+    """Return True only for official HTTPS Google Vertex AI ``aiplatform.googleapis.com`` origins."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        split = urlsplit(raw)
+        port = split.port
+    except ValueError:
+        return False
+    if split.scheme.lower() != "https":
+        return False
+    if port is not None and port != 443:
+        return False
+    host = (split.hostname or "").strip().lower()
+    if host == "aiplatform.googleapis.com":
+        return True
+    suffix = "-aiplatform.googleapis.com"
+    if host.endswith(suffix):
+        region = host[: -len(suffix)]
+        return bool(region) and bool(_VERTEX_LOCATION_RE.fullmatch(region)) and not region.startswith("-") and not region.endswith("-")
+    return False
+
+
+def _is_official_azure_origin(url: str) -> bool:
+    """Return True for official HTTPS Azure OpenAI / Azure AI Foundry hosts."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        split = urlsplit(raw)
+        port = split.port
+    except ValueError:
+        return False
+    if split.scheme.lower() != "https":
+        return False
+    if port is not None and port != 443:
+        return False
+    host = (split.hostname or "").strip().lower()
+    official_suffixes = (
+        ".openai.azure.com",
+        ".services.ai.azure.com",
+        ".cognitiveservices.azure.com",
+        ".inference.ai.azure.com",
+        ".models.ai.azure.com",
+    )
+    return any(host.endswith(suf) and len(host) > len(suf) for suf in official_suffixes)
+
+
+def _validate_http_endpoint_url(url: str) -> Optional[str]:
+    """Return an error message if ``url`` is not a valid HTTP(S) URL with a valid host/port."""
+    raw = str(url or "").strip()
+    if not raw:
+        return "Endpoint URL is empty"
+    try:
+        split = urlsplit(raw)
+        _ = split.port
+    except ValueError as exc:
+        return f"Malformed endpoint URL: {exc}"
+    if split.scheme.lower() not in {"http", "https"} or not (split.hostname or "").strip():
+        return f"Endpoint URL must be a valid http(s) URL: {raw!r}"
+    return None
+
+
+def resolve_azure_endpoint_url(
+    api_base: str,
+    wire_model: str,
+    protocol: str,
+    *,
+    provider: str = "azure",
+    api_version: Optional[str] = None,
+    explicit_api_version: Optional[str] = None,
+) -> str:
+    """Resolve Azure OpenAI (classic + v1) and Azure AI Foundry Chat/Responses URLs.
+
+    Preserves existing query parameters, rejects conflicting ``api-version`` query
+    vs deployment param values, avoids double-appending ``/openai/deployments/``,
+    and routes Responses requests from resource-root bases to ``/openai/v1/responses``
+    (keeping ``/openai/v1`` free of legacy dated versions unless explicitly supplied).
+    """
+    raw = str(api_base or "").strip()
+    if not raw:
+        raise ValueError("Missing api_base for Azure endpoint resolution")
+
+    split = urlsplit(raw)
+    path = split.path.rstrip("/")
+    lower_path = path.lower()
+    target_suffix = "/responses" if protocol == "openai_responses" else "/chat/completions"
+
+    if protocol == "openai_responses" and lower_path.endswith("/chat/completions"):
+        raise ValueError(
+            "Explicit /chat/completions endpoint cannot be rewritten to OpenAI Responses surface"
+        )
+    if protocol == "openai_chat" and lower_path.endswith("/responses"):
+        raise ValueError(
+            "Explicit /responses endpoint cannot be rewritten to OpenAI Chat Completions surface"
+        )
+
+    query_pairs = parse_qsl(split.query, keep_blank_values=True)
+    existing_api_versions = [v for k, v in query_pairs if k.lower() == "api-version" and v.strip()]
+    clean_explicit_ver = str(explicit_api_version or "").strip()
+    if clean_explicit_ver and existing_api_versions and existing_api_versions[0].strip() != clean_explicit_ver:
+        raise ValueError(
+            f"Conflicting Azure api-version: URL query has '{existing_api_versions[0]}' "
+            f"but deployment api_version is '{clean_explicit_ver}'"
+        )
+
+    is_v1_path = "/openai/v1" in lower_path
+    is_full_endpoint = lower_path.endswith("/chat/completions") or lower_path.endswith("/responses")
+    has_deployments_segment = "/openai/deployments/" in lower_path
+
+    uses_v1_surface = is_v1_path
+    if is_full_endpoint:
+        normalized_path = path
+    elif is_v1_path:
+        normalized_path = f"{path}{target_suffix}"
+    elif protocol == "openai_responses":
+        # Azure OpenAI / Foundry Responses REST contract uses /openai/v1/responses
+        # with the deployment name in JSON body "model" (never /openai/deployments/<dep>/responses).
+        if has_deployments_segment:
+            dep_idx = lower_path.find("/openai/deployments/")
+            root_path = path[:dep_idx]
+        elif lower_path.endswith("/openai"):
+            root_path = path[:-7]
+        elif lower_path.endswith("/models"):
+            root_path = path[:-7]
+        else:
+            root_path = path
+        normalized_path = f"{root_path}/openai/v1/responses"
+        uses_v1_surface = True
+    elif has_deployments_segment:
+        normalized_path = f"{path}{target_suffix}"
+    elif provider == "azure_ai":
+        if lower_path.endswith("/models"):
+            normalized_path = f"{path}{target_suffix}"
+        else:
+            normalized_path = f"{path}/models{target_suffix}"
+    else:
+        base_path = path[:-7] if lower_path.endswith("/openai") else path
+        deployment_name = str(wire_model or "").strip().lstrip("/")
+        if not deployment_name:
+            raise ValueError("Azure OpenAI deployment name is empty")
+        normalized_path = f"{base_path}/openai/deployments/{deployment_name}{target_suffix}"
+
+    effective_version = clean_explicit_ver
+    if not effective_version and not existing_api_versions and not uses_v1_surface:
+        default_ver = DEFAULT_AZURE_AI_API_VERSION if provider == "azure_ai" else DEFAULT_AZURE_API_VERSION
+        effective_version = str(api_version or "").strip() or default_ver
+
+    if effective_version and not existing_api_versions:
+        query_pairs.append(("api-version", effective_version))
+
+    merged_query = urlencode(query_pairs)
+    return urlunsplit((split.scheme, split.netloc, normalized_path, merged_query, split.fragment))
+
+
 def resolve_anthropic_endpoint_url(api_base: str) -> str:
     """Normalize Anthropic ``/v1/messages`` URL via ``urlsplit``/``urlunsplit``."""
     raw = str(api_base or "").strip()
@@ -654,7 +912,12 @@ def resolve_anthropic_endpoint_url(api_base: str) -> str:
     path = split.path.rstrip("/")
     lower_path = path.lower()
 
-    if lower_path.endswith("/v1/messages") or lower_path.endswith("/messages"):
+    if (
+        lower_path.endswith("/v1/messages")
+        or lower_path.endswith("/messages")
+        or lower_path.endswith(":rawpredict")
+        or lower_path.endswith(":streamrawpredict")
+    ):
         normalized_path = path
     elif lower_path.endswith("/v1"):
         normalized_path = f"{path}/messages"
@@ -662,6 +925,31 @@ def resolve_anthropic_endpoint_url(api_base: str) -> str:
         normalized_path = f"{path}/v1/messages"
 
     return urlunsplit((split.scheme, split.netloc, normalized_path, split.query, split.fragment))
+
+
+def resolve_vertex_claude_endpoint_url(
+    endpoint_url: str,
+    *,
+    wire_model: str = "",
+    stream: bool = False,
+) -> str:
+    """Resolve a Vertex AI Anthropic endpoint between ``:rawPredict`` and ``:streamRawPredict``."""
+    raw = str(endpoint_url or "").strip()
+    if not raw:
+        raise ValueError("Missing endpoint URL for Vertex Claude resolution")
+    split = urlsplit(raw)
+    path = split.path.rstrip("/")
+    lower_path = path.lower()
+    target = ":streamRawPredict" if stream else ":rawPredict"
+    for suffix in (":streamrawpredict", ":rawpredict"):
+        if lower_path.endswith(suffix):
+            path = path[: -len(suffix)] + target
+            return urlunsplit((split.scheme, split.netloc, path, split.query, split.fragment))
+    if "/models/" not in lower_path:
+        clean_model = str(wire_model or "").strip().lstrip("/")
+        if clean_model:
+            return urlunsplit((split.scheme, split.netloc, f"{path}/models/{clean_model}{target}", split.query, split.fragment))
+    return urlunsplit((split.scheme, split.netloc, f"{path}{target}", split.query, split.fragment))
 
 
 def resolve_gemini_endpoint_url(
@@ -804,6 +1092,113 @@ def _resolve_provider_env_base(provider: str) -> str:
     return ""
 
 
+def _resolve_azure_env_credentials(
+    effective_provider: str,
+    target_origin: Optional[Tuple[str, str, int]],
+) -> Tuple[str, bool]:
+    """Resolve Azure env API key or Entra Bearer token strictly pinned to ``target_origin``.
+
+    When both ``AZURE_API_BASE`` / ``AZURE_OPENAI_ENDPOINT`` (Resource A) and
+    ``AZURE_AI_API_BASE`` (Resource B) point to distinct origins, Resource A's
+    ``AZURE_API_KEY`` / ``AZURE_OPENAI_API_KEY`` / ``AZURE_AD_TOKEN`` are NEVER
+    reused on Resource B (and vice versa).
+    """
+    if target_origin is None:
+        return "", False
+
+    azure_api_base = os.getenv("AZURE_API_BASE", "").strip()
+    azure_oai_base = os.getenv("AZURE_OPENAI_ENDPOINT", "").strip()
+    azure_ai_base = os.getenv("AZURE_AI_API_BASE", "").strip()
+
+    api_orig = url_origin(azure_api_base) if azure_api_base else None
+    oai_orig = url_origin(azure_oai_base) if azure_oai_base else None
+    ai_orig = url_origin(azure_ai_base) if azure_ai_base else None
+    std_orig = api_orig or oai_orig
+
+    if effective_provider == "azure_ai":
+        if ai_orig is not None:
+            if target_origin == ai_orig:
+                # Resource B explicitly configured via AZURE_AI_API_BASE.
+                key = os.getenv("AZURE_AI_API_KEY", "").strip()
+                if key:
+                    return key, False
+                ad_ai = os.getenv("AZURE_AI_AD_TOKEN", "").strip()
+                if ad_ai:
+                    return ad_ai, True
+                # Only fall back to AZURE_API_KEY / AZURE_AD_TOKEN when no distinct
+                # standard Azure resource origin is configured.
+                if std_orig is None or std_orig == ai_orig:
+                    fallback_key = os.getenv("AZURE_API_KEY", "").strip()
+                    if fallback_key:
+                        return fallback_key, False
+                    fallback_ad = os.getenv("AZURE_AD_TOKEN", "").strip()
+                    if fallback_ad:
+                        return fallback_ad, True
+                return "", False
+            # Explicit api_base pointed at Resource A while AZURE_AI_API_BASE is Resource B.
+            if std_orig is not None and target_origin == std_orig:
+                key = (
+                    os.getenv("AZURE_API_KEY", "").strip()
+                    if (api_orig is None or target_origin == api_orig)
+                    else ""
+                ) or (
+                    os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+                    if (oai_orig is None or target_origin == oai_orig)
+                    else ""
+                )
+                if key:
+                    return key, False
+                ad_std = os.getenv("AZURE_AD_TOKEN", "").strip()
+                if ad_std:
+                    return ad_std, True
+            return "", False
+
+        # AZURE_AI_API_BASE is unset: azure_ai inherits standard Azure resource origin.
+        if std_orig is not None and target_origin == std_orig:
+            key = (
+                os.getenv("AZURE_AI_API_KEY", "").strip()
+                or (
+                    os.getenv("AZURE_API_KEY", "").strip()
+                    if (api_orig is None or target_origin == api_orig)
+                    else ""
+                )
+                or (
+                    os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+                    if (oai_orig is None or target_origin == oai_orig)
+                    else ""
+                )
+            )
+            if key:
+                return key, False
+            ad_tok = os.getenv("AZURE_AI_AD_TOKEN", "").strip() or os.getenv("AZURE_AD_TOKEN", "").strip()
+            if ad_tok:
+                return ad_tok, True
+        return "", False
+
+    # effective_provider == "azure"
+    if api_orig is not None and target_origin == api_orig:
+        key = os.getenv("AZURE_API_KEY", "").strip()
+        if not key and (oai_orig is None or oai_orig == api_orig):
+            key = os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+        if key:
+            return key, False
+        ad_tok = os.getenv("AZURE_AD_TOKEN", "").strip()
+        if ad_tok:
+            return ad_tok, True
+        return "", False
+    if oai_orig is not None and target_origin == oai_orig:
+        key = os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+        if not key and (api_orig is None or api_orig == oai_orig):
+            key = os.getenv("AZURE_API_KEY", "").strip()
+        if key:
+            return key, False
+        ad_tok = os.getenv("AZURE_AD_TOKEN", "").strip()
+        if ad_tok and (api_orig is None or api_orig == oai_orig):
+            return ad_tok, True
+        return "", False
+    return "", False
+
+
 def _resolve_provider_env_key(provider: str) -> str:
     for env_key in PROVIDER_ENV_KEYS.get(provider, ()):
         val = os.getenv(env_key, "").strip()
@@ -839,6 +1234,15 @@ def _resolve_wire_model(
     remainder_clean = remainder.strip()
     if not remainder_clean:
         return model
+
+    # Hugging Face Inference Providers legacy LiteLLM format:
+    # huggingface/<provider>/<org>/<model> -> <org>/<model>:<provider> on router.huggingface.co/v1.
+    if prefix_l == "huggingface":
+        if not has_custom_api_base and "/" in remainder_clean:
+            first_seg, rest = remainder_clean.split("/", 1)
+            if first_seg.strip().lower() in _HF_INFERENCE_PROVIDERS and "/" in rest and ":" not in rest:
+                return f"{rest.strip()}:{first_seg.strip().lower()}"
+        return remainder_clean
 
     # OpenRouter special case matching LiteLLM: keep ``openrouter/auto`` intact,
     # strip only the single leading ``openrouter/`` for ``openrouter/anthropic/...``.
@@ -1049,20 +1453,514 @@ def resolve_deployment(
 
     model_prefix = raw_model.split("/", 1)[0].strip().lower() if "/" in raw_model else ""
     all_native_wire_providers = (
-        NATIVE_OPENAI_WIRE_PROVIDERS | NATIVE_ANTHROPIC_WIRE_PROVIDERS | NATIVE_GEMINI_WIRE_PROVIDERS
+        NATIVE_OPENAI_WIRE_PROVIDERS
+        | NATIVE_ANTHROPIC_WIRE_PROVIDERS
+        | NATIVE_GEMINI_WIRE_PROVIDERS
+        | NATIVE_VERTEX_WIRE_PROVIDERS
     )
 
     # ------------------------------------------------------------
-    # R1 Step 1: Cloud-IAM fallback providers FIRST (before wire_protocol!)
+    # R1 Step 1: Non-built-in cloud IAM / legacy text providers fail fast
+    # with actionable gateway remediation (before wire_protocol!)
     # ------------------------------------------------------------
     for candidate_prov in (eff_custom_provider, eff_channel_protocol, model_prefix):
-        if candidate_prov and candidate_prov in FALLBACK_ONLY_PROVIDERS:
+        if not candidate_prov:
+            continue
+        if candidate_prov == "azure_text":
             return Unsupported(
-                reason="fallback_only_provider",
-                provider=candidate_prov,
-                detail=f"Provider '{candidate_prov}' requires LiteLLM/cloud-IAM fallback",
+                reason="unsupported_text_completions",
+                provider="azure_text",
+                detail=(
+                    "Provider 'azure_text' targets legacy text completions, which is not supported. "
+                    "Use 'azure/<deployment>' for Azure OpenAI Chat Completions."
+                ),
                 model=raw_model,
             )
+        if candidate_prov in GATEWAY_REQUIRED_PROVIDERS:
+            if candidate_prov.startswith("sagemaker"):
+                detail = (
+                    f"Direct AWS IAM '{candidate_prov}' is not built-in. Configure an OpenAI-compatible "
+                    "endpoint or relay via LLM_CHANNELS=custom (LLM_CUSTOM_BASE_URL, "
+                    "LLM_CUSTOM_API_KEY, LLM_CUSTOM_MODELS)."
+                )
+            else:
+                detail = (
+                    f"Direct AWS IAM '{candidate_prov}' is not built-in. Configure an OpenAI-compatible "
+                    "endpoint or relay via LLM_CHANNELS=custom (LLM_CUSTOM_BASE_URL, "
+                    "LLM_CUSTOM_API_KEY, LLM_CUSTOM_MODELS)."
+                )
+            return Unsupported(
+                reason="unsupported_provider_requires_gateway",
+                provider=candidate_prov,
+                detail=detail,
+                model=raw_model,
+            )
+
+    # ------------------------------------------------------------
+    # R1 Step 1b: Native Vertex AI (Gemini REST, Claude rawPredict, OpenAI-compat)
+    # ------------------------------------------------------------
+    vertex_provider = ""
+    for candidate_prov in (eff_custom_provider, eff_channel_protocol, model_prefix):
+        if candidate_prov in NATIVE_VERTEX_WIRE_PROVIDERS:
+            vertex_provider = candidate_prov
+            break
+
+    vertex_mode = ""
+    auth_mode = ""
+    resolved_vertex_credentials: Any = None
+    if vertex_provider:
+        if "/" in raw_model and model_prefix in NATIVE_VERTEX_WIRE_PROVIDERS:
+            inner_vertex_model = raw_model.split("/", 1)[1].strip()
+        else:
+            inner_vertex_model = raw_model
+        if not inner_vertex_model:
+            return Unsupported(
+                reason="unsupported_vertex_model",
+                provider=vertex_provider,
+                detail="Vertex AI deployment model name is empty",
+                model=raw_model,
+            )
+
+        if explicit_api_base:
+            url_err = _validate_http_endpoint_url(explicit_api_base)
+            if url_err:
+                return Unsupported(
+                    reason="invalid_deployment_param",
+                    provider=vertex_provider,
+                    detail=url_err,
+                    model=raw_model,
+                )
+
+        explicit_vertex_project_param = str(_resolve_val(raw_params.get("vertex_project")) or "").strip()
+        env_vertex_project = "" if disable_env_expansion else os.getenv("VERTEXAI_PROJECT", "").strip()
+        ambient_gcp_project = (
+            ""
+            if disable_env_expansion
+            else (os.getenv("GOOGLE_CLOUD_PROJECT", "").strip() or os.getenv("GCLOUD_PROJECT", "").strip())
+        )
+        vertex_project = explicit_vertex_project_param or env_vertex_project or ambient_gcp_project
+        if vertex_project and (vertex_project in {".", ".."} or not _VERTEX_PROJECT_RE.fullmatch(vertex_project)):
+            return Unsupported(
+                reason="invalid_deployment_param",
+                provider=vertex_provider,
+                detail=f"Invalid Vertex AI project identifier: {vertex_project!r}",
+                model=raw_model,
+            )
+
+        vertex_location = str(
+            _resolve_val(raw_params.get("vertex_location"))
+            or ("" if disable_env_expansion else os.getenv("VERTEXAI_LOCATION", ""))
+            or ("" if disable_env_expansion else os.getenv("GOOGLE_CLOUD_LOCATION", ""))
+            or "us-central1"
+        ).strip()
+        if not vertex_location or not _VERTEX_LOCATION_RE.fullmatch(vertex_location) or vertex_location.startswith("-") or vertex_location.endswith("-"):
+            return Unsupported(
+                reason="invalid_deployment_param",
+                provider=vertex_provider,
+                detail=f"Invalid Vertex AI location: {vertex_location!r}",
+                model=raw_model,
+            )
+
+        raw_vcred = raw_params.get("vertex_credentials")
+        resolved_vertex_credentials = (
+            _resolve_val(raw_vcred) if isinstance(raw_vcred, str) else raw_vcred
+        )
+        vertex_version = "v1beta1" if vertex_provider == "vertex_ai_beta" else "v1"
+        vertex_host = (
+            "aiplatform.googleapis.com"
+            if vertex_location.lower() == "global"
+            else f"{vertex_location}-aiplatform.googleapis.com"
+        )
+
+        # Resolve headers up front so origin-binding and explicit auth checks see deployment headers.
+        resolved_headers: Dict[str, str] = {}
+        for hdr_key in ("extra_headers", "headers", "default_headers"):
+            raw_hdrs = raw_params.get(hdr_key)
+            if isinstance(raw_hdrs, Mapping):
+                if disable_env_expansion:
+                    literal_hdrs = {
+                        str(hk).strip(): str(hv)
+                        for hk, hv in raw_hdrs.items()
+                        if str(hk).strip() and hv is not None
+                    }
+                    merge_header_overrides(resolved_headers, {hdr_key: literal_hdrs})
+                else:
+                    merge_header_overrides(resolved_headers, {hdr_key: resolve_headers_env(raw_hdrs)})
+
+        is_official_vertex_base = (not explicit_api_base) or _is_official_vertex_origin(explicit_api_base)
+        explicit_url_query_keys: set[str] = set()
+        if explicit_api_base:
+            try:
+                explicit_url_query_keys = {
+                    k.lower()
+                    for k, v in parse_qsl(urlsplit(explicit_api_base).query, keep_blank_values=True)
+                    if str(v).strip()
+                }
+            except ValueError as exc:
+                return Unsupported(
+                    reason="invalid_deployment_param",
+                    provider=vertex_provider,
+                    detail=f"Malformed Vertex AI api_base URL: {exc}",
+                    model=raw_model,
+                )
+        has_url_query_key = "key" in explicit_url_query_keys
+        has_explicit_auth_header = (
+            has_header_case_insensitive(resolved_headers, "authorization")
+            or has_header_case_insensitive(resolved_headers, "x-goog-api-key")
+            or has_header_case_insensitive(resolved_headers, "x-api-key")
+        )
+
+        inner_lower = inner_vertex_model.lower()
+        is_vertex_claude = inner_lower.startswith("anthropic/") or inner_lower.startswith("claude")
+        is_vertex_gemini = inner_lower.startswith("google/") or inner_lower.startswith("gemini")
+        explicit_base_lower = explicit_api_base.lower() if explicit_api_base else ""
+        is_vertex_openai_compat = (
+            "/endpoints/openapi" in explicit_base_lower
+            or explicit_base_lower.rstrip("/").endswith("/chat/completions")
+        )
+
+        raw_api_key_present = "api_key" in raw_params and raw_params.get("api_key") is not None
+        raw_api_key_unresolved = (
+            None if disable_env_expansion else find_unresolved_env_var(raw_params.get("api_key"))
+        )
+        resolved_explicit_key = (
+            ""
+            if raw_api_key_unresolved is not None
+            else str(_resolve_val(raw_params.get("api_key")) or "").strip()
+        )
+        explicit_empty_key = raw_api_key_present and not resolved_explicit_key
+
+        if is_vertex_claude:
+            vertex_mode = "anthropic"
+            protocol = "anthropic"
+            wire_model = (
+                inner_vertex_model.split("/", 1)[1].strip()
+                if inner_lower.startswith("anthropic/")
+                else inner_vertex_model
+            )
+            if not explicit_api_base and not vertex_project:
+                return Unsupported(
+                    reason="missing_vertex_project",
+                    provider=vertex_provider,
+                    detail=(
+                        "Claude on Vertex AI requires vertex_project (or VERTEXAI_PROJECT / "
+                        "GOOGLE_CLOUD_PROJECT) and Google Cloud ADC credentials (Vertex Express "
+                        "API keys are not supported for Claude)."
+                    ),
+                    model=raw_model,
+                )
+            if explicit_api_base:
+                resolved_base = explicit_api_base
+                try:
+                    endpoint_url = resolve_vertex_claude_endpoint_url(
+                        explicit_api_base,
+                        wire_model=wire_model,
+                        stream=False,
+                    )
+                except ValueError as exc:
+                    return Unsupported(
+                        reason="invalid_deployment_param",
+                        provider=vertex_provider,
+                        detail=str(exc),
+                        model=raw_model,
+                    )
+                if not is_official_vertex_base:
+                    # P0-1: Never send GCP ADC tokens to non-Google custom origins.
+                    if resolved_explicit_key or has_explicit_auth_header:
+                        effective_api_key = resolved_explicit_key
+                        auth_mode = "bearer" if resolved_explicit_key else "custom_header"
+                        allow_keyless = has_explicit_auth_header
+                    else:
+                        return Unsupported(
+                            reason="untrusted_vertex_origin",
+                            provider=vertex_provider,
+                            detail=(
+                                "Vertex AI ADC credentials cannot be sent to a non-Google custom api_base; "
+                                "supply explicit relay credentials (api_key or Authorization header) or use "
+                                "an official *.aiplatform.googleapis.com endpoint."
+                            ),
+                            model=raw_model,
+                        )
+                else:
+                    effective_api_key = ""
+                    auth_mode = "vertex_adc"
+                    allow_keyless = True
+            else:
+                resolved_base = (
+                    f"https://{vertex_host}/{vertex_version}/projects/{vertex_project}"
+                    f"/locations/{vertex_location}/publishers/anthropic"
+                )
+                endpoint_url = f"{resolved_base}/models/{wire_model}:rawPredict"
+                effective_api_key = ""
+                auth_mode = "vertex_adc"
+                allow_keyless = True
+        elif is_vertex_openai_compat:
+            vertex_mode = "openai"
+            protocol = "openai_chat"
+            wire_model = inner_vertex_model
+            resolved_base = explicit_api_base
+            try:
+                endpoint_url = resolve_openai_endpoint_url(resolved_base, protocol, provider=vertex_provider)
+            except ValueError as exc:
+                return Unsupported(
+                    reason="endpoint_surface_mismatch",
+                    provider=vertex_provider,
+                    detail=str(exc),
+                    model=raw_model,
+                )
+            if resolved_explicit_key:
+                effective_api_key = resolved_explicit_key
+                auth_mode = "bearer"
+                allow_keyless = False
+            elif has_explicit_auth_header:
+                effective_api_key = ""
+                auth_mode = "custom_header"
+                allow_keyless = True
+            elif is_official_vertex_base:
+                effective_api_key = ""
+                auth_mode = "vertex_adc"
+                allow_keyless = True
+            else:
+                return Unsupported(
+                    reason="untrusted_vertex_origin",
+                    provider=vertex_provider,
+                    detail=(
+                        "Vertex AI ADC credentials cannot be sent to a non-Google custom api_base; "
+                        "supply an explicit api_key or Authorization header."
+                    ),
+                    model=raw_model,
+                )
+        elif is_vertex_gemini:
+            vertex_mode = "gemini"
+            protocol = "gemini"
+            wire_model = (
+                inner_vertex_model.split("/", 1)[1].strip()
+                if inner_lower.startswith("google/")
+                else inner_vertex_model
+            )
+            env_vertex_express_key = (
+                ""
+                if (disable_env_expansion or explicit_empty_key or raw_api_key_unresolved is not None or not is_official_vertex_base)
+                else os.getenv("VERTEXAI_API_KEY", "").strip()
+            )
+            has_explicit_adc_hint = bool(
+                explicit_vertex_project_param
+                or env_vertex_project
+                or resolved_vertex_credentials
+                or (not disable_env_expansion and os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip())
+            )
+
+            try:
+                if not is_official_vertex_base:
+                    # P0-1: Custom non-Google relay must use explicit deployment credentials,
+                    # NEVER ambient VERTEXAI_API_KEY or GCP ADC.
+                    if resolved_explicit_key or has_url_query_key or has_explicit_auth_header:
+                        resolved_base = explicit_api_base
+                        endpoint_url = resolve_gemini_endpoint_url(resolved_base, wire_model, stream=False)
+                        effective_api_key = resolved_explicit_key
+                        auth_mode = "vertex_express"
+                        allow_keyless = has_url_query_key or has_explicit_auth_header
+                    else:
+                        return Unsupported(
+                            reason="untrusted_vertex_origin",
+                            provider=vertex_provider,
+                            detail=(
+                                "Vertex AI ambient credentials (ADC / VERTEXAI_API_KEY) cannot be sent "
+                                "to a non-Google custom api_base; supply an explicit api_key, ?key= query "
+                                "credential, or auth header for your custom relay."
+                            ),
+                            model=raw_model,
+                        )
+                elif has_url_query_key or (
+                    resolved_explicit_key
+                    and not explicit_vertex_project_param
+                    and not resolved_vertex_credentials
+                ):
+                    # P1-1: Explicit Express credentials (api_key or official ?key= URL) win over
+                    # ambient GOOGLE_CLOUD_PROJECT / GCLOUD_PROJECT hints.
+                    resolved_base = explicit_api_base or f"https://aiplatform.googleapis.com/{vertex_version}/publishers/google"
+                    endpoint_url = resolve_gemini_endpoint_url(resolved_base, wire_model, stream=False)
+                    effective_api_key = resolved_explicit_key
+                    auth_mode = "vertex_express"
+                    allow_keyless = has_url_query_key
+                elif has_explicit_adc_hint and (vertex_project or explicit_api_base):
+                    if explicit_api_base:
+                        resolved_base = explicit_api_base
+                    else:
+                        resolved_base = (
+                            f"https://{vertex_host}/{vertex_version}/projects/{vertex_project}"
+                            f"/locations/{vertex_location}/publishers/google"
+                        )
+                    endpoint_url = resolve_gemini_endpoint_url(resolved_base, wire_model, stream=False)
+                    effective_api_key = ""
+                    auth_mode = "vertex_adc"
+                    allow_keyless = True
+                elif env_vertex_express_key:
+                    # P1-1: Explicit VERTEXAI_API_KEY beats ambient GOOGLE_CLOUD_PROJECT.
+                    resolved_base = explicit_api_base or f"https://aiplatform.googleapis.com/{vertex_version}/publishers/google"
+                    endpoint_url = resolve_gemini_endpoint_url(resolved_base, wire_model, stream=False)
+                    effective_api_key = env_vertex_express_key
+                    auth_mode = "vertex_express"
+                    allow_keyless = False
+                elif vertex_project or explicit_api_base:
+                    if explicit_api_base:
+                        resolved_base = explicit_api_base
+                    else:
+                        resolved_base = (
+                            f"https://{vertex_host}/{vertex_version}/projects/{vertex_project}"
+                            f"/locations/{vertex_location}/publishers/google"
+                        )
+                    endpoint_url = resolve_gemini_endpoint_url(resolved_base, wire_model, stream=False)
+                    effective_api_key = ""
+                    auth_mode = "vertex_adc"
+                    allow_keyless = True
+                else:
+                    return Unsupported(
+                        reason="missing_vertex_project",
+                        provider=vertex_provider,
+                        detail=(
+                            "Vertex AI requires vertex_project (or VERTEXAI_PROJECT / "
+                            "GOOGLE_CLOUD_PROJECT) for Google Cloud ADC, or an explicit Vertex "
+                            "Express API key (VERTEXAI_API_KEY)."
+                        ),
+                        model=raw_model,
+                    )
+            except ValueError as exc:
+                return Unsupported(
+                    reason="invalid_deployment_param",
+                    provider=vertex_provider,
+                    detail=str(exc),
+                    model=raw_model,
+                )
+        else:
+            display_vertex_model = (
+                inner_vertex_model
+                if len(inner_vertex_model) <= 80
+                else inner_vertex_model[:77].rstrip() + "..."
+            )
+            return Unsupported(
+                reason="unsupported_vertex_model",
+                provider=vertex_provider,
+                detail=(
+                    f"Vertex AI native transport supports Gemini and Claude models (or an "
+                    f"explicit /endpoints/openapi api_base); got '{display_vertex_model}'."
+                ),
+                model=raw_model,
+            )
+
+        effective_provider = vertex_provider
+
+        raw_extra_body = raw_params.get("extra_body")
+        resolved_extra_body = (
+            copy.deepcopy(dict(raw_extra_body)) if isinstance(raw_extra_body, Mapping) else {}
+        )
+        protocol_supported_defaults = _PROTOCOL_SUPPORTED_REQUEST_DEFAULT_KEYS.get(
+            protocol,
+            ALLOWED_REQUEST_DEFAULT_KEYS,
+        )
+        request_defaults: Dict[str, Any] = {}
+        for k, v in raw_params.items():
+            if v is None:
+                continue
+            k_lower = str(k).strip().lower()
+            if k_lower.startswith("_dsa_") or k_lower in _KNOWN_DEPLOYMENT_OR_CALL_KEYS:
+                continue
+            if k_lower in protocol_supported_defaults:
+                resolved_v = _resolve_val(v) if isinstance(v, str) else copy.deepcopy(v)
+                if (
+                    protocol == "anthropic"
+                    and k_lower == "response_format"
+                    and isinstance(resolved_v, Mapping)
+                ):
+                    rtype = str(resolved_v.get("type") or "").strip().lower()
+                    if rtype and rtype not in {"json_schema", "text"}:
+                        return Unsupported(
+                            reason="unsupported_deployment_param",
+                            provider=effective_provider,
+                            detail=(
+                                f"Alias '{resolved_alias}': Anthropic native transport does not "
+                                f"support response_format type={rtype!r}; use type='json_schema' instead."
+                            ),
+                            model=raw_model,
+                        )
+                if k_lower in {"store", "parallel_tool_calls"}:
+                    try:
+                        resolved_v = parse_strict_bool(
+                            resolved_v,
+                            field_name=str(k),
+                            provider=effective_provider,
+                        )
+                    except NativeBadRequestError as exc:
+                        return Unsupported(
+                            reason="invalid_deployment_param",
+                            provider=effective_provider,
+                            detail=str(exc),
+                            model=raw_model,
+                        )
+                request_defaults[k] = resolved_v
+            else:
+                return Unsupported(
+                    reason="unsupported_deployment_param",
+                    provider=effective_provider,
+                    detail=(
+                        f"Alias '{resolved_alias}': parameter '{k}' is not supported for "
+                        f"protocol '{protocol}'."
+                    ),
+                    model=raw_model,
+                )
+
+        if priority is not None:
+            resolved_priority = int(priority)
+        else:
+            raw_priority = raw_info.get(
+                "priority",
+                raw_info.get("order", raw_params.get("priority", raw_params.get("order", 0))),
+            )
+            try:
+                resolved_priority = int(raw_priority) if raw_priority is not None else 0
+            except (TypeError, ValueError):
+                resolved_priority = 0
+
+        raw_timeout = raw_params.get("timeout")
+        resolved_timeout: Optional[float] = None
+        if raw_timeout is not None and raw_timeout != "":
+            try:
+                parsed_timeout = float(raw_timeout)
+                if math.isfinite(parsed_timeout) and parsed_timeout > 0:
+                    resolved_timeout = parsed_timeout
+            except (TypeError, ValueError):
+                resolved_timeout = None
+
+        auth_header_name = (
+            "Authorization"
+            if auth_mode in {"vertex_adc", "bearer"}
+            else _infer_auth_header_name(protocol, effective_api_key, resolved_headers, endpoint_url)
+        )
+        return DeploymentSpec(
+            alias=resolved_alias,
+            wire_model=wire_model,
+            channel_protocol=eff_channel_protocol,
+            wire_protocol=raw_wire_protocol,
+            custom_llm_provider=eff_custom_provider,
+            api_surface=eff_surface,
+            api_base=resolved_base,
+            api_key=effective_api_key,
+            extra_headers=resolved_headers,
+            extra_body=resolved_extra_body,
+            request_defaults=request_defaults,
+            priority=resolved_priority,
+            timeout=resolved_timeout,
+            model_info=raw_info,
+            deployment_id=deployment_id or resolved_alias,
+            protocol=protocol,
+            provider=effective_provider,
+            endpoint_url=endpoint_url,
+            auth_header_name=auth_header_name,
+            allow_keyless=allow_keyless,
+            auth_mode=auth_mode,
+            vertex_mode=vertex_mode,
+            vertex_credentials=resolved_vertex_credentials,
+        )
 
     # ------------------------------------------------------------
     # R1 Steps 2-8: Deterministic Protocol Precedence
@@ -1290,23 +2188,67 @@ def resolve_deployment(
     # ------------------------------------------------------------
     # R4 Opaque Wire Model
     # ------------------------------------------------------------
+    is_custom_non_hf_base = bool(explicit_api_base) and not (
+        effective_provider == "huggingface"
+        and url_origin(resolved_base) == url_origin(VERIFIED_DEFAULT_PROVIDER_BASES["huggingface"])
+    )
     wire_model = _resolve_wire_model(
         raw_model,
         effective_provider=effective_provider,
         custom_llm_provider=eff_custom_provider,
         channel_protocol=eff_channel_protocol,
         protocol=protocol,
-        has_custom_api_base=bool(explicit_api_base),
+        has_custom_api_base=is_custom_non_hf_base,
     )
 
     # ------------------------------------------------------------
     # R5 Query-Safe Endpoint URL Normalization
     # ------------------------------------------------------------
+    base_url_err = _validate_http_endpoint_url(resolved_base)
+    if base_url_err:
+        return Unsupported(
+            reason="invalid_deployment_param",
+            provider=effective_provider,
+            detail=base_url_err,
+            model=raw_model,
+        )
+
+    explicit_azure_api_version = (
+        str(_resolve_val(raw_params.get("api_version")) or "").strip()
+        if "api_version" in raw_params and raw_params.get("api_version") is not None
+        else ""
+    )
+    env_azure_api_version = ""
+    if not disable_env_expansion and effective_provider in NATIVE_AZURE_WIRE_PROVIDERS:
+        if effective_provider == "azure_ai":
+            _az_ai_base = os.getenv("AZURE_AI_API_BASE", "").strip()
+            _az_std_base = os.getenv("AZURE_API_BASE", "").strip() or os.getenv("AZURE_OPENAI_ENDPOINT", "").strip()
+            _az_ai_orig = url_origin(_az_ai_base) if _az_ai_base else None
+            _az_std_orig = url_origin(_az_std_base) if _az_std_base else None
+            _distinct_az = (
+                _az_ai_orig is not None
+                and _az_std_orig is not None
+                and _az_ai_orig != _az_std_orig
+            )
+            env_azure_api_version = os.getenv("AZURE_AI_API_VERSION", "").strip()
+            if not env_azure_api_version and not _distinct_az:
+                env_azure_api_version = os.getenv("AZURE_API_VERSION", "").strip()
+        else:
+            env_azure_api_version = os.getenv("AZURE_API_VERSION", "").strip()
     try:
         if protocol == "anthropic":
             endpoint_url = resolve_anthropic_endpoint_url(resolved_base)
         elif protocol == "gemini":
             endpoint_url = resolve_gemini_endpoint_url(resolved_base, wire_model, stream=False)
+        elif effective_provider in NATIVE_AZURE_WIRE_PROVIDERS:
+            endpoint_url = resolve_azure_endpoint_url(
+                resolved_base,
+                wire_model,
+                protocol,
+                provider=effective_provider,
+                api_version=env_azure_api_version,
+                explicit_api_version=explicit_azure_api_version,
+            )
         else:
             endpoint_url = resolve_openai_endpoint_url(
                 resolved_base,
@@ -1314,8 +2256,13 @@ def resolve_deployment(
                 provider=effective_provider,
             )
     except ValueError as exc:
+        err_reason = (
+            "conflicting_api_version"
+            if "Conflicting Azure api-version" in str(exc)
+            else "endpoint_surface_mismatch"
+        )
         return Unsupported(
-            reason="endpoint_surface_mismatch",
+            reason=err_reason,
             provider=effective_provider,
             detail=str(exc),
             model=raw_model,
@@ -1334,6 +2281,11 @@ def resolve_deployment(
         else str(_resolve_val(raw_params.get("api_key")) or "").strip()
     )
     explicit_empty_key = raw_api_key_present and not resolved_explicit_key
+    resolved_azure_ad_token = (
+        str(_resolve_val(raw_params.get("azure_ad_token")) or "").strip()
+        if effective_provider in NATIVE_AZURE_WIRE_PROVIDERS and raw_params.get("azure_ad_token") is not None
+        else ""
+    )
 
     allow_keyless = effective_provider in {"ollama", "ollama_chat"} or is_localhost_url(resolved_base)
     target_origin = url_origin(resolved_base)
@@ -1341,7 +2293,11 @@ def resolve_deployment(
 
     has_caller_explicit_base = has_explicit_base_url or bool(resolved_api_base_val)
     effective_api_key = ""
-    if resolved_explicit_key:
+    used_azure_ad_token = False
+    if resolved_azure_ad_token:
+        effective_api_key = resolved_azure_ad_token
+        used_azure_ad_token = True
+    elif resolved_explicit_key:
         effective_api_key = resolved_explicit_key
     elif client_api_key and (
         (client_origin is not None and target_origin is not None and client_origin == target_origin)
@@ -1350,7 +2306,7 @@ def resolve_deployment(
         # P0-2a / P0-3c: client_api_key is strictly bound to client.base_url's origin, and an
         # originless client never binds its key to an unrelated explicit api_base.
         effective_api_key = client_api_key
-    elif not explicit_empty_key and raw_api_key_unresolved is None:
+    elif not disable_env_expansion and not explicit_empty_key and raw_api_key_unresolved is None:
         # P0-2b: Origin-bound env key fallback. When env_base is configured, the provider
         # env key belongs ONLY to env_base's origin (never also to official default origin).
         allowed_origins = set()
@@ -1364,7 +2320,16 @@ def resolve_deployment(
                 def_orig = url_origin(default_base)
                 if def_orig is not None:
                     allowed_origins.add(def_orig)
-        if base_source in {"env", "default"} or (target_origin is not None and target_origin in allowed_origins):
+        origin_allowed = (
+            base_source in {"env", "default"}
+            or (target_origin is not None and target_origin in allowed_origins)
+        )
+        if effective_provider in NATIVE_AZURE_WIRE_PROVIDERS:
+            effective_api_key, used_azure_ad_token = _resolve_azure_env_credentials(
+                effective_provider,
+                target_origin,
+            )
+        elif origin_allowed:
             effective_api_key = _resolve_provider_env_key(effective_provider)
 
     # Resolve headers with os.environ/VAR expansion (disabled for untrusted API probes).
@@ -1388,8 +2353,7 @@ def resolve_deployment(
     )
 
     # R8: Carry YAML/deployment allowlisted generation defaults into request_defaults.
-    # Reject unrecognized non-metadata request params instead of silently dropping them
-    # so `auto` mode delegates those aliases to LiteLLM cleanly.
+    # Reject unrecognized or provider-unsupported request params fail-closed.
     protocol_supported_defaults = _PROTOCOL_SUPPORTED_REQUEST_DEFAULT_KEYS.get(
         protocol,
         ALLOWED_REQUEST_DEFAULT_KEYS,
@@ -1401,6 +2365,19 @@ def resolve_deployment(
         k_lower = str(k).strip().lower()
         if k_lower.startswith("_dsa_") or k_lower in _KNOWN_DEPLOYMENT_OR_CALL_KEYS:
             continue
+        if (
+            effective_provider in NATIVE_COHERE_WIRE_PROVIDERS
+            and k_lower in _COHERE_UNSUPPORTED_REQUEST_DEFAULT_KEYS
+        ):
+            return Unsupported(
+                reason="unsupported_deployment_param",
+                provider=effective_provider,
+                detail=(
+                    f"Alias '{resolved_alias}': Cohere OpenAI compatibility API does not "
+                    f"support parameter '{k}'."
+                ),
+                model=raw_model,
+            )
         if k_lower in protocol_supported_defaults:
             resolved_v = _resolve_val(v) if isinstance(v, str) else copy.deepcopy(v)
             if (
@@ -1414,8 +2391,8 @@ def resolve_deployment(
                         reason="unsupported_deployment_param",
                         provider=effective_provider,
                         detail=(
-                            f"Anthropic native transport does not support response_format type={rtype!r}; "
-                            "delegating to LiteLLM in auto mode"
+                            f"Alias '{resolved_alias}': Anthropic native transport does not "
+                            f"support response_format type={rtype!r}; use type='json_schema' instead."
                         ),
                         model=raw_model,
                     )
@@ -1440,8 +2417,8 @@ def resolve_deployment(
                 reason="unsupported_deployment_param",
                 provider=effective_provider,
                 detail=(
-                    f"Parameter '{k}' is not forwarded natively for protocol '{protocol}'; "
-                    "delegating to LiteLLM in auto mode"
+                    f"Alias '{resolved_alias}': parameter '{k}' is not supported for "
+                    f"protocol '{protocol}'."
                 ),
                 model=raw_model,
             )
@@ -1469,12 +2446,23 @@ def resolve_deployment(
         except (TypeError, ValueError):
             resolved_timeout = None
 
-    auth_header_name = _infer_auth_header_name(
-        protocol,
-        effective_api_key,
-        resolved_headers,
-        endpoint_url,
-    )
+    if effective_provider in NATIVE_AZURE_WIRE_PROVIDERS:
+        if used_azure_ad_token or has_header_case_insensitive(resolved_headers, "authorization"):
+            auth_mode = "bearer"
+            auth_header_name = "Authorization"
+        elif effective_api_key or has_header_case_insensitive(resolved_headers, "api-key"):
+            auth_mode = "api_key"
+            auth_header_name = "api-key"
+        else:
+            auth_mode = "api_key"
+            auth_header_name = ""
+    else:
+        auth_header_name = _infer_auth_header_name(
+            protocol,
+            effective_api_key,
+            resolved_headers,
+            endpoint_url,
+        )
 
     return DeploymentSpec(
         alias=resolved_alias,
@@ -1497,4 +2485,21 @@ def resolve_deployment(
         endpoint_url=endpoint_url,
         auth_header_name=auth_header_name,
         allow_keyless=allow_keyless,
+        auth_mode=auth_mode,
+    )
+
+
+def check_deployment_auth_readiness(spec: DeploymentSpec) -> Optional[Tuple[str, str]]:
+    """Return ``(reason, detail)`` when a resolved ``DeploymentSpec`` lacks required authentication."""
+    if spec.allow_keyless:
+        return None
+    if str(spec.api_key or "").strip():
+        return None
+    if spec.auth_mode == "vertex_adc":
+        return None
+    if str(spec.auth_header_name or "").strip():
+        return None
+    return (
+        "missing_credentials",
+        f"Provider '{spec.provider}' route '{spec.alias}' is missing required API credentials.",
     )

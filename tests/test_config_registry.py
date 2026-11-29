@@ -880,8 +880,6 @@ class TestDingTalkWebhookFieldsRegistered(unittest.TestCase):
         )
 
 
-
-
 class TestFutuFieldsRegistered(unittest.TestCase):
     def test_futu_fields_are_explicitly_registered(self):
         for key in (

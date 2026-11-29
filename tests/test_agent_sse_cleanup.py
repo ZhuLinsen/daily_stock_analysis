@@ -15,11 +15,6 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from tests.litellm_stub import ensure_litellm_stub
-
-# Stub optional heavy deps before importing agent endpoint, without overriding a real install
-ensure_litellm_stub()
-
 
 class TestAgentSSECleanup(unittest.IsolatedAsyncioTestCase):
     """Test the finally-block exception handling in event_generator."""

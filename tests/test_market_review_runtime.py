@@ -5,9 +5,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.core.market_review_runtime import build_market_review_runtime, has_configured_llm_runtime
 from src.llm.generation_backend import GenerationError, GenerationErrorCode

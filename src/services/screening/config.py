@@ -259,14 +259,41 @@ class Config:
     snapshot_fallback_max_age_hours: float | None = None
 
     def has_llm_config(self) -> bool:
-        """Return whether any supported LiteLLM configuration is present."""
-        return any([
+        """Return whether any supported LLM configuration is present (including direct-env native providers)."""
+        if any([
             bool(self.llm_api_key),
             bool(self.llm_base_url and self.llm_model.startswith("ollama/")),
             bool(self.llm_config_path),
             bool(self.llm_channels),
             self.llm_model.startswith("ollama/"),
-        ])
+        ]):
+            return True
+        from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
+        from src.llm.native_types import Unsupported as _ScreeningUnsupported
+
+        for idx, candidate in enumerate([self.llm_model, *(self.llm_fallback_models or [])]):
+            cand = str(candidate or "").strip()
+            if not cand:
+                continue
+            if idx == 0:
+                cand_base = str(self.llm_base_url or "").strip()
+                cand_key = str(self.llm_api_key or "").strip()
+            else:
+                cand_base = _resolve_llm_base_url(cand, allow_generic_override=False)
+                cand_key = _resolve_llm_api_key(
+                    cand,
+                    allow_generic_override=False,
+                    base_url=cand_base,
+                )
+            res = resolve_deployment(
+                cand,
+                alias=cand,
+                api_key=(cand_key or None),
+                api_base=(cand_base or None),
+            )
+            if not isinstance(res, _ScreeningUnsupported) and check_deployment_auth_readiness(res) is None:
+                return True
+        return False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -285,10 +312,15 @@ class Config:
             or _parse_optional_path_env("INDUSTRY_PROVIDER_CACHE_DIR")
             or data_dir / "industry_provider_cache"
         )
+        llm_base_url = _resolve_llm_base_url(llm_model, allow_generic_override=True)
         return cls(
-            llm_api_key=_resolve_llm_api_key(llm_model),
+            llm_api_key=_resolve_llm_api_key(
+                llm_model,
+                allow_generic_override=True,
+                base_url=llm_base_url,
+            ),
             llm_model=llm_model,
-            llm_base_url=_resolve_llm_base_url(llm_model),
+            llm_base_url=llm_base_url,
             llm_config_path=_parse_optional_path_env("LITELLM_CONFIG"),
             llm_fallback_models=_parse_csv_env("LITELLM_FALLBACK_MODELS", []),
             llm_channels=channels,
@@ -521,33 +553,87 @@ def _normalize_litellm_model(model: str, protocol: str = "openai") -> str:
     return f"openai/{model}"
 
 
-def _resolve_llm_api_key(model: str) -> str:
-    explicit = os.getenv("LLM_API_KEY", "").strip()
+def _resolve_screening_model_target(
+    model: str,
+    *,
+    base_url: str = "",
+) -> tuple[str, tuple[str, str, int] | None]:
+    """Return ``(effective_provider, target_origin)`` via the shared native resolver."""
+    from src.llm.native_resolve import resolve_deployment, url_origin
+    from src.llm.native_types import Unsupported
+
+    cand = str(model or "").strip()
+    if not cand:
+        return "", None
+    res = resolve_deployment(
+        cand,
+        alias=cand,
+        api_base=(str(base_url or "").strip() or None),
+    )
+    if isinstance(res, Unsupported):
+        return str(res.provider or "").strip().lower(), None
+    return str(res.provider or "").strip().lower(), url_origin(res.api_base)
+
+
+def _resolve_screening_provider(model: str, *, base_url: str = "") -> str:
+    """Return the effective screening provider without misclassifying opaque relay IDs like ``Qwen/Qwen3``."""
+    from src.config import get_explicit_llm_channel_model_provider
+
+    cand = str(model or "").strip()
+    if not cand:
+        return ""
+    explicit = get_explicit_llm_channel_model_provider(cand)
     if explicit:
         return explicit
-    if model.startswith("gemini/"):
+    if "/" in cand:
+        # Opaque org/model ID (e.g. Qwen/Qwen3, meta-llama/Llama-3.3-70B) for OpenAI-compatible relays.
+        return "openai"
+    provider, _origin = _resolve_screening_model_target(cand, base_url=base_url)
+    return provider or "openai"
+
+
+def _resolve_llm_api_key(
+    model: str,
+    *,
+    allow_generic_override: bool = True,
+    base_url: str = "",
+) -> str:
+    if allow_generic_override:
+        explicit = os.getenv("LLM_API_KEY", "").strip()
+        if explicit:
+            return explicit
+    provider = _resolve_screening_provider(model, base_url=base_url)
+    if provider == "gemini":
         keys = _parse_csv_env("GEMINI_API_KEYS", [])
-        return keys[0] if keys else os.getenv("GEMINI_API_KEY", "")
-    if model.startswith("deepseek/"):
+        return keys[0] if keys else os.getenv("GEMINI_API_KEY", "").strip()
+    if provider == "deepseek":
         keys = _parse_csv_env("DEEPSEEK_API_KEYS", [])
         return keys[0] if keys else (os.getenv("DEEPSEEK_API_KEY") or "").strip()
-    if model.startswith("anthropic/"):
-        return os.getenv("ANTHROPIC_API_KEY", "")
+    if provider == "anthropic":
+        keys = _parse_csv_env("ANTHROPIC_API_KEYS", [])
+        return keys[0] if keys else os.getenv("ANTHROPIC_API_KEY", "").strip()
+    # Only bind OPENAI_API_KEY / AIHUBMIX_KEY when the model targets OpenAI or an opaque
+    # OpenAI-compatible relay ID (e.g. Qwen/Qwen3). Direct-env providers (including bare
+    # deepseek-*/claude-*/gemini-* and explicit huggingface/*, azure/*, cohere/*, vertex_ai/*)
+    # resolve their own origin-bound credentials inside the shared native resolver.
+    if provider and provider != "openai":
+        return ""
     if os.getenv("AIHUBMIX_KEY"):
-        return os.getenv("AIHUBMIX_KEY", "")
-    if model.startswith("openai/"):
-        return os.getenv("OPENAI_API_KEY", "")
-    return os.getenv("OPENAI_API_KEY", "")
+        return os.getenv("AIHUBMIX_KEY", "").strip()
+    openai_keys = _parse_csv_env("OPENAI_API_KEYS", [])
+    return openai_keys[0] if openai_keys else os.getenv("OPENAI_API_KEY", "").strip()
 
 
-def _resolve_llm_base_url(model: str) -> str:
-    explicit = os.getenv("LLM_BASE_URL", "").strip()
-    if explicit:
-        return explicit
-    if model.startswith("ollama/"):
-        return os.getenv("OLLAMA_API_BASE", "")
+def _resolve_llm_base_url(model: str, *, allow_generic_override: bool = True) -> str:
+    if allow_generic_override:
+        explicit = os.getenv("LLM_BASE_URL", "").strip()
+        if explicit:
+            return explicit
+    provider = _resolve_screening_provider(model)
+    if provider in {"ollama", "ollama_chat"}:
+        return os.getenv("OLLAMA_API_BASE", "").strip()
+    if provider and provider != "openai":
+        return ""
     if os.getenv("AIHUBMIX_KEY"):
-        return os.getenv("AIHUBMIX_BASE_URL", "https://api.aihubmix.com/v1")
-    if model.startswith("openai/"):
-        return os.getenv("OPENAI_BASE_URL", "")
-    return os.getenv("OPENAI_BASE_URL", "")
+        return os.getenv("AIHUBMIX_BASE_URL", "https://api.aihubmix.com/v1").strip()
+    return os.getenv("OPENAI_BASE_URL", "").strip()

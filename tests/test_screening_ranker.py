@@ -12,14 +12,25 @@ from unittest.mock import patch
 import pytest
 
 from src.llm.generation_params import clear_litellm_generation_param_recovery_cache
-from src.llm.transport import LiteLLMTransport, use_transport
+from src.llm.transport import use_transport
 from src.services.screening.models import Pick
 from src.services.screening.ranker import _RANKING_SYSTEM_INSTRUCTIONS, _call_llm, rank_candidates_with_metadata
 
 
+class _FakeRankerTransport:
+    def __init__(self, fake_backend: object) -> None:
+        self._fake = fake_backend
+
+    def completion(self, **kwargs):
+        return self._fake.completion(**kwargs)
+
+    def create_router(self, model_list, **kwargs):
+        return self._fake.Router(model_list=model_list, **kwargs)
+
+
 @contextmanager
 def _use_fake_litellm(fake_litellm: object):
-    with use_transport(LiteLLMTransport()), patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False):
+    with use_transport(_FakeRankerTransport(fake_litellm)):
         yield
 
 

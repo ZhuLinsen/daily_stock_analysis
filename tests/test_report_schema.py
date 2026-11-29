@@ -13,11 +13,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-# Mock litellm before importing analyzer (optional runtime dep)
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.schemas.report_schema import AnalysisReportSchema
 from src.analyzer import GeminiAnalyzer, AnalysisResult

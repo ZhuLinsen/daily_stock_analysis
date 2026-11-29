@@ -517,6 +517,174 @@ raise SystemExit(main.main(["--doctor", "--json"]))
             self.assertTrue(parsed["checks"]["llm"]["ready"])
             self.assertNotIn("sk-cold-start-offline-secret-1234", proc.stdout)
 
+    def test_doctor_reports_litellm_installed_status_and_flags_missing_optional_extra(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            native_cfg = Config(
+                stock_list=["600519"],
+                llm_model_list=[
+                    {
+                        "model_name": "openai/gpt-4o-mini",
+                        "litellm_params": {
+                            "model": "openai/gpt-4o-mini",
+                            "api_base": "https://relay.example/v1",
+                            "api_key": "sk-native-only-secret-1234",
+                        },
+                    }
+                ],
+                litellm_model="openai/gpt-4o-mini",
+                wechat_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+                database_path=f"{tmpdir}/doctor.db",
+                log_dir=tmpdir,
+            )
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LLM_TRANSPORT_MODE", None)
+                native_report = run_doctor_diagnostics(native_cfg)
+                rendered_native = format_doctor_report(native_report)
+
+            self.assertEqual(native_report["status"], "ok")
+            self.assertTrue(native_report["checks"]["llm"]["ready"])
+            self.assertEqual(native_report["checks"]["llm"]["transport_engine"], "native")
+            self.assertEqual(native_report["checks"]["llm"]["llm_transport_mode"], "native")
+            self.assertIn("transport=native", rendered_native)
+            self.assertNotIn("litellm_installed", native_report["checks"]["llm"])
+
+            # Deprecated LLM_TRANSPORT_MODE=litellm emits a warning and stays native/ready.
+            with patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "litellm"}, clear=False):
+                litellm_mode_report = run_doctor_diagnostics(native_cfg)
+            self.assertEqual(litellm_mode_report["status"], "warn")
+            self.assertTrue(litellm_mode_report["checks"]["llm"]["ready"])
+            self.assertEqual(litellm_mode_report["checks"]["llm"]["llm_transport_mode"], "native")
+            self.assertTrue(
+                any(
+                    warn["field"] == "LLM_TRANSPORT_MODE"
+                    and "已弃用" in warn["message"]
+                    for warn in litellm_mode_report["checks"]["config"]["warnings"]
+                ),
+                litellm_mode_report["checks"]["config"]["warnings"],
+            )
+
+            # Bedrock IAM route -> fail-closed config error guiding user to OpenAI-compatible gateway.
+            cloud_iam_cfg = Config(
+                stock_list=["600519"],
+                llm_model_list=[
+                    {
+                        "model_name": "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
+                        "litellm_params": {
+                            "model": "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
+                            "aws_region_name": "us-east-1",
+                        },
+                    }
+                ],
+                litellm_model="bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
+                wechat_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+                database_path=f"{tmpdir}/doctor.db",
+                log_dir=tmpdir,
+            )
+            cloud_report = run_doctor_diagnostics(cloud_iam_cfg)
+            self.assertEqual(cloud_report["status"], "error")
+            self.assertFalse(cloud_report["checks"]["llm"]["ready"])
+            self.assertTrue(
+                any(
+                    "bedrock/" in err["message"]
+                    and "LLM_CHANNELS=custom" in err["message"]
+                    for err in cloud_report["checks"]["config"]["errors"]
+                ),
+                cloud_report["checks"]["config"]["errors"],
+            )
+
+            # Native Azure route without base/key -> actionable native config error; WITH base/key -> ready!
+            direct_azure_missing_cfg = Config(
+                stock_list=["600519"],
+                litellm_model="azure/gpt-4o",
+                llm_model_list=[],
+                wechat_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+                database_path=f"{tmpdir}/doctor.db",
+                log_dir=tmpdir,
+            )
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AZURE_API_BASE", None)
+                os.environ.pop("AZURE_API_KEY", None)
+                os.environ.pop("AZURE_AD_TOKEN", None)
+                azure_missing_report = run_doctor_diagnostics(direct_azure_missing_cfg)
+            self.assertEqual(azure_missing_report["status"], "error")
+            self.assertFalse(azure_missing_report["checks"]["llm"]["ready"])
+            self.assertTrue(
+                any(
+                    "azure/gpt-4o" in err["message"]
+                    for err in azure_missing_report["checks"]["config"]["errors"]
+                ),
+                azure_missing_report["checks"]["config"]["errors"],
+            )
+
+            direct_azure_ready_cfg = Config(
+                stock_list=["600519"],
+                litellm_model="azure/gpt-4o",
+                llm_model_list=[
+                    {
+                        "model_name": "azure/gpt-4o",
+                        "litellm_params": {
+                            "model": "azure/gpt-4o",
+                            "api_base": "https://my-resource.openai.azure.com",
+                            "api_key": "az-test-key-1234",
+                        },
+                    }
+                ],
+                wechat_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+                database_path=f"{tmpdir}/doctor.db",
+                log_dir=tmpdir,
+            )
+            azure_ready_report = run_doctor_diagnostics(direct_azure_ready_cfg)
+            self.assertEqual(azure_ready_report["status"], "ok")
+            self.assertTrue(azure_ready_report["checks"]["llm"]["ready"])
+
+            # Direct unsupported provider route (e.g. replicate/demo) -> caught by Doctor.
+            direct_replicate_cfg = Config(
+                stock_list=["600519"],
+                litellm_model="replicate/demo",
+                llm_model_list=[],
+                wechat_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+                database_path=f"{tmpdir}/doctor.db",
+                log_dir=tmpdir,
+            )
+            replicate_report = run_doctor_diagnostics(direct_replicate_cfg)
+            self.assertEqual(replicate_report["status"], "error")
+            self.assertFalse(replicate_report["checks"]["llm"]["ready"])
+            self.assertTrue(
+                any(
+                    "replicate/demo" in err["message"]
+                    for err in replicate_report["checks"]["config"]["errors"]
+                ),
+                replicate_report["checks"]["config"]["errors"],
+            )
+
+            # Direct relay VISION_MODEL=Qwen/Qwen-VL + OPENAI_BASE_URL aligns with Vision runtime -> native,
+            # AND shadowed legacy OPENAI_VISION_MODEL=bedrock/... is ignored because VISION_MODEL takes precedence!
+            relay_vision_cfg = Config(
+                stock_list=["600519"],
+                litellm_model="openai/gpt-4o-mini",
+                vision_model="Qwen/Qwen-VL",
+                openai_vision_model="bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
+                openai_api_keys=["sk-relay-vision-1234"],
+                openai_base_url="https://relay.example/v1",
+                llm_model_list=[
+                    {
+                        "model_name": "openai/gpt-4o-mini",
+                        "litellm_params": {
+                            "model": "openai/gpt-4o-mini",
+                            "api_base": "https://relay.example/v1",
+                            "api_key": "sk-relay-vision-1234",
+                        },
+                    }
+                ],
+                wechat_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+                database_path=f"{tmpdir}/doctor.db",
+                log_dir=tmpdir,
+            )
+            relay_vision_report = run_doctor_diagnostics(relay_vision_cfg)
+            self.assertEqual(relay_vision_report["status"], "ok")
+            self.assertTrue(relay_vision_report["checks"]["llm"]["ready"])
+            self.assertEqual(relay_vision_report["checks"]["config"]["errors"], [])
+
 
 def _stub_notify(serp_secret: str, router_secret: str):
     from src.services.notification_diagnostics import NotificationDiagnosticIssue, NotificationDiagnosticResult

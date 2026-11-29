@@ -6,12 +6,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-
-    ensure_litellm_stub()
 
 from bot.commands.ask import AskCommand
 from bot.models import BotMessage, ChatType

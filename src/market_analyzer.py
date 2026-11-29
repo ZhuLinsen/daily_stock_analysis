@@ -964,6 +964,30 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             )
             raise backend_error
 
+        transport_cfg_err = (
+            getattr(self.analyzer, "_transport_config_error", None)
+            if self.analyzer is not None
+            else None
+        )
+        if transport_cfg_err is not None and not self.analyzer.is_available():
+            provider, model = self._get_analyzer_generation_backend_identity()
+            err_code = getattr(transport_cfg_err, "error_code", None) or "native_config_error"
+            record_llm_run(
+                success=False,
+                provider=provider,
+                model=model,
+                call_type="market_review",
+                error_type="NativeConfigError",
+                error_message=f"{err_code}: {transport_cfg_err}",
+            )
+            logger.warning(
+                "[Market] %s action=generate_review status=fallback_template reason=%s detail=%s",
+                self._log_context(),
+                err_code,
+                transport_cfg_err,
+            )
+            return self._with_tw_index_coverage(self._generate_template_review(overview, news), overview)
+
         if not self.analyzer or not self.analyzer.is_available():
             logger.warning(
                 "[Market] %s action=generate_review status=fallback_template reason=no_analyzer",
@@ -1024,26 +1048,47 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             )
             raise
 
-        failed_all_models = (
-            isinstance(generation_diagnostics, dict)
-            and generation_diagnostics.get("reason") == "all_models_failed"
+        diag_reason = (
+            generation_diagnostics.get("reason")
+            if isinstance(generation_diagnostics, dict)
+            else None
         )
+        failed_all_models = diag_reason == "all_models_failed"
+        is_native_config_err = diag_reason in {
+            "unsupported_provider_requires_gateway",
+            "vertex_auth_dependency_missing",
+            "missing_vertex_project",
+            "unsupported_vertex_model",
+            "unsupported_text_completions",
+            "conflicting_api_version",
+            "missing_api_base",
+            "invalid_deployment_param",
+        }
+        if review:
+            recorded_error_type = None
+            recorded_error_message: Any = None
+        elif is_native_config_err:
+            recorded_error_type = "NativeConfigError"
+            diag_msg = (
+                str(generation_diagnostics.get("message") or "").strip()
+                if isinstance(generation_diagnostics, dict)
+                else ""
+            )
+            recorded_error_message = f"{diag_reason}: {diag_msg}" if diag_msg else str(diag_reason)
+        elif failed_all_models:
+            recorded_error_type = "AllModelsFailed"
+            recorded_error_message = generation_diagnostics
+        else:
+            recorded_error_type = "EmptyResponse"
+            recorded_error_message = "empty market review response"
         record_llm_run(
             success=bool(review),
             provider=provider,
             model=model,
             call_type="market_review",
             duration_ms=int((time.perf_counter() - llm_started_at) * 1000),
-            error_type=None if review else ("AllModelsFailed" if failed_all_models else "EmptyResponse"),
-            error_message=(
-                None
-                if review
-                else (
-                    generation_diagnostics
-                    if failed_all_models
-                    else "empty market review response"
-                )
-            ),
+            error_type=recorded_error_type,
+            error_message=recorded_error_message,
         )
 
         if review:
@@ -1055,10 +1100,18 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             # Inject structured data tables into LLM prose sections
             return self._with_tw_index_coverage(self._inject_data_into_review(review, overview, news), overview)
 
-        logger.warning(
-            "[Market] %s action=generate_review status=fallback_template reason=empty_llm_response",
-            self._log_context(),
-        )
+        if is_native_config_err:
+            logger.warning(
+                "[Market] %s action=generate_review status=fallback_template reason=%s detail=%s",
+                self._log_context(),
+                diag_reason,
+                generation_diagnostics.get("message") if isinstance(generation_diagnostics, dict) else "",
+            )
+        else:
+            logger.warning(
+                "[Market] %s action=generate_review status=fallback_template reason=empty_llm_response",
+                self._log_context(),
+            )
         return self._with_tw_index_coverage(self._generate_template_review(overview, news), overview)
 
     def _tw_index_coverage_lines(self, overview: MarketOverview) -> List[str]:

@@ -21,10 +21,6 @@ from unittest.mock import MagicMock, patch, PropertyMock
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 
@@ -191,7 +187,6 @@ class TestAgentConfig(unittest.TestCase):
         skill_manager.get_skill_instructions.return_value = "测试指令"
 
         with patch.dict(sys.modules, {
-            "litellm": MagicMock(),
             "src.agent.llm_adapter": fake_llm_module,
             "src.agent.executor": fake_executor_module,
         }):
@@ -378,7 +373,6 @@ class TestAgentFactorySkillBaseline(unittest.TestCase):
         fake_executor_module.AgentExecutor = fake_executor_cls
 
         with patch.dict(sys.modules, {
-            "litellm": MagicMock(),
             "src.agent.llm_adapter": fake_llm_module,
             "src.agent.executor": fake_executor_module,
         }):
@@ -2712,7 +2706,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2759,7 +2753,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2809,7 +2803,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2851,7 +2845,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2896,7 +2890,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion") as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion") as mock_completion:
             mock_completion.side_effect = [
                 RuntimeError("Unsupported parameter: temperature is not supported"),
                 response,
@@ -3023,7 +3017,7 @@ class TestAgentConstructionChain(unittest.TestCase):
                 raise RuntimeError("primary failed")
             return response
 
-        with patch("src.agent.llm_adapter.litellm.completion", side_effect=fake_completion):
+        with patch("src.agent.llm_adapter.dispatch_completion", side_effect=fake_completion):
             result = adapter.call_completion(
                 messages=[{"role": "user", "content": "hi"}],
                 tools=[],
@@ -3107,17 +3101,18 @@ class TestAgentConstructionChain(unittest.TestCase):
             sleep_calls.append(seconds)
             clock["value"] += seconds
 
+        from src.llm.native_types import NativeRateLimitError
+
         def fake_call(_messages, _tools, model, **kwargs):
             timeouts.append((model, kwargs.get("timeout")))
             if model == "openai/gpt-4o-mini":
                 clock["value"] += 8.0
-                raise FakeRateLimitError("rate limited")
+                raise NativeRateLimitError("rate limited")
             return MagicMock(content="ok")
 
         adapter._call_litellm_model = MagicMock(side_effect=fake_call)
 
-        with patch("src.agent.llm_adapter.litellm.RateLimitError", FakeRateLimitError), \
-             patch("src.agent.llm_adapter.logger.warning"), \
+        with patch("src.agent.llm_adapter.logger.warning"), \
              patch("src.agent.llm_adapter.time.time", side_effect=fake_time), \
              patch("src.agent.llm_adapter.time.sleep", side_effect=fake_sleep) as mock_sleep:
             result = adapter.call_completion(
@@ -3155,20 +3150,16 @@ class TestAgentConstructionChain(unittest.TestCase):
         from src.agent.llm_adapter import LLMToolAdapter
         adapter = LLMToolAdapter(config=mock_cfg)
 
-        class FakeContextWindowExceededError(Exception):
-            pass
+        from src.llm.native_types import NativeContextWindowExceededError
 
         def fake_call(_messages, _tools, model, **_kwargs):
             if model == "openai/gpt-4o-mini":
-                raise FakeContextWindowExceededError("window exceeded")
+                raise NativeContextWindowExceededError("window exceeded")
             return MagicMock(content="ok")
 
         adapter._call_litellm_model = MagicMock(side_effect=fake_call)
 
-        with patch(
-            "src.agent.llm_adapter.litellm.ContextWindowExceededError",
-            FakeContextWindowExceededError,
-        ), patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
+        with patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
             result = adapter.call_completion(messages=[{"role": "user", "content": "hi"}], tools=[])
 
         self.assertEqual(result.content, "ok")
@@ -3192,25 +3183,16 @@ class TestAgentConstructionChain(unittest.TestCase):
         from src.agent.llm_adapter import LLMToolAdapter
         adapter = LLMToolAdapter(config=mock_cfg)
 
-        class FakeRateLimitError(Exception):
-            pass
-
-        class FakeContextWindowExceededError(Exception):
-            pass
+        from src.llm.native_types import NativeContextWindowExceededError, NativeRateLimitError
 
         def fake_call(_messages, _tools, model, **_kwargs):
             if model == "openai/gpt-4o-mini":
-                raise FakeRateLimitError("rate limited")
-            raise FakeContextWindowExceededError("window exceeded")
+                raise NativeRateLimitError("rate limited")
+            raise NativeContextWindowExceededError("window exceeded")
 
         adapter._call_litellm_model = MagicMock(side_effect=fake_call)
 
-        with patch("src.agent.llm_adapter.litellm.RateLimitError", FakeRateLimitError), \
-             patch(
-                 "src.agent.llm_adapter.litellm.ContextWindowExceededError",
-                 FakeContextWindowExceededError,
-             ), \
-             patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
+        with patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
             result = adapter.call_completion(messages=[{"role": "user", "content": "hi"}], tools=[])
 
         self.assertEqual(result.provider, "error")

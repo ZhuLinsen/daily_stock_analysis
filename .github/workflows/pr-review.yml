@@ -101,7 +101,7 @@ jobs:
           python-version: '3.11'
 
       - name: 📦 安装 AI 客户端依赖
-        run: pip install google-genai openai httpx
+        run: pip install google-genai httpx
 
       - name: 🤖 AI 审查代码变更
         env:

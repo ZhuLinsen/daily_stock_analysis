@@ -14,10 +14,6 @@ import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 from api.v1.endpoints.agent import ChatRequest, _build_agent_chat_context
 from src.agent.agent_backend import AgentRunResult
 from src.agent.agents.base_agent import coerce_text

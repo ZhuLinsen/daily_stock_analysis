@@ -122,7 +122,6 @@ def test_registry_marks_key_sensitive_and_capabilities_are_scoped():
     assert definition.dataset_markets == {'quote.realtime': ('cn',), 'kline.daily': ('cn',)}
 
 
-
 def test_realtime_manager_routes_tickplus_without_changing_index_chain():
     f = TickPlusFetcher('private-test')
     manager = DataFetcherManager(fetchers=[f])
@@ -252,7 +251,6 @@ def test_invalid_factor_prices_do_not_become_valid_quotes(bad):
             TickPlusFetcher('private-test').get_realtime_quote('600519')
 
 
-
 def test_capability_overview_keeps_unvalidated_key_unknown_and_never_leaks_secret():
     import json
     from src.services.data_capability_service import DataCapabilityService
@@ -276,7 +274,6 @@ def test_recommendation_metadata_links_the_project_registration_and_masks_key():
     assert field['is_sensitive'] and field['ui_control']=='password'
     assert 'Recommended' in field['title']
     assert any(doc['href']=='http://www.tickplus.org/register?reg=5433cf922395' for doc in field['docs'])
-
 
 
 @pytest.mark.parametrize('api_key,priority', [(None, 0), ('', 0), ('   ', 0), ('private-test', 0), ('private-test', 3)])

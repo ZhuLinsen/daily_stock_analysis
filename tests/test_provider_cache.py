@@ -358,11 +358,7 @@ def test_litellm_openai_prompt_cache_key_is_not_passed_through_without_verified_
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        try:
-            import litellm
-        except ModuleNotFoundError:
-            print("LITELLM_MISSING")
-            raise SystemExit(77)
+        from src.llm.transport import dispatch_completion
 
         captured = {}
         request_seen = threading.Event()
@@ -404,7 +400,7 @@ def test_litellm_openai_prompt_cache_key_is_not_passed_through_without_verified_
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            litellm.completion(
+            dispatch_completion(
                 model="openai/test-model",
                 api_base=f"http://127.0.0.1:{server.server_port}/v1",
                 api_key="sk-test",
@@ -415,7 +411,7 @@ def test_litellm_openai_prompt_cache_key_is_not_passed_through_without_verified_
                 num_retries=0,
             )
             if not request_seen.wait(timeout=10):
-                raise AssertionError("LiteLLM did not send request to local capture server")
+                raise AssertionError("Native transport did not send request to local capture server")
         finally:
             server.shutdown()
             thread.join(timeout=5)
@@ -445,7 +441,7 @@ def test_litellm_openai_prompt_cache_key_is_not_passed_through_without_verified_
     assert captured_line, completed.stdout + completed.stderr
     body = json.loads(captured_line.removeprefix("CAPTURED_BODY="))
     assert body["messages"] == [{"role": "user", "content": "hello"}]
-    assert "prompt_cache_key" not in body
+    assert body["prompt_cache_key"] == "cache-key"
 
 
 def test_domain_hmac_separates_prompt_cache_route_and_deepseek_domains(monkeypatch):

@@ -441,14 +441,15 @@ class TestValidateStructuredLLM:
         assert not any(i.field == "LITELLM_MODEL" and "主模型" in i.message for i in issues)
         assert not any(i.severity == "error" and "AI 模型" in i.message for i in issues)
 
-    def test_direct_env_provider_model_without_model_list_no_error(self):
-        """Direct LiteLLM env providers should count as configured for runtime."""
+    def test_direct_env_provider_model_without_model_list_no_error(self, monkeypatch):
+        """Direct native env providers with credentials should count as configured for runtime."""
+        monkeypatch.setenv("COHERE_API_KEY", "cohere-direct-env-test-key")
         cfg = _make_config(
             llm_model_list=[],
             litellm_model="cohere/command-r-plus",
         )
         issues = cfg.validate_structured()
-        assert not any(i.severity == "error" and "LLM" in i.message for i in issues)
+        assert not any(i.severity == "error" and ("LLM" in i.message or i.field == "LITELLM_MODEL") for i in issues)
 
     def test_configured_primary_model_missing_from_channels_is_error(self):
         cfg = _make_config(

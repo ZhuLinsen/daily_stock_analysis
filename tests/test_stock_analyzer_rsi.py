@@ -91,7 +91,6 @@ class ScreeningRsiTestCase(unittest.TestCase):
         self.assertIsNone(screening_daily._compute_rsi(pd.Series([10.0] * 30)))
 
 
-
 # Short history from review OR-COR-ea5fc833: 30 daily bars, the shortest valid
 # DAILY_LOOKBACK_DAYS. The old ewm (seeded with a zero change) and the
 # screening RSI disagreed here: 65.49 vs 72.04 for period 14.

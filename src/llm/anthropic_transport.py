@@ -990,12 +990,23 @@ def prepare_anthropic_request(
     *,
     default_timeout: float = 120.0,
 ) -> PreparedRequest:
-    """Build URL, headers (``x-api-key`` + ``anthropic-version``), JSON body, and timeout."""
-    url = entry.endpoint_url or resolve_anthropic_endpoint_url(entry.api_base)
-    headers: Dict[str, str] = {
-        "Content-Type": "application/json",
-        "anthropic-version": ANTHROPIC_DEFAULT_VERSION,
-    }
+    """Build URL, headers, JSON body, and timeout for Anthropic Messages or Vertex Claude."""
+    is_vertex_claude = entry.vertex_mode == "anthropic"
+    if is_vertex_claude:
+        from src.llm.native_resolve import resolve_vertex_claude_endpoint_url
+
+        url = resolve_vertex_claude_endpoint_url(
+            entry.endpoint_url or entry.api_base,
+            wire_model=entry.wire_model,
+            stream=stream,
+        )
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+    else:
+        url = entry.endpoint_url or resolve_anthropic_endpoint_url(entry.api_base)
+        headers = {
+            "Content-Type": "application/json",
+            "anthropic-version": ANTHROPIC_DEFAULT_VERSION,
+        }
     skip_sensitive = bool(kwargs.get("_dsa_skip_sensitive_caller_headers"))
     disable_env_expansion = bool(kwargs.get("_dsa_disable_env_expansion"))
     merge_header_overrides(headers, {"extra_headers": entry.extra_headers})
@@ -1006,13 +1017,34 @@ def prepare_anthropic_request(
         safe_allowlist_only=skip_sensitive,
     )
 
-    api_key = entry.api_key or (None if skip_sensitive else kwargs.get("api_key"))
-    if (
-        api_key
-        and not has_header_case_insensitive(headers, "x-api-key")
-        and not has_header_case_insensitive(headers, "authorization")
-    ):
-        headers["x-api-key"] = str(api_key)
+    req_timeout = kwargs.get("timeout")
+    if req_timeout is None:
+        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
+    auth_timeout = kwargs.get("_dsa_auth_timeout")
+    if auth_timeout is None and isinstance(req_timeout, (int, float)):
+        auth_timeout = float(req_timeout)
+
+    if is_vertex_claude:
+        if entry.auth_mode == "vertex_adc":
+            if not has_header_case_insensitive(headers, "authorization"):
+                from src.llm.vertex_auth import apply_vertex_adc_auth
+
+                apply_vertex_adc_auth(
+                    headers,
+                    url=url,
+                    vertex_credentials=entry.vertex_credentials,
+                    timeout=auth_timeout,
+                )
+        elif entry.api_key and not has_header_case_insensitive(headers, "authorization") and not has_header_case_insensitive(headers, "x-api-key"):
+            headers["Authorization"] = f"Bearer {entry.api_key}"
+    else:
+        api_key = entry.api_key or (None if skip_sensitive else kwargs.get("api_key"))
+        if (
+            api_key
+            and not has_header_case_insensitive(headers, "x-api-key")
+            and not has_header_case_insensitive(headers, "authorization")
+        ):
+            headers["x-api-key"] = str(api_key)
 
     effective_kwargs = _merge_request_defaults(entry, kwargs)
     payload = build_anthropic_payload(
@@ -1022,7 +1054,9 @@ def prepare_anthropic_request(
         deployment_extra_body=entry.extra_body,
         **effective_kwargs,
     )
-    req_timeout = kwargs.get("timeout")
-    if req_timeout is None:
-        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
+    if is_vertex_claude:
+        payload.pop("model", None)
+        payload.setdefault("anthropic_version", "vertex-2023-10-16")
+        if not stream:
+            payload.pop("stream", None)
     return url, headers, payload, req_timeout

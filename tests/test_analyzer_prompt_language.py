@@ -14,12 +14,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-
-    ensure_litellm_stub()
 
 from src.agent.skills.defaults import CORE_TRADING_SKILL_POLICY_EN, CORE_TRADING_SKILL_POLICY_ZH
 from src.analyzer import GeminiAnalyzer, _legacy_audit_marker_specs

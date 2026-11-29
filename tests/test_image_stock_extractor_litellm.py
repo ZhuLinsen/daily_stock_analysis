@@ -7,20 +7,9 @@ Covers:
 - _call_litellm_vision(): request payload / timeout / error handling
 - extract_stock_codes_from_image(): magic bytes check, parsing
 """
-import sys
-from unittest.mock import MagicMock
-
-# Stub out litellm and heavy chain-imports before any project code is loaded,
-# so these tests run without the package installed in this environment.
-if "litellm" not in sys.modules:
-    sys.modules["litellm"] = MagicMock()
-# Stub google.generativeai if absent (imported transitively by some modules)
-for _stub in ("google.generativeai", "google.genai", "anthropic"):
-    if _stub not in sys.modules:
-        sys.modules[_stub] = MagicMock()
+from unittest.mock import MagicMock, patch
 
 import pytest
-from unittest.mock import patch
 
 from src.services.image_stock_extractor import (
     _resolve_vision_model,
@@ -167,7 +156,7 @@ class TestCallLitellmVision:
     def test_calls_litellm_with_image(self):
         cfg = _cfg(openai_vision_model=None, litellm_model="", gemini_api_keys=[_GEMINI_KEY])
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_completion",
                    return_value=self._good_response()) as mock_comp:
             result = _call_litellm_vision("base64data", "image/jpeg")
             assert result == '["600519"]'
@@ -183,7 +172,7 @@ class TestCallLitellmVision:
             openai_base_url="https://aihubmix.com/v1",
         )
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_completion",
                    return_value=self._good_response()) as mock_comp:
             _call_litellm_vision("b64", "image/jpeg")
             kwargs = mock_comp.call_args[1]
@@ -207,7 +196,7 @@ class TestCallLitellmVision:
             }],
         )
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_completion",
                    return_value=self._good_response()) as mock_comp:
             _call_litellm_vision("b64", "image/jpeg")
 
@@ -231,7 +220,7 @@ class TestCallLitellmVision:
             }],
         )
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_completion",
                    return_value=self._good_response()) as mock_comp:
             _call_litellm_vision("b64", "image/jpeg")
 
@@ -254,7 +243,7 @@ class TestCallLitellmVision:
             }],
         )
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion") as mock_comp:
+             patch("src.services.image_stock_extractor.dispatch_completion") as mock_comp:
             with pytest.raises(ValueError, match="No API key found"):
                 _call_litellm_vision("b64", "image/jpeg")
         mock_comp.assert_not_called()
@@ -276,7 +265,7 @@ class TestCallLitellmVision:
         empty_resp = MagicMock()
         empty_resp.choices = []
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_completion",
                    return_value=empty_resp):
             with pytest.raises(ValueError, match="returned empty response"):
                 _call_litellm_vision("b64", "image/jpeg")
@@ -298,7 +287,7 @@ class TestCallLitellmVision:
             openai_api_keys=[_OPENAI_KEY],
         )
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion") as mock_comp:
+             patch("src.services.image_stock_extractor.dispatch_completion") as mock_comp:
             with pytest.raises(ValueError, match="Hermes Vision"):
                 _call_litellm_vision("b64", "image/jpeg")
         mock_comp.assert_not_called()
@@ -320,7 +309,7 @@ class TestCallLitellmVision:
             openai_api_keys=[_OPENAI_KEY],
         )
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion") as mock_comp:
+             patch("src.services.image_stock_extractor.dispatch_completion") as mock_comp:
             with pytest.raises(ValueError, match="Hermes Vision"):
                 _call_litellm_vision("b64", "image/jpeg")
         mock_comp.assert_not_called()
@@ -349,7 +338,7 @@ class TestCallLitellmVision:
             openai_api_keys=[_OPENAI_KEY],
         )
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion") as mock_comp:
+             patch("src.services.image_stock_extractor.dispatch_completion") as mock_comp:
             with pytest.raises(ValueError, match="Hermes Vision"):
                 _call_litellm_vision("b64", "image/jpeg")
         mock_comp.assert_not_called()
@@ -453,7 +442,7 @@ class TestExtractStockCodesFromImage:
         cfg = _cfg(gemini_api_keys=[_GEMINI_KEY])
         jpeg = _make_jpeg_bytes()
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_completion",
                    return_value=self._good_vision_response()):
             items, raw = extract_stock_codes_from_image(jpeg, "image/jpeg")
             codes = [i[0] for i in items]
@@ -479,7 +468,7 @@ class TestExtractStockCodesFromImage:
         cfg = _cfg(gemini_api_keys=[_GEMINI_KEY])
         jpeg = _make_jpeg_bytes()
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_completion",
                    side_effect=RuntimeError("network down")) as mock_completion, \
              patch("src.services.image_stock_extractor.time.sleep") as mock_sleep:
             with pytest.raises(ValueError, match="Vision API 调用失败"):

@@ -1,68 +1,50 @@
-# Native 4-Protocol HTTPX + SSE Transport & `LLM_TRANSPORT_MODE`
+# Native HTTPX + SSE Transport Architecture
 
-`daily_stock_analysis` decouples stock analysis, Ask-Stock Agent, stock screening, Vision extraction, and Channel Test from direct `litellm` SDK imports through the unified boundary in `src/llm/transport.py`. Phase 2 added the native `httpx` + SSE transport engine (`NativeUnifiedTransport` / `NativeUnifiedRouter`), and Phase 3 promotes `LLM_TRANSPORT_MODE=auto` as the default while keeping `LLM_TRANSPORT_MODE=litellm` as an instant env-only rollback.
+`daily_stock_analysis` routes **all** LLM calls—stock analysis, Ask-Stock Agent, stock screening, Vision extraction, market review, and Channel Test—directly over a built-in native `httpx` + SSE transport engine (`src/llm/transport.py`, `src/llm/native_engine.py`, `src/llm/native_resolve.py`).
 
-## Runtime Switch (`LLM_TRANSPORT_MODE`, Env-Only)
+There is **zero** `litellm`, `openai`, or `orjson` SDK dependency in `requirements.txt`, Docker images, GitHub Actions, or desktop builds (`tiktoken<0.12` remains pinned in `requirements.txt` solely as a transitive dependency of `tavily-python`, Issue #537, with zero direct imports in repository code).
 
-Configure `LLM_TRANSPORT_MODE` in `.env`, process environment variables, or GitHub Actions Variables/Secrets (it is intentionally env-only and not exposed in Web Settings):
+> **Backward compatibility**: Existing `.env` files (`LLM_CHANNELS`, `LITELLM_MODEL`, `LITELLM_FALLBACK_MODELS`, `LITELLM_CONFIG` YAML, legacy provider keys, and `GENERATION_BACKEND=litellm`) continue working automatically without migration. Legacy `LLM_TRANSPORT_MODE` is deprecated, emits a one-time warning if set to a non-native value, and is ignored.
 
-| Value | Behavior | LiteLLM Import |
+## Supported Protocols & Cloud Providers
+
+| Protocol / Provider | Wire Contract & Auth | Extra Dependencies |
 | --- | --- | --- |
-| `auto` *(default)* | Routes **OpenAI Chat Completions**, **OpenAI Responses API**, **Anthropic Messages**, and **Google Gemini REST** through native `httpx` + SSE. Decisions happen **per alias group**: any alias backed by a cloud-IAM provider (`azure*`, `bedrock*`, `vertex_ai*`, `sagemaker*`, `cohere*`) or a missing-base custom provider is delegated to `LiteLLMTransport` without downgrading sibling native aliases. | Fallback alias only |
-| `litellm` *(instant rollback)* | Uses `LiteLLMTransport`, preserving legacy `litellm` SDK routing and test-patch hooks. | On demand |
-| `native` | Strictly enforces native HTTPX + SSE (`fallback_to_litellm=False`) with **zero** `litellm` import at startup or inference time. Fails closed (`NativeConfigError`) before any network I/O on unsupported providers or missing `api_base`. | Never imported |
+| **OpenAI Chat (`openai_chat`)** | `POST /chat/completions`; `Authorization: Bearer <key>`; JSON + SSE ending with `[DONE]`. Works with OpenAI, DeepSeek, OpenRouter, AIHubmix, Modelflare, x6.ai, SiliconFlow, Requesty, DashScope, Zhipu, Moonshot, MiniMax, Volcengine, Groq, xAI, Mistral, Together, Fireworks, Perplexity, Cerebras, DeepInfra, Hugging Face Inference Providers (`HF_TOKEN`, including `huggingface/<provider>/<org>/<model>`), SambaNova, Novita, Nebius, NVIDIA NIM, Hyperbolic, Featherless, Friendli, Chutes, Ollama, vLLM, LM Studio, Hermes, and any One-API / New-API relay. | None |
+| **OpenAI Responses (`openai_responses`)** | `POST /responses`; `Authorization: Bearer <key>`; `store=false` default + `include: ["reasoning.encrypted_content"]`; SSE ending with `response.completed` / `response.incomplete`. | None |
+| **Anthropic Messages (`anthropic`)** | `POST /v1/messages`; `x-api-key` + `anthropic-version: 2023-06-01` (overrideable to Bearer via `EXTRA_HEADERS`); ordered `thinking` + `text` + `tool_use` blocks; SSE ending with `message_stop`. | None |
+| **Google Gemini REST (`gemini`)** | `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent?alt=sse`; `x-goog-api-key`; `systemInstruction`, `contents`, `inlineData`, `thoughtSignature`. | None |
+| **Azure OpenAI & Azure AI Foundry (`azure/`, `azure_ai/`)** | Classic Azure OpenAI (`{base}/openai/deployments/{deployment}/chat/completions?api-version=...`, `api-key` or origin-bound Entra `Authorization: Bearer <AZURE_AD_TOKEN>`), Azure v1 (`{base}/openai/v1/chat/completions`), Azure Responses (`{base}/openai/v1/responses` with deployment name in `model`), and Azure AI Foundry (`{base}/models/chat/completions`). | None |
+| **Cohere (`cohere/`, `cohere_chat/`)** | Native OpenAI-compatible endpoint `https://api.cohere.ai/compatibility/v1/chat/completions` with `Authorization: Bearer <COHERE_API_KEY>`. | None |
+| **Google Vertex AI (`vertex_ai/`, `vertex_ai_beta/`)** | Gemini models (`:generateContent` / `:streamGenerateContent?alt=sse`), Claude on Vertex (`:rawPredict` / `:streamRawPredict` with `anthropic_version: "vertex-2023-10-16"`), and `/endpoints/openapi` OpenAI-compatible models. Supports **Vertex Express API Key** (`VERTEXAI_API_KEY`, zero extra deps) and **GCP ADC / Service Account** (`VERTEXAI_PROJECT` + `VERTEXAI_LOCATION` + `GOOGLE_APPLICATION_CREDENTIALS`). Ambient ADC / `VERTEXAI_API_KEY` are strictly bound to official `*.aiplatform.googleapis.com` HTTPS origins. | None for Express API key; optional `pip install google-auth` for GCP ADC |
+| **AWS Bedrock, SageMaker & Retired Proprietary SDK Providers** | Direct AWS IAM SigV4 (`bedrock*`, `sagemaker*`) and legacy proprietary non-OpenAI-compatible providers (`replicate`, `watsonx*`, `aleph_alpha`, `nlp_cloud`, `palm`, `ai21`, `azure_text`) are **not** built in. Connect via an OpenAI-compatible endpoint or relay using `LLM_CHANNELS=custom` (`LLM_CUSTOM_BASE_URL`, `LLM_CUSTOM_API_KEY`, `LLM_CUSTOM_MODELS`). Direct `bedrock/` or `sagemaker/` prefixes fail closed with `NativeConfigError(error_code="unsupported_provider_requires_gateway")`. | None |
 
-Recognized aliases:
-- `""`, `"auto"`, `"native_httpx"`, `"hybrid"` → `"auto"`
-- `"litellm"` → `"litellm"`
-- `"native"`, `"native_only"`, `"httpx"` → `"native"`
-- Any unrecognized value logs an English warning and safely falls back to `"auto"`.
+## Deterministic Protocol Precedence & Opaque Wire Models
 
-## Deterministic Protocol Precedence (R1) & Opaque Wire Models (R4)
+`src/llm/native_resolve.py` (`resolve_deployment()`) is the single shared resolver used across analyzer, Agent, Vision, screening, Doctor, and Test Channel:
 
-`src/llm/native_resolve.py` (`resolve_deployment()`) is the single shared resolver used by analyzer, Agent, Vision, screening, and Test Channel:
-
-1. **Cloud-IAM fallback check first**: `azure`, `azure_ai`, `azure_text`, `bedrock`, `bedrock_mantle`, `vertex_ai`, `vertex_ai_beta`, `sagemaker*`, `cohere*` → `Unsupported` (even if `wire_protocol` is also set).
-2. **Explicit `wire_protocol`**: `openai_chat`, `openai_responses`, `anthropic`, `gemini`.
-3. **Explicit surface**: `model_info.dsa_api_surface` / `api_surface` (`chat_completions` → `openai_chat`; `responses` → `openai_responses`).
-4. **Responses encoding or path**: `responses/<model>`, `openai/responses/<model>`, or `api_base` path ending in `/responses` → `openai_responses`.
-5. **Explicit `custom_llm_provider`**: canonical native wire provider.
-6. **Canonical wire provider prefix**: strips **at most one** leading canonical wire prefix (`openai/`, `anthropic/`, `gemini/`, `deepseek/`, `openrouter/`, `ollama/`, `groq/`, `xai/`, `together_ai/`, `fireworks_ai/`, `mistral/`, `perplexity/`, `moonshot/`, `dashscope/`, `minimax/`, `volcengine/`, `zai/`). Organization/vendor namespaces (`Qwen/...`, `deepseek-ai/...`, `anthropic/...` behind an OpenAI relay) are **never** stripped.
+1. **Gateway-only providers (`bedrock*`, `sagemaker*`) & unsupported text-only endpoints (`azure_text`)**: fail closed with actionable `NativeConfigError` (`unsupported_provider_requires_gateway` / `unsupported_text_completions`).
+2. **Native cloud providers**: `vertex_ai` / `vertex_ai_beta` (Express API key or GCP ADC), `azure` / `azure_ai` (classic deployment, `/openai/v1`, Foundry `/models`), and `cohere` / `cohere_chat`.
+3. **Explicit `wire_protocol`**: `openai_chat`, `openai_responses`, `anthropic`, `gemini`.
+4. **Explicit API surface**: `model_info.dsa_api_surface` / `api_surface` (`chat_completions` → `openai_chat`; `responses` → `openai_responses`).
+5. **Responses encoding or path**: `responses/<model>`, `openai/responses/<model>`, or `api_base` ending in `/responses` → `openai_responses`.
+6. **Canonical wire prefix**: strips **at most one** leading canonical provider prefix (`openai/`, `anthropic/`, `gemini/`, `deepseek/`, `openrouter/`, `ollama/`, `groq/`, `xai/`, `together_ai/`, `fireworks_ai/`, `mistral/`, `perplexity/`, `moonshot/`, `dashscope/`, `minimax/`, `volcengine/`, `zai/`). Organization/vendor namespaces (`Qwen/...`, `deepseek-ai/...`, `anthropic/...` behind an OpenAI relay) are **never** stripped.
 7. **`api_base` host/path rules**: `/v1beta/openai` or `/openai` → `openai_chat`; `api.anthropic.com` or `.../messages` → `anthropic`; `generativelanguage.googleapis.com` or `:generateContent` → `gemini`; any other custom URL → `openai_chat`.
-8. **No model-name Responses auto-hijack**: `gpt-5`, `o3`, `o4`, and `codex` models default to `openai_chat` unless `responses` is explicitly selected via surface, encoding, or `/responses` URL.
+8. **No model-name Responses auto-hijack**: `gpt-5`, `o3`, `o4`, and `codex` default to `openai_chat` unless `responses` is explicitly selected via surface, encoding, or `/responses` URL.
 
-Fail-closed endpoint & origin-bound credential guarantees:
+Fail-closed & origin-bound credential guarantees:
 - Non-`openai` providers without a verified default base URL (`custom`, `openai_compatible`, `vllm`, `hosted_vllm`, `lm_studio`, unknown prefixes) fail closed with **zero HTTP requests** instead of defaulting to `api.openai.com`.
 - `os.environ/VAR` references in `api_key`, `api_base`, `base_url`, and `extra_headers` are expanded centrally; unset endpoint env vars fail closed.
-- Provider env keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `TOGETHERAI_API_KEY`, `FIREWORKS_AI_API_KEY`, `PERPLEXITYAI_API_KEY`, `DEEPSEEK_API_KEY`, etc.) and `extra_headers` stay strictly origin-bound (`scheme + host + port`).
+- Provider env keys and `extra_headers` stay strictly origin-bound (`scheme + host + port`), and cross-origin HTTP 302 redirects are blocked with `follow_redirects=False`.
 
 ## Three Third-Party Relay Modes
 
-Arbitrary third-party relays, aggregators, reverse proxies, and self-hosted servers work without vendor lock-in:
+1. **OpenAI-Compatible Relay (`openai_chat` / `openai_responses`)**: works with One-API, New-API, OpenRouter, AIHubmix, Modelflare, x6.ai, SiliconFlow, Requesty, Cloudflare/Vercel AI Gateway, Ollama (`http://127.0.0.1:11434` auto-normalizes to `/v1/chat/completions`), vLLM, LM Studio, and Hermes no-proxy loopback. Preserves custom paths (`/v1`, `/api/v3`, `/api/paas/v4`, `/v6`, `/compatible-mode/v1`) and passes opaque model IDs (`claude-sonnet-4-6`, `Qwen/Qwen3-235B`, `anthropic/claude-sonnet-4`) verbatim.
+2. **Anthropic Messages Proxy (`anthropic`)**: set `PROTOCOL=anthropic` with any custom `BASE_URL` (normalized cleanly to `/v1/messages` or `/messages` without duplicating `/v1`), preserving ordered `provider_blocks` (`thinking` + `text`) across multi-turn tool replay.
+3. **Gemini REST Proxy (`gemini`)**: set `PROTOCOL=gemini` with any custom `BASE_URL` (auto-appends `/v1beta` when absent and merges `alt=sse` query-safely while preserving existing query parameters), preserving `functionCall.id` and `thoughtSignature`.
 
-1. **OpenAI-Compatible Relay (`openai_chat` / `openai_responses`)**
-   - Works with One-API, New-API, OpenRouter, AIHubmix, Modelflare, x6.ai, SiliconFlow, Requesty, Cloudflare/Vercel AI Gateway, Ollama (`http://127.0.0.1:11434` auto-normalizes to `/v1/chat/completions`), vLLM, LM Studio, and Hermes no-proxy loopback.
-   - Preserves custom paths (`/v1`, `/api/v3`, `/api/paas/v4`, `/v6`, `/compatible-mode/v1`) and query strings, passes opaque model IDs (`claude-sonnet-4-6`, `gpt-5`, `Qwen/Qwen3-235B`, `anthropic/claude-sonnet-4`) verbatim, maps `max_tokens` → `max_completion_tokens` for `o1`/`o3`/`o4`/`gpt-5+` (with one-shot HTTP 400 recovery), and sends `stream_options` only when explicitly requested or targeting official `api.openai.com`.
-2. **Anthropic Messages Proxy (`anthropic`)**
-   - Set `PROTOCOL=anthropic` with any custom `BASE_URL` (with or without `/v1`; normalized cleanly to `/v1/messages` or `/messages` without duplicating `/v1`).
-   - Sends `x-api-key` + `anthropic-version: 2023-06-01` (overrideable to `Authorization: Bearer ...` via `EXTRA_HEADERS`), preserves ordered `provider_blocks` (`thinking` + visible `text`) across multi-turn tool replay, keeps list-form system `cache_control`, and maps `reasoning_effort` to `thinking.budget_tokens`.
-3. **Gemini REST Proxy (`gemini`)**
-   - Set `PROTOCOL=gemini` with any custom `BASE_URL` (auto-appends `/v1beta` for both official Google endpoints and custom reverse proxies lacking `/v1`/`/v1beta`/`/v1alpha`/`/models/`, and merges `alt=sse` query-safely via `parse_qsl`/`urlencode` while preserving existing `?key=` params).
-   - Uses `x-goog-api-key` header auth (unless `?key=` or `Authorization` is explicitly supplied), preserves/echoes `functionCall.id` and `thoughtSignature` on all parts, raises on `promptFeedback.blockReason`, and sanitizes tool JSON schemas to LiteLLM parity.
+## Pool, SSE, Per-Alias Isolation & Diagnostics
 
-## Official Protocol Specifications
-
-| Native Protocol | Wire Contract | Authoritative Official Sources |
-| --- | --- | --- |
-| `openai_chat` | `POST /chat/completions`; `Authorization: Bearer <key>`; JSON + SSE ending with `[DONE]` | [OpenAI Chat Completions Create](https://platform.openai.com/docs/api-reference/chat/create), [OpenAI Chat Streaming](https://platform.openai.com/docs/api-reference/chat-streaming), [LiteLLM OpenAI-Compatible](https://docs.litellm.ai/docs/providers/openai_compatible) |
-| `openai_responses` | `POST /responses`; `Authorization: Bearer <key>`; `store=false` default + `include: ["reasoning.encrypted_content"]`; SSE ending with `response.completed` / `response.incomplete` | [OpenAI Responses Create](https://platform.openai.com/docs/api-reference/responses/create), [OpenAI Responses Streaming](https://platform.openai.com/docs/api-reference/responses-streaming), [Migrate to Responses](https://platform.openai.com/docs/guides/migrate-to-responses) |
-| `anthropic` | `POST /v1/messages`; `x-api-key` + `anthropic-version: 2023-06-01`; ordered `thinking` + `text` + `tool_use` blocks; SSE ending with `message_stop` | [Anthropic Messages](https://docs.anthropic.com/en/api/messages), [Anthropic Messages Streaming](https://docs.anthropic.com/en/api/messages-streaming), [Prompt Caching](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching), [Extended Thinking](https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking) |
-| `gemini` | `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent?alt=sse`; `x-goog-api-key`; `systemInstruction`, `contents`, `inlineData`, `thoughtSignature`; SSE ending with `finishReason` | [Gemini generateContent](https://ai.google.dev/api/generate-content), [Gemini Function Calling](https://ai.google.dev/gemini-api/docs/function-calling), [Gemini Thinking](https://ai.google.dev/gemini-api/docs/thinking), [Gemini API Keys](https://ai.google.dev/gemini-api/docs/api-key) |
-
-## Pool, SSE, Diagnostics & Rollback
-
-- **Pool & Attempt Budget (`src/llm/native_pool.py`, `src/llm/native_engine.py`)**: exact alias matching, equal-priority round-robin rotation (`priority=0` default), cooldown skip honoring both numeric and HTTP-date `Retry-After`, total attempts capped at `1 + num_retries`, fail-fast on HTTP 400/413/422/404 and HTTP 200 HTML, and WAF/model-disabled HTTP 403 classified separately from bad API keys.
-- **Deadline & Stream Ownership**: single monotonic deadline per logical call (respecting stock cancellation), cancellation checks inside the SSE chunk loop, closeable `NativeStreamWrapper` even when never iterated, BOM stripping, rejection of truncated EOF frames and missing terminal markers, and pooled `httpx.Client` cleanup on `reset_transport_cache()`.
-- **Diagnostics**: `python main.py --doctor` reports `checks["llm"]["llm_transport_mode"]` and prints `transport=<mode>` on the `[llm]` line; usage audit records report the actual execution engine (`native` vs `litellm`).
-- **Verification Boundary**: offline CI validates all 4 protocols, SSE fuzzing, pool properties, redaction, real-TCP loopback + proxy stub, and a LiteLLM-vs-native parity harness; live SaaS vendor endpoints require opt-in verification via **Test Channel** or soak runs before promoting defaults.
-- **Instant Rollback**: set `LLM_TRANSPORT_MODE=litellm` in `.env` or your process/Actions environment.
+- **Pool & Per-Alias Isolation (`src/llm/native_pool.py`, `src/llm/transport.py`)**: exact alias matching, equal-priority round-robin rotation (`priority=0` default), cooldown skip honoring numeric and HTTP-date `Retry-After`, total attempts capped at `1 + num_retries`, fail-fast on HTTP 400/413/422/404 and HTTP 200 HTML, and WAF/model-disabled HTTP 403 classified separately from bad API keys. An invalid deployment in one alias is isolated in `alias_errors` and never prevents sibling healthy aliases from running.
+- **Deadline & Stream Ownership**: single monotonic deadline per logical call (respecting stock cancellation), cancellation checks inside the SSE chunk loop, closeable `NativeStreamWrapper` even when never iterated, BOM stripping, rejection of truncated EOF frames, and pooled `httpx.Client` cleanup on `reset_transport_cache()`.
+- **Diagnostics**: `python main.py --doctor` validates all configured native routes (including Azure/Cohere/Vertex/Vision), reports `transport=native`, and emits a deprecation warning if legacy `LLM_TRANSPORT_MODE` is set. Usage audit records report `transport="native"`.
