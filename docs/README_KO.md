@@ -55,19 +55,21 @@
 | 알림 채널 (선택) | `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`, `DISCORD_WEBHOOK_URL`, `SLACK_BOT_TOKEN` + `SLACK_CHANNEL_ID`, `EMAIL_SENDER` + `EMAIL_PASSWORD` 등 | 선택 |
 | 뉴스 검색 (권장) | `SERPAPI_API_KEYS` / `TAVILY_API_KEYS` / `BRAVE_API_KEYS` | 권장 |
 
-3. `Actions` 탭에서 워크플로우를 활성화한 뒤 `每日股票分析` → `Run workflow` 로 즉시 테스트합니다.
+3. `Actions` 탭에서 워크플로우를 활성화한 뒤 `每日股票分析` → `Run workflow` 로 즉시 테스트합니다(기본값은 휴장일 시장을 건너뛰어 리포트 없이 정상 종료되므로, 주말·공휴일에 처음 테스트할 때는 `force_run` 옵션을 체크해 실행하세요).
 
 ### 방법 2: 로컬 / WebUI / 데스크톱 앱
+
+> 사전 요구 사항: **Python 3.10+**(3.11 / 3.12 권장). 소스 코드에서 Web UI(`--serve-only`)를 실행하려면 미리 빌드된 `static/` 자산이 없는 경우 **Node.js `>=20.19.0 <27`** 및 **npm `>=10`** 이 필요합니다(미설치 시 API만 실행되며 홈 화면에 `Frontend Not Built` 안내가 표시됩니다).
 
 ```bash
 git clone https://github.com/ZhuLinsen/daily_stock_analysis.git && cd daily_stock_analysis
 pip install -r requirements.txt
 cp .env.example .env   # STOCK_LIST=005930.KS,000660.KS,AAPL 및 REPORT_LANGUAGE=ko, AI Key 설정
 
-# 지정 종목 1회 분석 실행
-python main.py --stocks 005930.KS,000660.KS,AAPL --no-market-review
+# 지정 종목 1회 분석 실행 (휴장일 테스트 시 --force-run 추가)
+python main.py --stocks 005930.KS,000660.KS,AAPL --no-market-review --force-run
 
-# Web UI 실행 (http://127.0.0.1:8000)
+# Web UI 실행 (http://127.0.0.1:8000 / Node.js >=20.19.0 <27 & npm >=10 또는 사전 빌드된 static/ 필요)
 python main.py --serve-only
 ```
 

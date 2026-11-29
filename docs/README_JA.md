@@ -19,7 +19,7 @@
 
 > [!NOTE]
 > **対応言語・データ範囲について（導入前にご確認ください）**
-> - **Web UI・AI レポート出力**：現在 **English / 中文**（および韓国語レポート）に対応しています。日本語レポート（`REPORT_LANGUAGE=ja`）は未対応のため、設定時は **`REPORT_LANGUAGE=en`** の指定を推奨します。
+> - **対応言語**：Web UI のナビゲーション・設定画面は **English / 中文** に対応しています。AI 分析レポート出力は **中文 / English / 한국어** に対応しており、日本語レポート（`REPORT_LANGUAGE=ja`）は未対応のため **`REPORT_LANGUAGE=en`** の指定を推奨します。
 > - **日本株（例: `7203.T`, `9984.T`）**：Yahoo Finance ベースで株価・日足 K 線・市場概況（`^N225` / `^TOPX`）に対応します。市場別のデータ範囲・制限事項は [Multi-Market Support & Boundaries](./market-support_EN.md) をご覧ください。
 > - **最新ドキュメント正本**：本ページは日本語向けクイック入口です。最新の詳細仕様は [English Docs](./INDEX_EN.md) / [Official Docs Site (EN)](https://dsa.zhulinsen.tech/en/) / [简体中文 README](../README.md) をご参照ください。
 
@@ -55,19 +55,21 @@
 | 通知チャネル（任意） | `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`、`DISCORD_WEBHOOK_URL`、`SLACK_BOT_TOKEN` + `SLACK_CHANNEL_ID`、`EMAIL_SENDER` + `EMAIL_PASSWORD` 等 | 任意 |
 | ニュース検索（推奨） | `SERPAPI_API_KEYS` / `TAVILY_API_KEYS` / `BRAVE_API_KEYS` | 推奨 |
 
-3. `Actions` タブでワークフローを有効化し、`每日股票分析` → `Run workflow` で手動テストを実行します。
+3. `Actions` タブでワークフローを有効化し、`每日股票分析` → `Run workflow` で手動テストを実行します（デフォルトでは休市日の市場をスキップしレポートを生成せず正常終了するため、週末・祝日に動作確認する場合は `force_run` にチェックを入れて実行してください）。
 
 ### 方法 2：ローカル / WebUI / デスクトップアプリ
+
+> 前提条件：**Python 3.10+**（3.11 / 3.12 推奨）。ソースコードから Web UI（`--serve-only`）を起動する場合は、事前ビルド済みの `static/` が無い環境では **Node.js `>=20.19.0 <27`** と **npm `>=10`** が必要です（未導入の場合は API のみ起動し `Frontend Not Built` ページが表示されます）。
 
 ```bash
 git clone https://github.com/ZhuLinsen/daily_stock_analysis.git && cd daily_stock_analysis
 pip install -r requirements.txt
 cp .env.example .env   # STOCK_LIST=7203.T,9984.T,AAPL と REPORT_LANGUAGE=en、AI Key を設定
 
-# 指定銘柄を 1 回分析
-python main.py --stocks 7203.T,9984.T,AAPL --no-market-review
+# 指定銘柄を 1 回分析（休市日にテスト実行する場合は --force-run を追加）
+python main.py --stocks 7203.T,9984.T,AAPL --no-market-review --force-run
 
-# Web UI を起動 (http://127.0.0.1:8000)
+# Web UI を起動 (http://127.0.0.1:8000 / Node.js >=20.19.0 <27 & npm >=10 またはビルド済み static/ が必要)
 python main.py --serve-only
 ```
 
