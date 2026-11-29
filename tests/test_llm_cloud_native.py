@@ -1527,26 +1527,83 @@ def test_round4_relay_channel_key_isolation_opaque_relay_model_vertex_oserror_an
     assert attempts[0]["api_base"] == "https://relay.example.com/v1"
     assert "api_key" not in attempts[0]
 
-    # 1b. Same-origin relay fallback channel preserves the primary key cleanly.
+    # 1b. Same-relay OpenAI channel (with or without explicit outer base URL) preserves key for fallback;
+    #     multi-channel fallback binds ANTHROPIC_API_KEYS strictly to the Anthropic-origin channel only.
     from src.services.screening.ranker import _resolve_candidate_credentials
 
-    same_key, same_base = _resolve_candidate_credentials(
+    same_key, same_base, same_prov, same_orig = _resolve_candidate_credentials(
         "openai/gpt-4o-mini",
         primary_model="openai/gpt-4o",
         primary_api_key="sk-same-relay-key",
         primary_base_url="https://relay.example.com/v1",
+    )
+    assert same_key == "sk-same-relay-key"
+    assert same_base == "https://relay.example.com/v1"
+    assert same_prov == "openai" and same_orig == ("https", "relay.example.com", 443)
+
+    # Single OpenAI relay channel inheriting OPENAI_API_KEY (no outer base URL) keeps key on both primary & fallback.
+    no_base_key, no_base_url, no_base_prov, no_base_orig = _resolve_candidate_credentials(
+        "openai/gpt-4o-mini",
+        primary_model="openai/gpt-4o",
+        primary_api_key="sk-openai-relay-key",
+        primary_base_url="",
+    )
+    relay_attempts = _build_litellm_attempts(
+        "openai/gpt-4o-mini",
+        api_key=no_base_key,
+        base_url=no_base_url,
         channels=[
             {
                 "name": "relay",
                 "protocol": "openai",
                 "base_url": "https://relay.example.com/v1",
                 "api_keys": [],
-                "models": ["openai/gpt-4o-mini"],
+                "models": ["openai/gpt-4o", "openai/gpt-4o-mini"],
             }
         ],
+        outer_key_provider=no_base_prov,
+        outer_key_origin=no_base_orig,
     )
-    assert same_key == "sk-same-relay-key"
-    assert same_base == "https://relay.example.com/v1"
+    assert len(relay_attempts) == 1
+    assert relay_attempts[0]["api_key"] == "sk-openai-relay-key"
+
+    # Mixed-origin channels for Anthropic fallback: Anthropic-origin channel gets ANTHROPIC_API_KEYS,
+    # while an OpenAI relay channel for the same model NEVER receives ANTHROPIC_API_KEYS.
+    with patch.dict(os.environ, {"ANTHROPIC_API_KEYS": "sk-ant-plural-secret"}, clear=True):
+        ant_key, ant_base, ant_prov, ant_orig = _resolve_candidate_credentials(
+            "claude-3-5-haiku",
+            primary_model="anthropic/claude-3-5-sonnet",
+            primary_api_key="sk-ant-plural-secret",
+            primary_base_url="",
+        )
+        mixed_attempts = _build_litellm_attempts(
+            "claude-3-5-haiku",
+            api_key=ant_key,
+            base_url=ant_base,
+            channels=[
+                {
+                    "name": "ant_official",
+                    "protocol": "anthropic",
+                    "base_url": "https://api.anthropic.com",
+                    "api_keys": [],
+                    "models": ["anthropic/claude-3-5-haiku"],
+                },
+                {
+                    "name": "unrelated_relay",
+                    "protocol": "openai",
+                    "base_url": "https://relay.example.com/v1",
+                    "api_keys": [],
+                    "models": ["openai/claude-3-5-haiku"],
+                },
+            ],
+            outer_key_provider=ant_prov,
+            outer_key_origin=ant_orig,
+        )
+    assert len(mixed_attempts) == 2
+    assert mixed_attempts[0]["api_base"] == "https://api.anthropic.com"
+    assert mixed_attempts[0]["api_key"] == "sk-ant-plural-secret"
+    assert mixed_attempts[1]["api_base"] == "https://relay.example.com/v1"
+    assert "api_key" not in mixed_attempts[1]
 
     # 2. P1-1: Opaque relay model ID (Qwen/Qwen3) preserves OPENAI_BASE_URL & OPENAI_API_KEY in screening.
     with patch.dict(

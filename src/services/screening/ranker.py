@@ -137,19 +137,14 @@ def _resolve_candidate_credentials(
     primary_model: str,
     primary_api_key: str,
     primary_base_url: str,
-    channels: list[dict[str, object]] | None = None,
-) -> tuple[str, str]:
-    """Resolve ``(api_key, base_url)`` for one ranking candidate strictly by resolved provider and origin.
+) -> tuple[str, str, str, tuple[str, str, int] | None]:
+    """Resolve ``(api_key, base_url, key_provider, key_origin)`` for one ranking candidate.
 
     Never forwards the primary model's credentials or base URL to a fallback candidate
     targeting a different provider or origin (including bare ``deepseek-*`` / ``claude-*`` /
-    ``gemini-*`` fallbacks or explicit ``huggingface/*`` fallbacks under ``LLM_API_KEY``),
-    and binds credentials after channel selection when a matching channel owns its own base URL.
+    ``gemini-*`` fallbacks or explicit ``huggingface/*`` fallbacks under ``LLM_API_KEY``).
+    Per-channel origin enforcement then runs independently inside ``_build_litellm_attempts``.
     """
-    if candidate_model == primary_model:
-        return primary_api_key, primary_base_url
-
-    from src.llm.native_resolve import url_origin
     from src.services.screening.config import (
         _resolve_llm_api_key,
         _resolve_llm_base_url,
@@ -161,19 +156,8 @@ def _resolve_candidate_credentials(
         primary_model,
         base_url=primary_base_url,
     )
-    # Bind credentials after channel selection: when every matching channel for this
-    # fallback model defines its own base_url, preserve the primary key ONLY if a
-    # matching channel targets the exact same relay origin; otherwise never resolve
-    # unrelated ambient provider env keys (such as DEEPSEEK_API_KEYS) onto it.
-    if channels:
-        matched_channels = [ch for ch in channels if _channel_matches_model(ch, candidate_model)]
-        if matched_channels and all(str(ch.get("base_url", "") or "").strip() for ch in matched_channels):
-            if primary_origin is not None and any(
-                url_origin(str(ch.get("base_url", "") or "").strip()) == primary_origin
-                for ch in matched_channels
-            ):
-                return primary_api_key, primary_base_url
-            return "", ""
+    if candidate_model == primary_model:
+        return primary_api_key, primary_base_url, primary_provider, primary_origin
 
     cand_provider = _resolve_screening_provider(candidate_model)
     _cand_prov_raw, cand_origin_raw = _resolve_screening_model_target(candidate_model)
@@ -185,9 +169,9 @@ def _resolve_candidate_credentials(
                     base_url=primary_base_url,
                 )
                 if cand_prov_with_base == primary_provider and cand_orig_with_base == primary_origin:
-                    return primary_api_key, primary_base_url
+                    return primary_api_key, primary_base_url, primary_provider, primary_origin
         elif cand_origin_raw is not None and cand_origin_raw == primary_origin:
-            return primary_api_key, primary_base_url
+            return primary_api_key, primary_base_url, primary_provider, primary_origin
 
     cand_base_url = _resolve_llm_base_url(candidate_model, allow_generic_override=False)
     cand_api_key = _resolve_llm_api_key(
@@ -195,7 +179,11 @@ def _resolve_candidate_credentials(
         allow_generic_override=False,
         base_url=cand_base_url,
     )
-    return cand_api_key, cand_base_url
+    cand_key_provider, cand_key_origin = _resolve_screening_model_target(
+        candidate_model,
+        base_url=cand_base_url,
+    )
+    return cand_api_key, cand_base_url, cand_key_provider, cand_key_origin
 
 
 def rank_candidates_with_metadata(
@@ -245,12 +233,11 @@ def rank_candidates_with_metadata(
 
     for candidate_model in model_chain:
         attempted_models.append(candidate_model)
-        cand_api_key, cand_base_url = _resolve_candidate_credentials(
+        cand_api_key, cand_base_url, _cand_key_prov, _cand_key_orig = _resolve_candidate_credentials(
             candidate_model,
             primary_model=llm_model,
             primary_api_key=llm_api_key,
             primary_base_url=llm_base_url,
-            channels=channels,
         )
         model_errors: list[str] = []
         for attempt in range(max_retries + 1):
@@ -691,18 +678,19 @@ def _call_llm(
             return router_result
 
     for candidate_model in model_chain:
-        cand_api_key, cand_base_url = _resolve_candidate_credentials(
+        cand_api_key, cand_base_url, cand_key_provider, cand_key_origin = _resolve_candidate_credentials(
             candidate_model,
             primary_model=model,
             primary_api_key=api_key,
             primary_base_url=base_url,
-            channels=channels,
         )
         for kwargs in _build_litellm_attempts(
             candidate_model,
             api_key=cand_api_key,
             base_url=cand_base_url,
             channels=channels or [],
+            outer_key_provider=cand_key_provider,
+            outer_key_origin=cand_key_origin,
         ):
             kwargs["messages"] = messages
             kwargs["timeout"] = timeout_sec
@@ -1280,6 +1268,8 @@ def _build_litellm_attempts(
     api_key: str,
     base_url: str,
     channels: list[dict[str, object]],
+    outer_key_provider: str | None = None,
+    outer_key_origin: tuple[str, str, int] | None = None,
 ) -> list[dict[str, object]]:
     from src.llm.native_resolve import url_origin
     from src.services.screening.config import _resolve_screening_model_target
@@ -1288,9 +1278,19 @@ def _build_litellm_attempts(
     matched_channel = False
     outer_base_url = str(base_url or "").strip()
     outer_api_key = str(api_key or "").strip()
-    outer_provider, outer_origin = _resolve_screening_model_target(
+    resolved_outer_provider, resolved_outer_origin = _resolve_screening_model_target(
         model,
         base_url=outer_base_url,
+    )
+    outer_provider = (
+        str(outer_key_provider).strip().lower()
+        if outer_key_provider is not None
+        else resolved_outer_provider
+    )
+    outer_origin = (
+        outer_key_origin
+        if outer_key_origin is not None
+        else resolved_outer_origin
     )
     for channel in channels:
         if not _channel_matches_model(channel, model):
