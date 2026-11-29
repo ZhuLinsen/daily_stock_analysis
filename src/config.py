@@ -450,63 +450,33 @@ def is_supported_llm_channel_api_surface_value(value: Optional[str]) -> bool:
     return not canonical or canonical in SUPPORTED_LLM_CHANNEL_API_SURFACES
 
 
-@lru_cache(maxsize=1)
-def _get_cached_litellm_model_providers() -> frozenset[str]:
-    providers = set(_FALLBACK_LITELLM_MODEL_PROVIDERS)
-    try:
-        from src.llm.transport import get_model_providers
+def get_recognized_llm_model_providers() -> frozenset[str]:
+    """Return the repository-maintained set of recognized provider routing prefixes.
 
-        resolved = get_model_providers()
-        if resolved:
-            providers.update(resolved)
-        else:
-            logger.debug("LiteLLM provider metadata unavailable; using the compatibility fallback")
-    except (ImportError, AttributeError, TypeError):
-        logger.debug("LiteLLM provider metadata unavailable; using the compatibility fallback")
-    return frozenset(providers)
-
-
-def get_litellm_model_providers() -> frozenset[str]:
-    """Return provider identifiers from the active LLM transport backend.
-
-    Under the default LiteLLM transport this loads LiteLLM's routing enum via
-    ``src.llm.transport.get_model_providers()``; the fallback allow-list is only
-    used for lightweight stubs or unavailable metadata.
+    Used strictly for distinguishing provider routing prefixes (e.g. ``openai/``,
+    ``anthropic/``, ``gemini/``, ``azure/``, ``vertex_ai/``) from opaque relay org
+    namespaces (e.g. ``Qwen/``, ``deepseek-ai/``). Actual execution support is
+    validated separately by :func:`src.llm.native_resolve.resolve_deployment`.
     """
-    from src.llm.transport import get_transport_override
+    from src.llm.native_resolve import CANONICAL_LITELLM_PROVIDERS
 
-    override = get_transport_override()
-    if override is not None:
-        providers = set(_FALLBACK_LITELLM_MODEL_PROVIDERS)
-        try:
-            resolved = override.get_model_providers()
-            if resolved:
-                providers.update(resolved)
-            else:
-                logger.debug("LiteLLM provider metadata unavailable; using the compatibility fallback")
-        except (ImportError, AttributeError, TypeError):
-            logger.debug("LiteLLM provider metadata unavailable; using the compatibility fallback")
-        return frozenset(providers)
-    return _get_cached_litellm_model_providers()
-
-
-get_litellm_model_providers.cache_clear = _get_cached_litellm_model_providers.cache_clear  # type: ignore[attr-defined]
+    return frozenset(_FALLBACK_LITELLM_MODEL_PROVIDERS | CANONICAL_LITELLM_PROVIDERS)
 
 
 def get_explicit_llm_channel_model_provider(model: str) -> str:
-    """Return the explicit LiteLLM provider prefix, if the model has one.
+    """Return the explicit provider routing prefix, if the model has one.
 
     A slash alone does not establish a provider: OpenAI-compatible gateways
     commonly expose provider-owned IDs such as ``Qwen/Qwen3`` or
-    ``deepseek-ai/DeepSeek-V3``. Only prefixes understood as LiteLLM providers
-    are treated as routing declarations.
+    ``deepseek-ai/DeepSeek-V3``. Only recognized provider prefixes are treated
+    as routing declarations.
     """
     normalized_model = (model or "").strip()
     if "/" not in normalized_model:
         return ""
     raw_prefix = normalized_model.split("/", 1)[0].lower()
     canonical_prefix = canonicalize_llm_channel_protocol(raw_prefix)
-    providers = get_litellm_model_providers()
+    providers = get_recognized_llm_model_providers()
     if raw_prefix in providers:
         return raw_prefix
     if canonical_prefix in providers:
@@ -972,7 +942,7 @@ def normalize_llm_channel_model(model: str, protocol: Optional[str], base_url: O
         raw_prefix, remainder = normalized_model.split("/", 1)
         prefix = raw_prefix.lower()
         canonical_prefix = canonicalize_llm_channel_protocol(prefix)
-        providers = get_litellm_model_providers()
+        providers = get_recognized_llm_model_providers()
         if prefix in providers:
             return normalized_model
         if canonical_prefix in providers:

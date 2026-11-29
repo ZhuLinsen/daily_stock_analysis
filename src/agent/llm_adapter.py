@@ -18,7 +18,6 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from src.llm.transport import (
     NativeConfigError,
     can_register_model,
-    create_litellm_compat_proxy,
     create_router,
     dispatch_completion,
     get_model_cost,
@@ -63,18 +62,12 @@ from src.llm.provider_cache import (
 )
 
 logger = logging.getLogger(__name__)
-
-# 本项目不注册 LiteLLM success callback，用量从响应自身统计。LiteLLM 默认会为每个
-# streaming chunk 向全局线程池提交一次 asyncio.run() 日志任务；Windows 上每次都会新建
-# Proactor 事件循环和回环 socketpair，长报告产生数千次，既耗 CPU，又会让线程池卡在
-# socketpair 的 accept() 上，导致 CLI 打印「程序执行完成」后进程无法退出。
-litellm = create_litellm_compat_proxy(disable_streaming_logging=True)
 Router = create_router
 
 
 def _resolve_litellm_exception(name: str) -> Tuple[type[BaseException], ...]:
-    """Return catchable exception classes across active and compatibility transports."""
-    return resolve_exception_types(name, compat_proxy=litellm)
+    """Return catchable native exception classes for the given error name."""
+    return resolve_exception_types(name)
 
 
 # ============================================================
@@ -478,7 +471,7 @@ class LLMToolAdapter:
         """
         for model_name, pricing in _CUSTOM_MODEL_PRICING.items():
             try:
-                register_model({model_name: pricing}, compat_proxy=litellm)
+                register_model({model_name: pricing})
                 logger.debug(f"Registered custom pricing for {model_name}")
             except Exception as e:
                 logger.debug(f"Model {model_name} may already be registered or pricing error: {e}")
@@ -600,11 +593,7 @@ class LLMToolAdapter:
                 )
             except NativeConfigError as exc:
                 self._backend_error = GenerationError(
-                    error_code=(
-                        GenerationErrorCode.BACKEND_NOT_CONFIGURED
-                        if exc.error_code == "litellm_optional_dependency_missing"
-                        else GenerationErrorCode.CAPABILITY_UNSUPPORTED
-                    ),
+                    error_code=GenerationErrorCode.BACKEND_NOT_CONFIGURED,
                     stage="generation",
                     retryable=False,
                     fallbackable=False,
@@ -662,11 +651,7 @@ class LLMToolAdapter:
                 )
             except NativeConfigError as exc:
                 self._backend_error = GenerationError(
-                    error_code=(
-                        GenerationErrorCode.BACKEND_NOT_CONFIGURED
-                        if exc.error_code == "litellm_optional_dependency_missing"
-                        else GenerationErrorCode.CAPABILITY_UNSUPPORTED
-                    ),
+                    error_code=GenerationErrorCode.BACKEND_NOT_CONFIGURED,
                     stage="generation",
                     retryable=False,
                     fallbackable=False,
@@ -947,7 +932,7 @@ class LLMToolAdapter:
             # providers like groq/ or bedrock/ that are not in the Router
             # model_list even when channel mode is active)
             response = call_litellm_with_param_recovery(
-                lambda kwargs: dispatch_completion(compat_proxy=litellm, config=self._config, **kwargs),
+                lambda kwargs: dispatch_completion(config=self._config, **kwargs),
                 model=model,
                 call_kwargs=call_kwargs,
                 model_list=recovery_model_list,
@@ -1161,9 +1146,9 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
     """Register zero-cost pricing for unknown OpenAI-compatible models."""
     if not models:
         return
-    if not can_register_model(compat_proxy=litellm):
+    if not can_register_model():
         return
-    cost_map = get_model_cost(compat_proxy=litellm)
+    cost_map = get_model_cost()
     for model in models:
         provider, wire_model = _split_provider_model(str(model))
         if provider != "openai":
@@ -1175,7 +1160,7 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
             if wire_model in cost_map:
                 continue
             try:
-                register_model({wire_model: dict(custom_pricing)}, compat_proxy=litellm)
+                register_model({wire_model: dict(custom_pricing)})
                 logger.debug("Registered custom pricing for %s", wire_model)
             except Exception as exc:
                 logger.debug(
@@ -1188,7 +1173,7 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
         if wire_model in cost_map or wire_model in _FALLBACK_MODEL_PRICING_REGISTERED:
             continue
         try:
-            register_model({wire_model: dict(_FALLBACK_MODEL_PRICING)}, compat_proxy=litellm)
+            register_model({wire_model: dict(_FALLBACK_MODEL_PRICING)})
             _FALLBACK_MODEL_PRICING_REGISTERED.add(wire_model)
             logger.debug("Registered fallback pricing for %s", wire_model)
         except Exception as exc:

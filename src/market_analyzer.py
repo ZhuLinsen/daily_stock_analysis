@@ -969,26 +969,21 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             if self.analyzer is not None
             else None
         )
-        if (
-            transport_cfg_err is not None
-            and getattr(transport_cfg_err, "error_code", None) == "litellm_optional_dependency_missing"
-            and not self.analyzer.is_available()
-        ):
+        if transport_cfg_err is not None and not self.analyzer.is_available():
             provider, model = self._get_analyzer_generation_backend_identity()
-            remediation_msg = (
-                f"litellm_optional_dependency_missing (pip install -r requirements-litellm.txt): {transport_cfg_err}"
-            )
+            err_code = getattr(transport_cfg_err, "error_code", None) or "native_config_error"
             record_llm_run(
                 success=False,
                 provider=provider,
                 model=model,
                 call_type="market_review",
-                error_type="OptionalDependencyMissing",
-                error_message=remediation_msg,
+                error_type="NativeConfigError",
+                error_message=f"{err_code}: {transport_cfg_err}",
             )
             logger.warning(
-                "[Market] %s action=generate_review status=fallback_template reason=litellm_optional_dependency_missing detail=%s",
+                "[Market] %s action=generate_review status=fallback_template reason=%s detail=%s",
                 self._log_context(),
+                err_code,
                 transport_cfg_err,
             )
             return self._with_tw_index_coverage(self._generate_template_review(overview, news), overview)
@@ -1059,22 +1054,27 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             else None
         )
         failed_all_models = diag_reason == "all_models_failed"
-        missing_optional_litellm = diag_reason == "litellm_optional_dependency_missing"
+        is_native_config_err = diag_reason in {
+            "unsupported_provider_requires_gateway",
+            "vertex_auth_dependency_missing",
+            "missing_vertex_project",
+            "unsupported_vertex_model",
+            "unsupported_text_completions",
+            "conflicting_api_version",
+            "missing_api_base",
+            "invalid_deployment_param",
+        }
         if review:
             recorded_error_type = None
             recorded_error_message: Any = None
-        elif missing_optional_litellm:
-            recorded_error_type = "OptionalDependencyMissing"
+        elif is_native_config_err:
+            recorded_error_type = "NativeConfigError"
             diag_msg = (
                 str(generation_diagnostics.get("message") or "").strip()
                 if isinstance(generation_diagnostics, dict)
                 else ""
             )
-            recorded_error_message = (
-                f"litellm_optional_dependency_missing (pip install -r requirements-litellm.txt): {diag_msg}"
-                if diag_msg
-                else "litellm_optional_dependency_missing (pip install -r requirements-litellm.txt)"
-            )
+            recorded_error_message = f"{diag_reason}: {diag_msg}" if diag_msg else str(diag_reason)
         elif failed_all_models:
             recorded_error_type = "AllModelsFailed"
             recorded_error_message = generation_diagnostics
@@ -1100,10 +1100,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             # Inject structured data tables into LLM prose sections
             return self._with_tw_index_coverage(self._inject_data_into_review(review, overview, news), overview)
 
-        if missing_optional_litellm:
+        if is_native_config_err:
             logger.warning(
-                "[Market] %s action=generate_review status=fallback_template reason=litellm_optional_dependency_missing detail=%s",
+                "[Market] %s action=generate_review status=fallback_template reason=%s detail=%s",
                 self._log_context(),
+                diag_reason,
                 generation_diagnostics.get("message") if isinstance(generation_diagnostics, dict) else "",
             )
         else:

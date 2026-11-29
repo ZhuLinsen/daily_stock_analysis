@@ -33,7 +33,7 @@ from src.config import (
     find_incompatible_llm_channel_models,
     find_llm_channel_surface_conflicts,
     get_explicit_llm_channel_model_provider,
-    get_litellm_model_providers,
+    get_recognized_llm_model_providers,
     get_configured_llm_models,
     is_supported_llm_channel_api_surface_value,
     normalize_agent_litellm_model,
@@ -600,7 +600,7 @@ class SystemConfigService:
             # also needs to know whether a process-injected YAML path is the
             # active LiteLLM source before hiding the generic runtime fields.
             "llm_yaml_active": self._uses_litellm_yaml(config_map),
-            "llm_model_providers": sorted(get_litellm_model_providers()),
+            "llm_model_providers": sorted(get_recognized_llm_model_providers()),
             "updated_at": updated_at,
         }
 
@@ -1950,7 +1950,6 @@ class SystemConfigService:
             capability_results: Dict[str, Any] = {}
             if requested_capabilities and is_reserved_hermes_name(channel_name):
                 capability_results = self._run_hermes_capability_checks(
-                    litellm_module=None,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -1962,7 +1961,6 @@ class SystemConfigService:
                 )
             elif requested_capabilities:
                 capability_results = self._run_llm_capability_checks(
-                    litellm_module=None,
                     resolved_model=wire_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -2057,7 +2055,6 @@ class SystemConfigService:
     def _run_hermes_capability_checks(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2100,7 +2097,7 @@ class SystemConfigService:
                     )
                     call_kwargs.pop("api_key", None)
                     call_kwargs.pop("api_base", None)
-                    response = dispatch_completion(compat_proxy=litellm_module, **call_kwargs)
+                    response = dispatch_completion(**call_kwargs)
                     content, parse_error_code, parse_error, parse_reason = cls._extract_llm_completion_content(response)
                 latency_ms = int((time.perf_counter() - started_at) * 1000)
                 if parse_error_code:
@@ -2157,7 +2154,6 @@ class SystemConfigService:
     def _run_llm_capability_checks(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2171,7 +2167,6 @@ class SystemConfigService:
         for capability in capability_checks:
             if capability == "json":
                 results[capability] = cls._run_json_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -2182,7 +2177,6 @@ class SystemConfigService:
                 )
             elif capability == "tools":
                 results[capability] = cls._run_tools_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -2193,7 +2187,6 @@ class SystemConfigService:
                 )
             elif capability == "stream":
                 results[capability] = cls._run_stream_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -2204,7 +2197,6 @@ class SystemConfigService:
                 )
             elif capability == "vision":
                 results[capability] = cls._run_vision_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -2219,7 +2211,6 @@ class SystemConfigService:
     def _run_json_capability_check(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2231,7 +2222,6 @@ class SystemConfigService:
         try:
             started_at = time.perf_counter()
             response = dispatch_completion(
-                compat_proxy=litellm_module,
                 **cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -2310,7 +2300,6 @@ class SystemConfigService:
     def _run_tools_capability_check(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2336,7 +2325,6 @@ class SystemConfigService:
         try:
             started_at = time.perf_counter()
             response = dispatch_completion(
-                compat_proxy=litellm_module,
                 **cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -2393,7 +2381,6 @@ class SystemConfigService:
     def _run_stream_capability_check(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2406,7 +2393,6 @@ class SystemConfigService:
         started_at = time.perf_counter()
         try:
             stream = dispatch_completion(
-                compat_proxy=litellm_module,
                 **cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -2467,7 +2453,6 @@ class SystemConfigService:
     def _run_vision_capability_check(
         cls,
         *,
-        litellm_module: Any = None,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
@@ -2479,7 +2464,6 @@ class SystemConfigService:
         try:
             started_at = time.perf_counter()
             response = dispatch_completion(
-                compat_proxy=litellm_module,
                 **cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -3345,21 +3329,11 @@ class SystemConfigService:
                     "key": key,
                     "code": "env_only_key",
                     "message": (
-                        "LLM_TRANSPORT_MODE is environment-only and cannot be edited via the "
-                        "structured settings API; configure it in .env or environment variables."
+                        "LLM_TRANSPORT_MODE is deprecated and ignored (native HTTPX transport "
+                        "is always used) and cannot be edited via the structured settings API."
                     ),
                     "severity": "error",
-                    "expected": "environment-only setting",
-                    "actual": value,
-                }]
-            normalized_mode = value.strip().lower()
-            if normalized_mode and normalized_mode not in {"auto", "litellm", "native"}:
-                return [{
-                    "key": key,
-                    "code": "invalid_value",
-                    "message": "LLM_TRANSPORT_MODE must be one of auto, litellm, or native",
-                    "severity": "error",
-                    "expected": "auto | litellm | native",
+                    "expected": "deprecated setting",
                     "actual": value,
                 }]
             return issues
@@ -5368,8 +5342,12 @@ class SystemConfigService:
         # P2: Classify typed NativeConfigError BEFORE message-substring timeout/quota checks.
         native_code = getattr(exc, "error_code", None)
         if exc_name == "nativeconfigerror" or native_code in {
-            "fallback_only_provider",
-            "litellm_optional_dependency_missing",
+            "unsupported_provider_requires_gateway",
+            "unsupported_text_completions",
+            "vertex_auth_dependency_missing",
+            "missing_vertex_project",
+            "unsupported_vertex_model",
+            "conflicting_api_version",
             "missing_api_base",
             "unknown_provider_without_api_base",
             "unsupported_wire_protocol",
@@ -5379,13 +5357,16 @@ class SystemConfigService:
             "unresolved_endpoint_env",
             "conflicting_api_base",
             "invalid_deployment_param",
+            "unsupported_deployment_param",
         }:
             config_reason = str(native_code or "native_config_error")
             config_details: Dict[str, Any] = {}
-            if config_reason == "fallback_only_provider":
-                config_details["hint_code"] = "cloud_iam_fallback"
-            elif config_reason == "litellm_optional_dependency_missing":
-                config_details["hint_code"] = "litellm_optional_dependency_missing"
+            if config_reason == "unsupported_provider_requires_gateway":
+                config_details["hint_code"] = "gateway_required"
+            elif config_reason == "vertex_auth_dependency_missing":
+                config_details["hint_code"] = "vertex_auth_dependency_missing"
+            elif config_reason == "missing_vertex_project":
+                config_details["hint_code"] = "missing_vertex_project"
             elif config_reason in {
                 "missing_api_base",
                 "unknown_provider_without_api_base",

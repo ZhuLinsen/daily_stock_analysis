@@ -50,12 +50,9 @@ from src.llm.native_types import (
 from src.llm.transport import (
     DeploymentSpec,
     LLMTransport,
-    LiteLLMPatchProxy,
-    LiteLLMTransport,
     NativeUnifiedRouter,
     NativeUnifiedTransport,
     can_register_model,
-    create_litellm_compat_proxy,
     create_native_transport,
     create_router,
     dispatch_completion,
@@ -80,7 +77,6 @@ from src.llm.transport import (
     resolve_litellm_params_env,
     resolve_llm_transport_mode,
     set_default_transport,
-    silence_litellm_logs,
     use_transport,
 )
 
@@ -102,8 +98,6 @@ __all__ = [
     "LOCAL_CLI_GENERATION_BACKEND_IDS",
     "LITELLM_BACKEND_ID",
     "LiteLLMGenerationBackend",
-    "LiteLLMPatchProxy",
-    "LiteLLMTransport",
     "NATIVE_PROTOCOLS",
     "NativeAPIError",
     "NativeAuthenticationError",
@@ -127,7 +121,6 @@ __all__ = [
     "SUPPORTED_GENERATION_BACKENDS",
     "Unsupported",
     "can_register_model",
-    "create_litellm_compat_proxy",
     "create_native_transport",
     "create_router",
     "dispatch_completion",
@@ -156,6 +149,5 @@ __all__ = [
     "resolve_litellm_params_env",
     "resolve_llm_transport_mode",
     "set_default_transport",
-    "silence_litellm_logs",
     "use_transport",
 ]

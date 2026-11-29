@@ -19,7 +19,6 @@ from src.llm.transport import (
     dispatch_completion,
     find_unresolved_env_var,
     normalize_model_list_entries,
-    silence_litellm_logs,
 )
 from src.services.screening.models import Pick
 from src.services.screening.normalize import (
@@ -199,8 +198,8 @@ def rank_candidates_with_metadata(
                     max_tokens=max_tokens,
                 )
             except Exception as exc:
-                if getattr(exc, "error_code", None) == "litellm_optional_dependency_missing":
-                    failure_reason = "litellm_optional_dependency_missing"
+                if isinstance(exc, NativeConfigError):
+                    failure_reason = getattr(exc, "error_code", None) or "config_error"
                     model_errors.append(f"{failure_reason}:{exc}")
                 else:
                     failure_reason = "timeout" if _is_timeout_error(exc) else "call_failed"
@@ -589,9 +588,8 @@ def _call_llm(
     timeout_sec: float = 60.0,
     max_tokens: int | None = 2048,
 ) -> str:
-    """Call LLM via configured transport with fallback models and channel configs."""
-    if silent:
-        silence_litellm_logs()
+    """Call LLM via native transport with fallback models and channel configs."""
+    del silent
 
     messages = [
         {"role": "system", "content": _RANKING_SYSTEM_INSTRUCTIONS},

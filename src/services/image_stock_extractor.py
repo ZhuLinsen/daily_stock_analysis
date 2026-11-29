@@ -28,7 +28,6 @@ from src.config import (
 from src.llm.hermes import route_has_hermes
 from src.llm.native_resolve import normalize_endpoint_url
 from src.llm.transport import (
-    create_litellm_compat_proxy,
     dispatch_completion,
     find_unresolved_env_var,
     resolve_env_reference,
@@ -37,9 +36,6 @@ from src.llm.transport import (
 from src.services.market_symbol_utils import is_suffix_market_symbol
 
 logger = logging.getLogger(__name__)
-
-# Keep a patchable module attribute while avoiding a hard import at module load.
-litellm = create_litellm_compat_proxy()
 
 EXTRACT_PROMPT = """请分析这张股票市场截图或图片，提取其中所有可见的股票代码及名称。
 
@@ -634,7 +630,7 @@ def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] 
         if direct_params.get("custom_llm_provider") and "custom_llm_provider" not in call_kwargs:
             call_kwargs["custom_llm_provider"] = direct_params["custom_llm_provider"]
 
-    response = dispatch_completion(compat_proxy=litellm, config=cfg, **call_kwargs)
+    response = dispatch_completion(config=cfg, **call_kwargs)
     if response and response.choices and response.choices[0].message.content:
         return response.choices[0].message.content
     raise ValueError("LiteLLM vision returned empty response")

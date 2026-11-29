@@ -22,7 +22,6 @@ from json_repair import repair_json
 
 from src.llm.transport import (
     NativeConfigError,
-    create_litellm_compat_proxy,
     create_router,
     dispatch_completion,
     find_unresolved_env_var,
@@ -121,7 +120,6 @@ from src.market_phase_prompt import format_market_phase_prompt_section
 from src.market_structure_prompt import format_market_structure_prompt_section
 
 logger = logging.getLogger(__name__)
-litellm = create_litellm_compat_proxy()
 Router = create_router
 
 
@@ -3576,7 +3574,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 hermes_kwargs["extra_body"] = merged_hermes_extra
             with open_hermes_no_proxy_client(api_key=api_key, base_url=base_url, timeout=timeout) as client:
                 hermes_kwargs["client"] = client
-                return dispatch_completion(compat_proxy=litellm, config=config, **hermes_kwargs)
+                return dispatch_completion(config=config, **hermes_kwargs)
 
         if getattr(self, "_transport_config_error", None) is not None and self._router is None:
             raise self._transport_config_error
@@ -3592,7 +3590,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         if keys:
             effective_kwargs["api_key"] = keys[0]
         effective_kwargs.update(extra_litellm_params(model, config))
-        return dispatch_completion(compat_proxy=litellm, config=config, **effective_kwargs)
+        return dispatch_completion(config=config, **effective_kwargs)
 
     def _normalize_usage(
         self,
@@ -4501,27 +4499,33 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             raise
         except _AllModelsFailedError as exc:
             backend_id, fallback_backend_id = self._resolve_generation_backend_config()
-            is_missing_optional_litellm = exc.last_error_code == "litellm_optional_dependency_missing"
+            config_err_code = exc.last_error_code or ""
+            is_config_error = config_err_code in {
+                "unsupported_provider_requires_gateway",
+                "vertex_auth_dependency_missing",
+                "missing_vertex_project",
+                "unsupported_vertex_model",
+                "unsupported_text_completions",
+                "conflicting_api_version",
+                "missing_api_base",
+                "invalid_deployment_param",
+            }
             if not fallback_backend_id and backend_id == LITELLM_BACKEND_ID:
                 logger.warning(
-                    "[generate_text_with_metadata] Primary LiteLLM exhausted all configured models; "
+                    "[generate_text_with_metadata] Primary LLM exhausted all configured models; "
                     "returning empty GenerationResult so caller fallback can continue"
                 )
                 usage = dict(exc.last_usage or {})
                 if exc.last_provider:
                     usage.setdefault("provider", exc.last_provider)
                 diagnostics: Dict[str, Any] = {
-                    "reason": (
-                        "litellm_optional_dependency_missing"
-                        if is_missing_optional_litellm
-                        else "all_models_failed"
-                    ),
+                    "reason": config_err_code if is_config_error else "all_models_failed",
                     "configured_primary_backend": backend_id,
                     "configured_fallback_backend": fallback_backend_id,
                     "last_model": exc.last_model,
                     "template_fallback": True,
                 }
-                if is_missing_optional_litellm and exc.last_error_message:
+                if is_config_error and exc.last_error_message:
                     diagnostics["message"] = exc.last_error_message
                 return GenerationResult(
                     text="",
@@ -4533,21 +4537,17 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 )
             failed_backend = fallback_backend_id or backend_id
             error_details: Dict[str, Any] = {
-                "reason": (
-                    "litellm_optional_dependency_missing"
-                    if is_missing_optional_litellm
-                    else "all_models_failed"
-                ),
+                "reason": config_err_code if is_config_error else "all_models_failed",
                 "configured_primary_backend": backend_id,
                 "configured_fallback_backend": fallback_backend_id,
                 "last_model": exc.last_model,
             }
-            if is_missing_optional_litellm and exc.last_error_message:
+            if is_config_error and exc.last_error_message:
                 error_details["message"] = exc.last_error_message
             raise GenerationError(
                 error_code=(
                     GenerationErrorCode.BACKEND_NOT_CONFIGURED
-                    if is_missing_optional_litellm
+                    if is_config_error
                     else GenerationErrorCode.UNKNOWN_BACKEND_ERROR
                 ),
                 stage="fallback" if fallback_backend_id else "generation",
@@ -4689,9 +4689,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     ),
                     risk_warning=_localized_text(
                         report_language,
-                        en='Check LLM_TRANSPORT_MODE, model provider prefix, and channel base URL configuration.',
-                        zh='请检查 LLM_TRANSPORT_MODE、模型提供商前缀及渠道 Base URL 配置。',
-                        ko='LLM_TRANSPORT_MODE, 모델 제공자 접두사 및 채널 Base URL 설정을 확인하세요.',
+                        en='Check model provider prefix, API credentials, and channel base URL configuration.',
+                        zh='请检查模型提供商前缀、API 凭据及渠道 Base URL 配置。',
+                        ko='모델 제공자 접두사, API 자격 증명 및 채널 Base URL 설정을 확인하세요.',
                     ),
                     success=False,
                     error_message=err_detail,
