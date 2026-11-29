@@ -33,7 +33,10 @@ def _write_fake_macos_installer_env(
     latest_tag: str = "v3.36.0",
     dmg_payload: bytes = b"fake-dmg-content",
     sha_override: str | None = None,
+    has_sha256sums: bool = True,
+    include_release_digest: bool = True,
     app_running: bool = False,
+    app_starts_after_download: bool = False,
     trace_log: Path,
 ) -> tuple[str, str]:
     fake_bin.mkdir(parents=True, exist_ok=True)
@@ -66,6 +69,16 @@ exit 1
     payload_file.write_bytes(dmg_payload)
     payload_arg = _bash_path(payload_file)
     trace_arg = _bash_path(trace_log)
+    digest_field = f'"digest": "sha256:{manifest_sha}",' if include_release_digest else ""
+    sums_branch = (
+        f"""  cat <<EOF > "${{out}}"
+{manifest_sha}  daily-stock-analysis-macos-arm64-${{tag}}.dmg
+{manifest_sha}  daily-stock-analysis-macos-x64-${{tag}}.dmg
+EOF
+  exit 0"""
+        if has_sha256sums
+        else "  exit 22"
+    )
 
     _write_exec(
         fake_bin / "curl",
@@ -91,17 +104,35 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 printf 'curl %s\\n' "${{url}}" >> {shlex.quote(trace_arg)}
-if [[ "${{url}}" == */releases/latest ]]; then
-  printf '{{"tag_name": "%s"}}\\n' {shlex.quote(latest_tag)}
+if [[ "${{url}}" == */releases/latest ]] || [[ "${{url}}" == */releases/tags/* ]]; then
+  tag={shlex.quote(latest_tag)}
+  if [[ "${{url}}" == */releases/tags/* ]]; then
+    tag="${{url##*/}}"
+  fi
+  cat <<EOF
+{{
+  "tag_name": "${{tag}}",
+  "assets": [
+    {{
+      "name": "daily-stock-analysis-macos-arm64-${{tag}}.dmg",
+      "uploader": {{"login": "github-actions[bot]", "name": "ignored-nested-name"}},
+      {digest_field}
+      "size": 12345
+    }},
+    {{
+      "name": "daily-stock-analysis-macos-x64-${{tag}}.dmg",
+      "uploader": {{"login": "github-actions[bot]"}},
+      {digest_field}
+      "size": 12345
+    }}
+  ]
+}}
+EOF
   exit 0
 fi
 if [[ "${{url}}" == */SHA256SUMS.txt ]]; then
   tag="$(printf '%s' "${{url}}" | sed -E 's|.*/download/([^/]+)/SHA256SUMS\\.txt|\\1|')"
-  cat <<EOF > "${{out}}"
-{manifest_sha}  daily-stock-analysis-macos-arm64-${{tag}}.dmg
-{manifest_sha}  daily-stock-analysis-macos-x64-${{tag}}.dmg
-EOF
-  exit 0
+{sums_branch}
 fi
 if [[ "${{url}}" == *.dmg ]]; then
   cp {shlex.quote(payload_arg)} "${{out}}"
@@ -153,12 +184,26 @@ cp -R "$1" "$2"
 """,
     )
 
-    _write_exec(
-        fake_bin / "pgrep",
-        f"""#!/usr/bin/env bash
+    pgrep_counter = fake_bin / "_pgrep_count"
+    pgrep_counter_arg = _bash_path(pgrep_counter)
+    if app_starts_after_download:
+        pgrep_body = f"""#!/usr/bin/env bash
+count=0
+if [[ -f {shlex.quote(pgrep_counter_arg)} ]]; then
+  count="$(cat {shlex.quote(pgrep_counter_arg)})"
+fi
+count=$((count + 1))
+printf '%s' "${{count}}" > {shlex.quote(pgrep_counter_arg)}
+if [[ "${{count}}" -ge 2 ]]; then
+  exit 0
+fi
+exit 1
+"""
+    else:
+        pgrep_body = f"""#!/usr/bin/env bash
 exit {0 if app_running else 1}
-""",
-    )
+"""
+    _write_exec(fake_bin / "pgrep", pgrep_body)
 
     _write_exec(
         fake_bin / "xattr",
@@ -179,13 +224,23 @@ exit 0
     return actual_sha, manifest_sha
 
 
-def _run_installer(fake_bin: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_installer(
+    fake_bin: Path,
+    args: list[str],
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     quoted_args = " ".join(shlex.quote(arg) for arg in args)
+    env_exports = ""
+    if extra_env:
+        env_exports = "".join(
+            f"export {k}={shlex.quote(v)}; " for k, v in extra_env.items()
+        )
     return subprocess.run(
         [
             "bash",
             "-c",
             f'PATH={shlex.quote(_bash_path(fake_bin))}:"$PATH"; export PATH; '
+            f"{env_exports}"
             f"bash {shlex.quote(_bash_path(INSTALL_SCRIPT))} {quoted_args}",
         ],
         cwd=REPO_ROOT,
@@ -339,3 +394,124 @@ def test_macos_install_script_refuses_when_app_running_or_invalid_args(tmp_path:
     res_bad_arch = _run_installer(fake_bin, ["--arch", "ppc", "--dry-run"])
     assert res_bad_arch.returncode != 0
     assert "Unsupported --arch" in res_bad_arch.stderr
+
+
+def test_macos_install_script_falls_back_to_release_api_digest_when_sha256sums_missing(
+    tmp_path: Path,
+) -> None:
+    fake_bin = tmp_path / "bin"
+    trace_log = tmp_path / "trace.log"
+    install_dir = tmp_path / "Applications"
+    install_dir.mkdir()
+
+    actual_sha, _ = _write_fake_macos_installer_env(
+        fake_bin,
+        latest_tag="v3.35.0",
+        has_sha256sums=False,
+        include_release_digest=True,
+        trace_log=trace_log,
+    )
+
+    res = _run_installer(fake_bin, ["--dir", _bash_path(install_dir), "--no-open"])
+    assert res.returncode == 0, res.stderr
+    assert "GitHub Release API digest" in res.stdout
+    assert f"SHA-256 verified: {actual_sha}" in res.stdout
+    assert (install_dir / "Daily Stock Analysis.app" / "Contents" / "MacOS" / "Daily Stock Analysis").is_file()
+
+    # Fail closed if neither SHA256SUMS.txt nor Release API digest is available.
+    fake_bin_no_sha = tmp_path / "bin_no_sha"
+    trace_no_sha = tmp_path / "trace_no_sha.log"
+    _write_fake_macos_installer_env(
+        fake_bin_no_sha,
+        latest_tag="v3.35.0",
+        has_sha256sums=False,
+        include_release_digest=False,
+        trace_log=trace_no_sha,
+    )
+    res_fail = _run_installer(fake_bin_no_sha, ["--dir", _bash_path(install_dir), "--version", "v3.35.0", "--no-open"])
+    assert res_fail.returncode != 0
+    assert "No valid SHA-256 checksum" in res_fail.stderr
+
+
+def test_macos_install_script_preserves_legacy_in_bundle_data_without_overwriting_userdata(
+    tmp_path: Path,
+) -> None:
+    fake_bin = tmp_path / "bin"
+    trace_log = tmp_path / "trace.log"
+    install_dir = tmp_path / "Applications"
+    user_data_dir = tmp_path / "UserData"
+    install_dir.mkdir()
+    user_data_dir.mkdir()
+
+    legacy_macos = install_dir / "Daily Stock Analysis.app" / "Contents" / "MacOS"
+    (legacy_macos / "data").mkdir(parents=True)
+    (legacy_macos / ".env").write_text("GEMINI_API_KEY=legacy-key\n", encoding="utf-8")
+    (legacy_macos / "data" / "stock_analysis.db").write_text("legacy-sqlite-db", encoding="utf-8")
+    # Pre-existing .env in userData must not be overwritten, while missing DB must be preserved.
+    (user_data_dir / ".env").write_text("GEMINI_API_KEY=newer-userdata-key\n", encoding="utf-8")
+
+    _write_fake_macos_installer_env(fake_bin, trace_log=trace_log)
+    res = _run_installer(
+        fake_bin,
+        ["--dir", _bash_path(install_dir), "--no-open"],
+        extra_env={"DSA_MACOS_USER_DATA_DIR": _bash_path(user_data_dir)},
+    )
+    assert res.returncode == 0, res.stderr
+    assert (user_data_dir / ".env").read_text(encoding="utf-8") == "GEMINI_API_KEY=newer-userdata-key\n"
+    assert (user_data_dir / "data" / "stock_analysis.db").read_text(encoding="utf-8") == "legacy-sqlite-db"
+
+
+def test_macos_install_script_rechecks_running_app_before_swap_and_enforces_lock_and_rollback(
+    tmp_path: Path,
+) -> None:
+    # 1) App launched during download is caught before TARGET_APP is touched.
+    fake_bin = tmp_path / "bin_mid"
+    trace_log = tmp_path / "trace_mid.log"
+    install_dir = tmp_path / "Applications_mid"
+    install_dir.mkdir()
+    existing_app = install_dir / "Daily Stock Analysis.app"
+    existing_app.mkdir()
+    (existing_app / "KEEP_OLD").write_text("alive", encoding="utf-8")
+
+    _write_fake_macos_installer_env(
+        fake_bin,
+        app_starts_after_download=True,
+        trace_log=trace_log,
+    )
+    res_mid = _run_installer(fake_bin, ["--dir", _bash_path(install_dir), "--no-open"])
+    assert res_mid.returncode != 0
+    assert "currently running" in res_mid.stderr
+    assert (existing_app / "KEEP_OLD").read_text(encoding="utf-8") == "alive"
+
+    # 2) Active install lock prevents concurrent installation and leaves lock intact.
+    lock_dir = install_dir / ".Daily Stock Analysis.app.install.lock"
+    lock_dir.mkdir()
+    fake_bin_lock = tmp_path / "bin_lock"
+    _write_fake_macos_installer_env(fake_bin_lock, trace_log=tmp_path / "trace_lock.log")
+    res_lock = _run_installer(fake_bin_lock, ["--dir", _bash_path(install_dir), "--no-open"])
+    assert res_lock.returncode != 0
+    assert "already in progress" in res_lock.stderr
+    assert lock_dir.is_dir()
+
+    # 3) Interrupted/failed final swap restores backup app via cleanup trap.
+    fake_bin_fail_mv = tmp_path / "bin_mv"
+    install_dir_rb = tmp_path / "Applications_rb"
+    install_dir_rb.mkdir()
+    existing_rb = install_dir_rb / "Daily Stock Analysis.app"
+    existing_rb.mkdir()
+    (existing_rb / "ORIGINAL_VERSION").write_text("v1", encoding="utf-8")
+
+    _write_fake_macos_installer_env(fake_bin_fail_mv, trace_log=tmp_path / "trace_rb.log")
+    _write_exec(
+        fake_bin_fail_mv / "mv",
+        """#!/usr/bin/env bash
+if [[ "$1" == *".installing."* ]]; then
+  exit 1
+fi
+PATH="${PATH#*:}" exec mv "$@"
+""",
+    )
+    res_rb = _run_installer(fake_bin_fail_mv, ["--dir", _bash_path(install_dir_rb), "--no-open"])
+    assert res_rb.returncode != 0
+    assert (existing_rb / "ORIGINAL_VERSION").read_text(encoding="utf-8") == "v1"
+    assert not (install_dir_rb / ".Daily Stock Analysis.app.install.lock").exists()

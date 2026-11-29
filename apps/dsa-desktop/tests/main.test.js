@@ -1686,21 +1686,48 @@ test('stopBackend uses taskkill on Windows and clears after backend exit', async
   assert.equal(mainModule.__getBackendProcessForTest(), null);
 });
 
-test('redactDiagnosticText masks API keys, bearer tokens, and proxy credentials', (t) => {
+test('redactDiagnosticText masks API keys, bearer tokens, quoted keys, multi-key lists, and proxy credentials', (t) => {
   const mainModule = loadMainModule(t);
   const raw = [
     'OPENAI_API_KEY=sk-proj-secretvalue123456',
     'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload',
     'HTTP_PROXY=http://alice:superpass@proxy.example.com:8080',
+    'SOCKS_PROXY=socks5://bob:sockspass@127.0.0.1:1080',
     'GEMINI_API_KEY=AIzaSyDummyKeyValue1234567890',
+    'GEMINI_API_KEYS=custom_first_key,custom_second_key,custom_third_key',
+    'TAVILY_API_KEYS=first_tok, second_tok OTHER_SAFE=visible_ok',
+    '  api_key: "quoted-custom-yaml-key"',
+    "  api_key: 'single-quoted-yaml-key', model: 'gpt-4o'",
+    '{"api_key": "json-quoted-secret", "model": "deepseek-chat"}',
+    '  api_key: "unterminated-yaml-syntax-error-secret',
+    'https://api.example.com/v1/models?key=query_secret_999&format=json',
     'Normal log line: Backend ready in 420ms',
   ].join('\n');
 
   const redacted = mainModule.redactDiagnosticText(raw);
-  assert.equal(redacted.includes('secretvalue123456'), false);
-  assert.equal(redacted.includes('eyJhbGciOiJIUzI1NiJ9'), false);
-  assert.equal(redacted.includes('superpass'), false);
-  assert.equal(redacted.includes('AIzaSyDummyKeyValue1234567890'), false);
+  for (const leaked of [
+    'secretvalue123456',
+    'eyJhbGciOiJIUzI1NiJ9',
+    'superpass',
+    'sockspass',
+    'AIzaSyDummyKeyValue1234567890',
+    'custom_first_key',
+    'custom_second_key',
+    'custom_third_key',
+    'first_tok',
+    'second_tok',
+    'quoted-custom-yaml-key',
+    'single-quoted-yaml-key',
+    'json-quoted-secret',
+    'unterminated-yaml-syntax-error-secret',
+    'query_secret_999',
+  ]) {
+    assert.equal(redacted.includes(leaked), false, `Expected secret to be redacted: ${leaked}\nOutput:\n${redacted}`);
+  }
+  assert.equal(redacted.includes('OTHER_SAFE=visible_ok'), true);
+  assert.equal(redacted.includes("model: 'gpt-4o'"), true);
+  assert.equal(redacted.includes('"model": "deepseek-chat"'), true);
+  assert.equal(redacted.includes('&format=json'), true);
   assert.equal(redacted.includes('Normal log line: Backend ready in 420ms'), true);
 });
 
@@ -1921,4 +1948,68 @@ test('startup failure enters error stage and retry-startup recovers to ready', a
     sentEvents.some((item) => item.channel === 'desktop:startup-state' && item.payload.stage === 'ready'),
     true
   );
+});
+
+test('stopBackend escalates SIGTERM to SIGKILL even when child.killed is true and retry refuses second spawn on timeout', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-stuck-retry-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+
+  const originalSetTimeout = global.setTimeout;
+  const killSignals = [];
+  let spawnCalls = 0;
+
+  const stuckBackend = new EventEmitter();
+  stuckBackend.pid = 8888;
+  stuckBackend.killed = false;
+  stuckBackend.exitCode = null;
+  stuckBackend.signalCode = null;
+  stuckBackend.stdout = new EventEmitter();
+  stuckBackend.stderr = new EventEmitter();
+  stuckBackend.kill = (signal) => {
+    killSignals.push(signal);
+    // Simulate real Node.js ChildProcess behavior: kill('SIGTERM') immediately sets killed = true.
+    stuckBackend.killed = true;
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    childProcess: {
+      spawn: () => {
+        spawnCalls += 1;
+        return stuckBackend;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+    },
+  });
+
+  global.setTimeout = (callback, delay, ...args) => (
+    originalSetTimeout(callback, delay >= 3000 ? 0 : delay, ...args)
+  );
+  mainModule.__setBackendProcessForTest(stuckBackend);
+  mainModule.__setDesktopStartupStateForTest({
+    stage: mainModule.STARTUP_STAGE.ERROR,
+    failedStage: mainModule.STARTUP_STAGE.WAITING_HEALTH,
+    error: 'Health check timeout',
+  });
+
+  t.after(() => {
+    global.setTimeout = originalSetTimeout;
+    mainModule.__setBackendProcessForTest(null);
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const retryHandler = mainModule.__getIpcMainHandler('desktop:retry-startup');
+  const retryState = await retryHandler();
+
+  assert.equal(killSignals.includes('SIGTERM'), true);
+  assert.equal(killSignals.includes('SIGKILL'), true);
+  assert.equal(spawnCalls, 0);
+  assert.equal(mainModule.__getBackendProcessForTest(), stuckBackend);
+  assert.equal(retryState.stage, mainModule.STARTUP_STAGE.ERROR);
+  assert.match(retryState.error, /did not exit/i);
 });

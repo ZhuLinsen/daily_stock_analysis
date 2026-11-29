@@ -1314,22 +1314,32 @@ function clearBackendProcessIfCurrent(processRef) {
   }
 }
 
-function stopBackend() {
+function stopBackend({ timeoutMs = 10000, sigkillAfterMs = 3000 } = {}) {
   if (!backendProcess) {
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
   const processToStop = backendProcess;
   if (processToStop.exitCode !== null || processToStop.signalCode) {
     clearBackendProcessIfCurrent(processToStop);
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
 
-  const waitAndClear = () => waitForBackendExit(processToStop, 10000)
+  let sigkillTimer = null;
+  const clearSigkillTimer = () => {
+    if (sigkillTimer !== null) {
+      clearTimeout(sigkillTimer);
+      sigkillTimer = null;
+    }
+  };
+
+  const waitAndClear = () => waitForBackendExit(processToStop, timeoutMs)
     .then((exited) => {
+      clearSigkillTimer();
       if (!exited) {
-        return;
+        return false;
       }
       clearBackendProcessIfCurrent(processToStop);
+      return true;
     });
 
   if (isWindows) {
@@ -1338,18 +1348,25 @@ function stopBackend() {
     return waitAndClear();
   }
 
-  if (!processToStop.killed) {
+  try {
     processToStop.kill('SIGTERM');
+  } catch (_error) {
   }
-  setTimeout(() => {
-    if (processToStop.killed || processToStop.exitCode !== null || processToStop.signalCode) {
+  // Note: child.kill('SIGTERM') immediately sets child.killed = true in Node.js even while
+  // the child is still running, so only exitCode / signalCode indicates actual termination.
+  sigkillTimer = setTimeout(() => {
+    sigkillTimer = null;
+    if (processToStop.exitCode !== null || processToStop.signalCode) {
       return;
     }
     try {
       processToStop.kill('SIGKILL');
     } catch (_error) {
     }
-  }, 3000);
+  }, sigkillAfterMs);
+  if (sigkillTimer && typeof sigkillTimer.unref === 'function') {
+    sigkillTimer.unref();
+  }
 
   return waitAndClear();
 }
@@ -1930,14 +1947,22 @@ function redactDiagnosticText(text) {
   if (typeof text !== 'string' || !text) {
     return '';
   }
+  const sensitiveKeyPattern = '[A-Z0-9_]*(?:API_KEY|API_KEYS|SECRET|TOKEN|PASSWORD|PASSWD|WEBHOOK_URL|AUTH_HEADER|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*';
+  const quotedKeyValRe = new RegExp(
+    `(["']?)(\\b${sensitiveKeyPattern})\\1(\\s*[:=]\\s*)(["'])(?:(?:\\\\.|(?!\\4)[^\\r\\n])*(\\4)|[^\\r\\n]*)`,
+    'gi'
+  );
+  const unquotedKeyValRe = new RegExp(
+    `(["']?)(\\b${sensitiveKeyPattern})\\1(\\s*[:=]\\s*)([^\\s'"#;}\\],]+(?:\\s*,\\s*(?![A-Za-z0-9_"'-]+\\s*[:=])[^\\s'"#;}\\],]+)*)`,
+    'gi'
+  );
   return text
-    .replace(/\b(Bearer\s+)[^\s,'";]+/gi, '$1***')
-    .replace(/(https?:\/\/)[^@\s/]+:[^@\s/]+@/gi, '$1***:***@')
-    .replace(
-      /\b([A-Z0-9_]*(?:API_KEY|API_KEYS|SECRET|TOKEN|PASSWORD|PASSWD|WEBHOOK_URL|AUTH_HEADER)[A-Z0-9_]*\s*[:=]\s*)([^\s,'";]+)/gi,
-      '$1***'
-    )
-    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{12,})\b/g, '***');
+    .replace(/\b((?:Bearer|Basic)\s+)(['"]?)[^\s,'";}\]]+\2/gi, '$1$2***$2')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+:[^@\s/]+@/gi, '$1***:***@')
+    .replace(/([?&](?:key|api_key|token|access_token|secret)=)[^&\s'"]+/gi, '$1***')
+    .replace(quotedKeyValRe, (_match, kq, key, sep, vq, closeQ = '') => `${kq}${key}${kq}${sep}${vq}***${closeQ}`)
+    .replace(unquotedKeyValRe, '$1$2$1$3***')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{12,}|tvly-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,})\b/g, '***');
 }
 
 function readRecentLogLines(filePath, maxLines = 30) {
@@ -2049,7 +2074,24 @@ async function runDesktopStartupSequence({ restoreFailed = lastStartupRestoreFai
   try {
     if (isRetry) {
       logStartup('Retrying desktop startup sequence');
-      await stopBackend();
+      const previousStopped = await stopBackend();
+      const previousStillRunning = Boolean(
+        backendProcess && backendProcess.exitCode === null && !backendProcess.signalCode
+      );
+      if (!previousStopped || previousStillRunning) {
+        const stopError = 'Previous backend process did not exit in time; please quit and reopen the app before retrying.';
+        logStartup(`Aborting retry: ${stopError}`);
+        setDesktopStartupState({
+          stage: STARTUP_STAGE.ERROR,
+          failedStage: STARTUP_STAGE.STARTING_BACKEND,
+          error: stopError,
+          elapsedMs: Date.now() - startupStartedAt,
+        });
+        if (mainWindow && !mainWindow.isDestroyed() && !isWindowOnLoadingPage()) {
+          await mainWindow.loadFile(loadingPath);
+        }
+        return desktopStartupState;
+      }
       backendStartError = null;
       if (mainWindow && !mainWindow.isDestroyed() && !isWindowOnLoadingPage()) {
         await mainWindow.loadFile(loadingPath);

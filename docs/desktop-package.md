@@ -15,7 +15,7 @@
 
 ## macOS 一键安装（推荐）
 
-由于当前 macOS DMG 尚未接入 Apple Developer 公证，通过浏览器直接下载 DMG 会被 macOS 写入 `com.apple.quarantine` 隔离属性并弹出拦截提示。在“终端”执行官方安装脚本通过 `curl` 直接下载官方 GitHub Release，可**自动识别 Apple 芯片（`arm64`，含 Rosetta 2 终端识别）或 Intel（`x64`）**、**强制校验 `SHA256SUMS.txt`** 并安装到 `/Applications`（不触发浏览器下载隔离）：
+由于当前 macOS DMG 尚未接入 Apple Developer 公证，通过浏览器直接下载 DMG 会被 macOS 写入 `com.apple.quarantine` 隔离属性并弹出拦截提示。在“终端”执行官方安装脚本通过 `curl` 直接下载官方 GitHub Release，可**自动识别 Apple 芯片（`arm64`，含 Rosetta 2 终端识别）或 Intel（`x64`）**、**强制校验 SHA-256（优先 `SHA256SUMS.txt`，旧版如 `v3.35.0` 无独立清单时自动回退校验 GitHub Release API 官方 `sha256:` 摘要）**、在替换旧 `.app` 前自动保留旧包内尚未迁移的 `.env` 与数据库到 macOS 用户数据目录（不覆盖已有文件），并通过安装目录互斥锁与中断回滚安全安装到 `/Applications`（不触发浏览器下载隔离）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ZhuLinsen/daily_stock_analysis/main/scripts/install-macos.sh | bash
