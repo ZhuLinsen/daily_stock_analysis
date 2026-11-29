@@ -110,6 +110,16 @@ describe('ChatGPT connection status', () => {
     }
   });
 
+  it('asks the user to restart after enabling admin authentication in a running DSA', async () => {
+    api.status.mockResolvedValue({
+      available: false, connected: false, error: 'chatgpt_restart_required', restart_required: true,
+    });
+    render(<ChatGPTConnectionCard />);
+    expect(await screen.findByText(/管理员认证已启用，请重启 DSA/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: '连接新账号' })).not.toBeInTheDocument();
+    expectOnlyStatusReads();
+  });
+
   it.each([
     { result: retryDisconnect, action: '重试断开' },
     { result: disconnected, action: '重新授权 · Saved (saved)' },

@@ -38,7 +38,7 @@ DEEPSEEK_API_KEY=sk-xxx          # 默认使用 deepseek/deepseek-flash
 
 ## 使用 ChatGPT 套餐做单股报告和问股
 
-1. 在 macOS 本机的 DSA Python 环境运行 `python -m pip install -r requirements-chatgpt.txt`。设置 `ADMIN_AUTH_ENABLED=true`，运行 `python main.py --serve-only --host 127.0.0.1`，用浏览器打开终端显示的本机地址并登录 DSA。安装可选依赖后需重启 DSA。
+1. 在 macOS 本机的 DSA Python 环境运行 `python -m pip install -r requirements-chatgpt.txt`。设置 `ADMIN_AUTH_ENABLED=true`，运行 `python main.py --serve-only --host 127.0.0.1`，用浏览器打开终端显示的本机地址并登录 DSA。安装可选依赖后需重启 DSA。如果在运行中开启管理员认证，也需重启 DSA 后再连接 ChatGPT。
 2. 在「系统设置 → AI 模型」连接 ChatGPT，按浏览器提示同意使用套餐。登录成功后若仍提示补充授权，请先完成套餐权限授权。
 3. 在首页的普通单股报告或问股页选择「模型来源 → ChatGPT 授权」，然后在旁边选择当前账号的模型。页面可直接切换模型。浏览器会记住上次所选模型，只有当前连接一致且目录仍有该模型时才自动选回。
 4. 问股输入框上方显示本轮将发送的最近 20 条可见对话及目标账号。点击「确认并发送」即确认预览。会话或连接变化时，请核对刷新后的预览再发送。从报告进入问股时只带入页面标的，旧报告正文不会自动发送。

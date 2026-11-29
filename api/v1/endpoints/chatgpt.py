@@ -6,7 +6,12 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
-from api.deps import chatgpt_inference_http_status, chatgpt_unavailable_reason, require_chatgpt_access
+from api.deps import (
+    CHATGPT_RESTART_REQUIRED,
+    chatgpt_inference_http_status,
+    chatgpt_unavailable_reason,
+    require_chatgpt_access,
+)
 from src.services.chatgpt_oauth_service import ChatGPTError, STORE_UNAVAILABLE, get_chatgpt_service
 
 router = APIRouter()
@@ -63,7 +68,7 @@ def status(request: Request):
     reason = chatgpt_unavailable_reason(request)
     if reason:
         result = {"available": False, "connected": False, "error": reason}
-        if reason == STORE_UNAVAILABLE:
+        if reason in {STORE_UNAVAILABLE, CHATGPT_RESTART_REQUIRED}:
             result["restart_required"] = True
         return result
     return _operation(request, "status")

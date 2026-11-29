@@ -1013,7 +1013,7 @@ def start_chatgpt_service(loop: asyncio.AbstractEventLoop):
 
         supports_rs256 = "RS256" in get_default_algorithms()
     except ModuleNotFoundError as exc:
-        if exc.name not in ("jwt", "cryptography"):
+        if (exc.name or "").partition(".")[0] not in {"jwt", "cryptography"}:
             raise
         supports_rs256 = False
     if not supports_rs256:

@@ -350,6 +350,7 @@ export function isLocalConnectionFailure(error: unknown): boolean {
 const chatgptErrorMessages = new Map<string, UiTextKey>([
   ['chatgpt_store_unavailable', 'chat.recheckUnavailableStorage'],
   ['chatgpt_dependency_missing', 'chat.installChatGPTDependencies'],
+  ['chatgpt_restart_required', 'chat.restartAfterEnablingAdminAuth'],
   ['chatgpt_usage_limit_paused', 'chat.usagePausedRecovery'],
   ['chatgpt_target_changed', 'chat.chatGPTConnectionChanged'],
   ['chatgpt_connection_busy', 'chat.chatGPTConnectionBusy'],

@@ -1,4 +1,6 @@
+import { isAxiosError } from 'axios';
 import apiClient from './index';
+import { extractErrorCode } from './error';
 import { toCamelCase } from './utils';
 import { resolveActiveUiLanguage } from '../utils/format';
 import type {
@@ -58,7 +60,7 @@ export const analysisApi = {
   /**
    * Trigger analysis in async mode.
    * @param data Analysis request payload
-   * @returns Accepted task payloads; throws DuplicateTaskError on 409
+   * @returns Accepted task payloads. Duplicate submissions throw DuplicateTaskError.
    */
   analyzeAsync: async (data: AnalysisRequest): Promise<AnalyzeAsyncResponse> => {
     const requestData = {
@@ -80,22 +82,15 @@ export const analysisApi = {
     const response = await apiClient.post<Record<string, unknown>>(
       '/api/v1/analysis/analyze',
       requestData,
-      {
-        // Allow 202 accepted responses in addition to standard success codes.
-        validateStatus: (status) => status === 200 || status === 202 || status === 409,
+      { validateStatus: (status) => status === 200 || status === 202 },
+    ).catch((error: unknown) => {
+      if (!isAxiosError(error) || error.response?.status !== 409
+        || extractErrorCode(error.response.data) !== 'duplicate_task') {
+        throw error;
       }
-    );
-
-    // Handle duplicate submission compatibility.
-    if (response.status === 409) {
-      const errorData = toCamelCase<{
-        error: string;
-        message: string;
-        stockCode: string;
-        existingTaskId: string;
-      }>(response.data);
-      throw new DuplicateTaskError(errorData.stockCode, errorData.existingTaskId, errorData.message);
-    }
+      const duplicate = toCamelCase<{ stockCode: string; existingTaskId: string; message: string }>(error.response.data);
+      throw new DuplicateTaskError(duplicate.stockCode, duplicate.existingTaskId, duplicate.message);
+    });
 
     return toCamelCase<AnalyzeAsyncResponse>(response.data);
   },

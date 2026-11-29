@@ -1037,8 +1037,13 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
         return;
       }
 
-      if (options?.modelSource) void useChatGPTStore.getState().recheckStatus();
-      set({ error: getParsedApiError(error, resolveActiveUiLanguage()) });
+      const parsed = getParsedApiError(error, resolveActiveUiLanguage());
+      if (options?.modelSource) {
+        const { refresh, recheckStatus } = useChatGPTStore.getState();
+        if (parsed.code === 'chatgpt_target_changed') void refresh();
+        else void recheckStatus();
+      }
+      set({ error: parsed });
     } finally {
       if (requestId === analyzeRequestSeq) {
         set({ isAnalyzing: false });

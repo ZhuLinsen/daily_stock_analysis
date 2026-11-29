@@ -1,6 +1,7 @@
+import { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { analysisApi, DuplicateTaskError } from '../../api/analysis';
-import { chatgptApi } from '../../api/chatgpt';
+import apiClient from '../../api';
 import { localizeParsedApiError } from '../../api/error';
 import { historyApi } from '../../api/history';
 import type {
@@ -12,6 +13,7 @@ import type {
 } from '../../types/analysis';
 import { getRecentStartDate, getTodayInShanghai } from '../../utils/format';
 import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
+import { useChatGPTStore } from '../chatgptStore';
 import {
   localizeStockPoolDuplicateError,
   localizeStockPoolInputError,
@@ -508,25 +510,69 @@ describe('stockPoolStore', () => {
     expect(state.selectedReport?.meta.stockCode).toBe('AAPL');
   });
 
-  it('surfaces a duplicate ChatGPT task without reading connection status', async () => {
-    const status = vi.spyOn(chatgptApi, 'status').mockResolvedValue({ available: true, connected: false });
-    try {
-      vi.mocked(analysisApi.analyzeAsync).mockRejectedValue(
-        new DuplicateTaskError('600519', 'task-1', '股票 600519 正在分析中'),
-      );
+  it.each([
+    { code: 'duplicate_task', status: 409, readStatus: false, readModels: false },
+    { code: 'chatgpt_target_changed', status: 409, readStatus: true, readModels: true },
+    { code: 'chatgpt_usage_limit_paused', status: 429, readStatus: true, readModels: false },
+  ])('handles the real analysis API response for $code', async ({ code, status, readStatus, readModels }) => {
+    const { analysisApi: realApi } = await vi.importActual<typeof import('../../api/analysis')>('../../api/analysis');
+    vi.mocked(analysisApi.analyzeAsync).mockImplementationOnce(realApi.analyzeAsync);
+    const store = useChatGPTStore.getState();
+    const connected = { available: true, connected: true, connection_id: 'old' };
+    const newModels = [{ slug: 'new-model', display_name: 'New model' }];
+    useChatGPTStore.setState({ status: connected, models: [{ slug: 'selected', display_name: 'Selected' }], model: 'selected' });
+    const previousAdapter = apiClient.defaults.adapter;
+    const send = vi.fn(async (config: InternalAxiosRequestConfig) => {
+      if (config.url === '/api/v1/analysis/analyze') {
+        const data = code === 'duplicate_task'
+          ? { error: code, message: 'Duplicate task', stock_code: '600519', existing_task_id: 'task-1' }
+          : { error: code, message: 'ChatGPT request rejected' };
+        const response = { status, data, statusText: '', headers: {}, config };
+        if (config.validateStatus?.(status)) return response;
+        throw new AxiosError('Request rejected', AxiosError.ERR_BAD_REQUEST, config, undefined, response);
+      }
+      if (config.url === '/api/v1/chatgpt/status' && readStatus) {
+        return { status: 200, data: readModels ? { ...connected, connection_id: 'new' } : { ...connected, usage_pause_id: 'pause' },
+          statusText: 'OK', headers: {}, config };
+      }
+      expect(config.url).toBe('/api/v1/chatgpt/models');
+      expect(readModels).toBe(true);
+      expect(config.params.connection_id).toBe('new');
+      return { status: 200, data: { models: newModels }, statusText: 'OK', headers: {}, config };
+    });
+    apiClient.defaults.adapter = send;
 
+    try {
       useStockPoolStore.getState().setQuery('600519');
       await useStockPoolStore.getState().submitAnalysis({
-        modelSource: { provider: 'chatgpt_siwc', connection_id: 'local', model: 'selected' },
+        modelSource: { provider: 'chatgpt_siwc', connection_id: 'old', model: 'selected' },
       });
-
       const state = useStockPoolStore.getState();
-      expect(state.duplicateError).toContain('600519');
-      expect(state.error).toBeNull();
+      expect(state.query).toBe('600519');
       expect(state.isAnalyzing).toBe(false);
-      expect(status).not.toHaveBeenCalled();
+      if (code === 'duplicate_task') {
+        expect(state.duplicateError).toContain('600519');
+        expect(state.error).toBeNull();
+      } else {
+        expect(state.duplicateError).toBeFalsy();
+        expect(state.error?.code).toBe(code);
+        await vi.waitFor(() => {
+          const current = useChatGPTStore.getState();
+          if (readModels) {
+            expect(current).toMatchObject({ status: { connection_id: 'new' }, models: newModels, model: '' });
+          } else {
+            expect(current.status?.usage_pause_id).toBe('pause');
+          }
+        });
+      }
+      expect(send.mock.calls.map(([config]) => config.url)).toEqual([
+        '/api/v1/analysis/analyze',
+        ...(readStatus ? ['/api/v1/chatgpt/status'] : []),
+        ...(readModels ? ['/api/v1/chatgpt/models'] : []),
+      ]);
     } finally {
-      status.mockRestore();
+      apiClient.defaults.adapter = previousAdapter;
+      useChatGPTStore.setState({ status: store.status, models: store.models, model: store.model, error: store.error });
     }
   });
 

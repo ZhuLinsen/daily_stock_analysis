@@ -136,7 +136,8 @@ export function ChatGPTConnectionCard() {
     <section aria-labelledby="chatgpt-connection-title" className="space-y-3 border-t border-subtle pt-4">
       <h3 id="chatgpt-connection-title" className="text-sm font-semibold">ChatGPT 授权</h3>
       <p aria-live="polite" className="text-sm text-secondary-text">
-        {storagePaused ? t(status.restart_required ? 'chat.restartBeforeRecheck' : 'chat.fixStorageBeforeRecheck')
+        {status?.error === 'chatgpt_restart_required' ? t('chat.restartAfterEnablingAdminAuth')
+          : storagePaused ? t(status.restart_required ? 'chat.restartBeforeRecheck' : 'chat.fixStorageBeforeRecheck')
           : disconnectRetryId ? t('chat.fixStorageBeforeRetryingDisconnect') : notice === disconnectStatusUnknown ? null : status?.pending ? pendingMessage : status?.connected
           ? `已授权 · ${currentLabel || 'ChatGPT'}`
           : statusMessage || (status?.available ? '连接后可在普通单股分析或问股中选择 ChatGPT。' : null)}

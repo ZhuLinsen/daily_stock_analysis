@@ -163,6 +163,7 @@ def _warn_if_open_cors_without_auth() -> None:
         "on trusted local networks or enable admin authentication."
     )
 
+from api.deps import CHATGPT_RESTART_REQUIRED
 from api.v1 import api_v1_router
 from api.middlewares.auth import add_auth_middleware
 from api.middlewares.security_guard import add_guard_middleware, is_guard_enabled
@@ -298,12 +299,13 @@ async def app_lifespan(app: FastAPI):
     from src.auth import is_auth_enabled
 
     chatgpt_service = None
+    # Administrator authentication can be enabled after this startup check.
+    app.state.chatgpt_start_error = CHATGPT_RESTART_REQUIRED
     if getattr(app.state, "chatgpt_origin", None) and is_auth_enabled():
         from src.services.chatgpt_oauth_service import (
             ChatGPTError, DEPENDENCY_MISSING, STORE_UNAVAILABLE, start_chatgpt_service, stop_chatgpt_service,
         )
 
-        app.state.chatgpt_start_error = None
         try:
             chatgpt_service = start_chatgpt_service(asyncio.get_running_loop())
         except ChatGPTError as exc:
@@ -312,6 +314,8 @@ async def app_lifespan(app: FastAPI):
             app.state.chatgpt_start_error = exc.code
         except (OSError, ValueError):
             app.state.chatgpt_start_error = STORE_UNAVAILABLE
+        else:
+            app.state.chatgpt_start_error = None
     try:
         yield
     finally:

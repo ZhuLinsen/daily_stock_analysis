@@ -1809,7 +1809,40 @@ def test_native_transport_rejects_invalid_streams_and_redacts_errors(oauth, monk
     assert "access-old" not in str(error.value)
 
 
-@pytest.mark.parametrize("dependency", ["missing", "no-rs256"])
+def test_chatgpt_needs_restart_after_enabling_auth_at_runtime(tmp_path, monkeypatch):
+    from api import app as app_module
+    from src import auth
+
+    monkeypatch.setattr(auth, "_auth_enabled", False)
+    monkeypatch.setattr(auth, "_get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(auth, "_session_secret", None)
+    monkeypatch.setattr(app_module, "_schedule_stock_index_background_refresh", lambda *_: None)
+    monkeypatch.setattr("src.services.name_to_code_resolver.warmup_akshare_cache", lambda: None)
+    monkeypatch.setenv(app_module.RUNTIME_SCHEDULER_SUPPRESS_START_ENV, "1")
+    start_service = Mock()
+    monkeypatch.setattr(chatgpt_oauth_service, "start_chatgpt_service", start_service)
+    origin = "http://127.0.0.1:8765"
+    app = app_module.create_app(tmp_path / "no-static")
+    app.state.chatgpt_origin = origin
+
+    with TestClient(app, base_url=origin) as client:
+        route = "/api/v1/chatgpt"
+        before = client.get(f"{route}/status")
+        assert before.status_code == 200 and before.json()["error"] == "chatgpt_admin_auth_required"
+
+        auth._auth_enabled = True
+        headers = {"Cookie": f"{auth.COOKIE_NAME}={auth.create_session()}", "Origin": origin}
+        status = client.get(f"{route}/status", headers=headers)
+        assert status.status_code == 200
+        assert status.json() == {
+            "available": False, "connected": False, "error": "chatgpt_restart_required", "restart_required": True,
+        }
+        connect = client.post(f"{route}/connect", json={"mode": "new"}, headers=headers)
+        assert connect.status_code == 503 and connect.json()["error"] == "chatgpt_restart_required"
+        start_service.assert_not_called()
+
+
+@pytest.mark.parametrize("dependency", ["jwt", "jwt.algorithms", None], ids=["missing", "missing-submodule", "no-rs256"])
 def test_chatgpt_dependency_is_optional_at_web_startup(tmp_path, monkeypatch, dependency):
     from api import app as app_module
     from src.auth import COOKIE_NAME
@@ -1818,8 +1851,8 @@ def test_chatgpt_dependency_is_optional_at_web_startup(tmp_path, monkeypatch, de
 
     def fixture_import(name, *args, **kwargs):
         if name == "jwt.algorithms":
-            if dependency == "missing":
-                raise ModuleNotFoundError("No module named 'jwt'", name="jwt")
+            if dependency is not None:
+                raise ModuleNotFoundError(f"No module named {dependency!r}", name=dependency)
             return SimpleNamespace(get_default_algorithms=lambda: {"HS256": object()})
         return import_module(name, *args, **kwargs)
 
