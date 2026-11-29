@@ -1316,6 +1316,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
             ("requesty", "https://router.requesty.ai/v1"),
             ("requesty", "https://router.eu.requesty.ai/v1"),
             ("x6ai", "https://api.x6.ai/v1"),
+            ("openrouter", "https://openrouter.ai/api/v1"),
         ):
             with self.subTest(legacy_blank_protocol_gateway=base_url):
                 self.assertEqual(
@@ -1349,6 +1350,60 @@ class LLMChannelConfigTestCase(unittest.TestCase):
                 self.assertEqual(spec.wire_model, "anthropic/claude-sonnet-4-6")
                 self.assertEqual(spec.endpoint_url, f"{base_url}/chat/completions")
                 self.assertEqual(spec.auth_header_name, "Authorization")
+
+        # Cloud IAM fallback channels (Azure with official/APIM base URL; Bedrock/SageMaker with blank base URL)
+        # must never be wrapped into openai/... or dropped as missing_base_url.
+        from src.llm.native_resolve import Unsupported
+
+        for cloud_case, env, expected_model in (
+            (
+                "azure_official_host",
+                {
+                    "LLM_CHANNELS": "primary",
+                    "LLM_PRIMARY_BASE_URL": "https://myres.openai.azure.com",
+                    "LLM_PRIMARY_API_KEY": "sk-azure-key",
+                    "LLM_PRIMARY_MODELS": "azure/gpt-4o",
+                },
+                "azure/gpt-4o",
+            ),
+            (
+                "azure_corporate_apim",
+                {
+                    "LLM_CHANNELS": "primary",
+                    "LLM_PRIMARY_PROTOCOL": "openai",
+                    "LLM_PRIMARY_BASE_URL": "https://apim.corp.example/openai",
+                    "LLM_PRIMARY_API_KEY": "sk-azure-key",
+                    "LLM_PRIMARY_MODELS": "azure/gpt-4o",
+                },
+                "azure/gpt-4o",
+            ),
+            (
+                "bedrock_blank_base_url",
+                {
+                    "LLM_CHANNELS": "primary",
+                    "LLM_PRIMARY_API_KEY": "sk-aws-key",
+                    "LLM_PRIMARY_MODELS": "bedrock/anthropic.claude-3-5-sonnet",
+                },
+                "bedrock/anthropic.claude-3-5-sonnet",
+            ),
+            (
+                "sagemaker_blank_base_url",
+                {
+                    "LLM_CHANNELS": "primary",
+                    "LLM_PRIMARY_API_KEY": "sk-aws-key",
+                    "LLM_PRIMARY_MODELS": "sagemaker/my-endpoint",
+                },
+                "sagemaker/my-endpoint",
+            ),
+        ):
+            with self.subTest(cloud_iam_channel=cloud_case):
+                with patch.dict(os.environ, env, clear=True):
+                    cfg = Config._load_from_env()
+                self.assertEqual(len(cfg.llm_model_list), 1, cloud_case)
+                self.assertEqual(cfg.llm_model_list[0]["litellm_params"]["model"], expected_model)
+                res = resolve_deployment(cfg.llm_model_list[0])
+                self.assertIsInstance(res, Unsupported)
+                self.assertEqual(res.reason, "fallback_only_provider")
 
         # Explicit protocol or native /messages path still wins over blank-PROTOCOL legacy fallback.
         self.assertEqual(

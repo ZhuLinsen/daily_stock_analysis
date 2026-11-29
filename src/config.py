@@ -565,6 +565,12 @@ _VERIFIED_BLANK_BASE_URL_PROVIDERS: frozenset[str] = frozenset(
         "anthropic",
         "gemini",
         "vertex_ai",
+        "vertex_ai_beta",
+        "bedrock",
+        "bedrock_mantle",
+        "sagemaker",
+        "sagemaker_chat",
+        "sagemaker_nova",
         "deepseek",
         "ollama",
         "ollama_chat",
@@ -582,6 +588,7 @@ _VERIFIED_BLANK_BASE_URL_PROVIDERS: frozenset[str] = frozenset(
         "cerebras",
         "deepinfra",
         "cohere",
+        "cohere_chat",
         "openrouter",
         "modelflare",
         "anspire",
@@ -707,7 +714,7 @@ def resolve_llm_channel_models(
 
 
 def _is_legacy_blank_protocol_openai_gateway_base_url(base_url: Optional[str]) -> bool:
-    """Preserve blank-PROTOCOL OpenAI-compatible routing for legacy Requesty/x6.ai gateways."""
+    """Preserve blank-PROTOCOL OpenAI-compatible routing for legacy Requesty/x6.ai/OpenRouter gateways."""
     if not is_custom_openai_compatible_base_url(base_url):
         return False
     parsed = _safe_urlparse((base_url or "").strip())
@@ -718,6 +725,8 @@ def _is_legacy_blank_protocol_openai_gateway_base_url(base_url: Optional[str]) -
         hostname == "requesty.ai"
         or hostname.endswith(".requesty.ai")
         or hostname == "api.x6.ai"
+        or hostname == "openrouter.ai"
+        or hostname.endswith(".openrouter.ai")
     )
 
 
@@ -818,6 +827,24 @@ _OFFICIAL_CLOUD_PROVIDER_HOSTS: frozenset[str] = frozenset(
         "api.perplexity.ai",
         "api.cerebras.ai",
         "api.deepinfra.com",
+        "api.cohere.com",
+        "api.cohere.ai",
+        "aiplatform.googleapis.com",
+    }
+)
+
+# Explicit LiteLLM Cloud IAM provider prefixes that must never be wrapped as
+# ``openai/<model>`` even when paired with a custom corporate gateway/APIM URL.
+_CLOUD_IAM_NO_OPENAI_WRAP_PREFIXES: frozenset[str] = frozenset(
+    {
+        "azure",
+        "azure_ai",
+        "azure_text",
+        "sagemaker",
+        "sagemaker_chat",
+        "sagemaker_nova",
+        "vertex_ai",
+        "vertex_ai_beta",
     }
 )
 
@@ -827,10 +854,10 @@ def is_custom_openai_compatible_base_url(base_url: Optional[str]) -> bool:
 
     Uses generic endpoint semantics with zero vendor relay domain allowlists:
     blank URLs, official cloud provider hosts (aligned with
-    ``VERIFIED_DEFAULT_PROVIDER_BASES``), and explicit native ``/messages`` or
-    ``:generateContent`` paths return ``False``; any other valid HTTP(S)
-    endpoint (including self-hosted gateways and third-party relays) returns
-    ``True``.
+    ``VERIFIED_DEFAULT_PROVIDER_BASES`` and Cloud IAM endpoints), and explicit
+    native ``/messages`` or ``:generateContent`` paths return ``False``; any
+    other valid HTTP(S) endpoint (including self-hosted gateways and
+    third-party relays) returns ``True``.
     """
     raw_url = (base_url or "").strip()
     if not raw_url:
@@ -846,9 +873,19 @@ def is_custom_openai_compatible_base_url(base_url: Optional[str]) -> bool:
     path = (parsed.path or "").strip().rstrip("/").lower()
     if hostname in _OFFICIAL_CLOUD_PROVIDER_HOSTS:
         return False
-    if hostname.endswith(".anthropic.com"):
-        return False
-    if hostname.endswith(".volces.com") or hostname.endswith(".aliyuncs.com"):
+    if hostname.endswith(
+        (
+            ".anthropic.com",
+            ".volces.com",
+            ".aliyuncs.com",
+            ".openai.azure.com",
+            ".cognitiveservices.azure.com",
+            ".services.ai.azure.com",
+            ".models.ai.azure.com",
+            "-aiplatform.googleapis.com",
+            ".amazonaws.com",
+        )
+    ):
         return False
     if path.endswith("/messages"):
         return False
@@ -876,6 +913,7 @@ def normalize_legacy_openai_model(model: str, openai_base_url: Optional[str] = N
     if (
         is_custom_openai_compatible_base_url(openai_base_url)
         and raw_prefix != "openai"
+        and raw_prefix not in _CLOUD_IAM_NO_OPENAI_WRAP_PREFIXES
         and not (raw_prefix == "openrouter" and _is_openrouter_base_url(openai_base_url))
     ):
         return f"openai/{normalized}"
@@ -914,6 +952,7 @@ def normalize_llm_channel_model(model: str, protocol: Optional[str], base_url: O
         and resolved_protocol == "openai"
         and is_custom_openai_compatible_base_url(base_url)
         and normalized_model.split("/", 1)[0].lower() != "openai"
+        and normalized_model.split("/", 1)[0].lower() not in _CLOUD_IAM_NO_OPENAI_WRAP_PREFIXES
         and not (
             normalized_model.split("/", 1)[0].lower() == "openrouter"
             and _is_openrouter_base_url(base_url)
