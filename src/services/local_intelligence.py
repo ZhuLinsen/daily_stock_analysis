@@ -23,6 +23,7 @@ MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_FILES = 200
 MAX_ENTRIES = 20
 MAX_TEXT = 1800
+_IGNORED_DIRECTORIES = {"backup", "backups", "backup_md", "node_modules", "__pycache__"}
 _DATE = re.compile(r"(?<!\d)(20\d{2})[-年/.]?(\d{2})[-月/.]?(\d{2})(?:日)?(?!\d)")
 
 
@@ -226,7 +227,7 @@ def load_local_intelligence(directory: str, code: str, stock_name: str, *, days:
             if directory_index >= 2000:
                 result.excluded.append({"file": "", "reason": "scan_limit_reached"})
                 break
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (Path(parent) / d).is_symlink())
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.casefold() not in _IGNORED_DIRECTORIES and not (Path(parent) / d).is_symlink())
             for name in sorted(names, reverse=True):
                 examined += 1
                 if examined > 2000:
@@ -320,7 +321,7 @@ def load_local_intelligence(directory: str, code: str, stock_name: str, *, days:
     others = [item for item in ordered if not item.urls and not item.published_date]
     selected: list[LocalEvidence] = []
     per_file: dict[str, int] = {}
-    queues = [attributed, linked, others]
+    queues = [attributed, linked]
     while any(queues) and len(selected) < MAX_ENTRIES:
         for queue in queues:
             while queue:
@@ -331,6 +332,12 @@ def load_local_intelligence(directory: str, code: str, stock_name: str, *, days:
                     break
             if len(selected) >= MAX_ENTRIES:
                 break
+    for item in others:
+        if len(selected) >= MAX_ENTRIES:
+            break
+        if per_file.get(item.file, 0) < 6:
+            selected.append(item)
+            per_file[item.file] = per_file.get(item.file, 0) + 1
     if len(selected) < len(result.items):
         result.excluded.append({"file": "", "reason": "entry_or_source_limit_reached"})
     result.items = selected

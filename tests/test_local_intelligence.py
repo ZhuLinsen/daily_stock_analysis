@@ -155,3 +155,12 @@ def test_exchange_qualified_symbol_does_not_match_other_exchange(tmp_path):
     )
     result = read(tmp_path, name="")
     assert [item.text for item in result.items] == ["Correct instrument"]
+
+
+def test_backup_folders_do_not_refresh_old_material(tmp_path):
+    backup = tmp_path / "backup_md"
+    backup.mkdir()
+    (backup / "old-copy-2026-11-29.md").write_text("## 万科A\n- Old workbook copied today\n")
+    result = read(tmp_path)
+    assert not result.items
+    assert result.scanned_files == 0
