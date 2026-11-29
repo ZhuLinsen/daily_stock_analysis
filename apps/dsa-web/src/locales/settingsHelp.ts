@@ -455,6 +455,13 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['影响使用 Pytdx 数据源时的行情连接目标和可用性。'],
     notes: ['服务器不可达时应依赖数据源 fallback，不建议只配置单个不稳定地址。'],
   },
+  'settings.data_source.OFFICIAL_FINANCIALS_ENABLED': {
+    title: '官方财报补充', summary: '读取理想汽车官网及万科巨潮正式财报。',
+    usage: '开启后自动发现最新财报，成功结果缓存一天，失败冷却30分钟。',
+    valueNotes: ['保留报告期、币种、会计准则和来源链接。'],
+    impact: ['提供已验证财报证据；缺失估值仍保持缺失。'],
+    notes: ['网络失败时保留最后已验证报告，并记录刷新失败；并非实时财报或完整估值服务。'],
+  },
   'settings.data_source.news_window': {
     title: '新闻时间窗口',
     summary: '控制纳入分析上下文的新闻时效范围。',
@@ -1796,6 +1803,13 @@ const settingsHelpEnUS: SettingsHelpMap = {
     valueNotes: ['Separate multiple servers with English commas; runtime data-source logic tries them as configured.'],
     impact: ['Affects quote connectivity and availability when the Pytdx data source is used.'],
     notes: ['If a server is unreachable, rely on data-source fallback and avoid a single unstable endpoint.'],
+  },
+  'settings.data_source.OFFICIAL_FINANCIALS_ENABLED': {
+    title: 'Official financial evidence', summary: 'Read official Li Auto issuer releases and Vanke CNinfo reports.',
+    usage: 'Discover new reports daily, cache verified results and cool down failures for 30 minutes.',
+    valueNotes: ['Preserve period, currency, accounting basis and source URLs.'],
+    impact: ['Adds verified financial evidence; missing valuation fields stay missing.'],
+    notes: ['Last-good reports survive refresh failures with explicit metadata. This is not a complete valuation service.'],
   },
   'settings.data_source.news_window': {
     title: 'News Window',

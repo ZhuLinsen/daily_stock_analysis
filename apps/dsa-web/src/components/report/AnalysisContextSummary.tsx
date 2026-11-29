@@ -171,6 +171,7 @@ const MISSING_REASON_LABELS: Record<ReportLanguage, Record<string, string>> = {
     fundamental_pipeline_failed: '基本面抓取失败，本次分析未使用基本面数据；请检查数据源配置、网络或限流后重新分析',
     fundamentals_not_supported: '当前市场或标的不支持基本面数据，本次分析未使用该数据；请结合其他指标判断',
     fundamental_coverage_missing: '基本面覆盖数据未进入本次分析，结论可能缺少部分财务信息；请检查数据源覆盖范围后重新分析',
+    same_session_chip_cache: '实时筹码接口未成功，本次采用同一交易日已保存的筹码数据；日期见来源数据，不代表本次接口恢复',
     fundamental_source_chain_missing: '未记录基本面来源链元数据；基本面是否进入本次分析以当前状态为准，请结合来源和告警复核数据出处',
     chip_distribution_missing: '筹码数据未进入本次分析，结论未使用筹码分布；请确认当前市场或标的数据支持情况',
     chip_not_supported: '当前市场或标的不支持筹码数据，本次分析未使用该指标；请结合其他指标判断',
@@ -298,6 +299,7 @@ const formatMissingReason = (
   language: ReportLanguage,
   status: AnalysisContextPackBlockStatus,
 ): string => {
+  if (reason.startsWith("financial_coverage:")) return reason.slice("financial_coverage:".length);
   const detail = MISSING_REASON_LABELS[language][reason]
     || STATUS_FALLBACK_GUIDANCE[language][status]
     || UNKNOWN_REASON_DETAILS[language];

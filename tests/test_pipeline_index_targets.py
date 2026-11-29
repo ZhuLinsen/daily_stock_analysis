@@ -422,7 +422,8 @@ class PipelineCapabilityMatrixTestCase(unittest.TestCase):
 
 class PipelineSniperSanityTestCase(unittest.TestCase):
     @patch("src.agent.factory.build_agent_executor")
-    def test_final_buy_action_checks_secondary_entry_before_history_save(self, build_executor) -> None:
+    @patch("src.services.quote_admission.select_analysis_quote", side_effect=lambda code, quote, context, phase: (quote, {}))
+    def test_final_buy_action_checks_secondary_entry_before_history_save(self, admission, build_executor) -> None:
         build_executor.return_value.run.return_value.runtime_facts = None
         for agent_mode in (False, True):
             with self.subTest(agent_mode=agent_mode):
@@ -639,7 +640,8 @@ class PipelineDailySourceAttributionTestCase(unittest.TestCase):
 
 
 class PipelineFundamentalQuoteReuseTestCase(unittest.TestCase):
-    def test_pipeline_passes_quote_or_attempted_none_to_fundamentals(self) -> None:
+    @patch("src.services.quote_admission.select_analysis_quote", side_effect=lambda code, quote, context, phase: (quote, {}))
+    def test_pipeline_passes_quote_or_attempted_none_to_fundamentals(self, admission) -> None:
         for outcome in ("success", "missing", "error", "disabled"):
             with self.subTest(outcome=outcome):
                 pipeline = _analysis_pipeline("600519", "贵州茅台", realtime_name="贵州茅台")

@@ -1877,3 +1877,11 @@ Default safety boundaries:
 ---
 
 For more questions, please [submit an Issue](https://github.com/ZhuLinsen/daily_stock_analysis/issues)
+
+### Official financial evidence
+
+`OFFICIAL_FINANCIALS_ENABLED=true` opts into issuer releases for Li Auto and CNinfo filings for Vanke. Default off. Successful reports are cached for one day; failures cool down for 30 minutes. Last verified reports retain their original period and carry refresh-failure metadata. Cache lives in `official_financials` beside the database. Preserve accounting basis, currency, period and original URL. Only explicit Li Auto quarter figures are parsed; Vanke Q1/Q3 parsing separates quarterly, YTD and period-end figures; annual/interim evidence retains original tables without guessed mappings. Missing valuation/share-count fields stay missing, so coverage may remain partial. Docker/Actions use their own database-side cache; Desktop needs a rebuilt binary with the new dependencies.
+
+Official financial parsing keeps quarter flows, YTD flows and period-end balances separate. Quote valuation is retained in close analysis only when provider date and close agree. Fundamental cards list available metrics and missing valuation; missing fields must not support conclusions.
+
+A-share chip retrieval retries once after failure, then may recover a valid same-stock, exact-session analysis snapshot. Recovered evidence is marked fallback with its original date. Old sessions, invalid values, disabled chip retrieval and unsupported markets are not recovered.
