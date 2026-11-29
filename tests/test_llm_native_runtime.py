@@ -2794,3 +2794,80 @@ def test_p1_5_yaml_logit_bias_forwarded_and_unrecognized_param_delegates_in_auto
     )
     assert resp_fallback.choices[0].message.content == "from-fallback"
     assert len(fallback_calls) == 1
+
+
+def test_gemini_http_400_api_key_invalid_classifies_as_auth_and_fails_over() -> None:
+    """Real Google Gemini returns HTTP 400 API_KEY_INVALID; multi-key pools must fail over."""
+    from src.llm.native_types import NativeAuthenticationError, classify_http_error
+
+    google_rpc_400 = json.dumps(
+        {
+            "error": {
+                "code": 400,
+                "message": "API key not valid. Please pass a valid API key.",
+                "status": "INVALID_ARGUMENT",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "API_KEY_INVALID",
+                        "domain": "googleapis.com",
+                    }
+                ],
+            }
+        }
+    )
+    classified = classify_http_error(400, google_rpc_400, provider="gemini")
+    assert isinstance(classified, NativeAuthenticationError)
+    assert classified.error_code == "api_key_rejected"
+    assert classified.status_code == 400
+
+    seen_keys: List[str] = []
+    first_bad_key: List[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers.get("x-goog-api-key", "")
+        seen_keys.append(key)
+        if not first_bad_key:
+            first_bad_key.append(key)
+        if key == first_bad_key[0]:
+            return httpx.Response(400, text=google_rpc_400, headers={"content-type": "application/json"})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "GEMINI_FAILOVER_OK"}]},
+                        "finishReason": "STOP",
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3, "totalTokenCount": 8},
+            },
+        )
+
+    transport = create_native_transport(http_transport=httpx.MockTransport(_handler))
+    router = transport.create_router(
+        [
+            {
+                "model_name": "gemini/gemini-4-neon",
+                "litellm_params": {
+                    "model": "gemini/gemini-4-neon",
+                    "api_key": "AIzaSyBadKey000000000000000000000",
+                },
+            },
+            {
+                "model_name": "gemini/gemini-4-neon",
+                "litellm_params": {
+                    "model": "gemini/gemini-4-neon",
+                    "api_key": "AQ.GoodKey000000000000000000000",
+                },
+            },
+        ],
+        num_retries=1,
+    )
+    resp = router.completion(
+        model="gemini/gemini-4-neon",
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert resp.choices[0].message.content == "GEMINI_FAILOVER_OK"
+    assert len(seen_keys) == 2
+    assert seen_keys[0] != seen_keys[1]

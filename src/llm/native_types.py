@@ -588,6 +588,43 @@ def _extract_error_envelope(
     return parsed_body, error_message, error_param, error_type
 
 
+def _is_http_400_api_key_auth_error(
+    parsed_body: Any,
+    lowered_message: str,
+    *,
+    provider: str,
+) -> bool:
+    """Return True when an HTTP 400 payload actually signals an invalid/expired API key.
+
+    Google Gemini REST returns HTTP 400 (``INVALID_ARGUMENT``) with
+    ``error.details[].reason`` in ``{"API_KEY_INVALID", "API_KEY_EXPIRED"}`` and
+    message ``"API key not valid. Please pass a valid API key."`` instead of HTTP 401.
+    Classifying it as ``NativeAuthenticationError`` lets multi-key pools mark the bad
+    key and fail over to the next healthy key instead of aborting the pool.
+    """
+    if isinstance(parsed_body, Mapping):
+        err_obj = parsed_body.get("error")
+        if isinstance(err_obj, Mapping):
+            details = err_obj.get("details")
+            if isinstance(details, list):
+                for item in details:
+                    if isinstance(item, Mapping):
+                        reason = str(item.get("reason") or "").strip().upper()
+                        if reason in {"API_KEY_INVALID", "API_KEY_EXPIRED"}:
+                            return True
+    if str(provider or "").strip().lower() == "gemini":
+        return any(
+            marker in lowered_message
+            for marker in (
+                "api key not valid",
+                "api_key_invalid",
+                "api key expired",
+                "api_key_expired",
+            )
+        )
+    return False
+
+
 def classify_http_error(
     status_code: int,
     body_text: str,
@@ -690,6 +727,21 @@ def classify_http_error(
         )
 
     if code in (400, 413, 422):
+        if code == 400 and _is_http_400_api_key_auth_error(
+            parsed_body,
+            lowered,
+            provider=provider,
+        ):
+            return NativeAuthenticationError(
+                f"AuthenticationError: {error_message}",
+                status_code=code,
+                provider=provider,
+                body=parsed_body,
+                param=error_param,
+                secrets=secrets,
+                error_code="api_key_rejected",
+                content_type=ct,
+            )
         if any(marker in lowered for marker in _CONTEXT_WINDOW_MARKERS):
             return NativeContextWindowExceededError(
                 f"ContextWindowExceededError: {error_message}",
