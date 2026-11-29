@@ -3878,11 +3878,8 @@ class Config:
             if _uses_direct_env_provider(self.litellm_model) or _direct_prov in {"vertex_ai", "vertex_ai_beta"}:
                 _direct_res = resolve_deployment(self.litellm_model, alias=self.litellm_model)
                 if isinstance(_direct_res, _NativeUnsupported):
-                    if _direct_res.reason == "missing_vertex_project":
-                        has_direct_env_model = False
-                    else:
-                        has_direct_env_model = True
-                        direct_route_issue = (_direct_res.reason, _direct_res.detail)
+                    has_direct_env_model = True
+                    direct_route_issue = (_direct_res.reason, _direct_res.detail)
                 else:
                     _auth_err = check_deployment_auth_readiness(_direct_res)
                     if _auth_err is None:

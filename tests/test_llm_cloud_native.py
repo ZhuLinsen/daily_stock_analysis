@@ -1152,3 +1152,348 @@ def test_round2_p1_azure_responses_channel_dual_header_hf_explicit_base_vision_h
     long_vtx = "vertex_ai/" + ("unsupported-model-" * 20)
     r_long = NativeUnifiedRouter(model_list=[{"model_name": long_vtx, "litellm_params": {"model": long_vtx}}])
     assert len(str(r_long.alias_errors[long_vtx])) <= 240
+
+
+def test_round3_p0_screening_bare_fallbacks_and_llm_api_key_never_cross_providers() -> None:
+    """Round 3 P0: Bare deepseek/claude/gemini fallbacks and LLM_API_KEY never leak cross-provider in screening."""
+    from src.llm.transport import use_transport
+    from src.services.screening.config import Config as ScreeningConfig
+    from src.services.screening.models import Pick
+    from src.services.screening.ranker import rank_candidates_with_metadata
+
+    valid_rank_json = json.dumps(
+        {
+            "market_view": "neutral",
+            "selection_logic": "momentum",
+            "portfolio_risk": "low",
+            "ranked": [
+                {"code": "600519", "llm_score": 88, "confidence": 0.85, "reason": "strong", "risk": "low"}
+            ],
+        }
+    )
+    cand = Pick(rank=1, code="600519", name="Moutai", screen_score=78.0, final_score=78.0)
+
+    # 1. OpenAI primary + bare deepseek-chat / claude-3-5-sonnet / gemini-2.5-flash fallbacks:
+    #    NONE of the non-OpenAI bare fallbacks may receive OPENAI_API_KEY.
+    captured_bare: List[httpx.Request] = []
+
+    def _bare_handler(request: httpx.Request) -> httpx.Response:
+        captured_bare.append(request)
+        if request.url.host == "api.openai.com":
+            return httpx.Response(503, json={"error": {"message": "openai down"}})
+        if request.url.host == "api.deepseek.com":
+            return _openai_chat_ok_response(valid_rank_json)
+        return httpx.Response(500, json={"error": {"message": "unexpected"}})
+
+    transport_bare = NativeUnifiedTransport(http_transport=httpx.MockTransport(_bare_handler))
+    with patch.dict(
+        os.environ,
+        {
+            "LITELLM_MODEL": "openai/gpt-4o",
+            "LITELLM_FALLBACK_MODELS": "claude-3-5-sonnet-latest,gemini-2.5-flash,deepseek-chat",
+            "OPENAI_API_KEY": "sk-openai-only-secret",
+            "DEEPSEEK_API_KEYS": "sk-ds-plural-1,sk-ds-plural-2",
+        },
+        clear=True,
+    ), use_transport(transport_bare):
+        cfg = ScreeningConfig.from_env()
+        result = rank_candidates_with_metadata(
+            [cand],
+            "",
+            cfg.llm_api_key,
+            cfg.llm_model,
+            cfg.llm_base_url,
+            fallback_models=cfg.llm_fallback_models,
+            max_retries=0,
+        )
+    assert result.ranked is True
+    assert result.model_used == "deepseek-chat"
+    for req in captured_bare:
+        if req.url.host != "api.openai.com":
+            assert "sk-openai-only-secret" not in (req.headers.get("authorization") or "")
+            assert "sk-openai-only-secret" not in (req.headers.get("x-api-key") or "")
+            assert "sk-openai-only-secret" not in (req.headers.get("x-goog-api-key") or "")
+    ds_reqs = [r for r in captured_bare if r.url.host == "api.deepseek.com"]
+    assert len(ds_reqs) == 1
+    assert ds_reqs[0].headers.get("authorization") == "Bearer sk-ds-plural-1"
+
+    # 2. LLM_API_KEY on primary must NOT override HF_TOKEN on explicit Hugging Face fallback.
+    captured_hf: List[httpx.Request] = []
+
+    def _hf_handler(request: httpx.Request) -> httpx.Response:
+        captured_hf.append(request)
+        if request.url.host == "api.openai.com":
+            return httpx.Response(503, json={"error": {"message": "openai down"}})
+        return _openai_chat_ok_response(valid_rank_json)
+
+    transport_hf = NativeUnifiedTransport(http_transport=httpx.MockTransport(_hf_handler))
+    with patch.dict(
+        os.environ,
+        {
+            "LITELLM_MODEL": "openai/gpt-4o",
+            "LITELLM_FALLBACK_MODELS": "huggingface/deepinfra/deepseek-ai/DeepSeek-R1",
+            "LLM_API_KEY": "sk-generic-primary-key",
+            "HF_TOKEN": "hf-specific-fallback-token",
+        },
+        clear=True,
+    ), use_transport(transport_hf):
+        cfg_hf = ScreeningConfig.from_env()
+        assert cfg_hf.llm_api_key == "sk-generic-primary-key"
+        res_hf = rank_candidates_with_metadata(
+            [cand],
+            "",
+            cfg_hf.llm_api_key,
+            cfg_hf.llm_model,
+            cfg_hf.llm_base_url,
+            fallback_models=cfg_hf.llm_fallback_models,
+            max_retries=0,
+        )
+    assert res_hf.ranked is True
+    hf_reqs = [r for r in captured_hf if r.url.host == "router.huggingface.co"]
+    assert len(hf_reqs) == 1
+    assert hf_reqs[0].headers.get("authorization") == "Bearer hf-specific-fallback-token"
+
+
+def test_round3_p1_azure_dual_base_pinning_screening_azure_responses_and_plural_readiness() -> None:
+    """Round 3 P1-1, P1-2, P1-5: Azure dual-base pinning, screening Azure Responses channel, plural fallback readiness."""
+    from src.llm.transport import use_transport
+    from src.services.screening.config import Config as ScreeningConfig
+    from src.services.screening.models import Pick
+    from src.services.screening.ranker import rank_candidates_with_metadata
+
+    # P1-1: AZURE_API_BASE (Res A) + AZURE_AI_API_BASE (Res B) strictly isolate keys & AD tokens.
+    with patch.dict(
+        os.environ,
+        {
+            "AZURE_API_BASE": "https://res-a.openai.azure.com",
+            "AZURE_AI_API_BASE": "https://res-b.services.ai.azure.com",
+            "AZURE_API_KEY": "key-for-res-a",
+        },
+        clear=True,
+    ):
+        spec_b = resolve_deployment("azure_ai/dep")
+        assert isinstance(spec_b, DeploymentSpec)
+        assert "res-b.services.ai.azure.com" in spec_b.endpoint_url
+        assert spec_b.api_key == ""
+
+    with patch.dict(
+        os.environ,
+        {
+            "AZURE_API_BASE": "https://res-a.openai.azure.com",
+            "AZURE_AI_API_BASE": "https://res-b.services.ai.azure.com",
+            "AZURE_AD_TOKEN": "entra-tok-for-res-a",
+        },
+        clear=True,
+    ):
+        spec_b_ad = resolve_deployment("azure_ai/dep")
+        assert isinstance(spec_b_ad, DeploymentSpec)
+        assert spec_b_ad.api_key == ""
+
+    with patch.dict(
+        os.environ,
+        {
+            "AZURE_API_BASE": "https://res-a.openai.azure.com",
+            "AZURE_AI_API_BASE": "https://res-b.services.ai.azure.com",
+            "AZURE_API_KEY": "key-for-res-a",
+            "AZURE_AI_API_KEY": "key-for-res-b",
+        },
+        clear=True,
+    ):
+        spec_a = resolve_deployment("azure/dep-a")
+        spec_b_ok = resolve_deployment("azure_ai/dep-b")
+        assert isinstance(spec_a, DeploymentSpec) and spec_a.api_key == "key-for-res-a"
+        assert isinstance(spec_b_ok, DeploymentSpec) and spec_b_ok.api_key == "key-for-res-b"
+
+    # P1-2: Screening routes accepted Azure Responses channel to /openai/v1/responses + api-key + wire_model="my-dep".
+    az_captured: List[httpx.Request] = []
+    valid_rank_json = json.dumps(
+        {
+            "market_view": "neutral",
+            "selection_logic": "momentum",
+            "portfolio_risk": "low",
+            "ranked": [
+                {"code": "600519", "llm_score": 91, "confidence": 0.9, "reason": "ok", "risk": "low"}
+            ],
+        }
+    )
+
+    def _az_resp_handler(request: httpx.Request) -> httpx.Response:
+        az_captured.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_az_screen_1",
+                "object": "response",
+                "model": "my-dep",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": valid_rank_json}],
+                    }
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+            },
+        )
+
+    transport_az = NativeUnifiedTransport(http_transport=httpx.MockTransport(_az_resp_handler))
+    cand = Pick(rank=1, code="600519", name="Moutai", screen_score=80.0, final_score=80.0)
+    with patch.dict(
+        os.environ,
+        {
+            "LLM_CHANNELS": "az",
+            "LLM_AZ_PROTOCOL": "openai",
+            "LLM_AZ_API_SURFACE": "responses",
+            "LLM_AZ_BASE_URL": "https://myres.openai.azure.com",
+            "LLM_AZ_API_KEY": "az-screen-key-123",
+            "LLM_AZ_MODELS": "azure/my-dep",
+        },
+        clear=True,
+    ), use_transport(transport_az):
+        scfg = ScreeningConfig.from_env()
+        res_az = rank_candidates_with_metadata(
+            [cand],
+            "",
+            scfg.llm_api_key,
+            scfg.llm_model,
+            scfg.llm_base_url,
+            channels=scfg.llm_channels,
+            max_retries=0,
+        )
+    assert res_az.ranked is True
+    assert len(az_captured) == 1
+    assert str(az_captured[0].url) == "https://myres.openai.azure.com/openai/v1/responses"
+    assert az_captured[0].headers.get("api-key") == "az-screen-key-123"
+    assert "authorization" not in {k.lower() for k in az_captured[0].headers.keys()}
+    assert json.loads(az_captured[0].content.decode("utf-8"))["model"] == "my-dep"
+
+    # P1-5: Keyless HF primary + DeepSeek fallback with DEEPSEEK_API_KEYS passes has_llm_config().
+    with patch.dict(
+        os.environ,
+        {
+            "LITELLM_MODEL": "huggingface/meta-llama/Llama-3.3-70B-Instruct",
+            "LITELLM_FALLBACK_MODELS": "deepseek/deepseek-chat",
+            "DEEPSEEK_API_KEYS": "sk-ds-ready-1,sk-ds-ready-2",
+        },
+        clear=True,
+    ):
+        cfg_plural = ScreeningConfig.from_env()
+        assert cfg_plural.has_llm_config() is True
+
+
+def test_round3_p1_vertex_auth_deadline_typeerror_and_secret_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 3 P1-3 & P1-4: No unbounded TypeError retry, post-refresh deadline check, no token echo in missing file error."""
+    from src.llm import vertex_auth
+    from src.llm.native_types import NativeAuthenticationError, NativeTimeoutError
+
+    vertex_auth.reset_vertex_auth_cache()
+    google_pkg = ModuleType("google")
+    auth_mod = ModuleType("google.auth")
+    transport_pkg = ModuleType("google.auth.transport")
+    requests_mod = ModuleType("google.auth.transport.requests")
+    oauth2_pkg = ModuleType("google.oauth2")
+    sa_mod = ModuleType("google.oauth2.service_account")
+
+    class _DummyReq:
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+    requests_mod.Request = _DummyReq  # type: ignore[attr-defined]
+    sa_mod.Credentials = object  # type: ignore[attr-defined]
+    google_pkg.auth = auth_mod  # type: ignore[attr-defined]
+    google_pkg.oauth2 = oauth2_pkg  # type: ignore[attr-defined]
+    auth_mod.transport = transport_pkg  # type: ignore[attr-defined]
+    transport_pkg.requests = requests_mod  # type: ignore[attr-defined]
+    oauth2_pkg.service_account = sa_mod  # type: ignore[attr-defined]
+    for name, mod in (
+        ("google", google_pkg),
+        ("google.auth", auth_mod),
+        ("google.auth.transport", transport_pkg),
+        ("google.auth.transport.requests", requests_mod),
+        ("google.oauth2", oauth2_pkg),
+        ("google.oauth2.service_account", sa_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    # 1. P1-3a: Internal TypeError inside google_auth.default(scopes=..., request=...) is NOT retried without request.
+    calls = {"count": 0}
+
+    def _boom_default(scopes=None, request=None):
+        del scopes, request
+        calls["count"] += 1
+        raise TypeError("internal discovery type error")
+
+    auth_mod.default = _boom_default  # type: ignore[attr-defined]
+    with pytest.raises(NativeAuthenticationError):
+        vertex_auth.apply_vertex_adc_auth({}, url="https://aiplatform.googleapis.com/v1/test", timeout=2.0)
+    assert calls["count"] == 1
+
+    # 2. P1-3b: Controlled monotonic clock advancing past 1.0s during before_request() raises NativeTimeoutError.
+    vertex_auth.reset_vertex_auth_cache()
+    clock_state = {"now": 10.0}
+    monkeypatch.setattr(vertex_auth.time, "monotonic", lambda: clock_state["now"])
+
+    class _LateCreds:
+        def before_request(self, request: Any, method: str, url: str, headers: Dict[str, str]) -> None:
+            del request, method, url
+            clock_state["now"] += 2.0
+            headers["Authorization"] = "Bearer too-late-token"
+
+    auth_mod.default = lambda scopes=None, request=None: (_LateCreds(), "proj")  # type: ignore[attr-defined]
+    out_headers: Dict[str, str] = {}
+    with pytest.raises(NativeTimeoutError) as exc_info:
+        vertex_auth.apply_vertex_adc_auth(out_headers, url="https://aiplatform.googleapis.com/v1/test", timeout=1.0)
+    assert exc_info.value.error_code == "vertex_adc_timeout"
+    assert "Authorization" not in out_headers
+
+    # 3. P1-4: Missing-file error never echoes a token-like vertex_credentials string.
+    secret_like = "ya29.super-secret-token-without-slashes-999"
+    with pytest.raises(NativeConfigError) as missing_exc:
+        vertex_auth._load_credentials(secret_like)
+    assert secret_like not in str(missing_exc.value)
+    vertex_auth.reset_vertex_auth_cache()
+
+
+def test_round3_p2_github_api_key_vertex_project_validate_and_router_post_redaction_cap(tmp_path: Any) -> None:
+    """Round 3 P2s: GITHUB_API_BASE + GITHUB_API_KEY, missing_vertex_project in Config/Doctor, router <= 240 chars post-redaction."""
+    from src.llm.native_resolve import check_deployment_auth_readiness
+    from src.services.doctor_service import run_doctor_diagnostics
+
+    # 1. Explicit GITHUB_API_BASE + GITHUB_API_KEY resolves ready.
+    with patch.dict(
+        os.environ,
+        {
+            "GITHUB_API_BASE": "https://models.github.ai/inference",
+            "GITHUB_API_KEY": "ghp_explicit_test_key_123",
+        },
+        clear=True,
+    ):
+        spec_gh = resolve_deployment("github/openai/gpt-4o")
+        assert isinstance(spec_gh, DeploymentSpec)
+        assert spec_gh.api_key == "ghp_explicit_test_key_123"
+        assert check_deployment_auth_readiness(spec_gh) is None
+
+    # 2. missing_vertex_project emits concrete ConfigIssue code and deduplicates cleanly in Doctor.
+    with patch.dict(os.environ, {}, clear=True):
+        vtx_missing = Config(
+            stock_list=["600519"],
+            litellm_model="vertex_ai/gemini-2.5-flash",
+            llm_model_list=[],
+            wechat_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+            database_path=str(tmp_path / "doc.db"),
+            log_dir=str(tmp_path),
+        )
+        errs = [i for i in vtx_missing.validate_structured() if i.severity == "error"]
+        assert any(i.code == "missing_vertex_project" for i in errs), errs
+        assert not any(i.field == "LITELLM_CONFIG" for i in errs), errs
+        rep = run_doctor_diagnostics(vtx_missing)
+        assert rep["checks"]["llm"]["ready"] is False
+
+    # 3. Router alias error stays strictly <= 240 chars even if redaction expands embedded tokens.
+    token_detail = "vertex_ai/" + ("sk-1234567890abcdefghij-" * 12)
+    r_redacted = NativeUnifiedRouter(
+        model_list=[{"model_name": token_detail, "litellm_params": {"model": token_detail}}]
+    )
+    assert len(str(r_redacted.alias_errors[token_detail])) <= 240

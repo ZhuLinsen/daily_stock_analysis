@@ -2253,17 +2253,16 @@ def test_default_transport_mode_is_always_native_and_deprecates_legacy_values(
         assert Config().llm_transport_mode == "native"
         assert isinstance(get_transport(), NativeUnifiedTransport)
 
-        monkeypatch.setenv("LLM_TRANSPORT_MODE", "unrecognized_mode")
-        reset_transport_cache()
-        assert resolve_llm_transport_mode() == "native"
-
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="src.llm.transport"):
             monkeypatch.setenv("LLM_TRANSPORT_MODE", "litellm")
             reset_transport_cache()
             assert resolve_llm_transport_mode() == "native"
             assert isinstance(get_transport(), NativeUnifiedTransport)
-            # Second call for the same legacy value does not spam warnings
+            # Repeated calls and subsequent distinct legacy values must not spam warnings
+            assert resolve_llm_transport_mode() == "native"
+            monkeypatch.setenv("LLM_TRANSPORT_MODE", "unrecognized_mode")
+            reset_transport_cache()
             assert resolve_llm_transport_mode() == "native"
         warn_records = [r for r in caplog.records if "LLM_TRANSPORT_MODE" in r.getMessage()]
         assert len(warn_records) == 1

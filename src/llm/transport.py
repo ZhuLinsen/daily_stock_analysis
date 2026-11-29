@@ -534,19 +534,21 @@ class NativeUnifiedRouter:
 
                 chosen_err = hard_config_error or first_unsupported
                 if chosen_err is not None:
-                    # P1-4: Put the short actionable detail first and cap strictly to <= 240 chars,
-                    # keeping alias on structured metadata.
+                    # Put the short actionable detail first and cap strictly to <= 240 chars
+                    # AFTER redaction, keeping alias on structured metadata.
                     err_message = str(chosen_err.detail or "").strip()
                     if alias and alias not in err_message and len(err_message) + len(alias) + 10 <= 236:
                         err_message = f"{err_message} (alias: {alias})"
-                    if len(err_message) > 240:
-                        err_message = err_message[:237].rstrip() + "..."
                     alias_exc = NativeConfigError(
                         err_message,
                         status_code=400,
                         provider=chosen_err.provider,
                         error_code=chosen_err.reason,
                     )
+                    if len(alias_exc.message) > 240:
+                        capped = alias_exc.message[:237].rstrip() + "..."
+                        alias_exc.message = capped
+                        alias_exc.args = (capped,)
                     setattr(alias_exc, "alias", alias)
                     self._alias_errors[alias] = alias_exc
                 else:

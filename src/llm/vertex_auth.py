@@ -9,6 +9,7 @@ Anthropic, Azure, Cohere, Ollama, and third-party relays).
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import threading
@@ -118,13 +119,20 @@ def _load_credentials(vertex_credentials: Any = None, *, request: Any = None) ->
     if vertex_credentials is None or vertex_credentials == "":
         try:
             # Pass bounded request adapter when supported by installed google-auth version.
-            try:
-                creds, _project = google_auth.default(
-                    scopes=list(VERTEX_CLOUD_PLATFORM_SCOPES),
-                    request=request,
-                )
-            except TypeError:
-                creds, _project = google_auth.default(scopes=list(VERTEX_CLOUD_PLATFORM_SCOPES))
+            # Inspect signature instead of catching TypeError so internal TypeErrors never
+            # retry discovery without the deadline-bounded adapter.
+            default_kwargs: Dict[str, Any] = {"scopes": list(VERTEX_CLOUD_PLATFORM_SCOPES)}
+            if request is not None:
+                try:
+                    sig = inspect.signature(google_auth.default)
+                    accepts_request = "request" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_request = False
+                if accepts_request:
+                    default_kwargs["request"] = request
+            creds, _project = google_auth.default(**default_kwargs)
             return creds
         except NativeTimeoutError:
             raise
@@ -177,7 +185,7 @@ def _load_credentials(vertex_credentials: Any = None, *, request: Any = None) ->
     cred_path = Path(raw_text).expanduser()
     if not cred_path.is_file():
         raise NativeConfigError(
-            f"Vertex AI service account credentials file not found: {cred_path.name}",
+            "Vertex AI service account credentials file not found",
             status_code=400,
             provider="vertex_ai",
             error_code="invalid_vertex_credentials",
@@ -189,7 +197,7 @@ def _load_credentials(vertex_credentials: Any = None, *, request: Any = None) ->
         )
     except Exception as exc:
         raise NativeConfigError(
-            f"Failed to load Vertex AI service account file '{cred_path.name}' ({type(exc).__name__})",
+            f"Failed to load Vertex AI service account credentials file ({type(exc).__name__})",
             status_code=400,
             provider="vertex_ai",
             error_code="invalid_vertex_credentials",
@@ -269,14 +277,18 @@ def apply_vertex_adc_auth(
         )
     try:
         _remaining_seconds(deadline, stage="token_refresh")
+        temp_headers: Dict[str, str] = dict(headers)
         if hasattr(creds, "before_request"):
-            creds.before_request(request_adapter, method, url, headers)
+            creds.before_request(request_adapter, method, url, temp_headers)
         else:
             if not getattr(creds, "valid", False) or getattr(creds, "expired", False):
                 creds.refresh(request_adapter)
             token = str(getattr(creds, "token", "") or "").strip()
             if token:
-                headers["Authorization"] = f"Bearer {token}"
+                temp_headers["Authorization"] = f"Bearer {token}"
+        _remaining_seconds(deadline, stage="token_refresh_complete")
+        headers.clear()
+        headers.update(temp_headers)
     except NativeTimeoutError:
         raise
     except Exception as exc:

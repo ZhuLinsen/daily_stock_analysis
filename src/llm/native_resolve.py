@@ -370,6 +370,7 @@ PROVIDER_ENV_BASES: Dict[str, Tuple[str, ...]] = {
     "featherless_ai": ("FEATHERLESS_AI_API_BASE",),
     "friendliai": ("FRIENDLI_API_BASE",),
     "chutes": ("CHUTES_API_BASE",),
+    "github": ("GITHUB_API_BASE",),
 }
 
 # Standard provider env API key lookup order (R3).
@@ -406,6 +407,7 @@ PROVIDER_ENV_KEYS: Dict[str, Tuple[str, ...]] = {
     "featherless_ai": ("FEATHERLESS_AI_API_KEY",),
     "friendliai": ("FRIENDLI_TOKEN", "FRIENDLIAI_API_KEY"),
     "chutes": ("CHUTES_API_KEY",),
+    "github": ("GITHUB_TOKEN", "GITHUB_API_KEY"),
     "ollama": (),
     "ollama_chat": (),
 }
@@ -1090,6 +1092,113 @@ def _resolve_provider_env_base(provider: str) -> str:
     return ""
 
 
+def _resolve_azure_env_credentials(
+    effective_provider: str,
+    target_origin: Optional[Tuple[str, str, int]],
+) -> Tuple[str, bool]:
+    """Resolve Azure env API key or Entra Bearer token strictly pinned to ``target_origin``.
+
+    When both ``AZURE_API_BASE`` / ``AZURE_OPENAI_ENDPOINT`` (Resource A) and
+    ``AZURE_AI_API_BASE`` (Resource B) point to distinct origins, Resource A's
+    ``AZURE_API_KEY`` / ``AZURE_OPENAI_API_KEY`` / ``AZURE_AD_TOKEN`` are NEVER
+    reused on Resource B (and vice versa).
+    """
+    if target_origin is None:
+        return "", False
+
+    azure_api_base = os.getenv("AZURE_API_BASE", "").strip()
+    azure_oai_base = os.getenv("AZURE_OPENAI_ENDPOINT", "").strip()
+    azure_ai_base = os.getenv("AZURE_AI_API_BASE", "").strip()
+
+    api_orig = url_origin(azure_api_base) if azure_api_base else None
+    oai_orig = url_origin(azure_oai_base) if azure_oai_base else None
+    ai_orig = url_origin(azure_ai_base) if azure_ai_base else None
+    std_orig = api_orig or oai_orig
+
+    if effective_provider == "azure_ai":
+        if ai_orig is not None:
+            if target_origin == ai_orig:
+                # Resource B explicitly configured via AZURE_AI_API_BASE.
+                key = os.getenv("AZURE_AI_API_KEY", "").strip()
+                if key:
+                    return key, False
+                ad_ai = os.getenv("AZURE_AI_AD_TOKEN", "").strip()
+                if ad_ai:
+                    return ad_ai, True
+                # Only fall back to AZURE_API_KEY / AZURE_AD_TOKEN when no distinct
+                # standard Azure resource origin is configured.
+                if std_orig is None or std_orig == ai_orig:
+                    fallback_key = os.getenv("AZURE_API_KEY", "").strip()
+                    if fallback_key:
+                        return fallback_key, False
+                    fallback_ad = os.getenv("AZURE_AD_TOKEN", "").strip()
+                    if fallback_ad:
+                        return fallback_ad, True
+                return "", False
+            # Explicit api_base pointed at Resource A while AZURE_AI_API_BASE is Resource B.
+            if std_orig is not None and target_origin == std_orig:
+                key = (
+                    os.getenv("AZURE_API_KEY", "").strip()
+                    if (api_orig is None or target_origin == api_orig)
+                    else ""
+                ) or (
+                    os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+                    if (oai_orig is None or target_origin == oai_orig)
+                    else ""
+                )
+                if key:
+                    return key, False
+                ad_std = os.getenv("AZURE_AD_TOKEN", "").strip()
+                if ad_std:
+                    return ad_std, True
+            return "", False
+
+        # AZURE_AI_API_BASE is unset: azure_ai inherits standard Azure resource origin.
+        if std_orig is not None and target_origin == std_orig:
+            key = (
+                os.getenv("AZURE_AI_API_KEY", "").strip()
+                or (
+                    os.getenv("AZURE_API_KEY", "").strip()
+                    if (api_orig is None or target_origin == api_orig)
+                    else ""
+                )
+                or (
+                    os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+                    if (oai_orig is None or target_origin == oai_orig)
+                    else ""
+                )
+            )
+            if key:
+                return key, False
+            ad_tok = os.getenv("AZURE_AI_AD_TOKEN", "").strip() or os.getenv("AZURE_AD_TOKEN", "").strip()
+            if ad_tok:
+                return ad_tok, True
+        return "", False
+
+    # effective_provider == "azure"
+    if api_orig is not None and target_origin == api_orig:
+        key = os.getenv("AZURE_API_KEY", "").strip()
+        if not key and (oai_orig is None or oai_orig == api_orig):
+            key = os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+        if key:
+            return key, False
+        ad_tok = os.getenv("AZURE_AD_TOKEN", "").strip()
+        if ad_tok:
+            return ad_tok, True
+        return "", False
+    if oai_orig is not None and target_origin == oai_orig:
+        key = os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+        if not key and (api_orig is None or api_orig == oai_orig):
+            key = os.getenv("AZURE_API_KEY", "").strip()
+        if key:
+            return key, False
+        ad_tok = os.getenv("AZURE_AD_TOKEN", "").strip()
+        if ad_tok and (api_orig is None or api_orig == oai_orig):
+            return ad_tok, True
+        return "", False
+    return "", False
+
+
 def _resolve_provider_env_key(provider: str) -> str:
     for env_key in PROVIDER_ENV_KEYS.get(provider, ()):
         val = os.getenv(env_key, "").strip()
@@ -1724,12 +1833,17 @@ def resolve_deployment(
                     model=raw_model,
                 )
         else:
+            display_vertex_model = (
+                inner_vertex_model
+                if len(inner_vertex_model) <= 80
+                else inner_vertex_model[:77].rstrip() + "..."
+            )
             return Unsupported(
                 reason="unsupported_vertex_model",
                 provider=vertex_provider,
                 detail=(
                     f"Vertex AI native transport supports Gemini and Claude models (or an "
-                    f"explicit /endpoints/openapi api_base); got '{inner_vertex_model}'."
+                    f"explicit /endpoints/openapi api_base); got '{display_vertex_model}'."
                 ),
                 model=raw_model,
             )
@@ -2104,15 +2218,23 @@ def resolve_deployment(
         if "api_version" in raw_params and raw_params.get("api_version") is not None
         else ""
     )
-    env_azure_api_version = (
-        ""
-        if disable_env_expansion
-        else (
-            os.getenv("AZURE_AI_API_VERSION", "").strip() or os.getenv("AZURE_API_VERSION", "").strip()
-            if effective_provider == "azure_ai"
-            else os.getenv("AZURE_API_VERSION", "").strip()
-        )
-    )
+    env_azure_api_version = ""
+    if not disable_env_expansion and effective_provider in NATIVE_AZURE_WIRE_PROVIDERS:
+        if effective_provider == "azure_ai":
+            _az_ai_base = os.getenv("AZURE_AI_API_BASE", "").strip()
+            _az_std_base = os.getenv("AZURE_API_BASE", "").strip() or os.getenv("AZURE_OPENAI_ENDPOINT", "").strip()
+            _az_ai_orig = url_origin(_az_ai_base) if _az_ai_base else None
+            _az_std_orig = url_origin(_az_std_base) if _az_std_base else None
+            _distinct_az = (
+                _az_ai_orig is not None
+                and _az_std_orig is not None
+                and _az_ai_orig != _az_std_orig
+            )
+            env_azure_api_version = os.getenv("AZURE_AI_API_VERSION", "").strip()
+            if not env_azure_api_version and not _distinct_az:
+                env_azure_api_version = os.getenv("AZURE_API_VERSION", "").strip()
+        else:
+            env_azure_api_version = os.getenv("AZURE_API_VERSION", "").strip()
     try:
         if protocol == "anthropic":
             endpoint_url = resolve_anthropic_endpoint_url(resolved_base)
@@ -2202,13 +2324,13 @@ def resolve_deployment(
             base_source in {"env", "default"}
             or (target_origin is not None and target_origin in allowed_origins)
         )
-        if origin_allowed:
+        if effective_provider in NATIVE_AZURE_WIRE_PROVIDERS:
+            effective_api_key, used_azure_ad_token = _resolve_azure_env_credentials(
+                effective_provider,
+                target_origin,
+            )
+        elif origin_allowed:
             effective_api_key = _resolve_provider_env_key(effective_provider)
-            if not effective_api_key and effective_provider in NATIVE_AZURE_WIRE_PROVIDERS:
-                env_ad_token = os.getenv("AZURE_AD_TOKEN", "").strip()
-                if env_ad_token:
-                    effective_api_key = env_ad_token
-                    used_azure_ad_token = True
 
     # Resolve headers with os.environ/VAR expansion (disabled for untrusted API probes).
     resolved_headers: Dict[str, str] = {}

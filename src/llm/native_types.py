@@ -489,6 +489,7 @@ class NativeTimeoutError(NativeAPIError, TimeoutError):
         provider: str = "openai",
         body: Any = None,
         secrets: Iterable[str] = (),
+        error_code: Optional[str] = "timeout",
     ) -> None:
         clean = str(message or "").strip()
         if not clean:
@@ -501,7 +502,7 @@ class NativeTimeoutError(NativeAPIError, TimeoutError):
             provider=provider,
             body=body,
             secrets=secrets,
-            error_code="timeout",
+            error_code=error_code or "timeout",
         )
 
 

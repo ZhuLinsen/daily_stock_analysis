@@ -8,7 +8,11 @@ import json
 import logging
 from dataclasses import dataclass
 
-from src.config import apply_litellm_api_surface, normalize_llm_channel_api_surface
+from src.config import (
+    apply_litellm_api_surface,
+    get_explicit_llm_channel_model_provider,
+    normalize_llm_channel_api_surface,
+)
 from src.llm.errors import call_litellm_with_param_recovery
 from src.llm.generation_params import apply_litellm_generation_params
 from src.llm.native_resolve import resolve_deployment
@@ -127,6 +131,54 @@ def rank_candidates(
     ).picks
 
 
+def _resolve_candidate_credentials(
+    candidate_model: str,
+    *,
+    primary_model: str,
+    primary_api_key: str,
+    primary_base_url: str,
+) -> tuple[str, str]:
+    """Resolve ``(api_key, base_url)`` for one ranking candidate strictly by resolved provider and origin.
+
+    Never forwards the primary model's credentials or base URL to a fallback candidate
+    targeting a different provider or origin (including bare ``deepseek-*`` / ``claude-*`` /
+    ``gemini-*`` fallbacks or explicit ``huggingface/*`` fallbacks under ``LLM_API_KEY``).
+    """
+    if candidate_model == primary_model:
+        return primary_api_key, primary_base_url
+
+    from src.services.screening.config import (
+        _resolve_llm_api_key,
+        _resolve_llm_base_url,
+        _resolve_screening_model_target,
+    )
+
+    primary_provider, primary_origin = _resolve_screening_model_target(
+        primary_model,
+        base_url=primary_base_url,
+    )
+    cand_provider_raw, cand_origin_raw = _resolve_screening_model_target(candidate_model)
+    if primary_provider and cand_provider_raw == primary_provider:
+        if primary_base_url:
+            if primary_origin is not None:
+                cand_prov_with_base, cand_orig_with_base = _resolve_screening_model_target(
+                    candidate_model,
+                    base_url=primary_base_url,
+                )
+                if cand_prov_with_base == primary_provider and cand_orig_with_base == primary_origin:
+                    return primary_api_key, primary_base_url
+        elif cand_origin_raw is not None and cand_origin_raw == primary_origin:
+            return primary_api_key, primary_base_url
+
+    cand_base_url = _resolve_llm_base_url(candidate_model, allow_generic_override=False)
+    cand_api_key = _resolve_llm_api_key(
+        candidate_model,
+        allow_generic_override=False,
+        base_url=cand_base_url,
+    )
+    return cand_api_key, cand_base_url
+
+
 def rank_candidates_with_metadata(
     candidates: list[Pick],
     ranking_hints: str,
@@ -172,21 +224,14 @@ def rank_candidates_with_metadata(
     last_coverage = 0.0
     failure_reason = "no_model_configured"
 
-    from src.config import get_explicit_llm_channel_model_provider
-    from src.services.screening.config import _resolve_llm_api_key, _resolve_llm_base_url
-
-    primary_provider = get_explicit_llm_channel_model_provider(llm_model)
     for candidate_model in model_chain:
         attempted_models.append(candidate_model)
-        # P0: Never forward the primary model's credentials or base URL to a fallback
-        # candidate belonging to a different provider; resolve each candidate cleanly.
-        candidate_provider = get_explicit_llm_channel_model_provider(candidate_model)
-        if candidate_model == llm_model or candidate_provider == primary_provider:
-            cand_api_key = llm_api_key
-            cand_base_url = llm_base_url
-        else:
-            cand_api_key = _resolve_llm_api_key(candidate_model)
-            cand_base_url = _resolve_llm_base_url(candidate_model)
+        cand_api_key, cand_base_url = _resolve_candidate_credentials(
+            candidate_model,
+            primary_model=llm_model,
+            primary_api_key=llm_api_key,
+            primary_base_url=llm_base_url,
+        )
         model_errors: list[str] = []
         for attempt in range(max_retries + 1):
             attempt_prompt = prompt
@@ -626,10 +671,16 @@ def _call_llm(
             return router_result
 
     for candidate_model in model_chain:
+        cand_api_key, cand_base_url = _resolve_candidate_credentials(
+            candidate_model,
+            primary_model=model,
+            primary_api_key=api_key,
+            primary_base_url=base_url,
+        )
         for kwargs in _build_litellm_attempts(
             candidate_model,
-            api_key=api_key,
-            base_url=base_url,
+            api_key=cand_api_key,
+            base_url=cand_base_url,
             channels=channels or [],
         ):
             kwargs["messages"] = messages
@@ -1260,6 +1311,15 @@ def _build_litellm_attempts(
             else None
         )
         raw_channel_protocol = str(channel.get("protocol", "") or "").strip().lower()
+        explicit_model_provider = (
+            get_explicit_llm_channel_model_provider(str(wire_model))
+            or get_explicit_llm_channel_model_provider(str(model))
+        )
+        effective_channel_protocol = (
+            explicit_model_provider
+            if explicit_model_provider and explicit_model_provider != raw_channel_protocol
+            else raw_channel_protocol
+        )
         for channel_key in api_keys:
             attempts.append(_completion_kwargs(
                 wire_model,
@@ -1267,7 +1327,7 @@ def _build_litellm_attempts(
                 base_url=effective_base_url,
                 api_surface=effective_surface,
                 extra_headers=extra_headers,
-                channel_protocol=raw_channel_protocol,
+                channel_protocol=effective_channel_protocol,
             ))
 
     if not matched_channel:
