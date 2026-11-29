@@ -1797,7 +1797,7 @@ class SystemConfigService:
                     if m_pref in GATEWAY_REQUIRED_PROVIDERS:
                         gateway_provider = m_pref
                         break
-        if gateway_provider and not base_url.strip():
+        if gateway_provider and (norm_proto_for_gw in GATEWAY_REQUIRED_PROVIDERS or not base_url.strip()):
             gw_msg = (
                 f"Provider '{gateway_provider}' requires an OpenAI-compatible gateway "
                 "(no built-in AWS IAM SigV4). Configure an OpenAI-compatible endpoint/relay via LLM_CHANNELS=custom."

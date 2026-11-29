@@ -534,11 +534,13 @@ class NativeUnifiedRouter:
 
                 chosen_err = hard_config_error or first_unsupported
                 if chosen_err is not None:
-                    # P1-4: Put the short actionable detail first so truncation (<=240 chars)
-                    # preserves gateway remediation, and keep alias on structured metadata.
-                    err_message = chosen_err.detail
+                    # P1-4: Put the short actionable detail first and cap strictly to <= 240 chars,
+                    # keeping alias on structured metadata.
+                    err_message = str(chosen_err.detail or "").strip()
                     if alias and alias not in err_message and len(err_message) + len(alias) + 10 <= 236:
                         err_message = f"{err_message} (alias: {alias})"
+                    if len(err_message) > 240:
+                        err_message = err_message[:237].rstrip() + "..."
                     alias_exc = NativeConfigError(
                         err_message,
                         status_code=400,
@@ -881,7 +883,7 @@ def resolve_llm_transport_mode(
     cleaned = str(candidate or "").strip().lower()
     if cleaned and cleaned not in {"native", "native_only", "httpx", "native_httpx"}:
         with _WARNED_DEPRECATED_MODES_LOCK:
-            if cleaned not in _WARNED_DEPRECATED_MODES:
+            if not _WARNED_DEPRECATED_MODES:
                 _WARNED_DEPRECATED_MODES.add(cleaned)
                 logger.warning(
                     "[LLMTransport] LLM_TRANSPORT_MODE=%r is deprecated and ignored; "

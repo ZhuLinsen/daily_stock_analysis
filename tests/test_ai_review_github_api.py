@@ -524,3 +524,31 @@ def test_review_with_openai_uses_native_httpx_without_openai_sdk(monkeypatch):
     assert str(captured[0].url) == "https://relay.example/v1/chat/completions"
     assert captured[0].headers["authorization"] == "Bearer sk-review-test-1234"
     assert "openai" not in sys.modules
+
+
+def test_review_with_openai_sanitizes_origin_and_redirect_logs(monkeypatch, capsys):
+    import httpx
+
+    orig_client = httpx.Client
+
+    def _mock_redirect_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(
+            lambda req: httpx.Response(
+                302,
+                headers={"Location": "https://signed.example/secret?sig=TOPSECRET999"},
+            )
+        )
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-review-test-1234")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://user:pass999@relay.example/v1?token=QSECRET")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
+    monkeypatch.setattr(httpx, "Client", _mock_redirect_client)
+
+    result = ai_review.review_with_openai("sample diff prompt")
+    assert result is None
+    out = capsys.readouterr().out
+    assert "https://relay.example" in out
+    assert "pass999" not in out
+    assert "QSECRET" not in out
+    assert "TOPSECRET999" not in out

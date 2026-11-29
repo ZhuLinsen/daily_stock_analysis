@@ -259,14 +259,26 @@ class Config:
     snapshot_fallback_max_age_hours: float | None = None
 
     def has_llm_config(self) -> bool:
-        """Return whether any supported LiteLLM configuration is present."""
-        return any([
+        """Return whether any supported LLM configuration is present (including direct-env native providers)."""
+        if any([
             bool(self.llm_api_key),
             bool(self.llm_base_url and self.llm_model.startswith("ollama/")),
             bool(self.llm_config_path),
             bool(self.llm_channels),
             self.llm_model.startswith("ollama/"),
-        ])
+        ]):
+            return True
+        from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
+        from src.llm.native_types import Unsupported as _ScreeningUnsupported
+
+        for candidate in [self.llm_model, *(self.llm_fallback_models or [])]:
+            cand = str(candidate or "").strip()
+            if not cand:
+                continue
+            res = resolve_deployment(cand, alias=cand)
+            if not isinstance(res, _ScreeningUnsupported) and check_deployment_auth_readiness(res) is None:
+                return True
+        return False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -525,18 +537,25 @@ def _resolve_llm_api_key(model: str) -> str:
     explicit = os.getenv("LLM_API_KEY", "").strip()
     if explicit:
         return explicit
-    if model.startswith("gemini/"):
+    from src.config import get_explicit_llm_channel_model_provider
+
+    provider = get_explicit_llm_channel_model_provider(model)
+    if provider == "gemini":
         keys = _parse_csv_env("GEMINI_API_KEYS", [])
         return keys[0] if keys else os.getenv("GEMINI_API_KEY", "")
-    if model.startswith("deepseek/"):
+    if provider == "deepseek":
         keys = _parse_csv_env("DEEPSEEK_API_KEYS", [])
         return keys[0] if keys else (os.getenv("DEEPSEEK_API_KEY") or "").strip()
-    if model.startswith("anthropic/"):
+    if provider == "anthropic":
         return os.getenv("ANTHROPIC_API_KEY", "")
+    # P0: Only bind OPENAI_API_KEY / AIHUBMIX_KEY to OpenAI-compatible models
+    # (openai/*, bare models, or opaque org namespaces). Direct-env providers such as
+    # huggingface/*, azure/*, cohere/*, vertex_ai/* resolve their own env credentials
+    # inside the shared native resolver so OPENAI_API_KEY never leaks cross-provider.
+    if provider and provider != "openai":
+        return ""
     if os.getenv("AIHUBMIX_KEY"):
         return os.getenv("AIHUBMIX_KEY", "")
-    if model.startswith("openai/"):
-        return os.getenv("OPENAI_API_KEY", "")
     return os.getenv("OPENAI_API_KEY", "")
 
 
@@ -544,10 +563,13 @@ def _resolve_llm_base_url(model: str) -> str:
     explicit = os.getenv("LLM_BASE_URL", "").strip()
     if explicit:
         return explicit
-    if model.startswith("ollama/"):
+    from src.config import get_explicit_llm_channel_model_provider
+
+    provider = get_explicit_llm_channel_model_provider(model)
+    if provider in {"ollama", "ollama_chat"}:
         return os.getenv("OLLAMA_API_BASE", "")
+    if provider and provider != "openai":
+        return ""
     if os.getenv("AIHUBMIX_KEY"):
         return os.getenv("AIHUBMIX_BASE_URL", "https://api.aihubmix.com/v1")
-    if model.startswith("openai/"):
-        return os.getenv("OPENAI_BASE_URL", "")
     return os.getenv("OPENAI_BASE_URL", "")

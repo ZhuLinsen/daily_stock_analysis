@@ -985,7 +985,11 @@ def find_incompatible_llm_channel_models(
     incompatible: List[str] = []
     for model in models:
         normalized_model = normalize_llm_channel_model(model, resolved_protocol, base_url)
-        if normalized_model and get_explicit_llm_channel_model_provider(normalized_model) != "openai":
+        if normalized_model and get_explicit_llm_channel_model_provider(normalized_model) not in {
+            "openai",
+            "azure",
+            "azure_ai",
+        }:
             incompatible.append(model)
     return incompatible
 
@@ -3865,6 +3869,7 @@ class Config:
         # Direct native providers (e.g. vertex_ai/*, azure/*, cohere/*, huggingface/*, ollama/*)
         # run through the direct env resolver and therefore do not populate llm_model_list.
         has_direct_env_model = False
+        direct_route_issue: Optional[Tuple[str, str]] = None
         if self.litellm_model and not self.llm_model_list:
             from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
             from src.llm.native_types import Unsupported as _NativeUnsupported
@@ -3873,14 +3878,26 @@ class Config:
             if _uses_direct_env_provider(self.litellm_model) or _direct_prov in {"vertex_ai", "vertex_ai_beta"}:
                 _direct_res = resolve_deployment(self.litellm_model, alias=self.litellm_model)
                 if isinstance(_direct_res, _NativeUnsupported):
-                    # Let downstream route validation (Doctor / runtime) surface the exact
-                    # provider-specific diagnostic (e.g. gateway_required / missing_api_base)
-                    # instead of masking it with a generic "no AI access" error, except when
-                    # vertex_ai simply has no project/key configured at all.
-                    has_direct_env_model = _direct_res.reason != "missing_vertex_project"
+                    if _direct_res.reason == "missing_vertex_project":
+                        has_direct_env_model = False
+                    else:
+                        has_direct_env_model = True
+                        direct_route_issue = (_direct_res.reason, _direct_res.detail)
                 else:
-                    has_direct_env_model = check_deployment_auth_readiness(_direct_res) is None
+                    _auth_err = check_deployment_auth_readiness(_direct_res)
+                    if _auth_err is None:
+                        has_direct_env_model = True
+                    else:
+                        has_direct_env_model = True
+                        direct_route_issue = _auth_err
         local_generation_backend = generation_backend in LOCAL_CLI_GENERATION_BACKEND_IDS
+        if direct_route_issue is not None and not local_generation_backend:
+            issues.append(ConfigIssue(
+                severity="error",
+                message=f"路由 '{self.litellm_model}' 配置不可用: {direct_route_issue[1]}",
+                field="LITELLM_MODEL",
+                code=direct_route_issue[0],
+            ))
         if not local_generation_backend and not self.llm_model_list and not has_direct_env_model:
             if self.litellm_config_path:
                 issues.append(ConfigIssue(

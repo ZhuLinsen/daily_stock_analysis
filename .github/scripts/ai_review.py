@@ -434,6 +434,23 @@ def review_with_gemini(prompt):
         return None
 
 
+def _sanitize_review_origin(url):
+    """Return scheme://host[:port] with userinfo, path, query, and fragment stripped."""
+    try:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(str(url or "").strip())
+        if parts.scheme and parts.hostname:
+            host = parts.hostname
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = f":{parts.port}" if parts.port else ""
+            return f"{parts.scheme}://{host}{port}"
+    except ValueError:
+        pass
+    return "<redacted-endpoint>"
+
+
 def review_with_openai(prompt):
     """Run review with OpenAI-compatible HTTP API as fallback (via native httpx)."""
     api_key = os.environ.get('OPENAI_API_KEY')
@@ -447,8 +464,9 @@ def review_with_openai(prompt):
     endpoint = base_url.rstrip('/')
     if not endpoint.lower().endswith('/chat/completions'):
         endpoint = f"{endpoint}/chat/completions"
+    safe_origin = _sanitize_review_origin(endpoint)
 
-    print(f"🌐 Base URL: {base_url}")
+    print(f"🌐 Endpoint origin: {safe_origin}")
     print(f"🤖 使用模型: {model}")
 
     try:
@@ -468,7 +486,12 @@ def review_with_openai(prompt):
                     "temperature": 0.3,
                 },
             )
-            resp.raise_for_status()
+            if 300 <= resp.status_code < 400:
+                print(f"❌ OpenAI 兼容接口返回重定向 HTTP {resp.status_code} ({safe_origin})，已拒绝跟随")
+                return None
+            if resp.status_code >= 400:
+                print(f"❌ OpenAI 兼容接口返回 HTTP {resp.status_code} ({safe_origin})")
+                return None
             data = resp.json()
         choices = data.get("choices") or []
         content = choices[0].get("message", {}).get("content") if choices else None
@@ -482,8 +505,8 @@ def review_with_openai(prompt):
         print("   请确保安装了 httpx: pip install httpx")
         return None
     except Exception as e:
-        print(f"❌ OpenAI 兼容接口审查失败: {e}")
-        traceback.print_exc()
+        # Log exception type and sanitized origin only so signed URLs / redirect Locations never enter CI logs.
+        print(f"❌ OpenAI 兼容接口审查失败 ({type(e).__name__} @ {safe_origin})")
         return None
 
 

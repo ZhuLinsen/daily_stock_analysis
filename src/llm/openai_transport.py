@@ -1375,7 +1375,12 @@ def prepare_openai_request(
                 timeout=auth_timeout,
             )
     elif entry.auth_mode == "api_key":
-        if (
+        if entry.provider in {"azure", "azure_ai"} and has_header_case_insensitive(headers, "authorization"):
+            # P1-B: If a per-call Authorization header overrides an Azure api-key deployment,
+            # remove any stale api-key header so Azure never receives dual conflicting auth headers.
+            for existing_k in [k for k in list(headers.keys()) if k.lower() == "api-key"]:
+                headers.pop(existing_k, None)
+        elif (
             api_key
             and not has_header_case_insensitive(headers, "api-key")
             and not has_header_case_insensitive(headers, "authorization")

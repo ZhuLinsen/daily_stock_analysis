@@ -443,14 +443,15 @@ def _deployment_allows_empty_api_key(deployment: Dict[str, Any]) -> bool:
         return False
     if str(params.get("azure_ad_token") or "").strip():
         return True
-    raw_headers = params.get("extra_headers")
-    if isinstance(raw_headers, dict):
-        if any(
-            str(k).strip().lower() in {"authorization", "api-key", "x-api-key", "x-goog-api-key"}
-            and str(v or "").strip()
-            for k, v in raw_headers.items()
-        ):
-            return True
+    for hdr_key in ("extra_headers", "headers", "default_headers"):
+        raw_headers = params.get(hdr_key)
+        if isinstance(raw_headers, dict):
+            if any(
+                str(k).strip().lower() in {"authorization", "api-key", "x-api-key", "x-goog-api-key"}
+                and str(v or "").strip()
+                for k, v in raw_headers.items()
+            ):
+                return True
     raw_info = deployment.get("model_info")
     info = raw_info if isinstance(raw_info, dict) else {}
     custom_provider = str(params.get("custom_llm_provider") or "").strip().lower()

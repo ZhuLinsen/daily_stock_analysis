@@ -414,13 +414,17 @@ def run_doctor_diagnostics(config: Config) -> Dict[str, Any]:
             config_status = "warn"
 
     llm_ready = not has_llm_config_error
+    existing_error_messages = {entry["message"] for entry in config_errors}
     invalid_native_routes = _find_invalid_native_routes(config)
     for route_label, _reason, detail in invalid_native_routes:
         has_llm_config_error = True
-        config_errors.append({
-            "field": "LITELLM_MODEL",
-            "message": _sanitize_text(f"路由 '{route_label}' 配置不可用: {detail}", secrets),
-        })
+        rendered_msg = _sanitize_text(f"路由 '{route_label}' 配置不可用: {detail}", secrets)
+        if rendered_msg not in existing_error_messages:
+            existing_error_messages.add(rendered_msg)
+            config_errors.append({
+                "field": "LITELLM_MODEL",
+                "message": rendered_msg,
+            })
         config_status = "error"
         llm_ready = False
 

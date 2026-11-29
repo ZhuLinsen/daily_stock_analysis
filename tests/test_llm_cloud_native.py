@@ -518,14 +518,15 @@ def test_p0_2_vertex_auth_redacts_proxy_passwords_and_suppresses_cause(monkeypat
         def before_request(self, request: Any, method: str, url: str, headers: Dict[str, str]) -> None:
             del request, method, url, headers
             raise RuntimeError(
-                "ProxyError: Failed to parse http://corpuser:SuperSecretProxyPwd99@proxy.corp.local:8080"
+                'ProxyError: http://corpuser:SuperSecretProxyPwd99@proxy.corp.local:8080 '
+                '{"refresh_token": "1//secret-refresh-tok", "id_token": "eyJ.secret.jwt"}'
             )
 
     class _FakeReq:
         def __call__(self, *args: Any, **kwargs: Any) -> Any:
             return None
 
-    auth_mod.default = lambda scopes=None: (_ProxyFailCreds(), "proj")  # type: ignore[attr-defined]
+    auth_mod.default = lambda scopes=None, request=None: (_ProxyFailCreds(), "proj")  # type: ignore[attr-defined]
     requests_mod.Request = _FakeReq  # type: ignore[attr-defined]
     sa_mod.Credentials = object  # type: ignore[attr-defined]
     google_pkg.auth = auth_mod  # type: ignore[attr-defined]
@@ -547,7 +548,9 @@ def test_p0_2_vertex_auth_redacts_proxy_passwords_and_suppresses_cause(monkeypat
         apply_vertex_adc_auth({}, url="https://aiplatform.googleapis.com/v1/test")
     assert exc_info.value.error_code == "vertex_adc_refresh_failed"
     assert "SuperSecretProxyPwd99" not in str(exc_info.value)
-    assert "[REDACTED]@" in str(exc_info.value)
+    assert "secret-refresh-tok" not in str(exc_info.value)
+    assert "eyJ.secret.jwt" not in str(exc_info.value)
+    assert "RuntimeError" in str(exc_info.value)
     assert exc_info.value.__cause__ is None
     reset_vertex_auth_cache()
 
@@ -951,9 +954,201 @@ def test_p1_5_legacy_transport_mode_warns_once_per_process_across_resets(
             monkeypatch.delenv("LLM_TRANSPORT_MODE", raising=False)
             assert transport_mod.resolve_llm_transport_mode(config=Config()) == "native"
 
-        auto_warns = [r for r in caplog.records if "'auto'" in r.getMessage()]
-        litellm_warns = [r for r in caplog.records if "'litellm'" in r.getMessage()]
-        assert len(auto_warns) == 1
-        assert len(litellm_warns) == 1
+        all_warns = [r for r in caplog.records if "LLM_TRANSPORT_MODE" in r.getMessage()]
+        # Strictly once per process even when switching across legacy mode values or cache resets.
+        assert len(all_warns) == 1
+        assert "'auto'" in all_warns[0].getMessage()
+
+        # Verify explicit config object triggers warning when process has not yet warned.
+        transport_mod._WARNED_DEPRECATED_MODES.clear()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="src.llm.transport"):
+            assert transport_mod.resolve_llm_transport_mode(config=Config(llm_transport_mode="litellm")) == "native"
+            reset_transport_cache()
+            assert transport_mod.resolve_llm_transport_mode(config=Config(llm_transport_mode="litellm")) == "native"
+        cfg_warns = [r for r in caplog.records if "LLM_TRANSPORT_MODE" in r.getMessage()]
+        assert len(cfg_warns) == 1
+        assert "'litellm'" in cfg_warns[0].getMessage()
     finally:
         transport_mod._WARNED_DEPRECATED_MODES.clear()
+
+
+def test_round2_p0_screening_never_leaks_openai_key_to_huggingface_and_detects_hf_readiness() -> None:
+    """Round 2 P0: Screening resolves per-candidate credentials without leaking OPENAI_API_KEY into HF/fallbacks."""
+    from src.llm.transport import use_transport
+    from src.services.screening.config import Config as ScreeningConfig
+    from src.services.screening.models import Pick
+    from src.services.screening.ranker import rank_candidates_with_metadata
+
+    # 1. Direct HF route with ONLY HF_TOKEN configured passes has_llm_config().
+    with patch.dict(
+        os.environ,
+        {
+            "LITELLM_MODEL": "huggingface/together/deepseek-ai/DeepSeek-R1",
+            "HF_TOKEN": "hf_only_token_123456",
+        },
+        clear=True,
+    ):
+        cfg_hf_only = ScreeningConfig.from_env()
+        assert cfg_hf_only.llm_api_key == ""
+        assert cfg_hf_only.has_llm_config() is True
+
+    # 2. Primary OpenAI route falling back to HF NEVER leaks OPENAI_API_KEY to HF.
+    captured: List[httpx.Request] = []
+    valid_rank_json = json.dumps(
+        {
+            "market_view": "neutral",
+            "selection_logic": "momentum",
+            "portfolio_risk": "low",
+            "ranked": [
+                {"code": "600519", "llm_score": 88, "confidence": 0.85, "reason": "strong", "risk": "low"}
+            ],
+        }
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        if request.url.host == "api.openai.com":
+            return httpx.Response(503, json={"error": {"message": "upstream down"}})
+        return _openai_chat_ok_response(valid_rank_json)
+
+    cand = Pick(rank=1, code="600519", name="Moutai", screen_score=78.0, final_score=78.0)
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(_handler))
+    with patch.dict(
+        os.environ,
+        {
+            "LITELLM_MODEL": "openai/gpt-4o",
+            "LITELLM_FALLBACK_MODELS": "huggingface/deepinfra/deepseek-ai/DeepSeek-R1",
+            "OPENAI_API_KEY": "sk-openai-primary-secret",
+            "HF_TOKEN": "hf_fallback_secret_999",
+        },
+        clear=True,
+    ), use_transport(transport):
+        cfg_fb = ScreeningConfig.from_env()
+        assert cfg_fb.llm_api_key == "sk-openai-primary-secret"
+        result = rank_candidates_with_metadata(
+            [cand],
+            "",
+            cfg_fb.llm_api_key,
+            cfg_fb.llm_model,
+            cfg_fb.llm_base_url,
+            fallback_models=cfg_fb.llm_fallback_models,
+            max_retries=0,
+        )
+    assert result.ranked is True
+    hf_reqs = [r for r in captured if r.url.host == "router.huggingface.co"]
+    assert len(hf_reqs) == 1
+    assert hf_reqs[0].headers.get("authorization") == "Bearer hf_fallback_secret_999"
+    assert json.loads(hf_reqs[0].content.decode("utf-8"))["model"] == "deepseek-ai/DeepSeek-R1:deepinfra"
+
+
+def test_round2_p1_azure_responses_channel_dual_header_hf_explicit_base_vision_headers_and_config_validate() -> None:
+    """Round 2 P1s: Azure Responses channel parser, Azure dual-header cleanup, tenant pinning, HF explicit base, Vision headers, and Config.validate."""
+    from src.llm.transport import use_transport
+    from src.services.image_stock_extractor import _call_litellm_vision
+
+    # 1. Azure Responses channel parsing works end-to-end through Config._load_from_env().
+    with patch.dict(
+        os.environ,
+        {
+            "LLM_CHANNELS": "az",
+            "LLM_AZ_PROTOCOL": "openai",
+            "LLM_AZ_API_SURFACE": "responses",
+            "LLM_AZ_BASE_URL": "https://myres.openai.azure.com",
+            "LLM_AZ_API_KEY": "az-channel-key-1234",
+            "LLM_AZ_MODELS": "azure/my-dep",
+        },
+        clear=True,
+    ):
+        cfg_az = Config._load_from_env()
+        assert len(cfg_az.llm_channels) == 1
+        assert cfg_az.llm_channel_config_issues == []
+        assert cfg_az.llm_model_list[0]["model_name"] == "azure/my-dep"
+        assert cfg_az.llm_model_list[0]["model_info"]["dsa_api_surface"] == "responses"
+
+    # 2. Per-call Authorization header on an Azure api-key deployment emits strictly ONE Authorization header.
+    captured: List[httpx.Request] = []
+    transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(lambda req: (captured.append(req), _openai_chat_ok_response("OK"))[1])
+    )
+    router = NativeUnifiedRouter(
+        model_list=[
+            {
+                "model_name": "azure/my-dep",
+                "litellm_params": {
+                    "model": "azure/my-dep",
+                    "api_base": "https://myres.openai.azure.com",
+                    "extra_headers": {"api-key": "stale-dep-key"},
+                },
+            }
+        ],
+        http_transport=httpx.MockTransport(lambda req: (captured.append(req), _openai_chat_ok_response("OK"))[1]),
+    )
+    router.completion(
+        model="azure/my-dep",
+        messages=[{"role": "user", "content": "hi"}],
+        extra_headers={"Authorization": "Bearer caller-entra-jwt"},
+    )
+    req_hdrs = {k.lower(): v for k, v in captured[-1].headers.items()}
+    assert req_hdrs.get("authorization") == "Bearer caller-entra-jwt"
+    assert "api-key" not in req_hdrs
+
+    # 3. Ambient AZURE_AD_TOKEN does NOT cross to arbitrary *.openai.azure.com resources when AZURE_API_BASE is unset.
+    with patch.dict(os.environ, {"AZURE_AD_TOKEN": "ambient-entra-token"}, clear=True):
+        spec_other = resolve_deployment("azure/my-dep", api_base="https://other-tenant.openai.azure.com")
+        assert isinstance(spec_other, DeploymentSpec)
+        assert spec_other.api_key == ""
+
+    # 4. HF explicit official base still encodes org/model:provider, including deepinfra.
+    spec_hf = resolve_deployment(
+        "huggingface/together/deepseek-ai/DeepSeek-R1",
+        api_base="https://router.huggingface.co/v1",
+        api_key="hf_key_123",
+    )
+    assert isinstance(spec_hf, DeploymentSpec)
+    assert spec_hf.wire_model == "deepseek-ai/DeepSeek-R1:together"
+
+    # 5. Vision YAML alias authenticated via headers: {"api-key": ...} succeeds cleanly.
+    vis_captured: List[httpx.Request] = []
+    vis_transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(
+            lambda req: (vis_captured.append(req), _openai_chat_ok_response('{"codes": ["600519"]}'))[1]
+        )
+    )
+    vis_cfg = Config(
+        vision_model="azure/vision-hdr",
+        llm_model_list=[
+            {
+                "model_name": "azure/vision-hdr",
+                "litellm_params": {
+                    "model": "azure/vision-hdr",
+                    "api_base": "https://myres.openai.azure.com",
+                    "headers": {"api-key": "az-yaml-header-key-999"},
+                },
+            }
+        ],
+    )
+    with patch("src.services.image_stock_extractor.get_config", return_value=vis_cfg), use_transport(vis_transport):
+        out = _call_litellm_vision("aGVsbG8=", "image/png")
+    assert "600519" in out
+    assert vis_captured[-1].headers.get("api-key") == "az-yaml-header-key-999"
+
+    # 6. Config.validate_structured() propagates missing_api_base for direct azure/test without base.
+    with patch.dict(os.environ, {}, clear=True):
+        cfg_no_base = Config(
+            stock_list=["600519"],
+            litellm_model="azure/test",
+            llm_model_list=[],
+            wechat_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+        )
+        errs = [i for i in cfg_no_base.validate_structured() if i.severity == "error"]
+        assert any(i.code == "missing_api_base" for i in errs), errs
+
+    # 7. vertex_project "." / ".." rejected & router caps long errors <= 240 chars.
+    for bad_p in (".", ".."):
+        res_dot = resolve_deployment("vertex_ai/gemini-2.5-flash", params={"vertex_project": bad_p})
+        assert isinstance(res_dot, Unsupported) and res_dot.reason == "invalid_deployment_param"
+
+    long_vtx = "vertex_ai/" + ("unsupported-model-" * 20)
+    r_long = NativeUnifiedRouter(model_list=[{"model_name": long_vtx, "litellm_params": {"model": long_vtx}}])
+    assert len(str(r_long.alias_errors[long_vtx])) <= 240

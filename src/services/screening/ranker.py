@@ -172,8 +172,21 @@ def rank_candidates_with_metadata(
     last_coverage = 0.0
     failure_reason = "no_model_configured"
 
+    from src.config import get_explicit_llm_channel_model_provider
+    from src.services.screening.config import _resolve_llm_api_key, _resolve_llm_base_url
+
+    primary_provider = get_explicit_llm_channel_model_provider(llm_model)
     for candidate_model in model_chain:
         attempted_models.append(candidate_model)
+        # P0: Never forward the primary model's credentials or base URL to a fallback
+        # candidate belonging to a different provider; resolve each candidate cleanly.
+        candidate_provider = get_explicit_llm_channel_model_provider(candidate_model)
+        if candidate_model == llm_model or candidate_provider == primary_provider:
+            cand_api_key = llm_api_key
+            cand_base_url = llm_base_url
+        else:
+            cand_api_key = _resolve_llm_api_key(candidate_model)
+            cand_base_url = _resolve_llm_base_url(candidate_model)
         model_errors: list[str] = []
         for attempt in range(max_retries + 1):
             attempt_prompt = prompt
@@ -185,9 +198,9 @@ def rank_candidates_with_metadata(
                 # advance to the configured fallback model chain.
                 response = _call_llm(
                     attempt_prompt,
-                    llm_api_key,
+                    cand_api_key,
                     candidate_model,
-                    llm_base_url,
+                    cand_base_url,
                     fallback_models=[],
                     temperature=temperature,
                     json_mode=json_mode,

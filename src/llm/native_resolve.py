@@ -123,6 +123,7 @@ _HF_INFERENCE_PROVIDERS: frozenset[str] = frozenset(
         "nebius",
         "sambanova",
         "cerebras",
+        "deepinfra",
         "featherless-ai",
         "hyperbolic",
         "hf-inference",
@@ -327,7 +328,6 @@ VERIFIED_DEFAULT_PROVIDER_BASES: Dict[str, str] = {
     "novita": "https://api.novita.ai/v3/openai",
     "nebius": "https://api.studio.nebius.com/v1",
     "nvidia_nim": "https://integrate.api.nvidia.com/v1",
-    "github": "https://models.inference.ai.azure.com",
     "hyperbolic": "https://api.hyperbolic.xyz/v1",
     "featherless_ai": "https://api.featherless.ai/v1",
     "friendliai": "https://api.friendli.ai/serverless/v1",
@@ -366,7 +366,6 @@ PROVIDER_ENV_BASES: Dict[str, Tuple[str, ...]] = {
     "novita": ("NOVITA_API_BASE",),
     "nebius": ("NEBIUS_API_BASE",),
     "nvidia_nim": ("NVIDIA_NIM_API_BASE",),
-    "github": ("GITHUB_API_BASE",),
     "hyperbolic": ("HYPERBOLIC_API_BASE",),
     "featherless_ai": ("FEATHERLESS_AI_API_BASE",),
     "friendliai": ("FRIENDLI_API_BASE",),
@@ -403,7 +402,6 @@ PROVIDER_ENV_KEYS: Dict[str, Tuple[str, ...]] = {
     "novita": ("NOVITA_API_KEY",),
     "nebius": ("NEBIUS_API_KEY",),
     "nvidia_nim": ("NVIDIA_NIM_API_KEY",),
-    "github": ("GITHUB_TOKEN", "GITHUB_API_KEY"),
     "hyperbolic": ("HYPERBOLIC_API_KEY",),
     "featherless_ai": ("FEATHERLESS_AI_API_KEY",),
     "friendliai": ("FRIENDLI_TOKEN", "FRIENDLIAI_API_KEY"),
@@ -1432,7 +1430,7 @@ def resolve_deployment(
             else (os.getenv("GOOGLE_CLOUD_PROJECT", "").strip() or os.getenv("GCLOUD_PROJECT", "").strip())
         )
         vertex_project = explicit_vertex_project_param or env_vertex_project or ambient_gcp_project
-        if vertex_project and not _VERTEX_PROJECT_RE.fullmatch(vertex_project):
+        if vertex_project and (vertex_project in {".", ".."} or not _VERTEX_PROJECT_RE.fullmatch(vertex_project)):
             return Unsupported(
                 reason="invalid_deployment_param",
                 provider=vertex_provider,
@@ -2076,13 +2074,17 @@ def resolve_deployment(
     # ------------------------------------------------------------
     # R4 Opaque Wire Model
     # ------------------------------------------------------------
+    is_custom_non_hf_base = bool(explicit_api_base) and not (
+        effective_provider == "huggingface"
+        and url_origin(resolved_base) == url_origin(VERIFIED_DEFAULT_PROVIDER_BASES["huggingface"])
+    )
     wire_model = _resolve_wire_model(
         raw_model,
         effective_provider=effective_provider,
         custom_llm_provider=eff_custom_provider,
         channel_protocol=eff_channel_protocol,
         protocol=protocol,
-        has_custom_api_base=bool(explicit_api_base),
+        has_custom_api_base=is_custom_non_hf_base,
     )
 
     # ------------------------------------------------------------
@@ -2199,11 +2201,6 @@ def resolve_deployment(
         origin_allowed = (
             base_source in {"env", "default"}
             or (target_origin is not None and target_origin in allowed_origins)
-            or (
-                effective_provider in NATIVE_AZURE_WIRE_PROVIDERS
-                and not env_base
-                and _is_official_azure_origin(resolved_base)
-            )
         )
         if origin_allowed:
             effective_api_key = _resolve_provider_env_key(effective_provider)
