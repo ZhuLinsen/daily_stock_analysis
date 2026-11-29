@@ -2346,7 +2346,14 @@ class SystemConfigService:
                     max_tokens=64,
                     extra={
                         "tools": tools,
-                        "tool_choice": {"type": "function", "function": {"name": "dsa_probe_echo"}},
+                        "tool_choice": (
+                            "required"
+                            if (
+                                str(resolved_model or "").strip().lower().startswith(("cohere/", "cohere_chat/"))
+                                or "cohere." in str(base_url or "").strip().lower()
+                            )
+                            else {"type": "function", "function": {"name": "dsa_probe_echo"}}
+                        ),
                     },
                     api_surface=api_surface,
                     extra_headers=extra_headers,
@@ -4246,8 +4253,19 @@ class SystemConfigService:
         normalized = canonicalize_llm_channel_protocol(provider)
         if normalized == "ollama":
             return True
-        if normalized == "gemini" or normalized == "vertex_ai":
+        if normalized == "gemini":
             return cls._has_any_config_value(effective_map, ("GEMINI_API_KEYS", "GEMINI_API_KEY"))
+        if normalized == "vertex_ai":
+            return cls._has_any_config_value(
+                effective_map,
+                (
+                    "VERTEXAI_API_KEY",
+                    "VERTEXAI_PROJECT",
+                    "GOOGLE_CLOUD_PROJECT",
+                    "GCLOUD_PROJECT",
+                    "GOOGLE_APPLICATION_CREDENTIALS",
+                ),
+            )
         if normalized == "anthropic":
             return cls._has_any_config_value(effective_map, ("ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY"))
         if normalized == "deepseek":
@@ -6165,10 +6183,18 @@ class SystemConfigService:
     def _has_legacy_key_for_provider(provider: str, effective_map: Dict[str, str]) -> bool:
         """Return True when legacy env config can still back the provider."""
         normalized_provider = canonicalize_llm_channel_protocol(provider)
-        if normalized_provider in {"gemini", "vertex_ai"}:
+        if normalized_provider == "gemini":
             return bool(
                 (effective_map.get("GEMINI_API_KEYS") or "").strip()
                 or (effective_map.get("GEMINI_API_KEY") or "").strip()
+            )
+        if normalized_provider == "vertex_ai":
+            return bool(
+                (effective_map.get("VERTEXAI_API_KEY") or "").strip()
+                or (effective_map.get("VERTEXAI_PROJECT") or "").strip()
+                or (effective_map.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+                or (effective_map.get("GCLOUD_PROJECT") or "").strip()
+                or (effective_map.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
             )
         if normalized_provider == "anthropic":
             return bool(

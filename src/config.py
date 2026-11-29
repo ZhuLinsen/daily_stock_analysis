@@ -790,9 +790,9 @@ def resolve_llm_channel_protocol(
 
 
 def channel_allows_empty_api_key(protocol: Optional[str], base_url: Optional[str]) -> bool:
-    """Return True when a channel can run without an API key."""
+    """Return True when a channel can run without an API key (Ollama, localhost, or Vertex AI ADC)."""
     resolved_protocol = resolve_llm_channel_protocol(protocol, base_url=base_url)
-    if resolved_protocol == "ollama":
+    if resolved_protocol in {"ollama", "vertex_ai"}:
         return True
     parsed = _safe_urlparse(base_url)
     return parsed is not None and parsed.hostname in {"127.0.0.1", "localhost", "0.0.0.0"}
@@ -3941,8 +3941,16 @@ class Config:
             if not model or _uses_direct_env_provider(model):
                 return True
             provider = _get_litellm_provider(model)
-            if provider in {"gemini", "vertex_ai"}:
+            if provider == "gemini":
                 return any(k and len(k) >= 8 for k in (self.gemini_api_keys or []))
+            if provider in {"vertex_ai", "vertex_ai_beta"}:
+                return bool(
+                    os.getenv("VERTEXAI_API_KEY", "").strip()
+                    or os.getenv("VERTEXAI_PROJECT", "").strip()
+                    or os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
+                    or os.getenv("GCLOUD_PROJECT", "").strip()
+                    or os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+                )
             if provider == "anthropic":
                 return any(k and len(k) >= 8 for k in (self.anthropic_api_keys or []))
             if provider == "deepseek":
@@ -4369,8 +4377,11 @@ def get_api_keys_for_model(model: str, config: Config) -> List[str]:
     no Router is built and a direct litellm.completion() call is needed.
     """
     provider = _get_litellm_provider(model)
-    if provider in {"gemini", "vertex_ai"}:
+    if provider == "gemini":
         return [k for k in config.gemini_api_keys if k and len(k) >= 8]
+    if provider in {"vertex_ai", "vertex_ai_beta"}:
+        vertex_key = os.getenv("VERTEXAI_API_KEY", "").strip()
+        return [vertex_key] if len(vertex_key) >= 8 else []
     if provider == "anthropic":
         return [k for k in config.anthropic_api_keys if k and len(k) >= 8]
     if provider == "deepseek":

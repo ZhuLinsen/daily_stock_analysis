@@ -301,6 +301,7 @@ def build_chat_completions_payload(
     deployment_extra_body: Optional[Mapping[str, Any]] = None,
     deployment_request_defaults: Optional[Mapping[str, Any]] = None,
     endpoint_url: str = "",
+    provider: str = "openai",
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Assemble an OpenAI Chat Completions JSON request body."""
@@ -397,6 +398,7 @@ def build_chat_completions_payload(
     elif (
         "max_tokens" in body
         and "max_completion_tokens" not in body
+        and provider not in {"azure", "azure_ai"}
         and _uses_max_completion_tokens(wire_model)
     ):
         body["max_completion_tokens"] = body.pop("max_tokens")
@@ -1355,8 +1357,25 @@ def prepare_openai_request(
     )
 
     api_key = entry.api_key or (None if restrict_cross_origin else kwargs.get("api_key"))
-    if api_key and not has_header_case_insensitive(headers, "authorization"):
-        headers["Authorization"] = f"Bearer {api_key}"
+    if entry.auth_mode == "vertex_adc":
+        if not has_header_case_insensitive(headers, "authorization"):
+            from src.llm.vertex_auth import apply_vertex_adc_auth
+
+            apply_vertex_adc_auth(headers, url=url, vertex_credentials=entry.vertex_credentials)
+    elif entry.auth_mode == "api_key":
+        if (
+            api_key
+            and not has_header_case_insensitive(headers, "api-key")
+            and not has_header_case_insensitive(headers, "authorization")
+        ):
+            headers["api-key"] = str(api_key)
+    else:
+        if (
+            api_key
+            and not has_header_case_insensitive(headers, "authorization")
+            and not has_header_case_insensitive(headers, "api-key")
+        ):
+            headers["Authorization"] = f"Bearer {api_key}"
 
     caller_kwargs = _extract_caller_kwargs(kwargs)
     if entry.protocol == "openai_responses":
@@ -1376,6 +1395,7 @@ def prepare_openai_request(
             deployment_extra_body=entry.extra_body,
             deployment_request_defaults=entry.request_defaults,
             endpoint_url=url,
+            provider=entry.provider or "openai",
             **caller_kwargs,
         )
 

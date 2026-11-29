@@ -318,13 +318,13 @@ _GOLDEN_RESOLVED_ROWS: List[Dict[str, Any]] = [
 ]
 
 _GOLDEN_UNSUPPORTED_ROWS: List[Dict[str, Any]] = [
-    # --- R1 step 1: Cloud-IAM fallback providers FIRST (even with wire_protocol!) ---
-    {"id": "azure_fallback", "model": "azure/my-deployment", "params": {"api_key": "k-12345678"}, "reason": "fallback_only_provider"},
-    {"id": "azure_overrides_wire_protocol", "model": "azure/my-deployment", "params": {"wire_protocol": "openai_chat", "api_base": "https://my.openai.azure.com"}, "reason": "fallback_only_provider"},
-    {"id": "bedrock_fallback", "model": "bedrock/anthropic.claude-3-5-sonnet", "params": {}, "reason": "fallback_only_provider"},
-    {"id": "vertex_ai_fallback", "model": "vertex_ai/gemini-2.5-flash", "params": {}, "reason": "fallback_only_provider"},
-    {"id": "sagemaker_fallback", "model": "sagemaker/my-ep", "params": {}, "reason": "fallback_only_provider"},
-    {"id": "cohere_chat_fallback", "model": "cohere_chat/command-r", "params": {}, "reason": "fallback_only_provider"},
+    # --- R1 step 1: Gateway-required / unsupported legacy cloud providers FIRST (even with wire_protocol!) ---
+    {"id": "azure_missing_base", "model": "azure/my-deployment", "params": {"api_key": "k-12345678"}, "reason": "missing_api_base"},
+    {"id": "azure_text_unsupported", "model": "azure_text/davinci-002", "params": {"api_base": "https://my.openai.azure.com"}, "reason": "unsupported_text_completions"},
+    {"id": "bedrock_requires_gateway", "model": "bedrock/anthropic.claude-3-5-sonnet", "params": {}, "reason": "unsupported_provider_requires_gateway"},
+    {"id": "bedrock_overrides_wire_protocol", "model": "bedrock/anthropic.claude-3-5-sonnet", "params": {"wire_protocol": "openai_chat", "api_base": "https://example.com/v1"}, "reason": "unsupported_provider_requires_gateway"},
+    {"id": "vertex_ai_missing_project", "model": "vertex_ai/gemini-2.5-flash", "params": {}, "reason": "missing_vertex_project"},
+    {"id": "sagemaker_requires_gateway", "model": "sagemaker/my-ep", "params": {}, "reason": "unsupported_provider_requires_gateway"},
     # --- R2: Fail-closed missing api_base (ZERO calls to api.openai.com!) ---
     {"id": "custom_without_base_fails_closed", "model": "custom/my-model", "params": {"api_key": "sk-12345678"}, "reason": "missing_api_base"},
     {"id": "openai_compatible_without_base_fails_closed", "model": "openai_compatible/my-model", "params": {"api_key": "sk-12345678"}, "reason": "missing_api_base"},
@@ -554,35 +554,29 @@ def test_r6_exact_alias_matching_and_r7_per_alias_hybrid_routing() -> None:
         },
     ]
 
-    # Auto mode: hybrid per-alias router keeps alias-native on HTTPX and delegates alias-bedrock.
-    auto_router = NativeUnifiedRouter(
+    # Pure native router isolates bad alias-bedrock per alias while keeping alias-native healthy!
+    native_router = NativeUnifiedRouter(
         model_list=model_list,
-        fallback_transport=_FakeFallbackTransport(),
+        fallback_transport=None,
         http_transport=httpx.MockTransport(_native_handler),
     )
-    assert auto_router.fallback_aliases == frozenset({"alias-bedrock"})
-    resp_native = auto_router.completion(model="alias-native", messages=[{"role": "user", "content": "hi"}])
+    assert "alias-bedrock" in native_router.alias_errors
+    assert native_router.alias_errors["alias-bedrock"].error_code == "unsupported_provider_requires_gateway"
+
+    resp_native = native_router.completion(model="alias-native", messages=[{"role": "user", "content": "hi"}])
     assert resp_native.choices[0].message.content == "native-ok"
     assert len(native_hits) == 1
     assert fallback_hits == []
 
-    resp_fb = auto_router.completion(model="alias-bedrock", messages=[{"role": "user", "content": "hi"}])
-    assert resp_fb["choices"][0]["message"]["content"] == "fallback-ok"
-    assert fallback_hits == ["alias-bedrock"]
+    with pytest.raises(NativeConfigError) as exc_bedrock:
+        native_router.completion(model="alias-bedrock", messages=[{"role": "user", "content": "hi"}])
+    assert exc_bedrock.value.error_code == "unsupported_provider_requires_gateway"
 
     # R6: wire_model ("gpt-4o" / "openai/gpt-4o") does NOT match "alias-native"; populated router raises!
     with pytest.raises(NativeBadRequestError):
-        auto_router.completion(model="openai/gpt-4o", messages=[{"role": "user", "content": "hi"}])
+        native_router.completion(model="openai/gpt-4o", messages=[{"role": "user", "content": "hi"}])
     with pytest.raises(NativeBadRequestError):
-        auto_router.completion(model="nonexistent-alias", messages=[{"role": "user", "content": "hi"}])
-
-    # Strict native mode: fails closed on construction with NativeConfigError.
-    with pytest.raises(NativeConfigError):
-        NativeUnifiedRouter(
-            model_list=model_list,
-            fallback_transport=None,
-            http_transport=_fail_if_called_transport(),
-        )
+        native_router.completion(model="nonexistent-alias", messages=[{"role": "user", "content": "hi"}])
 
 
 def test_r9_provider_registry_is_mode_independent_and_excludes_org_prefixes(
@@ -782,24 +776,17 @@ def test_p0_3_strict_bool_store_env_expansion_and_invalid_rejection(
     assert isinstance(res_bad, Unsupported)
     assert res_bad.reason == "invalid_deployment_param"
 
-    # P1-5: Both strict native AND auto routers raise NativeConfigError (never NativeBadRequestError).
-    with pytest.raises(NativeConfigError):
-        NativeUnifiedRouter(
-            model_list=[bad_dep],
-            fallback_transport=None,
-            http_transport=_fail_if_called_transport(),
-        )
-
-    class _NeverUsedFallback:
-        def create_router(self, *_a: Any, **_kw: Any) -> Any:
-            raise AssertionError("invalid_deployment_param must fail fast with NativeConfigError, not fallback")
-
-    with pytest.raises(NativeConfigError):
-        NativeUnifiedRouter(
-            model_list=[bad_dep],
-            fallback_transport=_NeverUsedFallback(),
-            http_transport=_fail_if_called_transport(),
-        )
+    # P1-5: Invalid deployment bool fails closed with NativeConfigError (isolated per alias on pure native router).
+    isolated_router = NativeUnifiedRouter(
+        model_list=[bad_dep],
+        fallback_transport=None,
+        http_transport=_fail_if_called_transport(),
+    )
+    assert "openai/responses/gpt-5" in isolated_router.alias_errors
+    assert isolated_router.alias_errors["openai/responses/gpt-5"].error_code == "invalid_deployment_param"
+    with pytest.raises(NativeConfigError) as exc_bad_bool:
+        isolated_router.completion(model="openai/responses/gpt-5", messages=[{"role": "user", "content": "hi"}])
+    assert exc_bad_bool.value.error_code == "invalid_deployment_param"
 
 
 def test_p1_1_p1_2_p1_11_default_litellm_and_strict_screening_regressions(

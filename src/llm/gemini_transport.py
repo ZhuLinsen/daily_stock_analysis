@@ -1377,8 +1377,8 @@ def prepare_gemini_request(
     *,
     default_timeout: float = 120.0,
 ) -> PreparedRequest:
-    """Build Gemini REST URL, ``x-goog-api-key`` headers, JSON body, and timeout."""
-    url = resolve_gemini_endpoint_url(entry.api_base, entry.wire_model, stream=stream)
+    """Build Gemini REST URL, auth headers (``x-goog-api-key`` or Vertex ADC Bearer), JSON body, and timeout."""
+    url = resolve_gemini_endpoint_url(entry.endpoint_url or entry.api_base, entry.wire_model, stream=stream)
     headers: Dict[str, str] = {"Content-Type": "application/json"}
     skip_sensitive = bool(kwargs.get("_dsa_skip_sensitive_caller_headers"))
     disable_env_expansion = bool(kwargs.get("_dsa_disable_env_expansion"))
@@ -1390,15 +1390,21 @@ def prepare_gemini_request(
         safe_allowlist_only=skip_sensitive,
     )
 
-    query_keys = {k.lower() for k, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
-    api_key = entry.api_key or (None if skip_sensitive else kwargs.get("api_key"))
-    if (
-        api_key
-        and "key" not in query_keys
-        and not has_header_case_insensitive(headers, "x-goog-api-key")
-        and not has_header_case_insensitive(headers, "authorization")
-    ):
-        headers["x-goog-api-key"] = str(api_key)
+    if entry.auth_mode == "vertex_adc":
+        if not has_header_case_insensitive(headers, "authorization"):
+            from src.llm.vertex_auth import apply_vertex_adc_auth
+
+            apply_vertex_adc_auth(headers, url=url, vertex_credentials=entry.vertex_credentials)
+    else:
+        query_keys = {k.lower() for k, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
+        api_key = entry.api_key or (None if skip_sensitive else kwargs.get("api_key"))
+        if (
+            api_key
+            and "key" not in query_keys
+            and not has_header_case_insensitive(headers, "x-goog-api-key")
+            and not has_header_case_insensitive(headers, "authorization")
+        ):
+            headers["x-goog-api-key"] = str(api_key)
 
     effective_kwargs = _merge_request_defaults(entry, kwargs)
     payload = build_gemini_payload(

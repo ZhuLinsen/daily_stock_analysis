@@ -1013,6 +1013,7 @@ class NativeUnifiedRouter:
 
         self._fallback_entries_by_alias: Dict[str, List[Dict[str, Any]]] = {}
         self._fallback_unsupported_by_alias: Dict[str, Unsupported] = {}
+        self._alias_errors: Dict[str, NativeConfigError] = {}
         self._fallback_router: Optional[Any] = None
         self._fallback_router_lock = threading.Lock()
         self._deployment_clients: Dict[str, Any] = {}
@@ -1069,19 +1070,33 @@ class NativeUnifiedRouter:
                                 group_clients[res.deployment_id] = dep_http
 
                 if hard_config_error is not None:
-                    # F1 & P1-5: Hard deployment config errors fail closed in BOTH native and auto modes.
-                    raise NativeConfigError(
+                    # F1 & P1-5: Hard deployment config errors never delegate to fallback;
+                    # isolate per alias when other aliases exist so one broken alias never
+                    # takes down independent aliases at startup.
+                    alias_err = NativeConfigError(
                         f"Alias '{alias}' cannot run in native transport: {hard_config_error.detail}",
                         status_code=400,
                         provider=hard_config_error.provider,
                         error_code=hard_config_error.reason,
                     )
-                if first_unsupported is not None:
-                    if self._fallback_transport is not None:
+                    if len(grouped) == 1 and self._fallback_transport is not None:
+                        raise alias_err
+                    self._alias_errors[alias] = alias_err
+                elif first_unsupported is not None:
+                    if (
+                        self._fallback_transport is not None
+                        and first_unsupported.reason not in {
+                            "unsupported_provider_requires_gateway",
+                            "unsupported_text_completions",
+                            "missing_vertex_project",
+                            "unsupported_vertex_model",
+                            "conflicting_api_version",
+                        }
+                    ):
                         self._fallback_entries_by_alias[alias] = [e for _, e in indexed_entries]
                         self._fallback_unsupported_by_alias[alias] = first_unsupported
                     else:
-                        raise NativeConfigError(
+                        self._alias_errors[alias] = NativeConfigError(
                             f"Alias '{alias}' cannot run in native transport: {first_unsupported.detail}",
                             status_code=400,
                             provider=first_unsupported.provider,
@@ -1101,6 +1116,11 @@ class NativeUnifiedRouter:
     def pool(self) -> DeploymentPool:
         """Expose underlying :class:`DeploymentPool`."""
         return self._pool
+
+    @property
+    def alias_errors(self) -> Dict[str, NativeConfigError]:
+        """Return isolated per-alias configuration errors captured during router setup."""
+        return dict(self._alias_errors)
 
     @property
     def fallback_aliases(self) -> frozenset[str]:
@@ -1190,6 +1210,8 @@ class NativeUnifiedRouter:
                 # P1-3: Peek without advancing round-robin cursor; engine advances once on attempt 0.
                 candidates = self._pool.peek_candidates(target_alias)
                 using_pool = True
+            elif target_alias in self._alias_errors:
+                raise self._alias_errors[target_alias]
             elif target_alias in self._fallback_entries_by_alias:
                 _sync_shared_pricing_to_transport(self._fallback_transport)
                 fallback_router = self._get_or_create_fallback_router(target_alias=target_alias)
@@ -1616,8 +1638,13 @@ def set_default_transport(transport: Optional[LLMTransport]) -> None:
 
 
 def reset_transport_cache() -> None:
-    """Close pooled HTTPX clients and clear cached transports, provider, and pricing caches."""
+    """Close pooled HTTPX clients and clear cached transports, provider, vertex auth, and pricing caches."""
     close_pooled_clients()
+    vertex_auth_mod = sys.modules.get("src.llm.vertex_auth")
+    if vertex_auth_mod is not None:
+        reset_vertex = getattr(vertex_auth_mod, "reset_vertex_auth_cache", None)
+        if callable(reset_vertex):
+            reset_vertex()
     _CACHED_TRANSPORTS.clear()
     _MATERIALIZED_FALLBACK_TRANSPORTS.clear()
     with _SHARED_MODEL_COSTS_LOCK:

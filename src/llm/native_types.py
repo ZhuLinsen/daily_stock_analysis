@@ -121,6 +121,9 @@ class DeploymentSpec:
     endpoint_url: str = ""
     auth_header_name: str = ""
     allow_keyless: bool = False
+    auth_mode: str = ""
+    vertex_mode: str = ""
+    vertex_credentials: Any = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
