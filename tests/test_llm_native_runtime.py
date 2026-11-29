@@ -2588,7 +2588,10 @@ def test_p0_2_litellm_responses_mode_redirect_blocked_and_fail_closed(
             assert evil_hits == [], f"Responses-mode redirect leaked to evil server: {evil_hits}"
 
     # Fail closed if no-redirect client construction returns (None, None).
-    with patch("src.llm.transport._build_litellm_no_redirect_client", return_value=(None, None)):
+    with (
+        patch("src.llm.transport._is_real_litellm_sdk", return_value=True),
+        patch("src.llm.transport._build_litellm_no_redirect_client", return_value=(None, None)),
+    ):
         with pytest.raises(NativeConfigError) as exc_info:
             LiteLLMTransport().completion(
                 model="openai/gpt-4o-mini",

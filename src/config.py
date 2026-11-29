@@ -706,6 +706,21 @@ def resolve_llm_channel_models(
     ))
 
 
+def _is_legacy_blank_protocol_openai_gateway_base_url(base_url: Optional[str]) -> bool:
+    """Preserve blank-PROTOCOL OpenAI-compatible routing for legacy Requesty/x6.ai gateways."""
+    if not is_custom_openai_compatible_base_url(base_url):
+        return False
+    parsed = _safe_urlparse((base_url or "").strip())
+    if parsed is None:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return (
+        hostname == "requesty.ai"
+        or hostname.endswith(".requesty.ai")
+        or hostname == "api.x6.ai"
+    )
+
+
 def resolve_llm_channel_protocol(
     protocol: Optional[str],
     *,
@@ -717,6 +732,13 @@ def resolve_llm_channel_protocol(
     explicit = canonicalize_llm_channel_protocol(protocol)
     if explicit in SUPPORTED_LLM_CHANNEL_PROTOCOLS:
         return explicit
+
+    # Backward compatibility: legacy Requesty / x6.ai configs omitted
+    # LLM_<NAME>_PROTOCOL while listing vendor/model IDs (anthropic/...,
+    # gemini/..., vertex/...). Preserve OpenAI-compatible routing so those
+    # existing .env setups require zero migration.
+    if _is_legacy_blank_protocol_openai_gateway_base_url(base_url):
+        return "openai"
 
     # Infer from explicit channel name first (e.g. "anthropic", "gemini",
     # "deepseek", "ollama") so custom reverse-proxy Base URLs on named

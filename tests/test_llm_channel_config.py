@@ -23,6 +23,7 @@ from src.config import (
     get_fixed_litellm_temperature,
     normalize_litellm_temperature,
     resolve_llm_channel_names,
+    resolve_llm_channel_protocol,
 )
 from src.llm.backend_registry import GENERATION_ONLY_BACKEND_IDS
 from src.llm.hermes import open_hermes_no_proxy_client, parse_hermes_channel, route_has_hermes
@@ -1305,6 +1306,68 @@ class LLMChannelConfigTestCase(unittest.TestCase):
         self.assertEqual(
             normalize_llm_channel_model("Qwen/Qwen3-235B", "", "https://my-oneapi.internal/v1"),
             "openai/Qwen/Qwen3-235B",
+        )
+
+        # Backward compatibility (OR-COR-6c2e91b4): legacy Requesty / x6.ai configs that omit
+        # LLM_<NAME>_PROTOCOL keep OpenAI-compatible routing end-to-end under default auto mode.
+        from src.llm.native_resolve import DeploymentSpec, resolve_deployment
+
+        for channel, base_url in (
+            ("requesty", "https://router.requesty.ai/v1"),
+            ("requesty", "https://router.eu.requesty.ai/v1"),
+            ("x6ai", "https://api.x6.ai/v1"),
+        ):
+            with self.subTest(legacy_blank_protocol_gateway=base_url):
+                self.assertEqual(
+                    normalize_llm_channel_model("anthropic/claude-sonnet-4-6", "", base_url),
+                    "openai/anthropic/claude-sonnet-4-6",
+                )
+                self.assertEqual(
+                    normalize_llm_channel_model("gemini/gemini-2.5-flash", "", base_url),
+                    "openai/gemini/gemini-2.5-flash",
+                )
+                env = {
+                    "LLM_CHANNELS": channel,
+                    f"LLM_{channel.upper()}_BASE_URL": base_url,
+                    f"LLM_{channel.upper()}_API_KEY": "sk-legacy-gateway-key",
+                    f"LLM_{channel.upper()}_MODELS": "anthropic/claude-sonnet-4-6,gemini/gemini-2.5-flash",
+                }
+                with patch.dict(os.environ, env, clear=True):
+                    cfg = Config._load_from_env()
+                self.assertEqual(cfg.llm_channels[0]["protocol"], "openai")
+                self.assertEqual(
+                    cfg.llm_channels[0]["models"],
+                    ["openai/anthropic/claude-sonnet-4-6", "openai/gemini/gemini-2.5-flash"],
+                )
+                self.assertEqual(
+                    cfg.llm_model_list[0]["model_info"]["dsa_channel_protocol"],
+                    "openai",
+                )
+                spec = resolve_deployment(cfg.llm_model_list[0])
+                self.assertIsInstance(spec, DeploymentSpec)
+                self.assertEqual(spec.protocol, "openai_chat")
+                self.assertEqual(spec.wire_model, "anthropic/claude-sonnet-4-6")
+                self.assertEqual(spec.endpoint_url, f"{base_url}/chat/completions")
+                self.assertEqual(spec.auth_header_name, "Authorization")
+
+        # Explicit protocol or native /messages path still wins over blank-PROTOCOL legacy fallback.
+        self.assertEqual(
+            resolve_llm_channel_protocol(
+                "anthropic",
+                base_url="https://router.requesty.ai/v1",
+                models=["anthropic/claude-sonnet-4-6"],
+                channel_name="requesty",
+            ),
+            "anthropic",
+        )
+        self.assertEqual(
+            resolve_llm_channel_protocol(
+                "",
+                base_url="https://api.x6.ai/v1/messages",
+                models=["anthropic/claude-sonnet-4-6"],
+                channel_name="x6ai",
+            ),
+            "anthropic",
         )
 
         # P1-1: Official cloud provider hosts keep canonical provider routes unchanged.

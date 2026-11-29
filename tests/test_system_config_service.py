@@ -6089,12 +6089,66 @@ class SystemConfigServiceTestCase(unittest.TestCase):
             )
             self.assertFalse(is_custom_openai_compatible_base_url("https://api.minimax.chat/v1"))
 
+            # OR-COR-6c2e91b4: blank-PROTOCOL test_llm_channel on legacy Requesty/x6.ai gateways
+            # must preserve OpenAI-compatible routing for vendor-prefixed models (zero migration).
+            dispatched.clear()
+            with use_transport(_CaptureTransport()):
+                for legacy_name, legacy_url in (
+                    ("requesty", "https://router.requesty.ai/v1"),
+                    ("x6ai", "https://api.x6.ai/v1"),
+                ):
+                    legacy_probe = self.service.test_llm_channel(
+                        name=legacy_name,
+                        protocol="",
+                        base_url=legacy_url,
+                        api_key="sk-legacy",
+                        models=["anthropic/claude-sonnet-4-6"],
+                    )
+                    self.assertTrue(legacy_probe["success"], legacy_probe)
+                    self.assertEqual(legacy_probe["resolved_protocol"], "openai")
+                    self.assertEqual(legacy_probe["resolved_model"], "openai/anthropic/claude-sonnet-4-6")
+                    self.assertEqual(dispatched[-1]["model"], "openai/anthropic/claude-sonnet-4-6")
+                    self.assertEqual(dispatched[-1]["dsa_channel_protocol"], "openai")
+
             # P2-3: get_config(include_schema=True) surfaces saved LITELLM_API_KEY cleanly.
             self._rewrite_env("STOCK_LIST=600519", "LITELLM_API_KEY=sk-legacy-litellm")
             cfg_payload = self.service.get_config(include_schema=True)
             cfg_items = {item["key"]: item for item in cfg_payload["items"]}
             self.assertIn("LITELLM_API_KEY", cfg_items)
             self.assertEqual(cfg_items["LITELLM_API_KEY"]["value"], "sk-legacy-litellm")
+
+            # OR-COR-6c2e91b4: test_llm_channel preserves blank-PROTOCOL OpenAI gateway
+            # routing for legacy Requesty and x6.ai vendor/model setups.
+            legacy_dispatched: List[Dict[str, Any]] = []
+
+            class _LegacyGatewayCaptureTransport:
+                def can_register_model(self) -> bool:
+                    return False
+
+                def completion(self, **kwargs):
+                    legacy_dispatched.append(dict(kwargs))
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))]
+                    )
+
+            with use_transport(_LegacyGatewayCaptureTransport()):
+                for gw_name, gw_url in (
+                    ("requesty", "https://router.requesty.ai/v1"),
+                    ("x6ai", "https://api.x6.ai/v1"),
+                ):
+                    gw_res = self.service.test_llm_channel(
+                        name=gw_name,
+                        protocol="",
+                        base_url=gw_url,
+                        api_key="sk-legacy-gw-key",
+                        models=["anthropic/claude-sonnet-4-6"],
+                    )
+                    self.assertTrue(gw_res["success"], gw_res)
+                    self.assertEqual(gw_res["resolved_protocol"], "openai")
+                    self.assertEqual(gw_res["resolved_model"], "openai/anthropic/claude-sonnet-4-6")
+                    self.assertEqual(legacy_dispatched[-1]["model"], "openai/anthropic/claude-sonnet-4-6")
+                    self.assertEqual(legacy_dispatched[-1]["dsa_channel_protocol"], "openai")
+                    self.assertEqual(legacy_dispatched[-1]["api_base"], gw_url)
 
             # Restore baseline .env cleanly.
             self._rewrite_env(
