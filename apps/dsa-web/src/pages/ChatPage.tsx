@@ -357,6 +357,7 @@ const ChatPage: React.FC = () => {
 
   const connectionId = chatgptStatus?.connected ? chatgptStatus.connection_id : undefined;
   const [previewEpoch, setPreviewEpoch] = useState(0);
+  const [confirmingChatGPTTurn, setConfirmingChatGPTTurn] = useState(false);
   const [stockHint, setStockHint] = useState<{ session: string; stock: ActiveStockContext } | null>(null);
   const hint = stockHint?.session === sessionId ? stockHint.stock : null;
   const stockCode = hint?.stock_code;
@@ -366,7 +367,7 @@ const ChatPage: React.FC = () => {
   const [previewRead, setPreviewRead] = useState<{ key: string; value?: ChatGPTPreview; error?: string }>();
   const preview = previewRead?.key === previewKey ? previewRead.value : undefined;
   useEffect(() => {
-    if (!useChatGPT || !connectionId || loading) return;
+    if (!useChatGPT || !connectionId || loading || confirmingChatGPTTurn) return;
     let current = true;
     agentApi.getChatSessionMessages(sessionId, { chatgpt_connection_id: connectionId, stock_code: stockCode, stock_name: stockName })
       .then(detail => {
@@ -384,7 +385,7 @@ const ChatPage: React.FC = () => {
         if (parsed.code === 'chatgpt_target_changed') void refreshChatGPT();
       });
     return () => { current = false; };
-  }, [connectionId, loading, previewKey, refreshChatGPT, sessionId, stockCode, stockName, t, useChatGPT]);
+  }, [confirmingChatGPTTurn, connectionId, loading, previewKey, refreshChatGPT, sessionId, stockCode, stockName, t, useChatGPT]);
   const usagePauseId = chatgptStatus?.usage_pause_id;
   const sourceKey = useChatGPT ? JSON.stringify([connectionId, chatgptModel, usagePauseId]) : 'default';
   const [checkedSource, setCheckedSource] = useState('');
@@ -676,7 +677,7 @@ const ChatPage: React.FC = () => {
       const msgText = (overrideMessage ?? input).trim();
       if (!msgText || loading || !agentAvailable || !agentStatus) return;
       const modelSource = useChatGPT ? currentChatGPTSource(chatgptStatus, chatgptModel) : undefined;
-      if (useChatGPT && (!modelSource || !preview)) return;
+      if (useChatGPT && (!modelSource || !preview || confirmingChatGPTTurn)) return;
       if (overrideMessage !== undefined) {
         setInput(msgText);
       }
@@ -699,27 +700,35 @@ const ChatPage: React.FC = () => {
         context: useChatGPT ? hint ?? undefined : contextForSend ?? undefined,
       };
       if (useChatGPT) setPreviewEpoch(value => value + 1);
-      await startStream(payload, {
-        skillNames: usedSkillNames,
-        skillName: usedSkillNames.join('、'),
-        onAccepted: () => {
-          followUpHydrationTokenRef.current += 1;
-          followUpContextRef.current = null;
-          setIsFollowUpContextLoading(false);
-          setStockHint(null);
-          setInput('');
-          setMobileSkillPickerOpen(false);
-          requestScrollToBottom('smooth');
-        },
-      });
       if (useChatGPT) {
-        const error = useAgentChatStore.getState().chatError;
-        if (error?.code === 'session_state_conflict') await refreshSession();
-        else if (error?.code === 'chatgpt_target_changed') await refreshChatGPT();
-        else if (error) await recheckChatGPT();
+        setConfirmingChatGPTTurn(true);
+        setPreviewRead(undefined);
+      }
+      try {
+        await startStream(payload, {
+          skillNames: usedSkillNames,
+          skillName: usedSkillNames.join('、'),
+          onAccepted: () => {
+            followUpHydrationTokenRef.current += 1;
+            followUpContextRef.current = null;
+            setIsFollowUpContextLoading(false);
+            setStockHint(null);
+            setInput('');
+            setMobileSkillPickerOpen(false);
+            requestScrollToBottom('smooth');
+          },
+        });
+        if (useChatGPT) {
+          const error = useAgentChatStore.getState().chatError;
+          if (error?.code === 'session_state_conflict') await refreshSession();
+          else if (error?.code === 'chatgpt_target_changed') await refreshChatGPT();
+          else if (error) await recheckChatGPT();
+        }
+      } finally {
+        if (useChatGPT) setConfirmingChatGPTTurn(false);
       }
     },
-    [agentAvailable, agentStatus, preview, hint, recheckChatGPT, refreshChatGPT, refreshSession, chatgptModel, chatgptStatus, getSkillNames, input, loading, normalizeSelectedSkillIds, requestScrollToBottom, selectedSkillIds, sessionId, sessionSelectedSkillIds, startStream, t, useChatGPT],
+    [agentAvailable, agentStatus, confirmingChatGPTTurn, preview, hint, recheckChatGPT, refreshChatGPT, refreshSession, chatgptModel, chatgptStatus, getSkillNames, input, loading, normalizeSelectedSkillIds, requestScrollToBottom, selectedSkillIds, sessionId, sessionSelectedSkillIds, startStream, t, useChatGPT],
   );
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1747,7 +1756,7 @@ const ChatPage: React.FC = () => {
                   <Button
                     variant="primary"
                     onClick={() => handleSend()}
-                    disabled={!input.trim() || loading || !agentAvailable || (useChatGPT && !preview)}
+                    disabled={!input.trim() || loading || !agentAvailable || (useChatGPT && (confirmingChatGPTTurn || !preview))}
                     isLoading={loading}
                     className="btn-primary flex-shrink-0"
                   >

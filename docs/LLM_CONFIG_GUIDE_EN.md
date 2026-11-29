@@ -45,7 +45,9 @@ Open **Settings → AI Model**, choose a preset under **Quick Add Channel**, ent
 
 The ChatGPT source uses your plan allowance and reports failures on the page. Choose **Current configuration** for your existing API keys. This release supports local, manually submitted single-stock reports and single-agent Ask Stock. It sends no external notifications for ChatGPT reports.
 
-If usage is paused, check it in ChatGPT and choose **I checked usage. Try again** in DSA model settings. For credential storage errors, follow the prompt to check the local directory or restart DSA. **Recheck connection** contacts the local DSA service and can finish local recovery. Use **Refresh models** after recovery. Disconnect in Settings before disabling the integration. If remote revocation is unconfirmed, check that account's authorization in ChatGPT settings. Reauthorizing a verified account reuses its registration on the same host.
+To use both ChatGPT single-stock reports and Ask Stock, remove or comment out `AGENT_MODE`. Setting it to `true` or selecting a report strategy enables Agent reports and makes the ordinary ChatGPT report unavailable for that request. Setting `AGENT_MODE=false` or `AGENT_MODE=` disables Ask Stock.
+
+If usage is paused, check it in ChatGPT and choose **I checked usage. Try again** in DSA model settings. Resubmit any request that was paused before it was sent. For credential storage errors, follow the prompt to check the local directory or restart DSA. **Recheck connection** contacts the local DSA service and can finish local recovery. Use **Refresh models** after recovery. Disconnect in Settings before disabling the integration. If remote revocation is unconfirmed, check that account's authorization in ChatGPT settings. Reauthorizing a verified account reuses its registration on the same host.
 
 ---
 

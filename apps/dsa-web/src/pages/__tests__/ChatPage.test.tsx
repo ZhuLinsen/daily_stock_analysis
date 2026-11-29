@@ -7,7 +7,7 @@ import { UiLanguageProvider, useUiLanguage } from '../../contexts/UiLanguageCont
 import { historyApi } from '../../api/history';
 import { chatgptApi } from '../../api/chatgpt';
 import { useChatGPTStore } from '../../stores/chatgptStore';
-import type { ActiveStockContext } from '../../api/agent';
+import { agentApi, type ActiveStockContext } from '../../api/agent';
 import type { Message, ProgressStep } from '../../stores/agentChatStore';
 import type { StockIndexItem } from '../../types/stockIndex';
 import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
@@ -1247,9 +1247,12 @@ describe('ChatPage', () => {
     const newCatalog = [{ slug: 'new-model', display_name: 'New model' }];
     const status = vi.spyOn(chatgptApi, 'status').mockResolvedValue(original);
     const models = vi.spyOn(chatgptApi, 'models').mockResolvedValue(newCatalog);
+    const previewReads = vi.spyOn(agentApi, 'getChatSessionMessages');
+    const endingStream = createDeferred<void>();
+    const loadingSessions = createDeferred<void>();
     try {
       useChatGPTStore.setState({ status: original, models: [{ slug: 'model', display_name: 'Model' }], model: 'model' });
-      await act(async () => { render(<MemoryRouter><ChatPage /></MemoryRouter>); });
+      const page = render(<MemoryRouter><ChatPage /></MemoryRouter>);
       await act(async () => {
         fireEvent.change(screen.getByRole('combobox', { name: '模型来源' }), { target: { value: 'chatgpt' } });
       });
@@ -1260,17 +1263,38 @@ describe('ChatPage', () => {
 
       status.mockClear();
       models.mockClear();
+      previewReads.mockClear();
       if (code === 'chatgpt_target_changed') {
         status.mockResolvedValue({ ...original, connection_id: 'B', account_label: 'Account B' });
       } else if (code === 'chatgpt_usage_limit_paused') {
         status.mockResolvedValue({ ...original, usage_pause_id: 'pause' });
       }
       mockStartStream.mockImplementationOnce(async () => {
+        if (catalogReads) {
+          mockStoreState.loading = true;
+          await endingStream.promise;
+          mockStoreState.loading = false;
+        }
         mockStoreState.chatError = createParsedApiError({
           title: 'Fixture error', message: code, category: 'http_error', code, status: httpStatus,
         });
+        if (catalogReads) await loadingSessions.promise;
       });
-      await act(async () => { fireEvent.click(send); });
+      await act(async () => {
+        fireEvent.click(send);
+        if (catalogReads) page.rerender(<MemoryRouter><ChatPage /></MemoryRouter>);
+      });
+      if (catalogReads) {
+        await act(async () => {
+          endingStream.resolve(undefined);
+          await endingStream.promise;
+          page.rerender(<MemoryRouter><ChatPage /></MemoryRouter>);
+        });
+        expect(previewReads).not.toHaveBeenCalled();
+        await act(async () => { loadingSessions.resolve(undefined); });
+        expect(previewReads).toHaveBeenCalledTimes(1);
+        expect(previewReads.mock.calls[0][1]?.chatgpt_connection_id).toBe('B');
+      }
 
       expect(mockStartStream).toHaveBeenCalledTimes(1);
       expect(input).toHaveValue('风险呢');
@@ -1282,6 +1306,7 @@ describe('ChatPage', () => {
         expect(useChatGPTStore.getState()).toMatchObject({ models: newCatalog, model: '' });
       }
     } finally {
+      previewReads.mockRestore();
       status.mockRestore();
       models.mockRestore();
       act(() => { useChatGPTStore.setState({ status: null, models: [], model: '' }); });

@@ -3701,6 +3701,10 @@ describe('HomePage', () => {
       status: 'pending',
     });
 
+    const status = { available: true, connected: true, connection_id: 'local' };
+    vi.mocked(chatgptApi.status).mockResolvedValue(status);
+    vi.mocked(chatgptApi.models).mockResolvedValue([{ slug: 'model', display_name: 'Model' }]);
+
     render(
       <MemoryRouter>
         <HomePage />
@@ -3712,6 +3716,16 @@ describe('HomePage', () => {
     expect(screen.getByRole('button', { name: /hk00700\s*腾讯控股/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /AAPL\s*苹果/ })).toBeInTheDocument();
 
+    const source = await screen.findByRole('combobox', { name: '模型来源' });
+    const input = screen.getByPlaceholderText(/输入.*股票/);
+    fireEvent.change(input, { target: { value: 'MSFT' } });
+    fireEvent.change(source, { target: { value: 'chatgpt' } });
+    expect(tsmcChip).toBeDisabled();
+    fireEvent.click(tsmcChip);
+    expect(input).toHaveValue('MSFT');
+    expect(analysisApi.analyzeAsync).not.toHaveBeenCalled();
+
+    fireEvent.change(source, { target: { value: 'default' } });
     fireEvent.click(tsmcChip);
     await waitFor(() => {
       expect(vi.mocked(analysisApi.analyzeAsync)).toHaveBeenCalledWith(

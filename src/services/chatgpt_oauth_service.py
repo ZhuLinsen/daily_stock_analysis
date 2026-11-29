@@ -99,6 +99,7 @@ class ChatGPTOAuthService:
 
         self.directory = directory
         self.lock = RLock()
+        self._dispatch_epoch = 0
         self.pending = None
         self.retry_target = None
         self.disconnect_retry_id = None
@@ -246,6 +247,8 @@ class ChatGPTOAuthService:
             current = observed
             if self._unconfirmed_resume is not None:
                 owner, pause_id = self._unconfirmed_resume
+                if observed.get("connection") and observed["current_registration"] == owner[1]:
+                    self._dispatch_epoch += 1
                 if self._pending_usage_pauses.get(owner) == pause_id:
                     del self._pending_usage_pauses[owner]
         elif digest == self._stored_digest:
@@ -267,7 +270,7 @@ class ChatGPTOAuthService:
         self.models_cache = None
         if recovered != observed:
             self._commit_retirement(recovered)
-        if self.error == "chatgpt_store_unavailable" and not self.disconnect_retry_id:
+        if self.error == STORE_UNAVAILABLE and not self.disconnect_retry_id:
             self.error = None
         return True
 
@@ -288,12 +291,12 @@ class ChatGPTOAuthService:
         except OSError:
             # Keep the conservative projection until a subsequent durable write.
             self.data = data
-            self.error = "chatgpt_store_unavailable"
+            self.error = STORE_UNAVAILABLE
             raise
 
     def _enabled(self, *, dispatched=False):
         if self._unconfirmed_digest is not None and not (dispatched and self._unconfirmed_usage_only):
-            raise ChatGPTError("chatgpt_store_unavailable", "Check ChatGPT credential storage and refresh status", status=503)
+            raise ChatGPTError(STORE_UNAVAILABLE, "Check ChatGPT credential storage and refresh status", status=503)
         if self.closed or not is_auth_enabled():
             raise ChatGPTError("chatgpt_unavailable", "ChatGPT requires the local server and administrator authentication")
 
@@ -327,7 +330,7 @@ class ChatGPTOAuthService:
             if not reconciled:
                 return {
                     "available": False, "connected": False, "connection_id": None,
-                    "error": "chatgpt_store_unavailable", "actions": [],
+                    "error": STORE_UNAVAILABLE, "actions": [],
                     "revocations": state.public_revocations(self.data),
                 }
             connection = self._active_connection() or {}
@@ -361,7 +364,7 @@ class ChatGPTOAuthService:
                     action("sign_out", {"identity_id": identity["id"]})
                 action("new", {"mode": "new"})
             return {
-                "available": True, "connected": bool(connection), "plan_authorized": bool(connection),
+                "available": True, "connected": bool(connection),
                 "connection_id": connection.get("id"), "disconnect_retry_connection_id": self.disconnect_retry_id,
                 "usage_pause_id": self._usage_pause_id(self._usage_owner()) if connection else None,
                 "account_label": state.registration_label(registration) if registration else None,
@@ -439,6 +442,8 @@ class ChatGPTOAuthService:
         jwks = self._metadata_endpoint(self._grant_request(attempt, "GET", METADATA), "jwks_uri")
         keys = self._grant_request(attempt, "GET", jwks).get("keys", [])
         try:
+            if not isinstance(keys, list) or any(not isinstance(candidate, dict) for candidate in keys):
+                raise ValueError("Invalid JWKS keys")
             header = jwt.get_unverified_header(encoded)
             key, = [candidate for candidate in keys if candidate.get("kid") == header.get("kid")]
             claims = jwt.decode(
@@ -638,6 +643,7 @@ class ChatGPTOAuthService:
                         "connection": {"id": uuid4().hex, "generation": uuid4().hex, **tokens} if complete else None,
                     })
                     if complete:
+                        self._dispatch_epoch += 1
                         unused_refresh = None
                         self.pending = None
         except (OSError, ValueError, ChatGPTError) as exc:
@@ -648,7 +654,7 @@ class ChatGPTOAuthService:
             with self.lock:
                 if self.pending is attempt and not attempt.get("cancelled"):
                     self.error = (exc.code if isinstance(exc, ChatGPTError) else
-                                  "chatgpt_store_unavailable" if isinstance(exc, OSError) else "chatgpt_authorization_failed")
+                                  STORE_UNAVAILABLE if isinstance(exc, OSError) else "chatgpt_authorization_failed")
                     if (
                         exchange_started and not exchange_returned and not registration
                         and isinstance(exc, ChatGPTError) and exc.upstream_code == "invalid_grant"
@@ -666,7 +672,7 @@ class ChatGPTOAuthService:
                         elif exchange_started:
                             self._commit_retirement({**self.data, "grant_pending": None})
                     except OSError:
-                        self.error = "chatgpt_store_unavailable"
+                        self.error = STORE_UNAVAILABLE
                         logger.warning("Could not persist the ChatGPT authorization outcome")
                     finally:
                         if retry_client_id and not attempt.get("cancelled"):
@@ -725,6 +731,7 @@ class ChatGPTOAuthService:
             if time.monotonic() >= deadline:
                 raise ChatGPTError("chatgpt_network_error", "ChatGPT renewal timed out")
             self._save({**self.data, "grant_pending": None, "connection": {**connection, **tokens}})
+            self._dispatch_epoch += 1
         except (ChatGPTError, OSError):
             self._end_session(self.loop, client_id, latest, deadline, operation_id=operation["id"], reason=reason)
             raise
@@ -744,7 +751,8 @@ class ChatGPTOAuthService:
         models = tuple(
             {"slug": item["slug"], "display_name": item.get("display_name") or item["slug"]}
             for item in body["models"]
-            if isinstance(item, dict) and item.get("visibility") == "list" and isinstance(item.get("slug"), str)
+            if isinstance(item, dict) and item.get("visibility") == "list"
+            and isinstance(item.get("slug"), str) and item["slug"].strip()
         )
         with self.lock:
             self._connection(connection_id)
@@ -782,6 +790,8 @@ class ChatGPTOAuthService:
             if pause_id:
                 return
             self._pending_usage_pauses[owner] = uuid4().hex
+            if self.data.get("connection") and self.data["current_registration"] == owner[1]:
+                self._dispatch_epoch += 1
             try:
                 self._save(self.data, usage_only=True)
             except OSError:
@@ -806,13 +816,15 @@ class ChatGPTOAuthService:
                 if self._unconfirmed_digest is not None:
                     self._unconfirmed_resume = (owner, usage_pause_id)
                 raise
+            self._dispatch_epoch += 1
             return {"resumed": True}
 
     def ensure_inference_allowed(self, source: ChatGPTModelSource):
         with self.lock:
-            self._connection(source.connection_id)
+            connection = self._connection(source.connection_id)
             if self._usage_pause_id(self._usage_owner()):
                 raise ChatGPTError(USAGE_LIMIT_PAUSED, USAGE_LIMIT_MESSAGE, status=429)
+            return connection
 
     def validate(self, source: ChatGPTModelSource):
         self.ensure_inference_allowed(source)
@@ -823,12 +835,20 @@ class ChatGPTOAuthService:
         with self.lock:
             self._connection(source.connection_id, dispatched=True)
 
-    def start_request(self, source, dispatch):
+    def prepare_request(self, source: ChatGPTModelSource):
         self.validate(source)
         with self.lock:
             self.ensure_inference_allowed(source)
+            bearer = self._bearer(source.connection_id)
             pause_usage = partial(self._pause_usage, self._usage_owner())
-            return dispatch(self._bearer(source.connection_id), pause_usage)
+            return bearer, self._dispatch_epoch, pause_usage
+
+    def ensure_dispatch_allowed(self, source: ChatGPTModelSource, bearer: str, epoch: int):
+        """Validate prepared credentials while the caller holds the write lock."""
+        connection = self.ensure_inference_allowed(source)
+        if (epoch != self._dispatch_epoch or connection["access_token"] != bearer
+                or connection["expires_at"] <= time.time()):
+            raise ChatGPTError("chatgpt_target_changed", "ChatGPT authorization changed before sending", status=409)
 
     def _end_session(self, loop, client_id, token, deadline, *, connection_id=None, operation_id=None,
                      reason=None, verified_registration=None):
@@ -854,7 +874,7 @@ class ChatGPTOAuthService:
         try:
             self._save(data)
         except OSError as exc:
-            self.error = "chatgpt_store_unavailable"
+            self.error = STORE_UNAVAILABLE
             if connection_id:
                 self.disconnect_retry_id = connection_id
                 raise

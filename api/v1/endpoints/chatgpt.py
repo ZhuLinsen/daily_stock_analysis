@@ -59,7 +59,7 @@ def _operation(request, action, *args, **kwargs):
         ) from None
     except OSError:
         raise HTTPException(503, detail={
-            "error": "chatgpt_store_unavailable", "message": "ChatGPT connection storage is unavailable",
+            "error": STORE_UNAVAILABLE, "message": "ChatGPT connection storage is unavailable",
         }) from None
 
 

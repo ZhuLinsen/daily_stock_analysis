@@ -1,23 +1,29 @@
 """Shared synchronous Responses transport for ChatGPT plan usage."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
+from http.client import HTTPException, HTTPSConnection, IncompleteRead
 import json
+import ssl
 import time
 from typing import Optional
+from urllib.parse import urlsplit
 
-import httpx
+import certifi
 
 from src.config import get_config
 from src.core.stock_execution_context import raise_if_stock_cancelled
 from src.llm.model_source import CHATGPT_SIWC
-from src.llm.native_engine import _MAX_ERROR_BODY_BYTES, _compute_call_deadline, _is_sse_content_type, _read_response_bounded
-from src.llm.native_types import (NativeAPIError, NativeIncompleteStreamError, NativeTimeoutError,
-                                  sanitize_error_message)
+from src.llm.native_engine import _MAX_ERROR_BODY_BYTES, _compute_call_deadline, _is_sse_content_type, _read_bytes_bounded
+from src.llm.native_types import NativeAPIError, NativeIncompleteStreamError, sanitize_error_message
 from src.llm.provider_cache import filter_prompt_cache_telemetry
 from src.llm.sse import iter_sse_json_events
 from src.llm.usage import normalize_litellm_usage, should_persist_usage_telemetry
 from src.storage import persist_llm_usage
 from src.services.chatgpt_oauth_service import ChatGPTError, RESOURCE, USAGE_LIMIT_PAUSED
+
+
+_REQUEST_WRITE_TIMEOUT = 1.0
+_READ_SIZE = 8192
 
 
 @dataclass
@@ -173,65 +179,85 @@ def _stream(service, source, items, instructions, timeout, tools, progress, reco
             raise ChatGPTError("chatgpt_timeout", "ChatGPT request timed out", request_id=request_id)
         return seconds
 
+    remaining()
+    bearer, epoch, pause_usage = service.prepare_request(source)
+    secrets = (bearer,)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    url = urlsplit(f"{RESOURCE}/responses")
+
     try:
         with ExitStack() as resources:
-            def dispatch(bearer, pause_usage):
-                nonlocal request_id
-                client = resources.enter_context(httpx.Client(
-                    trust_env=False, follow_redirects=False, timeout=remaining(),
-                ))
-                response = resources.enter_context(client.stream(
-                    "POST", f"{RESOURCE}/responses",
-                    headers={"Authorization": f"Bearer {bearer}", "Accept": "text/event-stream"},
-                    json=payload,
-                ))
-                secrets = (bearer,)
-                request_id = _safe_response_id(response.headers.get("x-request-id"), secrets)
-                if not response.is_success:
-                    body = _read_response_bounded(
-                        response, deadline=deadline, clock=time.monotonic, cancel_check=remaining,
-                        max_bytes=_MAX_ERROR_BODY_BYTES, provider=CHATGPT_SIWC, secrets=secrets,
-                    )
-                    try:
-                        detail = json.loads(body)
-                    except (ValueError, RecursionError):
-                        detail = None
-                    error = ChatGPTError.upstream(
-                        "chatgpt_http_error", "OpenAI rejected the request", detail, secrets=secrets,
-                        status=response.status_code, request_id=request_id,
-                        classify_usage_limit=response.status_code == 429,
-                    )
-                    if error.code == USAGE_LIMIT_PAUSED:
-                        pause_usage()
-                    raise error
-                remaining()
-                if not _is_sse_content_type(response.headers.get("content-type")):
-                    raise ChatGPTError(
-                        "chatgpt_protocol_error", "ChatGPT returned a non-streaming response", request_id=request_id,
-                    )
-                return response, bearer, pause_usage
+            connection = resources.enter_context(closing(HTTPSConnection(
+                url.hostname, url.port, timeout=remaining(),
+                context=ssl.create_default_context(cafile=certifi.where()),
+            )))
+            connection.connect()
+            socket = connection.sock
 
-            response, bearer, pause_usage = service.start_request(source, dispatch)
+            with service.lock:
+                service.ensure_dispatch_allowed(source, bearer, epoch)
+                seconds = remaining()
+                socket.settimeout(min(seconds, _REQUEST_WRITE_TIMEOUT) if seconds is not None else _REQUEST_WRITE_TIMEOUT)
+                connection.putrequest("POST", url.path)
+                connection.putheader("Authorization", f"Bearer {bearer}")
+                connection.putheader("Accept", "text/event-stream")
+                connection.putheader("Content-Type", "application/json")
+                connection.putheader("Content-Length", str(len(body)))
+                connection.endheaders(body)
+
+            socket.settimeout(remaining())
+            response = resources.enter_context(connection.getresponse())
+            request_id = _safe_response_id(response.getheader("x-request-id"), secrets)
+
+            def chunks():
+                while not response.isclosed():
+                    socket.settimeout(remaining())
+                    data = response.read1(_READ_SIZE)
+                    if not data:
+                        if response.length:
+                            raise IncompleteRead(data)
+                        break
+                    yield data
+
+            if not 200 <= response.status < 300:
+                error_body = _read_bytes_bounded(
+                    chunks(), status_code=response.status, deadline=deadline, clock=time.monotonic,
+                    cancel_check=remaining, max_bytes=_MAX_ERROR_BODY_BYTES, provider=CHATGPT_SIWC, secrets=secrets,
+                )
+                try:
+                    detail = json.loads(error_body)
+                except (ValueError, RecursionError):
+                    detail = None
+                error = ChatGPTError.upstream(
+                    "chatgpt_http_error", "OpenAI rejected the request", detail, secrets=secrets,
+                    status=response.status, request_id=request_id, classify_usage_limit=response.status == 429,
+                )
+                if error.code == USAGE_LIMIT_PAUSED:
+                    pause_usage()
+                raise error
+            if not _is_sse_content_type(response.getheader("content-type")):
+                raise ChatGPTError(
+                    "chatgpt_protocol_error", "ChatGPT returned a non-streaming response", request_id=request_id,
+                )
             events = iter_sse_json_events(
-                response.iter_bytes(), provider=CHATGPT_SIWC, secrets=(bearer,),
-                cancel_check=remaining,
+                chunks(), provider=CHATGPT_SIWC, secrets=secrets, cancel_check=remaining,
             )
             try:
                 result = consume_responses(
-                    (event for _, event in events), progress, request_id, record_usage, secrets=(bearer,),
+                    (event for _, event in events), progress, request_id, record_usage, secrets=secrets,
                 )
             except ChatGPTError as exc:
                 if exc.code == USAGE_LIMIT_PAUSED:
                     pause_usage()
                 raise
             remaining()
-        service.ensure_active(source)
-        return result
-    except (httpx.TimeoutException, NativeTimeoutError):
+    except TimeoutError:
         raise ChatGPTError("chatgpt_timeout", "ChatGPT request timed out", request_id=request_id) from None
-    except NativeIncompleteStreamError:
+    except (IncompleteRead, NativeIncompleteStreamError):
         raise ChatGPTError("chatgpt_stream_incomplete", "ChatGPT stream ended without completion", request_id=request_id) from None
     except NativeAPIError:
         raise ChatGPTError("chatgpt_protocol_error", "ChatGPT returned an invalid event stream", request_id=request_id) from None
-    except httpx.HTTPError:
+    except (OSError, HTTPException):
         raise ChatGPTError("chatgpt_stream_error", "Could not read the ChatGPT response", request_id=request_id) from None
+    service.ensure_active(source)
+    return result

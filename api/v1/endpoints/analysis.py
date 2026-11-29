@@ -518,8 +518,9 @@ def _handle_async_analysis_batch(
         analysis_phase=analysis_phase,
         force_refresh=request.force_refresh,
         notify=notify,
-        model_source=request.model_source,
     )
+    if request.model_source is not None:
+        submit_kwargs["model_source"] = request.model_source
     if report_language:
         submit_kwargs["report_language"] = report_language
     if skills is not None:

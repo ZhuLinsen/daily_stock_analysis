@@ -2,6 +2,8 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { AxiosError } from 'axios';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { chatgptApi, type ChatGPTModel, type ChatGPTStatus } from '../../api/chatgpt';
+import { UiLanguageProvider } from '../../contexts/UiLanguageContext';
+import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
 import { currentChatGPTSource, useChatGPTStore } from '../../stores/chatgptStore';
 import { ChatGPTConnectionCard } from './ChatGPTConnectionCard';
 
@@ -40,6 +42,21 @@ describe('ChatGPT connection status', () => {
     useChatGPTStore.setState({ status: null, models: [], model: '', error: null });
     api.status.mockResolvedValue(connected);
     api.models.mockResolvedValue([model]);
+  });
+
+  it('renders the connected account and actions in English', async () => {
+    const previous = localStorage.getItem(UI_LANGUAGE_STORAGE_KEY);
+    localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    try {
+      render(<UiLanguageProvider><ChatGPTConnectionCard /></UiLanguageProvider>);
+      expect(await screen.findByText('Authorized · Test')).toBeVisible();
+      expect(screen.getByRole('heading', { name: 'ChatGPT plan' })).toBeVisible();
+      expect(screen.getByRole('combobox', { name: 'Model' })).toBeVisible();
+      expect(screen.getByRole('button', { name: 'Disconnect' })).toBeVisible();
+    } finally {
+      if (previous === null) localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+      else localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, previous);
+    }
   });
 
   it('resumes a paused plan with the current target and only reads local status', async () => {
@@ -308,7 +325,7 @@ describe('ChatGPT connection status', () => {
     } } });
     fireEvent.click(screen.getByRole('button', { name: '断开连接' }));
 
-    expect(await screen.findByText('连接已失效，请重新授权。')).toBeVisible();
+    expect(await screen.findByText('凭据已失效，请重新授权。')).toBeVisible();
     expect(api.models).toHaveBeenLastCalledWith('replacement', false);
     expect(useChatGPTStore.getState()).toMatchObject({ status: { connected: false }, models: [], model: '' });
   });
@@ -335,7 +352,7 @@ describe('ChatGPT connection status', () => {
         error: 'chatgpt_reauthorization_required', message: 'Please reauthorize',
       } } },
       status: { ...disconnected, error: 'chatgpt_reauthorization_required' },
-      display: '连接已失效，请重新授权。',
+      display: '凭据已失效，请重新授权。',
       selected: '',
     },
     {

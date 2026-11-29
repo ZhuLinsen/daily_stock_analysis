@@ -1929,7 +1929,7 @@ const HomePage: React.FC = () => {
                             key={chip.code}
                             type="button"
                             aria-label={`${chip.code} ${chip.label}`}
-                            disabled={isAnalyzing}
+                            disabled={isAnalyzing || chatgptSourceUnavailable}
                             onClick={() => {
                               setQuery(chip.code);
                               handleSubmitAnalysis({ stockCode: chip.code, stockName: chip.label, originalQuery: chip.code });

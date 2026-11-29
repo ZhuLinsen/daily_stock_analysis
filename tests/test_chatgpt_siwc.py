@@ -3,7 +3,11 @@
 import asyncio
 import builtins
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
+from functools import partial
+from http.client import HTTPConnection
 import json
+import socket
 from threading import Event, RLock
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock
@@ -30,6 +34,38 @@ SOURCE = ChatGPTModelSource(provider="chatgpt_siwc", connection_id="local", mode
 REGISTRATION = {"issuer": chatgpt_oauth_service.ISSUER, "client_id": "issued", "sub": "account", "label": "Test account"}
 MESSAGES = [{"role": "system", "content": "Instructions"}, {"role": "user", "content": "Question"}]
 TOOLS = [{"type": "function", "function": {"name": "quote", "parameters": {"type": "object"}}}]
+
+
+@contextmanager
+def _responses_server(monkeypatch, responder):
+    from src.llm import chatgpt_responses
+    from tests.test_llm_native_runtime import _LoopbackServer
+
+    with _LoopbackServer(responder) as server:
+        def connection(host, port, *, timeout, context):
+            assert host == "api.openai.com"
+            return HTTPConnection("127.0.0.1", server.port, timeout=timeout)
+
+        monkeypatch.setattr(chatgpt_responses, "HTTPSConnection", connection)
+        yield server
+
+
+@pytest.fixture
+def responses_server(monkeypatch):
+    with ExitStack() as stack:
+        yield lambda responder: stack.enter_context(_responses_server(monkeypatch, responder))
+
+
+def _send_responses_body(handler, body, *, status=200, headers=None):
+    if isinstance(body, str):
+        body = body.encode()
+    handler.send_response(status)
+    all_headers = {"Content-Type": "text/event-stream", "Content-Length": str(len(body)), "Connection": "close"}
+    all_headers.update(headers or {})
+    for key, value in all_headers.items():
+        handler.send_header(key, value)
+    handler.end_headers()
+    handler.wfile.write(body)
 
 
 @pytest.fixture
@@ -99,6 +135,17 @@ def test_exchange_retirement_uses_verified_identity(oauth, monkeypatch, subject,
     assert oauth.data["current_registration"] == "issued"
 
 
+def test_malformed_jwks_is_an_identity_error(oauth, monkeypatch):
+    jwt = pytest.importorskip("jwt")
+    encoded = jwt.encode({}, "fixture" * 5, algorithm="HS256", headers={"kid": "fixture"})
+    issuer = chatgpt_oauth_service.ISSUER
+    monkeypatch.setattr(oauth, "_grant_request", Mock(side_effect=[
+        {"issuer": issuer, "jwks_uri": issuer + "/fixture-jwks"}, {"keys": [None]},
+    ]))
+    with pytest.raises(ChatGPTError, match="chatgpt_invalid_identity"):
+        oauth._identity({}, encoded, "client", "nonce")
+
+
 @pytest.mark.parametrize("has_refresh", [True, False])
 def test_cancel_while_token_exchange_is_in_flight(oauth, monkeypatch, has_refresh):
     attempt = begin(oauth)
@@ -151,14 +198,11 @@ def test_refresh_uses_existing_credentials_only_for_omitted_fields(
     monkeypatch.setattr(oauth, "_json", Mock(return_value=body))
     revoke = Mock(return_value=True)
     monkeypatch.setattr(oauth, "_revoke_before", revoke)
-    dispatch = Mock(return_value="started")
     if error:
         with pytest.raises(ChatGPTError, match=error):
-            oauth.start_request(SOURCE, dispatch)
-        dispatch.assert_not_called()
+            oauth.prepare_request(SOURCE)
     else:
-        assert oauth.start_request(SOURCE, dispatch) == "started"
-        dispatch.assert_called_once_with("access-new", ANY)
+        assert oauth.prepare_request(SOURCE)[0] == "access-new"
     stored = json.loads((oauth.directory / "connection.json").read_text())["connection"]
     assert (stored or {}).get("refresh_token") == saved_refresh
     if stored:
@@ -199,13 +243,13 @@ def test_refresh_and_disconnect_serialize_and_reconnect_changes_reference(oauth,
     monkeypatch.setattr(oauth, "_request", Mock(side_effect=AssertionError("Unexpected synchronous HTTP request")))
     mock_revocation_transport(monkeypatch, revoke)
     with ThreadPoolExecutor() as executor:
-        dispatch = executor.submit(oauth.start_request, SOURCE, lambda bearer, pause_usage: bearer)
+        dispatch = executor.submit(oauth.prepare_request, SOURCE)
         try:
             assert refreshing.wait(5)
             disconnect = executor.submit(asyncio.run, disconnect_in_worker(oauth))
         finally:
             release.set()
-        assert dispatch.result(timeout=5) == "access-new"
+        assert dispatch.result(timeout=5)[0] == "access-new"
         assert disconnect.result(timeout=5)["revocation_confirmed"]
 
     attempt = begin(oauth)
@@ -213,10 +257,8 @@ def test_refresh_and_disconnect_serialize_and_reconnect_changes_reference(oauth,
     monkeypatch.setattr(oauth, "_identity", lambda *_: {"sub": "account"})
     oauth._complete(attempt, {"code": ["code"]})
     assert oauth.status()["connection_id"] != SOURCE.connection_id
-    dispatch = Mock()
     with pytest.raises(ChatGPTError, match="chatgpt_target_changed"):
-        oauth.start_request(SOURCE, dispatch)
-    dispatch.assert_not_called()
+        oauth.prepare_request(SOURCE)
 
 
 def test_disconnect_bounds_lock_wait_and_remote_revocation(oauth, monkeypatch):
@@ -302,7 +344,6 @@ def test_uncertain_refresh_write_blocks_second_request_until_reconciled(oauth, m
     replace = oauth._replace_file
     record = oauth.directory / "connection.json"
     grant = Mock(return_value=token_body())
-    dispatch = Mock()
     monkeypatch.setattr(oauth, "_json", grant)
 
     def interrupted(data):
@@ -314,31 +355,28 @@ def test_uncertain_refresh_write_blocks_second_request_until_reconciled(oauth, m
         fault.setattr(oauth, "_replace_file", interrupted)
         fault.setattr(oauth, "_load", Mock(side_effect=OSError("fixture unreadable")))
         with pytest.raises(OSError):
-            oauth.start_request(SOURCE, dispatch)
+            oauth.prepare_request(SOURCE)
         after_failure = record.read_bytes()
         status = oauth.status()
         assert "restart_required" not in status
         assert not status["connected"] and status["error"] == "chatgpt_store_unavailable"
         with pytest.raises(ChatGPTError, match="chatgpt_store_unavailable"):
-            oauth.start_request(SOURCE, dispatch)
+            oauth.prepare_request(SOURCE)
         assert record.read_bytes() == after_failure
         grant.assert_not_called()
-        dispatch.assert_not_called()
 
     status = oauth.status()
     if renamed:
         assert not status["connected"] and status["revocations"][0]["state"] == "unknown"
         assert oauth._load()["revision"] == json.loads(after_failure)["revision"] + 1
         with pytest.raises(ChatGPTError, match="chatgpt_target_changed"):
-            oauth.start_request(SOURCE, dispatch)
+            oauth.prepare_request(SOURCE)
         grant.assert_not_called()
-        dispatch.assert_not_called()
     else:
         assert status["connected"] and record.read_bytes() == after_failure
         # Reconciliation invalidates the catalog cache; use the account's catalog fixture.
         grant.side_effect = [token_body(), {"models": [{"slug": SOURCE.model, "visibility": "list"}]}]
-        oauth.start_request(SOURCE, dispatch)
-        dispatch.assert_called_once_with("access-new", ANY)
+        assert oauth.prepare_request(SOURCE)[0] == "access-new"
 
 
 @pytest.fixture
@@ -746,7 +784,8 @@ def test_connection_endpoints_require_local_admin_and_same_origin(oauth, monkeyp
 
 
 @pytest.mark.parametrize("cache_telemetry_enabled", [True, False], ids=["cache_enabled", "cache_disabled"])
-def test_httpx_sends_only_selected_model_and_reuses_complete_done_item(monkeypatch, tmp_path, cache_telemetry_enabled):
+def test_responses_sends_only_selected_model_and_reuses_complete_done_item(oauth, monkeypatch, tmp_path,
+                                                                       cache_telemetry_enabled, responses_server):
     from src.llm.chatgpt_responses import request_responses
     from src.storage import DatabaseManager, LLMUsage
 
@@ -765,19 +804,17 @@ def test_httpx_sends_only_selected_model_and_reuses_complete_done_item(monkeypat
         }},
     ]
 
-    def upstream(request):
-        assert str(request.url) == "https://api.openai.com/v1/responses"
-        assert request.headers["authorization"] == "Bearer test-access"
-        assert "openai-organization" not in request.headers and "openai-project" not in request.headers
-        payload = json.loads(request.content)
+    def upstream(request, handler):
+        assert request["path"] == "/v1/responses"
+        headers = request["headers"]
+        assert headers["authorization"] == "Bearer access-old"
+        assert "openai-organization" not in headers and "openai-project" not in headers
+        payload = request["body"]
         assert payload == {
             "model": SOURCE.model, "input": MESSAGES[1:], "instructions": "Instructions",
             "store": False, "stream": True, "tools": [namespace], "tool_choice": "auto",
         }
-        return httpx.Response(
-            200, headers={"Content-Type": "text/event-stream"},
-            content="".join(f"data: {json.dumps(event)}\n\n" for event in events),
-        )
+        _send_responses_body(handler, "".join(f"data: {json.dumps(event)}\n\n" for event in events))
 
     namespace = {"type": "namespace", "name": "dsa_market_data", "tools": [
         {"type": "function", **TOOLS[0]["function"], "strict": False},
@@ -786,17 +823,15 @@ def test_httpx_sends_only_selected_model_and_reuses_complete_done_item(monkeypat
     monkeypatch.setenv("OPENAI_BASE_URL", "https://legacy.invalid/v1")
     monkeypatch.setenv("OPENAI_ORG_ID", "legacy-organization")
     monkeypatch.setenv("OPENAI_PROJECT_ID", "legacy-project")
-    class MockClient(httpx.Client):
-        def __init__(self, **kwargs):
-            super().__init__(transport=httpx.MockTransport(upstream), **kwargs)
-
-    monkeypatch.setattr("src.llm.chatgpt_responses.httpx.Client", MockClient)
-    ensure_active = Mock()
-    service = SimpleNamespace(start_request=lambda source, dispatch: dispatch("test-access", Mock()), ensure_active=ensure_active)
+    responses_server(upstream)
+    expire_connection(oauth)
+    oauth._save({**oauth.data, "connection": {**oauth.data["connection"], "expires_at": 9999999999}})
+    ensure_active = Mock(wraps=oauth.ensure_active)
+    monkeypatch.setattr(oauth, "ensure_active", ensure_active)
     db = DatabaseManager(f"sqlite:///{tmp_path / 'usage.db'}")
     monkeypatch.setattr(DatabaseManager, "get_instance", lambda: db)
     response = request_responses(
-        service, SOURCE, call_type="agent", items=MESSAGES[1:], instructions="Instructions", timeout=5, tools=[namespace],
+        oauth, SOURCE, call_type="agent", items=MESSAGES[1:], instructions="Instructions", timeout=5, tools=[namespace],
     )
     assert response.items == [call]
     assert response.usage["provider"] == SOURCE.provider
@@ -908,7 +943,7 @@ def test_newest_successful_catalog_owns_validation(oauth, monkeypatch):
             entered.set()
             assert release.wait(3)
             slug = "older-model"
-        return {"models": [{"slug": slug, "visibility": "list"}]}
+        return {"models": [{"slug": value, "visibility": "list"} for value in (slug, "", "  ")]}
 
     monkeypatch.setattr(oauth, "_json", catalog)
     with ThreadPoolExecutor() as executor:
@@ -919,6 +954,7 @@ def test_newest_successful_catalog_owns_validation(oauth, monkeypatch):
         finally:
             release.set()
         assert older.result(timeout=2) == newest
+    assert [model["slug"] for model in newest] == [SOURCE.model]
     oauth.validate(SOURCE)
 
 
@@ -1082,7 +1118,7 @@ def test_reconcile_activation_uses_file_before_treating_issued_token_as_unused(o
         assert oauth._load().get("identity") is None
 
 
-def test_completed_calls_reach_ledger_before_local_validation(monkeypatch, tmp_path):
+def test_completed_calls_reach_ledger_before_local_validation(oauth, monkeypatch, tmp_path, responses_server):
     from src.agent.runner import run_agent_loop
     from src.agent.tools.registry import ToolRegistry
     from src.storage import DatabaseManager, LLMUsage
@@ -1091,21 +1127,21 @@ def test_completed_calls_reach_ledger_before_local_validation(monkeypatch, tmp_p
     db = DatabaseManager(f"sqlite:///{tmp_path / 'completed.db'}")
     monkeypatch.setattr(Config, "_instance", config)
     monkeypatch.setattr(DatabaseManager, "get_instance", lambda: db)
-    service = SimpleNamespace(start_request=lambda source, send: send("fixture-access-token", Mock()), ensure_active=Mock())
-    monkeypatch.setattr("src.llm.chatgpt_generation_backend.get_chatgpt_service", lambda: service)
-    monkeypatch.setattr("src.agent.chatgpt_adapter.get_chatgpt_service", lambda: service)
+    expire_connection(oauth)
+    oauth._save({**oauth.data, "connection": {**oauth.data["connection"], "expires_at": 9999999999}})
+    monkeypatch.setattr("src.llm.chatgpt_generation_backend.get_chatgpt_service", lambda: oauth)
+    monkeypatch.setattr("src.agent.chatgpt_adapter.get_chatgpt_service", lambda: oauth)
     completions = iter([('{"sentiment_score":50}', 13), ('{"sentiment_score":60}', 21), ("invalid", 8), ("", 34)])
 
-    def upstream(request):
+    def upstream(request, handler):
         content, tokens = next(completions)
         event = {"type": "response.completed", "sequence_number": 1, "response": {
             "id": f"fixture-{tokens}", "status": "completed", "model": SOURCE.model,
             "output": [item(content)], "usage": {"input_tokens": tokens, "output_tokens": 0, "total_tokens": tokens},
         }}
-        return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
-                              content=f"data: {json.dumps(event)}\n\n")
+        _send_responses_body(handler, f"data: {json.dumps(event)}\n\n")
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda transport, request: upstream(request))
+    responses_server(upstream)
     analyzer = GeminiAnalyzer(config=config, generation_backend=SiwcGenerationBackend(SOURCE, 5), generation_source=SOURCE)
     monkeypatch.setattr(analyzer, "_check_content_integrity", Mock(side_effect=[(False, ["analysis_summary"]), (True, [])]))
     assert analyzer.analyze({"code": "600519", "today": {}}).success
@@ -1194,7 +1230,7 @@ def test_unknown_state_is_not_consumed(tmp_path):
     assert path.read_bytes() == original
 
 
-def test_chatgpt_preview_matches_httpx_payload_and_conflicts_before_accept(oauth, tmp_path, monkeypatch):
+def test_chatgpt_preview_matches_wire_payload_and_conflicts_before_accept(oauth, tmp_path, monkeypatch, responses_server):
     from api.v1.endpoints import agent
     from src.agent.chat_executor import AgentChatExecutor
     from src.market_context import get_market_guidelines
@@ -1234,20 +1270,15 @@ def test_chatgpt_preview_matches_httpx_payload_and_conflicts_before_accept(oauth
     client.cookies.set(COOKIE_NAME, "fixture")
     calls = []
 
-    def upstream(request):
-        calls.append(json.loads(request.content))
+    def upstream(request, handler):
+        calls.append(request["body"])
         event = {"type": "response.completed", "sequence_number": 1, "response": {
             "id": "fixture-preview", "status": "completed", "model": SOURCE.model,
             "output": [item("fixture visible reply")],
         }}
-        return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
-                              content=f"data: {json.dumps(event)}\n\n")
+        _send_responses_body(handler, f"data: {json.dumps(event)}\n\n")
 
-    class FixtureClient(httpx.Client):
-        def __init__(self, **kwargs):
-            super().__init__(transport=httpx.MockTransport(upstream), **kwargs)
-
-    monkeypatch.setattr("src.llm.chatgpt_responses.httpx.Client", FixtureClient)
+    responses_server(upstream)
 
     original_execute = AgentChatExecutor.execute_turn
     scopes = []
@@ -1341,7 +1372,9 @@ def test_chatgpt_preview_matches_httpx_payload_and_conflicts_before_accept(oauth
 
 
 @pytest.mark.parametrize("error_transport", ["http", "sse"])
-def test_usage_pause_rejects_new_reports_and_chat_until_explicit_resume(oauth, tmp_path, monkeypatch, error_transport):
+def test_usage_pause_rejects_new_reports_and_chat_until_explicit_resume(
+    oauth, tmp_path, monkeypatch, error_transport, responses_server,
+):
     from api.v1.endpoints import agent, analysis
     from src.auth import COOKIE_NAME
     from src.llm.chatgpt_responses import request_responses
@@ -1371,43 +1404,40 @@ def test_usage_pause_rejects_new_reports_and_chat_until_explicit_resume(oauth, t
     monkeypatch.setattr(analysis, "get_task_queue", queue)
     service = oauth
 
-    def limit():
+    def limit(handler):
         error = {"code": chatgpt_oauth_service.UPSTREAM_USAGE_LIMIT, "message": "Fixture cap"}
         if error_transport == "http":
-            return httpx.Response(429, json={"error": error})
-        event = {"type": "response.failed", "sequence_number": 1, "response": {
-            "id": "fixture-cap", "status": "failed", "model": SOURCE.model, "output": [], "error": error,
-        }}
-        return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
-                              content=f"data: {json.dumps(event)}\n\n")
+            _send_responses_body(handler, json.dumps({"error": error}), status=429)
+        else:
+            event = {"type": "response.failed", "sequence_number": 1, "response": {
+                "id": "fixture-cap", "status": "failed", "model": SOURCE.model, "output": [], "error": error,
+            }}
+            _send_responses_body(handler, f"data: {json.dumps(event)}\n\n")
 
     def ask():
         return request_responses(service, SOURCE, call_type="analysis", items=MESSAGES[1:], instructions="fixture", timeout=5)
 
-    class AlreadyDispatched(httpx.SyncByteStream):
-        def __iter__(self):
-            with pytest.raises(ChatGPTError, match="chatgpt_usage_limit_paused"):
-                ask()
-            event = {"type": "response.completed", "sequence_number": 1, "response": {
-                "id": "accepted-before-cap", "status": "completed", "model": SOURCE.model,
-                "output": [item("still completes")],
-            }}
-            yield f"data: {json.dumps(event)}\n\n".encode()
+    def already_dispatched(handler):
+        with pytest.raises(ChatGPTError, match="chatgpt_usage_limit_paused"):
+            ask()
+        event = {"type": "response.completed", "sequence_number": 1, "response": {
+            "id": "accepted-before-cap", "status": "completed", "model": SOURCE.model,
+            "output": [item("still completes")],
+        }}
+        _send_responses_body(handler, f"data: {json.dumps(event)}\n\n")
 
-    replies = [
-        httpx.Response(429, json={"error": {"code": "rate_limit_exceeded", "message": "Fixture rate limit"}}),
-        limit(),
-        httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=AlreadyDispatched()),
-        limit(),
-        limit(),
-    ]
-    post = Mock(side_effect=replies)
+    post = Mock(side_effect=[
+        partial(_send_responses_body, body=json.dumps({
+            "error": {"code": "rate_limit_exceeded", "message": "Fixture rate limit"},
+        }), status=429),
+        limit, already_dispatched, limit, limit,
+    ])
 
-    def transport(_, request):
-        assert request.method == "POST" and request.url.path == "/v1/responses"
-        return post()
+    def upstream(request, handler):
+        assert request["path"] == "/v1/responses"
+        post()(handler)
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    responses_server(upstream)
     client = TestClient(app, base_url=origin)
     client.cookies.set(COOKIE_NAME, "fixture")
     headers = {"Origin": origin}
@@ -1581,21 +1611,20 @@ def _native_report_and_tools(tmp_path):
                [item("The fixture close was 125.50 after 122.", "final_answer")]]
     payloads = []
 
-    def upstream(_, request):
-        assert request.method == "POST" and str(request.url) == f"{chatgpt_oauth_service.RESOURCE}/responses"
-        assert request.headers["Authorization"] == "Bearer access-old"
-        assert request.headers["Accept"] == "text/event-stream"
-        payload = json.loads(request.content)
+    def upstream(request, handler):
+        assert request["method"] == "POST" and request["path"] == "/v1/responses"
+        assert request["headers"]["authorization"] == "Bearer access-old"
+        assert request["headers"]["accept"] == "text/event-stream"
+        payload = request["body"]
         assert payload["model"] == SOURCE.model and payload["stream"] is True and payload["store"] is False
         assert {"temperature", "max_output_tokens", "previous_response_id"}.isdisjoint(payload)
         output = outputs[len(payloads)]
         payloads.append(payload)
         event = completed(*output)
         event["response"].update(usage={"input_tokens": 5, "output_tokens": 2, "total_tokens": 7})
-        return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
-                              content=f"data: {json.dumps(event)}\n\n")
+        _send_responses_body(handler, f"data: {json.dumps(event)}\n\n")
 
-    with pytest.MonkeyPatch.context() as patch:
+    with pytest.MonkeyPatch.context() as patch, _responses_server(patch, upstream):
         patch.setattr(Config, "_instance", Config(
             enable_realtime_quote=False, daily_market_context_enabled=False,
         ))
@@ -1609,7 +1638,6 @@ def _native_report_and_tools(tmp_path):
         patch.setattr(DataFetcherManager, "get_fundamental_context",
                       lambda *_args, **_kwargs: {"market": "cn", "boards": {"status": "not_supported"}})
         patch.setattr("src.services.history_loader.load_history_df", lambda code, **_: (bars, "db_cache"))
-        patch.setattr(httpx.HTTPTransport, "handle_request", upstream)
         service = ChatGPTOAuthService(tmp_path / "credentials")
         try:
             expire_connection(service)
@@ -1628,7 +1656,9 @@ def _native_report_and_tools(tmp_path):
             assert saved_report.status_code == 200, saved_report.text
             assert saved_report.json()["summary"]["analysis_summary"] == report_summary
             assert SOURCE.model in saved_report.json()["meta"]["model_used"]
-            assert parse_json_field(history_rows[0].raw_result)["llm_provider"] == SOURCE.provider
+            raw_report = parse_json_field(history_rows[0].raw_result)
+            assert raw_report["llm_provider"] == SOURCE.provider
+            assert "connection_id" not in raw_report
 
             tools = ToolRegistry()
             tools.register(get_daily_history_tool)
@@ -1703,43 +1733,61 @@ assert not blocked.intersection(sys.modules)
 
 
 @pytest.mark.parametrize("ending", ["completed", "deadline", "cancelled"])
-def test_native_response_releases_auth_lock_and_closes_resources(oauth, monkeypatch, ending):
+def test_native_response_releases_auth_lock_and_closes_resources(oauth, monkeypatch, ending, responses_server):
     from concurrent.futures import CancelledError
     from src.core.stock_execution_context import StockCancellationToken, set_current_stock_cancellation
     from src.llm import chatgpt_responses
+    from tests.test_llm_native_runtime import _send_chunked_sse
 
     expire_connection(oauth)
     oauth._save({**oauth.data, "connection": {**oauth.data["connection"], "expires_at": 9999999999}})
     clock = [0]
     monkeypatch.setattr(chatgpt_responses, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     token = StockCancellationToken()
+
+    def upstream(request, handler):
+        _send_chunked_sse(handler, [b": still here\n\n", f"data: {json.dumps(completed(item('done')))}\n\n".encode()])
+
+    server = responses_server(upstream)
+    connect = chatgpt_responses.HTTPSConnection
     closed = []
-    sent = []
 
-    class Stream(httpx.SyncByteStream):
-        def __iter__(self):
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                assert executor.submit(oauth.status).result(timeout=3)["connected"]
-            for tick in (1, 3, 6):
-                clock[0] = tick
-                if tick == 3 and ending == "cancelled":
+    def tracked(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        original_close = conn.close
+        original_getresponse = conn.getresponse
+
+        def close():
+            closed.append("connection")
+            original_close()
+
+        def getresponse():
+            response = original_getresponse()
+            read = response.read1
+            close_response = response.close
+
+            def read1(size):
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    assert executor.submit(oauth.status).result(timeout=3)["connected"]
+                data = read(size)
+                clock[0] = 6
+                if ending == "cancelled":
                     token.request_cancel()
-                yield b": still here\n\n"
-            yield f"data: {json.dumps(completed(item('done')))}\n\n".encode()
+                return data
 
-        def close(self):
-            closed.append("stream")
+            def response_close():
+                closed.append("response")
+                close_response()
 
-    def upstream(request):
-        sent.append(request.url.path)
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream())
+            response.read1 = read1
+            response.close = response_close
+            return response
 
-    class Transport(httpx.MockTransport):
-        def close(self):
-            closed.append("client")
+        conn.close = close
+        conn.getresponse = getresponse
+        return conn
 
-    original_client = httpx.Client
-    monkeypatch.setattr(httpx, "Client", lambda **kwargs: original_client(transport=Transport(upstream), **kwargs))
+    monkeypatch.setattr(chatgpt_responses, "HTTPSConnection", tracked)
     previous = set_current_stock_cancellation(token)
     try:
         def ask():
@@ -1758,8 +1806,112 @@ def test_native_response_releases_auth_lock_and_closes_resources(oauth, monkeypa
                 ask()
     finally:
         set_current_stock_cancellation(previous)
-    assert sent == ["/v1/responses"]
-    assert closed == ["stream", "client"]
+    assert [request["path"] for request in server.requests] == ["/v1/responses"]
+    assert {"connection", "response"} == set(closed)
+
+
+@pytest.mark.parametrize("waiting", ["headers", "error-body"])
+def test_status_and_disconnect_complete_while_responses_wait(oauth, monkeypatch, responses_server, waiting):
+    from src.llm.chatgpt_responses import request_responses
+
+    expire_connection(oauth)
+    oauth._save({**oauth.data, "connection": {**oauth.data["connection"], "expires_at": 9999999999}})
+    monkeypatch.setattr(oauth, "_revoke_before", Mock(return_value=True))
+    reached, release = Event(), Event()
+
+    def upstream(request, handler):
+        if waiting == "headers":
+            reached.set()
+            assert release.wait(5)
+            _send_responses_body(handler, f"data: {json.dumps(completed(item('old answer')))}\n\n")
+        else:
+            body = b'{"error":{"code":"bad_request"}}'
+            handler.send_response(400)
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.flush()
+            reached.set()
+            assert release.wait(5)
+            handler.wfile.write(body)
+
+    server = responses_server(upstream)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        reply = executor.submit(
+            request_responses, oauth, SOURCE, call_type="analysis", items=MESSAGES[1:], instructions="Fixture", timeout=6,
+        )
+        try:
+            assert reached.wait(3)
+            assert executor.submit(oauth.status).result(timeout=1)["connected"]
+            disconnected = executor.submit(oauth.disconnect, None, connection_id=SOURCE.connection_id)
+            assert disconnected.result(timeout=1)["disconnected"]
+            assert not reply.done()
+        finally:
+            release.set()
+        expected = "chatgpt_target_changed" if waiting == "headers" else "chatgpt_http_error"
+        with pytest.raises(ChatGPTError, match=expected):
+            reply.result(timeout=3)
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize(("transition", "error"), [
+    ("disconnect", "chatgpt_target_changed"),
+    ("pause", "chatgpt_usage_limit_paused"),
+    ("pause-resume", "chatgpt_target_changed"),
+    ("rotate", "chatgpt_target_changed"),
+])
+def test_transition_before_write_sends_zero_http_bytes(oauth, monkeypatch, transition, error):
+    from src.llm import chatgpt_responses
+
+    expire_connection(oauth)
+    oauth._save({**oauth.data, "connection": {**oauth.data["connection"], "expires_at": 9999999999}})
+    monkeypatch.setattr(oauth, "_revoke_before", Mock(return_value=True))
+    entered, release = Event(), Event()
+
+    with closing(socket.socket()) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(3)
+        port = listener.getsockname()[1]
+
+        class ParkedConnection(HTTPConnection):
+            def connect(self):
+                super().connect()
+                entered.set()
+                assert release.wait(5)
+
+        monkeypatch.setattr(
+            chatgpt_responses, "HTTPSConnection",
+            lambda host, port_arg, *, timeout, context: ParkedConnection("127.0.0.1", port, timeout=timeout),
+        )
+        with ThreadPoolExecutor() as executor:
+            reply = executor.submit(
+                chatgpt_responses.request_responses, oauth, SOURCE,
+                call_type="analysis", items=MESSAGES[1:], instructions="Fixture", timeout=8,
+            )
+            try:
+                assert entered.wait(3)
+                peer, _ = listener.accept()
+                with peer:
+                    peer.settimeout(3)
+                    if transition == "disconnect":
+                        assert oauth.disconnect(None, connection_id=SOURCE.connection_id)["disconnected"]
+                    elif transition == "rotate":
+                        monkeypatch.setattr(oauth, "_json", Mock(return_value=token_body()))
+                        with oauth.lock:
+                            oauth._save({**oauth.data, "connection": {**oauth.data["connection"], "expires_at": 0}})
+                        assert oauth.prepare_request(SOURCE)[0] == "access-new"
+                    else:
+                        oauth._pause_usage(oauth._usage_owner())
+                        pause_id = oauth.status()["usage_pause_id"]
+                        assert pause_id
+                        if transition == "pause-resume":
+                            assert oauth.resume_usage(connection_id=SOURCE.connection_id, usage_pause_id=pause_id)["resumed"]
+                    release.set()
+                    with pytest.raises(ChatGPTError, match=error):
+                        reply.result(timeout=3)
+                    assert peer.recv(1) == b""
+            finally:
+                release.set()
 
 
 @pytest.mark.parametrize("case,expected", [
@@ -1770,19 +1922,13 @@ def test_native_response_releases_auth_lock_and_closes_resources(oauth, monkeypa
     ("large-error", "chatgpt_http_error"),
     ("structured-error", "chatgpt_http_error"),
 ])
-def test_native_transport_rejects_invalid_streams_and_redacts_errors(oauth, monkeypatch, case, expected):
+def test_native_transport_rejects_invalid_streams_and_redacts_errors(oauth, case, expected, responses_server):
     from src.llm.chatgpt_responses import _MAX_ERROR_BODY_BYTES, request_responses
 
     expire_connection(oauth)
     oauth._save({**oauth.data, "connection": {**oauth.data["connection"], "expires_at": 9999999999}})
 
-    class LargeError(httpx.SyncByteStream):
-        def __iter__(self):
-            yield b"x" * _MAX_ERROR_BODY_BYTES
-            pytest.fail("HTTP error body was read beyond the shared limit")
-
-        def close(self):
-            pass
+    release = Event()
 
     events = {
         "truncated": b'data: {"type":"response.completed"}\n',
@@ -1790,20 +1936,29 @@ def test_native_transport_rejects_invalid_streams_and_redacts_errors(oauth, monk
         "bad-field": b'data: {"type":"response.output_text.delta","delta":1}\n\n',
     }
 
-    def upstream(_, request):
-        assert request.headers["Authorization"] == "Bearer access-old"
+    def upstream(request, handler):
+        assert request["headers"]["authorization"] == "Bearer access-old"
         headers = {"x-request-id": "access-old" if case == "structured-error" else "safe-request"}
         if case == "large-error":
-            return httpx.Response(400, headers=headers, stream=LargeError())
-        if case == "structured-error":
-            return httpx.Response(400, headers=headers, json={"error": {"code": "bad_request", "param": "access-old"}})
-        if case == "non-sse":
-            return httpx.Response(200, headers=headers, json={"message": "access-old"})
-        return httpx.Response(200, headers={**headers, "Content-Type": "text/event-stream"}, content=events[case])
+            _send_responses_body(handler, b"x" * _MAX_ERROR_BODY_BYTES, status=400,
+                                 headers={**headers, "Content-Length": str(_MAX_ERROR_BODY_BYTES + 1)})
+            handler.wfile.flush()
+            assert release.wait(5)
+        elif case == "structured-error":
+            _send_responses_body(handler, json.dumps({"error": {"code": "bad_request", "param": "access-old"}}),
+                                 status=400, headers=headers)
+        elif case == "non-sse":
+            _send_responses_body(handler, b'{"message":"access-old"}',
+                                 headers={**headers, "Content-Type": "application/json"})
+        else:
+            _send_responses_body(handler, events[case], headers=headers)
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", upstream)
-    with pytest.raises(ChatGPTError) as error:
-        request_responses(oauth, SOURCE, call_type="analysis", items=MESSAGES[1:], instructions="Fixture", timeout=5)
+    responses_server(upstream)
+    try:
+        with pytest.raises(ChatGPTError) as error:
+            request_responses(oauth, SOURCE, call_type="analysis", items=MESSAGES[1:], instructions="Fixture", timeout=3)
+    finally:
+        release.set()
     assert error.value.code == expected
     assert error.value.request_id == (None if case == "structured-error" else "safe-request")
     assert "access-old" not in str(error.value)
