@@ -379,3 +379,7 @@ Windows 分发现在有两种方式：
 1. 解压文件夹
 2. 编辑 `.env` 配置 API Key 和股票列表
 3. 双击 `Daily Stock Analysis.exe` 启动
+
+### POSIX 快速重开端口探测
+
+POSIX 后端启动端口探测与 Uvicorn 使用相同的 `SO_REUSEADDR`，避免旧连接的 `TIME_WAIT` 被误判为监听冲突。Windows 行为不变；真实监听冲突仍会报错。此修复不改变模型依赖或原生传输架构。
