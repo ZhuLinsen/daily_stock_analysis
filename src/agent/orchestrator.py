@@ -2989,7 +2989,7 @@ def _coerce_level_value(value: Any) -> Any:
         return None
     if isinstance(value, (int, float)):
         numeric = coerce_finite_float(value)
-        return round(numeric, 2) if numeric is not None else None
+        return numeric if numeric is not None else None
     if not isinstance(value, str):
         return None
     text = value.replace(",", "").replace("，", "").strip()
@@ -2999,7 +2999,7 @@ def _coerce_level_value(value: Any) -> Any:
         numeric = float(text)
     except (OverflowError, ValueError):
         return text
-    return round(numeric, 2) if math.isfinite(numeric) else None
+    return numeric if math.isfinite(numeric) else None
 
 
 def _pick_first_level(*values: Any) -> Any:
@@ -3013,11 +3013,11 @@ def _pick_first_level(*values: Any) -> Any:
 def _level_values_equal(left: Any, right: Any) -> bool:
     left_normalized = _coerce_level_value(left)
     right_normalized = _coerce_level_value(right)
-    return (
-        left_normalized is not None
-        and right_normalized is not None
-        and left_normalized == right_normalized
-    )
+    if left_normalized is None or right_normalized is None:
+        return False
+    if isinstance(left_normalized, (int, float)) and isinstance(right_normalized, (int, float)):
+        return math.isclose(float(left_normalized), float(right_normalized), rel_tol=1e-9, abs_tol=1e-9)
+    return left_normalized == right_normalized
 
 
 def _first_non_empty_text(*values: Any) -> str:

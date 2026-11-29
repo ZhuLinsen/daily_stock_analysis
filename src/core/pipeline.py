@@ -2969,6 +2969,8 @@ class StockAnalysisPipeline:
         if not isinstance(core, dict):
             core = {}
             dashboard["core_conclusion"] = core
+        if "position_advice" in core and not isinstance(core.get("position_advice"), dict):
+            core["position_advice"] = {}
         if self._is_agent_field_missing(core.get("one_sentence"), scalar=True):
             core["one_sentence"] = result.analysis_summary or self._summary_fallback_from_result(
                 result,
@@ -2991,6 +2993,20 @@ class StockAnalysisPipeline:
         ):
             risk_factors = getattr(trend_result, "risk_factors", None) or []
             intelligence["risk_alerts"] = list(risk_factors)
+
+        # Unconditionally sanitize malformed battle_plan containers for all decision types
+        # (including sell) so downstream history persistence and API response builders
+        # never crash on non-dict battle_plan / sniper_points payloads.
+        if "battle_plan" in dashboard and not isinstance(dashboard.get("battle_plan"), dict):
+            dashboard["battle_plan"] = {}
+        existing_battle = dashboard.get("battle_plan")
+        if isinstance(existing_battle, dict):
+            if "sniper_points" in existing_battle and not isinstance(existing_battle.get("sniper_points"), dict):
+                existing_battle["sniper_points"] = {}
+            if "position_strategy" in existing_battle and not isinstance(existing_battle.get("position_strategy"), dict):
+                existing_battle["position_strategy"] = {}
+            if "action_checklist" in existing_battle and not isinstance(existing_battle.get("action_checklist"), list):
+                existing_battle["action_checklist"] = []
 
         if result.decision_type in ("buy", "hold"):
             battle = dashboard.get("battle_plan")

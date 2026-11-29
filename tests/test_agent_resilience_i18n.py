@@ -1733,3 +1733,162 @@ def test_round4_ko_chat_timeout_and_stop_loss_risk_control_sync() -> None:
         custom_res.dashboard["battle_plan"]["position_strategy"]["risk_control"]
         == "Cut loss if closing below 20-day MA twice"
     )
+
+
+def test_single_agent_sell_malformed_battle_plan_saves_history_and_builds_sync_response(tmp_path) -> None:
+    """Sell results with non-dict battle_plan survive sanity validation, SQLite persistence, and sync API building."""
+    from src.analyzer import validate_sniper_price_sanity
+    from src.services.analysis_service import AnalysisService
+
+    raw_json = json.dumps(
+        {
+            "decision_type": "sell",
+            "operation_advice": "Sell",
+            "sentiment_score": 28,
+            "dashboard": {
+                "core_conclusion": {"one_sentence": "Momentum weakening", "position_advice": ["bad"]},
+                "battle_plan": ["bad"],
+                "intelligence": "bad-intel",
+            },
+        }
+    )
+    parsed = parse_dashboard_json(raw_json)
+    assert parsed is not None
+
+    pipeline = object.__new__(StockAnalysisPipeline)
+    pipeline.config = SimpleNamespace(
+        enable_realtime_quote=False,
+        enable_chip_distribution=False,
+        report_language="en",
+    )
+    res = pipeline._agent_result_to_analysis_result(
+        SimpleNamespace(
+            success=True,
+            dashboard=parsed,
+            content="",
+            error=None,
+            provider="mock",
+            model="mock",
+        ),
+        "AAPL",
+        "Apple",
+        ReportType.FULL,
+        "q-sell-bad-bp",
+        trend_result=TrendAnalysisResult(code="AAPL", signal_score=35),
+    )
+
+    assert res.decision_type == "sell"
+    assert isinstance(res.dashboard["battle_plan"], dict)
+    assert res.get_sniper_points() == {}
+    validate_sniper_price_sanity(res, {"today": {"close": 180.0}})
+
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'sell_malformed_bp.db'}")
+    try:
+        saved_id = db.save_analysis_history(res, "q-sell-bad-bp", "full", None)
+        assert saved_id > 0
+    finally:
+        DatabaseManager.reset_instance()
+
+    svc = object.__new__(AnalysisService)
+    response_payload = svc._build_analysis_response(res, "q-sell-bad-bp", report_type="detailed")
+    assert response_payload["query_id"] == "q-sell-bad-bp"
+    assert response_payload["report"]["strategy"]["ideal_buy"] is None
+
+    # Direct AnalysisResult accessors must also guard malformed containers without pipeline backfill.
+    raw_malformed = AnalysisResult(
+        code="AAPL",
+        name="Apple",
+        sentiment_score=28,
+        trend_prediction="Bearish",
+        operation_advice="Sell",
+        decision_type="sell",
+        confidence_level="Low",
+        analysis_summary="Fallback summary",
+        dashboard={
+            "core_conclusion": ["bad"],
+            "battle_plan": ["bad"],
+            "intelligence": "bad",
+        },  # type: ignore[arg-type]
+    )
+    assert raw_malformed.get_core_conclusion() == "Fallback summary"
+    assert raw_malformed.get_position_advice(has_position=True) == "Sell"
+    assert raw_malformed.get_position_advice(has_position=False) == "Sell"
+    assert raw_malformed.get_sniper_points() == {}
+    assert raw_malformed.get_checklist() == []
+    assert raw_malformed.get_risk_alerts() == []
+
+
+def test_multi_agent_preserves_sub_cent_sniper_price_precision_without_inversion(tmp_path) -> None:
+    """Multi-agent normalization preserves >2 decimal stop_loss/take_profit/ideal_buy precision."""
+    from src.analyzer import validate_sniper_price_sanity
+
+    orch = _make_orchestrator()
+    ctx = AgentContext(query="Analyze 00123.HK", stock_code="00123.HK", stock_name="Penny ETF")
+    ctx.meta["report_language"] = "en"
+
+    dash = orch._finalize_dashboard_payload(
+        {
+            "decision_type": "buy",
+            "operation_advice": "Buy",
+            "sentiment_score": 72,
+            "dashboard": {
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": 0.120,
+                        "secondary_buy": 0.119,
+                        "stop_loss": 0.118,
+                        "take_profit": 0.124,
+                    }
+                }
+            },
+        },
+        ctx,
+    )
+    assert dash is not None
+    sniper = dash["dashboard"]["battle_plan"]["sniper_points"]
+    assert sniper["ideal_buy"] == pytest.approx(0.120)
+    assert sniper["secondary_buy"] == pytest.approx(0.119)
+    assert sniper["stop_loss"] == pytest.approx(0.118)
+    assert sniper["take_profit"] == pytest.approx(0.124)
+
+    pipeline = object.__new__(StockAnalysisPipeline)
+    pipeline.config = SimpleNamespace(
+        enable_realtime_quote=False,
+        enable_chip_distribution=False,
+        report_language="en",
+    )
+    res = pipeline._agent_result_to_analysis_result(
+        SimpleNamespace(
+            success=True,
+            dashboard=dash,
+            content="",
+            error=None,
+            provider="mock",
+            model="mock",
+        ),
+        "00123.HK",
+        "Penny ETF",
+        ReportType.FULL,
+        "q-subcent-00123",
+        trend_result=TrendAnalysisResult(code="00123.HK", signal_score=72),
+    )
+
+    warnings = validate_sniper_price_sanity(res, {"today": {"close": 0.121}})
+    warning_codes = [w.get("code") for w in warnings if isinstance(w, dict)]
+    assert "stop_loss_above_ideal_buy" not in warning_codes
+    assert "take_profit_below_ideal_buy" not in warning_codes
+
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'subcent_precision.db'}")
+    try:
+        saved_id = db.save_analysis_history(res, "q-subcent-00123", "full", None)
+        assert saved_id > 0
+        record = db.get_analysis_history_by_id(saved_id)
+        assert record is not None
+        assert record.ideal_buy == pytest.approx(0.120)
+        assert record.secondary_buy == pytest.approx(0.119)
+        assert record.stop_loss == pytest.approx(0.118)
+        assert record.take_profit == pytest.approx(0.124)
+    finally:
+        DatabaseManager.reset_instance()
