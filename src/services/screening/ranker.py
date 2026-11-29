@@ -261,6 +261,7 @@ def rank_candidates_with_metadata(
                     config_path=config_path,
                     timeout_sec=timeout_sec,
                     max_tokens=max_tokens,
+                    _primary_model=llm_model,
                 )
             except Exception as exc:
                 if isinstance(exc, NativeConfigError):
@@ -652,6 +653,7 @@ def _call_llm(
     config_path: str = "",
     timeout_sec: float = 60.0,
     max_tokens: int | None = 2048,
+    _primary_model: str | None = None,
 ) -> str:
     """Call LLM via native transport with fallback models and channel configs."""
     del silent
@@ -677,6 +679,7 @@ def _call_llm(
         if router_result is not None:
             return router_result
 
+    effective_primary_model = _primary_model or model
     for candidate_model in model_chain:
         cand_api_key, cand_base_url, cand_key_provider, cand_key_origin = _resolve_candidate_credentials(
             candidate_model,
@@ -691,6 +694,7 @@ def _call_llm(
             channels=channels or [],
             outer_key_provider=cand_key_provider,
             outer_key_origin=cand_key_origin,
+            primary_model=effective_primary_model,
         ):
             kwargs["messages"] = messages
             kwargs["timeout"] = timeout_sec
@@ -1270,6 +1274,7 @@ def _build_litellm_attempts(
     channels: list[dict[str, object]],
     outer_key_provider: str | None = None,
     outer_key_origin: tuple[str, str, int] | None = None,
+    primary_model: str | None = None,
 ) -> list[dict[str, object]]:
     from src.llm.native_resolve import url_origin
     from src.services.screening.config import _resolve_screening_model_target
@@ -1291,6 +1296,19 @@ def _build_litellm_attempts(
         outer_key_origin
         if outer_key_origin is not None
         else resolved_outer_origin
+    )
+    is_fallback_model = bool(primary_model and model != primary_model)
+    primary_channel_origins = (
+        {
+            orig
+            for ch in channels
+            if _channel_matches_model(ch, primary_model or "")
+            and str(ch.get("base_url", "") or "").strip()
+            for orig in (url_origin(str(ch.get("base_url", "") or "").strip()),)
+            if orig is not None
+        }
+        if is_fallback_model
+        else set()
     )
     for channel in channels:
         if not _channel_matches_model(channel, model):
@@ -1365,11 +1383,17 @@ def _build_litellm_attempts(
             )
             # Preserve direct OpenAI-channel fallback key inheritance when caller explicitly
             # passed an unbound OpenAI outer key (while still stripping channel extra_headers),
-            # but NEVER forward a non-OpenAI provider key (e.g. DEEPSEEK_API_KEYS) cross-origin.
+            # restricted for fallback models to channels sharing an origin with the primary model;
+            # NEVER forward a non-OpenAI provider key (e.g. DEEPSEEK_API_KEYS) cross-origin.
             allow_openai_outer_fallback = (
                 outer_provider == "openai"
                 and effective_channel_protocol == "openai"
                 and not outer_base_url
+                and (
+                    not is_fallback_model
+                    or not channel_base_url
+                    or (channel_origin is not None and channel_origin in primary_channel_origins)
+                )
             )
             if same_origin or allow_openai_outer_fallback:
                 inherited_outer_key = True

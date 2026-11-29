@@ -1563,9 +1563,40 @@ def test_round4_relay_channel_key_isolation_opaque_relay_model_vertex_oserror_an
         ],
         outer_key_provider=no_base_prov,
         outer_key_origin=no_base_orig,
+        primary_model="openai/gpt-4o",
     )
     assert len(relay_attempts) == 1
     assert relay_attempts[0]["api_key"] == "sk-openai-relay-key"
+
+    # Two distinct OpenAI relays (Relay A for primary, Relay B for fallback, no outer base URL):
+    # Relay B MUST NOT inherit the primary key that only authenticated Relay A.
+    two_relay_attempts = _build_litellm_attempts(
+        "openai/gpt-4o-mini",
+        api_key=no_base_key,
+        base_url=no_base_url,
+        channels=[
+            {
+                "name": "relay_a",
+                "protocol": "openai",
+                "base_url": "https://relay-a.example.com/v1",
+                "api_keys": [],
+                "models": ["openai/gpt-4o"],
+            },
+            {
+                "name": "relay_b",
+                "protocol": "openai",
+                "base_url": "https://relay-b.example.com/v1",
+                "api_keys": [],
+                "models": ["openai/gpt-4o-mini"],
+            },
+        ],
+        outer_key_provider=no_base_prov,
+        outer_key_origin=no_base_orig,
+        primary_model="openai/gpt-4o",
+    )
+    assert len(two_relay_attempts) == 1
+    assert two_relay_attempts[0]["api_base"] == "https://relay-b.example.com/v1"
+    assert "api_key" not in two_relay_attempts[0]
 
     # Mixed-origin channels for Anthropic fallback: Anthropic-origin channel gets ANTHROPIC_API_KEYS,
     # while an OpenAI relay channel for the same model NEVER receives ANTHROPIC_API_KEYS.
