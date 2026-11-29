@@ -50,9 +50,9 @@ class IbkrSyncTest(unittest.TestCase):
     def _service(self) -> MagicMock:
         service = MagicMock()
         service.list_accounts.return_value = [{"id": 1, "broker": "IBKR"}]
-        service.has_trade_uid.return_value = False
-        service.find_same_day_trade_conflicts.return_value = []
-        service.record_trade.return_value = {"id": 1}
+        service.has_trade_uid_in_session.return_value = False
+        service.find_same_day_trade_conflicts_in_session.return_value = []
+        service.record_trade_in_session.return_value = {"id": 1}
         service.record_cash_ledger.return_value = {"id": 1}
         return service
 
@@ -67,14 +67,14 @@ class IbkrSyncTest(unittest.TestCase):
         ):
             summary = sync.sync_ibkr_portfolio()
 
-        sides = [c.kwargs["side"] for c in service.record_trade.call_args_list]
+        sides = [c.kwargs["side"] for c in service.record_trade_in_session.call_args_list]
         self.assertEqual(sides, ["buy", "sell"])
         self.assertEqual(summary["trades_inserted"], 2)
         self.assertEqual(summary["trades_duplicate"], 0)
 
     def test_duplicate_trades_and_cash_are_counted_not_errors(self) -> None:
         service = self._service()
-        service.record_trade.side_effect = PortfolioConflictError("dup")
+        service.record_trade_in_session.side_effect = PortfolioConflictError("dup")
 
         body = (
             '<FlexQueryResponse queryName="t" type="AF"><FlexStatements count="1">'
@@ -100,7 +100,7 @@ class IbkrSyncTest(unittest.TestCase):
 
     def test_oversell_is_reported_as_error_and_sync_continues(self) -> None:
         service = self._service()
-        service.record_trade.side_effect = PortfolioOversellError(
+        service.record_trade_in_session.side_effect = PortfolioOversellError(
             symbol="AAPL", trade_date=date(2026, 1, 2), requested_quantity=5, available_quantity=0
         )
         with patch.object(sync, "PortfolioService", return_value=service), patch.object(
@@ -114,7 +114,7 @@ class IbkrSyncTest(unittest.TestCase):
     def test_symbol_is_blocked_after_oversell_to_avoid_phantom_long(self) -> None:
         # Short open fails as oversell, then the buy-to-cover must NOT be imported.
         service = self._service()
-        service.record_trade.side_effect = PortfolioOversellError(
+        service.record_trade_in_session.side_effect = PortfolioOversellError(
             symbol="AAPL", trade_date=date(2026, 1, 2), requested_quantity=10, available_quantity=0
         )
         statement = _statement(
@@ -127,7 +127,7 @@ class IbkrSyncTest(unittest.TestCase):
             summary = sync.sync_ibkr_portfolio()
 
         # Only the first (failing) attempt reached record_trade; the cover was skipped.
-        self.assertEqual(service.record_trade.call_count, 1)
+        self.assertEqual(service.record_trade_in_session.call_count, 1)
         self.assertEqual(summary["trades_inserted"], 0)
         self.assertEqual(summary["trades_skipped_unbalanced"], 1)
 
@@ -138,7 +138,7 @@ class IbkrSyncTest(unittest.TestCase):
         ):
             summary = sync.sync_ibkr_portfolio(dry_run=True)
 
-        service.record_trade.assert_not_called()
+        service.record_trade_in_session.assert_not_called()
         service.record_cash_ledger.assert_not_called()
         self.assertEqual(summary["dry_run"], True)
         self.assertEqual(summary["trades_inserted"], 1)
@@ -183,7 +183,7 @@ class IbkrSyncTest(unittest.TestCase):
         ):
             summary = sync.sync_ibkr_portfolio()
 
-        service.record_trade.assert_not_called()
+        service.record_trade_in_session.assert_not_called()
         self.assertEqual(summary["trades_inserted"], 0)
         self.assertEqual(summary["trades_skipped_unbalanced"], 1)
 
@@ -229,9 +229,9 @@ class IbkrSyncShortSymmetryTest(unittest.TestCase):
     def _service(self):
         service = MagicMock()
         service.list_accounts.return_value = [{"id": 1, "broker": "IBKR"}]
-        service.has_trade_uid.return_value = False
-        service.find_same_day_trade_conflicts.return_value = []
-        service.record_trade.return_value = {"id": 1}
+        service.has_trade_uid_in_session.return_value = False
+        service.find_same_day_trade_conflicts_in_session.return_value = []
+        service.record_trade_in_session.return_value = {"id": 1}
         service.record_cash_ledger.return_value = {"id": 1}
         return service
 
@@ -243,7 +243,7 @@ class IbkrSyncShortSymmetryTest(unittest.TestCase):
         ):
             summary = sync.sync_ibkr_portfolio()
 
-        service.record_trade.assert_not_called()
+        service.record_trade_in_session.assert_not_called()
         self.assertEqual(summary["trades_skipped_unbalanced"], 1)
 
     def test_long_sale_marked_close_is_still_imported(self) -> None:
@@ -254,7 +254,7 @@ class IbkrSyncShortSymmetryTest(unittest.TestCase):
         ):
             summary = sync.sync_ibkr_portfolio()
 
-        self.assertEqual(service.record_trade.call_count, 1)
+        self.assertEqual(service.record_trade_in_session.call_count, 1)
         self.assertEqual(summary["trades_inserted"], 1)
 
 
@@ -275,9 +275,9 @@ class IbkrSyncShortOpenThenLongTest(unittest.TestCase):
     def test_cover_then_open_long_imports_the_long(self) -> None:
         service = MagicMock()
         service.list_accounts.return_value = [{"id": 1, "broker": "IBKR"}]
-        service.has_trade_uid.return_value = False
-        service.find_same_day_trade_conflicts.return_value = []
-        service.record_trade.return_value = {"id": 1}
+        service.has_trade_uid_in_session.return_value = False
+        service.find_same_day_trade_conflicts_in_session.return_value = []
+        service.record_trade_in_session.return_value = {"id": 1}
         service.record_cash_ledger.return_value = {"id": 1}
         statement = _statement(
             _trade("AAPL", "BUY", "100", trade_date="20260102", open_close="C"),
@@ -288,7 +288,7 @@ class IbkrSyncShortOpenThenLongTest(unittest.TestCase):
         ):
             summary = sync.sync_ibkr_portfolio()
 
-        self.assertEqual(service.record_trade.call_count, 1)
+        self.assertEqual(service.record_trade_in_session.call_count, 1)
         self.assertEqual(summary["trades_inserted"], 1)
         self.assertEqual(summary["trades_skipped_unbalanced"], 1)
 
@@ -310,9 +310,9 @@ class IbkrSameDayOrderingTest(unittest.TestCase):
     def _service(self):
         service = MagicMock()
         service.list_accounts.return_value = [{"id": 1, "broker": "IBKR"}]
-        service.has_trade_uid.return_value = False
-        service.find_same_day_trade_conflicts.return_value = []
-        service.record_trade.return_value = {"id": 1}
+        service.has_trade_uid_in_session.return_value = False
+        service.find_same_day_trade_conflicts_in_session.return_value = []
+        service.record_trade_in_session.return_value = {"id": 1}
         service.record_cash_ledger.return_value = {"id": 1}
         return service
 
@@ -333,7 +333,7 @@ class IbkrSameDayOrderingTest(unittest.TestCase):
             _trade("AAPL", "SELL", "100", trade_time="153000"),
         )
 
-        sides = [c.kwargs["side"] for c in service.record_trade.call_args_list]
+        sides = [c.kwargs["side"] for c in service.record_trade_in_session.call_args_list]
         self.assertEqual(sides, ["buy", "sell"])
         self.assertEqual(summary["errors"], [])
         self.assertEqual(summary["trades_skipped_unbalanced"], 0)
@@ -348,7 +348,7 @@ class IbkrSameDayOrderingTest(unittest.TestCase):
         )
 
         self.assertEqual(
-            [c.kwargs["side"] for c in service.record_trade.call_args_list], ["buy", "sell"]
+            [c.kwargs["side"] for c in service.record_trade_in_session.call_args_list], ["buy", "sell"]
         )
 
     def test_trade_id_breaks_ties_at_the_same_second(self) -> None:
@@ -360,7 +360,7 @@ class IbkrSameDayOrderingTest(unittest.TestCase):
         )
 
         self.assertEqual(
-            [c.kwargs["side"] for c in service.record_trade.call_args_list], ["buy", "sell"]
+            [c.kwargs["side"] for c in service.record_trade_in_session.call_args_list], ["buy", "sell"]
         )
 
     def test_sort_key_uses_date_then_time_then_id(self) -> None:
@@ -503,3 +503,138 @@ class IbkrSameDayLedgerConflictTest(unittest.TestCase):
 
         service_cls.assert_not_called()
         self.assertEqual(summary["trades_inserted"], 1)
+
+
+class IbkrAtomicBatchLockTest(unittest.TestCase):
+    """The same-day check and the whole batch share one write transaction.
+
+    This is what makes the guard immune to a concurrent writer: while the batch
+    transaction is open, an independent write cannot commit, so nothing can be
+    inserted between the check and the inserts.
+    """
+
+    def setUp(self) -> None:
+        self.env = patch.dict(
+            "os.environ",
+            {"IBKR_FLEX_TOKEN": "tok", "IBKR_FLEX_STATEMENT_QUERY_ID": "1712897"},
+            clear=False,
+        )
+        self.env.start()
+
+        import tempfile
+        from pathlib import Path
+
+        from src.config import Config
+        from src.storage import DatabaseManager
+
+        self.temp_dir = tempfile.TemporaryDirectory()
+        env_path = Path(self.temp_dir.name) / ".env"
+        db_path = Path(self.temp_dir.name) / "ibkr_lock.db"
+        env_path.write_text(
+            "\n".join(
+                [
+                    "STOCK_LIST=AAPL",
+                    "GEMINI_API_KEY=test",
+                    "ADMIN_AUTH_ENABLED=false",
+                    "SQLITE_BUSY_TIMEOUT_MS=200",
+                    f"DATABASE_PATH={db_path}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.environ["ENV_FILE"] = str(env_path)
+        os.environ["DATABASE_PATH"] = str(db_path)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+
+    def tearDown(self) -> None:
+        from src.config import Config
+        from src.storage import DatabaseManager
+
+        self.env.stop()
+        os.environ.pop("ENV_FILE", None)
+        os.environ.pop("DATABASE_PATH", None)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+        self.temp_dir.cleanup()
+
+    def test_open_batch_transaction_blocks_a_concurrent_writer(self) -> None:
+        from src.repositories.portfolio_repo import PortfolioBusyError
+        from src.services.portfolio_service import PortfolioService
+
+        service = PortfolioService()
+        account = service.create_account(name="IBKR", broker="IBKR", market="us", base_currency="USD")
+        account_id = account["id"]
+
+        with service.portfolio_write_session():
+            # The batch transaction holds the SQLite write lock, so an independent
+            # writer (the Portfolio API path uses record_trade on its own session)
+            # cannot commit until the batch finishes.
+            with self.assertRaises(PortfolioBusyError):
+                service.record_trade(
+                    account_id=account_id, symbol="MSFT", trade_date=date(2026, 1, 3),
+                    side="buy", quantity=5, price=100.0, trade_uid="api-row",
+                )
+
+        # Once the batch transaction closes, the same write goes through.
+        service.record_trade(
+            account_id=account_id, symbol="MSFT", trade_date=date(2026, 1, 3),
+            side="buy", quantity=5, price=100.0, trade_uid="api-row",
+        )
+        rows = service.repo.list_trades(account_id, date(2026, 1, 3))
+        self.assertEqual(len(rows), 1)
+
+    def test_concurrent_writer_cannot_interleave_between_check_and_batch(self) -> None:
+        import threading
+
+        from src.brokers.ibkr import sync as sync_mod
+        from src.repositories.portfolio_repo import PortfolioBusyError
+        from src.services.portfolio_service import PortfolioService
+
+        service = PortfolioService()
+        account = service.create_account(name="IBKR", broker="IBKR", market="us", base_currency="USD")
+        account_id = account["id"]
+
+        # Pause the batch between its same-day check and its writes, then let a
+        # second thread try to insert a manual same-day AAPL row through the API
+        # path. Because the batch holds the write lock, that row cannot commit.
+        ready = threading.Event()
+        attempted = threading.Event()
+        outcome: dict[str, bool] = {}
+        real_check = service.find_same_day_trade_conflicts_in_session
+
+        def hook(*, session, account_id, wanted):
+            result = real_check(session=session, account_id=account_id, wanted=wanted)
+            ready.set()
+            attempted.wait(timeout=5)
+            return result
+
+        def concurrent_writer() -> None:
+            ready.wait(timeout=5)
+            try:
+                service.record_trade(
+                    account_id=account_id, symbol="AAPL", trade_date=date(2026, 1, 2),
+                    side="buy", quantity=1, price=1.0, trade_uid="api-row",
+                )
+                outcome["committed"] = True
+            except PortfolioBusyError:
+                outcome["busy"] = True
+            finally:
+                attempted.set()
+
+        statement = _statement(_trade("AAPL", "BUY", "900", trade_time="093000"))
+        writer = threading.Thread(target=concurrent_writer)
+        with patch.object(sync_mod, "PortfolioService", return_value=service), patch.object(
+            sync_mod, "download_flex_statement", side_effect=[statement, _statement()]
+        ), patch.object(service, "find_same_day_trade_conflicts_in_session", side_effect=hook):
+            writer.start()
+            summary = sync_mod.sync_ibkr_portfolio()
+            writer.join(timeout=10)
+
+        self.assertFalse(writer.is_alive(), "concurrent writer did not finish")
+        self.assertTrue(outcome.get("busy"), "concurrent write was not blocked")
+        self.assertIsNone(outcome.get("committed"), "concurrent write must not commit")
+        self.assertEqual(summary["trades_inserted"], 1)
+        rows = service.repo.list_trades(account_id, date(2026, 1, 2))
+        self.assertEqual([row.trade_uid for row in rows], ["900"])

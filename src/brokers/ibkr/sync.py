@@ -125,6 +125,17 @@ def _download_and_parse(
     return merged
 
 
+def _is_unrepresentable_short(record: TradeRecord) -> bool:
+    """True for executions the long-only ledger cannot represent.
+
+    A BUY marked "C" closes a short and a SELL marked "O" opens one; booking
+    either would create a phantom long or silently change a residual long.
+    """
+    return (record.open_close == "C" and record.side == "buy") or (
+        record.open_close == "O" and record.side == "sell"
+    )
+
+
 def _trade_sort_key(record: TradeRecord) -> Tuple[date, time, int]:
     """Order trades by execution time, with the trade id only as a tie-break.
 
@@ -183,76 +194,75 @@ def sync_ibkr_portfolio(
         "errors": [],
     }
 
-    if not dry_run:
-        # The ledger replays by (trade_date, id), so rows already stored for a
-        # symbol on a date we are about to import cannot be interleaved in
-        # execution-time order: their ids decide. Refuse rather than guess, except
-        # for rows this sync would only duplicate.
-        pending = [
-            record
-            for record in trades
-            if not service.has_trade_uid(
-                account_id=resolved_account_id, trade_uid=record.trade_uid
-            )
-        ]
-        conflicts = service.find_same_day_trade_conflicts(
-            account_id=resolved_account_id,
-            wanted=[(record.symbol, record.trade_date) for record in pending],
-        )
-        if conflicts:
-            listed = ", ".join(f"{symbol}@{day.isoformat()}" for symbol, day in conflicts[:5])
-            more = f" (+{len(conflicts) - 5} more)" if len(conflicts) > 5 else ""
-            raise IbkrPortfolioError(
-                "IBKR 同步拒绝写入：账本已存在同日成交，无法保证同日成交顺序（"
-                f"{listed}{more}）。请先清理这些同日的本地成交记录，或分批导入"
-            )
-
     blocked_symbols: Set[str] = set()
 
-    for record in trades:
-        # A BUY marked "C" closes a short and a SELL marked "O" opens one. The
-        # ledger is long-only, so neither is representable: booking them would
-        # create a phantom long or silently reduce/close a residual long that was
-        # acquired before --since. Only the individual execution is skipped — a
-        # later correctly-flagged open (BUY/O) for the same symbol is real and
-        # must still be imported.
-        if (record.open_close == "C" and record.side == "buy") or (
-            record.open_close == "O" and record.side == "sell"
-        ):
-            summary["trades_skipped_unbalanced"] += 1
-            continue
-        if record.symbol in blocked_symbols:
-            # After an oversell (or an unrepresentable short cover), stop importing
-            # the symbol's later executions in this run.
-            summary["trades_skipped_unbalanced"] += 1
-            continue
-        if dry_run:
+    if dry_run:
+        for record in trades:
+            if _is_unrepresentable_short(record):
+                summary["trades_skipped_unbalanced"] += 1
+                continue
             summary["trades_inserted"] += 1
-            continue
-        try:
-            service.record_trade(
+    else:
+        # The conflict check and every insert share one write transaction, so a
+        # concurrent writer (Portfolio API / CSV / Futu) cannot commit a same-day
+        # row between the check and this batch: SQLite serializes writers at
+        # BEGIN IMMEDIATE.
+        with service.portfolio_write_session() as session:
+            pending = [
+                record
+                for record in trades
+                if not service.has_trade_uid_in_session(
+                    session=session,
+                    account_id=resolved_account_id,
+                    trade_uid=record.trade_uid,
+                )
+            ]
+            conflicts = service.find_same_day_trade_conflicts_in_session(
+                session=session,
                 account_id=resolved_account_id,
-                symbol=record.symbol,
-                trade_date=record.trade_date,
-                side=record.side,
-                quantity=record.quantity,
-                price=record.price,
-                fee=record.fee,
-                tax=record.tax,
-                market=record.market,
-                currency=record.currency,
-                trade_uid=record.trade_uid,
-                note=NOTE_MARKER,
+                wanted=[(record.symbol, record.trade_date) for record in pending],
             )
-            summary["trades_inserted"] += 1
-        except PortfolioConflictError:
-            summary["trades_duplicate"] += 1
-        except PortfolioOversellError as exc:
-            blocked_symbols.add(record.symbol)
-            summary["errors"].append(f"oversell {record.symbol}@{record.trade_date}: {exc}")
-        except Exception as exc:  # defensive: one bad row must not abort the sync
-            logger.exception("IBKR trade import failed for %s", record.symbol)
-            summary["errors"].append(f"trade {record.symbol}: {exc}")
+            if conflicts:
+                listed = ", ".join(f"{symbol}@{day.isoformat()}" for symbol, day in conflicts[:5])
+                more = f" (+{len(conflicts) - 5} more)" if len(conflicts) > 5 else ""
+                raise IbkrPortfolioError(
+                    "IBKR 同步拒绝写入：账本已存在同日成交，无法保证同日成交顺序（"
+                    f"{listed}{more}）。请先清理这些同日的本地成交记录，或分批导入"
+                )
+            for record in trades:
+                if _is_unrepresentable_short(record):
+                    summary["trades_skipped_unbalanced"] += 1
+                    continue
+                if record.symbol in blocked_symbols:
+                    # After an oversell (or an unrepresentable short cover), stop
+                    # importing the symbol's later executions in this run.
+                    summary["trades_skipped_unbalanced"] += 1
+                    continue
+                try:
+                    service.record_trade_in_session(
+                        session=session,
+                        account_id=resolved_account_id,
+                        symbol=record.symbol,
+                        trade_date=record.trade_date,
+                        side=record.side,
+                        quantity=record.quantity,
+                        price=record.price,
+                        fee=record.fee,
+                        tax=record.tax,
+                        market=record.market,
+                        currency=record.currency,
+                        trade_uid=record.trade_uid,
+                        note=NOTE_MARKER,
+                    )
+                    summary["trades_inserted"] += 1
+                except PortfolioConflictError:
+                    summary["trades_duplicate"] += 1
+                except PortfolioOversellError as exc:
+                    blocked_symbols.add(record.symbol)
+                    summary["errors"].append(f"oversell {record.symbol}@{record.trade_date}: {exc}")
+                except Exception as exc:  # defensive: one bad row must not abort the sync
+                    logger.exception("IBKR trade import failed for %s", record.symbol)
+                    summary["errors"].append(f"trade {record.symbol}: {exc}")
 
     for record in parsed.cash_events:
         if dry_run:
