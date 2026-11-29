@@ -1497,3 +1497,104 @@ def test_round3_p2_github_api_key_vertex_project_validate_and_router_post_redact
         model_list=[{"model_name": token_detail, "litellm_params": {"model": token_detail}}]
     )
     assert len(str(r_redacted.alias_errors[token_detail])) <= 240
+
+
+def test_round4_relay_channel_key_isolation_opaque_relay_model_vertex_oserror_and_github_key_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 4: Relay channel never inherits outer provider key across origins, Qwen/Qwen3 keeps OPENAI_BASE_URL, long token OSError sanitized, GITHUB_API_KEY beats GITHUB_TOKEN."""
+    from src.llm import vertex_auth
+    from src.services.screening.config import Config as ScreeningConfig
+    from src.services.screening.ranker import _build_litellm_attempts
+
+    # 1. P0: Bare deepseek-chat with DEEPSEEK_API_KEYS never inherits that key onto a keyless OpenAI relay channel.
+    with patch.dict(os.environ, {"DEEPSEEK_API_KEYS": "sk-deepseek-official-secret"}, clear=True):
+        attempts = _build_litellm_attempts(
+            "deepseek-chat",
+            api_key="sk-deepseek-official-secret",
+            base_url="",
+            channels=[
+                {
+                    "name": "relay",
+                    "protocol": "openai",
+                    "base_url": "https://relay.example.com/v1",
+                    "api_keys": [],
+                    "models": ["openai/deepseek-chat"],
+                }
+            ],
+        )
+    assert len(attempts) == 1
+    assert attempts[0]["api_base"] == "https://relay.example.com/v1"
+    assert "api_key" not in attempts[0]
+
+    # 1b. Same-origin relay fallback channel preserves the primary key cleanly.
+    from src.services.screening.ranker import _resolve_candidate_credentials
+
+    same_key, same_base = _resolve_candidate_credentials(
+        "openai/gpt-4o-mini",
+        primary_model="openai/gpt-4o",
+        primary_api_key="sk-same-relay-key",
+        primary_base_url="https://relay.example.com/v1",
+        channels=[
+            {
+                "name": "relay",
+                "protocol": "openai",
+                "base_url": "https://relay.example.com/v1",
+                "api_keys": [],
+                "models": ["openai/gpt-4o-mini"],
+            }
+        ],
+    )
+    assert same_key == "sk-same-relay-key"
+    assert same_base == "https://relay.example.com/v1"
+
+    # 2. P1-1: Opaque relay model ID (Qwen/Qwen3) preserves OPENAI_BASE_URL & OPENAI_API_KEY in screening.
+    with patch.dict(
+        os.environ,
+        {
+            "LITELLM_MODEL": "Qwen/Qwen3",
+            "OPENAI_BASE_URL": "https://relay.example.com/v1",
+            "OPENAI_API_KEY": "sk-relay-qwen-key",
+        },
+        clear=True,
+    ):
+        cfg_qwen = ScreeningConfig.from_env()
+        assert cfg_qwen.llm_base_url == "https://relay.example.com/v1"
+        assert cfg_qwen.llm_api_key == "sk-relay-qwen-key"
+        assert cfg_qwen.has_llm_config() is True
+
+    # 3. P1-2: Very long token-like string triggering OSError in Path.is_file() is sanitized cleanly.
+    google_pkg = ModuleType("google")
+    auth_mod = ModuleType("google.auth")
+    oauth2_pkg = ModuleType("google.oauth2")
+    sa_mod = ModuleType("google.oauth2.service_account")
+    google_pkg.auth = auth_mod  # type: ignore[attr-defined]
+    google_pkg.oauth2 = oauth2_pkg  # type: ignore[attr-defined]
+    oauth2_pkg.service_account = sa_mod  # type: ignore[attr-defined]
+    for name, mod in (
+        ("google", google_pkg),
+        ("google.auth", auth_mod),
+        ("google.oauth2", oauth2_pkg),
+        ("google.oauth2.service_account", sa_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+    long_secret = "ya29." + ("A" * 400)
+    with patch("src.llm.vertex_auth.Path.is_file", side_effect=OSError(36, "File name too long", long_secret)):
+        with pytest.raises(NativeConfigError) as exc_info:
+            vertex_auth._load_credentials(long_secret)
+    assert long_secret not in str(exc_info.value)
+    assert exc_info.value.error_code == "invalid_vertex_credentials"
+
+    # 4. P1-3: Explicit GITHUB_API_KEY takes precedence over ambient GITHUB_TOKEN.
+    with patch.dict(
+        os.environ,
+        {
+            "GITHUB_API_BASE": "https://models.github.ai/inference",
+            "GITHUB_TOKEN": "ghs_ambient_actions_token",
+            "GITHUB_API_KEY": "ghp_dedicated_models_key",
+        },
+        clear=True,
+    ):
+        spec_gh = resolve_deployment("github/openai/gpt-4o")
+        assert isinstance(spec_gh, DeploymentSpec)
+        assert spec_gh.api_key == "ghp_dedicated_models_key"

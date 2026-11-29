@@ -407,7 +407,7 @@ PROVIDER_ENV_KEYS: Dict[str, Tuple[str, ...]] = {
     "featherless_ai": ("FEATHERLESS_AI_API_KEY",),
     "friendliai": ("FRIENDLI_TOKEN", "FRIENDLIAI_API_KEY"),
     "chutes": ("CHUTES_API_KEY",),
-    "github": ("GITHUB_TOKEN", "GITHUB_API_KEY"),
+    "github": ("GITHUB_API_KEY", "GITHUB_TOKEN"),
     "ollama": (),
     "ollama_chat": (),
 }

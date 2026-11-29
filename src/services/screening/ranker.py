@@ -137,28 +137,47 @@ def _resolve_candidate_credentials(
     primary_model: str,
     primary_api_key: str,
     primary_base_url: str,
+    channels: list[dict[str, object]] | None = None,
 ) -> tuple[str, str]:
     """Resolve ``(api_key, base_url)`` for one ranking candidate strictly by resolved provider and origin.
 
     Never forwards the primary model's credentials or base URL to a fallback candidate
     targeting a different provider or origin (including bare ``deepseek-*`` / ``claude-*`` /
-    ``gemini-*`` fallbacks or explicit ``huggingface/*`` fallbacks under ``LLM_API_KEY``).
+    ``gemini-*`` fallbacks or explicit ``huggingface/*`` fallbacks under ``LLM_API_KEY``),
+    and binds credentials after channel selection when a matching channel owns its own base URL.
     """
     if candidate_model == primary_model:
         return primary_api_key, primary_base_url
 
+    from src.llm.native_resolve import url_origin
     from src.services.screening.config import (
         _resolve_llm_api_key,
         _resolve_llm_base_url,
         _resolve_screening_model_target,
+        _resolve_screening_provider,
     )
 
     primary_provider, primary_origin = _resolve_screening_model_target(
         primary_model,
         base_url=primary_base_url,
     )
-    cand_provider_raw, cand_origin_raw = _resolve_screening_model_target(candidate_model)
-    if primary_provider and cand_provider_raw == primary_provider:
+    # Bind credentials after channel selection: when every matching channel for this
+    # fallback model defines its own base_url, preserve the primary key ONLY if a
+    # matching channel targets the exact same relay origin; otherwise never resolve
+    # unrelated ambient provider env keys (such as DEEPSEEK_API_KEYS) onto it.
+    if channels:
+        matched_channels = [ch for ch in channels if _channel_matches_model(ch, candidate_model)]
+        if matched_channels and all(str(ch.get("base_url", "") or "").strip() for ch in matched_channels):
+            if primary_origin is not None and any(
+                url_origin(str(ch.get("base_url", "") or "").strip()) == primary_origin
+                for ch in matched_channels
+            ):
+                return primary_api_key, primary_base_url
+            return "", ""
+
+    cand_provider = _resolve_screening_provider(candidate_model)
+    _cand_prov_raw, cand_origin_raw = _resolve_screening_model_target(candidate_model)
+    if primary_provider and cand_provider == primary_provider:
         if primary_base_url:
             if primary_origin is not None:
                 cand_prov_with_base, cand_orig_with_base = _resolve_screening_model_target(
@@ -231,6 +250,7 @@ def rank_candidates_with_metadata(
             primary_model=llm_model,
             primary_api_key=llm_api_key,
             primary_base_url=llm_base_url,
+            channels=channels,
         )
         model_errors: list[str] = []
         for attempt in range(max_retries + 1):
@@ -676,6 +696,7 @@ def _call_llm(
             primary_model=model,
             primary_api_key=api_key,
             primary_base_url=base_url,
+            channels=channels,
         )
         for kwargs in _build_litellm_attempts(
             candidate_model,
@@ -1260,28 +1281,21 @@ def _build_litellm_attempts(
     base_url: str,
     channels: list[dict[str, object]],
 ) -> list[dict[str, object]]:
+    from src.llm.native_resolve import url_origin
+    from src.services.screening.config import _resolve_screening_model_target
+
     attempts = []
     matched_channel = False
     outer_base_url = str(base_url or "").strip()
     outer_api_key = str(api_key or "").strip()
+    outer_provider, outer_origin = _resolve_screening_model_target(
+        model,
+        base_url=outer_base_url,
+    )
     for channel in channels:
         if not _channel_matches_model(channel, model):
             continue
         matched_channel = True
-        raw_channel_keys = channel.get("api_keys", [])
-        raw_key_list = raw_channel_keys if isinstance(raw_channel_keys, list) else []
-        channel_keys = [str(k or "").strip() for k in raw_key_list if str(k or "").strip()]
-        explicit_keyless_channel = bool(raw_key_list) and not channel_keys
-        if explicit_keyless_channel:
-            # Config represents supported keyless local channels (e.g. Ollama /
-            # localhost) with ``api_keys=[""]``; preserve keyless mode instead
-            # of leaking an unrelated outer API key onto the local endpoint.
-            inherited_outer_key = False
-            api_keys = [""]
-        else:
-            inherited_outer_key = (not channel_keys) and bool(outer_api_key)
-            api_keys = channel_keys if channel_keys else ([outer_api_key] if outer_api_key else [""])
-
         channel_base_url = str(channel.get("base_url", "") or "").strip()
         inherited_outer_base = (not channel_base_url) and bool(outer_base_url)
         effective_base_url = channel_base_url or outer_base_url
@@ -1299,6 +1313,74 @@ def _build_litellm_attempts(
             or wire_model.startswith("openai/")
             else ""
         )
+        raw_channel_protocol = str(channel.get("protocol", "") or "").strip().lower()
+        explicit_model_provider = (
+            get_explicit_llm_channel_model_provider(str(wire_model))
+            or get_explicit_llm_channel_model_provider(str(model))
+        )
+        effective_channel_protocol = (
+            explicit_model_provider
+            if explicit_model_provider and explicit_model_provider != raw_channel_protocol
+            else raw_channel_protocol
+        )
+
+        raw_channel_keys = channel.get("api_keys", [])
+        raw_key_list = raw_channel_keys if isinstance(raw_channel_keys, list) else []
+        channel_keys = [str(k or "").strip() for k in raw_key_list if str(k or "").strip()]
+        explicit_keyless_channel = bool(raw_key_list) and not channel_keys
+        if explicit_keyless_channel:
+            # Config represents supported keyless local channels (e.g. Ollama /
+            # localhost) with ``api_keys=[""]``; preserve keyless mode instead
+            # of leaking an unrelated outer API key onto the local endpoint.
+            inherited_outer_key = False
+            api_keys = [""]
+        elif channel_keys:
+            inherited_outer_key = False
+            api_keys = channel_keys
+        elif outer_api_key:
+            # Never inherit an outer provider credential (e.g. DEEPSEEK_API_KEYS bound to
+            # api.deepseek.com) onto a channel whose resolved origin differs (e.g. a relay).
+            channel_res = resolve_deployment(
+                wire_model,
+                alias=wire_model,
+                api_base=(effective_base_url or None),
+                params=(
+                    {"dsa_channel_protocol": effective_channel_protocol}
+                    if effective_channel_protocol
+                    else None
+                ),
+            )
+            channel_origin = (
+                url_origin(channel_res.api_base)
+                if isinstance(channel_res, DeploymentSpec)
+                else (url_origin(effective_base_url) if effective_base_url else None)
+            )
+            same_origin = (
+                (not channel_base_url and channel_origin == outer_origin)
+                or (
+                    channel_origin is not None
+                    and outer_origin is not None
+                    and channel_origin == outer_origin
+                )
+            )
+            # Preserve direct OpenAI-channel fallback key inheritance when caller explicitly
+            # passed an unbound OpenAI outer key (while still stripping channel extra_headers),
+            # but NEVER forward a non-OpenAI provider key (e.g. DEEPSEEK_API_KEYS) cross-origin.
+            allow_openai_outer_fallback = (
+                outer_provider == "openai"
+                and effective_channel_protocol == "openai"
+                and not outer_base_url
+            )
+            if same_origin or allow_openai_outer_fallback:
+                inherited_outer_key = True
+                api_keys = [outer_api_key]
+            else:
+                inherited_outer_key = False
+                api_keys = [""]
+        else:
+            inherited_outer_key = False
+            api_keys = [""]
+
         raw_headers = channel.get("extra_headers")
         # Never bind a channel's private extra_headers onto an inherited outer
         # base_url or outer api_key that this channel does not own.
@@ -1309,16 +1391,6 @@ def _build_litellm_attempts(
             and not inherited_outer_base
             and not inherited_outer_key
             else None
-        )
-        raw_channel_protocol = str(channel.get("protocol", "") or "").strip().lower()
-        explicit_model_provider = (
-            get_explicit_llm_channel_model_provider(str(wire_model))
-            or get_explicit_llm_channel_model_provider(str(model))
-        )
-        effective_channel_protocol = (
-            explicit_model_provider
-            if explicit_model_provider and explicit_model_provider != raw_channel_protocol
-            else raw_channel_protocol
         )
         for channel_key in api_keys:
             attempts.append(_completion_kwargs(

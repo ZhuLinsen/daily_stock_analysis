@@ -182,8 +182,12 @@ def _load_credentials(vertex_credentials: Any = None, *, request: Any = None) ->
                 error_code="invalid_vertex_credentials",
             ) from None
 
-    cred_path = Path(raw_text).expanduser()
-    if not cred_path.is_file():
+    try:
+        cred_path = Path(raw_text).expanduser()
+        is_existing_file = cred_path.is_file()
+    except OSError:
+        is_existing_file = False
+    if not is_existing_file:
         raise NativeConfigError(
             "Vertex AI service account credentials file not found",
             status_code=400,

@@ -575,6 +575,23 @@ def _resolve_screening_model_target(
     return str(res.provider or "").strip().lower(), url_origin(res.api_base)
 
 
+def _resolve_screening_provider(model: str, *, base_url: str = "") -> str:
+    """Return the effective screening provider without misclassifying opaque relay IDs like ``Qwen/Qwen3``."""
+    from src.config import get_explicit_llm_channel_model_provider
+
+    cand = str(model or "").strip()
+    if not cand:
+        return ""
+    explicit = get_explicit_llm_channel_model_provider(cand)
+    if explicit:
+        return explicit
+    if "/" in cand:
+        # Opaque org/model ID (e.g. Qwen/Qwen3, meta-llama/Llama-3.3-70B) for OpenAI-compatible relays.
+        return "openai"
+    provider, _origin = _resolve_screening_model_target(cand, base_url=base_url)
+    return provider or "openai"
+
+
 def _resolve_llm_api_key(
     model: str,
     *,
@@ -585,7 +602,7 @@ def _resolve_llm_api_key(
         explicit = os.getenv("LLM_API_KEY", "").strip()
         if explicit:
             return explicit
-    provider, _origin = _resolve_screening_model_target(model, base_url=base_url)
+    provider = _resolve_screening_provider(model, base_url=base_url)
     if provider == "gemini":
         keys = _parse_csv_env("GEMINI_API_KEYS", [])
         return keys[0] if keys else os.getenv("GEMINI_API_KEY", "").strip()
@@ -595,10 +612,10 @@ def _resolve_llm_api_key(
     if provider == "anthropic":
         keys = _parse_csv_env("ANTHROPIC_API_KEYS", [])
         return keys[0] if keys else os.getenv("ANTHROPIC_API_KEY", "").strip()
-    # Only bind OPENAI_API_KEY / AIHUBMIX_KEY when the model actually resolves to OpenAI.
-    # Direct-env providers (including bare deepseek-*/claude-*/gemini-* and explicit
-    # huggingface/*, azure/*, cohere/*, vertex_ai/*) resolve their own origin-bound
-    # credentials inside the shared native resolver so keys never leak cross-provider.
+    # Only bind OPENAI_API_KEY / AIHUBMIX_KEY when the model targets OpenAI or an opaque
+    # OpenAI-compatible relay ID (e.g. Qwen/Qwen3). Direct-env providers (including bare
+    # deepseek-*/claude-*/gemini-* and explicit huggingface/*, azure/*, cohere/*, vertex_ai/*)
+    # resolve their own origin-bound credentials inside the shared native resolver.
     if provider and provider != "openai":
         return ""
     if os.getenv("AIHUBMIX_KEY"):
@@ -612,7 +629,7 @@ def _resolve_llm_base_url(model: str, *, allow_generic_override: bool = True) ->
         explicit = os.getenv("LLM_BASE_URL", "").strip()
         if explicit:
             return explicit
-    provider, _origin = _resolve_screening_model_target(model)
+    provider = _resolve_screening_provider(model)
     if provider in {"ollama", "ollama_chat"}:
         return os.getenv("OLLAMA_API_BASE", "").strip()
     if provider and provider != "openai":
