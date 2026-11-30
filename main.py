@@ -625,6 +625,8 @@ def _classify_stock_list_tokens(
 def _run_market_review_with_shared_lock(
     config: Config,
     run_market_review_func: Callable[..., Any],
+    *,
+    on_lock_busy: Optional[Callable[[], None]] = None,
     **kwargs: Any,
 ) -> Any:
     from src.core.market_review_lock import (
@@ -635,6 +637,8 @@ def _run_market_review_with_shared_lock(
     lock_token = try_acquire_market_review_lock(config)
     if lock_token is None:
         logger.warning("Market review is already running, skipping this market review")
+        if on_lock_busy is not None:
+            on_lock_busy()
         return None
 
     try:
@@ -1207,6 +1211,7 @@ def run_full_analysis(
         analysis_delay = getattr(config, 'analysis_delay', 0)
 
         # 2. 运行大盘复盘（如果启用且不是仅个股模式）
+        market_review_skipped_by_lock = False
         if should_run_market_review:
             schedule_mode = bool(
                 getattr(args, 'schedule', False)
@@ -1256,6 +1261,7 @@ def run_full_analysis(
                         logger.warning("Failed to send market review notification using reused market context")
 
             review_result = None
+            market_review_skipped_by_lock = False
             if not can_skip_market_review:
                 if analysis_delay > 0:
                     logger.info(
@@ -1263,9 +1269,14 @@ def run_full_analysis(
                     )
                     time.sleep(analysis_delay)
 
+                def _mark_market_review_lock_busy() -> None:
+                    nonlocal market_review_skipped_by_lock
+                    market_review_skipped_by_lock = True
+
                 review_result = _run_market_review_with_shared_lock(
                     config,
                     run_market_review,
+                    on_lock_busy=_mark_market_review_lock_busy,
                     notifier=pipeline.notifier,
                     analyzer=pipeline.analyzer,
                     search_service=pipeline.search_service,
@@ -1428,16 +1439,22 @@ def run_full_analysis(
             and _all_stock_targets_succeeded(stock_codes, results)
             and not getattr(args, "dry_run", False)
         ):
+            # If the shared market review lock was busy and no reused report
+            # satisfied this region, do not mark this region as covered so a
+            # later startup can still run the missed market review.
+            marker_market_review_requested = should_run_market_review and not (
+                market_review_skipped_by_lock and not market_report
+            )
             record_analysis_run_marker(
                 config,
                 scope="subset" if entry_stock_codes is not None else "full",
                 stock_codes=stock_codes,
-                market_review_requested=should_run_market_review,
+                market_review_requested=marker_market_review_requested,
                 market_review_completed=(
-                    bool(market_report) if should_run_market_review else None
+                    bool(market_report) if marker_market_review_requested else None
                 ),
                 market_review_region=(
-                    market_review_region if should_run_market_review else None
+                    market_review_region if marker_market_review_requested else None
                 ),
                 args=args,
             )

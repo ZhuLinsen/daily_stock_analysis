@@ -1456,6 +1456,45 @@ class RealRunClosureMarkerTestCase(unittest.TestCase):
         )
         self.assertFalse(decision.skip, decision.reason)
 
+    def test_shared_lock_busy_market_review_is_not_recorded_as_covered(self):
+        # Blocker OR-COR-9af49d45: when another market holds the shared market
+        # review lock, run_market_review is never invoked. The marker must NOT
+        # record the skipped region as requested/covered, so a later startup
+        # after the lock releases still executes the due US review.
+        config = self._make_config(
+            stock_list=["AAPL"],
+            market_review_enabled=True,
+            market_review_region="us",
+            trading_day_check_enabled=True,
+        )
+        marker_path = analysis_run_marker_path(config)
+        with patch(
+            "src.core.trading_calendar.get_open_markets_today",
+            return_value={"hk", "us"},
+        ), patch(
+            "src.core.market_review_lock.try_acquire_market_review_lock",
+            return_value=None,
+        ), patch("src.core.market_review.run_market_review") as fake_review:
+            result = self._run_real_full_analysis(
+                results=[self._analysis_result("AAPL")],
+                config=config,
+            )
+
+        self.assertTrue(result)
+        fake_review.assert_not_called()
+        payload = json.loads(marker_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["stock_codes"], ["AAPL"])
+        self.assertIs(payload["market_review"]["requested"], False)
+        self.assertIsNone(payload["market_review"]["completed"])
+        self.assertIsNone(payload["market_review"].get("region"))
+        decision = should_skip_startup_immediate_run(
+            config,
+            expected_stock_codes=[],
+            market_review_due=True,
+            market_review_region="us",
+        )
+        self.assertFalse(decision.skip, decision.reason)
+
     def test_executed_market_review_records_effective_region(self):
         # The review that actually ran records its post-filter region, so a
         # restart with the same due region still dedups.
