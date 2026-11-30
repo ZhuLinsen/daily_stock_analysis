@@ -43,11 +43,15 @@ Open **Settings → AI Model**, choose a preset under **Quick Add Channel**, ent
 3. On Home or Ask Stock, choose **ChatGPT plan** as the model source. Use the adjacent selector to pick or switch models from the current account. The browser restores your last choice when the connection still matches and its model list still contains that model.
 4. Ask Stock previews the target account and up to 20 visible messages above the input. **Confirm and send** approves that preview for the current turn. If the conversation or connection changes, review the refreshed preview before sending again. Opening Ask Stock from a report carries over the stock shown on the page. The previous report text stays out of the request.
 
+ChatGPT Ask Stock tools use public quotes, fundamentals, technical indicators and news for the confirmed stock. Portfolio and account tools are available under **Current configuration**.
+
 The ChatGPT source uses your plan allowance and reports failures on the page. Choose **Current configuration** for your existing API keys. This release supports local, manually submitted single-stock reports and single-agent Ask Stock. It sends no external notifications for ChatGPT reports.
 
 To use both ChatGPT single-stock reports and Ask Stock, remove or comment out `AGENT_MODE`. Setting it to `true` or selecting a report strategy enables Agent reports and makes the ordinary ChatGPT report unavailable for that request. Setting `AGENT_MODE=false` or `AGENT_MODE=` disables Ask Stock.
 
 If usage is paused, check it in ChatGPT and choose **I checked usage. Try again** in DSA model settings. Resubmit any request that was paused before it was sent. For credential storage errors, follow the prompt to check the local directory or restart DSA. **Recheck connection** contacts the local DSA service and can finish local recovery. Use **Refresh models** after recovery. Disconnect in Settings before disabling the integration. If remote revocation is unconfirmed, check that account's authorization in ChatGPT settings. Reauthorizing a verified account reuses its registration on the same host.
+
+If ChatGPT renewal is unavailable, check the connection status. If it still shows as authorized, try again later. If DSA cannot confirm the renewal outcome, reauthorize or disconnect that account.
 
 ---
 

@@ -25,15 +25,18 @@ def summarize(data, record):
     return {**data, "unknown": unknown}
 
 
+def pending_refresh(data):
+    operation = data.get("grant_pending")
+    return operation if operation and operation["kind"] == "refresh" else None
+
+
 def recover(stored):
     """Return the post-restart state. A pending remote result cannot be replayed."""
     data = stored
     operation = data.get("grant_pending")
-    if operation:
+    if operation and operation["kind"] == "exchange":
         data = summarize(data, grant_revocation(data, operation))
         data = {**data, "grant_pending": None}
-        if operation["kind"] == "refresh":
-            data = retired(data, "credential_invalid")
     for record in data.get("revocations", {}).values():
         data = summarize(data, record)
     if data.get("revocations"):

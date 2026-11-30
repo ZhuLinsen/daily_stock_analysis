@@ -356,6 +356,16 @@ describe('ChatGPT connection status', () => {
       selected: '',
     },
     {
+      description: 'an unconfirmed renewal',
+      error: apiError(503, 'chatgpt_refresh_unavailable'),
+      status: { ...disconnected, error: 'chatgpt_refresh_unavailable', actions: [
+        { kind: 'reauth' as const, target: { registration_id: 'issued' }, label: 'Test' },
+        { kind: 'disconnect' as const, target: { connection_id: 'old' }, label: null },
+      ] },
+      display: '无法确认上一次 ChatGPT 续期的结果，请重新授权或断开连接。',
+      selected: '',
+    },
+    {
       description: 'temporary unavailability',
       error: new AxiosError('upstream unavailable', 'ERR_NETWORK'),
       status: connected,
@@ -371,5 +381,9 @@ describe('ChatGPT connection status', () => {
     expect(await screen.findByText(display)).toBeVisible();
     expect(useChatGPTStore.getState()).toMatchObject({ status, model: selected });
     expect(api.status).toHaveBeenCalledTimes(selected ? 2 : 3);
+    if (status.error === 'chatgpt_refresh_unavailable') {
+      expect(screen.getByRole('button', { name: '重新授权 · Test' })).toBeVisible();
+      expect(screen.getByRole('button', { name: '断开连接' })).toBeVisible();
+    }
   });
 });

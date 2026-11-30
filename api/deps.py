@@ -119,9 +119,9 @@ def require_chatgpt_access(request: Request):
 
 
 def chatgpt_inference_http_status(code: str) -> int:
-    from src.services.chatgpt_oauth_service import DEPENDENCY_MISSING, STORE_UNAVAILABLE, USAGE_LIMIT_PAUSED
+    from src.services.chatgpt_oauth_service import DEPENDENCY_MISSING, REFRESH_UNAVAILABLE, STORE_UNAVAILABLE, USAGE_LIMIT_PAUSED
 
-    if code in {DEPENDENCY_MISSING, STORE_UNAVAILABLE, CHATGPT_RESTART_REQUIRED}:
+    if code in {DEPENDENCY_MISSING, REFRESH_UNAVAILABLE, STORE_UNAVAILABLE, CHATGPT_RESTART_REQUIRED}:
         return 503
     if code in {"chatgpt_connection_busy", "chatgpt_target_changed"}:
         return 409

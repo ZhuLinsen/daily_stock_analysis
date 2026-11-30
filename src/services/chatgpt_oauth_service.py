@@ -40,6 +40,7 @@ STORE_UNAVAILABLE = "chatgpt_store_unavailable"
 DEPENDENCY_MISSING = "chatgpt_dependency_missing"
 SCHEMA_VERSION = 1
 PLAN_PERMISSION_REQUIRED = "chatgpt_plan_permission_required"
+REFRESH_UNAVAILABLE = "chatgpt_refresh_unavailable"
 USAGE_LIMIT_PAUSED = "chatgpt_usage_limit_paused"
 UPSTREAM_USAGE_LIMIT = "subscription_sharing_usage_limit_exceeded"
 USAGE_LIMIT_MESSAGE = "Check ChatGPT usage in Settings before continuing"
@@ -91,6 +92,13 @@ class ChatGPTError(Exception):
             upstream_code=sanitize_error_message(upstream_code, secrets) if isinstance(upstream_code, str) else None,
             param=sanitize_error_message(param, secrets) if isinstance(param, str) else None,
         )
+
+
+def _refresh_unavailable(error=None):
+    return ChatGPTError(
+        REFRESH_UNAVAILABLE, "ChatGPT authorization could not be renewed", status=503,
+        upstream_code=error.upstream_code if error else None, request_id=error.request_id if error else None,
+    )
 
 
 class ChatGPTOAuthService:
@@ -184,6 +192,8 @@ class ChatGPTOAuthService:
         if operation is not None and (
             not isinstance(operation, dict) or operation.get("kind") not in ("refresh", "exchange")
             or not all(isinstance(operation.get(field), str) and operation[field] for field in ("id", "client_id"))
+            or (operation["kind"] == "refresh" and (not connection or operation.get("connection_id") != connection["id"]
+                or operation["client_id"] != current))
             or not (operation.get("verified_registration") is None
                     or isinstance(operation["verified_registration"], str))
         ):
@@ -334,6 +344,7 @@ class ChatGPTOAuthService:
                     "revocations": state.public_revocations(self.data),
                 }
             connection = self._active_connection() or {}
+            refresh = state.pending_refresh(self.data)
             identity = self.data.get("identity") or {}
             attempt_id = self.pending["id"] if self.pending else None
             if attempt_id == identity.get("id"):
@@ -354,6 +365,9 @@ class ChatGPTOAuthService:
                     action("cancel", {"attempt_id": attempt_id})
             elif connection:
                 action("disconnect", {"connection_id": connection["id"]})
+            elif refresh:
+                action("reauth", {"registration_id": key}, state.registration_label(registration))
+                action("disconnect", {"connection_id": refresh["connection_id"]})
             else:
                 if self.retry_target:
                     action("continue", {"retry_id": self.retry_target["id"]})
@@ -373,7 +387,8 @@ class ChatGPTOAuthService:
                 "pending": self.pending is not None,
                 "attempt_id": attempt_id,
                 "cancelling": bool(self.pending and self.pending.get("cancelled")),
-                "error": self.error or (PLAN_PERMISSION_REQUIRED if reason == "scope_required" else None),
+                "error": self.error or (REFRESH_UNAVAILABLE if refresh else
+                                        PLAN_PERMISSION_REQUIRED if reason == "scope_required" else None),
             }
 
     def _request(self, method, url, **kwargs):
@@ -494,6 +509,9 @@ class ChatGPTOAuthService:
                 raise ChatGPTError("chatgpt_target_changed", "Refresh the ChatGPT authorization status")
             if self._active_connection() or self.pending:
                 raise ChatGPTError("chatgpt_connection_busy", "Disconnect or cancel the current connection first")
+            refresh = state.pending_refresh(self.data)
+            if refresh and registration_id != refresh["client_id"]:
+                raise ChatGPTError("chatgpt_target_changed", "Reauthorize or disconnect the current ChatGPT account")
             registration = self._registrations().get(registration_id)
             if registration_id and registration is None:
                 raise ChatGPTError("chatgpt_target_changed", "Refresh the saved ChatGPT accounts")
@@ -604,7 +622,12 @@ class ChatGPTOAuthService:
                 if attempt.get("cancelled"):
                     return
                 self._check_revoking(client_id)
-                self._save({**self.data, "grant_pending": {"kind": "exchange", "id": attempt["id"], "client_id": client_id}})
+                data = self.data
+                refresh = state.pending_refresh(data)
+                if refresh:
+                    # Retire the old credentials in the same write that admits the replacement exchange.
+                    data = state.summarize(state.retired(data, None), state.grant_revocation(data, refresh))
+                self._save({**data, "grant_pending": {"kind": "exchange", "id": attempt["id"], "client_id": client_id}})
                 exchange_started = True
             body = self._grant_request(attempt, "POST", TOKEN, data={
                 "grant_type": "authorization_code", "client_id": client_id, "code": code,
@@ -687,6 +710,9 @@ class ChatGPTOAuthService:
 
     def _connection(self, connection_id, *, dispatched=False):
         self._enabled(dispatched=dispatched)
+        refresh = state.pending_refresh(self.data)
+        if refresh and refresh["connection_id"] == connection_id:
+            raise _refresh_unavailable()
         connection = self._active_connection()
         if not connection or connection["id"] != connection_id:
             raise ChatGPTError("chatgpt_target_changed", "Connect ChatGPT and select a model again", status=409)
@@ -700,7 +726,6 @@ class ChatGPTOAuthService:
         operation = {"id": uuid4().hex, "kind": "refresh", "connection_id": connection_id, "client_id": client_id}
         deadline = time.monotonic() + DISCONNECT_TIMEOUT
         self._save({**self.data, "grant_pending": operation})
-        latest = None
         reason = "credential_invalid"
         try:
             body = self._json("POST", TOKEN, data={
@@ -715,16 +740,19 @@ class ChatGPTOAuthService:
                 raise ChatGPTError("chatgpt_reauthorization_required", "Sign in to ChatGPT again",
                                    status=exc.status, upstream_code=exc.upstream_code, request_id=exc.request_id) from None
             if exc.request_may_have_arrived or (exc.status and (exc.status >= 500 or 200 <= exc.status < 300)):
-                self._end_session(self.loop, client_id, None, deadline, operation_id=operation["id"], reason=reason)
-            else:
-                self._commit_retirement({**self.data, "grant_pending": None})
+                raise _refresh_unavailable(exc) from None
+            self._commit_retirement({**self.data, "grant_pending": None})
+            if exc.code == "chatgpt_network_error":
+                raise _refresh_unavailable(exc) from None
             raise
 
         body.setdefault("scope", " ".join(connection["scopes"]))
+        latest = body.get("refresh_token")
+        latest = latest if self._valid_refresh(latest) else None
         body.setdefault("refresh_token", connection["refresh_token"])
-        latest = body["refresh_token"] if self._valid_refresh(body["refresh_token"]) else None
         try:
             tokens = self._token_fields(body)
+            latest = tokens["refresh_token"]
             if not REQUIRED_SCOPES.issubset(tokens["scopes"]):
                 reason = "scope_required"
                 raise ChatGPTError(PLAN_PERMISSION_REQUIRED, "ChatGPT authorization no longer grants model use")
@@ -733,6 +761,8 @@ class ChatGPTOAuthService:
             self._save({**self.data, "grant_pending": None, "connection": {**connection, **tokens}})
             self._dispatch_epoch += 1
         except (ChatGPTError, OSError):
+            if latest is None:
+                raise _refresh_unavailable() from None
             self._end_session(self.loop, client_id, latest, deadline, operation_id=operation["id"], reason=reason)
             raise
         return tokens["access_token"]
@@ -993,9 +1023,12 @@ class ChatGPTOAuthService:
             if connection_id is not None:
                 if not connection or connection_id != connection["id"]:
                     raise ChatGPTError("chatgpt_target_changed", "The active ChatGPT connection has changed")
+                refresh = state.pending_refresh(self.data)
+                if refresh and self.pending:
+                    raise ChatGPTError("chatgpt_connection_busy", "Finish or cancel the current authorization first")
                 confirmed = self._end_session(
-                    loop, self.data["current_registration"], connection["refresh_token"], deadline,
-                    connection_id=connection_id,
+                    loop, self.data["current_registration"], None if refresh else connection["refresh_token"], deadline,
+                    connection_id=connection_id, operation_id=refresh["id"] if refresh else None,
                 )
                 return {"disconnected": True, "revocation_confirmed": confirmed}
             if identity_id is not None:

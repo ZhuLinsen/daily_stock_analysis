@@ -74,6 +74,12 @@ _tool_registry_lock = threading.Lock()
 # ``tool_call_timeout_seconds`` budget is *not* subject to this clip.
 _MAX_TOOL_TIMEOUT_S = 3600.0
 
+_CHATGPT_STOCK_TOOLS = frozenset({
+    "get_realtime_quote", "get_daily_history", "get_chip_distribution", "get_analysis_context",
+    "get_stock_info", "get_capital_flow", "analyze_trend", "calculate_ma", "get_volume_analysis",
+    "analyze_pattern", "calculate_quant_factors", "search_stock_news", "search_comprehensive_intel",
+})
+
 
 @dataclass
 class SkillPromptState:
@@ -662,9 +668,14 @@ def build_agent_chat_executor(config=None, skills: Optional[List[str]] = None, *
         backend = LiteLLMAgentBackend(registry, context_llm_adapter)
     else:
         from src.agent.chatgpt_adapter import ChatGPTToolAdapter
+        from src.agent.tools.registry import ToolRegistry
 
+        stock_tools = ToolRegistry(category_timeout_map=registry.category_timeout_map)
+        for definition in registry.list_tools():
+            if definition.name in _CHATGPT_STOCK_TOOLS:
+                stock_tools.register(definition)
         context_llm_adapter = ChatGPTToolAdapter(model_source, config.generation_backend_timeout_seconds)
-        backend = LiteLLMAgentBackend(registry, context_llm_adapter, backend_id=model_source.provider)
+        backend = LiteLLMAgentBackend(stock_tools, context_llm_adapter, backend_id=model_source.provider)
 
     return AgentChatExecutor(
         backend=backend,

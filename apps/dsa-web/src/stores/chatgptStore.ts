@@ -20,7 +20,7 @@ const connectionErrors = new Set([
   'chatgpt_plan_permission_required',
   'chatgpt_reauthorization_required',
 ]);
-const statusReadbackErrors = new Set(['chatgpt_protocol_error', 'chatgpt_store_unavailable']);
+const statusReadbackErrors = new Set(['chatgpt_protocol_error', 'chatgpt_refresh_unavailable', 'chatgpt_store_unavailable']);
 
 const MODEL_SELECTION_KEY = 'dsa.chatgpt.model';
 

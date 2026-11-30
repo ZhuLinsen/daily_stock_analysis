@@ -186,7 +186,7 @@ def test_cancel_while_token_exchange_is_in_flight(oauth, monkeypatch, has_refres
 @pytest.mark.parametrize("omitted,overrides,error,saved_refresh", [
     ("refresh_token", {}, None, "refresh-old"),
     (None, {"scope": "openid"}, "chatgpt_plan_permission_required", None),
-    (None, {"refresh_token": {"invalid": "object"}}, "chatgpt_protocol_error", None),
+    (None, {"refresh_token": {"invalid": "object"}}, "chatgpt_refresh_unavailable", "refresh-old"),
 ], ids=["keep-refresh-token", "reject-narrowed-grant", "reject-malformed-token"])
 def test_refresh_uses_existing_credentials_only_for_omitted_fields(
     oauth, monkeypatch, omitted, overrides, error, saved_refresh,
@@ -206,13 +206,14 @@ def test_refresh_uses_existing_credentials_only_for_omitted_fields(
     stored = json.loads((oauth.directory / "connection.json").read_text())["connection"]
     assert (stored or {}).get("refresh_token") == saved_refresh
     if stored:
-        assert stored["access_token"] == "access-new"
+        assert stored["access_token"] == ("access-old" if error else "access-new")
     if error == "chatgpt_plan_permission_required":
         assert revoke.call_args.args[1:3] == ("issued", "refresh-new")
         assert not bool(oauth.status()["revocations"])
     else:
         revoke.assert_not_called()
-        assert bool(oauth.status()["revocations"]) is bool(error)
+        assert not oauth.status()["revocations"]
+        assert oauth.status()["connected"] is (error is None)
 
 
 def test_refresh_and_disconnect_serialize_and_reconnect_changes_reference(oauth, monkeypatch):
@@ -367,9 +368,9 @@ def test_uncertain_refresh_write_blocks_second_request_until_reconciled(oauth, m
 
     status = oauth.status()
     if renamed:
-        assert not status["connected"] and status["revocations"][0]["state"] == "unknown"
-        assert oauth._load()["revision"] == json.loads(after_failure)["revision"] + 1
-        with pytest.raises(ChatGPTError, match="chatgpt_target_changed"):
+        assert not status["connected"] and status["error"] == "chatgpt_refresh_unavailable"
+        assert record.read_bytes() == after_failure
+        with pytest.raises(ChatGPTError, match="chatgpt_refresh_unavailable"):
             oauth.prepare_request(SOURCE)
         grant.assert_not_called()
     else:
@@ -389,15 +390,91 @@ def chatgpt_routes(oauth, monkeypatch):
     return app
 
 
-@pytest.mark.parametrize("revocation", ["refused", "exiting", "unknown-token", "refresh-rejected"])
+@pytest.mark.parametrize("failure", ["unsent", "503", "invalid-json"])
+def test_refresh_failure_preserves_credentials_and_blocks_only_unknown_results(oauth, chatgpt_routes, monkeypatch, failure):
+    expire_connection(oauth)
+    oauth._save({**oauth.data, "host_id": "urn:uuid:fixture"})
+    attempts = []
+
+    def upstream(request):
+        if request.url == chatgpt_oauth_service.TOKEN:
+            attempts.append(parse_qs(request.content.decode())["refresh_token"])
+            if len(attempts) > 1:
+                assert failure == "unsent"
+                return httpx.Response(200, json=token_body())
+            if failure == "unsent":
+                raise httpx.ConnectTimeout("fixture before sending", request=request)
+            if failure == "invalid-json":
+                return httpx.Response(200, content=b"invalid JSON")
+            return httpx.Response(503, json={"error": "temporarily_unavailable"})
+        assert request.url == chatgpt_oauth_service.RESOURCE + "/models"
+        assert request.headers["Authorization"] == "Bearer access-new"
+        return httpx.Response(200, json={"models": [{"slug": SOURCE.model, "visibility": "list"}]})
+
+    oauth.http.close()
+    oauth.http = httpx.Client(transport=httpx.MockTransport(upstream))
+    target = {"connection_id": SOURCE.connection_id}
+    client = TestClient(chatgpt_routes)
+    response = client.get("/models", params={**target, "refresh": True})
+    assert response.status_code == 503 and response.json()["detail"]["error"] == "chatgpt_refresh_unavailable"
+    record = oauth.directory / "connection.json"
+    stored = json.loads(record.read_text())
+    assert stored["connection"]["refresh_token"] == "refresh-old"
+
+    if failure == "unsent":
+        assert stored["grant_pending"] is None and client.get("/status").json()["connected"]
+        assert client.get("/models", params={**target, "refresh": True}).status_code == 200
+        assert client.get("/status").json()["connection_id"] == SOURCE.connection_id
+        assert attempts == [["refresh-old"], ["refresh-old"]]
+        return
+
+    assert stored["grant_pending"]["kind"] == "refresh"
+    assert attempts == [["refresh-old"]]
+    oauth.close()
+    restarted = ChatGPTOAuthService(oauth.directory)
+    try:
+        monkeypatch.setattr(chatgpt, "get_chatgpt_service", lambda: restarted)
+        remote = Mock(side_effect=AssertionError("No request using the uncertain token"))
+        monkeypatch.setattr(restarted, "_json", remote)
+        status = client.get("/status").json()
+        assert not status["connected"] and status["error"] == "chatgpt_refresh_unavailable"
+        assert not status["revocations"] and json.loads(record.read_text()) == stored
+        actions = {action["kind"]: action["target"] for action in status["actions"]}
+        assert actions == {"reauth": {"registration_id": "issued"}, "disconnect": target}
+        assert client.get("/models", params=target).status_code == 503
+        with pytest.raises(ChatGPTError, match="chatgpt_refresh_unavailable"):
+            restarted.prepare_request(SOURCE)
+
+        if failure == "503":
+            assert client.post("/connect", json=actions["reauth"]).status_code == 200
+            attempt = restarted.pending
+            assert client.post("/disconnect", json={"attempt_id": attempt["id"]}).status_code == 200
+            attempt["thread"].join(2)
+            assert json.loads(record.read_text()) == stored
+
+            def reject_exchange(*_args, **_kwargs):
+                assert restarted._load()["connection"] is None
+                raise ChatGPTError("chatgpt_http_error", "fixture", status=400, upstream_code="invalid_grant")
+
+            monkeypatch.setattr(restarted, "_grant_request", reject_exchange)
+            assert client.post("/connect", json=actions["reauth"]).status_code == 200
+            attempt = restarted.pending
+            restarted._complete(attempt, {"code": ["fixture"]})
+            attempt["thread"].join(2)
+            assert restarted._load()["connection"] is None
+            assert client.get("/models", params=target).status_code == 409
+        remote.assert_not_called()
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize("revocation", ["refused", "exiting", "refresh-rejected"])
 def test_stale_disconnect_cannot_replace_failed_refresh_retirement(oauth, chatgpt_routes, monkeypatch, revocation):
     expire_connection(oauth)
     target = {"connection_id": SOURCE.connection_id}
 
     def refresh(request):
         assert request.url == chatgpt_oauth_service.TOKEN
-        if revocation == "unknown-token":
-            return httpx.Response(200, content=b"invalid JSON")
         if revocation == "refresh-rejected":
             return httpx.Response(400, json={"error": "invalid_grant"})
         return httpx.Response(200, json=token_body("offline_access"))
@@ -473,9 +550,14 @@ def test_stale_disconnect_cannot_replace_failed_refresh_retirement(oauth, chatgp
     try:
         assert not restarted.status()["connected"]
         # Even an explicit invalid_grant was only observed in memory; disk still contains the pending refresh.
+        assert restarted.status()["error"] == "chatgpt_refresh_unavailable"
+        revoke = Mock()
+        monkeypatch.setattr(restarted, "_revoke_before", revoke)
+        assert restarted.disconnect(None, connection_id=SOURCE.connection_id) == {
+            "disconnected": True, "revocation_confirmed": False,
+        }
+        revoke.assert_not_called()
         assert restarted.status()["revocations"][0]["state"] == "unknown"
-        with pytest.raises(ChatGPTError, match="chatgpt_target_changed"):
-            restarted.disconnect(None, connection_id=SOURCE.connection_id)
     finally:
         restarted.close()
 
@@ -1566,11 +1648,11 @@ def _native_report_and_tools(tmp_path):
 
     from api.v1.endpoints import agent, history
     from data_provider import DataFetcherManager
-    from src.agent.tools.data_tools import get_daily_history_tool
-    from src.agent.tools.registry import ToolRegistry
+    from src.agent.factory import get_tool_registry
     from src.auth import COOKIE_NAME
     from src.services.agent_chat_session_service import AgentChatSessionService
     from src.services.analysis_service import AnalysisService
+    from src.services.portfolio_service import PortfolioService
     from src.utils.data_processing import parse_json_field
     from src.storage import DatabaseManager, LLMUsage
     from tests.test_llm_native_runtime import _send_chunked_sse
@@ -1609,7 +1691,8 @@ def _native_report_and_tools(tmp_path):
         for days in (1, 2)
     ]
     outputs = [[item(json.dumps(report_body), "final_answer")], [reasoning, first], [second],
-               [item("The fixture close was 125.50 after 122.", "final_answer")]]
+               [item("The fixture close was 125.50 after 122.", "final_answer")],
+               [{**first, "name": "get_portfolio_snapshot", "call_id": "fixture-portfolio", "arguments": "{}"}]]
     payloads = []
 
     def upstream(request, handler):
@@ -1661,9 +1744,6 @@ def _native_report_and_tools(tmp_path):
             assert raw_report["llm_provider"] == SOURCE.provider
             assert "connection_id" not in raw_report
 
-            tools = ToolRegistry()
-            tools.register(get_daily_history_tool)
-            patch.setattr("src.agent.factory.get_tool_registry", lambda _config: tools)
             session_id = "native-chat"
             session_url = f"/agent/chat/sessions/{session_id}"
             db.save_conversation_message(session_id, "user", "What was the recent price?")
@@ -1688,7 +1768,9 @@ def _native_report_and_tools(tmp_path):
             ] + [{"role": "user", "content": question}]
             assert '"stock_code": "600519"' in initial["instructions"]
             assert initial["tools"][0]["name"] == "dsa_market_data"
-            assert initial["tools"][0]["tools"][0]["name"] == "get_daily_history"
+            names = {tool["name"] for tool in initial["tools"][0]["tools"]}
+            assert "get_daily_history" in names and "get_portfolio_snapshot" not in names
+            assert "get_portfolio_snapshot" in get_tool_registry()
             assert followup["input"][:-1] == initial["input"] + [reasoning, first]
             assert final["input"][:-1] == followup["input"] + [second]
             for payload, call, expected_closes in ((followup, first, [125.5]), (final, second, [122, 125.5])):
@@ -1702,6 +1784,18 @@ def _native_report_and_tools(tmp_path):
                 assert [(row.call_type, row.total_tokens) for row in rows] == [
                     ("analysis", 7), ("agent", 7), ("agent", 7), ("agent", 7),
                 ]
+
+            holdings = Mock(return_value={"accounts": [{"account_name": "fixture-private-portfolio"}]})
+            patch.setattr(PortfolioService, "get_portfolio_snapshot", holdings)
+            preview = client.get(session_url, params={"chatgpt_connection_id": SOURCE.connection_id}).json()["chatgpt_preview"]
+            blocked = client.post("/agent/chat", headers={"Origin": origin}, json={
+                "message": "分析600519", "session_id": session_id, "snapshot_id": preview["snapshot_id"],
+                "model_source": SOURCE.model_dump(),
+            })
+            assert blocked.status_code == 200 and not blocked.json()["success"]
+            assert "unknown tool" in blocked.json()["error"]
+            assert len(payloads) == 5
+            holdings.assert_not_called()
         finally:
             service.close()
 

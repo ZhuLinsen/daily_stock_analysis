@@ -11,6 +11,7 @@ const messages: Record<string, UiTextKey> = {
   chatgpt_store_unavailable: 'chat.fixStorageBeforeRecheck',
   chatgpt_admin_auth_required: 'chat.adminAuthRequired',
   chatgpt_reauthorization_required: 'chat.reauthInvalid',
+  chatgpt_refresh_unavailable: 'chat.refreshUnconfirmed',
   chatgpt_consent_declined: 'chat.authorizationDeclined',
   chatgpt_authorization_timeout: 'chat.authorizationTimedOut',
   chatgpt_invalid_identity: 'chat.authorizationAccountMismatch',
