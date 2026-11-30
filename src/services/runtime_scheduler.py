@@ -15,7 +15,7 @@ from datetime import datetime
 from functools import partial
 from queue import Empty
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from src.config import Config, get_config
 from src.scheduler import Scheduler, normalize_schedule_times
@@ -80,6 +80,26 @@ def is_runtime_scheduler_child_process() -> bool:
     return bool(os.environ.get(RUNTIME_SCHEDULER_CHILD_ENV))
 
 
+# Spawn 子进程内暂存的企微推送（OR-COR-a35bdd10）：子进程拿不到父进程的
+# 长连接单例（同 Bot ID 第二条连接会把父进程对话连接踢下线），sender 因此
+# 把报告暂存到这里而不是静默丢弃；worker 结果协议（``pending_wecom_reports``）
+# 把列表交回持有连接的父进程代发。单个 spawn 子进程只跑一次分析然后退出，
+# 不存在并发污染，模块级列表即可。
+PENDING_WECOM_REPORTS: List[Tuple[str, str]] = []
+
+
+def record_pending_wecom_report(chat_id: str, content: str) -> None:
+    """Queue one deferred wecom push for delivery by the parent process."""
+    PENDING_WECOM_REPORTS.append((str(chat_id), str(content)))
+
+
+def _drain_pending_wecom_reports() -> List[Tuple[str, str]]:
+    """Return and clear the deferred reports (worker-exit handoff)."""
+    reports = list(PENDING_WECOM_REPORTS)
+    PENDING_WECOM_REPORTS.clear()
+    return reports
+
+
 def _run_scheduled_analysis_process(
     result_queue: Any,
     stock_codes: Optional[List[str]],
@@ -107,6 +127,8 @@ def _run_scheduled_analysis_process(
         result_queue.put({
             "success": success, "error": service._last_error,
             "skipped": service._last_skip_reason,
+            # OR-COR-a35bdd10：子进程内被推迟的企微推送，交父进程代发。
+            "pending_wecom_reports": _drain_pending_wecom_reports(),
         })
     finally:
         close_queue = getattr(result_queue, "close", None)
@@ -614,6 +636,9 @@ class RuntimeSchedulerService:
                     self._last_error = None
                 else:
                     self._last_error = result.get("error") or "runtime scheduled analysis failed"
+            self._relay_pending_wecom_reports(
+                result.get("pending_wecom_reports") or []
+            )
         except Exception as exc:  # noqa: BLE001 - watchdog failures must release the scheduler.
             with self._analysis_process_lock:
                 if generation == self._analysis_generation:
@@ -630,6 +655,90 @@ class RuntimeSchedulerService:
                 result_queue.close()
             if timeout_partial_context is not None:
                 self._apply_timeout_partial_outcome(timeout_partial_context)
+
+    def _relay_pending_wecom_reports(self, reports: List[Tuple[str, str]]) -> None:
+        """Deliver spawn-child-deferred wecom pushes from the parent process.
+
+        OR-COR-a35bdd10: the spawn child cannot hold the parent's
+        long-connection singleton (a second connection with the same bot id
+        kicks the conversation client off), so its sender deferred the
+        reports here. The parent delivers them synchronously with its own
+        already-running client. A stopped/unavailable client is NOT lazily
+        started from this path — the same kick-out risk applies whenever the
+        parent did not intentionally start the client — and every failure is
+        logged, never raised: the analysis already succeeded and a
+        notification problem must not flip the scheduler status to failed.
+        """
+        if not reports:
+            return
+        config = self._config_provider()
+        if not bool(getattr(config, "wecom_aibot_enabled", False)):
+            logger.warning(
+                "Runtime scheduler holds %d deferred wecom report(s) from the "
+                "analysis child but WECOM_AIBOT_ENABLED is off in the parent "
+                "process; reports cannot be delivered",
+                len(reports),
+            )
+            return
+        try:
+            from bot.platforms.wecom_aibot import get_wecom_aibot_client
+        except Exception as exc:  # noqa: BLE001 - bot layer is optional
+            logger.warning(
+                "Runtime scheduler cannot load the wecom aibot client factory "
+                "(%s); %d deferred report(s) not delivered",
+                exc,
+                len(reports),
+            )
+            return
+        try:
+            client = get_wecom_aibot_client()
+        except Exception as exc:  # noqa: BLE001 - factory must not crash the scheduler
+            logger.warning(
+                "Runtime scheduler wecom client factory failed (%s); "
+                "%d deferred report(s) not delivered",
+                exc,
+                len(reports),
+            )
+            return
+        if client is None:
+            logger.warning(
+                "Runtime scheduler wecom client unavailable (SDK missing or "
+                "credentials not configured); %d deferred report(s) not "
+                "delivered",
+                len(reports),
+            )
+            return
+        if not getattr(client, "is_running", False):
+            logger.warning(
+                "Runtime scheduler parent wecom client is not running; "
+                "%d deferred report(s) not delivered (relay never starts a "
+                "second connection for the same bot id)",
+                len(reports),
+            )
+            return
+        for chat_id, content in reports:
+            try:
+                delivered = bool(client.send_to_chat(chat_id, content))
+            except Exception as exc:  # noqa: BLE001 - per-item isolation
+                logger.error(
+                    "Runtime scheduler failed to relay a deferred wecom "
+                    "report to chat %s: %s",
+                    chat_id,
+                    exc,
+                )
+                continue
+            if delivered:
+                logger.info(
+                    "Runtime scheduler relayed a deferred wecom report to "
+                    "chat %s",
+                    chat_id,
+                )
+            else:
+                logger.error(
+                    "Runtime scheduler wecom client rejected a deferred "
+                    "report for chat %s (send_to_chat returned False)",
+                    chat_id,
+                )
 
     def _start_analysis_watchdog(
         self,

@@ -1266,5 +1266,129 @@ class RuntimeSchedulerServiceTestCase(unittest.TestCase):
         ])
 
 
+class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
+    """OR-COR-a35bdd10: the parent relays deferred wecom reports.
+
+    The spawn child cannot hold the parent's long-connection singleton, so
+    it defers pushes into the module collector and hands them to the parent
+    under ``pending_wecom_reports`` in the worker result dict. The parent —
+    which owns the connection — must deliver each pair after consuming the
+    result, without failing the analysis when delivery is impossible.
+    """
+
+    def _service_with_watchdog_result(self, queue_result, *, config):
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        context = MagicMock()
+        process = context.Process.return_value
+        process.is_alive.return_value = True
+        context.Queue.return_value.get.return_value = queue_result
+        return service, context
+
+    def test_parent_relays_pending_wecom_reports_to_running_client(self) -> None:
+        client = MagicMock()
+        client.is_running = True
+        client.send_to_chat.return_value = True
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.send_to_chat.assert_called_once_with("chat-push-1", "report body")
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_does_not_start_a_stopped_client(self) -> None:
+        """未运行：只告警不代启——避免第二个连接踢掉父进程会话的风险面。"""
+        client = MagicMock()
+        client.is_running = False
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.send_to_chat.assert_not_called()
+        client.start_background.assert_not_called()
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_skipped_when_wecom_aibot_disabled(self) -> None:
+        client = MagicMock()
+        factory = MagicMock(return_value=client)
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            factory,
+        ):
+            service._run_analysis_with_watchdog()
+
+        factory.assert_not_called()
+        client.send_to_chat.assert_not_called()
+
+    def test_parent_relay_swallows_per_item_send_failures(self) -> None:
+        """投递失败只记日志：不得把成功完成的调度分析标成失败。"""
+        client = MagicMock()
+        client.is_running = True
+        client.send_to_chat.side_effect = Exception("connection lost")
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+
 if __name__ == "__main__":
     unittest.main()

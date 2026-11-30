@@ -22,12 +22,16 @@
   ``start_background()``，并发发送恰好一次启动；不触碰 main.py。
 - **不重复等待**：认证就绪的有界等待（``wait_for_auth_ready``，Wave 1）
   是 ``send_to_chat`` 内部的唯一等待点，本 sender 不再等待。
-- **spawn 子进程禁启**（OR-COR-84d93ecb）：runtime_scheduler 的 spawn 分析
-  子进程无法复用父进程单例，惰性启动会以同一 Bot ID 的新连接认证并踢掉
-  父进程的对话连接；``DSA_RUNTIME_SCHEDULER_CHILD`` 标记的子进程内客户端
-  未运行时显式失败（不启动、不发送），CLI 直跑与 Web/API 主进程语义不变。
+- **spawn 子进程禁启 + 报告转交**（OR-COR-84d93ecb + OR-COR-a35bdd10）：
+  runtime_scheduler 的 spawn 分析子进程无法复用父进程单例，惰性启动会以
+  同一 Bot ID 的新连接认证并踢掉父进程的对话连接；``DSA_RUNTIME_SCHEDULER_
+  CHILD`` 标记的子进程内**不启动、不本机发送**，但报告转记入 runtime_
+  scheduler 的待发收集器（``record_pending_wecom_report``），随 worker
+  结果协议交回父进程代发，本 sender 返回 ``True``（语义=已转交父进程投递）；
+  CLI 直跑与 Web/API 主进程语义不变。
 - **不虚报**：未启用 / 未配置 chat_id / 客户端不可用 / 发送失败 / 异常
-  一律显式 ``False``。
+  一律显式 ``False``（子进程内的 ``True`` 仅表示已转交父进程，父进程代发
+  结果由 runtime_scheduler 逐条记录日志）。
 - 旁路互斥（既有语义，零改动）：来源会话上下文命中时通知体系已跳过全部
   静态渠道，本 sender 只会在静态广播路径被调用，不会造成重复推送。
 
@@ -105,6 +109,29 @@ class WecomAibotSender:
             )
             return False
 
+        # spawn 子进程守卫（OR-COR-84d93ecb + OR-COR-a35bdd10）：runtime_scheduler
+        # 用 spawn 子进程跑分析，子进程无法复用父进程已启动的长连接单例——此处若
+        # 惰性 start_background，会以同一 Bot ID 新建连接且认证成功，服务端会把
+        # 父进程的对话连接踢下线。但报告是已完成分析的真实产出：直接失败会把
+        # 「只配置企微渠道的 Web/API 定时任务」的报告静默丢掉（调度状态却显示
+        # 成功）。因此子进程内把（chat_id, 内容）记入 runtime_scheduler 收集器，
+        # 随 worker 结果协议交回父进程，由持有连接的父进程代发——本进程不启动、
+        # 不发送，返回 True 语义为「已转交父进程投递」。
+        from src.services.runtime_scheduler import (
+            is_runtime_scheduler_child_process,
+            record_pending_wecom_report,
+        )
+
+        if is_runtime_scheduler_child_process():
+            record_pending_wecom_report(str(chat_id).strip(), sanitized_content)
+            logger.info(
+                "[WeCom Aibot Push] runtime-scheduler spawn child cannot share "
+                "the parent long connection (starting a second connection for "
+                "the same bot id would kick the conversation client off); "
+                "report deferred to the parent process for delivery"
+            )
+            return True
+
         client = self._ensure_push_client_started()
         if client is None:
             return False
@@ -156,13 +183,11 @@ class WecomAibotSender:
         if client.is_running:
             return client
 
-        # spawn 子进程守卫（OR-COR-84d93ecb）：runtime_scheduler 用 spawn
-        # 子进程跑分析，子进程无法复用 Web/API 父进程已启动的长连接单例
-        # （模块单例与锁都限本进程）。此处若惰性 start_background，会以同一
-        # Bot ID 新建连接且认证成功——服务端会把父进程的对话连接踢下线
-        # （bot/platforms/wecom_aibot.py 单连接互斥注释），对话服务中断。
-        # 因此子进程内客户端未运行时显式失败（不启动、不发送），CLI 直跑
-        # （分析进程即父进程自身）与 Web/API 主进程语义不变。
+        # spawn 子进程守卫（OR-COR-84d93ecb，纵深防御）：正常路径上 send_to_
+        # wecom_aibot_chat 已在子进程内把报告转交父进程收集器（OR-COR-a35bdd10），
+        # 不会走到这里；若未来新增调用路径绕过前置检查直接进入本方法，子进程内
+        # 客户端未运行时仍显式拒绝（不启动、不发送），绝不以同一 Bot ID 拉起
+        # 第二条连接踢掉父进程对话连接。
         from src.services.runtime_scheduler import (
             is_runtime_scheduler_child_process,
         )

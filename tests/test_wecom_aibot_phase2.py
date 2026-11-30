@@ -253,16 +253,20 @@ class TestWecomAibotPushLazyStart:
         assert client.start_calls == 0
         assert client.send_calls == []
 
-    def test_runtime_scheduler_spawn_child_refuses_lazy_start(self):
-        """OR-COR-84d93ecb: a scheduler spawn child must NOT lazy-start.
+    def test_runtime_scheduler_spawn_child_defers_report_not_drops(self):
+        """OR-COR-84d93ecb + OR-COR-a35bdd10: no second connection, no drop.
 
         The spawned analysis child cannot share the Web/API parent's
         long-connection singleton (module singletons and locks are
         per-process). Lazily starting the same bot id there authenticates a
         second connection that KICKS THE PARENT's conversation connection
         off (bot/platforms/wecom_aibot.py documents the kick-out semantics).
-        Inside a scheduler child the sender must refuse: explicit False, no
-        start_background, no send.
+        But the report is real output of a completed analysis: refusing with
+        False silently drops it for Web/API scheduled runs whose only
+        channel is wecom_aibot (scheduler status still shows success). The
+        child must defer the push to the parent process instead: return
+        True (= accepted for parent delivery), no start_background, no
+        local send.
         """
         sender = WecomAibotSender(_config())
         client = _fake_client(running=False, send_result=True)
@@ -275,16 +279,54 @@ class TestWecomAibotPushLazyStart:
         ):
             result = sender.send_to_wecom_aibot_chat("report body")
 
-        assert result is False, (
-            "sender inside a runtime-scheduler spawn child must fail "
-            "explicitly instead of starting a duplicate bot connection"
+        assert result is True, (
+            "sender inside a runtime-scheduler spawn child must defer the "
+            "report to the parent process (return True) instead of "
+            "silently dropping it with False"
         )
         assert client.start_calls == 0, (
             "lazy start must be suppressed in a scheduler spawn child: a "
             "second subscription for the same bot id kicks the parent "
             "connection off"
         )
-        assert client.send_calls == []
+        assert client.send_calls == [], (
+            "the spawn child must not send on its own connection"
+        )
+
+    def test_spawn_child_records_report_into_scheduler_collector(self):
+        """OR-COR-a35bdd10: the deferred report lands in the collector.
+
+        The parent consumes the worker result queue and delivers whatever
+        the child recorded; without the record the deferral above would be
+        a lie (True without any delivery path).
+        """
+        from src.services.runtime_scheduler import (
+            PENDING_WECOM_REPORTS,
+            _drain_pending_wecom_reports,
+        )
+
+        _drain_pending_wecom_reports()
+        sender = WecomAibotSender(_config())
+        client = _fake_client(running=False, send_result=True)
+        try:
+            with mock.patch.dict(
+                os.environ, {RUNTIME_SCHEDULER_CHILD_ENV: "1"}
+            ), mock.patch(
+                "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+                return_value=client,
+            ):
+                result = sender.send_to_wecom_aibot_chat("report body")
+
+            assert result is True, (
+                "deferred push must report acceptance (True) to the "
+                "notification pipeline"
+            )
+            assert PENDING_WECOM_REPORTS == [("chat-push-1", "report body")], (
+                "deferred report must be recorded (chat_id, content) in the "
+                "runtime-scheduler collector for the parent to deliver"
+            )
+        finally:
+            _drain_pending_wecom_reports()
 
     def test_lazy_start_unavailable_client_returns_false(self):
         """SDK missing / client factory returns None -> explicit False."""
