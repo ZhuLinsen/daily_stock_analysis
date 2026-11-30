@@ -1666,6 +1666,129 @@ test('restorePackagedRuntimeStateFromBackup fails closed on missing manifest WAL
   ]);
 });
 
+test('backupPackagedRuntimeState stages atomically so pre-manifest crash never blocks restarting previous version (OR-COR-ea1b8457)', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-pre-manifest-crash-'));
+  const appDir = path.join(tempRoot, 'app');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const appDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+  const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+  fs.writeFileSync(path.join(appDir, '.env'), 'STOCK_LIST=600519\n', 'utf-8');
+
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed'),
+    legacyDbPath: appDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'baseline-record',
+    walCode: '000001',
+    walSummary: 'committed-in-wal-only',
+  });
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+      getVersion: () => '3.12.0',
+    },
+  });
+
+  const originalWriteFileSync = fs.writeFileSync;
+  t.after(() => {
+    fs.writeFileSync = originalWriteFileSync;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  // Case A: Inject failure while writing runtime-state.json (after DB snapshot finished).
+  fs.writeFileSync = (filePath, data, options) => {
+    if (String(filePath).includes('runtime-state.json.tmp.')) {
+      throw new Error('simulated crash before manifest publish');
+    }
+    return originalWriteFileSync(filePath, data, options);
+  };
+
+  assert.throws(
+    () => mainModule.backupPackagedRuntimeState(),
+    /simulated crash before manifest publish/
+  );
+  fs.writeFileSync = originalWriteFileSync;
+
+  // Formal backupRoot must NOT exist without a manifest, and restarting previous version must succeed.
+  assert.equal(fs.existsSync(backupRoot), false);
+  const restartAfterInterruptedBackup = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.deepEqual(restartAfterInterruptedBackup.failed, []);
+
+  // Case B: Simulate hard SIGKILL leaving a non-empty unpublished staging directory on disk.
+  const leftoverStaging = path.join(userDataDir, '.dsa-desktop-update-backup.staging-sigkill');
+  fs.mkdirSync(path.join(leftoverStaging, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(leftoverStaging, 'data', 'stock_analysis.db'), 'partial');
+
+  const restartAfterSigkill = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.deepEqual(restartAfterSigkill.failed, []);
+  assert.equal(fs.existsSync(leftoverStaging), false);
+});
+
+test('restorePackagedRuntimeStateFromBackup recovers unlisted WAL left by legacy partial-restore manifest (OR-COM-cd2b954b)', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-legacy-unlisted-wal-'));
+  const appDir = path.join(tempRoot, 'app');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+  const backupDbPath = path.join(backupRoot, 'data', 'stock_analysis.db');
+  const targetDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+  const manifestPath = path.join(backupRoot, 'runtime-state.json');
+  const dbRel = path.join('data', 'stock_analysis.db');
+
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed'),
+    legacyDbPath: backupDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'legacy-base',
+    walCode: '000001',
+    walSummary: 'legacy-unlisted-wal-commit',
+    targetDbPath,
+    targetCode: '600519',
+    targetSummary: 'existing-target-row',
+  });
+  assert.equal(fs.existsSync(`${backupDbPath}-wal`), true);
+
+  // Older partial restore rewrote manifest.files to only list the main DB while leaving -wal in backupRoot.
+  fs.writeFileSync(
+    manifestPath,
+    JSON.stringify({ appVersion: '3.12.0', files: [dbRel] }),
+    'utf-8'
+  );
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+      getVersion: () => '3.13.0',
+    },
+  });
+
+  t.after(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const restoreResult = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.deepEqual(restoreResult.failed, []);
+  assert.equal(fs.existsSync(backupRoot), false);
+  const finalCheck = readRealSqliteRowsAndIntegrity(targetDbPath);
+  assert.equal(finalCheck.integrity, 'ok');
+  assert.deepEqual(finalCheck.rows, [
+    ['000001', 'legacy-unlisted-wal-commit'],
+    ['600519', 'legacy-base'],
+  ]);
+});
+
 test('macOS runtime migration does not overwrite existing userData files', (t) => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-macos-skip-'));
   const oldAppDir = path.join(tempRoot, 'Daily Stock Analysis.app', 'Contents', 'MacOS');

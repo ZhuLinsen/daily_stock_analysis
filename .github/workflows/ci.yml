@@ -356,6 +356,10 @@ jobs:
         run: bash scripts/build-backend-macos.sh
       - name: 📦 Build and verify ad-hoc signed desktop package
         run: bash scripts/build-desktop-macos.sh
+      - name: 🧪 Verify macOS installer script on real macOS
+        run: |
+          python3 -m pip install --quiet pytest
+          python3 -m pytest -q tests/test_macos_install_script.py
 
   web-gate:
     name: web-gate

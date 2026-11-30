@@ -430,6 +430,29 @@ resolve_abs_path() {
   printf '%s/%s\n' "$(cd -- "${dir}" && pwd -P)" "${base}"
 }
 
+list_bundled_sqlite_helpers() {
+  local -a candidates=()
+  if [[ -n "${DSA_SQLITE_BACKUP_HELPER_BIN:-}" ]]; then
+    candidates+=("${DSA_SQLITE_BACKUP_HELPER_BIN}")
+  fi
+  if [[ -n "${STAGING_APP:-}" ]]; then
+    candidates+=("${STAGING_APP}/Contents/Resources/backend/stock_analysis/stock_analysis")
+  fi
+  if [[ -n "${TARGET_APP:-}" ]]; then
+    candidates+=("${TARGET_APP}/Contents/Resources/backend/stock_analysis/stock_analysis")
+  fi
+  if [[ -n "${BACKUP_APP:-}" ]]; then
+    candidates+=("${BACKUP_APP}/Contents/Resources/backend/stock_analysis/stock_analysis")
+  fi
+  local candidate
+  for candidate in "${candidates[@]}"; do
+    if [[ -n "${candidate}" && ! -L "${candidate}" && -f "${candidate}" ]] \
+      && run_as_target_user test -x "${candidate}" 2>/dev/null; then
+      printf '%s\n' "${candidate}"
+    fi
+  done
+}
+
 run_sqlite_online_backup_cmd() {
   local input_db="$1"
   local out_dir="$2"
@@ -439,6 +462,25 @@ run_sqlite_online_backup_cmd() {
   abs_input_db="$(resolve_abs_path "${input_db}")"
   abs_out_dir="$(cd -- "${out_dir}" && pwd -P)"
   out_db="${abs_out_dir}/${out_name}"
+
+  # Prefer the bundled frozen backend helper (zero host sqlite3/python3 dependency).
+  # Passing --dsa-internal-sqlite-helper ensures older binaries that predate
+  # DSA_SQLITE_BACKUP_HELPER exit immediately via argparse instead of starting the app.
+  local helper_bin=""
+  while IFS= read -r helper_bin; do
+    [[ -n "${helper_bin}" ]] || continue
+    run_as_target_user rm -f "${out_db}" "${out_db}-wal" "${out_db}-shm" "${out_db}-journal" >/dev/null 2>&1 || true
+    if run_as_target_user env \
+      DSA_SQLITE_BACKUP_HELPER=1 \
+      DSA_SQLITE_BACKUP_SRC="${abs_input_db}" \
+      DSA_SQLITE_BACKUP_DST="${out_db}" \
+      DSA_SQLITE_BACKUP_READONLY="${read_only}" \
+      "${helper_bin}" --dsa-internal-sqlite-helper >/dev/null 2>&1 \
+      && [[ -f "${out_db}" && -s "${out_db}" ]]; then
+      return 0
+    fi
+    run_as_target_user rm -f "${out_db}" "${out_db}-wal" "${out_db}-shm" "${out_db}-journal" >/dev/null 2>&1 || true
+  done < <(list_bundled_sqlite_helpers)
 
   local sqlite_bin=""
   if command -v sqlite3 >/dev/null 2>&1; then
@@ -672,10 +714,27 @@ finally:
 }
 
 is_empty_sqlite_database() {
-  local db="$1" check row_query rows
+  local db="$1" check row_query rows abs_db helper_bin helper_out helper_rc
   if [[ ! -f "${db}" || -L "${db}" ]] || has_sqlite_sidecars "${db}"; then
     return 1
   fi
+  abs_db="$(resolve_abs_path "${db}")"
+  while IFS= read -r helper_bin; do
+    [[ -n "${helper_bin}" ]] || continue
+    helper_rc=0
+    helper_out="$(run_as_target_user env \
+      DSA_SQLITE_EMPTY_CHECK_HELPER=1 \
+      DSA_SQLITE_CHECK_DB="${abs_db}" \
+      "${helper_bin}" --dsa-internal-sqlite-helper 2>/dev/null)" || helper_rc=$?
+    helper_out="${helper_out%$'\r'}"
+    if [[ "${helper_rc}" -eq 0 && "${helper_out}" == "DSA_SQLITE_EMPTY_CHECK_OK:empty" ]]; then
+      return 0
+    fi
+    if [[ "${helper_rc}" -eq 10 && "${helper_out}" == "DSA_SQLITE_EMPTY_CHECK_OK:non_empty" ]]; then
+      return 1
+    fi
+  done < <(list_bundled_sqlite_helpers)
+
   check="$(query_migration_sqlite_readonly "${db}" 'PRAGMA quick_check;' 2>/dev/null)" || return 1
   [[ "${check}" == "ok" ]] || return 1
   # Include all tables, even internal tables, so an unfamiliar schema is never

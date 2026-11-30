@@ -49,6 +49,7 @@ const RELEASES_PAGE_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/rel
 const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const DESKTOP_UPDATE_BACKUP_DIR = '.dsa-desktop-update-backup';
+const DESKTOP_UPDATE_BACKUP_STAGING_PREFIX = `${DESKTOP_UPDATE_BACKUP_DIR}.staging-`;
 const DESKTOP_UPDATE_BACKUP_MANIFEST_FILE = 'runtime-state.json';
 const DESKTOP_BACKEND_DEFAULT_HOST = '127.0.0.1';
 const DESKTOP_SHARE_IMAGE_WIDTH = 1080;
@@ -514,13 +515,31 @@ function readUpdateBackupManifest() {
   return manifest;
 }
 
-function writeUpdateBackupManifest(manifest) {
-  const backupRoot = resolveUpdateBackupRoot();
-  ensureDirectory(backupRoot);
-  const manifestPath = resolveUpdateBackupManifestPath();
+function writeUpdateBackupManifest(manifest, targetDir = resolveUpdateBackupRoot()) {
+  ensureDirectory(targetDir);
+  const manifestPath = path.join(targetDir, DESKTOP_UPDATE_BACKUP_MANIFEST_FILE);
   const tmpManifestPath = `${manifestPath}.tmp.${process.pid}.${Date.now()}`;
   fs.writeFileSync(tmpManifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
   fs.renameSync(tmpManifestPath, manifestPath);
+}
+
+function cleanupUpdateBackupStagingDirs() {
+  try {
+    const userDataDir = app.getPath('userData');
+    if (!fs.existsSync(userDataDir)) {
+      return;
+    }
+    fs.readdirSync(userDataDir, { withFileTypes: true }).forEach((entry) => {
+      if (!entry.name.startsWith(DESKTOP_UPDATE_BACKUP_STAGING_PREFIX)) {
+        return;
+      }
+      try {
+        fs.rmSync(path.join(userDataDir, entry.name), { recursive: true, force: true });
+      } catch (_entryErr) {
+      }
+    });
+  } catch (_error) {
+  }
 }
 
 function cleanupUpdateBackupRoot() {
@@ -528,6 +547,7 @@ function cleanupUpdateBackupRoot() {
     fs.rmSync(resolveUpdateBackupRoot(), { recursive: true, force: true });
   } catch (_error) {
   }
+  cleanupUpdateBackupStagingDirs();
 }
 
 function normalizeBackupFileList(manifest) {
@@ -626,57 +646,84 @@ function backupPackagedRuntimeState() {
 
   const runtimeEntries = resolveRuntimeFileEntries();
   const backedUpFiles = [];
+  const backupRoot = resolveUpdateBackupRoot();
+  const userDataDir = path.dirname(backupRoot);
 
-  cleanupUpdateBackupRoot();
-  ensureDirectory(resolveUpdateBackupRoot());
+  // Stage all runtime backup files and runtime-state.json inside an unpublished
+  // sibling staging directory, then atomically publish backupRoot via rename so an
+  // interruption before manifest publication never leaves a manifest-less backupRoot
+  // that blocks restarting the still-installed previous version (OR-COR-ea1b8457).
+  ensureDirectory(userDataDir);
+  cleanupUpdateBackupStagingDirs();
+  const stagingRoot = fs.mkdtempSync(path.join(userDataDir, DESKTOP_UPDATE_BACKUP_STAGING_PREFIX));
 
-  const mainDbEntry = runtimeEntries.find((entry) => entry.relativePath === SQLITE_MAIN_DB_RELATIVE_PATH);
-  if (mainDbEntry) {
-    const mainDbKind = inspectPathKindSync(mainDbEntry.absolutePath);
-    const hasSidecar = SQLITE_SIDECAR_SUFFIXES.some((suffix) =>
-      pathExistsOrSymlinkSync(`${mainDbEntry.absolutePath}${suffix}`)
+  try {
+    const mainDbEntry = runtimeEntries.find((entry) => entry.relativePath === SQLITE_MAIN_DB_RELATIVE_PATH);
+    if (mainDbEntry) {
+      const mainDbKind = inspectPathKindSync(mainDbEntry.absolutePath);
+      const hasSidecar = SQLITE_SIDECAR_SUFFIXES.some((suffix) =>
+        pathExistsOrSymlinkSync(`${mainDbEntry.absolutePath}${suffix}`)
+      );
+
+      if (mainDbKind === 'missing') {
+        if (hasSidecar) {
+          throw new Error(
+            `Incomplete SQLite database family in ${path.dirname(mainDbEntry.absolutePath)}: sidecar file(s) exist without ${SQLITE_MAIN_DB_RELATIVE_PATH}`
+          );
+        }
+      } else if (mainDbKind !== 'file') {
+        throw new Error(
+          `Unsupported SQLite database path (${mainDbKind}) at ${mainDbEntry.absolutePath}`
+        );
+      } else {
+        // Always use SQLite Online Backup API + integrity_check so WAL/hot-journal commits
+        // are merged cleanly and corrupt headers are never silently copied as valid backups.
+        const stagedDbBackupPath = path.join(stagingRoot, SQLITE_MAIN_DB_RELATIVE_PATH);
+        backupSqliteDatabaseSync(mainDbEntry.absolutePath, stagedDbBackupPath, {
+          allowOverwrite: true,
+        });
+        backedUpFiles.push(SQLITE_MAIN_DB_RELATIVE_PATH);
+      }
+    }
+
+    runtimeEntries.forEach(({ relativePath, absolutePath }) => {
+      if (SQLITE_DB_FAMILY_SET.has(relativePath)) {
+        return;
+      }
+      if (!fs.existsSync(absolutePath)) {
+        return;
+      }
+      copyRuntimeStatePathSync(absolutePath, path.join(stagingRoot, relativePath));
+      backedUpFiles.push(relativePath);
+    });
+
+    if (!backedUpFiles.length) {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+      cleanupUpdateBackupRoot();
+      return;
+    }
+
+    writeUpdateBackupManifest(
+      {
+        backedAt: new Date().toISOString(),
+        appVersion: resolveDesktopVersion(),
+        files: backedUpFiles,
+      },
+      stagingRoot
     );
 
-    if (mainDbKind === 'missing') {
-      if (hasSidecar) {
-        throw new Error(
-          `Incomplete SQLite database family in ${path.dirname(mainDbEntry.absolutePath)}: sidecar file(s) exist without ${SQLITE_MAIN_DB_RELATIVE_PATH}`
-        );
-      }
-    } else if (mainDbKind !== 'file') {
-      throw new Error(
-        `Unsupported SQLite database path (${mainDbKind}) at ${mainDbEntry.absolutePath}`
-      );
-    } else {
-      // Always use SQLite Online Backup API + integrity_check so WAL/hot-journal commits
-      // are merged cleanly and corrupt headers are never silently copied as valid backups.
-      backupSqliteDatabaseSync(mainDbEntry.absolutePath, mainDbEntry.backupPath, {
-        allowOverwrite: true,
-      });
-      backedUpFiles.push(SQLITE_MAIN_DB_RELATIVE_PATH);
+    // Replace any previous backupRoot only after stagingRoot is complete with manifest.
+    if (pathExistsOrSymlinkSync(backupRoot)) {
+      fs.rmSync(backupRoot, { recursive: true, force: true });
     }
+    fs.renameSync(stagingRoot, backupRoot);
+  } catch (error) {
+    try {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+    } catch (_cleanupErr) {
+    }
+    throw error;
   }
-
-  runtimeEntries.forEach(({ relativePath, absolutePath, backupPath }) => {
-    if (SQLITE_DB_FAMILY_SET.has(relativePath)) {
-      return;
-    }
-    if (!fs.existsSync(absolutePath)) {
-      return;
-    }
-    copyRuntimeStatePathSync(absolutePath, backupPath);
-    backedUpFiles.push(relativePath);
-  });
-
-  if (!backedUpFiles.length) {
-    return;
-  }
-
-  writeUpdateBackupManifest({
-    backedAt: new Date().toISOString(),
-    appVersion: resolveDesktopVersion(),
-    files: backedUpFiles,
-  });
 }
 
 function restorePackagedRuntimeStateFromBackup() {
@@ -690,6 +737,10 @@ function restorePackagedRuntimeStateFromBackup() {
   if (!isWindowsNsisInstalledApp()) {
     return result;
   }
+
+  // Discard any unpublished staging directories left behind by an interrupted backup
+  // before manifest publication (the backup never finished and NSIS never started).
+  cleanupUpdateBackupStagingDirs();
 
   let manifest = null;
   let backupRoot = null;
@@ -760,13 +811,35 @@ function restorePackagedRuntimeStateFromBackup() {
         const movedLiveFiles = [];
         let publishedNewMain = false;
         let rollbackIncomplete = false;
+        const dbFamilyFilesToStage = dbFamilyManifestFiles.slice();
 
         try {
+          // Compatibility guard (OR-COM-cd2b954b): an older version's partial restore may
+          // have rewritten manifest.files to only list stock_analysis.db while leaving
+          // stock_analysis.db-wal or -journal in backupRoot. Always include physically
+          // present backup sidecars in staging so WAL/journal commits are never discarded.
+          for (const suffix of ['-wal', '-journal']) {
+            const sidecarRel = `${SQLITE_MAIN_DB_RELATIVE_PATH}${suffix}`;
+            const sidecarCanonical = `${SQLITE_MAIN_DB_CANONICAL_PATH}${suffix}`;
+            if (dbFamilyCanonicalSet.has(sidecarCanonical)) {
+              continue;
+            }
+            const sidecarAbs = path.join(backupRoot, sidecarRel);
+            const sidecarKind = inspectPathKindSync(sidecarAbs);
+            if (sidecarKind === 'missing') {
+              continue;
+            }
+            if (sidecarKind !== 'file') {
+              throw new Error(`Unexpected ${sidecarKind} at backup SQLite sidecar path: ${sidecarAbs}`);
+            }
+            dbFamilyFilesToStage.push(sidecarRel);
+          }
+
           ensureDirectory(targetDataDir);
           stageDir = fs.mkdtempSync(path.join(targetDataDir, '.dsa-sqlite-restore-stage-'));
           const stagedMainDbPath = path.join(stageDir, 'stock_analysis.db');
 
-          dbFamilyManifestFiles.forEach((relativePath) => {
+          dbFamilyFilesToStage.forEach((relativePath) => {
             const canonicalRel = toCanonicalRelativePath(relativePath);
             // Omit -shm from staging so SQLite rebuilds the WAL index cleanly.
             if (canonicalRel === `${SQLITE_MAIN_DB_CANONICAL_PATH}-shm`) {
@@ -819,7 +892,7 @@ function restorePackagedRuntimeStateFromBackup() {
 
           fs.renameSync(stagedVerifiedDbPath, mainTargetPath);
           publishedNewMain = true;
-          result.restored.push(...dbFamilyManifestFiles);
+          result.restored.push(...dbFamilyFilesToStage);
         } catch (error) {
           const rollbackErrors = [];
           if (publishedNewMain) {
@@ -853,7 +926,7 @@ function restorePackagedRuntimeStateFromBackup() {
           if (rollbackIncomplete && rollbackDir) {
             message = `${message}; rollback incomplete (${rollbackErrors.join('; ')}); preserved live database copy at ${rollbackDir}`;
           }
-          failedRelativeFiles.push(...dbFamilyManifestFiles);
+          failedRelativeFiles.push(...dbFamilyFilesToStage);
           result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (${message})`);
         } finally {
           if (stageDir) {

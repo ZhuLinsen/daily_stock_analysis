@@ -64,6 +64,47 @@ if os.getenv("DSA_SQLITE_BACKUP_HELPER") == "1":
             _src.close()
     sys.exit(0)
 
+if os.getenv("DSA_SQLITE_EMPTY_CHECK_HELPER") == "1":
+    import sqlite3
+    import sys
+
+    _check_path = os.getenv("DSA_SQLITE_CHECK_DB", "")
+    if not _check_path:
+        print("DSA_SQLITE_EMPTY_CHECK_ERROR: missing DSA_SQLITE_CHECK_DB", file=sys.stderr)
+        sys.exit(2)
+
+    _conn = None
+    try:
+        _check_uri = f"{Path(os.path.abspath(_check_path)).as_uri()}?mode=ro"
+        _conn = sqlite3.connect(_check_uri, uri=True, timeout=5.0)
+        _qc = _conn.execute("PRAGMA quick_check").fetchone()
+        if not _qc or _qc[0] != "ok":
+            raise RuntimeError(f"quick_check failed: {_qc}")
+        _tables = [
+            row[0]
+            for row in _conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+            if isinstance(row[0], str)
+        ]
+        _has_rows = False
+        for _tbl in _tables:
+            _escaped = _tbl.replace('"', '""')
+            if _conn.execute(f'SELECT 1 FROM "{_escaped}" LIMIT 1').fetchone() is not None:
+                _has_rows = True
+                break
+        if _has_rows:
+            print("DSA_SQLITE_EMPTY_CHECK_OK:non_empty")
+            sys.exit(10)
+        print("DSA_SQLITE_EMPTY_CHECK_OK:empty")
+    except Exception as _exc:
+        print(f"DSA_SQLITE_EMPTY_CHECK_ERROR: {_exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if _conn is not None:
+            _conn.close()
+    sys.exit(0)
+
 import json
 import multiprocessing
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union

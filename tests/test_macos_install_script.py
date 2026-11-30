@@ -6,6 +6,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -1261,3 +1262,104 @@ PATH="${PATH#*:}" exec mv "$@"
     assert res_rb.returncode != 0
     assert (existing_rb / "ORIGINAL_VERSION").read_text(encoding="utf-8") == "v1"
     assert not (install_dir_rb / ".Daily Stock Analysis.app.install.lock").exists()
+
+
+def test_macos_install_script_migrates_wal_via_bundled_helper_without_host_sqlite3_or_python(
+    tmp_path: Path,
+) -> None:
+    """Verify install-macos.sh uses the bundled backend helper when host sqlite3/python3 fail (OR-COM-cd718f96)."""
+    fake_bin = tmp_path / "bin_no_host_tools"
+    trace_log = tmp_path / "trace.log"
+    helper_trace = tmp_path / "helper_trace.log"
+    install_dir = tmp_path / "Applications"
+    user_data = tmp_path / "UserData"
+    install_dir.mkdir()
+    user_data.mkdir()
+
+    existing_app = install_dir / "Daily Stock Analysis.app"
+    legacy_db = existing_app / "Contents" / "MacOS" / "data" / "stock_analysis.db"
+    _create_uncheckpointed_wal_pair(
+        tmp_path / "seed",
+        legacy_db,
+        baseline_row=("600519", "base-row"),
+        wal_only_row=("000001", "wal-only-row"),
+    )
+
+    _write_fake_macos_installer_env(fake_bin, trace_log=trace_log)
+
+    # Make host sqlite3 and python3 unconditionally fail so ONLY the bundled helper can succeed.
+    for blocked in ("sqlite3", "python3"):
+        _write_exec(
+            fake_bin / blocked,
+            f"""#!/usr/bin/env bash
+printf 'blocked_host_%s %s\\n' {shlex.quote(blocked)} "$*" >> {shlex.quote(_bash_path(helper_trace))}
+exit 127
+""",
+        )
+
+    # Inject a bundled backend helper inside the mounted DMG .app that invokes repo main.py.
+    real_python = _bash_path(Path(sys.executable))
+    main_py_posix = _bash_path(REPO_ROOT / "main.py")
+    hdiutil_path = fake_bin / "hdiutil"
+    hdiutil_text = hdiutil_path.read_text(encoding="utf-8")
+    helper_snippet = f"""  mkdir -p "${{mountpoint}}/Daily Stock Analysis.app/Contents/Resources/backend/stock_analysis"
+  cat > "${{mountpoint}}/Daily Stock Analysis.app/Contents/Resources/backend/stock_analysis/stock_analysis" <<'HELPER_EOF'
+#!/usr/bin/env bash
+printf 'bundled_helper mode=%s empty=%s args=%s\\n' "${{DSA_SQLITE_BACKUP_HELPER:-0}}" "${{DSA_SQLITE_EMPTY_CHECK_HELPER:-0}}" "$*" >> {shlex.quote(_bash_path(helper_trace))}
+if [[ -x /usr/bin/python3 ]]; then
+  exec /usr/bin/python3 {shlex.quote(main_py_posix)} "$@"
+fi
+exec {shlex.quote(real_python)} {shlex.quote(main_py_posix)} "$@"
+HELPER_EOF
+  chmod +x "${{mountpoint}}/Daily Stock Analysis.app/Contents/Resources/backend/stock_analysis/stock_analysis"
+"""
+    hdiutil_path.write_text(
+        hdiutil_text.replace(
+            '  chmod +x "${mountpoint}/Daily Stock Analysis.app/Contents/MacOS/Daily Stock Analysis"\n',
+            '  chmod +x "${mountpoint}/Daily Stock Analysis.app/Contents/MacOS/Daily Stock Analysis"\n' + helper_snippet,
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    res = _run_installer(
+        fake_bin,
+        ["--dir", _bash_path(install_dir), "--no-open"],
+        extra_env={"DSA_MACOS_USER_DATA_DIR": _bash_path(user_data)},
+    )
+    assert res.returncode == 0, res.stderr
+    helper_log = helper_trace.read_text(encoding="utf-8")
+    assert "bundled_helper mode=1 empty=0 args=--dsa-internal-sqlite-helper" in helper_log
+    assert "blocked_host_sqlite3" not in helper_log
+    assert "blocked_host_python3" not in helper_log
+
+    target_db = user_data / "data" / "stock_analysis.db"
+    assert target_db.is_file()
+    assert _read_sqlite_rows_and_integrity(target_db) == (
+        [("000001", "wal-only-row"), ("600519", "base-row")],
+        "ok",
+    )
+
+    # Also verify main.py DSA_SQLITE_EMPTY_CHECK_HELPER=1 directly on empty vs non-empty DBs.
+    empty_db = tmp_path / "empty.db"
+    with closing(sqlite3.connect(empty_db)) as conn, conn:
+        conn.execute("CREATE TABLE analysis_history (code TEXT, summary TEXT)")
+    empty_res = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "main.py"), "--dsa-internal-sqlite-helper"],
+        env={**os.environ, "DSA_SQLITE_EMPTY_CHECK_HELPER": "1", "DSA_SQLITE_CHECK_DB": str(empty_db)},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert empty_res.returncode == 0, empty_res.stderr
+    assert empty_res.stdout.strip() == "DSA_SQLITE_EMPTY_CHECK_OK:empty"
+
+    non_empty_res = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "main.py"), "--dsa-internal-sqlite-helper"],
+        env={**os.environ, "DSA_SQLITE_EMPTY_CHECK_HELPER": "1", "DSA_SQLITE_CHECK_DB": str(target_db)},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert non_empty_res.returncode == 10, non_empty_res.stderr
+    assert non_empty_res.stdout.strip() == "DSA_SQLITE_EMPTY_CHECK_OK:non_empty"
