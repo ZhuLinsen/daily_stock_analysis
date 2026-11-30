@@ -156,6 +156,12 @@ class WatchlistCommand(BotCommand):
         changed = {"hit": False}
 
         def apply(codes: list) -> None:
+            # 每次尝试都从零判定本次是否命中（OR-COR-34281f49）：乐观并发
+            # 重试会重建副本再进回调（watchlist_service.edit_watchlist）。
+            # 首次尝试在内存副本上的置位若跨尝试泄漏，冲突后重读时目标
+            # 已被其他入口移除的 no-op 重试会虚报「已移除」。最终回复以
+            # 最后一次尝试（即 edit_watchlist 实际保存的那次）为准。
+            changed["hit"] = False
             if mode == "add":
                 if not any(
                     watchlist_match_key(existing) == requested_key

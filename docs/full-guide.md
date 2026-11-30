@@ -1218,6 +1218,14 @@ WECOM_AIBOT_PUSH_CHAT_ID=          # 主动推送目标会话 chatid（单聊=�
 
 **主动推送渠道（可选，默认关）：**除对话回复外，还可让分析报告（个股/日报等）经通知体系主动推送到指定企微会话。需 `WECOM_AIBOT_ENABLED=true` 且凭据齐备，再设置 `WECOM_AIBOT_PUSH_CHAT_ID` 并开启 `WECOM_AIBOT_PUSH_ENABLED`。该渠道与对话来源会话互斥：`/analyze` 等命令的回复始终只走来源会话（旁路语义），不会因开启推送而重复收到；在纯 CLI/定时模式下没有后台长连接时，首次推送会自动拉起后台客户端。官方前置条件：目标用户须先给机器人发过消息（会话已存在），否则服务端拒绝推送。
 
+**对话内自选股管理（`/watchlist`）：**
+
+- `/watchlist` 或 `/watchlist list`——查看当前自选列表（公开，无需管理员）；
+- `/watchlist add <代码>`——加入自选；`/watchlist remove <代码>`——移出自选。两者仅限 `BOT_ADMIN_USERS` 配置的管理员（逗号分隔的用户 ID，企微为消息 userid）；`BOT_ADMIN_USERS` 未配置时命令会拒绝并提示配置方法；
+- 代码与 Web API 自选股入口走同一校验（支持 `600519`、`AAPL`、`HK00700`、`930955.CSI` 等形态），且每次只接受一个代码参数；修改结果与 Web 设置页实时互通（同一配置项 `STOCK_LIST`）。
+
+> 误改自选列表的恢复方式：在 Web 设置页（或 `/watchlist add/remove`）重新调整即可——写入走乐观并发校验，失败时列表保持原样并如实报错，不会部分写入。
+
 ### 飞书
 
 Webhook 和 App Bot 交互卡片可附带 Web 工作台按钮。优先读取 `FEISHU_CARD_WEB_URL`，留空时读取 `DSA_WEB_URL`。填写收件人可访问的 `http://` 或 `https://` 地址，两项均清空即可停用按钮。`FEISHU_MAX_BYTES` 控制每页正文预算。分页还会检查完整 JSON 请求体，Webhook 限为 20,000 字节，App Bot 限为 30,000 字节。若工作台 URL 过长导致卡片无法分页，发送时会省略按钮。[飞书自定义机器人指南](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot) · [飞书消息 API](https://open.feishu.cn/document/server-docs/im-v1/message/create)

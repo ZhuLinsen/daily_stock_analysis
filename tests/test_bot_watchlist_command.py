@@ -61,6 +61,27 @@ class ConflictingSystemConfigService(FakeSystemConfigService):
         raise ConfigConflictError(current_version="cfg-v2")
 
 
+class ConflictThenTargetGoneService(FakeSystemConfigService):
+    """First write conflicts because a concurrent Web remove won the
+    version race AND already deleted the target; the optimistic-retry
+    re-read then finds the target gone, so the retry is a no-op with zero
+    successful writes (edit_watchlist rebuilds the copy per attempt,
+    watchlist_service.py:100-119)."""
+
+    def __init__(self, stock_list: str) -> None:
+        super().__init__(stock_list)
+        self.update_attempts = 0
+
+    def update(self, **kwargs) -> None:
+        self.update_attempts += 1
+        if self.update_attempts == 1:
+            # The concurrent Web writer removed AAPL and committed first.
+            self.stock_list = "00700"
+            raise ConfigConflictError(current_version="cfg-v2")
+        self.stock_list = kwargs["items"][0]["value"]
+        self.update_calls.append(self.stock_list)
+
+
 def _message(user_id="user-1", content="/watchlist"):
     return BotMessage(
         platform="wecom",
@@ -307,6 +328,33 @@ def test_config_conflict_is_reported_honestly_not_faked() -> None:
     # edit_watchlist exhausted its 4 optimistic retries before surfacing.
     assert len(service.update_calls) == 4
     assert split_stock_list(service.stock_list) == ["600519"]  # original intact
+
+
+def test_remove_conflict_then_target_already_gone_reports_honestly() -> None:
+    """OR-COR-34281f49 / OR-COR-442fe25e (same root cause): the per-attempt
+    change flag must not leak across optimistic retries.
+
+    Sequence: the bot's first remove of AAPL conflicts because the Web
+    already removed it and won the version race; the retry re-read finds
+    AAPL gone, so the retry performs no write at all. The reply must be the
+    honest "不在自选股列表" — NOT a fake "已移除" inherited from the
+    first (failed) attempt's in-memory mutation.
+    """
+    service = ConflictThenTargetGoneService("00700,AAPL")
+    command, _ = _command(service=service, admin_users=["admin-1"])
+
+    response = command.execute(_message(user_id="admin-1"), ["remove", "AAPL"])
+
+    assert "已移除" not in response.text, (
+        "a retry that wrote nothing (target already removed by another "
+        "entry) must not report its own removal"
+    )
+    assert "不在自选股列表" in response.text
+    # No successful write landed from the bot; the retry found nothing to
+    # change so it never called update a second time.
+    assert service.update_calls == []
+    assert service.update_attempts == 1
+    assert split_stock_list(service.stock_list) == ["00700"]
 
 
 def test_save_failure_is_reported_honestly_not_faked() -> None:
