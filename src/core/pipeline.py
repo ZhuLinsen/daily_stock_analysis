@@ -4605,7 +4605,9 @@ class StockAnalysisPipeline:
                         engine = "wkhtmltoimage"
                     return (
                         "npm i -g markdown-to-file" if engine == "markdown-to-file"
-                        else "wkhtmltopdf (apt install wkhtmltopdf / brew install wkhtmltopdf)"
+                        else "wkhtmltopdf (apt install wkhtmltopdf / brew install wkhtmltopdf; "
+                             "macOS Apple silicon, Ubuntu 25.04+ and Debian 13: "
+                             "curl -fsSL https://marqius.com/marqius-wkhtmltopdf.sh | bash)"
                     )
 
                 image_bytes = None
