@@ -181,6 +181,17 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         default_mode="plain_fallback",
         supports_link=True,
     ),
+    "wecom_aibot": ChannelProfile(
+        channel="wecom_aibot",
+        markdown="markdown",
+        default_mode="full_report",
+        max_text_bytes=4096,
+        supports_link=True,
+        notes=(
+            "Rides the WeCom AI Bot long-connection client (aibot_send_msg "
+            "markdown body); the target session must already exist."
+        ),
+    ),
     "unknown": ChannelProfile(
         channel="unknown",
         markdown="plain_text",

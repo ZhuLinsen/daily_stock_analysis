@@ -1,0 +1,149 @@
+# -*- coding: utf-8 -*-
+"""
+企业微信智能机器人（AI Bot）主动推送渠道 sender（Issue #755 Phase 2）
+====================================================================
+
+把分析报告（个股/日报/大盘复盘等）经现有通知体系
+（``NotificationChannel.WECOM_AIBOT`` → ``ChannelDetector`` /
+``_send_to_static_channel``）推送到指定企微会话。
+
+设计要点（对齐 Wave 2 计划默认值）：
+
+- **默认关**：``WECOM_AIBOT_PUSH_ENABLED=false``（默认）时本 sender 零副作用
+  ——先查开关与 chat_id，不满足直接 ``False``，**不会**构造长连接客户端。
+- **贴主链路**：复用 Phase 1 长连接客户端
+  （``bot.platforms.wecom_aibot.get_wecom_aibot_client()``），不开平行入口；
+  需 ``WECOM_AIBOT_ENABLED=true`` 且凭据齐备（客户端构造的既有前置）。
+- **惰性启动**（critic 修订：修复「CLI/定时模式推送必死」缺口）：
+  ``main.start_bot_stream_clients`` 只在 API server 启动后被调用，
+  CLI/定时任务模式下后台客户端从未启动，``send_to_chat`` 会因
+  ``_running=False`` 直接拒绝。本 sender 在首次推送时用模块级
+  ``threading.Lock`` + 双检（进锁后再查 ``is_running``）按需拉起
+  ``start_background()``，并发发送恰好一次启动；不触碰 main.py。
+- **不重复等待**：认证就绪的有界等待（``wait_for_auth_ready``，Wave 1）
+  是 ``send_to_chat`` 内部的唯一等待点，本 sender 不再等待。
+- **不虚报**：未启用 / 未配置 chat_id / 客户端不可用 / 发送失败 / 异常
+  一律显式 ``False``。
+- 旁路互斥（既有语义，零改动）：来源会话上下文命中时通知体系已跳过全部
+  静态渠道，本 sender 只会在静态广播路径被调用，不会造成重复推送。
+
+官方前置条件：``aibot_send_msg`` 只能推送到已存在的会话——目标用户须先给
+机器人发过消息（单聊 chatid=用户 userid，群聊 chatid=群 ID），否则服务端
+按 errcode != 0 拒绝，``send_to_chat`` 按失败处理（保守退款）。
+"""
+
+import logging
+import threading
+from typing import Optional
+
+from src.config import Config
+from src.formatters import strip_hidden_markdown_metadata
+
+
+logger = logging.getLogger(__name__)
+
+
+# 惰性启动互斥：防止并发首推双启（start_background 自身对存活线程拒绝二次
+# 启动，但「两个发送者同时看到未运行 → 两次 start 调用」会有一方拿到 False
+# 而虚报失败；锁 + 双检让第二个等待者直接复用已启动的客户端）。
+_wecom_aibot_push_start_lock = threading.Lock()
+
+
+class WecomAibotSender:
+    """企微智能机器人主动推送 sender（NotificationService mixin 之一）。"""
+
+    def __init__(self, config: Config):
+        """
+        初始化企微智能机器人推送配置
+
+        Args:
+            config: 配置对象
+        """
+        self._wecom_aibot_push_enabled = bool(
+            getattr(config, 'wecom_aibot_push_enabled', False)
+        )
+        self._wecom_aibot_push_chat_id = (
+            getattr(config, 'wecom_aibot_push_chat_id', None) or None
+        )
+        self._wecom_aibot_enabled = bool(getattr(config, 'wecom_aibot_enabled', False))
+
+    def send_to_wecom_aibot_chat(self, content: str) -> bool:
+        """
+        推送消息到企微智能机器人指定会话（aibot_send_msg）
+
+        顺序：开关/chat_id 检查（零副作用前置）→ 内容清洗 → 惰性启动 →
+        ``client.send_to_chat``（内部单点等待认证就绪 + 双窗口配额 + 回执）。
+
+        Args:
+            content: Markdown 格式的消息内容
+
+        Returns:
+            是否发送成功（未启用/未配置/不可用/失败/异常一律显式 False）
+        """
+        if not self._wecom_aibot_push_enabled:
+            logger.debug(
+                "[WeCom Aibot Push] WECOM_AIBOT_PUSH_ENABLED is not enabled, "
+                "skipping push notification"
+            )
+            return False
+        chat_id = self._wecom_aibot_push_chat_id
+        if not chat_id or not str(chat_id).strip():
+            logger.warning(
+                "[WeCom Aibot Push] WECOM_AIBOT_PUSH_CHAT_ID is not configured, "
+                "skipping push notification"
+            )
+            return False
+
+        sanitized_content = strip_hidden_markdown_metadata(content).strip()
+        if not sanitized_content:
+            logger.warning(
+                "[WeCom Aibot Push] message content is empty, skipping push notification"
+            )
+            return False
+
+        client = self._ensure_push_client_started()
+        if client is None:
+            return False
+
+        try:
+            return bool(client.send_to_chat(str(chat_id).strip(), sanitized_content))
+        except Exception as exc:
+            logger.error("[WeCom Aibot Push] push to chat failed: %s", exc)
+            return False
+
+    def _ensure_push_client_started(self) -> Optional[object]:
+        """确保长连接客户端已启动（惰性启动：锁 + 双检，恰好一次启动）。
+
+        客户端工厂（``get_wecom_aibot_client``）未配置凭据/缺 SDK 时返回
+        None（零线程副作用）；总开关 ``WECOM_AIBOT_ENABLED`` 关闭时不代启
+        （避免 push 误配置拉起对话机器人），返回 None 由调用方按失败处理。
+        """
+        # 延迟导入：bot 层反向依赖 src 通知层会成环，方法内导入保持无环
+        from bot.platforms.wecom_aibot import get_wecom_aibot_client
+
+        if not self._wecom_aibot_enabled:
+            logger.warning(
+                "[WeCom Aibot Push] WECOM_AIBOT_ENABLED is off; cannot ensure "
+                "the long-connection client, skipping push notification"
+            )
+            return None
+
+        client = get_wecom_aibot_client()
+        if client is None:
+            logger.warning(
+                "[WeCom Aibot Push] long-connection client unavailable "
+                "(SDK missing or credentials not configured), skipping push"
+            )
+            return None
+        if client.is_running():
+            return client
+
+        with _wecom_aibot_push_start_lock:
+            # 双检：等待锁期间其他发送者可能已完成启动
+            if not client.is_running():
+                logger.info(
+                    "[WeCom Aibot Push] background client not running "
+                    "(CLI/scheduler mode), lazy-starting it for push"
+                )
+                client.start_background()
+        return client
