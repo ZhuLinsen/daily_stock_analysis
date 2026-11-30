@@ -134,9 +134,13 @@ def _send_json(handler: BaseHTTPRequestHandler, status: int, payload: Any, heade
     handler.wfile.flush()
 
 
-def _send_chunked_sse(handler: BaseHTTPRequestHandler, chunks: List[bytes], delay_sec: float = 0.0) -> None:
+def _send_chunked_sse(
+    handler: BaseHTTPRequestHandler, chunks: List[bytes], delay_sec: float = 0.0,
+    *, content_type: Optional[str] = "text/event-stream; charset=utf-8",
+) -> None:
     handler.send_response(200)
-    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    if content_type is not None:
+        handler.send_header("Content-Type", content_type)
     handler.send_header("Transfer-Encoding", "chunked")
     handler.send_header("Connection", "close")
     handler.end_headers()

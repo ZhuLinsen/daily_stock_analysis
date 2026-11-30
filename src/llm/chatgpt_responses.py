@@ -235,7 +235,9 @@ def _stream(service, source, items, instructions, timeout, tools, progress, reco
                 if error.code == USAGE_LIMIT_PAUSED:
                     pause_usage()
                 raise error
-            if not _is_sse_content_type(response.getheader("content-type")):
+            # ChatGPT plan responses can stream valid SSE without a Content-Type header.
+            content_type = response.getheader("content-type")
+            if content_type is not None and not _is_sse_content_type(content_type):
                 raise ChatGPTError(
                     "chatgpt_protocol_error", "ChatGPT returned a non-streaming response", request_id=request_id,
                 )

@@ -1573,6 +1573,7 @@ def _native_report_and_tools(tmp_path):
     from src.services.analysis_service import AnalysisService
     from src.utils.data_processing import parse_json_field
     from src.storage import DatabaseManager, LLMUsage
+    from tests.test_llm_native_runtime import _send_chunked_sse
 
     db = DatabaseManager(f"sqlite:///{tmp_path / 'native.db'}")
     origin = "http://127.0.0.1:8765"
@@ -1622,7 +1623,7 @@ def _native_report_and_tools(tmp_path):
         payloads.append(payload)
         event = completed(*output)
         event["response"].update(usage={"input_tokens": 5, "output_tokens": 2, "total_tokens": 7})
-        _send_responses_body(handler, f"data: {json.dumps(event)}\n\n")
+        _send_chunked_sse(handler, [f"data: {json.dumps(event)}\n\n".encode()], content_type=None)
 
     with pytest.MonkeyPatch.context() as patch, _responses_server(patch, upstream):
         patch.setattr(Config, "_instance", Config(
