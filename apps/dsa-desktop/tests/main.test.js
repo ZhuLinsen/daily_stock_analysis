@@ -1572,6 +1572,111 @@ test('Windows NSIS backup and restore preserve real SQLite WAL rows and strip st
   ]);
 });
 
+for (const failure of ['retired backup deletion', 'backup retirement', 'partial manifest rewrite']) {
+  test(`Windows SQLite restore cannot replay a stale snapshot after ${failure}`, (t) => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-restore-once-'));
+    const appDir = path.join(tempRoot, 'app');
+    const userDataDir = path.join(tempRoot, 'userData');
+    const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+    const appDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+    const manifestPath = path.join(backupRoot, 'runtime-state.json');
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+    createRealSqliteWalFixture({
+      scratchRoot: tempRoot,
+      legacyDbPath: appDbPath,
+      baselineCode: '600519',
+      baselineSummary: 'before-upgrade',
+      walCode: '000001',
+      walSummary: 'committed-before-upgrade',
+    });
+
+    let currentVersion = '3.12.0';
+    const mainModule = loadMainModule(t, {
+      platform: 'win32',
+      app: {
+        isPackaged: true,
+        getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+        getVersion: () => currentVersion,
+      },
+    });
+    t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+    if (failure === 'partial manifest rewrite') {
+      fs.writeFileSync(path.join(appDir, '.env'), 'REPORT_LANGUAGE=zh\n');
+    }
+    mainModule.backupPackagedRuntimeState();
+    currentVersion = '3.13.0';
+
+    const { rmSync, renameSync, copyFileSync } = fs;
+    let attempted = false;
+    fs.rmSync = (target, ...args) => {
+      if (failure === 'retired backup deletion' && (
+        target === backupRoot || (
+          path.dirname(target) === userDataDir &&
+          path.basename(target).startsWith('.dsa-desktop-update-backup.staging-')
+        )
+      )) {
+        attempted = true;
+        throw new Error('directory held open');
+      }
+      return rmSync(target, ...args);
+    };
+    fs.renameSync = (source, target) => {
+      if (
+        (failure === 'backup retirement' && source === backupRoot) ||
+        (failure === 'partial manifest rewrite' && target === manifestPath)
+      ) {
+        attempted = true;
+        throw new Error('rename blocked');
+      }
+      return renameSync(source, target);
+    };
+    fs.copyFileSync = (source, target) => {
+      if (failure === 'partial manifest rewrite' && source === path.join(backupRoot, '.env')) {
+        throw new Error('config restore blocked');
+      }
+      return copyFileSync(source, target);
+    };
+
+    let result;
+    try {
+      result = mainModule.restorePackagedRuntimeStateFromBackup();
+    } finally {
+      Object.assign(fs, { rmSync, renameSync, copyFileSync });
+    }
+
+    if (failure !== 'retired backup deletion') {
+      // If we cannot record that the snapshot is retired, startup must not
+      // start the backend before a safe retry.
+      assert.ok(result.failed.some((msg) => msg.startsWith('data/stock_analysis.db') && msg.includes('rename blocked')));
+      assert.ok(attempted);
+      assert.equal(fs.existsSync(manifestPath), true);
+      assert.deepEqual(mainModule.restorePackagedRuntimeStateFromBackup().failed, []);
+    } else {
+      assert.ok(attempted);
+      assert.deepEqual(result.failed, []);
+    }
+
+    runPythonSqliteHelper(`
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as conn:
+    conn.execute("INSERT INTO analysis_history VALUES ('000002', 'written-after-upgrade')")
+`, [appDbPath]);
+    const laterBoot = mainModule.restorePackagedRuntimeStateFromBackup();
+    assert.deepEqual(laterBoot.restored, []);
+    assert.equal(fs.existsSync(backupRoot), false);
+    assert.deepEqual(readRealSqliteRowsAndIntegrity(appDbPath), {
+      integrity: 'ok',
+      rows: [
+        ['000001', 'committed-before-upgrade'],
+        ['000002', 'written-after-upgrade'],
+        ['600519', 'before-upgrade'],
+      ],
+    });
+  });
+}
+
 test('restorePackagedRuntimeStateFromBackup fails closed on missing manifest WAL and retries full DB family atomically', (t) => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-atomic-family-'));
   const appDir = path.join(tempRoot, 'app');

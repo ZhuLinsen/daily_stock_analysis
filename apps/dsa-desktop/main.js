@@ -550,6 +550,22 @@ function cleanupUpdateBackupRoot() {
   cleanupUpdateBackupStagingDirs();
 }
 
+function retireRestoredUpdateBackup(backupRoot) {
+  // Removing an active backup in place can fail (e.g. a locked child file).
+  // First make the snapshot undiscoverable by restore, in one same-volume rename.
+  // Leftovers under the staging prefix are only eligible for cleanup, never replay.
+  const retiredRoot = fs.mkdtempSync(path.join(path.dirname(backupRoot), DESKTOP_UPDATE_BACKUP_STAGING_PREFIX));
+  try {
+    fs.renameSync(backupRoot, path.join(retiredRoot, 'retired'));
+  } finally {
+    try {
+      fs.rmSync(retiredRoot, { recursive: true, force: true });
+    } catch (error) {
+      logLine(`[update] deferred cleanup of retired runtime backup at ${retiredRoot}: ${error.message}`);
+    }
+  }
+}
+
 function normalizeBackupFileList(manifest) {
   if (manifest && Array.isArray(manifest.files) && manifest.files.length) {
     return manifest.files.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim());
@@ -770,9 +786,13 @@ function restorePackagedRuntimeStateFromBackup() {
   );
   if (isSameAppVersion) {
     const reason = `stale backup target ${backupAppVersion} was discarded because current version did not change`;
-    result.skipped.push(reason);
-    cleanupUpdateBackupRoot();
-    logLine(`[update] discarded runtime restore backup because app version did not change after update attempt: ${currentAppVersion}`);
+    try {
+      retireRestoredUpdateBackup(backupRoot);
+      result.skipped.push(reason);
+      logLine(`[update] discarded runtime restore backup because app version did not change after update attempt: ${currentAppVersion}`);
+    } catch (error) {
+      result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (could not retire stale update backup: ${error.message})`);
+    }
     return result;
   }
 
@@ -963,7 +983,12 @@ function restorePackagedRuntimeStateFromBackup() {
     });
   } finally {
     if (!result.failed.length) {
-      cleanupUpdateBackupRoot();
+      try {
+        retireRestoredUpdateBackup(backupRoot);
+      } catch (error) {
+        // Do not admit writes while a later startup could still replay this backup.
+        result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (could not retire update backup: ${error.message})`);
+      }
     } else {
       try {
         writeUpdateBackupManifest({
@@ -973,6 +998,11 @@ function restorePackagedRuntimeStateFromBackup() {
         });
       } catch (error) {
         logLine(`[update] failed to rewrite pending restore manifest: ${error instanceof Error ? error.message : String(error)}`);
+        if (dbFamilyManifestFiles.length > 0) {
+          // The old manifest still permits SQLite replay, even when only a
+          // non-database restore failed. Block writes until a safe retry.
+          result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (could not persist restore progress: ${error.message})`);
+        }
       }
     }
   }
