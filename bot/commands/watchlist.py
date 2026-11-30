@@ -120,9 +120,20 @@ class WatchlistCommand(BotCommand):
         if not dispatcher.is_admin(message.user_id):
             return BotResponse.error_response("此操作需要管理员权限")
 
+        sub_label = "add" if mode == "add" else "remove"
         if not args or not (args[0] or "").strip():
             return BotResponse.error_response(
-                f"请提供股票代码。用法: `/watchlist {'add' if mode == 'add' else 'remove'} <代码>`"
+                f"请提供股票代码。用法: `/watchlist {sub_label} <代码>`"
+            )
+        # 严格单参数（OR-COR-56359ba5）：真实聊天入口按空白 split，多余参数
+        # 此前被静默截断——`/watchlist add HELLO WORLD` 会把恰配美股正则的
+        # HELLO 写入 STOCK_LIST、WORLD 丢弃。add/remove 拒绝任何非单参数
+        # 形态，绝不部分写入；list（只读）保持宽松不受影响。
+        if len(args) != 1:
+            return BotResponse.error_response(
+                f"参数数量错误：`{sub_label}` 只接受 1 个股票代码参数"
+                f"（收到 {len(args)} 个，本次未执行）。\n"
+                f"用法: `/watchlist {sub_label} <代码>`"
             )
 
         from src.services.system_config_service import (

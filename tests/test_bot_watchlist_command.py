@@ -61,7 +61,7 @@ class ConflictingSystemConfigService(FakeSystemConfigService):
         raise ConfigConflictError(current_version="cfg-v2")
 
 
-def _message(user_id="user-1"):
+def _message(user_id="user-1", content="/watchlist"):
     return BotMessage(
         platform="wecom",
         message_id="msg-1",
@@ -69,7 +69,7 @@ def _message(user_id="user-1"):
         user_name=user_id,
         chat_id=user_id,
         chat_type=ChatType.PRIVATE,
-        content="/watchlist",
+        content=content,
     )
 
 
@@ -231,6 +231,63 @@ def test_missing_code_argument_is_rejected() -> None:
 
     assert "请提供股票代码" in response.text
     assert service.update_calls == []
+
+
+# ---------------------------------------------------------------------------
+# OR-COR-56359ba5: multi-argument mutations must be REJECTED, not silently
+# truncated. The real chat entry splits on whitespace (bot/models.py
+# get_command_and_args), so `/watchlist add HELLO WORLD` reaches the command
+# as ['add', 'HELLO', 'WORLD']; the pre-fix command validated and persisted
+# only args[0] ('HELLO' matches the US-code regex) and dropped 'WORLD'.
+# These tests go through the REAL parse path instead of hand-built arg lists.
+# ---------------------------------------------------------------------------
+
+
+def test_multi_arg_add_from_real_message_parsing_is_rejected() -> None:
+    service = FakeSystemConfigService("600519")
+    command, _ = _command(service=service, admin_users=["admin-1"])
+    message = _message(user_id="admin-1", content="/watchlist add HELLO WORLD")
+
+    cmd, args = message.get_command_and_args("/")
+    assert cmd == "watchlist"
+    assert args == ["add", "HELLO", "WORLD"]   # real split() output
+
+    response = command.execute(message, args)
+
+    assert "已加入" not in response.text        # HELLO must not be persisted
+    assert "用法" in response.text              # correct usage is shown
+    assert service.update_calls == []
+    assert split_stock_list(service.stock_list) == ["600519"]
+
+
+def test_multi_arg_remove_from_real_message_parsing_is_rejected() -> None:
+    service = FakeSystemConfigService("600519,00700")
+    command, _ = _command(service=service, admin_users=["admin-1"])
+    message = _message(
+        user_id="admin-1", content="/watchlist remove 600519 00700"
+    )
+
+    cmd, args = message.get_command_and_args("/")
+    assert args == ["remove", "600519", "00700"]
+
+    response = command.execute(message, args)
+
+    assert "已移除" not in response.text        # nothing may be removed
+    assert "用法" in response.text
+    assert service.update_calls == []
+    assert split_stock_list(service.stock_list) == ["600519", "00700"]
+
+
+def test_list_tolerates_extra_arguments() -> None:
+    """list stays lenient (read-only): extra args are ignored, not an error."""
+    command, _ = _command(service=FakeSystemConfigService("600519"))
+    message = _message(content="/watchlist list extra args")
+
+    cmd, args = message.get_command_and_args("/")
+
+    response = command.execute(message, args)
+    assert response.markdown is True
+    assert "600519" in response.text
 
 
 # ---------------------------------------------------------------------------
