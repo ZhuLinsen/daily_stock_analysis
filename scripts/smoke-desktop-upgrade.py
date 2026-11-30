@@ -157,7 +157,11 @@ def windows(root, candidate):
 
     def install_package(installer):
         # NSIS /D must be last and the path (including spaces) must not be quoted.
-        run(subprocess.list2cmdline([str(installer)]) + f" /S /D={install}")
+        command = subprocess.list2cmdline([str(installer)]) + f" /S /D={install}"
+        print(f"Running native NSIS installer: {installer.name}", flush=True)
+        # A one-item argument tuple still gets quoted as a single Windows argv[0].
+        # Pass the raw command line and exact executable separately.
+        subprocess.run(command, executable=str(installer), check=True, timeout=300)
         assert exe.is_file()
         assert (install / f"Uninstall {APP}.exe").is_file()
 
