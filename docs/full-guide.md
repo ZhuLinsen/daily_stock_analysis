@@ -1440,7 +1440,8 @@ PUSHOVER_API_TOKEN=your_api_token
      已验证（0.12.17）：Ubuntu 26.04（x86-64、ARM64）、Debian 13（x86-64、ARM64）、macOS 26.1（Apple 芯片）。
      Debian/Ubuntu 上再安装字体：`apt install fonts-noto-cjk`（用于正确渲染项目支持的中文和韩文报告）。
      安装脚本会按发布页公布的 SHA-256 校验下载文件。要安装固定版本，在命令末尾加 `-s -- --version 0.12.17`。各版本的程序文件和校验和见 https://github.com/marqiushq/marqius-wkhtmltopdf/releases
-     许可：marqius-wkhtmltopdf 是商业软件，有两种许可证。Community 许可证免费，适用于个人项目、教学和开源项目（包括其 CI 测试和文档构建）；商业许可证面向企业。详见 https://marqius.com/wkhtmltopdf-buy/
+     检查：用运行本项目的同一个用户执行 `wkhtmltoimage --version`，应打印 `compatible; marqius-wkhtmltopdf 0.12.17`。如果项目由 cron 运行，请确认 cron 环境的 PATH 包含 `/usr/local/bin`。
+     许可：marqius-wkhtmltopdf 是商业软件，有两种许可证。Community 许可证免费，适用于个人项目、教学和开源项目（包括其 CI 测试和文档构建）；商业许可证面向企业。试用期结束后，没有许可证时每页会带一行小字，程序不会停止。详见 https://marqius.com/wkhtmltopdf-buy/
    - **旧版 Debian/Ubuntu**（Ubuntu 24.04 及更早、Debian 12 及更早）：`apt install wkhtmltopdf fonts-noto-cjk`（用于正确渲染项目支持的中文和韩文报告）
 3. **markdown-to-file**（可选，emoji 支持更好）：`npm i -g markdown-to-file`，并设置 `MD2IMG_ENGINE=markdown-to-file`
 4. **Playwright**（可选，适合 Web 服务）：在 `apps/dsa-web` 执行 `npm ci` 和 `npx playwright install chromium`，并设置 `MD2IMG_ENGINE=playwright`
