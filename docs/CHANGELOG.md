@@ -9,8 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- [修复] ChatGPT 套餐推理等待响应时仍可查看连接状态或断开，尚未发出的请求会在连接断开或额度暂停后停止派发。
-
 - [新功能] macOS 本机源码 Web 支持授权使用 ChatGPT 套餐生成普通单股报告和多轮问股，首页和问股页可直接切换当前连接的模型。
 - [修复] 修复中英文文档与多语言回退漂移：同步英文官网文档的内置策略数量（`15 → 20`）并新增 `site-contracts.test.mjs` 策略数量一致性校验；补齐 `docs/FAQ_EN.md` 缺失的 `Q14.1`（Docker DNS）与 `Q18`（周末非交易日手动触发）并修正后续题号；同步 `docs/full-guide_EN.md` 缺失的 `FUTU_PRIORITY` 说明；在官网中英文最小配置页补充 `REPORT_LANGUAGE=zh/en/ko` 说明；将 Web 端 `getBrowserUiLanguage()` 对非中/英文浏览器（如 `ko-KR`/`ja-JP`）的默认回退由 `zh` 修正为 `en`（无语言信息时保持 `zh`）。
 - [修复] 图片导入纯文本回退保留有效 `.AX` 代码并拒绝格式错误的类符号 token，不再提取裸美股片段（OR-COR-45b3d3c1）。

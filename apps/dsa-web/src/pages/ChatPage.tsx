@@ -699,10 +699,9 @@ const ChatPage: React.FC = () => {
           : {}),
         context: useChatGPT ? hint ?? undefined : contextForSend ?? undefined,
       };
-      if (useChatGPT) setPreviewEpoch(value => value + 1);
       if (useChatGPT) {
+        setPreviewEpoch(value => value + 1);
         setConfirmingChatGPTTurn(true);
-        setPreviewRead(undefined);
       }
       try {
         await startStream(payload, {
