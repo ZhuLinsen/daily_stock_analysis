@@ -102,7 +102,10 @@ from src.services.stock_list_parser import (
     parse_analysis_target,
     split_stock_list,
 )
-from src.services.stock_code_utils import resolve_index_stock_code_for_analysis
+from src.services.stock_code_utils import (
+    normalize_code,
+    resolve_index_stock_code_for_analysis,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -554,11 +557,15 @@ def _compute_trading_day_filter(
             # sz000001) as typed; only targets the strict parser accepts as
             # SH/SZ/BJ stocks map to market=cn. Invalid markers such as
             # 00700.SH or 600519.BJ parse as unsupported and stay fail-open,
-            # so the daily-data validation still reports them.
+            # so the daily-data validation still reports them. Dotless
+            # invalid prefixes (SH00700 / BJ600519) still come back from the
+            # parser's legacy STOCK fallback with an exchange, so the stock
+            # branch also requires normalize_code's exchange validation.
             target = parse_analysis_target(code)
             if target.asset_type == ParseStatus.INDEX or (
                 target.asset_type == ParseStatus.STOCK
                 and target.exchange in ("SH", "SZ", "BJ")
+                and normalize_code(code) is not None
             ):
                 mkt = "cn"
         if mkt in open_markets or mkt is None:
@@ -695,7 +702,7 @@ def _resolve_gate_expected_stock_codes(
     args: argparse.Namespace,
     *,
     stock_codes: Optional[List[str]] = None,
-) -> Tuple[Optional[List[str]], bool, Optional[str]]:
+) -> Tuple[Optional[List[str]], Optional[str], Optional[str]]:
     """Resolve the startup dedup gate's expected list like the run entry.
 
     Mirrors ``run_full_analysis``' real target resolution (Futu portfolio
@@ -711,11 +718,11 @@ def _resolve_gate_expected_stock_codes(
     run that would cover more than recorded (fail-open), and the residual
     race window is a single task invocation.
 
-    Returns ``(expected_codes, market_review_due, fail_open_reason)``.
-    ``market_review_due`` is True when this startup's run would perform a
-    market review (enabled, not ``--no-market-review``, and the trading-day
-    filter left a review region open), so the gate can tell whether the
-    marker run covered it.
+    Returns ``(expected_codes, market_review_region, fail_open_reason)``.
+    ``market_review_region`` is the region this startup's run would review
+    (enabled, not ``--no-market-review``, and the trading-day filter left a
+    review region open; resolved like ``run_full_analysis``), or None when
+    no review is due, so the gate can tell whether the marker run covered it.
 
     - Portfolio mode: the trading-day-filtered live position codes. An
       empty filtered list (no positions / no open market) can never prove
@@ -729,19 +736,28 @@ def _resolve_gate_expected_stock_codes(
       reason string for the gate log. Never miss a run outranks never
       re-run.
     """
-    try:
-        review_requested = bool(
+    def _due_review_region(effective_region: Optional[str]) -> Optional[str]:
+        if not (
             getattr(config, "market_review_enabled", False)
             and not getattr(args, "no_market_review", False)
+        ):
+            return None
+        region = (
+            effective_region
+            if effective_region is not None
+            else (getattr(config, "market_review_region", "cn") or "cn")
         )
+        return region or None
+
+    try:
         portfolio_stock_codes = _resolve_portfolio_stock_codes(args)
         if portfolio_stock_codes is not None:
             filtered_codes, effective_region, _ = _compute_trading_day_filter(
                 config, args, portfolio_stock_codes
             )
             if not filtered_codes:
-                return (None, False, "portfolio mode resolved no tradable targets")
-            return (filtered_codes, review_requested and effective_region != "", None)
+                return (None, None, "portfolio mode resolved no tradable targets")
+            return (filtered_codes, _due_review_region(effective_region), None)
 
         # Issue #529: keep this condition verbatim-identical to
         # run_full_analysis — hot-reload STOCK_LIST from .env before a
@@ -757,9 +773,9 @@ def _resolve_gate_expected_stock_codes(
         filtered_codes, effective_region, _ = _compute_trading_day_filter(
             config, args, effective_codes
         )
-        return (filtered_codes, review_requested and effective_region != "", None)
+        return (filtered_codes, _due_review_region(effective_region), None)
     except Exception as exc:  # noqa: BLE001 - the gate must never block a run
-        return (None, False, f"target resolution failed: {exc}")
+        return (None, None, f"target resolution failed: {exc}")
 
 
 def _prime_daily_market_context(
@@ -1403,7 +1419,10 @@ def run_full_analysis(
         # reflects the entry-level stock list; the covered ``stock_codes``
         # are written verbatim (str(code), same normalization as the
         # completeness check); the stock-list fingerprint stays an
-        # observability field computed inside the marker module.
+        # observability field computed inside the marker module. The market
+        # review fields record the post trading-day filter decision and its
+        # effective region, so a review the filter dropped is not recorded
+        # as requested.
         if (
             final_result is True
             and _all_stock_targets_succeeded(stock_codes, results)
@@ -1413,9 +1432,12 @@ def run_full_analysis(
                 config,
                 scope="subset" if entry_stock_codes is not None else "full",
                 stock_codes=stock_codes,
-                market_review_requested=market_review_requested,
+                market_review_requested=should_run_market_review,
                 market_review_completed=(
-                    bool(market_report) if market_review_requested else None
+                    bool(market_report) if should_run_market_review else None
+                ),
+                market_review_region=(
+                    market_review_region if should_run_market_review else None
                 ),
                 args=args,
             )
@@ -2170,7 +2192,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     # failure or an empty portfolio resolution comes back
                     # as a fail-open reason instead of an expected list —
                     # the gate then never skips.
-                    expected_codes, market_review_due, fail_open_reason = (
+                    expected_codes, due_review_region, fail_open_reason = (
                         _resolve_gate_expected_stock_codes(
                             runtime_config,
                             args,
@@ -2186,7 +2208,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         decision = should_skip_startup_immediate_run(
                             runtime_config,
                             expected_stock_codes=expected_codes,
-                            market_review_due=market_review_due,
+                            market_review_due=due_review_region is not None,
+                            market_review_region=due_review_region,
                         )
                         if decision.skip:
                             logger.info(

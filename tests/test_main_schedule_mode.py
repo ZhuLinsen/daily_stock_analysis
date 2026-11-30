@@ -299,6 +299,28 @@ class MainScheduleModeTestCase(unittest.TestCase):
         self.assertEqual(filtered_codes, ["00700.SH", "600519.BJ"])
         self.assertFalse(should_skip_all)
 
+    def test_compute_trading_day_filter_keeps_invalid_dotless_exchange_prefixes(self) -> None:
+        """Dotless invalid prefixes (SH00700, BJ600519, SZ00700) fall back to
+        STOCK with an explicit exchange in the parser, but normalize_code
+        rejects them; they must stay fail-open on a CN holiday, while
+        registered indices keep following the CN calendar."""
+        args = self._make_args()
+        config = self._make_config(
+            trading_day_check_enabled=True,
+            market_review_enabled=False,
+            database_path=str(Path(self.temp_dir.name) / "stock_analysis.db"),
+        )
+
+        with patch("src.core.trading_calendar.get_open_markets_today", return_value={"hk", "us"}):
+            filtered_codes, _, should_skip_all = main._compute_trading_day_filter(
+                config,
+                args,
+                ["SH00700", "BJ600519", "SZ00700", "SH600519", "sh000016"],
+            )
+
+        self.assertEqual(filtered_codes, ["SH00700", "BJ600519", "SZ00700"])
+        self.assertFalse(should_skip_all)
+
     def test_public_webui_bind_warns_when_auth_is_disabled(self) -> None:
         with patch("src.auth.is_auth_enabled", return_value=False), \
              patch("main.logger.warning") as warning_log:
