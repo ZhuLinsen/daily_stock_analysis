@@ -197,34 +197,37 @@ try {
   $srcWalDb = Join-Path $walSmokeRoot 'src.db'
   $dstWalDb = Join-Path $walSmokeRoot 'dst.db'
   $emptyDb = Join-Path $walSmokeRoot 'empty.db'
-  & $pythonBin -c @"
+  $seedScript = Join-Path $walSmokeRoot 'seed_wal.py'
+  $verifyScript = Join-Path $walSmokeRoot 'verify_wal.py'
+  @'
 import os, shutil, sqlite3, sys
 src_db, empty_db = sys.argv[1], sys.argv[2]
-raw_db = src_db + '.seed'
+raw_db = src_db + ".seed"
 conn = sqlite3.connect(raw_db)
 try:
-    conn.execute('PRAGMA journal_mode=WAL')
-    conn.execute('PRAGMA wal_autocheckpoint=0')
-    conn.execute('CREATE TABLE items (code TEXT PRIMARY KEY, note TEXT)')
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn.execute("CREATE TABLE items (code TEXT PRIMARY KEY, note TEXT)")
     conn.execute("INSERT INTO items VALUES ('600519', 'base')")
     conn.commit()
-    conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     conn.execute("INSERT INTO items VALUES ('000001', 'wal-only')")
     conn.commit()
-    wal_path = raw_db + '-wal'
+    wal_path = raw_db + "-wal"
     if not os.path.exists(wal_path) or os.path.getsize(wal_path) <= 0:
-        raise RuntimeError('Expected non-empty WAL file for smoke fixture')
+        raise RuntimeError("Expected non-empty WAL file for smoke fixture")
     shutil.copyfile(raw_db, src_db)
-    shutil.copyfile(wal_path, src_db + '-wal')
+    shutil.copyfile(wal_path, src_db + "-wal")
 finally:
     conn.close()
 conn2 = sqlite3.connect(empty_db)
 try:
-    conn2.execute('CREATE TABLE items (code TEXT PRIMARY KEY, note TEXT)')
+    conn2.execute("CREATE TABLE items (code TEXT PRIMARY KEY, note TEXT)")
     conn2.commit()
 finally:
     conn2.close()
-"@ $srcWalDb $emptyDb
+'@ | Set-Content -Path $seedScript -Encoding UTF8
+  & $pythonBin $seedScript $srcWalDb $emptyDb
   if ($LASTEXITCODE -ne 0) {
     throw "Failed to create SQLite WAL smoke fixture."
   }
@@ -250,16 +253,17 @@ finally:
   if ($nonEmptyProc.ExitCode -ne 10) {
     throw "Packaged SQLite empty-check helper expected exit code 10 on non-empty DB, got $($nonEmptyProc.ExitCode)."
   }
-  & $pythonBin -c @"
+  @'
 import sqlite3, sys
 conn = sqlite3.connect(sys.argv[1])
 try:
-    assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
-    rows = conn.execute('SELECT code, note FROM items ORDER BY code').fetchall()
-    assert rows == [('000001', 'wal-only'), ('600519', 'base')], f'unexpected rows: {rows}'
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    rows = conn.execute("SELECT code, note FROM items ORDER BY code").fetchall()
+    assert rows == [("000001", "wal-only"), ("600519", "base")], f"unexpected rows: {rows}"
 finally:
     conn.close()
-"@ $dstWalDb
+'@ | Set-Content -Path $verifyScript -Encoding UTF8
+  & $pythonBin $verifyScript $dstWalDb
   if ($LASTEXITCODE -ne 0) {
     throw "Packaged SQLite backup helper output verification failed."
   }
