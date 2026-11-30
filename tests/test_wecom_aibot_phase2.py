@@ -92,6 +92,45 @@ def _fake_client(running=False, send_result=True):
     return _FakeClient(running=running, send_result=send_result)
 
 
+class _RacyStartFakeClient(_FakeClient):
+    """Fake whose ``start_background`` check-then-start is NON-atomic.
+
+    Deterministic race window (no sleeps, no scheduling luck):
+
+    1. snapshot ``_running`` (False);
+    2. meet the concurrent sender at a 2-party gate — released as soon as
+       BOTH threads arrive (lock removed -> both act on the stale snapshot
+       -> two starts -> the test goes red), or a lone thread (lock held ->
+       only one caller ever gets here) times out and proceeds by itself;
+    3. act on the STALE snapshot, so a genuinely thread-unsafe client would
+       happily start twice — the sender's lock is the only thing preventing
+       it, which is exactly what this test must prove.
+    """
+
+    GATE_TIMEOUT_SECONDS = 0.2
+
+    def __init__(self, running=False, send_result=True):
+        super().__init__(running=running, send_result=send_result)
+        self._gate = threading.Barrier(2)
+        self._observed_running = None
+
+    def start_background(self):
+        if self._observed_running is None:
+            # Take the observation BEFORE entering the gate window.
+            self._observed_running = self._running
+            try:
+                self._gate.wait(timeout=self.GATE_TIMEOUT_SECONDS)
+            except threading.BrokenBarrierError:
+                # No second party arrived within the window: the sender's
+                # lock serialized us. Abort the gate so it cannot leak.
+                self._gate.abort()
+        if self._observed_running:
+            return False
+        self.start_calls += 1
+        self._running = True
+        return True
+
+
 class TestWecomAibotPushSenderDisabled:
     """① disabled/unconfigured -> explicit False with zero side effects."""
 
@@ -145,37 +184,37 @@ class TestWecomAibotPushLazyStart:
         assert client.send_calls == [("chat-push-1", "report body")]
 
     def test_lazy_start_is_locked_and_double_checked(self):
-        """Exactly one start despite concurrent senders (lock + double-check)."""
+        """Exactly one start despite concurrent senders (lock + double-check).
+
+        The fake client is deliberately NON-atomic in ``start_background``:
+        it snapshots ``_running`` first, then meets the other sender at a
+        2-party gate (released the moment both arrive; a lone holder — i.e.
+        the lock working — times out and proceeds alone), then acts on the
+        STALE snapshot. That is exactly the interleaving that turns a missing
+        lock into two starts, so this test fails loudly (start_calls == 2) if
+        ``_wecom_aibot_push_start_lock`` is removed, and is deterministic —
+        no sleeps, no luck-based scheduling.
+        """
         sender = WecomAibotSender(_config())
-        client = _FakeClient(running=False, send_result=True)
-        state_lock = threading.Lock()
+        client = _RacyStartFakeClient(running=False, send_result=True)
 
-        real_start = client.start_background
-
-        def locked_start():
-            # Serialize start-state mutation like a genuinely thread-unsafe
-            # client would race without the sender's module-level lock.
-            with state_lock:
-                return real_start()
-
-        client.start_background = locked_start
-
-        barrier = threading.Barrier(2)
-        results = []
-
-        def push():
-            barrier.wait()  # release both threads into the race together
-            with mock.patch(
-                "bot.platforms.wecom_aibot.get_wecom_aibot_client",
-                return_value=client,
-            ):
-                results.append(sender.send_to_wecom_aibot_chat("body"))
-
-        threads = [threading.Thread(target=push) for _ in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        with mock.patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            results = []
+            threads = [
+                threading.Thread(
+                    target=lambda: results.append(
+                        sender.send_to_wecom_aibot_chat("body")
+                    )
+                )
+                for _ in range(2)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
 
         assert results == [True, True]
         assert client.start_calls == 1, (
@@ -325,7 +364,12 @@ class TestWecomAibotRealClientIntegration:
             sends.append((chatid, text))
             return True
 
-        client.send_to_chat = stub_send  # stub the SDK send frame only
+        # Stub the WHOLE send_to_chat (not just the SDK frame): the auth
+        # wait / quota / receipt path inside send_to_chat is bypassed here.
+        # Sender-side defects (wrong chatid, false success, method-vs-property
+        # is_running) are still caught; the SDK-frame-internal path is covered
+        # by tests/test_wecom_aibot.py.
+        client.send_to_chat = stub_send
 
         sender = WecomAibotSender(_config())
         with mock.patch(
@@ -349,7 +393,9 @@ class TestWecomAibotRealClientIntegration:
             sends.append((chatid, text))
             return True
 
-        client.send_to_chat = stub_send  # stub the SDK send frame only
+        # Whole send_to_chat stubbed (same caveat as the test above): auth
+        # wait / quota / receipt path bypassed; sender-side behavior covered.
+        client.send_to_chat = stub_send
 
         with mock.patch.object(client, "_run_background"), \
                 mock.patch.object(wa, "WECOM_AIBOT_SDK_AVAILABLE", True):
