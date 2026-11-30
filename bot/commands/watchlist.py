@@ -142,6 +142,7 @@ class WatchlistCommand(BotCommand):
             return BotResponse.error_response(str(exc))
 
         requested_key = watchlist_match_key(code)
+        changed = {"hit": False}
 
         def apply(codes: list) -> None:
             if mode == "add":
@@ -150,10 +151,12 @@ class WatchlistCommand(BotCommand):
                     for existing in codes
                 ):
                     codes.append(code)
+                    changed["hit"] = True
             else:
                 for index, existing in enumerate(codes):
                     if watchlist_match_key(existing) == requested_key:
                         codes.pop(index)
+                        changed["hit"] = True
                         break
 
         try:
@@ -168,6 +171,15 @@ class WatchlistCommand(BotCommand):
         except Exception as exc:
             logger.error("[WatchlistCommand] Failed to save watchlist: %s", exc)
             return BotResponse.error_response(f"保存自选列表失败: {str(exc)[:100]}")
+
+        # remove 无命中（列表里本就没有该代码）是 no-op：没有任何写入，
+        # 如实告知而不是虚报「已移除」（r1 评审 finding 5）。
+        if mode == "remove" and not changed["hit"]:
+            listing = ", ".join(codes) if codes else "（空）"
+            return BotResponse.markdown_response(
+                f"❌ `{code}` 不在自选股列表中，无需移除\n"
+                f"📋 **当前自选（{len(codes)} 只）**\n{listing}"
+            )
 
         verb = "已加入" if mode == "add" else "已移除"
         listing = ", ".join(codes) if codes else "（空）"

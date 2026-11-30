@@ -204,8 +204,10 @@ def test_remove_success_and_missing_code_mirrors_api_semantics() -> None:
 
     # Removing an absent code changes nothing and performs no write
     # (mirrors the Web API's remove semantics — never a fake mutation).
+    # r1 review finding 5: the reply must be honest — no "已移除" on a no-op.
     response = command.execute(_message(user_id="admin-1"), ["remove", "TSLA"])
-    assert "已移除" in response.text
+    assert "不在自选股列表" in response.text
+    assert "已移除" not in response.text
     assert service.update_calls == ["AAPL"]        # still only the first write
 
 
