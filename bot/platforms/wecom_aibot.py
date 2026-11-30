@@ -909,6 +909,12 @@ class WecomAibotClient:
             return False
         deadline = time.monotonic() + timeout
         while True:
+            # 每轮重读事件引用：start_background 重启周期会替换
+            # _auth_ready_event（:793），轮询 stale Event 会白等满预算——
+            # give-up + restart 竞速下等待者必须感知新周期的事件。
+            event = self._auth_ready_event
+            if event is None:
+                return True
             if event.is_set():
                 return True
             if not self._running or self._stop_event.is_set():

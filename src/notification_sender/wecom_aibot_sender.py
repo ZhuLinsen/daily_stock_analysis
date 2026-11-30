@@ -118,6 +118,20 @@ class WecomAibotSender:
         None（零线程副作用）；总开关 ``WECOM_AIBOT_ENABLED`` 关闭时不代启
         （避免 push 误配置拉起对话机器人），返回 None 由调用方按失败处理。
         """
+        try:
+            return self._ensure_push_client_started_locked()
+        except Exception as exc:
+            # 工厂/start_background 异常不得逃逸：文档承诺显式失败（None），
+            # 由调用方按未发送处理，而不是让 CLI/定时任务整趟崩溃。
+            logger.error(
+                "[WeCom Aibot Push] failed to ensure the long-connection "
+                "client is started: %s",
+                exc,
+            )
+            return None
+
+    def _ensure_push_client_started_locked(self) -> Optional[object]:
+        """惰性启动主体（锁 + 双检，恰好一次启动）；异常安全由外层保证。"""
         # 延迟导入：bot 层反向依赖 src 通知层会成环，方法内导入保持无环
         from bot.platforms.wecom_aibot import get_wecom_aibot_client
 
@@ -135,12 +149,12 @@ class WecomAibotSender:
                 "(SDK missing or credentials not configured), skipping push"
             )
             return None
-        if client.is_running():
+        if client.is_running:
             return client
 
         with _wecom_aibot_push_start_lock:
             # 双检：等待锁期间其他发送者可能已完成启动
-            if not client.is_running():
+            if not client.is_running:
                 logger.info(
                     "[WeCom Aibot Push] background client not running "
                     "(CLI/scheduler mode), lazy-starting it for push"

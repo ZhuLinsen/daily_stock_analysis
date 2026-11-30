@@ -214,3 +214,37 @@ def test_on_authenticated_is_safe_without_background_thread():
     assert client._auth_attempts == 0
     assert client._auth_failed is False
     assert getattr(client, "_auth_ready_event", None) is None
+
+
+# ---------------------------------------------------------------------------
+# Scenario E (r1 review finding 4): a waiter must follow the REPLACED
+# _auth_ready_event after a give-up + start_background restart cycle.
+# ---------------------------------------------------------------------------
+
+
+def test_waiter_follows_replaced_event_after_give_up_and_restart():
+    """stale-event 轮询回归：give-up 后 start_background 会替换
+    _auth_ready_event；等待者每轮必须重读引用，才能在预算内等到新周期的
+    认证完成，而不是对着已废弃的旧 Event 白等满预算。"""
+    client = _client()
+    stale = threading.Event()          # 周期 1 的事件：永不 set（认证放弃）
+    client._auth_ready_event = stale
+    client._running = True
+
+    def give_up_then_restart():
+        # 模拟：等待期间认证放弃 -> start_background 开启周期 2 -> 认证完成
+        time.sleep(0.05)
+        fresh = threading.Event()
+        fresh.set()
+        client._auth_ready_event = fresh
+
+    replacer = threading.Thread(target=give_up_then_restart)
+    replacer.start()
+    started = time.monotonic()
+    ok = client.wait_for_auth_ready(timeout=5.0)
+    elapsed = time.monotonic() - started
+    replacer.join()
+
+    assert ok is True
+    # 旧实现（捕获一次 stale Event）会睡满 5s 预算后返回 False。
+    assert elapsed < 2.0, f"waiter followed the stale event for {elapsed:.2f}s"

@@ -56,11 +56,40 @@ def _config(**overrides):
     return Config(**base)
 
 
+class _FakeClient:
+    """Fake client shaped like the REAL WecomAibotClient interface.
+
+    ``is_running`` is a bool PROPERTY (bot/platforms/wecom_aibot.py), not a
+    method — modeling it as a callable MagicMock masked the r1-review blocker
+    (``client.is_running()`` -> TypeError on the real client). Keep the
+    property shape here so any call-site regression fails loudly.
+    """
+
+    def __init__(self, running=False, send_result=True):
+        self._running = running
+        self._send_result = send_result
+        self.start_calls = 0
+        self.send_calls = []
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def start_background(self) -> bool:
+        # Mirror the real client: reject a duplicate start on a live thread.
+        if self._running:
+            return False
+        self.start_calls += 1
+        self._running = True
+        return True
+
+    def send_to_chat(self, chatid, text, timeout_seconds=15.0):
+        self.send_calls.append((chatid, text))
+        return self._send_result
+
+
 def _fake_client(running=False, send_result=True):
-    client = mock.MagicMock()
-    client.is_running.return_value = running
-    client.send_to_chat.return_value = send_result
-    return client
+    return _FakeClient(running=running, send_result=send_result)
 
 
 class TestWecomAibotPushSenderDisabled:
@@ -108,33 +137,28 @@ class TestWecomAibotPushLazyStart:
             result = sender.send_to_wecom_aibot_chat("report body")
 
         assert result is True
-        client.start_background.assert_called_once_with()
+        assert client.start_calls == 1
         # Single wait point: sender must NOT touch wait_for_auth_ready;
         # send_to_chat (Wave 1) already performs the bounded auth wait.
         sender_wait = getattr(sender, "wait_for_auth_ready", None)
         assert sender_wait is None
-        client.send_to_chat.assert_called_once_with("chat-push-1", "report body")
+        assert client.send_calls == [("chat-push-1", "report body")]
 
     def test_lazy_start_is_locked_and_double_checked(self):
         """Exactly one start despite concurrent senders (lock + double-check)."""
         sender = WecomAibotSender(_config())
-        client = mock.MagicMock()
-        state = {"running": False, "starts": 0}
+        client = _FakeClient(running=False, send_result=True)
         state_lock = threading.Lock()
 
-        def real_start():
-            # Mirror the real client: only the first start flips the state;
-            # a second start on a live thread would be rejected.
-            with state_lock:
-                if state["running"]:
-                    return False
-                state["starts"] += 1
-                state["running"] = True
-                return True
+        real_start = client.start_background
 
-        client.start_background.side_effect = real_start
-        client.is_running.side_effect = lambda: state["running"]
-        client.send_to_chat.return_value = True
+        def locked_start():
+            # Serialize start-state mutation like a genuinely thread-unsafe
+            # client would race without the sender's module-level lock.
+            with state_lock:
+                return real_start()
+
+        client.start_background = locked_start
 
         barrier = threading.Barrier(2)
         results = []
@@ -154,7 +178,7 @@ class TestWecomAibotPushLazyStart:
             t.join()
 
         assert results == [True, True]
-        assert state["starts"] == 1, (
+        assert client.start_calls == 1, (
             "concurrent senders must lazy-start the client exactly once "
             "(module-level lock + double-check)"
         )
@@ -171,8 +195,8 @@ class TestWecomAibotPushLazyStart:
             result = sender.send_to_wecom_aibot_chat("report body")
 
         assert result is True
-        client.start_background.assert_not_called()
-        client.send_to_chat.assert_called_once_with("chat-push-1", "report body")
+        assert client.start_calls == 0
+        assert client.send_calls == [("chat-push-1", "report body")]
 
     def test_lazy_start_skipped_when_master_switch_off(self):
         """WECOM_AIBOT_ENABLED=false must not lazily start the bot client."""
@@ -186,8 +210,8 @@ class TestWecomAibotPushLazyStart:
             result = sender.send_to_wecom_aibot_chat("report body")
 
         assert result is False
-        client.start_background.assert_not_called()
-        client.send_to_chat.assert_not_called()
+        assert client.start_calls == 0
+        assert client.send_calls == []
 
     def test_lazy_start_unavailable_client_returns_false(self):
         """SDK missing / client factory returns None -> explicit False."""
@@ -220,11 +244,28 @@ class TestWecomAibotPushSenderFailures:
     def test_send_exception_returns_false(self):
         sender = WecomAibotSender(_config())
         client = _fake_client(running=True)
-        client.send_to_chat.side_effect = RuntimeError("boom")
+
+        def boom(chatid, text, timeout_seconds=15.0):
+            raise RuntimeError("boom")
+
+        client.send_to_chat = boom
 
         with mock.patch(
             "bot.platforms.wecom_aibot.get_wecom_aibot_client",
             return_value=client,
+        ):
+            result = sender.send_to_wecom_aibot_chat("report body")
+
+        assert result is False
+
+    def test_client_factory_exception_returns_false_not_raises(self):
+        """r1 finding 3: factory/start_background exceptions must surface as
+        explicit False (documented semantics), never escape to the caller."""
+        sender = WecomAibotSender(_config())
+
+        with mock.patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            side_effect=RuntimeError("factory exploded"),
         ):
             result = sender.send_to_wecom_aibot_chat("report body")
 
@@ -239,6 +280,90 @@ class TestWecomAibotPushSenderFailures:
             assert sender.send_to_wecom_aibot_chat("   ") is False
 
         get_client.assert_not_called()
+
+
+class TestWecomAibotRealClientIntegration:
+    """Real WecomAibotClient through the sender — the r1 blocker regression.
+
+    The r1 review blocker: the sender called ``client.is_running()`` as a
+    method, but the real client exposes a bool PROPERTY -> TypeError
+    "'bool' object is not callable" on every real push (CLI/scheduler 100%
+    broken). MagicMock fakes hid it; these tests use the real client class
+    (stub SDK, same pattern as tests/test_wecom_aibot.py ``_client()``).
+    """
+
+    def _real_client(self):
+        from bot.platforms import wecom_aibot as wa
+
+        cfg = mock.MagicMock(
+            wecom_aibot_enabled=True,
+            wecom_aibot_bot_id="bot-abc",
+            wecom_aibot_secret="secret-xyz",
+            wecom_aibot_reply_stream=False,
+        )
+        with mock.patch.object(wa, "get_config", return_value=cfg), \
+                mock.patch.object(wa, "WECOM_AIBOT_SDK_AVAILABLE", True), \
+                mock.patch.object(wa, "aibot", create=True):
+            client = wa.WecomAibotClient()
+        wa._reset_wecom_aibot_client()
+        return client
+
+    @staticmethod
+    def _mark_auth_ready(client):
+        client._auth_ready_event = threading.Event()
+        client._auth_ready_event.set()
+
+    def test_real_running_client_pushes_via_sender(self):
+        client = self._real_client()
+        # Real client running with auth already done (background cycle live).
+        client._running = True
+        self._mark_auth_ready(client)
+
+        sends = []
+
+        def stub_send(chatid, text, timeout_seconds=15.0):
+            sends.append((chatid, text))
+            return True
+
+        client.send_to_chat = stub_send  # stub the SDK send frame only
+
+        sender = WecomAibotSender(_config())
+        with mock.patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            result = sender.send_to_wecom_aibot_chat("report body")
+
+        assert result is True
+        assert sends == [("chat-push-1", "report body")]
+
+    def test_real_client_lazy_start_once_then_push(self):
+        from bot.platforms import wecom_aibot as wa
+
+        client = self._real_client()
+        assert client.is_running is False
+
+        sends = []
+
+        def stub_send(chatid, text, timeout_seconds=15.0):
+            sends.append((chatid, text))
+            return True
+
+        client.send_to_chat = stub_send  # stub the SDK send frame only
+
+        with mock.patch.object(client, "_run_background"), \
+                mock.patch.object(wa, "WECOM_AIBOT_SDK_AVAILABLE", True):
+            # Real start_background: flips is_running, spawns a (no-op) thread.
+            sender = WecomAibotSender(_config())
+            with mock.patch(
+                "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+                return_value=client,
+            ):
+                result = sender.send_to_wecom_aibot_chat("report body")
+
+        assert result is True
+        assert client.is_running is True
+        assert sends == [("chat-push-1", "report body")]
 
 
 class TestWecomAibotPushSenderWiring:
