@@ -248,3 +248,158 @@ def test_waiter_follows_replaced_event_after_give_up_and_restart():
     assert ok is True
     # 旧实现（捕获一次 stale Event）会睡满 5s 预算后返回 False。
     assert elapsed < 2.0, f"waiter followed the stale event for {elapsed:.2f}s"
+
+
+# ---------------------------------------------------------------------------
+# Scenario F (OR-COR-ed233665 / OR-COR-c581b0d8): SDK-INTERNAL reconnect
+# within one connection cycle must re-close the auth gate. The SDK's
+# connected/disconnected/reconnecting events fire WITHOUT the outer cycle
+# teardown (which is the only place that cleared the gate pre-fix), so a
+# stale set gate let senders submit before the re-connected socket finished
+# re-authenticating (aibot_subscribe) — the server rejects those frames and
+# the push is lost even though auth completes within the wait budget.
+# ---------------------------------------------------------------------------
+
+
+class _EventStubSdkClient:
+    """Stub capturing the adapter's real event handlers for emit-driven tests.
+
+    ``_register_sdk_events`` registers closures on the SDK client it is
+    given; emitting through this stub therefore exercises the production
+    callback path, not a re-implementation of it.
+    """
+
+    def __init__(self):
+        self._handlers = {}
+
+    def on(self, event, handler=None):
+        if handler is not None:
+            self._handlers.setdefault(event, []).append(handler)
+            return handler
+
+        def _deco(handler_):
+            self._handlers.setdefault(event, []).append(handler_)
+            return handler_
+
+        return _deco
+
+    def emit(self, event, *args):
+        for handler in list(self._handlers.get(event, [])):
+            handler(*args)
+
+
+def _client_with_event_gate():
+    """start_background()ed client whose SDK events emit through a stub."""
+    client = _client()
+    stub = _EventStubSdkClient()
+    client._register_sdk_events(stub)
+    with mock.patch.object(wecom_aibot, "WECOM_AIBOT_SDK_AVAILABLE", True), \
+            mock.patch.object(client, "_run_background", lambda: None):
+        assert client.start_background() is True
+    assert client._auth_ready_event is not None
+    assert not client._auth_ready_event.is_set()  # gate starts closed
+    return client, stub
+
+
+def test_disconnected_resets_auth_ready_gate_until_reauthentication():
+    """authenticated → disconnected: the gate must re-close; a sender
+    arriving during the SDK-internal reconnect window must WAIT (and time
+    out here, since the test never re-authenticates), not sail through on
+    the previous connection's ready state."""
+    client, stub = _client_with_event_gate()
+
+    stub.emit("authenticated")
+    assert client._auth_ready_event.is_set()
+    assert client.wait_for_auth_ready(timeout=0.1) is True
+
+    # Network drop: the SDK reconnects internally, no cycle teardown fires.
+    stub.emit("disconnected", "connection reset by peer")
+
+    assert not client._auth_ready_event.is_set(), (
+        "auth-ready gate must be cleared on SDK disconnected: the stale set "
+        "gate lets senders submit before the re-connected socket finishes "
+        "re-authenticating and the server rejects those frames"
+    )
+    started = time.monotonic()
+    ok = client.wait_for_auth_ready(timeout=0.4)
+    elapsed = time.monotonic() - started
+    assert ok is False, (
+        "sender must not pass the auth gate while the SDK is reconnecting"
+    )
+    assert elapsed >= 0.3, (
+        f"waiter returned in {elapsed:.2f}s despite a closed gate"
+    )
+
+    # Re-authentication on the new connection opens the gate again.
+    stub.emit("authenticated")
+    assert client._auth_ready_event.is_set()
+    assert client.wait_for_auth_ready(timeout=0.1) is True
+
+
+def test_reconnecting_resets_auth_ready_gate():
+    """authenticated → reconnecting: same re-close as disconnected (the SDK
+    emits reconnecting while it is rebuilding the WebSocket)."""
+    client, stub = _client_with_event_gate()
+
+    stub.emit("authenticated")
+    assert client._auth_ready_event.is_set()
+
+    stub.emit("reconnecting", 1)
+
+    assert not client._auth_ready_event.is_set(), (
+        "auth-ready gate must be cleared on SDK reconnecting"
+    )
+    assert client.wait_for_auth_ready(timeout=0.2) is False, (
+        "sender must not pass the auth gate while the SDK is reconnecting"
+    )
+
+
+def test_send_during_sdk_internal_reconnect_waits_for_reauthentication():
+    """End-to-end SC2 extension: a push submitted between disconnect and the
+    new connection's authentication must WAIT, and succeed once re-auth
+    completes within the budget. Pre-fix behaviour: the stale set gate
+    released the sender immediately, the frame hit the unauthenticated gate
+    (errcode 44001) and the push was lost."""
+    client = _client()
+    auth_stub = _AuthGateStubClient()
+    with _running_loop(client):
+        client._sdk_client = auth_stub
+        events = _EventStubSdkClient()
+        client._register_sdk_events(events)
+        with mock.patch.object(wecom_aibot, "WECOM_AIBOT_SDK_AVAILABLE", True), \
+                mock.patch.object(client, "_run_background", lambda: None):
+            assert client.start_background() is True
+
+        events.emit("authenticated")   # connection 1 subscribes OK
+        auth_stub.authenticated = True
+
+        # Network drop: SDK internally reconnects; re-subscribe completes
+        # shortly after (within the wait budget).
+        events.emit("disconnected", "connection reset by peer")
+        auth_stub.authenticated = False
+
+        def _reauthenticate_later():
+            time.sleep(0.5)
+            events.emit("authenticated")
+            auth_stub.authenticated = True
+
+        threading.Thread(target=_reauthenticate_later, daemon=True).start()
+
+        start = time.monotonic()
+        result = client.send_to_chat("chat-reconnect", "hello")
+        elapsed = time.monotonic() - start
+
+        assert result is True, (
+            "push crossing an SDK-internal reconnect must wait for "
+            "re-authentication instead of being rejected at the server "
+            "auth gate (errcode 44001)"
+        )
+        assert 0.4 <= elapsed < 8.0, (
+            f"send returned after {elapsed:.2f}s; expected to wait for the "
+            "re-authentication at ~0.5s"
+        )
+        assert auth_stub.send_calls == ["chat-reconnect"]
+        # Exactly the successful send consumed quota.
+        assert client._handler._outbound_minute_limiter.get_remaining(
+            "chat-reconnect"
+        ) == 29

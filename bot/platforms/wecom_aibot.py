@@ -653,10 +653,14 @@ class WecomAibotClient:
         @sdk_client.on("disconnected")
         def _on_disconnected(reason):
             logger.warning("[WeCom AI Bot] Disconnected: %s", reason)
+            # SDK 内部断开不触发外层周期 teardown，认证状态自此刻起不可信：
+            # 重连窗口内的发送必须重新等待（OR-COR-ed233665）。
+            self._clear_auth_ready_gate("disconnected")
 
         @sdk_client.on("reconnecting")
         def _on_reconnecting(attempt):
             logger.info("[WeCom AI Bot] Reconnecting (attempt %s)...", attempt)
+            self._clear_auth_ready_gate("reconnecting")
 
         @sdk_client.on("error")
         def _on_error(error):
@@ -701,6 +705,24 @@ class WecomAibotClient:
         exponent = min(self._cycle_attempts - 1, self._CYCLE_EXPONENT_CAP)
         delay = self._CYCLE_RETRY_BASE_DELAY_SECONDS * (2 ** exponent)
         return min(delay, self._CYCLE_RETRY_MAX_DELAY_SECONDS)
+
+    def _clear_auth_ready_gate(self, reason: str) -> None:
+        """SDK 内部断开/重连时清零认证就绪门（OR-COR-ed233665/c581b0d8）
+
+        这些事件发生在同一连接周期内（外层 ``_teardown_cycle`` 不会运行），
+        上一条连接置位的就绪状态对新连接不成立：清零后，重连窗口内的
+        发送者经 ``wait_for_auth_ready`` 重新进入等待——预算内认证完成则
+        发送成功、超预算快速失败。``connected`` 不清：它只是 socket 连上、
+        订阅认证尚未发生，可到达的序列里它之前必有 disconnected（清零），
+        首次连接前事件由 ``start_background`` 创建即清零。
+        None 守卫：无后台线程（存量直调路径）时事件不存在，不应凭空创建。
+        """
+        if self._auth_ready_event is not None:
+            self._auth_ready_event.clear()
+            logger.info(
+                "[WeCom AI Bot] Auth-ready gate closed (%s); senders will "
+                "wait for the next successful authentication", reason,
+            )
 
     def _on_authenticated(self) -> None:
         """认证成功：复位认证与连接周期退避预算，并放行认证等待者"""
