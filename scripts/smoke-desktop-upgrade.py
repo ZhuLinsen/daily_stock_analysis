@@ -151,19 +151,65 @@ esac
 
 
 def windows(root, candidate):
-    old = baseline(root, "windows-installer", "exe")
-    install = root / APP
-    exe = install / f"{APP}.exe"
+    import winreg
 
-    def install_package(installer):
-        # NSIS /D must be last and the path (including spaces) must not be quoted.
-        command = subprocess.list2cmdline([str(installer)]) + f" /S /D={install}"
+    old = baseline(root, "windows-installer", "exe")
+
+    uninstall_key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+
+    def registered_packages():
+        entries = {}
+        for hive, label in ((winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")):
+            for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+                try:
+                    registry = winreg.OpenKey(hive, uninstall_key, access=winreg.KEY_READ | view)
+                except FileNotFoundError:
+                    continue
+                with registry:
+                    for idx in range(winreg.QueryInfoKey(registry)[0]):
+                        key = winreg.EnumKey(registry, idx)
+                        try:
+                            with winreg.OpenKey(registry, key) as entry:
+                                name = winreg.QueryValueEx(entry, "DisplayName")[0]
+                                if name != APP:
+                                    continue
+                                version = winreg.QueryValueEx(entry, "DisplayVersion")[0]
+                                cmd = winreg.QueryValueEx(entry, "UninstallString")[0].strip()
+                                binary = cmd.split('"', 2)[1] if cmd.startswith('"') else cmd
+                                entries[(label, version, binary)] = Path(binary).parent
+                        except FileNotFoundError:
+                            continue
+        return entries
+
+    def install_package(installer, expected_version):
+        # Use the production per-user destination and discover it from the NSIS
+        # registration. Silent /D parsing in published assisted installers can
+        # fall back to the default folder even with a successful exit code.
         print(f"Running native NSIS installer: {installer.name}", flush=True)
-        # A one-item argument tuple still gets quoted as a single Windows argv[0].
-        # Pass the raw command line and exact executable separately.
-        subprocess.run(command, executable=str(installer), check=True, timeout=300)
-        assert exe.is_file()
-        assert (install / f"Uninstall {APP}.exe").is_file()
+        run(installer, "/S")
+        packages = registered_packages()
+        matching = {folder for (hive, version, _), folder in packages.items()
+                    if hive == "HKCU" and version == expected_version}
+        assert len(matching) == 1, f"Expected one per-user NSIS install of {expected_version}; got {packages}"
+        folder = matching.pop()
+        executable = folder / f"{APP}.exe"
+        assert executable.is_file(), f"Installed executable missing: {executable}; contents: {list(folder.glob('*.exe'))}"
+        assert (folder / f"Uninstall {APP}.exe").is_file(), f"NSIS uninstaller missing in {folder}"
+        return folder, executable
+
+    def read_app_metadata(folder):
+        asar_lib = REPO / "apps/dsa-desktop/node_modules/@electron/asar"
+        archive = folder / "resources/app.asar"
+        output = subprocess.check_output([
+            "node", "-e",
+            "const [lib, archive] = process.argv.slice(1); "
+            "process.stdout.write(require(lib).extractFile(archive, 'package.json'));",
+            asar_lib, archive,
+        ], timeout=20)
+        return json.loads(output)
+
+    def profile(metadata):
+        return Path(os.environ["APPDATA"]) / (metadata.get("productName") or metadata["name"]).strip()
 
     def launch():
         desktop_log = install / "logs/desktop.log"
@@ -185,16 +231,23 @@ def windows(root, candidate):
             process.wait(timeout=20)
 
     # Only run on a fresh disposable GitHub-hosted runner, not an actual user's machine.
-    userdata = Path(os.environ["APPDATA"]) / APP
+    assert not registered_packages(), "Refusing to overwrite an existing NSIS installation"
+    install, exe = install_package(old, BASELINE.removeprefix("v"))
+    old_metadata = read_app_metadata(install)
+    assert old_metadata["version"] == BASELINE.removeprefix("v")
+    userdata = profile(old_metadata)
     assert not userdata.exists(), f"Refusing to touch an existing desktop profile: {userdata}"
-    install_package(old)
     backup = userdata / ".dsa-desktop-update-backup"
     seed_wal(backup / DB, "legacy-only")
     (backup / "runtime-state.json").write_text(json.dumps({
         "appVersion": BASELINE.removeprefix("v"),
         "files": [DB.as_posix()],  # Simulate legacy manifest omitting a physically present WAL.
     }), encoding="utf-8")
-    install_package(candidate)
+    candidate_dir, candidate_exe = install_package(candidate, "99.0.0")
+    assert candidate_dir == install and candidate_exe == exe, "NSIS installed into a different directory"
+    candidate_metadata = read_app_metadata(install)
+    assert candidate_metadata["version"] == "99.0.0", "NSIS did not replace the old app"
+    assert profile(candidate_metadata) == userdata, "NSIS upgrade changed the app profile"
     launch()
     assert not backup.exists(), "completed backup can still replay"
     assert_rows(install / DB, "legacy-only", add="after-upgrade")
