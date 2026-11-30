@@ -87,6 +87,12 @@ def is_runtime_scheduler_child_process() -> bool:
 # 不存在并发污染，模块级列表即可。
 PENDING_WECOM_REPORTS: List[Tuple[str, str]] = []
 
+# relay 代启互斥（OR-COR-a35bdd10 深化）：父进程客户端未运行时带锁惰性
+# start_background，防止并发 relay（多 worker 结果同批回传）双启。与 sender
+# 侧 ``_wecom_aibot_push_start_lock`` 模式一致：锁内双检 is_running，恰好
+# 一次启动；start_background 自身对存活线程也拒绝二次启动（纵深防御）。
+_wecom_relay_start_lock = threading.Lock()
+
 
 def record_pending_wecom_report(chat_id: str, content: str) -> None:
     """Queue one deferred wecom push for delivery by the parent process."""
@@ -663,11 +669,17 @@ class RuntimeSchedulerService:
         long-connection singleton (a second connection with the same bot id
         kicks the conversation client off), so its sender deferred the
         reports here. The parent delivers them synchronously with its own
-        already-running client. A stopped/unavailable client is NOT lazily
-        started from this path — the same kick-out risk applies whenever the
-        parent did not intentionally start the client — and every failure is
-        logged, never raised: the analysis already succeeded and a
-        notification problem must not flip the scheduler status to failed.
+        client.
+
+        语义修订（OR-COR-a35bdd10 深化）：当父进程客户端尚未运行时（
+        ``uvicorn server:app`` 直启形态从不经过 ``main.py`` 的
+        ``start_bot_stream_clients`` 钩子，这是 server.py 文档化的启动
+        方式），relay 不再仅 log 放弃，而是**带锁惰性代启**连接后逐条
+        代发——子进程已被守卫禁止建连，此时父进程是唯一能安全建连的
+        进程，"父进程负责确保连接"正是该形态下的正确职责。代启失败
+        （SDK 缺失/认证放弃）或总开关关闭时如实 log warning 放弃；每一
+        步失败都只记日志、绝不抛出：分析已成功完成，通知问题不得把调度
+        状态翻成失败。
         """
         if not reports:
             return
@@ -709,13 +721,8 @@ class RuntimeSchedulerService:
             )
             return
         if not getattr(client, "is_running", False):
-            logger.warning(
-                "Runtime scheduler parent wecom client is not running; "
-                "%d deferred report(s) not delivered (relay never starts a "
-                "second connection for the same bot id)",
-                len(reports),
-            )
-            return
+            if not self._lazily_start_wecom_client_for_relay(client, len(reports)):
+                return
         for chat_id, content in reports:
             try:
                 delivered = bool(client.send_to_chat(chat_id, content))
@@ -739,6 +746,75 @@ class RuntimeSchedulerService:
                     "report for chat %s (send_to_chat returned False)",
                     chat_id,
                 )
+
+    def _lazily_start_wecom_client_for_relay(self, client: Any, report_count: int) -> bool:
+        """父进程带锁惰性代启企微长连接（OR-COR-a35bdd10 深化）。
+
+        uvicorn 直启形态（``uvicorn server:app``，server.py 文档化的启动
+        方式）不经过 ``main.start_bot_stream_clients``，父进程长连接可能
+        从未被启动——子进程已被守卫禁止建连，父进程是唯一能安全建连的
+        进程，relay 在此代启连接。守卫两道：总开关
+        ``wecom_aibot_enabled``（relay 入口已查）+ 非 spawn 子进程
+        （纵深防御：子进程内绝不以同 Bot ID 拉第二条连接踢掉父进程会话）。
+
+        Returns:
+            True = 客户端可用（原本就运行或本次代启成功且认证就绪）；
+            False = 无法确保连接（代启失败/认证放弃/子进程守卫命中），
+            调用方按"未投递"放弃并只记日志。
+        """
+        if is_runtime_scheduler_child_process():
+            logger.warning(
+                "Runtime-scheduler spawn child must never start a second "
+                "connection for the same bot id; %d deferred report(s) not "
+                "delivered (defense in depth, relay runs in the parent)",
+                report_count,
+            )
+            return False
+        with _wecom_relay_start_lock:
+            # 双检：等锁期间并发 relay 可能已完成启动
+            if getattr(client, "is_running", False):
+                return True
+            logger.info(
+                "Runtime scheduler lazily starting the parent wecom aibot "
+                "client for deferred report relay (uvicorn direct-start mode "
+                "never ran the main.py client hooks)"
+            )
+            try:
+                started = bool(client.start_background())
+            except Exception as exc:  # noqa: BLE001 - 通知问题不得翻调度状态
+                logger.warning(
+                    "Runtime scheduler failed to lazily start the wecom "
+                    "client (%s); %d deferred report(s) not delivered",
+                    exc,
+                    report_count,
+                )
+                return False
+        if not started:
+            logger.warning(
+                "Runtime scheduler could not start the wecom client (SDK "
+                "missing or already-running thread); %d deferred report(s) "
+                "not delivered",
+                report_count,
+            )
+            return False
+        try:
+            auth_ready = bool(client.wait_for_auth_ready())
+        except Exception as exc:  # noqa: BLE001 - 通知问题不得翻调度状态
+            logger.warning(
+                "Runtime scheduler auth-ready wait failed (%s); %d deferred "
+                "report(s) not delivered",
+                exc,
+                report_count,
+            )
+            return False
+        if not auth_ready:
+            logger.warning(
+                "Runtime scheduler wecom client authentication not ready "
+                "within budget; %d deferred report(s) not delivered",
+                report_count,
+            )
+            return False
+        return True
 
     def _start_analysis_watchdog(
         self,

@@ -1310,8 +1310,83 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         client.send_to_chat.assert_called_once_with("chat-push-1", "report body")
         self.assertIsNotNone(service.status()["last_success_at"])
 
+    def test_parent_relay_lazily_starts_stopped_client(self) -> None:
+        """uvicorn 直启形态（OR-COR-a35bdd10 深化）：父进程客户端未运行时
+        relay 必须带锁代启连接并投递。
+
+        ``uvicorn server:app``（server.py 文档化的启动方式）不经过
+        main.start_bot_stream_clients，父进程长连接从未被启动——父进程
+        此时是唯一能安全建连的进程（子进程已被守卫禁止建连），relay 的
+        正确职责从"不代启"变为"父进程负责确保连接"。
+        """
+        client = MagicMock()
+        client.is_running = False
+        client.start_background.return_value = True
+        client.wait_for_auth_ready.return_value = True
+        client.send_to_chat.return_value = True
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.start_background.assert_called_once()
+        client.wait_for_auth_ready.assert_called_once()
+        client.send_to_chat.assert_called_once_with("chat-push-1", "report body")
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_gives_up_when_lazy_start_fails(self) -> None:
+        """代启失败（SDK 缺失/认证放弃）：log warning 放弃，不标失败调度。"""
+        client = MagicMock()
+        client.is_running = False
+        client.start_background.return_value = False
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.start_background.assert_called_once()
+        client.send_to_chat.assert_not_called()
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
+
     def test_parent_relay_does_not_start_a_stopped_client(self) -> None:
-        """未运行：只告警不代启——避免第二个连接踢掉父进程会话的风险面。"""
+        """子进程纵深防御：runtime-scheduler spawn 子进程内 relay 绝不代启
+        （同 Bot ID 第二条连接会踢掉父进程会话）。
+
+        语义修订（OR-COR-a35bdd10 深化）：本用例原断言"父进程未运行时
+        永不代启"；uvicorn 直启形态下父进程是唯一能安全建连的进程，
+        该分支已改为父进程带锁代启（见
+        ``test_parent_relay_lazily_starts_stopped_client``）——"绝不代启"
+        保留在子进程守卫这层纵深防御上。
+        """
         client = MagicMock()
         client.is_running = False
         service, context = self._service_with_watchdog_result(
@@ -1330,6 +1405,8 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         ), patch(
             "bot.platforms.wecom_aibot.get_wecom_aibot_client",
             return_value=client,
+        ), patch.dict(
+            os.environ, {RUNTIME_SCHEDULER_CHILD_ENV: "1"}
         ):
             service._run_analysis_with_watchdog()
 
