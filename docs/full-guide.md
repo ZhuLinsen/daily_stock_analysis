@@ -1437,7 +1437,9 @@ PUSHOVER_API_TOKEN=your_api_token
 2. **wkhtmltopdf**（默认引擎）：系统级依赖，需手动安装：
    - **macOS（Apple 芯片）、Ubuntu 25.04 及以上、Debian 13**：Homebrew 和 apt 已不再提供 wkhtmltopdf，可用一行命令安装维护中的兼容实现 marqius-wkhtmltopdf，它同时提供 `wkhtmltopdf` 和 `wkhtmltoimage`：
      `curl -fsSL https://marqius.com/marqius-wkhtmltopdf.sh | bash`
+     已验证（0.12.17）：Ubuntu 26.04（x86-64、ARM64）、Debian 13（x86-64、ARM64）、macOS 26.1（Apple 芯片）。
      Debian/Ubuntu 上再安装字体：`apt install fonts-noto-cjk`（用于正确渲染项目支持的中文和韩文报告）。
+     安装脚本会按发布页公布的 SHA-256 校验下载文件。要安装固定版本，在命令末尾加 `-s -- --version 0.12.17`。各版本的程序文件和校验和见 https://github.com/marqiushq/marqius-wkhtmltopdf/releases
      许可：marqius-wkhtmltopdf 是商业软件，有两种许可证。Community 许可证免费，适用于个人项目、教学和开源项目（包括其 CI 测试和文档构建）；商业许可证面向企业。详见 https://marqius.com/wkhtmltopdf-buy/
    - **旧版 Debian/Ubuntu**（Ubuntu 24.04 及更早、Debian 12 及更早）：`apt install wkhtmltopdf fonts-noto-cjk`（用于正确渲染项目支持的中文和韩文报告）
 3. **markdown-to-file**（可选，emoji 支持更好）：`npm i -g markdown-to-file`，并设置 `MD2IMG_ENGINE=markdown-to-file`
