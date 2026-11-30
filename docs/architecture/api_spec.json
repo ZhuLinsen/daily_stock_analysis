@@ -6010,7 +6010,7 @@
           "call_type": {
             "type": "string",
             "title": "Call Type",
-            "description": "'analysis' | 'agent' | 'market_review'"
+            "description": "'analysis' | 'agent' | 'market_review' | 'screening' | 'vision'"
           },
           "calls": {
             "type": "integer",

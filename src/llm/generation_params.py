@@ -448,3 +448,141 @@ def apply_litellm_generation_params(
     if cached_recovery:
         updated = apply_litellm_param_recovery(updated, cached_recovery)
     return updated
+
+
+_ANTHROPIC_ROUTE_KWARG_KEYS = (
+    "api_base",
+    "base_url",
+    "api_key",
+    "custom_llm_provider",
+    "wire_protocol",
+    "api_surface",
+    "dsa_channel_protocol",
+    "extra_headers",
+    "headers",
+    "default_headers",
+)
+
+
+def resolve_configured_anthropic_max_tokens(config: Any) -> Optional[int]:
+    """Return the configured positive ``ANTHROPIC_MAX_TOKENS`` integer, or ``None``."""
+    raw = getattr(config, "anthropic_max_tokens", None)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _deployment_entry_has_explicit_max_tokens(entry: Mapping[str, Any]) -> bool:
+    params = entry.get("litellm_params")
+    if not isinstance(params, Mapping):
+        return False
+    for key in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+        val = params.get(key)
+        if val is not None and not isinstance(val, bool):
+            return True
+    return False
+
+
+def _inspect_anthropic_route(
+    model: str,
+    *,
+    model_list: Optional[List[Dict[str, Any]]] = None,
+    call_kwargs: Optional[Mapping[str, Any]] = None,
+) -> Tuple[bool, bool]:
+    """Return ``(is_anthropic, all_entries_define_max_tokens)`` for ``model``."""
+    from src.llm.native_resolve import resolve_deployment
+    from src.llm.native_types import DeploymentSpec
+
+    normalized_model = (model or "").strip()
+    if not normalized_model:
+        return False, False
+
+    entries = _resolve_litellm_model_list_entries(normalized_model, model_list)
+    if entries:
+        anthropic_entries: List[Mapping[str, Any]] = []
+        for entry in entries:
+            resolved = resolve_deployment(entry, alias=normalized_model)
+            if isinstance(resolved, DeploymentSpec) and resolved.protocol == "anthropic":
+                anthropic_entries.append(entry)
+        if anthropic_entries:
+            all_explicit = all(_deployment_entry_has_explicit_max_tokens(e) for e in anthropic_entries)
+            return True, all_explicit
+        return False, False
+
+    routing_kwargs: Dict[str, Any] = {}
+    if isinstance(call_kwargs, Mapping):
+        for key in _ANTHROPIC_ROUTE_KWARG_KEYS:
+            val = call_kwargs.get(key)
+            if val is not None:
+                routing_kwargs[key] = val
+
+    resolved = resolve_deployment(
+        normalized_model,
+        alias=normalized_model,
+        params=routing_kwargs or None,
+    )
+    if isinstance(resolved, DeploymentSpec) and resolved.protocol == "anthropic":
+        return True, False
+    return False, False
+
+
+def is_anthropic_protocol_route(
+    model: str,
+    *,
+    model_list: Optional[List[Dict[str, Any]]] = None,
+    call_kwargs: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Return True when ``model`` routes to the native Anthropic Messages protocol."""
+    is_anthropic, _ = _inspect_anthropic_route(
+        model,
+        model_list=model_list,
+        call_kwargs=call_kwargs,
+    )
+    return is_anthropic
+
+
+def resolve_anthropic_max_tokens_for_route(
+    model: str,
+    config: Any,
+    *,
+    model_list: Optional[List[Dict[str, Any]]] = None,
+    call_kwargs: Optional[Mapping[str, Any]] = None,
+    requested_max_tokens: Optional[int] = None,
+    treat_requested_as_default: bool = False,
+) -> Optional[int]:
+    """Resolve effective ``max_tokens`` for an Anthropic route, or ``None`` if not applicable.
+
+    - Returns ``None`` for non-Anthropic routes (including OpenAI-compatible relays
+      serving ``anthropic/...`` models under ``PROTOCOL=openai``).
+    - When ``requested_max_tokens`` is ``None`` or ``treat_requested_as_default`` is
+      ``True``: returns ``config.anthropic_max_tokens`` unless every matched
+      deployment entry explicitly configures its own ``max_tokens`` /
+      ``max_output_tokens`` / ``max_completion_tokens``.
+    - When an explicit per-call ``requested_max_tokens`` is supplied: returns
+      ``min(requested_max_tokens, config.anthropic_max_tokens)``.
+    """
+    configured_cap = resolve_configured_anthropic_max_tokens(config)
+    if configured_cap is None:
+        return None
+    is_anthropic, all_explicit = _inspect_anthropic_route(
+        model,
+        model_list=model_list,
+        call_kwargs=call_kwargs,
+    )
+    if not is_anthropic:
+        return None
+    if requested_max_tokens is None or treat_requested_as_default:
+        if all_explicit:
+            return None
+        return configured_cap
+    try:
+        requested = int(requested_max_tokens)
+    except (TypeError, ValueError):
+        return None if all_explicit else configured_cap
+    if requested <= 0:
+        return None if all_explicit else configured_cap
+    return min(requested, configured_cap)
