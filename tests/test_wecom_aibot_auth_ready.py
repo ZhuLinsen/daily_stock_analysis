@@ -100,12 +100,6 @@ def _running_loop(client):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="OR-COR-1de3f759: senders skip the auth-ready wait once _running is "
-           "True, so the push is rejected by the server auth gate (44001) and "
-           "silently lost",
-)
 def test_second_sender_waits_for_authentication_after_start_background_returns():
     client = _client()
     stub = _AuthGateStubClient()
@@ -145,12 +139,6 @@ def test_second_sender_waits_for_authentication_after_start_background_returns()
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="OR-COR-1de3f759: without an auth-ready wait the sender writes the "
-           "frame into the unauthenticated gate (message lost) instead of "
-           "failing fast on the give-up signal",
-)
 def test_sender_fails_fast_without_touching_the_wire_when_auth_gives_up():
     client = _client()
     stub = _AuthGateStubClient()
