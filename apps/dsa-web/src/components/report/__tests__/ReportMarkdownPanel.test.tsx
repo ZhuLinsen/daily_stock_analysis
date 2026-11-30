@@ -258,4 +258,59 @@ describe('ReportMarkdownPanel', () => {
 
     expect(execCommand).not.toHaveBeenCalled();
   });
+
+  it('preserves copy feedback when clicked immediately after content commits before passive effects flush', async () => {
+    let resolveMarkdown: ((value: string) => void) | null = null;
+    vi.mocked(historyApi.getMarkdown).mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveMarkdown = resolve;
+        }),
+    );
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockReturnValue(true),
+    });
+
+    render(
+      <ReportMarkdownPanel
+        recordId={4}
+        stockName="贵州茅台"
+        stockCode="600519"
+        onRequestClose={vi.fn()}
+        reportLanguage="zh"
+      />,
+    );
+
+    const markdownButton = screen.getByRole('button', { name: '复制 Markdown 源码' });
+    expect(markdownButton).toBeDisabled();
+
+    // Click inside the MutationObserver microtask right when `disabled` is removed,
+    // reproducing the commit-vs-passive-effect window before useEffect would flush.
+    let clicked = false;
+    const observer = new MutationObserver(() => {
+      if (!clicked && !markdownButton.hasAttribute('disabled')) {
+        clicked = true;
+        observer.disconnect();
+        markdownButton.click();
+      }
+    });
+    observer.observe(markdownButton, { attributes: true, attributeFilter: ['disabled'] });
+
+    await act(async () => {
+      resolveMarkdown?.('# Full Report\n\n**Buy** signal');
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    observer.disconnect();
+
+    expect(clicked).toBe(true);
+    expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
+  });
 });

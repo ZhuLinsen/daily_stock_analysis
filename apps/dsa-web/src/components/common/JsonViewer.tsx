@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import { copyTextToClipboard } from '../../utils/clipboard';
 
@@ -84,7 +84,9 @@ export const JsonViewer: React.FC<JsonViewerProps> = ({
     };
   }, []);
 
-  useEffect(() => {
+  // Invalidate prior-content copy attempts synchronously on commit so a delayed
+  // passive effect cannot cancel a click fired right after content updates.
+  useLayoutEffect(() => {
     copyTokenRef.current += 1;
     if (resetTimerRef.current !== null) {
       window.clearTimeout(resetTimerRef.current);

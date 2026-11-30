@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -294,8 +294,13 @@ const ChatPage: React.FC = () => {
     syncScrollState();
   }, [syncScrollState]);
 
-  useEffect(() => {
+  // Invalidate prior-session clipboard attempts synchronously on commit so a
+  // delayed passive effect cannot cancel a click right after switching sessions.
+  useLayoutEffect(() => {
     clipboardAttemptIdRef.current += 1;
+  }, [sessionId]);
+
+  useEffect(() => {
     syncScrollState();
   }, [syncScrollState, sessionId]);
 
