@@ -35,7 +35,14 @@ Design rules (see docs/CHANGELOG.md):
 - Market-review completeness is recorded for observability but does NOT
   gate the dedup decision: otherwise a persistently failing review would
   resurrect the very restart-loop bug this gate fixes. The daily scheduled
-  run covers review backfill.
+  run covers review backfill. Whether the marker run *requested* a review
+  does gate it: ``market_review.requested`` records the post trading-day
+  filter decision and ``market_review.region`` the effective region it
+  ran for. When this startup would run a market review that today's
+  marker run did not request (``--no-market-review``, or the region was
+  closed) or whose region it did not cover, the gate executes, so an empty
+  or fully covered stock list cannot skip a review that never ran. A
+  marker without a recorded region fails open.
 - scope=subset runs never overwrite today's existing full marker.
 """
 
@@ -46,7 +53,9 @@ import os
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Iterable, List, Optional
+from typing import Any, FrozenSet, Iterable, List, Optional
+
+from src.utils.market_review_region import normalize_market_review_region_lenient
 
 logger = logging.getLogger(__name__)
 
@@ -124,9 +133,24 @@ def _load_marker(marker_path: Path) -> Optional[dict]:
     return _read_marker_payload(marker_path)[0]
 
 
+def _market_review_region_set(region: Any) -> Optional[FrozenSet[str]]:
+    """Expand a review region ("us", "cn,us", "both") into its market set.
+
+    Returns None when no usable region is given, so callers can fail open.
+    """
+    if not isinstance(region, str) or not region.strip():
+        return None
+    normalized = normalize_market_review_region_lenient(region)
+    if normalized is None:
+        return None
+    return frozenset(normalized.split(","))
+
+
 def should_skip_startup_immediate_run(
     config: Any,
     expected_stock_codes: Optional[Iterable[Any]] = None,
+    market_review_due: bool = False,
+    market_review_region: Optional[str] = None,
 ) -> StartupRunDecision:
     """Decide whether the startup-immediate schedule run may be skipped.
 
@@ -134,9 +158,12 @@ def should_skip_startup_immediate_run(
     ``expected_stock_codes`` (the list this startup would analyze after the
     trading-day filter; falls back to ``config.stock_list``) must be a
     subset of the marker's covered ``stock_codes``. The stock-list
-    fingerprint is observability only and never decides. A missing or
-    non-list ``stock_codes`` field, and any other error, is fail-open
-    (execute).
+    fingerprint is observability only and never decides. When
+    ``market_review_due`` is True (this startup would run a market review),
+    the marker run must also have requested one, and when
+    ``market_review_region`` is given, the marker's recorded review region
+    must cover it (no recorded region is fail-open). A missing or non-list
+    ``stock_codes`` field, and any other error, is fail-open (execute).
     """
     try:
         if not getattr(config, "schedule_startup_dedup", True):
@@ -214,6 +241,46 @@ def should_skip_startup_immediate_run(
                 ),
             )
 
+        market_review = payload.get("market_review")
+        if market_review_due and not (
+            isinstance(market_review, dict)
+            and market_review.get("requested") is True
+        ):
+            return StartupRunDecision(
+                skip=False,
+                reason=(
+                    "this startup would run a market review that today's "
+                    "marker run did not request"
+                ),
+            )
+        due_regions = (
+            _market_review_region_set(market_review_region)
+            if market_review_due
+            else None
+        )
+        if due_regions is not None:
+            recorded_regions = _market_review_region_set(
+                market_review.get("region")
+            )
+            if recorded_regions is None:
+                return StartupRunDecision(
+                    skip=False,
+                    reason=(
+                        "analysis run marker has no market review region "
+                        "recorded, fail-open"
+                    ),
+                )
+            missing_regions = due_regions - recorded_regions
+            if missing_regions:
+                return StartupRunDecision(
+                    skip=False,
+                    reason=(
+                        "marker market review does not cover the due review "
+                        f"region: missing {sorted(missing_regions)} "
+                        f"(recorded={sorted(recorded_regions)})"
+                    ),
+                )
+
         return StartupRunDecision(
             skip=True,
             reason=(
@@ -236,6 +303,7 @@ def record_analysis_run_marker(
     stock_codes: Optional[Iterable[Any]],
     market_review_requested: bool,
     market_review_completed: Optional[bool],
+    market_review_region: Optional[str] = None,
     dry_run: bool = False,
     args: Any = None,
 ) -> None:
@@ -243,7 +311,10 @@ def record_analysis_run_marker(
 
     ``stock_codes`` are the codes this run actually covered, written
     verbatim as ``str(code)`` — the gate's coverage subset check compares
-    against exactly this normalization. The stock-list fingerprint is
+    against exactly this normalization. ``market_review_requested`` is the
+    post trading-day filter decision (whether this run performed a review)
+    and ``market_review_region`` the effective region it ran for; the
+    region is stored only for a requested review. The stock-list fingerprint is
     observability only since schema 2. Writes atomically (tmp file +
     ``os.replace``). A subset run never overwrites today's existing full
     marker. Any error is logged and swallowed: marker bookkeeping must
@@ -271,6 +342,13 @@ def record_analysis_run_marker(
                 )
                 return
 
+        market_review = {
+            "requested": bool(market_review_requested),
+            "completed": market_review_completed,
+        }
+        if market_review_requested and market_review_region:
+            market_review["region"] = str(market_review_region)
+
         payload = {
             "schema_version": MARKER_SCHEMA_VERSION,
             "run_date": date.today().isoformat(),
@@ -279,10 +357,7 @@ def record_analysis_run_marker(
                 getattr(config, "stock_list", None)
             ),
             "stock_codes": [str(code) for code in (stock_codes or [])],
-            "market_review": {
-                "requested": bool(market_review_requested),
-                "completed": market_review_completed,
-            },
+            "market_review": market_review,
             "completed_at": datetime.now().isoformat(timespec="seconds"),
             "pid": os.getpid(),
         }
