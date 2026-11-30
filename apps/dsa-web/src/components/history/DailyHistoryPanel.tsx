@@ -8,7 +8,11 @@ import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import type { DailyHistoryItem } from '../../types/analysis';
 import { getSentimentColor } from '../../types/analysis';
 import { getTodayInShanghai } from '../../utils/format';
-import { buildDecisionActionLabelMap, getDecisionActionLabel } from '../../utils/decisionAction';
+import {
+  buildDecisionActionLabelMap,
+  getDecisionActionLabel,
+  getDecisionActionTone,
+} from '../../utils/decisionAction';
 import { truncateStockName } from '../../utils/stockName';
 
 /** 各日期列表上次滚动到的位置（issue #1661 OR-COR-278fd558）。 */
@@ -315,7 +319,10 @@ const DailyHistoryList: React.FC<{
       <p className="text-[11px] text-muted-text">{t('common.itemsCount', { count: total })}</p>
       {items.map((item) => {
         const stockName = item.name || item.code;
-        const score = typeof item.sentimentScore === 'number' ? item.sentimentScore : null;
+        const score =
+          typeof item.sentimentScore === 'number' && Number.isFinite(item.sentimentScore)
+            ? item.sentimentScore
+            : null;
         const color = score !== null ? getSentimentColor(score) : null;
         const operationLabel = getDecisionActionLabel(
           item.action,
@@ -323,6 +330,21 @@ const DailyHistoryList: React.FC<{
           item.operationAdvice,
           t('history.sentiment'),
           actionLabels,
+        );
+        // OR-COR-6ce8b6d4：后端独立返回操作建议（action / actionLabel / operationAdvice），
+        // 即使 sentimentScore 缺失也不能一并隐藏风险动作；仅在分数与建议均缺失时省略徽标。
+        const explicitDecisionLabel =
+          getDecisionActionLabel(
+            item.action,
+            item.actionLabel,
+            item.operationAdvice,
+            null,
+            actionLabels,
+          ) || item.operationAdvice?.trim() || null;
+        const decisionTone = getDecisionActionTone(
+          item.action,
+          item.actionLabel,
+          item.operationAdvice,
         );
         const isSelected = selectedRecordId === item.id;
         return (
@@ -363,6 +385,15 @@ const DailyHistoryList: React.FC<{
                     style={{ color, borderColor: `${color}30`, backgroundColor: `${color}10` }}
                   >
                     {operationLabel} {score}
+                  </Badge>
+                ) : explicitDecisionLabel ? (
+                  <Badge
+                    variant={decisionTone}
+                    size="sm"
+                    className="max-w-[10rem] shrink-0 shadow-none text-[11px] font-semibold leading-none"
+                    title={explicitDecisionLabel}
+                  >
+                    <span className="truncate">{explicitDecisionLabel}</span>
                   </Badge>
                 ) : null}
               </div>

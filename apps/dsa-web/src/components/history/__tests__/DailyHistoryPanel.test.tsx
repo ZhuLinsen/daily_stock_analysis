@@ -383,4 +383,59 @@ describe('DailyHistoryPanel', () => {
     fireEvent.change(screen.getByTestId('daily-history-date-input'), { target: { value: '2026-05-20' } });
     expect(await screen.findByTestId('daily-history-load-error')).toBeInTheDocument();
   });
+
+  it('still renders decision advice badge when sentimentScore is null (OR-COR-6ce8b6d4)', async () => {
+    const scorelessSell = {
+      ...supersededOfStockB,
+      id: 21,
+      code: '000858',
+      name: '五粮液',
+      sentimentScore: null,
+      operationAdvice: '卖出',
+      action: 'sell' as const,
+      actionLabel: '卖出',
+    };
+    const scorelessActionOnly = {
+      ...supersededOfStockB,
+      id: 22,
+      code: 'AAPL',
+      name: 'Apple',
+      sentimentScore: null,
+      operationAdvice: null,
+      action: 'avoid' as const,
+      actionLabel: null,
+    };
+    const scorelessFreeformAdvice = {
+      ...supersededOfStockB,
+      id: 23,
+      code: 'MSFT',
+      name: 'Microsoft',
+      sentimentScore: null,
+      operationAdvice: '分批止盈',
+      action: null,
+      actionLabel: null,
+    };
+    getDaily.mockResolvedValue(
+      dailyResponse([scorelessSell, scorelessActionOnly, scorelessFreeformAdvice, supersededOfStockB]),
+    );
+
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+
+    const sellRow = await screen.findByTestId('daily-history-row-21');
+    expect(sellRow).toHaveTextContent('卖出');
+    expect(sellRow.textContent).not.toContain('null');
+
+    const avoidRow = screen.getByTestId('daily-history-row-22');
+    expect(avoidRow).toHaveTextContent('回避');
+    expect(avoidRow.textContent).not.toContain('null');
+
+    const freeformRow = screen.getByTestId('daily-history-row-23');
+    expect(freeformRow).toHaveTextContent('分批止盈');
+    expect(freeformRow.textContent).not.toContain('null');
+
+    // 分数与建议均缺失的行仍不渲染空建议徽标
+    const emptyAdviceRow = screen.getByTestId('daily-history-row-12');
+    expect(emptyAdviceRow.textContent).not.toContain('评分');
+    expect(emptyAdviceRow.textContent).not.toContain('null');
+  });
 });
