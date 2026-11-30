@@ -17,7 +17,11 @@ from src.services.screening.dsa_provider import apply_dsa_provider_context
 from src.services.screening import pipeline as screening_pipeline
 from src.services.screening import post_analysis as screening_post_analysis
 from src.services.screening.filter import apply_hard_filters
-from src.services.screening.config import Config as ScreeningRuntimeConfig
+from src.services.screening.config import (
+    DEFAULT_RANKING_MAX_TOKENS,
+    DEFAULT_RANKING_TIMEOUT_SEC,
+    Config as ScreeningRuntimeConfig,
+)
 from src.services.screening.models import HardFilterConfig, Pick, ScreeningConfig, Strategy
 from src.services.screening.scorer import compute_screen_scores
 from src.services.screening import snapshot as screening_snapshot
@@ -145,6 +149,36 @@ screening:
 
     assert config.strategies_dir == Path(temp_dir)
     assert [item.name for item in strategies] == ["custom_demo"]
+
+
+def test_screening_ranking_timeout_default_covers_slow_reasoning_models() -> None:
+    # 推理型模型输出完整排名 JSON 需要 40-80 秒，超时路径不重试，60 秒会把正常完成判死。
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("LLM_TIMEOUT_SEC", None)
+        config = ScreeningRuntimeConfig.from_env()
+
+    assert config.llm_timeout_sec == DEFAULT_RANKING_TIMEOUT_SEC
+    assert config.llm_timeout_sec >= 120
+
+
+def test_screening_ranking_retries_default_allows_one_recovery_attempt() -> None:
+    # 推理型模型偶发返回空响应，重试次数为 1 时一次失败就直接降级为纯因子排序。
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("LLM_MAX_RETRIES", None)
+        config = ScreeningRuntimeConfig.from_env()
+
+    assert config.llm_max_retries >= 2
+
+
+def test_screening_ranking_max_tokens_default_fits_full_ranking_json() -> None:
+    # 30 个候选取值的完整排名 JSON 约需 6-7k 输出 token，推理型模型还要额外消耗
+    # reasoning token；默认值过小会把响应截断成非法 JSON，导致整轮 LLM 重排降级。
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("LLM_MAX_TOKENS", None)
+        config = ScreeningRuntimeConfig.from_env()
+
+    assert config.llm_max_tokens == DEFAULT_RANKING_MAX_TOKENS
+    assert config.llm_max_tokens >= 16384
 
 
 def test_screening_config_reads_snapshot_cache_ttl() -> None:

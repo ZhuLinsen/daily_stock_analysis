@@ -152,6 +152,21 @@ def _close_series(code: str, df: Optional[pd.DataFrame], end_day: date) -> pd.Se
     return kept
 
 
+def _reject_unadjusted_jumps(code: str, closes: pd.Series) -> None:
+    """Refuse a series whose single-day move can only mean an unadjusted price.
+
+    A forward-adjusted A-share ETF cannot move more than ``SUSPICIOUS_DAILY_MOVE``
+    in one session, so such a bar means the source returned raw prices. Rescaling
+    the series would invent a split, and backtesting on it invents performance.
+    """
+    moves = closes.pct_change(fill_method=None)
+    jumps = moves[moves.abs() > SUSPICIOUS_DAILY_MOVE]
+    if jumps.empty:
+        return
+    listed = "、".join(f"{d:%Y-%m-%d}{v * 100:+.0f}%" for d, v in jumps.head(MAX_LISTED_JUMPS).items())
+    raise ValueError(f"非前复权数据（疑似拆分或复权缺失）: {listed}")
+
+
 def load_closes(
     fetcher_manager,
     codes: Sequence[str],
@@ -205,6 +220,7 @@ def load_closes(
                 end_date=end_day.isoformat(),
             )
             close_series = _close_series(code, df, end_day)
+            _reject_unadjusted_jumps(code, close_series)
             if adjusted_manager is None and df.attrs.get("price_adjustment") != "forward":
                 raise ValueError("daily source does not confirm forward-adjusted prices")
             series[code] = close_series
@@ -253,11 +269,6 @@ def data_quality_warnings(loaded: LoadedPrices) -> List[str]:
                 f"{code} 历史起点为 {series.index[0]:%Y-%m-%d}（请求 {loaded.requested_start:%Y-%m-%d}），"
                 "可能是上市较晚，或回退数据源只返回了部分历史，回测区间会相应缩短"
             )
-        moves = series.pct_change(fill_method=None)
-        jumps = moves[moves.abs() > SUSPICIOUS_DAILY_MOVE]
-        if not jumps.empty:
-            listed = "、".join(f"{d:%Y-%m-%d} {v * 100:+.0f}%" for d, v in jumps.head(MAX_LISTED_JUMPS).items())
-            warnings.append(f"{code} 存在异常单日涨跌（{listed}），疑似拆分或复权缺失，回测结果可能失真")
     distinct = sorted(set(loaded.sources.values()))
     if len(distinct) > 1:
         detail = "、".join(f"{code}:{src}" for code, src in loaded.sources.items())

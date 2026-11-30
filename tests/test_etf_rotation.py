@@ -627,9 +627,18 @@ def test_missing_safe_asset_falls_back_to_cash_with_warning():
     assert "防守资产 SAFE 不可用" in report.markdown
 
 
-def test_data_quality_warnings_flag_truncation_jumps_and_mixed_sources():
+def test_load_closes_rejects_series_with_split_like_jump():
+    closes = _regime_closes(30)
+    closes.loc[closes.index[15], "A"] *= 0.2  # unadjusted split in the source
+    loaded = load_closes(_FakeFetcher(closes), ["A", "B"], years=1, end=closes.index[-1].date())
+
+    assert "A" not in loaded.closes.columns
+    assert "非前复权数据" in loaded.failed["A"]
+    assert any("A 数据获取失败" in note for note in data_quality_warnings(loaded))
+
+
+def test_data_quality_warnings_flag_truncation_and_mixed_sources():
     closes = _regime_closes()
-    closes.loc[closes.index[100], "A"] *= 0.5  # unadjusted split-like drop
     closes.loc[closes.index[:200], "B"] = np.nan  # history starts late
     loaded = LoadedPrices(
         closes=closes,
@@ -640,7 +649,6 @@ def test_data_quality_warnings_flag_truncation_jumps_and_mixed_sources():
     text = "\n".join(data_quality_warnings(loaded))
 
     assert "C 数据获取失败" in text
-    assert "A 存在异常单日涨跌" in text
     assert "B 历史起点" in text
     assert "多个数据源" in text
 
