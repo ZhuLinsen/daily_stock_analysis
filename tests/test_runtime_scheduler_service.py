@@ -142,7 +142,11 @@ def _block_with_isolated_descendant_spawn_runner(result_queue, stock_codes, sche
 class RuntimeSchedulerServiceTestCase(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX session-isolation regression")
     def test_worker_fails_before_analysis_when_posix_session_isolation_fails(self) -> None:
-        with patch(
+        # patch.dict restores the parent environment after the worker entry
+        # sets (and never unsets) the child marker itself: an unwrapped call
+        # leaks ``DSA_RUNTIME_SCHEDULER_CHILD`` into sibling tests of the same
+        # pytest process (CI backend-tests regression at the spawn-mark test).
+        with patch.dict(os.environ), patch(
             "src.services.runtime_scheduler.os.setsid",
             side_effect=OSError("not permitted"),
         ), patch(
@@ -162,7 +166,10 @@ class RuntimeSchedulerServiceTestCase(unittest.TestCase):
         worker._run_analysis_locked.return_value = True
         worker._last_error = None
         worker._last_skip_reason = "scheduled_occurrence_already_claimed"
-        with patch("src.services.runtime_scheduler.os.setsid"), patch(
+        with patch(
+            "src.services.runtime_scheduler.os.setsid",
+            create=not hasattr(os, "setsid"),
+        ), patch(
             "src.services.runtime_scheduler.RuntimeSchedulerService", return_value=worker,
         ) as service_type:
             _run_scheduled_analysis_process(queue, None, {"_scheduled_for": due.isoformat(), "no_notify": True})
@@ -185,6 +192,13 @@ class RuntimeSchedulerServiceTestCase(unittest.TestCase):
         worker._run_analysis_locked.return_value = True
         worker._last_error = None
         worker._last_skip_reason = None
+        # Same-process leak defense: the marker is set inside the worker and
+        # never unset, so any sibling test invoking the worker entry without
+        # an env guard leaves ``DSA_RUNTIME_SCHEDULER_CHILD`` behind for the
+        # rest of the pytest process (CI backend-tests regression). Pop the
+        # leftover before snapshotting so this test measures its own
+        # mark/restore behavior deterministically.
+        os.environ.pop(RUNTIME_SCHEDULER_CHILD_ENV, None)
         # os.setsid only exists on posix (the child entry calls it there);
         # create=True keeps this regression runnable on Windows too.
         with patch.dict(os.environ, {}, clear=False), patch(
@@ -518,7 +532,10 @@ class RuntimeSchedulerServiceTestCase(unittest.TestCase):
         worker._run_analysis_locked.return_value = True
         worker._last_error = None
         worker._last_skip_reason = None
-        with patch("src.services.runtime_scheduler.os.setsid"), patch(
+        with patch.dict(os.environ), patch(
+            "src.services.runtime_scheduler.os.setsid",
+            create=not hasattr(os, "setsid"),
+        ), patch(
             "src.services.runtime_scheduler.RuntimeSchedulerService", return_value=worker,
         ):
             _run_scheduled_analysis_process(queue, None, {})
