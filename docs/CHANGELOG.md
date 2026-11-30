@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 首页历史区「日期回看」三处正确性问题（PR #2568 复审 OR-COR-afa444c6/e9d99614/e330eb05）：并发删除账本口径——按日快照在聚合与代表行点查之间遇到并发删除时改为全量重新聚合（别名组其余成员的当日份数在同一删除窗口内同样失效，只重查缺失代码会让合并后的 `analysis_count` 与实际剩余报告数不一致）；前端翻页竞态——「删一条 + 新增一条」不改变总数时，新报告落在已取过的第 1 页区间不会再被请求，多页加载完成前重取第 1 页比对快照令牌（首页 ID 序列签名），内容漂移即从第 1 页重取，有界收敛、单页加载不加请求；美股类别股归组——同日 `BRK-B`/`BRK.B` 两份分析此前拆成两行、各自份数 1 且 `BRK.B` 行误判 is_latest，现与既有历史查询的双拼写候选契约一致收敛到 parser canonical 归组（仅限字母-分隔符-字母的类别股拼写）。
 - [修复] 修复中英文文档与多语言回退漂移：同步英文官网文档的内置策略数量（`15 → 20`）并新增 `site-contracts.test.mjs` 策略数量一致性校验；补齐 `docs/FAQ_EN.md` 缺失的 `Q14.1`（Docker DNS）与 `Q18`（周末非交易日手动触发）并修正后续题号；同步 `docs/full-guide_EN.md` 缺失的 `FUTU_PRIORITY` 说明；在官网中英文最小配置页补充 `REPORT_LANGUAGE=zh/en/ko` 说明；将 Web 端 `getBrowserUiLanguage()` 对非中/英文浏览器（如 `ko-KR`/`ja-JP`）的默认回退由 `zh` 修正为 `en`（无语言信息时保持 `zh`）。
 - [修复] 图片导入纯文本回退保留有效 `.AX` 代码并拒绝格式错误的类符号 token，不再提取裸美股片段（OR-COR-45b3d3c1）。
 - [修复] 澳股跨资产上下文风险偏好标题使用“澳股 / Australia ASX”，不再因市场标签缺失回退为“A股 / A-share”；覆盖中英韩提示语、信号不足与 pipeline 到模型提示语路径，默认关闭的配置语义不变（OR-COR-7f0389ac）。
