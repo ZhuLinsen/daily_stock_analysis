@@ -52,7 +52,11 @@ from src.llm.backend_registry import (
     resolve_agent_generation_backend_id,
 )
 from src.llm.generation_backend import GenerationError, GenerationErrorCode
-from src.llm.generation_params import apply_litellm_generation_params, resolve_litellm_wire_model
+from src.llm.generation_params import (
+    apply_litellm_generation_params,
+    resolve_anthropic_max_tokens_for_route,
+    resolve_litellm_wire_model,
+)
 from src.llm.usage import attach_message_hmacs, extract_usage_payload, normalize_litellm_usage
 from src.llm.provider_cache import (
     build_provider_cache_route_context,
@@ -95,6 +99,7 @@ class LLMResponse:
     provider: str = ""                     # which provider handled this call
     model: str = ""                        # full model name used (e.g. gemini/gemini-3.6-flash), for report meta
     raw: Any = None                        # raw provider response for debugging
+    finish_reason: Optional[str] = None    # normalized stop/finish reason (e.g. "stop", "tool_calls", "length")
 
 
 # Models that auto-return reasoning_content; do NOT send extra_body (may cause 400).
@@ -882,6 +887,15 @@ class LLMToolAdapter:
             merged_extra = merge_thinking_extra_body(call_kwargs, extra)
             if merged_extra is not None:
                 call_kwargs["extra_body"] = merged_extra
+        anthropic_max_tokens = resolve_anthropic_max_tokens_for_route(
+            model,
+            self._config,
+            model_list=recovery_model_list,
+            call_kwargs=call_kwargs,
+            requested_max_tokens=max_tokens,
+        )
+        if anthropic_max_tokens is not None:
+            call_kwargs["max_tokens"] = anthropic_max_tokens
         call_kwargs = apply_litellm_generation_params(
             call_kwargs,
             model,
@@ -1067,6 +1081,12 @@ class LLMToolAdapter:
     ) -> LLMResponse:
         """Parse litellm OpenAI-compatible response into LLMResponse."""
         choice = response.choices[0]
+        raw_finish_reason = getattr(choice, "finish_reason", None)
+        finish_reason = (
+            raw_finish_reason.strip()
+            if isinstance(raw_finish_reason, str) and raw_finish_reason.strip()
+            else None
+        )
         tool_calls: List[ToolCall] = []
 
         provider_blocks, provider_text = _extract_provider_blocks(choice)
@@ -1139,6 +1159,7 @@ class LLMToolAdapter:
             provider=provider_name,
             model=model,
             raw=response,
+            finish_reason=finish_reason,
         )
 
 

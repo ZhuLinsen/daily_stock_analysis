@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 修复 LLM 用量统计遗漏、`ANTHROPIC_MAX_TOKENS` 未生效与 Agent 忽略截断原因（Fixes #2699）：分析主链路（含流式/非流式模型回退、JSON 校验失败与完整性补全重试）及大盘复盘改为在每次 provider 返回后即时落库用量且不重复计数，补齐选股排序（`screening`）与图片股票提取（`vision`）用量记录；`ANTHROPIC_MAX_TOKENS` 现按原生 Anthropic 协议路由生效于分析、Agent 与识图请求（默认 `8192`，不再在 Agent 路径静默回退到 `4096`，且不误伤 OpenAI 兼容中转站与 YAML 显式部署上限）；`LLMResponse` 透传 `finish_reason`，`run_agent_loop` 在 `length` / `max_tokens` 截断时拒绝执行残缺工具调用并将结果标记为失败而非成功。
 - [修复] 首页历史区「日期回看」三处正确性问题（PR #2568 复审 OR-COR-afa444c6/e9d99614/e330eb05）：并发删除账本口径——按日快照在聚合与代表行点查之间遇到并发删除时改为全量重新聚合（别名组其余成员的当日份数在同一删除窗口内同样失效，只重查缺失代码会让合并后的 `analysis_count` 与实际剩余报告数不一致）；前端翻页竞态——「删一条 + 新增一条」不改变总数时，新报告落在已取过的第 1 页区间不会再被请求，多页加载完成前重取第 1 页比对快照令牌（首页 ID 序列签名），内容漂移即从第 1 页重取，有界收敛、单页加载不加请求；美股类别股归组——同日 `BRK-B`/`BRK.B` 两份分析此前拆成两行、各自份数 1 且 `BRK.B` 行误判 is_latest，现与既有历史查询的双拼写候选契约一致收敛到 parser canonical 归组（仅限字母-分隔符-字母的类别股拼写）。
 - [修复] 修复中英文文档与多语言回退漂移：同步英文官网文档的内置策略数量（`15 → 20`）并新增 `site-contracts.test.mjs` 策略数量一致性校验；补齐 `docs/FAQ_EN.md` 缺失的 `Q14.1`（Docker DNS）与 `Q18`（周末非交易日手动触发）并修正后续题号；同步 `docs/full-guide_EN.md` 缺失的 `FUTU_PRIORITY` 说明；在官网中英文最小配置页补充 `REPORT_LANGUAGE=zh/en/ko` 说明；将 Web 端 `getBrowserUiLanguage()` 对非中/英文浏览器（如 `ko-KR`/`ja-JP`）的默认回退由 `zh` 修正为 `en`（无语言信息时保持 `zh`）。
 - [修复] 图片导入纯文本回退保留有效 `.AX` 代码并拒绝格式错误的类符号 token，不再提取裸美股片段（OR-COR-45b3d3c1）。
