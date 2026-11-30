@@ -6,7 +6,10 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+from contextlib import closing
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install-macos.sh"
@@ -1077,6 +1080,131 @@ def test_macos_install_script_recovers_interrupted_previous_bundle_and_pending_m
     rows, integrity = _read_sqlite_rows_and_integrity(user_data_dir / "data" / "stock_analysis.db")
     assert integrity == "ok"
     assert rows == [("000001", "recovered-wal"), ("600519", "recovered-after-sigkill")]
+
+
+@pytest.mark.parametrize(
+    "target_state",
+    ["empty", "populated", "orphaned_journal", "already_published", "desktop_published", "empty_already_set_aside"],
+)
+def test_macos_install_script_retries_pending_migration_after_bundle_swap(
+    tmp_path: Path, target_state: str,
+) -> None:
+    install_dir = tmp_path / "Applications"
+    current_app = install_dir / "Daily Stock Analysis.app"
+    current_app.mkdir(parents=True)
+    (current_app / "KEEP_CURRENT").write_text("new bundle", encoding="utf-8")
+    user_data = tmp_path / "UserData"
+    data_dir = user_data / "data"
+    stage_dir = data_dir / ".dsa-sqlite-migrate.interrupted"
+    stage_dir.mkdir(parents=True)
+    snapshot = stage_dir / "stock_analysis.db"
+    legacy_db = (
+        install_dir / ".Daily Stock Analysis.app.previous.99999" / "Contents" / "MacOS"
+        / "data" / "stock_analysis.db"
+    )
+    _create_uncheckpointed_wal_pair(
+        tmp_path,
+        legacy_db,
+        baseline_row=("600519", "legacy-record"),
+        wal_only_row=("000001", "legacy-wal-record"),
+    )
+    with closing(sqlite3.connect(legacy_db)) as src, closing(sqlite3.connect(snapshot)) as dst:
+        src.backup(dst)
+        assert dst.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    marker = data_dir / ".dsa-sqlite-pending-migration"
+    marker.write_text(f"{stage_dir.name}/{snapshot.name}\n", encoding="utf-8")
+
+    target = data_dir / "stock_analysis.db"
+    orphan = data_dir / "stock_analysis.db-journal"
+    if target_state == "already_published":
+        os.link(snapshot, target)
+    elif target_state == "desktop_published":
+        desktop_snapshot = stage_dir / "verified.db"
+        shutil.copy2(snapshot, desktop_snapshot)
+        os.link(desktop_snapshot, target)
+    elif target_state == "orphaned_journal":
+        orphan.write_bytes(b"unrelated SQLite journal")
+    else:
+        initialized_db = stage_dir / "pre-migration.db" if target_state == "empty_already_set_aside" else target
+        with closing(sqlite3.connect(initialized_db)) as conn, conn:
+            conn.execute("CREATE TABLE analysis_history (code TEXT PRIMARY KEY, summary TEXT NOT NULL)")
+            conn.execute('CREATE TABLE "screening ""history""" (result TEXT)')
+            if target_state == "populated":
+                conn.execute("INSERT INTO analysis_history VALUES ('600519', 'target-record')")
+    original_target = target.read_bytes() if target.exists() else None
+    original_snapshot = snapshot.read_bytes()
+
+    fake_bin = tmp_path / "bin"
+    _write_fake_macos_installer_env(fake_bin, trace_log=tmp_path / "trace.log")
+    res = _run_installer(
+        fake_bin,
+        ["--dir", _bash_path(install_dir), "--no-open"],
+        extra_env={"DSA_MACOS_USER_DATA_DIR": _bash_path(user_data)},
+    )
+
+    if target_state in {"populated", "orphaned_journal"}:
+        assert res.returncode != 0
+        assert str(snapshot.name) in res.stderr
+        assert marker.is_file()
+        assert snapshot.read_bytes() == original_snapshot
+        assert (current_app / "KEEP_CURRENT").is_file()
+        if target_state == "populated":
+            assert "could not be confirmed empty" in res.stderr
+            assert target.read_bytes() == original_target
+            assert _read_sqlite_rows_and_integrity(target) == ([("600519", "target-record")], "ok")
+        else:
+            assert "sidecar" in res.stderr
+            assert not target.exists()
+            assert orphan.read_bytes() == b"unrelated SQLite journal"
+    else:
+        assert res.returncode == 0, res.stderr
+        assert _read_sqlite_rows_and_integrity(target) == (
+            [("000001", "legacy-wal-record"), ("600519", "legacy-record")],
+            "ok",
+        )
+        assert not marker.exists()
+        assert not stage_dir.exists()
+
+
+def test_macos_install_script_resnapshots_legacy_db_after_pre_swap_interruption(tmp_path: Path) -> None:
+    install_dir = tmp_path / "Applications"
+    prev_bundle = install_dir / ".Daily Stock Analysis.app.previous.99999"
+    legacy_db = prev_bundle / "Contents" / "MacOS" / "data" / "stock_analysis.db"
+    legacy_db.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(legacy_db)) as conn, conn:
+        conn.execute("CREATE TABLE analysis_history (code TEXT PRIMARY KEY, summary TEXT NOT NULL)")
+        conn.execute("INSERT INTO analysis_history VALUES ('600519', 'before-interruption')")
+
+    user_data = tmp_path / "UserData"
+    stage_dir = user_data / "data" / ".dsa-sqlite-migrate.interrupted"
+    stage_dir.mkdir(parents=True)
+    shutil.copy2(legacy_db, stage_dir / "stock_analysis.db")
+    marker = stage_dir.parent / ".dsa-sqlite-pending-migration"
+    marker.write_text(f"{stage_dir.name}/stock_analysis.db\n", encoding="utf-8")
+    args = ["--dir", _bash_path(install_dir), "--no-open"]
+    env = {"DSA_MACOS_USER_DATA_DIR": _bash_path(user_data)}
+
+    first_bin = tmp_path / "bin_bad_download"
+    _write_fake_macos_installer_env(first_bin, trace_log=tmp_path / "bad.log", sha_override="0" * 64)
+    failed = _run_installer(first_bin, args, extra_env=env)
+    assert failed.returncode != 0
+    assert "SHA-256 mismatch" in failed.stderr
+    target = stage_dir.parent / "stock_analysis.db"
+    assert not target.exists()
+
+    restored_db = install_dir / "Daily Stock Analysis.app" / legacy_db.relative_to(prev_bundle)
+    assert restored_db.is_file()
+    with closing(sqlite3.connect(restored_db)) as conn, conn:
+        conn.execute("INSERT INTO analysis_history VALUES ('000001', 'after-interruption')")
+
+    second_bin = tmp_path / "bin_good_download"
+    _write_fake_macos_installer_env(second_bin, trace_log=tmp_path / "good.log")
+    retried = _run_installer(second_bin, args, extra_env=env)
+    assert retried.returncode == 0, retried.stderr
+    assert _read_sqlite_rows_and_integrity(target) == (
+        [("000001", "after-interruption"), ("600519", "before-interruption")],
+        "ok",
+    )
 
 
 def test_macos_install_script_rechecks_running_app_before_swap_and_enforces_lock_and_rollback(

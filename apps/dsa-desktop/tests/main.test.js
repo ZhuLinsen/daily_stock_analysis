@@ -3373,12 +3373,45 @@ test('macOS desktop migration resolves persisted installer pending-migration mar
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
+  const installLock = path.join(tempRoot, '.Daily Stock Analysis.app.install.lock');
+  const targetDb = path.join(userDataDir, 'data', 'stock_analysis.db');
+  fs.mkdirSync(installLock);
+  assert.match(mainModule.migrateMacPackagedRuntimeState().failed[0], /installer is handling/);
+  assert.equal(fs.existsSync(targetDb), false);
+  assert.equal(fs.existsSync(stagedDb), true);
+  fs.rmdirSync(installLock);
+
+  runPythonSqliteHelper(
+    'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute("CREATE TABLE analysis_history (code TEXT, summary TEXT)"); db.close()',
+    [targetDb]
+  );
+  const originalTarget = fs.readFileSync(targetDb);
+  assert.match(mainModule.migrateMacPackagedRuntimeState().failed[0], /Snapshot preserved/);
+  assert.deepEqual(fs.readFileSync(targetDb), originalTarget);
+  assert.equal(fs.existsSync(markerPath), true);
+  assert.equal(fs.existsSync(stagedDb), true);
+  fs.unlinkSync(targetDb);
+
+  const rmSync = fs.rmSync;
+  const cleanupMock = t.mock.method(fs, 'rmSync', (filepath, options) => {
+    if (filepath === markerPath) {
+      throw new Error('simulated interruption before marker cleanup');
+    }
+    return rmSync(filepath, options);
+  });
   const res = mainModule.migrateMacPackagedRuntimeState();
   assert.deepEqual(res.failed, []);
   assert.deepEqual(res.migrated, [path.join('data', 'stock_analysis.db')]);
+  assert.equal(fs.existsSync(markerPath), true);
+  assert.equal(fs.existsSync(path.join(stagedDir, 'verified.db')), true);
+  cleanupMock.mock.restore();
+
+  const retry = mainModule.migrateMacPackagedRuntimeState();
+  assert.deepEqual(retry.failed, []);
+  assert.deepEqual(retry.migrated, []);
   assert.equal(fs.existsSync(markerPath), false);
   assert.equal(fs.existsSync(stagedDir), false);
-  const targetCheck = readRealSqliteRowsAndIntegrity(path.join(userDataDir, 'data', 'stock_analysis.db'));
+  const targetCheck = readRealSqliteRowsAndIntegrity(targetDb);
   assert.equal(targetCheck.integrity, 'ok');
   assert.deepEqual(targetCheck.rows, [
     ['000001', 'pending-wal-row'],

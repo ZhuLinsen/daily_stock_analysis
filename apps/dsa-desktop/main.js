@@ -1357,49 +1357,60 @@ function migrateMacPackagedRuntimeState() {
     const targetDataDir = path.dirname(targetMainDbPath);
     const pendingMarkerPath = path.join(targetDataDir, '.dsa-sqlite-pending-migration');
     if (pathExistsOrSymlinkSync(pendingMarkerPath)) {
+      const bundlePath = path.resolve(sourceDir, '..', '..');
+      const installLock = path.join(path.dirname(bundlePath), '.' + path.basename(bundlePath) + '.install.lock');
+      if (pathExistsOrSymlinkSync(installLock)) {
+        throw new Error('macOS installer is handling a pending SQLite migration. Finish or retry the installer first.');
+      }
+
       const markerKind = inspectPathKindSync(pendingMarkerPath);
       if (markerKind !== 'file') {
-        result.failed.push(
-          `${SQLITE_MAIN_DB_RELATIVE_PATH} (invalid pending macOS migration marker: ${markerKind})`
-        );
-        return result;
+        throw new Error('Invalid pending macOS migration marker: ' + markerKind);
       }
-      const pendingRel = String(fs.readFileSync(pendingMarkerPath, 'utf-8') || '').trim();
-      const pendingSegments = pendingRel.split('/').filter(Boolean);
-      const isValidPendingRel =
-        pendingSegments.length === 2 &&
-        pendingSegments[0].startsWith('.dsa-sqlite-migrate.') &&
-        pendingSegments[1] === 'stock_analysis.db' &&
-        !pendingRel.includes('..');
-      if (!isValidPendingRel) {
-        result.failed.push(
-          `${SQLITE_MAIN_DB_RELATIVE_PATH} (malformed pending macOS migration marker: ${pendingRel || 'empty'})`
-        );
-        return result;
+      const pendingRel = fs.readFileSync(pendingMarkerPath, 'utf-8').trimEnd();
+      if (!/^\.dsa-sqlite-migrate\.[^/\r\n]+\/stock_analysis\.db$/.test(pendingRel) || pendingRel.includes('..')) {
+        throw new Error('Malformed pending macOS migration marker at ' + pendingMarkerPath);
       }
-      const pendingStagedDir = path.join(targetDataDir, pendingSegments[0]);
-      const pendingStagedDb = path.join(pendingStagedDir, pendingSegments[1]);
+
+      const pendingStagedDb = path.join(targetDataDir, pendingRel);
+      const pendingStagedDir = path.dirname(pendingStagedDb);
+      if (inspectPathKindSync(pendingStagedDir) !== 'directory' || inspectPathKindSync(pendingStagedDb) !== 'file') {
+        throw new Error('Pending macOS migration snapshot is missing or invalid at ' + pendingStagedDb);
+      }
+      if (pathExistsOrSymlinkSync(path.join(pendingStagedDir, 'pre-migration.db'))) {
+        throw new Error('Retry the macOS installer to finish SQLite recovery at ' + pendingStagedDir);
+      }
+      // Keep the verified image's hard link until cleanup so either entry point can finish a retry.
+      const verifiedDb = path.join(pendingStagedDir, 'verified.db');
+      const verifiedKind = inspectPathKindSync(verifiedDb);
+      if (verifiedKind !== 'missing' && verifiedKind !== 'file') {
+        throw new Error('Invalid verified SQLite migration file at ' + verifiedDb);
+      }
       if (targetMainKind === 'file') {
-        try {
-          fs.rmSync(pendingMarkerPath, { force: true });
-          fs.rmSync(pendingStagedDir, { recursive: true, force: true });
-        } catch (_cleanupErr) {
+        const targetStat = fs.statSync(targetMainDbPath, { bigint: true });
+        const committed = [pendingStagedDb, ...(verifiedKind === 'file' ? [verifiedDb] : [])].some((file) => {
+          const stat = fs.statSync(file, { bigint: true });
+          return targetStat.dev === stat.dev && targetStat.ino === stat.ino;
+        });
+        if (!committed) {
+          throw new Error('Retry the macOS installer to resolve the existing SQLite database. Snapshot preserved at ' + pendingStagedDb);
         }
       } else {
-        const pendingDbKind = inspectPathKindSync(pendingStagedDb);
-        if (pendingDbKind !== 'file') {
-          result.failed.push(
-            `${SQLITE_MAIN_DB_RELATIVE_PATH} (pending macOS installer migration file is missing: ${pendingStagedDb})`
-          );
-          return result;
+        if (verifiedKind === 'missing') {
+          backupSqliteDatabaseSync(pendingStagedDb, verifiedDb);
         }
-        backupSqliteDatabaseSync(pendingStagedDb, targetMainDbPath);
+        if (SQLITE_SIDECAR_SUFFIXES.some((suffix) => pathExistsOrSymlinkSync(targetMainDbPath + suffix))) {
+          throw new Error('Orphaned target SQLite sidecar appeared during pending migration');
+        }
+        fs.linkSync(verifiedDb, targetMainDbPath);
         result.migrated.push(SQLITE_MAIN_DB_RELATIVE_PATH);
-        try {
-          fs.rmSync(pendingMarkerPath, { force: true });
-          fs.rmSync(pendingStagedDir, { recursive: true, force: true });
-        } catch (_cleanupErr) {
-        }
+      }
+      try {
+        fs.rmSync(pendingMarkerPath, { force: true });
+        fs.rmSync(pendingStagedDir, { recursive: true, force: true });
+      } catch (_cleanupErr) {
+      }
+      if (targetMainKind === 'missing') {
         return result;
       }
     }

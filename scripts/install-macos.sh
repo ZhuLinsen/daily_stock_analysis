@@ -641,9 +641,64 @@ stage_sqlite_database_backup() {
   return 0
 }
 
+has_sqlite_sidecars() {
+  local db="$1" suffix
+  for suffix in -wal -shm -journal; do
+    if [[ -e "${db}${suffix}" || -L "${db}${suffix}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+query_migration_sqlite_readonly() {
+  local db="$1" query="$2" sqlite_bin py_bin
+  if sqlite_bin="$(command -v sqlite3)" || [[ -x /usr/bin/sqlite3 ]]; then
+    run_as_target_user "${sqlite_bin:-/usr/bin/sqlite3}" -batch -bail -init /dev/null -readonly "${db}" "${query}"
+  elif py_bin="$(resolve_python3_sqlite_bin)"; then
+    run_as_target_user "${py_bin}" -c '
+import sqlite3, sys
+from pathlib import Path
+conn = sqlite3.connect(Path(sys.argv[1]).absolute().as_uri() + "?mode=ro", uri=True)
+try:
+    for (value,) in conn.execute(sys.argv[2]):
+        print(value)
+finally:
+    conn.close()
+' "${db}" "${query}"
+  else
+    return 1
+  fi
+}
+
+is_empty_sqlite_database() {
+  local db="$1" check row_query rows
+  if [[ ! -f "${db}" || -L "${db}" ]] || has_sqlite_sidecars "${db}"; then
+    return 1
+  fi
+  check="$(query_migration_sqlite_readonly "${db}" 'PRAGMA quick_check;' 2>/dev/null)" || return 1
+  [[ "${check}" == "ok" ]] || return 1
+  # Include all tables, even internal tables, so an unfamiliar schema is never
+  # assumed to be empty. Quoting identifiers also handles custom table names.
+  row_query="$(query_migration_sqlite_readonly "${db}" "
+    SELECT coalesce('SELECT 1 FROM (' || group_concat(
+      printf('SELECT 1 FROM (SELECT 1 FROM \"%w\" LIMIT 1)', name),
+      ' UNION ALL ') || ') LIMIT 1;', 'SELECT 1 WHERE 0;')
+    FROM sqlite_master WHERE type = 'table';" 2>/dev/null)" || return 1
+  [[ -n "${row_query}" ]] || return 1
+  rows="$(query_migration_sqlite_readonly "${db}" "${row_query}" 2>/dev/null)" || return 1
+  [[ -z "${rows}" ]]
+}
+
+clear_pending_sqlite_migration() {
+  local marker="$1" stage="$2"
+  run_as_target_user rm -f "${marker}" >/dev/null 2>&1 \
+    && run_as_target_user rm -rf "${stage}" >/dev/null 2>&1
+}
+
 recover_interrupted_install_state() {
-  # 1) If a previous installer died after moving TARGET_APP to BACKUP_APP, restore it
-  #    before treating this run as a fresh install.
+  local restored_previous=0
+  # Before the swap, the previous bundle is still the source of truth.
   if [[ ! -e "${TARGET_APP}" && ! -L "${TARGET_APP}" ]]; then
     local prev_match=""
     local prev_count=0
@@ -659,46 +714,80 @@ recover_interrupted_install_state() {
     elif [[ "${prev_count}" -eq 1 ]]; then
       mv "${prev_match}" "${TARGET_APP}" \
         || die "Failed to restore interrupted upgrade backup bundle ${prev_match} to ${TARGET_APP}."
+      restored_previous=1
       log "Restored interrupted upgrade backup bundle before continuing: ${TARGET_APP}"
     fi
   fi
 
-  # 2) If a previous installer persisted a verified pending SQLite migration before dying,
-  #    resolve it now so the migrated DB is never stranded.
   local user_data_dir data_dir marker_path target_db
   user_data_dir="$(resolve_macos_user_data_dir)"
   data_dir="${user_data_dir}/data"
   marker_path="${data_dir}/.dsa-sqlite-pending-migration"
   target_db="${data_dir}/stock_analysis.db"
-  if [[ -e "${marker_path}" || -L "${marker_path}" ]]; then
-    if [[ -L "${marker_path}" || ! -f "${marker_path}" ]]; then
-      die "Invalid pending SQLite migration marker at ${marker_path}; upgrade aborted."
-    fi
-    local pending_rel=""
-    pending_rel="$(run_as_target_user cat "${marker_path}" 2>/dev/null || true)"
-    pending_rel="$(printf '%s' "${pending_rel}" | tr -d '\r\n')"
-    if [[ ! "${pending_rel}" =~ ^\.dsa-sqlite-migrate\.[^/]+/stock_analysis\.db$ ]] || [[ "${pending_rel}" == *".."* ]]; then
-      die "Malformed pending SQLite migration marker at ${marker_path}; upgrade aborted."
-    fi
-    local staged_db="${data_dir}/${pending_rel}"
-    local staged_dir
-    staged_dir="$(dirname "${staged_db}")"
-    if [[ -f "${target_db}" && ! -L "${target_db}" ]]; then
-      run_as_target_user rm -f "${marker_path}" >/dev/null 2>&1 || true
-      run_as_target_user rm -rf "${staged_dir}" >/dev/null 2>&1 || true
-    elif [[ -e "${target_db}" || -L "${target_db}" ]]; then
-      die "Target SQLite database path (${target_db}) is not a regular file while pending migration exists."
-    else
-      if [[ -L "${staged_db}" || ! -f "${staged_db}" ]]; then
-        die "Pending SQLite migration snapshot is missing at ${staged_db}; upgrade aborted."
-      fi
-      publish_staged_sqlite_database "${staged_db}" "${target_db}" \
-        || die "Failed to publish pending SQLite migration from ${staged_db} to ${target_db}."
-      run_as_target_user rm -f "${marker_path}" >/dev/null 2>&1 || true
-      run_as_target_user rm -rf "${staged_dir}" >/dev/null 2>&1 || true
-      log "Recovered pending SQLite database migration into ${target_db}"
-    fi
+  if [[ ! -e "${marker_path}" && ! -L "${marker_path}" ]]; then
+    return 0
   fi
+  if has_symlink_ancestor_under "${user_data_dir}" "${data_dir}" || [[ -L "${marker_path}" || ! -f "${marker_path}" ]]; then
+    die "Invalid pending SQLite migration marker at ${marker_path}; upgrade aborted."
+  fi
+  local pending_rel
+  pending_rel="$(run_as_target_user cat "${marker_path}" 2>/dev/null || true)"
+  pending_rel="${pending_rel%$'\r'}"
+  if [[ ! "${pending_rel}" =~ ^\.dsa-sqlite-migrate\.[^/]+/stock_analysis\.db$ ]] || [[ "${pending_rel}" == *".."* ]]; then
+    die "Malformed pending SQLite migration marker at ${marker_path}; upgrade aborted."
+  fi
+  local staged_db="${data_dir}/${pending_rel}"
+  local staged_dir="${staged_db%/*}"
+  local saved_target="${staged_dir}/pre-migration.db"
+  local desktop_snapshot="${staged_dir}/verified.db"
+  if [[ -L "${staged_dir}" || -L "${staged_db}" || ! -f "${staged_db}" ]]; then
+    die "Pending SQLite migration snapshot is missing or invalid at ${staged_db}; upgrade aborted."
+  fi
+
+  if [[ -f "${target_db}" && ! -L "${target_db}" ]] \
+    && { [[ "${target_db}" -ef "${staged_db}" ]] \
+      || [[ -f "${desktop_snapshot}" && ! -L "${desktop_snapshot}" && "${target_db}" -ef "${desktop_snapshot}" ]]; }; then
+    clear_pending_sqlite_migration "${marker_path}" "${staged_dir}" \
+      || die "Failed to clean up committed SQLite migration at ${marker_path}."
+    return 0
+  fi
+  if has_sqlite_sidecars "${target_db}"; then
+    die "Target SQLite sidecar file(s) exist while migration is pending. Preserved the target and snapshot at ${staged_db}."
+  fi
+  if [[ "${restored_previous}" -eq 1 && ! -e "${target_db}" && ! -L "${target_db}" \
+        && ! -e "${saved_target}" && ! -L "${saved_target}" \
+        && -f "${TARGET_APP}/Contents/MacOS/data/stock_analysis.db" && ! -L "${TARGET_APP}/Contents/MacOS/data/stock_analysis.db" ]]; then
+    clear_pending_sqlite_migration "${marker_path}" "${staged_dir}" \
+      || die "Failed to clear the pre-swap migration snapshot at ${marker_path}."
+    return 0
+  fi
+
+  if [[ -e "${target_db}" || -L "${target_db}" ]]; then
+    ensure_app_not_running
+    if [[ -e "${saved_target}" || -L "${saved_target}" ]] || ! is_empty_sqlite_database "${target_db}"; then
+      die "Target SQLite database could not be confirmed empty. Preserved ${target_db} and pending snapshot ${staged_db}."
+    fi
+    run_as_target_user mv "${target_db}" "${saved_target}" \
+      || die "Failed to set aside empty SQLite database at ${target_db}; snapshot preserved at ${staged_db}."
+  fi
+
+  # Recheck the isolated file in case the target changed before it was moved.
+  # Keep all recovery files if publication or its rollback is contested.
+  local saved_exists=0
+  if [[ -e "${saved_target}" || -L "${saved_target}" ]]; then
+    saved_exists=1
+  fi
+  if { [[ "${saved_exists}" -eq 1 ]] && ! is_empty_sqlite_database "${saved_target}"; } \
+    || ! publish_staged_sqlite_database "${staged_db}" "${target_db}"; then
+    if [[ -f "${saved_target}" && ! -L "${saved_target}" ]] \
+      && publish_staged_sqlite_database "${saved_target}" "${target_db}"; then
+      run_as_target_user rm -f "${saved_target}" >/dev/null 2>&1 || true
+    fi
+    die "Failed to publish pending SQLite migration into ${target_db}. Recovery files preserved in ${staged_dir}."
+  fi
+  clear_pending_sqlite_migration "${marker_path}" "${staged_dir}" \
+    || die "Failed to clean up committed SQLite migration at ${marker_path}."
+  log "Recovered pending SQLite database migration into ${target_db}"
 }
 
 publish_staged_sqlite_database() {
@@ -708,7 +797,7 @@ publish_staged_sqlite_database() {
   tmp_name="$(basename "${tmp_dest}")"
 
   # Atomic no-replace publish via hard link (fails with EEXIST if target DB appeared concurrently).
-  if [[ -d "${dest_db}" ]]; then
+  if [[ -d "${dest_db}" ]] || has_sqlite_sidecars "${dest_db}"; then
     return 1
   fi
   if ! run_as_target_user ln "${tmp_dest}" "${dest_db}" 2>/dev/null; then
