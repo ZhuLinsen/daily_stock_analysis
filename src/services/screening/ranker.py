@@ -8,6 +8,7 @@ import json
 import logging
 from dataclasses import dataclass
 
+from src.agent.provider_trace import resolved_model_provider_identity
 from src.config import (
     apply_litellm_api_surface,
     get_explicit_llm_channel_model_provider,
@@ -24,6 +25,11 @@ from src.llm.transport import (
     find_unresolved_env_var,
     normalize_model_list_entries,
 )
+from src.llm.usage import (
+    extract_usage_payload,
+    normalize_litellm_usage,
+    should_persist_usage_telemetry,
+)
 from src.services.screening.models import Pick
 from src.services.screening.normalize import (
     bounded_float as _bounded_float,
@@ -31,6 +37,7 @@ from src.services.screening.normalize import (
     safe_string_list as _safe_string_list,
     safe_text,
 )
+from src.storage import persist_llm_usage
 
 
 def _normalize_code(value: object) -> str:
@@ -717,6 +724,7 @@ def _call_llm(
                     model=candidate_model,
                     call_kwargs=kwargs,
                 )
+                _persist_screening_llm_usage(response, model=candidate_model)
                 return _extract_completion_text(response)
             except Exception as exc:
                 last_error = exc
@@ -727,6 +735,31 @@ def _call_llm(
     if last_error is not None:
         raise last_error
     raise RuntimeError("No LLM model configured")
+
+
+def _persist_screening_llm_usage(
+    response: object,
+    *,
+    model: str,
+    model_list: list[dict[str, object]] | None = None,
+) -> None:
+    """Persist token usage reported by a screening ranker LLM response (fire-and-forget)."""
+    usage_payload = extract_usage_payload(response)
+    if not usage_payload:
+        return
+    raw_response_model = (
+        response.get("model") if isinstance(response, dict) else getattr(response, "model", None)
+    )
+    response_model = raw_response_model.strip() if isinstance(raw_response_model, str) else ""
+    usage_model, provider_name = resolved_model_provider_identity(model, model_list or [])
+    actual_model = response_model or usage_model or model
+    usage = normalize_litellm_usage(
+        usage_payload,
+        model=actual_model,
+        provider=provider_name or None,
+    )
+    if should_persist_usage_telemetry(usage):
+        persist_llm_usage(usage, actual_model, call_type="screening")
 
 
 def _extract_completion_text(response: object) -> str:
@@ -1194,6 +1227,7 @@ def _call_litellm_router(
                     call_kwargs=kwargs,
                     model_list=model_list,
                 )
+                _persist_screening_llm_usage(response, model=model, model_list=model_list)
                 return _extract_completion_text(response)
             except Exception:
                 raise

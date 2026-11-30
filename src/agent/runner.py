@@ -109,6 +109,7 @@ class RunLoopResult:
     models_used: List[str] = field(default_factory=list)
     error: Optional[str] = None
     failure_reason: Optional[StageFailureReason] = None
+    finish_reason: Optional[str] = None
     # Raw messages list at the end of the loop (callers may want to persist)
     messages: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -121,6 +122,16 @@ class RunLoopResult:
 # ============================================================
 # Helpers
 # ============================================================
+
+_TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens"})
+
+
+def _is_truncated_finish_reason(finish_reason: Any) -> bool:
+    """Return True when the provider stop/finish reason indicates output truncation."""
+    if not isinstance(finish_reason, str):
+        return False
+    return finish_reason.strip().lower() in _TRUNCATED_FINISH_REASONS
+
 
 def sanitize_non_finite_floats(value: Any) -> Any:
     """Iteratively replace NaN/Infinity floats with None without hitting Python recursion limits."""
@@ -589,6 +600,46 @@ def run_agent_loop(
                 messages=messages,
             ))
 
+        raw_finish_reason = getattr(response, "finish_reason", None)
+        finish_reason = (
+            raw_finish_reason.strip()
+            if isinstance(raw_finish_reason, str) and raw_finish_reason.strip()
+            else None
+        )
+        if response.provider != "error" and _is_truncated_finish_reason(finish_reason):
+            if response.tool_calls:
+                trunc_error = (
+                    f"LLM response truncated (finish_reason={finish_reason}) "
+                    f"with {len(response.tool_calls)} unfinished tool call(s); "
+                    "refusing to execute partial tool call(s)."
+                )
+            else:
+                trunc_error = (
+                    f"LLM response truncated (finish_reason={finish_reason}); "
+                    "final answer is incomplete."
+                )
+            logger.warning(
+                "Agent step %d/%d stopped due to truncated LLM response "
+                "(finish_reason=%s, tool_calls=%d)",
+                step + 1,
+                max_steps,
+                finish_reason,
+                len(response.tool_calls or []),
+            )
+            return _finish(RunLoopResult(
+                success=False,
+                content="",
+                tool_calls_log=tool_calls_log,
+                total_steps=step + 1,
+                total_tokens=total_tokens,
+                provider=provider_used,
+                models_used=models_used,
+                error=trunc_error,
+                failure_reason=StageFailureReason.STAGE_FAILURE,
+                finish_reason=finish_reason,
+                messages=messages,
+            ))
+
         if response.tool_calls:
             # ---- tool execution branch ----
             logger.info(
@@ -687,6 +738,7 @@ def run_agent_loop(
                 models_used=models_used,
                 error=final_content if is_error else None,
                 failure_reason=(StageFailureReason.STAGE_FAILURE if is_error else None),
+                finish_reason=finish_reason,
                 messages=messages,
             ))
 
