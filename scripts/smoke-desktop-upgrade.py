@@ -171,7 +171,9 @@ def windows(root, candidate):
                         try:
                             with winreg.OpenKey(registry, key) as entry:
                                 name = winreg.QueryValueEx(entry, "DisplayName")[0]
-                                if name != APP:
+                                # electron-builder's default uninstall display name
+                                # includes the version (e.g. Daily Stock Analysis 3.35.0).
+                                if name != APP and not name.startswith(f"{APP} "):
                                     continue
                                 version = winreg.QueryValueEx(entry, "DisplayVersion")[0]
                                 cmd = winreg.QueryValueEx(entry, "UninstallString")[0].strip()
