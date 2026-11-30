@@ -39,6 +39,7 @@ from src.notification_sender.wecom_aibot_sender import (
     WecomAibotSender,
     _wecom_aibot_push_start_lock,
 )
+from src.services.runtime_scheduler import RUNTIME_SCHEDULER_CHILD_ENV
 
 
 def _config(**overrides):
@@ -250,6 +251,39 @@ class TestWecomAibotPushLazyStart:
 
         assert result is False
         assert client.start_calls == 0
+        assert client.send_calls == []
+
+    def test_runtime_scheduler_spawn_child_refuses_lazy_start(self):
+        """OR-COR-84d93ecb: a scheduler spawn child must NOT lazy-start.
+
+        The spawned analysis child cannot share the Web/API parent's
+        long-connection singleton (module singletons and locks are
+        per-process). Lazily starting the same bot id there authenticates a
+        second connection that KICKS THE PARENT's conversation connection
+        off (bot/platforms/wecom_aibot.py documents the kick-out semantics).
+        Inside a scheduler child the sender must refuse: explicit False, no
+        start_background, no send.
+        """
+        sender = WecomAibotSender(_config())
+        client = _fake_client(running=False, send_result=True)
+
+        with mock.patch.dict(
+            os.environ, {RUNTIME_SCHEDULER_CHILD_ENV: "1"}
+        ), mock.patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            result = sender.send_to_wecom_aibot_chat("report body")
+
+        assert result is False, (
+            "sender inside a runtime-scheduler spawn child must fail "
+            "explicitly instead of starting a duplicate bot connection"
+        )
+        assert client.start_calls == 0, (
+            "lazy start must be suppressed in a scheduler spawn child: a "
+            "second subscription for the same bot id kicks the parent "
+            "connection off"
+        )
         assert client.send_calls == []
 
     def test_lazy_start_unavailable_client_returns_false(self):

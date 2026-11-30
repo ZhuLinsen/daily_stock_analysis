@@ -22,6 +22,10 @@
   ``start_background()``，并发发送恰好一次启动；不触碰 main.py。
 - **不重复等待**：认证就绪的有界等待（``wait_for_auth_ready``，Wave 1）
   是 ``send_to_chat`` 内部的唯一等待点，本 sender 不再等待。
+- **spawn 子进程禁启**（OR-COR-84d93ecb）：runtime_scheduler 的 spawn 分析
+  子进程无法复用父进程单例，惰性启动会以同一 Bot ID 的新连接认证并踢掉
+  父进程的对话连接；``DSA_RUNTIME_SCHEDULER_CHILD`` 标记的子进程内客户端
+  未运行时显式失败（不启动、不发送），CLI 直跑与 Web/API 主进程语义不变。
 - **不虚报**：未启用 / 未配置 chat_id / 客户端不可用 / 发送失败 / 异常
   一律显式 ``False``。
 - 旁路互斥（既有语义，零改动）：来源会话上下文命中时通知体系已跳过全部
@@ -151,6 +155,26 @@ class WecomAibotSender:
             return None
         if client.is_running:
             return client
+
+        # spawn 子进程守卫（OR-COR-84d93ecb）：runtime_scheduler 用 spawn
+        # 子进程跑分析，子进程无法复用 Web/API 父进程已启动的长连接单例
+        # （模块单例与锁都限本进程）。此处若惰性 start_background，会以同一
+        # Bot ID 新建连接且认证成功——服务端会把父进程的对话连接踢下线
+        # （bot/platforms/wecom_aibot.py 单连接互斥注释），对话服务中断。
+        # 因此子进程内客户端未运行时显式失败（不启动、不发送），CLI 直跑
+        # （分析进程即父进程自身）与 Web/API 主进程语义不变。
+        from src.services.runtime_scheduler import (
+            is_runtime_scheduler_child_process,
+        )
+
+        if is_runtime_scheduler_child_process():
+            logger.warning(
+                "[WeCom Aibot Push] runtime-scheduler spawn child cannot share "
+                "the parent long connection; starting a second connection for "
+                "the same bot id would kick the conversation client off, "
+                "refusing to lazy-start (push skipped)"
+            )
+            return None
 
         with _wecom_aibot_push_start_lock:
             # 双检：等待锁期间其他发送者可能已完成启动

@@ -27,6 +27,10 @@ RUNTIME_SCHEDULER_RUN_IMMEDIATELY_ENV = "DSA_RUNTIME_SCHEDULER_RUN_IMMEDIATELY"
 RUNTIME_SCHEDULER_SUPPRESS_START_ENV = "DSA_RUNTIME_SCHEDULER_SUPPRESS_START"
 RUNTIME_SCHEDULER_ARGS_ENV = "DSA_RUNTIME_SCHEDULER_ARGS"
 RUNTIME_SCHEDULER_TIMEOUT_ENV = "DSA_RUNTIME_SCHEDULER_TIMEOUT_SECONDS"
+# spawn 子进程自标记（OR-COR-84d93ecb）：子进程无法复用父进程的长连接单例，
+# 下游惰性连接路径（如企微推送 sender）据此拒绝在子进程内再起同 Bot ID 的
+# 第二条连接——新订阅认证成功会踢掉父进程的对话连接。
+RUNTIME_SCHEDULER_CHILD_ENV = "DSA_RUNTIME_SCHEDULER_CHILD"
 DEFAULT_RUNTIME_SCHEDULER_TIMEOUT_SECONDS = 45 * 60
 WORKER_EXIT_GRACE_SECONDS = 15.0
 _RUNTIME_ANALYSIS_LOCK = threading.Lock()
@@ -60,12 +64,29 @@ def run_with_global_analysis_lock(
     return True
 
 
+def mark_runtime_scheduler_child_process() -> None:
+    """Mark the current process as a runtime-scheduler spawn child.
+
+    Called at the top of the spawn target so the whole analysis subtree
+    (grandchildren inherit the environment) is identifiable in-process —
+    the only reliable cross-process signal, since module singletons and
+    locks do not survive the process boundary (OR-COR-84d93ecb).
+    """
+    os.environ[RUNTIME_SCHEDULER_CHILD_ENV] = "1"
+
+
+def is_runtime_scheduler_child_process() -> bool:
+    """True inside a runtime-scheduler spawned analysis child process."""
+    return bool(os.environ.get(RUNTIME_SCHEDULER_CHILD_ENV))
+
+
 def _run_scheduled_analysis_process(
     result_queue: Any,
     stock_codes: Optional[List[str]],
     schedule_args_overrides: Dict[str, Any],
 ) -> None:
     """Run one analysis in a spawn-safe child process."""
+    mark_runtime_scheduler_child_process()
     if os.name == "posix":
         try:
             os.setsid()
