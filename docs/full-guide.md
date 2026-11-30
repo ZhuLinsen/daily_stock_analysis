@@ -1210,9 +1210,13 @@ WECOM_AIBOT_ENABLED=false          # 默认关；开启前先完成下面两项
 WECOM_AIBOT_BOT_ID=                # 企业微信后台智能机器人的 Bot ID
 WECOM_AIBOT_SECRET=                # 长连接专用 Secret（与群机器人 Token/EncodingAESKey 是不同凭据）
 WECOM_AIBOT_REPLY_STREAM=false     # 可选：用 stream 流式回复（默认一次性 markdown 回复）
+WECOM_AIBOT_PUSH_ENABLED=false     # 可选：主动推送渠道（默认关，见下）
+WECOM_AIBOT_PUSH_CHAT_ID=          # 主动推送目标会话 chatid（单聊=用户 userid，群聊=群 ID）
 ```
 
 依赖 `wecom-aibot-python-sdk>=1.0.2`（`pip install -r requirements.txt` 已包含；缺失时模块可正常导入、功能自动关闭并提示安装命令）。限制：单机器人仅一条有效长连接（系统已内置互斥与重连风暴防护）；单会话回复上限 30 条/分钟；非超管创建的机器人收到的用户 `userid` 为密文（官方协议限制）。
+
+**主动推送渠道（可选，默认关）：**除对话回复外，还可让分析报告（个股/日报等）经通知体系主动推送到指定企微会话。需 `WECOM_AIBOT_ENABLED=true` 且凭据齐备，再设置 `WECOM_AIBOT_PUSH_CHAT_ID` 并开启 `WECOM_AIBOT_PUSH_ENABLED`。该渠道与对话来源会话互斥：`/analyze` 等命令的回复始终只走来源会话（旁路语义），不会因开启推送而重复收到；在纯 CLI/定时模式下没有后台长连接时，首次推送会自动拉起后台客户端。官方前置条件：目标用户须先给机器人发过消息（会话已存在），否则服务端拒绝推送。
 
 ### 飞书
 

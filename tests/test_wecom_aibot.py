@@ -44,6 +44,8 @@ WECOM_AIBOT_KEYS = (
     "WECOM_AIBOT_BOT_ID",
     "WECOM_AIBOT_SECRET",
     "WECOM_AIBOT_REPLY_STREAM",
+    "WECOM_AIBOT_PUSH_ENABLED",
+    "WECOM_AIBOT_PUSH_CHAT_ID",
 )
 
 
@@ -654,6 +656,9 @@ class TestConfigChain:
         assert config.wecom_aibot_bot_id is None
         assert config.wecom_aibot_secret is None
         assert config.wecom_aibot_reply_stream is False
+        # Phase 2 push channel keys: both default off/empty (opt-in).
+        assert config.wecom_aibot_push_enabled is False
+        assert config.wecom_aibot_push_chat_id is None
 
     def test_config_from_env(self, monkeypatch):
         from src.config import Config
@@ -662,12 +667,16 @@ class TestConfigChain:
         monkeypatch.setenv("WECOM_AIBOT_BOT_ID", "bot-abc")
         monkeypatch.setenv("WECOM_AIBOT_SECRET", "secret-xyz")
         monkeypatch.setenv("WECOM_AIBOT_REPLY_STREAM", "true")
+        monkeypatch.setenv("WECOM_AIBOT_PUSH_ENABLED", "true")
+        monkeypatch.setenv("WECOM_AIBOT_PUSH_CHAT_ID", "chat-push-1")
 
         config = Config._load_from_env()
         assert config.wecom_aibot_enabled is True
         assert config.wecom_aibot_bot_id == "bot-abc"
         assert config.wecom_aibot_secret == "secret-xyz"
         assert config.wecom_aibot_reply_stream is True
+        assert config.wecom_aibot_push_enabled is True
+        assert config.wecom_aibot_push_chat_id == "chat-push-1"
 
     def test_registry_metadata_complete(self):
         from src.core.config_registry import get_field_definition
