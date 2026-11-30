@@ -28,6 +28,18 @@ from src.services.import_parser import (
 # ---------------------------------------------------------------------------
 
 class TestParseImportFromBytesCsv:
+    def test_parses_quoted_single_column_with_header(self):
+        data = b'"code"\n"00700"\n"600519"'
+        result = parse_import_from_bytes(data, "watchlist.csv")
+        assert result == [("00700", None, "medium"), ("600519", None, "medium")]
+        assert parse_import_from_text(data.decode("utf-8")) == result
+
+    def test_parses_quoted_single_column_no_header(self):
+        data = b'"00700"\n"600519"'
+        result = parse_import_from_bytes(data, "watchlist.csv")
+        assert result == [("00700", None, "medium"), ("600519", None, "medium")]
+        assert parse_import_from_text(data.decode("utf-8")) == result
+
     def test_parses_csv_with_header(self):
         data = "code,name\n600519,贵州茅台\n00700,腾讯控股".encode("utf-8")
         result = parse_import_from_bytes(data, "a.csv")
