@@ -77,6 +77,10 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   # Azure AI Foundry 模型使用 azure_ai/<model>
   ```
 
+  **自动获取 Entra 令牌（可选）**：在运行 DSA 的 Python 环境安装 `python -m pip install azure-identity`，设置 `AZURE_USE_DEFAULT_CREDENTIAL=true`，并省略 API Key 和手动令牌。`azure/` 使用 `AZURE_API_BASE`（或 `AZURE_OPENAI_ENDPOINT`），`azure_ai/` 优先使用 `AZURE_AI_API_BASE`（否则使用 `AZURE_API_BASE`）；要求请求与相应配置严格同源，仅支持官方 Azure HTTPS 端点的 443 端口，不跟随重定向。渠道模式使用 `openai` 协议和显式 `azure/` 或 `azure_ai/` 模型前缀，Base URL 也必须同源。既有 API Key、手动令牌及请求认证头优先。
+
+  本地可先 `az login`，Azure 上可使用已授权的托管身份；身份需要目标资源的模型推理权限。classic 和 Foundry `/models` 使用 `https://cognitiveservices.azure.com/.default`，`/openai/v1`（含 Responses）使用 `https://ai.azure.com/.default`。`--doctor` 只检查配置，渠道测试可验证实际取令牌与推理。默认 Docker 镜像、桌面发行包和 GitHub Actions 工作流不会安装 `azure-identity` 或配置 Azure 登录；如需自动认证，请在自管运行环境安装依赖并配置身份。
+
 - **Cohere**（零额外依赖，直连 Cohere OpenAI 兼容端点）：
 
   ```env

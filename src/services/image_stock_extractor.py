@@ -481,7 +481,7 @@ def _deployment_allows_empty_api_key(deployment: Dict[str, Any]) -> bool:
         api_base = params.get("base_url")
     else:
         api_base = params.get("api_base")
-    return channel_allows_empty_api_key(protocol, api_base)
+    return channel_allows_empty_api_key(protocol, api_base, models=[wire_model])
 
 
 def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] = None) -> str:

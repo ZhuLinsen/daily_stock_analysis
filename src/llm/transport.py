@@ -916,14 +916,14 @@ def set_default_transport(transport: Optional[LLMTransport]) -> None:
 
 
 def reset_transport_cache() -> None:
-    """Close pooled HTTPX clients and clear cached transports, vertex auth, and pricing caches."""
+    """Close pooled HTTPX clients and clear cached transports, cloud auth, and pricing caches."""
     global _NATIVE_SINGLETON
     close_pooled_clients()
-    vertex_auth_mod = sys.modules.get("src.llm.vertex_auth")
-    if vertex_auth_mod is not None:
-        reset_vertex = getattr(vertex_auth_mod, "reset_vertex_auth_cache", None)
-        if callable(reset_vertex):
-            reset_vertex()
+    for provider in ("vertex", "azure"):
+        auth_module = sys.modules.get(f"src.llm.{provider}_auth")
+        reset_auth = getattr(auth_module, f"reset_{provider}_auth_cache", None)
+        if callable(reset_auth):
+            reset_auth()
     with _NATIVE_SINGLETON_LOCK:
         _NATIVE_SINGLETON = None
     with _SHARED_MODEL_COSTS_LOCK:

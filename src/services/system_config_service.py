@@ -1897,6 +1897,10 @@ class SystemConfigService:
             "_dsa_disable_env_expansion": True,
             "_dsa_no_redirects": True,
         }
+        if effective_protocol in {"azure", "azure_ai"}:
+            # The resolver rechecks the operator's configured origin; other ambient env
+            # credentials and expansion remain disabled for submitted channel probes.
+            call_kwargs["_dsa_allow_azure_default_credential"] = True
         if effective_protocol and not is_reserved_hermes_name(channel_name):
             call_kwargs["dsa_channel_protocol"] = effective_protocol
         if effective_api_surface:
@@ -4284,15 +4288,16 @@ class SystemConfigService:
                     "GOOGLE_APPLICATION_CREDENTIALS",
                 ),
             )
-        if normalized == "azure":
-            return cls._has_any_config_value(
-                effective_map,
-                ("AZURE_API_KEYS", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN"),
+        if normalized in {"azure", "azure_ai"}:
+            from src.llm.native_resolve import allows_azure_default_credential
+
+            keys = (
+                ("AZURE_API_KEYS", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN")
+                if normalized == "azure"
+                else ("AZURE_AI_API_KEY", "AZURE_API_KEY", "AZURE_AD_TOKEN")
             )
-        if normalized == "azure_ai":
-            return cls._has_any_config_value(
-                effective_map,
-                ("AZURE_AI_API_KEY", "AZURE_API_KEY", "AZURE_AD_TOKEN"),
+            return cls._has_any_config_value(effective_map, keys) or allows_azure_default_credential(
+                normalized, env=effective_map
             )
         if normalized in {"cohere", "cohere_chat"}:
             return cls._has_any_config_value(
@@ -4409,7 +4414,9 @@ class SystemConfigService:
                 base_url,
             ):
                 continue
-            if not api_key and not channel_allows_empty_api_key(resolved_protocol, base_url):
+            if not api_key and not channel_allows_empty_api_key(
+                resolved_protocol, base_url, models=raw_models, env=effective_map
+            ):
                 continue
 
             for raw_model in raw_models:
@@ -5423,8 +5430,8 @@ class SystemConfigService:
             config_details: Dict[str, Any] = {}
             if config_reason == "unsupported_provider_requires_gateway":
                 config_details["hint_code"] = "gateway_required"
-            elif config_reason == "vertex_auth_dependency_missing":
-                config_details["hint_code"] = "vertex_auth_dependency_missing"
+            elif config_reason in {"vertex_auth_dependency_missing", "azure_auth_dependency_missing"}:
+                config_details["hint_code"] = config_reason
             elif config_reason == "missing_vertex_project":
                 config_details["hint_code"] = "missing_vertex_project"
             elif config_reason in {
@@ -6771,7 +6778,9 @@ class SystemConfigService:
         # Validate parsed key segments so that inputs like "," or " , " are
         # treated as empty (they produce zero usable keys after split+strip).
         _parsed_api_keys = [seg.strip() for seg in api_key_value.split(",") if seg.strip()]
-        if not _parsed_api_keys and not channel_allows_empty_api_key(resolved_protocol, base_url_value):
+        if not _parsed_api_keys and not channel_allows_empty_api_key(
+            resolved_protocol, base_url_value, models=model_values or ()
+        ):
             issues.append(
                 {
                     "key": api_key_key,
