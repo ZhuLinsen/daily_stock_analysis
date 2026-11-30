@@ -32,6 +32,10 @@
 - **不虚报**：未启用 / 未配置 chat_id / 客户端不可用 / 发送失败 / 异常
   一律显式 ``False``（子进程内的 ``True`` 仅表示已转交父进程，父进程代发
   结果由 runtime_scheduler 逐条记录日志）。
+- **分块**（OR-COR-1f63b4e7）：超能力表声明上限（``max_text_bytes=4096``）
+  的长报告在 sender 层按块依次发送（共享 ``chunk_content_by_max_bytes``，
+  对齐 wechat sender 先例；UTF-8 字节安全、不劈围栏代码块、块间加页标记），
+  任一块失败即显式 ``False`` 并记录已发送进度；client 层单发语义零改动。
 - 旁路互斥（既有语义，零改动）：来源会话上下文命中时通知体系已跳过全部
   静态渠道，本 sender 只会在静态广播路径被调用，不会造成重复推送。
 
@@ -45,10 +49,22 @@ import threading
 from typing import Optional
 
 from src.config import Config
-from src.formatters import strip_hidden_markdown_metadata
+from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
+from src.notification_capabilities import get_channel_profile
 
 
 logger = logging.getLogger(__name__)
+
+
+# 单条 aibot_send_msg markdown body 的字节上限（OR-COR-1f63b4e7）：与能力表
+# ``notification_capabilities`` 对 wecom_aibot 渠道声明的 max_text_bytes 对齐，
+# 不在 sender 里私设魔法数。超限报告在 sender 层分块（对齐 wechat sender 先例：
+# 共享 ``chunk_content_by_max_bytes``——UTF-8 字节安全切分、优先按 markdown
+# 分隔线/标题/围栏代码块边界切块、页标记预留字节），client 层 ``send_to_chat``
+# 签名与单发语义零改动。
+WECOM_AIBOT_MAX_TEXT_BYTES = (
+    get_channel_profile("wecom_aibot").max_text_bytes or 4096
+)
 
 
 # 惰性启动互斥：防止并发首推双启（start_background 自身对存活线程拒绝二次
@@ -136,11 +152,65 @@ class WecomAibotSender:
         if client is None:
             return False
 
+        chat_id = str(chat_id).strip()
         try:
-            return bool(client.send_to_chat(str(chat_id).strip(), sanitized_content))
+            content_bytes = len(sanitized_content.encode("utf-8"))
+            if content_bytes > WECOM_AIBOT_MAX_TEXT_BYTES:
+                # OR-COR-1f63b4e7：超限报告按能力表声明的上限分块发送，
+                # 单条 markdown body 不再超限（对齐 wechat sender 先例）。
+                logger.info(
+                    "[WeCom Aibot Push] message exceeds the declared limit "
+                    "(%d bytes > %d), sending in chunks",
+                    content_bytes,
+                    WECOM_AIBOT_MAX_TEXT_BYTES,
+                )
+                return self._send_chunked(client, chat_id, sanitized_content)
+            return bool(client.send_to_chat(chat_id, sanitized_content))
         except Exception as exc:
             logger.error("[WeCom Aibot Push] push to chat failed: %s", exc)
             return False
+
+    def _send_chunked(self, client: object, chat_id: str, content: str) -> bool:
+        """按声明字节上限分块依次发送（wechat sender 同款范式）。
+
+        每块依次 ``send_to_chat``；任一块失败即显式 ``False`` 并在日志中
+        记录已发送进度（"第 i/共 n 块失败，已送达 j 块"），剩余块不再
+        发送——不虚报成功，也不静默吞掉失败位置。
+
+        Returns:
+            是否全部块发送成功
+        """
+        chunks = chunk_content_by_max_bytes(
+            content, WECOM_AIBOT_MAX_TEXT_BYTES, add_page_marker=True
+        )
+        total_chunks = len(chunks)
+        delivered = 0
+        for index, chunk in enumerate(chunks):
+            try:
+                ok = bool(client.send_to_chat(chat_id, chunk))
+            except Exception as exc:
+                logger.error(
+                    "[WeCom Aibot Push] chunk %d/%d raised (%s); %d/%d "
+                    "chunk(s) delivered before failure",
+                    index + 1,
+                    total_chunks,
+                    exc,
+                    delivered,
+                    total_chunks,
+                )
+                return False
+            if not ok:
+                logger.error(
+                    "[WeCom Aibot Push] chunk %d/%d send failed; %d/%d "
+                    "chunk(s) delivered before failure",
+                    index + 1,
+                    total_chunks,
+                    delivered,
+                    total_chunks,
+                )
+                return False
+            delivered += 1
+        return delivered == total_chunks
 
     def _ensure_push_client_started(self) -> Optional[object]:
         """确保长连接客户端已启动（惰性启动：锁 + 双检，恰好一次启动）。

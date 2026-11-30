@@ -35,6 +35,7 @@ import pytest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import src.notification_sender.wecom_aibot_sender as sender_module
+from src.notification_capabilities import get_channel_profile
 from src.notification_sender.wecom_aibot_sender import (
     WecomAibotSender,
     _wecom_aibot_push_start_lock,
@@ -395,6 +396,94 @@ class TestWecomAibotPushSenderFailures:
             assert sender.send_to_wecom_aibot_chat("   ") is False
 
         get_client.assert_not_called()
+
+
+class TestWecomAibotPushChunking:
+    """OR-COR-1f63b4e7: chunk pushes at the declared 4096-byte limit.
+
+    The capability table (``notification_capabilities.py``) declares
+    ``wecom_aibot max_text_bytes=4096`` — the aibot_send_msg markdown body
+    limit — but the sender used to pass full reports (pipeline daily /
+    market-review reports routinely exceed 4096 UTF-8 bytes) straight into
+    a single ``send_to_chat`` markdown body, which the server rejects.
+    Mirrors the wechat sender precedent: chunk in the SENDER layer
+    (``src.formatters.chunk_content_by_max_bytes``), keep the client's
+    ``send_to_chat`` signature untouched, fail explicitly with a logged
+    progress note when any chunk fails.
+    """
+
+    DECLARED_LIMIT = get_channel_profile("wecom_aibot").max_text_bytes
+
+    def test_long_chinese_content_is_chunked_within_declared_limit(self):
+        """2000 汉字 ≈ 6000 UTF-8 bytes > 4096：必须分 ≥2 块且逐块不超限。"""
+        content = "涨" * 2000
+        assert len(content.encode("utf-8")) > self.DECLARED_LIMIT
+        sender = WecomAibotSender(_config())
+        client = _fake_client(running=True, send_result=True)
+
+        with mock.patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            result = sender.send_to_wecom_aibot_chat(content)
+
+        assert result is True
+        assert len(client.send_calls) >= 2, (
+            "content exceeding the declared 4096-byte limit must be sent "
+            "as multiple markdown bodies, not one oversized body"
+        )
+        total = ""
+        for chatid, text in client.send_calls:
+            assert chatid == "chat-push-1"
+            assert len(text.encode("utf-8")) <= self.DECLARED_LIMIT, (
+                "every chunk must stay within the declared max_text_bytes"
+            )
+            total += text
+        # No content silently dropped or duplicated across chunks. The
+        # shared chunker may add page markers, so assert on the payload
+        # body characters, not raw equality.
+        assert total.count("涨") == 2000
+
+    def test_short_content_still_sent_as_single_message(self):
+        """不超限内容不被无谓拆分（与 wechat 分块行为对齐）。"""
+        sender = WecomAibotSender(_config())
+        client = _fake_client(running=True, send_result=True)
+
+        with mock.patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            result = sender.send_to_wecom_aibot_chat("report body")
+
+        assert result is True
+        assert client.send_calls == [("chat-push-1", "report body")]
+
+    def test_midway_chunk_failure_returns_false_and_logs_progress(self):
+        """任一块失败即显式 False，且日志记录已发送进度（不虚报成功）。"""
+        sender = WecomAibotSender(_config())
+        content = "涨" * 2000
+        client = _fake_client(running=True, send_result=True)
+        attempts = {"n": 0}
+
+        def fail_on_second(chatid, text, timeout_seconds=15.0):
+            attempts["n"] += 1
+            if attempts["n"] == 2:
+                return False
+            client.send_calls.append((chatid, text))
+            return True
+
+        client.send_to_chat = fail_on_second
+
+        with mock.patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            with mock.patch.object(sender_module.logger, "error") as err_log:
+                result = sender.send_to_wecom_aibot_chat(content)
+
+        assert result is False
+        assert attempts["n"] >= 2, "chunking must continue into the failing chunk"
+        err_log.assert_called(), "a midway chunk failure must be logged"
 
 
 class TestWecomAibotRealClientIntegration:
