@@ -471,7 +471,14 @@ def build_anthropic_payload(
     if isinstance(kwargs.get("extra_body"), Mapping):
         merged_extra.update(kwargs["extra_body"])
 
+    model = wire_model.lower()
+    uses_adaptive_thinking = model in {"claude-sonnet-5-5", "claude-opus-5-5"}
     thinking_cfg = _resolve_thinking_config(kwargs, merged_extra)
+    if uses_adaptive_thinking and thinking_cfg:
+        if thinking_cfg.get("type") == "enabled":
+            thinking_cfg = {"type": "adaptive"}
+        elif thinking_cfg.get("type") == "disabled":
+            thinking_cfg = {"type": "between_tools"} if model == "claude-sonnet-5-5" else None
     thinking_enabled = (
         isinstance(thinking_cfg, Mapping)
         and str(thinking_cfg.get("type") or "").lower() == "enabled"
@@ -541,6 +548,15 @@ def build_anthropic_payload(
     for key, value in merged_extra.items():
         if value is not None and key not in {"thinking", "reasoning_effort"} and not str(key).startswith("_dsa_"):
             body[key] = copy.deepcopy(value)
+
+    if uses_adaptive_thinking:
+        for param in ("temperature", "top_p", "top_k"):
+            body.pop(param, None)
+        effort = str(kwargs.get("reasoning_effort") or merged_extra.get("reasoning_effort") or "").lower()
+        if effort in {"low", "medium", "high", "xhigh", "max"}:
+            output_config = body.setdefault("output_config", {})
+            if isinstance(output_config, dict):
+                output_config.setdefault("effort", effort)
 
     # P2: Keep caller parallel_tool_calls=False authoritative AFTER extra_body merge.
     if anthropic_tools and caller_disable_parallel:

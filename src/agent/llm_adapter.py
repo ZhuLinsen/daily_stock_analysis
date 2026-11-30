@@ -97,7 +97,7 @@ class LLMResponse:
     provider_blocks: List[Dict[str, Any]] = field(default_factory=list)  # Opaque provider content blocks (e.g. Claude thinking/redacted_thinking)
     usage: Dict[str, Any] = field(default_factory=dict)       # token usage info
     provider: str = ""                     # which provider handled this call
-    model: str = ""                        # full model name used (e.g. gemini/gemini-3.6-flash), for report meta
+    model: str = ""                        # full model name used (e.g. gemini/gemini-4-hydrogen), for report meta
     raw: Any = None                        # raw provider response for debugging
     finish_reason: Optional[str] = None    # normalized stop/finish reason (e.g. "stop", "tool_calls", "length")
 

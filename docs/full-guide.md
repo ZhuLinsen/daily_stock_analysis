@@ -1523,7 +1523,7 @@ STOCK_LIST=600519,hk00700,hk01810
 ```bash
 # Gemini（主力）
 GEMINI_API_KEY=xxx
-GEMINI_MODEL=gemini-3.6-flash
+GEMINI_MODEL=gemini-4-hydrogen
 
 # OpenAI 兼容（备选）
 OPENAI_API_KEY=xxx

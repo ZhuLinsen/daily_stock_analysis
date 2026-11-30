@@ -1362,7 +1362,7 @@ Configure multiple models, system auto-switches:
 ```bash
 # Gemini (primary)
 GEMINI_API_KEY=xxx
-GEMINI_MODEL=gemini-3.6-flash
+GEMINI_MODEL=gemini-4-hydrogen
 
 # OpenAI compatible (backup)
 OPENAI_API_KEY=xxx

@@ -135,7 +135,7 @@ describe('llmProviderTemplates', () => {
       label: '火山方舟（豆包）',
       protocol: 'openai',
       baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
-      placeholderModels: 'doubao-seed-1-6-251015,doubao-seed-1-6-thinking-251015',
+      placeholderModels: 'doubao-seed-2-1-lite-260915,doubao-seed-2-1-pro-260915',
       configHint: '确认在线推理 endpoint / region 与 Coding Plan 专用入口不要混用。',
     });
     expect(LLM_PROVIDER_TEMPLATE_BY_ID.ark).toBeUndefined();
@@ -165,11 +165,11 @@ describe('llmProviderTemplates', () => {
 
   it('keeps protocol-level fallback placeholders centralized', () => {
     expect(MODEL_PLACEHOLDERS_BY_PROTOCOL).toMatchObject({
-      openai: 'gpt-6.1-sol,qwen3.6-plus',
+      openai: 'gpt-6.2-sol,qwen3.7-plus',
       deepseek: 'deepseek-flash,deepseek-v4-pro',
-      gemini: 'gemini-3.6-flash,gemini-3.5-flash-lite',
-      anthropic: 'claude-sonnet-4-6,claude-opus-4-7',
-      vertex_ai: 'gemini-3.6-flash',
+      gemini: 'gemini-4-hydrogen,gemini-3.5-flash-lite',
+      anthropic: 'claude-sonnet-5-5,claude-opus-5-5',
+      vertex_ai: 'gemini-4-hydrogen',
       ollama: 'llama3.2,qwen2.5',
     });
     expect(LLM_PROVIDER_TEMPLATE_BY_ID.deepseek.placeholderModels).toBe('deepseek-flash,deepseek-v4-pro');

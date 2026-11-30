@@ -85,8 +85,8 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   ```
 
 - **Google Vertex AI**（支持 Gemini 与 Claude on Vertex）：
-  - **Express API Key（零额外依赖）**：设置 `VERTEXAI_API_KEY=...` 与 `LITELLM_MODEL=vertex_ai/gemini-2.5-pro`。
-  - **GCP ADC / Service Account**：先安装可选认证包 `pip install google-auth`，再配置 `GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json`、`VERTEXAI_PROJECT=your-project`、`VERTEXAI_LOCATION=us-central1`（或 `global`）与 `LITELLM_MODEL=vertex_ai/gemini-2.5-pro`（Claude 模型示例：`vertex_ai/claude-sonnet-4-6`）。
+  - **Express API Key（零额外依赖）**：设置 `VERTEXAI_API_KEY=...` 与 `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen`。
+  - **GCP ADC / Service Account**：先安装可选认证包 `pip install google-auth`，再配置 `GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json`、`VERTEXAI_PROJECT=your-project`、`VERTEXAI_LOCATION=us-central1`（或 `global`）与 `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen`（Claude 模型示例：`vertex_ai/claude-sonnet-4-6`）。
 
 - **AWS Bedrock / SageMaker**：不内置 AWS IAM SigV4 签名，请通过支持 OpenAI Chat 接口的端点或开源/自建 OpenAI 兼容网关接入（使用 `LLM_CHANNELS=custom` 配置 `LLM_CUSTOM_BASE_URL`、`LLM_CUSTOM_API_KEY` 与 `LLM_CUSTOM_MODELS`）。
 
@@ -149,7 +149,7 @@ model_list:
 用于截图提取股票代码等视觉任务，未配置时自动复用主模型或按 `VISION_PROVIDER_PRIORITY` 匹配可用 Key：
 
 ```env
-VISION_MODEL=openai/gpt-6.1-sol
+VISION_MODEL=openai/gpt-6.2-sol
 VISION_PROVIDER_PRIORITY=gemini,anthropic,openai
 ```
 

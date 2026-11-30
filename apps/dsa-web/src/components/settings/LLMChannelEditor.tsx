@@ -2720,7 +2720,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
                       label={text.visionModelLabel}
                       fieldKey="VISION_MODEL"
                       helpKey="settings.llm_channel.vision_model"
-                      examples={['VISION_MODEL=gemini/gemini-3.6-flash']}
+                      examples={['VISION_MODEL=gemini/gemini-4-hydrogen']}
                       compact
                     />
                     <Select
