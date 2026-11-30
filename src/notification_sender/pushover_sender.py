@@ -202,7 +202,11 @@ class PushoverSender:
                     chunks.append(separator.join(current_chunk))
                     current_chunk = []
                     current_length = 0
-                chunks.extend(chunk_content_by_max_words(section, max_length, special_char_len=1))
+                chunks.extend(
+                    part
+                    for part in chunk_content_by_max_words(section, max_length, special_char_len=1)
+                    if part.strip()
+                )
                 continue
             
             if new_length > max_length:

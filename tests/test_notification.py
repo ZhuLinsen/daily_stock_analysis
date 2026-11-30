@@ -2617,6 +2617,32 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
         for line in lines:
             self.assertIn(line, delivered)
 
+    @mock.patch("time.sleep")
+    @mock.patch("src.notification.get_config")
+    @mock.patch("requests.post")
+    def test_send_to_pushover_skips_blank_chunks_for_exact_limit_line_with_blank_lines(
+        self, mock_post: mock.MagicMock, mock_get_config: mock.MagicMock, _mock_sleep: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(
+            pushover_user_key="USER",
+            pushover_api_token="TOKEN",
+        )
+        mock_post.return_value = _make_response(200, {"status": 1})
+        long_line = "A" * 1024
+        content = f"开头\n\n---\n\n\n{long_line}\n\n\n---\n\n结尾"
+
+        ok = NotificationService().send_to_pushover(content)
+
+        self.assertTrue(ok)
+        messages = [c.kwargs["data"]["message"] for c in mock_post.call_args_list]
+        self.assertTrue(messages)
+        self.assertTrue(all(len(m) <= 1024 for m in messages), [len(m) for m in messages])
+        self.assertTrue(all(m.strip() for m in messages), messages)
+        delivered = "".join(messages)
+        self.assertGreaterEqual(delivered.count("A"), len(long_line))
+        self.assertIn("开头", delivered)
+        self.assertIn("结尾", delivered)
+
     @mock.patch("src.notification.get_config")
     @mock.patch("requests.post")
     def test_send_to_pushplus_via_notification_service(
