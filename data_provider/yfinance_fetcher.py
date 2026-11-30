@@ -16,7 +16,8 @@ YfinanceFetcher - 兜底数据源 (Priority 4)
 
 import csv
 import logging
-from datetime import datetime
+import math
+from datetime import date, datetime, timedelta
 from io import StringIO
 from typing import Optional, List, Dict, Any
 from urllib.error import HTTPError, URLError
@@ -39,7 +40,7 @@ from src.services.market_symbol_utils import get_suffix_market, is_suffix_market
 
 # 可选导入本地股票映射补丁，若缺失则使用空字典兜底
 try:
-    from src.data.stock_mapping import STOCK_NAME_MAP, is_meaningful_stock_name
+    from src.data.stock_mapping import STOCK_NAME_MAP, is_meaningful_stock_name, lookup_static_stock_name
 except (ImportError, ModuleNotFoundError):
     STOCK_NAME_MAP = {}
 
@@ -49,6 +50,15 @@ except (ImportError, ModuleNotFoundError):
             return False
         n = str(name).strip()
         return bool(n and n.upper() != str(stock_code).strip().upper())
+
+    def lookup_static_stock_name(
+        stock_code: str,
+        stock_name_map: Optional[Dict[str, str]] = None,
+    ) -> Optional[str]:
+        """Minimal fallback static lookup when src.data.stock_mapping is absent."""
+        mapping = STOCK_NAME_MAP if stock_name_map is None else stock_name_map
+        name = mapping.get(stock_code)
+        return str(name).strip() if is_meaningful_stock_name(name, stock_code) else None
 
 import os
 
@@ -132,8 +142,8 @@ class YfinanceFetcher(BaseFetcher):
             return yf_symbol
 
         # 日股/韩股/台股 MVP：显式 Yahoo Finance suffix-only 代码，原样传给 Yahoo。
-        if self._is_jp_kr_suffix_stock(code) or self._is_tw_suffix_stock(code):
-            logger.debug(f"Identified as JP/KR/TW Yahoo suffix symbol: {code}")
+        if is_suffix_market_symbol(code):
+            logger.debug(f"Identified as offshore Yahoo suffix symbol: {code}")
             return code
 
         # 港股：hk前缀 -> .HK后缀
@@ -181,6 +191,39 @@ class YfinanceFetcher(BaseFetcher):
             logger.warning(f"Cannot determine market for stock {code}, defaulting to SZ")
             return f"{code}.SZ"
 
+    @staticmethod
+    def _exclusive_end_date(end_date: str) -> str:
+        """Convert inclusive YYYY-MM-DD *end_date* to yfinance's exclusive *end*."""
+        try:
+            end_dt = datetime.strptime(end_date[:10], "%Y-%m-%d")
+            return (end_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            return end_date
+
+    @staticmethod
+    def _clamp_to_end_date(df: pd.DataFrame, end_date: str) -> pd.DataFrame:
+        """Drop bars strictly after *end_date* after fetching with exclusive end+1."""
+        if df is None or df.empty:
+            return df
+        try:
+            end_ts = pd.Timestamp(end_date[:10]).normalize()
+        except (TypeError, ValueError):
+            return df
+        if isinstance(df.index, pd.DatetimeIndex):
+            idx_dates = df.index
+            if idx_dates.tz is not None:
+                idx_dates = idx_dates.tz_localize(None)
+            mask = idx_dates.normalize() <= end_ts
+            return df.loc[mask].copy()
+        for col in ("Date", "Datetime", "date", "datetime"):
+            if col in df.columns:
+                parsed = pd.to_datetime(df[col], errors="coerce")
+                if getattr(parsed.dt, "tz", None) is not None:
+                    parsed = parsed.dt.tz_localize(None)
+                mask = parsed.isna() | (parsed.dt.normalize() <= end_ts)
+                return df.loc[mask].copy()
+        return df
+
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=30),
@@ -195,22 +238,23 @@ class YfinanceFetcher(BaseFetcher):
 
         流程：
         1. 转换股票代码格式
-        2. 调用 yfinance API
-        3. 处理返回数据
+        2. 将闭区间 end_date 转为 yfinance 开区间 end (+1 天) 后调用 API
+        3. 过滤超出 end_date 的数据并处理返回结构
         """
         import yfinance as yf
 
         # 转换代码格式
         yf_code = self._convert_stock_code(stock_code)
+        yf_end_date = self._exclusive_end_date(end_date)
 
-        logger.debug(f"Calling yfinance.download({yf_code}, {start_date}, {end_date})")
+        logger.debug(f"Calling yfinance.download({yf_code}, {start_date}, {yf_end_date}) [requested end={end_date}]")
 
         try:
-            # 使用 yfinance 下载数据
+            # 使用 yfinance 下载数据（yfinance 的 end 为左闭右开，不 +1 会丢失 end_date 当日 K 线）
             df = yf.download(
                 tickers=yf_code,
                 start=start_date,
-                end=end_date,
+                end=yf_end_date,
                 progress=False,  # 禁止进度条
                 auto_adjust=True,  # 自动调整价格（复权）
                 multi_level_index=True
@@ -222,6 +266,8 @@ class YfinanceFetcher(BaseFetcher):
                 mask = ticker_level == yf_code
                 if mask.any():
                     df = df.loc[:, mask].copy()
+
+            df = self._clamp_to_end_date(df, end_date)
 
             if df.empty:
                 raise DataFetchError(f"Yahoo Finance 未查询到 {stock_code} 的数据")
@@ -357,6 +403,17 @@ class YfinanceFetcher(BaseFetcher):
         """
         import yfinance as yf
 
+        if region == "au":
+            results = []
+            for code, symbol, name in [("AXJO", "^AXJO", "S&P/ASX 200"), ("AORD", "^AORD", "All Ordinaries")]:
+                try:
+                    item = self._fetch_yf_ticker_data(yf, symbol, name, code)
+                    if item:
+                        item["market"] = "au"
+                        results.append(item)
+                except Exception as exc:
+                    logger.warning("ASX index %s unavailable: %s", symbol, exc)
+            return results or None
         if region == "us":
             return self._get_us_main_indices(yf)
         if region == "hk":
@@ -563,7 +620,16 @@ class YfinanceFetcher(BaseFetcher):
             logger.warning(f"[Stooq] No quote data available for {symbol}")
             return None
 
-        def _fetch_prev_close() -> Optional[float]:
+        def _parse_quote_date(quote_date_text: str) -> Optional[date]:
+            # The quote CSV can use either YYYYMMDD or YYYY-MM-DD.
+            if len(quote_date_text) == 8 and quote_date_text.isdigit():
+                quote_date_text = f"{quote_date_text[:4]}-{quote_date_text[4:6]}-{quote_date_text[6:]}"
+            try:
+                return date.fromisoformat(quote_date_text)
+            except ValueError:
+                return None
+
+        def _fetch_prev_close(quote_date: date) -> Optional[float]:
             history_url = f"https://stooq.com/q/d/l/?s={stooq_symbol}&i=d"
             history_request = Request(
                 history_url,
@@ -596,26 +662,21 @@ class YfinanceFetcher(BaseFetcher):
                 date_index = header_tokens.index("date")
                 close_index = header_tokens.index("close")
 
-                daily_rows: list[tuple[datetime, float]] = []
+                previous_date = None
+                previous_close_text = None
                 for row in reader:
-                    if not row:
-                        continue
-                    date_text = row[date_index].strip() if len(row) > date_index else ""
-                    close_text = row[close_index].strip() if len(row) > close_index else ""
-                    if not date_text or not close_text:
+                    if len(row) <= date_index:
                         continue
                     try:
-                        dt = datetime.strptime(date_text, "%Y-%m-%d")
-                        close_val = float(close_text)
-                    except Exception:
+                        session_date = date.fromisoformat(row[date_index].strip())
+                    except ValueError:
                         continue
-                    daily_rows.append((dt, close_val))
+                    if session_date < quote_date and (previous_date is None or session_date > previous_date):
+                        previous_date = session_date
+                        previous_close_text = row[close_index] if len(row) > close_index else None
 
-                if len(daily_rows) < 2:
-                    return None
-
-                daily_rows.sort(key=lambda item: item[0])
-                return daily_rows[-2][1]
+                close = _safe_float(previous_close_text)
+                return close if close is not None and math.isfinite(close) and close > 0 else None
             except Exception:
                 return None
 
@@ -626,7 +687,7 @@ class YfinanceFetcher(BaseFetcher):
                 raise ValueError(f"unexpected Stooq payload: {payload}")
 
             normalized_first_row = [cell.strip() for cell in first_row]
-            header_tokens = {cell.lower() for cell in normalized_first_row if cell}
+            header_tokens = [cell.lower() for cell in normalized_first_row]
             has_header = 'open' in header_tokens and 'close' in header_tokens
             row = next(reader, None) if has_header else first_row
             if row is None:
@@ -649,18 +710,25 @@ class YfinanceFetcher(BaseFetcher):
             price = float(normalized_row[price_index])
             volume = int(float(normalized_row[volume_index]))
 
-            prev_close = _fetch_prev_close()
+            quote_date_text = (
+                dict(zip(header_tokens, normalized_row)).get("date", "") if has_header else normalized_row[1]
+            )
+            quote_date = _parse_quote_date(quote_date_text)
+            if quote_date is None and not has_header and len(normalized_row) == 7:
+                # Seven-column quotes may start with Date,Time instead of Symbol,Date.
+                quote_date = _parse_quote_date(normalized_row[0])
+            prev_close = _fetch_prev_close(quote_date) if quote_date is not None else None
             change_amount = None
             change_pct = None
             amplitude = None
-            if prev_close is not None and prev_close > 0:
+            if prev_close is not None:
                 change_amount = price - prev_close
                 change_pct = (change_amount / prev_close) * 100
                 amplitude = ((high - low) / prev_close) * 100
 
             quote = UnifiedRealtimeQuote(
                 code=symbol,
-                name=STOCK_NAME_MAP.get(symbol, ''),
+                name=lookup_static_stock_name(symbol, STOCK_NAME_MAP) or '',
                 source=RealtimeSource.STOOQ,
                 price=price,
                 change_pct=round(change_pct, 2) if change_pct is not None else None,
@@ -821,6 +889,7 @@ class YfinanceFetcher(BaseFetcher):
             or _is_hk_market(stock_code)
             or self._is_jp_kr_suffix_stock(stock_code)
             or self._is_tw_suffix_stock(stock_code)
+            or is_suffix_market_symbol(stock_code, "au")
         ):
             logger.debug(f"[Yfinance] {stock_code} is not a supported US, HK, or JP/KR/TW symbol, skipping")
             return None
@@ -922,14 +991,31 @@ class YfinanceFetcher(BaseFetcher):
                 amplitude = ((high - low) / prev_close) * 100
 
             try:
-                info_name = ticker_info.get('shortName', '') or ticker_info.get('longName', '') or ''
-                name = (
-                    info_name
-                    if is_meaningful_stock_name(info_name, symbol)
-                    else STOCK_NAME_MAP.get(quote_code, '')
+                candidates = [
+                    ticker_info.get('shortName', ''),
+                    ticker_info.get('longName', ''),
+                ]
+                name = next(
+                    (
+                        str(candidate).strip()
+                        for candidate in candidates
+                        if is_meaningful_stock_name(candidate, symbol)
+                        and is_meaningful_stock_name(candidate, stock_code)
+                    ),
+                    '',
                 )
+                if not name:
+                    name = (
+                        lookup_static_stock_name(quote_code, STOCK_NAME_MAP)
+                        or lookup_static_stock_name(stock_code, STOCK_NAME_MAP)
+                        or ''
+                    )
             except Exception:
-                name = STOCK_NAME_MAP.get(quote_code, '')
+                name = (
+                    lookup_static_stock_name(quote_code, STOCK_NAME_MAP)
+                    or lookup_static_stock_name(stock_code, STOCK_NAME_MAP)
+                    or ''
+                )
 
             # 复用上方已获取的 ticker_info，无额外请求
             pe_ratio = _safe_float(ticker_info.get('trailingPE'))
@@ -953,6 +1039,7 @@ class YfinanceFetcher(BaseFetcher):
                 source=RealtimeSource.FALLBACK,
                 market=suffix_market or ("hk" if _is_hk_market(stock_code) else "us" if is_us_symbol else None),
                 currency=str(ticker_info.get("currency") or "").upper() or None,
+                quote_type=str(ticker_info.get("quoteType") or "").upper() or None,
                 data_quality="partial" if missing_fields else "ok",
                 missing_fields=missing_fields or None,
                 price=price,
@@ -986,6 +1073,70 @@ class YfinanceFetcher(BaseFetcher):
                 return self._get_us_stock_quote_from_stooq(stock_code)
             logger.warning(f"[Yfinance] Failed to fetch {stock_code} realtime quote: {e}")
             return None
+
+    def get_stock_name(self, stock_code: str, *, allow_network: bool = True) -> Optional[str]:
+        """Resolve display name for supported US, HK, and JP/KR/TW symbols via Yahoo Finance."""
+        cache_key = (stock_code or "").strip().upper()
+        if not cache_key:
+            return None
+
+        if not hasattr(self, "_stock_name_cache") or self._stock_name_cache is None:
+            self._stock_name_cache = {}
+        if cache_key in self._stock_name_cache:
+            return self._stock_name_cache[cache_key]
+
+        yf_symbol, index_name = get_us_index_yf_symbol(cache_key)
+        if yf_symbol:
+            if is_meaningful_stock_name(index_name, cache_key):
+                resolved = str(index_name).strip()
+                self._stock_name_cache[cache_key] = resolved
+                return resolved
+            return None
+
+        lookup_code = cache_key
+        # Exclude single-letter '.A' here so class-A shares like 'BRK.A' map to 'BRK-A' rather than 'BRK'.
+        for suffix in (".NASDAQ", ".NYSE", ".AMEX", ".ARCA", ".US", ".N", ".O"):
+            if cache_key.endswith(suffix):
+                candidate_base = cache_key[: -len(suffix)]
+                if self._is_us_stock(candidate_base):
+                    lookup_code = candidate_base
+                break
+
+        if not (
+            self._is_us_stock(lookup_code)
+            or _is_hk_market(lookup_code)
+            or self._is_jp_kr_suffix_stock(lookup_code)
+            or self._is_tw_suffix_stock(lookup_code)
+        ):
+            return None
+
+        from data_provider.base import is_stock_name_prefetch_active
+        from src.core.stock_execution_context import is_current_stock_cancelled
+
+        if not allow_network or is_stock_name_prefetch_active() or is_current_stock_cancelled():
+            return None
+
+        try:
+            import yfinance as yf
+
+            symbol = self._convert_stock_code(lookup_code)
+            ticker_info = yf.Ticker(symbol).info or {}
+            if not isinstance(ticker_info, dict):
+                return None
+
+            for field in ("shortName", "longName"):
+                candidate = ticker_info.get(field)
+                if (
+                    is_meaningful_stock_name(candidate, cache_key)
+                    and is_meaningful_stock_name(candidate, symbol)
+                ):
+                    resolved = str(candidate).strip()
+                    self._stock_name_cache[cache_key] = resolved
+                    return resolved
+        except Exception as e:
+            logger.debug(f"[Yfinance] Failed to fetch stock name for {stock_code}: {e}")
+
+        return None
 
 
 if __name__ == "__main__":

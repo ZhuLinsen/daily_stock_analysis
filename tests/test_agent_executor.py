@@ -22,11 +22,6 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-# Keep this test runnable when optional LLM runtime deps are not installed.
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.agent.executor import (
     AGENT_SYSTEM_PROMPT,

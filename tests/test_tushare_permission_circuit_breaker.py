@@ -12,9 +12,6 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from data_provider.base import BaseFetcher, DataFetcherManager, DataFetchError, RateLimitError
 from data_provider.tushare_fetcher import (

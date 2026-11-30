@@ -27,8 +27,6 @@ import pytest
 from src.agent.factory import _build_category_timeout_map
 
 # Mock heavy optional deps before importing agent modules (mirrors
-# tests/agent/test_runtime_facts.py so the suite runs without litellm).
-sys.modules.setdefault("litellm", MagicMock())
 
 from src.agent.tools.registry import (
     ToolDefinition,

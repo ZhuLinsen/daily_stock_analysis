@@ -6,12 +6,24 @@
 import copy
 import json
 import logging
-import os
 from dataclasses import dataclass
 
-from src.config import apply_litellm_api_surface
+from src.config import (
+    apply_litellm_api_surface,
+    get_explicit_llm_channel_model_provider,
+    normalize_llm_channel_api_surface,
+)
 from src.llm.errors import call_litellm_with_param_recovery
 from src.llm.generation_params import apply_litellm_generation_params
+from src.llm.native_resolve import resolve_deployment
+from src.llm.native_types import DeploymentSpec
+from src.llm.transport import (
+    NativeConfigError,
+    create_router,
+    dispatch_completion,
+    find_unresolved_env_var,
+    normalize_model_list_entries,
+)
 from src.services.screening.models import Pick
 from src.services.screening.normalize import (
     bounded_float as _bounded_float,
@@ -119,6 +131,61 @@ def rank_candidates(
     ).picks
 
 
+def _resolve_candidate_credentials(
+    candidate_model: str,
+    *,
+    primary_model: str,
+    primary_api_key: str,
+    primary_base_url: str,
+) -> tuple[str, str, str, tuple[str, str, int] | None]:
+    """Resolve ``(api_key, base_url, key_provider, key_origin)`` for one ranking candidate.
+
+    Never forwards the primary model's credentials or base URL to a fallback candidate
+    targeting a different provider or origin (including bare ``deepseek-*`` / ``claude-*`` /
+    ``gemini-*`` fallbacks or explicit ``huggingface/*`` fallbacks under ``LLM_API_KEY``).
+    Per-channel origin enforcement then runs independently inside ``_build_litellm_attempts``.
+    """
+    from src.services.screening.config import (
+        _resolve_llm_api_key,
+        _resolve_llm_base_url,
+        _resolve_screening_model_target,
+        _resolve_screening_provider,
+    )
+
+    primary_provider, primary_origin = _resolve_screening_model_target(
+        primary_model,
+        base_url=primary_base_url,
+    )
+    if candidate_model == primary_model:
+        return primary_api_key, primary_base_url, primary_provider, primary_origin
+
+    cand_provider = _resolve_screening_provider(candidate_model)
+    _cand_prov_raw, cand_origin_raw = _resolve_screening_model_target(candidate_model)
+    if primary_provider and cand_provider == primary_provider:
+        if primary_base_url:
+            if primary_origin is not None:
+                cand_prov_with_base, cand_orig_with_base = _resolve_screening_model_target(
+                    candidate_model,
+                    base_url=primary_base_url,
+                )
+                if cand_prov_with_base == primary_provider and cand_orig_with_base == primary_origin:
+                    return primary_api_key, primary_base_url, primary_provider, primary_origin
+        elif cand_origin_raw is not None and cand_origin_raw == primary_origin:
+            return primary_api_key, primary_base_url, primary_provider, primary_origin
+
+    cand_base_url = _resolve_llm_base_url(candidate_model, allow_generic_override=False)
+    cand_api_key = _resolve_llm_api_key(
+        candidate_model,
+        allow_generic_override=False,
+        base_url=cand_base_url,
+    )
+    cand_key_provider, cand_key_origin = _resolve_screening_model_target(
+        candidate_model,
+        base_url=cand_base_url,
+    )
+    return cand_api_key, cand_base_url, cand_key_provider, cand_key_origin
+
+
 def rank_candidates_with_metadata(
     candidates: list[Pick],
     ranking_hints: str,
@@ -166,6 +233,12 @@ def rank_candidates_with_metadata(
 
     for candidate_model in model_chain:
         attempted_models.append(candidate_model)
+        cand_api_key, cand_base_url, _cand_key_prov, _cand_key_orig = _resolve_candidate_credentials(
+            candidate_model,
+            primary_model=llm_model,
+            primary_api_key=llm_api_key,
+            primary_base_url=llm_base_url,
+        )
         model_errors: list[str] = []
         for attempt in range(max_retries + 1):
             attempt_prompt = prompt
@@ -177,9 +250,9 @@ def rank_candidates_with_metadata(
                 # advance to the configured fallback model chain.
                 response = _call_llm(
                     attempt_prompt,
-                    llm_api_key,
+                    cand_api_key,
                     candidate_model,
-                    llm_base_url,
+                    cand_base_url,
                     fallback_models=[],
                     temperature=temperature,
                     json_mode=json_mode,
@@ -188,10 +261,15 @@ def rank_candidates_with_metadata(
                     config_path=config_path,
                     timeout_sec=timeout_sec,
                     max_tokens=max_tokens,
+                    _primary_model=llm_model,
                 )
             except Exception as exc:
-                failure_reason = "timeout" if _is_timeout_error(exc) else "call_failed"
-                model_errors.append(f"{failure_reason}:{exc.__class__.__name__}")
+                if isinstance(exc, NativeConfigError):
+                    failure_reason = getattr(exc, "error_code", None) or "config_error"
+                    model_errors.append(f"{failure_reason}:{exc}")
+                else:
+                    failure_reason = "timeout" if _is_timeout_error(exc) else "call_failed"
+                    model_errors.append(f"{failure_reason}:{exc.__class__.__name__}")
                 break
 
             parsed = _parse_ranking_response_detail(response, candidates)
@@ -575,12 +653,10 @@ def _call_llm(
     config_path: str = "",
     timeout_sec: float = 60.0,
     max_tokens: int | None = 2048,
+    _primary_model: str | None = None,
 ) -> str:
-    """Call LLM via litellm with fallback models and channel configs."""
-    import litellm
-
-    if silent:
-        _silence_litellm_logs(litellm)
+    """Call LLM via native transport with fallback models and channel configs."""
+    del silent
 
     messages = [
         {"role": "system", "content": _RANKING_SYSTEM_INSTRUCTIONS},
@@ -591,7 +667,7 @@ def _call_llm(
 
     if config_path:
         router_result = _call_litellm_router(
-            litellm,
+            None,
             config_path=config_path,
             model_chain=model_chain,
             messages=messages,
@@ -603,19 +679,32 @@ def _call_llm(
         if router_result is not None:
             return router_result
 
+    effective_primary_model = _primary_model or model
     for candidate_model in model_chain:
+        cand_api_key, cand_base_url, cand_key_provider, cand_key_origin = _resolve_candidate_credentials(
+            candidate_model,
+            primary_model=model,
+            primary_api_key=api_key,
+            primary_base_url=base_url,
+        )
         for kwargs in _build_litellm_attempts(
             candidate_model,
-            api_key=api_key,
-            base_url=base_url,
+            api_key=cand_api_key,
+            base_url=cand_base_url,
             channels=channels or [],
+            outer_key_provider=cand_key_provider,
+            outer_key_origin=cand_key_origin,
+            primary_model=effective_primary_model,
         ):
             kwargs["messages"] = messages
             kwargs["timeout"] = timeout_sec
             kwargs["num_retries"] = 0
             if max_tokens is not None and int(max_tokens) > 0:
                 kwargs["max_tokens"] = int(max_tokens)
-            if json_mode:
+            if json_mode and not _should_omit_json_object_response_format(
+                candidate_model,
+                call_kwargs=kwargs,
+            ):
                 kwargs["response_format"] = {"type": "json_object"}
             kwargs = _apply_screening_litellm_generation_params(
                 kwargs,
@@ -624,7 +713,7 @@ def _call_llm(
             )
             try:
                 response = _call_screening_litellm_completion(
-                    lambda request_kwargs: litellm.completion(**request_kwargs),
+                    lambda request_kwargs: dispatch_completion(**request_kwargs),
                     model=candidate_model,
                     call_kwargs=kwargs,
                 )
@@ -716,6 +805,69 @@ def _coerce_completion_content(value: object) -> str:
     # Join without adding characters to avoid inserting raw newlines inside
     # JSON strings when providers segment content across blocks.
     return "".join(parts)
+
+
+def _probe_deployment_is_native_anthropic(entry: dict[str, object]) -> bool:
+    """Return True iff the shared native resolver routes this deployment to native Anthropic."""
+    params = entry.get("litellm_params")
+    probe_params = dict(params) if isinstance(params, dict) else {}
+    probe_params.pop("response_format", None)
+    probe_params.pop("messages", None)
+    # Missing api_key alone must not obscure the resolved wire protocol during the probe.
+    if not str(probe_params.get("api_key") or "").strip():
+        probe_params["api_key"] = "sk-probe-placeholder"
+    probe_entry: dict[str, object] = {
+        "model_name": entry.get("model_name") or probe_params.get("model") or "",
+        "litellm_params": probe_params,
+    }
+    if isinstance(entry.get("model_info"), dict):
+        probe_entry["model_info"] = dict(entry["model_info"])
+    resolved = resolve_deployment(probe_entry, deployment_id="ranker-json-mode-probe")
+    return isinstance(resolved, DeploymentSpec) and resolved.protocol == "anthropic"
+
+
+def _should_omit_json_object_response_format(
+    model: str,
+    *,
+    call_kwargs: dict[str, object] | None = None,
+    model_list: list[dict[str, object]] | None = None,
+) -> bool:
+    """Omit ranker-generated response_format={"type":"json_object"} on native Anthropic routes.
+
+    Delegates protocol resolution directly to ``resolve_deployment()`` (without
+    ``response_format``) so direct calls, custom Anthropic endpoints, OpenAI-compatible
+    relays serving ``anthropic/...``, and YAML router aliases all share one source of truth.
+    """
+    if model_list:
+        target = str(model or "").strip()
+        exact_alias_matches = [
+            entry
+            for entry in model_list
+            if isinstance(entry, dict)
+            and target
+            and str(entry.get("model_name") or "").strip() == target
+        ]
+        matched_entries = exact_alias_matches or [
+            entry
+            for entry in model_list
+            if isinstance(entry, dict)
+            and (
+                not target
+                or (
+                    isinstance(entry.get("litellm_params"), dict)
+                    and str(entry["litellm_params"].get("model") or "").strip() == target
+                )
+            )
+        ]
+        if matched_entries:
+            return any(_probe_deployment_is_native_anthropic(entry) for entry in matched_entries)
+
+    probe_params: dict[str, object] = dict(call_kwargs or {})
+    if not str(probe_params.get("model") or "").strip():
+        probe_params["model"] = model
+    return _probe_deployment_is_native_anthropic(
+        {"model_name": model, "litellm_params": probe_params}
+    )
 
 
 def _is_json_mode_unsupported(exc: Exception) -> bool:
@@ -970,7 +1122,7 @@ def _extract_partial_ranking_array(response: str, errors: list[str]):
 
 
 def _call_litellm_router(
-    litellm,
+    litellm=None,
     *,
     config_path: str,
     model_chain: list[str],
@@ -985,10 +1137,35 @@ def _call_litellm_router(
 
         with open(config_path, "r", encoding="utf-8") as handle:
             data = yaml.safe_load(handle) or {}
-        model_list = data.get("model_list")
-        if not isinstance(model_list, list) or not model_list:
+        raw_model_list = data.get("model_list")
+        if not isinstance(raw_model_list, list) or not raw_model_list:
             return None
-        router = litellm.Router(model_list=model_list)
+        requested_aliases = {str(m).strip() for m in model_chain if str(m).strip()}
+        for raw_entry in raw_model_list:
+            if not isinstance(raw_entry, dict):
+                continue
+            raw_params = raw_entry.get("litellm_params")
+            if not isinstance(raw_params, dict):
+                continue
+            entry_alias = (
+                str(raw_entry.get("model_name") or "").strip()
+                or str(raw_params.get("model") or "").strip()
+            )
+            # P1-1: Validate unset endpoint env vars ONLY on YAML entries matching requested
+            # model_chain aliases so unrelated unused aliases do not break default screening.
+            if requested_aliases and entry_alias not in requested_aliases:
+                continue
+            for endpoint_key in ("base_url", "api_base"):
+                missing_var = find_unresolved_env_var(raw_params.get(endpoint_key))
+                if missing_var is not None:
+                    raise ValueError(
+                        f"Screening YAML deployment {endpoint_key} environment variable '{missing_var}' is not set"
+                    )
+        model_list = normalize_model_list_entries(raw_model_list)
+        if not model_list:
+            return None
+        router_factory = getattr(litellm, "Router", None) if litellm is not None else None
+        router = create_router(model_list, router_factory=router_factory)
         for model in model_chain:
             kwargs = {
                 "model": model,
@@ -998,7 +1175,11 @@ def _call_litellm_router(
             }
             if max_tokens is not None and int(max_tokens) > 0:
                 kwargs["max_tokens"] = int(max_tokens)
-            if json_mode:
+            if json_mode and not _should_omit_json_object_response_format(
+                model,
+                call_kwargs=kwargs,
+                model_list=model_list,
+            ):
                 kwargs["response_format"] = {"type": "json_object"}
             kwargs = _apply_screening_litellm_generation_params(
                 kwargs,
@@ -1008,7 +1189,7 @@ def _call_litellm_router(
             )
             try:
                 response = _call_screening_litellm_completion(
-                    lambda request_kwargs: router.completion(**request_kwargs),
+                    lambda request_kwargs: dispatch_completion(router=router, **request_kwargs),
                     model=model,
                     call_kwargs=kwargs,
                     model_list=model_list,
@@ -1017,7 +1198,16 @@ def _call_litellm_router(
             except Exception:
                 raise
     except Exception as exc:
-        if _is_timeout_error(exc):
+        if (
+            _is_timeout_error(exc)
+            or isinstance(exc, NativeConfigError)
+            or getattr(exc, "error_code", None) == "unknown_router_alias"
+            or (
+                isinstance(exc, ValueError)
+                and "environment variable" in str(exc)
+                and "is not set" in str(exc)
+            )
+        ):
             raise
         logger.warning("LiteLLM router config failed, falling back to direct calls: %s", exc)
     return None
@@ -1064,6 +1254,8 @@ def _call_screening_litellm_completion(
         # duplicate expensive work while the first request is still running.
         retry_kwargs = dict(call_kwargs)
         retry_kwargs.pop("response_format", None)
+        # P1-10: Also suppress any inherited deployment YAML request_defaults["response_format"].
+        retry_kwargs["_dsa_disable_response_format"] = True
         return call_litellm_with_param_recovery(
             call,
             model=model,
@@ -1074,42 +1266,164 @@ def _call_screening_litellm_completion(
         )
 
 
-def _silence_litellm_logs(litellm) -> None:
-    os.environ.setdefault("LITELLM_LOG", "ERROR")
-    try:
-        litellm.set_verbose = False
-        litellm.suppress_debug_info = True
-    except Exception:
-        pass
-    for logger_name in ("LiteLLM", "litellm"):
-        logging.getLogger(logger_name).setLevel(logging.WARNING)
-
-
 def _build_litellm_attempts(
     model: str,
     *,
     api_key: str,
     base_url: str,
     channels: list[dict[str, object]],
+    outer_key_provider: str | None = None,
+    outer_key_origin: tuple[str, str, int] | None = None,
+    primary_model: str | None = None,
 ) -> list[dict[str, object]]:
+    from src.llm.native_resolve import url_origin
+    from src.services.screening.config import _resolve_screening_model_target
+
     attempts = []
     matched_channel = False
+    outer_base_url = str(base_url or "").strip()
+    outer_api_key = str(api_key or "").strip()
+    resolved_outer_provider, resolved_outer_origin = _resolve_screening_model_target(
+        model,
+        base_url=outer_base_url,
+    )
+    outer_provider = (
+        str(outer_key_provider).strip().lower()
+        if outer_key_provider is not None
+        else resolved_outer_provider
+    )
+    outer_origin = (
+        outer_key_origin
+        if outer_key_origin is not None
+        else resolved_outer_origin
+    )
+    is_fallback_model = bool(primary_model and model != primary_model)
+    primary_channel_origins = (
+        {
+            orig
+            for ch in channels
+            if _channel_matches_model(ch, primary_model or "")
+            and str(ch.get("base_url", "") or "").strip()
+            for orig in (url_origin(str(ch.get("base_url", "") or "").strip()),)
+            if orig is not None
+        }
+        if is_fallback_model
+        else set()
+    )
     for channel in channels:
         if not _channel_matches_model(channel, model):
             continue
         matched_channel = True
-        api_keys = channel.get("api_keys", [])
-        if not isinstance(api_keys, list) or not api_keys:
-            api_keys = [api_key] if api_key else [""]
+        channel_base_url = str(channel.get("base_url", "") or "").strip()
+        inherited_outer_base = (not channel_base_url) and bool(outer_base_url)
+        effective_base_url = channel_base_url or outer_base_url
+
+        raw_api_surface = str(channel.get("api_surface", "") or "").strip()
+        channel_api_surface = normalize_llm_channel_api_surface(raw_api_surface)
         wire_model = apply_litellm_api_surface(
             model,
-            str(channel.get("api_surface", "") or ""),
+            channel_api_surface,
+        )
+        effective_surface = (
+            channel_api_surface
+            if channel_api_surface == "responses"
+            or str(channel.get("protocol", "") or "").strip().lower() == "openai"
+            or wire_model.startswith("openai/")
+            else ""
+        )
+        raw_channel_protocol = str(channel.get("protocol", "") or "").strip().lower()
+        explicit_model_provider = (
+            get_explicit_llm_channel_model_provider(str(wire_model))
+            or get_explicit_llm_channel_model_provider(str(model))
+        )
+        effective_channel_protocol = (
+            explicit_model_provider
+            if explicit_model_provider and explicit_model_provider != raw_channel_protocol
+            else raw_channel_protocol
+        )
+
+        raw_channel_keys = channel.get("api_keys", [])
+        raw_key_list = raw_channel_keys if isinstance(raw_channel_keys, list) else []
+        channel_keys = [str(k or "").strip() for k in raw_key_list if str(k or "").strip()]
+        explicit_keyless_channel = bool(raw_key_list) and not channel_keys
+        if explicit_keyless_channel:
+            # Config represents supported keyless local channels (e.g. Ollama /
+            # localhost) with ``api_keys=[""]``; preserve keyless mode instead
+            # of leaking an unrelated outer API key onto the local endpoint.
+            inherited_outer_key = False
+            api_keys = [""]
+        elif channel_keys:
+            inherited_outer_key = False
+            api_keys = channel_keys
+        elif outer_api_key:
+            # Never inherit an outer provider credential (e.g. DEEPSEEK_API_KEYS bound to
+            # api.deepseek.com) onto a channel whose resolved origin differs (e.g. a relay).
+            channel_res = resolve_deployment(
+                wire_model,
+                alias=wire_model,
+                api_base=(effective_base_url or None),
+                params=(
+                    {"dsa_channel_protocol": effective_channel_protocol}
+                    if effective_channel_protocol
+                    else None
+                ),
+            )
+            channel_origin = (
+                url_origin(channel_res.api_base)
+                if isinstance(channel_res, DeploymentSpec)
+                else (url_origin(effective_base_url) if effective_base_url else None)
+            )
+            same_origin = (
+                (not channel_base_url and channel_origin == outer_origin)
+                or (
+                    channel_origin is not None
+                    and outer_origin is not None
+                    and channel_origin == outer_origin
+                )
+            )
+            # Preserve direct OpenAI-channel fallback key inheritance when caller explicitly
+            # passed an unbound OpenAI outer key (while still stripping channel extra_headers),
+            # restricted for fallback models to channels sharing an origin with the primary model;
+            # NEVER forward a non-OpenAI provider key (e.g. DEEPSEEK_API_KEYS) cross-origin.
+            allow_openai_outer_fallback = (
+                outer_provider == "openai"
+                and effective_channel_protocol == "openai"
+                and not outer_base_url
+                and (
+                    not is_fallback_model
+                    or not channel_base_url
+                    or (channel_origin is not None and channel_origin in primary_channel_origins)
+                )
+            )
+            if same_origin or allow_openai_outer_fallback:
+                inherited_outer_key = True
+                api_keys = [outer_api_key]
+            else:
+                inherited_outer_key = False
+                api_keys = [""]
+        else:
+            inherited_outer_key = False
+            api_keys = [""]
+
+        raw_headers = channel.get("extra_headers")
+        # Never bind a channel's private extra_headers onto an inherited outer
+        # base_url or outer api_key that this channel does not own.
+        extra_headers = (
+            dict(raw_headers)
+            if isinstance(raw_headers, dict)
+            and raw_headers
+            and not inherited_outer_base
+            and not inherited_outer_key
+            else None
         )
         for channel_key in api_keys:
             attempts.append(_completion_kwargs(
                 wire_model,
                 api_key=str(channel_key or ""),
-                base_url=str(channel.get("base_url", "") or base_url or ""),
+                base_url=effective_base_url,
+                api_surface=effective_surface,
+                extra_headers=extra_headers,
+                channel_protocol=effective_channel_protocol,
             ))
 
     if not matched_channel:
@@ -1117,12 +1431,26 @@ def _build_litellm_attempts(
     return _unique_attempts(attempts)
 
 
-def _completion_kwargs(model: str, *, api_key: str, base_url: str) -> dict[str, object]:
+def _completion_kwargs(
+    model: str,
+    *,
+    api_key: str,
+    base_url: str,
+    api_surface: str = "",
+    extra_headers: dict[str, object] | None = None,
+    channel_protocol: str = "",
+) -> dict[str, object]:
     kwargs: dict[str, object] = {"model": model}
     if api_key:
         kwargs["api_key"] = api_key
     if base_url:
         kwargs["api_base"] = base_url
+    if api_surface:
+        kwargs["api_surface"] = api_surface
+    if channel_protocol:
+        kwargs["dsa_channel_protocol"] = channel_protocol
+    if extra_headers:
+        kwargs["extra_headers"] = dict(extra_headers)
     return kwargs
 
 
@@ -1140,6 +1468,8 @@ def _normalize_model_name(model: str, protocol: str) -> str:
         return model
     if protocol == "ollama":
         return f"ollama/{model}"
+    if protocol == "anthropic":
+        return f"anthropic/{model}"
     if protocol == "gemini":
         return f"gemini/{model}"
     if protocol == "deepseek":
@@ -1151,7 +1481,20 @@ def _unique_attempts(items: list[dict[str, object]]) -> list[dict[str, object]]:
     seen = set()
     result = []
     for item in items:
-        key = (item.get("model"), item.get("api_key"), item.get("api_base"))
+        raw_headers = item.get("extra_headers")
+        headers_key = (
+            tuple(sorted((str(k).strip().lower(), str(v)) for k, v in raw_headers.items()))
+            if isinstance(raw_headers, dict)
+            else ()
+        )
+        key = (
+            item.get("model"),
+            item.get("api_key"),
+            item.get("api_base"),
+            item.get("api_surface"),
+            item.get("dsa_channel_protocol"),
+            headers_key,
+        )
         if key not in seen:
             seen.add(key)
             result.append(item)

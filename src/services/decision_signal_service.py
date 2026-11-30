@@ -702,13 +702,10 @@ class DecisionSignalService:
         if value.tzinfo is not None:
             return to_utc_naive_datetime(value)
 
-        local_tz = datetime.now().astimezone().tzinfo
-        if local_tz is None or local_tz.utcoffset(value) is None:
-            return to_utc_naive_datetime(value)
-
         try:
-            return value.replace(tzinfo=local_tz).astimezone(timezone.utc).replace(tzinfo=None)
-        except (OverflowError, OSError):
+            # Naive history timestamps are server-local. Use the offset on the report date.
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
+        except (OverflowError, OSError, ValueError):
             return to_utc_naive_datetime(value)
 
     def _invalidate_history_bound_if_superseded(self, signal_id: int) -> None:
@@ -1138,7 +1135,7 @@ class DecisionSignalService:
     def _normalize_market(value: Any) -> str:
         market = str(value or "").strip().lower()
         if market not in VALID_MARKETS:
-            raise ValueError("market must be one of cn, hk, us, jp, kr, tw")
+            raise ValueError("market must be one of cn, hk, us, jp, kr, tw, au")
         return market
 
     @classmethod

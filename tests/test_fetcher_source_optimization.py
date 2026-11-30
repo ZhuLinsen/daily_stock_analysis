@@ -8,8 +8,6 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
-if "litellm" not in sys.modules:
-    sys.modules["litellm"] = MagicMock()
 if "json_repair" not in sys.modules:
     sys.modules["json_repair"] = MagicMock()
 

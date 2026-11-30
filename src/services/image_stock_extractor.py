@@ -15,24 +15,27 @@ import json
 import logging
 import random
 import re
-import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.config import Config, channel_allows_empty_api_key, get_config
+from src.config import (
+    Config,
+    apply_litellm_api_surface,
+    channel_allows_empty_api_key,
+    get_config,
+    normalize_llm_channel_api_surface,
+)
 from src.llm.hermes import route_has_hermes
+from src.llm.native_resolve import normalize_endpoint_url
+from src.llm.transport import (
+    dispatch_completion,
+    find_unresolved_env_var,
+    resolve_env_reference,
+    resolve_litellm_params_env,
+)
+from src.services.market_symbol_utils import is_suffix_market_symbol
 
 logger = logging.getLogger(__name__)
-
-
-class _LiteLLMPlaceholder:
-    """Provide a patchable placeholder before litellm is imported."""
-
-    completion = None
-
-
-# Keep a patchable module attribute while still avoiding a hard import at module load.
-litellm = sys.modules.get("litellm") or _LiteLLMPlaceholder()
 
 EXTRACT_PROMPT = """请分析这张股票市场截图或图片，提取其中所有可见的股票代码及名称。
 
@@ -100,6 +103,9 @@ def _normalize_code(raw: str) -> Optional[str]:
     # US stocks: 1-5 letters, optionally with . (e.g. BRK.B)
     if re.match(r"^[A-Z]{1,5}(\.[A-Z])?$", s):
         return s
+    # ASX: 1-6 alphanumeric base + .AX (e.g. BHP.AX, A2M.AX)
+    if is_suffix_market_symbol(s, "au"):
+        return s
     # 尝试去除 SH/SZ 后缀
     for suffix in (".SH", ".SZ", ".SS"):
         if s.endswith(suffix):
@@ -137,9 +143,18 @@ def _parse_codes_from_text(text: str) -> List[str]:
     except json.JSONDecodeError:
         pass
 
-    # 兜底：查找 5-6 位数字及美股代码
-    for m in re.finditer(r"\b([0-9]{5,6}|[A-Z]{1,5}(\.[A-Z])?)\b", text, re.IGNORECASE):
-        c = _normalize_code(m.group(1))
+    # 兜底：按最大整词提取（保留 .AX/.B 等后缀），仅剥离末尾单个句点；
+    # 不修复首尾畸形 token，无效整词整体拒绝，不产生裸片段。
+    # ASCII 守卫：非 ASCII 整词（如 ß/ﬃ/全角数字）整体跳过，
+    # 避免 upper() 将其折叠为 ASCII 假 ticker 或接受全角数字码，
+    # 防止制造子串；仅处理纯 ASCII 候选。
+    for m in re.finditer(r"[\w.\-]+", text):
+        candidate = m.group(0)
+        if not candidate.isascii():
+            continue
+        if candidate.endswith('.') and not candidate.endswith('..'):
+            candidate = candidate[:-1]
+        c = _normalize_code(candidate)
         if c and c not in seen and c not in _FAKE_CODES:
             seen.add(c)
             result.append(c)
@@ -212,7 +227,11 @@ def _resolve_vision_model() -> str:
     """Determine the litellm model to use for vision."""
     cfg = get_config()
     # Prefer explicit vision model, then OPENAI_VISION_MODEL alias, then primary litellm model
-    model = (cfg.vision_model or cfg.openai_vision_model or cfg.litellm_model or "").strip()
+    model = (
+        str(cfg.vision_model or "").strip()
+        or str(cfg.openai_vision_model or "").strip()
+        or str(cfg.litellm_model or "").strip()
+    )
     if not model:
         # Fallback: infer from available keys
         if cfg.gemini_api_keys:
@@ -241,35 +260,223 @@ def _matching_vision_deployments(model: str, cfg: Config) -> List[Dict[str, Any]
     ]
 
 
+def _normalize_vision_endpoint_url(url: str) -> str:
+    """Normalize scheme/host case and trailing slash via ``urlsplit``, preserving semicolon params & query."""
+    return normalize_endpoint_url(url)
+
+
+def _has_deployment_endpoint_conflict(deployment: Dict[str, Any]) -> bool:
+    """Return True when a vision deployment specifies conflicting ``api_base`` and ``base_url``."""
+    raw_params = resolve_litellm_params_env(deployment.get("litellm_params") or {})
+    has_explicit_base_url = "base_url" in raw_params and raw_params.get("base_url") is not None
+    if not has_explicit_base_url:
+        return False
+    raw_resolved_base_url = str(raw_params.get("base_url")).strip()
+    raw_resolved_api_base = str(raw_params.get("api_base") or "").strip()
+    if not raw_resolved_api_base:
+        return False
+    return _normalize_vision_endpoint_url(raw_resolved_base_url) != _normalize_vision_endpoint_url(
+        raw_resolved_api_base
+    )
+
+
+def _find_deployment_unresolved_endpoint_env(
+    deployment: Dict[str, Any],
+) -> Optional[Tuple[str, str]]:
+    """Return ``(endpoint_key, missing_env_var)`` when a vision deployment endpoint env var is unset."""
+    raw_info = deployment.get("model_info")
+    if isinstance(raw_info, dict):
+        marker = str(raw_info.get("_dsa_unresolved_endpoint_env") or "").strip()
+        if marker:
+            if ":" in marker:
+                endpoint_key, missing_var = marker.split(":", 1)
+                return endpoint_key.strip() or "api_base", missing_var.strip() or "<empty>"
+            return "api_base", marker
+    raw_params = deployment.get("litellm_params") or {}
+    if isinstance(raw_params, dict):
+        for endpoint_key in ("base_url", "api_base"):
+            missing_var = find_unresolved_env_var(raw_params.get(endpoint_key))
+            if missing_var is not None:
+                return endpoint_key, missing_var
+    return None
+
+
+def _resolve_deployment_api_key(deployment: Dict[str, Any]) -> str:
+    raw_params = deployment.get("litellm_params") or {}
+    if not isinstance(raw_params, dict):
+        return ""
+    return str(resolve_env_reference(raw_params.get("api_key")) or "").strip()
+
+
+_VISION_IAM_KEYLESS_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "bedrock",
+        "bedrock_mantle",
+        "vertex_ai",
+        "vertex_ai_beta",
+        "sagemaker",
+        "sagemaker_chat",
+        "sagemaker_nova",
+    }
+)
+
+_HANDLED_VISION_DEPLOYMENT_KEYS: frozenset[str] = frozenset(
+    {
+        "model",
+        "api_key",
+        "api_base",
+        "base_url",
+        "extra_headers",
+        "api_surface",
+        "wire_protocol",
+        "custom_llm_provider",
+        "dsa_channel_protocol",
+        "messages",
+        "input",
+        "contents",
+        "system",
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "timeout",
+        "stream",
+    }
+)
+
+
+_EXTRACTOR_OWNED_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
+    {
+        "model",
+        "messages",
+        "input",
+        "contents",
+        "system",
+        "stream",
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "timeout",
+    }
+)
+
+
+def _uses_bare_native_pool(model: str, cfg: Config) -> Optional[str]:
+    """Return 'gemini' or 'anthropic' when a bare model should use its native key pool.
+
+    When a bare (unprefixed) ``gemini*`` or ``claude*`` model has no native key
+    configured AND an explicit ``OPENAI_BASE_URL`` relay is set, return ``None``
+    so it routes through the OpenAI-compatible relay instead of failing.
+    """
+    lower = (model or "").strip().lower()
+    if not lower or "/" in lower:
+        return None
+    has_openai_relay = bool(str(getattr(cfg, "openai_base_url", "") or "").strip())
+    if lower.startswith("gemini"):
+        has_native_key = any(k and len(k) >= 8 for k in (cfg.gemini_api_keys or []))
+        return "gemini" if (has_native_key or not has_openai_relay) else None
+    if lower.startswith("claude"):
+        has_native_key = any(k and len(k) >= 8 for k in (cfg.anthropic_api_keys or []))
+        return "anthropic" if (has_native_key or not has_openai_relay) else None
+    return None
+
+
 def _get_api_keys_for_model(model: str, cfg: Config) -> List[str]:
     """Return available API keys for the given litellm model."""
     deployment_keys: List[str] = []
     for deployment in _matching_vision_deployments(model, cfg):
-        key = str((deployment.get("litellm_params") or {}).get("api_key") or "").strip()
+        key = _resolve_deployment_api_key(deployment)
         if key and len(key) >= 8 and key not in deployment_keys:
             deployment_keys.append(key)
     if deployment_keys:
         return deployment_keys
-    if model.startswith("gemini/") or model.startswith("vertex_ai/"):
+    from src.config import get_explicit_llm_channel_model_provider
+
+    explicit_provider = get_explicit_llm_channel_model_provider(model)
+    if explicit_provider in _VISION_IAM_KEYLESS_PROVIDERS:
+        return []
+    bare_native = _uses_bare_native_pool(model, cfg)
+    if explicit_provider == "gemini" or bare_native == "gemini":
         return [k for k in cfg.gemini_api_keys if k and len(k) >= 8]
-    if model.startswith("anthropic/"):
+    if explicit_provider == "anthropic" or bare_native == "anthropic":
         return [k for k in cfg.anthropic_api_keys if k and len(k) >= 8]
+    if explicit_provider == "deepseek":
+        return [k for k in cfg.deepseek_api_keys if k and len(k) >= 8]
+    # P0-5: Restrict the OpenAI key pool strictly to OpenAI-compatible Vision routes
+    # (openai/*, bare non-native models, or opaque org namespaces such as Qwen/Qwen-VL).
+    # Never leak OPENAI_API_KEY to recognized non-OpenAI providers (azure/*, azure_ai/*,
+    # cohere/*, vertex_ai/*, etc.).
+    if explicit_provider and explicit_provider != "openai":
+        return []
     return [k for k in cfg.openai_api_keys if k and len(k) >= 8]
 
 
+def build_direct_vision_litellm_params(model: str, cfg: Config) -> Dict[str, Any]:
+    """Build direct LiteLLM call params for an unmapped vision model (shared with Doctor)."""
+    normalized = str(model or "").strip()
+    params: Dict[str, Any] = {"model": normalized}
+    if not normalized:
+        return params
+    from src.config import get_explicit_llm_channel_model_provider
+
+    explicit_provider = get_explicit_llm_channel_model_provider(normalized)
+    bare_native = _uses_bare_native_pool(normalized, cfg)
+    is_openai_compat_route = (explicit_provider == "openai") or (
+        not explicit_provider and bare_native is None
+    )
+    if is_openai_compat_route:
+        if cfg.openai_base_url:
+            params["api_base"] = cfg.openai_base_url
+            if "/" not in normalized and normalized.lower().startswith(("claude", "gemini")):
+                params["custom_llm_provider"] = "openai"
+        if cfg.openai_base_url and "aihubmix.com" in cfg.openai_base_url:
+            params["extra_headers"] = {"APP-Code": "GPIJ3886"}
+    keys = _get_api_keys_for_model(normalized, cfg)
+    if keys:
+        params["api_key"] = keys[0]
+    return params
+
+
 def _deployment_allows_empty_api_key(deployment: Dict[str, Any]) -> bool:
-    """Return whether a configured vision deployment is a supported keyless endpoint."""
-    params = deployment.get("litellm_params") or {}
+    """Return whether a configured vision deployment is a supported keyless or alternate-auth endpoint."""
+    params = resolve_litellm_params_env(deployment.get("litellm_params") or {})
     if str(params.get("api_key") or "").strip():
         return False
+    if str(params.get("azure_ad_token") or "").strip():
+        return True
+    for hdr_key in ("extra_headers", "headers", "default_headers"):
+        raw_headers = params.get(hdr_key)
+        if isinstance(raw_headers, dict):
+            if any(
+                str(k).strip().lower() in {"authorization", "api-key", "x-api-key", "x-goog-api-key"}
+                and str(v or "").strip()
+                for k, v in raw_headers.items()
+            ):
+                return True
+    raw_info = deployment.get("model_info")
+    info = raw_info if isinstance(raw_info, dict) else {}
+    custom_provider = str(params.get("custom_llm_provider") or "").strip().lower()
+    channel_protocol = str(
+        info.get("dsa_channel_protocol") or params.get("dsa_channel_protocol") or ""
+    ).strip().lower()
+    if custom_provider in _VISION_IAM_KEYLESS_PROVIDERS or channel_protocol in _VISION_IAM_KEYLESS_PROVIDERS:
+        return True
     wire_model = str(params.get("model") or "").strip()
-    protocol = wire_model.split("/", 1)[0] if "/" in wire_model else None
-    return channel_allows_empty_api_key(protocol, params.get("api_base"))
+    protocol = (
+        wire_model.split("/", 1)[0].strip().lower()
+        if "/" in wire_model
+        else (custom_provider or channel_protocol or None)
+    )
+    if protocol in _VISION_IAM_KEYLESS_PROVIDERS:
+        return True
+    if "base_url" in params and params.get("base_url") is not None:
+        api_base = params.get("base_url")
+    else:
+        api_base = params.get("api_base")
+    return channel_allows_empty_api_key(protocol, api_base)
 
 
 def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] = None) -> str:
-    """Extract stock codes from an image using litellm (all providers via OpenAI vision format)."""
-    global litellm
+    """Extract stock codes from an image using the configured LLM transport (OpenAI vision format)."""
     cfg = get_config()
     model = _resolve_vision_model()
     if not model:
@@ -282,12 +489,13 @@ def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] 
     key = api_key if api_key and api_key in keys else (random.choice(keys) if keys else None)
 
     deployment_params: Dict[str, Any] = {}
+    deployment_info: Dict[str, Any] = {}
     if deployments:
         deployment = next(
             (
                 item
                 for item in deployments
-                if str((item.get("litellm_params") or {}).get("api_key") or "").strip() == key
+                if _resolve_deployment_api_key(item) == key
             ),
             None,
         )
@@ -299,10 +507,60 @@ def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] 
             if deployment is not None:
                 key = None
         if deployment is not None:
-            deployment_params = dict(deployment.get("litellm_params") or {})
-    if key is None and not deployment_params:
-        raise ValueError(f"No API key found for vision model {model}")
+            unresolved = _find_deployment_unresolved_endpoint_env(deployment)
+            if unresolved is not None:
+                endpoint_key, missing_var = unresolved
+                raise ValueError(
+                    f"Vision deployment {endpoint_key} environment variable '{missing_var}' is not set"
+                )
+            deployment_params = resolve_litellm_params_env(deployment.get("litellm_params") or {})
+            raw_info = deployment.get("model_info")
+            if isinstance(raw_info, dict):
+                deployment_info = dict(raw_info)
+        else:
+            # Fail closed instead of falling back to legacy OpenAI routing when
+            # deployments matched this alias but none was usable.
+            for item in deployments:
+                unresolved = _find_deployment_unresolved_endpoint_env(item)
+                if unresolved is not None:
+                    endpoint_key, missing_var = unresolved
+                    raise ValueError(
+                        f"Vision deployment {endpoint_key} environment variable '{missing_var}' is not set"
+                    )
+                if _has_deployment_endpoint_conflict(item):
+                    raise ValueError("Vision deployment has conflicting api_base and base_url values")
+            raise ValueError(f"No API key found for vision model {model}")
+    from src.config import get_explicit_llm_channel_model_provider
+
+    model_prefix = get_explicit_llm_channel_model_provider(model)
+    if key is None and not deployment_params and model_prefix not in _VISION_IAM_KEYLESS_PROVIDERS:
+        # P0-5: Allow direct-env native providers (e.g. azure/*, azure_ai/*, cohere/*, ollama/*)
+        # to authenticate via the shared native resolver instead of failing prematurely.
+        direct_env_ready = False
+        if model_prefix and model_prefix not in {"openai", "gemini", "anthropic", "deepseek"}:
+            from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
+            from src.llm.native_types import Unsupported as _VisionUnsupported
+
+            direct_res = resolve_deployment(model, alias=model)
+            if isinstance(direct_res, _VisionUnsupported):
+                direct_env_ready = True  # Let dispatch_completion raise the exact NativeConfigError.
+            elif check_deployment_auth_readiness(direct_res) is None:
+                direct_env_ready = True
+        if not direct_env_ready:
+            raise ValueError(f"No API key found for vision model {model}")
     wire_model = str(deployment_params.get("model") or model).strip()
+    raw_api_surface = str(
+        deployment_info.get("dsa_api_surface")
+        or deployment_params.get("api_surface")
+        or ""
+    ).strip()
+    resolved_api_surface = (
+        normalize_llm_channel_api_surface(raw_api_surface)
+        if raw_api_surface
+        else ""
+    )
+    if resolved_api_surface == "responses":
+        wire_model = apply_litellm_api_surface(wire_model, resolved_api_surface)
 
     data_url = f"data:{mime_type};base64,{image_b64}"
     call_kwargs: dict = {
@@ -322,21 +580,95 @@ def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] 
     effective_api_key = str(deployment_params.get("api_key") or key or "").strip()
     if effective_api_key:
         call_kwargs["api_key"] = effective_api_key
-    if deployment_params.get("api_base"):
-        call_kwargs["api_base"] = deployment_params["api_base"]
+    has_explicit_base_url = (
+        "base_url" in deployment_params and deployment_params.get("base_url") is not None
+    )
+    raw_resolved_base_url = (
+        str(deployment_params.get("base_url")).strip() if has_explicit_base_url else ""
+    )
+    raw_resolved_api_base = str(deployment_params.get("api_base") or "").strip()
+    if (
+        has_explicit_base_url
+        and raw_resolved_api_base
+        and _normalize_vision_endpoint_url(raw_resolved_base_url)
+        != _normalize_vision_endpoint_url(raw_resolved_api_base)
+    ):
+        raise ValueError("Vision deployment has conflicting api_base and base_url values")
+    deployment_api_base = (
+        raw_resolved_base_url if has_explicit_base_url else raw_resolved_api_base
+    )
+    if deployment_api_base:
+        call_kwargs["api_base"] = deployment_api_base
+    if resolved_api_surface:
+        call_kwargs["api_surface"] = resolved_api_surface
+    # P1-12: Preserve deployment routing metadata when building direct Vision kwargs.
+    raw_wire_protocol = str(deployment_params.get("wire_protocol") or "").strip()
+    if raw_wire_protocol:
+        call_kwargs["wire_protocol"] = raw_wire_protocol
+    raw_custom_provider = str(deployment_params.get("custom_llm_provider") or "").strip()
+    raw_channel_protocol = str(
+        deployment_info.get("dsa_channel_protocol")
+        or deployment_params.get("dsa_channel_protocol")
+        or ""
+    ).strip()
+    if raw_custom_provider:
+        call_kwargs["custom_llm_provider"] = raw_custom_provider
+    elif raw_channel_protocol.lower() in _VISION_IAM_KEYLESS_PROVIDERS and "/" not in wire_model:
+        call_kwargs["custom_llm_provider"] = raw_channel_protocol.lower()
+    if raw_channel_protocol:
+        call_kwargs["dsa_channel_protocol"] = raw_channel_protocol
     if deployment_params.get("extra_headers"):
         call_kwargs["extra_headers"] = dict(deployment_params["extra_headers"])
-    # Add api_base and custom headers for OpenAI-compatible providers
-    if not deployment_params and not model.startswith("gemini/") and not model.startswith("anthropic/") and not model.startswith("vertex_ai/"):
-        if cfg.openai_base_url:
-            call_kwargs["api_base"] = cfg.openai_base_url
-        if cfg.openai_base_url and "aihubmix.com" in cfg.openai_base_url:
-            call_kwargs["extra_headers"] = {"APP-Code": "GPIJ3886"}
 
-    if getattr(litellm, "completion", None) is None:
-        import litellm as litellm_module
-        litellm = litellm_module
-    response = litellm.completion(**call_kwargs)
+    def _strip_gemini_max_output_tokens(raw_gc: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(raw_gc, dict):
+            return None
+        cleaned = {
+            gc_k: gc_v
+            for gc_k, gc_v in raw_gc.items()
+            if str(gc_k).strip().lower() not in {"maxoutputtokens", "max_output_tokens"}
+        }
+        return cleaned or None
+
+    for param_key, param_val in deployment_params.items():
+        key_str = str(param_key)
+        key_lower = key_str.strip().lower()
+        if key_str in _HANDLED_VISION_DEPLOYMENT_KEYS or key_str.startswith("_dsa_"):
+            continue
+        if key_lower in {"generation_config", "generationconfig"}:
+            cleaned_gc = _strip_gemini_max_output_tokens(param_val)
+            if cleaned_gc:
+                call_kwargs.setdefault(key_str, cleaned_gc)
+            continue
+        if key_str == "extra_body":
+            if isinstance(param_val, dict):
+                sanitized_extra: Dict[str, Any] = {}
+                for eb_k, eb_v in param_val.items():
+                    eb_k_lower = str(eb_k).strip().lower()
+                    if eb_k_lower in _EXTRACTOR_OWNED_EXTRA_BODY_KEYS:
+                        continue
+                    if eb_k_lower in {"generationconfig", "generation_config"} and isinstance(eb_v, dict):
+                        cleaned_nested_gc = _strip_gemini_max_output_tokens(eb_v)
+                        if cleaned_nested_gc:
+                            sanitized_extra[eb_k] = cleaned_nested_gc
+                        continue
+                    sanitized_extra[eb_k] = eb_v
+                if sanitized_extra:
+                    call_kwargs["extra_body"] = sanitized_extra
+            continue
+        if param_val is not None:
+            call_kwargs.setdefault(key_str, param_val)
+    # Add api_base and custom headers for unmapped OpenAI-compatible vision models
+    if not deployment_params:
+        direct_params = build_direct_vision_litellm_params(model, cfg)
+        if direct_params.get("api_base"):
+            call_kwargs["api_base"] = direct_params["api_base"]
+        if direct_params.get("extra_headers"):
+            call_kwargs["extra_headers"] = dict(direct_params["extra_headers"])
+        if direct_params.get("custom_llm_provider") and "custom_llm_provider" not in call_kwargs:
+            call_kwargs["custom_llm_provider"] = direct_params["custom_llm_provider"]
+
+    response = dispatch_completion(config=cfg, **call_kwargs)
     if response and response.choices and response.choices[0].message.content:
         return response.choices[0].message.content
     raise ValueError("LiteLLM vision returned empty response")
@@ -378,6 +710,8 @@ def extract_stock_codes_from_image(
     model = _resolve_vision_model()
     keys = _get_api_keys_for_model(model, get_config())
 
+    from src.llm.native_types import NativeConfigError
+
     last_error: Optional[Exception] = None
     for attempt in range(3):
         try:
@@ -390,6 +724,9 @@ def extract_stock_codes_from_image(
                 f"{[(i[0], i[1]) for i in items[:5]]}{'...' if len(items) > 5 else ''}"
             )
             return items, raw
+        except NativeConfigError as e:
+            logger.error("[ImageExtractor] Non-retryable LLM config error: %s", e)
+            raise ValueError(f"Vision 模型配置错误: {e}") from e
         except Exception as e:
             last_error = e
             if attempt < 2:

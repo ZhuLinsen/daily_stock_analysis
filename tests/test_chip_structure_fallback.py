@@ -11,10 +11,6 @@ import sys
 import unittest
 from unittest.mock import MagicMock
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from data_provider.realtime_types import ChipDistribution
 from src.analyzer import (

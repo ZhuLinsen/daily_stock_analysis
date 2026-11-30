@@ -50,8 +50,8 @@ log "Checking built-in screening engine availability..."
 log "Checking Futu SDK availability..."
 "${PYTHON_BIN}" -c "import futu"
 
-log "Checking orjson availability..."
-"${PYTHON_BIN}" -c "import orjson"
+log "Checking fin_primitives availability..."
+"${PYTHON_BIN}" -c "import fin_primitives"
 
 log "Checking MiniRacer JavaScript runtime..."
 "${PYTHON_BIN}" -c "from py_mini_racer import MiniRacer; assert MiniRacer().eval('1 + 1') == 2"
@@ -73,6 +73,7 @@ hidden_imports=(
   "multipart"
   "multipart.multipart"
   "json_repair"
+  # Transitive runtime dependency of tavily-python (Issue #537)
   "tiktoken"
   "tiktoken_ext"
   "tiktoken_ext.openai_public"
@@ -101,7 +102,7 @@ hidden_imports=(
   "src.services.screening_service"
   "src.services.screening"
   "src.services.screening.pipeline"
-  "orjson"
+  "fin_primitives"
   "uvicorn.logging"
   "uvicorn.loops"
   "uvicorn.loops.auto"
@@ -120,10 +121,12 @@ for module in "${hidden_imports[@]}"; do
 done
 
 pushd "${ROOT_DIR}" >/dev/null
-cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --runtime-hook "${SCRIPT_DIR}/pyinstaller_runtime_compat.py" --add-data "static:static" --add-data "strategies:strategies" --add-data "src/assets/share_image:src/assets/share_image" --collect-data litellm --collect-data tiktoken --collect-data akshare --collect-data fxmacrodata_public)
+cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --runtime-hook "${SCRIPT_DIR}/pyinstaller_runtime_compat.py" --add-data "static:static" --add-data "strategies:strategies" --add-data "src/assets/share_image:src/assets/share_image" --collect-data tiktoken --collect-data akshare --collect-data fxmacrodata_public)
 cmd+=("--collect-all" "src.services.screening")
 cmd+=("--collect-all" "futu")
 cmd+=("--collect-all" "py_mini_racer")
+cmd+=("--collect-all" "fin_primitives")
+cmd+=("--exclude-module" "litellm" "--exclude-module" "openai" "--exclude-module" "orjson")
 cmd+=("--add-data" "src/services/screening/strategies:src/services/screening/strategies")
 cmd+=("${hidden_import_args[@]}" "main.py")
 
@@ -135,8 +138,9 @@ cp -R "${ROOT_DIR}/dist/stock_analysis" "${ROOT_DIR}/dist/backend/stock_analysis
 
 packaged_root="${ROOT_DIR}/dist/backend/stock_analysis"
 
-log "Removing invalid signatures before the packaged backend is executed..."
+log "Normalizing macOS ad-hoc signatures before the packaged backend is executed..."
 bash "${SCRIPT_DIR}/macos-signature-audit.sh" normalize "${packaged_root}"
+bash "${SCRIPT_DIR}/macos-signature-audit.sh" check "${packaged_root}"
 
 log "Verifying packaged runtime imports..."
 packaged_entry="${packaged_root}/stock_analysis"
@@ -152,7 +156,7 @@ if ! "${packaged_entry}" --help >/tmp/dsa-packaged-help.log 2>&1; then
   exit 1
 fi
 
-for module in src.services.screening.pipeline futu orjson py_mini_racer; do
+for module in src.services.screening.pipeline futu py_mini_racer; do
   if DSA_PACKAGED_IMPORT_PROBE="${module}" "${packaged_entry}" >/tmp/dsa-packaged-import.log 2>&1; then
     cat /tmp/dsa-packaged-import.log
   else
@@ -168,6 +172,14 @@ if DSA_PACKAGED_IMPORT_PROBE="src.agent.factory" "${packaged_entry}" >/tmp/dsa-p
   cat /tmp/dsa-packaged-import.log
 else
   echo "ERROR: packaged backend artifact cannot build the agent tool registry."
+  cat /tmp/dsa-packaged-import.log
+  exit 1
+fi
+
+if DSA_PACKAGED_IMPORT_PROBE="fin_primitives" "${packaged_entry}" >/tmp/dsa-packaged-import.log 2>&1; then
+  cat /tmp/dsa-packaged-import.log
+else
+  echo "ERROR: packaged backend artifact cannot import fin_primitives."
   cat /tmp/dsa-packaged-import.log
   exit 1
 fi

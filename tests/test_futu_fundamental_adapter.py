@@ -115,8 +115,6 @@ class TestFutuFundamentalIntegration(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
 
-        if "litellm" not in sys.modules:
-            sys.modules["litellm"] = MagicMock()
         if "json_repair" not in sys.modules:
             sys.modules["json_repair"] = MagicMock()
 

@@ -5,9 +5,14 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Tuple
 
-from src.config import Config, get_configured_llm_models
+from src.config import (
+    Config,
+    extra_litellm_params,
+    get_api_keys_for_model,
+    get_configured_llm_models,
+)
 from src.core.config_registry import _is_sensitive_key, get_field_definition
 from src.llm.backend_registry import (
     LOCAL_CLI_GENERATION_BACKEND_IDS,
@@ -18,6 +23,9 @@ from src.llm.local_cli_backend import (
     redact_diagnostic_text,
     resolve_local_cli_preset,
 )
+from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
+from src.llm.native_types import Unsupported
+from src.llm.transport import resolve_llm_transport_mode
 from src.services.notification_diagnostics import (
     CHANNEL_SPECS,
     run_notification_diagnostics,
@@ -243,6 +251,88 @@ def _collect_secret_literals(config: Config) -> List[str]:
     return sorted(set(literals), key=len, reverse=True)
 
 
+def _find_invalid_native_routes(config: Config) -> List[Tuple[str, str, str]]:
+    """Return ``(route_label, reason, detail)`` for configured routes that fail native resolution."""
+    invalid: List[Tuple[str, str, str]] = []
+    seen: set[str] = set()
+    covered_aliases: set[str] = set()
+
+    def _add(label: str, reason: str, detail: str) -> None:
+        cleaned = str(label or "").strip()
+        dedupe_key = f"{cleaned}|{reason}"
+        if cleaned and dedupe_key not in seen:
+            seen.add(dedupe_key)
+            invalid.append((cleaned, reason, detail))
+
+    model_list = getattr(config, "llm_model_list", None) or []
+    for idx, entry in enumerate(model_list):
+        if not isinstance(entry, dict):
+            continue
+        raw_params = entry.get("litellm_params")
+        params = raw_params if isinstance(raw_params, dict) else {}
+        alias = str(entry.get("model_name") or params.get("model") or "").strip()
+        if alias:
+            covered_aliases.add(alias)
+        resolved = resolve_deployment(entry, deployment_id=f"doctor:{idx}", alias=alias)
+        if isinstance(resolved, Unsupported):
+            _add(alias or str(params.get("model") or resolved.provider or "unknown"), resolved.reason, resolved.detail)
+        else:
+            auth_err = check_deployment_auth_readiness(resolved)
+            if auth_err is not None:
+                _add(alias or resolved.alias, auth_err[0], auth_err[1])
+
+    direct_candidates: List[tuple[str, bool]] = []
+    for attr in ("litellm_model", "agent_litellm_model"):
+        val = str(getattr(config, attr, "") or "").strip()
+        if val:
+            direct_candidates.append((val, False))
+    effective_vision_model = (
+        str(getattr(config, "vision_model", "") or "").strip()
+        or str(getattr(config, "openai_vision_model", "") or "").strip()
+    )
+    if effective_vision_model:
+        direct_candidates.append((effective_vision_model, True))
+    for val in getattr(config, "litellm_fallback_models", None) or []:
+        cleaned = str(val or "").strip()
+        if cleaned:
+            direct_candidates.append((cleaned, False))
+
+    for candidate, is_vision in direct_candidates:
+        if candidate in covered_aliases:
+            continue
+        if is_vision:
+            from src.services.image_stock_extractor import build_direct_vision_litellm_params
+
+            direct_params = build_direct_vision_litellm_params(candidate, config)
+        else:
+            direct_params = {"model": candidate}
+            try:
+                extra_params = extra_litellm_params(candidate, config)
+                if isinstance(extra_params, dict):
+                    direct_params.update(extra_params)
+            except Exception:
+                pass
+            try:
+                keys = get_api_keys_for_model(candidate, config)
+                if keys and not direct_params.get("api_key"):
+                    direct_params["api_key"] = keys[0]
+            except Exception:
+                pass
+        resolved = resolve_deployment(
+            {"model_name": candidate, "litellm_params": direct_params},
+            deployment_id=f"doctor-direct:{candidate}",
+            alias=candidate,
+        )
+        if isinstance(resolved, Unsupported):
+            _add(candidate, resolved.reason, resolved.detail)
+        else:
+            auth_err = check_deployment_auth_readiness(resolved)
+            if auth_err is not None:
+                _add(candidate, auth_err[0], auth_err[1])
+
+    return invalid
+
+
 def _sanitize_text(text: Any, secret_literals: Iterable[str]) -> str:
     rendered = redact_diagnostic_text(str(text or ""))
     for secret in secret_literals:
@@ -305,7 +395,38 @@ def run_doctor_diagnostics(config: Config) -> Dict[str, Any]:
         else "invalid"
     )
     configured_models = get_configured_llm_models(getattr(config, "llm_model_list", []) or [])
+    llm_transport_mode = resolve_llm_transport_mode(config=config)
+    cfg_legacy_mode = str(getattr(config, "llm_transport_mode", "") or "").strip().lower()
+    raw_legacy_mode = (
+        cfg_legacy_mode
+        if cfg_legacy_mode and cfg_legacy_mode not in {"native", "native_only", "httpx", "native_httpx"}
+        else os.getenv("LLM_TRANSPORT_MODE", "").strip().lower()
+    )
+    if raw_legacy_mode and raw_legacy_mode not in {"native", "native_only", "httpx", "native_httpx"}:
+        config_warnings.append({
+            "field": "LLM_TRANSPORT_MODE",
+            "message": _sanitize_text(
+                f"LLM_TRANSPORT_MODE={raw_legacy_mode} 已弃用并忽略，当前固定使用原生 HTTPX 传输。",
+                secrets,
+            ),
+        })
+        if config_status == "ok":
+            config_status = "warn"
+
     llm_ready = not has_llm_config_error
+    existing_error_messages = {entry["message"] for entry in config_errors}
+    invalid_native_routes = _find_invalid_native_routes(config)
+    for route_label, _reason, detail in invalid_native_routes:
+        has_llm_config_error = True
+        rendered_msg = _sanitize_text(f"路由 '{route_label}' 配置不可用: {detail}", secrets)
+        if rendered_msg not in existing_error_messages:
+            existing_error_messages.add(rendered_msg)
+            config_errors.append({
+                "field": "LITELLM_MODEL",
+                "message": rendered_msg,
+            })
+        config_status = "error"
+        llm_ready = False
 
     if generation_backend_raw in LOCAL_CLI_GENERATION_BACKEND_IDS:
         try:
@@ -486,6 +607,8 @@ def run_doctor_diagnostics(config: Config) -> Dict[str, Any]:
             "llm": {
                 "status": llm_status,
                 "generation_backend": generation_backend,
+                "transport_engine": "native",
+                "llm_transport_mode": llm_transport_mode,
                 "configured_models_count": len(configured_models),
                 "ready": llm_ready,
             },
@@ -523,6 +646,7 @@ def format_doctor_report(report: Dict[str, Any]) -> str:
     llm = checks.get("llm", {})
     lines.append(
         f"[llm] status={llm.get('status')} backend={llm.get('generation_backend')} "
+        f"transport={llm.get('transport_engine', 'native')} "
         f"models={llm.get('configured_models_count')} ready={llm.get('ready')}"
     )
 

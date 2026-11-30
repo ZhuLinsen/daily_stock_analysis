@@ -6,9 +6,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from evals.agent_trajectory.metrics import GoldenSample, compute_trajectory_metrics
 from src.agent.llm_adapter import LLMResponse, ToolCall

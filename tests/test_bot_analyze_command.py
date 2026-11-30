@@ -11,12 +11,6 @@ import unittest
 from datetime import datetime
 from unittest.mock import patch
 
-# Keep tests runnable when optional deps are missing.
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-    ensure_litellm_stub()
 
 from bot.commands.analyze import AnalyzeCommand
 from bot.dispatcher import CommandDispatcher

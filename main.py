@@ -820,7 +820,7 @@ def _resolve_daily_market_context_market(market: str, normalized_region: str) ->
     if "," not in normalized_region:
         return market
     parts = [item.strip() for item in normalized_region.split(",") if item.strip()]
-    if parts and all(item in {"jp", "kr", "tw"} for item in parts):
+    if parts and all(item in {"jp", "kr", "tw", "au"} for item in parts):
         return parts[0]
     return market
 
@@ -830,7 +830,7 @@ def _resolve_daily_market_context_target_date(
     current_time: datetime,
 ) -> date:
     normalized_region = str(region or "cn").strip().lower()
-    market = normalized_region if normalized_region in {"cn", "hk", "us", "jp", "kr", "tw"} else "cn"
+    market = normalized_region if normalized_region in {"cn", "hk", "us", "jp", "kr", "tw", "au"} else "cn"
 
     from src.core.trading_calendar import get_effective_trading_date
 
@@ -1754,9 +1754,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     doctor_mode = bool(getattr(args, "doctor", False))
     doctor_json_mode = bool(doctor_mode and getattr(args, "json", False))
-    if doctor_mode:
-        # Ensure any cold-start LiteLLM import stays strictly offline.
-        os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     if doctor_mode:
         ignored_flags = [
             flag for attr, flag in (

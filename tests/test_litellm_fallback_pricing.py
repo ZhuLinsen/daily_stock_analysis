@@ -5,13 +5,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-
-    ensure_litellm_stub()
-
 from src.agent import llm_adapter
 
 
@@ -48,8 +41,9 @@ def _fake_agent_config(**overrides) -> SimpleNamespace:
 
 class LiteLLMFallbackPricingTestCase(unittest.TestCase):
     def test_current_minimax_fallback_rates_and_flash_limits(self) -> None:
-        with patch.object(llm_adapter.litellm, "register_model", create=True) as register, \
-                patch.object(llm_adapter.litellm, "model_cost", {}, create=True):
+        with patch.object(llm_adapter, "register_model") as register, \
+                patch.object(llm_adapter, "get_model_cost", return_value={}):
+            llm_adapter._FALLBACK_MODEL_PRICING_REGISTERED.clear()
             llm_adapter.register_fallback_model_pricing(["openai/MiniMax-M3.1-Flash", "openai/MiniMax-M3"])
         flash = register.call_args_list[0].args[0]["MiniMax-M3.1-Flash"]
         self.assertEqual(flash["context_window"], 1000000)
@@ -69,8 +63,8 @@ class LiteLLMFallbackPricingTestCase(unittest.TestCase):
         def _register(payload):
             registered.append(payload)
 
-        with patch.object(llm_adapter.litellm, "register_model", side_effect=_register, create=True):
-            with patch.object(llm_adapter.litellm, "model_cost", {}, create=True):
+        with patch.object(llm_adapter, "register_model", side_effect=_register):
+            with patch.object(llm_adapter, "get_model_cost", return_value={}):
                 llm_adapter._FALLBACK_MODEL_PRICING_REGISTERED.clear()
                 llm_adapter.register_fallback_model_pricing(["openai/mimo-alpha"])
 
@@ -82,8 +76,8 @@ class LiteLLMFallbackPricingTestCase(unittest.TestCase):
         def _register(payload):
             registered.append(payload)
 
-        with patch.object(llm_adapter.litellm, "register_model", side_effect=_register, create=True):
-            with patch.object(llm_adapter.litellm, "model_cost", {"MiniMax-M2.7": {"input_cost_per_token": 1.0}}, create=True):
+        with patch.object(llm_adapter, "register_model", side_effect=_register):
+            with patch.object(llm_adapter, "get_model_cost", return_value={"MiniMax-M2.7": {"input_cost_per_token": 1.0}}):
                 llm_adapter._FALLBACK_MODEL_PRICING_REGISTERED.clear()
                 llm_adapter.register_fallback_model_pricing(["openai/MiniMax-M2.7", "openai/mimo-beta"])
 
@@ -96,8 +90,8 @@ class LiteLLMFallbackPricingTestCase(unittest.TestCase):
         def _register(payload):
             registered.append(payload)
 
-        with patch.object(llm_adapter.litellm, "register_model", side_effect=_register, create=True):
-            with patch.object(llm_adapter.litellm, "model_cost", {}, create=True):
+        with patch.object(llm_adapter, "register_model", side_effect=_register):
+            with patch.object(llm_adapter, "get_model_cost", return_value={}):
                 llm_adapter._FALLBACK_MODEL_PRICING_REGISTERED.clear()
                 llm_adapter.register_fallback_model_pricing(["openai/MiniMax-M2.7"])
 
@@ -117,8 +111,8 @@ class LiteLLMFallbackPricingTestCase(unittest.TestCase):
             if attempts == 1:
                 raise RuntimeError("register failed")
 
-        with patch.object(llm_adapter.litellm, "register_model", side_effect=_register, create=True):
-            with patch.object(llm_adapter.litellm, "model_cost", {}, create=True):
+        with patch.object(llm_adapter, "register_model", side_effect=_register):
+            with patch.object(llm_adapter, "get_model_cost", return_value={}):
                 llm_adapter._FALLBACK_MODEL_PRICING_REGISTERED.clear()
                 llm_adapter.register_fallback_model_pricing(["openai/MiniMax-M2.7"])
 
@@ -148,7 +142,7 @@ class LiteLLMFallbackPricingTestCase(unittest.TestCase):
             return _fake_litellm_response()
 
         with patch.object(llm_adapter, "register_fallback_model_pricing", side_effect=_register):
-            with patch.object(llm_adapter.litellm, "completion", side_effect=_completion):
+            with patch.object(llm_adapter, "dispatch_completion", side_effect=_completion):
                 result = adapter._call_litellm_model(
                     [{"role": "user", "content": "hi"}],
                     [],

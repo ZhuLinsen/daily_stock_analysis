@@ -247,10 +247,6 @@ class TestRunFailure:
         assert "失败原因=timeout" in output
 
     def test_orchestrator_critical_failure_reaches_stage_report(self, tmp_path, capsys):
-        try:
-            import litellm  # noqa: F401
-        except ModuleNotFoundError:
-            sys.modules["litellm"] = MagicMock()
 
         from src.agent.orchestrator import AgentOrchestrator
         from src.agent.protocols import StageFailureReason, StageResult, StageStatus
@@ -292,10 +288,6 @@ class TestRunFailure:
         assert "失败原因=timeout" in output
 
     def test_orchestrator_stage_loop_totals_drive_global_budget_metrics(self, tmp_path, capsys):
-        try:
-            import litellm  # noqa: F401
-        except ModuleNotFoundError:
-            sys.modules["litellm"] = MagicMock()
 
         from src.agent.orchestrator import AgentOrchestrator
         from src.agent.protocols import StageResult, StageStatus

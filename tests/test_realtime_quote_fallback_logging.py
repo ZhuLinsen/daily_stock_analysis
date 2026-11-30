@@ -9,9 +9,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 try:
     json_repair_available = importlib.util.find_spec("json_repair") is not None

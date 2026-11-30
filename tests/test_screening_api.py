@@ -23,11 +23,6 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pandas as pd
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
-
 from api.v1.endpoints import screening as screening_endpoint
 from src.config import Config
 from src.core.trading_calendar import build_market_phase_context
@@ -1573,7 +1568,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             with (
                 patch.dict(os.environ, {"SCREENING_DATA_DIR": str(Path(tmpdir) / "screening")}, clear=False),
-                patch.dict(sys.modules, {"litellm": SimpleNamespace(completion=completion)}, clear=False),
+                patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion),
                 patch("src.services.screening_service._get_screening_status_snapshot", return_value=({}, True, {})),
                 patch("src.services.screening_service._resolve_hotspot_provider", return_value=("akshare", provider)),
                 patch("src.services.screening_service.screening_hotspot", new=SimpleNamespace()),
@@ -2973,7 +2968,9 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_litellm = SimpleNamespace(completion=completion_impl)
 
         def screen_impl(_strategy: str, **_kwargs):
-            fake_litellm.completion(
+            from src.llm.transport import dispatch_completion
+
+            dispatch_completion(
                 model="gemini/gemini-2.5-flash",
                 api_key="dsa-gemini-key",
                 messages=[{"role": "user", "content": "rank"}],
@@ -2983,17 +2980,18 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_module = _make_screening_core(screen=MagicMock(side_effect=screen_impl))
 
         with (
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
+            patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion_impl),
             _patch_screening_core(fake_module),
         ):
-            payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
+            from src.llm.transport import reset_transport_cache
+            reset_transport_cache()
+            try:
+                payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
+            finally:
+                reset_transport_cache()
 
         self.assertEqual(payload["candidate_count"], 0)
         self.assertEqual(completion_calls[0]["extra_headers"], {"x-tenant": "dsa"})
-        self.assertIsNot(fake_litellm.completion, completion_impl)
-        self.assertTrue(
-            getattr(fake_litellm.completion, "_screening_litellm_completion_bridge", False),
-        )
 
     def test_screen_bridges_legacy_openai_fields_into_screening_runtime_env(self) -> None:
         config = Config(
@@ -3064,7 +3062,9 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_litellm = SimpleNamespace(completion=completion_impl)
 
         def screen_impl(_strategy: str, **_kwargs):
-            fake_litellm.completion(
+            from src.llm.transport import dispatch_completion
+
+            dispatch_completion(
                 model="openai/gpt-4o-mini",
                 api_key="dsa-openai-key",
                 api_base="https://openai-compatible.example/v1",
@@ -3075,20 +3075,21 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_module = _make_screening_core(screen=MagicMock(side_effect=screen_impl))
 
         with (
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
+            patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion_impl),
             _patch_screening_core(fake_module),
         ):
-            payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
+            from src.llm.transport import reset_transport_cache
+            reset_transport_cache()
+            try:
+                payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
+            finally:
+                reset_transport_cache()
 
         self.assertEqual(payload["candidate_count"], 0)
         self.assertEqual(completion_calls[0]["extra_headers"], {"x-tenant": "dsa"})
         self.assertEqual(
             completion_calls[0]["api_base"],
             "https://openai-compatible.example/v1",
-        )
-        self.assertIsNot(fake_litellm.completion, completion_impl)
-        self.assertTrue(
-            getattr(fake_litellm.completion, "_screening_litellm_completion_bridge", False),
         )
 
     def test_screen_bridges_openai_channel_base_url_and_headers(self) -> None:
@@ -3119,15 +3120,17 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         captured: dict[str, object] = {}
 
         def screen_impl(_strategy: str, **kwargs: Dict[str, Any]) -> dict[str, object]:
+            from src.llm.transport import dispatch_completion
+
             captured["config"] = kwargs.get("config")
             captured["context"] = kwargs.get("context")
-            fake_litellm.completion(
+            dispatch_completion(
                 model="openai/gpt-4o-mini",
                 api_key="dsa-openai-primary",
                 api_base="https://primary-openai.example/v1",
                 messages=[{"role": "user", "content": "primary"}],
             )
-            fake_litellm.completion(
+            dispatch_completion(
                 model="openai/gpt-4.1",
                 api_key="dsa-openai-primary",
                 api_base="https://primary-openai.example/v1",
@@ -3138,10 +3141,15 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_module = _make_screening_core(screen=MagicMock(side_effect=screen_impl))
 
         with (
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
+            patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion_impl),
             _patch_screening_core(fake_module),
         ):
-            payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
+            from src.llm.transport import reset_transport_cache
+            reset_transport_cache()
+            try:
+                payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
+            finally:
+                reset_transport_cache()
 
         self.assertEqual(payload["candidate_count"], 0)
         self.assertEqual(len(completion_calls), 2)
@@ -3197,13 +3205,15 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_litellm = SimpleNamespace(completion=completion_impl)
 
         def screen_impl(_strategy: str, **_kwargs) -> dict[str, object]:
-            fake_litellm.completion(
+            from src.llm.transport import dispatch_completion
+
+            dispatch_completion(
                 model="openai/gpt-4o-mini",
                 api_key="dsa-openai-primary",
                 api_base="https://primary.openai.example/v1",
                 messages=[{"role": "user", "content": "rank-1"}],
             )
-            fake_litellm.completion(
+            dispatch_completion(
                 model="openai/gpt-4.1",
                 api_key="dsa-openai-fallback",
                 api_base="https://fallback.openai.example/v1",
@@ -3214,10 +3224,15 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_module = _make_screening_core(screen=MagicMock(side_effect=screen_impl))
 
         with (
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
+            patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion_impl),
             _patch_screening_core(fake_module),
         ):
-            payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
+            from src.llm.transport import reset_transport_cache
+            reset_transport_cache()
+            try:
+                payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
+            finally:
+                reset_transport_cache()
 
         self.assertEqual(payload["candidate_count"], 0)
         primary_call = next(
@@ -3233,7 +3248,6 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         )
         self.assertEqual(primary_call["api_base"], "https://primary.openai.example/v1")
         self.assertEqual(fallback_call["api_base"], "https://fallback.openai.example/v1")
-        self.assertTrue(getattr(fake_litellm.completion, "_screening_litellm_completion_bridge", False))
 
     def test_screen_handles_concurrent_requests_without_litellm_header_cross_pollution(self) -> None:
         config_a = Config(
@@ -3277,6 +3291,8 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_litellm = SimpleNamespace(completion=completion_impl)
 
         def screen_impl(_strategy: str, **kwargs: Any) -> Dict[str, Any]:
+            from src.llm.transport import dispatch_completion
+
             context = kwargs.get("context") or {}
             llm = context.get("llm", {})
             channels = llm.get("channels") or []
@@ -3286,7 +3302,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
                 thread_b_ready.wait(timeout=2)
             else:
                 thread_b_ready.set()
-            fake_litellm.completion(
+            dispatch_completion(
                 model="gemini/gemini-2.5-flash",
                 api_key=(channels[0].get("api_keys") or [""])[0],
                 messages=[{"role": "user", "content": "rank"}],
@@ -3299,15 +3315,20 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
             self._screen(config, market="cn", strategy="dual_low", max_results=5, mock_enrichment=False)
 
         with (
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
+            patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion_impl),
             _patch_screening_core(fake_module),
         ):
-            thread_a = threading.Thread(target=_run_screen, args=(config_a,))
-            thread_b = threading.Thread(target=_run_screen, args=(config_b,))
-            thread_a.start()
-            thread_b.start()
-            thread_a.join()
-            thread_b.join()
+            from src.llm.transport import reset_transport_cache
+            reset_transport_cache()
+            try:
+                thread_a = threading.Thread(target=_run_screen, args=(config_a,))
+                thread_b = threading.Thread(target=_run_screen, args=(config_b,))
+                thread_a.start()
+                thread_b.start()
+                thread_a.join()
+                thread_b.join()
+            finally:
+                reset_transport_cache()
 
         self.assertEqual(len(completion_calls), 2)
         self.assertCountEqual(

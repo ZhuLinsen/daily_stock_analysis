@@ -15,9 +15,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.analyzer import GeminiAnalyzer  # noqa: E402
 from src.core.config_registry import _FIELD_DEFINITIONS  # noqa: E402

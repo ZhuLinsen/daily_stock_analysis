@@ -239,12 +239,7 @@ def test_directional_opinion_with_specialist_failure_is_partial_and_non_critical
     ]
 
 
-def _mock_optional_litellm(monkeypatch):
-    monkeypatch.setitem(sys.modules, "litellm", MagicMock())
-
-
-def test_decision_agent_prompt_includes_disagreement_summary_when_present(monkeypatch):
-    _mock_optional_litellm(monkeypatch)
+def test_decision_agent_prompt_includes_disagreement_summary_when_present():
     from src.agent.agents.decision_agent import DecisionAgent
 
     ctx = AgentContext(query="test", stock_code="600519")
@@ -260,8 +255,7 @@ def test_decision_agent_prompt_includes_disagreement_summary_when_present(monkey
     assert "technical" in message
 
 
-def test_decision_agent_build_messages_injects_disagreement_summary_once(monkeypatch):
-    _mock_optional_litellm(monkeypatch)
+def test_decision_agent_build_messages_injects_disagreement_summary_once():
     from src.agent.agents.decision_agent import DecisionAgent
 
     ctx = AgentContext(query="test", stock_code="600519")
@@ -279,8 +273,7 @@ def test_decision_agent_build_messages_injects_disagreement_summary_once(monkeyp
     assert "[Pre-fetched: agent_disagreement_summary]" not in combined
 
 
-def test_decision_agent_prompt_omits_summary_when_context_lacks_it(monkeypatch):
-    _mock_optional_litellm(monkeypatch)
+def test_decision_agent_prompt_omits_summary_when_context_lacks_it():
     from src.agent.agents.decision_agent import DecisionAgent
 
     ctx = AgentContext(query="test", stock_code="600519")
@@ -292,8 +285,7 @@ def test_decision_agent_prompt_omits_summary_when_context_lacks_it(monkeypatch):
     assert "## Agent Disagreement Summary" not in message
 
 
-def test_orchestrator_prepare_decision_context_sets_summary_without_running_agents(monkeypatch):
-    _mock_optional_litellm(monkeypatch)
+def test_orchestrator_prepare_decision_context_sets_summary_without_running_agents():
     from src.agent.orchestrator import AgentOrchestrator
 
     ctx = AgentContext(query="test", stock_code="600519")
@@ -313,8 +305,7 @@ def test_orchestrator_prepare_decision_context_sets_summary_without_running_agen
     assert ctx.get_data("agent_disagreement_summary") is None
 
 
-def test_orchestrator_prepare_decision_context_respects_risk_override_config(monkeypatch):
-    _mock_optional_litellm(monkeypatch)
+def test_orchestrator_prepare_decision_context_respects_risk_override_config():
     from src.agent.orchestrator import AgentOrchestrator
 
     ctx = AgentContext(query="test", stock_code="600519")
@@ -343,7 +334,6 @@ def test_orchestrator_prepare_decision_context_respects_risk_override_config(mon
 
 
 def test_orchestrator_prepare_decision_context_propagates_summary_errors(monkeypatch):
-    _mock_optional_litellm(monkeypatch)
     from src.agent import orchestrator as orchestrator_module
     from src.agent.orchestrator import AgentOrchestrator
 
@@ -365,8 +355,7 @@ def test_orchestrator_prepare_decision_context_propagates_summary_errors(monkeyp
         raise AssertionError("summary errors must not be swallowed")
 
 
-def test_orchestrator_records_specialist_failure_using_single_criticality_source(monkeypatch):
-    _mock_optional_litellm(monkeypatch)
+def test_orchestrator_records_specialist_failure_using_single_criticality_source():
     from src.agent.orchestrator import AgentOrchestrator
 
     ctx = AgentContext(query="test", stock_code="600519")
@@ -392,8 +381,7 @@ def test_orchestrator_records_specialist_failure_using_single_criticality_source
     assert summary["degraded_result"]["non_critical_stage_present"] is True
 
 
-def test_orchestrator_rejects_non_failed_degraded_stage_markers(monkeypatch):
-    _mock_optional_litellm(monkeypatch)
+def test_orchestrator_rejects_non_failed_degraded_stage_markers():
     from src.agent.orchestrator import AgentOrchestrator
 
     orchestrator = AgentOrchestrator(

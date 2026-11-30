@@ -9,9 +9,6 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.agent.agents.base_agent import BaseAgent
 from src.agent.llm_adapter import LLMResponse
