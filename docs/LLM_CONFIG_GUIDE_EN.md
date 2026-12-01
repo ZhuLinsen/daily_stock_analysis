@@ -77,6 +77,12 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   # For Azure AI Foundry models, use azure_ai/<model>
   ```
 
+  **Automatic Entra tokens (optional):** Run `python -m pip install azure-identity` in DSA's Python environment, set `AZURE_USE_DEFAULT_CREDENTIAL=true`, and omit the API key and manual token. `azure/` uses `AZURE_API_BASE` (or `AZURE_OPENAI_ENDPOINT`); `azure_ai/` uses `AZURE_AI_API_BASE` first (then `AZURE_API_BASE`). Requests must match that exact origin on an official Azure HTTPS endpoint on port 443; redirects are not followed. For channels, use the `openai` protocol, explicitly prefix models with `azure/` or `azure_ai/`, and use a matching Base URL. Existing API keys, manual tokens, and supplied auth headers take precedence.
+
+  Use `az login` locally or an authorized managed identity on Azure. The identity needs model inference permission on the target resource. Classic and Foundry `/models` use `https://cognitiveservices.azure.com/.default`; `/openai/v1` (including Responses) uses `https://ai.azure.com/.default`. `--doctor` checks configuration offline; the channel test can verify token acquisition and inference. Stock Docker images, packaged desktop builds, and GitHub Actions workflows do not install `azure-identity` or configure Azure sign-in. Install the dependency and configure identity in a runtime you manage.
+
+  **Fetch Models** uses automatic tokens for eligible keyless channels. First enter an Azure-prefixed model and use a Base URL that supports `/models`, such as `/openai/v1` for Azure OpenAI. If token acquisition fails, the router records a failure for that deployment. Both non-streaming and streaming calls can switch to another deployment of the same model alias if retry attempts and time remain. To return to manual authentication, set `AZURE_USE_DEFAULT_CREDENTIAL=false` and use your existing Azure API key or `AZURE_AD_TOKEN`.
+
 - **Cohere** (zero extra deps via Cohere's OpenAI-compatible endpoint):
 
   ```env

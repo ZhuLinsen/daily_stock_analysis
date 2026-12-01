@@ -46,6 +46,7 @@ from src.llm.native_types import (
     NativeAuthenticationError,
     NativeBadRequestError,
     NativeCompletionResponse,
+    NativeConfigError,
     NativeConnectionError,
     NativeContentFilterError,
     NativeContextWindowExceededError,
@@ -298,6 +299,31 @@ def _is_fail_fast_error(exc: Exception) -> bool:
             NativeContentFilterError,
         ),
     )
+
+
+def _record_azure_preparation_failure(
+    entry: DeploymentSpec,
+    exc: NativeAPIError,
+    pool: Optional[DeploymentPool],
+    bad_auth_ids: set[str],
+    deadline: Optional[float],
+    clock: Callable[[], float],
+) -> bool:
+    """Record a deployment-local credential failure and return whether routing may continue."""
+    if pool is None or entry.auth_mode != "azure_default_credential":
+        return False
+    if isinstance(exc, NativeAuthenticationError) or (
+        isinstance(exc, NativeConfigError) and exc.error_code == "azure_auth_dependency_missing"
+    ):
+        bad_auth_ids.add(entry.deployment_id)
+        status_code = exc.status_code
+    elif isinstance(exc, NativeTimeoutError):
+        status_code = exc.status_code or 408
+    else:
+        return False
+    pool.mark_failure(entry.deployment_id, status_code=status_code)
+    logger.warning("[NativeLLM] Azure authentication failed for deployment %s: %s", entry.deployment_id, exc.error_code)
+    return deadline is None or clock() < deadline
 
 
 def _is_json_content_type(content_type: Optional[str]) -> bool:
@@ -672,9 +698,17 @@ def execute_pooled_completion(
             if remaining is not None:
                 attempt_kwargs["_dsa_auth_timeout"] = remaining
 
-            url, headers, payload, prepared_timeout = prepare_request_fn(
-                entry, messages, False, attempt_kwargs
-            )
+            try:
+                url, headers, payload, prepared_timeout = prepare_request_fn(
+                    entry, messages, False, attempt_kwargs
+                )
+            except NativeAPIError as exc:
+                if not _record_azure_preparation_failure(
+                    entry, exc, pool if using_pool else None, bad_auth_ids, deadline, clock
+                ):
+                    raise
+                last_error = exc
+                continue
             secrets = _entry_secrets(entry, attempt_kwargs, url=url, headers=headers)
             if cancel_check is not None:
                 cancel_check()
@@ -1182,7 +1216,14 @@ def _open_stream_attempt(
     stream_kwargs = dict(kwargs)
     if remaining is not None:
         stream_kwargs["_dsa_auth_timeout"] = remaining
-    url, headers, payload, prepared_timeout = prepare_request_fn(entry, messages, True, stream_kwargs)
+    try:
+        url, headers, payload, prepared_timeout = prepare_request_fn(entry, messages, True, stream_kwargs)
+    except NativeAPIError as exc:
+        if not _record_azure_preparation_failure(
+            entry, exc, pool if using_pool else None, bad_auth_ids, deadline, clock
+        ):
+            raise
+        return None, exc
     secrets = _entry_secrets(entry, stream_kwargs, url=url, headers=headers)
     if cancel_check is not None:
         cancel_check()

@@ -1374,7 +1374,7 @@ def prepare_openai_request(
                 vertex_credentials=entry.vertex_credentials,
                 timeout=auth_timeout,
             )
-    elif entry.auth_mode == "api_key":
+    elif entry.auth_mode in {"api_key", "azure_default_credential"}:
         if entry.provider in {"azure", "azure_ai"} and has_header_case_insensitive(headers, "authorization"):
             # P1-B: If a per-call Authorization header overrides an Azure api-key deployment,
             # remove any stale api-key header so Azure never receives dual conflicting auth headers.
@@ -1386,6 +1386,10 @@ def prepare_openai_request(
             and not has_header_case_insensitive(headers, "authorization")
         ):
             headers["api-key"] = str(api_key)
+        elif entry.auth_mode == "azure_default_credential" and not has_header_case_insensitive(headers, "api-key"):
+            from src.llm.azure_auth import apply_azure_default_credential
+
+            apply_azure_default_credential(headers, url=url, provider=entry.provider, timeout=auth_timeout)
     elif entry.auth_mode == "bearer" and entry.provider in {"azure", "azure_ai"}:
         # P0-3: Explicit Azure Entra Bearer token takes precedence and emits strictly ONE auth header.
         if api_key and not has_header_case_insensitive(headers, "authorization"):

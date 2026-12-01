@@ -897,7 +897,7 @@ class GenerationBackendStatusService:
             if find_incompatible_llm_channel_models(raw_models, protocol, api_surface, base_url):
                 continue
             models = [normalize_llm_channel_model(model, protocol, base_url) for model in raw_models]
-            if not api_keys and channel_allows_empty_api_key(protocol, base_url):
+            if not api_keys and channel_allows_empty_api_key(protocol, base_url, models=models, env=effective_map):
                 api_keys = [""]
             if not api_keys or not models:
                 continue
