@@ -30,7 +30,13 @@ def parse_sniper_value(value: Any) -> Optional[float]:
     except ValueError:
         pass
 
-    colon_pos = max(text.rfind("："), text.rfind(":"))
+    paren_pos = len(text)
+    for paren_char in ("(", "（"):
+        pos = text.find(paren_char)
+        if pos != -1:
+            paren_pos = min(paren_pos, pos)
+
+    colon_pos = max(text.rfind("：", 0, paren_pos), text.rfind(":", 0, paren_pos))
     yuan_pos = text.find("元", colon_pos + 1 if colon_pos != -1 else 0)
     if yuan_pos != -1:
         segment_start = colon_pos + 1 if colon_pos != -1 else 0
@@ -48,11 +54,6 @@ def parse_sniper_value(value: Any) -> Optional[float]:
             except ValueError:
                 pass
 
-    paren_pos = len(text)
-    for paren_char in ("(", "（"):
-        pos = text.find(paren_char)
-        if pos != -1:
-            paren_pos = min(paren_pos, pos)
     search_text = text[:paren_pos].strip() or text
 
     valid_numbers = []

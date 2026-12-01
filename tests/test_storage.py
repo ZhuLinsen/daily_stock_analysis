@@ -841,6 +841,7 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(DatabaseManager._parse_sniper_value("97.62-98.50（MA10附近）"), 98.5)
         self.assertEqual(DatabaseManager._parse_sniper_value("93.40下方（MA20支撑）"), 93.4)
         self.assertEqual(DatabaseManager._parse_sniper_value("108.00-110.00（前期高点阻力）"), 110.0)
+        self.assertEqual(DatabaseManager._parse_sniper_value("18.50元（MA10支撑：18.30元）"), 18.5)
 
         # 6. 无效输入
         self.assertIsNone(DatabaseManager._parse_sniper_value(None))
