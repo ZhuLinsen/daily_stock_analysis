@@ -374,6 +374,22 @@ def _recovery_cache_key(
     )
 
 
+def _merge_omit_params(
+    existing: Any,
+    to_add: Any = (),
+    to_remove: Any = (),
+) -> Tuple[str, ...]:
+    merged = set()
+    if isinstance(existing, (tuple, list, set, frozenset)):
+        merged.update(str(item) for item in existing if item)
+    for item in to_add or ():
+        if item:
+            merged.add(str(item))
+    for item in to_remove or ():
+        merged.discard(str(item))
+    return tuple(sorted(merged))
+
+
 def apply_litellm_param_recovery(
     call_kwargs: Dict[str, Any],
     recovery: GenerationParamRecovery,
@@ -387,6 +403,16 @@ def apply_litellm_param_recovery(
         updated.pop(param, None)
     for param, value in recovery.set_params.items():
         updated[param] = value
+    if recovery.omit_params or "_dsa_omit_params" in updated:
+        omit_params = _merge_omit_params(
+            updated.get("_dsa_omit_params"),
+            to_add=recovery.omit_params,
+            to_remove=recovery.set_params.keys(),
+        )
+        if omit_params:
+            updated["_dsa_omit_params"] = omit_params
+        else:
+            updated.pop("_dsa_omit_params", None)
     # P1-10 / P1-8: Ensure recovery mutates adapter-injected OpenAI wire params too
     # (including when max_tokens/max_completion_tokens came from deployment YAML defaults).
     if recovery.reason == "max_completion_tokens_use_max_tokens":
@@ -449,6 +475,8 @@ def apply_litellm_generation_params(
     """Return kwargs with model-compatible generation parameters applied."""
     updated = dict(call_kwargs)
     effective_overrides = request_overrides if request_overrides is not None else updated
+    requested_temperature = default_temperature if temperature is None else float(temperature)
+    matching_entries = _resolve_litellm_model_list_entries(model, model_list)
     directive = resolve_litellm_temperature_directive(
         model,
         model_list=model_list,
@@ -459,7 +487,12 @@ def apply_litellm_generation_params(
     elif directive.temperature is not None:
         updated["temperature"] = directive.temperature
     else:
-        updated["temperature"] = default_temperature if temperature is None else float(temperature)
+        updated["temperature"] = requested_temperature
+    # Preserve the caller's requested temperature when a router alias fans out
+    # across multiple deployments so failover to a non-omitting deployment can
+    # apply that deployment's own temperature policy without losing the value.
+    if len(matching_entries) > 1:
+        updated["_dsa_requested_temperature"] = requested_temperature
     cached_recovery = get_cached_litellm_generation_param_recovery(
         model,
         model_list=model_list,

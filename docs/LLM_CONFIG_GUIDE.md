@@ -180,7 +180,7 @@ AGENT_BACKEND=auto                          # 问股 Agent 仅支持 auto | lite
 
 ## 6. 参数适配、上下文压缩与遥测
 
-- **严格 `temperature` 自动适配**：`LLM_TEMPERATURE`（默认 `0.7`）不会在 `.env` 中被改写；运行时自动为 `kimi-k2.6` 适配 `1.0`/`0.6`、为 `GPT-5`/`o` 系列省略 `temperature`，遇上游明确的参数不支持报错会在当前请求内自动修复重试一次。
+- **严格 `temperature` 自动适配**：`LLM_TEMPERATURE`（默认 `0.7`）不会在 `.env` 中被改写；运行时自动为 `kimi-k2.6` 适配 `1.0`/`0.6`、为 `GPT-5`/`GPT-6`/`o` 系列及 `Claude 5+` 省略 `temperature`（含 YAML 部署级默认 `temperature`，混合供应商共享别名回退到普通模型时仍保留调用温度），遇上游明确的参数不支持/弃用报错（如 `temperature`、`top_k`）会在当前请求内自动修复重试一次。
 - **Usage HMAC 与 Prompt Cache**（可选）：`LLM_USAGE_HMAC_SECRET`（留空自动生成本地 `.llm_usage_hmac_secret`）、`LLM_PROMPT_CACHE_TELEMETRY_ENABLED=true`、`LLM_PROMPT_CACHE_HINTS_ENABLED=false`、`LLM_PROMPT_CACHE_DIAGNOSTICS_LEVEL=off`。
 
 ### 问股可见对话上下文压缩

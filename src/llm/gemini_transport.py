@@ -128,6 +128,8 @@ _FILTERED_KWARGS = frozenset(
         "_dsa_force_max_tokens",
         "_dsa_disable_stream_options",
         "_dsa_disable_response_format",
+        "_dsa_omit_params",
+        "_dsa_requested_temperature",
     }
 )
 
@@ -151,6 +153,10 @@ def _merge_request_defaults(
             merged[k] = v
     if kwargs.get("_dsa_disable_response_format"):
         merged.pop("response_format", None)
+    omit_params = kwargs.get("_dsa_omit_params")
+    if isinstance(omit_params, (tuple, list, set, frozenset)):
+        for param in omit_params:
+            merged.pop(str(param), None)
     return merged
 
 
