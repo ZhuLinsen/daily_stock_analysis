@@ -9,7 +9,7 @@ Markets: US only
 
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import pandas as pd
@@ -45,8 +45,17 @@ class FinnhubFetcher(BaseFetcher):
             raise DataFetchError(f"[Finnhub] {stock_code} is not a US stock")
 
         symbol = stock_code.strip().upper()
-        start_ts = int(datetime.strptime(start_date, '%Y-%m-%d').timestamp())
-        end_ts = int(datetime.strptime(end_date, '%Y-%m-%d').timestamp())
+        # Finnhub daily candles are stamped at 00:00 UTC, so build the bounds in
+        # UTC and make the end bound cover the whole end day.
+        start_ts = int(
+            datetime.strptime(start_date, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()
+        )
+        end_ts = int(
+            (
+                datetime.strptime(end_date, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+                + timedelta(days=1)
+            ).timestamp()
+        ) - 1
 
         url = f"{_FINNHUB_BASE_URL}/stock/candle"
         params = {
