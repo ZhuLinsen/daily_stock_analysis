@@ -113,7 +113,27 @@ If you explicitly set `--user` / Compose `user:`, or use read-only mounts, rootl
 
 ## Option 2: Direct Deployment
 
-### 1. Install Python Environment
+### Local Web Workspace (macOS / Linux)
+
+Install Git, Python 3.11 or 3.12, and Node.js 24 (with npm). Python 3.11 is recommended on Linux. The scripts also accept Node.js 20.19+, 22.12+, and 26, with npm 10 or newer.
+
+```bash
+git clone https://github.com/ZhuLinsen/daily_stock_analysis.git
+cd daily_stock_analysis
+./scripts/setup
+./scripts/start
+```
+
+- `setup` installs the Python and Web dependencies inside the repository and builds `static/`. It creates `.env` from the example when neither an existing `.env` nor an `ENV_FILE` override is present. Run `./scripts/setup` again after updating the checkout.
+- `start` binds to `127.0.0.1` and uses port `8000` by default or the configured `WEBUI_PORT`. If the port is busy, run `./scripts/start --port 8001`. Use `--no-open` on a headless machine and open the printed URL manually. Press `Ctrl+C` to stop.
+- You can open the workspace before setting up a model key. Before running an analysis, add and test a channel under **Settings → AI Models**. Use `./.venv/bin/python main.py --doctor` for local diagnostics.
+- `setup` shows installation progress and prints the failing step’s original output. `start` shows the workspace URL and log directory. The terminal displays warnings, errors, and failed HTTP requests. Full access logs are written to `stock_analysis_*.log` under `LOG_DIR` (default `logs/`).
+
+Windows users can install the [desktop app](beginner-client-setup_EN.md). For remote access and long-running deployments, use the manual steps below or [Docker Compose](#option-1-docker-compose-deployment-recommended).
+
+### Manual Deployment and CLI
+
+#### 1. Install Python Environment
 
 ```bash
 # Install Python 3.10+
@@ -125,7 +145,7 @@ python3.10 -m venv /opt/stock-analyzer/venv
 source /opt/stock-analyzer/venv/bin/activate
 ```
 
-### 2. Install Dependencies
+#### 2. Install Dependencies
 
 ```bash
 cd /opt/stock-analyzer
@@ -134,14 +154,14 @@ pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 > **Zero Extra LLM SDK Dependencies**: OpenAI, Anthropic, Gemini, DeepSeek, Azure OpenAI/Foundry, Cohere, Vertex AI Express, Ollama, and arbitrary third-party relays run natively on `httpx` using only `requirements.txt`. Install `pip install google-auth` only if you use Google Vertex AI with GCP ADC / Service Account credentials; for AWS Bedrock / SageMaker, connect through an OpenAI-compatible endpoint or relay (`LLM_CHANNELS=custom`).
 
-### 3. Configure Environment Variables
+#### 3. Configure Environment Variables
 
 ```bash
 cp .env.example .env
 vim .env  # Fill in configuration
 ```
 
-### 4. Run
+#### 4. Run
 
 ```bash
 # Single run

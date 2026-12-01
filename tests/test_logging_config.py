@@ -51,6 +51,25 @@ def test_log_format_includes_logger_name(tmp_path, monkeypatch):
     assert "logger context smoke" in debug_log_text
 
 
+def test_local_web_console_keeps_failed_requests_and_file_diagnostics(tmp_path, capsys):
+    setup_logging(log_prefix="stock_analysis", log_dir=str(tmp_path), compact_console=True)
+    logging.getLogger("src.sample").info("routine status")
+    logging.getLogger("src.sample").warning("keep this warning")
+    access = logging.getLogger("uvicorn.access")
+    for status in (200, 304, 404, 500):
+        access.info('%s - "%s %s HTTP/%s" %d', "test", "GET", f"/status-{status}", "1.1", status)
+
+    console = capsys.readouterr().out
+    assert "routine status" not in console
+    assert "keep this warning" in console
+    assert "/status-200" not in console and "/status-304" not in console
+    assert "/status-404" in console and "/status-500" in console
+    for logfile in (next(tmp_path.glob("stock_analysis_[0-9]*.log")), next(tmp_path.glob("*debug*.log"))):
+        content = logfile.read_text(encoding="utf-8")
+        assert "routine status" in content
+        assert all(f"/status-{status}" in content for status in (200, 304, 404, 500))
+
+
 @pytest.mark.parametrize("env_value", [None, "", "  "])
 def test_litellm_debug_is_quiet_by_default_and_empty_env(tmp_path, monkeypatch, env_value):
     if env_value is None:

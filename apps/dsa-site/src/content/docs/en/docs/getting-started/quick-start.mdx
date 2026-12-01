@@ -1,6 +1,6 @@
 ---
 title: "Quick Start: Choose Your Runtime"
-description: "Compare Desktop App, GitHub Actions, Docker Compose, and Local Python CLI to generate your first report in 5 minutes."
+description: "Run the workspace from source, or choose the desktop app, GitHub Actions, or Docker."
 ---
 
 import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
@@ -14,7 +14,7 @@ DSA provides four primary ways to run. Pick the one that matches your workflow a
 | **Desktop App** | Non-technical users & local workstation | Installer only (Windows / macOS) | Built-in |
 | **GitHub Actions** | Serverless scheduled daily delivery | Zero server cost | Notifications & logs |
 | **Docker Compose** | NAS / VPS 24×7 hosting | Single container command | Built-in (`:8000`) |
-| **Local Python CLI** | Developers debugging models, sources & backtests | Python 3.10+ | `--serve` flag |
+| **Local source checkout** | Running a GitHub checkout or developing locally | macOS / Linux, Python 3.11 / 3.12, Node.js 24 recommended | `./scripts/start` |
 
 <Tabs>
   <TabItem label="GitHub Actions">
@@ -37,18 +37,15 @@ DSA provides four primary ways to run. Pick the one that matches your workflow a
     Configure at least one AI key before triggering analysis — see [Minimal Environment Configuration](/en/docs/getting-started/env-config/) and the [LLM Configuration Guide](/en/docs/configuration/llm-guide/).
   </TabItem>
 
-  <TabItem label="Local Python">
+  <TabItem label="Local source (macOS / Linux)">
+    Install Git, Python 3.11 or 3.12, and Node.js 24 (with npm). Python 3.11 is recommended on Linux.
+
     ```bash
     git clone https://github.com/ZhuLinsen/daily_stock_analysis.git
     cd daily_stock_analysis
-    python -m venv .venv && source .venv/bin/activate
-    pip install -r requirements.txt
-    cp .env.example .env
-    # Edit .env: set STOCK_LIST and at least one AI API key (e.g. GEMINI_API_KEY or DEEPSEEK_API_KEY)
-
-    python main.py --doctor
-    python main.py --stocks AAPL,NVDA,600519 --serve
+    ./scripts/setup
+    ./scripts/start
     ```
-    Make sure an AI API key is configured in `.env` before running analysis — see [Minimal Environment Configuration](/en/docs/getting-started/env-config/) and the [LLM Configuration Guide](/en/docs/configuration/llm-guide/).
+    The browser opens when the service is ready. The default URL is `http://127.0.0.1:8000`. Before your first analysis, add a channel and test the connection under **Settings → AI Models**. See the [LLM Configuration Guide](/en/docs/configuration/llm-guide/).
   </TabItem>
 </Tabs>

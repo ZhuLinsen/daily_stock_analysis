@@ -22,6 +22,8 @@ docs/assets/**/*.psd binary
 # Shell 脚本（entrypoint.sh、任何 .sh）
 *.sh text eol=lf
 *.bash text eol=lf
+/scripts/setup text eol=lf
+/scripts/start text eol=lf
 
 # Dockerfile（包括多阶段或变体）
 Dockerfile text eol=lf

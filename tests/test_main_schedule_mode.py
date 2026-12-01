@@ -7,7 +7,9 @@ import os
 import socket
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import date, datetime, timezone
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -16,7 +18,7 @@ from unittest.mock import MagicMock, patch
 _ENV_BEFORE_MAIN_IMPORT = dict(os.environ)
 import main
 from src.brokers.futu.portfolio import FutuPortfolioError
-from src.config import Config
+from src.config import Config, ConfigIssue
 from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 
 _MAIN_IMPORT_ENV_ADDITIONS = frozenset(set(os.environ) - set(_ENV_BEFORE_MAIN_IMPORT))
@@ -371,6 +373,53 @@ class MainScheduleModeTestCase(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(observed_bind, [("127.0.0.1", 18000)])
+
+    def test_serve_only_opens_browser_after_server_start(self) -> None:
+        args = self._make_args(serve_only=True, open_browser=True)
+        config = self._make_config(webui_port=18000)
+        observed = []
+
+        with patch("main.parse_arguments", return_value=args), \
+             patch("main.get_config", return_value=config), \
+             patch("main.prepare_webui_frontend_assets", return_value=True), \
+             patch("main.start_api_server", side_effect=lambda **_: observed.append("started")), \
+             patch("main.start_bot_stream_clients"), \
+             patch("main._open_webui_browser", side_effect=lambda host, port: observed.append((host, port))), \
+             patch("main.time.sleep", side_effect=KeyboardInterrupt):
+            exit_code = main.main()
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(observed, ["started", ("127.0.0.1", 18000)])
+
+    def test_local_web_console_reports_ready_and_only_actionable_config(self) -> None:
+        args = self._make_args(serve_only=True, local_web_console=True)
+        config = self._make_config(webui_port=18000)
+        config.validate_structured = lambda: [
+            ConfigIssue("error", "Missing model details", "LITELLM_CONFIG", "missing_llm_configuration"),
+            ConfigIssue("info", "Optional data source unavailable", "TUSHARE_TOKEN"),
+            ConfigIssue("warning", "Missing notification channel", "WECHAT_WEBHOOK_URL", "no_notification_channel"),
+            ConfigIssue("error", "Invalid explicit model route", "LITELLM_MODEL"),
+        ]
+        console = StringIO()
+        with redirect_stdout(console), \
+             patch("main.parse_arguments", return_value=args), \
+             patch("main.get_config", return_value=config), \
+             patch("main.prepare_webui_frontend_assets", return_value=True), \
+             patch("main.start_api_server") as start_api_server, \
+             patch("main.start_bot_stream_clients"), \
+             patch("main.time.sleep", side_effect=KeyboardInterrupt):
+            self.assertEqual(main.main(), 0)
+
+        start_api_server.assert_called_once_with(host="127.0.0.1", port=18000, config=config, keep_access_logs=True)
+        output = console.getvalue()
+        self.assertIn("http://127.0.0.1:18000", output)
+        self.assertIn("Ctrl+C", output)
+        self.assertEqual(output.count("设置 → AI 模型"), 1)
+        self.assertIn("Invalid explicit model route", output)
+        logs = next(Path(self.temp_dir.name).glob("stock_analysis_[0-9]*.log")).read_text(encoding="utf-8")
+        for detail in ("Missing model details", "Optional data source unavailable", "Missing notification channel"):
+            self.assertNotIn(detail, output)
+            self.assertIn(detail, logs)
 
     def test_serve_only_keeps_explicit_cli_bind_over_config(self) -> None:
         args = self._make_args(serve_only=True, host="0.0.0.0", port=8000)
@@ -1303,7 +1352,7 @@ class MainScheduleModeTestCase(unittest.TestCase):
         run_full_analysis.assert_not_called()
 
     def test_serve_mode_exits_when_api_server_start_fails(self) -> None:
-        args = self._make_args(serve_only=True, host="127.0.0.1", port=8000)
+        args = self._make_args(serve_only=True, open_browser=True, host="127.0.0.1", port=8000)
         config = self._make_config(webui_enabled=False)
 
         with patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}, clear=False), \
@@ -1312,11 +1361,13 @@ class MainScheduleModeTestCase(unittest.TestCase):
              patch("main.prepare_webui_frontend_assets", return_value=True), \
              patch("main.start_api_server", side_effect=RuntimeError("port busy")), \
              patch("main.start_bot_stream_clients") as start_bots, \
+             patch("main._open_webui_browser") as open_browser, \
              patch("main.logger.error") as error_log:
             exit_code = main.main()
 
         self.assertEqual(exit_code, 1)
         start_bots.assert_not_called()
+        open_browser.assert_not_called()
         error_log.assert_called_once()
 
     def test_webui_only_maps_to_serve_only_and_exits_when_api_server_start_fails(self) -> None:

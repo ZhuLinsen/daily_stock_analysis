@@ -31,6 +31,29 @@ English | [简体中文](../README.md) | [繁體中文](README_CHT.md)
 
 </div>
 
+## 🚀 Quick Start
+
+### Run the local workspace from source (macOS / Linux)
+
+Install Git, Python 3.11 or 3.12, and Node.js 24 (with npm). Python 3.11 is recommended on Linux.
+
+```bash
+git clone https://github.com/ZhuLinsen/daily_stock_analysis.git
+cd daily_stock_analysis
+./scripts/setup
+./scripts/start
+```
+
+`setup` creates `.venv`, installs the project dependencies, builds the Web UI, and initializes `.env` on first setup. `start` opens your browser once the service is ready. The default address is `http://127.0.0.1:8000`. Keep the terminal open and press `Ctrl+C` to stop.
+
+**Generate your first report.** Open **Settings → AI Models**, add a channel, test the connection, and save it. Then select a stock on the home page and run an analysis. You can open the workspace before configuring a model key. See the [AI model setup guide](LLM_CONFIG_GUIDE_EN.md).
+
+### Other ways to run DSA
+
+- **Windows / macOS desktop app.** Download an installer from [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases) and follow the [desktop setup guide](beginner-client-setup_EN.md).
+- **Scheduled reports.** Follow the [GitHub Actions deployment guide](DEPLOY_EN.md#option-4-github-actions-deployment-serverless) to configure stocks, a model, and a notification channel.
+- **Servers and NAS.** See [Docker deployment](DEPLOY_EN.md). For local ports, upgrades, and CLI use, see [direct deployment](DEPLOY_EN.md#option-2-direct-deployment).
+
 > [!TIP]
 > 🔎 **Need stock ideas?** Open-source [AlphaSift](https://github.com/ZhuLinsen/alphasift): daily picks + strategy tracking → [**Today's picks (no install)**](https://alphasift.zhulinsen.tech/?lang=en&utm_source=dsa_readme)
 
@@ -74,126 +97,7 @@ English | [简体中文](../README.md) | [繁體中文](README_CHT.md)
 
 > The project includes free market-data sources such as AkShare, Baostock, and YFinance and can run without extra data-source credentials. These free sources can be rate-limited, change upstream contracts, or fluctuate by network condition, so stability is not guaranteed. For scheduled runs, batch analysis, or steadier quotes, configure token-based sources such as Tushare or Longbridge; market coverage, Actions mappings, and fallback rules are documented in [Data Source Configuration](./full-guide_EN.md#data-source-configuration).
 
-## 🚀 Quick Start
-
-### Option 1: GitHub Actions (Recommended)
-
-> Deploy in about 5 minutes, with no server and no infrastructure cost.
-
-#### 1. Fork this repository
-
-Click `Fork` in the upper-right corner. A star is very welcome if this project helps you.
-
-#### 2. Configure Secrets
-
-Open your forked repository, then go to `Settings` -> `Secrets and variables` -> `Actions` -> `New repository secret`.
-
-**AI model configuration (configure at least one)**
-
-Start with one provider and one API key. For multi-model routing, image recognition, local models, or advanced routing, see the [LLM Config Guide](./LLM_CONFIG_GUIDE_EN.md).
-
-| Secret Name | Description | Required |
-|-------------|-------------|:--------:|
-| `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) API key for leading global models at lower cost | **Recommended** |
-| `LLM_X6AI_API_KEY` | [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) API key for affordable access to 100+ models, including Claude and GPT | **Recommended** |
-| `GEMINI_API_KEY` | Google Gemini API key | Optional |
-| `ANTHROPIC_API_KEY` | Anthropic Claude API key | Optional |
-| `OPENAI_API_KEY` | OpenAI-compatible API key, including DeepSeek and Qwen-compatible services | Optional |
-| `OPENAI_BASE_URL` / `OPENAI_MODEL` | Fill these when using an OpenAI-compatible provider | Optional |
-
-> Ollama is better suited for local or Docker deployment. GitHub Actions is usually smoother with a cloud API.
-
-**Notification channels (configure at least one)**
-
-| Secret Name | Description |
-|-------------|-------------|
-| `WECHAT_WEBHOOK_URL` | WeChat Work bot |
-| `FEISHU_WEBHOOK_URL` | Feishu bot |
-| `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` | Telegram |
-| `DISCORD_WEBHOOK_URL` | Discord webhook |
-| `SLACK_BOT_TOKEN` + `SLACK_CHANNEL_ID` | Slack bot |
-| `EMAIL_SENDER` + `EMAIL_PASSWORD` | Email push |
-
-More channels, signatures, email groups, and Markdown-to-image settings are in [Notification Configuration](./full-guide_EN.md#notification-channel-configuration).
-
-**Watchlist (required)**
-
-| Secret Name | Description | Required |
-|-------------|-------------|:--------:|
-| `STOCK_LIST` | Watchlist codes, such as `600519,hk00700,AAPL,7203.T,005930.KS,2330.TW`; registered-index explicit codes (e.g. `sh000016`, `930606.CSI`) are supported via the one-shot `--stocks` argument or the GitHub Actions entry — see [Index watchlist configuration](./full-guide_EN.md#index-watchlist-configuration) | ✅ |
-
-**News sources (recommended)**
-
-News search strongly improves sentiment, announcements, events, and catalyst quality. Configure at least one search provider if possible.
-
-| Secret Name | Description | Required |
-|-------------|-------------|:--------:|
-| `SERPAPI_API_KEYS` | [SerpAPI](https://serpapi.com/github-daily-stock-analysis), search-engine results for realtime financial news | **Recommended** |
-| `TAVILY_API_KEYS` | Tavily, general news search API | Optional |
-| `BOCHA_API_KEYS` | Bocha, Chinese search with AI summaries | Optional |
-| `BRAVE_API_KEYS` | Brave Search, privacy-first search and US-stock news enrichment | Optional |
-| `MINIMAX_API_KEYS` | MiniMax, structured search results | Optional |
-| `SEARXNG_BASE_URLS` | Self-hosted SearXNG instances for quota-free fallback | Optional |
-
-More search providers, social sentiment, and fallback behavior are in [Search Configuration](./full-guide_EN.md#search-service-configuration).
-
-**Market data sources (optional)**
-
-> Free sources like AkShare, Baostock, and YFinance are used by default. "Not configured" messages in the logs are informational and do not affect execution.
-> For more stable data, configure the following secrets per market:
-
-| Secret Name | Market | Description |
-|-------------|:------:|-------------|
-| `TICKPLUS_API_KEY` | A-shares / ETFs | [TickPlus (Recommended)](http://www.tickplus.org/register?reg=5433cf922395): daily bars, realtime indicators and names |
-| `TUSHARE_TOKEN` | A-shares | Improves historical data stability |
-| `LONGBRIDGE_OAUTH_CLIENT_ID` + `LONGBRIDGE_OAUTH_TOKEN_CACHE_B64` | HK/US stocks | Fills in volume ratio, turnover rate, P/E, and other fields |
-
-> See [Data Source Configuration](./full-guide_EN.md#data-source-configuration).
-
-#### 3. Enable Actions
-
-Open the `Actions` tab and click `I understand my workflows, go ahead and enable them`.
-
-#### 4. Manual Test
-
-`Actions` -> `每日股票分析` (`.github/workflows/00-daily-analysis.yml`) -> `Run workflow` -> `Run workflow`.
-
-#### Done
-
-By default, the workflow runs every weekday at 18:00 Beijing time and skips non-trading days. Forced runs, trading-day checks, and resume rules are covered in the [Full Guide](./full-guide_EN.md#scheduled-task-configuration).
-
-### Option 2: Local / Docker Deployment
-
-For a Windows source install, use a short project path such as `C:\dsa`. See [installation troubleshooting](./FAQ_EN.md#windows-dependency-installation-fails-on-long-paths) if pip reports a path-length error.
-
-```bash
-# Clone the project
-git clone https://github.com/ZhuLinsen/daily_stock_analysis.git && cd daily_stock_analysis
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Configure environment variables
-cp .env.example .env && vim .env
-
-# Run analysis
-python main.py
-```
-
-Common commands:
-
-```bash
-python main.py --debug --no-notify   # verbose debug logs (runs full analysis and market review; suppresses notifications only)
-python main.py --dry-run --no-market-review --no-notify   # stock-pipeline dry-run without market review or push
-python main.py --stocks 600519,hk00700,AAPL,2330.TW --no-market-review  # specific tickers only (skip default market review)
-python main.py --market-review
-python main.py --schedule
-python main.py --serve-only
-```
-
-> Docker deployment, scheduling, and cloud-server WebUI access are documented in the [Full Guide](./full-guide_EN.md).
-
-### Install as an agent plugin
+## Install as an agent plugin
 
 This repo ships an agent-agnostic marketplace at [`.agents/plugins/marketplace.json`](../.agents/plugins/marketplace.json). The plugin lives in [`plugin/`](../plugin/). The `stock_analyzer` skill **drives an already deployed and configured DSA checkout** (or a running DSA service); it does not ship the `src/` runtime. Marketplace installs typically cache only `plugin/`. The skill body is at `plugin/skills/stock_analyzer/SKILL.md`; repo-root `SKILL.md` is a plain-file copy for OpenClaw/docs and `core.symlinks=false` checkouts. Repo-maintenance skills (`analyze-issue`, etc.) are not shipped in the plugin.
 
