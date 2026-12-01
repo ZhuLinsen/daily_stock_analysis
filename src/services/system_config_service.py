@@ -44,6 +44,7 @@ from src.config import (
     parse_env_bool,
     parse_env_int,
     resolve_news_window_days,
+    resolve_llm_channel_azure_auth_provider,
     resolve_llm_channel_base_url,
     resolve_llm_channel_models,
     resolve_llm_channel_api_keys,
@@ -87,7 +88,13 @@ from src.llm.backend_registry import (
 )
 from src.llm.generation_params import apply_litellm_generation_params
 from src.llm.local_cli_backend import resolve_local_cli_preset
-from src.llm.native_types import is_benign_header_value, is_waf_or_html_block
+from src.llm.native_types import (
+    NativeAPIError,
+    NativeTimeoutError,
+    has_header_case_insensitive,
+    is_benign_header_value,
+    is_waf_or_html_block,
+)
 from src.llm.response_content import strip_leading_think_wrapper
 from src.llm.transport import dispatch_completion, reset_transport_cache
 from src.notification_contracts import (
@@ -1455,8 +1462,30 @@ class SystemConfigService:
                 redaction_values=redaction_values,
             )
 
+        azure_provider = (
+            resolve_llm_channel_azure_auth_provider(resolved_protocol, base_url, models=existing_models)
+            if not selected_api_key else None
+        )
+        azure_token = ""
         try:
             started_at = time.perf_counter()
+            request_timeout = max(5.0, float(timeout_seconds))
+            request_options: Dict[str, Any] = {}
+            if azure_provider and not any(
+                has_header_case_insensitive(request_headers, name) for name in ("authorization", "api-key")
+            ):
+                from src.llm.azure_auth import apply_azure_default_credential
+
+                apply_azure_default_credential(
+                    request_headers, url=models_url, provider=azure_provider, timeout=request_timeout,
+                )
+                azure_token = request_headers["Authorization"].removeprefix("Bearer ")
+                redaction_values.update(self._build_redaction_values(azure_token))
+                request_timeout -= time.perf_counter() - started_at
+                if request_timeout <= 0:
+                    raise NativeTimeoutError("Azure model discovery timed out", provider=azure_provider)
+                # Keep requests from replacing the Entra header with netrc credentials.
+                request_options["auth"] = lambda request: request
             if is_reserved_hermes_name(channel_name):
                 session = requests.Session()
                 session.trust_env = False
@@ -1464,7 +1493,7 @@ class SystemConfigService:
                     response = session.get(
                         models_url,
                         headers=request_headers,
-                        timeout=max(5.0, float(timeout_seconds)),
+                        timeout=request_timeout,
                         allow_redirects=False,
                     )
                 finally:
@@ -1473,11 +1502,12 @@ class SystemConfigService:
                 response = requests.get(
                     models_url,
                     headers=request_headers,
-                    timeout=max(5.0, float(timeout_seconds)),
+                    timeout=request_timeout,
                     allow_redirects=False,
+                    **request_options,
                 )
             latency_ms = int((time.perf_counter() - started_at) * 1000)
-        except requests.RequestException as exc:
+        except (requests.RequestException, NativeAPIError) as exc:
             logger.warning(
                 "LLM channel model discovery failed for %s: %s",
                 channel_name,
@@ -1573,10 +1603,14 @@ class SystemConfigService:
                 redaction_values=redaction_values,
             )
 
-        models = [
-            route_discovered_llm_model(model_id, base_url)
-            for model_id in self._extract_discovered_llm_models(payload)
-        ]
+        model_ids = self._extract_discovered_llm_models(payload)
+        if azure_provider:
+            models = [
+                f"{azure_provider}/{model_id}" for model_id in model_ids
+                if not azure_token or azure_token not in model_id
+            ]
+        else:
+            models = [route_discovered_llm_model(model_id, base_url) for model_id in model_ids]
         if not models:
             return self._build_llm_channel_result(
                 success=False,
@@ -4126,6 +4160,10 @@ class SystemConfigService:
             "VISION_MODEL",
             "OPENAI_BASE_URL",
             "OLLAMA_API_BASE",
+            "AZURE_USE_DEFAULT_CREDENTIAL",
+            "AZURE_API_BASE",
+            "AZURE_OPENAI_ENDPOINT",
+            "AZURE_AI_API_BASE",
             "FEISHU_STREAM_ENABLED",
         }:
             return True
@@ -5448,8 +5486,11 @@ class SystemConfigService:
                 config_reason,
                 details=config_details,
             )
+        if native_code == "azure_default_credential_failed":
+            return _LLMDiagnostic("auth", False, str(exc), native_code)
         if isinstance(exc, TimeoutError) or "timeout" in exc_name or "timed out" in text:
-            return _LLMDiagnostic("timeout", True, "LLM request timed out", "timeout")
+            reason = native_code if native_code == "azure_default_credential_timeout" else "timeout"
+            return _LLMDiagnostic("timeout", True, "LLM request timed out", reason)
         if any(token in text for token in ("billing", "balance", "insufficient balance")):
             return _LLMDiagnostic(
                 "quota",

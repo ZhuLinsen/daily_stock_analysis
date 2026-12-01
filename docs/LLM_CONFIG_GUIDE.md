@@ -81,6 +81,8 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
 
   本地可先 `az login`，Azure 上可使用已授权的托管身份；身份需要目标资源的模型推理权限。classic 和 Foundry `/models` 使用 `https://cognitiveservices.azure.com/.default`，`/openai/v1`（含 Responses）使用 `https://ai.azure.com/.default`。`--doctor` 只检查配置，渠道测试可验证实际取令牌与推理。默认 Docker 镜像、桌面发行包和 GitHub Actions 工作流不会安装 `azure-identity` 或配置 Azure 登录；如需自动认证，请在自管运行环境安装依赖并配置身份。
 
+  设置页的「获取模型」会对符合上述条件的无 Key 渠道使用自动令牌（需先填写带 Azure 前缀的模型，并使用支持 `/models` 的 Base URL，例如 Azure OpenAI 的 `/openai/v1`）。同一模型别名配置了备用部署时，取令牌失败会计入当前部署的失败记录；普通和流式请求在剩余重试次数及总超时允许时可切换部署。若要恢复手动认证，设置 `AZURE_USE_DEFAULT_CREDENTIAL=false`，使用原有 Azure API Key 或 `AZURE_AD_TOKEN`。
+
 - **Cohere**（零额外依赖，直连 Cohere OpenAI 兼容端点）：
 
   ```env
