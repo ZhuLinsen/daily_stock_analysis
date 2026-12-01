@@ -122,12 +122,12 @@ class TestIsUsStockCode(unittest.TestCase):
 
     def test_invalid_patterns(self):
         """Invalid patterns should return False"""
-        invalid = ['TOOLONG', 'A', 'AB.CD', '123', 'A1B2', '']
-        for code in invalid:
+        for code in ('TOOLONG', 'AB.CD', '123', 'A1B2'):
             with self.subTest(code=code):
-                # Note: Single letter like 'A' might be valid, but 'TOOLONG' (6 chars) is not
-                if len(code) > 5:
-                    self.assertFalse(is_us_stock_code(code), f"{code} should NOT be a US stock")
+                self.assertFalse(is_us_stock_code(code), f"{code} should NOT be a US stock")
+
+    def test_single_letter_ticker_is_valid(self):
+        self.assertTrue(is_us_stock_code('A'))
 
     def test_empty_and_none(self):
         """Empty string and None should return False"""

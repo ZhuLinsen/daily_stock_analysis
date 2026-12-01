@@ -5,6 +5,7 @@ FinnhubFetcher offline unit tests.
 
 import os
 import sys
+import time
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -86,6 +87,31 @@ class TestFinnhubFetcherFetchRaw(unittest.TestCase):
         df = self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
         self.assertFalse(df.empty)
         self.assertIn('c', df.columns)
+
+    @patch('data_provider.finnhub_fetcher.requests.get')
+    def test_fetch_raw_date_bounds_cover_end_day_in_utc(self, mock_get):
+        mock_get.return_value = _make_mock_response({
+            'c': [150.0], 'h': [151.0], 'l': [149.0], 'o': [149.5],
+            't': [1718064000], 'v': [1000000], 's': 'ok',
+        })
+        old_tz = os.environ.get('TZ')
+        os.environ['TZ'] = 'Asia/Shanghai'
+        try:
+            if hasattr(time, 'tzset'):
+                time.tzset()
+            self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
+        finally:
+            if old_tz is None:
+                os.environ.pop('TZ', None)
+            else:
+                os.environ['TZ'] = old_tz
+            if hasattr(time, 'tzset'):
+                time.tzset()
+        params = mock_get.call_args.kwargs['params']
+        # 2024-06-10 00:00:00 UTC
+        self.assertEqual(params['from'], 1717977600)
+        # 2024-06-11 23:59:59 UTC, so the 2024-06-11 candle (00:00 UTC) is included
+        self.assertEqual(params['to'], 1718150399)
 
     @patch('data_provider.finnhub_fetcher.requests.get')
     def test_fetch_raw_empty_response(self, mock_get):

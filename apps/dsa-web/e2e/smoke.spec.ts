@@ -135,14 +135,11 @@ test.describe('web smoke', () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await login(page);
 
-    // Try to open navigation menu
-    const menuButton = page.getByRole('button', { name: /打开导航|菜单/i });
-    if (await menuButton.isVisible({ timeout: 2000 }).catch(() => false)) {
-      await menuButton.click();
-    }
-
-    // Check if navigation is visible
-    await expect(page.getByRole('link', { name: '回测' })).toBeVisible({ timeout: 5000 });
+    const menuButton = page.getByRole('button', { name: '打开导航菜单' });
+    const drawer = page.getByRole('dialog', { name: '导航菜单' });
+    await expect(drawer).toHaveCount(0);
+    await menuButton.click();
+    await expect(drawer.getByRole('link', { name: '回测' })).toBeVisible();
 
     await captureSmokeScreenshot(page, testInfo, 'smoke-mobile-shell-nav');
   });
