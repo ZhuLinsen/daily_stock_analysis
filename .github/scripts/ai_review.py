@@ -407,7 +407,7 @@ def build_prompt(diff_content, files, truncated, pr_title, pr_body, evidence):
 def review_with_gemini(prompt):
     """Run review with Gemini API."""
     api_key = os.environ.get('GEMINI_API_KEY')
-    model = os.environ.get('GEMINI_MODEL') or os.environ.get('GEMINI_MODEL_FALLBACK') or 'gemini-3.6-flash'
+    model = os.environ.get('GEMINI_MODEL') or os.environ.get('GEMINI_MODEL_FALLBACK') or 'gemini-4-hydrogen'
 
     if not api_key:
         print("❌ Gemini API Key 未配置（检查 GitHub Secrets: GEMINI_API_KEY）")
@@ -455,7 +455,10 @@ def review_with_openai(prompt):
     """Run review with OpenAI-compatible HTTP API as fallback (via native httpx)."""
     api_key = os.environ.get('OPENAI_API_KEY')
     base_url = (os.environ.get('OPENAI_BASE_URL') or 'https://api.openai.com/v1').strip()
-    model = (os.environ.get('OPENAI_MODEL') or 'gpt-6.1-sol').strip()
+    default_model = (
+        'gpt-6.2-sol' if _sanitize_review_origin(base_url) == 'https://api.openai.com' else 'gpt-6.1-sol'
+    )
+    model = (os.environ.get('OPENAI_MODEL') or default_model).strip()
 
     if not api_key:
         print("❌ OpenAI API Key 未配置（检查 GitHub Secrets: OPENAI_API_KEY）")
@@ -472,6 +475,11 @@ def review_with_openai(prompt):
     try:
         import httpx
 
+        token_params = (
+            {"max_completion_tokens": 4000, "reasoning_effort": "low"}
+            if model == "gpt-6.2-sol" and safe_origin == "https://api.openai.com"
+            else {"max_tokens": 2000, "temperature": 0.3}
+        )
         with httpx.Client(timeout=120.0, follow_redirects=False) as client:
             resp = client.post(
                 endpoint,
@@ -482,8 +490,7 @@ def review_with_openai(prompt):
                 json={
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 2000,
-                    "temperature": 0.3,
+                    **token_params,
                 },
             )
             if 300 <= resp.status_code < 400:

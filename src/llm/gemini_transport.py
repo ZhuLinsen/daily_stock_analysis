@@ -734,7 +734,11 @@ def build_gemini_payload(
         gen_cfg["thinkingConfig"] = copy.deepcopy(dict(kwargs["thinking_config"]))
     elif "thinkingConfig" not in gen_cfg and kwargs.get("reasoning_effort") is not None:
         effort = str(kwargs["reasoning_effort"]).strip().lower()
-        if effort in _GEMINI_REASONING_EFFORT_BUDGETS:
+        if wire_model.lower() in {"gemini-4-hydrogen", "gemini-4-neon"}:
+            level = {"none": "low", "off": "low", "disabled": "low", "minimal": "low", "max": "xhigh"}.get(effort, effort)
+            if level in {"low", "medium", "high", "xhigh"}:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": level.upper()}
+        elif effort in _GEMINI_REASONING_EFFORT_BUDGETS:
             budget = _GEMINI_REASONING_EFFORT_BUDGETS[effort]
             # P2: Gemini 2.5 Pro cannot disable thinking (thinkingBudget=0 returns HTTP 400).
             if budget == 0 and "gemini-2.5-pro" in str(wire_model or "").lower():

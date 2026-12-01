@@ -520,6 +520,31 @@ def test_review_with_openai_uses_native_httpx_without_openai_sdk(monkeypatch):
     assert "openai" not in sys.modules
 
 
+def test_review_with_openai_default_uses_gpt_62_request_params(monkeypatch):
+    import json
+    import httpx
+
+    def respond(request):
+        assert str(request.url) == "https://api.openai.com/v1/chat/completions"
+        assert json.loads(request.content) == {
+            "model": "gpt-6.2-sol",
+            "messages": [{"role": "user", "content": "sample diff prompt"}],
+            "max_completion_tokens": 4000,
+            "reasoning_effort": "low",
+        }
+        return httpx.Response(200, json={"choices": [{"message": {"content": "REVIEW_OK"}}]})
+
+    client_factory = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client",
+        lambda **kwargs: client_factory(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-review-test")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    assert ai_review.review_with_openai("sample diff prompt") == "REVIEW_OK"
+
+
 def test_review_with_openai_sanitizes_origin_and_redirect_logs(monkeypatch, capsys):
     import httpx
 

@@ -267,7 +267,7 @@ const fieldDescriptionMap: Record<string, string> = {
   GENERATION_BACKEND_MAX_OUTPUT_BYTES: '单次本地命令行生成可读取的输出大小上限，默认 1048576 字节。',
   GENERATION_BACKEND_MAX_CONCURRENCY: '同时允许多少个模型生成任务运行，默认 1；使用默认模型配置时不改变分析任务线程数。',
   LOCAL_CLI_BACKEND_MAX_CONCURRENCY: '同时允许启动多少个本地命令行生成进程，默认 1；最终不会超过“模型生成最大并发”。',
-  LITELLM_MODEL: '主模型，格式 provider/model（如 gemini/gemini-3.6-flash）。配置渠道后自动推断。',
+  LITELLM_MODEL: '主模型，格式 provider/model（如 gemini/gemini-4-hydrogen）。配置渠道后自动推断。',
   AGENT_LITELLM_MODEL: '默认模型配置用于问股的模型。留空时继承主模型；无 provider 前缀时按 openai/<model> 解析。',
   LITELLM_FALLBACK_MODELS: '备选模型，逗号分隔，主模型失败时按序尝试。',
   LITELLM_CONFIG: '高级模型路由 YAML 配置文件路径（高级用法）。仅在 YAML 可解析且产出 model_list 时优先于渠道与旧配置，否则会回退。',

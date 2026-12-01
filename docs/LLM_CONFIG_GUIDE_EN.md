@@ -91,8 +91,8 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   ```
 
 - **Google Vertex AI** (supports Gemini and Claude on Vertex):
-  - **Express API Key (zero extra deps)**: set `VERTEXAI_API_KEY=...` and `LITELLM_MODEL=vertex_ai/gemini-2.5-pro`.
-  - **GCP ADC / Service Account**: install optional `pip install google-auth`, then set `GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json`, `VERTEXAI_PROJECT=your-project`, `VERTEXAI_LOCATION=us-central1` (or `global`), and `LITELLM_MODEL=vertex_ai/gemini-2.5-pro` (or `vertex_ai/claude-sonnet-4-6`).
+  - **Express API Key (zero extra deps)**: set `VERTEXAI_API_KEY=...` and `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen`.
+  - **GCP ADC / Service Account**: install optional `pip install google-auth`, then set `GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json`, `VERTEXAI_PROJECT=your-project`, `VERTEXAI_LOCATION=us-central1` (or `global`), and `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen` (or `vertex_ai/claude-sonnet-4-6`).
 
 - **AWS Bedrock / SageMaker**: direct AWS IAM SigV4 is not built in. Connect via an OpenAI-compatible endpoint or relay using `LLM_CHANNELS=custom` (`LLM_CUSTOM_BASE_URL`, `LLM_CUSTOM_API_KEY`, `LLM_CUSTOM_MODELS`).
 
@@ -155,7 +155,7 @@ model_list:
 Used for extracting stock codes from uploaded screenshots (falls back to the primary model or `VISION_PROVIDER_PRIORITY` if unset):
 
 ```env
-VISION_MODEL=openai/gpt-6.1-sol
+VISION_MODEL=openai/gpt-6.2-sol
 VISION_PROVIDER_PRIORITY=gemini,anthropic,openai
 ```
 
