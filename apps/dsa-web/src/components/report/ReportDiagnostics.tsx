@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Check, ChevronDown, Copy, TriangleAlert, Workflow } from 'lucide-react';
 import { historyApi } from '../../api/history';
 import { formatUiText, UI_TEXT } from '../../i18n/uiText';
@@ -267,7 +267,9 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
     setCopyState({ key: copyIdentity, status: 'idle' });
   }
 
-  useEffect(() => {
+  // Invalidate prior-content copy attempts synchronously on commit so a delayed
+  // passive effect cannot cancel a click fired right after diagnostics load.
+  useLayoutEffect(() => {
     copyTokenRef.current += 1;
     if (resetCopiedTimerRef.current !== null) {
       window.clearTimeout(resetCopiedTimerRef.current);

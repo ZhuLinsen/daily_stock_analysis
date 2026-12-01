@@ -780,11 +780,13 @@ def _is_official_azure_origin(url: str) -> bool:
         port = split.port
     except ValueError:
         return False
-    if split.scheme.lower() != "https":
+    if split.scheme.lower() != "https" or "@" in split.netloc or "\\" in raw:
         return False
     if port is not None and port != 443:
         return False
-    host = (split.hostname or "").strip().lower()
+    host = (split.hostname or "").lower()
+    if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host):
+        return False
     official_suffixes = (
         ".openai.azure.com",
         ".services.ai.azure.com",
@@ -793,6 +795,24 @@ def _is_official_azure_origin(url: str) -> bool:
         ".models.ai.azure.com",
     )
     return any(host.endswith(suf) and len(host) > len(suf) for suf in official_suffixes)
+
+
+def allows_azure_default_credential(
+    provider: str, url: Optional[str] = None, *, env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Allow ambient Entra credentials only on the provider's operator-configured Azure origin."""
+    from src.config import parse_env_bool
+
+    values = os.environ if env is None else env
+    if provider not in NATIVE_AZURE_WIRE_PROVIDERS or not parse_env_bool(values.get("AZURE_USE_DEFAULT_CREDENTIAL")):
+        return False
+    base = next((value for name in PROVIDER_ENV_BASES[provider] if (value := values.get(name, "").strip())), "")
+    target = base if url is None else url
+    return (
+        _is_official_azure_origin(base)
+        and _is_official_azure_origin(target)
+        and url_origin(base) == url_origin(target)
+    )
 
 
 def _validate_http_endpoint_url(url: str) -> Optional[str]:
@@ -2453,6 +2473,13 @@ def resolve_deployment(
         elif effective_api_key or has_header_case_insensitive(resolved_headers, "api-key"):
             auth_mode = "api_key"
             auth_header_name = "api-key"
+        elif (
+            raw_api_key_unresolved is None
+            and (not disable_env_expansion or raw_params.get("_dsa_allow_azure_default_credential") is True)
+            and allows_azure_default_credential(effective_provider, endpoint_url)
+        ):
+            auth_mode = "azure_default_credential"
+            auth_header_name = "Authorization"
         else:
             auth_mode = "api_key"
             auth_header_name = ""
@@ -2495,7 +2522,7 @@ def check_deployment_auth_readiness(spec: DeploymentSpec) -> Optional[Tuple[str,
         return None
     if str(spec.api_key or "").strip():
         return None
-    if spec.auth_mode == "vertex_adc":
+    if spec.auth_mode in {"vertex_adc", "azure_default_credential"}:
         return None
     if str(spec.auth_header_name or "").strip():
         return None

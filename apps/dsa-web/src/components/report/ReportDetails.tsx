@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReportDetails as ReportDetailsType, ReportLanguage } from '../../types/analysis';
 import { Card } from '../common';
 import { DashboardPanelHeader } from '../dashboard';
@@ -84,7 +84,9 @@ export const ReportDetails: React.FC<ReportDetailsProps> = ({
     };
   }, []);
 
-  useEffect(() => {
+  // Invalidate prior-content copy attempts synchronously on commit so a delayed
+  // passive effect cannot cancel a click fired right after content updates.
+  useLayoutEffect(() => {
     clipboardAttemptIdRef.current += 1;
     copyTokenRef.current.raw += 1;
     copyTokenRef.current.snapshot += 1;

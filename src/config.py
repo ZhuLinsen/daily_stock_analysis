@@ -762,10 +762,34 @@ def resolve_llm_channel_protocol(
     return ""
 
 
-def channel_allows_empty_api_key(protocol: Optional[str], base_url: Optional[str]) -> bool:
-    """Return True when a channel can run without an API key (Ollama, localhost, or Vertex AI ADC)."""
+def resolve_llm_channel_azure_auth_provider(
+    protocol: Optional[str], base_url: Optional[str], *,
+    models: Sequence[str], env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Return the first model's provider if every channel model can use automatic Azure auth."""
+    if not models:
+        return None
+
+    from src.llm.native_resolve import allows_azure_default_credential
+
+    providers = [
+        get_explicit_llm_channel_model_provider(normalize_llm_channel_model(model, protocol, base_url))
+        for model in models
+    ]
+    if all(allows_azure_default_credential(provider, base_url or None, env=env) for provider in providers):
+        return providers[0]
+    return None
+
+
+def channel_allows_empty_api_key(
+    protocol: Optional[str], base_url: Optional[str], *,
+    models: Sequence[str] = (), env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Return True for local channels or native cloud channels with alternate authentication."""
     resolved_protocol = resolve_llm_channel_protocol(protocol, base_url=base_url)
     if resolved_protocol in {"ollama", "vertex_ai"}:
+        return True
+    if resolve_llm_channel_azure_auth_provider(resolved_protocol, base_url, models=models, env=env):
         return True
     parsed = _safe_urlparse(base_url)
     return parsed is not None and parsed.hostname in {"127.0.0.1", "localhost", "0.0.0.0"}
@@ -3083,7 +3107,7 @@ class Config:
                     protocol or "unknown",
                 )
 
-            if not api_keys and channel_allows_empty_api_key(protocol, base_url):
+            if not api_keys and channel_allows_empty_api_key(protocol, base_url, models=models):
                 api_keys = [""]
 
             if not api_keys:
