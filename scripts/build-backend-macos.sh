@@ -184,6 +184,84 @@ else
   exit 1
 fi
 
+log "Verifying packaged SQLite WAL backup helper..."
+wal_smoke_dir="$(mktemp -d "${TMPDIR:-/tmp}/dsa-wal-smoke.XXXXXX")"
+if ! "${PYTHON_BIN}" - "${wal_smoke_dir}/src.db" "${wal_smoke_dir}/empty.db" <<'PY'
+import os, shutil, sqlite3, sys
+src_db, empty_db = sys.argv[1], sys.argv[2]
+raw_db = src_db + ".seed"
+conn = sqlite3.connect(raw_db)
+try:
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn.execute("CREATE TABLE items (code TEXT PRIMARY KEY, note TEXT)")
+    conn.execute("INSERT INTO items VALUES ('600519', 'base')")
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.execute("INSERT INTO items VALUES ('000001', 'wal-only')")
+    conn.commit()
+    wal_path = raw_db + "-wal"
+    if not os.path.exists(wal_path) or os.path.getsize(wal_path) <= 0:
+        raise RuntimeError("Expected non-empty WAL file for smoke fixture")
+    shutil.copyfile(raw_db, src_db)
+    shutil.copyfile(wal_path, src_db + "-wal")
+finally:
+    conn.close()
+conn2 = sqlite3.connect(empty_db)
+try:
+    conn2.execute("CREATE TABLE items (code TEXT PRIMARY KEY, note TEXT)")
+    conn2.commit()
+finally:
+    conn2.close()
+PY
+then
+  rm -rf "${wal_smoke_dir}"
+  echo "ERROR: failed to create macOS SQLite WAL smoke fixture."
+  exit 1
+fi
+
+if ! DSA_SQLITE_BACKUP_HELPER=1 \
+  DSA_SQLITE_BACKUP_SRC="${wal_smoke_dir}/src.db" \
+  DSA_SQLITE_BACKUP_DST="${wal_smoke_dir}/dst.db" \
+  DSA_SQLITE_BACKUP_READONLY=0 \
+  "${packaged_entry}" --dsa-internal-sqlite-helper >/tmp/dsa-packaged-wal-helper.log 2>&1; then
+  rm -rf "${wal_smoke_dir}"
+  echo "ERROR: packaged SQLite WAL backup helper failed."
+  cat /tmp/dsa-packaged-wal-helper.log
+  exit 1
+fi
+
+empty_out="$(DSA_SQLITE_EMPTY_CHECK_HELPER=1 DSA_SQLITE_CHECK_DB="${wal_smoke_dir}/empty.db" "${packaged_entry}" --dsa-internal-sqlite-helper 2>&1)"
+if [[ "${empty_out}" != "DSA_SQLITE_EMPTY_CHECK_OK:empty" ]]; then
+  rm -rf "${wal_smoke_dir}"
+  echo "ERROR: packaged SQLite empty-check helper failed on empty DB: ${empty_out}"
+  exit 1
+fi
+non_empty_rc=0
+non_empty_out="$(DSA_SQLITE_EMPTY_CHECK_HELPER=1 DSA_SQLITE_CHECK_DB="${wal_smoke_dir}/dst.db" "${packaged_entry}" --dsa-internal-sqlite-helper 2>&1)" || non_empty_rc=$?
+if [[ "${non_empty_rc}" -ne 10 || "${non_empty_out}" != "DSA_SQLITE_EMPTY_CHECK_OK:non_empty" ]]; then
+  rm -rf "${wal_smoke_dir}"
+  echo "ERROR: packaged SQLite empty-check helper expected rc=10/non_empty, got rc=${non_empty_rc} out=${non_empty_out}"
+  exit 1
+fi
+
+if ! "${PYTHON_BIN}" - "${wal_smoke_dir}/dst.db" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+try:
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    rows = conn.execute("SELECT code, note FROM items ORDER BY code").fetchall()
+    assert rows == [("000001", "wal-only"), ("600519", "base")], f"unexpected rows: {rows}"
+finally:
+    conn.close()
+PY
+then
+  rm -rf "${wal_smoke_dir}"
+  echo "ERROR: packaged SQLite WAL backup helper output verification failed."
+  exit 1
+fi
+rm -rf "${wal_smoke_dir}"
+
 log "Verifying packaged AkShare calendar data..."
 packaged_akshare_calendar="${packaged_root}/_internal/akshare/file_fold/calendar.json"
 if [[ ! -f "${packaged_akshare_calendar}" ]]; then

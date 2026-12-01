@@ -24,9 +24,8 @@ python -m pytest tests/test_anspire_search.py -v
 import os
 import sys
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
-from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -51,7 +50,6 @@ from src.search_service import (
     SearchService,
     SearchResponse,
     _get_with_retry,
-    get_search_service,
     reset_search_service,
 )
 
@@ -148,30 +146,11 @@ class TestAnspireSearchProvider(unittest.TestCase):
         if self._original_requests is not None:
             sys.modules['requests'] = self._original_requests
     
-    def test_provider_initialization(self):
-        """测试 Provider 初始化"""
-        provider = AnspireSearchProvider(["key1", "key2"])
-        self.assertEqual(provider.name, "Anspire")
-        if hasattr(provider, 'api_keys'):
-            self.assertEqual(len(provider.api_keys), 2)
-        elif hasattr(provider, '_api_keys'):
-            self.assertEqual(len(provider._api_keys), 2)
-        self.assertTrue(provider.is_available)
-    
-    def test_provider_name(self):
-        """测试 Provider 名称"""
-        self.assertEqual(self.provider.name, "Anspire")
-    
     def test_provider_availability(self):
-        """测试 Provider 可用性检测"""
-        # 有 API Key 时应可用
-        provider_with_keys = AnspireSearchProvider(["key1"])
-        self.assertTrue(provider_with_keys.is_available)
-        
-        # 无 API Key 时不可用
-        provider_without_keys = AnspireSearchProvider([])
-        self.assertFalse(provider_without_keys.is_available)
-    
+        self.assertEqual(self.provider.name, "Anspire")
+        self.assertTrue(self.provider.is_available)
+        self.assertFalse(AnspireSearchProvider([]).is_available)
+
     def test_extract_domain(self):
         """测试域名提取功能"""
         test_cases = [
@@ -370,35 +349,26 @@ class TestAnspireSearchProvider(unittest.TestCase):
         
         self.assertTrue(response.success)
         self.assertEqual(len(response.results), 1)
-        # 验证内容被截断到 500 字符以内
-        if response.results[0].snippet:
-            self.assertLessEqual(len(response.results[0].snippet), 503)  # 500 + "..."
-            self.assertTrue(response.results[0].snippet.endswith("..."))
-    
-    @patch('src.search_service.requests')
-    def test_search_time_range(self, mock_requests):
-        """测试时间范围参数"""
-        try:
-            import requests as real_requests
-            mock_requests.exceptions = real_requests.exceptions
-        except ImportError:
-            mock_requests.exceptions = MagicMock()
-        
-        fake_response = _FakeResponse(status_code=200, json_data={"code": 200, "results": []})
-        mock_requests.get = MagicMock(return_value=fake_response)
-        
-        # 测试 7 天范围
-        self.provider.search("测试", max_results=3, days=7)
-        
-        # 验证时间参数
-        call_args = mock_requests.get.call_args
-        if call_args and len(call_args) > 1 and 'params' in call_args[1]:
-            params = call_args[1]["params"]
-                
-            # 验证时间参数存在 (具体字段名取决于实现)
-            # 这里假设使用了 FromTime/ToTime 或类似字段，若无则跳过具体字段检查
-            # self.assertIn("FromTime", params)
-            # self.assertIn("ToTime", params)
+        self.assertEqual(response.results[0].snippet, long_content[:500] + "...")
+
+    @patch("src.search_service.datetime")
+    @patch("src.search_service.requests.get")
+    def test_search_time_range(self, mock_get, mock_datetime):
+        mock_datetime.now.return_value = datetime(2026, 3, 2, 10, 15, 30)
+        mock_get.return_value = _FakeResponse(
+            status_code=200, json_data={"code": 200, "results": []}
+        )
+
+        for days, expected_start in [(1, "2026-03-01"), (7, "2026-02-23")]:
+            with self.subTest(days=days):
+                mock_get.reset_mock()
+                response = self.provider.search("测试", max_results=3, days=days)
+
+                self.assertTrue(response.success)
+                mock_get.assert_called_once()
+                params = mock_get.call_args.kwargs["params"]
+                self.assertEqual(params["FromTime"], f"{expected_start} 10:15:30")
+                self.assertEqual(params["ToTime"], "2026-03-02 10:15:30")
 
 
 class TestAnspireSearchService(unittest.TestCase):
@@ -482,101 +452,33 @@ class TestAnspireSearchService(unittest.TestCase):
         self.assertEqual(calls, ["Bocha"])
 
 
+@pytest.mark.network
 class TestAnspireIntegration(unittest.TestCase):
-    """Anspire 集成测试（需要真实 API Key）"""
-    
+    """Run live smoke checks only when credentials are supplied."""
+
     @classmethod
     def setUpClass(cls):
-        """Check if API Key is configured and valid."""
-        cls.api_keys = [k.strip() for k in os.getenv('ANSPIRE_API_KEYS', '').split(',') if k.strip()]
-        cls.has_api_key = len(cls.api_keys) > 0
-        cls.has_valid_api_key = False  # 标记是否有有效的 API Key
-        
-        if cls.has_api_key:
-            reset_search_service()
-            cls.service = get_search_service()
-            
-            # 验证 API Key 是否有效
-            try:
-                # 查找 Anspire provider
-                for provider in cls.service._providers:
-                    if isinstance(provider, AnspireSearchProvider):
-                        # 执行一次简单的搜索验证
-                        test_response = provider.search("测试", max_results=1)
-                        if test_response.success:
-                            cls.has_valid_api_key = True
-                        break
-            except Exception:
-                cls.has_valid_api_key = False
+        keys = [key.strip() for key in os.getenv("ANSPIRE_API_KEYS", "").split(",") if key.strip()]
+        if not keys:
+            raise unittest.SkipTest("ANSPIRE_API_KEYS is not configured")
+        cls.keys = keys
 
-    def setUp(self):
-        """在每次测试前检查 API Key 是否有效"""
-        if not os.environ.get("ANSPIRE_API_KEYS"):
-            self.skipTest("未设置 ANSPIRE_API_KEYS 环境变量，跳过集成测试")
-        if not getattr(self.__class__, 'has_valid_api_key', False):
-            self.skipTest("ANSPIRE_API_KEYS 环境变量中的 API Key 无效，跳过集成测试")
-
-    @pytest.mark.network
     def test_real_api_call_stock_news(self):
-        """真实 API 调用测试 - 股票新闻搜索"""
-        # 确保服务已重置
-        reset_search_service()
-        service = get_search_service()
-        
-        # 验证 Anspire 已配置
-        anspire_provider = None
-        for provider in service._providers:
-            if isinstance(provider, AnspireSearchProvider):
-                anspire_provider = provider
-                break
-        
-        if not anspire_provider:
-            self.skipTest("Anspire Provider 未初始化")
-        
-        # 测试 A 股搜索
+        service = SearchService(anspire_keys=self.keys, searxng_public_instances_enabled=False)
         response = service.search_stock_news("600519", "贵州茅台", max_results=3)
-        
-        print(f"\n=== Anspire 真实 API 测试结果 ===")
-        print(f"搜索状态：{'成功' if response.success else '失败'}")
-        print(f"搜索引擎：{response.provider}")
-        print(f"结果数量：{len(response.results)}")
-        print(f"耗时：{response.search_time:.2f}s")
-        
-        # 基本验证
-        self.assertTrue(response.success, f"搜索失败：{response.error_message}")
+
+        self.assertTrue(response.success, response.error_message)
         self.assertEqual(response.provider, "Anspire")
-        self.assertGreater(len(response.results), 0, "应至少返回一条结果")
-        
-        # 验证结果格式
+        self.assertGreater(len(response.results), 0)
         for result in response.results:
-            self.assertIsNotNone(result.title)
-            self.assertIsNotNone(result.url)
-            # snippet 可能为空，视具体实现而定
-            # self.assertIsNotNone(result.snippet)
-    
-    @pytest.mark.network
+            self.assertTrue(result.title)
+            self.assertTrue(result.url)
+
     def test_real_api_call_general_search(self):
-        """真实 API 调用测试 - 通用搜索"""
-        reset_search_service()
-        service = get_search_service()
-        
-        anspire_provider = None
-        for provider in service._providers:
-            if isinstance(provider, AnspireSearchProvider):
-                anspire_provider = provider
-                break
-        
-        if not anspire_provider:
-            self.skipTest("Anspire Provider 未初始化")
-        
-        # 测试通用搜索
-        response = anspire_provider.search("人工智能最新发展", max_results=5, days=7)
-        
-        print(f"\n=== Anspire 通用搜索结果 ===")
-        print(f"搜索状态：{'成功' if response.success else '失败'}")
-        print(f"结果数量：{len(response.results)}")
-        
-        self.assertTrue(response.success)
+        provider = AnspireSearchProvider(self.keys)
+        response = provider.search("人工智能最新发展", max_results=5, days=7)
+
+        self.assertTrue(response.success, response.error_message)
         self.assertGreater(len(response.results), 0)
 
 

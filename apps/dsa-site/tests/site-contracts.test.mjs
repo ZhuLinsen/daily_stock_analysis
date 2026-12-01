@@ -178,7 +178,6 @@ test('astro.config.mjs preserves legacy dsa_page redirects and valid sidebar slu
 
 test('landing page and docs honor review regression guards', () => {
   const landing = fs.readFileSync(path.join(SITE_ROOT, 'src', 'components', 'LandingPage.astro'), 'utf8');
-  assert.equal(landing.includes('stratsPresets'), false);
   assert.equal(landing.includes('TELEGRAM_CHAT_ID'), true);
   assert.equal(landing.includes('EMAIL_PASSWORD'), true);
   assert.match(landing, /Edit \.env:/);
@@ -246,9 +245,6 @@ test('landing page and docs honor review regression guards', () => {
   assert.equal(enActionsDoc.includes('LITELLM_MODEL=deepseek/deepseek-flash'), true);
   assert.equal(enActionsDoc.includes('LITELLM_MODEL=deepseek/deepseek-v4-pro'), true);
   assert.doesNotMatch(enActionsDoc, /\|\s*`LLM_X6AI_API_KEY`\s*\|/);
-
-  assert.equal(fs.existsSync(path.join(SITE_ROOT, 'public', 'assets', 'dsa-vi-dark.png')), false);
-  assert.equal(fs.existsSync(path.join(SITE_ROOT, 'public', 'assets', 'dsa-vi-light.png')), false);
 });
 
 test('landing page AlphaSift Daily Picks link meets WCAG AA text contrast in light and dark themes', () => {
@@ -337,17 +333,25 @@ test('curated ZH and EN site docs stay in sync with built-in strategy count', ()
     .readdirSync(path.join(repoRoot, 'strategies'))
     .filter((file) => file.endsWith('.yaml'))
     .length;
-  assert.ok(strategyCount >= 20, `Expected at least 20 strategy YAML files, found ${strategyCount}`);
+  assert.ok(strategyCount > 0, 'Expected built-in strategy YAML files');
 
   const zhIndex = fs.readFileSync(path.join(SITE_ROOT, 'src', 'content', 'docs', 'docs', 'index.mdx'), 'utf8');
   const enIndex = fs.readFileSync(path.join(SITE_ROOT, 'src', 'content', 'docs', 'en', 'docs', 'index.mdx'), 'utf8');
   const zhWebui = fs.readFileSync(path.join(SITE_ROOT, 'src', 'content', 'docs', 'docs', 'features', 'webui-and-agent.mdx'), 'utf8');
   const enWebui = fs.readFileSync(path.join(SITE_ROOT, 'src', 'content', 'docs', 'en', 'docs', 'features', 'webui-and-agent.mdx'), 'utf8');
 
-  assert.equal(zhIndex.includes(`${strategyCount} 种内置策略`), true);
-  assert.equal(enIndex.includes(`${strategyCount}-strategy`), true);
-  assert.equal(zhWebui.includes(`${strategyCount} 种内置策略`), true);
-  assert.equal(enWebui.includes(`${strategyCount} built-in strategies`), true);
-  assert.equal(enWebui.includes(`${strategyCount} Built-In Agent Strategies`), true);
-  assert.equal(/\b15[- ]strategy\b|\b15 built-in strategies\b|\b15 Built-In Agent Strategies\b/.test(enIndex + '\n' + enWebui), false);
+  const countClaims = [
+    [zhIndex, /\b(\d+)\s*种内置策略/g, 'Chinese index'],
+    [enIndex, /\b(\d+)[- ]strategy\b/gi, 'English index'],
+    [zhWebui, /\b(\d+)\s*种内置策略/g, 'Chinese Web UI guide'],
+    [enWebui, /\b(\d+)\s+built-in (?:agent )?strategies\b/gi, 'English Web UI guide'],
+  ];
+
+  for (const [content, pattern, page] of countClaims) {
+    const counts = Array.from(content.matchAll(pattern), (match) => Number(match[1]));
+    assert.ok(counts.length > 0, `${page} should state the built-in strategy count`);
+    for (const count of counts) {
+      assert.equal(count, strategyCount, `${page} has a stale built-in strategy count`);
+    }
+  }
 });

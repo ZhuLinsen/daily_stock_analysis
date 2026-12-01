@@ -342,27 +342,21 @@ def test_event_payload_unreadable_file_logs_oserror(monkeypatch, tmp_path, capsy
     """When the event payload file exists but cannot be read, _event_payload()
     preserves the empty-payload degradation but logs the OSError-derived
     exception class and the source path (regression for issue #2070)."""
-    # Make a file and strip read permissions so open() raises PermissionError
-    # (a subclass of OSError). Skip on platforms where chmod is a no-op for
-    # the current user.
     unreadable = tmp_path / 'event.json'
-    unreadable.write_text('{"pull_request": {"number": 1}}', encoding='utf-8')
-    unreadable.chmod(0o000)
-
+    unreadable.touch()
     monkeypatch.setenv('GITHUB_EVENT_PATH', str(unreadable))
 
-    try:
-        payload = ai_review._event_payload()
-    finally:
-        unreadable.chmod(0o600)
+    def deny_read(path, *_args, **_kwargs):
+        assert path == str(unreadable)
+        raise PermissionError('fixture denies reading the event file')
 
-    # If the test runner is root (chmod is a no-op), skip the assertion:
-    # the file may actually be readable on such hosts. Either way it must
-    # not raise.
-    if payload == {}:
-        captured = capsys.readouterr()
-        assert '事件载荷读取失败' in captured.out
-        assert str(unreadable) in captured.out
+    # Mock the file read error, not _event_payload's recovery and logging.
+    monkeypatch.setattr(ai_review, 'open', deny_read, raising=False)
+
+    assert ai_review._event_payload() == {}
+    captured = capsys.readouterr()
+    assert '事件载荷读取失败 (PermissionError)' in captured.out
+    assert str(unreadable) in captured.out
 
 
 def test_event_payload_invalid_json_logs_parse_error(monkeypatch, tmp_path, capsys):

@@ -19,28 +19,8 @@ from src.analyzer import AnalysisResult, GeminiAnalyzer, check_content_integrity
 class TestCheckContentIntegrity(unittest.TestCase):
     """Content integrity check tests."""
 
-    def test_pass_when_all_required_present(self) -> None:
-        """Integrity passes when all mandatory fields are present."""
-        result = AnalysisResult(
-            code="600519",
-            name="贵州茅台",
-            trend_prediction="看多",
-            sentiment_score=70,
-            operation_advice="持有",
-            analysis_summary="稳健",
-            decision_type="hold",
-            dashboard={
-                "core_conclusion": {"one_sentence": "持有观望"},
-                "intelligence": {"risk_alerts": []},
-                "battle_plan": {"sniper_points": {"stop_loss": "110元"}},
-            },
-        )
-        ok, missing = check_content_integrity(result)
-        self.assertTrue(ok)
-        self.assertEqual(missing, [])
-
-    def test_pass_when_signal_attribution_missing(self) -> None:
-        """Signal attribution is optional and does not enter missing_fields."""
+    def test_pass_with_required_fields_and_without_optional_signal_attribution(self) -> None:
+        """Signal attribution is optional when all required fields are present."""
         result = AnalysisResult(
             code="600519",
             name="贵州茅台",
