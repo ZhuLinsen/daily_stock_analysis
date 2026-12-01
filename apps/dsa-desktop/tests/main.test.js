@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const Module = require('node:module');
 const { EventEmitter } = require('node:events');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -1102,6 +1103,145 @@ test('desktop update backup and restore preserve Screening detail directories re
   assert.equal(fs.existsSync(backupRoot), false);
 });
 
+function runPythonSqliteHelper(script, args) {
+  const isHostWindows = path.sep === '\\' || process.env.OS === 'Windows_NT';
+  const candidates = isHostWindows ? ['python', 'python3'] : ['python3', 'python'];
+  for (const bin of candidates) {
+    try {
+      return execFileSync(bin, ['-c', script, ...args], {
+        encoding: 'utf-8',
+        stdio: 'pipe',
+        windowsHide: true,
+      });
+    } catch (error) {
+      if (error && (error.code === 'ENOENT' || (isHostWindows && error.status === 9009))) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new Error('python3/python with sqlite3 is required for SQLite WAL migration tests');
+}
+
+function createRealSqliteWalFixture({
+  scratchRoot,
+  legacyDbPath,
+  baselineCode = '600519',
+  baselineSummary = 'baseline-record',
+  walCode = '000001',
+  walSummary = 'committed-in-wal-only',
+  targetDbPath = '',
+  targetCode = '',
+  targetSummary = '',
+}) {
+  const script = `
+import os, shutil, sqlite3, sys
+scratch, legacy_db, b_code, b_sum, w_code, w_sum, target_db, t_code, t_sum = sys.argv[1:10]
+work = os.path.join(scratch, '_seed_sqlite')
+shutil.rmtree(work, ignore_errors=True)
+os.makedirs(work, exist_ok=True)
+seed_db = os.path.join(work, 'seed.db')
+
+conn = sqlite3.connect(seed_db)
+conn.execute('PRAGMA journal_mode=WAL')
+conn.execute('PRAGMA wal_autocheckpoint=0')
+conn.execute('CREATE TABLE analysis_history (code TEXT PRIMARY KEY, summary TEXT NOT NULL)')
+conn.execute('INSERT INTO analysis_history(code, summary) VALUES (?, ?)', (b_code, b_sum))
+conn.commit()
+conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+conn.close()
+
+if target_db:
+    os.makedirs(os.path.dirname(target_db), exist_ok=True)
+    shutil.copy2(seed_db, target_db)
+    tconn = sqlite3.connect(target_db)
+    tconn.execute('PRAGMA journal_mode=DELETE')
+    if t_code:
+        tconn.execute('INSERT OR REPLACE INTO analysis_history(code, summary) VALUES (?, ?)', (t_code, t_sum))
+    tconn.commit()
+    tconn.close()
+
+conn_wal = sqlite3.connect(seed_db)
+conn_wal.execute('PRAGMA journal_mode=WAL')
+conn_wal.execute('PRAGMA wal_autocheckpoint=0')
+conn_wal.execute('INSERT OR REPLACE INTO analysis_history(code, summary) VALUES (?, ?)', (w_code, w_sum))
+conn_wal.commit()
+
+wal_path = seed_db + '-wal'
+assert os.path.isfile(wal_path) and os.path.getsize(wal_path) > 0
+os.makedirs(os.path.dirname(legacy_db), exist_ok=True)
+shutil.copy2(seed_db, legacy_db)
+shutil.copy2(wal_path, legacy_db + '-wal')
+shm_path = seed_db + '-shm'
+if os.path.isfile(shm_path):
+    shutil.copy2(shm_path, legacy_db + '-shm')
+conn_wal.close()
+shutil.rmtree(work, ignore_errors=True)
+`;
+  runPythonSqliteHelper(script, [
+    scratchRoot,
+    legacyDbPath,
+    baselineCode,
+    baselineSummary,
+    walCode,
+    walSummary,
+    targetDbPath,
+    targetCode,
+    targetSummary,
+  ]);
+}
+
+function createRealSqliteHotJournalFixture({ scratchRoot, legacyDbPath }) {
+  const script = `
+import os, shutil, sqlite3, sys
+scratch_root, legacy_db = sys.argv[1:3]
+work = os.path.join(scratch_root, '_sqlite_hot_journal_seed')
+if os.path.exists(work):
+    shutil.rmtree(work)
+os.makedirs(work, exist_ok=True)
+seed_db = os.path.join(work, 'seed.db')
+
+conn = sqlite3.connect(seed_db, isolation_level=None)
+try:
+    conn.execute('PRAGMA page_size=4096')
+    conn.execute('PRAGMA journal_mode=DELETE')
+    conn.execute('CREATE TABLE analysis_history (code TEXT PRIMARY KEY, summary TEXT NOT NULL)')
+    conn.execute('CREATE TABLE padding_blob (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
+    conn.execute("INSERT INTO analysis_history(code, summary) VALUES ('600519', 'committed-before-crash')")
+    conn.execute('PRAGMA cache_size=1')
+    conn.execute('BEGIN IMMEDIATE')
+    conn.execute("UPDATE analysis_history SET summary = 'uncommitted-dirty-write' WHERE code = '600519'")
+    conn.execute("INSERT INTO analysis_history(code, summary) VALUES ('999999', 'uncommitted-ghost-row')")
+    big_payload = 'X' * 3500
+    for idx in range(40):
+        conn.execute('INSERT INTO padding_blob(id, payload) VALUES (?, ?)', (idx, big_payload))
+    journal_path = seed_db + '-journal'
+    assert os.path.isfile(journal_path) and os.path.getsize(journal_path) > 0
+    os.makedirs(os.path.dirname(legacy_db), exist_ok=True)
+    shutil.copy2(seed_db, legacy_db)
+    shutil.copy2(journal_path, legacy_db + '-journal')
+    conn.execute('ROLLBACK')
+finally:
+    conn.close()
+shutil.rmtree(work, ignore_errors=True)
+`;
+  runPythonSqliteHelper(script, [scratchRoot, legacyDbPath]);
+}
+
+function readRealSqliteRowsAndIntegrity(dbPath) {
+  const script = `
+import json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+try:
+    integrity = conn.execute('PRAGMA integrity_check').fetchone()[0]
+    rows = conn.execute('SELECT code, summary FROM analysis_history ORDER BY code').fetchall()
+    print(json.dumps({'integrity': integrity, 'rows': rows}))
+finally:
+    conn.close()
+`;
+  return JSON.parse(runPythonSqliteHelper(script, [dbPath]).trim());
+}
+
 test('macOS packaged runtime state uses userData and migrates old app bundle files', (t) => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-macos-migrate-'));
   const oldAppDir = path.join(tempRoot, 'Daily Stock Analysis.app', 'Contents', 'MacOS');
@@ -1117,7 +1257,14 @@ test('macOS packaged runtime state uses userData and migrates old app bundle fil
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.writeFileSync(exePath, '');
   fs.writeFileSync(path.join(oldAppDir, '.env'), 'OPENAI_API_KEY=old-key\n', 'utf-8');
-  fs.writeFileSync(oldDbPath, 'old-db');
+  createRealSqliteWalFixture({
+    scratchRoot: tempRoot,
+    legacyDbPath: oldDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'baseline-record',
+    walCode: '000001',
+    walSummary: 'committed-in-wal-only',
+  });
   fs.writeFileSync(oldLogPath, 'old-log\n', 'utf-8');
   fs.writeFileSync(oldHotspotDetailPath, '{"topic":"AI算力"}\n', 'utf-8');
 
@@ -1151,12 +1298,600 @@ test('macOS packaged runtime state uses userData and migrates old app bundle fil
     ].sort()
   );
   assert.equal(fs.readFileSync(path.join(userDataDir, '.env'), 'utf-8'), 'OPENAI_API_KEY=old-key\n');
-  assert.equal(fs.readFileSync(path.join(userDataDir, 'data', 'stock_analysis.db'), 'utf-8'), 'old-db');
+  const migratedDbPath = path.join(userDataDir, 'data', 'stock_analysis.db');
+  assert.equal(fs.existsSync(migratedDbPath), true);
+  assert.equal(fs.existsSync(`${migratedDbPath}-wal`), false);
+  assert.equal(fs.existsSync(`${migratedDbPath}-shm`), false);
+  assert.equal(fs.existsSync(`${migratedDbPath}-journal`), false);
+  const dbCheck = readRealSqliteRowsAndIntegrity(migratedDbPath);
+  assert.equal(dbCheck.integrity, 'ok');
+  assert.deepEqual(dbCheck.rows, [
+    ['000001', 'committed-in-wal-only'],
+    ['600519', 'baseline-record'],
+  ]);
   assert.equal(
     fs.readFileSync(path.join(userDataDir, 'data', 'screening', 'hotspot_details', 'AI算力', 'detail.json'), 'utf-8'),
     '{"topic":"AI算力"}\n'
   );
   assert.equal(fs.readFileSync(path.join(userDataDir, 'logs', 'desktop.log'), 'utf-8'), 'old-log\n');
+});
+
+test('macOS runtime migration skips entire legacy SQLite family when target DB exists', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-macos-wal-skip-'));
+  const oldAppDir = path.join(tempRoot, 'Daily Stock Analysis.app', 'Contents', 'MacOS');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const exePath = path.join(oldAppDir, 'Daily Stock Analysis');
+  const oldDbPath = path.join(oldAppDir, 'data', 'stock_analysis.db');
+  const targetDbPath = path.join(userDataDir, 'data', 'stock_analysis.db');
+
+  fs.mkdirSync(oldAppDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(exePath, '');
+  createRealSqliteWalFixture({
+    scratchRoot: tempRoot,
+    legacyDbPath: oldDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'baseline-record',
+    walCode: '600519',
+    walSummary: 'stale-legacy-wal-overwrite',
+    targetDbPath,
+    targetCode: '600519',
+    targetSummary: 'newer-target-analysis',
+  });
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    app: {
+      isPackaged: true,
+      getPath: (name) => {
+        if (name === 'exe') {
+          return exePath;
+        }
+        return userDataDir;
+      },
+    },
+  });
+
+  t.after(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const migrationResult = mainModule.migrateMacPackagedRuntimeState();
+  assert.deepEqual(migrationResult.migrated, []);
+  assert.deepEqual(migrationResult.failed, []);
+  assert.ok(migrationResult.skipped.includes(path.join('data', 'stock_analysis.db')));
+  assert.ok(migrationResult.skipped.includes(path.join('data', 'stock_analysis.db-wal')));
+  assert.equal(fs.existsSync(`${targetDbPath}-wal`), false);
+  assert.equal(fs.existsSync(`${targetDbPath}-shm`), false);
+  assert.equal(fs.existsSync(`${targetDbPath}-journal`), false);
+  const dbCheck = readRealSqliteRowsAndIntegrity(targetDbPath);
+  assert.equal(dbCheck.integrity, 'ok');
+  assert.deepEqual(dbCheck.rows, [['600519', 'newer-target-analysis']]);
+});
+
+test('macOS runtime migration reports corrupt legacy SQLite DB cleanly without leaving temp files', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-macos-corrupt-'));
+  const oldAppDir = path.join(tempRoot, 'Daily Stock Analysis.app', 'Contents', 'MacOS');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const exePath = path.join(oldAppDir, 'Daily Stock Analysis');
+  const oldDbPath = path.join(oldAppDir, 'data', 'stock_analysis.db');
+
+  fs.mkdirSync(path.dirname(oldDbPath), { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(exePath, '');
+  fs.writeFileSync(oldDbPath, 'not-a-valid-sqlite-database', 'utf-8');
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    app: {
+      isPackaged: true,
+      getPath: (name) => {
+        if (name === 'exe') {
+          return exePath;
+        }
+        return userDataDir;
+      },
+    },
+  });
+
+  t.after(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const migrationResult = mainModule.migrateMacPackagedRuntimeState();
+  assert.deepEqual(migrationResult.migrated, []);
+  assert.equal(migrationResult.failed.length, 1);
+  assert.ok(migrationResult.failed[0].includes(path.join('data', 'stock_analysis.db')));
+  assert.equal(fs.existsSync(path.join(userDataDir, 'data', 'stock_analysis.db')), false);
+  const dataDir = path.join(userDataDir, 'data');
+  if (fs.existsSync(dataDir)) {
+    assert.deepEqual(fs.readdirSync(dataDir), []);
+  }
+});
+
+test('macOS runtime migration fails closed on orphaned target SQLite sidecar without main DB', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-macos-orphan-sidecar-'));
+  const oldAppDir = path.join(tempRoot, 'Daily Stock Analysis.app', 'Contents', 'MacOS');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const exePath = path.join(oldAppDir, 'Daily Stock Analysis');
+  const oldDbPath = path.join(oldAppDir, 'data', 'stock_analysis.db');
+  const targetDataDir = path.join(userDataDir, 'data');
+  const orphanWalPath = path.join(targetDataDir, 'stock_analysis.db-wal');
+
+  fs.mkdirSync(oldAppDir, { recursive: true });
+  fs.mkdirSync(targetDataDir, { recursive: true });
+  fs.writeFileSync(exePath, '');
+  createRealSqliteWalFixture({
+    scratchRoot: tempRoot,
+    legacyDbPath: oldDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'baseline-record',
+    walCode: '000001',
+    walSummary: 'committed-in-wal-only',
+  });
+  fs.writeFileSync(orphanWalPath, 'orphaned-wal-bytes', 'utf-8');
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? exePath : userDataDir),
+    },
+  });
+
+  t.after(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const migrationResult = mainModule.migrateMacPackagedRuntimeState();
+  assert.deepEqual(migrationResult.migrated, []);
+  assert.equal(migrationResult.failed.length, 1);
+  assert.match(migrationResult.failed[0], /orphaned target SQLite sidecar/i);
+  assert.equal(fs.existsSync(path.join(targetDataDir, 'stock_analysis.db')), false);
+  assert.equal(fs.readFileSync(orphanWalPath, 'utf-8'), 'orphaned-wal-bytes');
+});
+
+test('macOS runtime migration recovers read-only hot rollback journal via writable staging copy', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-macos-hot-journal-'));
+  const oldAppDir = path.join(tempRoot, 'Daily Stock Analysis.app', 'Contents', 'MacOS');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const exePath = path.join(oldAppDir, 'Daily Stock Analysis');
+  const oldDbPath = path.join(oldAppDir, 'data', 'stock_analysis.db');
+
+  fs.mkdirSync(oldAppDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(exePath, '');
+  createRealSqliteHotJournalFixture({
+    scratchRoot: tempRoot,
+    legacyDbPath: oldDbPath,
+  });
+  fs.chmodSync(oldDbPath, 0o444);
+  fs.chmodSync(`${oldDbPath}-journal`, 0o444);
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? exePath : userDataDir),
+    },
+  });
+
+  t.after(() => {
+    for (const p of [oldDbPath, `${oldDbPath}-journal`]) {
+      try {
+        if (fs.existsSync(p)) {
+          fs.chmodSync(p, 0o666);
+        }
+      } catch (_error) {
+      }
+    }
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const migrationResult = mainModule.migrateMacPackagedRuntimeState();
+  assert.deepEqual(migrationResult.failed, []);
+  assert.deepEqual(migrationResult.migrated, [path.join('data', 'stock_analysis.db')]);
+  const targetDbPath = path.join(userDataDir, 'data', 'stock_analysis.db');
+  assert.equal(fs.existsSync(`${targetDbPath}-journal`), false);
+  assert.equal(fs.existsSync(`${targetDbPath}-wal`), false);
+  assert.equal(fs.existsSync(`${targetDbPath}-shm`), false);
+  const dbCheck = readRealSqliteRowsAndIntegrity(targetDbPath);
+  assert.equal(dbCheck.integrity, 'ok');
+  assert.deepEqual(dbCheck.rows, [['600519', 'committed-before-crash']]);
+});
+
+test('Windows NSIS backup and restore preserve real SQLite WAL rows and strip stale target sidecars', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-real-sqlite-'));
+  const appDir = path.join(tempRoot, 'app');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+  const appDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+  const backupDbPath = path.join(backupRoot, 'data', 'stock_analysis.db');
+
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+  createRealSqliteWalFixture({
+    scratchRoot: tempRoot,
+    legacyDbPath: appDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'baseline-record',
+    walCode: '000001',
+    walSummary: 'committed-in-wal-only',
+  });
+
+  let currentVersion = '3.12.0';
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+      getVersion: () => currentVersion,
+    },
+  });
+
+  t.after(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  // 1) Backup merges WAL cleanly into a single verified backup snapshot.
+  mainModule.backupPackagedRuntimeState();
+  assert.equal(fs.existsSync(backupDbPath), true);
+  assert.equal(fs.existsSync(`${backupDbPath}-wal`), false);
+  assert.equal(fs.existsSync(`${backupDbPath}-shm`), false);
+  assert.equal(fs.existsSync(`${backupDbPath}-journal`), false);
+  const backupCheck = readRealSqliteRowsAndIntegrity(backupDbPath);
+  assert.equal(backupCheck.integrity, 'ok');
+  assert.deepEqual(backupCheck.rows, [
+    ['000001', 'committed-in-wal-only'],
+    ['600519', 'baseline-record'],
+  ]);
+
+  // 2) Simulate an upgrade leaving a stale target DB + stale WAL that would overwrite 600519 if left behind.
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'stale-target'),
+    legacyDbPath: appDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'stale-target-base',
+    walCode: '600519',
+    walSummary: 'stale-target-wal-poison',
+  });
+  assert.equal(fs.existsSync(`${appDbPath}-wal`), true);
+
+  currentVersion = '3.13.0';
+  const restoreResult = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.deepEqual(restoreResult.failed, []);
+  assert.equal(fs.existsSync(`${appDbPath}-wal`), false);
+  assert.equal(fs.existsSync(`${appDbPath}-shm`), false);
+  assert.equal(fs.existsSync(`${appDbPath}-journal`), false);
+  const restoredCheck = readRealSqliteRowsAndIntegrity(appDbPath);
+  assert.equal(restoredCheck.integrity, 'ok');
+  assert.deepEqual(restoredCheck.rows, [
+    ['000001', 'committed-in-wal-only'],
+    ['600519', 'baseline-record'],
+  ]);
+});
+
+for (const failure of ['retired backup deletion', 'backup retirement', 'partial manifest rewrite']) {
+  test(`Windows SQLite restore cannot replay a stale snapshot after ${failure}`, (t) => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-restore-once-'));
+    const appDir = path.join(tempRoot, 'app');
+    const userDataDir = path.join(tempRoot, 'userData');
+    const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+    const appDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+    const manifestPath = path.join(backupRoot, 'runtime-state.json');
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+    createRealSqliteWalFixture({
+      scratchRoot: tempRoot,
+      legacyDbPath: appDbPath,
+      baselineCode: '600519',
+      baselineSummary: 'before-upgrade',
+      walCode: '000001',
+      walSummary: 'committed-before-upgrade',
+    });
+
+    let currentVersion = '3.12.0';
+    const mainModule = loadMainModule(t, {
+      platform: 'win32',
+      app: {
+        isPackaged: true,
+        getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+        getVersion: () => currentVersion,
+      },
+    });
+    t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+    if (failure === 'partial manifest rewrite') {
+      fs.writeFileSync(path.join(appDir, '.env'), 'REPORT_LANGUAGE=zh\n');
+    }
+    mainModule.backupPackagedRuntimeState();
+    currentVersion = '3.13.0';
+
+    const { rmSync, renameSync, copyFileSync } = fs;
+    let attempted = false;
+    fs.rmSync = (target, ...args) => {
+      if (failure === 'retired backup deletion' && (
+        target === backupRoot || (
+          path.dirname(target) === userDataDir &&
+          path.basename(target).startsWith('.dsa-desktop-update-backup.staging-')
+        )
+      )) {
+        attempted = true;
+        throw new Error('directory held open');
+      }
+      return rmSync(target, ...args);
+    };
+    fs.renameSync = (source, target) => {
+      if (
+        (failure === 'backup retirement' && source === backupRoot) ||
+        (failure === 'partial manifest rewrite' && target === manifestPath)
+      ) {
+        attempted = true;
+        throw new Error('rename blocked');
+      }
+      return renameSync(source, target);
+    };
+    fs.copyFileSync = (source, target) => {
+      if (failure === 'partial manifest rewrite' && source === path.join(backupRoot, '.env')) {
+        throw new Error('config restore blocked');
+      }
+      return copyFileSync(source, target);
+    };
+
+    let result;
+    try {
+      result = mainModule.restorePackagedRuntimeStateFromBackup();
+    } finally {
+      Object.assign(fs, { rmSync, renameSync, copyFileSync });
+    }
+
+    if (failure !== 'retired backup deletion') {
+      // If we cannot record that the snapshot is retired, startup must not
+      // start the backend before a safe retry.
+      assert.ok(result.failed.some((msg) => msg.startsWith('data/stock_analysis.db') && msg.includes('rename blocked')));
+      assert.ok(attempted);
+      assert.equal(fs.existsSync(manifestPath), true);
+      assert.deepEqual(mainModule.restorePackagedRuntimeStateFromBackup().failed, []);
+    } else {
+      assert.ok(attempted);
+      assert.deepEqual(result.failed, []);
+    }
+
+    runPythonSqliteHelper(`
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as conn:
+    conn.execute("INSERT INTO analysis_history VALUES ('000002', 'written-after-upgrade')")
+`, [appDbPath]);
+    const laterBoot = mainModule.restorePackagedRuntimeStateFromBackup();
+    assert.deepEqual(laterBoot.restored, []);
+    assert.equal(fs.existsSync(backupRoot), false);
+    assert.deepEqual(readRealSqliteRowsAndIntegrity(appDbPath), {
+      integrity: 'ok',
+      rows: [
+        ['000001', 'committed-before-upgrade'],
+        ['000002', 'written-after-upgrade'],
+        ['600519', 'before-upgrade'],
+      ],
+    });
+  });
+}
+
+test('restorePackagedRuntimeStateFromBackup fails closed on missing manifest WAL and retries full DB family atomically', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-atomic-family-'));
+  const appDir = path.join(tempRoot, 'app');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+  const backupDbPath = path.join(backupRoot, 'data', 'stock_analysis.db');
+  const targetDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+  const manifestPath = path.join(backupRoot, 'runtime-state.json');
+  const dbRel = path.join('data', 'stock_analysis.db');
+  const walRel = path.join('data', 'stock_analysis.db-wal');
+
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+
+  // Seed real backup DB+WAL and a separate real target DB.
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed-backup'),
+    legacyDbPath: backupDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'backup-base',
+    walCode: '000001',
+    walSummary: 'backup-wal-row',
+    targetDbPath,
+    targetCode: '600519',
+    targetSummary: 'existing-target-row',
+  });
+  const savedWalBytes = fs.readFileSync(`${backupDbPath}-wal`);
+  // Case A: Manifest lists DB + WAL, but backup WAL is missing -> must fail closed and leave target untouched.
+  fs.rmSync(`${backupDbPath}-wal`, { force: true });
+  fs.writeFileSync(
+    manifestPath,
+    JSON.stringify({ appVersion: '3.12.0', files: [dbRel, walRel] }),
+    'utf-8'
+  );
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+      getVersion: () => '3.13.0',
+    },
+  });
+
+  const originalCopyFileSync = fs.copyFileSync;
+  t.after(() => {
+    fs.copyFileSync = originalCopyFileSync;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const missingWalResult = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.equal(missingWalResult.failed.length, 1);
+  assert.match(missingWalResult.failed[0], /missing backup SQLite file/i);
+  assert.equal(fs.existsSync(backupRoot), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(manifestPath, 'utf-8')).files, [dbRel, walRel]);
+  const untouchedTarget = readRealSqliteRowsAndIntegrity(targetDbPath);
+  assert.equal(untouchedTarget.integrity, 'ok');
+  assert.deepEqual(untouchedTarget.rows, [['600519', 'existing-target-row']]);
+
+  // Case B: Restore backup WAL, inject failure on WAL copy -> pending manifest keeps BOTH DB & WAL,
+  // target remains untouched, and retry succeeds cleanly.
+  fs.writeFileSync(`${backupDbPath}-wal`, savedWalBytes);
+  let failWalCopy = true;
+  fs.copyFileSync = (source, target) => {
+    if (failWalCopy && source === `${backupDbPath}-wal`) {
+      throw new Error('wal target locked');
+    }
+    return originalCopyFileSync(source, target);
+  };
+
+  const lockedResult = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.equal(lockedResult.failed.length, 1);
+  assert.deepEqual(lockedResult.restored, []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(manifestPath, 'utf-8')).files, [dbRel, walRel]);
+  assert.equal(
+    fs.readdirSync(path.dirname(targetDbPath)).some((name) => name.includes('.restoring.')),
+    false
+  );
+  const stillUntouched = readRealSqliteRowsAndIntegrity(targetDbPath);
+  assert.deepEqual(stillUntouched.rows, [['600519', 'existing-target-row']]);
+
+  failWalCopy = false;
+  const retryResult = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.deepEqual(retryResult.failed, []);
+  assert.equal(fs.existsSync(backupRoot), false);
+  const finalCheck = readRealSqliteRowsAndIntegrity(targetDbPath);
+  assert.equal(finalCheck.integrity, 'ok');
+  assert.deepEqual(finalCheck.rows, [
+    ['000001', 'backup-wal-row'],
+    ['600519', 'backup-base'],
+  ]);
+});
+
+test('backupPackagedRuntimeState stages atomically so pre-manifest crash never blocks restarting previous version (OR-COR-ea1b8457)', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-pre-manifest-crash-'));
+  const appDir = path.join(tempRoot, 'app');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const appDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+  const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+  fs.writeFileSync(path.join(appDir, '.env'), 'STOCK_LIST=600519\n', 'utf-8');
+
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed'),
+    legacyDbPath: appDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'baseline-record',
+    walCode: '000001',
+    walSummary: 'committed-in-wal-only',
+  });
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+      getVersion: () => '3.12.0',
+    },
+  });
+
+  const originalWriteFileSync = fs.writeFileSync;
+  t.after(() => {
+    fs.writeFileSync = originalWriteFileSync;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  // Case A: Inject failure while writing runtime-state.json (after DB snapshot finished).
+  fs.writeFileSync = (filePath, data, options) => {
+    if (String(filePath).includes('runtime-state.json.tmp.')) {
+      throw new Error('simulated crash before manifest publish');
+    }
+    return originalWriteFileSync(filePath, data, options);
+  };
+
+  assert.throws(
+    () => mainModule.backupPackagedRuntimeState(),
+    /simulated crash before manifest publish/
+  );
+  fs.writeFileSync = originalWriteFileSync;
+
+  // Formal backupRoot must NOT exist without a manifest, and restarting previous version must succeed.
+  assert.equal(fs.existsSync(backupRoot), false);
+  const restartAfterInterruptedBackup = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.deepEqual(restartAfterInterruptedBackup.failed, []);
+
+  // Case B: Simulate hard SIGKILL leaving a non-empty unpublished staging directory on disk.
+  const leftoverStaging = path.join(userDataDir, '.dsa-desktop-update-backup.staging-sigkill');
+  fs.mkdirSync(path.join(leftoverStaging, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(leftoverStaging, 'data', 'stock_analysis.db'), 'partial');
+
+  const restartAfterSigkill = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.deepEqual(restartAfterSigkill.failed, []);
+  assert.equal(fs.existsSync(leftoverStaging), false);
+});
+
+test('restorePackagedRuntimeStateFromBackup recovers unlisted WAL left by legacy partial-restore manifest (OR-COM-cd2b954b)', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-legacy-unlisted-wal-'));
+  const appDir = path.join(tempRoot, 'app');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+  const backupDbPath = path.join(backupRoot, 'data', 'stock_analysis.db');
+  const targetDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+  const manifestPath = path.join(backupRoot, 'runtime-state.json');
+  const dbRel = path.join('data', 'stock_analysis.db');
+
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed'),
+    legacyDbPath: backupDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'legacy-base',
+    walCode: '000001',
+    walSummary: 'legacy-unlisted-wal-commit',
+    targetDbPath,
+    targetCode: '600519',
+    targetSummary: 'existing-target-row',
+  });
+  assert.equal(fs.existsSync(`${backupDbPath}-wal`), true);
+
+  // Older partial restore rewrote manifest.files to only list the main DB while leaving -wal in backupRoot.
+  fs.writeFileSync(
+    manifestPath,
+    JSON.stringify({ appVersion: '3.12.0', files: [dbRel] }),
+    'utf-8'
+  );
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+      getVersion: () => '3.13.0',
+    },
+  });
+
+  t.after(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const restoreResult = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.deepEqual(restoreResult.failed, []);
+  assert.equal(fs.existsSync(backupRoot), false);
+  const finalCheck = readRealSqliteRowsAndIntegrity(targetDbPath);
+  assert.equal(finalCheck.integrity, 'ok');
+  assert.deepEqual(finalCheck.rows, [
+    ['000001', 'legacy-unlisted-wal-commit'],
+    ['600519', 'legacy-base'],
+  ]);
 });
 
 test('macOS runtime migration does not overwrite existing userData files', (t) => {
@@ -2012,4 +2747,902 @@ test('stopBackend escalates SIGTERM to SIGKILL even when child.killed is true an
   assert.equal(mainModule.__getBackendProcessForTest(), stuckBackend);
   assert.equal(retryState.stage, mainModule.STARTUP_STAGE.ERROR);
   assert.match(retryState.error, /did not exit/i);
+});
+
+test('macOS startup blocks backend launch on DB migration failure and recovers on retry', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-mac-block-retry-'));
+  const oldAppDir = path.join(tempRoot, 'Daily Stock Analysis.app', 'Contents', 'MacOS');
+  const resourcesPath = path.join(tempRoot, 'Daily Stock Analysis.app', 'Contents', 'Resources');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const exePath = path.join(oldAppDir, 'Daily Stock Analysis');
+  const oldDbPath = path.join(oldAppDir, 'data', 'stock_analysis.db');
+  const targetDataDir = path.join(userDataDir, 'data');
+  const orphanWalPath = path.join(targetDataDir, 'stock_analysis.db-wal');
+
+  const originalResourcesPathDescriptor = Object.getOwnPropertyDescriptor(process, 'resourcesPath');
+  Object.defineProperty(process, 'resourcesPath', {
+    configurable: true,
+    writable: true,
+    value: resourcesPath,
+  });
+
+  fs.mkdirSync(oldAppDir, { recursive: true });
+  fs.mkdirSync(path.join(resourcesPath, 'backend', 'stock_analysis'), { recursive: true });
+  fs.mkdirSync(targetDataDir, { recursive: true });
+  fs.writeFileSync(exePath, '');
+  fs.writeFileSync(path.join(resourcesPath, 'backend', 'stock_analysis', 'stock_analysis'), '');
+  createRealSqliteWalFixture({
+    scratchRoot: tempRoot,
+    legacyDbPath: oldDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'baseline-record',
+    walCode: '000001',
+    walSummary: 'committed-in-wal-only',
+  });
+  // Orphaned target sidecar forces macOS DB migration failure on initial launch.
+  fs.writeFileSync(orphanWalPath, 'orphaned-wal', 'utf-8');
+
+  let spawnCalls = 0;
+  let readyCallback = null;
+  const loadedUrls = [];
+
+  function fakeBrowserWindow() {
+    const win = {
+      isDestroyed: () => false,
+      setBackgroundColor: () => undefined,
+      once: () => undefined,
+      webContents: {
+        on: () => undefined,
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        getURL: () => 'file:///loading.html',
+      },
+      loadFile: async () => undefined,
+      loadURL: async (url) => {
+        loadedUrls.push(url);
+      },
+    };
+    return win;
+  }
+
+  const fakeNet = {
+    createServer: () => {
+      const server = new EventEmitter();
+      server.once = (event, handler) => {
+        server.on(event, handler);
+        return server;
+      };
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+        return server;
+      };
+      server.close = (cb) => {
+        if (cb) {
+          process.nextTick(cb);
+        }
+      };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: (_url, onResponse) => {
+      const request = new EventEmitter();
+      const response = new EventEmitter();
+      request.setTimeout = () => undefined;
+      request.destroy = () => undefined;
+      response.statusCode = 200;
+      response.resume = () => undefined;
+      process.nextTick(() => onResponse(response));
+      return request;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: fakeBrowserWindow,
+    http: fakeHttp,
+    net: fakeNet,
+    childProcess: {
+      execFileSync: require('child_process').execFileSync,
+      spawn: () => {
+        spawnCalls += 1;
+        const proc = new EventEmitter();
+        proc.pid = 9191;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        proc.kill = () => {
+          proc.exitCode = 0;
+          proc.emit('exit', 0, null);
+        };
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: true,
+      getVersion: () => '3.36.0',
+      getPath: (name) => (name === 'exe' ? exePath : userDataDir),
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+    electronUpdater: {
+      autoDownload: false,
+      autoInstallOnAppQuit: false,
+      on: () => undefined,
+      checkForUpdates: async () => undefined,
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+
+  t.after(() => {
+    mainModule.__setDesktopUpdateCheckerForTest(null);
+    if (originalResourcesPathDescriptor) {
+      Object.defineProperty(process, 'resourcesPath', originalResourcesPathDescriptor);
+    } else {
+      delete process.resourcesPath;
+    }
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  // Initial startup must block backend launch instead of creating an empty target DB.
+  await readyCallback();
+  const getState = mainModule.__getIpcMainHandler('desktop:get-startup-state');
+  const retryHandler = mainModule.__getIpcMainHandler('desktop:retry-startup');
+  const blockedState = await getState();
+  assert.equal(blockedState.stage, mainModule.STARTUP_STAGE.ERROR);
+  assert.equal(blockedState.failedStage, mainModule.STARTUP_STAGE.INITIALIZING);
+  assert.match(blockedState.error, /migration failed/i);
+  assert.equal(spawnCalls, 0);
+  assert.equal(fs.existsSync(path.join(targetDataDir, 'stock_analysis.db')), false);
+
+  // After resolving the orphaned sidecar, retry re-runs migration, preserves WAL data, and starts cleanly.
+  fs.rmSync(orphanWalPath, { force: true });
+  const recoveredState = await retryHandler();
+  assert.equal(recoveredState.stage, mainModule.STARTUP_STAGE.READY);
+  assert.equal(spawnCalls, 1);
+  assert.equal(loadedUrls.length, 1);
+  const migratedCheck = readRealSqliteRowsAndIntegrity(path.join(targetDataDir, 'stock_analysis.db'));
+  assert.equal(migratedCheck.integrity, 'ok');
+  assert.deepEqual(migratedCheck.rows, [
+    ['000001', 'committed-in-wal-only'],
+    ['600519', 'baseline-record'],
+  ]);
+});
+
+test('installDownloadedUpdate aborts before backup and quitAndInstall when stopBackend times out', async (t) => {
+  const updaterEvents = {};
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-update-stop-timeout-'));
+  const exeDir = path.join(tempRoot, 'app');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const exePath = path.join(exeDir, 'Daily Stock Analysis.exe');
+  const uninstallPath = path.join(exeDir, 'Uninstall Daily Stock Analysis.exe');
+  const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+  const originalSetTimeout = global.setTimeout;
+  let quitAndInstallCalled = false;
+
+  const stuckBackend = new EventEmitter();
+  stuckBackend.pid = 42424;
+  stuckBackend.killed = false;
+  stuckBackend.exitCode = null;
+  stuckBackend.signalCode = null;
+  stuckBackend.stdout = new EventEmitter();
+  stuckBackend.stderr = new EventEmitter();
+  stuckBackend.kill = () => {
+    stuckBackend.killed = true;
+  };
+
+  const fakeUpdater = {
+    autoDownload: true,
+    autoInstallOnAppQuit: false,
+    on: (event, handler) => {
+      updaterEvents[event] = handler;
+    },
+    checkForUpdates: async () => {
+      if (typeof updaterEvents['update-downloaded'] === 'function') {
+        await updaterEvents['update-downloaded']({
+          version: 'v3.13.0',
+          releaseDate: '2026-04-25T01:00:00Z',
+          releaseName: 'v3.13.0',
+        });
+      }
+    },
+    quitAndInstall: () => {
+      quitAndInstallCalled = true;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    dialog: {
+      showMessageBox: async () => ({ response: 0 }),
+    },
+    electronUpdater: fakeUpdater,
+    platform: 'win32',
+    childProcess: {
+      spawn: () => {
+        const taskkillProc = new EventEmitter();
+        taskkillProc.unref = () => undefined;
+        return taskkillProc;
+      },
+    },
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? exePath : userDataDir),
+      getVersion: () => '3.12.0',
+    },
+  });
+
+  fs.mkdirSync(exeDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(uninstallPath, '');
+  fs.writeFileSync(path.join(exeDir, '.env'), 'RUN_MODE=desktop\n', 'utf-8');
+
+  mainModule.__setMainWindowForTest({
+    isDestroyed: () => false,
+    webContents: { send: () => undefined },
+  });
+  mainModule.__setBackendProcessForTest(stuckBackend);
+  global.setTimeout = (callback, delay, ...args) => (
+    originalSetTimeout(callback, delay >= 1000 ? 0 : delay, ...args)
+  );
+
+  t.after(() => {
+    global.setTimeout = originalSetTimeout;
+    mainModule.__setBackendProcessForTest(null);
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  await mainModule.__getIpcMainHandler('desktop:check-for-updates')();
+  await assert.rejects(
+    mainModule.__getIpcMainHandler('desktop:install-downloaded-update')(),
+    /未能.*停止|取消自动更新/
+  );
+  const state = await mainModule.__getIpcMainHandler('desktop:get-update-state')();
+  assert.equal(state.status, mainModule.UPDATE_STATUS.ERROR);
+  assert.equal(quitAndInstallCalled, false);
+  assert.equal(fs.existsSync(backupRoot), false);
+});
+
+test('bundled backend SQLite helper backs up real WAL with empty PATH and rejects sidecar-only source', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-bundled-helper-'));
+  const appDir = path.join(tempRoot, 'app');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+  const appDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+  const backupDbPath = path.join(backupRoot, 'data', 'stock_analysis.db');
+
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+  createRealSqliteWalFixture({
+    scratchRoot: tempRoot,
+    legacyDbPath: appDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'baseline-record',
+    walCode: '000001',
+    walSummary: 'committed-in-wal-only',
+  });
+
+  // Resolve absolute Python binary BEFORE clearing PATH so the helper wrapper behaves like
+  // a self-contained PyInstaller frozen stock_analysis.exe with zero host tools on PATH.
+  const absPython = runPythonSqliteHelper('import sys; print(sys.executable)', []).trim();
+  const repoMainPy = path.resolve(__dirname, '..', '..', '..', 'main.py');
+  const isHostWin = path.sep === '\\' || process.env.OS === 'Windows_NT';
+  const helperLauncher = path.join(tempRoot, isHostWin ? 'stock_analysis.cmd' : 'stock_analysis.sh');
+  if (isHostWin) {
+    fs.writeFileSync(helperLauncher, `@echo off\r\n"${absPython}" "${repoMainPy}" %*\r\n`, 'utf-8');
+  } else {
+    fs.writeFileSync(helperLauncher, `#!/bin/sh\nexec "${absPython}" "${repoMainPy}" "$@"\n`, 'utf-8');
+    fs.chmodSync(helperLauncher, 0o755);
+  }
+
+  const originalPath = process.env.PATH;
+  const originalBackendPath = process.env.DSA_BACKEND_PATH;
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+      getVersion: () => '3.12.0',
+    },
+  });
+
+  t.after(() => {
+    if (originalPath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = originalPath;
+    }
+    if (originalBackendPath === undefined) {
+      delete process.env.DSA_BACKEND_PATH;
+    } else {
+      process.env.DSA_BACKEND_PATH = originalBackendPath;
+    }
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  process.env.DSA_BACKEND_PATH = helperLauncher;
+  process.env.PATH = '';
+
+  mainModule.backupPackagedRuntimeState();
+
+  // Restore PATH for test assertion helper.
+  process.env.PATH = originalPath || '';
+  assert.equal(fs.existsSync(backupDbPath), true);
+  assert.equal(fs.existsSync(`${backupDbPath}-wal`), false);
+  const backupCheck = readRealSqliteRowsAndIntegrity(backupDbPath);
+  assert.equal(backupCheck.integrity, 'ok');
+  assert.deepEqual(backupCheck.rows, [
+    ['000001', 'committed-in-wal-only'],
+    ['600519', 'baseline-record'],
+  ]);
+
+  // Incomplete sidecar-only source (no main DB) must throw instead of silently skipping.
+  fs.rmSync(appDbPath, { force: true });
+  fs.writeFileSync(`${appDbPath}-wal`, 'orphan-source-wal', 'utf-8');
+  assert.throws(() => mainModule.backupPackagedRuntimeState(), /Incomplete SQLite database family/i);
+});
+
+test('Windows live-publication WAL lock rolls back previous live family and blocks startup until retry succeeds', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-live-rollback-'));
+  const appDir = path.join(tempRoot, 'app');
+  const resourcesPath = path.join(tempRoot, 'resources');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const exePath = path.join(appDir, 'Daily Stock Analysis.exe');
+  const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+  const backupDbPath = path.join(backupRoot, 'data', 'stock_analysis.db');
+  const liveDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+  const manifestPath = path.join(backupRoot, 'runtime-state.json');
+
+  const originalResourcesPathDescriptor = Object.getOwnPropertyDescriptor(process, 'resourcesPath');
+  Object.defineProperty(process, 'resourcesPath', {
+    configurable: true,
+    writable: true,
+    value: resourcesPath,
+  });
+
+  fs.mkdirSync(path.join(resourcesPath, 'backend', 'stock_analysis'), { recursive: true });
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(exePath, '');
+  fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+  fs.writeFileSync(path.join(resourcesPath, 'backend', 'stock_analysis', 'stock_analysis.exe'), '');
+
+  // Seed a real SQLite backup DB+WAL and a separate real live DB+WAL on disk.
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed-backup'),
+    legacyDbPath: backupDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'backup-base',
+    walCode: '000001',
+    walSummary: 'backup-wal-row',
+  });
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed-live'),
+    legacyDbPath: liveDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'live-prev-base',
+    walCode: '300750',
+    walSummary: 'live-prev-wal',
+  });
+  fs.writeFileSync(
+    manifestPath,
+    JSON.stringify({
+      appVersion: '3.12.0',
+      files: [path.join('data', 'stock_analysis.db'), path.join('data', 'stock_analysis.db-wal')],
+    }),
+    'utf-8'
+  );
+
+  // Inject failure AFTER the live main DB has already been moved into rollbackDir,
+  // right when moving the locked live -wal file.
+  const originalRenameSync = fs.renameSync;
+  let lockLiveWal = true;
+  let sawLiveMainMoveBeforeWalFail = false;
+  fs.renameSync = (from, to) => {
+    if (lockLiveWal && from === liveDbPath) {
+      sawLiveMainMoveBeforeWalFail = true;
+    }
+    if (lockLiveWal && from === `${liveDbPath}-wal`) {
+      const err = new Error('EBUSY: live WAL locked');
+      err.code = 'EBUSY';
+      throw err;
+    }
+    return originalRenameSync(from, to);
+  };
+
+  let spawnCalls = 0;
+  let readyCallback = null;
+  function fakeBrowserWindow() {
+    return {
+      isDestroyed: () => false,
+      setBackgroundColor: () => undefined,
+      once: () => undefined,
+      webContents: {
+        on: () => undefined,
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        getURL: () => 'file:///loading.html',
+      },
+      loadFile: async () => undefined,
+      loadURL: async () => undefined,
+    };
+  }
+  const fakeNet = {
+    createServer: () => {
+      const server = new EventEmitter();
+      server.once = (event, handler) => {
+        server.on(event, handler);
+        return server;
+      };
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+        return server;
+      };
+      server.close = (cb) => {
+        if (cb) {
+          process.nextTick(cb);
+        }
+      };
+      return server;
+    },
+  };
+  const fakeHttp = {
+    get: (_url, onResponse) => {
+      const request = new EventEmitter();
+      const response = new EventEmitter();
+      request.setTimeout = () => undefined;
+      request.destroy = () => undefined;
+      response.statusCode = 200;
+      response.resume = () => undefined;
+      process.nextTick(() => onResponse(response));
+      return request;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    browserWindow: fakeBrowserWindow,
+    http: fakeHttp,
+    net: fakeNet,
+    childProcess: {
+      execFileSync: require('child_process').execFileSync,
+      spawn: () => {
+        spawnCalls += 1;
+        const proc = new EventEmitter();
+        proc.pid = 6161;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        proc.kill = () => {
+          proc.exitCode = 0;
+          proc.emit('exit', 0, null);
+        };
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: true,
+      getVersion: () => '3.13.0',
+      getPath: (name) => (name === 'exe' ? exePath : userDataDir),
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+    electronUpdater: {
+      autoDownload: false,
+      autoInstallOnAppQuit: false,
+      on: () => undefined,
+      checkForUpdates: async () => undefined,
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+
+  t.after(() => {
+    fs.renameSync = originalRenameSync;
+    mainModule.__setDesktopUpdateCheckerForTest(null);
+    if (originalResourcesPathDescriptor) {
+      Object.defineProperty(process, 'resourcesPath', originalResourcesPathDescriptor);
+    } else {
+      delete process.resourcesPath;
+    }
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  await readyCallback();
+  assert.equal(sawLiveMainMoveBeforeWalFail, true);
+  assert.equal(spawnCalls, 0);
+  const blockedState = await mainModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(blockedState.stage, mainModule.STARTUP_STAGE.ERROR);
+  assert.equal(blockedState.failedStage, mainModule.STARTUP_STAGE.INITIALIZING);
+  assert.match(blockedState.error, /restore failed/i);
+
+  // Previous live DB + WAL must both be rolled back intact (no mixed new-DB + old-WAL!).
+  const liveAfterRollback = readRealSqliteRowsAndIntegrity(liveDbPath);
+  assert.equal(liveAfterRollback.integrity, 'ok');
+  assert.deepEqual(liveAfterRollback.rows, [
+    ['300750', 'live-prev-wal'],
+    ['600519', 'live-prev-base'],
+  ]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(manifestPath, 'utf-8')).files, [
+    path.join('data', 'stock_analysis.db'),
+    path.join('data', 'stock_analysis.db-wal'),
+  ]);
+
+  // Clear the lock and retry startup -> restore succeeds atomically and backend starts.
+  lockLiveWal = false;
+  const recoveredState = await mainModule.__getIpcMainHandler('desktop:retry-startup')();
+  assert.equal(recoveredState.stage, mainModule.STARTUP_STAGE.READY);
+  assert.equal(spawnCalls, 1);
+  assert.equal(fs.existsSync(`${liveDbPath}-wal`), false);
+  const finalRestored = readRealSqliteRowsAndIntegrity(liveDbPath);
+  assert.equal(finalRestored.integrity, 'ok');
+  assert.deepEqual(finalRestored.rows, [
+    ['000001', 'backup-wal-row'],
+    ['600519', 'backup-base'],
+  ]);
+});
+
+test('macOS migration enforces contested fs.linkSync EEXIST, recovery classification, and EACCES startup error UI', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-mac-edges-'));
+  const oldAppDir = path.join(tempRoot, 'Daily Stock Analysis.app', 'Contents', 'MacOS');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const exePath = path.join(oldAppDir, 'Daily Stock Analysis');
+  const oldDbPath = path.join(oldAppDir, 'data', 'stock_analysis.db');
+  const targetDbPath = path.join(userDataDir, 'data', 'stock_analysis.db');
+
+  fs.mkdirSync(oldAppDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(exePath, '');
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed-race'),
+    legacyDbPath: oldDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'legacy-loser',
+    walCode: '000001',
+    walSummary: 'legacy-wal-loser',
+  });
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? exePath : userDataDir),
+    },
+  });
+
+  const originalLinkSync = fs.linkSync;
+  let linkContested = false;
+  fs.linkSync = (src, dest) => {
+    if (dest === targetDbPath && !fs.existsSync(dest)) {
+      linkContested = true;
+      runPythonSqliteHelper(
+        `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+try:
+    conn.execute("CREATE TABLE analysis_history (code TEXT PRIMARY KEY, summary TEXT NOT NULL)")
+    conn.execute("INSERT INTO analysis_history(code, summary) VALUES ('600519', 'concurrent-winner')")
+    conn.commit()
+finally:
+    conn.close()
+`,
+        [dest]
+      );
+    }
+    return originalLinkSync(src, dest);
+  };
+
+  t.after(() => {
+    fs.linkSync = originalLinkSync;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  // 1) Genuine contested fs.linkSync EEXIST preserves concurrent winner and cleans temp dirs.
+  const raceResult = mainModule.migrateMacPackagedRuntimeState();
+  fs.linkSync = originalLinkSync;
+  assert.equal(linkContested, true);
+  assert.equal(raceResult.failed.length, 1);
+  assert.match(raceResult.failed[0], /EEXIST/i);
+  const winnerCheck = readRealSqliteRowsAndIntegrity(targetDbPath);
+  assert.equal(winnerCheck.integrity, 'ok');
+  assert.deepEqual(winnerCheck.rows, [['600519', 'concurrent-winner']]);
+  assert.equal(
+    fs.readdirSync(path.dirname(targetDbPath)).some((n) => n.startsWith('.dsa-sqlite-migrate-')),
+    false
+  );
+
+  // 2) Target directory instead of regular file fails closed.
+  fs.rmSync(targetDbPath, { force: true });
+  fs.mkdirSync(targetDbPath, { recursive: true });
+  const dirTargetRes = mainModule.migrateMacPackagedRuntimeState();
+  assert.equal(dirTargetRes.failed.length, 1);
+  assert.match(dirTargetRes.failed[0], /not a regular file: directory/i);
+
+  // 3) Source sidecar-only (no legacy main DB) fails closed.
+  fs.rmSync(targetDbPath, { recursive: true, force: true });
+  fs.rmSync(oldDbPath, { force: true });
+  fs.writeFileSync(`${oldDbPath}-wal`, 'legacy-orphan-wal', 'utf-8');
+  const sidecarOnlyRes = mainModule.migrateMacPackagedRuntimeState();
+  assert.equal(sidecarOnlyRes.failed.length, 1);
+  assert.match(sidecarOnlyRes.failed[0], /incomplete legacy SQLite family/i);
+
+  // 4) Orphaned target WAL when legacy bundle has NO DB files at all still fails closed.
+  fs.rmSync(path.join(oldAppDir, 'data'), { recursive: true, force: true });
+  fs.writeFileSync(`${targetDbPath}-wal`, 'orphan-target-wal', 'utf-8');
+  const orphanNoLegacyRes = mainModule.migrateMacPackagedRuntimeState();
+  assert.equal(orphanNoLegacyRes.failed.length, 1);
+  assert.match(orphanNoLegacyRes.failed[0], /orphaned target SQLite sidecar/i);
+
+  // 5) EACCES during createWindow initial discovery creates BrowserWindow and routes to ERROR/INITIALIZING.
+  fs.rmSync(`${targetDbPath}-wal`, { force: true });
+  const originalLstatSync = fs.lstatSync;
+  let browserWindowsCreated = 0;
+  let spawnCalls = 0;
+  let readyCallback = null;
+  const eaccesModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: function fakeWin() {
+      browserWindowsCreated += 1;
+      return {
+        isDestroyed: () => false,
+        setBackgroundColor: () => undefined,
+        once: () => undefined,
+        webContents: {
+          on: () => undefined,
+          setWindowOpenHandler: () => undefined,
+          send: () => undefined,
+          getURL: () => 'file:///loading.html',
+        },
+        loadFile: async () => undefined,
+        loadURL: async () => undefined,
+      };
+    },
+    childProcess: {
+      spawn: () => {
+        spawnCalls += 1;
+        return new EventEmitter();
+      },
+    },
+    app: {
+      isPackaged: true,
+      getVersion: () => '3.36.0',
+      getPath: (name) => (name === 'exe' ? exePath : userDataDir),
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+    electronUpdater: {
+      autoDownload: false,
+      autoInstallOnAppQuit: false,
+      on: () => undefined,
+      checkForUpdates: async () => undefined,
+    },
+  });
+
+  fs.lstatSync = (targetPath, ...rest) => {
+    if (targetPath === targetDbPath) {
+      const err = new Error('EACCES: permission denied');
+      err.code = 'EACCES';
+      throw err;
+    }
+    return originalLstatSync(targetPath, ...rest);
+  };
+  try {
+    await readyCallback();
+  } finally {
+    fs.lstatSync = originalLstatSync;
+  }
+  assert.equal(browserWindowsCreated, 1);
+  assert.equal(spawnCalls, 0);
+  const eaccesState = await eaccesModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(eaccesState.stage, eaccesModule.STARTUP_STAGE.ERROR);
+  assert.equal(eaccesState.failedStage, eaccesModule.STARTUP_STAGE.INITIALIZING);
+  assert.match(eaccesState.error, /EACCES/i);
+});
+
+test('Windows restore rejects corrupt backup header, malformed manifest, live directory, and retains rollbackDir on incomplete rollback', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-hardening-'));
+  const appDir = path.join(tempRoot, 'app');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
+  const backupDbPath = path.join(backupRoot, 'data', 'stock_analysis.db');
+  const liveDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+  const manifestPath = path.join(backupRoot, 'runtime-state.json');
+
+  fs.mkdirSync(path.dirname(backupDbPath), { recursive: true });
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed-live'),
+    legacyDbPath: liveDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'live-intact',
+    walCode: '300750',
+    walSummary: 'live-wal-intact',
+  });
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+      getVersion: () => '3.13.0',
+    },
+  });
+
+  const originalRenameSync = fs.renameSync;
+  t.after(() => {
+    fs.renameSync = originalRenameSync;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  // 1) Corrupt single-file backup DB header must fail SQLite validation and leave live DB untouched.
+  fs.writeFileSync(backupDbPath, 'damaged-header-not-sqlite', 'utf-8');
+  fs.writeFileSync(
+    manifestPath,
+    JSON.stringify({ appVersion: '3.12.0', files: [path.join('data', 'stock_analysis.db')] }),
+    'utf-8'
+  );
+  const corruptRes = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.equal(corruptRes.failed.length, 1);
+  assert.equal(readRealSqliteRowsAndIntegrity(liveDbPath).integrity, 'ok');
+  assert.deepEqual(readRealSqliteRowsAndIntegrity(liveDbPath).rows, [
+    ['300750', 'live-wal-intact'],
+    ['600519', 'live-intact'],
+  ]);
+
+  // 2) Malformed manifest JSON must fail closed instead of returning empty success.
+  fs.writeFileSync(manifestPath, '{corrupt-json', 'utf-8');
+  const malformedRes = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.equal(malformedRes.failed.length, 1);
+  assert.match(malformedRes.failed[0], /Malformed update backup manifest/i);
+
+  // 3) Directory at live DB sidecar path must abort without deleting directory contents.
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed-good-backup'),
+    legacyDbPath: backupDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'good-backup',
+    walCode: '000001',
+    walSummary: 'good-wal',
+  });
+  fs.rmSync(`${backupDbPath}-wal`, { force: true });
+  fs.rmSync(`${backupDbPath}-shm`, { force: true });
+  fs.writeFileSync(
+    manifestPath,
+    JSON.stringify({ appVersion: '3.12.0', files: [path.join('data', 'stock_analysis.db')] }),
+    'utf-8'
+  );
+  const unexpectedDir = `${liveDbPath}-journal`;
+  fs.mkdirSync(unexpectedDir, { recursive: true });
+  fs.writeFileSync(path.join(unexpectedDir, 'precious.txt'), 'keep-me', 'utf-8');
+  const dirRes = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.equal(dirRes.failed.length, 1);
+  assert.match(dirRes.failed[0], /Unexpected directory/i);
+  assert.equal(fs.readFileSync(path.join(unexpectedDir, 'precious.txt'), 'utf-8'), 'keep-me');
+  fs.rmSync(unexpectedDir, { recursive: true, force: true });
+
+  // 4) Incomplete rollback (live DB recreated while WAL locked) must preserve rollbackDir on disk.
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed-live-reseed'),
+    legacyDbPath: liveDbPath,
+    baselineCode: '600519',
+    baselineSummary: 'live-before-incomplete-rollback',
+    walCode: '300750',
+    walSummary: 'live-wal-before-incomplete-rollback',
+  });
+  fs.renameSync = (from, to) => {
+    if (from === `${liveDbPath}-wal`) {
+      fs.writeFileSync(liveDbPath, 'recreated-by-other-process', 'utf-8');
+      throw new Error('EBUSY: wal locked');
+    }
+    return originalRenameSync(from, to);
+  };
+  const incompleteRollbackRes = mainModule.restorePackagedRuntimeStateFromBackup();
+  fs.renameSync = originalRenameSync;
+  assert.equal(incompleteRollbackRes.failed.length, 1);
+  assert.match(incompleteRollbackRes.failed[0], /rollback incomplete.*preserved live database copy/i);
+  const preservedDirs = fs
+    .readdirSync(path.dirname(liveDbPath))
+    .filter((name) => name.startsWith('.dsa-sqlite-live-rollback-'));
+  assert.equal(preservedDirs.length, 1);
+});
+
+test('macOS desktop migration resolves persisted installer pending-migration marker before startup', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-mac-pending-marker-'));
+  const appDir = path.join(tempRoot, 'Daily Stock Analysis.app', 'Contents', 'MacOS');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const exePath = path.join(appDir, 'Daily Stock Analysis');
+  const stagedDir = path.join(userDataDir, 'data', '.dsa-sqlite-migrate.crash1');
+  const stagedDb = path.join(stagedDir, 'stock_analysis.db');
+  const markerPath = path.join(userDataDir, 'data', '.dsa-sqlite-pending-migration');
+
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(stagedDir, { recursive: true });
+  fs.writeFileSync(exePath, '');
+  createRealSqliteWalFixture({
+    scratchRoot: path.join(tempRoot, 'seed-pending'),
+    legacyDbPath: stagedDb,
+    baselineCode: '600519',
+    baselineSummary: 'pending-migrated-row',
+    walCode: '000001',
+    walSummary: 'pending-wal-row',
+  });
+  fs.writeFileSync(markerPath, '.dsa-sqlite-migrate.crash1/stock_analysis.db\n', 'utf-8');
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? exePath : userDataDir),
+    },
+  });
+
+  t.after(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const installLock = path.join(tempRoot, '.Daily Stock Analysis.app.install.lock');
+  const targetDb = path.join(userDataDir, 'data', 'stock_analysis.db');
+  fs.mkdirSync(installLock);
+  assert.match(mainModule.migrateMacPackagedRuntimeState().failed[0], /installer is handling/);
+  assert.equal(fs.existsSync(targetDb), false);
+  assert.equal(fs.existsSync(stagedDb), true);
+  fs.rmdirSync(installLock);
+
+  runPythonSqliteHelper(
+    'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute("CREATE TABLE analysis_history (code TEXT, summary TEXT)"); db.close()',
+    [targetDb]
+  );
+  const originalTarget = fs.readFileSync(targetDb);
+  assert.match(mainModule.migrateMacPackagedRuntimeState().failed[0], /Snapshot preserved/);
+  assert.deepEqual(fs.readFileSync(targetDb), originalTarget);
+  assert.equal(fs.existsSync(markerPath), true);
+  assert.equal(fs.existsSync(stagedDb), true);
+  fs.unlinkSync(targetDb);
+
+  const rmSync = fs.rmSync;
+  const cleanupMock = t.mock.method(fs, 'rmSync', (filepath, options) => {
+    if (filepath === markerPath) {
+      throw new Error('simulated interruption before marker cleanup');
+    }
+    return rmSync(filepath, options);
+  });
+  const res = mainModule.migrateMacPackagedRuntimeState();
+  assert.deepEqual(res.failed, []);
+  assert.deepEqual(res.migrated, [path.join('data', 'stock_analysis.db')]);
+  assert.equal(fs.existsSync(markerPath), true);
+  assert.equal(fs.existsSync(path.join(stagedDir, 'verified.db')), true);
+  cleanupMock.mock.restore();
+
+  const retry = mainModule.migrateMacPackagedRuntimeState();
+  assert.deepEqual(retry.failed, []);
+  assert.deepEqual(retry.migrated, []);
+  assert.equal(fs.existsSync(markerPath), false);
+  assert.equal(fs.existsSync(stagedDir), false);
+  const targetCheck = readRealSqliteRowsAndIntegrity(targetDb);
+  assert.equal(targetCheck.integrity, 'ok');
+  assert.deepEqual(targetCheck.rows, [
+    ['000001', 'pending-wal-row'],
+    ['600519', 'pending-migrated-row'],
+  ]);
 });
