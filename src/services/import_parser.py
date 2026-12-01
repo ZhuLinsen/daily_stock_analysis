@@ -10,6 +10,7 @@ Parse CSV/Excel/clipboard text into stock items (code, name, confidence).
 from __future__ import annotations
 
 import codecs
+import csv
 import io
 import logging
 import re
@@ -201,7 +202,7 @@ def parse_import_from_bytes(data: bytes, filename: Optional[str] = None) -> List
     # e.g. "00700\n600519" or "code\n00700" - pandas with sep=None can produce wrong results
     lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
     if _should_use_single_column_fast_path(lines):
-        rows = [[ln] for ln in lines]
+        rows = [[row[0].strip()] for row in csv.reader(lines)]
         df = pd.DataFrame(rows)
         first_row = [str(x).strip().lower() for x in df.iloc[0].tolist()]
         if any(c in _CODE_ALIASES or c in _NAME_ALIASES for c in first_row):

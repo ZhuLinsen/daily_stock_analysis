@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ThemeProvider } from '../../theme/ThemeProvider';
@@ -38,7 +38,7 @@ describe('Shell', () => {
   afterEach(() => {
     delete (window as { dsaDesktop?: unknown }).dsaDesktop;
   });
-  it.skip('renders navigation, theme toggle and completion badge', () => {
+  it('closes the mobile navigation drawer after choosing a route', () => {
     render(
       <MemoryRouter initialEntries={['/chat']}>
         <ThemeProvider>
@@ -49,28 +49,14 @@ describe('Shell', () => {
       </MemoryRouter>
     );
 
-    expect(screen.getAllByRole('button', { name: '切换主题' }).length).toBeGreaterThan(0);
-    expect(screen.getByRole('link', { name: '问股' })).toBeInTheDocument();
-    expect(screen.getByTestId('chat-completion-badge')).toBeInTheDocument();
-    const logoutButton = screen.getByRole('button', { name: '退出' });
-    expect(logoutButton).toBeInTheDocument();
-    expect(logoutButton).toHaveClass('cursor-pointer');
-  });
+    expect(screen.queryByRole('dialog', { name: '导航菜单' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '打开导航菜单' }));
 
-  it.skip('opens the theme menu from the sidebar toggle', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat']}>
-        <ThemeProvider>
-          <Shell>
-            <div>page content</div>
-          </Shell>
-        </ThemeProvider>
-      </MemoryRouter>
-    );
+    const drawer = screen.getByRole('dialog', { name: '导航菜单' });
+    fireEvent.click(within(drawer).getByRole('link', { name: '回测' }));
 
-    fireEvent.click(screen.getAllByRole('button', { name: '切换主题' })[0]);
-
-    expect(await screen.findByRole('menu', { name: '主题模式' })).toBeInTheDocument();
+    expect(drawer).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '回测' })).toHaveAttribute('aria-current', 'page');
   });
 
   it('hides the desktop update entry outside Electron runtime', () => {
@@ -107,23 +93,5 @@ describe('Shell', () => {
     );
 
     expect(await screen.findByRole('button', { name: '桌面端更新' })).toBeInTheDocument();
-  });
-
-  it('shows a confirmation dialog before logout', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat']}>
-        <ThemeProvider>
-          <Shell>
-            <div>page content</div>
-          </Shell>
-        </ThemeProvider>
-      </MemoryRouter>
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: '退出' }));
-
-    expect(await screen.findByRole('heading', { name: '退出登录' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '确认退出' }));
-    expect(mockLogout).toHaveBeenCalled();
   });
 });

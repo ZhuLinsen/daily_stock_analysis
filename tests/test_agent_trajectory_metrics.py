@@ -430,6 +430,18 @@ class TestFormatTextReport:
         text = format_text_report(_metrics(violations=["trajectory reached allowed_max_steps (5)"]))
         assert "违规项: trajectory reached allowed_max_steps (5)" in text
 
+    def test_renders_distinct_counters_and_exhausted_step_budget(self):
+        text = format_text_report(_metrics(
+            redundant_calls=2,
+            cached_calls=3,
+            failed_calls=4,
+            retries=1,
+            distinct_steps=7,
+            max_steps_touched=True,
+        ))
+        assert "冗余调用: 2 | 缓存调用: 3 | 失败调用: 4 | 重试: 1" in text
+        assert "消耗步数: 7 (触碰 max_steps: 是)" in text
+
 
 class TestStageTrajectoryMetrics:
     def test_local_steps_are_normalized_in_stable_order(self):
@@ -504,10 +516,6 @@ class TestStageTrajectoryMetrics:
 
         assert metrics.stage_metrics[0]["local_steps"] == 0
         assert len(metrics.violations) >= 3
-
-    def test_deterministic(self):
-        m = _metrics(redundant_calls=2, retries=1, max_steps_touched=True)
-        assert format_text_report(m) == format_text_report(m)
 
 
 # ---------------------------------------------------------------------------

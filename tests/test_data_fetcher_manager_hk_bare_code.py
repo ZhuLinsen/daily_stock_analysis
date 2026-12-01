@@ -20,6 +20,7 @@ daily fetchers (``YfinanceFetcher`` / ``AkshareFetcher`` /
 from unittest.mock import patch
 
 import pandas as pd
+import pytest
 
 from data_provider.base import (
     BaseFetcher,
@@ -247,12 +248,23 @@ class TestAkshareFetcherIsHkCodeContract:
         assert _is_hk_code("00700") is True
         assert _is_hk_code("02513") is True
 
-    def test_six_digit_bare_remains_cn(self) -> None:
-        from data_provider.akshare_fetcher import _is_hk_code
+    @pytest.mark.parametrize(
+        ("code", "is_hk", "is_us"),
+        [
+            ("AAPL", False, True),
+            ("TSLA", False, True),
+            ("BRK.B", False, True),
+            ("hk00700", True, False),
+            ("HK09988", True, False),
+            ("600519", False, False),
+            ("000001", False, False),
+        ],
+    )
+    def test_distinguishes_hk_us_and_cn_symbols(self, code, is_hk, is_us) -> None:
+        from data_provider.akshare_fetcher import _is_hk_code, _is_us_code
 
-        # 6 位裸数字是 A 股 / BSE，绝不能被 akshare 误判为港股
-        assert _is_hk_code("600519") is False
-        assert _is_hk_code("000001") is False
+        assert _is_hk_code(code) is is_hk
+        assert _is_us_code(code) is is_us
 
     def test_prefixed_and_suffixed_four_digit_hk(self) -> None:
         from data_provider.akshare_fetcher import _is_hk_code
