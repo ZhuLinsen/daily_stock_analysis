@@ -180,7 +180,7 @@ AGENT_BACKEND=auto                          # Ask-Stock Agent supports auto | li
 
 ## 6. Parameter Adaptation, Context Compression & Telemetry
 
-- **Automatic strict-temperature handling**: `LLM_TEMPERATURE` (default `0.7`) is never rewritten in `.env`; at request time DSA adapts `kimi-k2.6` (`1.0`/`0.6`), omits `temperature` for `GPT-5`/`o`-series models, and repairs explicit upstream unsupported-parameter errors once per request.
+- **Automatic strict-temperature handling**: `LLM_TEMPERATURE` (default `0.7`) is never rewritten in `.env`; at request time DSA adapts `kimi-k2.6` (`1.0`/`0.6`), omits `temperature` for `GPT-5`/`GPT-6`/`o`-series and `Claude 5+` models (including YAML deployment-level default `temperature`, while preserving caller temperature when a mixed-provider alias fails over to a standard model), and repairs explicit upstream unsupported/deprecated parameter errors (e.g. `temperature`, `top_k`) once per request.
 - **Usage HMAC & Prompt Cache** (optional): `LLM_USAGE_HMAC_SECRET` (auto-generates `.llm_usage_hmac_secret` locally when unset), `LLM_PROMPT_CACHE_TELEMETRY_ENABLED=true`, `LLM_PROMPT_CACHE_HINTS_ENABLED=false`, `LLM_PROMPT_CACHE_DIAGNOSTICS_LEVEL=off`.
 
 ### Ask-Stock Visible Context Compression

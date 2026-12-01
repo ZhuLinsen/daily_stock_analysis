@@ -200,3 +200,145 @@ def test_streaming_retry_does_not_cache_before_stream_is_consumed() -> None:
 
     assert "temperature" not in calls[1]
     assert future_kwargs["temperature"] == 0.7
+
+
+def test_deprecated_temperature_error_retries_once_and_caches_recovery() -> None:
+    from src.llm.native_types import NativeBadRequestError
+
+    clear_litellm_generation_param_recovery_cache()
+    calls = []
+
+    def _call(kwargs):
+        calls.append(dict(kwargs))
+        if len(calls) == 1:
+            raise NativeBadRequestError(
+                "`temperature` is deprecated for this model.",
+                status_code=400,
+                provider="anthropic",
+            )
+        return "ok"
+
+    result = call_litellm_with_param_recovery(
+        _call,
+        model="anthropic/claude-custom-deprecated-temp",
+        call_kwargs={
+            "model": "anthropic/claude-custom-deprecated-temp",
+            "messages": [],
+            "temperature": 0.7,
+        },
+    )
+    future_kwargs = apply_litellm_generation_params(
+        {"model": "anthropic/claude-custom-deprecated-temp", "messages": []},
+        "anthropic/claude-custom-deprecated-temp",
+        0.7,
+    )
+
+    assert result == "ok"
+    assert calls[0]["temperature"] == 0.7
+    assert "temperature" not in calls[1]
+    assert "temperature" not in future_kwargs
+
+
+def test_deprecated_top_k_and_model_deprecated_classification() -> None:
+    top_k_recovery = classify_litellm_generation_param_error(
+        RuntimeError("`top_k` is deprecated for this model.")
+    )
+    assert top_k_recovery is not None
+    assert top_k_recovery.omit_params == ("top_k",)
+    assert top_k_recovery.reason == "top_k_unsupported"
+
+    model_recovery = classify_litellm_generation_param_error(
+        RuntimeError("The model claude-3-5-sonnet is deprecated.")
+    )
+    assert model_recovery is None
+
+
+def test_deprecated_yaml_deployment_top_k_recovers_and_caches_end_to_end() -> None:
+    import json
+
+    import httpx
+
+    from src.llm.transport import NativeUnifiedRouter
+
+    clear_litellm_generation_param_recovery_cache()
+    captured_payloads = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        if "top_k" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "`top_k` is deprecated for this model.",
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_ok",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": "recovered"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 8, "output_tokens": 2},
+            },
+        )
+
+    model_list = [
+        {
+            "model_name": "claude5-topk",
+            "litellm_params": {
+                "model": "anthropic/claude-sonnet-5-5",
+                "api_key": "sk-ant-test",
+                "temperature": 0.4,
+                "top_k": 40,
+            },
+        }
+    ]
+    router = NativeUnifiedRouter(
+        model_list=model_list,
+        http_transport=httpx.MockTransport(_handler),
+        num_retries=0,
+    )
+
+    first_kwargs = apply_litellm_generation_params(
+        {"model": "claude5-topk", "messages": [{"role": "user", "content": "hi"}]},
+        "claude5-topk",
+        1.0,
+        model_list=model_list,
+    )
+    first_resp = call_litellm_with_param_recovery(
+        lambda kw: router.completion(**kw),
+        model="claude5-topk",
+        call_kwargs=first_kwargs,
+        model_list=model_list,
+    )
+    assert first_resp.choices[0].message.content == "recovered"
+    assert len(captured_payloads) == 2
+    assert "temperature" not in captured_payloads[0]
+    assert captured_payloads[0]["top_k"] == 40
+    assert "temperature" not in captured_payloads[1]
+    assert "top_k" not in captured_payloads[1]
+
+    second_kwargs = apply_litellm_generation_params(
+        {"model": "claude5-topk", "messages": [{"role": "user", "content": "hi again"}]},
+        "claude5-topk",
+        1.0,
+        model_list=model_list,
+    )
+    second_resp = call_litellm_with_param_recovery(
+        lambda kw: router.completion(**kw),
+        model="claude5-topk",
+        call_kwargs=second_kwargs,
+        model_list=model_list,
+    )
+    assert second_resp.choices[0].message.content == "recovered"
+    assert len(captured_payloads) == 3
+    assert "temperature" not in captured_payloads[2]
+    assert "top_k" not in captured_payloads[2]

@@ -87,6 +87,8 @@ _FILTERED_KWARGS = frozenset(
         "_dsa_force_max_tokens",
         "_dsa_disable_stream_options",
         "_dsa_disable_response_format",
+        "_dsa_omit_params",
+        "_dsa_requested_temperature",
     }
 )
 
@@ -110,6 +112,10 @@ def _merge_request_defaults(
             merged[k] = v
     if kwargs.get("_dsa_disable_response_format"):
         merged.pop("response_format", None)
+    omit_params = kwargs.get("_dsa_omit_params")
+    if isinstance(omit_params, (tuple, list, set, frozenset)):
+        for param in omit_params:
+            merged.pop(str(param), None)
     return merged
 
 
@@ -1054,6 +1060,10 @@ def prepare_anthropic_request(
         deployment_extra_body=entry.extra_body,
         **effective_kwargs,
     )
+    omit_params = kwargs.get("_dsa_omit_params")
+    if isinstance(omit_params, (tuple, list, set, frozenset)):
+        for param in omit_params:
+            payload.pop(str(param), None)
     if is_vertex_claude:
         payload.pop("model", None)
         payload.setdefault("anthropic_version", "vertex-2023-10-16")
