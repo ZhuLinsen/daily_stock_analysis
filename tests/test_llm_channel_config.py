@@ -1199,6 +1199,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
         # Works identically for known gateways AND any arbitrary custom relay URL (de-whitelisted).
         for channel, base_url in (
             ("requesty", "https://router.requesty.ai/v1"),
+            ("opendesign_go", "https://amr-link.open-design.ai/v1"),
             ("x6ai", "https://api.x6.ai/v1"),
             ("custom", "https://my-oneapi.example.com/v1"),
         ):

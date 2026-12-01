@@ -140,7 +140,7 @@ model_list:
       api_base: http://127.0.0.1:11434
 ```
 
-**GitHub Actions**: `.github/workflows/00-daily-analysis.yml` forwards all standard channel slots (including `custom`, `modelflare`, `deepseek`, `aihubmix`, `openai`, `anthropic`, `gemini`, `x6ai`, `openrouter`, `requesty`, `dashscope`, `zhipu`, `moonshot`, `minimax`, `volcengine`, `siliconflow`, `ollama`), native cloud env vars (`AZURE_*`, `COHERE_API_KEY`, `VERTEXAI_*`), and `LITELLM_CONFIG_YAML`. Store all `*_API_KEY` / `*_API_KEYS` values in **Repository Secrets**; non-sensitive fields can live in **Variables**.
+**GitHub Actions**: `.github/workflows/00-daily-analysis.yml` forwards all standard channel slots (including `custom`, `modelflare`, `deepseek`, `aihubmix`, `openai`, `anthropic`, `gemini`, `x6ai`, `openrouter`, `requesty`, `opendesign_go`, `dashscope`, `zhipu`, `moonshot`, `minimax`, `volcengine`, `siliconflow`, `ollama`), native cloud env vars (`AZURE_*`, `COHERE_API_KEY`, `VERTEXAI_*`), and `LITELLM_CONFIG_YAML`. Store all `*_API_KEY` / `*_API_KEYS` values in **Repository Secrets**; non-sensitive fields can live in **Variables**.
 
 ---
 

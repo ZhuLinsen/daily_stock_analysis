@@ -201,6 +201,20 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     ],
   },
   {
+    channelId: 'opendesign_go',
+    label: 'OpenDesign Go',
+    protocol: 'openai',
+    baseUrl: 'https://amr-link.open-design.ai/v1',
+    placeholderModels: 'deepseek-v4.1-flash',
+    capabilities: ['openai-compatible', 'aggregator', 'model-discovery'],
+    configHint: '请在 OpenDesign Cloud 控制台创建工作区 API Key；模型列表和可用性取决于账号权限，建议先点击“获取模型”或“测试连接”确认。',
+    officialSources: [
+      { label: 'OpenDesign Go', url: 'https://go.open-design.ai/' },
+      { label: 'OpenDesign Cloud Console', url: 'https://open-design.ai/cloud/dashboard' },
+      { label: 'OpenDesign Cloud API Docs', url: 'https://open-design.ai/help/cloud-api/' },
+    ],
+  },
+  {
     channelId: 'gemini',
     label: 'Gemini 官方',
     protocol: 'gemini',
@@ -339,6 +353,7 @@ const EN_TEMPLATE_LABELS: Record<string, string> = {
   siliconflow: 'SiliconFlow',
   openrouter: 'OpenRouter',
   requesty: 'Requesty',
+  opendesign_go: 'OpenDesign Go',
   gemini: 'Gemini Official',
   anthropic: 'Anthropic Official',
   openai: 'OpenAI Official',
@@ -358,6 +373,7 @@ const EN_TEMPLATE_CONFIG_HINTS: Record<string, string> = {
   siliconflow: 'Model list and model visibility depend on account permissions and your API Key.',
   openrouter: 'Model list and model visibility depend on account permissions and your API Key.',
   requesty: 'Model list and model visibility depend on account permissions and your API Key; for the EU region, set Base URL to https://router.eu.requesty.ai/v1.',
+  opendesign_go: 'Create a workspace API Key in the OpenDesign Cloud dashboard; model list and availability depend on account permissions, so use "Fetch Models" or "Test Connection" to verify.',
   ollama: 'Requires the local machine, Docker container, or self-hosted runner to reach the Ollama service.',
   anspire:
     'The same ANSPIRE_API_KEYS can be reused for both search and LLM channels. These models and gateway are configuration examples; verify availability against your account permissions and console, and click "Test Connection" first.',

@@ -35,6 +35,7 @@
 | 硅基流动 / SiliconFlow | `siliconflow` | `openai` | `https://api.siliconflow.cn/v1` | `deepseek-ai/DeepSeek-V3.2,Qwen/Qwen3-235B-A22B-Thinking-2507` |
 | OpenRouter | `openrouter` | `openai` | `https://openrouter.ai/api/v1` | `~anthropic/claude-sonnet-latest,~openai/gpt-latest` |
 | Requesty | `requesty` | `openai` | `https://router.requesty.ai/v1` | `claude-sonnet-4-6,gpt-6.1-sol` |
+| OpenDesign Go | `opendesign_go` | `openai` | `https://amr-link.open-design.ai/v1` | `deepseek-v4.1-flash` |
 | AIHubmix | `aihubmix` | `openai` | `https://aihubmix.com/v1` | `gpt-6.1-sol,claude-sonnet-4-6,gemini-3.6-flash` |
 | Anspire Open | `anspire` | `openai` | `https://open-gateway.anspire.cn/v6` | `Doubao-Seed-2.0-lite`（Responses 模型设 `API_SURFACE=responses`） |
 | Ollama（本地） | `ollama` | `ollama` | `http://127.0.0.1:11434` | `qwen3:8b,llama3.2` |
@@ -75,7 +76,7 @@ LLM_CUSTOM_MODELS=claude-sonnet-4-6,Qwen/Qwen3-235B
 
 - **必须放 Secrets**：`MODELFLARE_KEY`、`*_API_KEY`、`*_API_KEYS`、`LLM_<CHANNEL>_API_KEY`、`LLM_<CHANNEL>_API_KEYS`、`AZURE_API_KEY`、`AZURE_AD_TOKEN`、`COHERE_API_KEY`、`HF_TOKEN`、`VERTEXAI_API_KEY`、`LLM_USAGE_HMAC_SECRET`（含敏感值的 `LLM_<CHANNEL>_EXTRA_HEADERS` / `LITELLM_CONFIG_YAML` 也建议放 Secrets）。
 - **可放 Variables 或 Secrets**：`LLM_CHANNELS`、`LLM_<CHANNEL>_PROTOCOL`、`LLM_<CHANNEL>_API_SURFACE`、`LLM_<CHANNEL>_BASE_URL`、`LLM_<CHANNEL>_MODELS`、`LLM_<CHANNEL>_ENABLED`、`LITELLM_MODEL`、`LITELLM_FALLBACK_MODELS`、`AGENT_LITELLM_MODEL`、`VISION_MODEL`、`AZURE_API_BASE`、`AZURE_API_VERSION`、`VERTEXAI_PROJECT`、`VERTEXAI_LOCATION`。
-- **内置渠道槽位**：`custom`、`modelflare`、`primary`、`secondary`、`x6ai`、`aihubmix`、`anspire`、`deepseek`、`dashscope`、`zhipu`、`moonshot`、`minimax`、`volcengine`、`siliconflow`、`openrouter`、`requesty`、`gemini`、`anthropic`、`openai`、`ollama`、`hermes`。任意自定义中转站直接使用 `LLM_CHANNELS=custom` 即可免改 workflow。
+- **内置渠道槽位**：`custom`、`modelflare`、`primary`、`secondary`、`x6ai`、`aihubmix`、`anspire`、`deepseek`、`dashscope`、`zhipu`、`moonshot`、`minimax`、`volcengine`、`siliconflow`、`openrouter`、`requesty`、`opendesign_go`、`gemini`、`anthropic`、`openai`、`ollama`、`hermes`。任意自定义中转站直接使用 `LLM_CHANNELS=custom` 即可免改 workflow。
 
 ## 连接测试诊断与常见错误
 

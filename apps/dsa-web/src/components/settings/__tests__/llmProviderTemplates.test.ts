@@ -46,6 +46,7 @@ describe('llmProviderTemplates', () => {
       'siliconflow',
       'openrouter',
       'requesty',
+      'opendesign_go',
       'gemini',
       'anthropic',
       'openai',
@@ -146,6 +147,15 @@ describe('llmProviderTemplates', () => {
     expect(LLM_PROVIDER_TEMPLATE_BY_ID.siliconflow.configHint).toContain('API Key');
     expect(LLM_PROVIDER_TEMPLATE_BY_ID.openrouter.configHint).toContain('API Key');
     expect(LLM_PROVIDER_TEMPLATE_BY_ID.requesty.configHint).toContain('API Key');
+    expect(LLM_PROVIDER_TEMPLATE_BY_ID.opendesign_go).toMatchObject({
+      label: 'OpenDesign Go',
+      protocol: 'openai',
+      baseUrl: 'https://amr-link.open-design.ai/v1',
+      placeholderModels: 'deepseek-v4.1-flash',
+      capabilities: ['openai-compatible', 'aggregator', 'model-discovery'],
+    });
+    expect(LLM_PROVIDER_TEMPLATE_BY_ID.opendesign_go.configHint).toContain('API Key');
+    expect(isKnownProviderTemplate('opendesign_go')).toBe(true);
     expect(LLM_PROVIDER_TEMPLATE_BY_ID.openai.configHint).toBeUndefined();
   });
 

@@ -25,6 +25,7 @@ EXPECTED_TEMPLATE_CHANNELS = {
     "siliconflow",
     "openrouter",
     "requesty",
+    "opendesign_go",
     "gemini",
     "anthropic",
     "openai",

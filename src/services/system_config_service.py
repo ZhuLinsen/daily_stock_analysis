@@ -257,6 +257,7 @@ class SystemConfigService:
         "openrouter",
         "siliconflow",
         "requesty",
+        "opendesign_go",
         "x6ai",
         "aihubmix",
         "dashscope",
