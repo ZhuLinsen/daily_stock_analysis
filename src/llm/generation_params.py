@@ -186,12 +186,32 @@ def _matches_model_family(model: str, family: str) -> bool:
     return any(part == family or part.startswith(f"{family}-") for part in _model_parts(model))
 
 
+_ANTHROPIC_TIER_VERSION_PATTERN = re.compile(
+    r"(?:^|\.)claude-(?:opus|sonnet|haiku|fable)-(?P<major>\d+)(?:$|[.\-@])"
+)
+_ANTHROPIC_VERSION_TIER_PATTERN = re.compile(
+    r"(?:^|\.)claude-(?P<major>\d+)(?:[.\-]\d+)*-(?:opus|sonnet|haiku|fable)(?:$|[.\-@])"
+)
+
+
+def _is_anthropic_temperature_deprecated_part(part: str) -> bool:
+    """Return whether a model token belongs to an Anthropic Claude 5+ model."""
+    for pattern in (_ANTHROPIC_TIER_VERSION_PATTERN, _ANTHROPIC_VERSION_TIER_PATTERN):
+        match = pattern.search(part)
+        if match is not None:
+            major = int(match.group("major"))
+            if 5 <= major < 100:
+                return True
+    return False
+
+
 def _should_omit_litellm_temperature(model: str) -> bool:
     """Return whether a model family should rely on the provider default temperature."""
     return any(
         part.startswith(("gpt-5", "gpt5", "gpt-6", "gpt6"))
         or part in {"o1", "o3", "o4"}
         or part.startswith(("o1-", "o3-", "o4-"))
+        or _is_anthropic_temperature_deprecated_part(part)
         for part in _model_parts(model)
     )
 

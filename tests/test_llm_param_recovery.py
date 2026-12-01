@@ -200,3 +200,54 @@ def test_streaming_retry_does_not_cache_before_stream_is_consumed() -> None:
 
     assert "temperature" not in calls[1]
     assert future_kwargs["temperature"] == 0.7
+
+
+def test_deprecated_temperature_error_retries_once_and_caches_recovery() -> None:
+    from src.llm.native_types import NativeBadRequestError
+
+    clear_litellm_generation_param_recovery_cache()
+    calls = []
+
+    def _call(kwargs):
+        calls.append(dict(kwargs))
+        if len(calls) == 1:
+            raise NativeBadRequestError(
+                "`temperature` is deprecated for this model.",
+                status_code=400,
+                provider="anthropic",
+            )
+        return "ok"
+
+    result = call_litellm_with_param_recovery(
+        _call,
+        model="anthropic/claude-custom-deprecated-temp",
+        call_kwargs={
+            "model": "anthropic/claude-custom-deprecated-temp",
+            "messages": [],
+            "temperature": 0.7,
+        },
+    )
+    future_kwargs = apply_litellm_generation_params(
+        {"model": "anthropic/claude-custom-deprecated-temp", "messages": []},
+        "anthropic/claude-custom-deprecated-temp",
+        0.7,
+    )
+
+    assert result == "ok"
+    assert calls[0]["temperature"] == 0.7
+    assert "temperature" not in calls[1]
+    assert "temperature" not in future_kwargs
+
+
+def test_deprecated_top_k_and_model_deprecated_classification() -> None:
+    top_k_recovery = classify_litellm_generation_param_error(
+        RuntimeError("`top_k` is deprecated for this model.")
+    )
+    assert top_k_recovery is not None
+    assert top_k_recovery.omit_params == ("top_k",)
+    assert top_k_recovery.reason == "top_k_unsupported"
+
+    model_recovery = classify_litellm_generation_param_error(
+        RuntimeError("The model claude-3-5-sonnet is deprecated.")
+    )
+    assert model_recovery is None

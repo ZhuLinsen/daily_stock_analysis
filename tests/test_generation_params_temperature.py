@@ -27,6 +27,35 @@ class TemperatureOmissionTestCase(unittest.TestCase):
         ):
             self.assert_omitted(model)
 
+    def test_anthropic_5_plus_families_omit_temperature(self) -> None:
+        for model in (
+            "anthropic/claude-sonnet-5-5",
+            "anthropic/claude-opus-5-5",
+            "anthropic/claude-haiku-5",
+            "anthropic/claude-fable-5-0",
+            "claude-sonnet-5-5",
+            "anthropic/claude-sonnet-5-5-20261001",
+            "openrouter/anthropic/claude-sonnet-5.5",
+            "vertex_ai/claude-sonnet-5-5@20261001",
+            "bedrock/us.anthropic.claude-opus-5-5-20261001-v1:0",
+            "anthropic/claude-sonnet-10-0",
+            "anthropic/claude-5-sonnet",
+        ):
+            self.assert_omitted(model)
+
+    def test_anthropic_pre_5_models_keep_temperature(self) -> None:
+        for model in (
+            "anthropic/claude-sonnet-4-6",
+            "anthropic/claude-sonnet-4-5-20250929",
+            "anthropic/claude-opus-4-6",
+            "anthropic/claude-haiku-4-5",
+            "anthropic/claude-4-sonnet",
+            "anthropic/claude-3-7-sonnet-20250219",
+            "anthropic/claude-3-5-sonnet-20241022",
+            "anthropic/claude-sonnet-20250514",
+        ):
+            self.assert_kept(model)
+
     def test_other_models_keep_temperature(self) -> None:
         for model in (
             "openai/gpt-4o-mini",
