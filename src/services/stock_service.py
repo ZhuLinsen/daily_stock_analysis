@@ -10,12 +10,22 @@
 """
 
 import logging
+import math
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List
 
 from src.repositories.stock_repo import StockRepository
 
 logger = logging.getLogger(__name__)
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    """Return a finite float or None for missing or invalid values."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 class StockService:
@@ -156,9 +166,9 @@ class StockService:
                     "high": 0.0 if ohlc_synthesized else float(row.get("high", 0)),
                     "low": 0.0 if ohlc_synthesized else float(row.get("low", 0)),
                     "close": float(row.get("close", 0)),
-                    "volume": float(row.get("volume", 0)) if row.get("volume") else None,
-                    "amount": float(row.get("amount", 0)) if row.get("amount") else None,
-                    "change_percent": float(row.get("pct_chg", 0)) if row.get("pct_chg") else None,
+                    "volume": _optional_float(row.get("volume")),
+                    "amount": _optional_float(row.get("amount")),
+                    "change_percent": _optional_float(row.get("pct_chg")),
                 })
             
             return {
