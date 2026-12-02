@@ -11,7 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # Supersede stale PR runs. Each main push can cover a different set of paths.
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -492,6 +493,7 @@ jobs:
           DESKTOP_WIN_RESULT: ${{ needs.desktop-futu-package-windows.result }}
           DESKTOP_MAC_RESULT: ${{ needs.desktop-futu-package-macos.result }}
         run: |
+          failed=0
           for required in \
             "changes:$CHANGES_RESULT" \
             "ai-governance:$AI_GOVERNANCE_RESULT" \
@@ -499,8 +501,8 @@ jobs:
             name="${required%%:*}"
             result="${required#*:}"
             if [ "$result" != "success" ]; then
-              echo "Required job failed: $name=$result" >&2
-              exit 1
+              echo "::error::Required job did not succeed: $name=$result"
+              failed=1
             fi
           done
           for optional in \
@@ -513,8 +515,11 @@ jobs:
             name="${optional%%:*}"
             result="${optional#*:}"
             if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
-              echo "Triggered job did not succeed: $name=$result" >&2
-              exit 1
+              echo "::error::Triggered job did not succeed: $name=$result"
+              failed=1
             fi
           done
+          if [ "$failed" -ne 0 ]; then
+            exit "$failed"
+          fi
           echo "ci-gate passed"

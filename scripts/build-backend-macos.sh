@@ -39,7 +39,10 @@ if ! "${PYTHON_BIN}" -m PyInstaller --version >/dev/null 2>&1; then
 fi
 
 log "Installing backend dependencies..."
-"${PYTHON_BIN}" -m pip install -r "${ROOT_DIR}/requirements.txt"
+if ! "${PYTHON_BIN}" -m pip install -r "${ROOT_DIR}/requirements.txt"; then
+  log "Backend dependency installation failed. Retrying without the pip cache."
+  "${PYTHON_BIN}" -m pip install --no-cache-dir -r "${ROOT_DIR}/requirements.txt"
+fi
 
 log "Checking python-multipart availability..."
 "${PYTHON_BIN}" -c "import multipart, multipart.multipart"
