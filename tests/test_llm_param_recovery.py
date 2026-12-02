@@ -283,18 +283,20 @@ def test_deprecated_yaml_deployment_top_k_recovers_and_caches_end_to_end() -> No
                 "id": "msg_ok",
                 "type": "message",
                 "role": "assistant",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-3-5-sonnet",
                 "content": [{"type": "text", "text": "recovered"}],
                 "stop_reason": "end_turn",
                 "usage": {"input_tokens": 8, "output_tokens": 2},
             },
         )
 
+    # Claude 5.5 strips top_k before the HTTP call. Exercise recovery with a
+    # model that still sends the deployment default to the provider.
     model_list = [
         {
-            "model_name": "claude5-topk",
+            "model_name": "anthropic-top-k",
             "litellm_params": {
-                "model": "anthropic/claude-sonnet-5-5",
+                "model": "anthropic/claude-3-5-sonnet",
                 "api_key": "sk-ant-test",
                 "temperature": 0.4,
                 "top_k": 40,
@@ -308,37 +310,34 @@ def test_deprecated_yaml_deployment_top_k_recovers_and_caches_end_to_end() -> No
     )
 
     first_kwargs = apply_litellm_generation_params(
-        {"model": "claude5-topk", "messages": [{"role": "user", "content": "hi"}]},
-        "claude5-topk",
+        {"model": "anthropic-top-k", "messages": [{"role": "user", "content": "hi"}]},
+        "anthropic-top-k",
         1.0,
         model_list=model_list,
     )
     first_resp = call_litellm_with_param_recovery(
         lambda kw: router.completion(**kw),
-        model="claude5-topk",
+        model="anthropic-top-k",
         call_kwargs=first_kwargs,
         model_list=model_list,
     )
     assert first_resp.choices[0].message.content == "recovered"
     assert len(captured_payloads) == 2
-    assert "temperature" not in captured_payloads[0]
     assert captured_payloads[0]["top_k"] == 40
-    assert "temperature" not in captured_payloads[1]
     assert "top_k" not in captured_payloads[1]
 
     second_kwargs = apply_litellm_generation_params(
-        {"model": "claude5-topk", "messages": [{"role": "user", "content": "hi again"}]},
-        "claude5-topk",
+        {"model": "anthropic-top-k", "messages": [{"role": "user", "content": "hi again"}]},
+        "anthropic-top-k",
         1.0,
         model_list=model_list,
     )
     second_resp = call_litellm_with_param_recovery(
         lambda kw: router.completion(**kw),
-        model="claude5-topk",
+        model="anthropic-top-k",
         call_kwargs=second_kwargs,
         model_list=model_list,
     )
     assert second_resp.choices[0].message.content == "recovered"
     assert len(captured_payloads) == 3
-    assert "temperature" not in captured_payloads[2]
     assert "top_k" not in captured_payloads[2]
