@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import types
@@ -15,6 +16,7 @@ import pandas as pd
 import src.services.screening.daily as screening_daily
 from data_provider.base import DataFetchError
 from data_provider.baostock_fetcher import BAOSTOCK_SESSION_LOCK, BaostockFetcher
+from src.storage import DatabaseManager
 from src.core.stock_execution_context import StockCancellationToken, set_current_stock_cancellation
 
 
@@ -145,6 +147,28 @@ class TestBaostockFetcher(unittest.TestCase):
         self.assertEqual(normalized["date"].tolist(), ["2026-03-16", "2026-03-17"])
         self.assertEqual(normalized["close"].tolist(), [10.5, 10.7])
         self.assertEqual(normalized["pct_chg"].tolist(), [5.0, 1.9])
+
+    def test_daily_volume_ratio_survives_sqlite_round_trip(self) -> None:
+        DatabaseManager.reset_instance()
+        self.addCleanup(DatabaseManager.reset_instance)
+        db = DatabaseManager("sqlite:///:memory:")
+        fetcher = BaostockFetcher()
+        for baseline, current, expected in ((0, 20, None), (-10, 20, None), (10, 20, 2.0), (10, 0, 0.0)):
+            with self.subTest(baseline=baseline, current=current):
+                volumes = [baseline] * 5 + [current]
+                raw = pd.DataFrame({
+                    "date": pd.bdate_range("2026-11-16", periods=6).strftime("%Y-%m-%d"),
+                    "open": 10, "high": 10, "low": 10, "close": 10,
+                    "volume": volumes, "amount": [10 * v for v in volumes], "pctChg": 0,
+                })
+                with patch.object(fetcher, "_fetch_raw_data", return_value=raw):
+                    bars = fetcher.get_daily_data("600001", "2026-11-16", "2026-11-23")
+                self.assertEqual(bars.iloc[0]["volume_ratio"], 1.0)
+                db.save_daily_data(bars, "600001", "Baostock")
+                self.assertEqual(db.get_latest_data("600001", days=1)[0].volume_ratio, expected)
+                ratio = db.get_analysis_context("600001")["today"]["volume_ratio"]
+                self.assertEqual(ratio, expected)
+                json.dumps(ratio, allow_nan=False)
 
     def test_get_stock_name_skips_unsupported_markets_strips_names_and_shares_canonical_cache(self) -> None:
         fetcher = BaostockFetcher()
