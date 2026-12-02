@@ -227,7 +227,7 @@ export const BacktestQuantInsights: React.FC<BacktestQuantInsightsProps> = ({
     (quant?.equityCurve?.length ?? 0) >= 2 &&
     (quant?.equityCurve ?? []).every((pt) => typeof pt.equityPct === 'number' && Number.isFinite(pt.equityPct));
   const exitEntries = Object.entries(quant?.exitReasonBreakdown ?? {}).filter(([, count]) => count > 0);
-  const scopeLabel = stockPerf?.code ? `${qt.stockScopePrefix}: ${stockPerf.code}` : qt.portfolioScope;
+  const scopeLabel = stockPerf?.code ? `${qt.stockScopePrefix}: ${stockPerf.code}` : qt.overallScope;
   const profitFactorDisplay = !quant
     ? '--'
     : quant.profitFactor != null
@@ -270,6 +270,7 @@ export const BacktestQuantInsights: React.FC<BacktestQuantInsightsProps> = ({
         <div className="mt-3 space-y-3">
           {hasQuantSamples && quant ? (
             <>
+              <p className="text-xs text-secondary-text">{qt.sampleMethod}</p>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
                 <div className="rounded-xl border border-white/10 bg-surface-elevated/45 px-3 py-2">
                   <div className="text-[11px] text-muted-text">{qt.cumulativeReturn}</div>

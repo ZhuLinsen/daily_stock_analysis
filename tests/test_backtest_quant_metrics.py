@@ -40,6 +40,20 @@ class _QuantRow:
 
 
 class BacktestQuantMetricsTestCase(unittest.TestCase):
+    def test_same_day_signals_compound_as_independent_samples(self) -> None:
+        rows = [
+            _QuantRow(code=code, analysis_date=date(2026, 2, 10), analysis_history_id=index,
+                      simulated_return_pct=10.0)
+            for index, code in enumerate(("600519", "AAPL"), 1)
+        ]
+        summary = BacktestEngine.compute_summary(
+            results=rows, scope="overall", code=OVERALL_SENTINEL_CODE,
+            eval_window_days=10, engine_version="v1.1",
+        )
+        quant = summary["quant_metrics"]
+        self.assertEqual(quant["sample_count"], 2)
+        self.assertAlmostEqual(quant["cumulative_return_pct"], 21.0)
+
     def test_computes_profit_factor_drawdown_ratios_and_chronological_equity(self) -> None:
         rows = [
             # Out of chronological order intentionally; engine must sort by analysis_date

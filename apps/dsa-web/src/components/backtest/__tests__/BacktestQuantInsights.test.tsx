@@ -54,6 +54,8 @@ describe('BacktestQuantInsights', () => {
       <BacktestQuantInsights overallPerf={perf} stockPerf={null} language="en" />,
     );
 
+    expect(screen.getByText('All signal samples')).toBeInTheDocument();
+    expect(screen.getByText(/same-day and overlapping samples/)).toBeInTheDocument();
     const svg = screen.getByRole('img', { name: 'Chronological Simulated Equity Curve' });
     const polyline = svg.querySelector('polyline');
     expect(polyline).not.toBeNull();

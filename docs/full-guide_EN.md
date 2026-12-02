@@ -1545,6 +1545,8 @@ Regular stock history report details no longer embed the extracted `source_type=
 
 ## Backtesting
 
+The quantitative dashboard compounds individual signal samples in sequence, including samples from the same day or with overlapping holding periods. For example, two same-day samples returning 10% each yield a compounded sample return of 21%. Equity, drawdown, and Sharpe describe the sample sequence. The calculation has no capital allocation or concurrent-position model.
+
 The backtesting module automatically validates historical AI analysis records against actual price movements, evaluating the accuracy of analysis recommendations.
 
 ### How It Works
