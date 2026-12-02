@@ -491,3 +491,5 @@ A: Each run takes about 2-5 minutes, 22 workdays per month = 44-110 minutes, wel
 ---
 
 **Wishing you a smooth deployment!**
+
+Release CI stages multi-architecture image manifests and publishes the GitHub Release after image attestation and desktop artifact checks. It then verifies version tags in each enabled registry before advancing `latest`. If Docker promotion fails, the workflow restores any `latest` still pointing at this run’s image when a previous digest exists. The job summary records rollback commands. For a first release with no previous digest, rerun the same release workflow to finish promotion. Check for a newer release before rerunning an older tag.

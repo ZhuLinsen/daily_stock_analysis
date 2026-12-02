@@ -238,6 +238,9 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+    outputs:
+      ghcr_digest: ${{ steps.merge_ghcr.outputs.digest }}
+      dockerhub_digest: ${{ steps.merge_dockerhub.outputs.digest }}
     steps:
       - uses: actions/download-artifact@v7
         with:
@@ -268,18 +271,6 @@ jobs:
           DOCKERHUB_REPO="$(printf '%s/%s' "${DOCKERHUB_REGISTRY}" "${DOCKERHUB_IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
           echo "DOCKERHUB_REPO=${DOCKERHUB_REPO}" >> "$GITHUB_ENV"
 
-      - name: Record previous latest digests
-        id: prev_digests
-        run: |
-          set -euo pipefail
-          GHCR_PREV="$(docker buildx imagetools inspect "${{ needs.pre-release-gate.outputs.ghcr_repo }}:latest" --format '{{json .Manifest.Digest}}' 2>/dev/null | tr -d '"' || true)"
-          echo "ghcr_latest=${GHCR_PREV}" >> "$GITHUB_OUTPUT"
-          DOCKERHUB_PREV=""
-          if [[ "${{ env.HAS_DOCKERHUB_TOKEN }}" == "true" && "${{ env.HAS_DOCKERHUB_USERNAME }}" == "true" && -n "${DOCKERHUB_REPO:-}" ]]; then
-            DOCKERHUB_PREV="$(docker buildx imagetools inspect "${DOCKERHUB_REPO}:latest" --format '{{json .Manifest.Digest}}' 2>/dev/null | tr -d '"' || true)"
-          fi
-          echo "dockerhub_latest=${DOCKERHUB_PREV}" >> "$GITHUB_OUTPUT"
-
       - name: Stage immutable GHCR multi-arch manifest
         id: merge_ghcr
         run: |
@@ -302,54 +293,19 @@ jobs:
           subject-digest: ${{ steps.merge_ghcr.outputs.digest }}
           push-to-registry: true
 
-      - name: Publish public GHCR tags
-        run: |
-          set -euo pipefail
-          AMD64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/ghcr-amd64.txt)"
-          ARM64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/ghcr-arm64.txt)"
-          REPO="${{ needs.pre-release-gate.outputs.ghcr_repo }}"
-          RELEASE_TAG="${{ needs.pre-release-gate.outputs.release_tag }}"
-          docker buildx imagetools create \
-            -t "${REPO}:${RELEASE_TAG}" \
-            -t "${REPO}:latest" \
-            "${REPO}@${AMD64_DIGEST}" \
-            "${REPO}@${ARM64_DIGEST}"
-          PUBLISHED_DIGEST="$(docker buildx imagetools inspect "${REPO}:${RELEASE_TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          if [[ "${PUBLISHED_DIGEST}" != "${{ steps.merge_ghcr.outputs.digest }}" ]]; then
-            echo "ERROR: Published digest ${PUBLISHED_DIGEST} differs from attested digest ${{ steps.merge_ghcr.outputs.digest }}" >&2
-            exit 1
-          fi
-
-      - name: Publish Docker Hub tags
+      - name: Stage immutable Docker Hub multi-arch manifest
+        id: merge_dockerhub
         if: ${{ env.HAS_DOCKERHUB_TOKEN == 'true' && env.HAS_DOCKERHUB_USERNAME == 'true' }}
+        env:
+          REVISION: ${{ needs.pre-release-gate.outputs.revision }}
         run: |
           set -euo pipefail
           AMD64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/dockerhub-amd64.txt)"
           ARM64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/dockerhub-arm64.txt)"
-          REPO="${DOCKERHUB_REPO}"
-          docker buildx imagetools create \
-            -t "${REPO}:latest" \
-            -t "${REPO}:${{ needs.pre-release-gate.outputs.release_tag }}" \
-            -t "${REPO}:sha-${{ needs.pre-release-gate.outputs.revision }}" \
-            "${REPO}@${AMD64_DIGEST}" \
-            "${REPO}@${ARM64_DIGEST}"
-
-      - name: Publish Docker summary
-        run: |
-          echo "### Docker release published" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- GHCR: \`${{ needs.pre-release-gate.outputs.ghcr_repo }}:${{ needs.pre-release-gate.outputs.release_tag }}\` (\`${{ steps.merge_ghcr.outputs.digest }}\`)" >> "$GITHUB_STEP_SUMMARY"
-          if [[ -n "${{ steps.prev_digests.outputs.ghcr_latest }}" ]]; then
-            echo "  - Previous GHCR \`latest\`: \`${{ steps.prev_digests.outputs.ghcr_latest }}\` (rollback: \`docker buildx imagetools create -t ${{ needs.pre-release-gate.outputs.ghcr_repo }}:latest ${{ needs.pre-release-gate.outputs.ghcr_repo }}@${{ steps.prev_digests.outputs.ghcr_latest }}\`)" >> "$GITHUB_STEP_SUMMARY"
-          fi
-          if [[ "${{ env.HAS_DOCKERHUB_TOKEN }}" == "true" && "${{ env.HAS_DOCKERHUB_USERNAME }}" == "true" ]]; then
-            echo "- Docker Hub: \`${DOCKERHUB_REPO}:${{ needs.pre-release-gate.outputs.release_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
-            if [[ -n "${{ steps.prev_digests.outputs.dockerhub_latest }}" ]]; then
-              echo "  - Previous Docker Hub \`latest\`: \`${{ steps.prev_digests.outputs.dockerhub_latest }}\` (rollback: \`docker buildx imagetools create -t ${DOCKERHUB_REPO}:latest ${DOCKERHUB_REPO}@${{ steps.prev_digests.outputs.dockerhub_latest }}\`)" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          else
-            echo "- Docker Hub: skipped (missing \`DOCKERHUB_TOKEN\` / \`DOCKERHUB_USERNAME\` secret)" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          REF="${DOCKERHUB_REPO}:sha-${REVISION}"
+          docker buildx imagetools create -t "$REF" "${DOCKERHUB_REPO}@${AMD64_DIGEST}" "${DOCKERHUB_REPO}@${ARM64_DIGEST}"
+          DIGEST="$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
   desktop-windows:
     name: Desktop Build (Windows)
@@ -580,3 +536,42 @@ jobs:
           generate_release_notes: false
           files: dist/release-assets/*
           fail_on_unmatched_files: true
+
+
+  promote-docker:
+    name: Promote verified Docker images
+    needs: [pre-release-gate, docker-merge-manifest, publish-release]
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: release-docker-latest
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ needs.pre-release-gate.outputs.release_tag }}
+      RELEASE_GHCR_REPO: ${{ needs.pre-release-gate.outputs.ghcr_repo }}
+      RELEASE_GHCR_DIGEST: ${{ needs.docker-merge-manifest.outputs.ghcr_digest }}
+      RELEASE_DOCKERHUB_DIGEST: ${{ needs.docker-merge-manifest.outputs.dockerhub_digest }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.GHCR_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to Docker Hub
+        if: ${{ env.HAS_DOCKERHUB_TOKEN == 'true' && env.HAS_DOCKERHUB_USERNAME == 'true' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.DOCKERHUB_REGISTRY }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Promote public Docker tags
+        run: |
+          if [[ "$HAS_DOCKERHUB_TOKEN" == true && "$HAS_DOCKERHUB_USERNAME" == true ]]; then
+            export RELEASE_DOCKERHUB_REPO="$(printf '%s/%s' "$DOCKERHUB_REGISTRY" "$DOCKERHUB_IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          fi
+          bash scripts/promote_release_images.sh

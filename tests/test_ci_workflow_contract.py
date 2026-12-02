@@ -474,15 +474,21 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
 
     merge_steps = jobs["docker-merge-manifest"]["steps"]
     step_names = [step.get("name", "") or step.get("uses", "") for step in merge_steps]
-    idx_prev = step_names.index("Record previous latest digests")
     idx_stage = step_names.index("Stage immutable GHCR multi-arch manifest")
     idx_attest = next(
         i for i, step in enumerate(merge_steps)
         if str(step.get("uses", "")).startswith("actions/attest-build-provenance@")
     )
-    idx_public_ghcr = step_names.index("Publish public GHCR tags")
-    idx_dockerhub = step_names.index("Publish Docker Hub tags")
-    assert idx_prev < idx_stage < idx_attest < idx_public_ghcr < idx_dockerhub
-    stage_run = merge_steps[idx_stage]["run"]
-    assert ":latest" not in stage_run
-    assert "release_tag" not in stage_run
+    idx_hub_stage = step_names.index("Stage immutable Docker Hub multi-arch manifest")
+    assert idx_stage < idx_attest < idx_hub_stage
+    for phase in (idx_stage, idx_hub_stage):
+        stage_run = merge_steps[phase]["run"]
+        assert ":latest" not in stage_run
+        assert "release_tag" not in stage_run
+
+    promotion = jobs["promote-docker"]
+    assert "publish-release" in promotion["needs"]
+    assert "docker-merge-manifest" in promotion["needs"]
+    assert promotion["concurrency"]["group"] == "release-docker-latest"
+    assert promotion["concurrency"]["cancel-in-progress"] == "false"
+    assert "bash scripts/promote_release_images.sh" in promotion["steps"][-1]["run"]
