@@ -106,6 +106,71 @@ def _drain_pending_wecom_reports() -> List[Tuple[str, str]]:
     return reports
 
 
+def _send_wecom_report_content(client: Any, chat_id: str, content: str) -> bool:
+    """Send one deferred wecom report, chunking oversized bodies.
+
+    OR-COR-1f63b4e7: the relay used to hand the full sanitized report to a
+    single ``send_to_chat`` markdown body. Reports over the capability
+    table's ``max_text_bytes`` (4096) were rejected by the server, so a
+    Web/API scheduled report was lost entirely even though the analysis
+    succeeded. This reuses the sender module's chunking mechanism — the
+    shared ``chunk_content_by_max_bytes`` plus the declared
+    ``WECOM_AIBOT_MAX_TEXT_BYTES`` — with the same delivery semantics as
+    ``WecomAibotSender._send_chunked``: chunks are sent in order, the
+    first failed chunk stops the remaining ones, and the delivered count
+    is logged (no fabricated success). Content within the limit keeps the
+    plain single-send behavior.
+    """
+    from src.formatters import chunk_content_by_max_bytes
+    from src.notification_sender.wecom_aibot_sender import (
+        WECOM_AIBOT_MAX_TEXT_BYTES,
+    )
+
+    content_bytes = len(content.encode("utf-8"))
+    if content_bytes <= WECOM_AIBOT_MAX_TEXT_BYTES:
+        return bool(client.send_to_chat(chat_id, content))
+    logger.info(
+        "Runtime scheduler relays an oversized deferred wecom report to "
+        "chat %s in chunks (%d bytes > %d)",
+        chat_id,
+        content_bytes,
+        WECOM_AIBOT_MAX_TEXT_BYTES,
+    )
+    chunks = chunk_content_by_max_bytes(
+        content, WECOM_AIBOT_MAX_TEXT_BYTES, add_page_marker=True
+    )
+    total_chunks = len(chunks)
+    delivered = 0
+    for index, chunk in enumerate(chunks):
+        try:
+            ok = bool(client.send_to_chat(chat_id, chunk))
+        except Exception as exc:  # noqa: BLE001 - mirror sender chunk isolation
+            logger.error(
+                "Runtime scheduler relay chunk %d/%d to chat %s raised "
+                "(%s); %d/%d chunk(s) delivered before failure",
+                index + 1,
+                total_chunks,
+                chat_id,
+                exc,
+                delivered,
+                total_chunks,
+            )
+            return False
+        if not ok:
+            logger.error(
+                "Runtime scheduler relay chunk %d/%d to chat %s was "
+                "rejected; %d/%d chunk(s) delivered before failure",
+                index + 1,
+                total_chunks,
+                chat_id,
+                delivered,
+                total_chunks,
+            )
+            return False
+        delivered += 1
+    return delivered == total_chunks
+
+
 def _run_scheduled_analysis_process(
     result_queue: Any,
     stock_codes: Optional[List[str]],
@@ -679,7 +744,9 @@ class RuntimeSchedulerService:
         进程，"父进程负责确保连接"正是该形态下的正确职责。代启失败
         （SDK 缺失/认证放弃）或总开关关闭时如实 log warning 放弃；每一
         步失败都只记日志、绝不抛出：分析已成功完成，通知问题不得把调度
-        状态翻成失败。
+        状态翻成失败。投递按能力表声明的字节上限分块（OR-COR-1f63b4e7，
+        见 ``_send_wecom_report_content``）：超限报告整条发送会被服务端
+        拒绝并导致报告丢失。
         """
         if not reports:
             return
@@ -725,7 +792,9 @@ class RuntimeSchedulerService:
                 return
         for chat_id, content in reports:
             try:
-                delivered = bool(client.send_to_chat(chat_id, content))
+                # OR-COR-1f63b4e7：超限报告按能力表声明的字节上限分块投递
+                # （复用 sender 模块的分块机制与语义），限额内保持单发不变。
+                delivered = _send_wecom_report_content(client, chat_id, content)
             except Exception as exc:  # noqa: BLE001 - per-item isolation
                 logger.error(
                     "Runtime scheduler failed to relay a deferred wecom "

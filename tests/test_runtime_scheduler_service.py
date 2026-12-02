@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from src.notification_capabilities import get_channel_profile
 from src.services.runtime_scheduler import (
     CLI_SCHEDULER_OWNER_ENV,
     DEFAULT_RUNTIME_SCHEDULER_TIMEOUT_SECONDS,
@@ -1463,6 +1464,116 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         ):
             service._run_analysis_with_watchdog()
 
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_chunks_oversized_wecom_report_within_declared_limit(self) -> None:
+        """OR-COR-1f63b4e7: the relay must chunk oversized deferred reports.
+
+        The sender chunks at the capability table's ``max_text_bytes``
+        (4096), but the parent relay handed the full sanitized report to a
+        single ``send_to_chat`` markdown body — the server rejects oversized
+        bodies, so a Web/API scheduled report over the limit was lost even
+        though the analysis succeeded. 2000 CJK chars ≈ 6000 UTF-8 bytes:
+        the relay must send multiple bodies, each within the declared
+        limit, preserving the full payload across chunks.
+        """
+        declared_limit = get_channel_profile("wecom_aibot").max_text_bytes
+        content = "涨" * 2000
+        self.assertGreater(len(content.encode("utf-8")), declared_limit)
+        client = MagicMock()
+        client.is_running = True
+        client.send_to_chat.return_value = True
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", content)],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        self.assertGreaterEqual(
+            client.send_to_chat.call_count,
+            2,
+            "content over the declared max_text_bytes must be relayed as "
+            "multiple markdown bodies, not one oversized body",
+        )
+        total = ""
+        for call in client.send_to_chat.call_args_list:
+            chat_id, text = call.args
+            self.assertEqual(chat_id, "chat-push-1")
+            self.assertLessEqual(
+                len(text.encode("utf-8")),
+                declared_limit,
+                "every relayed chunk must stay within the declared "
+                "max_text_bytes",
+            )
+            total += text
+        self.assertEqual(
+            total.count("涨"),
+            2000,
+            "chunked relay must not drop or duplicate report payload",
+        )
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_stops_on_failed_chunk_without_failing_schedule(self) -> None:
+        """块失败与既有约定一致（WecomAibotSender._send_chunked）：任一块
+        失败即停止剩余块、只记日志，不把成功完成的调度分析翻成失败。"""
+        content = "涨" * 3000  # 9000 UTF-8 bytes -> at least 3 chunks
+        client = MagicMock()
+        client.is_running = True
+        attempts = {"n": 0}
+
+        def fail_on_second(chatid, text, timeout_seconds=15.0):
+            attempts["n"] += 1
+            if attempts["n"] == 2:
+                return False
+            return True
+
+        client.send_to_chat.side_effect = fail_on_second
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", content)],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ), patch(
+            "src.services.runtime_scheduler.logger"
+        ) as relay_logger:
+            service._run_analysis_with_watchdog()
+
+        self.assertEqual(
+            client.send_to_chat.call_count,
+            2,
+            "chunked relay must stop at the first failed chunk and not "
+            "attempt the remaining ones",
+        )
+        self.assertTrue(
+            relay_logger.error.called,
+            "a midway chunk failure must be logged, not silently swallowed",
+        )
         self.assertIsNone(service.status()["last_error"])
         self.assertIsNotNone(service.status()["last_success_at"])
 
