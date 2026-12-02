@@ -37,7 +37,6 @@ from sqlalchemy import (
     Index,
     UniqueConstraint,
     CheckConstraint,
-    case,
     Text,
     text,
     select,
@@ -71,8 +70,6 @@ T = TypeVar("T")
 CURRENT_SCHEMA_VERSION = "2026-06-05-create-all-baseline"
 CHAT_STATE_SCHEMA_VERSION = "2026-10-06-chat-active-stock"
 INTELLIGENCE_ITEM_NULL_SCOPE_VALUE = "__dsa_null_scope__"
-# 按日历史快照：代表报告在聚合与点查之间被并发删除时，对该 raw code 重新聚合的
-# 最大次数（OR-COR-afa444c6）
 
 # SQLAlchemy ORM 基类
 Base = declarative_base()
