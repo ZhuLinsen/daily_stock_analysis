@@ -3,6 +3,8 @@
 
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from src.services.screening.config import Config as ScreeningPipelineConfig
@@ -12,6 +14,17 @@ class ScreeningConfigIntEnvTestCase(unittest.TestCase):
     def _from_env(self, env: dict) -> ScreeningPipelineConfig:
         with patch.dict(os.environ, env, clear=True):
             return ScreeningPipelineConfig.from_env()
+
+    def test_request_overrides_do_not_install_dotenv_or_request_values(self) -> None:
+        with TemporaryDirectory() as directory:
+            env_file = Path(directory) / "screening.env"
+            env_file.write_text("LLM_CONTEXT=from file\nDAILY_FETCH_RETRIES=8\n", encoding="utf-8")
+            baseline = {"SCREENING_ENV_FILE": str(env_file), "DAILY_FETCH_RETRIES": "4"}
+            with patch.dict(os.environ, baseline, clear=True):
+                config = ScreeningPipelineConfig.from_env(overrides={"DAILY_FETCH_RETRIES": "1"})
+                self.assertEqual(dict(os.environ), baseline)
+            self.assertEqual(config.llm_context, "from file")
+            self.assertEqual(config.daily_fetch_retries, 1)
 
     def test_blank_int_env_uses_default(self) -> None:
         # ``LLM_MAX_TOKENS=`` in a dotenv / docker env_file reaches os.environ as "".

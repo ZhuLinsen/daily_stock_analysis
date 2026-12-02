@@ -47,7 +47,6 @@ logger = logging.getLogger(__name__)
 
 SCREENING_MANAGED_LITELLM_PROVIDERS = frozenset({"gemini", "vertex_ai", "anthropic", "openai", "deepseek"})
 SCREENING_CONTRACT_VERSION = "1"
-_SCREENING_RUNTIME_ENV_LOCK = threading.RLock()
 DSA_ENRICHMENT_MAX_CANDIDATES = 3
 DSA_PRE_RANK_CONTEXT_MAX_CANDIDATES = 3
 DSA_SCREENING_LLM_CANDIDATE_MULTIPLIER = 2
@@ -1792,17 +1791,15 @@ def _call_screening_screen(
     progress_callback: Callable[[int, str], None] | None = None,
     candidate_context_cache: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Any:
-    # Environment bridging is process-global, so keep it brief: materialize an
-    # immutable pipeline config while holding the lock, then release it before
-    # any network or LLM work. Hotspot refreshes can then run alongside screening.
-    with _screening_runtime_env(config, max_results=max_results):
-        pipeline_config = ScreeningPipelineConfig.from_env()
-        pipeline_context = _build_screening_context(
-            config,
-            max_results=max_results,
-            include_news=pipeline_config.has_llm_config(),
-            candidate_context_cache=candidate_context_cache,
-        )
+    pipeline_config = ScreeningPipelineConfig.from_env(
+        overrides=_build_screening_runtime_env(config, max_results=max_results),
+    )
+    pipeline_context = _build_screening_context(
+        config,
+        max_results=max_results,
+        include_news=pipeline_config.has_llm_config(),
+        candidate_context_cache=candidate_context_cache,
+    )
 
     daily_history_fetcher = _build_screening_dsa_daily_history_fetcher()
     with _screening_litellm_headers(config):
@@ -1817,27 +1814,6 @@ def _call_screening_screen(
             progress_callback=progress_callback,
             daily_history_fetcher=daily_history_fetcher,
         )
-
-
-@contextmanager
-def _screening_runtime_env(config: Config, *, max_results: Optional[int] = None) -> Iterator[None]:
-    updates = _build_screening_runtime_env(config, max_results=max_results)
-    if not updates:
-        yield
-        return
-
-    sentinel = object()
-    with _SCREENING_RUNTIME_ENV_LOCK:
-        previous = {key: os.environ.get(key, sentinel) for key in updates}
-        os.environ.update(updates)
-        try:
-            yield
-        finally:
-            for key, value in previous.items():
-                if value is sentinel:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value  # type: ignore[assignment]
 
 
 def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]:
@@ -1959,8 +1935,7 @@ def _resolve_screening_snapshot_source_priority(config: Config) -> str:
 
 
 def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] = None) -> Dict[str, str]:
-    # Bridge runtime only: only inject resolved DSA values for this request/process scope.
-    # User .env/config is never rewritten here; unset channels/models are not silently migrated.
+    # Resolve DSA overrides for the request-local configuration snapshot.
     # 与 LiteLLM provider/model、openai-compatible `api_base` 与 headers 注入语义保持一致，
     # 参见 https://docs.litellm.ai/docs/providers 与
     # https://docs.litellm.ai/docs/proxy/configs#the-model_list-key
