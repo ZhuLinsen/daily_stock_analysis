@@ -22,6 +22,7 @@ from typing import Any, Iterable, Mapping, Optional
 
 import markdown2
 
+from data_provider.board_rankings import BOARD_MOVERS_SAMPLE_SOURCE
 
 PROJECT_URL = "https://github.com/ZhuLinsen/daily_stock_analysis"
 PROJECT_REPOSITORY = "ZhuLinsen/daily_stock_analysis"
@@ -243,6 +244,7 @@ class MarketPoster:
     dimensions: list[tuple[str, str, str]] = field(default_factory=list)
     sectors: list[tuple[str, str, str]] = field(default_factory=list)
     laggards: list[tuple[str, str, str]] = field(default_factory=list)
+    sector_source: str = ""
     funds: list[tuple[str, str, str]] = field(default_factory=list)
     focus: list[str] = field(default_factory=list)
     avoid: list[str] = field(default_factory=list)
@@ -758,15 +760,6 @@ def _positive_color_from_change(raw_change: str, change: str) -> str:
         return ""
     normalized_change = re.sub(r"[🟢🔴⚪\s]", "", change or "")
     return _opposite_color(marker_color) if normalized_change.startswith("-") else marker_color
-
-
-def _ranking_change_tone(change: str, *, positive_tone: str, negative_tone: str, default_tone: str) -> str:
-    normalized_change = (change or "").strip()
-    if normalized_change.startswith("+"):
-        return positive_tone
-    if normalized_change.startswith("-"):
-        return negative_tone
-    return default_tone
 
 
 def _has_meaningful_section(markdown_text: str, *terms: str) -> bool:
@@ -1512,49 +1505,35 @@ def _market_data(markdown_text: str, generated_on: date) -> MarketPoster:
                 tone = "primary"
             poster.breadth.append((label, value, tone))
 
-    sector_section = _section(markdown_text, "板块主线", "sector highlights", "섹터 하이라이트", "주도 섹터")
-    sector_table = (
-        _find_table(sector_section, "板块", "涨跌幅")
-        or _find_table(sector_section, "sector", "change")
-        or _find_table(sector_section, "섹터", "등락률")
+    sector_section = _section(markdown_text, "板块主线", "sector highlights", "sector / theme highlights",
+                              "섹터 하이라이트", "주도 섹터")
+    poster.sector_source = next(
+        (line for line in sector_section.splitlines()
+         if line.startswith(("口径：东方财富板块异动样本", "Source: Eastmoney board-movers sample"))),
+        "",
     )
-    if sector_table:
-        for row in sector_table.rows[:3]:
-            if len(row) >= 3:
-                change = _clean_value(row[-1], limit=12)
-                poster.sectors.append(
-                    (
-                        _clean_value(row[-2], limit=20),
-                        change,
-                        _ranking_change_tone(
-                            change,
-                            positive_tone=positive_color,
-                            negative_tone=_opposite_color(positive_color),
-                            default_tone=positive_color,
-                        ),
-                    )
-                )
-    sector_tables = [
-        table
-        for table in _parse_tables(sector_section)
-        if any(term in " ".join(table.headers).lower() for term in ("板块", "sector", "섹터"))
-    ]
-    if len(sector_tables) > 1:
-        for row in sector_tables[1].rows[:3]:
-            if len(row) >= 3:
-                change = _clean_value(row[-1], limit=12)
-                poster.laggards.append(
-                    (
-                        _clean_value(row[-2], limit=20),
-                        change,
-                        _ranking_change_tone(
-                            change,
-                            positive_tone=positive_color,
-                            negative_tone=_opposite_color(positive_color),
-                            default_tone=_opposite_color(positive_color),
-                        ),
-                    )
-                )
+    theme_tables = []
+    industry_tables = []
+    for table in _parse_tables(sector_section):
+        headers = " ".join(table.headers).lower()
+        if any(term in headers for term in ("概念", "题材", "concept", "theme", "테마")):
+            theme_tables.append(table)
+        elif any(term in headers for term in ("板块", "sector", "섹터")):
+            industry_tables.append(table)
+
+    for table in theme_tables or industry_tables:
+        for row in table.rows:
+            if len(row) < 3:
+                continue
+            change = _clean_value(row[-1], limit=12)
+            try:
+                change_value = float(change.removesuffix("%"))
+            except ValueError:
+                continue
+            if change_value > 0 and len(poster.sectors) < 3:
+                poster.sectors.append((_clean_value(row[-2], limit=20), change, positive_color))
+            elif change_value < 0 and len(poster.laggards) < 3:
+                poster.laggards.append((_clean_value(row[-2], limit=20), change, _opposite_color(positive_color)))
 
     catalyst_section = _section(markdown_text, "消息催化", "news catalysts", "뉴스 촉매")
     poster.catalysts = [
@@ -1685,7 +1664,22 @@ def _market_data_from_payload(
         if exact_breadth:
             poster.breadth = _merge_metrics(poster.breadth, exact_breadth)
 
-    sectors = payload.get("sectors")
+    concepts = payload.get("concepts")
+    if isinstance(concepts, Mapping) and (concepts.get("top") or concepts.get("bottom")):
+        # A theme ranking and an industry ranking cover different groups.
+        poster.sectors = []
+        poster.laggards = []
+        sectors = concepts
+        if any(
+            isinstance(item, Mapping) and item.get("source") == BOARD_MOVERS_SAMPLE_SOURCE
+            for side in ("top", "bottom") for item in (concepts.get(side) or [])
+        ):
+            poster.sector_source = {
+                "en": "Eastmoney board-movers sample, ranked by price change.",
+                "ko": "이스트머니 업종·테마 변동 표본을 등락률순으로 정렬했습니다.",
+            }.get(poster.language, "东方财富板块异动样本，按涨跌幅排序。")
+    else:
+        sectors = payload.get("sectors")
     top_sectors = sectors.get("top") if isinstance(sectors, Mapping) else None
     if isinstance(top_sectors, list):
         structured_top = [item for item in top_sectors[:3] if isinstance(item, Mapping)]
@@ -1722,8 +1716,9 @@ def _should_keep_market_fallback(markdown_text: str, data: MarketPoster) -> bool
             bool(data.indices),
         ),
         (
-            _has_meaningful_section(markdown_text, "板块主线", "sector highlights", "섹터 하이라이트", "주도 섹터"),
-            bool(data.sectors),
+            _has_meaningful_section(markdown_text, "板块主线", "sector highlights", "sector / theme highlights",
+                                    "섹터 하이라이트", "주도 섹터"),
+            bool(data.sectors or data.laggards),
         ),
         (
             _has_meaningful_section(markdown_text, "消息催化", "news catalysts", "뉴스 촉매"),
@@ -1924,6 +1919,8 @@ def _market_body(data: MarketPoster, fallback_html: str, markdown_text: str) -> 
         f'<div class="market-right">{laggards}</div></div>'
         if sectors or laggards else ""
     )
+    if sector_dual and data.sector_source:
+        sector_dual += f'<p>{_escape(data.sector_source)}</p>'
     focus_rows = "".join(
         f'<div class="focus-row"><b>{_escape(_poster_text(language, "focus_tag"))}</b><span>{_escape(value)}</span></div>'
         for value in data.focus

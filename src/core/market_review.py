@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 import uuid
 
 from src.config import get_config
+from data_provider.board_rankings import BOARD_MOVERS_SAMPLE_SOURCE
 from src.notification import NotificationService
 from src.market_analyzer import MarketAnalyzer
 from src.report_language import normalize_report_language
@@ -805,8 +806,8 @@ def _render_sector_payload_block(
     bottom = sectors.get("bottom") if isinstance(sectors.get("bottom"), list) else []
     concept_top = concepts.get("top") if isinstance(concepts.get("top"), list) else []
     concept_bottom = concepts.get("bottom") if isinstance(concepts.get("bottom"), list) else []
-    # OR-COR-e7c6a2d1：行业与概念按缺失情况分别补齐，只渲染缺失的部分。
-    if not include_industry:
+    has_concepts = bool(concept_top or concept_bottom)
+    if not include_industry or has_concepts:
         top, bottom = [], []
     if not include_concept:
         concept_top, concept_bottom = [], []
@@ -815,6 +816,14 @@ def _render_sector_payload_block(
 
     language = normalize_report_language(payload.get("language"))
     lines = []
+    if any(
+        isinstance(row, dict) and row.get("source") == BOARD_MOVERS_SAMPLE_SOURCE
+        for row in concept_top + concept_bottom
+    ):
+        lines.append(
+            "Source: Eastmoney board-movers sample, ranked by price change."
+            if language == "en" else "口径：东方财富板块异动样本，按涨跌幅排序。"
+        )
 
     def append_ranking_table(
         rows: List[Dict[str, Any]],
@@ -827,7 +836,8 @@ def _render_sector_payload_block(
         if lines:
             lines.append("")
         if language == "en":
-            lines.extend([f"#### {heading_en}", "| Rank | Sector | Change |", "|------|--------|--------|"])
+            label = "Concept" if name_label == "概念" else "Sector"
+            lines.extend([f"#### {heading_en}", f"| Rank | {label} | Change |", "|------|--------|--------|"])
         else:
             lines.extend([f"#### {heading_zh}", f"| 排名 | {name_label} | 涨跌幅 |", "|------|------|--------|"])
         for rank, item in enumerate(rows[:5], 1):

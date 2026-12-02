@@ -47,6 +47,7 @@ from src.patches.eastmoney_patch import eastmoney_patch
 from src.config import get_config
 from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS, is_bse_code, is_st_stock, is_kc_cy_stock, normalize_stock_code
+from .board_rankings import BOARD_MOVERS_SAMPLE_SOURCE, is_broad_hotspot_board
 from .realtime_types import (
     UnifiedRealtimeQuote, ChipDistribution, RealtimeSource,
     get_realtime_circuit_breaker, get_chip_circuit_breaker,
@@ -65,6 +66,7 @@ SINA_REALTIME_ENDPOINT = "hq.sinajs.cn/list"
 TENCENT_REALTIME_ENDPOINT = "qt.gtimg.cn/q"
 _AKSHARE_HISTORY_CALL_TIMEOUT = 30.0
 _AKSHARE_MARKET_STATS_CALL_TIMEOUT = 30.0
+_AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT = 8.0
 _AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE = 1.0
 _AKSHARE_TIMEOUT_PROCESS_START_METHOD = "spawn"
 
@@ -2301,41 +2303,50 @@ class AkshareFetcher(BaseFetcher):
             return None
 
     def get_concept_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
-        """获取概念/题材涨跌榜。"""
+        """Get the official concept quote rankings."""
         import akshare as ak
 
+        return self._get_board_quote_rankings(ak.stock_board_concept_name_em, n)
+
+    def get_board_movers_sample_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
+        """Rank the board-movers sample used by the screening hotspot view."""
+        import akshare as ak
+
+        return self._get_board_quote_rankings(ak.stock_board_change_em, n, sampled=True)
+
+    def _get_board_quote_rankings(self, method, n: int, *, sampled: bool = False) -> Optional[Tuple[List[Dict], List[Dict]]]:
         try:
             self._set_random_user_agent()
             self._enforce_rate_limit()
-
-            logger.info("[API Call] ak.stock_board_concept_name_em() fetching concept rankings...")
-            df = ak.stock_board_concept_name_em()
-            if df is None or df.empty:
-                return None
-
-            change_col = '涨跌幅'
-            name_col = '板块名称'
-            if change_col not in df.columns or name_col not in df.columns:
-                return None
-
-            df = df.copy()
-            df[change_col] = pd.to_numeric(df[change_col], errors='coerce')
-            df = df.dropna(subset=[change_col])
-            top = df.nlargest(n, change_col)
-            bottom = df.nsmallest(n, change_col)
-            return (
-                [
-                    {'name': str(row[name_col]), 'change_pct': float(row[change_col])}
-                    for _, row in top.iterrows()
-                ],
-                [
-                    {'name': str(row[name_col]), 'change_pct': float(row[change_col])}
-                    for _, row in bottom.iterrows()
-                ],
-            )
-        except Exception as e:
-            logger.warning(f"[Akshare] Failed to fetch concept rankings: {e}")
+            if multiprocessing.current_process().daemon:
+                # Screening already runs the provider chain in a killable worker.
+                frame = method()
+            else:
+                frame = _akshare_call_with_timeout(
+                    method, timeout=_AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT, call_name=method.__name__,
+                )
+        except Exception as exc:
+            logger.warning("[Akshare] Failed to fetch board rankings method=%s: %s", method.__name__, exc)
             return None
+
+        if frame is None or not {"板块名称", "涨跌幅"}.issubset(frame.columns):
+            return None
+        names = frame["板块名称"].fillna("").astype(str).str.strip()
+        changes = pd.to_numeric(frame["涨跌幅"], errors="coerce")
+        rows = pd.DataFrame({"name": names, "change_pct": changes})
+        rows = rows[names.ne("") & changes.abs().lt(float("inf"))].drop_duplicates(subset="name")
+        if rows.empty:
+            return None
+        if sampled:
+            rows = rows[~rows["name"].map(is_broad_hotspot_board)].assign(source=BOARD_MOVERS_SAMPLE_SOURCE)
+            leading = rows[rows["change_pct"] > 0]
+            lagging = rows[rows["change_pct"] < 0]
+        else:
+            leading = lagging = rows
+        return (
+            leading.nlargest(n, "change_pct").to_dict("records"),
+            lagging.nsmallest(n, "change_pct").to_dict("records"),
+        )
 
     def get_hot_stocks(self, n: int = 10) -> Optional[List[Dict[str, Any]]]:
         """获取人气股榜，按免配置热榜数据源降级。"""

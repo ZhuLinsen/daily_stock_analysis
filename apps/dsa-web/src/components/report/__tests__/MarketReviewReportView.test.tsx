@@ -56,7 +56,7 @@ const combinedMarketReviewPayload: MarketReviewPayload = {
         bottom: [{ name: '煤炭', changePct: -1.1 }],
       },
       concepts: {
-        top: [{ name: '机器人概念', changePct: 4.2 }],
+        top: [{ name: '机器人概念', changePct: 4.2, source: 'eastmoney_board_movers_sample' }],
         bottom: [{ name: '转基因', changePct: -2.05 }],
       },
     },
@@ -144,7 +144,7 @@ describe('MarketReviewReportView', () => {
     expect(screen.getByText('680')).toBeInTheDocument();
   });
 
-  it('renders industry and concept rankings from structured market review payloads', () => {
+  it('prefers specific themes and identifies a sampled ranking', () => {
     render(
       <MarketReviewReportView
         payload={combinedMarketReviewPayload}
@@ -153,9 +153,9 @@ describe('MarketReviewReportView', () => {
       />,
     );
 
-    expect(screen.getAllByText('行业板块')).toHaveLength(2);
-    expect(screen.getAllByText('概念板块')).toHaveLength(2);
-    expect(screen.getByText('半导体')).toBeInTheDocument();
+    expect(screen.queryByText('行业板块')).not.toBeInTheDocument();
+    expect(screen.getAllByText('细分题材')).toHaveLength(2);
+    expect(screen.getByText('东方财富板块异动样本，按涨跌幅排序。')).toBeInTheDocument();
     expect(screen.getByText('机器人概念')).toBeInTheDocument();
     expect(screen.getByText('+4.20%')).toBeInTheDocument();
     expect(screen.getByText('-2.05%')).toBeInTheDocument();

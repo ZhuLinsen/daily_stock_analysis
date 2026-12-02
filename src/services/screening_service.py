@@ -30,6 +30,7 @@ from urllib.parse import urlparse
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from data_provider.board_rankings import is_broad_hotspot_board
 from src.config import Config, get_configured_llm_models, normalize_llm_channel_api_surface
 from src.services.screening import REFERENCE_PROJECT, REFERENCE_REVISION, __version__ as SCREENING_VERSION
 from src.services.screening import hotspot as screening_hotspot
@@ -2068,46 +2069,6 @@ class DsaEastMoneyHotspotProvider:
         "fid": "f12",
         "fields": "f2,f3,f4,f12,f13,f14,f104,f105,f128,f136,f140,f141,f207",
     }
-    _BROAD_BOARD_KEYWORDS = (
-        "融资融券",
-        "深股通",
-        "沪股通",
-        "创业板",
-        "昨日",
-        "机构重仓",
-        "富时罗素",
-        "MSCI",
-        "标普",
-        "上证",
-        "深证",
-        "中证",
-        "HS300",
-        "证金",
-        "QFII",
-        "基金",
-        "转融券",
-        "预增",
-        "预盈",
-        "亏损",
-        "低价",
-        "小盘股",
-        "中盘股",
-        "百元股",
-        "破发",
-        "破增发",
-        "趋势股",
-        "广东板块",
-        "江苏板块",
-        "浙江板块",
-        "上海板块",
-        "深圳特区",
-        "央国企",
-        "国企改革",
-        "专精特新",
-        "其他",
-        "Ⅱ",
-        "Ⅲ",
-    )
     _CHANGE_EVENT_LABELS = {
         4: "快速拉升",
         8: "快速回落",
@@ -2479,7 +2440,7 @@ class DsaEastMoneyHotspotProvider:
         rows = []
         for index, row in df.iterrows():
             topic = _env_text(row.get("板块名称"))
-            if not topic or self._is_broad_board(topic):
+            if not topic or is_broad_hotspot_board(topic):
                 continue
             change_pct = _safe_float(row.get("涨跌幅"))
             event_count = int(_safe_float(row.get("板块异动总次数")) or 0)
@@ -2531,9 +2492,6 @@ class DsaEastMoneyHotspotProvider:
         except Exception as exc:
             logger.warning("Screening hotspot board-change fetch failed; falling back to ranking/board names: %s", exc)
             return pd.DataFrame()
-
-    def _is_broad_board(self, name: str) -> bool:
-        return any(keyword in name for keyword in self._BROAD_BOARD_KEYWORDS)
 
     def _fetch_rankings(self, source: str) -> Any:
         import pandas as pd

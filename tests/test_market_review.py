@@ -639,7 +639,7 @@ class MarketReviewLocalizationTestCase(unittest.TestCase):
             wrapper_title="🎯 大盘复盘",
         )
 
-        self.assertIn("#### 领涨板块 Top 5", markdown)
+        self.assertNotIn("#### 领涨板块 Top 5", markdown)
         self.assertIn("#### 领涨概念 Top 5", markdown)
         self.assertIn("| 1 | 机器人概念 | +4.20% |", markdown)
         self.assertIn("#### 领跌概念 Top 5", markdown)

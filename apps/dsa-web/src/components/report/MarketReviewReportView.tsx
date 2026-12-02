@@ -335,6 +335,7 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
   highLow: string;
   industryBoards: string;
   conceptBoards: string;
+  sampledThemes: string;
   leading: string;
   lagging: string;
   /** ---- Issue #1584 optional structured fields ---- */
@@ -374,7 +375,8 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     change: '涨跌幅',
     highLow: '高/低',
     industryBoards: '行业板块',
-    conceptBoards: '概念板块',
+    conceptBoards: '细分题材',
+    sampledThemes: '东方财富板块异动样本，按涨跌幅排序。',
     leading: '领涨',
     lagging: '领跌',
     temperature: '市场温度',
@@ -414,6 +416,7 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     highLow: 'High/Low',
     industryBoards: 'Industry Sectors',
     conceptBoards: 'Concept Themes',
+    sampledThemes: 'Eastmoney board-movers sample, ranked by price change.',
     leading: 'Leading',
     lagging: 'Lagging',
     temperature: 'Market Temperature',
@@ -453,6 +456,7 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     highLow: '고가/저가',
     industryBoards: '업종 섹터',
     conceptBoards: '테마 섹터',
+    sampledThemes: '이스트머니 업종·테마 변동 표본을 등락률순으로 정렬했습니다.',
     leading: '강세',
     lagging: '약세',
     temperature: '시장 온도',
@@ -910,29 +914,21 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                   );
                 })()}
                 {(() => {
-                  const boardTypes = [{
-                    key: 'sectors' as const,
-                    title: marketReviewText.industryBoards,
-                    rankings: marketData.sectors,
-                  }, {
-                    key: 'concepts' as const,
-                    title: marketReviewText.conceptBoards,
-                    rankings: marketData.concepts,
-                  }].filter(({ rankings }) => hasRankingRows(rankings));
-                  if (boardTypes.length === 0) {
+                  const hasThemes = hasRankingRows(marketData.concepts);
+                  const rankings = hasThemes ? marketData.concepts : marketData.sectors;
+                  if (!hasRankingRows(rankings)) {
                     return null;
                   }
-                  const renderPanels = (
-                    key: string,
-                    title: string,
-                    rankings: MarketReviewPayload['sectors'],
-                  ) => (['top', 'bottom'] as const).map((side) => {
+                  const title = hasThemes ? marketReviewText.conceptBoards : marketReviewText.industryBoards;
+                  const sampledThemes = hasThemes && [...(rankings?.top || []), ...(rankings?.bottom || [])]
+                    .some((item) => item.source === 'eastmoney_board_movers_sample');
+                  const panels = (['top', 'bottom'] as const).map((side) => {
                     const rows = rankings?.[side] || [];
                     if (rows.length === 0) {
                       return null;
                     }
                     return (
-                      <div key={`${key}-${side}`} className="rounded-lg border border-subtle p-3">
+                      <div key={side} className="rounded-lg border border-subtle p-3">
                         <div className="mb-2 flex items-center justify-between gap-2">
                           <p className="label-uppercase">{title}</p>
                           <span className="text-xs text-secondary-text">
@@ -952,22 +948,12 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                       </div>
                     );
                   });
-                  // 两类板块都存在时按 行业|概念 左右并列，节省纵向空间；只有一类时保留 领涨|领跌 横向布局。
-                  if (boardTypes.length >= 2) {
-                    return (
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                        {boardTypes.map(({ key, title, rankings }) => (
-                          <div key={key} className="space-y-3">
-                            {renderPanels(key, title, rankings)}
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  }
-                  const { key, title, rankings } = boardTypes[0];
                   return (
-                    <div key={key} className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                      {renderPanels(key, title, rankings)}
+                    <div className="space-y-2">
+                      {sampledThemes ? <p className="text-xs text-secondary-text">{marketReviewText.sampledThemes}</p> : null}
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                        {panels}
+                      </div>
                     </div>
                   );
                 })()}

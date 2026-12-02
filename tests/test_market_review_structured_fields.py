@@ -14,7 +14,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import pandas as pd
 
+from data_provider.akshare_fetcher import AkshareFetcher
+from data_provider.base import DataFetcherManager
+from data_provider.board_rankings import BOARD_MOVERS_SAMPLE_SOURCE
 from src.core.market_profile import CN_PROFILE, JP_PROFILE, US_PROFILE
 from src.core.market_strategy import get_market_strategy_blueprint
 from src.core.market_review import _render_market_review_payload_markdown
@@ -294,7 +298,8 @@ class TestPayloadStructuredFields:
         # 附录 fence 已剥离，但 fence 之后注入的兜底板块/概念表必须完整保留。
         assert "```json" not in result.report
         assert "### 三、板块主线" in result.report
-        assert "行业板块领涨 Top 5" in result.report
+        assert "行业板块领涨 Top 5" not in result.report
+        assert result.structured_payload["sectors"]["top"] == overview.top_sectors
         assert "概念板块领涨 Top 5" in result.report
         assert "AI算力" in result.report
         assert "AI算力" in result.structured_payload["markdown_report"]
@@ -318,6 +323,76 @@ class TestPayloadStructuredFields:
         assert payload["summary"]["market_status"] is None
         assert payload["summary"]["position_advice"] is None
         assert payload["summary"]["core_conclusion"] is None
+
+    def test_review_uses_labelled_board_movers_when_concept_quotes_time_out(self, monkeypatch):
+        import akshare as ak
+
+        sample = pd.DataFrame({
+            "板块名称": ["融资融券", "机器人", "玻璃基板", "MLCC", "CXO", "人工智能", "无行情"],
+            "涨跌幅": [99, 3.6, 2.4, 1.8, -2.1, 0, "--"],
+        })
+        calls = []
+
+        def bounded_fetch(method, *, timeout, call_name):
+            assert timeout > 0
+            calls.append(method)
+            if method is ak.stock_board_concept_name_em:
+                raise TimeoutError("concept quotes unavailable")
+            assert method is ak.stock_board_change_em
+            return sample
+
+        monkeypatch.setattr("data_provider.akshare_fetcher._akshare_call_with_timeout", bounded_fetch)
+        monkeypatch.setattr(DataFetcherManager, "_concept_rankings_cache", {})
+        ma = _make_analyzer()
+        ma.data_manager = DataFetcherManager([AkshareFetcher(sleep_min=0, sleep_max=0)])
+        overview = _cn_overview(top_sectors=[{"name": "通用设备制造业", "change_pct": 5.0}])
+        ma.get_market_overview.return_value = overview
+
+        ma._get_concept_rankings(overview)
+        result = ma._run_daily_review_parts()
+
+        assert calls == [ak.stock_board_concept_name_em, ak.stock_board_change_em]
+        assert [row["name"] for row in overview.top_concepts] == ["机器人", "玻璃基板", "MLCC"]
+        assert overview.bottom_concepts == [
+            {"name": "CXO", "change_pct": -2.1, "source": BOARD_MOVERS_SAMPLE_SOURCE}
+        ]
+        assert "板块异动样本" in result.report
+        assert "| 1 | 机器人 | +3.60% |" in result.report
+        assert "| 1 | CXO | -2.10% |" in result.report
+        assert "通用设备制造业" not in result.report
+
+    def test_review_industry_fallback_excludes_flat_and_wrong_direction(self):
+        ma = _make_analyzer()
+        ma.data_manager = MagicMock()
+        ma.data_manager.get_sector_rankings.return_value = (
+            [{"name": "建筑安装业", "change_pct": 4.0}],
+            [{"name": "煤炭开采和洗选业", "change_pct": -0.6},
+             {"name": "社会工作", "change_pct": 0.0}, {"name": "医药制造业", "change_pct": 0.1}],
+        )
+        overview = _cn_overview()
+
+        ma._get_sector_rankings(overview)
+        block = ma._build_sector_block(overview)
+
+        assert "行业参考" in block
+        assert "煤炭开采和洗选业" in block
+        assert "社会工作" not in block
+        assert "医药制造业" not in block
+
+    def test_review_filters_broad_groups_from_concept_quotes_before_ranking(self):
+        ma = _make_analyzer()
+        ma.data_manager = MagicMock()
+        ma.data_manager.get_concept_rankings.return_value = (
+            [{"name": "融资融券", "change_pct": 6.0}, {"name": "MLCC", "change_pct": 3.0}],
+            [{"name": "人工智能", "change_pct": 0.0}],
+        )
+        overview = _cn_overview()
+
+        ma._get_concept_rankings(overview)
+
+        assert overview.top_concepts == [{"name": "MLCC", "change_pct": 3.0}]
+        assert overview.bottom_concepts == []
+        ma.data_manager.get_board_movers_sample_rankings.assert_not_called()
 
     def test_overflowing_temperature_string_degrades_per_field(self):
         """OR-COR-754e4921：temperature="1e309"（合法 JSON 字符串）触发 OverflowError 时，
@@ -851,9 +926,7 @@ class TestBackwardCompatibility:
         assert rendered.count("AI算力") == 1
         assert rendered.count("领涨概念 Top 5") == 0
 
-    def test_existing_concept_table_does_not_drop_missing_industry_fallback(self):
-        """OR-COR-e7c6a2d1：正文已有概念表、payload 同时有行业+概念榜时，
-        兜底应只补缺失的行业部分，行业榜不得因概念标记连坐跳过而丢失。"""
+    def test_existing_concept_table_is_not_followed_by_industry_fallback(self):
         concept_table = (
             "#### 概念板块领涨 Top 5\n"
             "| 排名 | 概念板块 | 涨跌幅 |\n|------|------|--------|\n| 1 | AI算力 | +5.40% |"
@@ -877,9 +950,8 @@ class TestBackwardCompatibility:
         # 概念表不重复
         assert rendered.count("AI算力") == 1
         assert rendered.count("领涨概念 Top 5") == 0
-        # 缺失的行业榜必须补齐（当前全局判定会把行业兜底一起跳过）
-        assert "半导体" in rendered
-        assert "领涨板块 Top 5" in rendered
+        assert "半导体" not in rendered
+        assert "领涨板块 Top 5" not in rendered
 
     def test_render_ignores_new_fields_zero_diff(self):
         ma = _make_analyzer(report_text="复盘")

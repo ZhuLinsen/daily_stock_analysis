@@ -5225,6 +5225,16 @@ class DataFetcherManager:
             )
             return self._copy_ranking_rows(cached_top), self._copy_ranking_rows(cached_bottom)
 
+    def get_board_movers_sample_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
+        """Load the board-movers sample separately from official concept rankings."""
+        for fetcher in self._get_fetchers_snapshot():
+            fetch = getattr(fetcher, "get_board_movers_sample_rankings", None)
+            if fetch is not None:
+                data = fetch(n)
+                if data:
+                    return data
+        return [], []
+
     def get_hot_stocks(self, n: int = 10) -> List[Dict[str, Any]]:
         """获取市场人气股榜（自动切换数据源）。"""
         last_error = ""
