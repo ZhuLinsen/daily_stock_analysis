@@ -14,8 +14,10 @@ from src.agent.events import (
     EventMonitor,
     PriceAlert,
     PriceChangeAlert,
+    VOLUME_SPIKE_LOOKBACK_SESSIONS,
     VolumeAlert,
     _read_quote_float,
+    measure_volume_spike,
     validate_event_alert_rule,
 )
 from src.repositories.alert_repo import AlertRepository
@@ -78,8 +80,6 @@ SYMBOL_ALERT_TYPES = LEGACY_RUNTIME_ALERT_TYPES | TECHNICAL_ALERT_TYPES
 SUPPORTED_ALERT_TYPES = SYMBOL_ALERT_TYPES | PORTFOLIO_ALERT_TYPES | MARKET_ALERT_TYPES
 SUPPORTED_TARGET_SCOPES = frozenset({"single_symbol", "watchlist", "portfolio_holdings", "portfolio_account", "market"})
 SUPPORTED_SEVERITIES = frozenset({"info", "warning", "critical"})
-# volume_spike baseline: mean volume of the sessions before the latest bar.
-VOLUME_SPIKE_LOOKBACK_SESSIONS = 20
 NULLABLE_RULE_UPDATE_FIELDS = frozenset({"cooldown_policy", "notification_policy"})
 
 logger = logging.getLogger(__name__)
@@ -489,12 +489,9 @@ class AlertService:
             )
 
         try:
-            # ``days=20`` asks for ~40 calendar days (~28 sessions). Compare the latest
-            # bar with the mean of the 20 sessions before it, as documented
-            # ("近 20 日均量"), and keep the latest bar out of its own baseline.
-            prior_volumes = df["volume"].iloc[-(VOLUME_SPIKE_LOOKBACK_SESSIONS + 1):-1]
-            avg_vol = float(prior_volumes.mean()) if not prior_volumes.empty else 0.0
-            latest_vol = float(df["volume"].iloc[-1])
+            # ``days=20`` asks for ~40 calendar days (~28 sessions); the shared
+            # helper keeps the prior 20 sessions as the baseline, like EventMonitor.
+            latest_vol, avg_vol = measure_volume_spike(df["volume"])
         except (TypeError, ValueError, IndexError) as exc:
             return self._evaluation_error(
                 rule,
