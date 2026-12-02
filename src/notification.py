@@ -863,6 +863,21 @@ class NotificationService(
                 logger.warning("WeCom AI Bot reply content is empty, skipping")
                 return False
 
+            # OR-COR-1f63b4e7 第三条路径收口：aibot_send_msg markdown body 有
+            # 4096 字节上限，超长 /analyze 报告整条塞单条消息会被服务端拒绝。
+            # 上限取能力表声明值（不在本文件私设魔法数），对齐
+            # runtime_scheduler 中继与 sender 层的函数内延迟 import 先例，
+            # 规避 notification.py ↔ notification_sender 循环导入。
+            from src.notification_sender.wecom_aibot_sender import (
+                WECOM_AIBOT_MAX_TEXT_BYTES,
+            )
+
+            content_bytes = len(sanitized_content.encode("utf-8"))
+            if content_bytes > WECOM_AIBOT_MAX_TEXT_BYTES:
+                return self._send_wecom_aibot_reply_chunked(
+                    client, chat_id, sanitized_content, WECOM_AIBOT_MAX_TEXT_BYTES
+                )
+
             return client.send_to_chat(chat_id, sanitized_content)
         except ImportError as e:
             logger.error(f"Failed to import WeCom AI Bot module: {e}")
@@ -870,6 +885,43 @@ class NotificationService(
         except Exception as e:
             logger.error(f"WeCom AI Bot session reply exception: {e}")
             return False
+
+    def _send_wecom_aibot_reply_chunked(
+        self,
+        client,
+        chat_id: str,
+        content: str,
+        max_bytes: int,
+    ) -> bool:
+        """Chunk an oversized WeCom AI Bot session reply within max_bytes.
+
+        与 sender 层（``WecomAibotSender._send_chunked``）同构的送达语义：
+        按序逐块发送，任一块失败（返回 False）或抛异常即停止后续块、
+        记录已送达进度并返回 False（不虚报成功）。``max_bytes`` 必须由
+        调用方作形参传入——上限常量只在父方法局部导入，助手作用域不可见。
+        """
+        from src.formatters import chunk_content_by_max_bytes
+
+        chunks = chunk_content_by_max_bytes(content, max_bytes, add_page_marker=True)
+        total = len(chunks)
+        delivered = 0
+        for index, chunk in enumerate(chunks, start=1):
+            try:
+                ok = client.send_to_chat(chat_id, chunk)
+            except Exception as e:
+                logger.error(
+                    f"WeCom AI Bot reply chunk {index}/{total} raised, "
+                    f"delivered {delivered} chunks before failure: {e}"
+                )
+                return False
+            if not ok:
+                logger.error(
+                    f"WeCom AI Bot reply chunk {index}/{total} failed, "
+                    f"delivered {delivered} chunks before failure"
+                )
+                return False
+            delivered += 1
+        return True
 
     def _send_feishu_stream_reply(self, chat_id: str, content: str) -> bool:
         """

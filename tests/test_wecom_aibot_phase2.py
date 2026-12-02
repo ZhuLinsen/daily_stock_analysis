@@ -615,5 +615,191 @@ class TestWecomAibotPushSenderWiring:
         assert "wecom_aibot" in sent_channels
 
 
+class TestWecomAibotReplyChunking:
+    """OR-COR-1f63b4e7 (third delivery path): chunk session replies too.
+
+    The push (sender) and scheduler-relay paths already chunk oversized
+    bodies at the declared ``max_text_bytes``; the session reply path
+    (``NotificationService._send_wecom_aibot_reply`` — the /analyze answer
+    routed back to the originating WeCom conversation) still hands the full
+    sanitized report to a single ``send_to_chat`` markdown body, which the
+    server rejects above 4096 UTF-8 bytes. Content within the limit keeps
+    the plain single-send behavior.
+    """
+
+    DECLARED_LIMIT = get_channel_profile("wecom_aibot").max_text_bytes
+
+    def _reply(self, content, client):
+        """Drive ``_send_wecom_aibot_reply`` fully hermetic (no env reads).
+
+        ``NotificationService()`` is constructed without a source message,
+        INSIDE the patch block: ``get_config`` is patched so ``__init__``
+        never touches env/.env (the constructor must not run against the
+        real config singleton - review round-1 blocker fix).
+        The SDK flag is imported lazily INSIDE the reply method, so patching
+        the module attributes is sufficient (value-at-call-time semantics).
+        """
+        from src.notification import NotificationService
+
+        with mock.patch(
+            "src.notification.get_config", return_value=_config()
+        ), mock.patch(
+            "bot.platforms.wecom_aibot.WECOM_AIBOT_SDK_AVAILABLE", True
+        ), mock.patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service = NotificationService()
+            return service._send_wecom_aibot_reply("chat-reply-1", content)
+
+    def test_long_chinese_reply_is_chunked_within_declared_limit(self):
+        """2000 汉字 ≈ 6000 UTF-8 字节 > 4096：回传必须分块（实测恰 2 块）且逐块不超限。"""
+        content = "涨" * 2000
+        content_bytes = len(content.encode("utf-8"))
+        assert content_bytes > self.DECLARED_LIMIT, (
+            f"reply path sent {content_bytes}B in 1 message, must chunk "
+            f"at {self.DECLARED_LIMIT}B"
+        )
+        client = _fake_client(running=True, send_result=True)
+
+        result = self._reply(content, client)
+
+        assert result is True
+        # 6000B segments to exactly 2 chunks under the page-marker budget
+        # (measured: [4088, 1966]B) - lock the precise count so both an
+        # accidental over-split and a regression to a single send fail.
+        assert len(client.send_calls) == 2, (
+            f"a {content_bytes}B session reply exceeds the declared "
+            f"{self.DECLARED_LIMIT}B limit and must be sent as multiple "
+            "markdown bodies, not one oversized body"
+        )
+        total = ""
+        for chatid, text in client.send_calls:
+            assert chatid == "chat-reply-1"
+            assert len(text.encode("utf-8")) <= self.DECLARED_LIMIT, (
+                "every reply chunk must stay within the declared "
+                "max_text_bytes"
+            )
+            total += text
+        # The shared chunker may add page markers: assert on payload body
+        # characters, not raw equality (mirrors the push-path precedent).
+        assert total.count("涨") == 2000
+
+    def test_short_reply_still_sent_as_single_message(self):
+        """不超限的短回传不被无谓拆分（保持既有单发行为）。"""
+        client = _fake_client(running=True, send_result=True)
+
+        result = self._reply("report body", client)
+
+        assert result is True
+        assert client.send_calls == [("chat-reply-1", "report body")]
+
+    def test_midway_chunk_failure_returns_false_and_logs_progress(self):
+        """任一块失败即显式 False，日志记录进度（3000 汉字 ≈ 3 块）。"""
+        import src.notification as notification_module
+
+        content = "涨" * 3000
+        client = _fake_client(running=True, send_result=True)
+        attempts = {"n": 0}
+
+        def fail_on_second(chatid, text, timeout_seconds=15.0):
+            attempts["n"] += 1
+            if attempts["n"] == 2:
+                return False
+            client.send_calls.append((chatid, text))
+            return True
+
+        client.send_to_chat = fail_on_second
+
+        with mock.patch.object(notification_module.logger, "error") as err_log:
+            result = self._reply(content, client)
+
+        assert result is False
+        assert attempts["n"] == 2, (
+            "the first failed chunk must stop the remaining ones (3-chunk "
+            "payload: failing on chunk 2 means chunk 3 is never attempted)"
+        )
+        assert client.send_calls, "the first chunk must still be delivered"
+        err_log.assert_called(), "a midway chunk failure must be logged"
+        combined = " ".join(
+            str(arg) for call in err_log.call_args_list for arg in call.args
+        )
+        assert "2/3" in combined, (
+            f"failure log must carry chunk progress, got: {combined}"
+        )
+        assert "delivered 1" in combined or "已送达 1" in combined, (
+            f"failure log must carry the delivered count, got: {combined}"
+        )
+
+    def test_chunk_exception_returns_false_and_logs_progress(self):
+        """中途块抛异常 → 显式 False（不向调用方抛出），日志记录进度。"""
+        import src.notification as notification_module
+
+        content = "涨" * 3000
+        client = _fake_client(running=True, send_result=True)
+        attempts = {"n": 0}
+
+        def raise_on_second(chatid, text, timeout_seconds=15.0):
+            attempts["n"] += 1
+            if attempts["n"] == 2:
+                raise RuntimeError("chunk transport exploded")
+            client.send_calls.append((chatid, text))
+            return True
+
+        client.send_to_chat = raise_on_second
+
+        with mock.patch.object(notification_module.logger, "error") as err_log:
+            result = self._reply(content, client)
+
+        assert result is False
+        assert attempts["n"] == 2, (
+            "an exception on chunk 2 must stop the remaining ones"
+        )
+        assert client.send_calls, "the first chunk must still be delivered"
+        err_log.assert_called(), "a chunk exception must be logged"
+        combined = " ".join(
+            str(arg) for call in err_log.call_args_list for arg in call.args
+        )
+        assert "2/3" in combined, (
+            f"exception log must carry chunk progress, got: {combined}"
+        )
+        assert "delivered 1" in combined, (
+            f"exception log must carry the delivered count, got: {combined}"
+        )
+
+    def test_first_chunk_failure_returns_false_and_logs_zero_delivered(self):
+        """首块即失败：不发送任何内容，日志记录 1/3 与 delivered 0。"""
+        import src.notification as notification_module
+
+        content = "涨" * 3000
+        client = _fake_client(running=True, send_result=True)
+        attempts = {"n": 0}
+
+        def fail_on_first(chatid, text, timeout_seconds=15.0):
+            attempts["n"] += 1
+            return False
+
+        client.send_to_chat = fail_on_first
+
+        with mock.patch.object(notification_module.logger, "error") as err_log:
+            result = self._reply(content, client)
+
+        assert result is False
+        assert attempts["n"] == 1, (
+            "a first-chunk failure must stop immediately (no second attempt)"
+        )
+        assert client.send_calls == [], "no chunk may be reported delivered"
+        err_log.assert_called(), "a first-chunk failure must be logged"
+        combined = " ".join(
+            str(arg) for call in err_log.call_args_list for arg in call.args
+        )
+        assert "1/3" in combined, (
+            f"failure log must carry chunk progress, got: {combined}"
+        )
+        assert "delivered 0" in combined, (
+            f"failure log must carry the delivered count, got: {combined}"
+        )
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
