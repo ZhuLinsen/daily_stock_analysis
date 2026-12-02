@@ -720,6 +720,30 @@ class PortfolioApiTestCase(unittest.TestCase):
         self.assertEqual(detail.get("error"), "portfolio_oversell")
         self.assertIn("Oversell detected", detail.get("message", ""))
 
+    def test_backdated_sell_reports_future_conflict_without_persisting(self) -> None:
+        account = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Main", "broker": "Demo", "market": "cn", "base_currency": "CNY"},
+        )
+        self.assertEqual(account.status_code, 200, account.text)
+        account_id = account.json()["id"]
+        trade_url = "/api/v1/portfolio/trades"
+        trade = {"account_id": account_id, "symbol": "600519", "price": 100}
+        for day, side in [("2026-01-02", "buy"), ("2026-01-10", "sell")]:
+            response = self.client.post(trade_url, json={**trade, "trade_date": day, "side": side, "quantity": 10})
+            self.assertEqual(response.status_code, 200, response.text)
+
+        response = self.client.post(
+            trade_url, json={**trade, "trade_date": "2026-01-05", "side": "sell", "quantity": 5},
+        )
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["error"], "portfolio_oversell")
+        self.assertIn("2026-01-10", response.json()["message"])
+
+        events = self.client.get(trade_url, params={"account_id": account_id})
+        self.assertEqual(events.status_code, 200, events.text)
+        self.assertEqual({row["trade_date"] for row in events.json()["items"]}, {"2026-01-02", "2026-01-10"})
+
     def test_duplicate_full_close_sell_still_returns_conflict(self) -> None:
         create_resp = self.client.post(
             "/api/v1/portfolio/accounts",

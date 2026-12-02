@@ -247,29 +247,32 @@ class PortfolioService:
         trade_uid: Optional[str] = None,
         dedup_hash: Optional[str] = None,
         note: Optional[str] = None,
+        defer_future_validation: bool = False,
     ) -> Dict[str, Any]:
         """Insert one trade into an already-open write transaction.
 
-        The caller owns the transaction, so a batch commits atomically: a
-        concurrent writer cannot interleave between this insert and an earlier
-        read (e.g. the same-day conflict check) made through the same session.
+        A batch may defer validation of later sales until all of a symbol's
+        trades have been staged. It must then validate the affected position
+        timelines before releasing its savepoint.
         """
-        return self._record_trade_in_session(
-            session=session,
-            account_id=account_id,
-            symbol=symbol,
-            trade_date=trade_date,
-            side=side,
-            quantity=quantity,
-            price=price,
-            fee=fee,
-            tax=tax,
-            market=market,
-            currency=currency,
-            trade_uid=trade_uid,
-            dedup_hash=dedup_hash,
-            note=note,
-        )
+        with session.begin_nested():
+            return self._record_trade_in_session(
+                session=session,
+                account_id=account_id,
+                symbol=symbol,
+                trade_date=trade_date,
+                side=side,
+                quantity=quantity,
+                price=price,
+                fee=fee,
+                tax=tax,
+                market=market,
+                currency=currency,
+                trade_uid=trade_uid,
+                dedup_hash=dedup_hash,
+                note=note,
+                defer_future_validation=defer_future_validation,
+            )
 
     def _record_trade_in_session(
         self,
@@ -288,6 +291,7 @@ class PortfolioService:
         trade_uid: Optional[str] = None,
         dedup_hash: Optional[str] = None,
         note: Optional[str] = None,
+        defer_future_validation: bool = False,
     ) -> Dict[str, Any]:
         side_norm = (side or "").strip().lower()
         if side_norm not in VALID_SIDES:
@@ -314,7 +318,7 @@ class PortfolioService:
                 dedup_hash=dedup_hash_norm,
                 session=session,
             )
-            if side_norm == "sell":
+            if side_norm == "sell" and defer_future_validation:
                 self._validate_sell_quantity(
                     account_id=account_id,
                     symbol=symbol,
@@ -340,6 +344,11 @@ class PortfolioService:
                 note=(note or "").strip() or None,
                 dedup_hash=dedup_hash_norm,
             )
+            if side_norm == "sell" and not defer_future_validation:
+                self.validate_position_timeline_in_session(
+                    session=session, account_id=account_id, symbol=symbol_norm,
+                    market=market_norm, currency=currency_norm,
+                )
             return {"id": int(row.id)}
         except (DuplicateTradeUidError, DuplicateTradeDedupHashError) as exc:
             raise PortfolioConflictError(str(exc)) from exc
@@ -801,11 +810,7 @@ class PortfolioService:
         quantity: float,
         session: Optional[Any] = None,
     ) -> None:
-        key = (
-            self._normalize_symbol_for_position(symbol),
-            self._normalize_market(market),
-            self._normalize_currency(currency),
-        )
+        key = self._position_key(symbol, market, currency)
         available_quantity = self._calculate_available_quantity(
             account_id=account_id,
             key=key,
@@ -819,6 +824,24 @@ class PortfolioService:
                 requested_quantity=quantity,
                 available_quantity=available_quantity,
             )
+
+    def validate_position_timeline_in_session(
+        self, *, session: Any, account_id: int, symbol: str, market: str, currency: str,
+    ) -> None:
+        """Check the staged position and all later sales in the same transaction."""
+        self._calculate_available_quantity(
+            account_id=account_id,
+            key=self._position_key(symbol, market, currency),
+            as_of_date=date.max,
+            session=session,
+        )
+
+    def _position_key(self, symbol: str, market: str, currency: str) -> Tuple[str, str, str]:
+        return (
+            self._normalize_symbol_for_position(symbol),
+            self._normalize_market(market),
+            self._normalize_currency(currency),
+        )
 
     def _calculate_available_quantity(
         self,
@@ -841,20 +864,10 @@ class PortfolioService:
 
         events = []
         for row in corporate_actions:
-            event_key = (
-                self._normalize_symbol_for_position(row.symbol),
-                self._normalize_market(row.market),
-                self._normalize_currency(row.currency),
-            )
-            if event_key == key:
+            if self._position_key(row.symbol, row.market, row.currency) == key:
                 events.append(("corp", row.effective_date, row.id, row))
         for row in trades:
-            event_key = (
-                self._normalize_symbol_for_position(row.symbol),
-                self._normalize_market(row.market),
-                self._normalize_currency(row.currency),
-            )
-            if event_key == key:
+            if self._position_key(row.symbol, row.market, row.currency) == key:
                 events.append(("trade", row.trade_date, row.id, row))
 
         # Quantity validation only depends on position-changing events for one symbol.
@@ -1807,24 +1820,25 @@ class PortfolioService:
         rows = self.repo.list_trades_in_session(session=session, account_id=account_id, as_of=max(dates))
         return self._same_day_conflicts(rows, pairs, dates)
 
-    @staticmethod
-    def _same_day_wanted(wanted: Iterable[Tuple[str, date]]) -> Tuple[Set[Tuple[str, date]], Set[date]]:
+    @classmethod
+    def _same_day_wanted(cls, wanted: Iterable[Tuple[str, date]]) -> Tuple[Set[Tuple[str, date]], Set[date]]:
         pairs = {
-            (str(symbol or "").strip().upper(), day)
+            (cls._normalize_symbol_for_position(symbol), day)
             for symbol, day in wanted
             if symbol and day
         }
         return pairs, {day for _, day in pairs}
 
-    @staticmethod
-    def _same_day_conflicts(rows: Iterable[Any], pairs: Set[Tuple[str, date]], dates: Set[date]) -> List[Tuple[str, date]]:
-        conflicts = {
-            (str(row.symbol or "").strip().upper(), row.trade_date)
+    @classmethod
+    def _same_day_conflicts(
+        cls, rows: Iterable[Any], pairs: Set[Tuple[str, date]], dates: Set[date],
+    ) -> List[Tuple[str, date]]:
+        existing, _ = cls._same_day_wanted(
+            (row.symbol, row.trade_date)
             for row in rows
             if row.trade_date in dates
-            and (str(row.symbol or "").strip().upper(), row.trade_date) in pairs
-        }
-        return sorted(conflicts)
+        )
+        return sorted(existing & pairs)
 
     def _has_trade_dedup_hash(
         self,

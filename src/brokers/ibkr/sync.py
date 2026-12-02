@@ -14,8 +14,9 @@ import argparse
 import json
 import logging
 import os
+from collections import defaultdict
 from datetime import date, time, timedelta
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.brokers.ibkr.flex import IbkrPortfolioError, download_flex_statement
 from src.brokers.ibkr.statement import (
@@ -148,6 +149,65 @@ def _trade_sort_key(record: TradeRecord) -> Tuple[date, time, int]:
     return (record.trade_date, record.trade_time, uid_int)
 
 
+def _import_symbol_trades(
+    service: PortfolioService,
+    session: Any,
+    account_id: int,
+    trades: List[TradeRecord],
+    errors: List[str],
+) -> Tuple[int, int, int]:
+    """Apply trades in execution order and roll back the symbol on a later-sale conflict."""
+    symbol = trades[0].symbol
+    inserted = duplicates = skipped = 0
+    sold_positions: Set[Tuple[str, str]] = set()
+    try:
+        with session.begin_nested():
+            for index, record in enumerate(trades):
+                try:
+                    service.record_trade_in_session(
+                        session=session,
+                        account_id=account_id,
+                        symbol=symbol,
+                        trade_date=record.trade_date,
+                        side=record.side,
+                        quantity=record.quantity,
+                        price=record.price,
+                        fee=record.fee,
+                        tax=record.tax,
+                        market=record.market,
+                        currency=record.currency,
+                        trade_uid=record.trade_uid,
+                        note=NOTE_MARKER,
+                        defer_future_validation=True,
+                    )
+                except PortfolioConflictError:
+                    duplicates += 1
+                except PortfolioOversellError as exc:
+                    errors.append(f"oversell {symbol}@{record.trade_date}: {exc}")
+                    skipped += len(trades) - index - 1
+                    break
+                except Exception as exc:
+                    logger.exception("IBKR trade import failed for %s", symbol)
+                    errors.append(f"trade {symbol}: {exc}")
+                else:
+                    inserted += 1
+                    if record.side == "sell":
+                        sold_positions.add((record.market, record.currency))
+
+            # Other trades in this batch may restore shares before a later
+            # sale. Validate the complete staged timeline before releasing it.
+            for market, currency in sorted(sold_positions):
+                service.validate_position_timeline_in_session(
+                    session=session, account_id=account_id, symbol=symbol,
+                    market=market, currency=currency,
+                )
+    except PortfolioOversellError as exc:
+        errors.append(f"backfill oversell {symbol}: {exc}; symbol trades rolled back")
+        skipped += inserted
+        inserted = 0
+    return inserted, duplicates, skipped
+
+
 def sync_ibkr_portfolio(
     *,
     account_id: Optional[int] = None,
@@ -167,7 +227,11 @@ def sync_ibkr_portfolio(
         token, query_id, since=since, to_date=date.today() - timedelta(days=1)
     )
 
-    trades = sorted(parsed.trades, key=_trade_sort_key)
+    trades = sorted(
+        (record for record in parsed.trades if not _is_unrepresentable_short(record)),
+        key=_trade_sort_key,
+    )
+    errors: List[str] = []
 
     if dry_run:
         resolved_account_id: Optional[int] = account_id
@@ -178,7 +242,7 @@ def sync_ibkr_portfolio(
     summary: Dict[str, object] = {
         "account_id": resolved_account_id,
         "dry_run": dry_run,
-        "trades_total": len(trades),
+        "trades_total": len(parsed.trades),
         "trades_inserted": 0,
         "trades_duplicate": 0,
         "cash_total": len(parsed.cash_events),
@@ -190,18 +254,11 @@ def sync_ibkr_portfolio(
         "skipped_cash_count": len(parsed.skipped_cash),
         "skipped_corporate_actions": parsed.skipped_corporate_actions[:20],
         "skipped_corporate_actions_count": len(parsed.skipped_corporate_actions),
-        "trades_skipped_unbalanced": 0,
-        "errors": [],
+        "trades_skipped_unbalanced": len(parsed.trades) - len(trades),
     }
 
-    blocked_symbols: Set[str] = set()
-
     if dry_run:
-        for record in trades:
-            if _is_unrepresentable_short(record):
-                summary["trades_skipped_unbalanced"] += 1
-                continue
-            summary["trades_inserted"] += 1
+        summary["trades_inserted"] = len(trades)
     else:
         # The conflict check and every insert share one write transaction, so a
         # concurrent writer (Portfolio API / CSV / Futu) cannot commit a same-day
@@ -229,40 +286,16 @@ def sync_ibkr_portfolio(
                     "IBKR 同步拒绝写入：账本已存在同日成交，无法保证同日成交顺序（"
                     f"{listed}{more}）。请先清理这些同日的本地成交记录，或分批导入"
                 )
+            trades_by_symbol: Dict[str, List[TradeRecord]] = defaultdict(list)
             for record in trades:
-                if _is_unrepresentable_short(record):
-                    summary["trades_skipped_unbalanced"] += 1
-                    continue
-                if record.symbol in blocked_symbols:
-                    # After an oversell (or an unrepresentable short cover), stop
-                    # importing the symbol's later executions in this run.
-                    summary["trades_skipped_unbalanced"] += 1
-                    continue
-                try:
-                    service.record_trade_in_session(
-                        session=session,
-                        account_id=resolved_account_id,
-                        symbol=record.symbol,
-                        trade_date=record.trade_date,
-                        side=record.side,
-                        quantity=record.quantity,
-                        price=record.price,
-                        fee=record.fee,
-                        tax=record.tax,
-                        market=record.market,
-                        currency=record.currency,
-                        trade_uid=record.trade_uid,
-                        note=NOTE_MARKER,
-                    )
-                    summary["trades_inserted"] += 1
-                except PortfolioConflictError:
-                    summary["trades_duplicate"] += 1
-                except PortfolioOversellError as exc:
-                    blocked_symbols.add(record.symbol)
-                    summary["errors"].append(f"oversell {record.symbol}@{record.trade_date}: {exc}")
-                except Exception as exc:  # defensive: one bad row must not abort the sync
-                    logger.exception("IBKR trade import failed for %s", record.symbol)
-                    summary["errors"].append(f"trade {record.symbol}: {exc}")
+                trades_by_symbol[record.symbol].append(record)
+            for symbol_trades in trades_by_symbol.values():
+                inserted, duplicates, skipped = _import_symbol_trades(
+                    service, session, resolved_account_id, symbol_trades, errors,
+                )
+                summary["trades_inserted"] += inserted
+                summary["trades_duplicate"] += duplicates
+                summary["trades_skipped_unbalanced"] += skipped
 
     for record in parsed.cash_events:
         if dry_run:
@@ -283,9 +316,10 @@ def sync_ibkr_portfolio(
             summary["cash_duplicate"] += 1
         except Exception as exc:  # defensive
             logger.exception("IBKR cash import failed for %s", record.source_uid)
-            summary["errors"].append(f"cash {record.source_uid}: {exc}")
+            errors.append(f"cash {record.source_uid}: {exc}")
 
-    summary["errors"] = summary["errors"][:20]  # type: ignore[assignment]
+    summary["errors"] = errors[:20]
+    summary["errors_count"] = len(errors)
     logger.info(
         "IBKR sync finished: account=%s dry_run=%s trades=%s(inserted)/%s(dup)/%s(skip) "
         "cash=%s(inserted)/%s(dup)/%s(skip) ca_skip=%s errors=%s",
@@ -298,7 +332,7 @@ def sync_ibkr_portfolio(
         summary["cash_duplicate"],
         summary["skipped_cash_count"],
         summary["skipped_corporate_actions_count"],
-        len(summary["errors"]),
+        summary["errors_count"],
     )
     return summary
 
@@ -327,7 +361,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     since = date.fromisoformat(args.since) if args.since else None
     summary = sync_ibkr_portfolio(account_id=args.account_id, since=since, dry_run=args.dry_run)
     print(json.dumps(summary, ensure_ascii=False, default=str))
-    return 0
+    return 1 if summary["errors_count"] else 0
 
 
 if __name__ == "__main__":

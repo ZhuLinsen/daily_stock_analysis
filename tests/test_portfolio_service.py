@@ -1164,6 +1164,32 @@ class PortfolioServiceTestCase(unittest.TestCase):
 
         self.assertIn("Duplicate trade_uid", str(ctx.exception))
 
+    def test_backdated_sell_cannot_overdraw_a_later_sale_after_split(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        trade = dict(account_id=aid, symbol="600519", price=10)
+        self.service.record_trade(**trade, trade_date=date(2026, 1, 2), side="buy", quantity=10)
+        self.service.record_corporate_action(
+            account_id=aid, symbol="600519", effective_date=date(2026, 1, 8),
+            action_type="split_adjustment", split_ratio=2,
+        )
+        later_date = date(2026, 1, 10)
+        self.service.record_trade(**trade, trade_date=later_date, side="sell", quantity=12)
+
+        with self.assertRaises(PortfolioOversellError) as ctx:
+            self.service.record_trade(**trade, trade_date=date(2026, 1, 5), side="sell", quantity=5)
+
+        self.assertEqual(ctx.exception.trade_date, later_date)
+        self.assertEqual(ctx.exception.available_quantity, 10)
+        self.assertEqual([row.quantity for row in self.service.repo.list_trades(aid, later_date)], [10, 12])
+        self.service.record_trade(**trade, trade_date=date(2026, 1, 5), side="sell", quantity=4)
+        for method in ("fifo", "avg"):
+            with self.subTest(cost_method=method):
+                snapshot = self.service.get_portfolio_snapshot(
+                    account_id=aid, as_of=later_date, cost_method=method, read_only=True,
+                )
+                self.assertEqual(snapshot["accounts"][0]["positions"], [])
+
     def test_backdated_trade_write_invalidates_future_cache(self) -> None:
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
         aid = account["id"]

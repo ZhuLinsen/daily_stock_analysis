@@ -479,6 +479,94 @@ class IbkrSameDayLedgerConflictTest(unittest.TestCase):
         self.assertEqual(summary["trades_inserted"], 1)
         self.assertEqual(summary["errors"], [])
 
+    def test_skipped_shorts_do_not_trigger_same_day_conflict(self) -> None:
+        service, account_id = self._ledger()
+        service.record_trade(
+            account_id=account_id, symbol="AAPL", trade_date=date(2026, 1, 2),
+            side="buy", quantity=10, price=200, trade_uid="manual",
+        )
+
+        summary = self._sync(
+            _trade("AAPL", "SELL", "100", open_close="O"),
+            _trade("AAPL", "BUY", "200", open_close="C"),
+            _trade("MSFT", "BUY", "300"),
+        )
+
+        self.assertEqual(summary["trades_skipped_unbalanced"], 2)
+        self.assertEqual(summary["errors"], [])
+        rows = service.repo.list_trades(account_id, date(2026, 1, 2))
+        self.assertEqual([row.trade_uid for row in rows], ["manual", "300"])
+
+    def test_same_day_conflict_uses_ledger_identity_for_hk_aliases(self) -> None:
+        service, account_id = self._ledger()
+        service.record_trade(
+            account_id=account_id, symbol="700.HK", market="hk", currency="HKD",
+            trade_date=date(2026, 1, 2), side="buy", quantity=10, price=200, trade_uid="manual",
+        )
+
+        with self.assertRaisesRegex(IbkrPortfolioError, "HK00700@2026-01-02"):
+            self._sync(_trade("700", "BUY", "100", exchange="SEHK", currency="HKD"))
+
+        rows = service.repo.list_trades(account_id, date(2026, 1, 2))
+        self.assertEqual([row.trade_uid for row in rows], ["manual"])
+
+    def test_backfill_rolls_back_symbol_when_it_breaks_an_existing_future_sale(self) -> None:
+        service, account_id = self._ledger()
+        self._add_open_and_later_close(service, account_id)
+
+        summary = self._sync(
+            _trade("AAPL", "BUY", "100", trade_date="20260103").replace('quantity="10"', 'quantity="1"'),
+            _trade("AAPL", "SELL", "200", trade_date="20260105"),
+            _trade("MSFT", "BUY", "300", trade_date="20260106"),
+        )
+
+        self.assertEqual(summary["trades_inserted"], 1)
+        self.assertEqual(summary["trades_skipped_unbalanced"], 2)
+        self.assertIn("AAPL on 2026-01-10", summary["errors"][0])
+        rows = service.repo.list_trades(account_id, date(2026, 1, 10))
+        self.assertEqual([row.trade_uid for row in rows], ["opening", "300", "closing"])
+
+    def test_backfill_accepts_later_imported_buy_that_keeps_existing_sale_valid(self) -> None:
+        service, account_id = self._ledger()
+        self._add_open_and_later_close(service, account_id)
+
+        summary = self._sync(
+            _trade("AAPL", "SELL", "100", trade_date="20260105"),
+            _trade("AAPL", "BUY", "200", trade_date="20260106"),
+        )
+
+        self.assertEqual(summary["trades_inserted"], 2)
+        self.assertEqual(summary["errors"], [])
+        rows = service.repo.list_trades(account_id, date(2026, 1, 10))
+        self.assertEqual([row.trade_uid for row in rows], ["opening", "100", "200", "closing"])
+
+    def test_cli_returns_nonzero_for_an_import_error_and_prints_summary(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stdout
+
+        service, account_id = self._ledger()
+        output = io.StringIO()
+        sell = _statement(_trade("AAPL", "SELL", "100"))
+        with patch.object(sync, "download_flex_statement", side_effect=[sell, _statement()]):
+            with redirect_stdout(output):
+                exit_code = sync.main(["--account-id", str(account_id)])
+
+        self.assertEqual(exit_code, 1)
+        summary = json.loads(output.getvalue())
+        self.assertEqual(summary["trades_inserted"], 0)
+        self.assertEqual(summary["errors_count"], 1)
+        self.assertIn("oversell", summary["errors"][0])
+        self.assertEqual(service.repo.list_trades(account_id, date(2026, 1, 2)), [])
+
+    @staticmethod
+    def _add_open_and_later_close(service, account_id) -> None:
+        for day, side, trade_uid in [(2, "buy", "opening"), (10, "sell", "closing")]:
+            service.record_trade(
+                account_id=account_id, symbol="AAPL", trade_date=date(2026, 1, day),
+                side=side, quantity=10, price=200, trade_uid=trade_uid,
+            )
+
     def test_rerun_of_the_same_trades_is_still_idempotent(self) -> None:
         # Everything this sync would write already exists, so there is nothing to
         # order: the guard must not turn a no-op re-run into a failure.
