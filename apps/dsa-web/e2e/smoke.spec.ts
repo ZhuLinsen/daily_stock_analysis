@@ -52,7 +52,6 @@ async function login(page: Page) {
 
   await page.waitForURL('/', { timeout: 15_000 });
   await page.waitForLoadState('domcontentloaded');
-  await page.waitForTimeout(1000);
 }
 
 test.describe('web smoke', () => {
@@ -63,8 +62,8 @@ test.describe('web smoke', () => {
     await page.waitForLoadState('domcontentloaded');
 
     // Check for branding
-    await expect(page.getByText('DAILY STOCK').first()).toBeVisible();
-    await expect(page.getByText('Analysis Engine')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'DAILY STOCK' })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole('heading', { name: 'Analysis Engine' })).toBeVisible();
 
     // Check for password input
     await expect(page.locator('#password')).toBeVisible();
@@ -82,7 +81,7 @@ test.describe('web smoke', () => {
     await expect(stockInput).toBeVisible({ timeout: 10_000 });
     await expect(page.getByRole('link', { name: '首页' })).toBeVisible();
     await expect(page.getByRole('link', { name: '问股' })).toBeVisible();
-    await expect(page.getByText('历史分析')).toBeVisible();
+    await expect(page.getByRole('button', { name: '历史', exact: true })).toBeVisible();
 
     await stockInput.fill('600519');
     const analyzeButton = page.getByRole('button', { name: '分析', exact: true });
@@ -97,7 +96,6 @@ test.describe('web smoke', () => {
     // Navigate to chat page by clicking the link
     await page.getByRole('link', { name: '问股' }).click();
     await page.waitForLoadState('domcontentloaded');
-    await page.waitForTimeout(1000);
 
     await expect(page.getByTestId('chat-workspace')).toBeVisible({ timeout: 10_000 });
     await expect(page.getByTestId('chat-session-list-scroll')).toBeVisible();
@@ -150,7 +148,6 @@ test.describe('web smoke', () => {
     // Navigate to settings page by clicking the link
     await page.getByRole('link', { name: '设置' }).click();
     await page.waitForLoadState('domcontentloaded');
-    await page.waitForTimeout(1000);
 
     // Use heading role for more precise selection
     await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible({ timeout: 10_000 });
@@ -187,9 +184,9 @@ test.describe('web smoke', () => {
 
     await page.getByRole('link', { name: 'Settings' }).click();
     await page.waitForLoadState('domcontentloaded');
-    await page.waitForTimeout(1000);
 
     await expect(page.getByRole('heading', { name: 'System settings' })).toBeVisible({ timeout: 10_000 });
+    await page.getByRole('button', { name: /^Notifications/ }).click();
     await expect(page.getByRole('button', { name: 'Send test' })).toBeVisible();
     await expect(page.getByRole('textbox', { name: 'Title' })).toHaveValue('DSA notification test');
 
@@ -202,7 +199,6 @@ test.describe('web smoke', () => {
     // Navigate to backtest page by clicking the link
     await page.getByRole('link', { name: '回测' }).click();
     await page.waitForLoadState('domcontentloaded');
-    await page.waitForTimeout(1000);
 
     // Check for filter controls
     const filterInput = page.getByPlaceholder('按股票代码筛选（留空表示全部）');

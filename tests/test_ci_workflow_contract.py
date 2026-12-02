@@ -118,11 +118,11 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "!LICENSE",
     ]
     assert frontend_filters["frontend_code"] == [
-        "apps/dsa-web/**",
+        "{apps/dsa-web/**,scripts/web_auth_smoke.sh}",
         "!**/*.md",
     ]
     assert frontend_filters["frontend_runtime"] == [
-        "apps/dsa-web/**",
+        "{apps/dsa-web/**,scripts/web_auth_smoke.sh}",
         "!**/*.md",
         "!apps/dsa-web/src/**/__tests__/**",
         "!apps/dsa-web/**/*.test.ts",
@@ -202,6 +202,9 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     assert build_step["if"] == expected_runtime_if
     smoke_step = next(s for s in web_gate_job["steps"] if s.get("run") == "npm run test:smoke")
     assert smoke_step["if"] == expected_runtime_if
+    auth_step = next(s for s in web_gate_job["steps"] if s.get("run") == "bash scripts/web_auth_smoke.sh")
+    assert auth_step["if"] == expected_runtime_if
+    assert auth_step["working-directory"] == "."
     fixture_step = next(
         s
         for s in web_gate_job["steps"]
