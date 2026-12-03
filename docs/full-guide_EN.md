@@ -438,7 +438,7 @@ A Flex Web Service token can only download pre-configured Flex reports; it canno
 
 #### Market Review Structured Fields (Issue #1584)
 
-The A-share recap favors specific themes. If concept quotes are unavailable, it uses the same Eastmoney board-movers feed as the Web hotspot page, excludes broad categories, and labels the results as a sample ranked by price change. If neither feed provides usable theme moves, the recap shows industry rankings for reference. Each direction shows up to five entries and excludes flat moves.
+The A-share recap favors specific themes. It filters out broad categories before ranking concept quotes by price change. If concept quotes are unavailable, it applies the same filter to the Eastmoney board-movers feed used by the Web hotspot page and labels the rankings as a sample. If neither feed provides usable theme moves, the recap shows industry rankings for reference. Each direction shows up to five entries and excludes flat moves. When you view or share a past recap with structured data, its rankings also filter out broad categories and moves in the wrong direction, and show industry rankings when no valid themes remain.
 
 While keeping the existing Markdown report and history records fully compatible, the market review now carries the following optional structured fields (legacy consumers ignore unknown keys; when a field is absent, Web/history/push rendering is byte-identical to the previous behavior):
 

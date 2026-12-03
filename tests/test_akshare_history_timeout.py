@@ -8,9 +8,11 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+from requests import Session
 
 
 from data_provider.akshare_fetcher import AkshareFetcher, _akshare_call_with_timeout
+from src.patches.eastmoney_patch import original_request
 
 
 def _sleep_for(seconds: float) -> None:
@@ -99,6 +101,27 @@ def test_akshare_call_with_timeout_uses_spawn_context(monkeypatch) -> None:
     assert result == "ok"
     assert requested_methods == ["spawn"]
     assert call_order == ["freeze_support", "get_context"]
+
+
+def _concept_quotes_with_patch_state():
+    patched = Session.request is not original_request
+    return pd.DataFrame({"板块名称": ["机器人"], "涨跌幅": [2.0 if patched else 1.0]})
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_concept_quotes_spawn_honors_eastmoney_patch(monkeypatch, enabled):
+    import akshare as ak
+
+    monkeypatch.setattr(ak, "stock_board_concept_name_em", _concept_quotes_with_patch_state)
+    monkeypatch.setattr("data_provider.akshare_fetcher.eastmoney_patch", lambda: None)
+    monkeypatch.setattr(
+        "data_provider.akshare_fetcher.get_config", lambda: SimpleNamespace(enable_eastmoney_patch=enabled)
+    )
+    fetcher = AkshareFetcher(sleep_min=0, sleep_max=0)
+
+    assert fetcher.get_concept_rankings(5, specific_themes=True) == (
+        [{"name": "机器人", "change_pct": 2.0 if enabled else 1.0}], []
+    )
 
 
 def test_akshare_call_with_timeout_returns_promptly() -> None:

@@ -343,6 +343,7 @@ def _akshare_call_with_timeout(
     *args,
     timeout: Optional[float] = None,
     call_name: str = "akshare",
+    enable_eastmoney_patch: bool = False,
     **kwargs,
 ):
     """Run an akshare call with a bounded wait time."""
@@ -353,7 +354,7 @@ def _akshare_call_with_timeout(
     parent_conn, child_conn = ctx.Pipe(duplex=False)
     process = ctx.Process(
         target=_akshare_timeout_worker,
-        args=(child_conn, func, args, kwargs),
+        args=(child_conn, func, args, kwargs, enable_eastmoney_patch),
         name=f"akshare-{call_name}",
         daemon=True,
     )
@@ -380,8 +381,10 @@ def _akshare_call_with_timeout(
     raise value
 
 
-def _akshare_timeout_worker(conn, func, args, kwargs) -> None:
+def _akshare_timeout_worker(conn, func, args, kwargs, enable_eastmoney_patch: bool) -> None:
     try:
+        if enable_eastmoney_patch:
+            eastmoney_patch()
         conn.send((True, func(*args, **kwargs)))
     except BaseException as exc:
         try:
@@ -434,7 +437,8 @@ class AkshareFetcher(BaseFetcher):
         self._history_call_timeout = _AKSHARE_HISTORY_CALL_TIMEOUT
         self._market_stats_call_timeout = _AKSHARE_MARKET_STATS_CALL_TIMEOUT
         # 东财补丁开启才执行打补丁操作
-        if get_config().enable_eastmoney_patch:
+        self._enable_eastmoney_patch = get_config().enable_eastmoney_patch
+        if self._enable_eastmoney_patch:
             eastmoney_patch()
     
     def _set_random_user_agent(self) -> None:
@@ -2302,19 +2306,21 @@ class AkshareFetcher(BaseFetcher):
             logger.error(f"[Akshare] Sina sector rankings also failed: {e}")
             return None
 
-    def get_concept_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
+    def get_concept_rankings(self, n: int = 5, *, specific_themes: bool = False) -> Optional[Tuple[List[Dict], List[Dict]]]:
         """Get the official concept quote rankings."""
         import akshare as ak
 
-        return self._get_board_quote_rankings(ak.stock_board_concept_name_em, n)
+        return self._get_board_quote_rankings(ak.stock_board_concept_name_em, n, specific_themes=specific_themes)
 
     def get_board_movers_sample_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
         """Rank the board-movers sample used by the screening hotspot view."""
         import akshare as ak
 
-        return self._get_board_quote_rankings(ak.stock_board_change_em, n, sampled=True)
+        return self._get_board_quote_rankings(ak.stock_board_change_em, n, specific_themes=True, sampled=True)
 
-    def _get_board_quote_rankings(self, method, n: int, *, sampled: bool = False) -> Optional[Tuple[List[Dict], List[Dict]]]:
+    def _get_board_quote_rankings(
+        self, method, n: int, *, specific_themes: bool, sampled: bool = False,
+    ) -> Optional[Tuple[List[Dict], List[Dict]]]:
         try:
             self._set_random_user_agent()
             self._enforce_rate_limit()
@@ -2324,12 +2330,13 @@ class AkshareFetcher(BaseFetcher):
             else:
                 frame = _akshare_call_with_timeout(
                     method, timeout=_AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT, call_name=method.__name__,
+                    enable_eastmoney_patch=self._enable_eastmoney_patch,
                 )
         except Exception as exc:
             logger.warning("[Akshare] Failed to fetch board rankings method=%s: %s", method.__name__, exc)
             return None
 
-        if frame is None or not {"板块名称", "涨跌幅"}.issubset(frame.columns):
+        if not isinstance(frame, pd.DataFrame) or not {"板块名称", "涨跌幅"}.issubset(frame.columns):
             return None
         names = frame["板块名称"].fillna("").astype(str).str.strip()
         changes = pd.to_numeric(frame["涨跌幅"], errors="coerce")
@@ -2338,7 +2345,9 @@ class AkshareFetcher(BaseFetcher):
         if rows.empty:
             return None
         if sampled:
-            rows = rows[~rows["name"].map(is_broad_hotspot_board)].assign(source=BOARD_MOVERS_SAMPLE_SOURCE)
+            rows = rows.assign(source=BOARD_MOVERS_SAMPLE_SOURCE)
+        if specific_themes:
+            rows = rows[~rows["name"].map(is_broad_hotspot_board)]
             leading = rows[rows["change_pct"] > 0]
             lagging = rows[rows["change_pct"] < 0]
         else:

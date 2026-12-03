@@ -324,22 +324,27 @@ class TestPayloadStructuredFields:
         assert payload["summary"]["position_advice"] is None
         assert payload["summary"]["core_conclusion"] is None
 
-    def test_review_uses_labelled_board_movers_when_concept_quotes_time_out(self, monkeypatch):
+    @pytest.mark.parametrize("sample_available", [False, True])
+    @pytest.mark.parametrize("concept_timeout", [False, True])
+    def test_review_falls_back_when_concept_quotes_are_unusable(self, monkeypatch, sample_available, concept_timeout):
         import akshare as ak
 
         sample = pd.DataFrame({
             "板块名称": ["融资融券", "机器人", "玻璃基板", "MLCC", "CXO", "人工智能", "无行情"],
             "涨跌幅": [99, 3.6, 2.4, 1.8, -2.1, 0, "--"],
         })
+        unusable_rows = sample.iloc[[0, 5, 6]]
         calls = []
 
-        def bounded_fetch(method, *, timeout, call_name):
+        def bounded_fetch(method, *, timeout, call_name, enable_eastmoney_patch):
             assert timeout > 0
             calls.append(method)
             if method is ak.stock_board_concept_name_em:
-                raise TimeoutError("concept quotes unavailable")
+                if concept_timeout:
+                    raise TimeoutError("concept quotes unavailable")
+                return unusable_rows
             assert method is ak.stock_board_change_em
-            return sample
+            return sample if sample_available else unusable_rows
 
         monkeypatch.setattr("data_provider.akshare_fetcher._akshare_call_with_timeout", bounded_fetch)
         monkeypatch.setattr(DataFetcherManager, "_concept_rankings_cache", {})
@@ -352,6 +357,13 @@ class TestPayloadStructuredFields:
         result = ma._run_daily_review_parts()
 
         assert calls == [ak.stock_board_concept_name_em, ak.stock_board_change_em]
+        if not sample_available:
+            assert not overview.top_concepts and not overview.bottom_concepts
+            assert "行业参考" in result.report
+            assert "通用设备制造业" in result.report
+            assert "板块异动样本" not in result.report
+            return
+
         assert [row["name"] for row in overview.top_concepts] == ["机器人", "玻璃基板", "MLCC"]
         assert overview.bottom_concepts == [
             {"name": "CXO", "change_pct": -2.1, "source": BOARD_MOVERS_SAMPLE_SOURCE}
@@ -379,20 +391,39 @@ class TestPayloadStructuredFields:
         assert "社会工作" not in block
         assert "医药制造业" not in block
 
-    def test_review_filters_broad_groups_from_concept_quotes_before_ranking(self):
+    @pytest.mark.parametrize("broad_laggards", [False, True])
+    def test_review_filters_broad_groups_from_concept_quotes_before_ranking(self, monkeypatch, broad_laggards):
+        import akshare as ak
+
+        names = [f"融资融券{i}" for i in range(20)] + ["机器人", "CXO", "平盘题材"]
+        changes = [20 - i / 2 for i in range(20)] + [3.6, -2.1, 0.0]
+        if broad_laggards:
+            names += [f"国企改革{i}" for i in range(20)]
+            changes += [-20 + i / 2 for i in range(20)]
+        quotes = pd.DataFrame({"板块名称": names, "涨跌幅": changes})
+        monkeypatch.setattr(ak, "stock_board_concept_name_em", lambda: quotes)
+        monkeypatch.setattr("data_provider.akshare_fetcher._akshare_call_with_timeout", lambda method, **kwargs: method())
+        monkeypatch.setattr(DataFetcherManager, "_concept_rankings_cache", {})
         ma = _make_analyzer()
-        ma.data_manager = MagicMock()
-        ma.data_manager.get_concept_rankings.return_value = (
-            [{"name": "融资融券", "change_pct": 6.0}, {"name": "MLCC", "change_pct": 3.0}],
-            [{"name": "人工智能", "change_pct": 0.0}],
-        )
+        ma.data_manager = DataFetcherManager([AkshareFetcher(sleep_min=0, sleep_max=0)])
+        fallback = MagicMock(return_value=([], []))
+        monkeypatch.setattr(ma.data_manager, "get_board_movers_sample_rankings", fallback)
         overview = _cn_overview()
+        ma.get_market_overview.return_value = overview
+
+        unfiltered_top, _ = ma.data_manager.get_concept_rankings(5)
+        assert unfiltered_top[0]["name"] == "融资融券0"
 
         ma._get_concept_rankings(overview)
+        result = ma._run_daily_review_parts()
 
-        assert overview.top_concepts == [{"name": "MLCC", "change_pct": 3.0}]
-        assert overview.bottom_concepts == []
-        ma.data_manager.get_board_movers_sample_rankings.assert_not_called()
+        assert result.structured_payload["concepts"] == {
+            "top": [{"name": "机器人", "change_pct": 3.6}],
+            "bottom": [{"name": "CXO", "change_pct": -2.1}],
+        }
+        assert "| 1 | 机器人 | +3.60% |" in result.report
+        assert "| 1 | CXO | -2.10% |" in result.report
+        fallback.assert_not_called()
 
     def test_overflowing_temperature_string_degrades_per_field(self):
         """OR-COR-754e4921：temperature="1e309"（合法 JSON 字符串）触发 OverflowError 时，
@@ -899,6 +930,47 @@ class TestStructuredTextSanitizing:
 
 
 class TestBackwardCompatibility:
+    @pytest.mark.parametrize("valid_theme", [False, True])
+    @pytest.mark.parametrize("combined", [False, True])
+    def test_saved_v1_rankings_ignore_broad_and_wrong_direction_concepts(self, valid_theme, combined):
+        markdown = (
+            "## 复盘报告\n\n### 板块主线\n\n板块观察。\n\n"
+            "#### Lagging Concepts\n\n| Rank | Sector | Change |\n|---|---|---|\n| 1 | 融资融券 | +5.00% |\n"
+        )
+        market_payload = {
+            "version": 1,
+            "title": "复盘报告",
+            "region": "cn",
+            "markdown_report": markdown,
+            "sectors": {"top": [{"name": "半导体", "change_pct": 2.0}]},
+            "concepts": {
+                "top": [{"name": "融资融券", "change_pct": 5.0}],
+                "bottom": [{"name": "融资融券", "change_pct": 5.0}, {"name": "玻璃基板", "change_pct": 1.0}],
+            },
+        }
+        if valid_theme:
+            market_payload["concepts"]["bottom"].append({"name": "CXO", "change_pct": -2.1})
+
+        payload = market_payload
+        if combined:
+            payload = {
+                "markets": {"cn": market_payload, "us": {"title": "美股"}},
+                "markdown_report": f"{markdown}\n---\n\n## 美股\n\n美股观察。",
+            }
+        rendered = _render_market_review_payload_markdown(payload, wrapper_title="大盘复盘")
+
+        assert "板块观察。" in rendered
+        assert "融资融券" not in rendered
+        assert "玻璃基板" not in rendered
+        assert "Lagging Concepts" not in rendered
+        if combined:
+            assert rendered.index("美股观察。") > rendered.index("板块观察。")
+        if valid_theme:
+            assert "| 1 | CXO | -2.10% |" in rendered
+            assert "半导体" not in rendered
+        else:
+            assert "| 1 | 半导体 | +2.00% |" in rendered
+
     def test_concepts_only_payload_render_does_not_duplicate_concept_table(self):
         """OR-COR-9bf864ce：行业排行为空、概念排行可用时，正文已含概念表；
         渲染层缺失检测未识别概念标记，会把同一份概念表再追加一遍导致重复。"""

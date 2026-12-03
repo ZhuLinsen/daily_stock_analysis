@@ -549,6 +549,30 @@ def test_market_share_image_prefers_labelled_sampled_themes_over_industries():
     assert "建筑安装业" not in html
 
 
+def test_market_share_image_restores_industries_for_invalid_saved_themes():
+    broad_theme = {"name": "融资融券", "change_pct": 5.0}
+    html = build_share_image_html(
+        "## A股大盘复盘\n\n### 三、板块主线\n\n"
+        "#### Lagging Concepts\n\n| Rank | Sector | Change |\n| --- | --- | --- |\n| 1 | 融资融券 | -5.00% |\n\n"
+        "### 指数结构\n\n保留这段指数说明。\n",
+        structured_payload={
+            "version": 1,
+            "kind": "market_review",
+            "sectors": {"top": [{"name": "半导体", "change_pct": 2.0}]},
+            "concepts": {
+                "top": [broad_theme],
+                "bottom": [broad_theme, {"name": "玻璃基板", "change_pct": 1.0}],
+            },
+        },
+    )
+
+    assert "半导体" in html
+    assert "融资融券" not in html
+    assert "玻璃基板" not in html
+    assert '<section class="report-fallback">' in html
+    assert "保留这段指数说明。" in html
+
+
 def test_market_share_image_merges_partial_structured_sectors_with_markdown_fallback():
     payload = {
         "kind": "market_review",

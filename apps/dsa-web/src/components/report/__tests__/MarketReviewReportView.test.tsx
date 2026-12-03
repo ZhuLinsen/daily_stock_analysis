@@ -161,6 +161,43 @@ describe('MarketReviewReportView', () => {
     expect(screen.getByText('-2.05%')).toBeInTheDocument();
   });
 
+  it.each([false, true])('filters saved v1 themes before choosing a ranking (valid theme: %s)', (validTheme) => {
+    const broadTheme = { name: '融资融券', changePct: 5 };
+    const bottom = [broadTheme, { name: '玻璃基板', changePct: 1 }];
+    if (validTheme) {
+      bottom.push({ name: 'CXO', changePct: -2.1 });
+    }
+    render(
+      <MarketReviewReportView
+        payload={{
+          version: 1,
+          region: 'cn',
+          sectors: { top: [{ name: '半导体', changePct: 2 }] },
+          concepts: { top: [broadTheme], bottom },
+          sections: [{
+            key: 'sector_highlights',
+            title: '板块主线',
+            markdown: '板块观察。\n\n#### 概念板块领跌 Top 5\n\n'
+              + '| 排名 | 概念板块 | 涨跌幅 |\n|---|---|---|\n| 1 | 融资融券 | +5.00% |',
+          }],
+        }}
+        content="# 大盘复盘"
+        reportLanguage="zh"
+      />,
+    );
+
+    expect(screen.queryByText('融资融券')).not.toBeInTheDocument();
+    expect(screen.queryByText('玻璃基板')).not.toBeInTheDocument();
+    expect(screen.getByText('板块观察。')).toBeInTheDocument();
+    if (validTheme) {
+      expect(screen.getByText('CXO')).toBeInTheDocument();
+      expect(screen.queryByText('半导体')).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText('半导体')).toBeInTheDocument();
+      expect(screen.queryByText('细分题材')).not.toBeInTheDocument();
+    }
+  });
+
   it('localizes structured market data labels for Chinese reports', () => {
     render(
       <MarketReviewReportView

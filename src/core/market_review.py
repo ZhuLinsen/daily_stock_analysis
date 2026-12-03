@@ -19,7 +19,11 @@ from typing import Any, Dict, List, Optional
 import uuid
 
 from src.config import get_config
-from data_provider.board_rankings import BOARD_MOVERS_SAMPLE_SOURCE
+from data_provider.board_rankings import (
+    BOARD_MOVERS_SAMPLE_SOURCE,
+    filter_concept_rankings,
+    strip_invalid_saved_ranking_tables,
+)
 from src.notification import NotificationService
 from src.market_analyzer import MarketAnalyzer
 from src.report_language import normalize_report_language
@@ -612,17 +616,16 @@ def _append_missing_sector_payload_block(
     payload: Dict[str, Any],
     *,
     title_prefix: str = "",
-    existing_markdown: Optional[Any] = None,
     segment_title_prefix: str = "",
 ) -> str:
-    markdown_to_check = markdown if existing_markdown is None else existing_markdown
+    markdown = strip_invalid_saved_ranking_tables(markdown, payload.get("concepts"))
     check_title_prefix = segment_title_prefix or title_prefix
     # OR-COR-e7c6a2d1：行业与概念分别判定缺失、分别补齐，避免全局判定连坐。
     has_industry = _markdown_has_sector_table(
-        markdown_to_check, title_prefix=check_title_prefix, part="industry"
+        markdown, title_prefix=check_title_prefix, part="industry"
     )
     has_concept = _markdown_has_sector_table(
-        markdown_to_check, title_prefix=check_title_prefix, part="concept"
+        markdown, title_prefix=check_title_prefix, part="concept"
     )
     sector_block = _render_sector_payload_markdown_block(
         payload,
@@ -648,6 +651,12 @@ def _append_missing_sector_payload_block_to_market_segment(
 ) -> str:
     base = markdown.strip()
     check_title_prefix = segment_title_prefix or title_prefix
+    segment_span = _find_market_markdown_segment_span(base, check_title_prefix)
+    if segment_span is not None:
+        start, end = segment_span
+        segment = strip_invalid_saved_ranking_tables(base[start:end], payload.get("concepts"))
+        base = f"{base[:start]}{segment}{base[end:]}"
+        segment_span = start, start + len(segment)
     # OR-COR-e7c6a2d1：行业与概念分别判定缺失、分别补齐。
     has_industry = _markdown_has_sector_table(base, title_prefix=check_title_prefix, part="industry")
     has_concept = _markdown_has_sector_table(base, title_prefix=check_title_prefix, part="concept")
@@ -660,13 +669,11 @@ def _append_missing_sector_payload_block_to_market_segment(
     if not sector_block:
         return base
 
-    segment_span = _find_market_markdown_segment_span(base, check_title_prefix)
     if segment_span is None:
         return _append_missing_sector_payload_block(
             base,
             payload,
             title_prefix=title_prefix,
-            existing_markdown=base,
             segment_title_prefix=check_title_prefix,
         )
 
@@ -797,15 +804,11 @@ def _render_sector_payload_block(
     include_concept: bool = True,
 ) -> str:
     sectors = payload.get("sectors")
-    concepts = payload.get("concepts")
     if not isinstance(sectors, dict):
         sectors = {}
-    if not isinstance(concepts, dict):
-        concepts = {}
     top = sectors.get("top") if isinstance(sectors.get("top"), list) else []
     bottom = sectors.get("bottom") if isinstance(sectors.get("bottom"), list) else []
-    concept_top = concepts.get("top") if isinstance(concepts.get("top"), list) else []
-    concept_bottom = concepts.get("bottom") if isinstance(concepts.get("bottom"), list) else []
+    concept_top, concept_bottom = filter_concept_rankings(payload.get("concepts"))
     has_concepts = bool(concept_top or concept_bottom)
     if not include_industry or has_concepts:
         top, bottom = [], []
@@ -817,7 +820,7 @@ def _render_sector_payload_block(
     language = normalize_report_language(payload.get("language"))
     lines = []
     if any(
-        isinstance(row, dict) and row.get("source") == BOARD_MOVERS_SAMPLE_SOURCE
+        row.get("source") == BOARD_MOVERS_SAMPLE_SOURCE
         for row in concept_top + concept_bottom
     ):
         lines.append(
@@ -846,7 +849,6 @@ def _render_sector_payload_block(
             name = str(item.get("name") or "-").strip() or "-"
             lines.append(f"| {rank} | {name} | {_format_sector_change_pct(item)} |")
 
-    # Issue #1584: 补建块同时渲染行业板块与概念排行，概念不再丢失。
     if include_industry:
         append_ranking_table(top, "领涨板块 Top 5", "Leading Sectors", "板块")
         append_ranking_table(bottom, "领跌板块 Top 5", "Lagging Sectors", "板块")

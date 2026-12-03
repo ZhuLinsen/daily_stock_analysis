@@ -14,6 +14,7 @@ const concepts = {
   bottom: [{ name: 'CXO', change_pct: -2.1, source }],
 };
 const sampleNote = '东方财富板块异动样本，按涨跌幅排序。';
+const broadConcept = { name: '融资融券', change_pct: 5 };
 
 for (const variant of ['industry-reference', 'specific-themes'] as const) {
   test(`A-share review displays ${variant}`, async ({ page }, testInfo) => {
@@ -37,7 +38,7 @@ for (const variant of ['industry-reference', 'specific-themes'] as const) {
             market_review_report: report,
             market_review_payload: {
               version: 1, kind: 'market_review', region: 'cn', language: 'zh', title: 'A股大盘复盘',
-              sectors, concepts: showThemes ? concepts : undefined,
+              sectors, concepts: showThemes ? concepts : { top: [broadConcept], bottom: [broadConcept] },
               indices: [{ name: '上证指数', current: 3300, change_pct: 0.8 }],
             },
           } });
@@ -56,6 +57,7 @@ for (const variant of ['industry-reference', 'specific-themes'] as const) {
       await expect(reportPanel.getByText('建筑安装业', { exact: true })).toHaveCount(0);
     } else {
       await expect(reportPanel.getByText('建筑安装业', { exact: true })).toBeVisible();
+      await expect(reportPanel.getByText('融资融券', { exact: true })).toHaveCount(0);
       await expect(reportPanel.getByText(sampleNote)).toHaveCount(0);
     }
     await reportPanel.screenshot({ path: testInfo.outputPath(`${variant}.png`), animations: 'disabled' });

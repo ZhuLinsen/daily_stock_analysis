@@ -39,7 +39,7 @@ from src.schemas.market_light import MARKET_LIGHT_REGIONS, MarketLightSnapshot
 from src.services.run_diagnostics import record_llm_run, record_llm_run_started
 from src.services.intelligence_service import IntelligenceService
 from data_provider.base import DataFetcherManager
-from data_provider.board_rankings import BOARD_MOVERS_SAMPLE_SOURCE, is_broad_hotspot_board
+from data_provider.board_rankings import BOARD_MOVERS_SAMPLE_SOURCE
 from data_provider.us_index_mapping import get_us_index_yf_symbol
 
 logger = logging.getLogger(__name__)
@@ -838,14 +838,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             logger.info("[Market] %s action=get_concept_rankings status=start", self._log_context())
 
             limit = 5
-            # Ask for extra rows so broad groups can be removed before taking five.
-            top_concepts, bottom_concepts = self.data_manager.get_concept_rankings(limit * 4)
-            top_concepts = [
-                row for row in top_concepts if row["change_pct"] > 0 and not is_broad_hotspot_board(row["name"])
-            ][:limit]
-            bottom_concepts = [
-                row for row in bottom_concepts if row["change_pct"] < 0 and not is_broad_hotspot_board(row["name"])
-            ][:limit]
+            top_concepts, bottom_concepts = self.data_manager.get_concept_rankings(limit, specific_themes=True)
             if not top_concepts and not bottom_concepts:
                 top_concepts, bottom_concepts = self.data_manager.get_board_movers_sample_rankings(limit)
 
@@ -2077,7 +2070,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             return ""
         lines = []
         language = self._get_review_language()
-        concepts = overview.top_concepts or overview.bottom_concepts
+        concepts = overview.top_concepts + overview.bottom_concepts
 
         def append_ranking(title: str, name_label: str, rows: List[Dict]) -> None:
             if not rows:
