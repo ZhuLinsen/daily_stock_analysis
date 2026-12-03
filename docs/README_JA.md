@@ -56,20 +56,21 @@
 | ニュース検索（推奨） | `SERPAPI_API_KEYS` / `TAVILY_API_KEYS` / `BRAVE_API_KEYS` | 推奨 |
 
 3. `Actions` タブでワークフローを有効化し、`每日股票分析` → `Run workflow` で手動テストを実行します（デフォルトでは休市日の市場をスキップしレポートを生成せず正常終了するため、週末・祝日に動作確認する場合は `force_run` にチェックを入れて実行してください）。
+4. レポートが生成されたら、通知を設定していない場合でも、実行詳細ページの `Artifacts` から `analysis-reports-<run_number>` をダウンロードできます。
 
 ### 方法 2：ローカル / WebUI / デスクトップアプリ
 
-> 前提条件：**Python 3.10+**（3.11 / 3.12 推奨）。ソースコードから Web UI（`--serve-only`）を起動する場合は、事前ビルド済みの `static/` が無い環境では **Node.js `>=20.19.0 <27`** と **npm `>=10`** が必要です（未導入の場合は API のみ起動し `Frontend Not Built` ページが表示されます）。
+> 前提条件：**Python 3.10+**（3.11 / 3.12 推奨）。ソースコードから Web UI（`--serve-only`）を起動する場合は、事前ビルド済みの `static/` が無い環境では **Node.js `^20.19.0 || ^22.12.0 || >=24.0.0 <27`** と **npm `>=10`** が必要です（未導入の場合は API のみ起動し `Frontend Not Built` ページが表示されます）。
 
 ```bash
 git clone https://github.com/ZhuLinsen/daily_stock_analysis.git && cd daily_stock_analysis
 pip install -r requirements.txt
 cp .env.example .env   # STOCK_LIST=7203.T,9984.T,AAPL と REPORT_LANGUAGE=en、AI Key を設定
 
-# 指定銘柄を 1 回分析（休市日にテスト実行する場合は --force-run を追加）
+# 指定銘柄を 1 回分析（この例は --force-run 付きなので休市日でも実行可能）
 python main.py --stocks 7203.T,9984.T,AAPL --no-market-review --force-run
 
-# Web UI を起動 (http://127.0.0.1:8000 / Node.js >=20.19.0 <27 & npm >=10 またはビルド済み static/ が必要)
+# Web UI を起動 (http://127.0.0.1:8000 / 上記の Node.js と npm、またはビルド済み static/ が必要)
 python main.py --serve-only
 ```
 
