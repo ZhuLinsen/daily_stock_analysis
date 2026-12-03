@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 import types
@@ -169,6 +170,74 @@ class TestBaostockFetcher(unittest.TestCase):
                 ratio = db.get_analysis_context("600001")["today"]["volume_ratio"]
                 self.assertEqual(ratio, expected)
                 json.dumps(ratio, allow_nan=False)
+
+    def test_zero_volume_history_exports_null_ratio_and_cache_rebuild_keeps_it(self) -> None:
+        DatabaseManager.reset_instance()
+        self.addCleanup(DatabaseManager.reset_instance)
+        db = DatabaseManager("sqlite:///:memory:")
+        fetcher = BaostockFetcher()
+        periods = 6
+        raw = pd.DataFrame({
+            "date": pd.bdate_range("2026-11-16", periods=periods).strftime("%Y-%m-%d"),
+            "open": 10, "high": 10, "low": 10, "close": 10,
+            "volume": [0] * periods,
+            "amount": [0] * periods,
+            "pctChg": 0,
+        })
+        with patch.object(fetcher, "_fetch_raw_data", return_value=raw):
+            bars = fetcher.get_daily_data("600001", "2026-11-16", "2026-11-23")
+
+        self.assertEqual(len(bars), periods)
+        self.assertEqual(bars.iloc[0]["volume_ratio"], 1.0)
+        self.assertTrue(all(
+            isinstance(value, float) and not math.isfinite(value)
+            for value in bars["volume_ratio"].iloc[1:]
+        ))
+
+        from src.agent.tools.data_tools import _handle_get_daily_history
+        from src.agent.tools.execution import serialize_tool_result
+        from src.services.history_loader import (
+            load_history_df,
+            reset_frozen_target_date,
+            set_frozen_target_date,
+        )
+
+        db.save_daily_data(bars, "600001", "Baostock")
+        with patch("src.services.history_loader.load_history_df", return_value=(bars, "Baostock")):
+            exported = _handle_get_daily_history("600001", days=periods)
+        exported_text = serialize_tool_result(exported)
+        self.assertNotIn("NaN", exported_text)
+        self.assertNotIn("Infinity", exported_text)
+        exported_payload = json.loads(exported_text)
+        self.assertEqual(
+            [row["volume_ratio"] for row in exported_payload["data"]],
+            [1.0, None, None, None, None, None],
+        )
+        json.dumps(exported_payload, allow_nan=False)
+
+        last = bars.iloc[-1]["date"]
+        target = last.date() if hasattr(last, "date") else last
+        token = set_frozen_target_date(target)
+        try:
+            cached, source = load_history_df("600001", days=periods)
+            cached_result = _handle_get_daily_history("600001", days=periods)
+        finally:
+            reset_frozen_target_date(token)
+
+        self.assertEqual(source, "db_cache")
+        cached_ratios = cached["volume_ratio"].tolist()
+        self.assertEqual(cached_ratios, [1.0, None, None, None, None, None])
+        self.assertTrue(all(value is None or math.isfinite(value) for value in cached_ratios))
+        cached_text = serialize_tool_result(cached_result)
+        self.assertNotIn("NaN", cached_text)
+        self.assertNotIn("Infinity", cached_text)
+        cached_payload = json.loads(cached_text)
+        self.assertTrue(cached_payload["cache_hit"])
+        self.assertEqual(
+            [row["volume_ratio"] for row in cached_payload["data"]],
+            [1.0, None, None, None, None, None],
+        )
+        json.dumps(cached_payload, allow_nan=False)
 
     def test_get_stock_name_skips_unsupported_markets_strips_names_and_shares_canonical_cache(self) -> None:
         fetcher = BaostockFetcher()

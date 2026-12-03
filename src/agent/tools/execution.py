@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -179,22 +180,68 @@ def check_tool_execution() -> None:
         raise ToolExecutionCancelled("Tool execution timed out (cooperative cancel)")
 
 
+def dumps_strict_json(payload: Any, **kwargs: Any) -> str:
+    """Serialize payload as strict JSON.
+
+    ``allow_nan=False`` makes non-finite floats raise ``ValueError`` instead
+    of emitting the non-standard ``NaN`` / ``Infinity`` tokens.
+    """
+    options: Dict[str, Any] = {"ensure_ascii": False, "default": str}
+    options.update(kwargs)
+    options["allow_nan"] = False
+    return json.dumps(payload, **options)
+
+
+def _contains_nonfinite_number(value: Any, _seen: Optional[set] = None, _depth: int = 0) -> bool:
+    """Return True when a JSON-like tree contains a non-finite float."""
+    if _depth > 12:
+        return False
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if not isinstance(value, (dict, list, tuple)):
+        return False
+    seen = _seen if _seen is not None else set()
+    marker = id(value)
+    if marker in seen:
+        return False
+    seen.add(marker)
+    nested = value.values() if isinstance(value, dict) else value
+    return any(_contains_nonfinite_number(item, seen, _depth + 1) for item in nested)
+
+
+def _reraise_nonfinite_json(exc: ValueError, payload: Any) -> None:
+    if _contains_nonfinite_number(payload):
+        raise exc
+
+
 def serialize_tool_result(result: Any) -> str:
-    """Serialize a tool result to a JSON string consumable by an LLM."""
+    """Serialize a tool result to strict JSON consumable by an LLM.
+
+    Non-finite floats raise ``ValueError`` instead of emitting invalid JSON.
+    Other non-serializable values still fall back to ``str(result)``.
+    """
     if result is None:
-        return json.dumps({"result": None})
+        return dumps_strict_json({"result": None})
     if isinstance(result, str):
         return result
     if isinstance(result, (dict, list)):
         try:
-            return json.dumps(result, ensure_ascii=False, default=str)
-        except (TypeError, ValueError):
+            return dumps_strict_json(result)
+        except ValueError as exc:
+            _reraise_nonfinite_json(exc, result)
+            return str(result)
+        except TypeError:
             return str(result)
     if hasattr(result, "__dict__"):
+        d = {k: v for k, v in result.__dict__.items() if not k.startswith("_")}
         try:
-            d = {k: v for k, v in result.__dict__.items() if not k.startswith("_")}
-            return json.dumps(d, ensure_ascii=False, default=str)
-        except (TypeError, ValueError):
+            return dumps_strict_json(d)
+        except ValueError as exc:
+            _reraise_nonfinite_json(exc, d)
+            return str(result)
+        except TypeError:
             return str(result)
     return str(result)
 
@@ -456,17 +503,24 @@ def _redact_json_string_if_possible(text: str) -> str:
     except (TypeError, ValueError, json.JSONDecodeError):
         return text
     try:
-        return json.dumps(_redact_structured_secrets(parsed), ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
+        return dumps_strict_json(_redact_structured_secrets(parsed))
+    except ValueError as exc:
+        _reraise_nonfinite_json(exc, parsed)
+        return text
+    except TypeError:
         return text
 
 
 def redact_external_tool_result(result: Any) -> str:
     """Serialize and redact a ToolSurface result before external roundtrip."""
     if isinstance(result, (dict, list, tuple)):
+        redacted = _redact_structured_secrets(result)
         try:
-            text = json.dumps(_redact_structured_secrets(result), ensure_ascii=False, default=str)
-        except (TypeError, ValueError):
+            text = dumps_strict_json(redacted)
+        except ValueError as exc:
+            _reraise_nonfinite_json(exc, redacted)
+            text = serialize_tool_result(result)
+        except TypeError:
             text = serialize_tool_result(result)
     elif isinstance(result, str):
         text = _redact_json_string_if_possible(result)

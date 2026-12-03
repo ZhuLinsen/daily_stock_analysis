@@ -22,6 +22,7 @@ from src.agent.factory import get_tool_registry
 from src.agent.tool_surface import ToolSurface
 from src.agent.tools.execution import (
     ToolAccessContext,
+    dumps_strict_json,
     redact_diagnostic_value,
     redact_external_tool_result,
 )
@@ -407,6 +408,11 @@ def _import_mcp_sdk() -> Tuple[Any, Any, Any]:
     return Server, stdio_server, types
 
 
+def serialize_mcp_tool_result(result: Any) -> str:
+    """Strict JSON for an MCP tool result. Non-finite floats raise ValueError."""
+    return dumps_strict_json(result)
+
+
 def build_mcp_server(surface: McpReadOnlySurface) -> Tuple[Any, Any]:
     """Build a low-level MCP Server bound to ``surface``."""
     Server, _, types = _import_mcp_sdk()
@@ -430,7 +436,7 @@ def build_mcp_server(surface: McpReadOnlySurface) -> Tuple[Any, Any]:
             content=[
                 types.TextContent(
                     type="text",
-                    text=json.dumps(result, ensure_ascii=False, default=str),
+                    text=serialize_mcp_tool_result(result),
                 )
             ],
             isError=_mcp_tool_result_is_error(result),

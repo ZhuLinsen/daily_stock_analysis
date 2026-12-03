@@ -334,7 +334,7 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
     """Get daily OHLCV history data."""
     effective_days, metadata = _normalize_history_days(days)
 
-    from src.services.history_loader import load_history_df
+    from src.services.history_loader import finite_volume_ratio, load_history_df
     df, source = load_history_df(stock_code, days=effective_days)
 
     if df is None or df.empty:
@@ -362,10 +362,13 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
 
     # Convert DataFrame to list of dicts (last N records)
     records = df.tail(min(effective_days, len(df))).to_dict(orient="records")
-    # Ensure date is string
+    # Ensure date is string. Missing volume ratios are null, matching
+    # get_analysis_context(); do not fill them back to 1.0.
     for r in records:
         if "date" in r:
             r["date"] = str(r["date"])
+        if "volume_ratio" in r:
+            r["volume_ratio"] = finite_volume_ratio(r["volume_ratio"])
 
     response_code = stock_code
     if source == "db_cache" and records:
