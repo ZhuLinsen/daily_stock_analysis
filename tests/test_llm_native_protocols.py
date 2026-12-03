@@ -1487,6 +1487,53 @@ def test_claude_55_omits_sampling_and_uses_adaptive_thinking(model: str) -> None
     assert payload["max_tokens"] == 2048
 
 
+@pytest.mark.parametrize("effort", [None, "low", "medium", "high", "xhigh", "max"])
+def test_minimax_m4_messages_uses_native_effort(effort: str | None) -> None:
+    payload = build_anthropic_payload(
+        wire_model="MiniMax-M4",
+        messages=[{"role": "user", "content": "17 + 26?"}],
+        reasoning_effort=effort,
+        max_tokens=2048,
+        temperature=0.7,
+    )
+    assert payload.get("output_config") == ({"effort": effort} if effort else None)
+    assert "thinking" not in payload
+    assert "reasoning_effort" not in payload
+    assert payload["max_tokens"] == 2048
+    assert payload["temperature"] == 0.7
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_minimax_m4_responses_replays_complete_reasoning_item(stream: bool) -> None:
+    reasoning = {
+        "id": "rs_1", "type": "reasoning", "status": "completed", "summary": [],
+        "content": [{"type": "reasoning_text", "text": "synthetic fixture"}],
+        "encrypted_content": "opaque-fixture",
+    }
+    model = "MiniMax-M4"
+    returned = {"id": "resp_1", "model": model, "status": "completed", "output": [reasoning]}
+    if stream:
+        entry = resolve_deployment(
+            model, wire_protocol="openai_responses", api_base="https://example.com/v1", api_key="test-only",
+        )
+        events = [{"type": "response.output_item.done", "output_index": 0, "item": reasoning},
+                  {"type": "response.completed", "response": returned}]
+        chunks = iter_openai_stream_chunks(entry, [f"data: {json.dumps(e)}\n\n".encode() for e in events])
+        blocks = [block for chunk in chunks for block in (chunk.choices[0].delta.provider_blocks or [])]
+    else:
+        reply = parse_responses_api_response(returned, default_model=model)
+        blocks = reply.choices[0].message.provider_blocks
+    assert blocks == [reasoning]
+    next_input = build_responses_api_payload(wire_model=model, messages=[
+        {"role": "assistant", "content": blocks, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "lookup_color", "arguments": '{"slot":23}'}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "cobalt"},
+    ])["input"]
+    assert next_input[0] == reasoning
+    assert next_input[1]["call_id"] == next_input[2]["call_id"] == "call_1"
+
+
 def test_gemini_hydrogen_uses_thinking_level() -> None:
     payload = build_gemini_payload(
         wire_model="gemini-4-hydrogen",
