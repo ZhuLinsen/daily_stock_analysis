@@ -360,8 +360,9 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
                 exc,
             )
 
-    # Convert DataFrame to list of dicts (last N records)
-    records = df.tail(min(effective_days, len(df))).to_dict(orient="records")
+    # A float column cannot hold None: convert missing bar fields at export.
+    history = df.tail(effective_days)
+    records = history.astype(object).where(history.notna(), None).to_dict(orient="records")
     # Ensure date is string. Missing volume ratios are null, matching
     # get_analysis_context(); do not fill them back to 1.0.
     for r in records:
