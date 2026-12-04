@@ -484,7 +484,7 @@ def build_anthropic_payload(
     is_minimax_m4 = model == "minimax-m4"
     thinking_cfg = _resolve_thinking_config(kwargs, merged_extra, use_effort_budget=not is_minimax_m4)
     if (is_claude_55 or is_minimax_m4) and thinking_cfg:
-        if thinking_cfg.get("type") == "enabled":
+        if thinking_cfg.get("type") == "enabled" or (is_minimax_m4 and thinking_cfg.get("type") == "disabled"):
             thinking_cfg = {"type": "adaptive"}
         elif is_claude_55 and thinking_cfg.get("type") == "disabled":
             thinking_cfg = {"type": "between_tools"} if model == "claude-sonnet-5-5" else None

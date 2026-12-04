@@ -33,6 +33,7 @@ export interface LLMProviderTemplate {
   protocol: ChannelProtocol;
   baseUrl: string;
   placeholderModels: string;
+  previousPlaceholderModels?: ReadonlyArray<string>;
   capabilities: LLMProviderCapability[];
   configHint?: string;
   registration?: { label: string; url: string };
@@ -147,6 +148,7 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     protocol: 'openai',
     baseUrl: 'https://api.minimax.io/v1',
     placeholderModels: 'MiniMax-M3.1-Flash,MiniMax-M3,MiniMax-M4',
+    previousPlaceholderModels: ['MiniMax-M3.1-Flash,MiniMax-M3'],
     capabilities: ['openai-compatible'],
     officialSources: [
       { label: 'MiniMax OpenAI API', url: 'https://platform.minimax.io/docs/api-reference/text-chat' },

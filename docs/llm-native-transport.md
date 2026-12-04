@@ -39,7 +39,7 @@ Fail-closed & origin-bound credential guarantees:
 
 ### MiniMax M4
 
-Select `MiniMax-M4` in the MiniMax channel for text, images and tools. In a `LITELLM_CONFIG` YAML deployment, set `litellm_params.reasoning_effort` to `low`, `medium`, `high`, `xhigh` or `max`. Omitting the parameter uses MiniMax's `max` default. The native transport sends this level as `reasoning_effort` for Chat Completions, `output_config.effort` for Messages, or `reasoning.effort` for Responses. The context window is 1,000,000 tokens and the maximum output is 262,144 tokens. [MiniMax API reference](https://platform.minimax.io/docs/api-reference/text-anthropic-api)
+Select `MiniMax-M4` in the MiniMax channel for text, images and tools. In a `LITELLM_CONFIG` YAML deployment, set `litellm_params.reasoning_effort` to `low`, `medium`, `high`, `xhigh` or `max`. Omitting the parameter uses MiniMax's `max` default. M4 always uses adaptive thinking, including when reusing a Messages configuration that previously disabled thinking. For Messages, set the base URL to `https://api.minimax.io/anthropic` (international) or `https://api.minimax.cn/anthropic` (mainland). The native transport sends this level as `reasoning_effort` for Chat Completions, `output_config.effort` for Messages, or `reasoning.effort` for Responses. The context window is 1,000,000 tokens and the maximum output is 262,144 tokens. [MiniMax API reference](https://platform.minimax.io/docs/api-reference/text-anthropic-api)
 
 ## Three Third-Party Relay Modes
 

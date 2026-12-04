@@ -2174,6 +2174,27 @@ describe('LLMChannelEditor', () => {
     );
   });
 
+  it.each([
+    ['MiniMax-M3.1-Flash,MiniMax-M3', 'deepseek-flash,deepseek-v4-pro'],
+    ['MiniMax-M3.1-Flash,my-custom-model', 'MiniMax-M3.1-Flash,my-custom-model'],
+  ])('handles a saved MiniMax list (%s) when switching to another preset', (saved, expected) => {
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'minimax' },
+          { key: 'LLM_MINIMAX_MODELS', value: saved },
+          { key: 'LLM_MINIMAX_BASE_URL', value: 'https://api.minimax.io/v1' },
+          { key: 'LLM_MINIMAX_PROTOCOL', value: 'openai' },
+        ]}
+        configVersion="v1" maskToken="******" onSaved={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /MiniMax 官方/i }));
+    fireEvent.change(screen.getByPlaceholderText('primary'), { target: { value: 'deepseek' } });
+    expect(screen.getByDisplayValue(expected)).toBeInTheDocument();
+    expect(screen.getByDisplayValue('https://api.deepseek.com')).toBeInTheDocument();
+  });
+
   it('keeps saved legacy and custom models while filtering MiniMax discovery recommendations', async () => {
     discoverLLMChannelModels.mockResolvedValue({
       success: true,

@@ -1503,6 +1503,20 @@ def test_minimax_m4_messages_uses_native_effort(effort: str | None) -> None:
     assert payload["temperature"] == 0.7
 
 
+@pytest.mark.parametrize("options", [
+    {"thinking": {"type": "disabled"}},
+    {"extra_body": {"thinking": {"type": "disabled"}}},
+    {"deployment_extra_body": {"thinking": {"type": "disabled"}}},
+])
+def test_minimax_m4_messages_respects_always_on_thinking(options: dict) -> None:
+    payload = build_anthropic_payload(
+        wire_model="MiniMax-M4", messages=[{"role": "user", "content": "17 + 26?"}],
+        reasoning_effort="low", **options,
+    )
+    assert payload["thinking"] == {"type": "adaptive"}
+    assert payload["output_config"] == {"effort": "low"}
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_minimax_m4_responses_replays_complete_reasoning_item(stream: bool) -> None:
     reasoning = {
