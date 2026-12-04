@@ -64,6 +64,7 @@ from src.agent.tools.execution import TOOL_CANCEL_EVENT, is_tool_cancellation_re
 from src.config import get_config
 from src.core.stock_execution_context import get_current_stock_cancellation, is_current_stock_cancelled
 from src.schemas.decision_profile import extract_legacy_decision_profile
+from src.utils.data_processing import normalize_non_finite_json_values
 from src.utils.sniper_points import extract_sniper_points, parse_sniper_value
 
 logger = logging.getLogger(__name__)
@@ -4045,7 +4046,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         安全序列化为 JSON 字符串
         """
         try:
-            return json.dumps(data, ensure_ascii=False, default=str)
+            return json.dumps(
+                normalize_non_finite_json_values(data),
+                ensure_ascii=False,
+                default=str,
+                allow_nan=False,
+            )
         except Exception:
             return json.dumps(str(data), ensure_ascii=False)
 

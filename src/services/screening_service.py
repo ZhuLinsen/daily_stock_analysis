@@ -38,6 +38,9 @@ from src.services.screening.pipeline import screen as run_screening_pipeline
 from src.services.screening.source_guard import parse_source_timeout_seconds
 from src.services.screening.strategy import list_strategies as load_screening_strategies
 from src.storage import DatabaseManager
+from src.utils.data_processing import (
+    normalize_non_finite_json_values as _remove_non_finite_json_values,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -4517,16 +4520,4 @@ def _to_plain(value: Any) -> Any:
         return value.dict()
     if isinstance(value, list):
         return [_to_plain(item) for item in value]
-    return value
-
-
-def _remove_non_finite_json_values(value: Any) -> Any:
-    if isinstance(value, list):
-        return [_remove_non_finite_json_values(item) for item in value]
-    if isinstance(value, tuple):
-        return [_remove_non_finite_json_values(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _remove_non_finite_json_values(item) for key, item in value.items()}
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
     return value
