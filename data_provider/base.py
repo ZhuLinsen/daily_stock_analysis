@@ -675,6 +675,7 @@ class DataFetcherManager:
         "FutuFetcher": {"hk", "cn", "us"},
         "FinnhubFetcher": {"us"},
         "AlphaVantageFetcher": {"us"},
+        "AlpacaFetcher": {"us"},
     }
     _daily_source_health = CircuitBreaker(failure_threshold=3, cooldown_seconds=300.0)
     _CN_INDEX_DAILY_SOURCE_ORDER = (
@@ -1939,6 +1940,10 @@ class DataFetcherManager:
         else:
             logger.debug("[data source init] skip unconfigured FutuFetcher")
 
+        from .alpaca_fetcher import AlpacaFetcher
+        if AlpacaFetcher.has_keys():
+            optional_fetchers.append(AlpacaFetcher())  # US market data only; places no orders
+
         finnhub_api_key = (getattr(config, "finnhub_api_key", None) or "").strip()
         if finnhub_api_key:
             from .finnhub_fetcher import FinnhubFetcher
@@ -2084,6 +2089,8 @@ class DataFetcherManager:
             # 未配置 OpenD 的存量用户(如仅 Longbridge+YFinance)链路完全不变。
             if not is_us_index and self._futu_realtime_enabled():
                 source_order.append("FutuFetcher")
+            if not is_us_index and any(f.name == "AlpacaFetcher" for f in fetchers):
+                source_order.insert(1 if prefer_lb else 0, "AlpacaFetcher")
             # 消费各数据源当前优先级(含 *_PRIORITY 环境变量):默认优先级与内置链路一致,
             # 单项调整(如 YFINANCE_PRIORITY=0)即时生效;指数/Longbridge preferred 的锚定首选不被普通优先级覆盖
             pin_first = bool(is_us_index or prefer_lb)
@@ -2480,6 +2487,7 @@ class DataFetcherManager:
             "FutuFetcher": "futu",
             "YfinanceFetcher": "yfinance",
             "AkshareFetcher": "akshare",
+            "AlpacaFetcher": "alpaca",
             "FinnhubFetcher": "finnhub",
             "AlphaVantageFetcher": "alphavantage",
             "EfinanceFetcher": "efinance",
@@ -2738,6 +2746,15 @@ class DataFetcherManager:
             # symbols syntactically, but does not provide the index quote
             # contract used by this manager, so it must not be used as either
             # fallback or field supplement here.
+            from .realtime_types import RealtimeSource
+            if getattr(primary_quote, "source", None) == RealtimeSource.ALPACA:
+                # Alpaca's free quote has no name, full-market volume or valuation: fill them from Yahoo.
+                extra = self._try_fetcher_quote(stock_code, "YfinanceFetcher", **target_kwargs)
+                if extra is not None:
+                    for field_name in ["name", "volume", "amount", *self._SUPPLEMENT_FIELDS]:
+                        if getattr(primary_quote, field_name, None) in (None, ""):
+                            setattr(primary_quote, field_name, getattr(extra, field_name, None) or
+                                    getattr(primary_quote, field_name, None))
             if not is_us_index:
                 primary_quote = self._supplement_quote(
                     stock_code, primary_quote, secondary_src, **secondary_kw, **target_kwargs,
@@ -3013,6 +3030,8 @@ class DataFetcherManager:
             order.append("YfinanceFetcher" if prefer_lb else "LongbridgeFetcher")
             if self._futu_realtime_enabled():
                 order.append("FutuFetcher")
+            if any(f.name == "AlpacaFetcher" for f in self._get_fetchers_snapshot()):
+                order.append("AlpacaFetcher")
         # 与美股日 K 相同：只有 Longbridge preferred 的锚定首位不受普通
         # priority 覆盖；其余情况全部按当前数值优先级排序，FUTU_PRIORITY
         # 因此对实时行情同样生效。
