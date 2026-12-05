@@ -9,6 +9,7 @@ import { UiLanguageProvider } from '../../contexts/UiLanguageContext';
 import { UiLanguageToggle } from '../../components/i18n/UiLanguageToggle';
 import { useTaskStream } from '../../hooks/useTaskStream';
 import { useStockPoolStore } from '../../stores';
+import type { TaskStatus } from '../../types/analysis';
 import type { RunFlowSnapshot } from '../../types/runFlow';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
 import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
@@ -2957,6 +2958,295 @@ describe('HomePage', () => {
     expect(
       await screen.findByText('任务状态：processing（10%）；实际市场：cn'),
     ).toBeInTheDocument();
+  });
+
+  it('ignores out-of-order overlapping market review poll responses so progress never regresses (OR-COR-7b0e3e60)', async () => {
+    const createDeferredStatus = () => {
+      let resolve!: (value: TaskStatus) => void;
+      const promise = new Promise<TaskStatus>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+      });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-ooo-progress',
+      });
+
+      const slowPoll58 = createDeferredStatus();
+      const fastPoll70 = createDeferredStatus();
+      vi.mocked(analysisApi.getStatus)
+        .mockResolvedValueOnce({
+          taskId: 'task-ooo-progress',
+          status: 'processing',
+          progress: 45,
+          message: '正在获取行业板块与概念题材榜...',
+          region: 'cn',
+        })
+        .mockReturnValueOnce(slowPoll58.promise)
+        .mockReturnValueOnce(fastPoll70.promise);
+
+      const { unmount } = render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(
+        screen.getByText('任务状态：processing（45%）· 正在获取行业板块与概念题材榜...；实际市场：cn'),
+      ).toBeInTheDocument();
+
+      // Trigger poll #2 (58%, slow) then poll #3 (70%, fast) while poll #2 is still in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(3);
+
+      // Newer 70% response resolves first.
+      await act(async () => {
+        fastPoll70.resolve({
+          taskId: 'task-ooo-progress',
+          status: 'processing',
+          progress: 70,
+          message: '正在调用大模型生成复盘报告（等待模型响应）...',
+          region: 'cn',
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(
+        screen.getByText('任务状态：processing（70%）· 正在调用大模型生成复盘报告（等待模型响应）...；实际市场：cn'),
+      ).toBeInTheDocument();
+
+      // Older 58% response resolves late -> must NOT regress progress or message.
+      await act(async () => {
+        slowPoll58.resolve({
+          taskId: 'task-ooo-progress',
+          status: 'processing',
+          progress: 58,
+          message: '正在检索市场资讯与热点新闻...',
+          region: 'cn',
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(
+        screen.getByText('任务状态：processing（70%）· 正在调用大模型生成复盘报告（等待模型响应）...；实际市场：cn'),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/58%/)).not.toBeInTheDocument();
+
+      unmount();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps completed market review report intact when a late processing poll resolves afterward (OR-COR-7b0e3e60)', async () => {
+    const createDeferredStatus = () => {
+      let resolve!: (value: TaskStatus) => void;
+      const promise = new Promise<TaskStatus>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+      });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-late-after-complete',
+      });
+
+      const slowProcessingPoll = createDeferredStatus();
+      const fastCompletedPoll = createDeferredStatus();
+      vi.mocked(analysisApi.getStatus)
+        .mockResolvedValueOnce({
+          taskId: 'task-late-after-complete',
+          status: 'processing',
+          progress: 45,
+          message: '正在获取行业板块与概念题材榜...',
+          region: 'cn',
+        })
+        .mockReturnValueOnce(slowProcessingPoll.promise)
+        .mockReturnValueOnce(fastCompletedPoll.promise);
+
+      const { unmount } = render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+
+      await act(async () => {
+        fastCompletedPoll.resolve({
+          taskId: 'task-late-after-complete',
+          status: 'completed',
+          progress: 100,
+          marketReviewReport: '最终大盘复盘报告正文',
+          region: 'cn',
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText('大盘复盘已完成')).toBeInTheDocument();
+      expect(screen.getByText('最终大盘复盘报告正文')).toBeInTheDocument();
+
+      // Late processing poll resolves after completion -> must NEVER clear report or overwrite notice.
+      await act(async () => {
+        slowProcessingPoll.resolve({
+          taskId: 'task-late-after-complete',
+          status: 'processing',
+          progress: 58,
+          message: '正在检索市场资讯与热点新闻...',
+          region: 'cn',
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText('大盘复盘已完成')).toBeInTheDocument();
+      expect(screen.getByText('最终大盘复盘报告正文')).toBeInTheDocument();
+      expect(screen.queryByText(/58%/)).not.toBeInTheDocument();
+
+      unmount();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('localizes Chinese backend market review stage messages into English when UI language is en (OR-COM-6c19fb80)', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+      });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-i18n-single',
+      });
+      vi.mocked(analysisApi.getStatus).mockResolvedValue({
+        taskId: 'task-i18n-single',
+        status: 'processing',
+        progress: 70,
+        message: '正在生成复盘文字，请等待模型返回',
+        region: 'cn',
+      });
+
+      const { unmount } = render(
+        <UiLanguageProvider>
+          <MemoryRouter>
+            <HomePage />
+          </MemoryRouter>
+        </UiLanguageProvider>,
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Market review' }));
+
+      expect(await screen.findByText('Market review in progress')).toBeInTheDocument();
+      expect(
+        await screen.findByText(
+          'Task status: processing (70%) · Generating market review via LLM (waiting for model response)...; effective region: cn',
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/正在生成复盘文字/)).not.toBeInTheDocument();
+
+      unmount();
+
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn,us',
+        taskId: 'task-i18n-multi',
+      });
+      vi.mocked(analysisApi.getStatus).mockResolvedValue({
+        taskId: 'task-i18n-multi',
+        status: 'processing',
+        progress: 22,
+        message: '[A股] 正在获取主要指数行情',
+        region: 'cn,us',
+      });
+
+      render(
+        <UiLanguageProvider>
+          <MemoryRouter>
+            <HomePage />
+          </MemoryRouter>
+        </UiLanguageProvider>,
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Market review' }));
+
+      expect(
+        await screen.findByText(
+          'Task status: processing (22%) · [A-shares] Fetching major market indices...; effective region: cn,us',
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/正在获取主要指数行情/)).not.toBeInTheDocument();
+    } finally {
+      window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    }
   });
 
   it('submits a one-time multi-market override without saving system config', async () => {
