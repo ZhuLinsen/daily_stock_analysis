@@ -1922,3 +1922,17 @@ Default safety boundaries:
 ---
 
 For more questions, please [submit an Issue](https://github.com/ZhuLinsen/daily_stock_analysis/issues)
+
+### Optional local report evidence
+
+Save **Local Intelligence Directory** in Settings → Data Sources, or set `LOCAL_INTELLIGENCE_DIR=/path/to/daily-reports`. Empty disables import. UTF-8 HTML/HTM, Markdown and TXT reports are read recursively from non-hidden folders on the **backend host** on each stock analysis, including Agent mode. Source files and intelligence database records are not modified.
+
+After saving, use **Preview import** with a symbol and optional company name to inspect evidence, provenance, dates and exclusions without model calls. Selection means available to the model, not verified or necessarily cited. Existing reports are unchanged. Read-only API: `GET /api/v1/intelligence/local-import?code=000002.SZ`. Existing authentication applies; never expose private reports through an unauthenticated public server.
+
+Use dated filenames (`YYYY-MM-DD` or `YYYYMMDD`), or a full report date near the start; modification times are not publication metadata. Use level-two/three company headings with exact names/symbols and paragraphs/list items. Level-one document titles do not bind all sections in multi-company reviews. Keep Markdown quotes, `— Publisher, YYYY-MM-DD`, and `—我的核验：...` in the same bullet; keep opinion sections separate. HTML scripts, styles and remote assets are not executed or fetched.
+
+Original HTTP(S) links and relative filenames are retained. Report/URL dates are never treated as publication dates. Unknown publication dates remain unknown; attributed dates outside the existing news window, future reports and exact duplicate texts are excluded. Imported content is unverified secondary evidence, not official disclosure. Preserve proposal/approval distinctions and separate commentary; imported prices must not replace live quotes or calculated indicators.
+
+Reading is bounded to 2,000 filesystem entries/directories, 200 recent candidate files, 2 MiB/file and 20 selected items. Attributed quotes and linked digests share the selection budget, newest first within each group; other material fills remaining slots. At most six items come from one file. Preview shows limits/exclusions. Common backup folders (backup, backups, backup_md), symlinks, special files and invalid UTF-8 are skipped. Prefer a dedicated daily-report folder over an entire home/archive directory.
+
+Desktop paths are local. Docker requires a read-only mount and container-side path. GitHub Actions cannot access your local/iCloud filesystem: separately provide authorized materials to the runner and configure its path. The default workflow does not upload local materials. Source changes do not update an installed desktop binary; rebuild/install a version containing the feature. Clear the setting to disable; no database migration. Selected content may be sent to your configured model and retained in analysis history/reports; use materials appropriate for that service.
