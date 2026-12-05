@@ -109,6 +109,31 @@ class TestStockHistoryMetadata(unittest.TestCase):
         self.assertEqual(payload["data"][-1]["high"], 102.0)
         self.assertEqual(payload["data"][-1]["low"], 98.0)
 
+    def test_rows_with_non_finite_ohlc_are_omitted_not_returned_as_null(self) -> None:
+        nan = float("nan")
+        df = pd.DataFrame(
+            {
+                "date": ["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30"],
+                "open": [100.0, nan, 100.0, 100.0],
+                "high": [101.0, nan, 101.0, nan],
+                "low": [99.0, nan, 99.0, 99.0],
+                "close": [float("inf"), 100.0, 100.5, 100.5],
+                "volume": [900, 1000, 1100, 1200],
+                "pct_chg": [0.0, 0.0, 0.5, 0.0],
+            }
+        )
+        stub_manager = _StubFetcherManager(df, "StubFetcher")
+        with patch("data_provider.base.DataFetcherManager", return_value=stub_manager), \
+                self.assertLogs("src.services.stock_service", level="WARNING") as logs:
+            resp = _create_stocks_client().get("/api/v1/stocks/600519/history?period=daily&days=4")
+        self.assertEqual(len(logs.records), 1)
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()["data"]
+        self.assertEqual([r["date"] for r in data], ["2026-11-27"])
+        self.assertEqual((data[0]["open"], data[0]["high"], data[0]["low"]), (100.0, 101.0, 99.0))
+        self.assertEqual((data[0]["close"], data[0]["volume"]), (100.5, 1100.0))
+
     def test_alphavantage_marks_unadjusted_and_propagates_to_history_api(self) -> None:
         dates = pd.bdate_range("2026-08-01", periods=60)
         closes = [100.0] * 59 + [50.0]
