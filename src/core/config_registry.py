@@ -1063,6 +1063,36 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             },
         ],
     },
+    "USMART_PDF_IMPORT_ENABLED": {
+        "title": "uSMART PDF Statement Import",
+        "description": "Enable importing executed trades from uSMART (盈立证券) daily/monthly PDF statements through a preview/confirm two-phase API (backend only, phase 1). Disabled by default (opt-in). Encrypted PDFs are not supported; uncertain fee/currency values are flagged for manual confirmation instead of being guessed, and holdings/cash-flow/corporate-action sections are classified but never imported as trades.",
+        "category": "system",
+        "data_type": "boolean",
+        "ui_control": "switch",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "false",
+        "options": [],
+        "validation": {},
+        "display_order": 60,
+        "help_key": "settings.system.USMART_PDF_IMPORT_ENABLED",
+        "examples": [
+            "USMART_PDF_IMPORT_ENABLED=false",
+            "USMART_PDF_IMPORT_ENABLED=true",
+        ],
+        "docs": [
+            {
+                "label": "完整指南：uSMART PDF 结单导入",
+                "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide.md#usmart-pdf-结单导入",
+            },
+            {
+                "label": "Full Guide: uSMART PDF Statement Import",
+                "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide_EN.md#usmart-pdf-statement-import",
+            },
+        ],
+        "warning_codes": [],
+    },
     "REALTIME_SOURCE_PRIORITY": {
         "title": "Realtime Source Priority",
         "description": "Comma-separated priority for realtime quote providers.",

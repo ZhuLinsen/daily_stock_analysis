@@ -1699,6 +1699,9 @@ class Config:
     portfolio_risk_stop_loss_near_ratio: float = 0.8
     portfolio_risk_lookback_days: int = 180
     portfolio_fx_update_enabled: bool = True
+    # uSMART PDF 结单导入（Issue #2536 一期，仅后端）：默认关闭（opt-in），
+    # 显式开启后才暴露预览/确认两个 API；不配置时导入链路零行为差异
+    usmart_pdf_import_enabled: bool = False
 
     # Discord 机器人状态
     discord_bot_status: str = "A股智能分析 | /help"
@@ -2820,6 +2823,7 @@ class Config:
                 minimum=1,
             ),
             portfolio_fx_update_enabled=os.getenv('PORTFOLIO_FX_UPDATE_ENABLED', 'true').lower() == 'true',
+            usmart_pdf_import_enabled=os.getenv('USMART_PDF_IMPORT_ENABLED', 'false').lower() == 'true',
             screening_enabled=parse_env_bool(os.getenv('SCREENING_ENABLED'), default=False),
         )
     

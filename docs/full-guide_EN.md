@@ -380,6 +380,26 @@ A Flex Web Service token can only download pre-configured Flex reports; it canno
 
 `MASTER` is Futu's master-account role, not a read-only attribute. This integration is read-only because it calls only account, position, and security-information queries; it never unlocks trading or places, modifies, or cancels orders.
 
+### uSMART PDF Statement Import (Issue #2536, phase 1 backend)
+
+| Variable | Description | Default |
+|--------|------|--------|
+| `USMART_PDF_IMPORT_ENABLED` | Enable importing executed trades from uSMART daily/monthly PDF statements. Disabled by default (opt-in): with the flag unset the import chain has zero behaviour change. | `false` |
+
+When enabled, two backend APIs are exposed (phase 1 is backend only; a frontend UI is planned for phase 2):
+
+- `POST /api/v1/portfolio/imports/usmart-pdf/preview`: parses the uploaded PDF statement and returns a dry-run preview (nothing is written). Each extracted trade carries trade date, symbol, market, currency, side, quantity, price, fee, deal number and source page; records already present in the ledger (deal-number or dedup-hash hit, e.g. daily/monthly statement overlap) are flagged `duplicate` in the preview.
+- `POST /api/v1/portfolio/imports/usmart-pdf/commit`: confirm phase. Reuses the existing CSV import write path with dedup. Records flagged "needs confirmation" are excluded by default and only written when the caller explicitly passes `include_uncertain=true`.
+
+Phase-1 boundaries and limitations (nothing is silently guessed):
+
+- **Only executed trades are importable.** Opening/closing holdings, cash-flow, and corporate-action (dividends/splits) sections are classified only (listed per page in `classified_sections`) and are never fabricated into trades.
+- **Encrypted PDFs are not supported**: password-protected statements fail with `encrypted_pdf_not_supported`; no password handling in phase 1.
+- **Scanned/image-only PDFs are not supported**: text-layer PDFs only (OCR is out of scope).
+- **Needs-confirmation fields**: when a fee or currency cell exists but cannot be parsed, the record's `needs_confirmation` lists the field (e.g. `fee`, `currency`) instead of guessing or silently writing zero; unknown market tokens are flagged too and fall back to the account default market at write time.
+- Unparseable rows are counted in `skipped` (with page and reason), never fabricated. Depends on `pypdf` (pure Python, already in `requirements.txt`).
+- Parsing works on the statement's text-layer table rows (both Chinese and English header keywords are recognized). If your real statement does not parse well, please share a redacted sample in issue #2536.
+
 ### Data Source Configuration
 
 | Variable | Description | Default | Required |
