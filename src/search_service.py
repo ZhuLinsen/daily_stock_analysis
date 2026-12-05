@@ -1690,7 +1690,7 @@ class DeepSeekSearchProvider(BaseSearchProvider):
                     )
                 except ValueError:
                     error_msg = f"HTTP {response.status_code}: {response.text[:200]}"
-                logger.warning(f"[DeepSeek] 搜索失败: {error_msg}")
+                logger.warning(f"[DeepSeek] search failed: {error_msg}")
                 return SearchResponse(
                     query=query,
                     results=[],
@@ -1724,7 +1724,7 @@ class DeepSeekSearchProvider(BaseSearchProvider):
                 if len(results) >= max_results:
                     break
 
-            logger.info(f"[DeepSeek] 搜索完成，query='{query}'，成功解析 {len(results)} 条结果")
+            logger.info(f"[DeepSeek] search completed, query='{query}', parsed {len(results)} results")
             return SearchResponse(
                 query=query,
                 results=results,
@@ -1733,11 +1733,11 @@ class DeepSeekSearchProvider(BaseSearchProvider):
             )
 
         except requests.exceptions.Timeout:
-            error_msg = "请求超时"
+            error_msg = "request timed out"
         except requests.exceptions.RequestException as e:
-            error_msg = f"网络请求失败: {str(e)}"
+            error_msg = f"network request failed: {str(e)}"
         except Exception as e:
-            error_msg = f"未知错误: {str(e)}"
+            error_msg = f"unexpected error: {str(e)}"
         logger.error(f"[DeepSeek] {error_msg}")
         return SearchResponse(
             query=query,
