@@ -504,6 +504,9 @@ def _drop_partial_today(
     stock_code: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> pd.DataFrame:
+    if df.empty:
+        return df
+
     market = get_market_for_stock(stock_code) if stock_code else None
     if market in _MARKET_CLOSE_TIMES:
         market_now = get_market_now(market, current_time=now)
@@ -526,6 +529,8 @@ def _drop_partial_today(
                 if df.empty:
                     return df
         parsed_dates = pd.to_datetime(df["date"], errors="coerce")
+        if parsed_dates.isna().all():
+            return df
         if isinstance(parsed_dates.dtype, pd.DatetimeTZDtype):
             parsed_dates = parsed_dates.dt.tz_localize(None)
         mask = parsed_dates.isna() | (parsed_dates.dt.date <= effective_date)
@@ -535,15 +540,20 @@ def _drop_partial_today(
     if current.time() >= time(16, 0):
         return df
     try:
-        parsed = pd.to_datetime(df["date"].iloc[-1], errors="coerce")
+        parsed_last = pd.to_datetime(df["date"].iloc[-1], errors="coerce")
     except (KeyError, IndexError, TypeError, ValueError, OverflowError):
         return df.iloc[:-1].copy()
-    if pd.isna(parsed):
-        return df.iloc[:-1].copy()
-    last_date = parsed.date()
-    if last_date == current.date():
-        return df.iloc[:-1].copy()
-    return df
+    if pd.isna(parsed_last):
+        df = df.iloc[:-1].copy()
+        if df.empty:
+            return df
+    parsed_dates = pd.to_datetime(df["date"], errors="coerce")
+    if parsed_dates.isna().all():
+        return df
+    if isinstance(parsed_dates.dtype, pd.DatetimeTZDtype):
+        parsed_dates = parsed_dates.dt.tz_localize(None)
+    mask = parsed_dates.isna() | (parsed_dates.dt.date != current.date())
+    return df.loc[mask].copy()
 
 
 def _latest_timestamp(df: pd.DataFrame) -> Optional[datetime]:
