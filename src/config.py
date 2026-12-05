@@ -1784,6 +1784,8 @@ class Config:
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
     _BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
+    _BOOTSTRAP_PROCESS_ENV_CAPTURED = False
+    _BOOTSTRAP_PROCESS_ENV_VALUES = {}
 
     def __post_init__(self) -> None:
         _log = logging.getLogger(__name__)
@@ -3417,6 +3419,31 @@ class Config:
         return default
 
     @classmethod
+    def capture_bootstrap_process_env(cls) -> None:
+        """Snapshot process-level environment variables before dotenv mutates os.environ."""
+        if cls._BOOTSTRAP_PROCESS_ENV_CAPTURED:
+            return
+        cls._BOOTSTRAP_PROCESS_ENV_VALUES = {
+            str(key).upper(): "" if value is None else str(value)
+            for key, value in os.environ.items()
+        }
+        cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = True
+
+    @classmethod
+    def get_bootstrap_process_env_value(cls, key: str) -> Optional[str]:
+        """Return the bootstrap process env value for key if captured before dotenv loaded."""
+        if not cls._BOOTSTRAP_PROCESS_ENV_CAPTURED:
+            return None
+        return cls._BOOTSTRAP_PROCESS_ENV_VALUES.get(str(key).upper())
+
+    @classmethod
+    def has_captured_bootstrap_runtime_env_override(cls, key: str) -> bool:
+        """Return whether key has an already-captured bootstrap override without mutating state."""
+        if not cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED:
+            return False
+        return str(key).upper() in cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES
+
+    @classmethod
     def _capture_bootstrap_runtime_env_overrides(cls) -> None:
         """Remember process-provided runtime env overrides before dotenv mutates os.environ.
 
@@ -3433,6 +3460,7 @@ class Config:
         do **not** flag the key, so that a later ``.env`` update by WebUI can
         take effect on config reload without requiring a container restart.
         """
+        cls.capture_bootstrap_process_env()
         if cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED:
             return
 
@@ -3638,12 +3666,15 @@ class Config:
         return resolve_llm_transport_mode(os.getenv("LLM_TRANSPORT_MODE"))
 
     @classmethod
-    def reset_instance(cls) -> None:
-        """重置单例（主要用于测试）"""
+    def reset_instance(cls, *, preserve_bootstrap_process_env: bool = False) -> None:
+        """重置单例（主要用于测试；运行期热重载可保留进程启动期环境变量快照）"""
         cls._instance = None
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
         cls._BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
+        if not preserve_bootstrap_process_env:
+            cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = False
+            cls._BOOTSTRAP_PROCESS_ENV_VALUES = {}
         from src.llm.transport import reset_transport_cache
 
         reset_transport_cache()

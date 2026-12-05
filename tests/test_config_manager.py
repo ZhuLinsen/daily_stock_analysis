@@ -211,6 +211,49 @@ class ConfigManagerTestCase(unittest.TestCase):
             self.env_path.read_text(encoding="utf-8"),
         )
 
+    def test_apply_updates_rewrites_bare_key_line_to_explicit_empty_assignment(self) -> None:
+        self.env_path.write_text(
+            "STOCK_LIST=600519\nSERVERCHAN3_SENDKEY\n",
+            encoding="utf-8",
+        )
+
+        self.assertNotIn("SERVERCHAN3_SENDKEY", self.manager.read_config_map())
+        self.assertIn("SERVERCHAN3_SENDKEY", self.manager.read_bare_keys())
+
+        updated_keys, skipped, _ = self.manager.apply_updates(
+            updates=[("SERVERCHAN3_SENDKEY", "")],
+            sensitive_keys={"SERVERCHAN3_SENDKEY"},
+            mask_token="******",
+        )
+
+        self.assertEqual(updated_keys, ["SERVERCHAN3_SENDKEY"])
+        self.assertEqual(skipped, [])
+        self.assertEqual(
+            self.env_path.read_text(encoding="utf-8"),
+            "STOCK_LIST=600519\nSERVERCHAN3_SENDKEY=\n",
+        )
+        self.assertEqual(self.manager.read_config_map()["SERVERCHAN3_SENDKEY"], "")
+        self.assertNotIn("SERVERCHAN3_SENDKEY", self.manager.read_bare_keys())
+
+    def test_apply_updates_rewrites_trailing_bare_key_after_earlier_assignment(self) -> None:
+        self.env_path.write_text(
+            "SERVERCHAN3_SENDKEY=old_key\nSERVERCHAN3_SENDKEY\n",
+            encoding="utf-8",
+        )
+
+        updated_keys, _, _ = self.manager.apply_updates(
+            updates=[("SERVERCHAN3_SENDKEY", "")],
+            sensitive_keys={"SERVERCHAN3_SENDKEY"},
+            mask_token="******",
+        )
+
+        self.assertEqual(updated_keys, ["SERVERCHAN3_SENDKEY"])
+        self.assertEqual(
+            self.env_path.read_text(encoding="utf-8"),
+            "SERVERCHAN3_SENDKEY=old_key\nSERVERCHAN3_SENDKEY=\n",
+        )
+        self.assertEqual(self.manager.read_config_map()["SERVERCHAN3_SENDKEY"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
