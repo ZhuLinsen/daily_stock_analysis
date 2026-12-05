@@ -34,9 +34,19 @@ from api.v1.schemas.portfolio import (
     PortfolioSnapshotResponse,
     PortfolioTradeListResponse,
     PortfolioTradeCreateRequest,
+    UsmartPdfClassifiedSectionItem,
+    UsmartPdfImportCommitResponse,
+    UsmartPdfImportPreviewResponse,
+    UsmartPdfPreviewRecordItem,
 )
+from src.config import Config
 from src.services.task_queue import get_task_queue
 from src.services.portfolio_import_service import PortfolioImportService
+from src.services.usmart_pdf_import_service import (
+    MAX_USMART_PDF_BYTES,
+    UsmartPdfImportError,
+    UsmartPdfImportService,
+)
 from src.services.portfolio_risk_service import PortfolioRiskService
 from src.services.portfolio_service import (
     PortfolioBusyError,
@@ -624,6 +634,181 @@ def commit_csv_import(
         raise _bad_request(exc)
     except Exception as exc:
         raise _internal_error("Commit CSV import failed", exc)
+
+
+def _ensure_usmart_pdf_import_enabled() -> None:
+    if not getattr(Config.get_instance(), "usmart_pdf_import_enabled", False):
+        raise api_error(
+            403,
+            "feature_disabled",
+            "USMART_PDF_IMPORT_ENABLED is false; uSMART PDF statement import is opt-in",
+        )
+
+
+def _serialize_usmart_preview_record(item: dict) -> UsmartPdfPreviewRecordItem:
+    trade_date = item.get("trade_date")
+    if isinstance(trade_date, date):
+        trade_date_text = trade_date.isoformat()
+    else:
+        trade_date_text = str(trade_date)
+    return UsmartPdfPreviewRecordItem(
+        trade_date=trade_date_text,
+        symbol=str(item.get("symbol") or ""),
+        side=str(item.get("side") or "buy"),
+        quantity=float(item.get("quantity") or 0.0),
+        price=float(item.get("price") or 0.0),
+        fee=float(item.get("fee") or 0.0),
+        tax=float(item.get("tax") or 0.0),
+        trade_uid=item.get("trade_uid"),
+        dedup_hash=str(item.get("dedup_hash") or ""),
+        currency=item.get("currency"),
+        market=item.get("market"),
+        source_page=int(item.get("source_page") or 0),
+        needs_confirmation=list(item.get("needs_confirmation") or []),
+        duplicate=bool(item.get("duplicate")),
+        possible_duplicate=bool(item.get("possible_duplicate")),
+    )
+
+
+def _serialize_usmart_sections(sections: list) -> list:
+    return [
+        UsmartPdfClassifiedSectionItem(
+            page=int(section.get("page") or 0),
+            category=str(section.get("category") or ""),
+        )
+        for section in sections or []
+    ]
+
+
+def _read_usmart_pdf_upload(file: UploadFile) -> bytes:
+    """Read the uploaded statement enforcing the size cap while streaming.
+
+    The declared multipart part size is checked before any read so an
+    oversized upload fails fast; when the length is unknown the stream is
+    drained in chunks under the same cap instead of loading an
+    unbounded body into memory first (review B2-2536 m3).
+    """
+    declared = getattr(file, "size", None)
+    if declared is not None and int(declared) > MAX_USMART_PDF_BYTES:
+        raise UsmartPdfImportError(
+            "file_too_large",
+            f"PDF statement exceeds the {MAX_USMART_PDF_BYTES // (1024 * 1024)}MB limit",
+        )
+    chunks: list = []
+    total = 0
+    while True:
+        chunk = file.file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_USMART_PDF_BYTES:
+            raise UsmartPdfImportError(
+                "file_too_large",
+                f"PDF statement exceeds the {MAX_USMART_PDF_BYTES // (1024 * 1024)}MB limit",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@router.post(
+    "/imports/usmart-pdf/preview",
+    response_model=UsmartPdfImportPreviewResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
+        500: {"model": ErrorResponse},
+    },
+    summary="Preview uSMART PDF statement import (dry-run, no writes)",
+)
+def preview_usmart_pdf_import(
+    account_id: int = Form(...),
+    file: UploadFile = File(...),
+) -> UsmartPdfImportPreviewResponse:
+    """Parse a uSMART daily/monthly PDF statement and return a preview.
+
+    Dry-run: nothing is written to the ledger. Records already present in
+    the account (deal number or dedup hash hit, e.g. daily/monthly statement
+    overlap) are flagged ``duplicate``; records with uncertain fee/currency
+    cells are listed in ``needs_confirmation`` and are excluded from commit
+    unless explicitly confirmed.
+    """
+    _ensure_usmart_pdf_import_enabled()
+    service = UsmartPdfImportService()
+    try:
+        content = _read_usmart_pdf_upload(file)
+        preview = service.build_preview(content=content, account_id=account_id)
+        return UsmartPdfImportPreviewResponse(
+            broker=preview["broker"],
+            statement_kind=preview["statement_kind"],
+            page_count=preview["page_count"],
+            record_count=preview["record_count"],
+            skipped_count=preview["skipped_count"],
+            error_count=preview["error_count"],
+            pending_confirmation_count=preview["pending_confirmation_count"],
+            duplicate_count=preview["duplicate_count"],
+            sells_without_prior_buys=preview.get("sells_without_prior_buys", 0),
+            records=[_serialize_usmart_preview_record(item) for item in preview.get("records", [])],
+            skipped=list(preview.get("skipped", [])),
+            errors=list(preview.get("errors", [])),
+            classified_sections=_serialize_usmart_sections(preview.get("classified_sections")),
+        )
+    except UsmartPdfImportError as exc:
+        raise api_error(400, exc.code, str(exc))
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        raise _internal_error("Preview uSMART PDF import failed", exc)
+
+
+@router.post(
+    "/imports/usmart-pdf/commit",
+    response_model=UsmartPdfImportCommitResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
+        500: {"model": ErrorResponse},
+    },
+    summary="Confirm uSMART PDF statement import with dedup",
+)
+def commit_usmart_pdf_import(
+    account_id: int = Form(...),
+    include_uncertain: bool = Form(
+        False,
+        description="Explicitly include records whose fee/currency was flagged needs_confirmation",
+    ),
+    file: UploadFile = File(...),
+) -> UsmartPdfImportCommitResponse:
+    """Confirm phase: parse and write trades through the shared import path.
+
+    Records flagged ``needs_confirmation`` are excluded unless the caller
+    passes ``include_uncertain=true`` after manually verifying them.
+    """
+    _ensure_usmart_pdf_import_enabled()
+    service = UsmartPdfImportService()
+    try:
+        content = _read_usmart_pdf_upload(file)
+        result = service.commit(
+            content=content,
+            account_id=account_id,
+            include_uncertain=include_uncertain,
+        )
+        return UsmartPdfImportCommitResponse(
+            account_id=result["account_id"],
+            record_count=result["record_count"],
+            inserted_count=result["inserted_count"],
+            duplicate_count=result["duplicate_count"],
+            failed_count=result["failed_count"],
+            pending_confirmation_count=result["pending_confirmation_count"],
+            statement_kind=result["statement_kind"],
+            classified_sections=_serialize_usmart_sections(result.get("classified_sections")),
+            errors=list(result.get("errors", [])),
+        )
+    except UsmartPdfImportError as exc:
+        raise api_error(400, exc.code, str(exc))
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        raise _internal_error("Commit uSMART PDF import failed", exc)
 
 
 @router.post(

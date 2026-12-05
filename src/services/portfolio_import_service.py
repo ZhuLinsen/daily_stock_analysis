@@ -24,6 +24,12 @@ from src.services.portfolio_service import (
 
 logger = logging.getLogger(__name__)
 
+# Broker ids that reuse the shared commit write path without a CSV parser
+# spec (currently the uSMART PDF statement importer, issue #2536). They are
+# validated by their own import service before reaching commit_trade_records.
+NON_CSV_IMPORT_BROKERS = frozenset({"usmart"})
+
+
 @dataclass(frozen=True)
 class CsvParserSpec:
     """CSV parser specification for one broker."""
@@ -192,7 +198,12 @@ class PortfolioImportService:
         records: List[Dict[str, Any]],
         dry_run: bool = False,
     ) -> Dict[str, Any]:
-        broker_norm = self._normalize_broker(broker)
+        if (broker or "").strip().lower() in NON_CSV_IMPORT_BROKERS:
+            # PDF statement importers reuse this commit path without a CSV
+            # parser spec; their broker id is validated by the caller.
+            broker_norm = (broker or "").strip().lower()
+        else:
+            broker_norm = self._normalize_broker(broker)
 
         inserted_count = 0
         duplicate_count = 0

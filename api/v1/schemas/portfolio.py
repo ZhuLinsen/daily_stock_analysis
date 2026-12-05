@@ -261,6 +261,57 @@ class PortfolioImportBrokerListResponse(BaseModel):
     brokers: List[PortfolioImportBrokerItem] = Field(default_factory=list)
 
 
+class UsmartPdfPreviewRecordItem(BaseModel):
+    trade_date: str
+    symbol: str
+    side: Literal["buy", "sell"]
+    quantity: float
+    price: float
+    fee: float
+    tax: float
+    trade_uid: Optional[str] = None
+    dedup_hash: str
+    currency: Optional[str] = None
+    market: Optional[str] = None
+    source_page: int
+    needs_confirmation: List[str] = Field(default_factory=list)
+    duplicate: bool = False
+    possible_duplicate: bool = False
+
+
+class UsmartPdfClassifiedSectionItem(BaseModel):
+    page: int
+    category: str
+
+
+class UsmartPdfImportPreviewResponse(BaseModel):
+    broker: str
+    statement_kind: str
+    page_count: int
+    record_count: int
+    skipped_count: int
+    error_count: int
+    pending_confirmation_count: int
+    duplicate_count: int
+    sells_without_prior_buys: int = 0
+    records: List[UsmartPdfPreviewRecordItem] = Field(default_factory=list)
+    skipped: List[Dict[str, Any]] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
+    classified_sections: List[UsmartPdfClassifiedSectionItem] = Field(default_factory=list)
+
+
+class UsmartPdfImportCommitResponse(BaseModel):
+    account_id: int
+    record_count: int
+    inserted_count: int
+    duplicate_count: int
+    failed_count: int
+    pending_confirmation_count: int
+    statement_kind: str
+    classified_sections: List[UsmartPdfClassifiedSectionItem] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
+
+
 class PortfolioFxRefreshResponse(BaseModel):
     as_of: str
     account_count: int
