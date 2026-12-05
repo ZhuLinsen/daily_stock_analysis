@@ -62,7 +62,7 @@ def render_analysis_context_pack_overview(
                     ),
                     **_public_timestamps(block),
                     "warnings": _list_strings(block.get("warnings")),
-                    "missing_reasons": _item_missing_reasons(block.get("items")),
+                    "missing_reasons": _financial_detail(block, report_language) or _item_missing_reasons(block.get("items")),
                 }
             )
 
@@ -324,3 +324,26 @@ def _safe_int(value: Any) -> Optional[int]:
     if isinstance(value, int):
         return value
     return None
+
+
+def _financial_detail(block, language):
+    coverage = (block.get("metadata") or {}).get("financial_coverage")
+    if not isinstance(coverage, Mapping):
+        return []
+    labels = {"revenue": "营业收入", "net_profit_parent": "归母净利润", "net_profit": "合并净利润",
+              "operating_cash_flow": "经营现金流", "vehicle_margin": "车辆毛利率", "cash": "货币资金",
+              "short_term_borrowings": "短期借款", "long_term_borrowings": "长期借款",
+              "current_portion_noncurrent_liabilities": "一年内到期非流动负债",
+              "pe_ratio": "市盈率", "pb_ratio": "市净率", "total_mv": "总市值"}
+    def label(key):
+        bits = key.split(".")
+        prefix = "年初累计·" if bits[0] == "year_to_date" else "期末·" if bits[0] == "balance_sheet" else ""
+        return prefix + labels.get(bits[-1], bits[-1]) if language == "zh" else key
+    available = ", ".join(label(x) for x in coverage.get("available", []))
+    missing = ", ".join(label(x) for x in coverage.get("missing_valuation", []))
+    if language == "zh":
+        return [f"financial_coverage:财报期末 {coverage.get('report_date')}，币种 {coverage.get('currency')}；已取得：{available or '官方原文表格'}。"
+                + (f"未取得估值：{missing}。" if missing else "")
+                + "未覆盖字段不参与结论；重新分析不保证补齐。"]
+    return [f"financial_coverage:Financial period: {coverage.get('report_date')}; currency: {coverage.get('currency')}; available: {available}; "
+            f"missing valuation: {missing or 'none'}. Unavailable fields must not support conclusions."]
