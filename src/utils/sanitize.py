@@ -53,10 +53,10 @@ _SENSITIVE_COMPACT_KEY_PATTERN = re.compile(
     r"authorization|cookie|password|readkey|secret|sendkey|token(?!s)|webhook"
 )
 _URL_PATTERN = re.compile(
-    r"https?://[^\s,;)\]}\"'`<>“”‘’「」『』《》（）【】]+",
+    r"https?://[^\s,;)\]}\"`<>“”‘’「」『』《》（）【】]+",
     re.IGNORECASE,
 )
-_TRAILING_URL_PUNCTUATION = ".。，；！？:"
+_TRAILING_URL_PUNCTUATION = "'.。，；！？:"
 _BEARER_PATTERN = re.compile(r"\b(bearer\s+)[^\s,;&]+", re.IGNORECASE)
 _AUTHORIZATION_HEADER_PATTERN = re.compile(
     r"\b(authorization|proxy[_-]?authorization)(\s*[:=]\s*)"
