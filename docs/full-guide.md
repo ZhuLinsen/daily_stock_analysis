@@ -2035,7 +2035,7 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 | --- | --- | --- | --- |
 | `price_cross` | `above` / `below` | `price` | 当前价上破或下破指定价格 |
 | `price_change_percent` | `up` / `down` | `change_pct` | 涨跌幅达到指定百分比 |
-| `volume_spike` | - | `multiplier` | 最新成交量超过近 20 日均量的指定倍数 |
+| `volume_spike` | - | `multiplier` | 最新成交量超过近 20 日均量（最新一根之前的 20 根日线，不含最新一根）的指定倍数 |
 | `ma_price_cross` | `above` / `below` | `window` | 日线 close 相对 MA(window) 边缘上穿或下穿 |
 | `rsi_threshold` | `above` / `below` | `period`、`threshold` | RSI 边缘上穿或下穿阈值 |
 | `macd_cross` | `bullish_cross` / `bearish_cross` | `fast_period`、`slow_period`、`signal_period` | DIF/DEA 边缘金叉或死叉 |
