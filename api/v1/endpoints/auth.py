@@ -129,7 +129,8 @@ def _apply_auth_enabled(enabled: bool, request: Request | None = None) -> bool:
     if not manager_applied:
         return False
 
-    Config.reset_instance()
+    Config.capture_bootstrap_process_env()
+    Config.reset_instance(preserve_bootstrap_process_env=True)
     setup_env(override=True)
     refresh_auth_state()
     return True

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tempfile
@@ -870,10 +871,91 @@ class AlertWorkerTestCase(unittest.TestCase):
         self.assertEqual(len(triggers), 1)
         self.assertEqual(triggers[0]["target"], "000858")
         self.assertEqual(triggers[0]["observed_value"], 5000.0)
-        self.assertAlmostEqual(triggers[0]["threshold"], 4666.666666666667)
+        self.assertAlmostEqual(triggers[0]["threshold"], 2000.0)
         self.assertEqual(triggers[0]["data_source"], "daily_data")
         self.assertEqual(triggers[0]["data_timestamp"], "2026-05-15T00:00:00")
         notifier.send_with_results.assert_called_once()
+
+    def _run_volume_rule(self, volumes: list[int], multiplier: float) -> dict:
+        rule = self._create_rule(
+            name="Volume window",
+            target="600519",
+            alert_type="volume_spike",
+            parameters={"multiplier": multiplier},
+        )
+        manager = MagicMock()
+        # days=20 asks the fetcher for 40 calendar days, which is ~29 sessions.
+        dates = [d.date() for d in pd.bdate_range(end="2026-11-16", periods=len(volumes))]
+        manager.get_daily_data.return_value = (
+            pd.DataFrame({"date": dates, "volume": volumes}),
+            "unit-test",
+        )
+
+        async def _run_inline(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        with patch("data_provider.DataFetcherManager", return_value=manager), \
+             patch("src.services.alert_service.asyncio.to_thread", new=_run_inline):
+            return self.service.test_rule(rule["id"])
+
+    def test_volume_spike_compares_latest_with_prior_20_sessions(self) -> None:
+        # 8 older high-volume sessions fall outside the 20-session window;
+        # the prior 20 sessions average 100, so 310 is a 3.1x spike.
+        result = self._run_volume_rule([1000] * 8 + [100] * 20 + [310], multiplier=3.0)
+
+        self.assertEqual(result["status"], "triggered", result)
+        self.assertTrue(result["triggered"])
+        self.assertAlmostEqual(result["target_results"][0]["threshold"], 300.0)
+        self.assertIn("3.1x avg", result["message"])
+
+    def test_volume_spike_average_excludes_latest_bar(self) -> None:
+        result = self._run_volume_rule([100] * 20 + [310], multiplier=3.0)
+
+        self.assertEqual(result["status"], "triggered", result)
+        self.assertAlmostEqual(result["target_results"][0]["threshold"], 300.0)
+
+    def test_volume_spike_single_bar_has_no_average(self) -> None:
+        result = self._run_volume_rule([310], multiplier=3.0)
+
+        self.assertFalse(result["triggered"])
+        self.assertEqual(result["target_results"][0]["record_status"], "degraded", result)
+
+    def test_volume_spike_event_monitor_matches_alert_service(self) -> None:
+        # The legacy EventMonitor.check_all path and the AlertService worker/API
+        # dry-run path must reach the same verdict for the same daily bars.
+        from src.agent.events import EventMonitor, VolumeAlert
+
+        cases = {
+            "old high-volume bars outside window": ([1000] * 8 + [100] * 20 + [310], True),
+            "latest bar excluded from baseline": ([100] * 20 + [310], True),
+            "below threshold": ([1000] * 8 + [100] * 20 + [290], False),
+            "single bar": ([310], False),
+        }
+
+        async def _run_inline(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        for label, (volumes, expected) in cases.items():
+            with self.subTest(label):
+                service_result = self._run_volume_rule(volumes, multiplier=3.0)
+
+                manager = MagicMock()
+                dates = [d.date() for d in pd.bdate_range(end="2026-11-16", periods=len(volumes))]
+                manager.get_daily_data.return_value = (
+                    pd.DataFrame({"date": dates, "volume": volumes}),
+                    "unit-test",
+                )
+                monitor = EventMonitor()
+                monitor.add_alert(VolumeAlert(stock_code="600519", multiplier=3.0))
+                with patch("data_provider.DataFetcherManager", return_value=manager), \
+                     patch("src.agent.events.asyncio.to_thread", new=_run_inline):
+                    monitor_triggered = asyncio.run(monitor.check_all())
+
+                self.assertEqual(service_result["triggered"], expected, service_result)
+                self.assertEqual(bool(monitor_triggered), expected, label)
+                if expected:
+                    self.assertIn("3.1x avg", service_result["message"])
+                    self.assertIn("3.1× avg", monitor_triggered[0].message)
 
     def test_volume_spike_history_deduplicates_same_daily_signal(self) -> None:
         rule = self._create_rule(

@@ -3,8 +3,13 @@
 # Licensed under Apache-2.0 and modified for daily_stock_analysis.
 """Configuration."""
 
+import contextlib
+import contextvars
 import os
+import threading
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from src.config import (
@@ -28,14 +33,41 @@ DEFAULT_POST_ANALYZERS = ["scorecard"]
 DEFAULT_LLM_MODEL = "gemini/gemini-4-hydrogen"
 DEFAULT_SNAPSHOT_SOURCE_PRIORITY = ["sina", "efinance", "akshare_em", "em_datacenter"]
 TUSHARE_FIRST_SOURCE_PRIORITY = ["tushare", "sina", "efinance", "akshare_em", "em_datacenter"]
-_ENV_FILE_CACHE: dict[Path, tuple[tuple[int, int], dict[str, str]]] = {}
-_APPLIED_ENV_FILE_VALUES: dict[str, str] = {}
+_ENV_FILE_LOCK = threading.RLock()
+_ENV_FILE_CACHE: dict[Path, tuple[str, dict[str, str]]] = {}
+_ACTIVE_SCREENING_ENV: contextvars.ContextVar[Mapping[str, str] | None] = contextvars.ContextVar(
+    "screening_runtime_env",
+    default=None,
+)
 
 
-def _load_env_file() -> None:
-    """Load .env from cwd or project root if present."""
+def _snapshot_process_env() -> dict[str, str]:
+    """Copy ``os.environ`` safely even when another thread removes keys concurrently."""
+    for _ in range(3):
+        try:
+            keys = list(os.environ)
+        except RuntimeError:
+            continue
+        snapshot: dict[str, str] = {}
+        for key in keys:
+            value = os.environ.get(key)
+            if value is not None:
+                snapshot[key] = value
+        return snapshot
+
+    snapshot = {}
+    for key in tuple(os.environ.keys()):
+        value = os.environ.get(key)
+        if value is not None:
+            snapshot[key] = value
+    return snapshot
+
+
+def _load_env_file_values(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Collect .env values from the configured paths in priority order."""
+    source_env = _snapshot_process_env() if env is None else env
     candidates = [
-        *_env_file_candidates_from_env(),
+        *_env_file_candidates_from_env(source_env),
         Path.cwd() / ".env",
         _PROJECT_ROOT / ".env",
     ]
@@ -48,19 +80,24 @@ def _load_env_file() -> None:
         seen.add(resolved)
         for key, value in _read_env_file_values(path).items():
             file_values.setdefault(key, value)
-    _apply_env_file_values(file_values)
+    return file_values
 
 
 def _read_env_file_values(path: Path) -> dict[str, str]:
     resolved = path.resolve()
-    stat = path.stat()
-    signature = (stat.st_mtime_ns, stat.st_size)
-    cached = _ENV_FILE_CACHE.get(resolved)
-    if cached is not None and cached[0] == signature:
-        return dict(cached[1])
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError:
+        with _ENV_FILE_LOCK:
+            _ENV_FILE_CACHE.pop(resolved, None)
+        return {}
+    with _ENV_FILE_LOCK:
+        cached = _ENV_FILE_CACHE.get(resolved)
+        if cached is not None and cached[0] == raw_text:
+            return dict(cached[1])
 
     values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in raw_text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -69,27 +106,16 @@ def _read_env_file_values(path: Path) -> dict[str, str]:
         if cleaned == "":
             continue
         values.setdefault(key.strip(), cleaned)
-    _ENV_FILE_CACHE[resolved] = (signature, dict(values))
+    with _ENV_FILE_LOCK:
+        _ENV_FILE_CACHE[resolved] = (raw_text, dict(values))
     return values
 
 
-def _apply_env_file_values(file_values: dict[str, str]) -> None:
-    for key, old_value in list(_APPLIED_ENV_FILE_VALUES.items()):
-        if os.environ.get(key) == old_value and file_values.get(key) != old_value:
-            os.environ.pop(key, None)
-        if os.environ.get(key) != old_value:
-            _APPLIED_ENV_FILE_VALUES.pop(key, None)
-
-    for key, value in file_values.items():
-        if key not in os.environ:
-            os.environ[key] = value
-            _APPLIED_ENV_FILE_VALUES[key] = value
-
-
-def _env_file_candidates_from_env() -> list[Path]:
+def _env_file_candidates_from_env(env: Mapping[str, str] | None = None) -> list[Path]:
+    source_env = _snapshot_process_env() if env is None else env
     raw_values = [
-        os.getenv("SCREENING_ENV_FILE", ""),
-        os.getenv("SCREENING_ENV_FILES", ""),
+        str(source_env.get("SCREENING_ENV_FILE", "") or ""),
+        str(source_env.get("SCREENING_ENV_FILES", "") or ""),
     ]
     paths: list[Path] = []
     for raw in raw_values:
@@ -100,15 +126,80 @@ def _env_file_candidates_from_env() -> list[Path]:
     return paths
 
 
-def _parse_bool_env(name: str, default: bool) -> bool:
-    value = os.getenv(name)
+def resolve_screening_env(
+    overrides: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Resolve effective screening env mapping without mutating ``os.environ``.
+
+    Precedence (lowest to highest):
+    1. Screening dotenv files (``SCREENING_ENV_FILE``, ``SCREENING_ENV_FILES``,
+       ``./.env``, ``<repo>/.env``).
+    2. Current process environment (``os.environ``).
+    3. Explicit request ``overrides``.
+    """
+    process_env = _snapshot_process_env()
+    env_for_paths: Mapping[str, str] = (
+        {**process_env, **overrides} if overrides else process_env
+    )
+    file_values = _load_env_file_values(env_for_paths)
+    env = {**file_values, **process_env}
+    if overrides:
+        env.update(overrides)
+    return env
+
+
+def get_active_screening_env() -> Mapping[str, str] | None:
+    """Return the currently active request/run-scoped screening env mapping, if any."""
+    return _ACTIVE_SCREENING_ENV.get()
+
+
+def get_screening_env(env: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    """Return explicit ``env``, else active scoped screening env, else ``os.environ``."""
+    if env is not None:
+        return env
+    active = _ACTIVE_SCREENING_ENV.get()
+    if active is not None:
+        return active
+    return os.environ
+
+
+def get_screening_env_value(
+    name: str,
+    default: str = "",
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Read one env var from the active screening env mapping without mutating ``os.environ``."""
+    value = get_screening_env(env).get(name)
+    return default if value is None else str(value)
+
+
+@contextlib.contextmanager
+def screening_runtime_env(env: Mapping[str, str] | None) -> Iterator[None]:
+    """Activate a request/run-scoped env mapping for screening helpers and LLM resolution."""
+    if env is None:
+        yield
+        return
+    from src.llm.native_resolve import scoped_env_mapping
+
+    snapshot = dict(env)
+    token = _ACTIVE_SCREENING_ENV.set(snapshot)
+    try:
+        with scoped_env_mapping(snapshot):
+            yield
+    finally:
+        _ACTIVE_SCREENING_ENV.reset(token)
+
+
+def _parse_bool_env(env: Mapping[str, str], name: str, default: bool) -> bool:
+    value = env.get(name)
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _parse_csv_env(name: str, default: list[str] | None = None) -> list[str]:
-    value = os.getenv(name)
+def _parse_csv_env(env: Mapping[str, str], name: str, default: list[str] | None = None) -> list[str]:
+    value = env.get(name)
     if value is None:
         return list(default or [])
     if value.strip().lower() in {"", "0", "false", "none", "off"}:
@@ -116,30 +207,30 @@ def _parse_csv_env(name: str, default: list[str] | None = None) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
-def _parse_optional_path_env(name: str) -> Path | None:
-    value = os.getenv(name, "").strip()
+def _parse_optional_path_env(env: Mapping[str, str], name: str) -> Path | None:
+    value = env.get(name, "").strip()
     return Path(value) if value else None
 
 
-def _has_tushare_token() -> bool:
+def _has_tushare_token(env: Mapping[str, str]) -> bool:
     return bool(
-        os.getenv("TUSHARE_TOKEN", "").strip()
-        or os.getenv("TUSHARE_API_TOKEN", "").strip()
+        env.get("TUSHARE_TOKEN", "").strip()
+        or env.get("TUSHARE_API_TOKEN", "").strip()
     )
 
 
-def _resolve_snapshot_source_priority() -> list[str]:
-    explicit = os.getenv("SNAPSHOT_SOURCE_PRIORITY")
+def _resolve_snapshot_source_priority(env: Mapping[str, str]) -> list[str]:
+    explicit = env.get("SNAPSHOT_SOURCE_PRIORITY")
     if explicit is not None:
         return [s.strip() for s in explicit.split(",") if s.strip()]
-    if _has_tushare_token():
+    if _has_tushare_token(env):
         return list(TUSHARE_FIRST_SOURCE_PRIORITY)
     return list(DEFAULT_SNAPSHOT_SOURCE_PRIORITY)
 
 
-def _resolve_fallback_snapshot_path(data_dir: Path) -> Path | None:
+def _resolve_fallback_snapshot_path(env: Mapping[str, str], data_dir: Path) -> Path | None:
     for name in ("SCREENING_FALLBACK_SNAPSHOT_PATH", "FALLBACK_SNAPSHOT_PATH"):
-        raw = os.getenv(name)
+        raw = env.get(name)
         if raw is None:
             continue
         value = raw.strip()
@@ -154,8 +245,8 @@ def _default_strategies_dir() -> Path:
     return _PACKAGE_DIR / "strategies"
 
 
-def _resolve_strategies_dir() -> Path:
-    return _parse_optional_path_env("STRATEGIES_DIR") or _default_strategies_dir()
+def _resolve_strategies_dir(env: Mapping[str, str]) -> Path:
+    return _parse_optional_path_env(env, "STRATEGIES_DIR") or _default_strategies_dir()
 
 
 @dataclass
@@ -258,6 +349,9 @@ class Config:
     # Optional guardrail for last-good snapshot fallback freshness.
     snapshot_fallback_max_age_hours: float | None = None
 
+    # Resolved run-scoped env mapping (excluded from repr/equality to avoid leaking secrets).
+    runtime_env: dict[str, str] | None = field(default=None, repr=False, compare=False)
+
     def has_llm_config(self) -> bool:
         """Return whether any supported LLM configuration is present (including direct-env native providers)."""
         if any([
@@ -271,176 +365,197 @@ class Config:
         from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
         from src.llm.native_types import Unsupported as _ScreeningUnsupported
 
-        for idx, candidate in enumerate([self.llm_model, *(self.llm_fallback_models or [])]):
-            cand = str(candidate or "").strip()
-            if not cand:
-                continue
-            if idx == 0:
-                cand_base = str(self.llm_base_url or "").strip()
-                cand_key = str(self.llm_api_key or "").strip()
-            else:
-                cand_base = _resolve_llm_base_url(cand, allow_generic_override=False)
-                cand_key = _resolve_llm_api_key(
+        effective_env = (
+            self.runtime_env
+            if self.runtime_env is not None
+            else get_screening_env()
+        )
+        with screening_runtime_env(self.runtime_env):
+            for idx, candidate in enumerate([self.llm_model, *(self.llm_fallback_models or [])]):
+                cand = str(candidate or "").strip()
+                if not cand:
+                    continue
+                if idx == 0:
+                    cand_base = str(self.llm_base_url or "").strip()
+                    cand_key = str(self.llm_api_key or "").strip()
+                else:
+                    cand_base = _resolve_llm_base_url(
+                        cand,
+                        allow_generic_override=False,
+                        env=effective_env,
+                    )
+                    cand_key = _resolve_llm_api_key(
+                        cand,
+                        allow_generic_override=False,
+                        base_url=cand_base,
+                        env=effective_env,
+                    )
+                res = resolve_deployment(
                     cand,
-                    allow_generic_override=False,
-                    base_url=cand_base,
+                    alias=cand,
+                    api_key=(cand_key or None),
+                    api_base=(cand_base or None),
                 )
-            res = resolve_deployment(
-                cand,
-                alias=cand,
-                api_key=(cand_key or None),
-                api_base=(cand_base or None),
-            )
-            if not isinstance(res, _ScreeningUnsupported) and check_deployment_auth_readiness(res) is None:
-                return True
+                if not isinstance(res, _ScreeningUnsupported) and check_deployment_auth_readiness(res) is None:
+                    return True
         return False
 
     @classmethod
-    def from_env(cls) -> "Config":
-        _load_env_file()
-        channels = _parse_llm_channels_env()
-        llm_model = _resolve_llm_model(channels)
-        data_dir = Path(os.getenv("SCREENING_DATA_DIR", str(_PROJECT_ROOT / "data")))
-        fallback_snapshot_path = _resolve_fallback_snapshot_path(data_dir)
-        daily_history_cache_dir = (
-            _parse_optional_path_env("SCREENING_DAILY_HISTORY_CACHE_DIR")
-            or _parse_optional_path_env("DAILY_HISTORY_CACHE_DIR")
-            or data_dir / "daily_history"
-        )
-        industry_provider_cache_dir = (
-            _parse_optional_path_env("SCREENING_INDUSTRY_PROVIDER_CACHE_DIR")
-            or _parse_optional_path_env("INDUSTRY_PROVIDER_CACHE_DIR")
-            or data_dir / "industry_provider_cache"
-        )
-        llm_base_url = _resolve_llm_base_url(llm_model, allow_generic_override=True)
-        return cls(
-            llm_api_key=_resolve_llm_api_key(
+    def from_env(cls, *, overrides: Mapping[str, str] | None = None) -> "Config":
+        env = resolve_screening_env(overrides=overrides)
+        boolean = partial(_parse_bool_env, env)
+        csv = partial(_parse_csv_env, env)
+        path = partial(_parse_optional_path_env, env)
+        integer = partial(_parse_int_env, env)
+        floating = partial(_parse_float_env, env)
+        optional_float = partial(_parse_optional_float_env, env)
+        with screening_runtime_env(env):
+            channels = _parse_llm_channels_env(env)
+            llm_model = _resolve_llm_model(channels, env=env)
+            data_dir = Path(env.get("SCREENING_DATA_DIR", str(_PROJECT_ROOT / "data")))
+            fallback_snapshot_path = _resolve_fallback_snapshot_path(env, data_dir)
+            daily_history_cache_dir = (
+                path("SCREENING_DAILY_HISTORY_CACHE_DIR")
+                or path("DAILY_HISTORY_CACHE_DIR")
+                or data_dir / "daily_history"
+            )
+            industry_provider_cache_dir = (
+                path("SCREENING_INDUSTRY_PROVIDER_CACHE_DIR")
+                or path("INDUSTRY_PROVIDER_CACHE_DIR")
+                or data_dir / "industry_provider_cache"
+            )
+            llm_base_url = _resolve_llm_base_url(llm_model, allow_generic_override=True, env=env)
+            llm_api_key = _resolve_llm_api_key(
                 llm_model,
                 allow_generic_override=True,
                 base_url=llm_base_url,
-            ),
+                env=env,
+            )
+        return cls(
+            llm_api_key=llm_api_key,
             llm_model=llm_model,
             llm_base_url=llm_base_url,
-            llm_config_path=_parse_optional_path_env("LITELLM_CONFIG"),
-            llm_fallback_models=_parse_csv_env("LITELLM_FALLBACK_MODELS", []),
+            llm_config_path=path("LITELLM_CONFIG"),
+            llm_fallback_models=csv("LITELLM_FALLBACK_MODELS", []),
             llm_channels=channels,
-            llm_context=os.getenv("LLM_CONTEXT", ""),
-            llm_candidate_context_enabled=_parse_bool_env("LLM_CANDIDATE_CONTEXT_ENABLED", False),
+            llm_context=env.get("LLM_CONTEXT", ""),
+            llm_candidate_context_enabled=boolean("LLM_CANDIDATE_CONTEXT_ENABLED", False),
             llm_candidate_context_max_candidates=max(
                 1,
-                _parse_int_env("LLM_CANDIDATE_CONTEXT_MAX_CANDIDATES", 8),
+                integer("LLM_CANDIDATE_CONTEXT_MAX_CANDIDATES", 8),
             ),
-            llm_candidate_context_providers=_parse_csv_env(
+            llm_candidate_context_providers=csv(
                 "LLM_CANDIDATE_CONTEXT_PROVIDERS",
                 ["news", "fund_flow", "announcement", "quote"],
             ),
-            llm_candidate_context_news_limit=max(1, _parse_int_env("LLM_CANDIDATE_CONTEXT_NEWS_LIMIT", 3)),
+            llm_candidate_context_news_limit=max(1, integer("LLM_CANDIDATE_CONTEXT_NEWS_LIMIT", 3)),
             llm_candidate_context_announcement_limit=max(
                 1,
-                _parse_int_env("LLM_CANDIDATE_CONTEXT_ANNOUNCEMENT_LIMIT", 3),
+                integer("LLM_CANDIDATE_CONTEXT_ANNOUNCEMENT_LIMIT", 3),
             ),
-            llm_candidate_context_cache_enabled=_parse_bool_env("LLM_CANDIDATE_CONTEXT_CACHE_ENABLED", True),
+            llm_candidate_context_cache_enabled=boolean("LLM_CANDIDATE_CONTEXT_CACHE_ENABLED", True),
             llm_candidate_context_cache_ttl_hours=max(
                 0,
-                _parse_int_env("LLM_CANDIDATE_CONTEXT_CACHE_TTL_HOURS", 24),
+                integer("LLM_CANDIDATE_CONTEXT_CACHE_TTL_HOURS", 24),
             ),
-            llm_temperature=_parse_float_env("LLM_TEMPERATURE", 0.2),
-            llm_json_mode=_parse_bool_env("LLM_JSON_MODE", True),
-            llm_silent=_parse_bool_env("LLM_SILENT", True),
-            llm_rank_weight=_parse_float_env("LLM_RANK_WEIGHT", 0.40),
-            llm_candidate_multiplier=max(1, _parse_int_env("LLM_CANDIDATE_MULTIPLIER", 6)),
-            llm_max_candidates=max(1, _parse_int_env("LLM_MAX_CANDIDATES", 30)),
-            llm_max_retries=max(0, _parse_int_env("LLM_MAX_RETRIES", 1)),
-            llm_min_coverage=_parse_float_env("LLM_MIN_COVERAGE", 0.60),
-            llm_context_max_chars=max(500, _parse_int_env("LLM_CONTEXT_MAX_CHARS", 4000)),
-            llm_timeout_sec=max(1.0, _parse_float_env("LLM_TIMEOUT_SEC", 60.0)),
-            llm_max_tokens=max(1, _parse_int_env("LLM_MAX_TOKENS", 2048)),
-            snapshot_source_priority=_resolve_snapshot_source_priority(),
+            llm_temperature=floating("LLM_TEMPERATURE", 0.2),
+            llm_json_mode=boolean("LLM_JSON_MODE", True),
+            llm_silent=boolean("LLM_SILENT", True),
+            llm_rank_weight=floating("LLM_RANK_WEIGHT", 0.40),
+            llm_candidate_multiplier=max(1, integer("LLM_CANDIDATE_MULTIPLIER", 6)),
+            llm_max_candidates=max(1, integer("LLM_MAX_CANDIDATES", 30)),
+            llm_max_retries=max(0, integer("LLM_MAX_RETRIES", 1)),
+            llm_min_coverage=floating("LLM_MIN_COVERAGE", 0.60),
+            llm_context_max_chars=max(500, integer("LLM_CONTEXT_MAX_CHARS", 4000)),
+            llm_timeout_sec=max(1.0, floating("LLM_TIMEOUT_SEC", 60.0)),
+            llm_max_tokens=max(1, integer("LLM_MAX_TOKENS", 2048)),
+            snapshot_source_priority=_resolve_snapshot_source_priority(env),
             fallback_snapshot_path=fallback_snapshot_path,
             snapshot_cache_ttl_seconds=max(
                 0.0,
-                _parse_float_env("SCREENING_SNAPSHOT_CACHE_TTL_SEC", 300.0),
+                floating("SCREENING_SNAPSHOT_CACHE_TTL_SEC", 300.0),
             ),
-            snapshot_fallback_max_age_hours=_parse_optional_float_env(
+            snapshot_fallback_max_age_hours=optional_float(
                 "SNAPSHOT_FALLBACK_MAX_AGE_HOURS"
             ),
-            strategies_dir=_resolve_strategies_dir(),
+            strategies_dir=_resolve_strategies_dir(env),
             industry_map_files=[
                 Path(item)
-                for item in _parse_csv_env("INDUSTRY_MAP_FILES", [])
+                for item in csv("INDUSTRY_MAP_FILES", [])
             ],
-            industry_provider=os.getenv("INDUSTRY_PROVIDER", "none"),
-            industry_provider_max_boards=max(1, _parse_int_env("INDUSTRY_PROVIDER_MAX_BOARDS", 80)),
+            industry_provider=env.get("INDUSTRY_PROVIDER", "none"),
+            industry_provider_max_boards=max(1, integer("INDUSTRY_PROVIDER_MAX_BOARDS", 80)),
             industry_provider_cache_dir=industry_provider_cache_dir,
             industry_provider_cache_ttl_hours=max(
                 0,
-                _parse_int_env(
+                integer(
                     "SCREENING_INDUSTRY_PROVIDER_CACHE_TTL_HOURS",
-                    _parse_int_env("INDUSTRY_PROVIDER_CACHE_TTL_HOURS", 24),
+                    integer("INDUSTRY_PROVIDER_CACHE_TTL_HOURS", 24),
                 ),
             ),
-            dsa_api_url=os.getenv("DSA_API_URL", ""),
-            dsa_report_type=os.getenv("DSA_REPORT_TYPE", "detailed"),
-            dsa_max_picks=max(1, _parse_int_env("DSA_MAX_PICKS", 3)),
-            dsa_timeout_sec=_parse_float_env("DSA_TIMEOUT_SEC", 120.0),
-            dsa_force_refresh=_parse_bool_env("DSA_FORCE_REFRESH", False),
-            dsa_notify=_parse_bool_env("DSA_NOTIFY", False),
-            post_analyzers=_parse_csv_env("POST_ANALYZERS", DEFAULT_POST_ANALYZERS),
+            dsa_api_url=env.get("DSA_API_URL", ""),
+            dsa_report_type=env.get("DSA_REPORT_TYPE", "detailed"),
+            dsa_max_picks=max(1, integer("DSA_MAX_PICKS", 3)),
+            dsa_timeout_sec=floating("DSA_TIMEOUT_SEC", 120.0),
+            dsa_force_refresh=boolean("DSA_FORCE_REFRESH", False),
+            dsa_notify=boolean("DSA_NOTIFY", False),
+            post_analyzers=csv("POST_ANALYZERS", DEFAULT_POST_ANALYZERS),
             post_analysis_max_picks=max(
                 1,
-                _parse_int_env("POST_ANALYSIS_MAX_PICKS", _parse_int_env("DSA_MAX_PICKS", 3)),
+                integer("POST_ANALYSIS_MAX_PICKS", integer("DSA_MAX_PICKS", 3)),
             ),
-            post_analyzer_url=os.getenv("POST_ANALYZER_URL", ""),
-            post_analyzer_timeout_sec=_parse_float_env("POST_ANALYZER_TIMEOUT_SEC", 120.0),
-            daily_enrich_enabled=_parse_bool_env("DAILY_ENRICH_ENABLED", False),
-            daily_enrich_max_candidates=max(1, _parse_int_env("DAILY_ENRICH_MAX_CANDIDATES", 100)),
-            daily_lookback_days=max(30, _parse_int_env("DAILY_LOOKBACK_DAYS", 120)),
-            daily_source=os.getenv("DAILY_SOURCE", "auto"),
-            daily_fetch_retries=max(0, _parse_int_env("DAILY_FETCH_RETRIES", 2)),
-            daily_fetch_max_workers=max(1, _parse_int_env("DAILY_FETCH_MAX_WORKERS", 1)),
+            post_analyzer_url=env.get("POST_ANALYZER_URL", ""),
+            post_analyzer_timeout_sec=floating("POST_ANALYZER_TIMEOUT_SEC", 120.0),
+            daily_enrich_enabled=boolean("DAILY_ENRICH_ENABLED", False),
+            daily_enrich_max_candidates=max(1, integer("DAILY_ENRICH_MAX_CANDIDATES", 100)),
+            daily_lookback_days=max(30, integer("DAILY_LOOKBACK_DAYS", 120)),
+            daily_source=env.get("DAILY_SOURCE", "auto"),
+            daily_fetch_retries=max(0, integer("DAILY_FETCH_RETRIES", 2)),
+            daily_fetch_max_workers=max(1, integer("DAILY_FETCH_MAX_WORKERS", 1)),
             daily_history_cache_dir=daily_history_cache_dir,
             daily_history_cache_ttl_hours=max(
                 0,
-                _parse_int_env(
+                integer(
                     "SCREENING_DAILY_HISTORY_CACHE_TTL_HOURS",
-                    _parse_int_env("DAILY_HISTORY_CACHE_TTL_HOURS", 24),
+                    integer("DAILY_HISTORY_CACHE_TTL_HOURS", 24),
                 ),
             ),
-            risk_enabled=_parse_bool_env("RISK_ENABLED", True),
-            risk_max_penalty=_parse_float_env("RISK_MAX_PENALTY", 12.0),
-            risk_veto_high=_parse_bool_env("RISK_VETO_HIGH", False),
-            portfolio_diversity_enabled=_parse_bool_env("PORTFOLIO_DIVERSITY_ENABLED", True),
+            risk_enabled=boolean("RISK_ENABLED", True),
+            risk_max_penalty=floating("RISK_MAX_PENALTY", 12.0),
+            risk_veto_high=boolean("RISK_VETO_HIGH", False),
+            portfolio_diversity_enabled=boolean("PORTFOLIO_DIVERSITY_ENABLED", True),
             portfolio_max_same_llm_sector=max(
                 1,
-                _parse_int_env("PORTFOLIO_MAX_SAME_LLM_SECTOR", 1),
+                integer("PORTFOLIO_MAX_SAME_LLM_SECTOR", 1),
             ),
-            portfolio_concentration_penalty=_parse_float_env("PORTFOLIO_CONCENTRATION_PENALTY", 4.0),
-            evaluation_cost_bps=_parse_float_env("EVALUATION_COST_BPS", 0.0),
-            evaluation_follow_through_pct=_parse_float_env("EVALUATION_FOLLOW_THROUGH_PCT", 3.0),
-            evaluation_failed_breakout_pct=_parse_float_env("EVALUATION_FAILED_BREAKOUT_PCT", -3.0),
-            evaluation_price_path_enabled=_parse_bool_env("EVALUATION_PRICE_PATH_ENABLED", False),
+            portfolio_concentration_penalty=floating("PORTFOLIO_CONCENTRATION_PENALTY", 4.0),
+            evaluation_cost_bps=floating("EVALUATION_COST_BPS", 0.0),
+            evaluation_follow_through_pct=floating("EVALUATION_FOLLOW_THROUGH_PCT", 3.0),
+            evaluation_failed_breakout_pct=floating("EVALUATION_FAILED_BREAKOUT_PCT", -3.0),
+            evaluation_price_path_enabled=boolean("EVALUATION_PRICE_PATH_ENABLED", False),
             evaluation_price_path_lookback_days=max(
                 30,
-                _parse_int_env("EVALUATION_PRICE_PATH_LOOKBACK_DAYS", 90),
+                integer("EVALUATION_PRICE_PATH_LOOKBACK_DAYS", 90),
             ),
             data_dir=data_dir,
+            runtime_env=dict(env),
         )
 
 
-def _parse_int_env(name: str, default: int) -> int:
+def _parse_int_env(env: Mapping[str, str], name: str, default: int) -> int:
     """Blank -> default; non-integer -> warning + default (same as the main Config)."""
-    return parse_env_int(os.getenv(name), default, field_name=name)
+    return parse_env_int(env.get(name), default, field_name=name)
 
 
-def _parse_float_env(name: str, default: float) -> float:
-    value = os.getenv(name)
+def _parse_float_env(env: Mapping[str, str], name: str, default: float) -> float:
+    value = env.get(name)
     if value is None or value == "":
         return default
     return float(value)
 
 
-def _parse_optional_float_env(name: str) -> float | None:
-    value = os.getenv(name)
+def _parse_optional_float_env(env: Mapping[str, str], name: str) -> float | None:
+    value = env.get(name)
     if value is None:
         return None
     cleaned = value.strip()
@@ -449,28 +564,29 @@ def _parse_optional_float_env(name: str) -> float | None:
     return float(cleaned)
 
 
-def _parse_llm_channels_env() -> list[dict[str, object]]:
+def _parse_llm_channels_env(env: Mapping[str, str] | None = None) -> list[dict[str, object]]:
+    env = get_screening_env(env)
     channels = []
-    for raw_name in resolve_llm_channel_names(os.environ).split(","):
+    for raw_name in resolve_llm_channel_names(env).split(","):
         name = raw_name.strip()
         if not name:
             continue
         key = name.upper()
-        enabled = _parse_bool_env(f"LLM_{key}_ENABLED", True)
-        base_url = resolve_llm_channel_base_url(name, os.getenv(f"LLM_{key}_BASE_URL", ""))
-        protocol = os.getenv(f"LLM_{key}_PROTOCOL", "").strip().lower()
-        api_surface_raw = os.getenv(f"LLM_{key}_API_SURFACE", "")
+        enabled = _parse_bool_env(env, f"LLM_{key}_ENABLED", True)
+        base_url = resolve_llm_channel_base_url(name, env.get(f"LLM_{key}_BASE_URL", ""))
+        protocol = env.get(f"LLM_{key}_PROTOCOL", "").strip().lower()
+        api_surface_raw = env.get(f"LLM_{key}_API_SURFACE", "")
         api_surface = normalize_llm_channel_api_surface(api_surface_raw)
         api_keys = (
-            _parse_csv_env(f"LLM_{key}_API_KEYS", [])
-            or _parse_csv_env(f"LLM_{key}_API_KEY", [])
+            _parse_csv_env(env, f"LLM_{key}_API_KEYS", [])
+            or _parse_csv_env(env, f"LLM_{key}_API_KEY", [])
         )
-        api_keys = resolve_llm_channel_api_keys(name, api_keys, os.environ)
+        api_keys = resolve_llm_channel_api_keys(name, api_keys, env)
         models = resolve_llm_channel_models(
-            name, _parse_csv_env(f"LLM_{key}_MODELS", []),
-            channel_names=resolve_llm_channel_names(os.environ),
-            primary_model=os.getenv("LITELLM_MODEL", ""),
-            fallback_models=os.getenv("LITELLM_FALLBACK_MODELS", ""),
+            name, _parse_csv_env(env, f"LLM_{key}_MODELS", []),
+            channel_names=resolve_llm_channel_names(env),
+            primary_model=env.get("LITELLM_MODEL", ""),
+            fallback_models=env.get("LITELLM_FALLBACK_MODELS", ""),
         )
         resolved_protocol = resolve_llm_channel_protocol(
             protocol,
@@ -511,11 +627,12 @@ def _parse_llm_channels_env() -> list[dict[str, object]]:
     ]
 
 
-def _resolve_llm_model(channels: list[dict[str, object]]) -> str:
+def _resolve_llm_model(channels: list[dict[str, object]], *, env: Mapping[str, str] | None = None) -> str:
+    env = get_screening_env(env)
     explicit = (
-        os.getenv("LITELLM_MODEL")
-        or os.getenv("LLM_MODEL")
-        or os.getenv("AGENT_LITELLM_MODEL")
+        env.get("LITELLM_MODEL")
+        or env.get("LLM_MODEL")
+        or env.get("AGENT_LITELLM_MODEL")
         or ""
     ).strip()
     if explicit:
@@ -526,17 +643,17 @@ def _resolve_llm_model(channels: list[dict[str, object]]) -> str:
         if isinstance(models, list) and models:
             return _normalize_litellm_model(str(models[0]), str(channel.get("protocol", "openai")))
 
-    if os.getenv("OLLAMA_API_BASE"):
-        ollama_model = os.getenv("OLLAMA_MODEL", "").strip()
+    if env.get("OLLAMA_API_BASE"):
+        ollama_model = env.get("OLLAMA_MODEL", "").strip()
         return f"ollama/{ollama_model}" if ollama_model else DEFAULT_LLM_MODEL
-    if _parse_csv_env("DEEPSEEK_API_KEYS", []) or (os.getenv("DEEPSEEK_API_KEY") or "").strip():
+    if _parse_csv_env(env, "DEEPSEEK_API_KEYS", []) or (env.get("DEEPSEEK_API_KEY") or "").strip():
         return "deepseek/deepseek-flash"
-    if os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEYS"):
-        return _normalize_litellm_model(os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL), "gemini")
-    if os.getenv("OPENAI_API_KEY"):
-        return _normalize_litellm_model(os.getenv("OPENAI_MODEL", "gpt-6.2-sol"), "openai")
-    if os.getenv("AIHUBMIX_KEY"):
-        return _normalize_litellm_model(os.getenv("OPENAI_MODEL", "gpt-6.2-sol"), "openai")
+    if env.get("GEMINI_API_KEY") or env.get("GEMINI_API_KEYS"):
+        return _normalize_litellm_model(env.get("GEMINI_MODEL", DEFAULT_LLM_MODEL), "gemini")
+    if env.get("OPENAI_API_KEY"):
+        return _normalize_litellm_model(env.get("OPENAI_MODEL", "gpt-6.2-sol"), "openai")
+    if env.get("AIHUBMIX_KEY"):
+        return _normalize_litellm_model(env.get("OPENAI_MODEL", "gpt-6.2-sol"), "openai")
     return DEFAULT_LLM_MODEL
 
 
@@ -597,43 +714,48 @@ def _resolve_llm_api_key(
     *,
     allow_generic_override: bool = True,
     base_url: str = "",
+    env: Mapping[str, str] | None = None,
 ) -> str:
+    env = get_screening_env(env)
     if allow_generic_override:
-        explicit = os.getenv("LLM_API_KEY", "").strip()
+        explicit = env.get("LLM_API_KEY", "").strip()
         if explicit:
             return explicit
     provider = _resolve_screening_provider(model, base_url=base_url)
     if provider == "gemini":
-        keys = _parse_csv_env("GEMINI_API_KEYS", [])
-        return keys[0] if keys else os.getenv("GEMINI_API_KEY", "").strip()
+        keys = _parse_csv_env(env, "GEMINI_API_KEYS", [])
+        return keys[0] if keys else env.get("GEMINI_API_KEY", "").strip()
     if provider == "deepseek":
-        keys = _parse_csv_env("DEEPSEEK_API_KEYS", [])
-        return keys[0] if keys else (os.getenv("DEEPSEEK_API_KEY") or "").strip()
+        keys = _parse_csv_env(env, "DEEPSEEK_API_KEYS", [])
+        return keys[0] if keys else (env.get("DEEPSEEK_API_KEY") or "").strip()
     if provider == "anthropic":
-        keys = _parse_csv_env("ANTHROPIC_API_KEYS", [])
-        return keys[0] if keys else os.getenv("ANTHROPIC_API_KEY", "").strip()
+        keys = _parse_csv_env(env, "ANTHROPIC_API_KEYS", [])
+        return keys[0] if keys else env.get("ANTHROPIC_API_KEY", "").strip()
     # Only bind OPENAI_API_KEY / AIHUBMIX_KEY when the model targets OpenAI or an opaque
     # OpenAI-compatible relay ID (e.g. Qwen/Qwen3). Direct-env providers (including bare
     # deepseek-*/claude-*/gemini-* and explicit huggingface/*, azure/*, cohere/*, vertex_ai/*)
     # resolve their own origin-bound credentials inside the shared native resolver.
     if provider and provider != "openai":
         return ""
-    if os.getenv("AIHUBMIX_KEY"):
-        return os.getenv("AIHUBMIX_KEY", "").strip()
-    openai_keys = _parse_csv_env("OPENAI_API_KEYS", [])
-    return openai_keys[0] if openai_keys else os.getenv("OPENAI_API_KEY", "").strip()
+    if env.get("AIHUBMIX_KEY"):
+        return env.get("AIHUBMIX_KEY", "").strip()
+    openai_keys = _parse_csv_env(env, "OPENAI_API_KEYS", [])
+    return openai_keys[0] if openai_keys else env.get("OPENAI_API_KEY", "").strip()
 
 
-def _resolve_llm_base_url(model: str, *, allow_generic_override: bool = True) -> str:
+def _resolve_llm_base_url(
+    model: str, *, allow_generic_override: bool = True, env: Mapping[str, str] | None = None,
+) -> str:
+    env = get_screening_env(env)
     if allow_generic_override:
-        explicit = os.getenv("LLM_BASE_URL", "").strip()
+        explicit = env.get("LLM_BASE_URL", "").strip()
         if explicit:
             return explicit
     provider = _resolve_screening_provider(model)
     if provider in {"ollama", "ollama_chat"}:
-        return os.getenv("OLLAMA_API_BASE", "").strip()
+        return env.get("OLLAMA_API_BASE", "").strip()
     if provider and provider != "openai":
         return ""
-    if os.getenv("AIHUBMIX_KEY"):
-        return os.getenv("AIHUBMIX_BASE_URL", "https://api.aihubmix.com/v1").strip()
-    return os.getenv("OPENAI_BASE_URL", "").strip()
+    if env.get("AIHUBMIX_KEY"):
+        return env.get("AIHUBMIX_BASE_URL", "https://api.aihubmix.com/v1").strip()
+    return env.get("OPENAI_BASE_URL", "").strip()

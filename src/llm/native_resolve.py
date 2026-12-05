@@ -13,11 +13,13 @@ Implements invariants R1-R9 from Issue #2622 Phase 2:
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import math
 import os
 import re
-from typing import Any, Dict, Iterable, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, Mapping, Optional, Tuple, Union
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from src.llm.native_types import (
@@ -591,27 +593,72 @@ _GEMINI_VERSION_SEGMENT_RE = re.compile(r"/(?:v1|v1beta1|v1beta|v1alpha)(?:/|$)"
 # ============================================================
 
 
-def find_unresolved_env_var(value: Any) -> Optional[str]:
+_NATIVE_RESOLVE_ENV: contextvars.ContextVar[Optional[Mapping[str, str]]] = contextvars.ContextVar(
+    "native_resolve_env",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def scoped_env_mapping(env: Optional[Mapping[str, str]]) -> Iterator[None]:
+    """Temporarily bind a request-scoped env mapping for ``native_resolve`` lookups."""
+    if env is None:
+        yield
+        return
+    token = _NATIVE_RESOLVE_ENV.set(env)
+    try:
+        yield
+    finally:
+        _NATIVE_RESOLVE_ENV.reset(token)
+
+
+def _resolve_env_mapping(env: Optional[Mapping[str, str]] = None) -> Mapping[str, str]:
+    if env is not None:
+        return env
+    scoped = _NATIVE_RESOLVE_ENV.get()
+    if scoped is not None:
+        return scoped
+    return os.environ
+
+
+def _get_env(name: str, default: str = "", *, env: Optional[Mapping[str, str]] = None) -> str:
+    value = _resolve_env_mapping(env).get(name)
+    return default if value is None else str(value)
+
+
+def find_unresolved_env_var(
+    value: Any,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
     """Return the missing env var name if ``value`` is an unset ``os.environ/VAR`` ref."""
     if not isinstance(value, str) or not value.startswith("os.environ/"):
         return None
     env_name = value.split("/", 1)[1].strip()
     if not env_name:
         return "<empty>"
-    if not os.getenv(env_name, "").strip():
+    if not _get_env(env_name, "", env=env).strip():
         return env_name
     return None
 
 
-def resolve_env_reference(value: Any) -> Any:
+def resolve_env_reference(
+    value: Any,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Any:
     """Resolve ``os.environ/VAR`` syntax used in LiteLLM YAML configs."""
     if isinstance(value, str) and value.startswith("os.environ/"):
         env_name = value.split("/", 1)[1].strip()
-        return os.getenv(env_name, "") if env_name else ""
+        return _get_env(env_name, "", env=env) if env_name else ""
     return value
 
 
-def resolve_headers_env(headers: Optional[Mapping[str, Any]]) -> Dict[str, str]:
+def resolve_headers_env(
+    headers: Optional[Mapping[str, Any]],
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
     """Copy a header mapping while resolving any ``os.environ/VAR`` values."""
     if not isinstance(headers, Mapping):
         return {}
@@ -620,7 +667,7 @@ def resolve_headers_env(headers: Optional[Mapping[str, Any]]) -> Dict[str, str]:
         header_name = str(key).strip()
         if not header_name:
             continue
-        value = resolve_env_reference(raw_value)
+        value = resolve_env_reference(raw_value, env=env)
         if value is None:
             continue
         resolved[header_name] = str(value)
@@ -803,7 +850,7 @@ def allows_azure_default_credential(
     """Allow ambient Entra credentials only on the provider's operator-configured Azure origin."""
     from src.config import parse_env_bool
 
-    values = os.environ if env is None else env
+    values = _resolve_env_mapping(env)
     if provider not in NATIVE_AZURE_WIRE_PROVIDERS or not parse_env_bool(values.get("AZURE_USE_DEFAULT_CREDENTIAL")):
         return False
     base = next((value for name in PROVIDER_ENV_BASES[provider] if (value := values.get(name, "").strip())), "")
@@ -1106,7 +1153,7 @@ def _resolve_provider_env_base(provider: str) -> str:
         if generic_env not in env_names:
             env_names.append(generic_env)
     for env_key in env_names:
-        val = os.getenv(env_key, "").strip()
+        val = _get_env(env_key, "").strip()
         if val:
             return val
     return ""
@@ -1126,9 +1173,9 @@ def _resolve_azure_env_credentials(
     if target_origin is None:
         return "", False
 
-    azure_api_base = os.getenv("AZURE_API_BASE", "").strip()
-    azure_oai_base = os.getenv("AZURE_OPENAI_ENDPOINT", "").strip()
-    azure_ai_base = os.getenv("AZURE_AI_API_BASE", "").strip()
+    azure_api_base = _get_env("AZURE_API_BASE", "").strip()
+    azure_oai_base = _get_env("AZURE_OPENAI_ENDPOINT", "").strip()
+    azure_ai_base = _get_env("AZURE_AI_API_BASE", "").strip()
 
     api_orig = url_origin(azure_api_base) if azure_api_base else None
     oai_orig = url_origin(azure_oai_base) if azure_oai_base else None
@@ -1139,36 +1186,36 @@ def _resolve_azure_env_credentials(
         if ai_orig is not None:
             if target_origin == ai_orig:
                 # Resource B explicitly configured via AZURE_AI_API_BASE.
-                key = os.getenv("AZURE_AI_API_KEY", "").strip()
+                key = _get_env("AZURE_AI_API_KEY", "").strip()
                 if key:
                     return key, False
-                ad_ai = os.getenv("AZURE_AI_AD_TOKEN", "").strip()
+                ad_ai = _get_env("AZURE_AI_AD_TOKEN", "").strip()
                 if ad_ai:
                     return ad_ai, True
                 # Only fall back to AZURE_API_KEY / AZURE_AD_TOKEN when no distinct
                 # standard Azure resource origin is configured.
                 if std_orig is None or std_orig == ai_orig:
-                    fallback_key = os.getenv("AZURE_API_KEY", "").strip()
+                    fallback_key = _get_env("AZURE_API_KEY", "").strip()
                     if fallback_key:
                         return fallback_key, False
-                    fallback_ad = os.getenv("AZURE_AD_TOKEN", "").strip()
+                    fallback_ad = _get_env("AZURE_AD_TOKEN", "").strip()
                     if fallback_ad:
                         return fallback_ad, True
                 return "", False
             # Explicit api_base pointed at Resource A while AZURE_AI_API_BASE is Resource B.
             if std_orig is not None and target_origin == std_orig:
                 key = (
-                    os.getenv("AZURE_API_KEY", "").strip()
+                    _get_env("AZURE_API_KEY", "").strip()
                     if (api_orig is None or target_origin == api_orig)
                     else ""
                 ) or (
-                    os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+                    _get_env("AZURE_OPENAI_API_KEY", "").strip()
                     if (oai_orig is None or target_origin == oai_orig)
                     else ""
                 )
                 if key:
                     return key, False
-                ad_std = os.getenv("AZURE_AD_TOKEN", "").strip()
+                ad_std = _get_env("AZURE_AD_TOKEN", "").strip()
                 if ad_std:
                     return ad_std, True
             return "", False
@@ -1176,43 +1223,43 @@ def _resolve_azure_env_credentials(
         # AZURE_AI_API_BASE is unset: azure_ai inherits standard Azure resource origin.
         if std_orig is not None and target_origin == std_orig:
             key = (
-                os.getenv("AZURE_AI_API_KEY", "").strip()
+                _get_env("AZURE_AI_API_KEY", "").strip()
                 or (
-                    os.getenv("AZURE_API_KEY", "").strip()
+                    _get_env("AZURE_API_KEY", "").strip()
                     if (api_orig is None or target_origin == api_orig)
                     else ""
                 )
                 or (
-                    os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+                    _get_env("AZURE_OPENAI_API_KEY", "").strip()
                     if (oai_orig is None or target_origin == oai_orig)
                     else ""
                 )
             )
             if key:
                 return key, False
-            ad_tok = os.getenv("AZURE_AI_AD_TOKEN", "").strip() or os.getenv("AZURE_AD_TOKEN", "").strip()
+            ad_tok = _get_env("AZURE_AI_AD_TOKEN", "").strip() or _get_env("AZURE_AD_TOKEN", "").strip()
             if ad_tok:
                 return ad_tok, True
         return "", False
 
     # effective_provider == "azure"
     if api_orig is not None and target_origin == api_orig:
-        key = os.getenv("AZURE_API_KEY", "").strip()
+        key = _get_env("AZURE_API_KEY", "").strip()
         if not key and (oai_orig is None or oai_orig == api_orig):
-            key = os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+            key = _get_env("AZURE_OPENAI_API_KEY", "").strip()
         if key:
             return key, False
-        ad_tok = os.getenv("AZURE_AD_TOKEN", "").strip()
+        ad_tok = _get_env("AZURE_AD_TOKEN", "").strip()
         if ad_tok:
             return ad_tok, True
         return "", False
     if oai_orig is not None and target_origin == oai_orig:
-        key = os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+        key = _get_env("AZURE_OPENAI_API_KEY", "").strip()
         if not key and (api_orig is None or api_orig == oai_orig):
-            key = os.getenv("AZURE_API_KEY", "").strip()
+            key = _get_env("AZURE_API_KEY", "").strip()
         if key:
             return key, False
-        ad_tok = os.getenv("AZURE_AD_TOKEN", "").strip()
+        ad_tok = _get_env("AZURE_AD_TOKEN", "").strip()
         if ad_tok and (api_orig is None or api_orig == oai_orig):
             return ad_tok, True
         return "", False
@@ -1221,7 +1268,7 @@ def _resolve_azure_env_credentials(
 
 def _resolve_provider_env_key(provider: str) -> str:
     for env_key in PROVIDER_ENV_KEYS.get(provider, ()):
-        val = os.getenv(env_key, "").strip()
+        val = _get_env(env_key, "").strip()
         if val:
             return val
     return ""
@@ -1552,11 +1599,11 @@ def resolve_deployment(
                 )
 
         explicit_vertex_project_param = str(_resolve_val(raw_params.get("vertex_project")) or "").strip()
-        env_vertex_project = "" if disable_env_expansion else os.getenv("VERTEXAI_PROJECT", "").strip()
+        env_vertex_project = "" if disable_env_expansion else _get_env("VERTEXAI_PROJECT", "").strip()
         ambient_gcp_project = (
             ""
             if disable_env_expansion
-            else (os.getenv("GOOGLE_CLOUD_PROJECT", "").strip() or os.getenv("GCLOUD_PROJECT", "").strip())
+            else (_get_env("GOOGLE_CLOUD_PROJECT", "").strip() or _get_env("GCLOUD_PROJECT", "").strip())
         )
         vertex_project = explicit_vertex_project_param or env_vertex_project or ambient_gcp_project
         if vertex_project and (vertex_project in {".", ".."} or not _VERTEX_PROJECT_RE.fullmatch(vertex_project)):
@@ -1569,8 +1616,8 @@ def resolve_deployment(
 
         vertex_location = str(
             _resolve_val(raw_params.get("vertex_location"))
-            or ("" if disable_env_expansion else os.getenv("VERTEXAI_LOCATION", ""))
-            or ("" if disable_env_expansion else os.getenv("GOOGLE_CLOUD_LOCATION", ""))
+            or ("" if disable_env_expansion else _get_env("VERTEXAI_LOCATION", ""))
+            or ("" if disable_env_expansion else _get_env("GOOGLE_CLOUD_LOCATION", ""))
             or "us-central1"
         ).strip()
         if not vertex_location or not _VERTEX_LOCATION_RE.fullmatch(vertex_location) or vertex_location.startswith("-") or vertex_location.endswith("-"):
@@ -1761,13 +1808,13 @@ def resolve_deployment(
             env_vertex_express_key = (
                 ""
                 if (disable_env_expansion or explicit_empty_key or raw_api_key_unresolved is not None or not is_official_vertex_base)
-                else os.getenv("VERTEXAI_API_KEY", "").strip()
+                else _get_env("VERTEXAI_API_KEY", "").strip()
             )
             has_explicit_adc_hint = bool(
                 explicit_vertex_project_param
                 or env_vertex_project
                 or resolved_vertex_credentials
-                or (not disable_env_expansion and os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip())
+                or (not disable_env_expansion and _get_env("GOOGLE_APPLICATION_CREDENTIALS", "").strip())
             )
 
             try:
@@ -2241,8 +2288,8 @@ def resolve_deployment(
     env_azure_api_version = ""
     if not disable_env_expansion and effective_provider in NATIVE_AZURE_WIRE_PROVIDERS:
         if effective_provider == "azure_ai":
-            _az_ai_base = os.getenv("AZURE_AI_API_BASE", "").strip()
-            _az_std_base = os.getenv("AZURE_API_BASE", "").strip() or os.getenv("AZURE_OPENAI_ENDPOINT", "").strip()
+            _az_ai_base = _get_env("AZURE_AI_API_BASE", "").strip()
+            _az_std_base = _get_env("AZURE_API_BASE", "").strip() or _get_env("AZURE_OPENAI_ENDPOINT", "").strip()
             _az_ai_orig = url_origin(_az_ai_base) if _az_ai_base else None
             _az_std_orig = url_origin(_az_std_base) if _az_std_base else None
             _distinct_az = (
@@ -2250,11 +2297,11 @@ def resolve_deployment(
                 and _az_std_orig is not None
                 and _az_ai_orig != _az_std_orig
             )
-            env_azure_api_version = os.getenv("AZURE_AI_API_VERSION", "").strip()
+            env_azure_api_version = _get_env("AZURE_AI_API_VERSION", "").strip()
             if not env_azure_api_version and not _distinct_az:
-                env_azure_api_version = os.getenv("AZURE_API_VERSION", "").strip()
+                env_azure_api_version = _get_env("AZURE_API_VERSION", "").strip()
         else:
-            env_azure_api_version = os.getenv("AZURE_API_VERSION", "").strip()
+            env_azure_api_version = _get_env("AZURE_API_VERSION", "").strip()
     try:
         if protocol == "anthropic":
             endpoint_url = resolve_anthropic_endpoint_url(resolved_base)

@@ -19,6 +19,8 @@
 | `price_change_percent` | `direction`: `up` / `down` | `change_pct` | 实时涨跌幅达到指定百分比 |
 | `volume_spike` | - | `multiplier` | 最新成交量超过近 20 日均量的指定倍数 |
 
+`volume_spike` 的均量取最新一根日线之前的 20 根日线（不含最新一根）；历史日线只有 1-19 根时使用可用样本，只有最新一根时视为无可用均量（Alert 规则记为 `degraded`，`EventMonitor` 不触发）。后台 worker（含 legacy `AGENT_EVENT_ALERT_RULES_JSON` 规则）、规则试运行与直接调用 `EventMonitor.check_all` 共用同一计算口径。
+
 `sentiment_shift`、`risk_flag`、`custom` 等类型只作为未来扩展占位；当前运行时不接受这些类型作为可执行规则。
 
 ## Legacy 配置兼容

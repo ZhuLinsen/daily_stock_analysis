@@ -11,12 +11,13 @@ configuration path, so ``market="hk"`` is rejected at the pipeline level
 rather than silently screening the US pool.
 """
 
+import contextvars
 import logging
-import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 
 from src.core.trading_calendar import MARKET_TIMEZONE
+from src.services.screening.config import get_screening_env_value
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,7 @@ def fetch_us_universe(source: str = "auto") -> list[str]:
     if src == "sp500":
         return _fetch_sp500_tickers()
     elif src == "env":
-        raw = os.getenv("SCREENING_US_TICKERS", "").strip()
+        raw = get_screening_env_value("SCREENING_US_TICKERS").strip()
         if not raw:
             raise ValueError("SCREENING_US_TICKERS not set")
         return [t.strip() for t in raw.split(",") if t.strip()]
@@ -159,7 +160,10 @@ def fetch_us_snapshot(
             return None
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_process_ticker, t): t for t in tickers}
+        futures = {
+            pool.submit(contextvars.copy_context().run, _process_ticker, t): t
+            for t in tickers
+        }
         for future in as_completed(futures):
             result = future.result()
             if result:
