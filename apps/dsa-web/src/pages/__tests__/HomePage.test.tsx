@@ -3249,6 +3249,96 @@ describe('HomePage', () => {
     }
   });
 
+  it('uses the current UI language for later market review polls after switching languages', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-i18n-switch',
+      });
+      vi.mocked(analysisApi.getStatus)
+        .mockResolvedValueOnce({
+          taskId: 'task-i18n-switch',
+          status: 'processing',
+          progress: 70,
+          message: '正在生成复盘文字，请等待模型返回',
+          region: 'cn',
+        })
+        .mockResolvedValueOnce({
+          taskId: 'task-i18n-switch',
+          status: 'processing',
+          progress: 72,
+          message: '正在生成复盘文字，请等待模型返回',
+          region: 'cn',
+        });
+
+      render(
+        <UiLanguageProvider>
+          <MemoryRouter>
+            <UiLanguageToggle />
+            <HomePage />
+          </MemoryRouter>
+        </UiLanguageProvider>,
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+      expect(await screen.findByText(/任务状态：processing（70%）/)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /切换界面语言|Switch UI language/ }));
+      expect(await screen.findByText(/Task status: processing \(72%\)/, {}, { timeout: 4000 })).toBeInTheDocument();
+      expect(screen.queryByText(/任务状态：processing（72%）/)).not.toBeInTheDocument();
+    } finally {
+      window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    }
+  });
+
+  it('continues tracking the original market review when a duplicate submission is rejected', async () => {
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(analysisApi.triggerMarketReview)
+      .mockResolvedValueOnce({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-original',
+      })
+      .mockRejectedValueOnce(new Error('大盘复盘正在执行中，请稍后再试'));
+    vi.mocked(analysisApi.getStatus)
+      .mockResolvedValueOnce({
+        taskId: 'task-original',
+        status: 'processing',
+        progress: 70,
+        message: '正在生成复盘文字，请等待模型返回',
+        region: 'cn',
+      })
+      .mockResolvedValueOnce({
+        taskId: 'task-original',
+        status: 'completed',
+        progress: 100,
+        marketReviewReport: '原任务最终报告',
+        region: 'cn',
+      });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+    expect(await screen.findByText('大盘复盘进行中')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+    await waitFor(() => expect(analysisApi.triggerMarketReview).toHaveBeenCalledTimes(2));
+
+    expect(await screen.findByText('大盘复盘已完成')).toBeInTheDocument();
+    expect(await screen.findByText('原任务最终报告')).toBeInTheDocument();
+  });
+
   it('submits a one-time multi-market override without saving system config', async () => {
     vi.mocked(historyApi.getList).mockResolvedValue({
       total: 0,

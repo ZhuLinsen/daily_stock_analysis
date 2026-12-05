@@ -260,9 +260,11 @@ const HomePage: React.FC = () => {
   const location = useLocation();
   const { language: uiLanguage, t } = useUiLanguage();
   const uiLanguageRef = useRef(uiLanguage);
-  useEffect(() => {
-    uiLanguageRef.current = uiLanguage;
-  }, [uiLanguage]);
+  const translateRef = useRef(t);
+  // Keep asynchronous market-review callbacks aligned with the latest render.
+  // Updating during render avoids a language-switch race before an effect runs.
+  uiLanguageRef.current = uiLanguage;
+  translateRef.current = t;
   const {
     index: stockIndexItems,
     fallback: isStockIndexFallback,
@@ -961,8 +963,8 @@ const HomePage: React.FC = () => {
           setMarketReviewPayload(null);
           setMarketReviewNotice({
             variant: 'danger',
-            title: t('home.marketReviewTimeout'),
-            message: t('home.marketReviewTimeoutMessage'),
+            title: translateRef.current('home.marketReviewTimeout'),
+            message: translateRef.current('home.marketReviewTimeoutMessage'),
           });
           scrollMarketReviewFeedbackIntoView();
           return false;
@@ -970,12 +972,12 @@ const HomePage: React.FC = () => {
 
         attempts += 1;
         const pollSeq = ++marketReviewPollSeqRef.current;
-
         try {
           const status = await analysisApi.getStatus(taskId);
           if (!isActivePollSession()) {
             return false;
           }
+          const translate = translateRef.current;
 
           if (status.status === 'pending' || status.status === 'processing') {
             const responseProgress = typeof status.progress === 'number' && Number.isFinite(status.progress)
@@ -1000,37 +1002,37 @@ const HomePage: React.FC = () => {
             setMarketReviewPayload(null);
             const progress = responseProgress !== null
               ? `${responseProgress}%`
-              : t('home.progressActive');
+              : translate('home.progressActive');
             const stageMessage = localizeMarketReviewStageMessage(
               status.message,
               uiLanguageRef.current,
             );
             let noticeMessage: string;
             if (status.region && stageMessage) {
-              noticeMessage = t('home.taskStatusWithRegionAndMessage', {
+              noticeMessage = translate('home.taskStatusWithRegionAndMessage', {
                 status: status.status,
                 progress,
                 message: stageMessage,
                 region: status.region,
               });
             } else if (status.region) {
-              noticeMessage = t('home.taskStatusWithRegion', {
+              noticeMessage = translate('home.taskStatusWithRegion', {
                 status: status.status,
                 progress,
                 region: status.region,
               });
             } else if (stageMessage) {
-              noticeMessage = t('home.taskStatusWithMessage', {
+              noticeMessage = translate('home.taskStatusWithMessage', {
                 status: status.status,
                 progress,
                 message: stageMessage,
               });
             } else {
-              noticeMessage = t('home.taskStatus', { status: status.status, progress });
+              noticeMessage = translate('home.taskStatus', { status: status.status, progress });
             }
             setMarketReviewNotice({
               variant: 'warning',
-              title: t('home.marketReviewInProgress'),
+              title: translate('home.marketReviewInProgress'),
               message: noticeMessage,
             });
             return true;
@@ -1045,8 +1047,8 @@ const HomePage: React.FC = () => {
             setMarketReviewPayload(status.marketReviewPayload ?? null);
             setMarketReviewNotice({
               variant: 'success',
-              title: t('home.marketReviewCompleted'),
-              message: marketReviewText ? t('home.marketReviewCompletedWithReport') : t('home.marketReviewCompletedWithoutReport'),
+              title: translate('home.marketReviewCompleted'),
+              message: marketReviewText ? translate('home.marketReviewCompletedWithReport') : translate('home.marketReviewCompletedWithoutReport'),
             });
             setMarketReviewError(null);
             await refreshMarketReviewHistory(true);
@@ -1064,7 +1066,7 @@ const HomePage: React.FC = () => {
                   status: 500,
                   data: {
                     error: 'market_review_failed',
-                    message: status.error || t('home.marketReviewFailed'),
+                    message: status.error || translate('home.marketReviewFailed'),
                   },
                 },
               }),
@@ -1079,8 +1081,8 @@ const HomePage: React.FC = () => {
           setMarketReviewPayload(null);
           setMarketReviewNotice({
             variant: 'danger',
-            title: t('home.marketReviewUnknownStatus'),
-            message: t('home.unknownTaskStatus', { status: status.status }),
+            title: translate('home.marketReviewUnknownStatus'),
+            message: translate('home.unknownTaskStatus', { status: status.status }),
           });
           scrollMarketReviewFeedbackIntoView();
           return false;
@@ -1118,27 +1120,27 @@ const HomePage: React.FC = () => {
         }, intervalMs);
       }
     },
-    [refreshMarketReviewHistory, scrollMarketReviewFeedbackIntoView, stopMarketReviewPolling, t],
+    [refreshMarketReviewHistory, scrollMarketReviewFeedbackIntoView, stopMarketReviewPolling],
   );
 
   const handleTriggerMarketReview = useCallback(async () => {
-    stopMarketReviewPolling();
     setSamplePreviewOpen(false);
     setIsSubmittingMarketReview(true);
-    setMarketReviewNotice(null);
     setMarketReviewError(null);
-    setMarketReviewReport(null);
-    setMarketReviewPayload(null);
     scrollMarketReviewFeedbackIntoView();
     try {
       const result = await analysisApi.triggerMarketReview({
         sendNotification: notify,
         regions: marketReviewRegionOverride,
       });
+      stopMarketReviewPolling();
+      setMarketReviewNotice(null);
+      setMarketReviewReport(null);
+      setMarketReviewPayload(null);
       setMarketReviewNotice({
         variant: 'success',
-        title: t('home.marketReviewSubmitted'),
-        message: t('home.marketReviewSubmittedWithRegion', {
+        title: translateRef.current('home.marketReviewSubmitted'),
+        message: translateRef.current('home.marketReviewSubmittedWithRegion', {
           message: localizeMarketReviewStageMessage(result.message, uiLanguageRef.current),
           region: result.region,
         }),
@@ -1150,7 +1152,6 @@ const HomePage: React.FC = () => {
       }
     } catch (err: unknown) {
       setMarketReviewError(getParsedApiError(err));
-      setMarketReviewNotice(null);
       scrollMarketReviewFeedbackIntoView();
     } finally {
       setIsSubmittingMarketReview(false);
@@ -1161,7 +1162,6 @@ const HomePage: React.FC = () => {
     pollMarketReviewStatus,
     scrollMarketReviewFeedbackIntoView,
     stopMarketReviewPolling,
-    t,
   ]);
 
   const todayDateKey = getTodayInShanghai();
