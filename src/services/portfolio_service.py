@@ -456,11 +456,38 @@ class PortfolioService:
                 split_ratio=split_ratio,
                 note=(note or "").strip() or None,
             )
+            if action_type_norm == "split_adjustment" and split_ratio is not None and float(split_ratio) < 1.0 - EPS:
+                self.validate_position_timeline_in_session(
+                    session=session,
+                    account_id=account_id,
+                    symbol=symbol_norm,
+                    market=market_norm,
+                    currency=currency_norm,
+                    strict=False,
+                )
             return {"id": int(row.id)}
 
     def delete_trade_event(self, trade_id: int) -> bool:
         with self.repo.portfolio_write_session() as session:
-            return self.repo.delete_trade_in_session(session=session, trade_id=trade_id)
+            row = self.repo.get_trade_in_session(session=session, trade_id=trade_id)
+            if row is None:
+                return False
+            account_id = int(row.account_id)
+            symbol = row.symbol
+            market = row.market
+            currency = row.currency
+            side = (row.side or "").strip().lower()
+            deleted = self.repo.delete_trade_in_session(session=session, trade_id=trade_id)
+            if deleted and side == "buy":
+                self.validate_position_timeline_in_session(
+                    session=session,
+                    account_id=account_id,
+                    symbol=symbol,
+                    market=market,
+                    currency=currency,
+                    strict=False,
+                )
+            return deleted
 
     def delete_cash_ledger_event(self, entry_id: int) -> bool:
         with self.repo.portfolio_write_session() as session:
@@ -468,7 +495,26 @@ class PortfolioService:
 
     def delete_corporate_action_event(self, action_id: int) -> bool:
         with self.repo.portfolio_write_session() as session:
-            return self.repo.delete_corporate_action_in_session(session=session, action_id=action_id)
+            row = self.repo.get_corporate_action_in_session(session=session, action_id=action_id)
+            if row is None:
+                return False
+            account_id = int(row.account_id)
+            symbol = row.symbol
+            market = row.market
+            currency = row.currency
+            action_type = (row.action_type or "").strip().lower()
+            split_ratio = float(row.split_ratio or 0.0)
+            deleted = self.repo.delete_corporate_action_in_session(session=session, action_id=action_id)
+            if deleted and action_type == "split_adjustment" and split_ratio > 1.0 + EPS:
+                self.validate_position_timeline_in_session(
+                    session=session,
+                    account_id=account_id,
+                    symbol=symbol,
+                    market=market,
+                    currency=currency,
+                    strict=False,
+                )
+            return deleted
 
     def list_trade_events(
         self,
@@ -824,11 +870,12 @@ class PortfolioService:
 
     def validate_position_timeline_in_session(
         self, *, session: Any, account_id: int, symbol: str, market: str, currency: str,
+        strict: bool = True,
     ) -> None:
         """Check the staged position and all later sales under both FIFO and avg replay."""
         self._replay_position_quantities(
             account_id=account_id,
-            key=self._position_key(symbol, market, currency, strict=True),
+            key=self._position_key(symbol, market, currency, strict=strict),
             as_of_date=date.max,
             session=session,
         )

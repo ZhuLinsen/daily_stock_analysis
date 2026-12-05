@@ -1725,6 +1725,106 @@ class PortfolioServiceTestCase(unittest.TestCase):
                     with repo.portfolio_write_session():
                         pass
 
+    def test_delete_buy_trade_before_sell_rejects_and_rolls_back(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        sell = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 5),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 5), 110.0)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="fifo")
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_trade_event(buy["id"])
+
+        trades = self.service.list_trade_events(account_id=aid, page=1, page_size=20)
+        self.assertEqual(trades["total"], 2)
+        snap = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="fifo")
+        self.assertEqual(snap["accounts"][0]["realized_pnl"], 100.0)
+
+        # Deleting the sell first releases the buy safely.
+        self.assertTrue(self.service.delete_trade_event(sell["id"]))
+        self.assertTrue(self.service.delete_trade_event(buy["id"]))
+
+    def test_split_adjustment_timeline_guards_reverse_insert_and_forward_delete(self) -> None:
+        account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="USD")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="AAPL",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=200,
+            market="us",
+            currency="USD",
+        )
+        fwd_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="AAPL",
+            effective_date=date(2026, 1, 5),
+            action_type="split_adjustment",
+            market="us",
+            currency="USD",
+            split_ratio=2.0,
+        )
+        dividend = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="AAPL",
+            effective_date=date(2026, 1, 6),
+            action_type="cash_dividend",
+            market="us",
+            currency="USD",
+            cash_dividend_per_share=0.5,
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="AAPL",
+            trade_date=date(2026, 1, 10),
+            side="sell",
+            quantity=15,
+            price=110,
+            market="us",
+            currency="USD",
+        )
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_corporate_action_event(fwd_split["id"])
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_corporate_action(
+                account_id=aid,
+                symbol="AAPL",
+                effective_date=date(2026, 1, 7),
+                action_type="split_adjustment",
+                market="us",
+                currency="USD",
+                split_ratio=0.5,
+            )
+
+        # Cash dividends do not affect shares and can be deleted cleanly.
+        self.assertTrue(self.service.delete_corporate_action_event(dividend["id"]))
+        actions = self.service.list_corporate_action_events(account_id=aid, page=1, page_size=20)
+        self.assertEqual([item["id"] for item in actions["items"]], [fwd_split["id"]])
+        snap = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 10), cost_method="fifo")
+        self.assertEqual(snap["accounts"][0]["positions"][0]["quantity"], 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

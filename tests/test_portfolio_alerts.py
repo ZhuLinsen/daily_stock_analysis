@@ -316,6 +316,52 @@ class PortfolioAlertsTestCase(unittest.TestCase):
         self.assertEqual(aggregated["evaluated_count"], 0)
         self.assertEqual(aggregated["failed_count"], 0)
 
+    def test_missing_price_does_not_trigger_stop_loss_alert_via_risk_service(self) -> None:
+        from src.services.portfolio_risk_service import PortfolioRiskService
+
+        snapshot = {
+            "as_of": "2026-05-20",
+            "currency": "CNY",
+            "total_market_value": 0.0,
+            "accounts": [
+                {
+                    "account_id": 1,
+                    "positions": [
+                        {
+                            "symbol": "600519",
+                            "avg_cost": 1500.0,
+                            "last_price": 0.0,
+                            "price_available": False,
+                            "price_stale": True,
+                            "price_source": "missing",
+                        }
+                    ],
+                }
+            ],
+        }
+        thresholds = {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        stop_loss = PortfolioRiskService._build_stop_loss(snapshot, thresholds)
+        report = {
+            "as_of": "2026-05-20",
+            "account_id": 1,
+            "currency": "CNY",
+            "thresholds": thresholds,
+            "stop_loss": stop_loss,
+            "drawdown": {"fx_stale": False},
+        }
+        stop_alert = evaluate_portfolio_risk_alert(
+            _risk_rule("portfolio_stop_loss", parameters={"mode": "breach"}),
+            risk_service=FakeRiskService(report),
+        )
+        stale_alert = evaluate_portfolio_risk_alert(
+            _risk_rule("portfolio_price_stale"),
+            portfolio_service=FakePortfolioService(snapshot=snapshot),
+        )
+
+        self.assertFalse(stop_alert["triggered"])
+        self.assertEqual(stop_alert["observed_value"], 0.0)
+        self.assertTrue(stale_alert["triggered"])
+
 
 if __name__ == "__main__":
     unittest.main()
