@@ -463,6 +463,76 @@ class BacktestEngineTestCase(unittest.TestCase):
             "flat",
         )
 
+    def test_evaluate_single_rejects_non_finite_start_price(self):
+        cfg = EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0)
+        bars = [Bar(date(2024, 1, 2), high=105, low=99, close=103)]
+        for bad_start in (math.nan, math.inf, -math.inf):
+            with self.subTest(start_price=bad_start):
+                res = BacktestEngine.evaluate_single(
+                    operation_advice="买入",
+                    analysis_date=date(2024, 1, 1),
+                    start_price=bad_start,
+                    forward_bars=bars,
+                    stop_loss=95,
+                    take_profit=110,
+                    config=cfg,
+                )
+                self.assertEqual(res["eval_status"], "error")
+
+    def test_evaluate_single_rejects_non_finite_or_missing_end_close(self):
+        cfg = EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0)
+        for bad_close in (None, math.nan, math.inf, -math.inf):
+            with self.subTest(end_close=bad_close):
+                res = BacktestEngine.evaluate_single(
+                    operation_advice="买入",
+                    analysis_date=date(2024, 1, 1),
+                    start_price=100.0,
+                    forward_bars=[Bar(date(2024, 1, 2), high=105, low=95, close=bad_close)],
+                    stop_loss=90.0,
+                    take_profit=110.0,
+                    config=cfg,
+                )
+                self.assertEqual(res["eval_status"], "error")
+                self.assertIsNone(res["end_close"])
+                self.assertEqual(res["start_price"], 100.0)
+
+    def test_evaluate_single_ignores_non_finite_bounds_and_targets(self):
+        cfg = EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0)
+        bar_with_bad_bounds = Bar(date(2024, 1, 2), high=math.inf, low=-math.inf, close=103.0)
+
+        res_valid_targets = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[bar_with_bad_bounds],
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_valid_targets["eval_status"], "completed")
+        self.assertEqual(res_valid_targets["stock_return_pct"], 3.0)
+        self.assertIsNone(res_valid_targets["max_high"])
+        self.assertIsNone(res_valid_targets["min_low"])
+        self.assertFalse(res_valid_targets["hit_stop_loss"])
+        self.assertFalse(res_valid_targets["hit_take_profit"])
+        self.assertEqual(res_valid_targets["first_hit"], "neither")
+
+        for bad_target in (math.nan, math.inf):
+            with self.subTest(stop_loss=bad_target):
+                res_bad_target = BacktestEngine.evaluate_single(
+                    operation_advice="买入",
+                    analysis_date=date(2024, 1, 1),
+                    start_price=100.0,
+                    forward_bars=[Bar(date(2024, 1, 2), high=104.0, low=99.0, close=103.0)],
+                    stop_loss=bad_target,
+                    take_profit=110.0,
+                    config=cfg,
+                )
+                self.assertEqual(res_bad_target["eval_status"], "completed")
+                self.assertEqual(res_bad_target["simulated_exit_reason"], "invalid_targets")
+                self.assertIsNone(res_bad_target["stop_loss"])
+                self.assertIsNone(res_bad_target["simulated_return_pct"])
+
 
 if __name__ == "__main__":
     unittest.main()

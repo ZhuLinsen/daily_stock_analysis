@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Unit tests for BacktestEngine.compute_summary()."""
 
+import math
 import unittest
 from dataclasses import dataclass
 
@@ -46,6 +47,65 @@ class BacktestSummaryTestCase(unittest.TestCase):
 
         # ambiguous_rate denominator should be 2 (any target applicable)
         self.assertEqual(summary["ambiguous_rate"], 0.0)
+
+    def test_average_ignores_non_finite_values_in_summary(self) -> None:
+        mixed_rows = [
+            FakeRow(
+                stock_return_pct=10.0,
+                simulated_return_pct=8.0,
+                hit_stop_loss=False,
+                hit_take_profit=True,
+                first_hit="take_profit",
+                first_hit_trading_days=2,
+            ),
+            FakeRow(
+                stock_return_pct=math.nan,
+                simulated_return_pct=math.inf,
+                hit_stop_loss=False,
+                hit_take_profit=True,
+                first_hit="take_profit",
+                first_hit_trading_days=-math.inf,
+            ),
+            FakeRow(
+                stock_return_pct=-math.inf,
+                simulated_return_pct=-4.0,
+                hit_stop_loss=True,
+                hit_take_profit=False,
+                first_hit="stop_loss",
+                first_hit_trading_days=4,
+            ),
+        ]
+        summary = BacktestEngine.compute_summary(
+            results=mixed_rows,
+            scope="stock",
+            code="600519",
+            eval_window_days=5,
+            engine_version="v1",
+        )
+        self.assertEqual(summary["avg_stock_return_pct"], 10.0)
+        self.assertEqual(summary["avg_simulated_return_pct"], 2.0)
+        self.assertEqual(summary["avg_days_to_first_hit"], 3.0)
+
+        only_non_finite_rows = [
+            FakeRow(
+                stock_return_pct=math.nan,
+                simulated_return_pct=math.inf,
+                hit_stop_loss=False,
+                hit_take_profit=True,
+                first_hit="take_profit",
+                first_hit_trading_days=math.nan,
+            )
+        ]
+        only_bad = BacktestEngine.compute_summary(
+            results=only_non_finite_rows,
+            scope="stock",
+            code="600519",
+            eval_window_days=5,
+            engine_version="v1",
+        )
+        self.assertIsNone(only_bad["avg_stock_return_pct"])
+        self.assertIsNone(only_bad["avg_simulated_return_pct"])
+        self.assertIsNone(only_bad["avg_days_to_first_hit"])
 
 
 if __name__ == "__main__":
