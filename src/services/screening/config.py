@@ -3,8 +3,11 @@
 # Licensed under Apache-2.0 and modified for daily_stock_analysis.
 """Configuration."""
 
+import contextlib
+import contextvars
 import os
-from collections.abc import Mapping
+import threading
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -30,14 +33,41 @@ DEFAULT_POST_ANALYZERS = ["scorecard"]
 DEFAULT_LLM_MODEL = "gemini/gemini-4-hydrogen"
 DEFAULT_SNAPSHOT_SOURCE_PRIORITY = ["sina", "efinance", "akshare_em", "em_datacenter"]
 TUSHARE_FIRST_SOURCE_PRIORITY = ["tushare", "sina", "efinance", "akshare_em", "em_datacenter"]
-_ENV_FILE_CACHE: dict[Path, tuple[tuple[int, int], dict[str, str]]] = {}
-_APPLIED_ENV_FILE_VALUES: dict[str, str] = {}
+_ENV_FILE_LOCK = threading.RLock()
+_ENV_FILE_CACHE: dict[Path, tuple[str, dict[str, str]]] = {}
+_ACTIVE_SCREENING_ENV: contextvars.ContextVar[Mapping[str, str] | None] = contextvars.ContextVar(
+    "screening_runtime_env",
+    default=None,
+)
 
 
-def _load_env_file_values() -> dict[str, str]:
+def _snapshot_process_env() -> dict[str, str]:
+    """Copy ``os.environ`` safely even when another thread removes keys concurrently."""
+    for _ in range(3):
+        try:
+            keys = list(os.environ)
+        except RuntimeError:
+            continue
+        snapshot: dict[str, str] = {}
+        for key in keys:
+            value = os.environ.get(key)
+            if value is not None:
+                snapshot[key] = value
+        return snapshot
+
+    snapshot = {}
+    for key in tuple(os.environ.keys()):
+        value = os.environ.get(key)
+        if value is not None:
+            snapshot[key] = value
+    return snapshot
+
+
+def _load_env_file_values(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Collect .env values from the configured paths in priority order."""
+    source_env = _snapshot_process_env() if env is None else env
     candidates = [
-        *_env_file_candidates_from_env(),
+        *_env_file_candidates_from_env(source_env),
         Path.cwd() / ".env",
         _PROJECT_ROOT / ".env",
     ]
@@ -55,14 +85,19 @@ def _load_env_file_values() -> dict[str, str]:
 
 def _read_env_file_values(path: Path) -> dict[str, str]:
     resolved = path.resolve()
-    stat = path.stat()
-    signature = (stat.st_mtime_ns, stat.st_size)
-    cached = _ENV_FILE_CACHE.get(resolved)
-    if cached is not None and cached[0] == signature:
-        return dict(cached[1])
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError:
+        with _ENV_FILE_LOCK:
+            _ENV_FILE_CACHE.pop(resolved, None)
+        return {}
+    with _ENV_FILE_LOCK:
+        cached = _ENV_FILE_CACHE.get(resolved)
+        if cached is not None and cached[0] == raw_text:
+            return dict(cached[1])
 
     values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in raw_text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -71,27 +106,16 @@ def _read_env_file_values(path: Path) -> dict[str, str]:
         if cleaned == "":
             continue
         values.setdefault(key.strip(), cleaned)
-    _ENV_FILE_CACHE[resolved] = (signature, dict(values))
+    with _ENV_FILE_LOCK:
+        _ENV_FILE_CACHE[resolved] = (raw_text, dict(values))
     return values
 
 
-def _apply_env_file_values(file_values: dict[str, str]) -> None:
-    for key, old_value in list(_APPLIED_ENV_FILE_VALUES.items()):
-        if os.environ.get(key) == old_value and file_values.get(key) != old_value:
-            os.environ.pop(key, None)
-        if os.environ.get(key) != old_value:
-            _APPLIED_ENV_FILE_VALUES.pop(key, None)
-
-    for key, value in file_values.items():
-        if key not in os.environ:
-            os.environ[key] = value
-            _APPLIED_ENV_FILE_VALUES[key] = value
-
-
-def _env_file_candidates_from_env() -> list[Path]:
+def _env_file_candidates_from_env(env: Mapping[str, str] | None = None) -> list[Path]:
+    source_env = _snapshot_process_env() if env is None else env
     raw_values = [
-        os.getenv("SCREENING_ENV_FILE", ""),
-        os.getenv("SCREENING_ENV_FILES", ""),
+        str(source_env.get("SCREENING_ENV_FILE", "") or ""),
+        str(source_env.get("SCREENING_ENV_FILES", "") or ""),
     ]
     paths: list[Path] = []
     for raw in raw_values:
@@ -100,6 +124,71 @@ def _env_file_candidates_from_env() -> list[Path]:
             if value:
                 paths.append(Path(value))
     return paths
+
+
+def resolve_screening_env(
+    overrides: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Resolve effective screening env mapping without mutating ``os.environ``.
+
+    Precedence (lowest to highest):
+    1. Screening dotenv files (``SCREENING_ENV_FILE``, ``SCREENING_ENV_FILES``,
+       ``./.env``, ``<repo>/.env``).
+    2. Current process environment (``os.environ``).
+    3. Explicit request ``overrides``.
+    """
+    process_env = _snapshot_process_env()
+    env_for_paths: Mapping[str, str] = (
+        {**process_env, **overrides} if overrides else process_env
+    )
+    file_values = _load_env_file_values(env_for_paths)
+    env = {**file_values, **process_env}
+    if overrides:
+        env.update(overrides)
+    return env
+
+
+def get_active_screening_env() -> Mapping[str, str] | None:
+    """Return the currently active request/run-scoped screening env mapping, if any."""
+    return _ACTIVE_SCREENING_ENV.get()
+
+
+def get_screening_env(env: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    """Return explicit ``env``, else active scoped screening env, else ``os.environ``."""
+    if env is not None:
+        return env
+    active = _ACTIVE_SCREENING_ENV.get()
+    if active is not None:
+        return active
+    return os.environ
+
+
+def get_screening_env_value(
+    name: str,
+    default: str = "",
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Read one env var from the active screening env mapping without mutating ``os.environ``."""
+    value = get_screening_env(env).get(name)
+    return default if value is None else str(value)
+
+
+@contextlib.contextmanager
+def screening_runtime_env(env: Mapping[str, str] | None) -> Iterator[None]:
+    """Activate a request/run-scoped env mapping for screening helpers and LLM resolution."""
+    if env is None:
+        yield
+        return
+    from src.llm.native_resolve import scoped_env_mapping
+
+    snapshot = dict(env)
+    token = _ACTIVE_SCREENING_ENV.set(snapshot)
+    try:
+        with scoped_env_mapping(snapshot):
+            yield
+    finally:
+        _ACTIVE_SCREENING_ENV.reset(token)
 
 
 def _parse_bool_env(env: Mapping[str, str], name: str, default: bool) -> bool:
@@ -260,6 +349,9 @@ class Config:
     # Optional guardrail for last-good snapshot fallback freshness.
     snapshot_fallback_max_age_hours: float | None = None
 
+    # Resolved run-scoped env mapping (excluded from repr/equality to avoid leaking secrets).
+    runtime_env: dict[str, str] | None = field(default=None, repr=False, compare=False)
+
     def has_llm_config(self) -> bool:
         """Return whether any supported LLM configuration is present (including direct-env native providers)."""
         if any([
@@ -273,72 +365,74 @@ class Config:
         from src.llm.native_resolve import check_deployment_auth_readiness, resolve_deployment
         from src.llm.native_types import Unsupported as _ScreeningUnsupported
 
-        for idx, candidate in enumerate([self.llm_model, *(self.llm_fallback_models or [])]):
-            cand = str(candidate or "").strip()
-            if not cand:
-                continue
-            if idx == 0:
-                cand_base = str(self.llm_base_url or "").strip()
-                cand_key = str(self.llm_api_key or "").strip()
-            else:
-                cand_base = _resolve_llm_base_url(cand, allow_generic_override=False)
-                cand_key = _resolve_llm_api_key(
+        effective_env = (
+            self.runtime_env
+            if self.runtime_env is not None
+            else get_screening_env()
+        )
+        with screening_runtime_env(self.runtime_env):
+            for idx, candidate in enumerate([self.llm_model, *(self.llm_fallback_models or [])]):
+                cand = str(candidate or "").strip()
+                if not cand:
+                    continue
+                if idx == 0:
+                    cand_base = str(self.llm_base_url or "").strip()
+                    cand_key = str(self.llm_api_key or "").strip()
+                else:
+                    cand_base = _resolve_llm_base_url(
+                        cand,
+                        allow_generic_override=False,
+                        env=effective_env,
+                    )
+                    cand_key = _resolve_llm_api_key(
+                        cand,
+                        allow_generic_override=False,
+                        base_url=cand_base,
+                        env=effective_env,
+                    )
+                res = resolve_deployment(
                     cand,
-                    allow_generic_override=False,
-                    base_url=cand_base,
+                    alias=cand,
+                    api_key=(cand_key or None),
+                    api_base=(cand_base or None),
                 )
-            res = resolve_deployment(
-                cand,
-                alias=cand,
-                api_key=(cand_key or None),
-                api_base=(cand_base or None),
-            )
-            if not isinstance(res, _ScreeningUnsupported) and check_deployment_auth_readiness(res) is None:
-                return True
+                if not isinstance(res, _ScreeningUnsupported) and check_deployment_auth_readiness(res) is None:
+                    return True
         return False
 
     @classmethod
     def from_env(cls, *, overrides: Mapping[str, str] | None = None) -> "Config":
-        file_values = _load_env_file_values()
-        if overrides is None:
-            # Standalone jobs still expose dotenv defaults to their data providers.
-            _apply_env_file_values(file_values)
-            env = dict(os.environ)
-        else:
-            # The API never installs request settings in the process environment.
-            process_values = {
-                key: value for key, value in os.environ.copy().items()
-                if _APPLIED_ENV_FILE_VALUES.get(key) != value or file_values.get(key) == value
-            }
-            env = {**file_values, **process_values, **overrides}
+        env = resolve_screening_env(overrides=overrides)
         boolean = partial(_parse_bool_env, env)
         csv = partial(_parse_csv_env, env)
         path = partial(_parse_optional_path_env, env)
         integer = partial(_parse_int_env, env)
         floating = partial(_parse_float_env, env)
         optional_float = partial(_parse_optional_float_env, env)
-        channels = _parse_llm_channels_env(env)
-        llm_model = _resolve_llm_model(channels, env=env)
-        data_dir = Path(env.get("SCREENING_DATA_DIR", str(_PROJECT_ROOT / "data")))
-        fallback_snapshot_path = _resolve_fallback_snapshot_path(env, data_dir)
-        daily_history_cache_dir = (
-            path("SCREENING_DAILY_HISTORY_CACHE_DIR")
-            or path("DAILY_HISTORY_CACHE_DIR")
-            or data_dir / "daily_history"
-        )
-        industry_provider_cache_dir = (
-            path("SCREENING_INDUSTRY_PROVIDER_CACHE_DIR")
-            or path("INDUSTRY_PROVIDER_CACHE_DIR")
-            or data_dir / "industry_provider_cache"
-        )
-        llm_base_url = _resolve_llm_base_url(llm_model, allow_generic_override=True, env=env)
-        return cls(
-            llm_api_key=_resolve_llm_api_key(
+        with screening_runtime_env(env):
+            channels = _parse_llm_channels_env(env)
+            llm_model = _resolve_llm_model(channels, env=env)
+            data_dir = Path(env.get("SCREENING_DATA_DIR", str(_PROJECT_ROOT / "data")))
+            fallback_snapshot_path = _resolve_fallback_snapshot_path(env, data_dir)
+            daily_history_cache_dir = (
+                path("SCREENING_DAILY_HISTORY_CACHE_DIR")
+                or path("DAILY_HISTORY_CACHE_DIR")
+                or data_dir / "daily_history"
+            )
+            industry_provider_cache_dir = (
+                path("SCREENING_INDUSTRY_PROVIDER_CACHE_DIR")
+                or path("INDUSTRY_PROVIDER_CACHE_DIR")
+                or data_dir / "industry_provider_cache"
+            )
+            llm_base_url = _resolve_llm_base_url(llm_model, allow_generic_override=True, env=env)
+            llm_api_key = _resolve_llm_api_key(
                 llm_model,
                 allow_generic_override=True,
                 base_url=llm_base_url,
                 env=env,
-            ),
+            )
+        return cls(
+            llm_api_key=llm_api_key,
             llm_model=llm_model,
             llm_base_url=llm_base_url,
             llm_config_path=path("LITELLM_CONFIG"),
@@ -444,6 +538,7 @@ class Config:
                 integer("EVALUATION_PRICE_PATH_LOOKBACK_DAYS", 90),
             ),
             data_dir=data_dir,
+            runtime_env=dict(env),
         )
 
 
@@ -469,7 +564,8 @@ def _parse_optional_float_env(env: Mapping[str, str], name: str) -> float | None
     return float(cleaned)
 
 
-def _parse_llm_channels_env(env: Mapping[str, str] = os.environ) -> list[dict[str, object]]:
+def _parse_llm_channels_env(env: Mapping[str, str] | None = None) -> list[dict[str, object]]:
+    env = get_screening_env(env)
     channels = []
     for raw_name in resolve_llm_channel_names(env).split(","):
         name = raw_name.strip()
@@ -531,7 +627,8 @@ def _parse_llm_channels_env(env: Mapping[str, str] = os.environ) -> list[dict[st
     ]
 
 
-def _resolve_llm_model(channels: list[dict[str, object]], *, env: Mapping[str, str] = os.environ) -> str:
+def _resolve_llm_model(channels: list[dict[str, object]], *, env: Mapping[str, str] | None = None) -> str:
+    env = get_screening_env(env)
     explicit = (
         env.get("LITELLM_MODEL")
         or env.get("LLM_MODEL")
@@ -617,8 +714,9 @@ def _resolve_llm_api_key(
     *,
     allow_generic_override: bool = True,
     base_url: str = "",
-    env: Mapping[str, str] = os.environ,
+    env: Mapping[str, str] | None = None,
 ) -> str:
+    env = get_screening_env(env)
     if allow_generic_override:
         explicit = env.get("LLM_API_KEY", "").strip()
         if explicit:
@@ -646,8 +744,9 @@ def _resolve_llm_api_key(
 
 
 def _resolve_llm_base_url(
-    model: str, *, allow_generic_override: bool = True, env: Mapping[str, str] = os.environ,
+    model: str, *, allow_generic_override: bool = True, env: Mapping[str, str] | None = None,
 ) -> str:
+    env = get_screening_env(env)
     if allow_generic_override:
         explicit = env.get("LLM_BASE_URL", "").strip()
         if explicit:

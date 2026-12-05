@@ -9,7 +9,6 @@ This is separate from single-stock realtime quotes.
 
 import logging
 import json
-import os
 import random
 import threading
 import time
@@ -26,6 +25,7 @@ from data_provider.tushare_fetcher import (
     _build_tushare_token_scope,
     is_tushare_permission_error,
 )
+from src.services.screening.config import get_screening_env_value
 from src.services.screening.source_guard import call_with_timeout, parse_source_timeout_seconds
 
 logger = logging.getLogger(__name__)
@@ -181,12 +181,12 @@ def _snapshot_call_timeout_seconds() -> float | None:
 
 def _current_tushare_scope() -> tuple[str, str] | None:
     token = (
-        os.getenv("TUSHARE_TOKEN", "").strip()
-        or os.getenv("TUSHARE_API_TOKEN", "").strip()
+        get_screening_env_value("TUSHARE_TOKEN").strip()
+        or get_screening_env_value("TUSHARE_API_TOKEN").strip()
     )
     http_url = (
-        os.getenv("TUSHARE_API_URL", "").strip()
-        or os.getenv("TUSHARE_HTTP_URL", "").strip()
+        get_screening_env_value("TUSHARE_API_URL").strip()
+        or get_screening_env_value("TUSHARE_HTTP_URL").strip()
         or _DEFAULT_TUSHARE_HTTP_URL
     )
     return _build_tushare_token_scope(token, http_url)
@@ -620,7 +620,7 @@ def _eastmoney_request_interval_seconds() -> float:
 
 
 def _float_env(name: str, default: float) -> float:
-    value = os.getenv(name, "").strip()
+    value = get_screening_env_value(name).strip()
     return float(value) if value else float(default)
 
 
@@ -631,8 +631,8 @@ def _fetch_tushare() -> pd.DataFrame:
     by joining the latest open trading day's daily quote and daily_basic data.
     """
     token = (
-        os.getenv("TUSHARE_TOKEN", "").strip()
-        or os.getenv("TUSHARE_API_TOKEN", "").strip()
+        get_screening_env_value("TUSHARE_TOKEN").strip()
+        or get_screening_env_value("TUSHARE_API_TOKEN").strip()
     )
     if not token:
         raise RuntimeError("tushare requires TUSHARE_TOKEN")
@@ -671,8 +671,8 @@ def _configure_tushare_client(pro: object, *, token: str) -> None:
         pass
 
     http_url = (
-        os.getenv("TUSHARE_API_URL", "").strip()
-        or os.getenv("TUSHARE_HTTP_URL", "").strip()
+        get_screening_env_value("TUSHARE_API_URL").strip()
+        or get_screening_env_value("TUSHARE_HTTP_URL").strip()
         or _DEFAULT_TUSHARE_HTTP_URL
     )
     try:
@@ -683,7 +683,7 @@ def _configure_tushare_client(pro: object, *, token: str) -> None:
 
 def _resolve_tushare_trade_date(pro) -> str:
     """Return the latest open trade date for Tushare requests."""
-    explicit = os.getenv("TUSHARE_TRADE_DATE", "").strip()
+    explicit = get_screening_env_value("TUSHARE_TRADE_DATE").strip()
     if explicit:
         return explicit
 

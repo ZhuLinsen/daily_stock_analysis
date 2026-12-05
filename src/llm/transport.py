@@ -97,16 +97,20 @@ _WARNED_DEPRECATED_MODES_LOCK = threading.Lock()
 _WARNED_DEPRECATED_MODES: set[str] = set()
 
 
-def resolve_litellm_params_env(params: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+def resolve_litellm_params_env(
+    params: Optional[Mapping[str, Any]],
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
     """Return a non-mutating copy of deployment params with ``os.environ/`` resolved."""
     if not isinstance(params, Mapping):
         return {}
     resolved: Dict[str, Any] = {}
     for key, value in params.items():
-        if key == "extra_headers" and isinstance(value, Mapping):
-            resolved[key] = resolve_headers_env(value)
+        if key in ("extra_headers", "headers") and isinstance(value, Mapping):
+            resolved[key] = resolve_headers_env(value, env=env)
         elif isinstance(value, str):
-            resolved[key] = resolve_env_reference(value)
+            resolved[key] = resolve_env_reference(value, env=env)
         elif isinstance(value, (Mapping, list)):
             resolved[key] = copy.deepcopy(value)
         else:
@@ -116,6 +120,8 @@ def resolve_litellm_params_env(params: Optional[Mapping[str, Any]]) -> Dict[str,
 
 def normalize_model_list_entries(
     model_list: Optional[Iterable[Mapping[str, Any]]],
+    *,
+    env: Optional[Mapping[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Return a normalized copy of Router ``model_list`` entries.
 
@@ -129,7 +135,7 @@ def normalize_model_list_entries(
         copied = dict(entry)
         raw_params = entry.get("litellm_params")
         if isinstance(raw_params, Mapping):
-            copied["litellm_params"] = resolve_litellm_params_env(raw_params)
+            copied["litellm_params"] = resolve_litellm_params_env(raw_params, env=env)
         raw_info = entry.get("model_info")
         if isinstance(raw_info, Mapping):
             copied["model_info"] = copy.deepcopy(dict(raw_info))
