@@ -2966,6 +2966,96 @@ describe('HomePage', () => {
     }
   });
 
+  it('keeps waiting for a completed poll when an earlier final poll fails', async () => {
+    let rejectPenultimatePoll!: (error: Error) => void;
+    let resolveFinalPoll!: (value: TaskStatus) => void;
+    const penultimatePoll = new Promise<TaskStatus>((_, reject) => {
+      rejectPenultimatePoll = reject;
+    });
+    const finalPoll = new Promise<TaskStatus>((resolve) => {
+      resolveFinalPoll = resolve;
+    });
+
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-final-poll-after-error',
+      });
+      vi.mocked(analysisApi.getStatus).mockImplementation(() => {
+        const callCount = vi.mocked(analysisApi.getStatus).mock.calls.length;
+        if (callCount === 119) {
+          return penultimatePoll;
+        }
+        if (callCount === 120) {
+          return finalPoll;
+        }
+        return Promise.resolve({
+          taskId: 'task-final-poll-after-error',
+          status: 'processing',
+          progress: 70,
+          region: 'cn',
+        });
+      });
+
+      render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      for (let poll = 1; poll < 119; poll += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2000);
+        });
+      }
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(119);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(120);
+
+      await act(async () => {
+        rejectPenultimatePoll(new Error('temporary status failure'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.queryByText('大盘复盘超时')).not.toBeInTheDocument();
+
+      resolveFinalPoll({
+        taskId: 'task-final-poll-after-error',
+        status: 'completed',
+        progress: 100,
+        marketReviewReport: '失败请求后的完成报告',
+        region: 'cn',
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText('大盘复盘已完成')).toBeInTheDocument();
+      expect(screen.getByText('失败请求后的完成报告')).toBeInTheDocument();
+      expect(screen.queryByText('大盘复盘超时')).not.toBeInTheDocument();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it('displays polled market review stage message and falls back gracefully when message is absent', async () => {
     vi.mocked(historyApi.getList).mockResolvedValue({
       total: 0,

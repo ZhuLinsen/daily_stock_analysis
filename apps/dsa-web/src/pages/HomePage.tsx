@@ -950,6 +950,7 @@ const HomePage: React.FC = () => {
       const intervalMs = 2000;
       let attempts = 0;
       let inFlightRequests = 0;
+      let attemptLimitReached = false;
 
       const isActivePollSession = () => pollSessionId === marketReviewPollSessionRef.current;
 
@@ -959,6 +960,7 @@ const HomePage: React.FC = () => {
         }
 
         if (attempts >= maxAttempts) {
+          attemptLimitReached = true;
           if (inFlightRequests > 0) {
             return true;
           }
@@ -1098,7 +1100,7 @@ const HomePage: React.FC = () => {
             return false;
           }
           const parsed = getParsedApiError(err);
-          if (attempts >= maxAttempts) {
+          if (attemptLimitReached && inFlightRequests === 0) {
             stopMarketReviewPolling();
             setMarketReviewReport(null);
             setMarketReviewPayload(null);
