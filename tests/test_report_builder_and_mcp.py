@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import builtins
 import io
+import json
 import asyncio
 import unittest
 from contextlib import redirect_stderr
@@ -326,6 +327,8 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
 
         invalid_cases = [
             {"query": "600519", "queries": ["600519"]},
+            {"query": 600519},
+            {"query": None},
             {"queries": []},
             {"queries": None},
             {"queries": "600519"},
@@ -337,10 +340,108 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
             self.assertFalse(res["ok"], msg=f"expected failure for {payload}")
             self.assertEqual(res["error"], "invalid_arguments", msg=f"payload={payload}")
 
+        non_obj = surface.call_tool("resolve_stock", "bad")  # type: ignore[arg-type]
+        self.assertFalse(non_obj["ok"])
+        self.assertEqual(non_obj["error"], "invalid_arguments")
+
+        for tool_name, payload in (
+            ("start_stock_analysis", {"stock_code": "600519", "force_refresh": "false"}),
+            ("start_stock_analysis", {"stock_code": "600519", "report_type": 123}),
+            ("start_stock_analysis", {"stock_code": 600519}),
+            ("get_analysis_status", {"task_id": 123}),
+            ("get_latest_report", {"stock_code": 600519}),
+        ):
+            res = surface.call_tool(tool_name, payload)
+            self.assertFalse(res["ok"], msg=f"expected failure for {tool_name} {payload}")
+            self.assertEqual(res["error"], "invalid_arguments", msg=f"{tool_name} {payload}")
+
         from src.mcp_server import _mcp_tool_result_is_error
 
         self.assertFalse(_mcp_tool_result_is_error(batch))
         self.assertTrue(_mcp_tool_result_is_error(surface.call_tool("resolve_stock", {"queries": []})))
+
+    def test_mcp_server_builder_disables_sdk_input_validation_when_supported(self) -> None:
+        recorded_kwargs = []
+
+        class _ServerWithValidateInput:
+            def __init__(self, _name: str) -> None:
+                pass
+
+            def list_tools(self):
+                return lambda fn: fn
+
+            def call_tool(self, *, validate_input: bool = True):
+                recorded_kwargs.append(("with_param", validate_input))
+                return lambda fn: fn
+
+        class _LegacyServerWithoutParam:
+            def __init__(self, _name: str) -> None:
+                pass
+
+            def list_tools(self):
+                return lambda fn: fn
+
+            def call_tool(self):
+                recorded_kwargs.append(("legacy", None))
+                return lambda fn: fn
+
+        fake_types = SimpleNamespace(Tool=MagicMock(), CallToolResult=MagicMock(), TextContent=MagicMock())
+        surface = MagicMock()
+
+        with patch("src.mcp_server._import_mcp_sdk", return_value=(_ServerWithValidateInput, None, fake_types)):
+            build_mcp_server(surface)
+        with patch("src.mcp_server._import_mcp_sdk", return_value=(_LegacyServerWithoutParam, None, fake_types)):
+            build_mcp_server(surface)
+
+        self.assertEqual(recorded_kwargs, [("with_param", False), ("legacy", None)])
+
+    def test_mcp_sdk_tools_call_returns_json_invalid_arguments_for_invalid_batch_payloads(self) -> None:
+        try:
+            import mcp.types as types
+        except ImportError:
+            self.skipTest("optional mcp SDK is not installed")
+
+        surface = McpReadOnlySurface(config=Config(stock_list=["600519"]))
+        server, _ = build_mcp_server(surface)
+
+        async def invoke() -> None:
+            # Populate SDK's internal tool cache via tools/list so any accidental
+            # SDK-level jsonschema pre-validation would trigger on CallToolRequest.
+            await server.request_handlers[types.ListToolsRequest](types.ListToolsRequest())
+
+            for bad_args in (
+                {"queries": []},
+                {"queries": [600519]},
+                {"queries": ["600519"] * 21},
+                {"queries": "600519"},
+                {"query": "600519", "queries": ["600519"]},
+                {"query": 600519},
+            ):
+                response = await server.request_handlers[types.CallToolRequest](
+                    types.CallToolRequest(
+                        params=types.CallToolRequestParams(name="resolve_stock", arguments=bad_args),
+                    )
+                )
+                self.assertTrue(response.root.isError, msg=f"expected isError for {bad_args}")
+                payload = json.loads(response.root.content[0].text)
+                self.assertFalse(payload["ok"], msg=f"bad_args={bad_args}")
+                self.assertEqual(payload["error"], "invalid_arguments", msg=f"bad_args={bad_args}")
+
+            mixed_response = await server.request_handlers[types.CallToolRequest](
+                types.CallToolRequest(
+                    params=types.CallToolRequestParams(
+                        name="resolve_stock",
+                        arguments={"queries": ["600519", "sh000016", "csi999999"]},
+                    ),
+                )
+            )
+            self.assertFalse(mixed_response.root.isError)
+            mixed_payload = json.loads(mixed_response.root.content[0].text)
+            self.assertTrue(mixed_payload["ok"])
+            self.assertEqual(mixed_payload["resolved_count"], 2)
+            self.assertEqual(mixed_payload["unresolved_count"], 1)
+
+        asyncio.run(invoke())
 
 
 if __name__ == "__main__":
