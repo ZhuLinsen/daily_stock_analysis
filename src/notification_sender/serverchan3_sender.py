@@ -12,7 +12,7 @@ from datetime import datetime
 import re
 
 from src.config import Config
-from src.formatters import strip_hidden_markdown_metadata
+from src.formatters import markdown_to_plain_text, strip_hidden_markdown_metadata
 
 
 logger = logging.getLogger(__name__)
@@ -84,12 +84,19 @@ class Serverchan3Sender:
             else:
                 url = f"https://sctapi.ftqq.com/{sendkey}.send"
 
+            # 提取紧凑 short 摘要（取首行可读纯文本，限 64 字符）
+            plain_preview = markdown_to_plain_text(sanitized_content)
+            first_line = next((ln.strip() for ln in plain_preview.splitlines() if ln.strip()), "")
+            short_summary = first_line[:64]
+
             # 构建请求参数
             params = {
                 'title': title,
                 'desp': sanitized_content,
                 'options': {}
             }
+            if short_summary:
+                params['short'] = short_summary
 
             # 发送请求
             headers = {
@@ -99,6 +106,14 @@ class Serverchan3Sender:
 
             if response.status_code == 200:
                 result = response.json()
+                if not isinstance(result, dict):
+                    logger.error("ServerChan3 returned unexpected JSON format: %s", type(result).__name__)
+                    return False
+                code = result.get("code")
+                errno = result.get("errno")
+                if (code is not None and code != 0) or (errno is not None and errno != 0):
+                    logger.error("ServerChan3 API error: %s", result)
+                    return False
                 logger.info(f"ServerChan3 message sent successfully: {result}")
                 return True
             else:
