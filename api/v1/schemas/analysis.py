@@ -348,7 +348,7 @@ class TaskStatus(BaseModel):
     )
     message: Optional[str] = Field(
         None,
-        description="任务当前阶段的状态消息（如“正在生成复盘文字，请等待模型返回”）；新增可选字段，旧客户端可忽略",
+        description="任务当前阶段的状态消息（如“Generating review text, waiting for the model to return...”）；新增可选字段，旧客户端可忽略",
     )
     error: Optional[str] = Field(
         None, 
@@ -375,7 +375,7 @@ class TaskStatus(BaseModel):
             "result": None,
             "market_review_report": None,
             "error": None,
-            "message": "任务执行完成",
+            "message": "Task completed",
             "stock_name": "贵州茅台",
             "original_query": "茅台",
             "selection_source": "autocomplete",

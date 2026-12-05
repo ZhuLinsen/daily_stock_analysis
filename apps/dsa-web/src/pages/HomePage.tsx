@@ -957,8 +957,9 @@ const HomePage: React.FC = () => {
             const progress = typeof status.progress === 'number'
               ? `${status.progress}%`
               : t('home.progressActive');
-            // Issue #2731: surface the backend stage message (e.g. "正在生成复盘文字，请等待模型返回")
-            // when present; older backends without the field keep the previous wording.
+            // Issue #2731: surface the backend stage message (e.g. "Generating
+            // review text, waiting for the model to return...") when present;
+            // older backends without the field keep the previous wording.
             const step = typeof status.message === 'string' && status.message.trim()
               ? status.message.trim()
               : null;

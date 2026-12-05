@@ -207,6 +207,41 @@ def _report_market_review_progress(
         )
 
 
+def _build_market_stage_callbacks(
+    progress_callback: Optional[Callable[[int, str], None]],
+    run_markets: List[str],
+) -> Callable[[str], Optional[Callable[[int, str], None]]]:
+    """构造“市场代码 -> 该市场的阶段回调”工厂（Issue #2731）。
+
+    多市场模式下：任务队列的进度更新取旧值与新值的较大值（单调递增），
+    若每个市场都重复上报 20/30/.../85，后续市场的百分比会被钳在首个
+    市场的峰值上、与阶段消息不符。因此把每个市场的阶段百分比线性映射
+    到它自己的区间：第 i 个市场（共 K 个）的阶段 p 上报为
+    ``(i*100 + p) // K``，各市场区间互不重叠且整体单调递增。
+
+    阶段消息带英文市场前缀（如 ``CN: ...``）：首页与任务卡按原样展示
+    后端消息，运行时 SSE 消息保持英文，避免英文界面出现中文步骤。
+    """
+    if progress_callback is None:
+        return lambda _market: None
+    if len(run_markets) <= 1:
+        return lambda _market: progress_callback
+
+    total_markets = len(run_markets)
+
+    def _factory(market: str) -> Optional[Callable[[int, str], None]]:
+        market_ordinal = run_markets.index(market)
+
+        def _labeled_stage(progress: int, message: str) -> None:
+            stage = max(0, min(100, int(progress)))
+            scaled = (market_ordinal * 100 + stage) // total_markets
+            progress_callback(scaled, f"{market.upper()}: {message}")
+
+        return _labeled_stage
+
+    return _factory
+
+
 def run_market_review(
     notifier: NotificationService,
     analyzer: Optional[GeminiAnalyzer] = None,
@@ -238,8 +273,10 @@ def run_market_review(
         persist_history: 是否写入 analysis_history；预热路径可关闭以避免覆盖用户可见的同日大盘复盘记录
         trigger_source: 触发来源，用于日志排障（cli/schedule/api/bot/service 等）
         progress_callback: 可选进度回调 ``callback(progress, message)``（Issue #2731）；
-            各阶段上报 20/30/40/50/60/70/85/95，完成态（100）由任务队列在任务
-            终结时统一写入。回调异常会被吞掉并记日志，绝不中断报告生成。
+            单市场时各阶段上报 20/30/40/50/60/70/85/95；多市场时每个市场的阶段
+            百分比映射到各自的区间（见 _build_market_stage_callbacks），消息带英文
+            市场前缀。完成态（100）由任务队列在任务终结时统一写入。回调异常会被
+            吞掉并记日志，绝不中断报告生成。
 
     Returns:
         复盘报告文本
@@ -254,18 +291,7 @@ def run_market_review(
     )
     run_markets = _resolve_market_review_regions(raw_region)
     persist_region = ','.join(run_markets) if len(run_markets) > 1 else run_markets[0]
-
-    def _market_stage_callback(market_label: str) -> Optional[Callable[[int, str], None]]:
-        """多市场模式下给阶段消息带上市场前缀，避免多个市场进度混在一起。"""
-        if progress_callback is None:
-            return None
-        if len(run_markets) <= 1:
-            return progress_callback
-
-        def _labeled_stage(progress: int, message: str) -> None:
-            progress_callback(progress, f"{market_label}：{message}")
-
-        return _labeled_stage
+    stage_callback_for = _build_market_stage_callbacks(progress_callback, run_markets)
 
     logger.info(
         "[MarketReview] component=market_review action=start trigger_source=%s query_id=%s region=%s",
@@ -296,7 +322,7 @@ def run_market_review(
                     analyzer=analyzer,
                     region=mkt,
                     config=runtime_config,
-                    progress_callback=_market_stage_callback(label),
+                    progress_callback=stage_callback_for(mkt),
                 )
                 review_result = mkt_analyzer.run_daily_review_with_snapshot()
                 mkt_report = review_result.report
@@ -335,7 +361,7 @@ def run_market_review(
                 analyzer=analyzer,
                 region=run_region,
                 config=runtime_config,
-                progress_callback=_market_stage_callback(label),
+                progress_callback=stage_callback_for(run_region),
             )
             review_result = market_analyzer.run_daily_review_with_snapshot()
             review_report = review_result.report
@@ -369,7 +395,7 @@ def run_market_review(
                 market_review_payload,
                 review_report=review_report,
             )
-            _report_market_review_progress(progress_callback, 95, "正在保存复盘报告...")
+            _report_market_review_progress(progress_callback, 95, "Saving market review report...")
             if save_report_file:
                 # 保存报告到文件
                 date_str = datetime.now().strftime('%Y%m%d')

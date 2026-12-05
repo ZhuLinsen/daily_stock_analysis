@@ -436,6 +436,7 @@ class AkshareFetcher(BaseFetcher):
         self._last_request_time: Optional[float] = None
         self._history_call_timeout = _AKSHARE_HISTORY_CALL_TIMEOUT
         self._market_stats_call_timeout = _AKSHARE_MARKET_STATS_CALL_TIMEOUT
+        self._board_rankings_call_timeout = _AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT
         # 东财补丁开启才执行打补丁操作
         self._enable_eastmoney_patch = get_config().enable_eastmoney_patch
         if self._enable_eastmoney_patch:
@@ -478,6 +479,17 @@ class AkshareFetcher(BaseFetcher):
         self.random_sleep(self.sleep_min, self.sleep_max)
         self._last_request_time = time.time()
     
+    @property
+    def board_rankings_call_timeout_seconds(self) -> float:
+        """单次板块/概念榜调用的自身时限预算（Issue #2731）。
+
+        暴露给 DataFetcherManager 的外层有界等待（见
+        ``data_provider/base.py::_concept_rankings_source_wait_seconds``），
+        使外层上限严格大于“该预算 + 限速休眠”，避免外层先于内层到期、
+        丢弃仍在自身时限内返回的有效数据。
+        """
+        return float(self._board_rankings_call_timeout)
+
     @retry(
         stop=stop_after_attempt(3),  # 最多重试3次
         wait=wait_exponential(multiplier=1, min=2, max=30),  # 指数退避：2, 4, 8... 最大30秒
@@ -2329,7 +2341,7 @@ class AkshareFetcher(BaseFetcher):
                 frame = method()
             else:
                 frame = _akshare_call_with_timeout(
-                    method, timeout=_AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT, call_name=method.__name__,
+                    method, timeout=self._board_rankings_call_timeout, call_name=method.__name__,
                     enable_eastmoney_patch=self._enable_eastmoney_patch,
                 )
         except Exception as exc:

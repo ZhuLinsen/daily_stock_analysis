@@ -3,14 +3,17 @@
 
 Covers:
 - MarketAnalyzer reports per-stage progress (indices/stats/sectors/concepts/news/model/validate)
-- the model stage uses the explicit "正在生成复盘文字，请等待模型返回" wording
+- stage messages are English-only so the English UI never shows Chinese steps
 - progress callback exceptions are swallowed and never break report generation
 - run_market_review reports the save stage (95) and forwards the callback to MarketAnalyzer
-- multi-market runs prefix stage messages with the market label
+- multi-market runs prefix stage messages with an English market tag and map each
+  market's stages into its own progress band (task queue progress is monotonic)
 - POST /market-review wires the callback into task_queue.update_task_progress
 - GET /status/{task_id} exposes the optional ``message`` field (backward compatible)
-- concept-ranking sources are bounded per-source (8s) and in total (20s); timeouts
-  fall back / mark the data missing instead of fabricating rows
+- concept-ranking sources are bounded per-source and in total; the per-source wait
+  must cover a source's own deadline budget (rate-limit sleep + inner wait), and is
+  disabled inside screening's killable worker where the parent owns the budget;
+  timeouts fall back / mark the data missing instead of fabricating rows
 """
 
 import importlib
@@ -85,8 +88,10 @@ def tearDownModule() -> None:
         os.environ["PYTEST_CURRENT_TEST"] = current_test
 
 
-MODEL_STAGE_MESSAGE = "正在生成复盘文字，请等待模型返回..."
-SAVE_STAGE_MESSAGE = "正在保存复盘报告..."
+MODEL_STAGE_MESSAGE = "Generating review text, waiting for the model to return..."
+SAVE_STAGE_MESSAGE = "Saving market review report..."
+INDICES_STAGE_MESSAGE = "Fetching major index quotes..."
+VALIDATE_STAGE_MESSAGE = "Validating and organizing review data..."
 
 
 class _RecordingCallback:
@@ -169,6 +174,27 @@ class MarketAnalyzerStageProgressTestCase(unittest.TestCase):
         self.assertEqual(recorder.progresses, [60, 70, 85])
         self.assertIn((70, MODEL_STAGE_MESSAGE), recorder.events)
 
+    def test_stage_messages_are_english_only(self) -> None:
+        """Issue #2731 review blocker: the English UI renders backend messages
+        verbatim, so stage messages must not contain CJK characters."""
+        recorder = _RecordingCallback()
+        analyzer = _make_stage_test_analyzer(recorder)
+        overview = MarketOverview(date="2026-12-04")
+
+        with patch.object(MarketAnalyzer, "get_market_overview", return_value=overview), \
+                patch.object(MarketAnalyzer, "search_market_news", return_value=[]), \
+                patch.object(MarketAnalyzer, "_merge_persisted_market_intelligence", side_effect=lambda news: news), \
+                patch.object(MarketAnalyzer, "generate_market_review", return_value="## 复盘\n\n正文"), \
+                patch.object(MarketAnalyzer, "_extract_structured_market_review_appendix",
+                             return_value=("## 复盘\n\n正文", None)), \
+                patch.object(MarketAnalyzer, "_supports_market_light", return_value=False), \
+                patch.object(MarketAnalyzer, "build_market_review_payload", return_value={"sections": []}):
+            analyzer._run_daily_review_parts()
+
+        self.assertEqual(recorder.progresses, [60, 70, 85])
+        for _, message in recorder.events:
+            self.assertTrue(message.isascii(), f"stage message must be English-only: {message!r}")
+
     def test_progress_callback_exception_does_not_break_review(self) -> None:
         def broken_callback(progress: int, message: str) -> None:
             raise RuntimeError("callback boom")
@@ -193,7 +219,7 @@ class MarketAnalyzerStageProgressTestCase(unittest.TestCase):
         analyzer = _make_stage_test_analyzer(None)
         self.assertIsNone(getattr(analyzer, "_progress_callback", None))
         # No callback configured: reporting must be a silent no-op.
-        analyzer._report_stage_progress(20, "正在获取主要指数行情...")
+        analyzer._report_stage_progress(20, INDICES_STAGE_MESSAGE)
 
 
 class RunMarketReviewProgressTestCase(unittest.TestCase):
@@ -267,17 +293,59 @@ class RunMarketReviewProgressTestCase(unittest.TestCase):
         self.assertEqual(analyzer_cls.call_count, 2)
         first_callback = analyzer_cls.call_args_list[0].kwargs["progress_callback"]
         second_callback = analyzer_cls.call_args_list[1].kwargs["progress_callback"]
-        # Single-market labeled wrappers, distinct per market.
+        # English market tags, each market mapped into its own progress band:
+        # cn stage 70 -> (0*100+70)//2 = 35; hk stage 20 -> (100+20)//2 = 60.
         first_callback(70, MODEL_STAGE_MESSAGE)
-        second_callback(20, "正在获取主要指数行情...")
+        second_callback(20, INDICES_STAGE_MESSAGE)
         self.assertEqual(
             recorder.events,
             [
                 (95, SAVE_STAGE_MESSAGE),
-                (70, f"A 股：{MODEL_STAGE_MESSAGE}"),
-                (20, "港股：正在获取主要指数行情..."),
+                (35, f"CN: {MODEL_STAGE_MESSAGE}"),
+                (60, f"HK: {INDICES_STAGE_MESSAGE}"),
             ],
         )
+
+    def test_multi_market_stages_survive_monotonic_queue_updates(self) -> None:
+        """Issue #2731 review blocker: task_queue.update_task_progress keeps the
+        max of old/new progress. Replaying 20/30/.../85 per market pinned every
+        later market at the first market's 85% while its message said otherwise.
+        Stage callbacks must stay meaningful when driven through the real queue."""
+        from src.services.task_queue import AnalysisTaskQueue, TaskInfo
+        from src.services.task_queue import TaskStatus as QueueTaskStatus
+
+        queue = AnalysisTaskQueue(max_workers=1)
+        task = TaskInfo(
+            task_id="multi-market-queue-task",
+            stock_code="market_review",
+            status=QueueTaskStatus.PROCESSING,
+        )
+        queue._tasks[task.task_id] = task
+
+        def _on_queue_progress(progress: int, message: str) -> None:
+            queue.update_task_progress(task.task_id, progress, message)
+
+        stage_for = market_review_module._build_market_stage_callbacks(
+            _on_queue_progress,
+            ["cn", "hk"],
+        )
+
+        # Market 1 (cn) runs to its validate stage (85 -> band value 42).
+        for progress, message in (
+            (20, INDICES_STAGE_MESSAGE),
+            (60, "Searching market news..."),
+            (70, MODEL_STAGE_MESSAGE),
+            (85, VALIDATE_STAGE_MESSAGE),
+        ):
+            stage_for("cn")(progress, message)
+        self.assertEqual(task.progress, 42)
+
+        # Market 2 (hk) starts fetching indices: its band value (60) must be
+        # reported instead of being pinned at the first market's 85.
+        stage_for("hk")(20, INDICES_STAGE_MESSAGE)
+        self.assertEqual(task.progress, 60)
+        self.assertIn("HK", task.message or "")
+        self.assertIn(INDICES_STAGE_MESSAGE, task.message or "")
 
     def test_run_market_review_callback_exception_is_swallowed(self) -> None:
         notifier = self._make_notifier()
@@ -454,6 +522,26 @@ class _FastSource:
         return [{"name": "fast-mover", "change_pct": 4.0}], []
 
 
+class _SelfBudgetedSource:
+    """Mirrors AkShare's timing shape: a rate-limit sleep first, then a result
+    that still arrives within the source's own inner deadline budget."""
+
+    name = "self-budgeted"
+
+    def __init__(self, rate_sleep: float, inner_wait: float, result_delay: float) -> None:
+        self.calls = 0
+        self.sleep_max = rate_sleep
+        self.board_rankings_call_timeout_seconds = inner_wait
+        self._rate_sleep = rate_sleep
+        self._result_delay = result_delay
+
+    def get_concept_rankings(self, n: int = 5, **kwargs):
+        self.calls += 1
+        time.sleep(self._rate_sleep)
+        time.sleep(self._result_delay)
+        return ([{"name": "budgeted-top", "change_pct": 1.0}], [])
+
+
 class BoundedConceptWaitTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         DataFetcherManager.clear_concept_rankings_cache_for_tests()
@@ -529,6 +617,85 @@ class BoundedConceptWaitTestCase(unittest.TestCase):
         self.assertLess(duration, 0.9)
         self.assertEqual([row["name"] for row in top], ["fast-mover"])
         self.assertEqual(hanging.calls, 1)
+
+    def test_bounded_wait_covers_source_self_deadline_budget(self) -> None:
+        """Issue #2731 review blocker: AkShare sleeps 2-5s for rate limiting
+        *before* its inner subprocess wait starts. An outer cap equal to the
+        inner one expires earlier and drops data that still arrives within the
+        source's own limits."""
+        source = _SelfBudgetedSource(rate_sleep=0.4, inner_wait=0.6, result_delay=0.6)
+        manager = self._make_manager([source])
+
+        # Outer floor (0.5s) is below the source's total self budget
+        # (0.4 rate + 0.6 inner) and below its 1.0s effective call time.
+        with patch.object(
+            data_provider_base_module,
+            "_CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS",
+            0.5,
+        ), patch.object(
+            data_provider_base_module,
+            "_CONCEPT_RANKINGS_TOTAL_BUDGET_SECONDS",
+            10.0,
+        ):
+            top, bottom = manager.get_concept_rankings(5)
+
+        self.assertEqual([row["name"] for row in top], ["budgeted-top"])
+        self.assertEqual(source.calls, 1)
+
+    def test_default_bounded_wait_covers_akshare_realistic_budget(self) -> None:
+        """With the shipped defaults, the per-source wait must be at least
+        AkShare's inner subprocess wait plus its max rate-limit sleep."""
+        from data_provider.akshare_fetcher import (
+            _AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT,
+            AkshareFetcher,
+        )
+
+        fetcher = AkshareFetcher()
+        wait = data_provider_base_module._concept_rankings_source_wait_seconds(fetcher)
+        self.assertGreaterEqual(
+            wait,
+            _AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT + fetcher.sleep_max,
+        )
+
+    def test_bounded_wait_disabled_inside_killable_screening_worker(self) -> None:
+        """Issue #2731 review blocker: screening runs the provider chain inside
+        its own killable subprocess with a parent-configured budget
+        (SCREENING_HOTSPOT_CALL_TIMEOUT_SEC). The manager's fixed outer cap must
+        not preempt that budget."""
+        slow = _HangingSource("slow", delay_seconds=0.6)
+        manager = self._make_manager([slow])
+
+        with patch.object(
+            data_provider_base_module,
+            "_CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS",
+            0.2,
+        ), patch.object(
+            data_provider_base_module,
+            "_in_killable_screening_worker",
+            return_value=True,
+        ):
+            top, bottom = manager.get_concept_rankings(5)
+
+        self.assertEqual([row["name"] for row in top], ["slow-top"])
+        self.assertEqual(slow.calls, 1)
+
+    def test_board_movers_bounded_wait_disabled_inside_killable_worker(self) -> None:
+        slow = _HangingSource("slow", delay_seconds=0.6)
+        manager = self._make_manager([slow])
+
+        with patch.object(
+            data_provider_base_module,
+            "_CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS",
+            0.2,
+        ), patch.object(
+            data_provider_base_module,
+            "_in_killable_screening_worker",
+            return_value=True,
+        ):
+            top, bottom = manager.get_board_movers_sample_rankings(5)
+
+        self.assertEqual([row["name"] for row in top], ["slow-mover"])
+        self.assertEqual(slow.calls, 1)
 
 
 if __name__ == "__main__":

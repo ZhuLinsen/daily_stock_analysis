@@ -15,6 +15,7 @@
 """
 
 import logging
+import multiprocessing
 import random
 import time
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -55,10 +56,49 @@ def is_stock_name_prefetch_active() -> bool:
 _REALTIME_QUOTE_UNSET = object()
 
 # Issue #2731：概念/题材涨跌榜数据源的有界等待。
-# 单个数据源调用最多等待 8 秒，整个回退链最多尝试 20 秒；超时按“该来源失败”
-# 处理并继续回退，绝不编造数据。
+# 外层等待是“兜底”而非更紧的限制：单来源上限必须覆盖来源自身的时限预算
+# （限速休眠 + 内层子进程等待，见 _concept_rankings_source_wait_seconds），
+# 整条回退链最多尝试 20 秒；超时按“该来源失败”处理并继续回退，绝不编造数据。
 _CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS = 8.0
 _CONCEPT_RANKINGS_TOTAL_BUDGET_SECONDS = 20.0
+# spawn 子进程启动（重新 import SDK）的额外余量。
+_CONCEPT_RANKINGS_SPAWN_GRACE_SECONDS = 4.0
+
+
+def _in_killable_screening_worker() -> bool:
+    """当前调用是否运行在选股热点的可终止子进程内（Issue #2731）。
+
+    选股热点链路把 provider 链放进 daemon 子进程执行，由父进程用
+    SCREENING_HOTSPOT_CALL_TIMEOUT_SEC 控制整体预算并可随时终止；
+    AkShare fetcher 自身也做了同样的检查（akshare_fetcher.py 的
+    ``_get_board_quote_rankings``）。该模式下管理器不得再叠加固定的
+    外层上限，否则会提前截断用户配置的预算。
+    """
+    try:
+        return bool(multiprocessing.current_process().daemon)
+    except Exception:
+        return False
+
+
+def _concept_rankings_source_wait_seconds(fetcher) -> float:
+    """计算单个数据源的外层有界等待上限（Issue #2731）。
+
+    AkShare 先做 2-5 秒限速休眠，子进程启动后才开始内层的
+    ``_AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT``（8 秒）等待。若外层上限与
+    内层相等，则外层必然更早到期，把仍在来源自身时限内返回的有效数据
+    丢弃（评审意见 OR-COR-ab1cde14）。因此对声明了自身预算（
+    ``board_rankings_call_timeout_seconds``）的来源，外层上限取“兜底下限”
+    与“自身预算（内层等待 + 限速休眠上限 + spawn 子进程启动余量）”的
+    较大值；未声明自身预算的来源没有内层子进程等待，直接使用兜底下限。
+    """
+    inner_deadline = float(getattr(fetcher, "board_rankings_call_timeout_seconds", 0.0) or 0.0)
+    if inner_deadline <= 0:
+        return _CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS
+    rate_limit_sleep = float(getattr(fetcher, "sleep_max", 0.0) or 0.0)
+    return max(
+        _CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS,
+        inner_deadline + rate_limit_sleep + _CONCEPT_RANKINGS_SPAWN_GRACE_SECONDS,
+    )
 
 
 def _call_with_bounded_wait(func, *args, timeout=None, **kwargs):
@@ -5233,7 +5273,9 @@ class DataFetcherManager:
 
             top: List[Dict] = []
             bottom: List[Dict] = []
-            # Issue #2731：有界等待——单来源最多 8 秒，整条回退链最多 20 秒。
+            # Issue #2731：有界等待——单来源上限覆盖来源自身时限预算，
+            # 整条回退链最多 20 秒；选股的可终止子进程内由父进程控制预算。
+            in_killable_worker = _in_killable_screening_worker()
             budget_deadline = time.monotonic() + _CONCEPT_RANKINGS_TOTAL_BUDGET_SECONDS
             for fetcher in self._get_fetchers_snapshot():
                 remaining_budget = budget_deadline - time.monotonic()
@@ -5246,16 +5288,19 @@ class DataFetcherManager:
                     )
                     break
                 per_source_timeout = min(
-                    _CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS,
+                    _concept_rankings_source_wait_seconds(fetcher),
                     remaining_budget,
                 )
                 try:
-                    data = _call_with_bounded_wait(
-                        fetcher.get_concept_rankings,
-                        normalized_n,
-                        timeout=per_source_timeout,
-                        **ranking_options,
-                    )
+                    if in_killable_worker:
+                        data = fetcher.get_concept_rankings(normalized_n, **ranking_options)
+                    else:
+                        data = _call_with_bounded_wait(
+                            fetcher.get_concept_rankings,
+                            normalized_n,
+                            timeout=per_source_timeout,
+                            **ranking_options,
+                        )
                     if data and (data[0] or data[1]):
                         top = data[0] or []
                         bottom = data[1] or []
@@ -5298,24 +5343,30 @@ class DataFetcherManager:
     def get_board_movers_sample_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
         """Load the board-movers sample separately from official concept rankings.
 
-        Issue #2731：该回退路径同样受单来源有界等待（8 秒）约束，超时按来源
-        失败处理并继续尝试下一个来源，绝不编造样本数据。
+        Issue #2731：该回退路径同样受单来源有界等待约束（上限覆盖来源自身
+        时限预算），超时按来源失败处理并继续尝试下一个来源，绝不编造样本
+        数据；选股的可终止子进程内由父进程控制预算，不叠加固定外层上限。
         """
+        in_killable_worker = _in_killable_screening_worker()
         for fetcher in self._get_fetchers_snapshot():
             fetch = getattr(fetcher, "get_board_movers_sample_rankings", None)
             if fetch is not None:
+                per_source_timeout = _concept_rankings_source_wait_seconds(fetcher)
                 try:
-                    data = _call_with_bounded_wait(
-                        fetch,
-                        n,
-                        timeout=_CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS,
-                    )
+                    if in_killable_worker:
+                        data = fetch(n)
+                    else:
+                        data = _call_with_bounded_wait(
+                            fetch,
+                            n,
+                            timeout=per_source_timeout,
+                        )
                 except FuturesTimeoutError:
                     logger.warning(
                         "[%s] board-movers sample timed out after %.1fs (bounded wait), "
                         "treating source as failed",
                         fetcher.name,
-                        _CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS,
+                        per_source_timeout,
                     )
                     continue
                 if data:

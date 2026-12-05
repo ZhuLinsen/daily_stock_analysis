@@ -741,19 +741,19 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         overview = MarketOverview(date=today)
 
         # 1. 获取主要指数行情（按 region 切换 A 股/美股）
-        self._report_stage_progress(20, "正在获取主要指数行情...")
+        self._report_stage_progress(20, "Fetching major index quotes...")
         overview.indices = self._get_main_indices()
 
         # 2. 获取涨跌统计（A 股有，美股无等效数据）
         if self.profile.has_market_stats:
-            self._report_stage_progress(30, "正在获取市场涨跌统计...")
+            self._report_stage_progress(30, "Fetching market advance/decline statistics...")
             self._get_market_statistics(overview)
 
         # 3. 获取板块涨跌榜（A 股有，美股暂无）
         if self.profile.has_sector_rankings:
-            self._report_stage_progress(40, "正在获取行业板块涨跌榜...")
+            self._report_stage_progress(40, "Fetching sector rankings...")
             self._get_sector_rankings(overview)
-            self._report_stage_progress(50, "正在获取概念题材涨跌榜...")
+            self._report_stage_progress(50, "Fetching concept theme rankings...")
             self._get_concept_rankings(overview)
         
         # 4. 获取北向资金（可选）
@@ -2782,14 +2782,14 @@ Market conditions can change quickly. The data above is for reference only and d
         overview = self.get_market_overview()
 
         # 2. 搜索市场新闻
-        self._report_stage_progress(60, "正在搜索市场新闻...")
+        self._report_stage_progress(60, "Searching market news...")
         news = self.search_market_news()
         news = self._merge_persisted_market_intelligence(news)
 
         # 3. 生成复盘报告（LLM 阶段耗时最长，明确提示等待模型返回）
-        self._report_stage_progress(70, "正在生成复盘文字，请等待模型返回...")
+        self._report_stage_progress(70, "Generating review text, waiting for the model to return...")
         report = self.generate_market_review(overview, news)
-        self._report_stage_progress(85, "正在校验并整理复盘数据...")
+        self._report_stage_progress(85, "Validating and organizing review data...")
         # Issue #1584: 提取并剥离 LLM 结构化附录；失败时保持原报告不变（fail-open）。
         report, llm_structured = self._extract_structured_market_review_appendix(report)
         # OR-COR-6c30b83b：模型只返回有效附录时正文为空，外层编排（正文为空即不保存/

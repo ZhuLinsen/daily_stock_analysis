@@ -2911,7 +2911,7 @@ describe('HomePage', () => {
         taskId: 'task-progress-1',
         status: 'processing',
         progress: 70,
-        message: '正在生成复盘文字，请等待模型返回...',
+        message: 'Generating review text, waiting for the model to return...',
       })
       .mockResolvedValue({
         taskId: 'task-progress-1',
@@ -2930,7 +2930,7 @@ describe('HomePage', () => {
     // While processing, the notice exposes the backend stage message (Issue #2731).
     expect(await screen.findByText('大盘复盘进行中')).toBeInTheDocument();
     expect(
-      await screen.findByText(/当前步骤：正在生成复盘文字，请等待模型返回/),
+      await screen.findByText(/当前步骤：Generating review text, waiting for the model to return/),
     ).toBeInTheDocument();
     expect(await screen.findByText(/任务状态：processing（70%）/)).toBeInTheDocument();
 
