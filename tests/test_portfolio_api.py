@@ -614,7 +614,11 @@ class PortfolioApiTestCase(unittest.TestCase):
         self._create_position(name="Main", quantity=10)
         self._create_position(name="Second", quantity=20)
 
-        resp = self.client.post("/api/v1/portfolio/positions/600519/analysis", json={})
+        with patch(
+            "src.services.portfolio_service.PortfolioService._fetch_realtime_position_price",
+            return_value=(None, None),
+        ):
+            resp = self.client.post("/api/v1/portfolio/positions/600519/analysis", json={})
 
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(resp.json()["error"], "ambiguous_position_account")
@@ -776,6 +780,31 @@ class PortfolioApiTestCase(unittest.TestCase):
         )
         self.assertEqual(sell_resp.status_code, 200, sell_resp.text)
 
+        invalid_sell_resp = self.client.post(
+            trade_url,
+            json={
+                "account_id": account_id,
+                "symbol": "INVALID.AX",
+                "trade_date": "2026-01-11",
+                "side": "sell",
+                "quantity": 2,
+                "price": 11,
+                "market": "us",
+                "currency": "USD",
+            },
+        )
+        self.assertEqual(invalid_sell_resp.status_code, 400, invalid_sell_resp.text)
+        self.assertEqual(invalid_sell_resp.json()["error"], "validation_error")
+
+        events_resp = self.client.get(trade_url, params={"account_id": account_id})
+        self.assertEqual(events_resp.status_code, 200, events_resp.text)
+        invalid_sells = [
+            row
+            for row in events_resp.json()["items"]
+            if row["symbol"] == "INVALID.AX" and row["side"] == "sell"
+        ]
+        self.assertEqual(invalid_sells, [])
+
         snap_resp = self.client.get(
             "/api/v1/portfolio/snapshot",
             params={"account_id": account_id, "as_of": "2026-01-10", "cost_method": "fifo", "include_realtime": "false"},
@@ -789,7 +818,15 @@ class PortfolioApiTestCase(unittest.TestCase):
         self.assertEqual(invalid_analysis_resp.status_code, 400, invalid_analysis_resp.text)
         self.assertEqual(invalid_analysis_resp.json()["error"], "validation_error")
 
-        with patch("api.v1.endpoints.portfolio.get_task_queue") as mock_get_queue:
+        def fake_realtime_price(symbol: str):
+            if symbol == "AAPL":
+                return (180.0, "demo_rt")
+            return (None, None)
+
+        with patch(
+            "src.services.portfolio_service.PortfolioService._fetch_realtime_position_price",
+            side_effect=fake_realtime_price,
+        ) as mock_rt, patch("api.v1.endpoints.portfolio.get_task_queue") as mock_get_queue:
             fake_task = MagicMock(
                 task_id="task-aapl-1",
                 trace_id="trace-aapl-1",
@@ -802,6 +839,14 @@ class PortfolioApiTestCase(unittest.TestCase):
                 json={"account_id": account_id},
             )
         self.assertEqual(valid_analysis_resp.status_code, 202, valid_analysis_resp.text)
+        self.assertTrue(mock_rt.called)
+        ctx = mock_get_queue.return_value.submit_tasks_batch.call_args.kwargs["portfolio_context"]
+        self.assertEqual(ctx["symbol"], "AAPL")
+        self.assertEqual(ctx["price_source"], "realtime_quote")
+        self.assertEqual(ctx["price_provider"], "demo_rt")
+        self.assertTrue(ctx["price_available"])
+        self.assertFalse(ctx["price_stale"])
+        self.assertAlmostEqual(ctx["unrealized_pnl_pct"], 20.0, places=6)
 
     def test_backdated_sell_fifo_eps_split_conflict_returns_409_and_keeps_snapshot_healthy(self) -> None:
         account = self.client.post(

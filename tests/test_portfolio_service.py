@@ -1215,7 +1215,23 @@ class PortfolioServiceTestCase(unittest.TestCase):
             trade_date=date(2026, 1, 5), side="sell", quantity=5, price=160,
         )
 
-        # CSV commit with one valid sell and one oversell must commit the valid row and fail only the oversell.
+        # Submitting a new sell on an unnormalizable symbol must still be rejected.
+        with self.assertRaises(ValueError):
+            self.service.record_trade(
+                account_id=aid, symbol="INVALID.AX", market="us", currency="USD",
+                trade_date=date(2026, 1, 11), side="sell", quantity=2, price=11,
+            )
+        with self.service.portfolio_write_session() as session:
+            with self.assertRaises(ValueError):
+                self.service.record_trade_in_session(
+                    session=session,
+                    account_id=aid, symbol="INVALID.AX", market="us", currency="USD",
+                    trade_date=date(2026, 1, 11), side="sell", quantity=2, price=11,
+                    defer_future_validation=True,
+                )
+
+        # CSV commit with a valid sell, an oversell, and an unnormalizable sell
+        # must commit only the valid row and reject both invalid rows.
         import_service = PortfolioImportService(portfolio_service=self.service, repo=self.service.repo)
         commit = import_service.commit_trade_records(
             account_id=aid,
@@ -1241,11 +1257,28 @@ class PortfolioServiceTestCase(unittest.TestCase):
                     "currency": "USD",
                     "trade_uid": "csv-oversell",
                 },
+                {
+                    "trade_date": date(2026, 1, 11),
+                    "symbol": "INVALID.AX",
+                    "side": "sell",
+                    "quantity": 2.0,
+                    "price": 11.0,
+                    "market": "us",
+                    "currency": "USD",
+                    "trade_uid": "csv-invalid-symbol-sell",
+                },
             ],
         )
         self.assertEqual(commit["inserted_count"], 1)
-        self.assertEqual(commit["failed_count"], 1)
+        self.assertEqual(commit["failed_count"], 2)
         self.assertIn("2026-01-05", commit["errors"][0])
+        self.assertIn("INVALID.AX", commit["errors"][1])
+        invalid_sells = [
+            row
+            for row in self.service.repo.list_trades(aid, as_of=date(2026, 1, 31))
+            if row.symbol == "INVALID.AX" and row.side == "sell"
+        ]
+        self.assertEqual(invalid_sells, [])
 
         for method in ("fifo", "avg"):
             with self.subTest(cost_method=method):

@@ -318,6 +318,8 @@ class PortfolioService:
                 dedup_hash=dedup_hash_norm,
                 session=session,
             )
+            if side_norm == "sell":
+                self._normalize_symbol_for_position(symbol, strict=True)
             if side_norm == "sell" and defer_future_validation:
                 self._validate_sell_quantity(
                     account_id=account_id,
@@ -810,7 +812,7 @@ class PortfolioService:
         quantity: float,
         session: Optional[Any] = None,
     ) -> None:
-        key = self._position_key(symbol, market, currency)
+        key = self._position_key(symbol, market, currency, strict=True)
         fifo_lots, avg_state = self._replay_position_quantities(
             account_id=account_id,
             key=key,
@@ -826,15 +828,22 @@ class PortfolioService:
         """Check the staged position and all later sales under both FIFO and avg replay."""
         self._replay_position_quantities(
             account_id=account_id,
-            key=self._position_key(symbol, market, currency),
+            key=self._position_key(symbol, market, currency, strict=True),
             as_of_date=date.max,
             session=session,
         )
 
     @classmethod
-    def _position_key(cls, symbol: str, market: str, currency: str) -> Tuple[str, str, str]:
+    def _position_key(
+        cls,
+        symbol: str,
+        market: str,
+        currency: str,
+        *,
+        strict: bool = False,
+    ) -> Tuple[str, str, str]:
         return (
-            cls._normalize_symbol_for_position(symbol),
+            cls._normalize_symbol_for_position(symbol, strict=strict),
             cls._normalize_market(market),
             cls._normalize_currency(currency),
         )
