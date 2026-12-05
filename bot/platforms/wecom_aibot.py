@@ -63,6 +63,12 @@ WECOM_AIBOT_WS_URL = "wss://openws.work.weixin.qq.com"
 # 消息内嵌 "errcode=" 文本，SDK 无结构化异常属性，仅能按消息甄别）
 SERVER_REJECTION_MARKER = "errcode="
 
+# 主动推送在认证就绪前的有界等待预算（秒）。与 send 的 ACK timeout_seconds
+# 分离：这里是「等 aibot_subscribe 完成」的预算，固定常量不进配置
+# （OR-COR-1de3f759：并发发送者在 start_background 返回、认证尚未完成时
+# 跳过等待，被服务端认证闸 errcode=44001 拒绝而静默丢消息）。
+AUTH_READY_WAIT_SECONDS = 10.0
+
 
 def _is_server_rejection_error(exc: Optional[BaseException]) -> bool:
     """判别异常是否为服务端明确拒绝（errcode≠0，确定性失败）
@@ -599,6 +605,10 @@ class WecomAibotClient:
         self._background_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._running = False
+        # 认证就绪门（OR-COR-1de3f759）：默认 None，仅 start_background 创建。
+        # None 时 send_to_chat 直接跳过等待——存量「手工 _running=True 直调
+        # send_to_chat」的用例与独立使用路径语义完全不变。
+        self._auth_ready_event: Optional[threading.Event] = None
 
         # 认证失败退避状态（SDK 收到 errcode != 0 只上报不重试，重试在本层做）
         self._auth_failed = False
@@ -643,10 +653,14 @@ class WecomAibotClient:
         @sdk_client.on("disconnected")
         def _on_disconnected(reason):
             logger.warning("[WeCom AI Bot] Disconnected: %s", reason)
+            # SDK 内部断开不触发外层周期 teardown，认证状态自此刻起不可信：
+            # 重连窗口内的发送必须重新等待（OR-COR-ed233665）。
+            self._clear_auth_ready_gate("disconnected")
 
         @sdk_client.on("reconnecting")
         def _on_reconnecting(attempt):
             logger.info("[WeCom AI Bot] Reconnecting (attempt %s)...", attempt)
+            self._clear_auth_ready_gate("reconnecting")
 
         @sdk_client.on("error")
         def _on_error(error):
@@ -692,14 +706,36 @@ class WecomAibotClient:
         delay = self._CYCLE_RETRY_BASE_DELAY_SECONDS * (2 ** exponent)
         return min(delay, self._CYCLE_RETRY_MAX_DELAY_SECONDS)
 
+    def _clear_auth_ready_gate(self, reason: str) -> None:
+        """SDK 内部断开/重连时清零认证就绪门（OR-COR-ed233665/c581b0d8）
+
+        这些事件发生在同一连接周期内（外层 ``_teardown_cycle`` 不会运行），
+        上一条连接置位的就绪状态对新连接不成立：清零后，重连窗口内的
+        发送者经 ``wait_for_auth_ready`` 重新进入等待——预算内认证完成则
+        发送成功、超预算快速失败。``connected`` 不清：它只是 socket 连上、
+        订阅认证尚未发生，可到达的序列里它之前必有 disconnected（清零），
+        首次连接前事件由 ``start_background`` 创建即清零。
+        None 守卫：无后台线程（存量直调路径）时事件不存在，不应凭空创建。
+        """
+        if self._auth_ready_event is not None:
+            self._auth_ready_event.clear()
+            logger.info(
+                "[WeCom AI Bot] Auth-ready gate closed (%s); senders will "
+                "wait for the next successful authentication", reason,
+            )
+
     def _on_authenticated(self) -> None:
-        """认证成功：复位认证与连接周期退避预算"""
+        """认证成功：复位认证与连接周期退避预算，并放行认证等待者"""
         self._auth_attempts = 0
         self._auth_failed = False
         self._planned_auth_delay = None
         self._cycle_failed = False
         self._planned_cycle_delay = None
         self._cycle_attempts = 0
+        # 认证就绪：唤醒 send_to_chat 的等待者（OR-COR-1de3f759）。
+        # None 守卫：无后台线程（存量直调路径）时事件不存在，不应凭空创建。
+        if self._auth_ready_event is not None:
+            self._auth_ready_event.set()
         logger.info("[WeCom AI Bot] Authentication succeeded (aibot_subscribe errcode=0), listening for messages")
 
     def _handle_auth_error(self, error: BaseException) -> None:
@@ -774,6 +810,10 @@ class WecomAibotClient:
             )
             return False
 
+        # 认证就绪门先清零再置 _running=True（OR-COR-1de3f759）：防止上一
+        # 周期残留的 set 状态泄漏进新周期——认证完成前发送者必须等待。
+        self._auth_ready_event = threading.Event()
+        self._auth_ready_event.clear()
         self._running = True
         self._stop_event.clear()
         self._background_thread = threading.Thread(
@@ -844,6 +884,11 @@ class WecomAibotClient:
 
     def _teardown_cycle(self, loop: asyncio.AbstractEventLoop) -> None:
         """收尾一轮连接：断开 SDK 客户端并关闭事件循环"""
+        # 无条件关闭认证就绪门（OR-COR-1de3f759）：连接周期结束（重连、
+        # 重建、放弃）后认证状态不再可信，等待者不得带着上一轮的 set 状态
+        # 穿过认证闸；下一轮认证成功时由 _on_authenticated 重新置位。
+        if self._auth_ready_event is not None:
+            self._auth_ready_event.clear()
         try:
             if self._sdk_client is not None:
                 self._sdk_client.disconnect()
@@ -865,6 +910,49 @@ class WecomAibotClient:
             self._loop = None
             self._handler._loop = None
 
+    def wait_for_auth_ready(self, timeout: float = AUTH_READY_WAIT_SECONDS) -> bool:
+        """有界等待认证就绪（OR-COR-1de3f759，对所有发送者生效）
+
+        - ``_auth_ready_event is None``（未走 start_background 的存量直调
+          路径）直接放行——等待门只在后台连接生命周期内存在；
+        - 轮询实现：每轮 ``_stop_event.wait(0.2)`` 后复查就绪/放弃/停止，
+          认证放弃（``_running=False``）与 stop()（``_stop_event`` 置位，
+          同步唤醒等待者）都能让等待者快速返回，绝不睡满预算；
+        - 入口 ``_running=False`` 立即返 False（零等待）。
+
+        Returns:
+            认证是否就绪（True=可发送；False=放弃/停止/预算耗尽，调用方
+            应按未发送处理）
+        """
+        event = self._auth_ready_event
+        if event is None:
+            return True
+        if not self._running:
+            return False
+        deadline = time.monotonic() + timeout
+        while True:
+            # 每轮重读事件引用：start_background 重启周期会替换
+            # _auth_ready_event（:793），轮询 stale Event 会白等满预算——
+            # give-up + restart 竞速下等待者必须感知新周期的事件。
+            event = self._auth_ready_event
+            if event is None:
+                return True
+            if event.is_set():
+                return True
+            if not self._running or self._stop_event.is_set():
+                logger.warning(
+                    "[WeCom AI Bot] Authentication wait aborted (client stopped or auth given up)"
+                )
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "[WeCom AI Bot] Authentication not ready within %.1fs, aborting wait",
+                    timeout,
+                )
+                return False
+            self._stop_event.wait(min(0.2, remaining))
+
     def send_to_chat(self, chatid: str, text: str, timeout_seconds: float = 15.0) -> bool:
         """向指定会话主动推送 markdown 消息（aibot_send_msg，同步等待回执）
 
@@ -885,6 +973,18 @@ class WecomAibotClient:
         """
         conversation_key = chatid or "unknown"
         handler = self._handler
+
+        # 认证就绪前的有界等待（OR-COR-1de3f759）：等待逻辑只此一处、在
+        # 配额临界区之前——等待者感知认证完成（放行）、认证放弃/stop()
+        # （快速失败）与预算耗尽（放弃本次），全程零记账。等待期间被拒绝
+        # 不消耗双窗口额度。
+        if not self.wait_for_auth_ready():
+            logger.warning(
+                "[WeCom AI Bot] Authentication not ready, proactive push dropped "
+                "(zero quota accounting): key=%s",
+                conversation_key,
+            )
+            return False
 
         # 配额 + 可用性判定 + 调度（同一临界区，r3 原子语义 + r4 可用性前置
         # + r5 token 标识 + r8 调度入区：teardown 无法插到「扣量后、调度前」

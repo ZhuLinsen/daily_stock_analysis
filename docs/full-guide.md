@@ -1253,9 +1253,21 @@ WECOM_AIBOT_ENABLED=false          # 默认关；开启前先完成下面两项
 WECOM_AIBOT_BOT_ID=                # 企业微信后台智能机器人的 Bot ID
 WECOM_AIBOT_SECRET=                # 长连接专用 Secret（与群机器人 Token/EncodingAESKey 是不同凭据）
 WECOM_AIBOT_REPLY_STREAM=false     # 可选：用 stream 流式回复（默认一次性 markdown 回复）
+WECOM_AIBOT_PUSH_ENABLED=false     # 可选：主动推送渠道（默认关，见下）
+WECOM_AIBOT_PUSH_CHAT_ID=          # 主动推送目标会话 chatid（单聊=用户 userid，群聊=群 ID）
 ```
 
 依赖 `wecom-aibot-python-sdk>=1.0.2`（`pip install -r requirements.txt` 已包含；缺失时模块可正常导入、功能自动关闭并提示安装命令）。限制：单机器人仅一条有效长连接（系统已内置互斥与重连风暴防护）；单会话回复上限 30 条/分钟；非超管创建的机器人收到的用户 `userid` 为密文（官方协议限制）。
+
+**主动推送渠道（可选，默认关）：**除对话回复外，还可让分析报告（个股/日报等）经通知体系主动推送到指定企微会话。需 `WECOM_AIBOT_ENABLED=true` 且凭据齐备，再设置 `WECOM_AIBOT_PUSH_CHAT_ID` 并开启 `WECOM_AIBOT_PUSH_ENABLED`。该渠道与对话来源会话互斥：`/analyze` 等命令的回复始终只走来源会话（旁路语义），不会因开启推送而重复收到；在纯 CLI/定时模式下没有后台长连接时，首次推送会自动拉起后台客户端。超长报告（超过单条 4096 字节上限，如完整日报）自动按块分批发送。官方前置条件：目标用户须先给机器人发过消息（会话已存在），否则服务端拒绝推送。
+
+**对话内自选股管理（`/watchlist`）：**
+
+- `/watchlist` 或 `/watchlist list`——查看当前自选列表（公开，无需管理员）；
+- `/watchlist add <代码>`——加入自选；`/watchlist remove <代码>`——移出自选。两者仅限 `BOT_ADMIN_USERS` 配置的管理员（逗号分隔的用户 ID，企微为消息 userid）；`BOT_ADMIN_USERS` 未配置时命令会拒绝并提示配置方法；
+- 代码与 Web API 自选股入口走同一校验（支持 `600519`、`AAPL`、`HK00700`、`930955.CSI` 等形态），且每次只接受一个代码参数；修改结果与 Web 设置页实时互通（同一配置项 `STOCK_LIST`）。
+
+> 误改自选列表的恢复方式：在 Web 设置页（或 `/watchlist add/remove`）重新调整即可——写入走乐观并发校验，失败时列表保持原样并如实报错，不会部分写入。
 
 ### 飞书
 
@@ -2035,7 +2047,7 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 | --- | --- | --- | --- |
 | `price_cross` | `above` / `below` | `price` | 当前价上破或下破指定价格 |
 | `price_change_percent` | `up` / `down` | `change_pct` | 涨跌幅达到指定百分比 |
-| `volume_spike` | - | `multiplier` | 最新成交量超过近 20 日均量的指定倍数 |
+| `volume_spike` | - | `multiplier` | 最新成交量超过近 20 日均量（最新一根之前的 20 根日线，不含最新一根）的指定倍数 |
 | `ma_price_cross` | `above` / `below` | `window` | 日线 close 相对 MA(window) 边缘上穿或下穿 |
 | `rsi_threshold` | `above` / `below` | `period`、`threshold` | RSI 边缘上穿或下穿阈值 |
 | `macd_cross` | `bullish_cross` / `bearish_cross` | `fast_period`、`slow_period`、`signal_period` | DIF/DEA 边缘金叉或死叉 |

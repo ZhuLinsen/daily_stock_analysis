@@ -604,6 +604,34 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['仅影响企微智能机器人的回复呈现形式，不影响命令处理逻辑。'],
     notes: ['官方限制：stream 消息需在 10 分钟内 finish。'],
   },
+  'settings.notification.WECOM_AIBOT_PUSH_ENABLED': {
+    title: '企微智能机器人主动推送',
+    summary: '启用分析报告经通知体系主动推送到企微会话（Issue #755 Phase 2），默认关闭。',
+    usage: '先开启 WECOM_AIBOT_ENABLED 并配置 BOT_ID/SECRET，再设置 WECOM_AIBOT_PUSH_CHAT_ID，最后开启本开关。',
+    valueNotes: [
+      'false（默认）：不主动推送；对话式命令回复不受影响。',
+      'true：个股/日报等报告通知会额外推送到 WECOM_AIBOT_PUSH_CHAT_ID 指定会话。',
+    ],
+    impact: [
+      '在通知渠道链路中新增企微智能机器人推送渠道（可参与 NOTIFICATION_*_CHANNELS 路由）。',
+      '依赖长连接客户端运行；CLI/定时模式下首次推送时会自动拉起后台客户端。',
+    ],
+    notes: [
+      '目标会话须先与机器人建过会话（用户先发过消息），否则服务端会拒绝推送。',
+      '开启后需重启相关服务进程生效。',
+    ],
+  },
+  'settings.notification.WECOM_AIBOT_PUSH_CHAT_ID': {
+    title: '企微智能机器人推送目标会话',
+    summary: '主动推送渠道的目标会话 chatid；单聊填用户 userid，群聊填群 ID。',
+    usage: '从机器人收到消息的回调里获取 chatid 填入 WECOM_AIBOT_PUSH_CHAT_ID；WECOM_AIBOT_PUSH_ENABLED=true 时必填。',
+    valueNotes: [
+      '单聊会话：填用户的 userid（官方协议：单聊推送 chatid 即 userid）。',
+      '群聊会话：填群的 chatid。',
+    ],
+    impact: ['决定分析报告推送的目的地；为空时推送渠道不会激活。'],
+    notes: ['非超管创建的机器人收到的 userid 为密文，需原样透传，属官方协议限制。'],
+  },
   'settings.notification.DINGTALK_WEBHOOK_URL': {
     title: '钉钉群机器人 Webhook',
     summary: '通过普通钉钉群机器人 Webhook 推送通知，与 App/Stream 模式相互独立。',
@@ -1943,6 +1971,34 @@ const settingsHelpEnUS: SettingsHelpMap = {
     ],
     impact: ['Only affects how WeCom AI bot replies are presented; command handling is unchanged.'],
     notes: ['Official constraint: a stream message must finish within 10 minutes.'],
+  },
+  'settings.notification.WECOM_AIBOT_PUSH_ENABLED': {
+    title: 'WeCom AI Bot Push Channel',
+    summary: 'Push analysis reports to a WeCom session through the notification pipeline (Issue #755 Phase 2); off by default.',
+    usage: 'Enable WECOM_AIBOT_ENABLED with BOT_ID/SECRET first, set WECOM_AIBOT_PUSH_CHAT_ID, then turn on this switch.',
+    valueNotes: [
+      'false (default): no proactive push; conversational command replies are unaffected.',
+      'true: stock/daily report notifications are additionally pushed to the session set by WECOM_AIBOT_PUSH_CHAT_ID.',
+    ],
+    impact: [
+      'Adds the WeCom AI Bot push channel to the notification pipeline (routable via NOTIFICATION_*_CHANNELS).',
+      'Depends on the long-connection client; in CLI/scheduler mode the background client is lazy-started on first push.',
+    ],
+    notes: [
+      'The target session must exist (the user must have messaged the bot before), otherwise the server rejects the push.',
+      'Restart the relevant service process after saving.',
+    ],
+  },
+  'settings.notification.WECOM_AIBOT_PUSH_CHAT_ID': {
+    title: 'WeCom AI Bot Push Chat ID',
+    summary: 'Target session chatid for the push channel: the user userid for single chats, or the group chatid for group chats.',
+    usage: 'Copy the chatid from a bot callback frame into WECOM_AIBOT_PUSH_CHAT_ID; required when WECOM_AIBOT_PUSH_ENABLED=true.',
+    valueNotes: [
+      'Single chat: fill in the user userid (official protocol: single-chat pushes use the userid as chatid).',
+      'Group chat: fill in the group chatid.',
+    ],
+    impact: ['Decides where report pushes land; the push channel stays inactive while empty.'],
+    notes: ['For non-super-admin bots the userid arrives encrypted and must be passed through as-is (official protocol limit).'],
   },
   'settings.notification.DINGTALK_WEBHOOK_URL': {
     title: 'DingTalk Group Bot Webhook',

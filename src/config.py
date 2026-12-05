@@ -1749,6 +1749,10 @@ class Config:
     wecom_aibot_bot_id: Optional[str] = None        # 智能机器人 Bot ID
     wecom_aibot_secret: Optional[str] = None        # 长连接专用 Secret
     wecom_aibot_reply_stream: bool = False          # 是否用 stream 流式回复（默认关）
+    # 企微智能机器人主动推送（Issue #755 Phase 2，默认关）：分析报告经通知
+    # 体系推送到指定会话；需长连接已启用且凭据齐备
+    wecom_aibot_push_enabled: bool = False          # 是否启用主动推送渠道（默认关）
+    wecom_aibot_push_chat_id: Optional[str] = None  # 推送目标会话 chatid（单聊=用户 userid，群聊=群 ID）
     
     # Telegram 机器人 - 已有 telegram_bot_token, telegram_chat_id
     telegram_webhook_secret: Optional[str] = None   # Webhook 密钥
@@ -2734,6 +2738,9 @@ class Config:
             wecom_aibot_bot_id=os.getenv('WECOM_AIBOT_BOT_ID'),
             wecom_aibot_secret=os.getenv('WECOM_AIBOT_SECRET'),
             wecom_aibot_reply_stream=os.getenv('WECOM_AIBOT_REPLY_STREAM', 'false').lower() == 'true',
+            # 企微智能机器人主动推送（Phase 2，默认关）
+            wecom_aibot_push_enabled=os.getenv('WECOM_AIBOT_PUSH_ENABLED', 'false').lower() == 'true',
+            wecom_aibot_push_chat_id=os.getenv('WECOM_AIBOT_PUSH_CHAT_ID'),
             # Telegram
             telegram_webhook_secret=os.getenv('TELEGRAM_WEBHOOK_SECRET'),
             # Discord 机器人扩展配置

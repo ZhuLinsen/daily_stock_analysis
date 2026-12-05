@@ -1871,7 +1871,7 @@ When `AGENT_EVENT_MONITOR_ENABLED=true`, schedule mode runs the alert worker eve
 | --- | --- | --- | --- |
 | `price_cross` | `above` / `below` | `price` | Current price crosses a fixed threshold |
 | `price_change_percent` | `up` / `down` | `change_pct` | Intraday change percentage reaches a threshold |
-| `volume_spike` | - | `multiplier` | Latest volume exceeds the recent 20-day average by this multiplier |
+| `volume_spike` | - | `multiplier` | Latest volume exceeds the 20-day average (the 20 bars before the latest one, latest excluded) by this multiplier |
 | `ma_price_cross` | `above` / `below` | `window` | Daily close edge-crosses MA(window) |
 | `rsi_threshold` | `above` / `below` | `period`, `threshold` | RSI edge-crosses a threshold |
 | `macd_cross` | `bullish_cross` / `bearish_cross` | `fast_period`, `slow_period`, `signal_period` | DIF/DEA edge golden/death cross |

@@ -15,7 +15,7 @@ from datetime import datetime
 from functools import partial
 from queue import Empty
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from src.config import Config, get_config
 from src.scheduler import Scheduler, normalize_schedule_times
@@ -27,6 +27,10 @@ RUNTIME_SCHEDULER_RUN_IMMEDIATELY_ENV = "DSA_RUNTIME_SCHEDULER_RUN_IMMEDIATELY"
 RUNTIME_SCHEDULER_SUPPRESS_START_ENV = "DSA_RUNTIME_SCHEDULER_SUPPRESS_START"
 RUNTIME_SCHEDULER_ARGS_ENV = "DSA_RUNTIME_SCHEDULER_ARGS"
 RUNTIME_SCHEDULER_TIMEOUT_ENV = "DSA_RUNTIME_SCHEDULER_TIMEOUT_SECONDS"
+# spawn 子进程自标记（OR-COR-84d93ecb）：子进程无法复用父进程的长连接单例，
+# 下游惰性连接路径（如企微推送 sender）据此拒绝在子进程内再起同 Bot ID 的
+# 第二条连接——新订阅认证成功会踢掉父进程的对话连接。
+RUNTIME_SCHEDULER_CHILD_ENV = "DSA_RUNTIME_SCHEDULER_CHILD"
 DEFAULT_RUNTIME_SCHEDULER_TIMEOUT_SECONDS = 45 * 60
 WORKER_EXIT_GRACE_SECONDS = 15.0
 _RUNTIME_ANALYSIS_LOCK = threading.Lock()
@@ -60,12 +64,120 @@ def run_with_global_analysis_lock(
     return True
 
 
+def mark_runtime_scheduler_child_process() -> None:
+    """Mark the current process as a runtime-scheduler spawn child.
+
+    Called at the top of the spawn target so the whole analysis subtree
+    (grandchildren inherit the environment) is identifiable in-process —
+    the only reliable cross-process signal, since module singletons and
+    locks do not survive the process boundary (OR-COR-84d93ecb).
+    """
+    os.environ[RUNTIME_SCHEDULER_CHILD_ENV] = "1"
+
+
+def is_runtime_scheduler_child_process() -> bool:
+    """True inside a runtime-scheduler spawned analysis child process."""
+    return bool(os.environ.get(RUNTIME_SCHEDULER_CHILD_ENV))
+
+
+# Spawn 子进程内暂存的企微推送（OR-COR-a35bdd10）：子进程拿不到父进程的
+# 长连接单例（同 Bot ID 第二条连接会把父进程对话连接踢下线），sender 因此
+# 把报告暂存到这里而不是静默丢弃；worker 结果协议（``pending_wecom_reports``）
+# 把列表交回持有连接的父进程代发。单个 spawn 子进程只跑一次分析然后退出，
+# 不存在并发污染，模块级列表即可。
+PENDING_WECOM_REPORTS: List[Tuple[str, str]] = []
+
+# relay 代启互斥（OR-COR-a35bdd10 深化）：父进程客户端未运行时带锁惰性
+# start_background，防止并发 relay（多 worker 结果同批回传）双启。与 sender
+# 侧 ``_wecom_aibot_push_start_lock`` 模式一致：锁内双检 is_running，恰好
+# 一次启动；start_background 自身对存活线程也拒绝二次启动（纵深防御）。
+_wecom_relay_start_lock = threading.Lock()
+
+
+def record_pending_wecom_report(chat_id: str, content: str) -> None:
+    """Queue one deferred wecom push for delivery by the parent process."""
+    PENDING_WECOM_REPORTS.append((str(chat_id), str(content)))
+
+
+def _drain_pending_wecom_reports() -> List[Tuple[str, str]]:
+    """Return and clear the deferred reports (worker-exit handoff)."""
+    reports = list(PENDING_WECOM_REPORTS)
+    PENDING_WECOM_REPORTS.clear()
+    return reports
+
+
+def _send_wecom_report_content(client: Any, chat_id: str, content: str) -> bool:
+    """Send one deferred wecom report, chunking oversized bodies.
+
+    OR-COR-1f63b4e7: the relay used to hand the full sanitized report to a
+    single ``send_to_chat`` markdown body. Reports over the capability
+    table's ``max_text_bytes`` (4096) were rejected by the server, so a
+    Web/API scheduled report was lost entirely even though the analysis
+    succeeded. This reuses the sender module's chunking mechanism — the
+    shared ``chunk_content_by_max_bytes`` plus the declared
+    ``WECOM_AIBOT_MAX_TEXT_BYTES`` — with the same delivery semantics as
+    ``WecomAibotSender._send_chunked``: chunks are sent in order, the
+    first failed chunk stops the remaining ones, and the delivered count
+    is logged (no fabricated success). Content within the limit keeps the
+    plain single-send behavior.
+    """
+    from src.formatters import chunk_content_by_max_bytes
+    from src.notification_sender.wecom_aibot_sender import (
+        WECOM_AIBOT_MAX_TEXT_BYTES,
+    )
+
+    content_bytes = len(content.encode("utf-8"))
+    if content_bytes <= WECOM_AIBOT_MAX_TEXT_BYTES:
+        return bool(client.send_to_chat(chat_id, content))
+    logger.info(
+        "Runtime scheduler relays an oversized deferred wecom report to "
+        "chat %s in chunks (%d bytes > %d)",
+        chat_id,
+        content_bytes,
+        WECOM_AIBOT_MAX_TEXT_BYTES,
+    )
+    chunks = chunk_content_by_max_bytes(
+        content, WECOM_AIBOT_MAX_TEXT_BYTES, add_page_marker=True
+    )
+    total_chunks = len(chunks)
+    delivered = 0
+    for index, chunk in enumerate(chunks):
+        try:
+            ok = bool(client.send_to_chat(chat_id, chunk))
+        except Exception as exc:  # noqa: BLE001 - mirror sender chunk isolation
+            logger.error(
+                "Runtime scheduler relay chunk %d/%d to chat %s raised "
+                "(%s); %d/%d chunk(s) delivered before failure",
+                index + 1,
+                total_chunks,
+                chat_id,
+                exc,
+                delivered,
+                total_chunks,
+            )
+            return False
+        if not ok:
+            logger.error(
+                "Runtime scheduler relay chunk %d/%d to chat %s was "
+                "rejected; %d/%d chunk(s) delivered before failure",
+                index + 1,
+                total_chunks,
+                chat_id,
+                delivered,
+                total_chunks,
+            )
+            return False
+        delivered += 1
+    return delivered == total_chunks
+
+
 def _run_scheduled_analysis_process(
     result_queue: Any,
     stock_codes: Optional[List[str]],
     schedule_args_overrides: Dict[str, Any],
 ) -> None:
     """Run one analysis in a spawn-safe child process."""
+    mark_runtime_scheduler_child_process()
     if os.name == "posix":
         try:
             os.setsid()
@@ -86,6 +198,8 @@ def _run_scheduled_analysis_process(
         result_queue.put({
             "success": success, "error": service._last_error,
             "skipped": service._last_skip_reason,
+            # OR-COR-a35bdd10：子进程内被推迟的企微推送，交父进程代发。
+            "pending_wecom_reports": _drain_pending_wecom_reports(),
         })
     finally:
         close_queue = getattr(result_queue, "close", None)
@@ -593,6 +707,9 @@ class RuntimeSchedulerService:
                     self._last_error = None
                 else:
                     self._last_error = result.get("error") or "runtime scheduled analysis failed"
+            self._relay_pending_wecom_reports(
+                result.get("pending_wecom_reports") or []
+            )
         except Exception as exc:  # noqa: BLE001 - watchdog failures must release the scheduler.
             with self._analysis_process_lock:
                 if generation == self._analysis_generation:
@@ -609,6 +726,164 @@ class RuntimeSchedulerService:
                 result_queue.close()
             if timeout_partial_context is not None:
                 self._apply_timeout_partial_outcome(timeout_partial_context)
+
+    def _relay_pending_wecom_reports(self, reports: List[Tuple[str, str]]) -> None:
+        """Deliver spawn-child-deferred wecom pushes from the parent process.
+
+        OR-COR-a35bdd10: the spawn child cannot hold the parent's
+        long-connection singleton (a second connection with the same bot id
+        kicks the conversation client off), so its sender deferred the
+        reports here. The parent delivers them synchronously with its own
+        client.
+
+        语义修订（OR-COR-a35bdd10 深化）：当父进程客户端尚未运行时（
+        ``uvicorn server:app`` 直启形态从不经过 ``main.py`` 的
+        ``start_bot_stream_clients`` 钩子，这是 server.py 文档化的启动
+        方式），relay 不再仅 log 放弃，而是**带锁惰性代启**连接后逐条
+        代发——子进程已被守卫禁止建连，此时父进程是唯一能安全建连的
+        进程，"父进程负责确保连接"正是该形态下的正确职责。代启失败
+        （SDK 缺失/认证放弃）或总开关关闭时如实 log warning 放弃；每一
+        步失败都只记日志、绝不抛出：分析已成功完成，通知问题不得把调度
+        状态翻成失败。投递按能力表声明的字节上限分块（OR-COR-1f63b4e7，
+        见 ``_send_wecom_report_content``）：超限报告整条发送会被服务端
+        拒绝并导致报告丢失。
+        """
+        if not reports:
+            return
+        config = self._config_provider()
+        if not bool(getattr(config, "wecom_aibot_enabled", False)):
+            logger.warning(
+                "Runtime scheduler holds %d deferred wecom report(s) from the "
+                "analysis child but WECOM_AIBOT_ENABLED is off in the parent "
+                "process; reports cannot be delivered",
+                len(reports),
+            )
+            return
+        try:
+            from bot.platforms.wecom_aibot import get_wecom_aibot_client
+        except Exception as exc:  # noqa: BLE001 - bot layer is optional
+            logger.warning(
+                "Runtime scheduler cannot load the wecom aibot client factory "
+                "(%s); %d deferred report(s) not delivered",
+                exc,
+                len(reports),
+            )
+            return
+        try:
+            client = get_wecom_aibot_client()
+        except Exception as exc:  # noqa: BLE001 - factory must not crash the scheduler
+            logger.warning(
+                "Runtime scheduler wecom client factory failed (%s); "
+                "%d deferred report(s) not delivered",
+                exc,
+                len(reports),
+            )
+            return
+        if client is None:
+            logger.warning(
+                "Runtime scheduler wecom client unavailable (SDK missing or "
+                "credentials not configured); %d deferred report(s) not "
+                "delivered",
+                len(reports),
+            )
+            return
+        if not getattr(client, "is_running", False):
+            if not self._lazily_start_wecom_client_for_relay(client, len(reports)):
+                return
+        for chat_id, content in reports:
+            try:
+                # OR-COR-1f63b4e7：超限报告按能力表声明的字节上限分块投递
+                # （复用 sender 模块的分块机制与语义），限额内保持单发不变。
+                delivered = _send_wecom_report_content(client, chat_id, content)
+            except Exception as exc:  # noqa: BLE001 - per-item isolation
+                logger.error(
+                    "Runtime scheduler failed to relay a deferred wecom "
+                    "report to chat %s: %s",
+                    chat_id,
+                    exc,
+                )
+                continue
+            if delivered:
+                logger.info(
+                    "Runtime scheduler relayed a deferred wecom report to "
+                    "chat %s",
+                    chat_id,
+                )
+            else:
+                logger.error(
+                    "Runtime scheduler wecom client rejected a deferred "
+                    "report for chat %s (send_to_chat returned False)",
+                    chat_id,
+                )
+
+    def _lazily_start_wecom_client_for_relay(self, client: Any, report_count: int) -> bool:
+        """父进程带锁惰性代启企微长连接（OR-COR-a35bdd10 深化）。
+
+        uvicorn 直启形态（``uvicorn server:app``，server.py 文档化的启动
+        方式）不经过 ``main.start_bot_stream_clients``，父进程长连接可能
+        从未被启动——子进程已被守卫禁止建连，父进程是唯一能安全建连的
+        进程，relay 在此代启连接。守卫两道：总开关
+        ``wecom_aibot_enabled``（relay 入口已查）+ 非 spawn 子进程
+        （纵深防御：子进程内绝不以同 Bot ID 拉第二条连接踢掉父进程会话）。
+
+        Returns:
+            True = 客户端可用（原本就运行或本次代启成功且认证就绪）；
+            False = 无法确保连接（代启失败/认证放弃/子进程守卫命中），
+            调用方按"未投递"放弃并只记日志。
+        """
+        if is_runtime_scheduler_child_process():
+            logger.warning(
+                "Runtime-scheduler spawn child must never start a second "
+                "connection for the same bot id; %d deferred report(s) not "
+                "delivered (defense in depth, relay runs in the parent)",
+                report_count,
+            )
+            return False
+        with _wecom_relay_start_lock:
+            # 双检：等锁期间并发 relay 可能已完成启动
+            if getattr(client, "is_running", False):
+                return True
+            logger.info(
+                "Runtime scheduler lazily starting the parent wecom aibot "
+                "client for deferred report relay (uvicorn direct-start mode "
+                "never ran the main.py client hooks)"
+            )
+            try:
+                started = bool(client.start_background())
+            except Exception as exc:  # noqa: BLE001 - 通知问题不得翻调度状态
+                logger.warning(
+                    "Runtime scheduler failed to lazily start the wecom "
+                    "client (%s); %d deferred report(s) not delivered",
+                    exc,
+                    report_count,
+                )
+                return False
+        if not started:
+            logger.warning(
+                "Runtime scheduler could not start the wecom client (SDK "
+                "missing or already-running thread); %d deferred report(s) "
+                "not delivered",
+                report_count,
+            )
+            return False
+        try:
+            auth_ready = bool(client.wait_for_auth_ready())
+        except Exception as exc:  # noqa: BLE001 - 通知问题不得翻调度状态
+            logger.warning(
+                "Runtime scheduler auth-ready wait failed (%s); %d deferred "
+                "report(s) not delivered",
+                exc,
+                report_count,
+            )
+            return False
+        if not auth_ready:
+            logger.warning(
+                "Runtime scheduler wecom client authentication not ready "
+                "within budget; %d deferred report(s) not delivered",
+                report_count,
+            )
+            return False
+        return True
 
     def _start_analysis_watchdog(
         self,
