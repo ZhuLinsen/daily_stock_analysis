@@ -82,9 +82,48 @@ class BacktestSummaryTestCase(unittest.TestCase):
             eval_window_days=5,
             engine_version="v1",
         )
+        self.assertEqual(summary["completed_count"], 1)
+        self.assertEqual(summary["win_count"], 1)
+        self.assertEqual(summary["loss_count"], 0)
+        self.assertEqual(summary["win_rate_pct"], 100.0)
         self.assertEqual(summary["avg_stock_return_pct"], 10.0)
-        self.assertEqual(summary["avg_simulated_return_pct"], 2.0)
-        self.assertEqual(summary["avg_days_to_first_hit"], 3.0)
+        self.assertEqual(summary["avg_simulated_return_pct"], 8.0)
+        self.assertEqual(summary["avg_days_to_first_hit"], 2.0)
+
+        valid_loss_with_legacy_inf = [
+            FakeRow(
+                outcome="loss",
+                direction_correct=False,
+                stock_return_pct=-10.0,
+                simulated_return_pct=-10.0,
+                hit_stop_loss=False,
+                hit_take_profit=False,
+                first_hit="neither",
+            ),
+            FakeRow(
+                outcome="win",
+                direction_correct=True,
+                stock_return_pct=math.inf,
+                simulated_return_pct=math.inf,
+                hit_stop_loss=False,
+                hit_take_profit=False,
+                first_hit="neither",
+            ),
+        ]
+        legacy_summary = BacktestEngine.compute_summary(
+            results=valid_loss_with_legacy_inf,
+            scope="stock",
+            code="600519",
+            eval_window_days=5,
+            engine_version="v1",
+        )
+        self.assertEqual(legacy_summary["completed_count"], 1)
+        self.assertEqual(legacy_summary["win_count"], 0)
+        self.assertEqual(legacy_summary["loss_count"], 1)
+        self.assertEqual(legacy_summary["win_rate_pct"], 0.0)
+        self.assertEqual(legacy_summary["avg_stock_return_pct"], -10.0)
+        self.assertEqual(legacy_summary["avg_simulated_return_pct"], -10.0)
+        self.assertEqual(legacy_summary["diagnostics"]["eval_status"].get("error"), 1)
 
         only_non_finite_rows = [
             FakeRow(
@@ -103,6 +142,8 @@ class BacktestSummaryTestCase(unittest.TestCase):
             eval_window_days=5,
             engine_version="v1",
         )
+        self.assertEqual(only_bad["completed_count"], 0)
+        self.assertIsNone(only_bad["win_rate_pct"])
         self.assertIsNone(only_bad["avg_stock_return_pct"])
         self.assertIsNone(only_bad["avg_simulated_return_pct"])
         self.assertIsNone(only_bad["avg_days_to_first_hit"])
