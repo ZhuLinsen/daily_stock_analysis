@@ -16,6 +16,8 @@ NEW_GHCR = "sha256:" + "1" * 64
 NEW_HUB = "sha256:" + "2" * 64
 OLD_GHCR = "sha256:" + "3" * 64
 OLD_HUB = "sha256:" + "4" * 64
+HIGHER_GHCR = "sha256:" + "5" * 64
+HIGHER_HUB = "sha256:" + "6" * 64
 TAG = "v1.2.3"
 
 FAKE_DOCKER = """#!/usr/bin/env python3
@@ -81,7 +83,8 @@ elif command == "create":
     else:
         refs[target] = digest
     state_file.write_text(json.dumps(state), encoding="utf-8")
-    if target == os.environ.get("FAIL_TARGET") and digest == os.environ.get("RELEASE_DOCKERHUB_DIGEST"):
+    fail_digest = os.environ.get("FAIL_DIGEST") or os.environ.get("RELEASE_DOCKERHUB_DIGEST")
+    if target == os.environ.get("FAIL_TARGET") and digest == fail_digest:
         sys.exit("simulated failure after registry write")
 else:
     sys.exit(f"unexpected command: {command}")
@@ -230,6 +233,21 @@ def test_latest_mode_guards_against_semver_downgrade(tmp_path: Path) -> None:
     state = _base_state()
     state["refs"][f"{GHCR}:v3.9.0"] = NEW_GHCR
     state["refs"][f"{HUB}:v3.9.0"] = NEW_HUB
+    state["refs"][f"{GHCR}:v3.10.0"] = OLD_GHCR
+    state["refs"][f"{HUB}:v3.10.0"] = OLD_HUB
+
+    check_result, _, check_summary = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "check-latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.9.0",
+            "RELEASE_STABLE_TAGS": "v3.10.0 v3.9.0",
+        },
+    )
+    assert check_result.returncode == 0, check_result.stderr
+    assert check_result.stdout.strip() == "should_promote_latest=false"
+    assert "Skipped `latest` queue for `v3.9.0`: newer image-ready stable release `v3.10.0`" in check_summary
 
     skipped_result, skipped_state, skipped_summary = _run_script(
         tmp_path,
@@ -237,13 +255,16 @@ def test_latest_mode_guards_against_semver_downgrade(tmp_path: Path) -> None:
         args=["--mode", "latest"],
         extra_env={
             "RELEASE_TAG": "v3.9.0",
-            "RELEASE_HIGHEST_STABLE_TAG": "v3.10.0",
+            "RELEASE_STABLE_TAGS": "v3.10.0 v3.9.0",
         },
     )
     assert skipped_result.returncode == 0, skipped_result.stderr
     assert skipped_state["refs"][f"{GHCR}:latest"] == OLD_GHCR
     assert skipped_state["refs"][f"{HUB}:latest"] == OLD_HUB
-    assert "Skipped `latest` promotion for `v3.9.0`: newer stable release `v3.10.0`" in skipped_summary
+    assert (
+        "Skipped `latest` promotion for `v3.9.0`: newer image-ready stable release `v3.10.0` is already active on `latest`"
+        in skipped_summary
+    )
 
     # Conversely, v3.10.0 > v3.9.0 must advance :latest.
     advance_state = _base_state()
@@ -255,12 +276,208 @@ def test_latest_mode_guards_against_semver_downgrade(tmp_path: Path) -> None:
         args=["--mode", "latest"],
         extra_env={
             "RELEASE_TAG": "v3.10.0",
-            "RELEASE_HIGHEST_STABLE_TAG": "v3.9.0",
+            "RELEASE_STABLE_TAGS": "v3.9.0",
         },
     )
     assert advance_result.returncode == 0, advance_result.stderr
     assert final_advance["refs"][f"{GHCR}:latest"] == NEW_GHCR
     assert final_advance["refs"][f"{HUB}:latest"] == NEW_HUB
+
+
+def test_imageless_newer_github_release_does_not_block_latest(tmp_path: Path) -> None:
+    """A newer GitHub Release without published Docker images must not block a ready release."""
+    state = _base_state()
+    state["refs"][f"{GHCR}:v3.35.0"] = NEW_GHCR
+    state["refs"][f"{HUB}:v3.35.0"] = NEW_HUB
+
+    check_result, _, check_summary = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "check-latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.35.0",
+            "RELEASE_STABLE_TAGS": "v3.35.1",
+        },
+    )
+    assert check_result.returncode == 0, check_result.stderr
+    assert check_result.stdout.strip() == "should_promote_latest=true"
+    assert "Ignoring newer stable release `v3.35.1`" in check_summary
+
+    result, final_state, summary = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.35.0",
+            "RELEASE_STABLE_TAGS": "v3.35.1",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert final_state["refs"][f"{GHCR}:latest"] == NEW_GHCR
+    assert final_state["refs"][f"{HUB}:latest"] == NEW_HUB
+    assert "Ignoring newer stable release `v3.35.1`" in summary
+
+
+def test_partially_published_newer_release_does_not_block_latest(tmp_path: Path) -> None:
+    """A newer release published only to GHCR (missing Docker Hub) must not block a ready release."""
+    state = _base_state()
+    state["refs"][f"{GHCR}:v3.35.0"] = NEW_GHCR
+    state["refs"][f"{HUB}:v3.35.0"] = NEW_HUB
+    state["refs"][f"{GHCR}@{HIGHER_GHCR}"] = HIGHER_GHCR
+    state["refs"][f"{GHCR}:v3.35.1"] = HIGHER_GHCR
+
+    check_result, _, _ = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "check-latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.35.0",
+            "RELEASE_STABLE_TAGS": "v3.35.1",
+        },
+    )
+    assert check_result.returncode == 0, check_result.stderr
+    assert check_result.stdout.strip() == "should_promote_latest=true"
+
+    result, final_state, summary = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.35.0",
+            "RELEASE_STABLE_TAGS": "v3.35.1",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert final_state["refs"][f"{GHCR}:latest"] == NEW_GHCR
+    assert final_state["refs"][f"{HUB}:latest"] == NEW_HUB
+    assert f"no published image found at `{HUB}:v3.35.1`" in summary
+
+
+def test_imageless_highest_falls_through_to_next_image_ready_higher_release(tmp_path: Path) -> None:
+    """Ignoring an image-less v3.35.1 must still respect an image-ready v3.35.0 above v3.34.8."""
+    state = _base_state()
+    state["refs"][f"{GHCR}:v3.34.8"] = NEW_GHCR
+    state["refs"][f"{HUB}:v3.34.8"] = NEW_HUB
+    state["refs"][f"{GHCR}:v3.35.0"] = OLD_GHCR
+    state["refs"][f"{HUB}:v3.35.0"] = OLD_HUB
+
+    check_result, _, _ = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "check-latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.34.8",
+            "RELEASE_STABLE_TAGS": "v3.35.0 v3.35.1",
+        },
+    )
+    assert check_result.returncode == 0, check_result.stderr
+    assert check_result.stdout.strip() == "should_promote_latest=false"
+
+    result, final_state, summary = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.34.8",
+            "RELEASE_STABLE_TAGS": "v3.35.0 v3.35.1",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert final_state["refs"][f"{GHCR}:latest"] == OLD_GHCR
+    assert final_state["refs"][f"{HUB}:latest"] == OLD_HUB
+    assert "Ignoring newer stable release `v3.35.1`" in summary
+    assert "newer image-ready stable release `v3.35.0` is already active on `latest`" in summary
+
+
+def test_older_release_converges_latest_to_newer_image_ready_release_and_recovers(tmp_path: Path) -> None:
+    """If an older release displaces a newer ready release in the queue, :latest still converges."""
+    state = _base_state()
+    state["refs"][f"{GHCR}:v3.35.0"] = NEW_GHCR
+    state["refs"][f"{HUB}:v3.35.0"] = NEW_HUB
+    state["refs"][f"{GHCR}@{HIGHER_GHCR}"] = HIGHER_GHCR
+    state["refs"][f"{HUB}@{HIGHER_HUB}"] = HIGHER_HUB
+    state["refs"][f"{GHCR}:v3.35.1"] = HIGHER_GHCR
+    state["refs"][f"{HUB}:v3.35.1"] = HIGHER_HUB
+    state["kinds"][f"{GHCR}@{HIGHER_GHCR}"] = "index"
+    state["kinds"][f"{HUB}@{HIGHER_HUB}"] = "index"
+
+    check_result, _, _ = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "check-latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.35.0",
+            "RELEASE_STABLE_TAGS": "v3.35.1",
+        },
+    )
+    assert check_result.returncode == 0, check_result.stderr
+    assert check_result.stdout.strip() == "should_promote_latest=true"
+
+    result, final_state, summary = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.35.0",
+            "RELEASE_STABLE_TAGS": "v3.35.1",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert final_state["refs"][f"{GHCR}:latest"] == HIGHER_GHCR
+    assert final_state["refs"][f"{HUB}:latest"] == HIGHER_HUB
+    assert "Converged `latest` in all enabled registries to `v3.35.1` (triggered by `v3.35.0`)" in summary
+
+    # Partial failure during convergence must roll back using the converged target digest.
+    fail_result, rollback_state, rollback_summary = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.35.0",
+            "RELEASE_STABLE_TAGS": "v3.35.1",
+            "FAIL_TARGET": f"{HUB}:latest",
+            "FAIL_DIGEST": HIGHER_HUB,
+        },
+    )
+    assert fail_result.returncode != 0
+    assert rollback_state["refs"][f"{GHCR}:latest"] == OLD_GHCR
+    assert rollback_state["refs"][f"{HUB}:latest"] == OLD_HUB
+    assert rollback_summary.count("Restored") == 2
+
+
+def test_transient_error_inspecting_newer_release_fails_closed(tmp_path: Path) -> None:
+    """A 500 error while checking a newer release tag must fail closed without downgrading :latest."""
+    state = _base_state()
+    state["refs"][f"{GHCR}:v3.35.0"] = NEW_GHCR
+    state["refs"][f"{HUB}:v3.35.0"] = NEW_HUB
+    state["refs"][f"{GHCR}@{HIGHER_GHCR}"] = HIGHER_GHCR
+    state["refs"][f"{GHCR}:v3.35.1"] = HIGHER_GHCR
+    state["inspect_failures"] = {f"{HUB}:v3.35.1": "HTTP 500 Internal Server Error"}
+
+    check_result, _, _ = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "check-latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.35.0",
+            "RELEASE_STABLE_TAGS": "v3.35.1",
+        },
+    )
+    assert check_result.returncode != 0
+
+    result, final_state, summary = _run_script(
+        tmp_path,
+        state,
+        args=["--mode", "latest"],
+        extra_env={
+            "RELEASE_TAG": "v3.35.0",
+            "RELEASE_STABLE_TAGS": "v3.35.1",
+        },
+    )
+    assert result.returncode != 0
+    assert final_state["refs"][f"{GHCR}:latest"] == OLD_GHCR
+    assert final_state["refs"][f"{HUB}:latest"] == OLD_HUB
+    assert "failed to inspect newer stable release" in summary
 
 
 def test_rollback_inspect_failure_emits_manual_check_warning(tmp_path: Path) -> None:

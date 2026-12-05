@@ -505,6 +505,8 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     }
     version_runs = "\n".join(str(step.get("run", "")) for step in version_promotion["steps"])
     assert "bash scripts/promote_release_images.sh --mode version" in version_runs
+    assert "bash scripts/promote_release_images.sh --mode check-latest" in version_runs
+    assert "RELEASE_STABLE_TAGS" in version_runs
     assert "should_promote_latest" in version_promotion["outputs"]
 
     latest_promotion = jobs["promote-docker-latest"]
@@ -516,11 +518,20 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
         "cancel-in-progress": "false",
     }
     latest_run = latest_promotion["steps"][-1]["run"]
-    assert "RELEASE_HIGHEST_STABLE_TAG" in latest_run
+    assert "RELEASE_STABLE_TAGS" in latest_run
     assert "bash scripts/promote_release_images.sh --mode latest" in latest_run
 
     manual_publish = _workflow(".github/workflows/ghcr-dockerhub.yml")
     assert manual_publish["concurrency"] == {
-        "group": "release-docker-latest",
+        "group": "docker-manual-publish-${{ github.ref }}-${{ inputs.image_tag }}",
         "cancel-in-progress": "false",
     }
+    assert manual_publish["concurrency"]["group"] != latest_promotion["concurrency"]["group"]
+    manual_steps = manual_publish["jobs"]["build-and-push"]["steps"]
+    validate_step = next(step for step in manual_steps if step.get("name") == "Validate release inputs")
+    assert validate_step["env"]["IMAGE_TAG"] == "${{ inputs.image_tag }}"
+    assert '"$IMAGE_TAG" == "latest"' in str(validate_step["run"])
+    for meta_id in ("meta-ghcr", "meta-dockerhub"):
+        meta_step = next(step for step in manual_steps if step.get("id") == meta_id)
+        assert "type=raw,value=latest" not in str(meta_step["with"]["tags"])
+        assert "latest=false" in str(meta_step["with"]["flavor"])

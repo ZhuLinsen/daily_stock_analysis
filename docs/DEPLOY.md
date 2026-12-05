@@ -117,16 +117,17 @@ Docker 镜像启动入口会自动创建并修复 `./data`、`./logs`、`./repor
 
 ### 镜像发布失败后的恢复
 
-发布 CI 先使用按版本与运行实例隔离的暂存标签（`stage-<tag>-<run_id>-<attempt>`）合并多架构 Docker 清单并校验子架构摘要一致，完成溯源校验及桌面产物后发布 GitHub Release。随后分为两个独立阶段推进公开标签：
+发布 CI 先使用按版本与运行实例隔离的暂存标签（`stage-<tag>-<run_id>-<attempt>`）合并多架构 Docker 清单并校验子架构摘要一致，完成溯源校验及桌面产物后发布 GitHub Release。新版本不再额外生成 `sha-<revision>` 标签，固定镜像版本请直接使用正式版本标签（`docker pull <repo>:<tag>`）或不可变清单摘要（`docker pull <repo>@sha256:...`）。随后分为两个独立阶段推进公开标签：
 
 1. **版本标签推广（`promote-docker-version`）**：按版本独立并发，直接校验并写入各启用仓库的 `:<tag>` 标签，不依赖 `latest` 查询，避免并发发布排队取消或 `latest` 查询故障阻断版本镜像。
-2. **`latest` 推广（`promote-docker-latest`）**：与手动镜像发布工作流（`.github/workflows/ghcr-dockerhub.yml`）共享 `release-docker-latest` 串行并发组；若仓库已存在更新的稳定版 SemVer Release，自动跳过 `latest` 更新，避免旧版重跑或慢速任务降级 `latest`。
+2. **`latest` 推广（`promote-docker-latest`）**：仅由正式发布工作流（`.github/workflows/release.yml`）独占 `release-docker-latest` 串行并发组；手动镜像发布工作流（`.github/workflows/ghcr-dockerhub.yml`）使用独立的按分支与标签隔离的并发组，只推送显式非 `latest` 标签，避免与正式发布互相取消或竞争 `latest`。推广前会按 SemVer 降序核对所有更高稳定版 GitHub Release 在各启用仓库的实际版本标签：尚未发布完整镜像的更高 Release 不会阻断当前已就绪版本推进 `latest`；若存在镜像已就绪的更高稳定版，则在 `latest` 已指向该版本时跳过，否则自动将 `latest` 收敛到该最高已就绪版本，避免并发排队替换导致 `latest` 滞后或降级。
 
-失败后的核对与恢复步骤（先区分**补齐版本标签**与**恢复 `latest`**）：
+失败后的核对与恢复步骤（先区分**补齐版本标签**、**首次发布无旧摘要**与**按旧摘要恢复 `latest`**）：
 
 1. **先按版本标签核对两仓库摘要**：重跑前先检查 GHCR 与 Docker Hub 对应版本标签及摘要（如 `docker buildx imagetools inspect <repo>:<tag>` 或按版本拉取 `docker pull <repo>:<tag>`），确认缺失的是版本标签还是 `latest`。
-2. **仅补齐版本标签**：若任一启用仓库缺少 `:<tag>` 或摘要不一致，直接重跑该标签的 Release 工作流即可；若已有更新稳定版发布，重跑会自动跳过 `latest`，不会造成降级。
-3. **检查或恢复 `latest`**：`latest` 推广失败时，工作流仅恢复仍指向本次发布摘要的 `latest`，并使用 `--prefer-index=false` 保持单架构/多架构原清单摘要不变，同时在任务摘要中逐仓库记录查询失败、跳过恢复、恢复成功及需要人工核对（`manual check required`）的结果。若首次发布无旧摘要，或摘要提示需人工核对，请按任务摘要中的 `docker buildx imagetools create --prefer-index=false -t <repo>:latest <repo>@<old_digest>` 命令恢复，或确认无更新版本后重跑该版本工作流。
+2. **仅补齐版本标签**：若任一启用仓库缺少 `:<tag>` 或摘要不一致，直接重跑该标签的 Release 工作流即可；若更高稳定版已在各启用仓库就绪且处于 `latest`，重跑会保持 `latest` 不变，不会造成降级。
+3. **首次发布（无旧 `latest` 摘要）的核对与重跑**：若任务摘要显示 `has no previous latest` 或 `skipped restore (first release; no previous latest digest existed)`，说明仓库此前不存在旧 `latest`，不要执行按旧摘要回滚命令；先用 `docker buildx imagetools inspect <repo>:latest` 核对两仓库实际状态，确认镜像版本标签完好后直接重跑对应版本的 Release 工作流以补齐 `latest`。
+4. **存在旧摘要时检查或恢复 `latest`**：`latest` 推广失败时，工作流仅恢复仍指向本次目标摘要的 `latest`，并使用 `--prefer-index=false` 保持单架构/多架构原清单摘要不变，同时在任务摘要中逐仓库记录查询失败、跳过恢复、恢复成功及需要人工核对（`manual check required`）的结果。仅当任务摘要明确记录了旧摘要 `<old_digest>` 且提示需人工核对时，按摘要中的 `docker buildx imagetools create --prefer-index=false -t <repo>:latest <repo>@<old_digest>` 命令恢复，或在确认无更新镜像已就绪版本后重跑该版本工作流。
 
 ## 🖥️ 方案二：直接部署
 

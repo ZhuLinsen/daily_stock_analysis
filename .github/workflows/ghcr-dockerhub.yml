@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: 'Image tag version (e.g., v1.0.0, latest)'
+        description: 'Explicit non-latest image tag (e.g., v1.0.0, hotfix-1); latest is managed by release.yml'
         required: true
         default: 'v1.0.0'
 
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-docker-latest
+  group: docker-manual-publish-${{ github.ref }}-${{ inputs.image_tag }}
   cancel-in-progress: false
 
 env:
@@ -38,9 +38,15 @@ jobs:
           fetch-depth: 0
 
       - name: Validate release inputs
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
-          if [[ "${{ inputs.image_tag }}" =~ [[:space:]] ]]; then
-            echo "image_tag must not contain spaces"
+          if [[ -z "$IMAGE_TAG" || "$IMAGE_TAG" =~ [[:space:]] ]]; then
+            echo "image_tag must be non-empty and must not contain spaces"
+            exit 1
+          fi
+          if [[ "$IMAGE_TAG" == "latest" ]]; then
+            echo "image_tag 'latest' is managed exclusively by .github/workflows/release.yml"
             exit 1
           fi
 
@@ -74,7 +80,6 @@ jobs:
           images: ${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}
           tags: |
             type=raw,value=${{ inputs.image_tag }}
-            type=raw,value=latest
           flavor: |
             latest=false
 
@@ -86,7 +91,6 @@ jobs:
           images: ${{ env.DOCKERHUB_REGISTRY }}/${{ env.DOCKERHUB_IMAGE_NAME }}
           tags: |
             type=raw,value=${{ inputs.image_tag }}
-            type=raw,value=latest
           flavor: |
             latest=false
 
@@ -131,6 +135,8 @@ jobs:
           cache-to: type=gha,mode=max,scope=manual-docker,ignore-error=true
 
       - name: Generate summary
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
           echo "### Docker images built and pushed successfully" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -140,5 +146,5 @@ jobs:
           else
             echo "- Docker Hub: skipped (missing \`DOCKERHUB_TOKEN\` / \`DOCKERHUB_USERNAME\` secret)" >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "- Tags: ${{ inputs.image_tag }}, latest" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Tags: ${IMAGE_TAG}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Platforms: linux/amd64, linux/arm64" >> "$GITHUB_STEP_SUMMARY"
