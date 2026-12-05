@@ -722,6 +722,22 @@ class TestAkShareSingleFlightConcurrency:
 
 class TestAkShareStaleWhileRevalidate:
     @pytest.mark.usefixtures("real_akshare_path")
+    def test_refresh_failure_keeps_short_warning_and_debug_detail(self, monkeypatch, caplog):
+        def fetch():
+            raise OSError("provider connection diagnostic")
+
+        monkeypatch.setattr(ntc, "_fetch_akshare_df", fetch)
+        caplog.set_level("DEBUG", logger=ntc.__name__)
+
+        assert ntc._get_akshare_name_to_code() is None
+        assert _wait_until(lambda: "provider connection diagnostic" in caplog.text)
+        warning, detail = [record for record in caplog.records if record.name == ntc.__name__]
+        assert warning.levelname == "WARNING"
+        assert "local name lookup remains available" in warning.getMessage()
+        assert "provider connection diagnostic" not in warning.getMessage()
+        assert detail.levelname == "DEBUG"
+
+    @pytest.mark.usefixtures("real_akshare_path")
     def test_stale_served_immediately_while_refresh_inflight(self, monkeypatch):
         # 先用立即返回的假拉取把缓存填充为 v1
         primed = {"浦发银行": "600000"}

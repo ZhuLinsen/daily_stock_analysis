@@ -1,0 +1,98 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    printf '%s\n' '用法：./scripts/setup' '安装本地 Web 工作台所需的 Python 和前端依赖，并构建页面。'
+}
+
+fail() {
+    printf '[setup] %s\n' "$*" >&2
+    exit 1
+}
+
+if [ "$#" -gt 0 ]; then
+    if [ "$#" -eq 1 ] && { [ "$1" = -h ] || [ "$1" = --help ]; }; then
+        usage
+        exit 0
+    fi
+    usage >&2
+    exit 2
+fi
+
+cd "$(dirname "$0")/.."
+
+command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 ||
+    fail '找不到 Node.js 或 npm。请安装 Node.js 24（含 npm）后重试。'
+node -e '
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    if (!((major === 20 && minor >= 19) || (major === 22 && minor >= 12) || major === 24 || major === 26)) process.exit(1);
+' || fail '当前 Node.js 版本不受支持。请使用 20.19+、22.12+、24 或 26。'
+npm_version=$(npm --version) || fail 'npm 无法运行。请检查 Node.js 安装。'
+case "${npm_version%%.*}" in
+    ''|*[!0-9]*) fail '无法识别 npm 版本。请安装 npm 10 或更新版本。' ;;
+esac
+[ "${npm_version%%.*}" -ge 10 ] || fail '需要 npm 10 或更新版本。'
+
+supported_python() {
+    "$1" -c 'import sys; raise SystemExit(sys.version_info[:2] not in {(3, 11), (3, 12)})' >/dev/null 2>&1
+}
+
+venv_python=.venv/bin/python
+if [ ! -x "$venv_python" ]; then
+    if [ "$(uname -s)" = Linux ]; then
+        set -- python3.11 python3.12 python3 python
+    else
+        set -- python3.12 python3.11 python3 python
+    fi
+    base_python=
+    for candidate do
+        if command -v "$candidate" >/dev/null 2>&1 && supported_python "$candidate"; then
+            base_python=$candidate
+            break
+        fi
+    done
+    [ -n "$base_python" ] || fail '请安装 Python 3.11 或 3.12。Linux 推荐 3.11。'
+    printf '[setup] 创建 Python 虚拟环境（%s）…\n' "$base_python"
+    "$base_python" -m venv .venv || fail '无法创建 .venv。请确认已安装 Python 的 venv 模块，然后重试。'
+fi
+supported_python "$venv_python" || fail '现有 .venv 的 Python 无法运行或版本不受支持。请移走该目录后重新执行 ./scripts/setup。'
+
+step_output=$(mktemp "${TMPDIR:-/tmp}/dsa-setup.XXXXXX") || fail '无法创建安装步骤的临时日志。'
+trap 'rm -f "$step_output"' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+run_step() {
+    failure_message=$1
+    shift
+    if ! "$@" > "$step_output"; then
+        cat "$step_output" >&2
+        fail "$failure_message"
+    fi
+}
+
+printf '%s\n' '[setup] 安装 Python 依赖…'
+run_step 'Python 依赖安装失败。请检查上方错误后重新执行 ./scripts/setup。' \
+    "$venv_python" -m pip --require-virtualenv --disable-pip-version-check install -r requirements.txt
+
+printf '%s\n' '[setup] 准备 Web 页面…'
+if [ -f static/index.html ] && ! "$venv_python" scripts/check_static_assets.py --require-entry >/dev/null 2>&1; then
+    export WEBUI_FORCE_BUILD=true
+fi
+WEBUI_AUTO_BUILD=true run_step 'Web 页面构建失败。请检查上方错误后重新执行 ./scripts/setup。' "$venv_python" -c '
+import logging
+from src.webui_frontend import prepare_webui_frontend_assets
+
+logging.basicConfig(level=logging.WARNING, format="%(message)s")
+raise SystemExit(not prepare_webui_frontend_assets())
+'
+printf '%s\n' '[setup] 检查 Web 页面产物…'
+run_step 'Web 页面产物不完整。请重新执行 ./scripts/setup。' \
+    "$venv_python" scripts/check_static_assets.py --require-entry
+
+if [ -z "${ENV_FILE:-}" ] && [ ! -e .env ] && [ ! -L .env ]; then
+    (umask 077; set -C; cat .env.example > .env) || fail '无法初始化 .env。请检查项目目录权限后重试。'
+fi
+
+printf '%s\n' '[setup] 安装完成。运行 ./scripts/start 打开工作台。'

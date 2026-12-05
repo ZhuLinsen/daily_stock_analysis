@@ -1,6 +1,6 @@
 ---
 title: "选择运行方式（快速开始）"
-description: "对比桌面客户端、GitHub Actions、Docker 与本地 Python 四种运行方式，5 分钟生成首份报告。"
+description: "从源码打开本地工作台，或选择桌面客户端、GitHub Actions 与 Docker。"
 ---
 
 import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
@@ -14,9 +14,9 @@ DSA 支持 4 种主流运行方式。你可以根据是否需要图形界面、�
 | **桌面客户端** | 非技术用户、日常桌面看板 | 下载即用，无需 Python | 内置完整工作台 | 零门槛首选 |
 | **GitHub Actions** | 只希望每日定时收通知推送 | 零服务器、免费额度运行 | 仅通知 + Actions 日志 | 定时推送首选 |
 | **Docker Compose** | NAS / 云服务器 7×24 托管 | 一条命令拉起服务端 | 完整 WebUI + REST API | 自托管首选 |
-| **本地 Python CLI** | 开发者调试模型、数据源与回测 | Python 3.10+ 虚拟环境 | `--serve` 按需启动 | 二次开发首选 |
+| **本地源码** | 从 GitHub 克隆后使用或二次开发 | macOS / Linux，Python 3.11 / 3.12，Node.js 24 推荐 | `./scripts/start` 启动 | 本地源码首选 |
 
-## 2. 按场景 5 分钟跑通
+## 2. 按场景安装启动
 
 <Tabs>
   <TabItem label="桌面客户端 (0 代码)">
@@ -48,22 +48,16 @@ DSA 支持 4 种主流运行方式。你可以根据是否需要图形界面、�
     启动后访问 `http://127.0.0.1:8000` 即可打开 WebUI；更多生产参数见 [Docker 与服务器部署指南](/docs/deployment/docker/)。
   </TabItem>
 
-  <TabItem label="本地 Python CLI">
+  <TabItem label="本地源码（macOS / Linux）">
+    先安装 Git、Python 3.11 或 3.12，以及 Node.js 24（含 npm）。Linux 推荐 Python 3.11。
+
     ```bash
     git clone https://github.com/ZhuLinsen/daily_stock_analysis.git
     cd daily_stock_analysis
-    python -m venv .venv && source .venv/bin/activate
-    pip install -r requirements.txt
-    cp .env.example .env
-
-    # 关键：打开并编辑 .env，至少填写 STOCK_LIST 与 1 个 AI 模型 Key（如 GEMINI_API_KEY / DEEPSEEK_API_KEY）
-    # 离线自检环境、模型密钥与数据源就绪度
-    python main.py --doctor
-
-    # 立即分析指定股票并开启本地 Web 工作台
-    python main.py --stocks 600519,hk00700,AAPL --serve
+    ./scripts/setup
+    ./scripts/start
     ```
-    请先对照 [最小环境变量](/docs/getting-started/env-config/) 与 [LLM 大模型配置指南](/docs/configuration/llm-guide/) 填好模型密钥再触发分析；更多命令行参数见 [本地运行与诊断](/docs/deployment/local/)。
+    浏览器会在服务就绪后打开，默认地址为 `http://127.0.0.1:8000`。首次分析前，可在「设置 → AI 模型」添加渠道并测试连接。更多选项见 [本地运行与诊断](/docs/deployment/local/)。
   </TabItem>
 </Tabs>
 

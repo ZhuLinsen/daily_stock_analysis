@@ -80,12 +80,27 @@ def _resolve_litellm_log_level(raw_level: Optional[str] = None) -> Tuple[int, Op
     return level, None
 
 
+def _keep_compact_console_record(record: logging.LogRecord) -> bool:
+    if record.levelno >= logging.WARNING:
+        return True
+    if record.name != "uvicorn.access":
+        return False
+    # Uvicorn supplies (client, method, path, HTTP version, status code).
+    # Keep unrecognized access records so a format change cannot hide failures.
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5 and isinstance(args[4], int):
+        return args[4] >= 400
+    return True
+
+
 def setup_logging(
     log_prefix: str = "app",
     log_dir: str = "./logs",
     console_level: Optional[int] = None,
     debug: bool = False,
     extra_quiet_loggers: Optional[List[str]] = None,
+    *,
+    compact_console: bool = False,
 ) -> None:
     """
     统一的日志系统初始化
@@ -101,6 +116,7 @@ def setup_logging(
         console_level: 控制台日志级别（可选，优先于 debug 参数）
         debug: 是否启用调试模式（控制台输出 DEBUG 级别）
         extra_quiet_loggers: 额外需要降低日志级别的第三方库列表
+        compact_console: 控制台仅保留警告、错误和失败的 HTTP 请求
     """
     # 确定控制台日志级别
     if console_level is not None:
@@ -133,6 +149,8 @@ def setup_logging(
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(level)
     console_handler.setFormatter(rel_formatter)
+    if compact_console:
+        console_handler.addFilter(_keep_compact_console_record)
     root_logger.addHandler(console_handler)
 
     # Handler 2: 常规日志文件（INFO 级别，10MB 轮转）

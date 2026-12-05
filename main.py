@@ -168,7 +168,7 @@ import uuid
 from datetime import date, datetime, timezone, timedelta
 
 from src.webui_frontend import prepare_webui_frontend_assets
-from src.config import get_config, Config
+from src.config import get_config, Config, ConfigIssue
 from src.logging_config import setup_logging
 from src.brokers.errors import BrokerPortfolioError
 from src.core.analysis_run_marker import (
@@ -306,10 +306,10 @@ def _setup_bootstrap_logging(debug: bool = False) -> None:
         root.addHandler(handler)
 
 
-def _setup_runtime_logging(log_dir: str, debug: bool = False) -> bool:
+def _setup_runtime_logging(log_dir: str, debug: bool = False, *, compact_console: bool = False) -> bool:
     """Switch to configured logging, falling back to console on file I/O errors."""
     try:
-        setup_logging(log_prefix="stock_analysis", debug=debug, log_dir=log_dir)
+        setup_logging(log_prefix="stock_analysis", debug=debug, log_dir=log_dir, compact_console=compact_console)
         return True
     except OSError as exc:
         logger.warning(
@@ -524,6 +524,13 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        '--open-browser',
+        action='store_true',
+        help='与 --serve-only 配合，在 Web 服务就绪后打开浏览器'
+    )
+    parser.add_argument('--local-web-console', action='store_true', help=argparse.SUPPRESS)
+
+    parser.add_argument(
         '--port',
         type=int,
         default=None,
@@ -580,8 +587,8 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _startup_config_warnings(config: Config, args: argparse.Namespace) -> List[str]:
-    """Return startup config messages, minus those this invocation already resolves."""
+def _startup_config_issues(config: Config, args: argparse.Namespace) -> List[ConfigIssue]:
+    """Return startup config issues, minus those this invocation already resolves."""
     resolved_issues = set()
     if getattr(args, "stocks", None) or getattr(args, "portfolio", None):
         resolved_issues.add(
@@ -591,7 +598,7 @@ def _startup_config_warnings(config: Config, args: argparse.Namespace) -> List[s
         # 该 field 是“未配置任何通知渠道”这一条告警的归属字段
         resolved_issues.add(("WECHAT_WEBHOOK_URL", "未配置通知渠道，将不发送推送通知"))
     return [
-        issue.message
+        issue
         for issue in config.validate_structured()
         if not any(
             issue.field == field and issue.message == message
@@ -1623,7 +1630,7 @@ def _run_analysis_with_runtime_scheduler_lock(
     return bool(lock_acquired and task_result["ok"])
 
 
-def start_api_server(host: str, port: int, config: Config) -> None:
+def start_api_server(host: str, port: int, config: Config, *, keep_access_logs: bool = False) -> None:
     """
     在后台线程启动 FastAPI 服务
 
@@ -1631,6 +1638,7 @@ def start_api_server(host: str, port: int, config: Config) -> None:
         host: 监听地址
         port: 监听端口
         config: 配置对象
+        keep_access_logs: 保留所有 HTTP 请求记录供本地工作台写入日志文件
     """
     import socket
     import threading
@@ -1679,6 +1687,8 @@ def start_api_server(host: str, port: int, config: Config) -> None:
             fastapi_app,
             **uvicorn_kwargs,
         )
+    if keep_access_logs:
+        logging.getLogger("uvicorn.access").setLevel(logging.INFO)
     uvicorn_server = uvicorn.Server(config=uvicorn_config)
     if not use_config_signal_handlers:
         install_signal_handlers = getattr(uvicorn_server, "install_signal_handlers", None)
@@ -1719,6 +1729,31 @@ def start_api_server(host: str, port: int, config: Config) -> None:
         raise RuntimeError(f"FastAPI 服务器启动后立即退出: {host}:{port}")
 
     raise RuntimeError(f"FastAPI 服务在 {timeout_seconds:.1f}s 内未完成启动: {host}:{port}")
+
+
+def _webui_browser_url(host: str, port: int) -> str:
+    if _is_public_bind_host(host):
+        host = "[::1]" if ":" in host else "127.0.0.1"
+    elif ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
+def _open_webui_browser(host: str, port: int) -> None:
+    import threading
+    import webbrowser
+
+    url = _webui_browser_url(host, port)
+
+    def open_browser() -> None:
+        try:
+            if webbrowser.open(url):
+                return
+        except (webbrowser.Error, OSError):
+            pass
+        logger.info("Open the Web UI in your browser: %s", url)
+
+    threading.Thread(target=open_browser, name="dsa-web-browser", daemon=True).start()
 
 
 def _is_truthy_env(var_name: str, default: str = "true") -> bool:
@@ -1898,6 +1933,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     """
     # 解析命令行参数（兼容零参测试 mock `main.parse_arguments`）
     args = parse_arguments() if argv is None else parse_arguments(argv)
+    local_web_console = bool(getattr(args, "local_web_console", False) and (args.serve_only or args.webui_only))
+    if getattr(args, "open_browser", False) and not (args.serve_only or args.webui_only):
+        print("ERROR: --open-browser 必须与 --serve-only 或 --webui-only 配合使用", file=sys.stderr)
+        return 2
     if getattr(args, "json", False) and not getattr(args, "doctor", False):
         print("ERROR: --json 必须与 --doctor 配合使用", file=sys.stderr)
         return 2
@@ -2002,7 +2041,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # 配置日志（输出到控制台和文件）
     try:
-        _setup_runtime_logging(config.log_dir, debug=args.debug)
+        file_logging_ready = _setup_runtime_logging(config.log_dir, debug=args.debug, compact_console=local_web_console)
     except Exception as exc:
         logger.exception("Failed to switch to configured log directory: %s", exc)
         return 1
@@ -2013,8 +2052,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     logger.info("=" * 60)
 
     # 验证配置
-    for warning in _startup_config_warnings(config, args):
-        logger.warning(warning)
+    needs_model_setup = False
+    for issue in _startup_config_issues(config, args):
+        if local_web_console and (
+            issue.severity == "info" or issue.code in {"missing_llm_configuration", "no_notification_channel"}
+        ):
+            logger.info(issue.message)
+            needs_model_setup |= issue.code == "missing_llm_configuration"
+        else:
+            logger.warning(issue.message)
 
     if getattr(args, "check_notify", False):
         from src.services.notification_diagnostics import (
@@ -2089,6 +2135,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if start_serve:
         args.host, args.port = _resolve_web_service_bind(args, config)
+        if getattr(args, "open_browser", False) and not 1 <= args.port <= 65535:
+            logger.error("Web UI port must be between 1 and 65535")
+            return 2
         _warn_if_public_webui_without_auth(args.host)
 
     bot_clients_started = False
@@ -2142,7 +2191,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "(Web UI may be unavailable)"
             )
         try:
-            start_api_server(host=args.host, port=args.port, config=config)
+            server_options = {"keep_access_logs": True} if local_web_console else {}
+            start_api_server(host=args.host, port=args.port, config=config, **server_options)
             bot_clients_started = True
         except Exception as e:
             logger.error(f"Failed to start FastAPI server: {e}")
@@ -2160,11 +2210,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         logger.info("Trigger analysis via /api/v1/analysis/analyze")
         logger.info(f"API docs: http://{args.host}:{args.port}/docs")
         logger.info("Press Ctrl+C to exit...")
+        if start_serve and local_web_console:
+            print(f"[start] 工作台已就绪：{_webui_browser_url(args.host, args.port)}", flush=True)
+            if needs_model_setup:
+                print("[start] 生成第一份报告前，请在「设置 → AI 模型」添加渠道。", flush=True)
+            log_note = f"详细日志位于 {config.log_dir}。" if file_logging_ready else "文件日志不可用，请查看终端。"
+            print(f"[start] 按 Ctrl+C 停止。{log_note}", flush=True)
+        if start_serve and getattr(args, "open_browser", False):
+            _open_webui_browser(args.host, args.port)
         try:
             while True:
                 time.sleep(1)
         except KeyboardInterrupt:
             logger.info("\nInterrupted by user, exiting")
+            if local_web_console:
+                print("\n[start] 工作台已停止。", flush=True)
         return 0
 
     try:
