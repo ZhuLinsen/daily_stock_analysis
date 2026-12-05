@@ -890,6 +890,37 @@ def test_decision_signal_sanitizer_redacts_sensitive_url_queries_without_url_tai
     assert "]&id=" not in sanitized
 
 
+def test_decision_signal_sanitizer_redacts_single_quote_userinfo_and_quoted_max_urls(
+    isolated_db,
+) -> None:
+    single_quote_cred = "https://user:p'ss@example.com/path"
+    quoted_single_quote_cred = "'https://user:p'ss@example.com/path'"
+    quoted_max_url = "'https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send'"
+    sanitized = sanitize_decision_signal_text(
+        f"cred={single_quote_cred} wrapped={quoted_single_quote_cred} max={quoted_max_url}"
+    )
+
+    assert "p'ss" not in sanitized
+    assert "user:p'ss" not in sanitized
+    assert "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx" not in sanitized
+    assert sanitized.count("[REDACTED_URL]") == 3
+
+    service = DecisionSignalService(db_manager=isolated_db)
+    created = service.create_signal(
+        _payload(
+            source_report_id=399,
+            trace_id="trace-single-quote-userinfo",
+            reason=f"upstream failed on {single_quote_cred} and {quoted_max_url}",
+            metadata={"endpoint": single_quote_cred, "max_url": quoted_max_url},
+        )
+    )
+    item = created["item"]
+    assert "p'ss" not in (item["reason"] or "")
+    assert "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx" not in (item["reason"] or "")
+    assert "p'ss" not in str(item["metadata"])
+    assert "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx" not in str(item["metadata"])
+
+
 @pytest.mark.parametrize(
     ("raw_text", "expected_text", "leaked_fragments"),
     [
