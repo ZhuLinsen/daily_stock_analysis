@@ -1387,6 +1387,18 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['影响分析总耗时。'],
     notes: ['总耗时 ≈ 股票数 × 单股耗时 + (股票数-1) × ANALYSIS_DELAY。'],
   },
+  'settings.system.USMART_PDF_IMPORT_ENABLED': {
+    title: 'uSMART PDF 结单导入',
+    summary: '启用后可通过两阶段（预览/确认）API 从 uSMART（盈立证券）日结单/月结单 PDF 导入已成交逐笔记录（一期仅后端）。',
+    usage: '默认关闭（opt-in）。设为 true 后先调用预览接口解析 PDF，确认无误才写入持仓账本；加密 PDF 不支持。',
+    valueNotes: [
+      '仅导入逐笔成交；持仓、资金流水与公司行为段落仅做分类，不会当作成交导入。',
+      '无法解析的费用/币种会标记"待确认"，不会猜测补零。',
+      '前端管理界面预计二期提供，一期仅后端 API。',
+    ],
+    impact: ['新增一条 opt-in 的 PDF 结单导入数据通道；默认关闭时不影响既有主流程与既有数据源。'],
+    notes: ['上传前请去除 PDF 密码；导入前务必在预览结果中核对费用与币种的"待确认"标记。'],
+  },
   'settings.system.SAVE_CONTEXT_SNAPSHOT': {
     title: '保存分析上下文快照',
     summary: '控制是否将分析历史的整份 context_snapshot 持久化到数据库。',
