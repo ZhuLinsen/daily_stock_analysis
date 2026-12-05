@@ -1,6 +1,6 @@
 # A 股收盘情绪快照
 
-手动触发后，服务计算最近一个已收盘交易日的情绪指标并保存至现有 SQLite。定时任务、Web 页面及 LLM 总结属于后续阶段。
+手动触发后，服务计算最近一个已收盘交易日的情绪指标并保存至现有 SQLite。定时任务、Web 页面属于后续阶段。
 
 ## 使用方法
 
@@ -13,6 +13,7 @@
 | `GET /api/v1/market-sentiment/snapshots` | 查看已保存的快照，可传 `end_date` 和 `limit` |
 | `GET /api/v1/market-sentiment/snapshots/{trade_date}` | 查看单日指标及来源 |
 | `GET /api/v1/market-sentiment/trend?end_date=2026-11-13&limit=30` | 查询目标日之前的 10、30 或 60 个实际交易日 |
+| `POST /api/v1/market-sentiment/narratives` | （opt-in，默认关闭）为已有快照生成 LLM 叙述字段，返回 HTTP 202 和任务 ID |
 
 相同交易日重复生成会返回 `unchanged` 并保留现有快照。单个服务进程同时执行一个情绪任务。并发提交返回 HTTP 409。任务失败时查询状态返回 `failed`。日期晚于已收盘交易日时，生成和历史查询均返回 HTTP 422。交易日历不可用时返回 HTTP 503。
 
@@ -28,10 +29,21 @@
 
 可用组独立返回。部分指标无法验证时，快照可保存为 `partial`。目标日涨停池和市场涨跌统计均没有可用数据时，生成任务失败。趋势结果包含完整交易日窗口、缺失日期及不同指标版本的日期。市场涨跌统计可能来自不同适配器，跨来源比较时应检查 `provider_trace.market_stats`。
 
+## LLM 叙述层（opt-in，默认关闭）
+
+按 issue #1939 的边界，LLM 只解释规则指标、绝不修改数值。该能力通过 `MARKET_SENTIMENT_NARRATIVE_ENABLED=true` 显式开启（默认 `false`，不配置时零额外 LLM 调用、不改变任何现有行为），是 backend-only 键，不出现在 Web 设置页。
+
+- 叙述字段 `analysis`（综合解读）、`next_day_watch`（次日观察）、`risk_notes`（风险提示）存独立侧表 `market_sentiment_narratives`，与规则快照表物理隔离；任何代码路径都不会写 `market_sentiment_snapshots` 的规则指标。
+- `POST /api/v1/market-sentiment/narratives` 手动触发、单日（默认最近一个已收盘交易日，可用 `trade_date` 指定任一已有快照的交易日），复用 202 + 任务 ID 模式（任务类型 `market_sentiment_narrative`）。目标日没有快照时同步返回 HTTP 404，需先生成规则快照。
+- LLM 输入只读已落库的规则指标快照（`quality_status`、`metrics`、`completeness`）；`null` 指标视为数据缺失并要求叙述明确说明。输出按严格 JSON 解析，逐字段降级：合法字段保留、缺失字段保持 `null`，全部无效则任务失败；模型输出中夹带的指标类键会被丢弃，绝不落库。
+- 叙述载荷记录生成所用快照的 `definition_version` 与模型标识作为溯源（快照一经写入即不可变，当前不存在旧叙述配新指标的窗口；该记录为后续阶段保持口径可核验）。
+- 叙述生成失败（LLM 报错、无有效 JSON、模型不可用）时任务返回 `failed` 和清晰错误，叙述字段保持 `null`，规则快照不受影响。重复生成覆盖叙述字段（幂等，任务结果 `action` 为 `overwritten`），仍不动规则指标。
+- 详情接口 `GET /snapshots/{trade_date}` 的响应含可空 `narrative` 对象（`analysis` / `next_day_watch` / `risk_notes` / `generated_at` / `model`），无叙述时为 `null`，不占位假串。叙述跟随 `REPORT_LANGUAGE` 输出语言。
+
 ## 验证与回滚
 
 ```bash
-python -m pytest -q tests/test_market_sentiment.py
+python -m pytest -q tests/test_market_sentiment.py tests/test_market_sentiment_narrative.py
 ```
 
-测试用合成数据验证源失败与回退、真实后台任务状态、SQLite 落库和按交易日查询。回滚代码可保留新增的 `market_sentiment_snapshots` 表。
+测试用合成数据验证源失败与回退、真实后台任务状态、SQLite 落库和按交易日查询；叙述层测试守护"生成前后规则快照 payload 逐字节不变"、LLM 失败降级与幂等覆盖。回滚代码可保留新增的 `market_sentiment_snapshots` 与 `market_sentiment_narratives` 表。

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] A 股收盘情绪快照新增 opt-in LLM 叙述层（Refs #1939）：`MARKET_SENTIMENT_NARRATIVE_ENABLED=true`（默认关闭、backend-only 键，不暴露 Web 设置页）开启后，`POST /api/v1/market-sentiment/narratives` 手动为已有快照生成 `analysis` / `next_day_watch` / `risk_notes` 叙述字段，复用 202 + 任务 ID 模式；LLM 输入只读规则指标快照、叙述存独立侧表 `market_sentiment_narratives`，任何路径不写规则指标（守护测试验证生成前后快照 payload 逐字节不变），严格 JSON 解析逐字段降级，生成失败字段保持 `null` 且不影响规则快照，重复生成幂等覆盖；详情接口返回可空 `narrative` 对象，叙述语言跟随 `REPORT_LANGUAGE`。
 - [改进] A 股大盘复盘优先展示题材涨跌榜，过滤宽泛概念、平盘及反向条目，概念行情超时或无有效题材时自动降级东方财富板块异动样本并标注口径，两路均不可用时回退行业参考；Web、IM Markdown 推送与分享图统一使用「题材 / 领涨题材 Top 5 / 领跌题材 Top 5」口径并自动净化旧历史复盘脏表。
 - [修复] 修复 Anthropic Claude 5+ 系列模型因请求携带已弃用 `temperature` 参数失败的问题（Fixes #2712）：在 `src/llm/generation_params.py` 为 Claude 5+ 系列省略 `temperature`（保留 Claude 3/4 行为），并在 `src/llm/errors.py` 识别参数 `deprecated` 报错以触发一次性去掉参数重试与缓存自愈。
 - [修复] 修复 Web 剪贴板复制按钮在内容刚渲染完成时点击被延迟 `useEffect` 静默取消的竞态问题：将 `ReportMarkdownPanel`、`ReportDetails`、`JsonViewer`、`MarketReviewReportView`、`ReportDiagnostics` 与 `ChatPage` 中随内容/会话变更作废旧复制令牌的逻辑由异步 `useEffect` 改为 commit 期同步执行的 `useLayoutEffect`，消除真实快速点击与 `web-gate` 单测（`ReportMarkdownPanel.test.tsx`）偶发丢失「已复制」状态的问题。

@@ -416,6 +416,21 @@ class MarketSentimentSnapshot(Base):
     created_at = Column(DateTime, nullable=False, default=utc_naive_now)
 
 
+class MarketSentimentNarrative(Base):
+    """Optional LLM narrative for a sentiment snapshot (issue #1939).
+
+    Kept in a dedicated side table so narrative regeneration can never write
+    the immutable rule-metric snapshot payload.
+    """
+
+    __tablename__ = "market_sentiment_narratives"
+
+    market = Column(String(16), primary_key=True)
+    trade_date = Column(Date, primary_key=True)
+    payload = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=utc_naive_now, onupdate=utc_naive_now)
+
+
 class BacktestResult(Base):
     """单条分析记录的回测结果。"""
 

@@ -20,6 +20,8 @@ from api.v1.schemas.market_sentiment import (
 )
 from data_provider.market_sentiment import LimitPoolUnavailable
 from src.services import market_sentiment as sentiment
+from src.services import market_sentiment_narrative as narrative
+from src.services.market_sentiment_narrative import NarrativeGenerationError
 from src.services.task_queue import get_task_queue
 from src.storage import DatabaseManager
 
@@ -28,7 +30,9 @@ router = APIRouter(responses={401: {"model": ErrorResponse}, 422: {"model": Erro
 logger = logging.getLogger(__name__)
 _GENERATION_LOCK = Lock()
 _TASK_TYPE = "market_sentiment_snapshot"
+_NARRATIVE_TASK_TYPE = "market_sentiment_narrative"
 _ACCEPTED_MESSAGE = "A-share sentiment snapshot task submitted"
+_NARRATIVE_ACCEPTED_MESSAGE = "A-share sentiment narrative task submitted"
 _CALENDAR_ERROR = {"model": ErrorResponse, "description": "A-share trading calendar is unavailable"}
 
 
@@ -89,7 +93,7 @@ def trigger_snapshot(
 @router.get("/tasks/{task_id}", response_model=MarketSentimentTaskStatus, responses={404: {"model": ErrorResponse}})
 def get_snapshot_task(task_id: str) -> dict:
     task = get_task_queue().get_task(task_id)
-    if task is None or task.report_type != _TASK_TYPE:
+    if task is None or task.report_type not in (_TASK_TYPE, _NARRATIVE_TASK_TYPE):
         raise api_error(404, "market_sentiment_task_not_found", "Sentiment task not found")
     return {
         "task_id": task.task_id, "trace_id": task.trace_id or task.task_id,
@@ -97,6 +101,50 @@ def get_snapshot_task(task_id: str) -> dict:
         "result": task.result if task.status == TaskStatusEnum.COMPLETED else None,
         "error": task.error,
     }
+
+
+@router.post(
+    "/narratives", status_code=202, response_model=MarketSentimentAccepted,
+    responses={
+        403: {"model": ErrorResponse, "description": "The narrative layer is disabled"},
+        404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 503: _CALENDAR_ERROR,
+    },
+)
+def trigger_narrative(
+    trade_date: date | None = None, database: DatabaseManager = Depends(get_database_manager),
+) -> MarketSentimentAccepted:
+    if not narrative.narrative_enabled():
+        raise api_error(403, "market_sentiment_narrative_disabled", "Set MARKET_SENTIMENT_NARRATIVE_ENABLED=true to enable LLM narratives")
+    target = _check_end_date(trade_date)
+    with database.session_scope() as session:
+        if sentiment.get_snapshot(session, target) is None:
+            raise api_error(404, "market_sentiment_snapshot_not_found", "Generate the sentiment snapshot first")
+    if not _GENERATION_LOCK.acquire(blocking=False):
+        raise api_error(409, "market_sentiment_in_progress", "A sentiment snapshot task is already running")
+
+    def run() -> dict:
+        try:
+            return narrative.generate_narrative(database, target)
+        except NarrativeGenerationError:
+            raise
+        except Exception as exc:
+            logger.error("Sentiment narrative failed for %s (%s)", target, type(exc).__name__)
+            raise RuntimeError("Unable to generate the sentiment narrative") from exc
+        finally:
+            _GENERATION_LOCK.release()
+
+    try:
+        task = get_task_queue().submit_background_task(
+            run, stock_code="market_sentiment", stock_name="A-share sentiment",
+            report_type=_NARRATIVE_TASK_TYPE, region=sentiment.MARKET, message=_NARRATIVE_ACCEPTED_MESSAGE,
+        )
+    except Exception:
+        _GENERATION_LOCK.release()
+        raise
+    return MarketSentimentAccepted(
+        task_id=task.task_id, trace_id=task.trace_id or task.task_id,
+        message=_NARRATIVE_ACCEPTED_MESSAGE, trade_date=target,
+    )
 
 
 @router.get("/snapshots", response_model=MarketSentimentSnapshotList, responses={503: _CALENDAR_ERROR})
@@ -116,7 +164,9 @@ def get_snapshot(trade_date: date, session: Session = Depends(get_db)) -> dict:
     record = sentiment.get_snapshot(session, trade_date)
     if record is None:
         raise api_error(404, "market_sentiment_snapshot_not_found", "Sentiment snapshot not found")
-    return sentiment.snapshot_data(record)
+    data = sentiment.snapshot_data(record)
+    data["narrative"] = narrative.narrative_data(narrative.get_narrative(session, trade_date))
+    return data
 
 
 @router.get("/trend", response_model=MarketSentimentTrend, responses={503: _CALENDAR_ERROR})
