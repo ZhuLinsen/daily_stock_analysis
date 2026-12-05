@@ -16,7 +16,7 @@ import logging
 import os
 from collections import defaultdict
 from datetime import date, time, timedelta
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.brokers.ibkr.flex import IbkrPortfolioError, download_flex_statement
 from src.brokers.ibkr.statement import (
@@ -29,6 +29,7 @@ from src.services.portfolio_service import (
     PortfolioConflictError,
     PortfolioOversellError,
     PortfolioService,
+    normalize_position_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -149,17 +150,19 @@ def _trade_sort_key(record: TradeRecord) -> Tuple[date, time, int]:
     return (record.trade_date, record.trade_time, uid_int)
 
 
-def _import_symbol_trades(
+def _import_position_trades(
     service: PortfolioService,
     session: Any,
     account_id: int,
+    position_key: Tuple[str, str, str],
     trades: List[TradeRecord],
     errors: List[str],
 ) -> Tuple[int, int, int]:
-    """Apply trades in execution order and roll back the symbol on a later-sale conflict."""
-    symbol = trades[0].symbol
+    """Apply trades in execution order and roll back one position on a later-sale conflict."""
+    position_symbol, position_market, position_currency = position_key
+    position_label = f"{position_symbol} ({position_market}/{position_currency})"
     inserted = duplicates = skipped = 0
-    sold_positions: Set[Tuple[str, str]] = set()
+    has_sell = False
     try:
         with session.begin_nested():
             for index, record in enumerate(trades):
@@ -167,7 +170,7 @@ def _import_symbol_trades(
                     service.record_trade_in_session(
                         session=session,
                         account_id=account_id,
-                        symbol=symbol,
+                        symbol=record.symbol,
                         trade_date=record.trade_date,
                         side=record.side,
                         quantity=record.quantity,
@@ -183,26 +186,29 @@ def _import_symbol_trades(
                 except PortfolioConflictError:
                     duplicates += 1
                 except PortfolioOversellError as exc:
-                    errors.append(f"oversell {symbol}@{record.trade_date}: {exc}")
+                    errors.append(f"oversell {record.symbol}@{record.trade_date}: {exc}")
                     skipped += len(trades) - index - 1
                     break
                 except Exception as exc:
-                    logger.exception("IBKR trade import failed for %s", symbol)
-                    errors.append(f"trade {symbol}: {exc}")
+                    logger.exception("IBKR trade import failed for %s", position_label)
+                    errors.append(f"trade {record.symbol}: {exc}")
                 else:
                     inserted += 1
                     if record.side == "sell":
-                        sold_positions.add((record.market, record.currency))
+                        has_sell = True
 
             # Other trades in this batch may restore shares before a later
             # sale. Validate the complete staged timeline before releasing it.
-            for market, currency in sorted(sold_positions):
+            if has_sell:
                 service.validate_position_timeline_in_session(
-                    session=session, account_id=account_id, symbol=symbol,
-                    market=market, currency=currency,
+                    session=session,
+                    account_id=account_id,
+                    symbol=position_symbol,
+                    market=position_market,
+                    currency=position_currency,
                 )
     except PortfolioOversellError as exc:
-        errors.append(f"backfill oversell {symbol}: {exc}; symbol trades rolled back")
+        errors.append(f"backfill oversell {position_label}: {exc}; position trades rolled back")
         skipped += inserted
         inserted = 0
     return inserted, duplicates, skipped
@@ -277,21 +283,28 @@ def sync_ibkr_portfolio(
             conflicts = service.find_same_day_trade_conflicts_in_session(
                 session=session,
                 account_id=resolved_account_id,
-                wanted=[(record.symbol, record.trade_date) for record in pending],
+                wanted=[
+                    (record.symbol, record.market, record.currency, record.trade_date)
+                    for record in pending
+                ],
             )
             if conflicts:
-                listed = ", ".join(f"{symbol}@{day.isoformat()}" for symbol, day in conflicts[:5])
+                listed = ", ".join(
+                    f"{symbol}@{day.isoformat()} ({market}/{currency})"
+                    for symbol, market, currency, day in conflicts[:5]
+                )
                 more = f" (+{len(conflicts) - 5} more)" if len(conflicts) > 5 else ""
                 raise IbkrPortfolioError(
                     "IBKR 同步拒绝写入：账本已存在同日成交，无法保证同日成交顺序（"
                     f"{listed}{more}）。请先清理这些同日的本地成交记录，或分批导入"
                 )
-            trades_by_symbol: Dict[str, List[TradeRecord]] = defaultdict(list)
+            trades_by_position: Dict[Tuple[str, str, str], List[TradeRecord]] = defaultdict(list)
             for record in trades:
-                trades_by_symbol[record.symbol].append(record)
-            for symbol_trades in trades_by_symbol.values():
-                inserted, duplicates, skipped = _import_symbol_trades(
-                    service, session, resolved_account_id, symbol_trades, errors,
+                position_key = normalize_position_key(record.symbol, record.market, record.currency)
+                trades_by_position[position_key].append(record)
+            for position_key, position_trades in trades_by_position.items():
+                inserted, duplicates, skipped = _import_position_trades(
+                    service, session, resolved_account_id, position_key, position_trades, errors,
                 )
                 summary["trades_inserted"] += inserted
                 summary["trades_duplicate"] += duplicates

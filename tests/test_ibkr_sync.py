@@ -11,8 +11,11 @@ from src.services.portfolio_service import PortfolioConflictError, PortfolioOver
 
 
 def _trade(symbol, side, trade_id, trade_date="20260102", exchange="NASDAQ", currency="USD",
-           open_close=None, account="U0000000", trade_time="093000"):
-    qty = "10" if side == "BUY" else "-5"
+           open_close=None, account="U0000000", trade_time="093000", quantity=None):
+    if quantity is None:
+        qty = "10" if side == "BUY" else "-5"
+    else:
+        qty = str(quantity)
     # Default mirrors a long-only ledger: buys open, sells close.
     if open_close is None:
         open_close = "O" if side == "BUY" else "C"
@@ -26,11 +29,19 @@ def _trade(symbol, side, trade_id, trade_date="20260102", exchange="NASDAQ", cur
     )
 
 
-def _statement(*trades: str) -> bytes:
+def _cash(amount, transaction_id, event_date="20260102", currency="USD", account="U0000000"):
+    return (
+        '<CashTransaction type="Deposits/Withdrawals" '
+        f'amount="{amount}" currency="{currency}" dateTime="{event_date}" '
+        f'transactionID="{transaction_id}" description="deposit" accountId="{account}" />'
+    )
+
+
+def _statement(*trades: str, cash: tuple[str, ...] = ()) -> bytes:
     return (
         '<FlexQueryResponse queryName="test" type="AF"><FlexStatements count="1">'
         '<FlexStatement accountId="U0000000" fromDate="20260101" toDate="20261117" period="YearToDate">'
-        f"<Trades>{''.join(trades)}</Trades><CashTransactions></CashTransactions>"
+        f"<Trades>{''.join(trades)}</Trades><CashTransactions>{''.join(cash)}</CashTransactions>"
         "</FlexStatement></FlexStatements></FlexQueryResponse>"
     ).encode()
 
@@ -442,8 +453,10 @@ class IbkrSameDayLedgerConflictTest(unittest.TestCase):
         account = service.create_account(name="IBKR", broker="IBKR", market="us", base_currency="USD")
         return service, account["id"]
 
-    def _sync(self, *trades):
-        with patch.object(sync, "download_flex_statement", side_effect=[_statement(*trades), _statement()]):
+    def _sync(self, *trades, cash: tuple[str, ...] = ()):
+        with patch.object(
+            sync, "download_flex_statement", side_effect=[_statement(*trades, cash=cash), _statement()]
+        ):
             return sync.sync_ibkr_portfolio()
 
     def test_existing_same_day_row_refuses_the_import(self) -> None:
@@ -509,6 +522,115 @@ class IbkrSameDayLedgerConflictTest(unittest.TestCase):
 
         rows = service.repo.list_trades(account_id, date(2026, 1, 2))
         self.assertEqual([row.trade_uid for row in rows], ["manual"])
+
+    def test_same_day_conflict_allows_distinct_currency_or_market_positions(self) -> None:
+        service, account_id = self._ledger()
+        service.record_trade(
+            account_id=account_id, symbol="700.HK", market="hk", currency="USD",
+            trade_date=date(2026, 1, 2), side="buy", quantity=10, price=200, trade_uid="manual-usd",
+        )
+
+        summary = self._sync(
+            _trade("700", "BUY", "100", exchange="SEHK", currency="HKD"),
+            _trade("MSFT", "BUY", "200", exchange="NASDAQ", currency="USD"),
+            cash=(_cash("5000", "cash-1", event_date="20260102", currency="USD"),),
+        )
+
+        self.assertEqual(summary["trades_inserted"], 2)
+        self.assertEqual(summary["cash_inserted"], 1)
+        self.assertEqual(summary["errors"], [])
+        rows = service.repo.list_trades(account_id, date(2026, 1, 2))
+        self.assertEqual([row.trade_uid for row in rows], ["manual-usd", "100", "200"])
+
+    def test_backfill_rollback_is_isolated_by_position_currency_and_market(self) -> None:
+        service, account_id = self._ledger()
+        self._add_open_and_later_close(service, account_id)
+
+        summary = self._sync(
+            _trade("AAPL", "SELL", "usd-backfill", trade_date="20260105", exchange="NASDAQ", currency="USD"),
+            _trade("AAPL", "BUY", "eur-buy", trade_date="20260106", exchange="NASDAQ", currency="EUR"),
+            _trade("MSFT", "BUY", "msft-buy", trade_date="20260106", exchange="NASDAQ", currency="USD"),
+            cash=(_cash("1500", "cash-2", event_date="20260106", currency="USD"),),
+        )
+
+        self.assertEqual(summary["trades_inserted"], 2)
+        self.assertEqual(summary["trades_skipped_unbalanced"], 1)
+        self.assertEqual(summary["cash_inserted"], 1)
+        self.assertEqual(summary["errors_count"], 1)
+        self.assertIn("AAPL on 2026-01-10", summary["errors"][0])
+        rows = service.repo.list_trades(account_id, date(2026, 1, 10))
+        self.assertEqual([row.trade_uid for row in rows], ["opening", "eur-buy", "msft-buy", "closing"])
+
+    def test_legacy_unnormalizable_symbol_does_not_block_same_day_check_or_backfill(self) -> None:
+        service, account_id = self._ledger()
+        service.record_trade(
+            account_id=account_id, symbol="AAPL", market="us", currency="USD",
+            trade_date=date(2026, 1, 2), side="buy", quantity=10, price=200, trade_uid="opening",
+        )
+        # Legacy dirty rows stored via buy path in both matching (us/USD) and distinct (au/AUD) scopes.
+        service.record_trade(
+            account_id=account_id, symbol="INVALID.AX", market="us", currency="USD",
+            trade_date=date(2026, 1, 10), side="buy", quantity=5, price=10, trade_uid="legacy-us",
+        )
+        service.record_trade(
+            account_id=account_id, symbol="INVALID.AX", market="au", currency="AUD",
+            trade_date=date(2026, 1, 10), side="buy", quantity=5, price=10, trade_uid="legacy-au",
+        )
+
+        summary = self._sync(
+            _trade("AAPL", "SELL", "aapl-sell", trade_date="20260105", exchange="NASDAQ", currency="USD"),
+            _trade("MSFT", "BUY", "msft-buy", trade_date="20260110", exchange="NASDAQ", currency="USD"),
+            cash=(_cash("1000", "cash-3", event_date="20260110", currency="USD"),),
+        )
+
+        self.assertEqual(summary["trades_inserted"], 2)
+        self.assertEqual(summary["cash_inserted"], 1)
+        self.assertEqual(summary["errors"], [])
+        rows = service.repo.list_trades(account_id, date(2026, 1, 10))
+        self.assertEqual(
+            {row.trade_uid for row in rows},
+            {"opening", "legacy-us", "legacy-au", "aapl-sell", "msft-buy"},
+        )
+
+    def test_backfill_rolls_back_when_fifo_eps_pruning_and_split_cause_later_oversell(self) -> None:
+        service, account_id = self._ledger()
+        service.record_trade(
+            account_id=account_id, symbol="AAPL", market="us", currency="USD",
+            trade_date=date(2026, 1, 2), side="buy", quantity=2.0, price=100, trade_uid="lot-1",
+        )
+        service.record_trade(
+            account_id=account_id, symbol="AAPL", market="us", currency="USD",
+            trade_date=date(2026, 1, 3), side="buy", quantity=10.0, price=100, trade_uid="lot-2",
+        )
+        service.record_corporate_action(
+            account_id=account_id, symbol="AAPL", market="us", currency="USD",
+            effective_date=date(2026, 1, 8), action_type="split_adjustment", split_ratio=10.0,
+        )
+        service.record_trade(
+            account_id=account_id, symbol="AAPL", market="us", currency="USD",
+            trade_date=date(2026, 1, 10), side="sell", quantity=100.00000008, price=15, trade_uid="later-sell",
+        )
+
+        summary = self._sync(
+            _trade(
+                "AAPL", "SELL", "fifo-eps-backfill",
+                trade_date="20260105", exchange="NASDAQ", currency="USD", quantity="-1.99999999",
+            ),
+            _trade("MSFT", "BUY", "msft-ok", trade_date="20260106", exchange="NASDAQ", currency="USD"),
+            cash=(_cash("2000", "cash-4", event_date="20260106", currency="USD"),),
+        )
+
+        self.assertEqual(summary["trades_inserted"], 1)
+        self.assertEqual(summary["trades_skipped_unbalanced"], 1)
+        self.assertEqual(summary["cash_inserted"], 1)
+        self.assertEqual(summary["errors_count"], 1)
+        self.assertIn("AAPL on 2026-01-10", summary["errors"][0])
+        rows = service.repo.list_trades(account_id, date(2026, 1, 10))
+        self.assertEqual([row.trade_uid for row in rows], ["lot-1", "lot-2", "msft-ok", "later-sell"])
+        snapshot = service.get_portfolio_snapshot(
+            account_id=account_id, as_of=date(2026, 1, 10), cost_method="fifo", read_only=True,
+        )
+        self.assertEqual(len(snapshot["accounts"]), 1)
 
     def test_backfill_rolls_back_symbol_when_it_breaks_an_existing_future_sale(self) -> None:
         service, account_id = self._ledger()
