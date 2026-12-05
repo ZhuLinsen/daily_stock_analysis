@@ -472,17 +472,174 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     assert "${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}" not in build_text
     assert "${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}" not in merge_text
 
+    assert release["concurrency"] == {
+        "group": "release-${{ inputs.release_tag || github.ref_name }}",
+        "cancel-in-progress": "false",
+    }
+
     merge_steps = jobs["docker-merge-manifest"]["steps"]
     step_names = [step.get("name", "") or step.get("uses", "") for step in merge_steps]
-    idx_prev = step_names.index("Record previous latest digests")
     idx_stage = step_names.index("Stage immutable GHCR multi-arch manifest")
     idx_attest = next(
         i for i, step in enumerate(merge_steps)
         if str(step.get("uses", "")).startswith("actions/attest-build-provenance@")
     )
-    idx_public_ghcr = step_names.index("Publish public GHCR tags")
-    idx_dockerhub = step_names.index("Publish Docker Hub tags")
-    assert idx_prev < idx_stage < idx_attest < idx_public_ghcr < idx_dockerhub
-    stage_run = merge_steps[idx_stage]["run"]
-    assert ":latest" not in stage_run
-    assert "release_tag" not in stage_run
+    idx_hub_stage = step_names.index("Stage immutable Docker Hub multi-arch manifest")
+    assert idx_stage < idx_attest < idx_hub_stage
+    for phase in (idx_stage, idx_hub_stage):
+        stage_run = merge_steps[phase]["run"]
+        assert ":latest" not in stage_run
+        assert ":${RELEASE_TAG}\"" not in stage_run
+        assert "sha-${" not in stage_run
+        assert "stage-${RELEASE_TAG}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" in stage_run
+        assert "--raw" in stage_run
+        assert "actual != expected" in stage_run
+
+    assert "promote-docker" not in jobs
+    version_promotion = jobs["promote-docker-version"]
+    assert "publish-release" in version_promotion["needs"]
+    assert "docker-merge-manifest" in version_promotion["needs"]
+    assert version_promotion["concurrency"] == {
+        "group": "release-docker-tag-${{ needs.pre-release-gate.outputs.release_tag }}",
+        "cancel-in-progress": "false",
+    }
+    version_runs = "\n".join(str(step.get("run", "")) for step in version_promotion["steps"])
+    assert "bash scripts/promote_release_images.sh --mode version" in version_runs
+    assert "check-latest" not in version_runs
+    assert "should_promote_latest" not in version_promotion.get("outputs", {})
+
+    latest_promotion = jobs["promote-docker-latest"]
+    assert "promote-docker-version" in latest_promotion["needs"]
+    assert "docker-merge-manifest" in latest_promotion["needs"]
+    assert "if" not in latest_promotion
+    assert latest_promotion["concurrency"] == {
+        "group": "release-docker-latest",
+        "cancel-in-progress": "false",
+        "queue": "max",
+    }
+    latest_run = latest_promotion["steps"][-1]["run"]
+    assert "RELEASE_STABLE_TAGS" in latest_run
+    assert "bash scripts/promote_release_images.sh --mode latest" in latest_run
+
+    manual_publish = _workflow(".github/workflows/ghcr-dockerhub.yml")
+    assert manual_publish["concurrency"] == {
+        "group": "docker-manual-publish-${{ github.ref }}-${{ inputs.image_tag }}",
+        "cancel-in-progress": "false",
+    }
+    assert manual_publish["concurrency"]["group"] != latest_promotion["concurrency"]["group"]
+    manual_default_tag = manual_publish["on"]["workflow_dispatch"]["inputs"]["image_tag"]["default"]
+    assert manual_default_tag != "latest"
+    assert not manual_default_tag.startswith("v")
+    manual_steps = manual_publish["jobs"]["build-and-push"]["steps"]
+    validate_step = next(step for step in manual_steps if step.get("name") == "Validate release inputs")
+    assert validate_step["id"] == "validate"
+    assert validate_step["env"]["IMAGE_TAG"] == "${{ inputs.image_tag }}"
+    for meta_id in ("meta-ghcr", "meta-dockerhub"):
+        meta_step = next(step for step in manual_steps if step.get("id") == meta_id)
+        assert "type=raw,value=${{ steps.validate.outputs.image_tag }}" in str(meta_step["with"]["tags"])
+        assert "type=raw,value=latest" not in str(meta_step["with"]["tags"])
+        assert "latest=false" in str(meta_step["with"]["flavor"])
+    verify_idx = next(
+        i for i, step in enumerate(manual_steps)
+        if step.get("name") == "Verify resolved manual image tags"
+    )
+    push_idx = next(
+        i for i, step in enumerate(manual_steps)
+        if step.get("name") == "Build and push multi-arch images"
+    )
+    assert verify_idx < push_idx
+
+
+def test_manual_docker_publish_tag_validation_and_verification_scripts(tmp_path: Path) -> None:
+    """Execute actual ghcr-dockerhub.yml tag guards against injection, latest, and SemVer spoofing."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("Bash is required to execute manual publish workflow guards")
+
+    manual_publish = _workflow(".github/workflows/ghcr-dockerhub.yml")
+    manual_steps = manual_publish["jobs"]["build-and-push"]["steps"]
+    validate_script = next(
+        step["run"] for step in manual_steps if step.get("name") == "Validate release inputs"
+    )
+    verify_script = next(
+        step["run"] for step in manual_steps if step.get("name") == "Verify resolved manual image tags"
+    )
+
+    rejected_tags = [
+        "",
+        "latest",
+        "LATEST",
+        "Latest",
+        "v3.35.1",
+        "V3.35.1",
+        "3.35.1",
+        "v1.0.0",
+        "foo,latest=true",
+        "foo,type=raw,value=latest",
+        "foo,type=raw,value=v3.35.1",
+        "foo=bar",
+        "foo bar",
+        "foo\nlatest",
+        "stage-v3.35.1-123-1",
+        "STAGE-manual",
+        "-leading-dash",
+    ]
+    for bad_tag in rejected_tags:
+        out_file = tmp_path / "github_output_bad.txt"
+        out_file.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            [bash, "-c", validate_script],
+            env={**os.environ, "IMAGE_TAG": bad_tag, "GITHUB_OUTPUT": str(out_file)},
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode != 0, f"Expected manual publish guard to reject {bad_tag!r}"
+        assert out_file.read_text(encoding="utf-8") == ""
+
+    accepted_tags = [
+        "manual-test",
+        "hotfix-1",
+        "v3.35.1-rc1",
+        "v3.35.1-hotfix.1",
+        "pr_123",
+    ]
+    for good_tag in accepted_tags:
+        out_file = tmp_path / f"github_output_{good_tag}.txt"
+        out_file.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            [bash, "-c", validate_script],
+            env={**os.environ, "IMAGE_TAG": good_tag, "GITHUB_OUTPUT": str(out_file)},
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"Expected manual publish guard to accept {good_tag!r}: {proc.stderr}"
+        assert out_file.read_text(encoding="utf-8").strip() == f"image_tag={good_tag}"
+
+    base_verify_env = {
+        **os.environ,
+        "IMAGE_TAG": "manual-test",
+        "GHCR_REPO": "ghcr.io/ExampleOrg/Daily_Stock_Analysis",
+        "DOCKERHUB_REPO": "docker.io/ExampleUser/Daily_Stock_Analysis",
+        "HAS_DOCKERHUB_TOKEN": "true",
+        "HAS_DOCKERHUB_USERNAME": "true",
+        "META_GHCR_TAGS": "ghcr.io/exampleorg/daily_stock_analysis:manual-test",
+        "META_DOCKERHUB_TAGS": "docker.io/exampleuser/daily_stock_analysis:manual-test",
+    }
+    ok = subprocess.run([bash, "-c", verify_script], env=base_verify_env, capture_output=True, text=True)
+    assert ok.returncode == 0, ok.stderr
+
+    for bad_key, bad_val in (
+        ("META_GHCR_TAGS", "ghcr.io/exampleorg/daily_stock_analysis:latest"),
+        (
+            "META_GHCR_TAGS",
+            "ghcr.io/exampleorg/daily_stock_analysis:manual-test\nghcr.io/exampleorg/daily_stock_analysis:latest",
+        ),
+        ("META_DOCKERHUB_TAGS", "docker.io/exampleuser/daily_stock_analysis:v3.35.1"),
+    ):
+        bad = subprocess.run(
+            [bash, "-c", verify_script],
+            env={**base_verify_env, bad_key: bad_val},
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode != 0, f"Expected resolved-tag guard to reject {bad_key}={bad_val!r}"

@@ -4,16 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: 'Image tag version (e.g., v1.0.0, latest)'
+        description: 'Explicit custom image tag (e.g., hotfix-1, manual-test); latest and official vX.Y.Z release tags are managed by release.yml'
         required: true
-        default: 'v1.0.0'
+        default: 'manual-test'
 
 permissions:
   contents: read
 
 concurrency:
   group: docker-manual-publish-${{ github.ref }}-${{ inputs.image_tag }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   GHCR_REGISTRY: ghcr.io
@@ -38,11 +38,29 @@ jobs:
           fetch-depth: 0
 
       - name: Validate release inputs
+        id: validate
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
-          if [[ "${{ inputs.image_tag }}" =~ [[:space:]] ]]; then
-            echo "image_tag must not contain spaces"
+          set -euo pipefail
+          if [[ "$IMAGE_TAG" == *$'\n'* || "$IMAGE_TAG" == *$'\r'* || ! "$IMAGE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "image_tag must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ (no commas, spaces, '=', or newlines)" >&2
             exit 1
           fi
+          lower_tag=$(printf '%s' "$IMAGE_TAG" | tr '[:upper:]' '[:lower:]')
+          if [[ "$lower_tag" == "latest" ]]; then
+            echo "image_tag 'latest' is managed exclusively by .github/workflows/release.yml" >&2
+            exit 1
+          fi
+          if [[ "$lower_tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "image_tag '$IMAGE_TAG' is an official SemVer release tag managed exclusively by .github/workflows/release.yml" >&2
+            exit 1
+          fi
+          if [[ "$lower_tag" =~ ^stage- ]]; then
+            echo "image_tag '$IMAGE_TAG' uses the reserved release staging prefix 'stage-'" >&2
+            exit 1
+          fi
+          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -73,8 +91,7 @@ jobs:
         with:
           images: ${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}
           tags: |
-            type=raw,value=${{ inputs.image_tag }}
-            type=raw,value=latest
+            type=raw,value=${{ steps.validate.outputs.image_tag }}
           flavor: |
             latest=false
 
@@ -85,10 +102,34 @@ jobs:
         with:
           images: ${{ env.DOCKERHUB_REGISTRY }}/${{ env.DOCKERHUB_IMAGE_NAME }}
           tags: |
-            type=raw,value=${{ inputs.image_tag }}
-            type=raw,value=latest
+            type=raw,value=${{ steps.validate.outputs.image_tag }}
           flavor: |
             latest=false
+
+      - name: Verify resolved manual image tags
+        env:
+          IMAGE_TAG: ${{ steps.validate.outputs.image_tag }}
+          GHCR_REPO: ${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}
+          DOCKERHUB_REPO: ${{ env.DOCKERHUB_REGISTRY }}/${{ env.DOCKERHUB_IMAGE_NAME }}
+          META_GHCR_TAGS: ${{ steps.meta-ghcr.outputs.tags }}
+          META_DOCKERHUB_TAGS: ${{ steps.meta-dockerhub.outputs.tags }}
+        run: |
+          set -euo pipefail
+          check_single_tag() {
+            local actual=$1 expected=$2 label=$3
+            actual=${actual//$'\r'/}
+            actual=${actual%$'\n'}
+            if [[ "$actual" != "$expected" ]]; then
+              echo "Unexpected ${label} tags from metadata-action: expected '${expected}', got '${actual}'" >&2
+              exit 1
+            fi
+          }
+          expected_ghcr="$(printf '%s' "$GHCR_REPO" | tr '[:upper:]' '[:lower:]'):${IMAGE_TAG}"
+          check_single_tag "$META_GHCR_TAGS" "$expected_ghcr" "GHCR"
+          if [[ "$HAS_DOCKERHUB_TOKEN" == "true" && "$HAS_DOCKERHUB_USERNAME" == "true" ]]; then
+            expected_hub="$(printf '%s' "$DOCKERHUB_REPO" | tr '[:upper:]' '[:lower:]'):${IMAGE_TAG}"
+            check_single_tag "$META_DOCKERHUB_TAGS" "$expected_hub" "Docker Hub"
+          fi
 
       - name: Build local image for smoke test
         uses: docker/build-push-action@v6
@@ -131,6 +172,8 @@ jobs:
           cache-to: type=gha,mode=max,scope=manual-docker,ignore-error=true
 
       - name: Generate summary
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
           echo "### Docker images built and pushed successfully" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -140,5 +183,5 @@ jobs:
           else
             echo "- Docker Hub: skipped (missing \`DOCKERHUB_TOKEN\` / \`DOCKERHUB_USERNAME\` secret)" >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "- Tags: ${{ inputs.image_tag }}, latest" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Tags: ${IMAGE_TAG}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Platforms: linux/amd64, linux/arm64" >> "$GITHUB_STEP_SUMMARY"
