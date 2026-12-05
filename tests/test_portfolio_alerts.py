@@ -349,18 +349,42 @@ class PortfolioAlertsTestCase(unittest.TestCase):
             "stop_loss": stop_loss,
             "drawdown": {"fx_stale": False},
         }
-        stop_alert = evaluate_portfolio_risk_alert(
-            _risk_rule("portfolio_stop_loss", parameters={"mode": "breach"}),
-            risk_service=FakeRiskService(report),
-        )
+        for mode in ("near", "breach"):
+            stop_alert = evaluate_portfolio_risk_alert(
+                _risk_rule("portfolio_stop_loss", parameters={"mode": mode}),
+                risk_service=FakeRiskService(report),
+            )
+            self.assertFalse(stop_alert["triggered"])
+            self.assertEqual(stop_alert["record_status"], "degraded")
+            self.assertIsNone(stop_alert["observed_value"])
+            diagnostics = json.loads(stop_alert["diagnostics"])
+            self.assertFalse(diagnostics["data_available"])
+            self.assertTrue(diagnostics["price_stale"])
+            self.assertEqual(diagnostics["evaluated_count"], 0)
+            self.assertEqual(diagnostics["unavailable_count"], 1)
+            self.assertEqual(diagnostics["top_affected_symbols"], ["600519"])
+
         stale_alert = evaluate_portfolio_risk_alert(
             _risk_rule("portfolio_price_stale"),
             portfolio_service=FakePortfolioService(snapshot=snapshot),
         )
-
-        self.assertFalse(stop_alert["triggered"])
-        self.assertEqual(stop_alert["observed_value"], 0.0)
         self.assertTrue(stale_alert["triggered"])
+
+        from src.services.alert_service import AlertService
+        from src.services.alert_worker import WRITABLE_TRIGGER_STATUSES
+
+        payload = _risk_rule("portfolio_stop_loss", parameters={"mode": "breach"})
+        from src.services.portfolio_alerts import make_portfolio_risk_payload
+
+        runtime_payload = make_portfolio_risk_payload(
+            parent_key="db:7",
+            data={"target_scope": "portfolio_account", "target": "1", "alert_type": "portfolio_stop_loss", "parameters": {"mode": "breach"}, "id": 7},
+        )
+        degraded_res = evaluate_portfolio_risk_alert(payload, risk_service=FakeRiskService(report))
+        dry_run = AlertService._dry_run_response_for_single(runtime_payload, degraded_res, target_scope="portfolio_account")
+        self.assertEqual(dry_run["degraded_count"], 1)
+        self.assertIsNone(dry_run["observed_value"])
+        self.assertIn(degraded_res["record_status"], WRITABLE_TRIGGER_STATUSES)
 
 
 if __name__ == "__main__":

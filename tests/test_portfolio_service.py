@@ -1825,6 +1825,119 @@ class PortfolioServiceTestCase(unittest.TestCase):
         snap = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 10), cost_method="fifo")
         self.assertEqual(snap["accounts"][0]["positions"][0]["quantity"], 5.0)
 
+    def test_unrelated_earlier_oversell_does_not_block_later_buy_or_split_delete(self) -> None:
+        account = self.service.create_account(name="Legacy", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        # Seed a pre-existing historical oversell on Jan 5 (e.g. from legacy deletion).
+        self.service.repo.add_trade(
+            account_id=aid,
+            trade_uid="LEGACY-SELL-0105",
+            symbol="600519",
+            market="cn",
+            currency="CNY",
+            trade_date=date(2026, 1, 5),
+            side="sell",
+            quantity=10,
+            price=100,
+            fee=0,
+            tax=0,
+        )
+        later_buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 10),
+            side="buy",
+            quantity=10,
+            price=105,
+            market="cn",
+            currency="CNY",
+            trade_uid="REUSE-UID-1",
+        )
+        later_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 12),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=2.0,
+        )
+
+        # Deleting unrelated later buy & forward split must succeed and free trade_uid.
+        self.assertTrue(self.service.delete_corporate_action_event(later_split["id"]))
+        self.assertTrue(self.service.delete_trade_event(later_buy["id"]))
+        reentered = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=95,
+            market="cn",
+            currency="CNY",
+            trade_uid="REUSE-UID-1",
+        )
+        self.assertGreater(reentered["id"], 0)
+
+        # Deleting a later buy that DOES support an even later sell must still fail.
+        buy_10 = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 10),
+            side="buy",
+            quantity=10,
+            price=105,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 15),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        with self.assertRaises(PortfolioOversellError) as ctx:
+            self.service.delete_trade_event(buy_10["id"])
+        self.assertEqual(ctx.exception.trade_date, date(2026, 1, 15))
+
+    def test_near_one_reverse_split_ratio_triggers_timeline_validation(self) -> None:
+        aid = self.service.create_account(name="Precision", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=100,
+            price=10,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 10),
+            side="sell",
+            quantity=100,
+            price=11,
+            market="cn",
+            currency="CNY",
+        )
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_corporate_action(
+                account_id=aid,
+                symbol="600519",
+                effective_date=date(2026, 1, 5),
+                action_type="split_adjustment",
+                market="cn",
+                currency="CNY",
+                split_ratio=0.99999999,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

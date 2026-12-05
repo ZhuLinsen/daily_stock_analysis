@@ -456,7 +456,12 @@ class PortfolioService:
                 split_ratio=split_ratio,
                 note=(note or "").strip() or None,
             )
-            if action_type_norm == "split_adjustment" and split_ratio is not None and float(split_ratio) < 1.0 - EPS:
+            if (
+                action_type_norm == "split_adjustment"
+                and split_ratio is not None
+                and self._is_effective_split_ratio(float(split_ratio))
+                and float(split_ratio) < 1.0
+            ):
                 self.validate_position_timeline_in_session(
                     session=session,
                     account_id=account_id,
@@ -464,6 +469,7 @@ class PortfolioService:
                     market=market_norm,
                     currency=currency_norm,
                     strict=False,
+                    validate_from_key=(effective_date, 1, int(row.id)),
                 )
             return {"id": int(row.id)}
 
@@ -476,6 +482,7 @@ class PortfolioService:
             symbol = row.symbol
             market = row.market
             currency = row.currency
+            trade_date = row.trade_date
             side = (row.side or "").strip().lower()
             deleted = self.repo.delete_trade_in_session(session=session, trade_id=trade_id)
             if deleted and side == "buy":
@@ -486,6 +493,7 @@ class PortfolioService:
                     market=market,
                     currency=currency,
                     strict=False,
+                    validate_from_key=(trade_date, 2, int(trade_id)),
                 )
             return deleted
 
@@ -502,10 +510,16 @@ class PortfolioService:
             symbol = row.symbol
             market = row.market
             currency = row.currency
+            effective_date = row.effective_date
             action_type = (row.action_type or "").strip().lower()
             split_ratio = float(row.split_ratio or 0.0)
             deleted = self.repo.delete_corporate_action_in_session(session=session, action_id=action_id)
-            if deleted and action_type == "split_adjustment" and split_ratio > 1.0 + EPS:
+            if (
+                deleted
+                and action_type == "split_adjustment"
+                and self._is_effective_split_ratio(split_ratio)
+                and split_ratio > 1.0
+            ):
                 self.validate_position_timeline_in_session(
                     session=session,
                     account_id=account_id,
@@ -513,6 +527,7 @@ class PortfolioService:
                     market=market,
                     currency=currency,
                     strict=False,
+                    validate_from_key=(effective_date, 1, int(action_id)),
                 )
             return deleted
 
@@ -868,9 +883,14 @@ class PortfolioService:
         self._consume_fifo_lots(fifo_lots, quantity, key[0], trade_date)
         self._consume_avg_position(avg_state, quantity, key[0], trade_date)
 
+    @staticmethod
+    def _is_effective_split_ratio(split_ratio: float) -> bool:
+        return abs(split_ratio - 1.0) > EPS
+
     def validate_position_timeline_in_session(
         self, *, session: Any, account_id: int, symbol: str, market: str, currency: str,
         strict: bool = True,
+        validate_from_key: Optional[Tuple[date, int, int]] = None,
     ) -> None:
         """Check the staged position and all later sales under both FIFO and avg replay."""
         self._replay_position_quantities(
@@ -878,6 +898,7 @@ class PortfolioService:
             key=self._position_key(symbol, market, currency, strict=strict),
             as_of_date=date.max,
             session=session,
+            validate_from_key=validate_from_key,
         )
 
     @classmethod
@@ -902,6 +923,7 @@ class PortfolioService:
         key: Tuple[str, str, str],
         as_of_date: date,
         session: Optional[Any] = None,
+        validate_from_key: Optional[Tuple[date, int, int]] = None,
     ) -> Tuple[List[Dict[str, Any]], _AvgState]:
         if session is None:
             trades = self.repo.list_trades(account_id, as_of=as_of_date)
@@ -939,7 +961,8 @@ class PortfolioService:
 
         fifo_lots: List[Dict[str, Any]] = []
         avg_state = _AvgState()
-        for event_type, event_date, _, event in events:
+        for event_type, event_date, event_id, event in events:
+            event_key = (event_date, event_priority[event_type], int(event_id or 0))
             if event_type == "corp":
                 action_type = (event.action_type or "").strip().lower()
                 if action_type != "split_adjustment":
@@ -947,7 +970,7 @@ class PortfolioService:
                 split_ratio = float(event.split_ratio or 0.0)
                 if split_ratio <= 0:
                     raise ValueError(f"Invalid split_ratio for {key[0]}")
-                if abs(split_ratio - 1.0) <= EPS:
+                if not self._is_effective_split_ratio(split_ratio):
                     continue
                 for lot in fifo_lots:
                     lot["remaining_quantity"] *= split_ratio
@@ -965,8 +988,19 @@ class PortfolioService:
             if side != "sell":
                 raise ValueError(f"Unsupported trade side: {event.side}")
 
-            self._consume_fifo_lots(fifo_lots, qty, key[0], event_date)
-            self._consume_avg_position(avg_state, qty, key[0], event_date)
+            if validate_from_key is not None and event_key < validate_from_key:
+                try:
+                    self._consume_fifo_lots(fifo_lots, qty, key[0], event_date)
+                except PortfolioOversellError:
+                    fifo_lots.clear()
+                try:
+                    self._consume_avg_position(avg_state, qty, key[0], event_date)
+                except PortfolioOversellError:
+                    avg_state.quantity = 0.0
+                    avg_state.total_cost = 0.0
+            else:
+                self._consume_fifo_lots(fifo_lots, qty, key[0], event_date)
+                self._consume_avg_position(avg_state, qty, key[0], event_date)
 
         return fifo_lots, avg_state
 
@@ -1118,7 +1152,7 @@ class PortfolioService:
                     split_ratio = float(event.split_ratio or 0.0)
                     if split_ratio <= 0:
                         raise ValueError(f"Invalid split_ratio for {event.symbol}")
-                    if abs(split_ratio - 1.0) <= EPS:
+                    if not self._is_effective_split_ratio(split_ratio):
                         continue
                     if cost_method == "fifo":
                         for lot in fifo_lots[key]:

@@ -409,12 +409,11 @@ def _evaluate_stop_loss(rule: PortfolioRiskAlert, report: Dict[str, Any]) -> Dic
     mode = str(rule.parameters.get("mode") or "near")
     stop_loss = report.get("stop_loss") or {}
     items = list(stop_loss.get("items") or [])
-    if mode == "breach":
-        affected = [item for item in items if bool(item.get("is_triggered"))]
-        triggered = bool(affected)
-    else:
-        affected = items
-        triggered = bool(stop_loss.get("near_alert")) and bool(affected)
+    evaluated_count = stop_loss.get("evaluated_count")
+    unavailable_count = int(stop_loss.get("unavailable_count") or 0)
+    unavailable_symbols = list(stop_loss.get("unavailable_symbols") or [])
+    has_unavailable = unavailable_count > 0
+    all_unavailable = has_unavailable and (evaluated_count == 0)
 
     threshold_key = "stop_loss_alert_pct" if mode == "breach" else "stop_loss_near_ratio"
     threshold = _threshold(report, threshold_key)
@@ -423,13 +422,48 @@ def _evaluate_stop_loss(rule: PortfolioRiskAlert, report: Dict[str, Any]) -> Dic
         near_ratio = _threshold(report, "stop_loss_near_ratio") or 0.0
         threshold = stop_loss_pct * near_ratio
 
+    if all_unavailable:
+        diagnostics = _base_diagnostics(report, top_items=[{"symbol": s} for s in unavailable_symbols[:5]])
+        diagnostics.update({
+            "mode": mode,
+            "near_count": stop_loss.get("near_count", 0),
+            "triggered_count": stop_loss.get("triggered_count", 0),
+            "evaluated_count": 0,
+            "unavailable_count": unavailable_count,
+            "data_available": False,
+            "price_stale": True,
+        })
+        message = f"{_display_account(report)} stop-loss {mode}: degraded ({unavailable_count} held positions missing price data)"
+        return _portfolio_result(
+            rule,
+            triggered=False,
+            observed_value=None,
+            threshold=threshold,
+            message=message,
+            diagnostics=diagnostics,
+            record_status="degraded",
+        )
+
+    if mode == "breach":
+        affected = [item for item in items if bool(item.get("is_triggered"))]
+        triggered = bool(affected)
+    else:
+        affected = items
+        triggered = bool(stop_loss.get("near_alert")) and bool(affected)
+
     observed = max((float(item.get("loss_pct") or 0.0) for item in affected), default=0.0)
     diagnostics = _base_diagnostics(report, top_items=affected[:5])
     diagnostics.update({
         "mode": mode,
         "near_count": stop_loss.get("near_count", 0),
         "triggered_count": stop_loss.get("triggered_count", 0),
+        "unavailable_count": unavailable_count,
     })
+    if evaluated_count is not None:
+        diagnostics["evaluated_count"] = evaluated_count
+    if has_unavailable:
+        diagnostics["data_available"] = False
+        diagnostics["price_stale"] = True
     message = (
         f"{_display_account(report)} stop-loss {mode}: {len(affected)} affected symbols"
         if triggered

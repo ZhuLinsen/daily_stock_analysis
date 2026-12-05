@@ -1161,7 +1161,61 @@ class StopLossMissingPriceTestCase(unittest.TestCase):
         stop_loss = report["stop_loss"]
         self.assertTrue(stop_loss["near_alert"])
         self.assertEqual(stop_loss["triggered_count"], 1)
+        self.assertEqual(stop_loss["evaluated_count"], 1)
+        self.assertEqual(stop_loss["unavailable_count"], 1)
+        self.assertEqual(stop_loss["unavailable_symbols"], ["600519"])
         self.assertEqual([item["symbol"] for item in stop_loss["items"]], ["000001"])
+
+    def test_tiny_positive_price_rounded_to_zero_still_triggers_stop_loss(self) -> None:
+        aid = self.service.create_account(name="Micro", broker="Demo", market="us", base_currency="USD")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="AAPL",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=100.0,
+            market="us",
+            currency="USD",
+        )
+        df = pd.DataFrame(
+            [{"date": date(2026, 1, 2), "open": 1e-9, "high": 1e-9, "low": 1e-9, "close": 1e-9, "volume": 1.0, "amount": 1e-9, "pct_chg": 0.0}]
+        )
+        self.db.save_daily_data(df, code="AAPL", data_source="test")
+
+        with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+            report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+
+        stop_loss = report["stop_loss"]
+        self.assertTrue(stop_loss["near_alert"])
+        self.assertEqual(stop_loss["triggered_count"], 1)
+        self.assertEqual(stop_loss["evaluated_count"], 1)
+        self.assertEqual(stop_loss["unavailable_count"], 0)
+        self.assertEqual([item["symbol"] for item in stop_loss["items"]], ["AAPL"])
+
+    def test_all_missing_quotes_reports_zero_evaluated_and_unavailable_symbols(self) -> None:
+        aid = self.service.create_account(name="NoQuotes", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=100.0,
+            market="cn",
+            currency="CNY",
+        )
+        with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+            with patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)):
+                report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+
+        stop_loss = report["stop_loss"]
+        self.assertFalse(stop_loss["near_alert"])
+        self.assertEqual(stop_loss["triggered_count"], 0)
+        self.assertEqual(stop_loss["evaluated_count"], 0)
+        self.assertEqual(stop_loss["unavailable_count"], 1)
+        self.assertEqual(stop_loss["unavailable_symbols"], ["600519"])
+        self.assertEqual(stop_loss["items"], [])
 
 
 if __name__ == "__main__":
