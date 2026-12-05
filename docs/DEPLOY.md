@@ -119,15 +119,16 @@ Docker 镜像启动入口会自动创建并修复 `./data`、`./logs`、`./repor
 
 发布 CI 先使用按版本与运行实例隔离的暂存标签（`stage-<tag>-<run_id>-<attempt>`）合并多架构 Docker 清单并校验子架构摘要一致，完成溯源校验及桌面产物后发布 GitHub Release。新版本不再额外生成 `sha-<revision>` 标签，固定镜像版本请直接使用正式版本标签（`docker pull <repo>:<tag>`）或不可变清单摘要（`docker pull <repo>@sha256:...`）。随后分为两个独立阶段推进公开标签：
 
-1. **版本标签推广（`promote-docker-version`）**：按版本独立并发，直接校验并写入各启用仓库的 `:<tag>` 标签，不依赖 `latest` 查询，避免并发发布排队取消或 `latest` 查询故障阻断版本镜像。
-2. **`latest` 推广（`promote-docker-latest`）**：仅由正式发布工作流（`.github/workflows/release.yml`）独占 `release-docker-latest` 串行并发组；手动镜像发布工作流（`.github/workflows/ghcr-dockerhub.yml`）使用独立的按分支与标签隔离的并发组，只推送显式非 `latest` 标签，避免与正式发布互相取消或竞争 `latest`。推广前会按 SemVer 降序核对所有更高稳定版 GitHub Release 在各启用仓库的实际版本标签：尚未发布完整镜像的更高 Release 不会阻断当前已就绪版本推进 `latest`；若存在镜像已就绪的更高稳定版，则在 `latest` 已指向该版本时跳过，否则自动将 `latest` 收敛到该最高已就绪版本，避免并发排队替换导致 `latest` 滞后或降级。
+1. **版本标签推广（`promote-docker-version`）**：按版本独立并发，直接校验并写入各启用仓库的 `:<tag>` 标签，不依赖也不在锁外预读 `latest`，避免并发发布排队取消或 `latest` 查询/回滚竞态阻断版本镜像。
+2. **`latest` 推广（`promote-docker-latest`）**：仅由正式发布工作流（`.github/workflows/release.yml`）独占 `release-docker-latest` 串行并发组，并启用 `queue: max`（`cancel-in-progress: false`），使多个并发正式发布按序排队而不取消等待中的推广任务；所有 `latest` 读取、决策与写入均在该串行临界区内完成。手动镜像发布工作流（`.github/workflows/ghcr-dockerhub.yml`）使用独立的按分支与标签隔离的并发组，严格校验自定义标签格式（仅允许 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`，拒绝 `latest`、正式 SemVer 标签 `vX.Y.Z` / `X.Y.Z` 与 `stage-` 前缀），并核对 `metadata-action` 实际解析结果，确保手动构建无法写入 `latest` 或篡改正式版本标签。推广前会**按启用仓库分别**以 SemVer 降序核对所有更高稳定版 GitHub Release 在该仓库的实际版本标签：某仓库尚未发布更高版本镜像时，不会阻断该仓库推进当前就绪版本，也不会导致已发布更高版本的其他仓库（如启用 Docker Hub 前已更新的 GHCR）被降级；若某仓库存在镜像已就绪的更高稳定版，则在该仓库 `latest` 已指向该版本时跳过，否则自动收敛到该仓库最高已就绪版本。
 
-失败后的核对与恢复步骤（先区分**补齐版本标签**、**首次发布无旧摘要**与**按旧摘要恢复 `latest`**）：
+失败后的核对与恢复步骤（先区分**仅重跑失败的推广任务**、**补齐版本标签**、**首次发布无旧摘要**与**按旧摘要恢复 `latest`**）：
 
 1. **先按版本标签核对两仓库摘要**：重跑前先检查 GHCR 与 Docker Hub 对应版本标签及摘要（如 `docker buildx imagetools inspect <repo>:<tag>` 或按版本拉取 `docker pull <repo>:<tag>`），确认缺失的是版本标签还是 `latest`。
-2. **仅补齐版本标签**：若任一启用仓库缺少 `:<tag>` 或摘要不一致，直接重跑该标签的 Release 工作流即可；若更高稳定版已在各启用仓库就绪且处于 `latest`，重跑会保持 `latest` 不变，不会造成降级。
-3. **首次发布（无旧 `latest` 摘要）的核对与重跑**：若任务摘要显示 `has no previous latest` 或 `skipped restore (first release; no previous latest digest existed)`，说明仓库此前不存在旧 `latest`，不要执行按旧摘要回滚命令；先用 `docker buildx imagetools inspect <repo>:latest` 核对两仓库实际状态，确认镜像版本标签完好后直接重跑对应版本的 Release 工作流以补齐 `latest`。
-4. **存在旧摘要时检查或恢复 `latest`**：`latest` 推广失败时，工作流仅恢复仍指向本次目标摘要的 `latest`，并使用 `--prefer-index=false` 保持单架构/多架构原清单摘要不变，同时在任务摘要中逐仓库记录查询失败、跳过恢复、恢复成功及需要人工核对（`manual check required`）的结果。仅当任务摘要明确记录了旧摘要 `<old_digest>` 且提示需人工核对时，按摘要中的 `docker buildx imagetools create --prefer-index=false -t <repo>:latest <repo>@<old_digest>` 命令恢复，或在确认无更新镜像已就绪版本后重跑该版本工作流。
+2. **优先仅重跑失败的推广任务（复用原发布摘要）**：若 `docker-merge-manifest` 与 `publish-release` 已成功、仅 `promote-docker-version` 或 `promote-docker-latest` 失败，请在 GitHub Actions 原发布运行页面点击 **Re-run failed jobs**，直接复用该次运行已暂存的多架构清单摘要推进标签，避免重新构建镜像或重复上传桌面产物。若原运行已过期无法仅重跑失败任务，再通过 `workflow_dispatch` 触发对应标签的 Release 工作流。
+3. **仅补齐版本标签**：若任一启用仓库缺少 `:<tag>` 或摘要不一致，仅重跑失败任务（或重跑该标签的 Release 工作流）即可；对于已存在更高稳定版镜像且 `latest` 已指向该版本的仓库，重跑会跳过该仓库的 `latest` 更新，不会造成降级。
+4. **首次发布（无旧 `latest` 摘要）的核对与重跑**：若任务摘要显示 `has no previous latest` 或 `skipped restore (first release; no previous latest digest existed)`，说明仓库此前不存在旧 `latest`，不要执行按旧摘要回滚命令；先用 `docker buildx imagetools inspect <repo>:latest` 核对两仓库实际状态，确认镜像版本标签完好后重跑失败的推广任务以补齐 `latest`。
+5. **存在旧摘要时检查或恢复 `latest`**：`latest` 推广失败时，工作流仅恢复本次实际尝试更新且仍指向本次目标摘要的仓库 `latest`，并使用 `--prefer-index=false` 保持单架构/多架构原清单摘要不变，同时在任务摘要中逐仓库记录查询失败、跳过恢复、恢复成功及需要人工核对（`manual check required`）的结果。仅当任务摘要明确记录了旧摘要 `<old_digest>` 且提示需人工核对时，按摘要中的 `docker buildx imagetools create --prefer-index=false -t <repo>:latest <repo>@<old_digest>` 命令恢复，或在确认无更新镜像已就绪版本后重跑失败的推广任务。
 
 ## 🖥️ 方案二：直接部署
 

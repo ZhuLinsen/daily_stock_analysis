@@ -21,9 +21,9 @@ while (( $# > 0 )); do
 done
 
 case "$mode" in
-  version|check-latest|latest|all) ;;
+  version|latest|all) ;;
   *)
-    echo "Unsupported mode: $mode (expected: version, check-latest, latest, or all)" >&2
+    echo "Unsupported mode: $mode (expected: version, latest, or all)" >&2
     exit 2
     ;;
 esac
@@ -37,18 +37,14 @@ fi
 tag=${RELEASE_TAG:?}
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
 
-if [[ "$mode" == "check-latest" ]]; then
-  summary=${GITHUB_STEP_SUMMARY:-/dev/stderr}
-else
-  summary=${GITHUB_STEP_SUMMARY:-/dev/stdout}
-fi
+summary=${GITHUB_STEP_SUMMARY:-/dev/stdout}
 
 previous=()
 attempted=()
 higher_tags=()
-target_tag=$tag
-target_digests=("${digests[@]}")
-already_active=false
+target_tags=()
+target_digests=()
+needs_update=()
 phase="init"
 
 semver_gt() {
@@ -130,19 +126,16 @@ collect_higher_tags() {
   done
 }
 
-resolve_latest_target() {
-  target_tag=$tag
-  target_digests=("${digests[@]}")
-  if (( ${#higher_tags[@]} == 0 )); then
-    return 0
-  fi
-  local candidate repo cand_digest candidate_ready i
-  local candidate_digests=()
-  for candidate in "${higher_tags[@]}"; do
-    candidate_digests=()
-    candidate_ready=true
-    for i in "${!repos[@]}"; do
-      repo=${repos[i]}
+resolve_latest_targets() {
+  local i repo candidate cand_digest
+  for i in "${!repos[@]}"; do
+    repo=${repos[i]}
+    target_tags[i]=$tag
+    target_digests[i]=${digests[i]}
+    if (( ${#higher_tags[@]} == 0 )); then
+      continue
+    fi
+    for candidate in "${higher_tags[@]}"; do
       if cand_digest=$(inspect_digest "$repo:$candidate" 2>&1); then
         if [[ ! "$cand_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
           printf -- '- `%s:%s`: unexpected digest format `%s` while checking newer stable release. Aborting `latest` promotion.\n' \
@@ -150,12 +143,12 @@ resolve_latest_target() {
           printf 'Invalid digest for %s:%s: %s\n' "$repo" "$candidate" "$cand_digest" >&2
           return 1
         fi
-        candidate_digests+=("$cand_digest")
-      elif is_not_found_error "$cand_digest"; then
-        printf -- '- Ignoring newer stable release `%s`: no published image found at `%s:%s`.\n' \
-          "$candidate" "$repo" "$candidate" >> "$summary"
-        candidate_ready=false
+        target_tags[i]=$candidate
+        target_digests[i]=$cand_digest
         break
+      elif is_not_found_error "$cand_digest"; then
+        printf -- '- `%s`: ignoring newer stable release `%s` (no published image found at `%s:%s`).\n' \
+          "$repo" "$candidate" "$repo" "$candidate" >> "$summary"
       else
         printf -- '- `%s:%s`: failed to inspect newer stable release (%s). Aborting `latest` promotion to avoid downgrading `latest`.\n' \
           "$repo" "$candidate" "${cand_digest//$'\n'/ }" >> "$summary"
@@ -163,16 +156,10 @@ resolve_latest_target() {
         return 1
       fi
     done
-    if [[ "$candidate_ready" == "true" ]]; then
-      target_tag=$candidate
-      target_digests=("${candidate_digests[@]}")
-      return 0
-    fi
   done
 }
 
 inspect_current_latest() {
-  already_active=true
   local i repo digest old
   for i in "${!repos[@]}"; do
     repo=${repos[i]}
@@ -180,12 +167,14 @@ inspect_current_latest() {
     if old=$(inspect_digest "$repo:latest" 2>&1); then
       [[ "$old" =~ ^sha256:[0-9a-f]{64}$ ]]
       previous[i]=$old
-      if [[ "$old" != "$digest" ]]; then
-        already_active=false
+      if [[ "$old" == "$digest" ]]; then
+        needs_update[i]=false
+      else
+        needs_update[i]=true
       fi
     elif is_not_found_error "$old"; then
       previous[i]=''
-      already_active=false
+      needs_update[i]=true
     else
       printf -- '- `%s:latest`: failed to inspect previous `latest` (%s). Aborting `latest` promotion; version tags remain intact and manual check is required.\n' \
         "$repo" "${old//$'\n'/ }" >> "$summary"
@@ -201,14 +190,11 @@ recover_latest() {
     return
   fi
   set +e
-  if [[ "$phase" == "check-latest" ]]; then
-    return
-  fi
   if [[ "$phase" == "version" ]]; then
     printf '\nDocker version tag promotion failed for `%s`. Inspect version tags and digests in each enabled registry before rerunning this release.\n' "$tag" >> "$summary"
     return
   fi
-  printf '\nDocker `latest` promotion failed for `%s`. Version tags remain published; review per-registry `latest` recovery results below.\n' "$target_tag" >> "$summary"
+  printf '\nDocker `latest` promotion failed for `%s`. Version tags remain published; review per-registry `latest` recovery results below.\n' "$tag" >> "$summary"
   if (( ${#attempted[@]} == 0 )); then
     printf -- '- No `latest` tag was modified before failure.\n' >> "$summary"
     return
@@ -262,66 +248,73 @@ if [[ "$mode" == "version" || "$mode" == "all" ]]; then
   fi
 fi
 
-if [[ "$mode" == "check-latest" ]]; then
-  phase="check-latest"
-  collect_higher_tags
-  resolve_latest_target
-  if [[ "$target_tag" != "$tag" ]]; then
-    inspect_current_latest
-    if [[ "$already_active" == "true" ]]; then
-      printf '\nSkipped `latest` queue for `%s`: newer image-ready stable release `%s` is already active on `latest`.\n' \
-        "$tag" "$target_tag" >> "$summary"
-      printf 'should_promote_latest=false\n'
-      exit 0
-    fi
-    printf '\nQueuing `latest` promotion for `%s`: newer image-ready stable release `%s` is not yet active on `latest`.\n' \
-      "$tag" "$target_tag" >> "$summary"
-  fi
-  printf 'should_promote_latest=true\n'
-  exit 0
-fi
-
 phase="latest"
 printf '\n### Docker latest promotion for %s\n\n' "$tag" >> "$summary"
 collect_higher_tags
-resolve_latest_target
+resolve_latest_targets
 
 for i in "${!repos[@]}"; do
   repo=${repos[i]}
   digest=${target_digests[i]}
   [[ "$(inspect_digest "$repo@$digest")" == "$digest" ]]
-  [[ "$(inspect_digest "$repo:$target_tag")" == "$digest" ]]
+  [[ "$(inspect_digest "$repo:${target_tags[i]}")" == "$digest" ]]
 done
 
 inspect_current_latest
 
-if [[ "$target_tag" != "$tag" && "$already_active" == "true" ]]; then
-  printf -- '- Skipped `latest` promotion for `%s`: newer image-ready stable release `%s` is already active on `latest`. Version tags remain unchanged.\n' \
-    "$tag" "$target_tag" >> "$summary"
-  exit 0
-fi
-
-if [[ "$target_tag" != "$tag" ]]; then
-  printf -- '- Newer image-ready stable release `%s` is not yet active on `latest`; converging `latest` to `%s` instead of `%s`.\n' \
-    "$target_tag" "$target_tag" "$tag" >> "$summary"
-fi
-
+any_update=false
+any_converged=false
 for i in "${!repos[@]}"; do
   repo=${repos[i]}
-  if [[ -n "${previous[i]:-}" ]]; then
-    printf -- '- `%s` previous latest `%s`. Restore with `docker buildx imagetools create --prefer-index=false -t %s:latest %s@%s`.\n' \
-      "$repo" "${previous[i]}" "$repo" "$repo" "${previous[i]}" >> "$summary"
+  resolved_tag=${target_tags[i]}
+  resolved_digest=${target_digests[i]}
+  if [[ "${needs_update[i]}" == "true" ]]; then
+    any_update=true
+    if [[ "$resolved_tag" != "$tag" ]]; then
+      any_converged=true
+      printf -- '- `%s:latest`: converging to newer image-ready stable release `%s` (`%s`) instead of `%s`.\n' \
+        "$repo" "$resolved_tag" "$resolved_digest" "$tag" >> "$summary"
+    fi
+    if [[ -n "${previous[i]:-}" ]]; then
+      printf -- '- `%s` previous latest `%s`. Restore with `docker buildx imagetools create --prefer-index=false -t %s:latest %s@%s`.\n' \
+        "$repo" "${previous[i]}" "$repo" "$repo" "${previous[i]}" >> "$summary"
+    else
+      printf -- '- `%s` has no previous latest.\n' "$repo" >> "$summary"
+    fi
   else
-    printf -- '- `%s` has no previous latest.\n' "$repo" >> "$summary"
+    if [[ "$resolved_tag" != "$tag" ]]; then
+      printf -- '- `%s:latest`: skipped update — newer image-ready stable release `%s` (`%s`) is already active.\n' \
+        "$repo" "$resolved_tag" "$resolved_digest" >> "$summary"
+    else
+      printf -- '- `%s:latest`: skipped update — `%s` (`%s`) is already active.\n' \
+        "$repo" "$resolved_tag" "$resolved_digest" >> "$summary"
+    fi
   fi
 done
 
+if [[ "$any_update" != "true" ]]; then
+  printf '\nSkipped `latest` promotion for `%s`: all enabled registries already point to their highest image-ready stable release. Version tags remain unchanged.\n' \
+    "$tag" >> "$summary"
+  exit 0
+fi
+
 for i in "${!repos[@]}"; do
+  if [[ "${needs_update[i]}" != "true" ]]; then
+    continue
+  fi
   attempted+=("$i")
   promote "${repos[i]}" "${target_digests[i]}" latest
 done
-if [[ "$target_tag" != "$tag" ]]; then
-  printf '\nConverged `latest` in all enabled registries to `%s` (triggered by `%s`).\n' "$target_tag" "$tag" >> "$summary"
+
+for i in "${!repos[@]}"; do
+  if [[ "${needs_update[i]}" == "true" ]]; then
+    printf -- '- `%s:latest` updated to `%s` (`%s`).\n' \
+      "${repos[i]}" "${target_tags[i]}" "${target_digests[i]}" >> "$summary"
+  fi
+done
+
+if [[ "$any_converged" == "true" ]]; then
+  printf '\nCompleted `latest` promotion/convergence for `%s` across enabled registries.\n' "$tag" >> "$summary"
 else
-  printf '\nPromoted `latest` in all enabled registries for `%s`.\n' "$tag" >> "$summary"
+  printf '\nPromoted `latest` in enabled registries for `%s`.\n' "$tag" >> "$summary"
 fi

@@ -581,8 +581,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    outputs:
-      should_promote_latest: ${{ steps.check_latest.outputs.should_promote_latest }}
     env:
       RELEASE_TAG: ${{ needs.pre-release-gate.outputs.release_tag }}
       RELEASE_GHCR_REPO: ${{ needs.pre-release-gate.outputs.ghcr_repo }}
@@ -611,38 +609,15 @@ jobs:
             export RELEASE_DOCKERHUB_REPO="$(printf '%s/%s' "$DOCKERHUB_REGISTRY" "$DOCKERHUB_IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
           fi
           bash scripts/promote_release_images.sh --mode version
-      - name: Pre-check whether release is eligible for latest
-        id: check_latest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ "$HAS_DOCKERHUB_TOKEN" == true && "$HAS_DOCKERHUB_USERNAME" == true ]]; then
-            export RELEASE_DOCKERHUB_REPO="$(printf '%s/%s' "$DOCKERHUB_REGISTRY" "$DOCKERHUB_IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
-          fi
-          if RELEASE_STABLE_TAGS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' | \
-            python3 -c 'import re, sys; cur = tuple(int(p) for p in sys.argv[1][1:].split(".")); tags = sorted({t.strip() for t in sys.stdin if re.fullmatch(r"v\d+\.\d+\.\d+", t.strip())}, key=lambda t: tuple(int(p) for p in t[1:].split(".")), reverse=True); print(" ".join(t for t in tags if tuple(int(p) for p in t[1:].split(".")) > cur))' "$RELEASE_TAG")"; then
-            export RELEASE_STABLE_TAGS
-            if DECISION="$(bash scripts/promote_release_images.sh --mode check-latest)"; then
-              case "$DECISION" in
-                should_promote_latest=true|should_promote_latest=false)
-                  echo "$DECISION" >> "$GITHUB_OUTPUT"
-                  exit 0
-                  ;;
-              esac
-            fi
-          fi
-          echo "should_promote_latest=true" >> "$GITHUB_OUTPUT"
 
   promote-docker-latest:
     name: Promote latest Docker tag
     needs: [pre-release-gate, docker-merge-manifest, promote-docker-version]
-    if: ${{ needs.promote-docker-version.outputs.should_promote_latest == 'true' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: release-docker-latest
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
