@@ -756,7 +756,7 @@ class UsmartPdfApiTestCase(unittest.TestCase):
             data={"account_id": str(account_id), "include_uncertain": "true"},
             files={"file": ("u.pdf", uncertain_fields_bytes(), "application/pdf")},
         )
-        self.assertEqual(retry.status_code, 200, resp.text)
+        self.assertEqual(retry.status_code, 200, retry.text)
         self.assertEqual(retry.json()["inserted_count"], 1)
 
     def test_commit_no_deal_no_cross_statement_dedup(self) -> None:
