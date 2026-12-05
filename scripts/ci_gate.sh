@@ -2,14 +2,9 @@
 
 set -euo pipefail
 
-python_bin="python3"
-if command -v python >/dev/null 2>&1; then
-  python_bin="python"
-fi
-
 syntax_check() {
   echo "==> backend-gate: Python syntax check"
-  "$python_bin" -m compileall -q main.py server.py src api bot data_provider scripts
+  python -m compileall -q main.py server.py src api bot data_provider scripts
 }
 
 flake8_checks() {
@@ -19,6 +14,10 @@ flake8_checks() {
 
 deterministic_checks() {
   echo "==> backend-gate: local deterministic checks"
+  local python_bin="python3"
+  if command -v python >/dev/null 2>&1; then
+    python_bin="python"
+  fi
   "$python_bin" scripts/check_english_logs.py
 }
 
@@ -53,7 +52,7 @@ offline_test_suite() {
       exit 2
     fi
     echo "==> backend-gate: pytest shard ${PYTEST_GROUP}/${PYTEST_SPLITS}"
-    "$python_bin" scripts/ci_test_shard.py \
+    python scripts/ci_test_shard.py \
       --splits "${PYTEST_SPLITS}" \
       --group "${PYTEST_GROUP}" \
       --first-shard-overhead "${PYTEST_FIRST_SHARD_OVERHEAD:-0}" \
@@ -61,7 +60,7 @@ offline_test_suite() {
     return
   fi
 
-  "$python_bin" -m pytest "${pytest_args[@]}"
+  python -m pytest "${pytest_args[@]}"
 }
 
 run_all() {
