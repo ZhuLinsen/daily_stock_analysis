@@ -10,13 +10,15 @@ A股自选股智能分析系统 - AI分析层
 3. 解析 LLM 响应为结构化 AnalysisResult
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import logging
 import math
 import re
 import time
 from dataclasses import dataclass
-from typing import Optional, Dict, Any, List, Tuple, Callable, Union
+from typing import Optional, Dict, Any, Iterator, List, Tuple, Callable, Union
 
 from json_repair import repair_json
 
@@ -61,7 +63,12 @@ from src.llm.hermes import (
     sanitize_hermes_error_text,
 )
 from src.llm.native_resolve import normalize_endpoint_url
-from src.llm.generation_params import apply_litellm_generation_params
+from src.llm.generation_params import (
+    apply_litellm_generation_params,
+    is_anthropic_protocol_route,
+    resolve_anthropic_max_tokens_for_route,
+    resolve_configured_anthropic_max_tokens,
+)
 from src.llm.errors import call_litellm_with_param_recovery
 from src.llm.backend_registry import (
     LOCAL_CLI_GENERATION_BACKEND_IDS,
@@ -313,9 +320,57 @@ def _legacy_audit_marker_specs(
 class _LiteLLMStreamError(RuntimeError):
     """Internal error wrapper that records whether any text was streamed."""
 
-    def __init__(self, message: str, *, partial_received: bool = False):
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_received: bool = False,
+        usage: Optional[Dict[str, Any]] = None,
+        response_model: Optional[str] = None,
+    ):
         super().__init__(message)
         self.partial_received = partial_received
+        self.usage = usage or {}
+        self.response_model = response_model
+
+
+@dataclass
+class _UsageRecordingContext:
+    """Scoped per-attempt LLM usage recorder to capture fallbacks without double-counting."""
+
+    call_type: str
+    stock_code: Optional[str] = None
+    persisted_count: int = 0
+
+    def record(self, usage: Optional[Dict[str, Any]], model: Optional[str]) -> None:
+        if should_persist_usage_telemetry(usage):
+            persist_llm_usage(
+                usage or {},
+                model or "unknown",
+                call_type=self.call_type,
+                stock_code=self.stock_code,
+            )
+            self.persisted_count += 1
+
+
+_ACTIVE_USAGE_RECORDER: ContextVar[Optional[_UsageRecordingContext]] = ContextVar(
+    "_dsa_analyzer_usage_recorder",
+    default=None,
+)
+
+
+@contextmanager
+def _usage_recording_scope(
+    call_type: str,
+    *,
+    stock_code: Optional[str] = None,
+) -> Iterator[_UsageRecordingContext]:
+    ctx = _UsageRecordingContext(call_type=call_type, stock_code=stock_code)
+    token = _ACTIVE_USAGE_RECORDER.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _ACTIVE_USAGE_RECORDER.reset(token)
 
 
 class _AllModelsFailedError(Exception):
@@ -2160,7 +2215,7 @@ class AnalysisResult:
     change_pct: Optional[float] = None     # 分析时的涨跌幅(%)
 
     # ========== 模型标记（Issue #528）==========
-    model_used: Optional[str] = None  # 分析使用的 LLM 模型（完整名，如 gemini/gemini-3.6-flash）
+    model_used: Optional[str] = None  # 分析使用的 LLM 模型（完整名，如 gemini/gemini-4-hydrogen）
 
     # ========== 历史对比（Report Engine P0）==========
     query_id: Optional[str] = None  # 本次分析 query_id，用于历史对比时排除本次记录
@@ -3944,9 +3999,15 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     progress_callback(chars_received)
                     next_emit_at = chars_received + 160
         except Exception as exc:
+            if response_model:
+                usage["response_model"] = response_model
+            if response_provider:
+                usage["provider"] = response_provider
             raise _LiteLLMStreamError(
                 f"{model} stream interrupted: {exc}",
                 partial_received=chars_received > 0,
+                usage=usage,
+                response_model=response_model or None,
             ) from exc
         finally:
             close_fn = getattr(stream_response, "close", None)
@@ -3958,9 +4019,15 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 
         response_text = strip_leading_think_wrapper("".join(chunks))
         if not response_text:
+            if response_model:
+                usage["response_model"] = response_model
+            if response_provider:
+                usage["provider"] = response_provider
             raise _LiteLLMStreamError(
                 f"{model} stream returned empty response",
                 partial_received=False,
+                usage=usage,
+                response_model=response_model or None,
             )
 
         if progress_callback and chars_received > 0:
@@ -4146,11 +4213,11 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             name and usage is a dict with prompt_tokens, completion_tokens, total_tokens.
         """
         config = self._get_runtime_config()
-        max_tokens = (
+        explicit_max_tokens = (
             generation_config.get('max_output_tokens')
             or generation_config.get('max_tokens')
-            or 8192
         )
+        default_max_tokens = explicit_max_tokens or 8192
         requested_temperature = generation_config.get('temperature', 0.7)
         requested_timeout = generation_config.get("timeout")
 
@@ -4224,7 +4291,6 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         {"role": "system", "content": effective_system_prompt},
                         {"role": "user", "content": prompt},
                     ],
-                    "max_tokens": max_tokens,
                 }
                 if requested_timeout not in (None, ""):
                     call_kwargs["timeout"] = requested_timeout
@@ -4249,6 +4315,25 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     merged_extra = merge_thinking_extra_body(call_kwargs, extra)
                     if merged_extra is not None:
                         call_kwargs["extra_body"] = merged_extra
+                anthropic_max_tokens = resolve_anthropic_max_tokens_for_route(
+                    model,
+                    config,
+                    model_list=recovery_model_list,
+                    call_kwargs=call_kwargs,
+                    requested_max_tokens=explicit_max_tokens,
+                    treat_requested_as_default=(explicit_max_tokens is None),
+                )
+                if anthropic_max_tokens is not None:
+                    call_kwargs["max_tokens"] = anthropic_max_tokens
+                elif explicit_max_tokens is not None or not (
+                    resolve_configured_anthropic_max_tokens(config) is not None
+                    and is_anthropic_protocol_route(
+                        model,
+                        model_list=recovery_model_list,
+                        call_kwargs=call_kwargs,
+                    )
+                ):
+                    call_kwargs["max_tokens"] = default_max_tokens
                 call_kwargs = apply_litellm_generation_params(
                     call_kwargs,
                     model,
@@ -4301,6 +4386,24 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                             progress_callback=stream_progress_callback,
                         )
                     except _LiteLLMStreamError as exc:
+                        if exc.usage:
+                            err_usage = dict(exc.usage)
+                            if usage_provider:
+                                err_usage.setdefault("provider", usage_provider)
+                            err_usage = _attach_usage_audit(
+                                err_usage,
+                                call_kwargs["messages"],
+                                transport_engine=_stream_transport_engine,
+                            )
+                            if usage_provider:
+                                err_usage.setdefault("provider", usage_provider)
+                            err_usage["route_model"] = model
+                            err_model = exc.response_model or err_usage.get("response_model") or model
+                            if should_persist_usage_telemetry(err_usage):
+                                last_usage = err_usage
+                            recorder = _ACTIVE_USAGE_RECORDER.get()
+                            if recorder is not None:
+                                recorder.record(err_usage, err_model)
                         safe_error = self._sanitize_litellm_exception_text(exc, config=config, model=model)
                         if exc.partial_received:
                             logger.warning(
@@ -4342,6 +4445,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         _stream_usage.setdefault("provider", usage_provider)
                     _stream_usage["route_model"] = model
                     last_usage = _stream_usage
+                    recorder = _ACTIVE_USAGE_RECORDER.get()
+                    if recorder is not None:
+                        recorder.record(_stream_usage, actual_model)
                     if response_validator is not None:
                         response_validator(_stream_text)
                     return _stream_text, actual_model, _stream_usage
@@ -4372,32 +4478,36 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 if response_provider:
                     last_provider = response_provider
                 content = self._extract_completion_text(response)
-                if content:
-                    usage_messages = None if audit_context is not None else call_kwargs["messages"]
-                    usage = self._normalize_usage(
-                        extract_usage_payload(response),
-                        model=response_model or usage_model or model,
-                        provider=response_provider or usage_provider,
-                        messages=usage_messages,
+                usage_messages = None if audit_context is not None else call_kwargs["messages"]
+                usage = self._normalize_usage(
+                    extract_usage_payload(response),
+                    model=response_model or usage_model or model,
+                    provider=response_provider or usage_provider,
+                    messages=usage_messages,
+                )
+                if response_provider or usage_provider:
+                    usage["provider"] = response_provider or usage_provider
+                if audit_context is not None:
+                    usage = _attach_usage_audit(
+                        usage,
+                        call_kwargs["messages"],
+                        transport_engine=get_transport_engine_label(response, config=config),
                     )
-                    if response_provider or usage_provider:
-                        usage["provider"] = response_provider or usage_provider
-                    if audit_context is not None:
-                        usage = _attach_usage_audit(
-                            usage,
-                            call_kwargs["messages"],
-                            transport_engine=get_transport_engine_label(response, config=config),
-                        )
-                    if response_model:
-                        usage.setdefault("response_model", response_model)
-                    if response_provider or usage_provider:
-                        usage.setdefault("provider", response_provider or usage_provider)
+                if response_model:
+                    usage.setdefault("response_model", response_model)
+                if response_provider or usage_provider:
+                    usage.setdefault("provider", response_provider or usage_provider)
+                usage["route_model"] = model
+                if content or should_persist_usage_telemetry(usage):
+                    last_usage = usage
+                recorder = _ACTIVE_USAGE_RECORDER.get()
+                if recorder is not None:
+                    recorder.record(usage, actual_model)
+                if content:
                     last_response_text = content
                     last_model = actual_model
                     if response_provider:
                         last_provider = response_provider
-                    usage["route_model"] = model
-                    last_usage = usage
                     if response_validator is not None:
                         response_validator(content)
                     return (content, actual_model, usage)
@@ -4453,16 +4563,17 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             Response text, or None if the LLM call fails (error is logged).
         """
         try:
-            result = self._call_litellm(
-                prompt,
-                generation_config={"max_tokens": max_tokens, "temperature": temperature},
-            )
-            if isinstance(result, tuple):
-                text, model_used, usage = result
-                if should_persist_usage_telemetry(usage):
-                    persist_llm_usage(usage, model_used, call_type="market_review")
-                return text
-            return result
+            with _usage_recording_scope("market_review") as usage_scope:
+                result = self._call_litellm(
+                    prompt,
+                    generation_config={"max_tokens": max_tokens, "temperature": temperature},
+                )
+                if isinstance(result, tuple):
+                    text, model_used, usage = result
+                    if usage_scope.persisted_count == 0:
+                        usage_scope.record(usage, model_used)
+                    return text
+                return result
         except GenerationError:
             raise
         except Exception as exc:
@@ -4484,82 +4595,88 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         temperature: float = 0.7,
     ) -> Optional[GenerationResult]:
         """Generate text and return the actual backend/model used for diagnostics."""
-        try:
-            result = self._call_litellm(
-                prompt,
-                generation_config={"max_tokens": max_tokens, "temperature": temperature},
-                return_generation_result=True,
-            )
-            if not isinstance(result, GenerationResult):
-                raise TypeError("generation backend returned an invalid result")
-            if should_persist_usage_telemetry(result.usage):
-                persist_llm_usage(result.usage, result.model, call_type="market_review")
-            return result
-        except GenerationError:
-            raise
-        except _AllModelsFailedError as exc:
-            backend_id, fallback_backend_id = self._resolve_generation_backend_config()
-            config_err_code = exc.last_error_code or ""
-            is_config_error = config_err_code in {
-                "unsupported_provider_requires_gateway",
-                "vertex_auth_dependency_missing",
-                "missing_vertex_project",
-                "unsupported_vertex_model",
-                "unsupported_text_completions",
-                "conflicting_api_version",
-                "missing_api_base",
-                "invalid_deployment_param",
-            }
-            if not fallback_backend_id and backend_id == LITELLM_BACKEND_ID:
-                logger.warning(
-                    "[generate_text_with_metadata] Primary LLM exhausted all configured models; "
-                    "returning empty GenerationResult so caller fallback can continue"
+        with _usage_recording_scope("market_review") as usage_scope:
+            try:
+                result = self._call_litellm(
+                    prompt,
+                    generation_config={"max_tokens": max_tokens, "temperature": temperature},
+                    return_generation_result=True,
                 )
-                usage = dict(exc.last_usage or {})
-                if exc.last_provider:
-                    usage.setdefault("provider", exc.last_provider)
-                diagnostics: Dict[str, Any] = {
+                if not isinstance(result, GenerationResult):
+                    raise TypeError("generation backend returned an invalid result")
+                if usage_scope.persisted_count == 0:
+                    usage_scope.record(result.usage, result.model)
+                return result
+            except GenerationError:
+                raise
+            except _AllModelsFailedError as exc:
+                if usage_scope.persisted_count == 0 and exc.last_usage:
+                    usage_scope.record(
+                        exc.last_usage,
+                        exc.last_model or str(getattr(self._get_runtime_config(), "litellm_model", "") or ""),
+                    )
+                backend_id, fallback_backend_id = self._resolve_generation_backend_config()
+                config_err_code = exc.last_error_code or ""
+                is_config_error = config_err_code in {
+                    "unsupported_provider_requires_gateway",
+                    "vertex_auth_dependency_missing",
+                    "missing_vertex_project",
+                    "unsupported_vertex_model",
+                    "unsupported_text_completions",
+                    "conflicting_api_version",
+                    "missing_api_base",
+                    "invalid_deployment_param",
+                }
+                if not fallback_backend_id and backend_id == LITELLM_BACKEND_ID:
+                    logger.warning(
+                        "[generate_text_with_metadata] Primary LLM exhausted all configured models; "
+                        "returning empty GenerationResult so caller fallback can continue"
+                    )
+                    usage = dict(exc.last_usage or {})
+                    if exc.last_provider:
+                        usage.setdefault("provider", exc.last_provider)
+                    diagnostics: Dict[str, Any] = {
+                        "reason": config_err_code if is_config_error else "all_models_failed",
+                        "configured_primary_backend": backend_id,
+                        "configured_fallback_backend": fallback_backend_id,
+                        "last_model": exc.last_model,
+                        "template_fallback": True,
+                    }
+                    if is_config_error and exc.last_error_message:
+                        diagnostics["message"] = exc.last_error_message
+                    return GenerationResult(
+                        text="",
+                        model=exc.last_model or str(getattr(self._get_runtime_config(), "litellm_model", "") or ""),
+                        provider=exc.last_provider or backend_id,
+                        backend=backend_id,
+                        usage=usage,
+                        diagnostics=diagnostics,
+                    )
+                failed_backend = fallback_backend_id or backend_id
+                error_details: Dict[str, Any] = {
                     "reason": config_err_code if is_config_error else "all_models_failed",
                     "configured_primary_backend": backend_id,
                     "configured_fallback_backend": fallback_backend_id,
                     "last_model": exc.last_model,
-                    "template_fallback": True,
                 }
                 if is_config_error and exc.last_error_message:
-                    diagnostics["message"] = exc.last_error_message
-                return GenerationResult(
-                    text="",
-                    model=exc.last_model or str(getattr(self._get_runtime_config(), "litellm_model", "") or ""),
-                    provider=exc.last_provider or backend_id,
-                    backend=backend_id,
-                    usage=usage,
-                    diagnostics=diagnostics,
-                )
-            failed_backend = fallback_backend_id or backend_id
-            error_details: Dict[str, Any] = {
-                "reason": config_err_code if is_config_error else "all_models_failed",
-                "configured_primary_backend": backend_id,
-                "configured_fallback_backend": fallback_backend_id,
-                "last_model": exc.last_model,
-            }
-            if is_config_error and exc.last_error_message:
-                error_details["message"] = exc.last_error_message
-            raise GenerationError(
-                error_code=(
-                    GenerationErrorCode.BACKEND_NOT_CONFIGURED
-                    if is_config_error
-                    else GenerationErrorCode.UNKNOWN_BACKEND_ERROR
-                ),
-                stage="fallback" if fallback_backend_id else "generation",
-                retryable=False,
-                fallbackable=False,
-                backend=failed_backend,
-                provider=exc.last_provider or failed_backend,
-                details=error_details,
-            ) from exc
-        except Exception as exc:
-            logger.error("[generate_text_with_metadata] LLM call failed: %s", exc)
-            raise
+                    error_details["message"] = exc.last_error_message
+                raise GenerationError(
+                    error_code=(
+                        GenerationErrorCode.BACKEND_NOT_CONFIGURED
+                        if is_config_error
+                        else GenerationErrorCode.UNKNOWN_BACKEND_ERROR
+                    ),
+                    stage="fallback" if fallback_backend_id else "generation",
+                    retryable=False,
+                    fallbackable=False,
+                    backend=failed_backend,
+                    provider=exc.last_provider or failed_backend,
+                    details=error_details,
+                ) from exc
+            except Exception as exc:
+                logger.error("[generate_text_with_metadata] LLM call failed: %s", exc)
+                raise
 
     def analyze(
         self, 
@@ -4778,10 +4895,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             if backend_id not in LOCAL_CLI_GENERATION_BACKEND_IDS:
                 logger.debug(f"=== Full Prompt ({len(prompt)} chars) ===\n{prompt}\n=== End Prompt ===")
 
-            # 设置生成配置
+            # 设置生成配置（Anthropic 路由在 _call_litellm_impl 中读取 config.anthropic_max_tokens，其余路由默认 8192）
             generation_config = {
                 "temperature": config.llm_temperature,
-                "max_output_tokens": 8192,
             }
 
             logger.info(f"[LLM Call] Calling {model_name}...")
@@ -4794,28 +4910,33 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 
             while True:
                 start_time = time.time()
-                try:
-                    response_text, model_used, llm_usage = self._call_litellm(
-                        current_prompt,
-                        generation_config,
-                        system_prompt=system_prompt,
-                        stream=True,
-                        stream_progress_callback=stream_progress_callback,
-                        response_validator=self._validate_json_response,
-                        audit_context=legacy_audit_context,
-                    )
-                except _AllModelsFailedError as exc:
-                    if exc.last_response_text is not None:
-                        logger.warning(
-                            "[LLM JSON] %s(%s): all models returned invalid JSON, using text fallback",
-                            log_name,
-                            code,
+                with _usage_recording_scope("analysis", stock_code=code) as usage_scope:
+                    try:
+                        response_text, model_used, llm_usage = self._call_litellm(
+                            current_prompt,
+                            generation_config,
+                            system_prompt=system_prompt,
+                            stream=True,
+                            stream_progress_callback=stream_progress_callback,
+                            response_validator=self._validate_json_response,
+                            audit_context=legacy_audit_context,
                         )
-                        response_text = exc.last_response_text
-                        model_used = exc.last_model
-                        llm_usage = exc.last_usage
-                    else:
-                        raise
+                    except _AllModelsFailedError as exc:
+                        if exc.last_response_text is not None:
+                            logger.warning(
+                                "[LLM JSON] %s(%s): all models returned invalid JSON, using text fallback",
+                                log_name,
+                                code,
+                            )
+                            response_text = exc.last_response_text
+                            model_used = exc.last_model
+                            llm_usage = exc.last_usage
+                        else:
+                            if usage_scope.persisted_count == 0 and exc.last_usage:
+                                usage_scope.record(exc.last_usage, exc.last_model or model_name)
+                            raise
+                    if usage_scope.persisted_count == 0:
+                        usage_scope.record(llm_usage, model_used or model_name)
                 elapsed = time.time() - start_time
 
                 # 记录响应信息
@@ -4884,9 +5005,6 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         missing_fields,
                     )
                     break
-
-            if should_persist_usage_telemetry(llm_usage):
-                persist_llm_usage(llm_usage, model_used, call_type="analysis", stock_code=code)
 
             logger.info(
                 f"[LLM Parse] {log_name}({code}) analysis done: "

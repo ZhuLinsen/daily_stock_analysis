@@ -475,6 +475,29 @@ def test_macos_signature_audit_rejects_unsigned_and_invalid_in_check_mode(
     assert not sign_log.exists()
 
 
+@pytest.mark.parametrize("statuses", [(0, 0), (1, 0), (1, 1)])
+def test_macos_backend_dependency_install_retries_without_pip_cache(statuses: tuple[int, int]) -> None:
+    script = _read_text(REPO_ROOT / "scripts" / "build-backend-macos.sh")
+    install = script.split('log "Installing backend dependencies..."\n', 1)[1].split('\nlog ', 1)[0]
+    initial, retry = statuses
+    result = subprocess.run(
+        ["bash", "-ec",
+         'ROOT_DIR="$PWD"\nPYTHON_BIN=fake_python\n'
+         'log() { echo "$*" >&2; }\n'
+         'fake_python() {\n'
+         '  printf "%s\\0" "$@"\n'
+         f'  case " $* " in *" --no-cache-dir "*) return {retry} ;; esac\n'
+         f'  return {initial}\n'
+         '}\n' + install],
+        cwd=REPO_ROOT, capture_output=True,
+    )
+    requirements = f"{_bash_path(REPO_ROOT)}/requirements.txt"
+    first_attempt = ["-m", "pip", "install", "-r", requirements]
+    retry_attempt = ["-m", "pip", "install", "--no-cache-dir", "-r", requirements]
+    assert result.stdout.decode().split("\0")[:-1] == first_attempt + (retry_attempt if initial else [])
+    assert result.returncode == (retry if initial else initial)
+
+
 def test_macos_pyinstaller_command_preserves_real_bash_argv() -> None:
     """Execute array construction: bash -n misses full-width parentheses."""
     script = _read_text(REPO_ROOT / "scripts" / "build-backend-macos.sh")

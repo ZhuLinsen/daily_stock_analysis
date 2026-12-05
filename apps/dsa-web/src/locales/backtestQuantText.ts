@@ -2,11 +2,12 @@ import type { UiLanguage } from '../i18n/uiText';
 
 export interface BacktestQuantText {
   panelTitle: string;
-  portfolioScope: string;
+  overallScope: string;
   stockScopePrefix: string;
   collapsePanel: string;
   expandPanel: string;
   cumulativeReturn: string;
+  sampleMethod: string;
   profitFactor: string;
   expectancyPerTrade: string;
   payoffRatio: string;
@@ -56,11 +57,12 @@ export interface BacktestQuantText {
 export const BACKTEST_QUANT_TEXT: Record<UiLanguage, BacktestQuantText> = {
   zh: {
     panelTitle: '量化风险绩效与模拟净值',
-    portfolioScope: '组合总览',
+    overallScope: '全部信号样本',
     stockScopePrefix: '单股视角',
     collapsePanel: '收起量化看板',
     expandPanel: '展开量化看板',
-    cumulativeReturn: '累计模拟收益',
+    cumulativeReturn: '样本复利收益',
+    sampleMethod: '按信号样本逐笔复利，同日和重叠样本也分别计入。未模拟资金分配，收益和风险指标仅反映样本序列。',
     profitFactor: '获利因子 (PF)',
     expectancyPerTrade: '单次期望收益',
     payoffRatio: '平均赔率 (盈/亏)',
@@ -130,11 +132,12 @@ export const BACKTEST_QUANT_TEXT: Record<UiLanguage, BacktestQuantText> = {
   },
   en: {
     panelTitle: 'Quant Risk Telemetry & Equity Curve',
-    portfolioScope: 'Portfolio Scope',
+    overallScope: 'All signal samples',
     stockScopePrefix: 'Stock Scope',
     collapsePanel: 'Collapse quant panel',
     expandPanel: 'Expand quant panel',
-    cumulativeReturn: 'Cumulative Sim Return',
+    cumulativeReturn: 'Compounded sample return',
+    sampleMethod: 'Each signal sample compounds separately, including same-day and overlapping samples. Returns and risk metrics describe the sample sequence without a capital allocation model.',
     profitFactor: 'Profit Factor',
     expectancyPerTrade: 'Expectancy / Trade',
     payoffRatio: 'Payoff Ratio',

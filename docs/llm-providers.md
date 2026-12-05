@@ -19,19 +19,19 @@
 | 服务商 | 渠道名 | 协议 | Base URL | 模型示例 |
 | --- | --- | --- | --- | --- |
 | Modelflare | `modelflare` | `openai` | `https://modelflare.dev/v1` | `gpt-6.1-sol`（只需 `MODELFLARE_KEY` 即可启用） |
-| OpenAI | `openai` | `openai` | `https://api.openai.com/v1` | `gpt-6.1-sol,gpt-6.1-terra` |
+| OpenAI | `openai` | `openai` | `https://api.openai.com/v1` | `gpt-6.2-sol,gpt-6.1-terra` |
 | DeepSeek | `deepseek` | `deepseek` | `https://api.deepseek.com` | `deepseek-flash,deepseek-v4-pro` |
-| Gemini | `gemini` | `gemini` | 留空 | `gemini-3.6-flash,gemini-3.5-flash-lite` |
-| Anthropic Claude | `anthropic` | `anthropic` | 留空 | `claude-sonnet-4-6,claude-opus-4-7` |
+| Gemini | `gemini` | `gemini` | 留空 | `gemini-4-hydrogen,gemini-3.5-flash-lite` |
+| Anthropic Claude | `anthropic` | `anthropic` | 留空 | `claude-sonnet-5-5,claude-opus-5-5` |
 | Azure OpenAI / Foundry | —（环境变量直连） | `azure` / `azure_ai` | `AZURE_API_BASE` | `azure/<deployment>`、`azure_ai/<model>` |
 | Cohere | —（环境变量直连） | `cohere` | 默认官方兼容入口 | `cohere/command-a-03-2025` |
-| Google Vertex AI | —（Express Key 或 ADC） | `vertex_ai` | 自动按区域拼接 | `vertex_ai/gemini-2.5-pro`、`vertex_ai/claude-sonnet-4-6` |
+| Google Vertex AI | —（Express Key 或 ADC） | `vertex_ai` | 自动按区域拼接 | `vertex_ai/gemini-4-hydrogen`、`vertex_ai/claude-sonnet-4-6` |
 | AWS Bedrock / SageMaker | `custom`（网关模式） | `openai` | 填写 OpenAI 兼容网关 `/v1` | 填网关返回的模型 ID（不内置 AWS IAM SigV4） |
-| Kimi / Moonshot | `moonshot` | `openai` | `https://api.moonshot.cn/v1` | `kimi-k2.6,kimi-k2.5` |
-| 通义千问 / DashScope | `dashscope` | `openai` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen3.6-plus,qwen3.6-flash` |
-| 智谱 GLM | `zhipu` | `openai` | `https://open.bigmodel.cn/api/paas/v4` | `glm-5.1,glm-4.7-flash` |
+| Kimi / Moonshot | `moonshot` | `openai` | `https://api.moonshot.cn/v1` | `kimi-k3.1-pro,kimi-k3` |
+| 通义千问 / DashScope | `dashscope` | `openai` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen3.7-plus,qwen3.7-flash` |
+| 智谱 GLM | `zhipu` | `openai` | `https://open.bigmodel.cn/api/paas/v4` | `glm-5.3,glm-5.3-flash` |
 | MiniMax | `minimax` | `openai` | `https://api.minimax.io/v1` | `MiniMax-M3.1-Flash,MiniMax-M3` |
-| 火山方舟 / 豆包 | `volcengine` | `openai` | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-seed-1-6-251015` |
+| 火山方舟 / 豆包 | `volcengine` | `openai` | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-seed-2-1-lite-260915` |
 | 硅基流动 / SiliconFlow | `siliconflow` | `openai` | `https://api.siliconflow.cn/v1` | `deepseek-ai/DeepSeek-V3.2,Qwen/Qwen3-235B-A22B-Thinking-2507` |
 | OpenRouter | `openrouter` | `openai` | `https://openrouter.ai/api/v1` | `~anthropic/claude-sonnet-latest,~openai/gpt-latest` |
 | Requesty | `requesty` | `openai` | `https://router.requesty.ai/v1` | `claude-sonnet-4-6,gpt-6.1-sol` |

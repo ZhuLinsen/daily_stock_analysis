@@ -77,6 +77,12 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   # Azure AI Foundry 模型使用 azure_ai/<model>
   ```
 
+  **自动获取 Entra 令牌（可选）**：在运行 DSA 的 Python 环境安装 `python -m pip install azure-identity`，设置 `AZURE_USE_DEFAULT_CREDENTIAL=true`，并省略 API Key 和手动令牌。`azure/` 使用 `AZURE_API_BASE`（或 `AZURE_OPENAI_ENDPOINT`），`azure_ai/` 优先使用 `AZURE_AI_API_BASE`（否则使用 `AZURE_API_BASE`）；要求请求与相应配置严格同源，仅支持官方 Azure HTTPS 端点的 443 端口，不跟随重定向。渠道模式使用 `openai` 协议和显式 `azure/` 或 `azure_ai/` 模型前缀，Base URL 也必须同源。既有 API Key、手动令牌及请求认证头优先。
+
+  本地可先 `az login`，Azure 上可使用已授权的托管身份；身份需要目标资源的模型推理权限。classic 和 Foundry `/models` 使用 `https://cognitiveservices.azure.com/.default`，`/openai/v1`（含 Responses）使用 `https://ai.azure.com/.default`。`--doctor` 只检查配置，渠道测试可验证实际取令牌与推理。默认 Docker 镜像、桌面发行包和 GitHub Actions 工作流不会安装 `azure-identity` 或配置 Azure 登录；如需自动认证，请在自管运行环境安装依赖并配置身份。
+
+  设置页的「获取模型」会对符合上述条件的无 Key 渠道使用自动令牌（需先填写带 Azure 前缀的模型，并使用支持 `/models` 的 Base URL，例如 Azure OpenAI 的 `/openai/v1`）。同一模型别名配置了备用部署时，取令牌失败会计入当前部署的失败记录；普通和流式请求在剩余重试次数及总超时允许时可切换部署。若要恢复手动认证，设置 `AZURE_USE_DEFAULT_CREDENTIAL=false`，使用原有 Azure API Key 或 `AZURE_AD_TOKEN`。
+
 - **Cohere**（零额外依赖，直连 Cohere OpenAI 兼容端点）：
 
   ```env
@@ -85,8 +91,8 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   ```
 
 - **Google Vertex AI**（支持 Gemini 与 Claude on Vertex）：
-  - **Express API Key（零额外依赖）**：设置 `VERTEXAI_API_KEY=...` 与 `LITELLM_MODEL=vertex_ai/gemini-2.5-pro`。
-  - **GCP ADC / Service Account**：先安装可选认证包 `pip install google-auth`，再配置 `GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json`、`VERTEXAI_PROJECT=your-project`、`VERTEXAI_LOCATION=us-central1`（或 `global`）与 `LITELLM_MODEL=vertex_ai/gemini-2.5-pro`（Claude 模型示例：`vertex_ai/claude-sonnet-4-6`）。
+  - **Express API Key（零额外依赖）**：设置 `VERTEXAI_API_KEY=...` 与 `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen`。
+  - **GCP ADC / Service Account**：先安装可选认证包 `pip install google-auth`，再配置 `GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json`、`VERTEXAI_PROJECT=your-project`、`VERTEXAI_LOCATION=us-central1`（或 `global`）与 `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen`（Claude 模型示例：`vertex_ai/claude-sonnet-4-6`）。
 
 - **AWS Bedrock / SageMaker**：不内置 AWS IAM SigV4 签名，请通过支持 OpenAI Chat 接口的端点或开源/自建 OpenAI 兼容网关接入（使用 `LLM_CHANNELS=custom` 配置 `LLM_CUSTOM_BASE_URL`、`LLM_CUSTOM_API_KEY` 与 `LLM_CUSTOM_MODELS`）。
 
@@ -149,7 +155,7 @@ model_list:
 用于截图提取股票代码等视觉任务，未配置时自动复用主模型或按 `VISION_PROVIDER_PRIORITY` 匹配可用 Key：
 
 ```env
-VISION_MODEL=openai/gpt-6.1-sol
+VISION_MODEL=openai/gpt-6.2-sol
 VISION_PROVIDER_PRIORITY=gemini,anthropic,openai
 ```
 
@@ -174,7 +180,7 @@ AGENT_BACKEND=auto                          # 问股 Agent 仅支持 auto | lite
 
 ## 6. 参数适配、上下文压缩与遥测
 
-- **严格 `temperature` 自动适配**：`LLM_TEMPERATURE`（默认 `0.7`）不会在 `.env` 中被改写；运行时自动为 `kimi-k2.6` 适配 `1.0`/`0.6`、为 `GPT-5`/`o` 系列省略 `temperature`，遇上游明确的参数不支持报错会在当前请求内自动修复重试一次。
+- **严格 `temperature` 自动适配**：`LLM_TEMPERATURE`（默认 `0.7`）不会在 `.env` 中被改写；运行时自动为 `kimi-k2.6` 适配 `1.0`/`0.6`、为 `GPT-5`/`GPT-6`/`o` 系列及 `Claude 5+` 省略 `temperature`（含 YAML 部署级默认 `temperature`，混合供应商共享别名回退到普通模型时仍保留调用温度），遇上游明确的参数不支持/弃用报错（如 `temperature`、`top_k`）会在当前请求内自动修复重试一次。
 - **Usage HMAC 与 Prompt Cache**（可选）：`LLM_USAGE_HMAC_SECRET`（留空自动生成本地 `.llm_usage_hmac_secret`）、`LLM_PROMPT_CACHE_TELEMETRY_ENABLED=true`、`LLM_PROMPT_CACHE_HINTS_ENABLED=false`、`LLM_PROMPT_CACHE_DIAGNOSTICS_LEVEL=off`。
 
 ### 问股可见对话上下文压缩

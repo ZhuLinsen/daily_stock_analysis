@@ -485,7 +485,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
         self.assertEqual(config.openai_api_keys, [])
         self.assertEqual(config.llm_channels, [])
         self.assertEqual(config.llm_models_source, "legacy_env")
-        self.assertEqual(config.litellm_model, "gemini/gemini-3.6-flash")
+        self.assertEqual(config.litellm_model, "gemini/gemini-4-hydrogen")
         self.assertTrue(config.llm_model_list)
         self.assertEqual(
             [issue["code"] for issue in config.llm_channel_config_issues],
@@ -514,7 +514,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
         self.assertEqual(config.openai_api_keys, [])
         self.assertEqual(config.llm_channels, [])
         self.assertEqual(config.llm_models_source, "legacy_env")
-        self.assertEqual(config.litellm_model, "gemini/gemini-3.6-flash")
+        self.assertEqual(config.litellm_model, "gemini/gemini-4-hydrogen")
         self.assertTrue(config.llm_model_list)
         self.assertEqual(
             [issue["code"] for issue in config.llm_channel_config_issues],
@@ -1117,7 +1117,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
         self.assertFalse(config.llm_blocks_legacy_fallback)
         self.assertEqual(config.llm_channel_config_issues, [])
         self.assertEqual(config.llm_models_source, "legacy_env")
-        self.assertEqual(config.litellm_model, "openai/gpt-6.1-sol")
+        self.assertEqual(config.litellm_model, "openai/gpt-6.2-sol")
         self.assertTrue(config.llm_model_list)
 
     @patch("src.config.setup_env")
@@ -1572,7 +1572,7 @@ class LLMChannelConfigTestCase(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             config = Config._load_from_env()
 
-        self.assertEqual(config.litellm_model, "gemini/gemini-3.6-flash")
+        self.assertEqual(config.litellm_model, "gemini/gemini-4-hydrogen")
         self.assertAlmostEqual(config.llm_temperature, 0.15)
 
     @patch("src.config.setup_env")

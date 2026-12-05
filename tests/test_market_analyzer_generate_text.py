@@ -3150,13 +3150,13 @@ class TestAnalyzerGenerateText:
         mock_fill.assert_called_once()
         assert "dashboard.core_conclusion.one_sentence" in mock_fill.call_args[0][1]
 
-        # persist_llm_usage was called with the last model and usage
-        mock_usage.assert_called_once()
-        usage_args = mock_usage.call_args
-        assert usage_args[0][0] == {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
-        assert usage_args[0][1] == "provider/fallback-model"
-        assert usage_args[1]["call_type"] == "analysis"
-        assert usage_args[1]["stock_code"] == "600519"
+        # persist_llm_usage was called once per integrity attempt (initial + 1 retry)
+        assert mock_usage.call_count == 2
+        for usage_args in mock_usage.call_args_list:
+            assert usage_args[0][0] == {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
+            assert usage_args[0][1] == "provider/fallback-model"
+            assert usage_args[1]["call_type"] == "analysis"
+            assert usage_args[1]["stock_code"] == "600519"
 
         # Result is success=False (text fallback), but all fields exist
         assert result.success is False
@@ -4905,7 +4905,8 @@ Index text.
 
         assert "行业领涨: 半导体(+2.35%)" in prompt
         assert "概念领涨: 机器人概念(+4.20%)" in prompt
-        assert "#### 概念板块领涨 Top 5" in table_block
+        assert "#### 领涨题材 Top 5" in table_block
+        assert "| 排名 | 题材 | 涨跌幅 |" in table_block
         assert "| 1 | 机器人概念 | +4.20% |" in table_block
         assert payload["sectors"]["top"][0]["name"] == "半导体"
         assert payload["concepts"]["top"][0]["name"] == "机器人概念"

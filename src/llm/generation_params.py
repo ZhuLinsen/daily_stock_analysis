@@ -186,12 +186,32 @@ def _matches_model_family(model: str, family: str) -> bool:
     return any(part == family or part.startswith(f"{family}-") for part in _model_parts(model))
 
 
+_ANTHROPIC_TIER_VERSION_PATTERN = re.compile(
+    r"(?:^|\.)claude-(?:opus|sonnet|haiku|fable)-(?P<major>\d+)(?:$|[.\-@])"
+)
+_ANTHROPIC_VERSION_TIER_PATTERN = re.compile(
+    r"(?:^|\.)claude-(?P<major>\d+)(?:[.\-]\d+)*-(?:opus|sonnet|haiku|fable)(?:$|[.\-@])"
+)
+
+
+def _is_anthropic_temperature_deprecated_part(part: str) -> bool:
+    """Return whether a model token belongs to an Anthropic Claude 5+ model."""
+    for pattern in (_ANTHROPIC_TIER_VERSION_PATTERN, _ANTHROPIC_VERSION_TIER_PATTERN):
+        match = pattern.search(part)
+        if match is not None:
+            major = int(match.group("major"))
+            if 5 <= major < 100:
+                return True
+    return False
+
+
 def _should_omit_litellm_temperature(model: str) -> bool:
     """Return whether a model family should rely on the provider default temperature."""
     return any(
         part.startswith(("gpt-5", "gpt5", "gpt-6", "gpt6"))
         or part in {"o1", "o3", "o4"}
         or part.startswith(("o1-", "o3-", "o4-"))
+        or _is_anthropic_temperature_deprecated_part(part)
         for part in _model_parts(model)
     )
 
@@ -354,6 +374,22 @@ def _recovery_cache_key(
     )
 
 
+def _merge_omit_params(
+    existing: Any,
+    to_add: Any = (),
+    to_remove: Any = (),
+) -> Tuple[str, ...]:
+    merged = set()
+    if isinstance(existing, (tuple, list, set, frozenset)):
+        merged.update(str(item) for item in existing if item)
+    for item in to_add or ():
+        if item:
+            merged.add(str(item))
+    for item in to_remove or ():
+        merged.discard(str(item))
+    return tuple(sorted(merged))
+
+
 def apply_litellm_param_recovery(
     call_kwargs: Dict[str, Any],
     recovery: GenerationParamRecovery,
@@ -367,6 +403,16 @@ def apply_litellm_param_recovery(
         updated.pop(param, None)
     for param, value in recovery.set_params.items():
         updated[param] = value
+    if recovery.omit_params or "_dsa_omit_params" in updated:
+        omit_params = _merge_omit_params(
+            updated.get("_dsa_omit_params"),
+            to_add=recovery.omit_params,
+            to_remove=recovery.set_params.keys(),
+        )
+        if omit_params:
+            updated["_dsa_omit_params"] = omit_params
+        else:
+            updated.pop("_dsa_omit_params", None)
     # P1-10 / P1-8: Ensure recovery mutates adapter-injected OpenAI wire params too
     # (including when max_tokens/max_completion_tokens came from deployment YAML defaults).
     if recovery.reason == "max_completion_tokens_use_max_tokens":
@@ -429,6 +475,8 @@ def apply_litellm_generation_params(
     """Return kwargs with model-compatible generation parameters applied."""
     updated = dict(call_kwargs)
     effective_overrides = request_overrides if request_overrides is not None else updated
+    requested_temperature = default_temperature if temperature is None else float(temperature)
+    matching_entries = _resolve_litellm_model_list_entries(model, model_list)
     directive = resolve_litellm_temperature_directive(
         model,
         model_list=model_list,
@@ -439,7 +487,12 @@ def apply_litellm_generation_params(
     elif directive.temperature is not None:
         updated["temperature"] = directive.temperature
     else:
-        updated["temperature"] = default_temperature if temperature is None else float(temperature)
+        updated["temperature"] = requested_temperature
+    # Preserve the caller's requested temperature when a router alias fans out
+    # across multiple deployments so failover to a non-omitting deployment can
+    # apply that deployment's own temperature policy without losing the value.
+    if len(matching_entries) > 1:
+        updated["_dsa_requested_temperature"] = requested_temperature
     cached_recovery = get_cached_litellm_generation_param_recovery(
         model,
         model_list=model_list,
@@ -448,3 +501,141 @@ def apply_litellm_generation_params(
     if cached_recovery:
         updated = apply_litellm_param_recovery(updated, cached_recovery)
     return updated
+
+
+_ANTHROPIC_ROUTE_KWARG_KEYS = (
+    "api_base",
+    "base_url",
+    "api_key",
+    "custom_llm_provider",
+    "wire_protocol",
+    "api_surface",
+    "dsa_channel_protocol",
+    "extra_headers",
+    "headers",
+    "default_headers",
+)
+
+
+def resolve_configured_anthropic_max_tokens(config: Any) -> Optional[int]:
+    """Return the configured positive ``ANTHROPIC_MAX_TOKENS`` integer, or ``None``."""
+    raw = getattr(config, "anthropic_max_tokens", None)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _deployment_entry_has_explicit_max_tokens(entry: Mapping[str, Any]) -> bool:
+    params = entry.get("litellm_params")
+    if not isinstance(params, Mapping):
+        return False
+    for key in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+        val = params.get(key)
+        if val is not None and not isinstance(val, bool):
+            return True
+    return False
+
+
+def _inspect_anthropic_route(
+    model: str,
+    *,
+    model_list: Optional[List[Dict[str, Any]]] = None,
+    call_kwargs: Optional[Mapping[str, Any]] = None,
+) -> Tuple[bool, bool]:
+    """Return ``(is_anthropic, all_entries_define_max_tokens)`` for ``model``."""
+    from src.llm.native_resolve import resolve_deployment
+    from src.llm.native_types import DeploymentSpec
+
+    normalized_model = (model or "").strip()
+    if not normalized_model:
+        return False, False
+
+    entries = _resolve_litellm_model_list_entries(normalized_model, model_list)
+    if entries:
+        anthropic_entries: List[Mapping[str, Any]] = []
+        for entry in entries:
+            resolved = resolve_deployment(entry, alias=normalized_model)
+            if isinstance(resolved, DeploymentSpec) and resolved.protocol == "anthropic":
+                anthropic_entries.append(entry)
+        if anthropic_entries:
+            all_explicit = all(_deployment_entry_has_explicit_max_tokens(e) for e in anthropic_entries)
+            return True, all_explicit
+        return False, False
+
+    routing_kwargs: Dict[str, Any] = {}
+    if isinstance(call_kwargs, Mapping):
+        for key in _ANTHROPIC_ROUTE_KWARG_KEYS:
+            val = call_kwargs.get(key)
+            if val is not None:
+                routing_kwargs[key] = val
+
+    resolved = resolve_deployment(
+        normalized_model,
+        alias=normalized_model,
+        params=routing_kwargs or None,
+    )
+    if isinstance(resolved, DeploymentSpec) and resolved.protocol == "anthropic":
+        return True, False
+    return False, False
+
+
+def is_anthropic_protocol_route(
+    model: str,
+    *,
+    model_list: Optional[List[Dict[str, Any]]] = None,
+    call_kwargs: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Return True when ``model`` routes to the native Anthropic Messages protocol."""
+    is_anthropic, _ = _inspect_anthropic_route(
+        model,
+        model_list=model_list,
+        call_kwargs=call_kwargs,
+    )
+    return is_anthropic
+
+
+def resolve_anthropic_max_tokens_for_route(
+    model: str,
+    config: Any,
+    *,
+    model_list: Optional[List[Dict[str, Any]]] = None,
+    call_kwargs: Optional[Mapping[str, Any]] = None,
+    requested_max_tokens: Optional[int] = None,
+    treat_requested_as_default: bool = False,
+) -> Optional[int]:
+    """Resolve effective ``max_tokens`` for an Anthropic route, or ``None`` if not applicable.
+
+    - Returns ``None`` for non-Anthropic routes (including OpenAI-compatible relays
+      serving ``anthropic/...`` models under ``PROTOCOL=openai``).
+    - When ``requested_max_tokens`` is ``None`` or ``treat_requested_as_default`` is
+      ``True``: returns ``config.anthropic_max_tokens`` unless every matched
+      deployment entry explicitly configures its own ``max_tokens`` /
+      ``max_output_tokens`` / ``max_completion_tokens``.
+    - When an explicit per-call ``requested_max_tokens`` is supplied: returns
+      ``min(requested_max_tokens, config.anthropic_max_tokens)``.
+    """
+    configured_cap = resolve_configured_anthropic_max_tokens(config)
+    if configured_cap is None:
+        return None
+    is_anthropic, all_explicit = _inspect_anthropic_route(
+        model,
+        model_list=model_list,
+        call_kwargs=call_kwargs,
+    )
+    if not is_anthropic:
+        return None
+    if requested_max_tokens is None or treat_requested_as_default:
+        if all_explicit:
+            return None
+        return configured_cap
+    try:
+        requested = int(requested_max_tokens)
+    except (TypeError, ValueError):
+        return None if all_explicit else configured_cap
+    if requested <= 0:
+        return None if all_explicit else configured_cap
+    return min(requested, configured_cap)

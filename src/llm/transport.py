@@ -351,6 +351,61 @@ _HARD_CONFIG_ERROR_REASONS = frozenset(
 # ============================================================
 
 
+def _apply_deployment_generation_policy(
+    entry: DeploymentSpec,
+    kwargs: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Apply per-deployment temperature policy right before protocol serialization.
+
+    Ensures:
+    1. Models that reject ``temperature`` (e.g. Claude 5+, GPT-5/6, o-series)
+       omit it even when a YAML deployment sets ``litellm_params.temperature``.
+    2. Mixed-provider shared aliases preserve the caller's requested temperature
+       when failing over from an omitting deployment to a non-omitting backup.
+    """
+    from src.llm.generation_params import (
+        _merge_omit_params,
+        resolve_litellm_temperature_directive,
+    )
+
+    effective = dict(kwargs)
+    thinking_context: Dict[str, Any] = {}
+    if isinstance(entry.extra_body, Mapping):
+        thinking_context["extra_body"] = dict(entry.extra_body)
+    if isinstance(entry.request_defaults, Mapping) and "thinking" in entry.request_defaults:
+        thinking_context["thinking"] = entry.request_defaults["thinking"]
+    if "thinking" in effective:
+        thinking_context["thinking"] = effective["thinking"]
+    if isinstance(effective.get("extra_body"), Mapping):
+        merged_extra = dict(thinking_context.get("extra_body") or {})
+        merged_extra.update(effective["extra_body"])
+        thinking_context["extra_body"] = merged_extra
+
+    directive = resolve_litellm_temperature_directive(
+        entry.wire_model,
+        request_overrides=thinking_context,
+    )
+    existing_omits = _merge_omit_params(effective.get("_dsa_omit_params"))
+
+    if directive.omit_temperature:
+        effective.pop("temperature", None)
+        effective["_dsa_omit_params"] = _merge_omit_params(existing_omits, to_add=("temperature",))
+    elif directive.temperature is not None and "temperature" not in existing_omits:
+        if (
+            "temperature" in effective
+            or effective.get("_dsa_requested_temperature") is not None
+            or (isinstance(entry.request_defaults, Mapping) and "temperature" in entry.request_defaults)
+        ):
+            effective["temperature"] = directive.temperature
+    elif (
+        "temperature" not in effective
+        and "temperature" not in existing_omits
+        and effective.get("_dsa_requested_temperature") is not None
+    ):
+        effective["temperature"] = effective["_dsa_requested_temperature"]
+    return effective
+
+
 def _prepare_protocol_request(
     entry: DeploymentSpec,
     messages: List[Dict[str, Any]],
@@ -359,22 +414,23 @@ def _prepare_protocol_request(
     *,
     default_timeout: float = 120.0,
 ) -> PreparedRequest:
+    effective_kwargs = _apply_deployment_generation_policy(entry, kwargs)
     if entry.protocol == "anthropic":
         from src.llm.anthropic_transport import prepare_anthropic_request
 
         return prepare_anthropic_request(
-            entry, messages, stream, kwargs, default_timeout=default_timeout
+            entry, messages, stream, effective_kwargs, default_timeout=default_timeout
         )
     if entry.protocol == "gemini":
         from src.llm.gemini_transport import prepare_gemini_request
 
         return prepare_gemini_request(
-            entry, messages, stream, kwargs, default_timeout=default_timeout
+            entry, messages, stream, effective_kwargs, default_timeout=default_timeout
         )
     from src.llm.openai_transport import prepare_openai_request
 
     return prepare_openai_request(
-        entry, messages, stream, kwargs, default_timeout=default_timeout
+        entry, messages, stream, effective_kwargs, default_timeout=default_timeout
     )
 
 
@@ -916,14 +972,14 @@ def set_default_transport(transport: Optional[LLMTransport]) -> None:
 
 
 def reset_transport_cache() -> None:
-    """Close pooled HTTPX clients and clear cached transports, vertex auth, and pricing caches."""
+    """Close pooled HTTPX clients and clear cached transports, cloud auth, and pricing caches."""
     global _NATIVE_SINGLETON
     close_pooled_clients()
-    vertex_auth_mod = sys.modules.get("src.llm.vertex_auth")
-    if vertex_auth_mod is not None:
-        reset_vertex = getattr(vertex_auth_mod, "reset_vertex_auth_cache", None)
-        if callable(reset_vertex):
-            reset_vertex()
+    for provider in ("vertex", "azure"):
+        auth_module = sys.modules.get(f"src.llm.{provider}_auth")
+        reset_auth = getattr(auth_module, f"reset_{provider}_auth_cache", None)
+        if callable(reset_auth):
+            reset_auth()
     with _NATIVE_SINGLETON_LOCK:
         _NATIVE_SINGLETON = None
     with _SHARED_MODEL_COSTS_LOCK:

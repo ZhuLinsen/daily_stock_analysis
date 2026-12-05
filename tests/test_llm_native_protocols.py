@@ -1467,3 +1467,31 @@ def test_round3_f7_f8_responses_sse_dedup_gemini_leading_text_and_jsonpath_escap
 
     with pytest.raises(NativeBadRequestError):
         _parse_json_path_tokens("$['\ud800']")
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-opus-5-5"])
+def test_claude_55_omits_sampling_and_uses_adaptive_thinking(model: str) -> None:
+    payload = build_anthropic_payload(
+        wire_model=model,
+        messages=[{"role": "user", "content": "Summarize this report"}],
+        temperature=0.7,
+        top_p=0.95,
+        reasoning_effort="low",
+        deployment_extra_body={"top_k": 40},
+        max_tokens=2048,
+    )
+
+    assert not {"temperature", "top_p", "top_k"} & payload.keys()
+    assert payload["thinking"] == {"type": "adaptive"}
+    assert payload["output_config"] == {"effort": "low"}
+    assert payload["max_tokens"] == 2048
+
+
+def test_gemini_hydrogen_uses_thinking_level() -> None:
+    payload = build_gemini_payload(
+        wire_model="gemini-4-hydrogen",
+        messages=[{"role": "user", "content": "Summarize this report"}],
+        reasoning_effort="low",
+    )
+
+    assert payload["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}

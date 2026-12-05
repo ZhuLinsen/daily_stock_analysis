@@ -806,7 +806,7 @@ class GenerationBackendStatusService:
     def _infer_legacy_litellm_model(cls, effective_map: Dict[str, str]) -> str:
         gemini_keys = cls._split_csv(effective_map.get("GEMINI_API_KEYS") or effective_map.get("GEMINI_API_KEY") or "")
         if gemini_keys:
-            model = (effective_map.get("GEMINI_MODEL") or "gemini-3.6-flash").strip()
+            model = (effective_map.get("GEMINI_MODEL") or "gemini-4-hydrogen").strip()
             return model if "/" in model else f"gemini/{model}"
 
         anthropic_keys = cls._split_csv(
@@ -815,7 +815,7 @@ class GenerationBackendStatusService:
             or ""
         )
         if anthropic_keys:
-            model = (effective_map.get("ANTHROPIC_MODEL") or "claude-sonnet-4-6").strip()
+            model = (effective_map.get("ANTHROPIC_MODEL") or "claude-sonnet-5-5").strip()
             return model if "/" in model else f"anthropic/{model}"
 
         deepseek_keys = cls._split_csv(
@@ -827,7 +827,7 @@ class GenerationBackendStatusService:
             return "deepseek/deepseek-flash"
 
         if cls._openai_keys_from_map(effective_map):
-            model = (effective_map.get("OPENAI_MODEL") or "gpt-6.1-sol").strip()
+            model = (effective_map.get("OPENAI_MODEL") or "gpt-6.2-sol").strip()
             return normalize_legacy_openai_model(model, cls._openai_base_url_from_map(effective_map))
 
         return ""
@@ -897,7 +897,7 @@ class GenerationBackendStatusService:
             if find_incompatible_llm_channel_models(raw_models, protocol, api_surface, base_url):
                 continue
             models = [normalize_llm_channel_model(model, protocol, base_url) for model in raw_models]
-            if not api_keys and channel_allows_empty_api_key(protocol, base_url):
+            if not api_keys and channel_allows_empty_api_key(protocol, base_url, models=models, env=effective_map):
                 api_keys = [""]
             if not api_keys or not models:
                 continue

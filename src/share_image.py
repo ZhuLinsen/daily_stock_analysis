@@ -22,6 +22,11 @@ from typing import Any, Iterable, Mapping, Optional
 
 import markdown2
 
+from data_provider.board_rankings import (
+    BOARD_MOVERS_SAMPLE_SOURCE,
+    filter_concept_rankings,
+    strip_invalid_saved_ranking_tables,
+)
 
 PROJECT_URL = "https://github.com/ZhuLinsen/daily_stock_analysis"
 PROJECT_REPOSITORY = "ZhuLinsen/daily_stock_analysis"
@@ -243,6 +248,7 @@ class MarketPoster:
     dimensions: list[tuple[str, str, str]] = field(default_factory=list)
     sectors: list[tuple[str, str, str]] = field(default_factory=list)
     laggards: list[tuple[str, str, str]] = field(default_factory=list)
+    sector_source: str = ""
     funds: list[tuple[str, str, str]] = field(default_factory=list)
     focus: list[str] = field(default_factory=list)
     avoid: list[str] = field(default_factory=list)
@@ -530,7 +536,7 @@ def _merge_sector_rankings(
     }
     for offset, item in enumerate(overlay):
         name = _clean_value(item.get("name"), limit=18)
-        change = _signed_percent(item.get("change_pct"))
+        change = _signed_percent(item.get("change_pct", item.get("changePct")))
         if not name:
             continue
         key = _normalize_ranking_name(name)
@@ -758,15 +764,6 @@ def _positive_color_from_change(raw_change: str, change: str) -> str:
         return ""
     normalized_change = re.sub(r"[🟢🔴⚪\s]", "", change or "")
     return _opposite_color(marker_color) if normalized_change.startswith("-") else marker_color
-
-
-def _ranking_change_tone(change: str, *, positive_tone: str, negative_tone: str, default_tone: str) -> str:
-    normalized_change = (change or "").strip()
-    if normalized_change.startswith("+"):
-        return positive_tone
-    if normalized_change.startswith("-"):
-        return negative_tone
-    return default_tone
 
 
 def _has_meaningful_section(markdown_text: str, *terms: str) -> bool:
@@ -1411,7 +1408,7 @@ def _market_fund_metrics(markdown_text: str) -> list[tuple[str, str, str]]:
     return metrics[:3]
 
 
-def _market_data(markdown_text: str, generated_on: date) -> MarketPoster:
+def _market_data(markdown_text: str, generated_on: date, *, include_theme_tables: bool = True) -> MarketPoster:
     overview = _section(markdown_text, "盘面总览", "market summary", "breadth & liquidity", "시장 요약")
     score_match = re.search(
         r"(?:盘面信号|市场信号|market signal|시장 신호)\*{0,2}\s*[:：]\s*(\d{1,3})/100(?:\s*[（(]([^，,)]+)[，,]\s*([^）)]+)[）)])?",
@@ -1512,49 +1509,37 @@ def _market_data(markdown_text: str, generated_on: date) -> MarketPoster:
                 tone = "primary"
             poster.breadth.append((label, value, tone))
 
-    sector_section = _section(markdown_text, "板块主线", "sector highlights", "섹터 하이라이트", "주도 섹터")
-    sector_table = (
-        _find_table(sector_section, "板块", "涨跌幅")
-        or _find_table(sector_section, "sector", "change")
-        or _find_table(sector_section, "섹터", "등락률")
-    )
-    if sector_table:
-        for row in sector_table.rows[:3]:
-            if len(row) >= 3:
-                change = _clean_value(row[-1], limit=12)
-                poster.sectors.append(
-                    (
-                        _clean_value(row[-2], limit=20),
-                        change,
-                        _ranking_change_tone(
-                            change,
-                            positive_tone=positive_color,
-                            negative_tone=_opposite_color(positive_color),
-                            default_tone=positive_color,
-                        ),
-                    )
-                )
-    sector_tables = [
-        table
-        for table in _parse_tables(sector_section)
-        if any(term in " ".join(table.headers).lower() for term in ("板块", "sector", "섹터"))
-    ]
-    if len(sector_tables) > 1:
-        for row in sector_tables[1].rows[:3]:
-            if len(row) >= 3:
-                change = _clean_value(row[-1], limit=12)
-                poster.laggards.append(
-                    (
-                        _clean_value(row[-2], limit=20),
-                        change,
-                        _ranking_change_tone(
-                            change,
-                            positive_tone=positive_color,
-                            negative_tone=_opposite_color(positive_color),
-                            default_tone=_opposite_color(positive_color),
-                        ),
-                    )
-                )
+    sector_section = _section(markdown_text, "板块主线", "sector highlights", "sector / theme highlights",
+                              "섹터 하이라이트", "주도 섹터")
+    if include_theme_tables:
+        poster.sector_source = next(
+            (line for line in sector_section.splitlines()
+             if line.startswith(("口径：东方财富板块异动样本", "Source: Eastmoney board-movers sample"))),
+            "",
+        )
+    theme_tables = []
+    industry_tables = []
+    for table in _parse_tables(sector_section):
+        headers = " ".join(table.headers).lower()
+        if any(term in headers for term in ("概念", "题材", "concept", "theme", "테마")):
+            theme_tables.append(table)
+        elif any(term in headers for term in ("板块", "sector", "섹터")):
+            industry_tables.append(table)
+
+    ranking_tables = theme_tables if include_theme_tables and theme_tables else industry_tables
+    for table in ranking_tables:
+        for row in table.rows:
+            if len(row) < 3:
+                continue
+            change = _clean_value(row[-1], limit=12)
+            try:
+                change_value = float(change.removesuffix("%"))
+            except ValueError:
+                continue
+            if change_value > 0 and len(poster.sectors) < 3:
+                poster.sectors.append((_clean_value(row[-2], limit=20), change, positive_color))
+            elif change_value < 0 and len(poster.laggards) < 3:
+                poster.laggards.append((_clean_value(row[-2], limit=20), change, _opposite_color(positive_color)))
 
     catalyst_section = _section(markdown_text, "消息催化", "news catalysts", "뉴스 촉매")
     poster.catalysts = [
@@ -1603,7 +1588,9 @@ def _market_data_from_payload(
 ) -> MarketPoster:
     """Overlay exact market metrics from the persisted market-review payload."""
 
-    poster = _market_data(markdown_text, generated_on)
+    concepts = payload.get("concepts")
+    has_saved_concepts = isinstance(concepts, Mapping) and bool(concepts.get("top") or concepts.get("bottom"))
+    poster = _market_data(markdown_text, generated_on, include_theme_tables=not has_saved_concepts)
     poster.language = _poster_language(markdown_text, payload)
     payload_title = _clean_value(payload.get("title"), limit=36)
     if payload_title and not _DATE_RE.match(payload_title):
@@ -1685,7 +1672,18 @@ def _market_data_from_payload(
         if exact_breadth:
             poster.breadth = _merge_metrics(poster.breadth, exact_breadth)
 
-    sectors = payload.get("sectors")
+    concept_top, concept_bottom = filter_concept_rankings(concepts)
+    if concept_top or concept_bottom:
+        poster.sectors = []
+        poster.laggards = []
+        sectors = {"top": concept_top, "bottom": concept_bottom}
+        if any(item.get("source") == BOARD_MOVERS_SAMPLE_SOURCE for item in concept_top + concept_bottom):
+            poster.sector_source = {
+                "en": "Eastmoney board-movers sample, ranked by price change.",
+                "ko": "이스트머니 업종·테마 변동 표본을 등락률순으로 정렬했습니다.",
+            }.get(poster.language, "东方财富板块异动样本，按涨跌幅排序。")
+    else:
+        sectors = payload.get("sectors")
     top_sectors = sectors.get("top") if isinstance(sectors, Mapping) else None
     if isinstance(top_sectors, list):
         structured_top = [item for item in top_sectors[:3] if isinstance(item, Mapping)]
@@ -1722,8 +1720,9 @@ def _should_keep_market_fallback(markdown_text: str, data: MarketPoster) -> bool
             bool(data.indices),
         ),
         (
-            _has_meaningful_section(markdown_text, "板块主线", "sector highlights", "섹터 하이라이트", "주도 섹터"),
-            bool(data.sectors),
+            _has_meaningful_section(markdown_text, "板块主线", "sector highlights", "sector / theme highlights",
+                                    "섹터 하이라이트", "주도 섹터"),
+            bool(data.sectors or data.laggards),
         ),
         (
             _has_meaningful_section(markdown_text, "消息催化", "news catalysts", "뉴스 촉매"),
@@ -1873,7 +1872,7 @@ def _stock_body(data: StockPoster, fallback_html: str) -> str:
     return f"{signal_row}{conclusion}{snapshot}{sniper}{technical}{watch}{insights}{positions}{fallback}"
 
 
-def _market_body(data: MarketPoster, fallback_html: str, markdown_text: str) -> str:
+def _market_body(data: MarketPoster, markdown_text: str) -> str:
     language = data.language
     signal = ""
     if data.score:
@@ -1924,6 +1923,8 @@ def _market_body(data: MarketPoster, fallback_html: str, markdown_text: str) -> 
         f'<div class="market-right">{laggards}</div></div>'
         if sectors or laggards else ""
     )
+    if sector_dual and data.sector_source:
+        sector_dual += f'<p>{_escape(data.sector_source)}</p>'
     focus_rows = "".join(
         f'<div class="focus-row"><b>{_escape(_poster_text(language, "focus_tag"))}</b><span>{_escape(value)}</span></div>'
         for value in data.focus
@@ -1950,8 +1951,11 @@ def _market_body(data: MarketPoster, fallback_html: str, markdown_text: str) -> 
     plan = _section_html(_poster_text(language, "strategy"), "✓", _list_html(data.plan), "strategy-strip") if data.plan else ""
     risks = _section_html(_poster_text(language, "risks"), "!", _list_html(data.risks), "risk-strip") if data.risks else ""
     structured = any((signal, indices, breadth, dimensions, sector_dual, detail_dual, catalysts, plan, risks))
-    keep_fallback = not structured or _should_keep_market_fallback(markdown_text, data)
-    fallback = f'<section class="report-fallback"><article class="report-content">{fallback_html}</article></section>' if keep_fallback else ""
+    fallback = ""
+    if not structured or _should_keep_market_fallback(markdown_text, data):
+        body_markdown = _HEADING_RE.sub("", markdown_text, count=1).strip()
+        fallback_html = _render_markdown_fragment(body_markdown)
+        fallback = f'<section class="report-fallback"><article class="report-content">{fallback_html}</article></section>'
     return f"{signal}{indices}{breadth}{dimensions}{sector_dual}{detail_dual}{catalysts}{plan}{risks}{fallback}"
 
 
@@ -1985,8 +1989,6 @@ def _multi_market_body(
         if isinstance(market_payloads.get(region), Mapping)
     ]
     for segment in segments:
-        body_markdown = _HEADING_RE.sub("", segment.markdown, count=1).strip()
-        fallback_html = _render_markdown_fragment(body_markdown)
         region = _market_region_for_segment(segment)
         payload = market_payloads.get(region) if region else None
         if not isinstance(payload, Mapping) and unused_regions:
@@ -1994,15 +1996,16 @@ def _multi_market_body(
             region = unused_regions[0]
         if region in unused_regions:
             unused_regions.remove(region)
-        data = (
-            _market_data_from_payload(payload, segment.markdown, generated_on)
-            if isinstance(payload, Mapping)
-            else _market_data(segment.markdown, generated_on)
-        )
+        markdown = segment.markdown
+        if isinstance(payload, Mapping):
+            markdown = strip_invalid_saved_ranking_tables(markdown, payload.get("concepts"))
+            data = _market_data_from_payload(payload, markdown, generated_on)
+        else:
+            data = _market_data(markdown, generated_on)
         title = data.title or segment.title
         blocks.append(
             f'<section class="poster-section market-region-title"><h2><b>◎</b>{_escape(title)}</h2></section>'
-            f"{_market_body(data, fallback_html, segment.markdown)}"
+            f"{_market_body(data, markdown)}"
         )
     return "".join(blocks)
 
@@ -2085,8 +2088,9 @@ def build_share_image_html(
     is_single_stock = len(stock_headings) == 1
     report_kind = "market" if is_market else "stock" if is_single_stock else "dashboard"
 
-    body_markdown = _HEADING_RE.sub("", markdown_text, count=1).strip()
-    fallback_html = _render_markdown_fragment(body_markdown)
+    if not is_market:
+        body_markdown = _HEADING_RE.sub("", markdown_text, count=1).strip()
+        fallback_html = _render_markdown_fragment(body_markdown)
     stamp = _extract_date(markdown_text, generated)
     source_line = ""
     if report_kind == "market":
@@ -2099,15 +2103,15 @@ def build_share_image_html(
                 structured_payload=structured_payload,
             )
         else:
-            data = (
-                _market_data_from_payload(structured_payload, markdown_text, generated)
-                if isinstance(structured_payload, Mapping)
-                else _market_data(markdown_text, generated)
-            )
+            if isinstance(structured_payload, Mapping):
+                markdown_text = strip_invalid_saved_ranking_tables(markdown_text, structured_payload.get("concepts"))
+                data = _market_data_from_payload(structured_payload, markdown_text, generated)
+            else:
+                data = _market_data(markdown_text, generated)
             title = data.title
             language = data.language
             subtitle = data.summary or _poster_text(language, "market_subtitle")
-            content = _market_body(data, fallback_html, markdown_text)
+            content = _market_body(data, markdown_text)
     elif report_kind == "stock":
         data = (
             _stock_data_from_payload(structured_payload, markdown_text, generated)

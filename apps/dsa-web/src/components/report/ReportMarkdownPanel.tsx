@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { historyApi } from '../../api/history';
 import type { ReportLanguage } from '../../types/analysis';
 import { copyTextToClipboard } from '../../utils/clipboard';
@@ -60,7 +60,9 @@ export const ReportMarkdownPanel: React.FC<ReportMarkdownPanelProps> = ({
     };
   }, []);
 
-  useEffect(() => {
+  // Invalidate prior-content copy attempts synchronously on commit so a delayed
+  // passive effect cannot cancel a click fired right after content renders.
+  useLayoutEffect(() => {
     copyTokenRef.current += 1;
     if (copyResetTimerRef.current !== null) {
       window.clearTimeout(copyResetTimerRef.current);

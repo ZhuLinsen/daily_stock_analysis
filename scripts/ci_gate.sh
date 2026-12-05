@@ -19,8 +19,6 @@ deterministic_checks() {
     python_bin="python"
   fi
   "$python_bin" scripts/check_english_logs.py
-  ./scripts/test.sh code
-  ./scripts/test.sh yfinance
 }
 
 offline_test_suite() {

@@ -23,10 +23,90 @@ A股自选股智能分析系统 - 主调度程序
 """
 from __future__ import annotations
 
-import json
-import multiprocessing
 import os
 from pathlib import Path
+
+if os.getenv("DSA_SQLITE_BACKUP_HELPER") == "1":
+    import sqlite3
+    import sys
+
+    _src_path = os.getenv("DSA_SQLITE_BACKUP_SRC", "")
+    _dst_path = os.getenv("DSA_SQLITE_BACKUP_DST", "")
+    _read_only = os.getenv("DSA_SQLITE_BACKUP_READONLY") == "1"
+    if not _src_path or not _dst_path:
+        print(
+            "DSA_SQLITE_BACKUP_ERROR: missing DSA_SQLITE_BACKUP_SRC or DSA_SQLITE_BACKUP_DST",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    _src = None
+    _dst = None
+    try:
+        if _read_only:
+            _src_uri = f"{Path(os.path.abspath(_src_path)).as_uri()}?mode=ro"
+            _src = sqlite3.connect(_src_uri, uri=True, timeout=5.0)
+        else:
+            _src = sqlite3.connect(_src_path, timeout=5.0)
+        _dst = sqlite3.connect(_dst_path, timeout=5.0)
+        _src.backup(_dst)
+        _dst.commit()
+        _row = _dst.execute("PRAGMA integrity_check").fetchone()
+        if not _row or _row[0] != "ok":
+            raise RuntimeError(f"integrity_check failed: {_row}")
+    except Exception as _exc:
+        print(f"DSA_SQLITE_BACKUP_ERROR: {_exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if _dst is not None:
+            _dst.close()
+        if _src is not None:
+            _src.close()
+    sys.exit(0)
+
+if os.getenv("DSA_SQLITE_EMPTY_CHECK_HELPER") == "1":
+    import sqlite3
+    import sys
+
+    _check_path = os.getenv("DSA_SQLITE_CHECK_DB", "")
+    if not _check_path:
+        print("DSA_SQLITE_EMPTY_CHECK_ERROR: missing DSA_SQLITE_CHECK_DB", file=sys.stderr)
+        sys.exit(2)
+
+    _conn = None
+    try:
+        _check_uri = f"{Path(os.path.abspath(_check_path)).as_uri()}?mode=ro"
+        _conn = sqlite3.connect(_check_uri, uri=True, timeout=5.0)
+        _qc = _conn.execute("PRAGMA quick_check").fetchone()
+        if not _qc or _qc[0] != "ok":
+            raise RuntimeError(f"quick_check failed: {_qc}")
+        _tables = [
+            row[0]
+            for row in _conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+            if isinstance(row[0], str)
+        ]
+        _has_rows = False
+        for _tbl in _tables:
+            _escaped = _tbl.replace('"', '""')
+            if _conn.execute(f'SELECT 1 FROM "{_escaped}" LIMIT 1').fetchone() is not None:
+                _has_rows = True
+                break
+        if _has_rows:
+            print("DSA_SQLITE_EMPTY_CHECK_OK:non_empty")
+            sys.exit(10)
+        print("DSA_SQLITE_EMPTY_CHECK_OK:empty")
+    except Exception as _exc:
+        print(f"DSA_SQLITE_EMPTY_CHECK_ERROR: {_exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if _conn is not None:
+            _conn.close()
+    sys.exit(0)
+
+import json
+import multiprocessing
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from dotenv import dotenv_values
@@ -90,7 +170,7 @@ from datetime import date, datetime, timezone, timedelta
 from src.webui_frontend import prepare_webui_frontend_assets
 from src.config import get_config, Config
 from src.logging_config import setup_logging
-from src.brokers.futu.portfolio import FutuPortfolioError
+from src.brokers.errors import BrokerPortfolioError
 from src.core.analysis_run_marker import (
     record_analysis_run_marker,
     should_skip_startup_immediate_run,
@@ -102,7 +182,10 @@ from src.services.stock_list_parser import (
     parse_analysis_target,
     split_stock_list,
 )
-from src.services.stock_code_utils import resolve_index_stock_code_for_analysis
+from src.services.stock_code_utils import (
+    normalize_code,
+    resolve_index_stock_code_for_analysis,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -314,6 +397,7 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
   python main.py --stocks 600519,000001  # 指定分析特定股票
   python main.py --stocks sh000016,000300.CSI,930955.CSI  # 指定分析已登记指数（sh/sz 前缀或 .CSI alias）
   python main.py --portfolio futu   # 使用 Futu 真实正股持仓（覆盖 --stocks）
+  python main.py --portfolio ibkr   # 使用 IBKR Flex 查询中的真实正股持仓（覆盖 --stocks）
   python main.py --no-notify        # 不发送推送通知
   python main.py --check-notify     # 检查通知配置，不发送通知
   python main.py --single-notify    # 启用单股推送模式（每分析完一只立即推送）
@@ -344,8 +428,8 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         '--portfolio',
         type=str.lower,
-        choices=('futu',),
-        help='使用券商真实持仓作为股票列表；当前支持 futu，并覆盖 --stocks/STOCK_LIST'
+        choices=('futu', 'ibkr'),
+        help='使用券商真实持仓作为股票列表；当前支持 futu、ibkr，并覆盖 --stocks/STOCK_LIST'
     )
 
     parser.add_argument(
@@ -550,8 +634,20 @@ def _compute_trading_day_filter(
             # per-stock 交易日契约。对市场未知的 code 用 parse_analysis_target
             # 判型，已登记指数按 market=cn 参与 CN 交易日过滤；仍未知的非指数
             # code 继续 fail-open 保留。
+            # STOCK_LIST keeps exchange-marked A-shares (600519.SH / SH600519 /
+            # sz000001) as typed; only targets the strict parser accepts as
+            # SH/SZ/BJ stocks map to market=cn. Invalid markers such as
+            # 00700.SH or 600519.BJ parse as unsupported and stay fail-open,
+            # so the daily-data validation still reports them. Dotless
+            # invalid prefixes (SH00700 / BJ600519) still come back from the
+            # parser's legacy STOCK fallback with an exchange, so the stock
+            # branch also requires normalize_code's exchange validation.
             target = parse_analysis_target(code)
-            if target.asset_type == ParseStatus.INDEX:
+            if target.asset_type == ParseStatus.INDEX or (
+                target.asset_type == ParseStatus.STOCK
+                and target.exchange in ("SH", "SZ", "BJ")
+                and normalize_code(code) is not None
+            ):
                 mkt = "cn"
         if mkt in open_markets or mkt is None:
             filtered_codes.append(code)
@@ -610,6 +706,8 @@ def _classify_stock_list_tokens(
 def _run_market_review_with_shared_lock(
     config: Config,
     run_market_review_func: Callable[..., Any],
+    *,
+    on_lock_busy: Optional[Callable[[], None]] = None,
     **kwargs: Any,
 ) -> Any:
     from src.core.market_review_lock import (
@@ -620,6 +718,8 @@ def _run_market_review_with_shared_lock(
     lock_token = try_acquire_market_review_lock(config)
     if lock_token is None:
         logger.warning("Market review is already running, skipping this market review")
+        if on_lock_busy is not None:
+            on_lock_busy()
         return None
 
     try:
@@ -668,18 +768,28 @@ def _resolve_portfolio_stock_codes(args: argparse.Namespace) -> Optional[List[st
     portfolio = str(getattr(args, "portfolio", "") or "").strip().lower()
     if not portfolio:
         return None
-    if portfolio != "futu":  # argparse prevents this for CLI callers; keep API callers safe.
+    if portfolio == "futu":
+        from src.brokers.futu.portfolio import load_futu_stock_codes as load_stock_codes
+    elif portfolio == "ibkr":
+        from src.brokers.ibkr.portfolio import load_ibkr_stock_codes as load_stock_codes
+    else:  # argparse prevents this for CLI callers; keep API callers safe.
         raise ValueError(f"不支持的 portfolio: {portfolio}")
-
-    from src.brokers.futu.portfolio import load_futu_stock_codes
 
     stock_codes = [
         canonical_stock_code(code)
-        for code in load_futu_stock_codes()
+        for code in load_stock_codes()
         if (code or "").strip()
     ]
-    logger.info("portfolio=futu overrode stocks/STOCK_LIST, using %d real equity position(s)", len(stock_codes))
+    logger.info("portfolio=%s overrode stocks/STOCK_LIST, using %d real equity position(s)", portfolio, len(stock_codes))
     return stock_codes
+
+
+_PORTFOLIO_DISPLAY_NAMES = {"futu": "Futu", "ibkr": "IBKR"}
+
+
+def _portfolio_display_name(args: argparse.Namespace) -> str:
+    portfolio = str(getattr(args, "portfolio", "") or "").strip().lower()
+    return _PORTFOLIO_DISPLAY_NAMES.get(portfolio, portfolio or "券商")
 
 
 def _resolve_gate_expected_stock_codes(
@@ -687,7 +797,7 @@ def _resolve_gate_expected_stock_codes(
     args: argparse.Namespace,
     *,
     stock_codes: Optional[List[str]] = None,
-) -> Tuple[Optional[List[str]], Optional[str]]:
+) -> Tuple[Optional[List[str]], Optional[str], Optional[str]]:
     """Resolve the startup dedup gate's expected list like the run entry.
 
     Mirrors ``run_full_analysis``' real target resolution (Futu portfolio
@@ -703,7 +813,11 @@ def _resolve_gate_expected_stock_codes(
     run that would cover more than recorded (fail-open), and the residual
     race window is a single task invocation.
 
-    Returns ``(expected_codes, fail_open_reason)``:
+    Returns ``(expected_codes, market_review_region, fail_open_reason)``.
+    ``market_review_region`` is the region this startup's run would review
+    (enabled, not ``--no-market-review``, and the trading-day filter left a
+    review region open; resolved like ``run_full_analysis``), or None when
+    no review is due, so the gate can tell whether the marker run covered it.
 
     - Portfolio mode: the trading-day-filtered live position codes. An
       empty filtered list (no positions / no open market) can never prove
@@ -717,15 +831,28 @@ def _resolve_gate_expected_stock_codes(
       reason string for the gate log. Never miss a run outranks never
       re-run.
     """
+    def _due_review_region(effective_region: Optional[str]) -> Optional[str]:
+        if not (
+            getattr(config, "market_review_enabled", False)
+            and not getattr(args, "no_market_review", False)
+        ):
+            return None
+        region = (
+            effective_region
+            if effective_region is not None
+            else (getattr(config, "market_review_region", "cn") or "cn")
+        )
+        return region or None
+
     try:
         portfolio_stock_codes = _resolve_portfolio_stock_codes(args)
         if portfolio_stock_codes is not None:
-            filtered_codes, _, _ = _compute_trading_day_filter(
+            filtered_codes, effective_region, _ = _compute_trading_day_filter(
                 config, args, portfolio_stock_codes
             )
             if not filtered_codes:
-                return (None, "portfolio mode resolved no tradable targets")
-            return (filtered_codes, None)
+                return (None, None, "portfolio mode resolved no tradable targets")
+            return (filtered_codes, _due_review_region(effective_region), None)
 
         # Issue #529: keep this condition verbatim-identical to
         # run_full_analysis — hot-reload STOCK_LIST from .env before a
@@ -738,12 +865,12 @@ def _resolve_gate_expected_stock_codes(
             if stock_codes is not None
             else getattr(config, "stock_list", None) or []
         )
-        filtered_codes, _, _ = _compute_trading_day_filter(
+        filtered_codes, effective_region, _ = _compute_trading_day_filter(
             config, args, effective_codes
         )
-        return (filtered_codes, None)
+        return (filtered_codes, _due_review_region(effective_region), None)
     except Exception as exc:  # noqa: BLE001 - the gate must never block a run
-        return (None, f"target resolution failed: {exc}")
+        return (None, None, f"target resolution failed: {exc}")
 
 
 def _prime_daily_market_context(
@@ -948,7 +1075,7 @@ def run_full_analysis(
     """
     执行完整的分析流程（个股 + 大盘复盘）
 
-    这是定时任务调用的主函数。Futu 持仓解析失败始终传播给调用方；
+    这是定时任务调用的主函数。券商（Futu / IBKR）持仓解析失败始终传播给调用方；
     ``raise_errors`` 只控制持仓解析成功后的分析流程异常语义。
     ``analysis_targets`` 与 ``stock_codes`` 对齐，携带结构化分析目标
     （指数目标用于推导 market=cn 与能力矩阵）。
@@ -968,10 +1095,12 @@ def run_full_analysis(
         getattr(config, 'market_review_enabled', False)
         and not getattr(args, 'no_market_review', False)
     )
+    broker_name = _portfolio_display_name(args)
     if portfolio_is_empty and not market_review_requested:
         logger.info(
-            "No eligible Futu positions in live account, "
-            "skipping stock analysis and market review for this run."
+            "No eligible %s positions in live account, "
+            "skipping stock analysis and market review for this run.",
+            broker_name,
         )
         _run_auto_backtest(config)
         return True
@@ -1021,8 +1150,9 @@ def run_full_analysis(
         if should_skip:
             if portfolio_is_empty:
                 logger.info(
-                    "No eligible Futu positions in live account; "
-                    "no stock analysis or market review needed, skipping run."
+                    "No eligible %s positions in live account; "
+                    "no stock analysis or market review needed, skipping run.",
+                    broker_name,
                 )
             else:
                 logger.info(
@@ -1141,9 +1271,9 @@ def run_full_analysis(
         # 1. 运行个股分析
         if skip_futu_stock_analysis:
             if portfolio_is_empty:
-                logger.info("No eligible Futu positions in live account, skipping stock analysis.")
+                logger.info("No eligible %s positions in live account, skipping stock analysis.", broker_name)
             else:
-                logger.info("No Futu positions left to analyze after trading-day filter, skipping stock analysis.")
+                logger.info("No %s positions left to analyze after trading-day filter, skipping stock analysis.", broker_name)
             results = []
         else:
             results = pipeline.run(
@@ -1175,6 +1305,7 @@ def run_full_analysis(
         analysis_delay = getattr(config, 'analysis_delay', 0)
 
         # 2. 运行大盘复盘（如果启用且不是仅个股模式）
+        market_review_skipped_by_lock = False
         if should_run_market_review:
             schedule_mode = bool(
                 getattr(args, 'schedule', False)
@@ -1224,6 +1355,7 @@ def run_full_analysis(
                         logger.warning("Failed to send market review notification using reused market context")
 
             review_result = None
+            market_review_skipped_by_lock = False
             if not can_skip_market_review:
                 if analysis_delay > 0:
                     logger.info(
@@ -1231,9 +1363,14 @@ def run_full_analysis(
                     )
                     time.sleep(analysis_delay)
 
+                def _mark_market_review_lock_busy() -> None:
+                    nonlocal market_review_skipped_by_lock
+                    market_review_skipped_by_lock = True
+
                 review_result = _run_market_review_with_shared_lock(
                     config,
                     run_market_review,
+                    on_lock_busy=_mark_market_review_lock_busy,
                     notifier=pipeline.notifier,
                     analyzer=pipeline.analyzer,
                     search_service=pipeline.search_service,
@@ -1387,19 +1524,31 @@ def run_full_analysis(
         # reflects the entry-level stock list; the covered ``stock_codes``
         # are written verbatim (str(code), same normalization as the
         # completeness check); the stock-list fingerprint stays an
-        # observability field computed inside the marker module.
+        # observability field computed inside the marker module. The market
+        # review fields record the post trading-day filter decision and its
+        # effective region, so a review the filter dropped is not recorded
+        # as requested.
         if (
             final_result is True
             and _all_stock_targets_succeeded(stock_codes, results)
             and not getattr(args, "dry_run", False)
         ):
+            # If the shared market review lock was busy and no reused report
+            # satisfied this region, do not mark this region as covered so a
+            # later startup can still run the missed market review.
+            marker_market_review_requested = should_run_market_review and not (
+                market_review_skipped_by_lock and not market_report
+            )
             record_analysis_run_marker(
                 config,
                 scope="subset" if entry_stock_codes is not None else "full",
                 stock_codes=stock_codes,
-                market_review_requested=market_review_requested,
+                market_review_requested=marker_market_review_requested,
                 market_review_completed=(
-                    bool(market_report) if market_review_requested else None
+                    bool(market_report) if marker_market_review_requested else None
+                ),
+                market_review_region=(
+                    market_review_region if marker_market_review_requested else None
                 ),
                 args=args,
             )
@@ -2151,7 +2300,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     # failure or an empty portfolio resolution comes back
                     # as a fail-open reason instead of an expected list —
                     # the gate then never skips.
-                    expected_codes, fail_open_reason = (
+                    expected_codes, due_review_region, fail_open_reason = (
                         _resolve_gate_expected_stock_codes(
                             runtime_config,
                             args,
@@ -2167,6 +2316,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         decision = should_skip_startup_immediate_run(
                             runtime_config,
                             expected_stock_codes=expected_codes,
+                            market_review_due=due_review_region is not None,
+                            market_review_region=due_review_region,
                         )
                         if decision.skip:
                             logger.info(
@@ -2238,11 +2389,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 analysis_ok = _run_analysis_with_runtime_scheduler_lock(
                     config, args, stock_codes, analysis_targets
                 )
-            except FutuPortfolioError as exc:
+            except BrokerPortfolioError as exc:
                 if not start_serve:
                     raise
+                broker_label = _portfolio_display_name(args)
                 logger.exception(
-                    "Futu portfolio import failed, Web/API server continues running: %s",
+                    "%s portfolio import failed, Web/API server continues running: %s",
+                    broker_label,
                     exc,
                 )
             else:

@@ -25,15 +25,24 @@ from src.config import (
     get_config,
     normalize_llm_channel_api_surface,
 )
+from src.agent.provider_trace import resolved_model_provider_identity
+from src.llm.generation_params import resolve_anthropic_max_tokens_for_route
 from src.llm.hermes import route_has_hermes
 from src.llm.native_resolve import normalize_endpoint_url
+from src.llm.provider_cache import filter_prompt_cache_telemetry
 from src.llm.transport import (
     dispatch_completion,
     find_unresolved_env_var,
     resolve_env_reference,
     resolve_litellm_params_env,
 )
+from src.llm.usage import (
+    extract_usage_payload,
+    normalize_litellm_usage,
+    should_persist_usage_telemetry,
+)
 from src.services.market_symbol_utils import is_suffix_market_symbol
+from src.storage import persist_llm_usage
 
 logger = logging.getLogger(__name__)
 
@@ -235,12 +244,12 @@ def _resolve_vision_model() -> str:
     if not model:
         # Fallback: infer from available keys
         if cfg.gemini_api_keys:
-            model_name = cfg.gemini_model or "gemini-3.6-flash"
+            model_name = cfg.gemini_model or "gemini-4-hydrogen"
             model = model_name if "/" in model_name else f"gemini/{model_name}"
         elif cfg.anthropic_api_keys:
-            model = f"anthropic/{cfg.anthropic_model or 'claude-sonnet-4-6'}"
+            model = f"anthropic/{cfg.anthropic_model or 'claude-sonnet-5-5'}"
         elif cfg.openai_api_keys:
-            model = f"openai/{cfg.openai_model or 'gpt-6.1-sol'}"
+            model = f"openai/{cfg.openai_model or 'gpt-6.2-sol'}"
         else:
             return ""
     return model
@@ -472,7 +481,7 @@ def _deployment_allows_empty_api_key(deployment: Dict[str, Any]) -> bool:
         api_base = params.get("base_url")
     else:
         api_base = params.get("api_base")
-    return channel_allows_empty_api_key(protocol, api_base)
+    return channel_allows_empty_api_key(protocol, api_base, models=[wire_model])
 
 
 def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] = None) -> str:
@@ -668,10 +677,56 @@ def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] 
         if direct_params.get("custom_llm_provider") and "custom_llm_provider" not in call_kwargs:
             call_kwargs["custom_llm_provider"] = direct_params["custom_llm_provider"]
 
+    anthropic_max_tokens = resolve_anthropic_max_tokens_for_route(
+        model,
+        cfg,
+        model_list=getattr(cfg, "llm_model_list", []) or [],
+        call_kwargs=call_kwargs,
+        requested_max_tokens=call_kwargs.get("max_tokens"),
+    )
+    if anthropic_max_tokens is not None:
+        call_kwargs["max_tokens"] = anthropic_max_tokens
+
     response = dispatch_completion(config=cfg, **call_kwargs)
+    _persist_vision_llm_usage(
+        response,
+        model=model,
+        wire_model=wire_model,
+        config=cfg,
+    )
     if response and response.choices and response.choices[0].message.content:
         return response.choices[0].message.content
     raise ValueError("LiteLLM vision returned empty response")
+
+
+def _persist_vision_llm_usage(
+    response: Any,
+    *,
+    model: str,
+    wire_model: str,
+    config: Config,
+) -> None:
+    """Persist token usage reported by a vision LLM response (fire-and-forget)."""
+    usage_payload = extract_usage_payload(response)
+    if not usage_payload:
+        return
+    raw_response_model = (
+        response.get("model") if isinstance(response, dict) else getattr(response, "model", None)
+    )
+    response_model = raw_response_model.strip() if isinstance(raw_response_model, str) else ""
+    usage_model, provider_name = resolved_model_provider_identity(
+        model or wire_model,
+        getattr(config, "llm_model_list", []) or [],
+    )
+    actual_model = response_model or usage_model or wire_model or model
+    usage = normalize_litellm_usage(
+        usage_payload,
+        model=actual_model,
+        provider=provider_name or None,
+    )
+    usage = filter_prompt_cache_telemetry(usage, config)
+    if should_persist_usage_telemetry(usage):
+        persist_llm_usage(usage, actual_model, call_type="vision")
 
 
 def extract_stock_codes_from_image(

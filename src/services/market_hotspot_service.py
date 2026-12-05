@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import copy
+import math
 import threading
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from datetime import date
@@ -669,8 +670,9 @@ class MarketHotspotService:
                     return None
                 if text.endswith("%"):
                     text = text[:-1].strip()
-                return float(text)
-            return float(value)
+                value = text
+            number = float(value)
+            return number if math.isfinite(number) else None
         except (TypeError, ValueError):
             return None
 
