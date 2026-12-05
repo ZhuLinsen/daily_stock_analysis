@@ -198,6 +198,40 @@ _SETUP_PRIMARY_MODEL_REASONS_EN = {
 }
 
 
+# Keys observed in the persisted .env by the WebUI reload path. Used to prune
+# stale os.environ entries after keys are removed from the file (issue #2735).
+_ENV_FILE_MANAGED_KEYS: Optional[Set[str]] = None
+
+
+def reset_env_file_managed_keys() -> None:
+    """Forget the observed .env key baseline (tests and process restarts)."""
+    global _ENV_FILE_MANAGED_KEYS
+    _ENV_FILE_MANAGED_KEYS = None
+
+
+def _prune_env_file_removed_keys(current_keys: Set[str]) -> None:
+    """Drop os.environ entries for keys the persisted .env no longer defines.
+
+    ``setup_env(override=True)`` -> ``load_dotenv(override=True)`` only assigns
+    keys present in the file; it never deletes keys that vanished from it. A
+    key removed from .env therefore keeps its stale value in ``os.environ``,
+    and ``Config._load_from_env`` (``os.getenv``) keeps reading it - which
+    made manual analysis push with deleted ServerChan3 credentials while
+    scheduled runs (``main._reload_runtime_config`` prunes these keys) and the
+    WebUI notification test (reads the file directly) saw the removal.
+
+    Keys that never appeared in the .env file (Docker ``environment:``/-e
+    injections such as PATH) are never tracked, so they are never pruned.
+    """
+    global _ENV_FILE_MANAGED_KEYS
+    if _ENV_FILE_MANAGED_KEYS is None:
+        _ENV_FILE_MANAGED_KEYS = set(current_keys)
+        return
+    for key in _ENV_FILE_MANAGED_KEYS - current_keys:
+        os.environ.pop(key, None)
+    _ENV_FILE_MANAGED_KEYS = set(current_keys)
+
+
 class SystemConfigService:
     """Service layer for reading, validating, and updating runtime configuration."""
 
@@ -2834,6 +2868,16 @@ class SystemConfigService:
                         config = Config.get_instance()
                         config.refresh_stock_list()
                     else:
+                        # Prune os.environ keys that vanished from the
+                        # persisted .env before re-priming it: load_dotenv
+                        # never deletes removed keys, so without this the
+                        # reload keeps deleted credentials (e.g. a removed
+                        # SERVERCHAN3_SENDKEY) alive for every consumer that
+                        # reads os.getenv, such as the manual analysis
+                        # pipeline (issue #2735).
+                        _prune_env_file_removed_keys(
+                            set(self._manager.read_config_map())
+                        )
                         Config.reset_instance()
                         self._reload_runtime_singletons()
                         setup_env(override=True)
