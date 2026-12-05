@@ -2893,6 +2893,79 @@ describe('HomePage', () => {
     expect(analysisApi.getStatus).toHaveBeenCalledWith('task-1');
   });
 
+  it('keeps a completed report when the final poll resolves after the attempt limit timer', async () => {
+    let resolveFinalPoll!: (value: TaskStatus) => void;
+    const finalPoll = new Promise<TaskStatus>((resolve) => {
+      resolveFinalPoll = resolve;
+    });
+
+    vi.useFakeTimers();
+    try {
+      vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+      vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+        status: 'accepted',
+        sendNotification: true,
+        message: '大盘复盘任务已提交',
+        region: 'cn',
+        taskId: 'task-final-poll',
+      });
+      vi.mocked(analysisApi.getStatus).mockImplementation(() => {
+        if (vi.mocked(analysisApi.getStatus).mock.calls.length === 120) {
+          return finalPoll;
+        }
+        return Promise.resolve({
+          taskId: 'task-final-poll',
+          status: 'processing',
+          progress: 70,
+          region: 'cn',
+        });
+      });
+
+      render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      for (let poll = 1; poll < 120; poll += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2000);
+        });
+      }
+      expect(analysisApi.getStatus).toHaveBeenCalledTimes(120);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      resolveFinalPoll({
+        taskId: 'task-final-poll',
+        status: 'completed',
+        progress: 100,
+        marketReviewReport: '临界轮询完成报告',
+        region: 'cn',
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText('大盘复盘已完成')).toBeInTheDocument();
+      expect(screen.getByText('临界轮询完成报告')).toBeInTheDocument();
+      expect(screen.queryByText('大盘复盘超时')).not.toBeInTheDocument();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it('displays polled market review stage message and falls back gracefully when message is absent', async () => {
     vi.mocked(historyApi.getList).mockResolvedValue({
       total: 0,

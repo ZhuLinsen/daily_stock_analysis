@@ -949,6 +949,7 @@ const HomePage: React.FC = () => {
       const maxAttempts = 120;
       const intervalMs = 2000;
       let attempts = 0;
+      let inFlightRequests = 0;
 
       const isActivePollSession = () => pollSessionId === marketReviewPollSessionRef.current;
 
@@ -958,6 +959,9 @@ const HomePage: React.FC = () => {
         }
 
         if (attempts >= maxAttempts) {
+          if (inFlightRequests > 0) {
+            return true;
+          }
           stopMarketReviewPolling();
           setMarketReviewReport(null);
           setMarketReviewPayload(null);
@@ -971,9 +975,11 @@ const HomePage: React.FC = () => {
         }
 
         attempts += 1;
+        inFlightRequests += 1;
         const pollSeq = ++marketReviewPollSeqRef.current;
         try {
           const status = await analysisApi.getStatus(taskId);
+          inFlightRequests -= 1;
           if (!isActivePollSession()) {
             return false;
           }
@@ -1087,6 +1093,7 @@ const HomePage: React.FC = () => {
           scrollMarketReviewFeedbackIntoView();
           return false;
         } catch (err: unknown) {
+          inFlightRequests -= 1;
           if (!isActivePollSession()) {
             return false;
           }
