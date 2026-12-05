@@ -27,6 +27,7 @@ function resolveBackendCommand() {
 
 export default defineConfig({
   testDir: './e2e',
+  outputDir: './test-results/smoke',
   // API-mocked fixtures own their server in playwright.fixture.config.ts.
   testIgnore: '**/fixtures/**',
   fullyParallel: false,

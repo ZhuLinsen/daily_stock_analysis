@@ -390,9 +390,13 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
 def test_browser_fixture_and_default_smoke_entrypoints_stay_separate() -> None:
     smoke = _read("apps/dsa-web/playwright.config.ts")
     fixture = _read("apps/dsa-web/playwright.fixture.config.ts")
+    auth_smoke = _read("scripts/web_auth_smoke.sh")
     assert "testIgnore: '**/fixtures/**'" in smoke
+    assert "outputDir: './test-results/smoke'" in smoke
     assert "testDir: './e2e/fixtures'" in fixture
+    assert "outputDir: './test-results/fixtures'" in fixture
     assert "webServer:" in fixture
+    assert "--output=test-results/auth-smoke" in auth_smoke
     steps = _workflow(".github/workflows/ci.yml")["jobs"]["web-gate"]["steps"]
     default = next(step for step in steps if step.get("run") == "npm run test:smoke")
     assert default["env"]["DSA_WEB_SMOKE_PASSWORD"] == ""
