@@ -269,6 +269,26 @@ class PortfolioRepository:
         with self.db.get_session() as session:
             return self.has_trade_uid_in_session(session=session, account_id=account_id, trade_uid=uid)
 
+    def list_buy_symbols(self, account_id: int) -> set:
+        """Return the set of symbols with at least one recorded buy trade.
+
+        Used by the PDF statement preview to count sells without a prior
+        imported buy (phase 1 imports no holdings baseline, so those sells
+        would fail the oversell check at commit).
+        """
+        with self.db.get_session() as session:
+            rows = session.execute(
+                select(PortfolioTrade.symbol)
+                .where(
+                    and_(
+                        PortfolioTrade.account_id == account_id,
+                        PortfolioTrade.side == "buy",
+                    )
+                )
+                .distinct()
+            ).all()
+            return {str(row[0]).strip() for row in rows if row[0]}
+
     def has_cash_source_uid_in_session(
         self, *, session: Any, account_id: int, source_uid: str
     ) -> bool:

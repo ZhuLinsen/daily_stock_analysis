@@ -20,7 +20,16 @@ Phase-1 scope (explicitly NOT supported, reported instead of guessed):
   reported per page, never converted into trades;
 - unknown market tokens map to None (the account default applies at write
   time) and unparseable fee/currency cells are flagged in
-  ``needs_confirmation`` instead of being silently zeroed.
+  ``needs_confirmation`` instead of being silently zeroed;
+- statements without a Deal No column dedup on trade content (date,
+  symbol, side, quantity, price, fees, currency) instead of a row
+  ordinal, so daily/monthly overlap is detected across statements;
+  identical content rows without a deal number are therefore treated as
+  the same trade (conservative);
+- phase 1 imports no holdings baseline: a sell whose symbol has no
+  recorded buy (ledger or same statement) is counted in
+  ``sells_without_prior_buys`` at preview time and fails the oversell
+  check at commit — there is deliberately no commit-side bypass.
 """
 
 from __future__ import annotations
@@ -177,7 +186,7 @@ class UsmartPdfImportService:
                 tokens = _split_line(line)
                 if not tokens:
                     continue
-                category = _match_section_header(line)
+                category = _match_section_header(line, tokens)
                 if category is not None:
                     section = category
                     column_map = None
@@ -193,18 +202,38 @@ class UsmartPdfImportService:
                 if header is not None:
                     column_map = header
                     continue
-                if not _looks_like_trade_row(tokens):
-                    continue
-                trade_row_ordinal += 1
                 if column_map is None:
+                    # No header yet: without column indices the line cannot
+                    # be normalized. Only lines that look like a row attempt
+                    # are accounted; prose/footer noise stays unclassified.
+                    if _looks_like_trade_row(tokens):
+                        skipped.append(
+                            {
+                                "page": page_no,
+                                "line": line_no,
+                                "reason": "missing_table_header",
+                            }
+                        )
+                    continue
+                if not _row_date_cell_matches(tokens, column_map):
+                    # Decide by the mapped trade_date column, not by
+                    # tokens[0]: deal-no-first layouts put the date
+                    # elsewhere, and an unparseable cell (e.g. dd/mm/yyyy)
+                    # must be accounted for, never dropped silently
+                    # (review B2-2536 M2).
                     skipped.append(
                         {
                             "page": page_no,
                             "line": line_no,
-                            "reason": "missing_table_header",
+                            "reason": "row_not_parseable",
                         }
                     )
+                    errors.append(
+                        f"page={page_no} line={line_no}: row_not_parseable "
+                        f"(trade date cell did not match YYYY-MM-DD)"
+                    )
                     continue
+                trade_row_ordinal += 1
                 try:
                     row = self._normalize_trade_row(
                         tokens=tokens,
@@ -254,6 +283,10 @@ class UsmartPdfImportService:
         seen_uids: set = set()
         seen_hashes: set = set()
         seen_content_hashes: set = set()
+        buy_symbols = {
+            str(symbol or "").strip()
+            for symbol in self._repo.list_buy_symbols(account_id)
+        }
 
         for record in parsed["records"]:
             duplicate = False
@@ -279,12 +312,27 @@ class UsmartPdfImportService:
             record["duplicate"] = duplicate
             if duplicate:
                 duplicate_count += 1
+            else:
+                symbol = str(record.get("symbol") or "").strip()
+                if record.get("side") == "buy" and symbol:
+                    buy_symbols.add(symbol)
             if trade_uid:
                 seen_uids.add(trade_uid)
             if dedup_hash:
                 seen_hashes.add(dedup_hash)
 
+        # Phase 1 imports no holdings baseline, so a sell of a position
+        # bought before the feature has no matching buy in the ledger and
+        # would fail the oversell check at commit. Surface it as a preview
+        # warning instead of adding a commit-side bypass (review B2-2536 M4).
+        sells_without_prior_buys = [
+            record
+            for record in parsed["records"]
+            if record.get("side") == "sell"
+            and str(record.get("symbol") or "").strip() not in buy_symbols
+        ]
         parsed["duplicate_count"] = duplicate_count
+        parsed["sells_without_prior_buys"] = len(sells_without_prior_buys)
         return parsed
 
     def commit(
@@ -438,8 +486,10 @@ class UsmartPdfImportService:
                 needs_confirmation.append("currency")
 
         trade_uid = (cell("trade_uid") or "").strip() or None
-        # Reuse the shared dedup hash primitive; the row ordinal keeps
-        # identical split fills distinguishable, as in the CSV importer.
+        # PDF records deliberately do NOT reuse the shared ordinal-laced
+        # dedup hash: a row ordinal is only stable within one statement,
+        # while the same trade sits at different line numbers in the daily
+        # and the monthly statement (_pdf_dedup_hash docstring).
         record: Dict[str, Any] = {
             "trade_date": trade_date,
             "symbol": symbol,
@@ -454,7 +504,7 @@ class UsmartPdfImportService:
             "source_page": page_no,
             "_source_line_number": ordinal,
         }
-        record["dedup_hash"] = PortfolioImportService._build_dedup_hash(record)
+        record["dedup_hash"] = _pdf_dedup_hash(record)
         return _TradeRow(record=record, needs_confirmation=needs_confirmation)
 
     # ------------------------------------------------------------------
@@ -499,13 +549,65 @@ def _match_column_header(tokens: List[str]) -> Optional[Dict[str, int]]:
     return None
 
 
-def _match_section_header(line: str) -> Optional[str]:
-    compact = re.sub(r"\s+", " ", line.strip())
+def _match_section_header(line: str, tokens: Optional[List[str]] = None) -> Optional[str]:
+    """Classify a line as a section header; never on a data-row substring.
+
+    Section keywords are only trusted on short lines (at most three
+    whitespace-run tokens) whose normalized text equals or starts with the
+    keyword. Trade rows legitimately contain section words (a security
+    named ``DIVIDEND ACE``, cash-flow rows quoted inside a trade note); a
+    bare substring match flipped the section mid-table and silently
+    dropped the remaining rows (review B2-2536 M3).
+    """
+    if tokens is None:
+        tokens = _split_line(line)
+    if len(tokens) > 3:
+        return None
+    normalized = _norm_key(line)
     for category, keywords in _SECTION_KEYWORDS:
         for keyword in keywords:
-            if keyword.lower() in compact.lower():
+            keyword_norm = _norm_key(keyword)
+            if normalized == keyword_norm or normalized.startswith(keyword_norm):
                 return category
     return None
+
+
+def _row_date_cell_matches(tokens: List[str], column_map: Dict[str, int]) -> bool:
+    """Whether the mapped trade_date cell parses as an ISO-like date."""
+    idx = column_map.get("trade_date")
+    if idx is None or idx >= len(tokens):
+        return False
+    return bool(_DATE_RE.match(tokens[idx].strip()))
+
+
+def _pdf_dedup_hash(record: Dict[str, Any]) -> str:
+    """Row-position-independent dedup key for PDF statement records.
+
+    The shared CSV hash mixes in the per-statement row ordinal so identical
+    split fills stay distinct. A PDF row ordinal is NOT stable across
+    statements: the same trade sits at different line numbers in the daily
+    and the monthly statement, so an ordinal-laced hash defeated
+    daily/monthly overlap detection for statements without a Deal No
+    column (review B2-2536 M1). Here the deal number leads the payload
+    when present (split fills with distinct deal numbers stay distinct);
+    without one, identical content rows hash equal and the overlapping
+    copy is flagged duplicate instead of being double-counted into the
+    ledger (conservative by design for phase 1).
+    """
+    payload = "|".join(
+        [
+            str(record.get("trade_uid") or ""),
+            str(record.get("trade_date") or ""),
+            str(record.get("symbol") or ""),
+            str(record.get("side") or ""),
+            f"{float(record.get('quantity', 0.0)):.8f}",
+            f"{float(record.get('price', 0.0)):.8f}",
+            f"{float(record.get('fee', 0.0)):.8f}",
+            f"{float(record.get('tax', 0.0)):.8f}",
+            str(record.get("currency") or ""),
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _looks_like_trade_row(tokens: List[str]) -> bool:

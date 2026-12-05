@@ -293,6 +293,7 @@ class UsmartPdfImportPreviewResponse(BaseModel):
     error_count: int
     pending_confirmation_count: int
     duplicate_count: int
+    sells_without_prior_buys: int = 0
     records: List[UsmartPdfPreviewRecordItem] = Field(default_factory=list)
     skipped: List[Dict[str, Any]] = Field(default_factory=list)
     errors: List[str] = Field(default_factory=list)

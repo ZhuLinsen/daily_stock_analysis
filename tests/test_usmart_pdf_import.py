@@ -173,6 +173,94 @@ def uncertain_fields_bytes() -> bytes:
     )
 
 
+NO_UID_TRADE_HEADER = (
+    "Trade Date  Code  Name  Market  Currency  Side  Quantity  Price  Fee  Tax"
+)
+
+
+def no_uid_daily_bytes() -> bytes:
+    """Daily statement WITHOUT a Deal No column (review B2-2536 M1)."""
+    return build_text_pdf(
+        [
+            [
+                "uSMART Securities Limited",
+                "Daily Statement",
+                "Trade Records",
+                NO_UID_TRADE_HEADER,
+                "2026/02/02  00700  TENCENT  HK  HKD  BUY  100  300.00  15.00  0.00",
+                "2026/02/03  01810  XIAOMI  HK  HKD  BUY  1000  12.00  5.00  0.00",
+            ]
+        ]
+    )
+
+
+def no_uid_monthly_bytes() -> bytes:
+    """Monthly overlap of the daily trade at a DIFFERENT row position.
+
+    Without a Deal No column, only a row-position-independent hash can
+    detect this overlap; the ordinal-laced CSV hash misses it (M1 repro).
+    """
+    return build_text_pdf(
+        [
+            [
+                "uSMART Securities Limited",
+                "Monthly Statement",
+                "Trade Records",
+                NO_UID_TRADE_HEADER,
+                "2026/02/10  09988  ALIBABA  HK  HKD  BUY  200  88.00  9.00  0.00",
+                "2026/02/02  00700  TENCENT  HK  HKD  BUY  100  300.00  15.00  0.00",
+            ]
+        ]
+    )
+
+
+def dividend_name_bytes() -> bytes:
+    """Trade rows whose security name contains a section keyword (M3)."""
+    return build_text_pdf(
+        [
+            [
+                "uSMART Securities Limited",
+                "Daily Statement",
+                "Trade Records",
+                TRADE_HEADER,
+                "2026/03/02  02800  DIVIDEND ACE  HK  HKD  BUY  500  8.80  5.00  0.00  D2603020001",
+                "2026/03/03  00700  TENCENT  HK  HKD  BUY  100  300.00  15.00  0.00  D2603030001",
+                "2026/03/04  01810  XIAOMI  HK  HKD  BUY  1000  12.00  5.00  0.00  D2603040001",
+            ]
+        ]
+    )
+
+
+def malformed_date_bytes() -> bytes:
+    """Trade row with a dd/mm/yyyy date cell (M2 silent-drop repro)."""
+    return build_text_pdf(
+        [
+            [
+                "uSMART Securities Limited",
+                "Daily Statement",
+                "Trade Records",
+                TRADE_HEADER,
+                "02/01/2026  00700  TENCENT  HK  HKD  BUY  100  300.50  15.00  0.00  D2601020099",
+            ]
+        ]
+    )
+
+
+def sell_only_bytes() -> bytes:
+    """Statement with a single sell of a never-bought symbol (M4)."""
+    return build_text_pdf(
+        [
+            [
+                "uSMART Securities Limited",
+                "Daily Statement",
+                "Trade Records",
+                TRADE_HEADER,
+                "2026/04/02  00700  TENCENT  HK  HKD  SELL  100  310.00  15.00  0.00  D2604020001",
+            ]
+        ]
+    )
+
+
 def encrypted_pdf_bytes() -> bytes:
     from pypdf import PdfReader, PdfWriter
 
@@ -309,6 +397,83 @@ class TestUsmartPdfParseStatement:
         assert parsed["record_count"] == 0
         assert parsed["records"] == []
 
+    def test_security_name_with_section_keyword_does_not_flip_section(self) -> None:
+        """A security named DIVIDEND ACE must not flip into corporate actions.
+
+        Review B2-2536 M3: substring keyword matching on every data row
+        flipped the section mid-table and silently dropped the remaining
+        rows (3 trades lost 2).
+        """
+        parsed = UsmartPdfImportService().parse_statement(content=dividend_name_bytes())
+        assert parsed["record_count"] == 3
+        assert parsed["skipped_count"] == 0
+        categories = {(s["page"], s["category"]) for s in parsed["classified_sections"]}
+        assert (1, "trades") in categories
+        assert (1, "corporate_action") not in categories
+        assert all(r["symbol"] != "" for r in parsed["records"])
+
+    def test_malformed_date_row_is_counted_as_skipped(self) -> None:
+        """dd/mm/yyyy rows must land in skipped + errors, never vanish (M2)."""
+        parsed = UsmartPdfImportService().parse_statement(content=malformed_date_bytes())
+        assert parsed["record_count"] == 0
+        assert parsed["skipped_count"] == 1
+        assert parsed["skipped"][0]["reason"] == "row_not_parseable"
+        assert parsed["skipped"][0]["page"] == 1
+        assert parsed["skipped"][0]["line"] == 5
+        assert parsed["errors"], "unrecognized rows must surface in errors"
+
+    def test_no_deal_no_hash_is_row_position_independent(self) -> None:
+        """Without a Deal No column the same trade must hash equal across
+        statements even at different row positions (review B2-2536 M1)."""
+        daily = UsmartPdfImportService().parse_statement(content=no_uid_daily_bytes())
+        monthly = UsmartPdfImportService().parse_statement(content=no_uid_monthly_bytes())
+        overlap_daily = next(r for r in daily["records"] if r["quantity"] == 100.0)
+        overlap_monthly = next(r for r in monthly["records"] if r["quantity"] == 100.0)
+        assert overlap_daily["trade_uid"] is None
+        assert overlap_daily["dedup_hash"] == overlap_monthly["dedup_hash"]
+
+    def test_no_deal_no_overlap_marked_duplicate_in_preview(self) -> None:
+        daily = UsmartPdfImportService().parse_statement(content=no_uid_daily_bytes())
+        overlap_hash = next(
+            r["dedup_hash"] for r in daily["records"] if r["quantity"] == 100.0
+        )
+        service = UsmartPdfImportService(
+            repo=SimpleNamespace(
+                has_trade_uid=lambda account_id, trade_uid: False,
+                has_trade_dedup_hash=lambda account_id, dedup_hash: dedup_hash == overlap_hash,
+                list_buy_symbols=lambda account_id: set(),
+            )
+        )
+        preview = service.build_preview(content=no_uid_monthly_bytes(), account_id=1)
+        overlap = next(r for r in preview["records"] if r["quantity"] == 100.0)
+        fresh = next(r for r in preview["records"] if r["quantity"] == 200.0)
+        assert overlap["duplicate"] is True
+        assert fresh["duplicate"] is False
+        assert preview["duplicate_count"] == 1
+
+    def test_preview_counts_sells_without_prior_buys(self) -> None:
+        """Phase 1 has no holdings baseline; sells without any prior buy
+        are counted as a preview warning (review B2-2536 M4)."""
+        service = UsmartPdfImportService(
+            repo=SimpleNamespace(
+                has_trade_uid=lambda account_id, trade_uid: False,
+                has_trade_dedup_hash=lambda account_id, dedup_hash: False,
+                list_buy_symbols=lambda account_id: set(),
+            )
+        )
+        preview = service.build_preview(content=sell_only_bytes(), account_id=1)
+        assert preview["sells_without_prior_buys"] == 1
+
+        covered = UsmartPdfImportService(
+            repo=SimpleNamespace(
+                has_trade_uid=lambda account_id, trade_uid: False,
+                has_trade_dedup_hash=lambda account_id, dedup_hash: False,
+                list_buy_symbols=lambda account_id: {"00700"},
+            )
+        )
+        covered_preview = covered.build_preview(content=sell_only_bytes(), account_id=1)
+        assert covered_preview["sells_without_prior_buys"] == 0
+
 
 class TestUsmartPdfPreviewDedup:
     def test_cross_statement_overlap_marked_duplicate(self) -> None:
@@ -317,6 +482,7 @@ class TestUsmartPdfPreviewDedup:
             repo=SimpleNamespace(
                 has_trade_uid=lambda account_id, trade_uid: trade_uid == "D2601020001",
                 has_trade_dedup_hash=lambda account_id, dedup_hash: False,
+                list_buy_symbols=lambda account_id: set(),
             )
         )
         preview = service.build_preview(
@@ -334,6 +500,7 @@ class TestUsmartPdfPreviewDedup:
             repo=SimpleNamespace(
                 has_trade_uid=lambda account_id, trade_uid: True,
                 has_trade_dedup_hash=lambda account_id, dedup_hash: True,
+                list_buy_symbols=lambda account_id: {"00700", "600519"},
             )
         )
         preview = service.build_preview(content=daily_statement_bytes(), account_id=1)
@@ -383,8 +550,15 @@ class TestUsmartPdfDefaultOff:
     def test_config_defaults_to_false(self) -> None:
         from src.config import Config
 
-        cfg = Config.get_instance()
-        assert cfg.usmart_pdf_import_enabled is False
+        # Isolate from any USMART_PDF_IMPORT_ENABLED / ENV_FILE left behind
+        # by other tests (Config caches its instance; review B2-2536 m1).
+        with patch.dict(os.environ):
+            os.environ.pop("USMART_PDF_IMPORT_ENABLED", None)
+            os.environ.pop("ENV_FILE", None)
+            Config.reset_instance()
+            cfg = Config.get_instance()
+            assert cfg.usmart_pdf_import_enabled is False
+        Config.reset_instance()
 
     def test_registry_declares_default_false(self) -> None:
         from src.core.config_registry import get_field_definition
@@ -582,5 +756,59 @@ class UsmartPdfApiTestCase(unittest.TestCase):
             data={"account_id": str(account_id), "include_uncertain": "true"},
             files={"file": ("u.pdf", uncertain_fields_bytes(), "application/pdf")},
         )
-        self.assertEqual(retry.status_code, 200, retry.text)
+        self.assertEqual(retry.status_code, 200, resp.text)
         self.assertEqual(retry.json()["inserted_count"], 1)
+
+    def test_commit_no_deal_no_cross_statement_dedup(self) -> None:
+        """Statements without a Deal No column must dedup across statements
+        even when the overlapping trade sits at a different row position
+        (review B2-2536 M1 escape: ordinal-laced hashes double-counted it).
+        """
+        self._enable_usmart()
+        account_id = self._create_account()
+
+        first = self.client.post(
+            "/api/v1/portfolio/imports/usmart-pdf/commit",
+            data={"account_id": str(account_id)},
+            files={"file": ("daily.pdf", no_uid_daily_bytes(), "application/pdf")},
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json()["inserted_count"], 2)
+
+        monthly = self.client.post(
+            "/api/v1/portfolio/imports/usmart-pdf/commit",
+            data={"account_id": str(account_id)},
+            files={"file": ("monthly.pdf", no_uid_monthly_bytes(), "application/pdf")},
+        )
+        self.assertEqual(monthly.status_code, 200, monthly.text)
+        self.assertEqual(monthly.json()["inserted_count"], 1)
+        self.assertEqual(monthly.json()["duplicate_count"], 1)
+
+        trades = PortfolioService().list_trade_events(account_id=account_id, page_size=50)
+        self.assertEqual(trades["total"], 3)
+
+    def test_preview_flags_sells_without_prior_buys(self) -> None:
+        """Sell-only statements warn in preview and fail oversell at commit
+        without any bypass (review B2-2536 M4)."""
+        self._enable_usmart()
+        account_id = self._create_account()
+
+        preview = self.client.post(
+            "/api/v1/portfolio/imports/usmart-pdf/preview",
+            data={"account_id": str(account_id)},
+            files={"file": ("sell.pdf", sell_only_bytes(), "application/pdf")},
+        )
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual(preview.json()["sells_without_prior_buys"], 1)
+
+        commit = self.client.post(
+            "/api/v1/portfolio/imports/usmart-pdf/commit",
+            data={"account_id": str(account_id)},
+            files={"file": ("sell.pdf", sell_only_bytes(), "application/pdf")},
+        )
+        self.assertEqual(commit.status_code, 200, commit.text)
+        self.assertEqual(commit.json()["inserted_count"], 0)
+        self.assertEqual(commit.json()["failed_count"], 1)
+
+        trades = PortfolioService().list_trade_events(account_id=account_id, page_size=50)
+        self.assertEqual(trades["total"], 0)

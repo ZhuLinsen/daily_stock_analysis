@@ -43,6 +43,7 @@ from src.config import Config
 from src.services.task_queue import get_task_queue
 from src.services.portfolio_import_service import PortfolioImportService
 from src.services.usmart_pdf_import_service import (
+    MAX_USMART_PDF_BYTES,
     UsmartPdfImportError,
     UsmartPdfImportService,
 )
@@ -679,6 +680,36 @@ def _serialize_usmart_sections(sections: list) -> list:
     ]
 
 
+def _read_usmart_pdf_upload(file: UploadFile) -> bytes:
+    """Read the uploaded statement enforcing the size cap while streaming.
+
+    The declared multipart part size is checked before any read so an
+    oversized upload fails fast; when the length is unknown the stream is
+    drained in chunks under the same cap instead of loading an
+    unbounded body into memory first (review B2-2536 m3).
+    """
+    declared = getattr(file, "size", None)
+    if declared is not None and int(declared) > MAX_USMART_PDF_BYTES:
+        raise UsmartPdfImportError(
+            "file_too_large",
+            f"PDF statement exceeds the {MAX_USMART_PDF_BYTES // (1024 * 1024)}MB limit",
+        )
+    chunks: list = []
+    total = 0
+    while True:
+        chunk = file.file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_USMART_PDF_BYTES:
+            raise UsmartPdfImportError(
+                "file_too_large",
+                f"PDF statement exceeds the {MAX_USMART_PDF_BYTES // (1024 * 1024)}MB limit",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @router.post(
     "/imports/usmart-pdf/preview",
     response_model=UsmartPdfImportPreviewResponse,
@@ -704,7 +735,7 @@ def preview_usmart_pdf_import(
     _ensure_usmart_pdf_import_enabled()
     service = UsmartPdfImportService()
     try:
-        content = file.file.read()
+        content = _read_usmart_pdf_upload(file)
         preview = service.build_preview(content=content, account_id=account_id)
         return UsmartPdfImportPreviewResponse(
             broker=preview["broker"],
@@ -715,6 +746,7 @@ def preview_usmart_pdf_import(
             error_count=preview["error_count"],
             pending_confirmation_count=preview["pending_confirmation_count"],
             duplicate_count=preview["duplicate_count"],
+            sells_without_prior_buys=preview.get("sells_without_prior_buys", 0),
             records=[_serialize_usmart_preview_record(item) for item in preview.get("records", [])],
             skipped=list(preview.get("skipped", [])),
             errors=list(preview.get("errors", [])),
@@ -754,7 +786,7 @@ def commit_usmart_pdf_import(
     _ensure_usmart_pdf_import_enabled()
     service = UsmartPdfImportService()
     try:
-        content = file.file.read()
+        content = _read_usmart_pdf_upload(file)
         result = service.commit(
             content=content,
             account_id=account_id,
