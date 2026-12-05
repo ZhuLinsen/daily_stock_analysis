@@ -456,9 +456,11 @@ class BaseFetcher(ABC):
         """
         return None
 
-    def get_concept_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
+    def get_concept_rankings(self, n: int = 5, *, specific_themes: bool = False) -> Optional[Tuple[List[Dict], List[Dict]]]:
         """
         获取概念/题材涨跌榜。
+
+        specific_themes 为 True 时，在截取榜单前排除宽泛分类和方向不符的条目。
 
         Returns:
             Tuple: (领涨概念列表, 领跌概念列表)
@@ -698,7 +700,7 @@ class DataFetcherManager:
     _CONCEPT_RANKINGS_CACHE_TTL_SECONDS = 300.0
     _CONCEPT_RANKINGS_EMPTY_CACHE_TTL_SECONDS = 30.0
     _concept_rankings_cache_lock = RLock()
-    _concept_rankings_cache: Dict[int, Tuple[float, List[Dict], List[Dict]]] = {}
+    _concept_rankings_cache: Dict[Tuple[int, bool], Tuple[float, List[Dict], List[Dict]]] = {}
     # Analysis pipelines can create fresh managers while an earlier request is
     # still running. Quarantine only explicitly keyed provider operations, and
     # only after timeout; healthy concurrent calls keep their existing behavior.
@@ -5174,7 +5176,7 @@ class DataFetcherManager:
         with cls._concept_rankings_cache_lock:
             cls._concept_rankings_cache.clear()
 
-    def get_concept_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
+    def get_concept_rankings(self, n: int = 5, *, specific_themes: bool = False) -> Tuple[List[Dict], List[Dict]]:
         """获取概念/题材涨跌榜（自动切换数据源）。"""
         try:
             normalized_n = int(n)
@@ -5185,9 +5187,11 @@ class DataFetcherManager:
 
         last_error = ""
         now = time.monotonic()
+        cache_key = (normalized_n, specific_themes)
+        ranking_options = {"specific_themes": True} if specific_themes else {}
 
         with self.__class__._concept_rankings_cache_lock:
-            cached = self.__class__._concept_rankings_cache.get(normalized_n)
+            cached = self.__class__._concept_rankings_cache.get(cache_key)
             if cached and cached[0] > now:
                 logger.debug("[concept rankings] shared cache hit n=%s", normalized_n)
                 return self._copy_ranking_rows(cached[1]), self._copy_ranking_rows(cached[2])
@@ -5196,7 +5200,7 @@ class DataFetcherManager:
             bottom: List[Dict] = []
             for fetcher in self._get_fetchers_snapshot():
                 try:
-                    data = fetcher.get_concept_rankings(normalized_n)
+                    data = fetcher.get_concept_rankings(normalized_n, **ranking_options)
                     if data and (data[0] or data[1]):
                         top = data[0] or []
                         bottom = data[1] or []
@@ -5218,12 +5222,22 @@ class DataFetcherManager:
             )
             cached_top = self._copy_ranking_rows(top)
             cached_bottom = self._copy_ranking_rows(bottom)
-            self.__class__._concept_rankings_cache[normalized_n] = (
+            self.__class__._concept_rankings_cache[cache_key] = (
                 time.monotonic() + ttl,
                 cached_top,
                 cached_bottom,
             )
             return self._copy_ranking_rows(cached_top), self._copy_ranking_rows(cached_bottom)
+
+    def get_board_movers_sample_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
+        """Load the board-movers sample separately from official concept rankings."""
+        for fetcher in self._get_fetchers_snapshot():
+            fetch = getattr(fetcher, "get_board_movers_sample_rankings", None)
+            if fetch is not None:
+                data = fetch(n)
+                if data:
+                    return data
+        return [], []
 
     def get_hot_stocks(self, n: int = 10) -> List[Dict[str, Any]]:
         """获取市场人气股榜（自动切换数据源）。"""
