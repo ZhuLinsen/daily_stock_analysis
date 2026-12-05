@@ -154,7 +154,7 @@ describe('MarketReviewReportView', () => {
     );
 
     expect(screen.queryByText('行业板块')).not.toBeInTheDocument();
-    expect(screen.getAllByText('细分题材')).toHaveLength(2);
+    expect(screen.getAllByText('题材')).toHaveLength(2);
     expect(screen.getByText('东方财富板块异动样本，按涨跌幅排序。')).toBeInTheDocument();
     expect(screen.getByText('机器人概念')).toBeInTheDocument();
     expect(screen.getByText('+4.20%')).toBeInTheDocument();
@@ -194,7 +194,7 @@ describe('MarketReviewReportView', () => {
       expect(screen.queryByText('半导体')).not.toBeInTheDocument();
     } else {
       expect(screen.getByText('半导体')).toBeInTheDocument();
-      expect(screen.queryByText('细分题材')).not.toBeInTheDocument();
+      expect(screen.queryByText('题材')).not.toBeInTheDocument();
     }
   });
 

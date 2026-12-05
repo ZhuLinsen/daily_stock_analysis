@@ -300,7 +300,9 @@ class TestPayloadStructuredFields:
         assert "### 三、板块主线" in result.report
         assert "行业板块领涨 Top 5" not in result.report
         assert result.structured_payload["sectors"]["top"] == overview.top_sectors
-        assert "概念板块领涨 Top 5" in result.report
+        assert "领涨题材 Top 5" in result.report
+        assert "| 排名 | 题材 | 涨跌幅 |" in result.report
+        assert "概念板块" not in result.report
         assert "AI算力" in result.report
         assert "AI算力" in result.structured_payload["markdown_report"]
 
@@ -994,9 +996,36 @@ class TestBackwardCompatibility:
 
         rendered = _render_market_review_payload_markdown(combined, wrapper_title="🎯 大盘复盘")
 
-        # 正文概念表保留一份；兜底块不得把同一份数据再追加成第二张表
+        # 正文概念/题材表保留一份；兜底块不得把同一份数据再追加成第二张表
         assert rendered.count("AI算力") == 1
+        assert rendered.count("领涨题材 Top 5") == 0
         assert rendered.count("领涨概念 Top 5") == 0
+
+    def test_existing_theme_table_is_not_duplicated(self):
+        theme_table = (
+            "#### 领涨题材 Top 5\n"
+            "| 排名 | 题材 | 涨跌幅 |\n|------|------|--------|\n| 1 | AI算力 | +5.40% |"
+        )
+        market_payload = {
+            "title": "复盘报告",
+            "region": "cn",
+            "sectors": {"top": [{"name": "半导体", "change_pct": 3.25}]},
+            "concepts": {"top": [{"name": "AI算力", "change_pct": 5.4}]},
+            "markdown_report": "## 复盘报告\n\n### 板块主线\n\n" + theme_table,
+        }
+        combined = {
+            "region": "cn",
+            "language": "zh",
+            "markets": {"cn": market_payload},
+            "markdown_report": market_payload["markdown_report"],
+        }
+
+        rendered = _render_market_review_payload_markdown(combined, wrapper_title="🎯 大盘复盘")
+
+        assert rendered.count("AI算力") == 1
+        assert rendered.count("领涨题材 Top 5") == 1
+        assert "半导体" not in rendered
+        assert "领涨板块 Top 5" not in rendered
 
     def test_existing_concept_table_is_not_followed_by_industry_fallback(self):
         concept_table = (
@@ -1021,6 +1050,7 @@ class TestBackwardCompatibility:
 
         # 概念表不重复
         assert rendered.count("AI算力") == 1
+        assert rendered.count("领涨题材 Top 5") == 0
         assert rendered.count("领涨概念 Top 5") == 0
         assert "半导体" not in rendered
         assert "领涨板块 Top 5" not in rendered

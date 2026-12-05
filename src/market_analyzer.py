@@ -2094,17 +2094,17 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             )
 
         if language == "en" and concepts:
-            append_ranking("#### Leading Concept Themes", "Concept", overview.top_concepts)
-            append_ranking("#### Lagging Concept Themes", "Concept", overview.bottom_concepts)
+            append_ranking("#### Leading Themes", "Theme", overview.top_concepts)
+            append_ranking("#### Lagging Themes", "Theme", overview.bottom_concepts)
         elif concepts:
-            append_ranking("#### 概念板块领涨 Top 5", "概念板块", overview.top_concepts)
-            append_ranking("#### 概念板块领跌 Top 5", "概念板块", overview.bottom_concepts)
+            append_ranking("#### 领涨题材 Top 5", "题材", overview.top_concepts)
+            append_ranking("#### 领跌题材 Top 5", "题材", overview.bottom_concepts)
         elif language == "en":
             lines.append("Theme rankings unavailable. Industry rankings are shown for reference.")
             append_ranking("#### Leading Industry Sectors", "Sector", overview.top_sectors)
             append_ranking("#### Lagging Industry Sectors", "Sector", overview.bottom_sectors)
         else:
-            lines.append("暂无细分题材涨跌数据，以下为行业参考。")
+            lines.append("暂无题材涨跌数据，以下为行业参考。")
             append_ranking("#### 行业板块领涨 Top 5", "行业板块", overview.top_sectors)
             append_ranking("#### 行业板块领跌 Top 5", "行业板块", overview.bottom_sectors)
         return "\n".join(lines)

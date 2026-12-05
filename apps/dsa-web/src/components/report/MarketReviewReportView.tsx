@@ -224,12 +224,14 @@ const stripInvalidSavedRankingTables = (markdown: string, concepts: MarketReview
     return markdown;
   }
 
-  const conceptHeading = '(?:概念板块领[涨跌]|领[涨跌]概念|(?:Leading|Lagging) Concept)';
+  const conceptHeading = '(?:概念板块领[涨跌]|领[涨跌](?:概念|题材)|(?:Leading|Lagging) (?:Concept|Theme))';
   const hasThemes = hasRankingRows(filtered);
   const headings = hasThemes
     ? `${conceptHeading}|领[涨跌]板块|行业板块领[涨跌]|(?:Leading|Lagging) (?:Industry )?Sectors`
     : conceptHeading;
-  const labels = hasThemes ? '概念板块|概念|Concept|行业板块|板块|Sector' : '概念板块|概念|Concept';
+  const labels = hasThemes
+    ? '概念板块|概念|题材|Concept|Theme|行业板块|板块|Sector'
+    : '概念板块|概念|题材|Concept|Theme';
   const headingSuffix = String.raw`[^\r\n]*\r?\n(?:[ \t]*\r?\n)*`;
   const tableHeader = String.raw`\|[ \t]*(?:排名|Rank)[ \t]*\|[ \t]*`;
   const rankingTable = new RegExp(
@@ -427,7 +429,7 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     change: '涨跌幅',
     highLow: '高/低',
     industryBoards: '行业板块',
-    conceptBoards: '细分题材',
+    conceptBoards: '题材',
     sampledThemes: '东方财富板块异动样本，按涨跌幅排序。',
     leading: '领涨',
     lagging: '领跌',
@@ -467,7 +469,7 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     change: 'Change',
     highLow: 'High/Low',
     industryBoards: 'Industry Sectors',
-    conceptBoards: 'Concept Themes',
+    conceptBoards: 'Themes',
     sampledThemes: 'Eastmoney board-movers sample, ranked by price change.',
     leading: 'Leading',
     lagging: 'Lagging',

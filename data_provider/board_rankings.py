@@ -93,9 +93,9 @@ def strip_invalid_saved_ranking_tables(markdown: str, concepts: Any) -> str:
     ):
         return markdown
 
-    concept_heading = r"(?:概念板块领[涨跌]|领[涨跌]概念|(?:Leading|Lagging) Concept)"
+    concept_heading = r"(?:概念板块领[涨跌]|领[涨跌](?:概念|题材)|(?:Leading|Lagging) (?:Concept|Theme))"
     headings = concept_heading
-    labels = "概念板块|概念|Concept"
+    labels = "概念板块|概念|题材|Concept|Theme"
     if any(filtered):
         headings += r"|领[涨跌]板块|行业板块领[涨跌]|(?:Leading|Lagging) (?:Industry )?Sectors"
         labels += "|行业板块|板块|Sector"

@@ -769,16 +769,22 @@ _INDUSTRY_SECTOR_MARKERS = (
 # OR-COR-9bf864ce：两条生成路径（正文 _build_sector_block 与兜底 _render_sector_payload_block）
 # 的概念标题与表头。
 _CONCEPT_SECTOR_MARKERS = (
+    "#### 领涨题材",
+    "#### 领跌题材",
     "#### 概念板块领涨",
     "#### 概念板块领跌",
     "#### 领涨概念",
     "#### 领跌概念",
+    "#### Leading Themes",
+    "#### Lagging Themes",
     "#### Leading Concept Themes",
     "#### Lagging Concept Themes",
     "#### Leading Concepts",
     "#### Lagging Concepts",
+    "| 排名 | 题材 |",
     "| 排名 | 概念板块 |",
     "| 排名 | 概念 |",
+    "| Rank | Theme |",
     "| Rank | Concept |",
 )
 
@@ -839,7 +845,7 @@ def _render_sector_payload_block(
         if lines:
             lines.append("")
         if language == "en":
-            label = "Concept" if name_label == "概念" else "Sector"
+            label = "Theme" if name_label == "题材" else "Sector"
             lines.extend([f"#### {heading_en}", f"| Rank | {label} | Change |", "|------|--------|--------|"])
         else:
             lines.extend([f"#### {heading_zh}", f"| 排名 | {name_label} | 涨跌幅 |", "|------|------|--------|"])
@@ -853,8 +859,8 @@ def _render_sector_payload_block(
         append_ranking_table(top, "领涨板块 Top 5", "Leading Sectors", "板块")
         append_ranking_table(bottom, "领跌板块 Top 5", "Lagging Sectors", "板块")
     if include_concept:
-        append_ranking_table(concept_top, "领涨概念 Top 5", "Leading Concepts", "概念")
-        append_ranking_table(concept_bottom, "领跌概念 Top 5", "Lagging Concepts", "概念")
+        append_ranking_table(concept_top, "领涨题材 Top 5", "Leading Themes", "题材")
+        append_ranking_table(concept_bottom, "领跌题材 Top 5", "Lagging Themes", "题材")
     return "\n".join(lines).strip()
 
 

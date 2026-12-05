@@ -4905,7 +4905,8 @@ Index text.
 
         assert "行业领涨: 半导体(+2.35%)" in prompt
         assert "概念领涨: 机器人概念(+4.20%)" in prompt
-        assert "#### 概念板块领涨 Top 5" in table_block
+        assert "#### 领涨题材 Top 5" in table_block
+        assert "| 排名 | 题材 | 涨跌幅 |" in table_block
         assert "| 1 | 机器人概念 | +4.20% |" in table_block
         assert payload["sectors"]["top"][0]["name"] == "半导体"
         assert payload["concepts"]["top"][0]["name"] == "机器人概念"
