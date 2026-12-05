@@ -1,5 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { UiLanguageProvider } from '../../../contexts/UiLanguageContext';
+import { UI_LANGUAGE_STORAGE_KEY } from '../../../utils/uiLanguage';
 import { TaskPanel } from '../TaskPanel';
 import type { TaskInfo } from '../../../types/analysis';
 
@@ -15,6 +17,10 @@ const baseTask: TaskInfo = {
 };
 
 describe('TaskPanel', () => {
+  afterEach(() => {
+    window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    document.documentElement.lang = '';
+  });
   it('renders requested analysis phase badges for active tasks', () => {
     render(
       <TaskPanel
@@ -202,5 +208,70 @@ describe('TaskPanel', () => {
     );
 
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it('localizes Chinese backend market review stage messages in English UI without mixing languages (OR-COM-6c19fb80)', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+
+    render(
+      <UiLanguageProvider>
+        <TaskPanel
+          tasks={[
+            {
+              ...baseTask,
+              taskId: 'market-review-1',
+              stockCode: 'market_review',
+              stockName: '大盘复盘',
+              reportType: 'market_review',
+              progress: 70,
+              message: '正在生成复盘文字，请等待模型返回',
+            },
+            {
+              ...baseTask,
+              taskId: 'market-review-2',
+              stockCode: 'market_review',
+              stockName: '大盘复盘',
+              reportType: 'market_review',
+              progress: 22,
+              message: '[A股] 正在获取主要指数行情',
+            },
+          ]}
+        />
+      </UiLanguageProvider>,
+    );
+
+    expect(screen.getAllByText('Market review')).toHaveLength(2);
+    expect(
+      screen.getByText('Generating market review via LLM (waiting for model response)...'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('[A-shares] Fetching major market indices...'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/正在生成复盘文字|正在获取主要指数行情|大盘复盘/)).not.toBeInTheDocument();
+  });
+
+  it('localizes English backend market review stage messages in Chinese UI (OR-COM-6c19fb80)', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    render(
+      <UiLanguageProvider>
+        <TaskPanel
+          tasks={[
+            {
+              ...baseTask,
+              taskId: 'market-review-zh',
+              stockCode: 'market_review',
+              stockName: '大盘复盘',
+              reportType: 'market_review',
+              progress: 35,
+              message: '[US] Fetching major market indices...',
+            },
+          ]}
+        />
+      </UiLanguageProvider>,
+    );
+
+    expect(screen.getByText('[美股] 正在获取主要指数行情...')).toBeInTheDocument();
+    expect(screen.queryByText(/Fetching major market indices/)).not.toBeInTheDocument();
   });
 });

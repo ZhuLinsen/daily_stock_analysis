@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from inspect import getattr_static
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List, Tuple, Callable
 
 import pandas as pd
 
@@ -706,7 +706,50 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             }
         return mapping[mood_key]
 
-    def get_market_overview(self) -> MarketOverview:
+    def _emit_progress(
+        self,
+        progress_callback: Optional[Callable[[int, str], None]],
+        progress: int,
+        message: str,
+    ) -> None:
+        """Emit stage progress fail-open so callback errors never break market review."""
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(int(progress), str(message))
+        except Exception as exc:
+            logger.debug(
+                "[Market] %s action=progress_callback status=failed error=%s",
+                self._log_context(),
+                exc,
+            )
+
+    def _stage_progress_message(self, stage: str) -> str:
+        """Return a localized stage progress message matching the review language."""
+        if self._get_review_language() == "en":
+            messages = {
+                "indices": "Fetching major market indices...",
+                "market_stats": "Fetching market breadth and turnover stats...",
+                "sector_rankings": "Fetching sector and theme rankings...",
+                "news": "Searching market news and catalysts...",
+                "llm_generate": "Generating market review via LLM (waiting for model response)...",
+                "finalize": "Finalizing structured market review report...",
+            }
+        else:
+            messages = {
+                "indices": "正在获取主要指数行情...",
+                "market_stats": "正在获取市场涨跌与成交额统计...",
+                "sector_rankings": "正在获取行业板块与概念题材榜...",
+                "news": "正在检索市场资讯与热点新闻...",
+                "llm_generate": "正在调用大模型生成复盘报告（等待模型响应）...",
+                "finalize": "正在整理结构化复盘报告...",
+            }
+        return messages.get(stage, "")
+
+    def get_market_overview(
+        self,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> MarketOverview:
         """
         获取市场概览数据
         
@@ -718,14 +761,17 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         overview = MarketOverview(date=today)
         
         # 1. 获取主要指数行情（按 region 切换 A 股/美股）
+        self._emit_progress(progress_callback, 20, self._stage_progress_message("indices"))
         overview.indices = self._get_main_indices()
 
         # 2. 获取涨跌统计（A 股有，美股无等效数据）
         if self.profile.has_market_stats:
+            self._emit_progress(progress_callback, 30, self._stage_progress_message("market_stats"))
             self._get_market_statistics(overview)
 
         # 3. 获取板块涨跌榜（A 股有，美股暂无）
         if self.profile.has_sector_rankings:
+            self._emit_progress(progress_callback, 45, self._stage_progress_message("sector_rankings"))
             self._get_sector_rankings(overview)
             self._get_concept_rankings(overview)
         
@@ -939,7 +985,12 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         
         return all_news
     
-    def generate_market_review(self, overview: MarketOverview, news: List) -> str:
+    def generate_market_review(
+        self,
+        overview: MarketOverview,
+        news: List,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> str:
         """
         使用大模型生成大盘复盘报告
         
@@ -1002,6 +1053,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         # 构建 Prompt
         prompt = self._build_review_prompt(overview, news)
 
+        self._emit_progress(progress_callback, 70, self._stage_progress_message("llm_generate"))
         logger.info("[Market] %s action=generate_review status=start", self._log_context())
         # Use public analyzer APIs so diagnostics reflect the actual execution backend.
         llm_started_at = time.perf_counter()
@@ -2747,19 +2799,34 @@ Market conditions can change quickly. The data above is for reference only and d
 *复盘时间: {datetime.now().strftime('%H:%M')}*
 """
     
-    def _run_daily_review_parts(self) -> MarketLightReviewResult:
+    def _run_daily_review_parts(
+        self,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> MarketLightReviewResult:
         """Run market review once and keep report/snapshot on the same overview."""
         logger.info("========== Starting Market Review Analysis ==========")
 
         # 1. 获取市场概览
-        overview = self.get_market_overview()
+        if progress_callback is not None:
+            overview = self.get_market_overview(progress_callback=progress_callback)
+        else:
+            overview = self.get_market_overview()
 
         # 2. 搜索市场新闻
+        self._emit_progress(progress_callback, 58, self._stage_progress_message("news"))
         news = self.search_market_news()
         news = self._merge_persisted_market_intelligence(news)
 
         # 3. 生成复盘报告
-        report = self.generate_market_review(overview, news)
+        if progress_callback is not None:
+            report = self.generate_market_review(
+                overview,
+                news,
+                progress_callback=progress_callback,
+            )
+        else:
+            report = self.generate_market_review(overview, news)
+        self._emit_progress(progress_callback, 85, self._stage_progress_message("finalize"))
         # Issue #1584: 提取并剥离 LLM 结构化附录；失败时保持原报告不变（fail-open）。
         report, llm_structured = self._extract_structured_market_review_appendix(report)
         # OR-COR-6c30b83b：模型只返回有效附录时正文为空，外层编排（正文为空即不保存/
@@ -2836,17 +2903,27 @@ Market conditions can change quickly. The data above is for reference only and d
                 merged_search_index += 1
         return merged_news
 
-    def run_daily_review(self) -> str:
+    def run_daily_review(
+        self,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> str:
         """
         执行每日大盘复盘流程
 
         Returns:
             复盘报告文本
         """
+        if progress_callback is not None:
+            return self.run_daily_review_with_snapshot(progress_callback=progress_callback).report
         return self.run_daily_review_with_snapshot().report
 
-    def run_daily_review_with_snapshot(self) -> MarketLightReviewResult:
+    def run_daily_review_with_snapshot(
+        self,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> MarketLightReviewResult:
         """Run daily review and return the report plus its structured Market Light snapshot."""
+        if progress_callback is not None:
+            return self._run_daily_review_parts(progress_callback=progress_callback)
         return self._run_daily_review_parts()
 
 
