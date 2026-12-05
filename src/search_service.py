@@ -1658,6 +1658,12 @@ class DeepSeekSearchProvider(BaseSearchProvider):
     """
 
     API_ENDPOINT = "https://api.deepseek.com/v1/tools/search"
+    # 官方契约：query 最长 128 字符，超长请求返回 HTTP 400，且会被基类记为密钥错误
+    MAX_QUERY_CHARS = 128
+    # 必须小于 screening 热点搜索链的硬预算（12s，DSA_SCREENING_HOTSPOT_SEARCH_TIMEOUT_SECONDS），
+    # 否则单次慢请求会耗尽整条链的期限，SearXNG 兜底永远没有机会执行；对齐
+    # SearXNG/SerpAPI/Brave 的 10s 惯例
+    REQUEST_TIMEOUT_SECONDS = 10
 
     def __init__(self, api_keys: List[str]):
         super().__init__(api_keys, "DeepSeek")
@@ -1665,6 +1671,16 @@ class DeepSeekSearchProvider(BaseSearchProvider):
     def _do_search(self, query: str, api_key: str, max_results: int, days: int = 7) -> SearchResponse:
         """执行 DeepSeek 搜索（接口不支持时间过滤，时效由 date 字段与上层过滤保证）"""
         try:
+            # 官方 API 限制 query ≤ 128 字符：超长直接截断，避免 HTTP 400 被
+            # 基类计入密钥错误并影响多密钥轮换
+            sent_query = query
+            if len(query) > self.MAX_QUERY_CHARS:
+                sent_query = query[: self.MAX_QUERY_CHARS]
+                logger.info(
+                    "[DeepSeek] query exceeds %s char API limit, truncated (original=%d chars)",
+                    self.MAX_QUERY_CHARS,
+                    len(query),
+                )
             response = _post_with_retry(
                 self.API_ENDPOINT,
                 headers={
@@ -1672,11 +1688,11 @@ class DeepSeekSearchProvider(BaseSearchProvider):
                     "Content-Type": "application/json",
                 },
                 json={
-                    "query": query,
+                    "query": sent_query,
                     # API 上限 50；额外多取 1 条以缓解 count 与去重/过滤后的差值
                     "count": min(max(max_results, 1) + 1, 50),
                 },
-                timeout=15,
+                timeout=self.REQUEST_TIMEOUT_SECONDS,
             )
 
             if response.status_code != 200:
@@ -4733,14 +4749,16 @@ class SearchService:
         
         logger.info("Searching stock events: %s(%s), event_count=%d", stock_name, stock_code, len(event_types))
         
-        # 依次尝试各个搜索引擎
+        # 依次尝试各个搜索引擎（成功但为空的结果不落地、不缓存，
+        # 与 search_stock_news/search_topic_news 的回退口径一致：
+        # 否则排在 SearXNG 前的引擎返回 200 空列表时会吞掉兜底实例的证据）
         for provider in self._providers:
             if not provider.is_available:
                 continue
-            
+
             response = provider.search(query, max_results=5)
-            
-            if response.success:
+
+            if response.success and response.results:
                 self._put_cache(cache_key, response)
                 return response
         

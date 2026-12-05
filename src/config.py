@@ -252,6 +252,42 @@ def parse_env_bool(value: Optional[str], default: bool = False) -> bool:
     return normalized not in _FALSEY_ENV_VALUES
 
 
+_TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
+
+
+def parse_env_bool_strict(
+    value: Optional[str],
+    default: bool = False,
+    *,
+    field_name: str = "",
+) -> bool:
+    """Parse a boolean env value that fails closed on unrecognized spellings.
+
+    Unlike ``parse_env_bool`` (lenient: any unknown non-empty value counts as
+    true), this variant treats unrecognized values as false and logs a warning.
+    Use it for paid opt-in switches where a typo such as ``flase`` must never
+    silently enable billing while dashboards keep showing the feature as off.
+    """
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if not normalized:
+        return default
+    if normalized in _TRUTHY_ENV_VALUES:
+        return True
+    if normalized in _FALSEY_ENV_VALUES:
+        return False
+    logger.warning(
+        "%s=%r is not a recognized boolean value (expected one of %s or %s); "
+        "failing closed to false",
+        field_name or "Environment variable",
+        value,
+        sorted(_TRUTHY_ENV_VALUES),
+        sorted(_FALSEY_ENV_VALUES),
+    )
+    return False
+
+
 def parse_env_int(
     value: Optional[str],
     default: int,
@@ -2168,9 +2204,12 @@ class Config:
         )
 
         # DeepSeek Search（默认关闭；密钥复用 deepseek_api_keys，避免存量 LLM 用户被静默切到付费搜索）
-        deepseek_search_enabled = parse_env_bool(
+        # 付费开关走 fail-closed 解析：拼写错误（如 flase/disabled）必须保持关闭，
+        # 与 Actions 诊断和 Web 设置界面的判定口径一致。
+        deepseek_search_enabled = parse_env_bool_strict(
             os.getenv('DEEPSEEK_SEARCH_ENABLED'),
             default=False,
+            field_name='DEEPSEEK_SEARCH_ENABLED',
         )
 
         # 企微消息类型与最大字节数逻辑

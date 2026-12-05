@@ -47,6 +47,7 @@ if "newspaper" not in sys.modules:
 from src.config import Config, get_config
 from src.search_service import (
     AnspireSearchProvider,
+    SearchResult,
     SearchService,
     SearchResponse,
     _get_with_retry,
@@ -430,9 +431,17 @@ class TestAnspireSearchService(unittest.TestCase):
         calls = []
 
         def result_for(provider, success):
+            # Event search only accepts a provider once it yields results;
+            # a successful-but-empty response must fall through to the next engine.
+            results = (
+                [SearchResult(title="公告", snippet="内容", url="https://example.com/a", source="example.com")]
+                if success
+                else []
+            )
+
             def search(*args, **kwargs):
                 calls.append(provider.name)
-                return SearchResponse(query="test", results=[], provider=provider.name, success=success)
+                return SearchResponse(query="test", results=results, provider=provider.name, success=success)
             return search
 
         # Exercise the service fallback loop with the actual configured provider order.
