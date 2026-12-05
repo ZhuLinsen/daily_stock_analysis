@@ -446,6 +446,9 @@ jobs:
       - name: Verify authenticated API smoke
         if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'
         working-directory: .
+        env:
+          # Prove auth smoke ignores caller-exported VITE_API_URL and stays same-origin.
+          VITE_API_URL: http://127.0.0.1:1
         run: bash scripts/web_auth_smoke.sh
       - name: 📸 Verify deterministic UI fixtures
         if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'

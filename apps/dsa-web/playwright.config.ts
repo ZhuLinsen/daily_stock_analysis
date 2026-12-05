@@ -52,6 +52,10 @@ export default defineConfig({
         {
           command: 'npm run dev -- --host 127.0.0.1 --port 4173',
           cwd: currentDir,
+          env: {
+            VITE_API_URL: '',
+            DSA_WEB_SMOKE_SAME_ORIGIN_API: 'true',
+          },
           url: 'http://127.0.0.1:4173',
           reuseExistingServer: !process.env.CI,
           timeout: 120_000,

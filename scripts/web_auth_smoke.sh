@@ -19,7 +19,8 @@ fi
 
 export TZ=Asia/Shanghai
 export DSA_WEB_SMOKE_REPORT_DATE=2026-01-02
-DSA_WEB_SMOKE_PASSWORD=$("$python_bin" -c 'import secrets; print(secrets.token_urlsafe(24))')
+DSA_WEB_SMOKE_PASSWORD=$("$python_bin" -c 'import secrets, sys; sys.stdout.write(secrets.token_urlsafe(24))')
+DSA_WEB_SMOKE_PASSWORD="${DSA_WEB_SMOKE_PASSWORD%$'\r'}"
 export DSA_WEB_SMOKE_PASSWORD
 
 env_file="$workspace/.env"
@@ -31,63 +32,161 @@ SCHEDULE_RUN_IMMEDIATELY=false
 STOCK_LIST=600519
 EOF
 
-# Build an explicit allowlist environment for both the seed step and uvicorn
-# backend so caller-exported scheduler, LLM, and notification channel settings
-# cannot leak into the smoke server.
-clean_env=(
-  "TZ=Asia/Shanghai"
-  "DATABASE_PATH=$workspace/smoke.db"
-  "ENV_FILE=$env_file"
-  "LOG_DIR=$workspace/logs"
-  "ADMIN_AUTH_ENABLED=true"
-  "STOCK_INDEX_REMOTE_UPDATE_ENABLED=false"
-  "SCHEDULE_ENABLED=false"
-  "SCHEDULE_RUN_IMMEDIATELY=false"
-  "DSA_RUNTIME_SCHEDULER_SUPPRESS_START=true"
-  "DSA_RUNTIME_SCHEDULER_FORCE_ENABLED=false"
-  "DSA_RUNTIME_SCHEDULER_RUN_IMMEDIATELY=false"
-  "DSA_AKSHARE_WARMUP_SUPPRESS=true"
-  "DSA_AKSHARE_NAME_CACHE_PATH=$workspace/cache/akshare_name_map.json"
-)
-
-for var in \
-  PATH HOME USER LOGNAME TMPDIR TEMP TMP LANG LC_ALL LC_CTYPE \
-  LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH \
-  VIRTUAL_ENV CONDA_PREFIX PYTHONHOME PYTHONPATH PYTHONUTF8 PYTHONIOENCODING \
-  SYSTEMROOT WINDIR COMSPEC PATHEXT USERPROFILE APPDATA LOCALAPPDATA; do
-  if [[ -n "${!var:-}" ]]; then
-    clean_env+=("$var=${!var}")
-  fi
-done
-
-isolated_runner="$workspace/run_isolated.sh"
-"$python_bin" - "$isolated_runner" "${clean_env[@]}" <<'PY'
+# Generate a cross-platform Python launcher that builds an explicit allowlist
+# environment (preserving native Windows/POSIX PATH and runtime variables) and
+# outputs a shell-ready command compatible with both POSIX /bin/sh and Windows
+# cmd.exe (used by Playwright webServer with shell: true).
+isolated_runner="$workspace/run_isolated.py"
+DSA_WEB_SMOKE_BACKEND_CMD="$(
+  "$python_bin" - "$workspace" "$isolated_runner" <<'PY'
+import json
 import os
 import shlex
 import sys
 from pathlib import Path
 
-runner_path = Path(sys.argv[1])
-env_items = sys.argv[2:]
-env_args = " ".join(shlex.quote(item) for item in env_items)
-runner_path.write_text(
-    f"#!/bin/sh\nexec env -i {env_args} \"$@\"\n",
-    encoding="utf-8",
-    newline="\n",
-)
-os.chmod(runner_path, 0o700)
-PY
+workspace_dir = os.path.abspath(sys.argv[1])
+runner_path = os.path.abspath(sys.argv[2])
 
-DSA_WEB_SMOKE_BACKEND_CMD="$(
-  "$python_bin" -c 'import shlex, sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' \
-    "$isolated_runner" "$python_bin" -m uvicorn server:app --host 127.0.0.1 --port 8000
+allowlist_keys = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+)
+
+clean_env = {}
+for key in allowlist_keys:
+    value = os.environ.get(key)
+    if value:
+        clean_env[key] = value
+
+clean_env.update(
+    {
+        "TZ": "Asia/Shanghai",
+        "DATABASE_PATH": os.path.join(workspace_dir, "smoke.db"),
+        "ENV_FILE": os.path.join(workspace_dir, ".env"),
+        "LOG_DIR": os.path.join(workspace_dir, "logs"),
+        "ADMIN_AUTH_ENABLED": "true",
+        "STOCK_INDEX_REMOTE_UPDATE_ENABLED": "false",
+        "SCHEDULE_ENABLED": "false",
+        "SCHEDULE_RUN_IMMEDIATELY": "false",
+        "DSA_RUNTIME_SCHEDULER_SUPPRESS_START": "true",
+        "DSA_RUNTIME_SCHEDULER_FORCE_ENABLED": "false",
+        "DSA_RUNTIME_SCHEDULER_RUN_IMMEDIATELY": "false",
+        "DSA_AKSHARE_WARMUP_SUPPRESS": "true",
+        "DSA_AKSHARE_NAME_CACHE_PATH": os.path.join(
+            workspace_dir, "cache", "akshare_name_map.json"
+        ),
+    }
+)
+
+runner_source = f"""import os
+import subprocess
+import sys
+
+CLEAN_ENV = {json.dumps(clean_env, ensure_ascii=False)}
+
+
+def main() -> int:
+    env = dict(CLEAN_ENV)
+    args = sys.argv[1:]
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if token == "--":
+            idx += 1
+            break
+        if "=" in token and not token.startswith("-"):
+            key, value = token.split("=", 1)
+            if key.isidentifier():
+                env[key] = value
+                idx += 1
+                continue
+        break
+    cmd = args[idx:]
+    if not cmd:
+        raise SystemExit("run_isolated.py requires Python arguments to execute")
+    full_cmd = [sys.executable, *cmd]
+    if os.name == "posix":
+        os.execve(sys.executable, full_cmd, env)
+    completed = subprocess.run(full_cmd, env=env)
+    return completed.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+Path(runner_path).write_text(runner_source, encoding="utf-8", newline="\n")
+try:
+    os.chmod(runner_path, 0o700)
+except OSError:
+    pass
+
+
+def format_shell_command(args: list[str]) -> str:
+    if os.name == "nt":
+        def quote_cmd(arg: str, force: bool = False) -> str:
+            if force or not arg or any(ch in arg for ch in ' \t&|<>()^;,"'):
+                escaped = arg.replace('"', '\\"')
+                if escaped.endswith("\\"):
+                    escaped += "\\"
+                return f'"{escaped}"'
+            return arg
+
+        return " ".join(
+            quote_cmd(arg, force=(idx < 2)) for idx, arg in enumerate(args)
+        )
+    return " ".join(shlex.quote(arg) for arg in args)
+
+
+python_exe = os.path.abspath(sys.executable)
+backend_cmd = format_shell_command(
+    [
+        python_exe,
+        runner_path,
+        "-m",
+        "uvicorn",
+        "server:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+    ]
+)
+sys.stdout.write(backend_cmd)
+PY
 )"
+DSA_WEB_SMOKE_BACKEND_CMD="${DSA_WEB_SMOKE_BACKEND_CMD%$'\r'}"
 export DSA_WEB_SMOKE_BACKEND_CMD
 
-"$isolated_runner" \
+"$python_bin" "$isolated_runner" \
   "DSA_WEB_SMOKE_PASSWORD=$DSA_WEB_SMOKE_PASSWORD" \
   "DSA_WEB_SMOKE_REPORT_DATE=$DSA_WEB_SMOKE_REPORT_DATE" \
-  "$python_bin" - <<'PY'
+  -- - <<'PY'
 import json
 import os
 from datetime import datetime
@@ -108,6 +207,12 @@ with DatabaseManager.get_instance().get_session() as session:
     ))
     session.commit()
 PY
+
+# Pin the Vite dev server to same-origin API requests so caller-exported
+# VITE_API_URL or apps/dsa-web/.env.local cannot redirect browser traffic away
+# from the isolated smoke backend.
+unset VITE_API_URL
+export DSA_WEB_SMOKE_SAME_ORIGIN_API=true
 
 # Submission itself may involve an external model. The fixture suite covers
 # that interaction, while this lane exercises authenticated local reads.

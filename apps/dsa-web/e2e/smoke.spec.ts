@@ -42,13 +42,14 @@ async function login(page: Page) {
   await passwordInput.fill(smokePassword!);
   await expect(submitButton).toBeVisible();
 
-  await Promise.all([
+  const [loginResponse] = await Promise.all([
     page.waitForResponse(
       (response) => response.url().includes('/api/v1/auth/login') && response.status() === 200,
       { timeout: 15_000 }
     ),
     submitButton.click(),
   ]);
+  expect(new URL(loginResponse.url()).origin).toBe(new URL(page.url()).origin);
 
   await page.waitForURL('/', { timeout: 15_000 });
   await page.waitForLoadState('domcontentloaded');
@@ -58,8 +59,14 @@ test.describe('web smoke', () => {
   test.use({ locale: 'zh-CN' });
 
   test('login page renders password form', async ({ page }, testInfo) => {
+    const authStatusResponsePromise = page.waitForResponse(
+      (response) => response.url().includes('/api/v1/auth/status') && response.status() === 200,
+      { timeout: 15_000 }
+    );
     await page.goto('/login');
     await page.waitForLoadState('domcontentloaded');
+    const authStatusResponse = await authStatusResponsePromise;
+    expect(new URL(authStatusResponse.url()).origin).toBe(new URL(page.url()).origin);
 
     // Check for branding
     await expect(page.getByRole('heading', { name: 'DAILY STOCK' })).toBeVisible({ timeout: 15_000 });

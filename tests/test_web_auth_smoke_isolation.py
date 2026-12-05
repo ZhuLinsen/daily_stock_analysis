@@ -44,6 +44,41 @@ def _find_posix_bash() -> str | None:
     return None
 
 
+def _prepare_spaced_python(tmp_path: Path) -> tuple[str, Path | None]:
+    """Return a Python executable inside a path containing spaces when possible.
+
+    On Windows this uses an unprivileged directory junction so the real native
+    Python runtime is exercised through a spaced executable path (matching
+    `C:\\Program Files\\...`). Returns ``(python_path, junction_to_cleanup)``.
+    """
+    current_py = Path(sys.executable)
+    if os.name == "nt":
+        # Preserve venv layout if running inside a Scripts/ virtualenv directory.
+        is_venv = (current_py.parent.name.lower() == "scripts" and (current_py.parents[1] / "pyvenv.cfg").is_file())
+        link_target = current_py.parents[1] if is_venv else current_py.parent
+        junction_dir = tmp_path / "Program Files (Smoke) & Py"
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction_dir), str(link_target)],
+            capture_output=True,
+            text=True,
+        )
+        if created.returncode == 0:
+            candidate = (
+                junction_dir / current_py.parent.name / current_py.name
+                if is_venv
+                else junction_dir / current_py.name
+            )
+            probe = subprocess.run(
+                [str(candidate), "-c", "import fastapi, uvicorn"],
+                capture_output=True,
+                text=True,
+            )
+            if probe.returncode == 0:
+                return str(candidate), junction_dir
+            subprocess.run(["cmd", "/c", "rmdir", str(junction_dir)], capture_output=True)
+    return sys.executable, None
+
+
 def test_app_lifespan_respects_smoke_isolation_flags(monkeypatch, tmp_path) -> None:
     """API startup with smoke flags must not reconcile scheduler or warm AkShare."""
     from fastapi.testclient import TestClient
@@ -116,19 +151,34 @@ def test_app_lifespan_respects_smoke_isolation_flags(monkeypatch, tmp_path) -> N
         Config.reset_instance()
 
 
+def test_playwright_config_pins_vite_webserver_to_same_origin_api() -> None:
+    """Playwright auth smoke Vite webServer must override VITE_API_URL and disable local .env files."""
+    playwright_cfg = (REPO_ROOT / "apps" / "dsa-web" / "playwright.config.ts").read_text(
+        encoding="utf-8"
+    )
+    assert "VITE_API_URL: ''" in playwright_cfg
+    assert "DSA_WEB_SMOKE_SAME_ORIGIN_API: 'true'" in playwright_cfg
+
+
 def test_web_auth_smoke_script_scrubs_env_and_isolates_akshare_end_to_end(tmp_path) -> None:
-    """Running scripts/web_auth_smoke.sh under poisoned env vars must isolate backend & cache."""
+    """Running scripts/web_auth_smoke.sh under poisoned env & spaced paths must isolate backend, Vite env, and shell startup."""
     bash_bin = _find_posix_bash()
     if bash_bin is None:
         pytest.skip("POSIX bash is unavailable on this host")
 
+    node_bin = shutil.which("node")
+
     cache_existed_before = REPO_AKSHARE_CACHE.exists()
     cache_mtime_before = REPO_AKSHARE_CACHE.stat().st_mtime_ns if cache_existed_before else None
 
+    spaced_tmp = tmp_path / "dsa smoke (space & tmp)"
+    spaced_tmp.mkdir()
+    smoke_python, junction_to_cleanup = _prepare_spaced_python(tmp_path)
+
     fake_bin = tmp_path / "fake_bin"
     fake_bin.mkdir()
-    probe_report = tmp_path / "probe_report.json"
-    probe_script = tmp_path / "backend_probe.py"
+    probe_report = spaced_tmp / "probe report.json"
+    probe_script = spaced_tmp / "backend probe.py"
     probe_script.write_text(
         """
 import json
@@ -153,6 +203,7 @@ POISON_KEYS = [
     "TELEGRAM_BOT_TOKEN",
     "DSA_CLI_SCHEDULER_OWNS_SCHEDULE",
     "DSA_RUNTIME_SCHEDULER_ARGS",
+    "VITE_API_URL",
 ]
 leaked = {k: os.environ[k] for k in POISON_KEYS if k in os.environ}
 
@@ -247,17 +298,80 @@ from pathlib import Path
 capture_path = Path({str(npm_args_file)!r})
 probe_script = {str(probe_script)!r}
 probe_report = {str(probe_report)!r}
+node_bin = {node_bin!r}
+
 backend_cmd = os.environ["DSA_WEB_SMOKE_BACKEND_CMD"]
-backend_argv = shlex.split(backend_cmd)
-isolated_runner = backend_argv[0]
-python_bin = backend_argv[1]
+uvicorn_suffix = " -m uvicorn server:app --host 127.0.0.1 --port 8000"
+if not backend_cmd.endswith(uvicorn_suffix):
+    raise AssertionError(f"unexpected backend command suffix: {{backend_cmd!r}}")
+
+
+def run_via_playwright_shell(cmd_str: str) -> subprocess.CompletedProcess:
+    # Mirror Playwright's webServerPlugin: child_process.spawn(command, {{ shell: true }})
+    # which invokes cmd.exe /d /s /c on Windows and /bin/sh -c on POSIX.
+    if node_bin:
+        node_script = (
+            "const cp = require('child_process');"
+            "const r = cp.spawnSync(process.env.DSA_TEST_SHELL_CMD, {{ shell: true, encoding: 'utf8' }});"
+            "process.stdout.write(r.stdout || '');"
+            "process.stderr.write(r.stderr || '');"
+            "if (r.error) {{ console.error(r.error); process.exit(127); }}"
+            "process.exit(r.status === null ? 1 : r.status);"
+        )
+        run_env = os.environ.copy()
+        run_env["DSA_TEST_SHELL_CMD"] = cmd_str
+        return subprocess.run(
+            [node_bin, "-e", node_script],
+            env=run_env,
+            capture_output=True,
+            text=True,
+        )
+    return subprocess.run(cmd_str, shell=True, capture_output=True, text=True)
+
+
+def quote_for_host_shell(arg: str) -> str:
+    if os.name == "nt":
+        escaped = arg.replace('"', '\\\\"')
+        if escaped.endswith("\\\\"):
+            escaped += "\\\\"
+        return f'"{{escaped}}"'
+    return shlex.quote(arg)
+
+
+# 1. Execute the unmodified generated command with --help via real shell: true.
+help_res = run_via_playwright_shell(backend_cmd + " --help")
+if help_res.returncode != 0:
+    raise AssertionError(
+        f"backend command failed under shell:true (rc={{help_res.returncode}})\\n"
+        f"CMD: {{backend_cmd}}\\nSTDOUT: {{help_res.stdout}}\\nSTDERR: {{help_res.stderr}}"
+    )
+
+# 2. Execute the backend isolation probe through the exact same launcher prefix & shell: true.
+runner_prefix = backend_cmd[: -len(uvicorn_suffix)]
+probe_cmd = " ".join(
+    [
+        runner_prefix,
+        quote_for_host_shell(probe_script),
+        quote_for_host_shell(os.environ["DSA_WEB_SMOKE_PASSWORD"]),
+        quote_for_host_shell(probe_report),
+    ]
+)
+probe_res = run_via_playwright_shell(probe_cmd)
+if probe_res.returncode != 0:
+    raise AssertionError(
+        f"backend probe failed under shell:true (rc={{probe_res.returncode}})\\n"
+        f"CMD: {{probe_cmd}}\\nSTDOUT: {{probe_res.stdout}}\\nSTDERR: {{probe_res.stderr}}"
+    )
 
 capture_path.write_text(
     json.dumps(
         {{
             "npm_args": sys.argv[2:],
-            "backend_argv": backend_argv,
-            "workspace_dir": str(Path(isolated_runner).parent),
+            "backend_cmd": backend_cmd,
+            "used_node_shell": bool(node_bin),
+            "help_stdout_has_uvicorn": ("uvicorn" in help_res.stdout.lower()),
+            "vite_api_url_present": ("VITE_API_URL" in os.environ),
+            "same_origin_api_flag": os.environ.get("DSA_WEB_SMOKE_SAME_ORIGIN_API"),
             "report_date": os.environ.get("DSA_WEB_SMOKE_REPORT_DATE"),
             "has_password": bool(os.environ.get("DSA_WEB_SMOKE_PASSWORD")),
         }},
@@ -265,13 +379,6 @@ capture_path.write_text(
     ),
     encoding="utf-8",
 )
-
-cmd = (
-    [isolated_runner, python_bin, probe_script, os.environ["DSA_WEB_SMOKE_PASSWORD"], probe_report]
-    if os.name == "posix"
-    else [{bash_bin!r}, isolated_runner, python_bin, probe_script, os.environ["DSA_WEB_SMOKE_PASSWORD"], probe_report]
-)
-subprocess.run(cmd, check=True)
 PY
 """,
         encoding="utf-8",
@@ -279,12 +386,17 @@ PY
     )
     os.chmod(npm_shim, 0o755)
 
-    # Poison caller environment with real-looking scheduler, LLM, and webhook variables.
+    # Poison caller environment with real-looking scheduler, LLM, webhook, and frontend API variables,
+    # and force temp workspace creation under a path with spaces & cmd.exe metacharacters.
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
-    env["DSA_WEB_SMOKE_PYTHON"] = sys.executable
+    env["DSA_WEB_SMOKE_PYTHON"] = smoke_python
+    env["TMPDIR"] = str(spaced_tmp)
+    env["TEMP"] = str(spaced_tmp)
+    env["TMP"] = str(spaced_tmp)
     env.update(
         {
+            "VITE_API_URL": "https://poison-caller-api.invalid",
             "SCHEDULE_ENABLED": "true",
             "SCHEDULE_RUN_IMMEDIATELY": "true",
             "DSA_RUNTIME_SCHEDULER_FORCE_ENABLED": "true",
@@ -302,14 +414,19 @@ PY
         }
     )
 
-    completed = subprocess.run(
-        [bash_bin, "scripts/web_auth_smoke.sh"],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    try:
+        completed = subprocess.run(
+            [bash_bin, "scripts/web_auth_smoke.sh"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    finally:
+        if junction_to_cleanup is not None and junction_to_cleanup.exists():
+            subprocess.run(["cmd", "/c", "rmdir", str(junction_to_cleanup)], capture_output=True)
+
     assert completed.returncode == 0, (
         f"web_auth_smoke.sh failed (rc={completed.returncode})\n"
         f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
@@ -318,24 +435,23 @@ PY
     npm_capture = json.loads(npm_args_file.read_text(encoding="utf-8"))
     probe = json.loads(probe_report.read_text(encoding="utf-8"))
 
-    # 1. Playwright invocation keeps dedicated auth-smoke output dir and skips live submission.
+    # 1. Playwright invocation keeps dedicated auth-smoke output dir, skips live submission,
+    #    clears caller VITE_API_URL, pins same-origin API, and uses the cross-platform Python launcher.
     assert "--output=test-results/auth-smoke" in npm_capture["npm_args"]
     assert "smoke.spec.ts" in npm_capture["npm_args"]
     assert "report-markdown.spec.ts" in npm_capture["npm_args"]
     assert "--grep-invert" in npm_capture["npm_args"]
     assert "starts a request" in npm_capture["npm_args"]
     assert npm_capture["has_password"] is True
-    assert npm_capture["backend_argv"][2:] == [
-        "-m",
-        "uvicorn",
-        "server:app",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "8000",
-    ]
+    assert npm_capture["vite_api_url_present"] is False
+    assert npm_capture["same_origin_api_flag"] == "true"
+    assert "run_isolated.py" in npm_capture["backend_cmd"]
+    assert "run_isolated.sh" not in npm_capture["backend_cmd"]
+    assert npm_capture["help_stdout_has_uvicorn"] is True
+    if node_bin:
+        assert npm_capture["used_node_shell"] is True
 
-    # 2. All caller-exported LLM/notification/scheduler secrets are scrubbed.
+    # 2. All caller-exported LLM/notification/scheduler/frontend secrets are scrubbed.
     assert probe["leaked"] == {}
     assert probe["env"]["SCHEDULE_ENABLED"] == "false"
     assert probe["env"]["SCHEDULE_RUN_IMMEDIATELY"] == "false"
@@ -345,9 +461,10 @@ PY
     assert probe["env"]["STOCK_INDEX_REMOTE_UPDATE_ENABLED"] == "false"
     assert probe["env"]["DSA_AKSHARE_WARMUP_SUPPRESS"] == "true"
 
-    workspace_dir = Path(npm_capture["workspace_dir"]).resolve()
+    workspace_dir = Path(probe["env"]["DATABASE_PATH"]).resolve().parent
     resolved_cache = Path(probe["env"]["resolved_akshare_cache_path"]).resolve()
     assert resolved_cache.is_relative_to(workspace_dir)
+    assert workspace_dir.is_relative_to(spaced_tmp.resolve())
     assert resolved_cache != REPO_AKSHARE_CACHE.resolve()
 
     # 3. Real auth, history, and Markdown APIs work with zero background network/scheduler calls.
