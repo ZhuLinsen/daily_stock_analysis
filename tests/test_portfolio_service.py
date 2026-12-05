@@ -1164,6 +1164,192 @@ class PortfolioServiceTestCase(unittest.TestCase):
 
         self.assertIn("Duplicate trade_uid", str(ctx.exception))
 
+    def test_backdated_sell_cannot_overdraw_a_later_sale_after_split(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        trade = dict(account_id=aid, symbol="600519", price=10)
+        self.service.record_trade(**trade, trade_date=date(2026, 1, 2), side="buy", quantity=10)
+        self.service.record_corporate_action(
+            account_id=aid, symbol="600519", effective_date=date(2026, 1, 8),
+            action_type="split_adjustment", split_ratio=2,
+        )
+        later_date = date(2026, 1, 10)
+        self.service.record_trade(**trade, trade_date=later_date, side="sell", quantity=12)
+
+        with self.assertRaises(PortfolioOversellError) as ctx:
+            self.service.record_trade(**trade, trade_date=date(2026, 1, 5), side="sell", quantity=5)
+
+        self.assertEqual(ctx.exception.trade_date, later_date)
+        self.assertEqual(ctx.exception.available_quantity, 10)
+        self.assertEqual([row.quantity for row in self.service.repo.list_trades(aid, later_date)], [10, 12])
+        self.service.record_trade(**trade, trade_date=date(2026, 1, 5), side="sell", quantity=4)
+        for method in ("fifo", "avg"):
+            with self.subTest(cost_method=method):
+                snapshot = self.service.get_portfolio_snapshot(
+                    account_id=aid, as_of=later_date, cost_method=method, read_only=True,
+                )
+                self.assertEqual(snapshot["accounts"][0]["positions"], [])
+
+    def test_legacy_unnormalizable_symbol_does_not_block_valid_sell_or_csv_commit(self) -> None:
+        from src.services.portfolio_import_service import PortfolioImportService
+
+        account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="USD")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", market="us", currency="USD",
+            trade_date=date(2026, 1, 2), side="buy", quantity=10, price=150,
+        )
+        # Legacy dirty rows stored in both matching and separate market/currency scopes.
+        self.service.record_trade(
+            account_id=aid, symbol="INVALID.AX", market="us", currency="USD",
+            trade_date=date(2026, 1, 10), side="buy", quantity=5, price=10,
+        )
+        self.service.record_trade(
+            account_id=aid, symbol="INVALID.AX", market="au", currency="AUD",
+            trade_date=date(2026, 1, 10), side="buy", quantity=5, price=10,
+        )
+
+        # Manual backdated valid sell must succeed.
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", market="us", currency="USD",
+            trade_date=date(2026, 1, 5), side="sell", quantity=5, price=160,
+        )
+
+        # Submitting a new sell on an unnormalizable symbol must still be rejected.
+        with self.assertRaises(ValueError):
+            self.service.record_trade(
+                account_id=aid, symbol="INVALID.AX", market="us", currency="USD",
+                trade_date=date(2026, 1, 11), side="sell", quantity=2, price=11,
+            )
+        with self.service.portfolio_write_session() as session:
+            with self.assertRaises(ValueError):
+                self.service.record_trade_in_session(
+                    session=session,
+                    account_id=aid, symbol="INVALID.AX", market="us", currency="USD",
+                    trade_date=date(2026, 1, 11), side="sell", quantity=2, price=11,
+                    defer_future_validation=True,
+                )
+
+        # CSV commit with a valid sell, an oversell, and an unnormalizable sell
+        # must commit only the valid row and reject both invalid rows.
+        import_service = PortfolioImportService(portfolio_service=self.service, repo=self.service.repo)
+        commit = import_service.commit_trade_records(
+            account_id=aid,
+            broker="huatai",
+            records=[
+                {
+                    "trade_date": date(2026, 1, 6),
+                    "symbol": "AAPL",
+                    "side": "sell",
+                    "quantity": 2.0,
+                    "price": 165.0,
+                    "market": "us",
+                    "currency": "USD",
+                    "trade_uid": "csv-valid-sell",
+                },
+                {
+                    "trade_date": date(2026, 1, 4),
+                    "symbol": "AAPL",
+                    "side": "sell",
+                    "quantity": 9.0,
+                    "price": 155.0,
+                    "market": "us",
+                    "currency": "USD",
+                    "trade_uid": "csv-oversell",
+                },
+                {
+                    "trade_date": date(2026, 1, 11),
+                    "symbol": "INVALID.AX",
+                    "side": "sell",
+                    "quantity": 2.0,
+                    "price": 11.0,
+                    "market": "us",
+                    "currency": "USD",
+                    "trade_uid": "csv-invalid-symbol-sell",
+                },
+            ],
+        )
+        self.assertEqual(commit["inserted_count"], 1)
+        self.assertEqual(commit["failed_count"], 2)
+        self.assertIn("2026-01-05", commit["errors"][0])
+        self.assertIn("INVALID.AX", commit["errors"][1])
+        invalid_sells = [
+            row
+            for row in self.service.repo.list_trades(aid, as_of=date(2026, 1, 31))
+            if row.symbol == "INVALID.AX" and row.side == "sell"
+        ]
+        self.assertEqual(invalid_sells, [])
+
+        for method in ("fifo", "avg"):
+            with self.subTest(cost_method=method):
+                snapshot = self.service.get_portfolio_snapshot(
+                    account_id=aid, as_of=date(2026, 1, 10), cost_method=method, read_only=True,
+                )
+                positions = {
+                    (pos["symbol"], pos["market"], pos["currency"]): pos["quantity"]
+                    for pos in snapshot["accounts"][0]["positions"]
+                }
+                self.assertAlmostEqual(positions[("AAPL", "us", "USD")], 3.0)
+
+    def test_backdated_sell_rejects_fifo_eps_pruning_oversell_after_split_for_manual_and_csv(self) -> None:
+        from src.services.portfolio_import_service import PortfolioImportService
+
+        account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="USD")
+        aid = account["id"]
+        trade = dict(account_id=aid, symbol="AAPL", market="us", currency="USD", price=100)
+        self.service.record_trade(**trade, trade_date=date(2026, 1, 2), side="buy", quantity=2.0)
+        self.service.record_trade(**trade, trade_date=date(2026, 1, 3), side="buy", quantity=10.0)
+        self.service.record_corporate_action(
+            account_id=aid, symbol="AAPL", market="us", currency="USD",
+            effective_date=date(2026, 1, 8), action_type="split_adjustment", split_ratio=10.0,
+        )
+        later_date = date(2026, 1, 10)
+        self.service.record_trade(**trade, trade_date=later_date, side="sell", quantity=100.00000008)
+
+        with self.assertRaises(PortfolioOversellError) as ctx:
+            self.service.record_trade(**trade, trade_date=date(2026, 1, 5), side="sell", quantity=1.99999999)
+
+        self.assertEqual(ctx.exception.trade_date, later_date)
+        self.assertAlmostEqual(ctx.exception.available_quantity, 100.0)
+
+        import_service = PortfolioImportService(portfolio_service=self.service, repo=self.service.repo)
+        commit = import_service.commit_trade_records(
+            account_id=aid,
+            broker="huatai",
+            records=[
+                {
+                    "trade_date": date(2026, 1, 5),
+                    "symbol": "AAPL",
+                    "side": "sell",
+                    "quantity": 1.99999999,
+                    "price": 100.0,
+                    "market": "us",
+                    "currency": "USD",
+                    "trade_uid": "csv-fifo-eps-backfill",
+                },
+                {
+                    "trade_date": date(2026, 1, 6),
+                    "symbol": "MSFT",
+                    "side": "buy",
+                    "quantity": 5.0,
+                    "price": 300.0,
+                    "market": "us",
+                    "currency": "USD",
+                    "trade_uid": "csv-msft-buy",
+                },
+            ],
+        )
+        self.assertEqual(commit["inserted_count"], 1)
+        self.assertEqual(commit["failed_count"], 1)
+        self.assertIn("2026-01-10", commit["errors"][0])
+
+        for method in ("fifo", "avg"):
+            with self.subTest(cost_method=method):
+                snapshot = self.service.get_portfolio_snapshot(
+                    account_id=aid, as_of=later_date, cost_method=method, read_only=True,
+                )
+                self.assertEqual(len(snapshot["accounts"]), 1)
+
     def test_backdated_trade_write_invalidates_future_cache(self) -> None:
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
         aid = account["id"]

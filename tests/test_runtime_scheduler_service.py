@@ -20,10 +20,12 @@ from unittest.mock import MagicMock, patch
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from src.notification_capabilities import get_channel_profile
 from src.services.runtime_scheduler import (
     CLI_SCHEDULER_OWNER_ENV,
     DEFAULT_RUNTIME_SCHEDULER_TIMEOUT_SECONDS,
     RUNTIME_SCHEDULER_ARGS_ENV,
+    RUNTIME_SCHEDULER_CHILD_ENV,
     RUNTIME_SCHEDULER_FORCE_ENABLED_ENV,
     RUNTIME_SCHEDULER_RUN_IMMEDIATELY_ENV,
     RUNTIME_SCHEDULER_SUPPRESS_START_ENV,
@@ -141,7 +143,11 @@ def _block_with_isolated_descendant_spawn_runner(result_queue, stock_codes, sche
 class RuntimeSchedulerServiceTestCase(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX session-isolation regression")
     def test_worker_fails_before_analysis_when_posix_session_isolation_fails(self) -> None:
-        with patch(
+        # patch.dict restores the parent environment after the worker entry
+        # sets (and never unsets) the child marker itself: an unwrapped call
+        # leaks ``DSA_RUNTIME_SCHEDULER_CHILD`` into sibling tests of the same
+        # pytest process (CI backend-tests regression at the spawn-mark test).
+        with patch.dict(os.environ), patch(
             "src.services.runtime_scheduler.os.setsid",
             side_effect=OSError("not permitted"),
         ), patch(
@@ -161,13 +167,56 @@ class RuntimeSchedulerServiceTestCase(unittest.TestCase):
         worker._run_analysis_locked.return_value = True
         worker._last_error = None
         worker._last_skip_reason = "scheduled_occurrence_already_claimed"
-        with patch("src.services.runtime_scheduler.os.setsid"), patch(
+        with patch(
+            "src.services.runtime_scheduler.os.setsid",
+            create=not hasattr(os, "setsid"),
+        ), patch(
             "src.services.runtime_scheduler.RuntimeSchedulerService", return_value=worker,
         ) as service_type:
             _run_scheduled_analysis_process(queue, None, {"_scheduled_for": due.isoformat(), "no_notify": True})
         service_type.assert_called_once_with(schedule_args_overrides={"no_notify": True})
         worker._run_analysis_locked.assert_called_once_with(None, scheduled_for=due)
         self.assertEqual(queue.put.call_args.args[0]["skipped"], "scheduled_occurrence_already_claimed")
+
+    def test_spawn_child_marks_runtime_scheduler_child_env(self) -> None:
+        """OR-COR-84d93ecb: the spawn child entry self-marks the process.
+
+        The Web/API scheduler runs each analysis in a fresh ``spawn`` child
+        that cannot reuse the parent's WeCom long-connection singleton.
+        Downstream lazy-connect paths (the push sender) need a reliable
+        in-child marker to refuse starting a SECOND connection for the same
+        bot id — which would authenticate successfully and kick the parent's
+        conversation connection off the air.
+        """
+        queue = MagicMock()
+        worker = MagicMock()
+        worker._run_analysis_locked.return_value = True
+        worker._last_error = None
+        worker._last_skip_reason = None
+        # Same-process leak defense: the marker is set inside the worker and
+        # never unset, so any sibling test invoking the worker entry without
+        # an env guard leaves ``DSA_RUNTIME_SCHEDULER_CHILD`` behind for the
+        # rest of the pytest process (CI backend-tests regression). Pop the
+        # leftover before snapshotting so this test measures its own
+        # mark/restore behavior deterministically.
+        os.environ.pop(RUNTIME_SCHEDULER_CHILD_ENV, None)
+        # os.setsid only exists on posix (the child entry calls it there);
+        # create=True keeps this regression runnable on Windows too.
+        with patch.dict(os.environ, {}, clear=False), patch(
+            "src.services.runtime_scheduler.os.setsid",
+            create=not hasattr(os, "setsid"),
+        ), patch(
+            "src.services.runtime_scheduler.RuntimeSchedulerService",
+            return_value=worker,
+        ):
+            _run_scheduled_analysis_process(queue, None, {})
+            self.assertEqual(
+                os.environ.get(RUNTIME_SCHEDULER_CHILD_ENV), "1",
+                "spawn child process did not mark itself as a scheduler child",
+            )
+        # patch.dict restores the parent environment: the Web/API main
+        # process itself must never carry the child marker.
+        self.assertIsNone(os.environ.get(RUNTIME_SCHEDULER_CHILD_ENV))
 
     def test_analysis_timeout_reads_current_environment_with_safe_bounds(self) -> None:
         service = RuntimeSchedulerService()
@@ -484,7 +533,10 @@ class RuntimeSchedulerServiceTestCase(unittest.TestCase):
         worker._run_analysis_locked.return_value = True
         worker._last_error = None
         worker._last_skip_reason = None
-        with patch("src.services.runtime_scheduler.os.setsid"), patch(
+        with patch.dict(os.environ), patch(
+            "src.services.runtime_scheduler.os.setsid",
+            create=not hasattr(os, "setsid"),
+        ), patch(
             "src.services.runtime_scheduler.RuntimeSchedulerService", return_value=worker,
         ):
             _run_scheduled_analysis_process(queue, None, {})
@@ -1213,6 +1265,317 @@ class RuntimeSchedulerServiceTestCase(unittest.TestCase):
             ("reconcile", True, False),
             ("stop",),
         ])
+
+
+class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
+    """OR-COR-a35bdd10: the parent relays deferred wecom reports.
+
+    The spawn child cannot hold the parent's long-connection singleton, so
+    it defers pushes into the module collector and hands them to the parent
+    under ``pending_wecom_reports`` in the worker result dict. The parent —
+    which owns the connection — must deliver each pair after consuming the
+    result, without failing the analysis when delivery is impossible.
+    """
+
+    def _service_with_watchdog_result(self, queue_result, *, config):
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        context = MagicMock()
+        process = context.Process.return_value
+        process.is_alive.return_value = True
+        context.Queue.return_value.get.return_value = queue_result
+        return service, context
+
+    def test_parent_relays_pending_wecom_reports_to_running_client(self) -> None:
+        client = MagicMock()
+        client.is_running = True
+        client.send_to_chat.return_value = True
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.send_to_chat.assert_called_once_with("chat-push-1", "report body")
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_lazily_starts_stopped_client(self) -> None:
+        """uvicorn 直启形态（OR-COR-a35bdd10 深化）：父进程客户端未运行时
+        relay 必须带锁代启连接并投递。
+
+        ``uvicorn server:app``（server.py 文档化的启动方式）不经过
+        main.start_bot_stream_clients，父进程长连接从未被启动——父进程
+        此时是唯一能安全建连的进程（子进程已被守卫禁止建连），relay 的
+        正确职责从"不代启"变为"父进程负责确保连接"。
+        """
+        client = MagicMock()
+        client.is_running = False
+        client.start_background.return_value = True
+        client.wait_for_auth_ready.return_value = True
+        client.send_to_chat.return_value = True
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.start_background.assert_called_once()
+        client.wait_for_auth_ready.assert_called_once()
+        client.send_to_chat.assert_called_once_with("chat-push-1", "report body")
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_gives_up_when_lazy_start_fails(self) -> None:
+        """代启失败（SDK 缺失/认证放弃）：log warning 放弃，不标失败调度。"""
+        client = MagicMock()
+        client.is_running = False
+        client.start_background.return_value = False
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.start_background.assert_called_once()
+        client.send_to_chat.assert_not_called()
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_does_not_start_a_stopped_client(self) -> None:
+        """子进程纵深防御：runtime-scheduler spawn 子进程内 relay 绝不代启
+        （同 Bot ID 第二条连接会踢掉父进程会话）。
+
+        语义修订（OR-COR-a35bdd10 深化）：本用例原断言"父进程未运行时
+        永不代启"；uvicorn 直启形态下父进程是唯一能安全建连的进程，
+        该分支已改为父进程带锁代启（见
+        ``test_parent_relay_lazily_starts_stopped_client``）——"绝不代启"
+        保留在子进程守卫这层纵深防御上。
+        """
+        client = MagicMock()
+        client.is_running = False
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ), patch.dict(
+            os.environ, {RUNTIME_SCHEDULER_CHILD_ENV: "1"}
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.send_to_chat.assert_not_called()
+        client.start_background.assert_not_called()
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_skipped_when_wecom_aibot_disabled(self) -> None:
+        client = MagicMock()
+        factory = MagicMock(return_value=client)
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            factory,
+        ):
+            service._run_analysis_with_watchdog()
+
+        factory.assert_not_called()
+        client.send_to_chat.assert_not_called()
+
+    def test_parent_relay_swallows_per_item_send_failures(self) -> None:
+        """投递失败只记日志：不得把成功完成的调度分析标成失败。"""
+        client = MagicMock()
+        client.is_running = True
+        client.send_to_chat.side_effect = Exception("connection lost")
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_chunks_oversized_wecom_report_within_declared_limit(self) -> None:
+        """OR-COR-1f63b4e7: the relay must chunk oversized deferred reports.
+
+        The sender chunks at the capability table's ``max_text_bytes``
+        (4096), but the parent relay handed the full sanitized report to a
+        single ``send_to_chat`` markdown body — the server rejects oversized
+        bodies, so a Web/API scheduled report over the limit was lost even
+        though the analysis succeeded. 2000 CJK chars ≈ 6000 UTF-8 bytes:
+        the relay must send multiple bodies, each within the declared
+        limit, preserving the full payload across chunks.
+        """
+        declared_limit = get_channel_profile("wecom_aibot").max_text_bytes
+        content = "涨" * 2000
+        self.assertGreater(len(content.encode("utf-8")), declared_limit)
+        client = MagicMock()
+        client.is_running = True
+        client.send_to_chat.return_value = True
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", content)],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        self.assertGreaterEqual(
+            client.send_to_chat.call_count,
+            2,
+            "content over the declared max_text_bytes must be relayed as "
+            "multiple markdown bodies, not one oversized body",
+        )
+        total = ""
+        for call in client.send_to_chat.call_args_list:
+            chat_id, text = call.args
+            self.assertEqual(chat_id, "chat-push-1")
+            self.assertLessEqual(
+                len(text.encode("utf-8")),
+                declared_limit,
+                "every relayed chunk must stay within the declared "
+                "max_text_bytes",
+            )
+            total += text
+        self.assertEqual(
+            total.count("涨"),
+            2000,
+            "chunked relay must not drop or duplicate report payload",
+        )
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_stops_on_failed_chunk_without_failing_schedule(self) -> None:
+        """块失败与既有约定一致（WecomAibotSender._send_chunked）：任一块
+        失败即停止剩余块、只记日志，不把成功完成的调度分析翻成失败。"""
+        content = "涨" * 3000  # 9000 UTF-8 bytes -> at least 3 chunks
+        client = MagicMock()
+        client.is_running = True
+        attempts = {"n": 0}
+
+        def fail_on_second(chatid, text, timeout_seconds=15.0):
+            attempts["n"] += 1
+            if attempts["n"] == 2:
+                return False
+            return True
+
+        client.send_to_chat.side_effect = fail_on_second
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", content)],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ), patch(
+            "src.services.runtime_scheduler.logger"
+        ) as relay_logger:
+            service._run_analysis_with_watchdog()
+
+        self.assertEqual(
+            client.send_to_chat.call_count,
+            2,
+            "chunked relay must stop at the first failed chunk and not "
+            "attempt the remaining ones",
+        )
+        self.assertTrue(
+            relay_logger.error.called,
+            "a midway chunk failure must be logged, not silently swallowed",
+        )
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
 
 
 if __name__ == "__main__":

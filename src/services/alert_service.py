@@ -14,8 +14,10 @@ from src.agent.events import (
     EventMonitor,
     PriceAlert,
     PriceChangeAlert,
+    VOLUME_SPIKE_LOOKBACK_SESSIONS,
     VolumeAlert,
     _read_quote_float,
+    measure_volume_spike,
     validate_event_alert_rule,
 )
 from src.repositories.alert_repo import AlertRepository
@@ -444,7 +446,7 @@ class AlertService:
         def _fetch_daily_data():
             from data_provider import DataFetcherManager
 
-            return DataFetcherManager().get_daily_data(rule.stock_code, days=20)
+            return DataFetcherManager().get_daily_data(rule.stock_code, days=VOLUME_SPIKE_LOOKBACK_SESSIONS)
 
         try:
             result = await asyncio.to_thread(_fetch_daily_data)
@@ -487,8 +489,9 @@ class AlertService:
             )
 
         try:
-            avg_vol = float(df["volume"].mean())
-            latest_vol = float(df["volume"].iloc[-1])
+            # ``days=20`` asks for ~40 calendar days (~28 sessions); the shared
+            # helper keeps the prior 20 sessions as the baseline, like EventMonitor.
+            latest_vol, avg_vol = measure_volume_spike(df["volume"])
         except (TypeError, ValueError, IndexError) as exc:
             return self._evaluation_error(
                 rule,

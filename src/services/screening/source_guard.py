@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
-import os
+import contextvars
 from queue import Queue
 import threading
 import time
 from typing import Any, Callable, TypeVar
+
+from src.services.screening.config import get_screening_env
 
 T = TypeVar("T")
 
@@ -96,9 +98,10 @@ def parse_source_timeout_seconds(
     fallback_env: str = "SCREENING_SOURCE_CALL_TIMEOUT_SEC",
 ) -> float | None:
     """Return a positive timeout, or ``None`` when timeout guarding is disabled."""
-    raw = os.getenv(specific_env)
+    env = get_screening_env()
+    raw = env.get(specific_env)
     if raw is None:
-        raw = os.getenv(fallback_env)
+        raw = env.get(fallback_env)
     if raw is None:
         return float(default)
     cleaned = raw.strip().lower()
@@ -131,11 +134,13 @@ def call_with_timeout(
         time.monotonic() + float(timeout_sec),
     )
 
+    caller_context = contextvars.copy_context()
+
     def run() -> None:
         previous_context = getattr(_CALL_CANCEL_LOCAL, "call_context", None)
         _CALL_CANCEL_LOCAL.call_context = call_context
         try:
-            result_queue.put((True, func(*args, **kwargs)))
+            result_queue.put((True, caller_context.run(func, *args, **kwargs)))
         except BaseException as exc:  # noqa: BLE001 - propagate worker failures to caller.
             result_queue.put((False, exc))
         finally:

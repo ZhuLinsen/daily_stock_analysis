@@ -34,7 +34,12 @@ from data_provider.board_rankings import is_broad_hotspot_board
 from src.config import Config, get_configured_llm_models, normalize_llm_channel_api_surface
 from src.services.screening import REFERENCE_PROJECT, REFERENCE_REVISION, __version__ as SCREENING_VERSION
 from src.services.screening import hotspot as screening_hotspot
-from src.services.screening.config import Config as ScreeningPipelineConfig
+from src.services.screening.config import (
+    Config as ScreeningPipelineConfig,
+    get_screening_env,
+    resolve_screening_env,
+    screening_runtime_env,
+)
 from src.services.screening.pipeline import screen as run_screening_pipeline
 from src.services.screening.source_guard import parse_source_timeout_seconds
 from src.services.screening.strategy import list_strategies as load_screening_strategies
@@ -47,7 +52,6 @@ logger = logging.getLogger(__name__)
 
 SCREENING_MANAGED_LITELLM_PROVIDERS = frozenset({"gemini", "vertex_ai", "anthropic", "openai", "deepseek"})
 SCREENING_CONTRACT_VERSION = "1"
-_SCREENING_RUNTIME_ENV_LOCK = threading.RLock()
 DSA_ENRICHMENT_MAX_CANDIDATES = 3
 DSA_PRE_RANK_CONTEXT_MAX_CANDIDATES = 3
 DSA_SCREENING_LLM_CANDIDATE_MULTIPLIER = 2
@@ -108,21 +112,21 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _resolve_screening_data_dir() -> Path:
-    configured = _env_text(os.getenv("SCREENING_DATA_DIR"))
+def _resolve_screening_data_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    configured = _env_text(get_screening_env(env).get("SCREENING_DATA_DIR"))
     if configured:
         return Path(configured)
     return DSA_SCREENING_DATA_DIR
 
 
 def _screening_hotspot_cache_path() -> Path:
-    if _env_text(os.getenv("SCREENING_DATA_DIR")):
+    if _env_text(get_screening_env().get("SCREENING_DATA_DIR")):
         return _resolve_screening_data_dir() / "hotspots.json"
     return DSA_SCREENING_HOTSPOT_CACHE_PATH
 
 
 def _screening_hotspot_history_path() -> Path:
-    if _env_text(os.getenv("SCREENING_DATA_DIR")):
+    if _env_text(get_screening_env().get("SCREENING_DATA_DIR")):
         return _resolve_screening_data_dir() / "hotspot.history.jsonl"
     return DSA_SCREENING_HOTSPOT_HISTORY_PATH
 
@@ -1548,19 +1552,20 @@ def _get_screening_status_snapshot() -> Tuple[Dict[str, Any], bool, Optional[Dic
 
 def _get_screening_source_health_snapshot() -> Dict[str, Any]:
     health: Dict[str, Any] = {}
-    for module_name, key, function_name in (
-        ("src.services.screening.snapshot", "snapshot", "snapshot_source_health_snapshot"),
-        ("src.services.screening.daily", "daily", "daily_source_health_snapshot"),
-    ):
-        try:
-            module = importlib.import_module(module_name)
-            snapshot_func = getattr(module, function_name, None)
-            if callable(snapshot_func):
-                snapshot = _remove_non_finite_json_values(_to_plain(snapshot_func()))
-                if snapshot:
-                    health[key] = snapshot
-        except Exception as exc:
-            logger.debug("Screening %s source health snapshot unavailable: %s", key, exc)
+    with screening_runtime_env(resolve_screening_env()):
+        for module_name, key, function_name in (
+            ("src.services.screening.snapshot", "snapshot", "snapshot_source_health_snapshot"),
+            ("src.services.screening.daily", "daily", "daily_source_health_snapshot"),
+        ):
+            try:
+                module = importlib.import_module(module_name)
+                snapshot_func = getattr(module, function_name, None)
+                if callable(snapshot_func):
+                    snapshot = _remove_non_finite_json_values(_to_plain(snapshot_func()))
+                    if snapshot:
+                        health[key] = snapshot
+            except Exception as exc:
+                logger.debug("Screening %s source health snapshot unavailable: %s", key, exc)
     return health
 
 
@@ -1792,11 +1797,10 @@ def _call_screening_screen(
     progress_callback: Callable[[int, str], None] | None = None,
     candidate_context_cache: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Any:
-    # Environment bridging is process-global, so keep it brief: materialize an
-    # immutable pipeline config while holding the lock, then release it before
-    # any network or LLM work. Hotspot refreshes can then run alongside screening.
-    with _screening_runtime_env(config, max_results=max_results):
-        pipeline_config = ScreeningPipelineConfig.from_env()
+    pipeline_config = ScreeningPipelineConfig.from_env(
+        overrides=_build_screening_runtime_env(config, max_results=max_results),
+    )
+    with screening_runtime_env(pipeline_config.runtime_env):
         pipeline_context = _build_screening_context(
             config,
             max_results=max_results,
@@ -1804,40 +1808,19 @@ def _call_screening_screen(
             candidate_context_cache=candidate_context_cache,
         )
 
-    daily_history_fetcher = _build_screening_dsa_daily_history_fetcher()
-    with _screening_litellm_headers(config):
-        return run_screening_pipeline(
-            strategy,
-            market=market,
-            max_output=max_results,
-            use_llm=True,
-            selection_seed=selection_seed,
-            context=pipeline_context,
-            config=pipeline_config,
-            progress_callback=progress_callback,
-            daily_history_fetcher=daily_history_fetcher,
-        )
-
-
-@contextmanager
-def _screening_runtime_env(config: Config, *, max_results: Optional[int] = None) -> Iterator[None]:
-    updates = _build_screening_runtime_env(config, max_results=max_results)
-    if not updates:
-        yield
-        return
-
-    sentinel = object()
-    with _SCREENING_RUNTIME_ENV_LOCK:
-        previous = {key: os.environ.get(key, sentinel) for key in updates}
-        os.environ.update(updates)
-        try:
-            yield
-        finally:
-            for key, value in previous.items():
-                if value is sentinel:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value  # type: ignore[assignment]
+        daily_history_fetcher = _build_screening_dsa_daily_history_fetcher()
+        with _screening_litellm_headers(config):
+            return run_screening_pipeline(
+                strategy,
+                market=market,
+                max_output=max_results,
+                use_llm=True,
+                selection_seed=selection_seed,
+                context=pipeline_context,
+                config=pipeline_config,
+                progress_callback=progress_callback,
+                daily_history_fetcher=daily_history_fetcher,
+            )
 
 
 def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]:
@@ -1951,19 +1934,28 @@ def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]
     return fetch_daily_history_with_dsa
 
 
-def _resolve_screening_snapshot_source_priority(config: Config) -> str:
-    token = _env_text(getattr(config, "tushare_token", None) or os.getenv("TUSHARE_TOKEN"))
+def _resolve_screening_snapshot_source_priority(
+    config: Config,
+    *,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> str:
+    resolved_env = base_env if base_env is not None else resolve_screening_env()
+    token = _env_text(
+        getattr(config, "tushare_token", None)
+        or resolved_env.get("TUSHARE_TOKEN")
+        or resolved_env.get("TUSHARE_API_TOKEN")
+    )
     if token:
         return DSA_SCREENING_SNAPSHOT_SOURCE_PRIORITY_WITH_TUSHARE
     return DSA_SCREENING_SNAPSHOT_SOURCE_PRIORITY
 
 
 def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] = None) -> Dict[str, str]:
-    # Bridge runtime only: only inject resolved DSA values for this request/process scope.
-    # User .env/config is never rewritten here; unset channels/models are not silently migrated.
+    # Resolve DSA overrides for the request-local configuration snapshot.
     # 与 LiteLLM provider/model、openai-compatible `api_base` 与 headers 注入语义保持一致，
     # 参见 https://docs.litellm.ai/docs/providers 与
     # https://docs.litellm.ai/docs/proxy/configs#the-model_list-key
+    base_env = resolve_screening_env()
     env: Dict[str, str] = {}
 
     def put(key: str, value: Any) -> None:
@@ -1972,7 +1964,7 @@ def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] =
             env[key] = text
 
     def put_default(key: str, value: Any) -> None:
-        if os.getenv(key) not in (None, ""):
+        if base_env.get(key) not in (None, ""):
             return
         put(key, value)
 
@@ -2031,8 +2023,8 @@ def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] =
     put_default("LLM_CANDIDATE_CONTEXT_PROVIDERS", DSA_SCREENING_CANDIDATE_CONTEXT_PROVIDERS)
     put_default("LLM_CANDIDATE_MULTIPLIER", str(DSA_SCREENING_LLM_CANDIDATE_MULTIPLIER))
     put_default("LLM_MAX_CANDIDATES", str(_resolve_dsa_llm_max_candidates(max_results)))
-    put_default("SNAPSHOT_SOURCE_PRIORITY", _resolve_screening_snapshot_source_priority(config))
-    screening_data_dir = _resolve_screening_data_dir()
+    put_default("SNAPSHOT_SOURCE_PRIORITY", _resolve_screening_snapshot_source_priority(config, base_env=base_env))
+    screening_data_dir = _resolve_screening_data_dir(base_env)
     put_default("SCREENING_DATA_DIR", str(screening_data_dir))
     put_default("SCREENING_FALLBACK_SNAPSHOT_PATH", str(screening_data_dir / "snapshot.last_good.json"))
     put_default("SCREENING_DAILY_HISTORY_CACHE_DIR", str(screening_data_dir / "daily_history"))
@@ -2046,7 +2038,7 @@ def _resolve_hotspot_provider(provider: str) -> Tuple[str, Any]:
         return requested, DsaEastMoneyHotspotProvider()
     if requested:
         return requested, requested
-    configured = (os.getenv("INDUSTRY_PROVIDER") or "").strip()
+    configured = (get_screening_env().get("INDUSTRY_PROVIDER") or "").strip()
     if configured.lower() == "akshare":
         return configured, DsaEastMoneyHotspotProvider()
     if configured:

@@ -13,7 +13,7 @@ from typing import Callable
 
 import pandas as pd
 
-from src.services.screening.config import Config
+from src.services.screening.config import Config, screening_runtime_env
 from src.services.screening.candidate_context import collect_candidate_context
 from src.services.screening.context import build_llm_context
 from src.services.screening.daily import enrich_daily_features
@@ -113,6 +113,62 @@ def screen(
     if config is None:
         config = Config.from_env()
 
+    with screening_runtime_env(config.runtime_env):
+        return _screen_with_config(
+            strategy,
+            market=market,
+            max_output=max_output,
+            use_llm=use_llm,
+            llm_context=llm_context,
+            llm_context_files=llm_context_files,
+            candidate_context_files=candidate_context_files,
+            collect_llm_candidate_context=collect_llm_candidate_context,
+            candidate_context_max_candidates=candidate_context_max_candidates,
+            candidate_context_providers=candidate_context_providers,
+            industry_map_files=industry_map_files,
+            industry_provider=industry_provider,
+            post_analyzers=post_analyzers,
+            post_analysis_max_picks=post_analysis_max_picks,
+            daily_enrich=daily_enrich,
+            daily_enrich_max_candidates=daily_enrich_max_candidates,
+            explain_filters=explain_filters,
+            deep_analysis=deep_analysis,
+            deep_analysis_max_picks=deep_analysis_max_picks,
+            selection_seed=selection_seed,
+            context=context,
+            config=config,
+            progress_callback=progress_callback,
+            daily_history_fetcher=daily_history_fetcher,
+        )
+
+
+def _screen_with_config(
+    strategy: str,
+    *,
+    market: str = "cn",
+    max_output: int | None = None,
+    use_llm: bool = True,
+    llm_context: str | None = None,
+    llm_context_files: list[str | Path] | None = None,
+    candidate_context_files: list[str | Path] | None = None,
+    collect_llm_candidate_context: bool | None = None,
+    candidate_context_max_candidates: int | None = None,
+    candidate_context_providers: list[str] | None = None,
+    industry_map_files: list[str | Path] | None = None,
+    industry_provider: str | None = None,
+    post_analyzers: list[str] | None = None,
+    post_analysis_max_picks: int | None = None,
+    daily_enrich: bool | None = None,
+    daily_enrich_max_candidates: int | None = None,
+    explain_filters: bool = False,
+    deep_analysis: bool = False,
+    deep_analysis_max_picks: int | None = None,
+    selection_seed: str = "",
+    context: dict[str, object] | None = None,
+    config: Config,
+    progress_callback: Callable[[int, str], None] | None = None,
+    daily_history_fetcher: Callable[..., pd.DataFrame] | None = None,
+) -> ScreenResult:
     if market not in ("cn", "us"):
         raise ValueError(f"Unsupported market: {market!r} (supported: cn, us)")
 
