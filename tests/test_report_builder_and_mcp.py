@@ -303,6 +303,45 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
 
         self.assertTrue(asyncio.run(invoke()))
 
+    def test_mcp_resolve_stock_batch_queries_and_validation(self) -> None:
+        cfg = Config(stock_list=["600519"])
+        surface = McpReadOnlySurface(config=cfg)
+
+        empty_single = surface.call_tool("resolve_stock", {})
+        self.assertFalse(empty_single["ok"])
+        self.assertEqual(empty_single["error"], "empty_query")
+
+        batch = surface.call_tool(
+            "resolve_stock",
+            {"queries": ["600519", "sh000016", "csi999999"]},
+        )
+        self.assertTrue(batch["ok"])
+        self.assertEqual(batch["total"], 3)
+        self.assertEqual(batch["resolved_count"], 2)
+        self.assertEqual(batch["unresolved_count"], 1)
+        self.assertEqual(batch["results"][0]["stock_code"], "600519")
+        self.assertEqual(batch["results"][1]["asset_type"], "index")
+        self.assertFalse(batch["results"][2]["ok"])
+        self.assertEqual(batch["results"][2]["error"], "unresolved_stock")
+
+        invalid_cases = [
+            {"query": "600519", "queries": ["600519"]},
+            {"queries": []},
+            {"queries": None},
+            {"queries": "600519"},
+            {"queries": [600519]},
+            {"queries": ["600519"] * 21},
+        ]
+        for payload in invalid_cases:
+            res = surface.call_tool("resolve_stock", payload)
+            self.assertFalse(res["ok"], msg=f"expected failure for {payload}")
+            self.assertEqual(res["error"], "invalid_arguments", msg=f"payload={payload}")
+
+        from src.mcp_server import _mcp_tool_result_is_error
+
+        self.assertFalse(_mcp_tool_result_is_error(batch))
+        self.assertTrue(_mcp_tool_result_is_error(surface.call_tool("resolve_stock", {"queries": []})))
+
 
 if __name__ == "__main__":
     unittest.main()

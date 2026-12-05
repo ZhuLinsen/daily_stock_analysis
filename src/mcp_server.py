@@ -31,20 +31,31 @@ from src.config import Config, get_config
 _EXCLUDED_MCP_TOOL_NAMES = frozenset({"get_portfolio_snapshot"})
 _EXCLUDED_MCP_PREFIXES = ("fxmacrodata_",)
 _ALLOWED_REPORT_TYPES = frozenset({"simple", "detailed", "full", "brief"})
+_MAX_RESOLVE_BATCH_SIZE = 20
 
 _ASYNC_TOOL_DESCRIPTORS: List[Dict[str, Any]] = [
     {
         "name": "resolve_stock",
-        "description": "Resolve a Chinese/English stock name, ticker, or registered index into canonical code and asset type.",
+        "description": (
+            "Resolve one or more Chinese/English stock names, tickers, or registered indices "
+            "into canonical code and asset type. Provide either 'query' or 'queries' "
+            f"(up to {_MAX_RESOLVE_BATCH_SIZE} items)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Stock name or code (e.g. '贵州茅台', '600519', 'AAPL', 'hk00700', 'sh000016').",
-                }
+                    "description": "Single stock name or code (e.g. '贵州茅台', '600519', 'AAPL', 'hk00700', 'sh000016').",
+                },
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": _MAX_RESOLVE_BATCH_SIZE,
+                    "description": f"Batch list of stock names or codes to resolve (1 to {_MAX_RESOLVE_BATCH_SIZE} items).",
+                },
             },
-            "required": ["query"],
         },
     },
     {
@@ -188,6 +199,38 @@ def resolve_stock_query(query: str) -> Dict[str, Any]:
     }
 
 
+def resolve_stock_queries(queries: Any) -> Dict[str, Any]:
+    """Resolve a batch of stock/index queries while keeping per-item resolution semantics."""
+    if not isinstance(queries, list) or len(queries) == 0:
+        return {
+            "ok": False,
+            "error": "invalid_arguments",
+            "message": "queries must be a non-empty list of strings",
+        }
+    if len(queries) > _MAX_RESOLVE_BATCH_SIZE:
+        return {
+            "ok": False,
+            "error": "invalid_arguments",
+            "message": f"queries accepts at most {_MAX_RESOLVE_BATCH_SIZE} items",
+        }
+    if not all(isinstance(item, str) for item in queries):
+        return {
+            "ok": False,
+            "error": "invalid_arguments",
+            "message": "each item in queries must be a string",
+        }
+
+    results = [resolve_stock_query(item) for item in queries]
+    resolved_count = sum(1 for item in results if item.get("ok"))
+    return {
+        "ok": True,
+        "results": results,
+        "total": len(results),
+        "resolved_count": resolved_count,
+        "unresolved_count": len(results) - resolved_count,
+    }
+
+
 def _resolve_analysis_target(query: str, resolved: Optional[Dict[str, Any]] = None) -> Any:
     """Return the parser target used to preserve index identity in the queue."""
     from src.services.stock_list_parser import parse_analysis_target
@@ -256,7 +299,7 @@ class McpReadOnlySurface:
         args = dict(arguments or {})
         try:
             if name == "resolve_stock":
-                return resolve_stock_query(str(args.get("query") or ""))
+                return self._resolve_stock(args)
             if name == "start_stock_analysis":
                 return self._start_stock_analysis(args)
             if name == "get_analysis_status":
@@ -291,6 +334,19 @@ class McpReadOnlySurface:
                 "error": "tool_execution_error",
                 "message": str(redact_diagnostic_value(str(exc))),
             }
+
+    def _resolve_stock(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        has_query = args.get("query") is not None
+        has_queries = args.get("queries") is not None
+        if has_query and has_queries:
+            return {
+                "ok": False,
+                "error": "invalid_arguments",
+                "message": "Provide either 'query' or 'queries', not both",
+            }
+        if "queries" in args and not has_query:
+            return resolve_stock_queries(args["queries"])
+        return resolve_stock_query(str(args.get("query") or ""))
 
     def _start_stock_analysis(self, args: Dict[str, Any]) -> Dict[str, Any]:
         raw_code = str(args.get("stock_code") or "").strip()
