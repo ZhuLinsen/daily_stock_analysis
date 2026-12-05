@@ -25,7 +25,7 @@ import unicodedata
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Union, Dict, Any
+from typing import Callable, Optional, Union, Dict, Any
 
 from fastapi import APIRouter, HTTPException, Depends, Query, Body
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -173,8 +173,13 @@ def _run_market_review_background(
     lock_token: Optional[_MarketReviewExecutionLock] = None,
     config: Optional[Config] = None,
     query_id: Optional[str] = None,
+    progress_callback: Optional[Callable[[int, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Run market review after the API response has been accepted."""
+    """Run market review after the API response has been accepted.
+
+    ``progress_callback`` 将复盘分阶段进度透传给任务队列（Issue #2731）；
+    回调内部异常由复盘核心吞掉，不会影响报告生成。
+    """
     from src.core.market_review import run_market_review
 
     runtime_config = config or get_config_dep()
@@ -192,6 +197,8 @@ def _run_market_review_background(
         }
         if query_id:
             review_kwargs["query_id"] = query_id
+        if progress_callback is not None:
+            review_kwargs["progress_callback"] = progress_callback
         logger.info(
             "[MarketReview] component=market_review action=background_start "
             "trigger_source=api task_id=%s region=%s",
@@ -694,13 +701,21 @@ def trigger_market_review(
             effective_region,
             request.send_notification,
         )
-        task = get_task_queue().submit_background_task(
+        task_queue = get_task_queue()
+
+        def _on_market_review_progress(progress: int, message: str) -> None:
+            # Issue #2731：复盘各阶段（指数/统计/行业/概念/新闻/模型/校验/保存）
+            # 通过任务队列更新进度与状态消息，供 /status 与 SSE 轮询展示。
+            task_queue.update_task_progress(task_id, progress, message)
+
+        task = task_queue.submit_background_task(
             lambda: _run_market_review_background(
                 request.send_notification,
                 effective_region=effective_region,
                 lock_token=lock_token,
                 config=runtime_config,
                 query_id=task_id,
+                progress_callback=_on_market_review_progress,
             ),
             stock_code="market_review",
             stock_name="大盘复盘",
@@ -1218,6 +1233,7 @@ def get_analysis_status(task_id: str) -> TaskStatus:
             trace_id=_get_task_trace_id(task),
             status=task.status.value,
             progress=task.progress,
+            message=getattr(task, "message", None),
             result=result,
             market_review_report=market_review_report,
             market_review_payload=market_review_payload,

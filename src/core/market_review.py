@@ -15,7 +15,7 @@ import inspect
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import uuid
 
 from src.config import get_config
@@ -184,6 +184,29 @@ def _resolve_market_review_regions(raw_region: Optional[str]) -> list[str]:
     return normalized.split(",")
 
 
+def _report_market_review_progress(
+    callback: Optional[Callable[[int, str], None]],
+    progress: int,
+    message: str,
+) -> None:
+    """向任务队列上报复盘阶段进度（Issue #2731）。
+
+    回调为空时完全无操作；回调抛出的任何异常都只记日志，
+    绝不中断报告生成。百分比是阶段标识，不是剩余时间估算。
+    """
+    if callback is None:
+        return
+    try:
+        callback(int(progress), message)
+    except Exception as exc:
+        logger.warning(
+            "[MarketReview] component=market_review action=report_progress "
+            "status=callback_failed progress=%s error=%s",
+            progress,
+            exc,
+        )
+
+
 def run_market_review(
     notifier: NotificationService,
     analyzer: Optional[GeminiAnalyzer] = None,
@@ -197,6 +220,7 @@ def run_market_review(
     save_report_file: bool = True,
     persist_history: bool = True,
     trigger_source: str = "cli",
+    progress_callback: Optional[Callable[[int, str], None]] = None,
 ) -> Optional[str] | Optional[MarketReviewRunResult]:
     """
     执行大盘复盘分析
@@ -213,6 +237,9 @@ def run_market_review(
         save_report_file: 是否保存 Markdown 文件；上下文生成路径可关闭以避免多区域临时复盘互相覆盖
         persist_history: 是否写入 analysis_history；预热路径可关闭以避免覆盖用户可见的同日大盘复盘记录
         trigger_source: 触发来源，用于日志排障（cli/schedule/api/bot/service 等）
+        progress_callback: 可选进度回调 ``callback(progress, message)``（Issue #2731）；
+            各阶段上报 20/30/40/50/60/70/85/95，完成态（100）由任务队列在任务
+            终结时统一写入。回调异常会被吞掉并记日志，绝不中断报告生成。
 
     Returns:
         复盘报告文本
@@ -227,6 +254,19 @@ def run_market_review(
     )
     run_markets = _resolve_market_review_regions(raw_region)
     persist_region = ','.join(run_markets) if len(run_markets) > 1 else run_markets[0]
+
+    def _market_stage_callback(market_label: str) -> Optional[Callable[[int, str], None]]:
+        """多市场模式下给阶段消息带上市场前缀，避免多个市场进度混在一起。"""
+        if progress_callback is None:
+            return None
+        if len(run_markets) <= 1:
+            return progress_callback
+
+        def _labeled_stage(progress: int, message: str) -> None:
+            progress_callback(progress, f"{market_label}：{message}")
+
+        return _labeled_stage
+
     logger.info(
         "[MarketReview] component=market_review action=start trigger_source=%s query_id=%s region=%s",
         trigger_source,
@@ -256,6 +296,7 @@ def run_market_review(
                     analyzer=analyzer,
                     region=mkt,
                     config=runtime_config,
+                    progress_callback=_market_stage_callback(label),
                 )
                 review_result = mkt_analyzer.run_daily_review_with_snapshot()
                 mkt_report = review_result.report
@@ -294,6 +335,7 @@ def run_market_review(
                 analyzer=analyzer,
                 region=run_region,
                 config=runtime_config,
+                progress_callback=_market_stage_callback(label),
             )
             review_result = market_analyzer.run_daily_review_with_snapshot()
             review_report = review_result.report
@@ -327,6 +369,7 @@ def run_market_review(
                 market_review_payload,
                 review_report=review_report,
             )
+            _report_market_review_progress(progress_callback, 95, "正在保存复盘报告...")
             if save_report_file:
                 # 保存报告到文件
                 date_str = datetime.now().strftime('%Y%m%d')

@@ -17,6 +17,7 @@
 import logging
 import random
 import time
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from threading import BoundedSemaphore, Event, RLock, Thread
 from abc import ABC, abstractmethod
 from contextvars import ContextVar, copy_context
@@ -29,6 +30,7 @@ from src.core.stock_execution_context import (
     get_current_stock_cancellation,
     is_current_stock_cancelled,
     raise_if_stock_cancelled,
+    stock_child_thread_pool,
     track_stock_worker_abandonment,
 )
 from src.data.stock_index_loader import get_index_stock_name
@@ -51,6 +53,39 @@ def is_stock_name_prefetch_active() -> bool:
 
 # Omitted means standalone fetching; explicit None means already attempted.
 _REALTIME_QUOTE_UNSET = object()
+
+# Issue #2731：概念/题材涨跌榜数据源的有界等待。
+# 单个数据源调用最多等待 8 秒，整个回退链最多尝试 20 秒；超时按“该来源失败”
+# 处理并继续回退，绝不编造数据。
+_CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS = 8.0
+_CONCEPT_RANKINGS_TOTAL_BUDGET_SECONDS = 20.0
+
+
+def _call_with_bounded_wait(func, *args, timeout=None, **kwargs):
+    """Run one data-source call with a bounded wait (Issue #2731).
+
+    akshare 等 SDK 内部请求可能长时间挂起（上游主机不可达时可达数分钟），
+    这会让大盘复盘停在数据获取阶段。该 helper 复用
+    ``data_provider/efinance_fetcher.py::_ef_call_with_timeout`` 的线程池隔离
+    写法，限制调用线程的等待时长。注意：Python 线程无法被强制终止，超时后
+    工作线程可能仍在后台运行至 OS 层 TCP 超时，但调用方会立即返回并把该
+    数据源按失败处理。
+    """
+    if timeout is None:
+        timeout = _CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS
+    # 不要用 'with ThreadPoolExecutor(...)'：上下文管理器退出时的 shutdown(wait=True)
+    # 会重新阻塞在挂起的工作线程上。
+    abandoned = Event()
+    executor = stock_child_thread_pool(1, "concept-rankings", abandon_workers_when=abandoned)
+    try:
+        future = executor.submit(func, *args, **kwargs)
+        return future.result(timeout=timeout)
+    except FuturesTimeoutError:
+        abandoned.set()
+        raise
+    finally:
+        # wait=False：调用线程立即返回，工作线程稍后自行清理。
+        executor.shutdown(wait=False)
 
 
 # === 标准化列名定义 ===
@@ -5198,15 +5233,46 @@ class DataFetcherManager:
 
             top: List[Dict] = []
             bottom: List[Dict] = []
+            # Issue #2731：有界等待——单来源最多 8 秒，整条回退链最多 20 秒。
+            budget_deadline = time.monotonic() + _CONCEPT_RANKINGS_TOTAL_BUDGET_SECONDS
             for fetcher in self._get_fetchers_snapshot():
+                remaining_budget = budget_deadline - time.monotonic()
+                if remaining_budget <= 0:
+                    last_error = last_error or "concept rankings total budget exhausted"
+                    logger.warning(
+                        "[concept rankings] total budget of %.0fs exhausted before trying %s",
+                        _CONCEPT_RANKINGS_TOTAL_BUDGET_SECONDS,
+                        fetcher.name,
+                    )
+                    break
+                per_source_timeout = min(
+                    _CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS,
+                    remaining_budget,
+                )
                 try:
-                    data = fetcher.get_concept_rankings(normalized_n, **ranking_options)
+                    data = _call_with_bounded_wait(
+                        fetcher.get_concept_rankings,
+                        normalized_n,
+                        timeout=per_source_timeout,
+                        **ranking_options,
+                    )
                     if data and (data[0] or data[1]):
                         top = data[0] or []
                         bottom = data[1] or []
                         logger.info(f"[{fetcher.name}] fetched concept rankings")
                         break
                     last_error = f"{fetcher.name} returned empty result"
+                except FuturesTimeoutError:
+                    last_error = (
+                        f"{fetcher.name} concept rankings timed out after "
+                        f"{per_source_timeout:.1f}s (bounded wait)"
+                    )
+                    logger.warning(
+                        "[%s] concept rankings timed out after %.1fs (bounded wait), "
+                        "treating source as failed",
+                        fetcher.name,
+                        per_source_timeout,
+                    )
                 except Exception as e:
                     error_type, error_reason = summarize_exception(e)
                     last_error = f"{fetcher.name} ({error_type}) {error_reason}"
@@ -5230,11 +5296,28 @@ class DataFetcherManager:
             return self._copy_ranking_rows(cached_top), self._copy_ranking_rows(cached_bottom)
 
     def get_board_movers_sample_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
-        """Load the board-movers sample separately from official concept rankings."""
+        """Load the board-movers sample separately from official concept rankings.
+
+        Issue #2731：该回退路径同样受单来源有界等待（8 秒）约束，超时按来源
+        失败处理并继续尝试下一个来源，绝不编造样本数据。
+        """
         for fetcher in self._get_fetchers_snapshot():
             fetch = getattr(fetcher, "get_board_movers_sample_rankings", None)
             if fetch is not None:
-                data = fetch(n)
+                try:
+                    data = _call_with_bounded_wait(
+                        fetch,
+                        n,
+                        timeout=_CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS,
+                    )
+                except FuturesTimeoutError:
+                    logger.warning(
+                        "[%s] board-movers sample timed out after %.1fs (bounded wait), "
+                        "treating source as failed",
+                        fetcher.name,
+                        _CONCEPT_RANKINGS_PER_SOURCE_TIMEOUT_SECONDS,
+                    )
+                    continue
                 if data:
                     return data
         return [], []

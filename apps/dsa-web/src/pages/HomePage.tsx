@@ -957,12 +957,25 @@ const HomePage: React.FC = () => {
             const progress = typeof status.progress === 'number'
               ? `${status.progress}%`
               : t('home.progressActive');
+            // Issue #2731: surface the backend stage message (e.g. "正在生成复盘文字，请等待模型返回")
+            // when present; older backends without the field keep the previous wording.
+            const step = typeof status.message === 'string' && status.message.trim()
+              ? status.message.trim()
+              : null;
             setMarketReviewNotice({
               variant: 'warning',
               title: t('home.marketReviewInProgress'),
-              message: status.region
-                ? t('home.taskStatusWithRegion', { status: status.status, progress, region: status.region })
-                : t('home.taskStatus', { status: status.status, progress }),
+              message: step
+                ? (
+                  status.region
+                    ? t('home.taskStatusWithRegionAndStep', { status: status.status, progress, step, region: status.region })
+                    : t('home.taskStatusWithStep', { status: status.status, progress, step })
+                )
+                : (
+                  status.region
+                    ? t('home.taskStatusWithRegion', { status: status.status, progress, region: status.region })
+                    : t('home.taskStatus', { status: status.status, progress })
+                ),
             });
             return true;
           }

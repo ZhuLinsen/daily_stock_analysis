@@ -346,6 +346,10 @@ class TaskStatus(BaseModel):
         None,
         description="大盘复盘任务实际执行的 canonical 市场范围",
     )
+    message: Optional[str] = Field(
+        None,
+        description="任务当前阶段的状态消息（如“正在生成复盘文字，请等待模型返回”）；新增可选字段，旧客户端可忽略",
+    )
     error: Optional[str] = Field(
         None, 
         description="错误信息（仅在 failed 时存在）"
@@ -371,6 +375,7 @@ class TaskStatus(BaseModel):
             "result": None,
             "market_review_report": None,
             "error": None,
+            "message": "任务执行完成",
             "stock_name": "贵州茅台",
             "original_query": "茅台",
             "selection_source": "autocomplete",

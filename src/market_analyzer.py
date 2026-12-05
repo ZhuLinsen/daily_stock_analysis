@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from inspect import getattr_static
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, Callable, List, Tuple
 
 import pandas as pd
 
@@ -253,6 +253,7 @@ class MarketAnalyzer:
         analyzer=None,
         region: str = "cn",
         config: Optional[Any] = None,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
     ):
         """
         初始化大盘分析器
@@ -262,6 +263,9 @@ class MarketAnalyzer:
             analyzer: AI分析器实例（用于调用LLM）
             region: 市场区域 cn=A股 hk=港股 us=美股 jp=日本 kr=韩国 tw=台股
             config: 本次复盘使用的配置；未传时读取全局配置
+            progress_callback: 可选的进度回调 ``callback(progress, message)``；
+                Issue #2731：用于向任务队列上报分阶段进度；回调抛出的任何异常
+                都会被吞掉并记录日志，绝不打断复盘主流程
         """
         self.config = config or get_config()
         self.search_service = search_service
@@ -270,9 +274,28 @@ class MarketAnalyzer:
         self.region = region if region in ("cn", "us", "hk", "jp", "kr", "tw", "au") else "cn"
         self.profile: MarketProfile = get_profile(self.region)
         self.strategy = get_market_strategy_blueprint(self.region)
+        self._progress_callback = progress_callback
 
     def _log_context(self) -> str:
         return f"component=market_review region={self.region}"
+
+    def _report_stage_progress(self, progress: int, message: str) -> None:
+        """上报当前阶段进度（Issue #2731）。
+
+        百分比是“阶段标识”而非剩余时间估算；回调为空时完全无操作。
+        回调抛出的异常只记 warning，绝不影响报告生成。
+        """
+        callback = getattr(self, "_progress_callback", None)
+        if callback is None:
+            return
+        try:
+            callback(int(progress), message)
+        except Exception as exc:
+            logger.warning(
+                "[Market] %s action=report_stage_progress status=callback_failed error=%s",
+                self._log_context(),
+                exc,
+            )
 
     @staticmethod
     def _resolve_configured_response_provider(
@@ -716,17 +739,21 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         now = get_market_now(self.region) if self.region in {"tw", "au"} else datetime.now()
         today = now.strftime('%Y-%m-%d')
         overview = MarketOverview(date=today)
-        
+
         # 1. 获取主要指数行情（按 region 切换 A 股/美股）
+        self._report_stage_progress(20, "正在获取主要指数行情...")
         overview.indices = self._get_main_indices()
 
         # 2. 获取涨跌统计（A 股有，美股无等效数据）
         if self.profile.has_market_stats:
+            self._report_stage_progress(30, "正在获取市场涨跌统计...")
             self._get_market_statistics(overview)
 
         # 3. 获取板块涨跌榜（A 股有，美股暂无）
         if self.profile.has_sector_rankings:
+            self._report_stage_progress(40, "正在获取行业板块涨跌榜...")
             self._get_sector_rankings(overview)
+            self._report_stage_progress(50, "正在获取概念题材涨跌榜...")
             self._get_concept_rankings(overview)
         
         # 4. 获取北向资金（可选）
@@ -2751,15 +2778,18 @@ Market conditions can change quickly. The data above is for reference only and d
         """Run market review once and keep report/snapshot on the same overview."""
         logger.info("========== Starting Market Review Analysis ==========")
 
-        # 1. 获取市场概览
+        # 1. 获取市场概览（内部按 20/30/40/50 上报指数/统计/行业/概念阶段）
         overview = self.get_market_overview()
 
         # 2. 搜索市场新闻
+        self._report_stage_progress(60, "正在搜索市场新闻...")
         news = self.search_market_news()
         news = self._merge_persisted_market_intelligence(news)
 
-        # 3. 生成复盘报告
+        # 3. 生成复盘报告（LLM 阶段耗时最长，明确提示等待模型返回）
+        self._report_stage_progress(70, "正在生成复盘文字，请等待模型返回...")
         report = self.generate_market_review(overview, news)
+        self._report_stage_progress(85, "正在校验并整理复盘数据...")
         # Issue #1584: 提取并剥离 LLM 结构化附录；失败时保持原报告不变（fail-open）。
         report, llm_structured = self._extract_structured_market_review_appendix(report)
         # OR-COR-6c30b83b：模型只返回有效附录时正文为空，外层编排（正文为空即不保存/

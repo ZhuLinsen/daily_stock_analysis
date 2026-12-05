@@ -2892,6 +2892,53 @@ describe('HomePage', () => {
     expect(analysisApi.getStatus).toHaveBeenCalledWith('task-1');
   });
 
+  it('surfaces the market review stage message while the task is processing', async () => {
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 0,
+      page: 1,
+      limit: 20,
+      items: [],
+    });
+    vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+      status: 'accepted',
+      sendNotification: true,
+      message: '大盘复盘任务已提交',
+      region: 'cn',
+      taskId: 'task-progress-1',
+    });
+    vi.mocked(analysisApi.getStatus)
+      .mockResolvedValueOnce({
+        taskId: 'task-progress-1',
+        status: 'processing',
+        progress: 70,
+        message: '正在生成复盘文字，请等待模型返回...',
+      })
+      .mockResolvedValue({
+        taskId: 'task-progress-1',
+        status: 'completed',
+        marketReviewReport: '阶段进度后的复盘报告',
+      });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+
+    // While processing, the notice exposes the backend stage message (Issue #2731).
+    expect(await screen.findByText('大盘复盘进行中')).toBeInTheDocument();
+    expect(
+      await screen.findByText(/当前步骤：正在生成复盘文字，请等待模型返回/),
+    ).toBeInTheDocument();
+    expect(await screen.findByText(/任务状态：processing（70%）/)).toBeInTheDocument();
+
+    // The task still completes and renders the final report.
+    expect(await screen.findByText('大盘复盘已完成', {}, { timeout: 5000 })).toBeInTheDocument();
+    expect(await screen.findByText('阶段进度后的复盘报告')).toBeInTheDocument();
+  });
+
   it('submits a one-time multi-market override without saving system config', async () => {
     vi.mocked(historyApi.getList).mockResolvedValue({
       total: 0,
