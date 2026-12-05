@@ -431,6 +431,20 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['影响无商业搜索 Key 时的新闻和网页搜索兜底能力。'],
     notes: ['公共实例稳定性不可控，生产环境建议使用自建或可信实例。'],
   },
+  'settings.data_source.DEEPSEEK_SEARCH_ENABLED': {
+    title: 'DeepSeek 搜索',
+    summary: '控制是否启用 DeepSeek Search 作为新闻搜索源。',
+    usage: '默认关闭；设为 true 后复用已配置的 DeepSeek LLM API Key（DEEPSEEK_API_KEYS/DEEPSEEK_API_KEY）调用搜索接口，无需单独配置搜索密钥。',
+    valueNotes: [
+      '复用 LLM 密钥，但搜索按成功请求次数单独计费，与 LLM token 计费相互独立。',
+      '不配置 DEEPSEEK_API_KEYS/DEEPSEEK_API_KEY 时，开关打开也不会生效。',
+    ],
+    impact: ['启用后，DeepSeek 搜索会进入新闻搜索渠道链（位于 MiniMax 之后、SearXNG 之前）。'],
+    notes: [
+      '默认关闭是为了避免只配置了 DeepSeek LLM 的存量用户被静默切到付费搜索。',
+      '关闭开关并保存即可退出，不影响 DeepSeek LLM 的正常使用。',
+    ],
+  },
   'settings.data_source.ENABLE_CHIP_DISTRIBUTION': {
     title: '筹码分布分析',
     summary: '控制是否启用筹码分布相关分析。',
@@ -1772,6 +1786,20 @@ const settingsHelpEnUS: SettingsHelpMap = {
     valueNotes: ['When public discovery is disabled, only these instances are used.'],
     impact: ['Affects fallback web search when commercial search keys are absent.'],
     notes: ['For production, prefer self-hosted or trusted instances over public ones.'],
+  },
+  'settings.data_source.DEEPSEEK_SEARCH_ENABLED': {
+    title: 'DeepSeek Search',
+    summary: 'Toggles DeepSeek Search as a news search provider.',
+    usage: 'Disabled by default. Set true to reuse the configured DeepSeek LLM API keys (DEEPSEEK_API_KEYS/DEEPSEEK_API_KEY) for the Search API; no separate search key is needed.',
+    valueNotes: [
+      'Search requests are billed per successful call, independently of LLM token billing.',
+      'Without DEEPSEEK_API_KEYS/DEEPSEEK_API_KEY configured, enabling the switch has no effect.',
+    ],
+    impact: ['When enabled, DeepSeek Search joins the news provider chain (after MiniMax, before SearXNG).'],
+    notes: [
+      'The default-off design prevents existing DeepSeek LLM users from being silently switched to paid search.',
+      'Turn the switch off to opt out; DeepSeek LLM usage is unaffected.',
+    ],
   },
   'settings.data_source.ENABLE_CHIP_DISTRIBUTION': {
     title: 'Chip Distribution',

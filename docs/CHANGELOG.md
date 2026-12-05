@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] 新增 DeepSeek Search 新闻搜索源（`DEEPSEEK_SEARCH_ENABLED`，默认关闭，需显式启用）：位于 MiniMax 之后、SearXNG 之前；复用现有 `DEEPSEEK_API_KEYS`/`DEEPSEEK_API_KEY` 密钥（与 LLM 共用，按成功请求次数单独计费），返回结构化结果并按 `date` 字段做客户端时效过滤；默认关闭是为了避免只配置了 DeepSeek LLM 的存量用户被静默切到付费搜索（Closes #2616）。
 - [改进] A 股大盘复盘优先展示题材涨跌榜，过滤宽泛概念、平盘及反向条目，概念行情超时或无有效题材时自动降级东方财富板块异动样本并标注口径，两路均不可用时回退行业参考；Web、IM Markdown 推送与分享图统一使用「题材 / 领涨题材 Top 5 / 领跌题材 Top 5」口径并自动净化旧历史复盘脏表。
 - [修复] 修复 Anthropic Claude 5+ 系列模型因请求携带已弃用 `temperature` 参数失败的问题（Fixes #2712）：在 `src/llm/generation_params.py` 为 Claude 5+ 系列省略 `temperature`（保留 Claude 3/4 行为），并在 `src/llm/errors.py` 识别参数 `deprecated` 报错以触发一次性去掉参数重试与缓存自愈。
 - [修复] 修复 Web 剪贴板复制按钮在内容刚渲染完成时点击被延迟 `useEffect` 静默取消的竞态问题：将 `ReportMarkdownPanel`、`ReportDetails`、`JsonViewer`、`MarketReviewReportView`、`ReportDiagnostics` 与 `ChatPage` 中随内容/会话变更作废旧复制令牌的逻辑由异步 `useEffect` 改为 commit 期同步执行的 `useLayoutEffect`，消除真实快速点击与 `web-gate` 单测（`ReportMarkdownPanel.test.tsx`）偶发丢失「已复制」状态的问题。

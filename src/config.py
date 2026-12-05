@@ -1405,6 +1405,7 @@ class Config:
     serpapi_keys: List[str] = field(default_factory=list)  # SerpAPI Keys
     searxng_base_urls: List[str] = field(default_factory=list)  # SearXNG instance URLs (self-hosted, no quota)
     searxng_public_instances_enabled: bool = False  # Opt in to public discovery when base URLs are absent
+    deepseek_search_enabled: bool = False  # Opt in to DeepSeek Search (reuses deepseek_api_keys; paid per request)
     searxng_timeout_seconds: int = 10  # 自建 SearXNG 单次搜索超时（秒）
 
     # === Social Sentiment (US stocks only, api.adanos.org) ===
@@ -2166,6 +2167,12 @@ class Config:
             default=False,
         )
 
+        # DeepSeek Search（默认关闭；密钥复用 deepseek_api_keys，避免存量 LLM 用户被静默切到付费搜索）
+        deepseek_search_enabled = parse_env_bool(
+            os.getenv('DEEPSEEK_SEARCH_ENABLED'),
+            default=False,
+        )
+
         # 企微消息类型与最大字节数逻辑
         wechat_msg_type = os.getenv('WECHAT_MSG_TYPE', 'markdown')
         wechat_msg_type_lower = wechat_msg_type.lower()
@@ -2343,6 +2350,7 @@ class Config:
             serpapi_keys=serpapi_keys,
             searxng_base_urls=searxng_base_urls,
             searxng_public_instances_enabled=searxng_public_instances_enabled,
+            deepseek_search_enabled=deepseek_search_enabled,
             searxng_timeout_seconds=parse_env_int(
                 os.getenv('SEARXNG_TIMEOUT_SECONDS'), 10, field_name='SEARXNG_TIMEOUT_SECONDS', minimum=1
             ),
@@ -3654,6 +3662,7 @@ class Config:
             or self.tavily_api_keys
             or self.brave_api_keys
             or self.serpapi_keys
+            or (self.deepseek_search_enabled and self.deepseek_api_keys)
             or self.has_searxng_enabled()
         )
 
