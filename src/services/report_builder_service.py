@@ -84,6 +84,25 @@ def stringify_report_strategy_value(value: Any) -> Optional[str]:
     return str(value)
 
 
+def extract_strategy_consensus(raw_result: Any) -> Optional[Dict[str, Any]]:
+    """Project ``raw_result.dashboard.strategy_synthesis`` into the compact strip.
+
+    Fail-open by design: missing or malformed data returns None so the API omits
+    the field and the web report renders exactly as before (issue #2071).
+    """
+    try:
+        from src.agent.skills.synthesis import project_consensus_summary
+
+        if not isinstance(raw_result, dict):
+            return None
+        dashboard = raw_result.get("dashboard")
+        if not isinstance(dashboard, dict):
+            return None
+        return project_consensus_summary(dashboard.get("strategy_synthesis"))
+    except Exception:
+        return None
+
+
 def _looks_like_raw_result_payload(candidate: Any) -> bool:
     return isinstance(candidate, dict) and (
         "analysis_summary" in candidate
@@ -283,6 +302,12 @@ def build_analysis_report_payload(
     if news_disclosure is None and isinstance(details_data, dict):
         news_disclosure = details_data.get("empty_news_disclosure")
 
+    strategy_consensus = None
+    for raw_candidate in (raw_result_data, fallback_raw_result_payload):
+        strategy_consensus = extract_strategy_consensus(raw_candidate)
+        if strategy_consensus is not None:
+            break
+
     details: Optional[Dict[str, Any]] = None
     has_board_details = (
         bool(extracted_boards.get("belong_boards"))
@@ -297,6 +322,7 @@ def build_analysis_report_payload(
         or context_snapshot is not None
         or analysis_context_pack_overview is not None
         or news_disclosure is not None
+        or strategy_consensus is not None
     ):
         concept_rankings = extracted_boards.get("concept_rankings")
         if concept_rankings is None and api_context_snapshot is not None:
@@ -324,6 +350,7 @@ def build_analysis_report_payload(
             "sector_rankings": extracted_boards.get("sector_rankings"),
             "concept_rankings": concept_rankings,
             "market_structure": market_structure,
+            "strategy_consensus": strategy_consensus,
         }
 
     return {
