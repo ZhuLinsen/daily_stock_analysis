@@ -40,9 +40,10 @@ NARRATIVE_OBJECT = {
 
 
 class _FakeAnalyzer:
-    def __init__(self, text=None, error=None):
+    def __init__(self, text=None, error=None, diagnostics=None):
         self.text = text
         self.error = error
+        self.diagnostics = diagnostics
         self.prompts = []
 
     def is_available(self):
@@ -55,6 +56,7 @@ class _FakeAnalyzer:
         from src.llm.generation_backend import GenerationResult
         return GenerationResult(
             text=self.text, model="fake-model", provider="fake", backend="fake", usage={},
+            diagnostics=self.diagnostics or {},
         )
 
 
@@ -396,3 +398,65 @@ def test_corrupted_narrative_row_degrades_to_null_not_500(api):
     record = response.json()
     assert record["narrative"] is None
     assert record["metrics"]["limit_up_count"] == 2
+
+
+def test_parseable_narrative_row_with_invalid_field_types_degrades_per_field(api):
+    """OR-COR-731b65b5 / a57687ae: a payload that parses to a JSON object but
+    carries non-string narrative fields must degrade per field to null, not
+    fail the whole snapshot detail with a 500 (valid sibling fields survive)."""
+    _seed_snapshot()
+    with DatabaseManager.get_instance().session_scope() as session:
+        session.add(MarketSentimentNarrative(
+            market="cn", trade_date=TARGET,
+            payload=json.dumps({"analysis": {}, "next_day_watch": 12, "risk_notes": "注意退潮风险。", "model": 42}),
+        ))
+
+    response = api.get(f"{BASE}/snapshots/{TARGET}")
+    assert response.status_code == 200, response.text
+    record = response.json()
+    assert record["narrative"] is not None
+    assert record["narrative"]["analysis"] is None
+    assert record["narrative"]["next_day_watch"] is None
+    assert record["narrative"]["risk_notes"] == "注意退潮风险。"
+    assert record["narrative"]["model"] is None
+    assert record["metrics"]["limit_up_count"] == 2
+
+
+def test_parseable_narrative_row_with_lone_surrogate_scrubbed_on_read(api):
+    """OR-COR-731b65b5: an analysis stored as an escaped lone surrogate is a
+    valid JSON string that cannot UTF-8 encode; the read path must scrub it
+    (same hygiene as the write path) instead of 500ing the detail."""
+    _seed_snapshot()
+    poisoned = json.dumps({"analysis": "情绪\ud800偏暖。"}, ensure_ascii=True)
+    assert poisoned.isascii()  # stored bytes are pure ASCII; only json.loads re-creates the surrogate
+    with DatabaseManager.get_instance().session_scope() as session:
+        session.add(MarketSentimentNarrative(market="cn", trade_date=TARGET, payload=poisoned))
+
+    response = api.get(f"{BASE}/snapshots/{TARGET}")
+    assert response.status_code == 200, response.text
+    assert response.json()["narrative"]["analysis"] == "情绪偏暖。"
+
+
+def test_backend_model_exhaustion_reported_as_backend_failure(api, monkeypatch):
+    """OR-COR-9f6f7480 / 65d31db8: the real backend returns an empty
+    GenerationResult with all_models_failed diagnostics when every configured
+    model fails; the task error must name that upstream failure instead of the
+    misleading output-format message."""
+    _seed_snapshot()
+    fake = _FakeAnalyzer(text="", diagnostics={
+        "reason": "all_models_failed",
+        "configured_primary_backend": "litellm",
+        "configured_fallback_backend": "",
+        "last_model": "gpt-test",
+        "template_fallback": True,
+    })
+    monkeypatch.setattr(narrative, "GeminiAnalyzer", lambda: fake)
+
+    submitted = api.post(f"{BASE}/narratives")
+    assert submitted.status_code == 202, submitted.text
+    task = _wait_for_task(api, submitted.json()["task_id"])
+    assert task["status"] == "failed", task
+    assert "all_models_failed" in task["error"]
+    assert "gpt-test" in task["error"]
+    assert "did not contain any valid narrative field" not in task["error"]
+    assert _stored_narrative_payload() is None

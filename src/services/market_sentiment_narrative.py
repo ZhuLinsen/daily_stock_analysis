@@ -64,12 +64,17 @@ def narrative_data(record: MarketSentimentNarrative | None) -> dict | None:
             record.market, record.trade_date,
         )
         return None
+    # Only this module's write path guarantees clean fields; a row written by
+    # anything else (hand edit, foreign tool, older version) can carry
+    # non-string values or lone surrogates. Reuse the write-side primitive so
+    # read and write cannot drift: bad fields degrade to null per field and
+    # never fail the whole snapshot detail with a 500.
     return {
-        "analysis": payload.get("analysis"),
-        "next_day_watch": payload.get("next_day_watch"),
-        "risk_notes": payload.get("risk_notes"),
+        "analysis": _clean_field(payload.get("analysis")),
+        "next_day_watch": _clean_field(payload.get("next_day_watch")),
+        "risk_notes": _clean_field(payload.get("risk_notes")),
         "generated_at": record.created_at.isoformat(),
-        "model": payload.get("model"),
+        "model": _clean_field(payload.get("model")),
     }
 
 
@@ -227,6 +232,20 @@ def generate_narrative(database: DatabaseManager, trade_date: date, *, analyzer=
         )
     except GenerationError as exc:
         raise NarrativeGenerationError(f"LLM generation failed: {exc}") from exc
+    # The default LiteLLM backend returns an empty GenerationResult (text="",
+    # diagnostics.reason="all_models_failed") when every configured model
+    # failed, so callers can implement their own fallback. That is an upstream
+    # outage, not a malformed model output: surface the backend reason instead
+    # of the misleading "no valid narrative field" format error.
+    diagnostics = getattr(result, "diagnostics", None) or {}
+    failure_reason = diagnostics.get("reason")
+    if failure_reason and not getattr(result, "text", None):
+        details = [f"reason={failure_reason}"]
+        if diagnostics.get("last_model"):
+            details.append(f"last_model={diagnostics['last_model']}")
+        raise NarrativeGenerationError(
+            "LLM generation backend failed before returning any text (" + ", ".join(details) + ")"
+        )
     fields = extract_narrative_fields(getattr(result, "text", None))
     if not any(fields[field] for field in NARRATIVE_FIELDS):
         raise NarrativeGenerationError("LLM response did not contain any valid narrative field")
