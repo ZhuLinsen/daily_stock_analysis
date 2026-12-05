@@ -35,7 +35,18 @@ export const StrategyConsensusStrip: React.FC<StrategyConsensusStripProps> = ({
   consensus,
   language = 'zh',
 }) => {
-  if (!consensus || consensus.totalCount <= 0) {
+  // m2: a degraded payload (missing / non-finite counts) must render nothing
+  // rather than "undefined 多".
+  const countsAreFinite =
+    !!consensus &&
+    [
+      consensus.bullCount,
+      consensus.bearCount,
+      consensus.neutralCount,
+      consensus.totalCount,
+      consensus.conflictCount,
+    ].every((value) => Number.isFinite(value));
+  if (!countsAreFinite || (consensus?.totalCount ?? 0) <= 0) {
     return null;
   }
 
@@ -65,7 +76,7 @@ export const StrategyConsensusStrip: React.FC<StrategyConsensusStripProps> = ({
 
   return (
     <Card padding="none" className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-2.5">
-      <span className="flex items-center gap-1.5 text-sm font-medium text-primary-text">
+      <span className="flex items-center gap-1.5 text-sm font-medium text-foreground">
         <GitCompareArrows className="h-4 w-4 text-cyan" aria-hidden="true" />
         {text.title}
       </span>

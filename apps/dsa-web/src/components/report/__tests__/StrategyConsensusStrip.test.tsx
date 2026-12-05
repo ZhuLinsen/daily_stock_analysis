@@ -31,6 +31,29 @@ describe('StrategyConsensusStrip', () => {
     expect(container).toBeEmptyDOMElement();
   });
 
+  it('renders nothing when counts are missing or non-finite (m2)', () => {
+    // A degraded/malformed payload must never render "undefined 多".
+    const { container } = render(
+      <StrategyConsensusStrip
+        consensus={
+          { ...consensus, totalCount: undefined, bullCount: undefined } as unknown as StrategyConsensusSummary
+        }
+        language="zh"
+      />,
+    );
+    expect(container).toBeEmptyDOMElement();
+
+    const nonFinite = render(
+      <StrategyConsensusStrip
+        consensus={
+          { ...consensus, totalCount: Number.NaN } as unknown as StrategyConsensusSummary
+        }
+        language="zh"
+      />,
+    );
+    expect(nonFinite.container).toBeEmptyDOMElement();
+  });
+
   it('renders distribution counts and consensus line in Chinese', () => {
     render(<StrategyConsensusStrip consensus={consensus} language="zh" />);
     expect(screen.getByText('多策略共识')).toBeTruthy();

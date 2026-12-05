@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import unittest
 
-from src.agent.skills.synthesis import project_consensus_summary
+from src.report_language import project_consensus_summary
 from src.services.report_builder_service import (
     build_analysis_report_payload,
     extract_strategy_consensus,
@@ -147,6 +147,87 @@ class ProjectConsensusSummaryTestCase(unittest.TestCase):
         self.assertEqual(projection["consensus_level"], "unknown")
         self.assertEqual(projection["conflict_severity"], "unknown")
         self.assertEqual(projection["conflict_count"], 3)
+
+    def test_filtered_count_mismatch_degrades_aggregates(self) -> None:
+        """B2: filtered valid counts must match summary_params.opinion_count.
+
+        The contract (docs/multi-strategy-contract.md §阵营分组) requires the
+        group total to equal ``summary_params.opinion_count``. When malformed
+        items were dropped and the totals disagree, the payload's aggregates
+        (consensus_level / conflict_severity) describe a different opinion set
+        and must degrade to ``unknown`` instead of contradicting the counts
+        (e.g. the observed total_count=1 + 共识度：高 render mismatch).
+        """
+        payload = _synthesis_payload()
+        # Drop one supporting item as if it were malformed on disk.
+        payload["supporting_skills"] = payload["supporting_skills"][:1]
+        payload["summary_params"]["opinion_count"] = 4  # engine saw 4 valid
+
+        projection = project_consensus_summary(payload)
+
+        self.assertEqual(projection["total_count"], 3)
+        self.assertEqual(projection["consensus_level"], "unknown")
+        self.assertEqual(projection["conflict_severity"], "unknown")
+
+    def test_matching_opinion_count_keeps_payload_aggregates(self) -> None:
+        payload = _synthesis_payload()
+        payload["summary_params"]["opinion_count"] = 4  # matches valid items
+
+        projection = project_consensus_summary(payload)
+
+        self.assertEqual(projection["consensus_level"], "medium")
+        self.assertEqual(projection["conflict_severity"], "medium")
+
+    def test_single_valid_opinion_never_renders_directional_consensus(self) -> None:
+        """I-4: exactly 1 valid opinion must read as insufficient consensus."""
+        payload = {
+            "supporting_skills": [{"skill_id": "a", "signal": "buy"}],
+            "opposing_skills": [],
+            "consensus_level": "high",
+            "conflict_count": 0,
+            "conflict_severity": "none",
+            "summary_params": {"opinion_count": 1},
+        }
+
+        projection = project_consensus_summary(payload)
+
+        self.assertEqual(projection["total_count"], 1)
+        self.assertEqual(projection["consensus_level"], "insufficient")
+
+    def test_unhashable_and_nonfinite_values_do_not_crash(self) -> None:
+        """m1: list/dict enum values and inf counts must not raise.
+
+        Set membership on an unhashable value raises TypeError and
+        ``int(float('inf'))`` raises OverflowError; the projection must degrade
+        instead of crashing direct callers.
+        """
+        payload = {
+            "supporting_skills": [{"skill_id": "a", "signal": "buy"}],
+            "opposing_skills": [],
+            "consensus_level": ["high"],
+            "conflict_severity": {"severity": "high"},
+            "conflict_count": float("inf"),
+        }
+
+        projection = project_consensus_summary(payload)
+
+        self.assertEqual(projection["consensus_level"], "unknown")
+        self.assertEqual(projection["conflict_severity"], "unknown")
+        self.assertEqual(projection["conflict_count"], 0)
+
+    def test_unparseable_conflict_count_degrades_severity(self) -> None:
+        payload = {
+            "supporting_skills": [{"skill_id": "a", "signal": "buy"}],
+            "opposing_skills": [{"skill_id": "b", "signal": "sell"}],
+            "consensus_level": "medium",
+            "conflict_count": "many",  # present but unparseable
+            "conflict_severity": "medium",
+        }
+
+        projection = project_consensus_summary(payload)
+
+        self.assertEqual(projection["conflict_count"], 0)
+        self.assertEqual(projection["conflict_severity"], "unknown")
 
     def test_conflict_fields_fall_back_to_payload_defaults(self) -> None:
         payload = {

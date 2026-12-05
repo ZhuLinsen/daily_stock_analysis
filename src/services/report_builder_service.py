@@ -14,7 +14,11 @@ from src.analysis_context_pack_overview import (
 from src.config import Config
 from src.data.stock_index_loader import resolve_index_stock_code
 from src.market_phase_summary import rebuild_market_phase_summary_for_stock_code
-from src.report_language import get_localized_stock_name, normalize_report_language
+from src.report_language import (
+    get_localized_stock_name,
+    normalize_report_language,
+    project_consensus_summary,
+)
 from src.schemas.decision_action import build_action_fields
 from src.services.analysis_service import asset_type_from_canonical_code
 from src.services.empty_news import empty_news_disclosure_from_stored
@@ -84,22 +88,38 @@ def stringify_report_strategy_value(value: Any) -> Optional[str]:
     return str(value)
 
 
-def extract_strategy_consensus(raw_result: Any) -> Optional[Dict[str, Any]]:
+def extract_strategy_consensus(
+    raw_result: Any,
+    *,
+    stock_code: Optional[str] = None,
+    query_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """Project ``raw_result.dashboard.strategy_synthesis`` into the compact strip.
 
-    Fail-open by design: missing or malformed data returns None so the API omits
-    the field and the web report renders exactly as before (issue #2071).
+    Fail-open by design. Normal absence (no synthesis payload — the default
+    ``AGENT_MODE=false`` deployment) returns None early without touching the
+    projection at all, so non-agent requests pay neither the projection cost
+    nor any agent-stack import (issue #2071). Only a *present* payload that
+    then fails to project is logged — that indicates contract drift worth
+    surfacing, not a missing key.
     """
+    if not isinstance(raw_result, dict):
+        return None
     try:
-        from src.agent.skills.synthesis import project_consensus_summary
-
-        if not isinstance(raw_result, dict):
-            return None
         dashboard = raw_result.get("dashboard")
-        if not isinstance(dashboard, dict):
+        if not isinstance(dashboard, dict) or "strategy_synthesis" not in dashboard:
             return None
-        return project_consensus_summary(dashboard.get("strategy_synthesis"))
-    except Exception:
+        synthesis = dashboard.get("strategy_synthesis")
+        if synthesis is None:
+            return None
+        return project_consensus_summary(synthesis)
+    except Exception as exc:
+        logger.warning(
+            "strategy consensus projection failed (fail-open): query_id=%s stock_code=%s err=%s",
+            query_id,
+            stock_code,
+            exc,
+        )
         return None
 
 
@@ -304,7 +324,11 @@ def build_analysis_report_payload(
 
     strategy_consensus = None
     for raw_candidate in (raw_result_data, fallback_raw_result_payload):
-        strategy_consensus = extract_strategy_consensus(raw_candidate)
+        strategy_consensus = extract_strategy_consensus(
+            raw_candidate,
+            stock_code=str(stock_code or raw_stock_code or ""),
+            query_id=str(query_id or ""),
+        )
         if strategy_consensus is not None:
             break
 
@@ -314,16 +338,16 @@ def build_analysis_report_payload(
         or extracted_boards.get("sector_rankings") is not None
         or extracted_boards.get("concept_rankings") is not None
     )
-    if (
-        details_data
+    has_baseline_details = (
+        bool(details_data)
         or any(extracted_fundamental.values())
         or has_board_details
         or market_structure is not None
         or context_snapshot is not None
         or analysis_context_pack_overview is not None
         or news_disclosure is not None
-        or strategy_consensus is not None
-    ):
+    )
+    if has_baseline_details:
         concept_rankings = extracted_boards.get("concept_rankings")
         if concept_rankings is None and api_context_snapshot is not None:
             try:
@@ -352,6 +376,11 @@ def build_analysis_report_payload(
             "market_structure": market_structure,
             "strategy_consensus": strategy_consensus,
         }
+    elif strategy_consensus is not None:
+        # Summary-only details (review B1): the baseline returned details=None
+        # here, so the consensus strip must never widen the payload — expose
+        # only the compact projection, never raw_result / context_snapshot.
+        details = {"strategy_consensus": strategy_consensus}
 
     return {
         "meta": meta,
