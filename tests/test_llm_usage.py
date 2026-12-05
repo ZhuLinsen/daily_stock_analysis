@@ -1083,6 +1083,25 @@ class TestLLMUsageNormalizer(unittest.TestCase):
         self.assertNotIn("sctp12345tAbCdEf", sanitized)
         self.assertIn("https://doc.max.ft07.com/", sanitized)
 
+    def test_sanitize_redacts_quoted_backtick_and_trailing_slash_max_urls(self):
+        from src.utils.sanitize import sanitize_decision_signal_text
+
+        secret = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        cases = [
+            f"通道地址 `{f'https://12345.max.ft07.com/{secret}.send'}` 异常",
+            f"通道地址 “https://12345.max.ft07.com/{secret}.send”已失效",
+            f'url="https://12345.max.ft07.com/{secret}.send"',
+            f"url='https://12345.max.ft07.com/{secret}.send/'",
+            f"https://12345.max.ft07.com/{secret}.send/",
+            f"https://12345.max.ft07.com/send/{secret}.send/",
+            f"地址：https://12345.max.ft07.com/{secret}.send。",
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                sanitized = sanitize_decision_signal_text(raw)
+                self.assertNotIn(secret, sanitized)
+                self.assertIn("[REDACTED_URL]", sanitized)
+
 
 class TestLLMUsageHMAC(unittest.TestCase):
     def tearDown(self):

@@ -2400,6 +2400,35 @@ class TestServerchan3Sender(unittest.TestCase):
         )
 
     @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_max_success_redacts_readkey_and_sendkey_in_info_logs(self, mock_post):
+        readkey = "SCTSECRETREADKEY987654"
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        mock_post.return_value = _response(
+            200,
+            {
+                "code": 0,
+                "message": f"ok via https://12345.max.ft07.com/{key}.send",
+                "data": {
+                    "pushid": "10086",
+                    "readkey": readkey,
+                    "errno": 0,
+                },
+            },
+        )
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="INFO") as logs:
+            result = sender.send_to_serverchan3("market summary", title="Max Title")
+
+        self.assertTrue(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(readkey, joined_logs)
+        self.assertNotIn(key, joined_logs)
+        self.assertIn("10086", joined_logs)
+        self.assertIn("[REDACTED]", joined_logs)
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
     def test_send_routes_serverchan3_sctp(self, mock_post):
         mock_post.return_value = _response(200, {"code": 0})
         key = "sctp12345tAbCdEf"

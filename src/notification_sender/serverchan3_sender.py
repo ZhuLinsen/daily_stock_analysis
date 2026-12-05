@@ -8,12 +8,12 @@ Server酱 发送提醒服务（支持 Server酱 Max / Server酱³ / Turbo）
 from datetime import datetime
 import logging
 import re
-from typing import Optional
+from typing import Any, Optional
 import requests
 
 from src.config import Config
 from src.formatters import strip_hidden_markdown_metadata
-from src.utils.sanitize import sanitize_diagnostic_text
+from src.utils.sanitize import redact_sensitive_mapping, sanitize_diagnostic_text
 
 
 logger = logging.getLogger(__name__)
@@ -69,6 +69,21 @@ class Serverchan3Sender:
     def _redact_secret(text: str, sendkey: str) -> str:
         redacted = text.replace(sendkey, "[REDACTED]") if sendkey else text
         return sanitize_diagnostic_text(redacted)
+
+    @classmethod
+    def _redact_response_payload(cls, payload: Any, sendkey: str) -> Any:
+        redacted = redact_sensitive_mapping(payload)
+        return cls._redact_payload_values(redacted, sendkey)
+
+    @classmethod
+    def _redact_payload_values(cls, obj: Any, sendkey: str) -> Any:
+        if isinstance(obj, dict):
+            return {k: cls._redact_payload_values(v, sendkey) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [cls._redact_payload_values(item, sendkey) for item in obj]
+        if isinstance(obj, str):
+            return cls._redact_secret(obj, sendkey)
+        return obj
 
     def send_to_serverchan3(
         self,
@@ -130,7 +145,8 @@ class Serverchan3Sender:
 
             if response.status_code == 200:
                 result = response.json()
-                logger.info(f"ServerChan message sent successfully: {result}")
+                safe_result = self._redact_response_payload(result, sendkey)
+                logger.info(f"ServerChan message sent successfully: {safe_result}")
                 return True
             else:
                 logger.error(f"ServerChan request failed: HTTP {response.status_code}")
