@@ -77,6 +77,14 @@ from src.utils.market_review_region import normalize_market_review_region_lenien
 
 logger = logging.getLogger(__name__)
 
+# Snapshot of os.environ before any ``.env`` loading. python-dotenv is only
+# invoked inside ``setup_env()``, so at this module's import time the env
+# still reflects deployment-level injections (Docker ``environment:``/``-e``,
+# shell exports). Mirrors ``main._INITIAL_PROCESS_ENV``: keys present here are
+# process-level overrides that a later ``.env``-driven reload must not prune
+# from ``os.environ`` when their file copy disappears.
+PRE_DOTENV_PROCESS_ENV: frozenset[str] = frozenset(os.environ)
+
 @dataclass
 class ConfigIssue:
     """Structured configuration validation issue with a severity level.

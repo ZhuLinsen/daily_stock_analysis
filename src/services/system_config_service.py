@@ -16,7 +16,9 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse, urlunparse
 
 import requests
+from dotenv import dotenv_values
 
+import src.config
 from src.config import (
     ANSPIRE_LLM_BASE_URL_DEFAULT,
     ANSPIRE_LLM_MODEL_DEFAULT,
@@ -203,10 +205,37 @@ _SETUP_PRIMARY_MODEL_REASONS_EN = {
 _ENV_FILE_MANAGED_KEYS: Optional[Set[str]] = None
 
 
+def _read_env_file_managed_keys() -> Optional[Set[str]]:
+    """Snapshot the .env-managed keys, excluding deployment-injected ones.
+
+    Mirrors ``main._reload_env_file_values_preserving_overrides``: a key the
+    deployment (Docker ``environment:``/``-e``, shell) placed in the process
+    env before ``.env`` loading (``src.config.PRE_DOTENV_PROCESS_ENV``) is a
+    process-level override, and removing its file copy must not clear it from
+    ``os.environ``.
+
+    Returns ``None`` when the file cannot be read so callers can fall back to
+    lazy capture; this must never crash module import.
+    """
+    try:
+        values = dotenv_values(ConfigManager._resolve_env_path())
+    except Exception:  # pragma: no cover - defensive
+        return None
+    injected = src.config.PRE_DOTENV_PROCESS_ENV
+    return {str(key) for key in values if key is not None and key not in injected}
+
+
+# Captured at process bootstrap (module import), not lazily at the first full
+# WebUI reload: a key deleted from .env before any save happened would never
+# enter a lazily-captured baseline and its stale os.environ value would
+# survive every later reload (issue #2735 regression).
+_ENV_FILE_MANAGED_KEYS = _read_env_file_managed_keys()
+
+
 def reset_env_file_managed_keys() -> None:
-    """Forget the observed .env key baseline (tests and process restarts)."""
+    """Recapture the .env key baseline from the current file (tests, restarts)."""
     global _ENV_FILE_MANAGED_KEYS
-    _ENV_FILE_MANAGED_KEYS = None
+    _ENV_FILE_MANAGED_KEYS = _read_env_file_managed_keys()
 
 
 def _prune_env_file_removed_keys(current_keys: Set[str]) -> None:
@@ -222,14 +251,20 @@ def _prune_env_file_removed_keys(current_keys: Set[str]) -> None:
 
     Keys that never appeared in the .env file (Docker ``environment:``/-e
     injections such as PATH) are never tracked, so they are never pruned.
+    Keys present in the process env before ``.env`` loading
+    (``src.config.PRE_DOTENV_PROCESS_ENV``) are likewise exempt even when a
+    duplicate copy once lived in the file, matching the scheduled-reload
+    semantics in ``main._reload_env_file_values_preserving_overrides``.
     """
     global _ENV_FILE_MANAGED_KEYS
+    injected = src.config.PRE_DOTENV_PROCESS_ENV
+    managed_keys = {key for key in current_keys if key not in injected}
     if _ENV_FILE_MANAGED_KEYS is None:
-        _ENV_FILE_MANAGED_KEYS = set(current_keys)
+        _ENV_FILE_MANAGED_KEYS = managed_keys
         return
-    for key in _ENV_FILE_MANAGED_KEYS - current_keys:
+    for key in _ENV_FILE_MANAGED_KEYS - managed_keys:
         os.environ.pop(key, None)
-    _ENV_FILE_MANAGED_KEYS = set(current_keys)
+    _ENV_FILE_MANAGED_KEYS = managed_keys
 
 
 class SystemConfigService:

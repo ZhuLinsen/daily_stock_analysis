@@ -19,7 +19,9 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import src.config as config_module
 from src.config import Config, setup_env
 from src.core.config_manager import ConfigManager
 from src.notification import NotificationChannel, NotificationService
@@ -39,22 +41,25 @@ class EnvKeyRemovalReloadTestCase(unittest.TestCase):
         )
         os.environ["ENV_FILE"] = str(self.env_path)
         Config.reset_instance()
+        # Hermeticity: the singleton must really be gone before each test.
+        self.assertIsNone(Config._instance)
         self.manager = ConfigManager(env_path=self.env_path)
         self.service = SystemConfigService(manager=self.manager)
-        # Simulate the historical runtime state: an earlier WebUI save ran
-        # setup_env(override=True) and loaded the sendkey into os.environ,
-        # and the managed-key baseline was captured at that point.
+        # Simulate process bootstrap exactly as the real app does it:
+        # setup_env() loads the .env into os.environ, and the managed-key
+        # baseline is captured from the file on disk at that moment. The
+        # baseline must NOT be seeded lazily from the post-save snapshot of
+        # the first full WebUI reload - that would miss keys deleted from
+        # .env before any save happened (issue #2735 regression).
         setup_env(override=True)
         system_config_service.reset_env_file_managed_keys()
-        system_config_service._prune_env_file_removed_keys(
-            set(self.manager.read_config_map())
-        )
 
     def tearDown(self) -> None:
         Config.reset_instance()
         os.environ.pop("SERVERCHAN3_SENDKEY", None)
-        os.environ.pop("ENV_FILE", None)
+        os.environ.pop("SCHEDULE_ENABLED", None)
         system_config_service.reset_env_file_managed_keys()
+        os.environ.pop("ENV_FILE", None)
         self.temp_dir.cleanup()
 
     def _remove_sendkey_from_env_file(self) -> None:
@@ -96,6 +101,60 @@ class EnvKeyRemovalReloadTestCase(unittest.TestCase):
             self.assertIsNone(os.environ.get("SERVERCHAN3_SENDKEY"))
         finally:
             os.environ.pop("DSA_TEST_NEVER_IN_ENV_FILE", None)
+
+    def test_manual_env_edit_before_first_full_save_is_pruned(self) -> None:
+        # The key is removed from .env BEFORE any full WebUI save happened
+        # (no baseline-establishing save yet). The first full reload must
+        # still prune the stale process-env value: the baseline reflects the
+        # file at process bootstrap, not the post-save snapshot.
+        self._remove_sendkey_from_env_file()
+        version = self.manager.get_config_version()
+        self.service.update(
+            version,
+            [{"key": "SCHEDULE_ENABLED", "value": "false"}],
+            reload_now=True,
+        )
+        self.assertIsNone(os.environ.get("SERVERCHAN3_SENDKEY"))
+        config = Config.get_instance()
+        self.assertIsNone(config.serverchan3_sendkey)
+        self.assertNotIn(
+            NotificationChannel.SERVERCHAN3,
+            NotificationService.detect_configured_channels(config),
+        )
+
+    def test_startup_injected_key_survives_removal_of_env_file_copy(self) -> None:
+        # A key injected by the deployment environment (Docker
+        # ``environment:``/``-e``, present before .env loading) must survive
+        # removal of its duplicate .env copy, matching the scheduled-reload
+        # semantics of main._reload_env_file_values_preserving_overrides.
+        with mock.patch.object(
+            config_module,
+            "PRE_DOTENV_PROCESS_ENV",
+            frozenset({"SERVERCHAN3_SENDKEY"}),
+        ):
+            # A prior full save establishes the managed-key baseline while
+            # the .env still carries the duplicate copy.
+            system_config_service.reset_env_file_managed_keys()
+            version = self.manager.get_config_version()
+            self.service.update(
+                version,
+                [{"key": "SCHEDULE_ENABLED", "value": "false"}],
+                reload_now=True,
+            )
+            # Deployment keeps injecting the key; only the file copy goes away.
+            self._remove_sendkey_from_env_file()
+            version = self.manager.get_config_version()
+            self.service.update(
+                version,
+                [{"key": "SCHEDULE_ENABLED", "value": "true"}],
+                reload_now=True,
+            )
+            self.assertEqual(
+                os.environ.get("SERVERCHAN3_SENDKEY"), "SCT_old_key"
+            )
+            self.assertEqual(
+                Config.get_instance().serverchan3_sendkey, "SCT_old_key"
+            )
 
     def test_webui_save_then_delete_flow_stays_unconfigured(self) -> None:
         # Full WebUI lifecycle: save the sendkey, then clear the field in the
