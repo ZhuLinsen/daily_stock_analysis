@@ -265,7 +265,6 @@ def _english_negated_action_matches(text: str) -> set[DecisionAction]:
     matches: set[DecisionAction] = set()
     negation_prefix = (
         r"(?:not\s+(?:(?:a|an)\s+|to\s+|(?:recommended|advised|suggested)\s+to\s+)?|"
-        r"never\s+|"
         r"no\s+(?:need\s+to\s+)?|"
         r"need\s+not\s+|"
         r"cannot\s+|can't\s+|cant\s+|"

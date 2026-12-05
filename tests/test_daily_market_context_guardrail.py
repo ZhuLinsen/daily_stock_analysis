@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 
-from src.analyzer import AnalysisResult
+from src.analyzer import AnalysisResult, populate_decision_action_fields
 from src.core.pipeline import StockAnalysisPipeline
 from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
 from src.services.decision_signal_extractor import (
@@ -392,33 +392,36 @@ def test_conservative_market_context_does_not_leak_negation_across_sentence_boun
     for advice in (
         "No reason to wait. Buy now.",
         "Why wait? Buy now.",
+        "No need to add at $20. Buy now.",
+        "No need to hold at $20. Buy now.",
         "Not only a strong buy but also a top pick.",
     ):
-        result = _result()
-        result.decision_type = "buy"
-        result.operation_advice = advice
-        result.action = "buy"
-        result.sentiment_score = 82
-        result.confidence_level = "High"
-        advice_before = result.operation_advice
+        for explicit_action in ("buy", None):
+            result = _result()
+            result.decision_type = "buy"
+            result.operation_advice = advice
+            result.action = explicit_action
+            result.sentiment_score = 82
+            result.confidence_level = "High"
+            advice_before = result.operation_advice
 
-        adjustments = apply_daily_market_context_guardrail(
-            result,
-            daily_market_context=high_risk_context,
-            report_language="en",
-        )
-        StockAnalysisPipeline._refresh_decision_action_for_final_result(
-            result,
-            report_type="simple",
-            previous_operation_advice=advice_before,
-        )
+            adjustments = apply_daily_market_context_guardrail(
+                result,
+                daily_market_context=high_risk_context,
+                report_language="en",
+            )
+            StockAnalysisPipeline._refresh_decision_action_for_final_result(
+                result,
+                report_type="simple",
+                previous_operation_advice=advice_before,
+            )
 
-        assert "daily_market_context_buy_softened" in adjustments
-        assert result.decision_type == "hold"
-        assert result.operation_advice == "Watch"
-        assert result.sentiment_score == 52
-        assert result.action == "watch"
-        assert resolve_decision_signal_action_fields(result, report_type="simple")["action"] == "watch"
+            assert "daily_market_context_buy_softened" in adjustments
+            assert result.decision_type == "hold"
+            assert result.operation_advice == "Watch"
+            assert result.sentiment_score == 52
+            assert result.action == "watch"
+            assert resolve_decision_signal_action_fields(result, report_type="simple")["action"] == "watch"
 
 
 def test_conservative_market_context_negated_buy_never_publishes_buy_action_or_signal() -> None:
@@ -564,3 +567,81 @@ def test_conservative_market_context_caps_calibration_adjusted_score_with_non_fi
     assert signal_payload is not None
     assert signal_payload["action"] == "watch"
     assert signal_payload["score"] == 52
+
+
+def test_conservative_market_context_softens_negated_add_before_score_alignment_in_normal_path() -> None:
+    high_risk_context = {
+        "region": "us",
+        "trade_date": "2026-06-06",
+        "summary": "Market cooling and elevated risk.",
+        "risk_tags": ["high_risk"],
+    }
+    for advice in ("Not recommended to add aggressively.", "Not to add aggressively."):
+        result = _result()
+        result.decision_type = "buy"
+        result.operation_advice = advice
+        result.sentiment_score = 82
+        result.confidence_level = "High"
+        result.dashboard = {
+            "sentiment_score": 82,
+            "operation_advice": advice,
+            "decision_type": "buy",
+        }
+        populate_decision_action_fields(result, explicit_action=None, align_with_score=False)
+        advice_before = result.operation_advice
+
+        adjustments = apply_daily_market_context_guardrail(
+            result,
+            daily_market_context=high_risk_context,
+            report_language="en",
+        )
+        StockAnalysisPipeline._refresh_decision_action_for_final_result(
+            result,
+            report_type="simple",
+            previous_operation_advice=advice_before,
+        )
+
+        assert "daily_market_context_buy_softened" in adjustments
+        assert result.decision_type == "hold"
+        assert result.operation_advice == "Watch"
+        assert result.sentiment_score == 52
+        assert result.action == "watch"
+        signal_payload = build_decision_signal_payload_from_report(
+            result,
+            trace_id="trace-negated-add-normal",
+            query_source="cli",
+            report_type="simple",
+            profile_source="auto_default",
+        )
+        assert signal_payload is not None
+        assert signal_payload["action"] == "watch"
+        assert signal_payload["score"] == 52
+
+
+def test_decision_signal_extractor_ignores_non_finite_calibration_raw_score() -> None:
+    for bad_raw in (math.inf, 10**400, True):
+        result = _result()
+        result.decision_type = "hold"
+        result.operation_advice = "Watch"
+        result.action = "watch"
+        result.sentiment_score = 52
+        result.dashboard = {
+            "sentiment_score": 52,
+            "decision_score_calibration": {
+                "raw_score": bad_raw,
+                "adjusted_score": 52,
+                "final_action": "watch",
+                "guardrail_reason": "daily_market_context_buy_softened",
+            },
+        }
+        payload = build_decision_signal_payload_from_report(
+            result,
+            trace_id="trace-nonfinite-raw-score",
+            query_source="cli",
+            report_type="simple",
+            profile_source="auto_default",
+        )
+        assert payload is not None
+        assert payload["action"] == "watch"
+        assert payload["score"] == 52
+        assert payload["metadata"]["raw_score"] == 52

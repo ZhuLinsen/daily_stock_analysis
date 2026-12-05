@@ -6,14 +6,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 import math
 import re
-from typing import Any, List
+from typing import Any, List, Optional
 
 from src.report_language import (
     localize_confidence_level,
     localize_operation_advice,
     normalize_report_language,
 )
-from src.schemas.decision_action import normalize_decision_action
+from src.schemas.decision_action import build_action_fields, normalize_decision_action
+from src.schemas.decision_scale import extract_decision_guardrail_reason
 
 
 _CONSERVATIVE_TAGS = {"high_risk", "market_cooling", "conservative", "low_position_cap"}
@@ -46,7 +47,7 @@ _AGGRESSIVE_BUY_MARKERS_KO = (
 _NEGATION_HINTS_ZH = ("暂不", "不建议", "不应", "不宜", "不能", "无法", "不允许", "禁止", "避免", "不要", "别", "先不")
 _NEGATION_HINTS_EN = ("not", "do not", "don't", "don’t", "no", "never", "avoid", "avoids", "avoided", "avoiding")
 _NEGATION_HINTS_KO = ("권하지 않", "하지 않", "하지 마", "불가", "금지", "피하", "보류", "않", "말")
-_CLAUSE_SEPARATOR_RE = re.compile(r"[，,。；;:：？?!！）（()]|(?<!\d)\.(?!\d)")
+_CLAUSE_SEPARATOR_RE = re.compile(r"[，,。；;:：？?!！）（()]|(?:(?<!\d)\.|(?<=\d)\.(?!\d))")
 _ENGLISH_NON_NEGATION_NOT_RE = re.compile(
     r"(?<![a-z0-9_])not(?!\s+(?:only|just|merely|simply)(?![a-z0-9_]))(?![a-z0-9_])"
 )
@@ -250,6 +251,52 @@ def _is_conservative_context(context: Any) -> bool:
     )
 
 
+def _safe_bounded_score(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    score = int(numeric)
+    return score if 0 <= score <= 100 else None
+
+
+def _resolves_to_bullish_public_action(result: Any, advice: str) -> bool:
+    explicit_action = normalize_decision_action(getattr(result, "action", None))
+    raw_action = explicit_action or normalize_decision_action(advice)
+    if raw_action in {"buy", "add"}:
+        return True
+
+    dashboard = getattr(result, "dashboard", None)
+    effective_score = None
+    if isinstance(dashboard, Mapping):
+        calibration = dashboard.get("decision_score_calibration")
+        if isinstance(calibration, Mapping):
+            effective_score = _safe_bounded_score(calibration.get("adjusted_score"))
+    if effective_score is None:
+        effective_score = _safe_bounded_score(getattr(result, "sentiment_score", None))
+
+    guardrail_reason = extract_decision_guardrail_reason(
+        {
+            "guardrail_reason": getattr(result, "guardrail_reason", None),
+            "downgrade_reason": getattr(result, "downgrade_reason", None),
+            "dashboard": dashboard,
+            "metadata": getattr(result, "metadata", None),
+        }
+    )
+    aligned = build_action_fields(
+        operation_advice=advice,
+        explicit_action=getattr(result, "action", None),
+        sentiment_score=effective_score,
+        guardrail_reason=guardrail_reason,
+        align_with_score=True,
+    )["action"]
+    return aligned in {"buy", "add"}
+
+
 def _has_aggressive_buy_signal(result: Any, *, language: str) -> bool:
     decision_type = str(getattr(result, "decision_type", "") or "").lower()
     advice = str(getattr(result, "operation_advice", "") or "")
@@ -258,18 +305,14 @@ def _has_aggressive_buy_signal(result: Any, *, language: str) -> bool:
         if _contains_any(advice, markers, language=language):
             return True
         if _contains_any(advice, markers, language=language, require_negation=True):
-            explicit_action = normalize_decision_action(getattr(result, "action", None))
-            inferred_action = explicit_action or normalize_decision_action(advice)
-            if inferred_action in {"buy", "add"}:
-                return True
+            if language == "en":
+                return _resolves_to_bullish_public_action(result, advice)
             return False
         return True
     if _contains_any(advice, markers, language=language):
         return True
-    if _contains_any(advice, markers, language=language, require_negation=True):
-        explicit_action = normalize_decision_action(getattr(result, "action", None))
-        inferred_action = explicit_action or normalize_decision_action(advice)
-        return inferred_action in {"buy", "add"}
+    if language == "en" and _contains_any(advice, markers, language=language, require_negation=True):
+        return _resolves_to_bullish_public_action(result, advice)
     return False
 
 
