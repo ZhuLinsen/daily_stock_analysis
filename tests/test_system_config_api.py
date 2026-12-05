@@ -29,6 +29,7 @@ from api.v1.schemas.system_config import (
 import src.auth as auth
 from src.config import Config
 from src.core.config_manager import ConfigManager
+from src.core.config_registry import get_registered_field_keys
 from src.services.system_config_service import SystemConfigService
 
 
@@ -42,6 +43,10 @@ class SystemConfigApiTestCase(unittest.TestCase):
         auth._password_hash_stored = None
         auth._rate_limit = {}
 
+        self._env_guard = patch.dict(os.environ, {}, clear=False)
+        self._env_guard.start()
+        for key in get_registered_field_keys():
+            os.environ.pop(key, None)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.env_path = Path(self.temp_dir.name) / ".env"
         self.env_path.write_text(
@@ -57,8 +62,6 @@ class SystemConfigApiTestCase(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
-        self._orig_dsa_desktop_mode = os.environ.get("DSA_DESKTOP_MODE")
-        self._orig_database_path = os.environ.get("DATABASE_PATH")
         os.environ["ENV_FILE"] = str(self.env_path)
         os.environ["DATABASE_PATH"] = str(Path(self.temp_dir.name) / "system_config_api_test.db")
         Config.reset_instance()
@@ -71,15 +74,7 @@ class SystemConfigApiTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         Config.reset_instance()
         self._verify_session_patch.stop()
-        os.environ.pop("ENV_FILE", None)
-        if self._orig_dsa_desktop_mode is None:
-            os.environ.pop("DSA_DESKTOP_MODE", None)
-        else:
-            os.environ["DSA_DESKTOP_MODE"] = self._orig_dsa_desktop_mode
-        if self._orig_database_path is None:
-            os.environ.pop("DATABASE_PATH", None)
-        else:
-            os.environ["DATABASE_PATH"] = self._orig_database_path
+        self._env_guard.stop()
         self.temp_dir.cleanup()
 
     @staticmethod

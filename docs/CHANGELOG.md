@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 修复 WebUI 配置展示、通知测试与运行时 `Config` 环境变量优先级不一致的问题（Fixes #2735）：将 `SystemConfigService.get_config()` 与配置校验合并逻辑对齐运行时优先级（非 `.env` 优先键保持 `os.environ > .env`，`.env` 优先键在捕获到显式启动期环境变量覆盖时优先显示运行态），避免容器 `docker restart` 后 `.env` 空值掩盖容器环境变量中仍生效的推送凭据（如 `SERVERCHAN3_SENDKEY`）导致设置页显示为空且通知测试报缺失、手动分析却实际推送；同时记录进程启动期环境变量快照，在 WebUI 修改或清空由进程/容器环境变量注入的配置时返回明确提示，指引更新宿主机 `.env`/容器环境变量并执行 `docker compose up -d --force-recreate` 持久化。
 - [改进] A 股大盘复盘优先展示题材涨跌榜，过滤宽泛概念、平盘及反向条目，概念行情超时或无有效题材时自动降级东方财富板块异动样本并标注口径，两路均不可用时回退行业参考；Web、IM Markdown 推送与分享图统一使用「题材 / 领涨题材 Top 5 / 领跌题材 Top 5」口径并自动净化旧历史复盘脏表。
 - [修复] 修复 Anthropic Claude 5+ 系列模型因请求携带已弃用 `temperature` 参数失败的问题（Fixes #2712）：在 `src/llm/generation_params.py` 为 Claude 5+ 系列省略 `temperature`（保留 Claude 3/4 行为），并在 `src/llm/errors.py` 识别参数 `deprecated` 报错以触发一次性去掉参数重试与缓存自愈。
 - [修复] 修复 Web 剪贴板复制按钮在内容刚渲染完成时点击被延迟 `useEffect` 静默取消的竞态问题：将 `ReportMarkdownPanel`、`ReportDetails`、`JsonViewer`、`MarketReviewReportView`、`ReportDiagnostics` 与 `ChatPage` 中随内容/会话变更作废旧复制令牌的逻辑由异步 `useEffect` 改为 commit 期同步执行的 `useLayoutEffect`，消除真实快速点击与 `web-gate` 单测（`ReportMarkdownPanel.test.tsx`）偶发丢失「已复制」状态的问题。

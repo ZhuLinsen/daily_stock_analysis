@@ -18,6 +18,7 @@ import requests
 
 from src.config import ANSPIRE_LLM_MODEL_DEFAULT, Config
 from src.core.config_manager import ConfigManager
+from src.core.config_registry import get_registered_field_keys
 from src.llm.backend_registry import GENERATION_ONLY_BACKEND_IDS
 from src.llm.transport import use_transport
 from src.services.system_config_service import ConfigConflictError, ConfigImportError, ConfigValidationError, SystemConfigService
@@ -25,6 +26,10 @@ from src.services.system_config_service import ConfigConflictError, ConfigImport
 
 class SystemConfigServiceTestCase(unittest.TestCase):
     def setUp(self) -> None:
+        self._env_guard = patch.dict(os.environ, {}, clear=False)
+        self._env_guard.start()
+        for key in get_registered_field_keys():
+            os.environ.pop(key, None)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.env_path = Path(self.temp_dir.name) / ".env"
         self.env_path.write_text(
@@ -47,7 +52,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
 
     def tearDown(self) -> None:
         Config.reset_instance()
-        os.environ.pop("ENV_FILE", None)
+        self._env_guard.stop()
         self.temp_dir.cleanup()
 
     def _rewrite_env(self, *lines: str) -> None:
@@ -6130,6 +6135,250 @@ class SystemConfigServiceTestCase(unittest.TestCase):
                 "SCHEDULE_TIME=18:00",
                 "LOG_LEVEL=INFO",
             )
+
+    @patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_issue_2735_docker_restart_runtime_env_matches_get_config_and_notification_test(
+        self,
+        mock_post,
+    ) -> None:
+        """Issue #2735: after container restart with env_file still injecting SERVERCHAN3_SENDKEY
+        while persisted .env has SERVERCHAN3_SENDKEY=, runtime Config, WebUI get_config(),
+        and test_notification_channel() must all reflect the active runtime key.
+        """
+        mock_post.return_value = self._mock_http_response(200, {"code": 0})
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "GEMINI_API_KEY=secret-key-value",
+            "LOG_LEVEL=INFO",
+            "SERVERCHAN3_SENDKEY=",
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "ENV_FILE": str(self.env_path),
+                "SERVERCHAN3_SENDKEY": "sctp123t_old_sendkey",
+            },
+            clear=True,
+        ):
+            Config.reset_instance()
+            runtime_cfg = Config.get_instance()
+            self.assertEqual(runtime_cfg.serverchan3_sendkey, "sctp123t_old_sendkey")
+
+            payload = self.service.get_config(include_schema=True)
+            item_map = {item["key"]: item for item in payload["items"]}
+            self.assertEqual(item_map["SERVERCHAN3_SENDKEY"]["value"], "sctp123t_old_sendkey")
+            self.assertTrue(item_map["SERVERCHAN3_SENDKEY"]["raw_value_exists"])
+
+            # Simulates WebUI NotificationTestPanel submitting rawActiveItems unchanged.
+            notification_items = [
+                {"key": item["key"], "value": item["value"]}
+                for item in payload["items"]
+                if item.get("schema", {}).get("category") == "notification"
+            ]
+            for submitted_items in (
+                notification_items,
+                [],
+                [{"key": "SERVERCHAN3_SENDKEY", "value": "******"}],
+            ):
+                mock_post.reset_mock()
+                test_res = self.service.test_notification_channel(
+                    channel="serverchan3",
+                    items=submitted_items,
+                    mask_token="******",
+                    title="Test",
+                    content="Body",
+                    timeout_seconds=3,
+                )
+                self.assertTrue(test_res["success"], test_res)
+                self.assertEqual(
+                    mock_post.call_args[0][0],
+                    "https://123.push.ft07.com/send/sctp123t_old_sendkey.send",
+                )
+
+    @patch.object(SystemConfigService, "_reload_runtime_singletons")
+    def test_issue_2735_clearing_bootstrap_env_key_updates_runtime_and_warns_recreate(
+        self,
+        _mock_reload_runtime_singletons,
+    ) -> None:
+        """Clearing a container-injected key in WebUI disables it immediately in-process
+        and returns an actionable warning about docker restart vs --force-recreate.
+        """
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "GEMINI_API_KEY=secret-key-value",
+            "LOG_LEVEL=INFO",
+            "SERVERCHAN3_SENDKEY=",
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "ENV_FILE": str(self.env_path),
+                "SERVERCHAN3_SENDKEY": "sctp123t_old_sendkey",
+            },
+            clear=True,
+        ):
+            Config.reset_instance()
+            self.assertEqual(Config.get_instance().serverchan3_sendkey, "sctp123t_old_sendkey")
+
+            # Editing an unrelated .env-only key first must NOT produce a container-env warning,
+            # and must NOT lose the process bootstrap env snapshot for subsequent saves.
+            unrelated = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "LOG_LEVEL", "value": "DEBUG"}],
+                reload_now=True,
+            )
+            self.assertTrue(unrelated["success"])
+            self.assertFalse(
+                any("--force-recreate" in w for w in unrelated["warnings"]),
+                unrelated["warnings"],
+            )
+
+            # Now clear SERVERCHAN3_SENDKEY (even though .env already has SERVERCHAN3_SENDKEY=).
+            cleared = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "SERVERCHAN3_SENDKEY", "value": ""}],
+                reload_now=True,
+            )
+            self.assertTrue(cleared["success"])
+            self.assertFalse(Config.get_instance().serverchan3_sendkey)
+
+            items_after = {
+                item["key"]: item
+                for item in self.service.get_config(include_schema=True)["items"]
+            }
+            self.assertEqual(items_after["SERVERCHAN3_SENDKEY"]["value"], "")
+
+            test_after = self.service.test_notification_channel(
+                channel="serverchan3",
+                items=[{"key": "SERVERCHAN3_SENDKEY", "value": items_after["SERVERCHAN3_SENDKEY"]["value"]}],
+                title="Test",
+                content="Body",
+                timeout_seconds=3,
+            )
+            self.assertFalse(test_after["success"])
+            self.assertEqual(test_after["error_code"], "config_missing")
+
+            env_warnings = [w for w in cleared["warnings"] if "SERVERCHAN3_SENDKEY" in w]
+            self.assertEqual(len(env_warnings), 1, cleared["warnings"])
+            self.assertIn("docker restart", env_warnings[0])
+            self.assertIn("docker compose up -d --force-recreate", env_warnings[0])
+            self.assertNotIn("sctp123t_old_sendkey", env_warnings[0])
+
+    @patch.object(SystemConfigService, "_reload_runtime_singletons")
+    def test_update_env_file_only_key_produces_no_bootstrap_env_warning(
+        self,
+        _mock_reload_runtime_singletons,
+    ) -> None:
+        """Clearing a key that existed only in .env (not in bootstrap os.environ)
+        must not emit a container/process environment override warning.
+        """
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "GEMINI_API_KEY=secret-key-value",
+            "LOG_LEVEL=INFO",
+            "SERVERCHAN3_SENDKEY=sctp123t_from_file",
+        )
+
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
+            Config.reset_instance()
+            self.assertEqual(Config.get_instance().serverchan3_sendkey, "sctp123t_from_file")
+
+            response = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "SERVERCHAN3_SENDKEY", "value": ""}],
+                reload_now=True,
+            )
+            self.assertTrue(response["success"])
+            self.assertFalse(Config.get_instance().serverchan3_sendkey)
+            self.assertFalse(
+                any("--force-recreate" in w or "docker restart" in w for w in response["warnings"]),
+                response["warnings"],
+            )
+
+            items_after = {
+                item["key"]: item
+                for item in self.service.get_config(include_schema=True)["items"]
+            }
+            self.assertEqual(items_after["SERVERCHAN3_SENDKEY"]["value"], "")
+
+    def test_get_config_masks_server_masked_key_from_runtime_env_when_env_file_empty(self) -> None:
+        """Server-masked keys injected via runtime os.environ must appear masked (not empty)
+        and submitting the untouched mask token must not trigger a bootstrap-env warning.
+        """
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "GEMINI_API_KEY=secret-key-value",
+            "LLM_USAGE_HMAC_SECRET=",
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "ENV_FILE": str(self.env_path),
+                "LLM_USAGE_HMAC_SECRET": "telemetry-runtime-secret",
+            },
+            clear=True,
+        ):
+            Config.reset_instance()
+            Config.get_instance()
+
+            payload = self.service.get_config(include_schema=True)
+            item_map = {item["key"]: item for item in payload["items"]}
+            self.assertEqual(item_map["LLM_USAGE_HMAC_SECRET"]["value"], payload["mask_token"])
+            self.assertTrue(item_map["LLM_USAGE_HMAC_SECRET"]["is_masked"])
+
+            unchanged = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "LLM_USAGE_HMAC_SECRET", "value": payload["mask_token"]}],
+                mask_token=payload["mask_token"],
+                reload_now=False,
+            )
+            self.assertTrue(unchanged["success"])
+            self.assertFalse(
+                any("LLM_USAGE_HMAC_SECRET" in w for w in unchanged["warnings"]),
+                unchanged["warnings"],
+            )
+
+    def test_get_config_respects_captured_bootstrap_override_for_env_file_priority_keys(self) -> None:
+        """Keys in _WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS follow captured bootstrap override
+        when Config loaded an explicit differing env var, and follow .env otherwise.
+        """
+        self._rewrite_env("STOCK_LIST=600519", "LOG_LEVEL=INFO")
+
+        with patch.dict(
+            os.environ,
+            {
+                "ENV_FILE": str(self.env_path),
+                "STOCK_LIST": "300750",
+            },
+            clear=True,
+        ):
+            Config.reset_instance()
+            self.assertEqual(Config.get_instance().stock_list, ["300750"])
+
+            payload = self.service.get_config(include_schema=True)
+            item_map = {item["key"]: item for item in payload["items"]}
+            self.assertEqual(item_map["STOCK_LIST"]["value"], "300750")
+
+        # When bootstrap env matched .env, a subsequent .env change wins without reload.
+        self._rewrite_env("STOCK_LIST=600519", "LOG_LEVEL=INFO")
+        with patch.dict(
+            os.environ,
+            {
+                "ENV_FILE": str(self.env_path),
+                "STOCK_LIST": "600519",
+            },
+            clear=True,
+        ):
+            Config.reset_instance()
+            self.assertEqual(Config.get_instance().stock_list, ["600519"])
+            self.env_path.write_text("STOCK_LIST=000001\nLOG_LEVEL=INFO\n", encoding="utf-8")
+
+            payload = self.service.get_config(include_schema=True)
+            item_map = {item["key"]: item for item in payload["items"]}
+            self.assertEqual(item_map["STOCK_LIST"]["value"], "000001")
 
 
 if __name__ == "__main__":
