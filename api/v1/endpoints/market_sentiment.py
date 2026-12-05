@@ -120,7 +120,7 @@ def trigger_narrative(
         if sentiment.get_snapshot(session, target) is None:
             raise api_error(404, "market_sentiment_snapshot_not_found", "Generate the sentiment snapshot first")
     if not _GENERATION_LOCK.acquire(blocking=False):
-        raise api_error(409, "market_sentiment_in_progress", "A sentiment snapshot task is already running")
+        raise api_error(409, "market_sentiment_in_progress", "A sentiment task is already running")
 
     def run() -> dict:
         try:

@@ -93,6 +93,7 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setenv("STOCK_INDEX_REMOTE_UPDATE_ENABLED", "false")
     monkeypatch.setenv("DSA_RUNTIME_SCHEDULER_SUPPRESS_START", "true")
     monkeypatch.setenv("MARKET_SENTIMENT_NARRATIVE_ENABLED", "true")
+    _isolate_env_file(tmp_path, monkeypatch)
     DatabaseManager.reset_instance()
     from src.config import Config
     Config.reset_instance()
@@ -109,12 +110,21 @@ def api(tmp_path, monkeypatch):
         Config.reset_instance()
 
 
+def _isolate_env_file(tmp_path, monkeypatch):
+    """Point ENV_FILE at an empty file so a developer's real .env cannot
+    read back MARKET_SENTIMENT_NARRATIVE_ENABLED during flag assertions."""
+    empty = tmp_path / "empty.env"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setenv("ENV_FILE", str(empty))
+
+
 def test_flag_defaults_to_disabled_and_endpoint_rejects(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "flag.sqlite"))
     monkeypatch.setenv("ADMIN_AUTH_ENABLED", "false")
     monkeypatch.setenv("STOCK_INDEX_REMOTE_UPDATE_ENABLED", "false")
     monkeypatch.setenv("DSA_RUNTIME_SCHEDULER_SUPPRESS_START", "true")
     monkeypatch.delenv("MARKET_SENTIMENT_NARRATIVE_ENABLED", raising=False)
+    _isolate_env_file(tmp_path, monkeypatch)
     DatabaseManager.reset_instance()
     from src.config import Config
     Config.reset_instance()
@@ -162,7 +172,37 @@ def test_prompt_reads_rule_metrics_and_stays_read_only(api, monkeypatch):
     body = fake.prompts[0]
     assert "limit_up_count" in body
     assert '"limit_up_count": 2' in body or '"limit_up_count":2' in body
-    assert SNAPSHOT_PAYLOAD["metrics"]["limit_up_ladder"] is None or "limit_up_ladder" in body
+    # Null-metric instruction and the actual null values must both travel in.
+    assert "视为数据缺失" in body and "不要猜测" in body
+    assert '"turnover_yuan": null' in body
+    # Non-investment-advice disclaimer instruction (nb4).
+    assert "不构成投资建议" in body
+
+
+def test_legacy_snapshot_prompt_uses_normalized_api_view(api, monkeypatch):
+    """M1: the prompt must see the same normalized view the API returns."""
+    legacy = {
+        "definition_version": "legacy-shape-v0",
+        "quality_status": "complete",
+        "metrics": {"limit_up_count": 2, "advancing_count": 10, "turnover_yuan": 400_000_000},
+        "provider_trace": {"market_stats": {"provider": "EfinanceFetcher", "status": "available"}},
+        "completeness": {"board_verified": True},
+    }
+    raw = _seed_snapshot(legacy)
+    fake = _FakeAnalyzer(text=json.dumps(NARRATIVE_OBJECT, ensure_ascii=False))
+    monkeypatch.setattr(narrative, "GeminiAnalyzer", lambda: fake)
+    task = _wait_for_task(api, api.post(f"{BASE}/narratives").json()["task_id"])
+    assert task["status"] == "completed", task
+
+    body = fake.prompts[0]
+    assert '"quality_status": "partial"' in body
+    assert '"advancing_count": null' in body and '"turnover_yuan": null' in body
+    assert '"advancing_count": 10' not in body and '"quality_status": "complete"' not in body
+    detail = api.get(f"{BASE}/snapshots/{TARGET}").json()
+    assert detail["quality_status"] == "partial" and detail["metrics"]["advancing_count"] is None
+    # Provenance comes from the stored payload (M1 companion for min8).
+    assert _stored_narrative_payload()["definition_version"] == "legacy-shape-v0"
+    assert _stored_snapshot_payload() == raw
 
 
 def test_llm_failure_keeps_narrative_null_and_task_failed(api, monkeypatch):
@@ -250,7 +290,11 @@ def test_future_trade_date_rejected_and_default_targets_latest_session(api, monk
 
 def test_service_guard_direct_snapshot_isolation(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "service.sqlite"))
+    monkeypatch.setenv("MARKET_SENTIMENT_NARRATIVE_ENABLED", "true")
+    _isolate_env_file(tmp_path, monkeypatch)
     DatabaseManager.reset_instance()
+    from src.config import Config
+    Config.reset_instance()
     try:
         raw = _seed_snapshot()
         fake = _FakeAnalyzer(text=json.dumps(NARRATIVE_OBJECT, ensure_ascii=False))
@@ -261,3 +305,94 @@ def test_service_guard_direct_snapshot_isolation(tmp_path, monkeypatch):
         assert '"limit_up_count"' in fake.prompts[0]
     finally:
         DatabaseManager.reset_instance()
+        Config.reset_instance()
+
+
+def test_service_level_flag_guard_blocks_direct_call(tmp_path, monkeypatch):
+    """min6: the flag must hold at the service layer, not only the endpoint."""
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "guard.sqlite"))
+    monkeypatch.delenv("MARKET_SENTIMENT_NARRATIVE_ENABLED", raising=False)
+    _isolate_env_file(tmp_path, monkeypatch)
+    DatabaseManager.reset_instance()
+    from src.config import Config
+    Config.reset_instance()
+    try:
+        _seed_snapshot()
+        fake = _FakeAnalyzer(text=json.dumps(NARRATIVE_OBJECT, ensure_ascii=False))
+        monkeypatch.setattr(narrative, "GeminiAnalyzer", lambda: fake)
+        with pytest.raises(narrative.NarrativeGenerationError, match="disabled"):
+            narrative.generate_narrative(DatabaseManager.get_instance(), TARGET)
+        assert _stored_narrative_payload() is None
+    finally:
+        DatabaseManager.reset_instance()
+        Config.reset_instance()
+
+
+def test_failed_regeneration_preserves_existing_narrative(api, monkeypatch):
+    """min5: a failed regeneration must not clear the previously stored row."""
+    raw = _seed_snapshot()
+    good = _FakeAnalyzer(text=json.dumps(NARRATIVE_OBJECT, ensure_ascii=False))
+    monkeypatch.setattr(narrative, "GeminiAnalyzer", lambda: good)
+    _wait_for_task(api, api.post(f"{BASE}/narratives").json()["task_id"])
+
+    broken = _FakeAnalyzer(error=GenerationError(
+        error_code=GenerationErrorCode.UNKNOWN_BACKEND_ERROR, stage="generation",
+        retryable=False, fallbackable=False, backend="fake", provider="fake",
+    ))
+    monkeypatch.setattr(narrative, "GeminiAnalyzer", lambda: broken)
+    task = _wait_for_task(api, api.post(f"{BASE}/narratives").json()["task_id"])
+    assert task["status"] == "failed", task
+
+    stored = _stored_narrative_payload()
+    assert stored["analysis"] == NARRATIVE_OBJECT["analysis"]
+    detail = api.get(f"{BASE}/snapshots/{TARGET}").json()
+    assert detail["narrative"]["analysis"] == NARRATIVE_OBJECT["analysis"]
+    assert _stored_snapshot_payload() == raw
+
+
+def test_lone_surrogate_stripped_per_field_without_failing_task(api, monkeypatch):
+    """M2: lone surrogates must be scrubbed per field, never fail the task."""
+    raw = _seed_snapshot()
+    poisoned = json.dumps({
+        "analysis": "情绪\ud800偏暖。",
+        "next_day_watch": "关注晋级率。",
+    }, ensure_ascii=False)
+    fake = _FakeAnalyzer(text=poisoned)
+    monkeypatch.setattr(narrative, "GeminiAnalyzer", lambda: fake)
+
+    task = _wait_for_task(api, api.post(f"{BASE}/narratives").json()["task_id"])
+    assert task["status"] == "completed", task
+    stored = _stored_narrative_payload()
+    assert stored["analysis"] == "情绪偏暖。"
+    assert stored["next_day_watch"] == "关注晋级率。"
+    assert _stored_snapshot_payload() == raw
+
+
+def test_double_fence_prefers_valid_narrative_over_earlier_decoy(api, monkeypatch):
+    """min4: a leading example fence must not shadow the real JSON fence."""
+    _seed_snapshot()
+    decoy = (
+        '```json\n{"example": {"note": "格式示例"}}\n```\n'
+        "以上仅为输出格式示例。\n"
+        f'```json\n{json.dumps(NARRATIVE_OBJECT, ensure_ascii=False)}\n```'
+    )
+    fake = _FakeAnalyzer(text=decoy)
+    monkeypatch.setattr(narrative, "GeminiAnalyzer", lambda: fake)
+    task = _wait_for_task(api, api.post(f"{BASE}/narratives").json()["task_id"])
+    assert task["status"] == "completed", task
+    stored = _stored_narrative_payload()
+    assert stored["analysis"] == NARRATIVE_OBJECT["analysis"]
+    assert stored["risk_notes"] == NARRATIVE_OBJECT["risk_notes"]
+
+
+def test_corrupted_narrative_row_degrades_to_null_not_500(api):
+    """min7: a damaged side-table row must never break the snapshot detail."""
+    _seed_snapshot()
+    with DatabaseManager.get_instance().session_scope() as session:
+        session.add(MarketSentimentNarrative(market="cn", trade_date=TARGET, payload="not-json{{"))
+
+    response = api.get(f"{BASE}/snapshots/{TARGET}")
+    assert response.status_code == 200, response.text
+    record = response.json()
+    assert record["narrative"] is None
+    assert record["metrics"]["limit_up_count"] == 2

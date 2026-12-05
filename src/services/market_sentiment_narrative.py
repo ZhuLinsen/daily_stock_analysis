@@ -3,13 +3,16 @@
 Issue #1939: the LLM only explains the rule metrics; it must never modify
 them. Narratives live in a dedicated side table (``market_sentiment_narratives``)
 so no code path in this module writes the immutable rule snapshot payload.
-The LLM input is the read-only stored snapshot of one trading session.
+The LLM input is the read-only stored snapshot of one trading session,
+normalized through the same read view the API serves.
 """
 
 from datetime import date
 import json
 import logging
 import re
+
+from sqlalchemy.exc import IntegrityError
 
 from src.analyzer import GeminiAnalyzer
 from src.config import get_config
@@ -24,10 +27,16 @@ NARRATIVE_FIELDS = ("analysis", "next_day_watch", "risk_notes")
 _FIELD_LIMIT = 4000
 _LANGUAGE_NAMES = {"zh": "中文", "en": "English", "ko": "한국어"}
 _FENCE_PATTERN = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
+# JSON decoding keeps unpaired UTF-16 surrogates; they cannot be encoded as
+# UTF-8 and would fail the whole side-table write (see market_analyzer's
+# identical guard for review payloads).
+_LONE_SURROGATE_PATTERN = re.compile(r"[\ud800-\udfff]")
+_DISCLAIMER = "AI生成，仅供参考，不构成投资建议"
 
 
 class NarrativeGenerationError(RuntimeError):
-    """The narrative could not be generated; existing fields stay null."""
+    """Generation failed; nothing is written, so existing narrative rows are
+    preserved and absent narrative fields stay null."""
 
 
 def narrative_enabled() -> bool:
@@ -41,7 +50,20 @@ def get_narrative(session, trade_date: date):
 def narrative_data(record: MarketSentimentNarrative | None) -> dict | None:
     if record is None:
         return None
-    payload = json.loads(record.payload)
+    try:
+        payload = json.loads(record.payload)
+    except (TypeError, ValueError, RecursionError):
+        logger.warning(
+            "Corrupted market sentiment narrative row ignored: %s %s",
+            record.market, record.trade_date,
+        )
+        return None
+    if not isinstance(payload, dict):
+        logger.warning(
+            "Invalid market sentiment narrative payload ignored: %s %s",
+            record.market, record.trade_date,
+        )
+        return None
     return {
         "analysis": payload.get("analysis"),
         "next_day_watch": payload.get("next_day_watch"),
@@ -73,18 +95,9 @@ def build_prompt(trade_date: date, snapshot_payload: dict) -> str:
         "\n请输出一个 JSON 对象（用 ```json 围栏包裹），且只包含以下三个字符串键：\n"
         '- "analysis"：当日市场短线情绪状态的综合解读（涨停生态、炸板、宽度等）\n'
         '- "next_day_watch"：下一个交易日值得跟踪的观察要点\n'
-        '- "risk_notes"：基于当前指标的风险提示\n'
+        '- "risk_notes"：基于当前指标的风险提示，末尾附「' + _DISCLAIMER + '」\n'
         f"全文使用{_LANGUAGE_NAMES.get(language, '中文')}。"
     )
-
-
-def _extract_json_object(text: str) -> str | None:
-    """First balanced JSON object, honoring fenced output and string braces."""
-    for match in _FENCE_PATTERN.finditer(text):
-        candidate = _balanced_object(match.group(1))
-        if candidate is not None:
-            return candidate
-    return _balanced_object(text)
 
 
 def _balanced_object(text: str) -> str | None:
@@ -116,38 +129,101 @@ def _clean_field(value) -> str | None:
     if not isinstance(value, str):
         return None
     text = value.strip()
-    return text[:_FIELD_LIMIT] if text else None
+    if not text:
+        return None
+    if _LONE_SURROGATE_PATTERN.search(text):
+        # Strip unpaired surrogates only; paired ones already decoded to
+        # normal non-BMP characters (e.g. emoji) survive json decoding.
+        text = _LONE_SURROGATE_PATTERN.sub("", text).strip()
+        if not text:
+            return None
+    return text[:_FIELD_LIMIT]
+
+
+def _candidate_fields(raw: str | None) -> dict | None:
+    """Narrative fields from one JSON candidate, or None when unusable."""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    fields = {field: _clean_field(data.get(field)) for field in NARRATIVE_FIELDS}
+    return fields if any(fields.values()) else None
 
 
 def extract_narrative_fields(text: str | None) -> dict:
-    """Per-field degradation: valid keys survive, everything else stays null."""
+    """Per-field degradation: valid keys survive, everything else stays null.
+
+    Fenced candidates are validated last-to-first (the #1584 market-review
+    appendix pattern), so a leading example fence cannot shadow the real
+    JSON fence; a fenceless response falls back to the first balanced object.
+    """
+    if text:
+        for fenced in reversed(_FENCE_PATTERN.findall(text)):
+            fields = _candidate_fields(_balanced_object(fenced))
+            if fields is not None:
+                return fields
+        fields = _candidate_fields(_balanced_object(text))
+        if fields is not None:
+            return fields
+    return dict.fromkeys(NARRATIVE_FIELDS)
+
+
+def _store_narrative(database: DatabaseManager, trade_date: date, payload: str) -> str:
+    """Upsert the side-table row; a lost insert race degrades to overwrite.
+
+    Same recovery shape as the snapshot writer: the in-process lock cannot
+    serialize a second OS process, so an IntegrityError means another process
+    inserted first and this regeneration simply overwrites it.
+    """
     try:
-        data = json.loads(_extract_json_object(text or ""))
-    except (TypeError, ValueError, RecursionError):
-        return dict.fromkeys(NARRATIVE_FIELDS)
-    if not isinstance(data, dict):
-        return dict.fromkeys(NARRATIVE_FIELDS)
-    return {field: _clean_field(data.get(field)) for field in NARRATIVE_FIELDS}
+        with database.session_scope() as session:
+            existing = get_narrative(session, trade_date)
+            if existing is None:
+                session.add(MarketSentimentNarrative(
+                    market=rules.MARKET, trade_date=trade_date, payload=payload,
+                ))
+                return "inserted"
+            existing.payload = payload
+            return "overwritten"
+    except IntegrityError:
+        with database.session_scope() as session:
+            existing = get_narrative(session, trade_date)
+            if existing is None:
+                raise
+            existing.payload = payload
+        return "overwritten"
 
 
 def generate_narrative(database: DatabaseManager, trade_date: date, *, analyzer=None) -> dict:
     """Generate (or regenerate) the narrative for one stored snapshot.
 
-    Reads the rule snapshot, asks the LLM to explain it, and upserts the
-    narrative side table. The rule snapshot row itself is never written.
+    Reads the rule snapshot through the API's normalized view, asks the LLM
+    to explain it, and upserts the narrative side table. The rule snapshot
+    row itself is never written. A failure raises before any write, so an
+    existing narrative is preserved.
     """
+    if not narrative_enabled():
+        raise NarrativeGenerationError(
+            "Market sentiment narrative generation is disabled "
+            "(set MARKET_SENTIMENT_NARRATIVE_ENABLED=true to enable it)"
+        )
     with database.session_scope() as session:
         record = rules.get_snapshot(session, trade_date)
         if record is None:
             raise NarrativeGenerationError(f"No sentiment snapshot stored for {trade_date.isoformat()}")
-        snapshot_payload = json.loads(record.payload)
+        # M1: serve the LLM the same normalized read view as the API, so
+        # legacy snapshots (breadth without collection time) reach the prompt
+        # as partial/null instead of their raw stored shape.
+        view = rules.snapshot_data(record)
 
     engine = analyzer if analyzer is not None else GeminiAnalyzer()
     if not engine.is_available():
         raise NarrativeGenerationError("LLM analyzer is not available")
     try:
         result = engine.generate_text_with_metadata(
-            build_prompt(trade_date, snapshot_payload), max_tokens=2048, temperature=0.3,
+            build_prompt(trade_date, view), max_tokens=2048, temperature=0.3,
         )
     except GenerationError as exc:
         raise NarrativeGenerationError(f"LLM generation failed: {exc}") from exc
@@ -162,15 +238,9 @@ def generate_narrative(database: DatabaseManager, trade_date: date, *, analyzer=
             # Provenance: snapshot version the narrative was generated from.
             # Snapshots are immutable once written, so a mismatch is impossible
             # today; the value keeps future stages honest if that ever changes.
-            "definition_version": snapshot_payload.get("definition_version"),
+            "definition_version": view.get("definition_version"),
         },
         ensure_ascii=False,
     )
-    with database.session_scope() as session:
-        existing = get_narrative(session, trade_date)
-        action = "overwritten" if existing is not None else "inserted"
-        if existing is None:
-            session.add(MarketSentimentNarrative(market=rules.MARKET, trade_date=trade_date, payload=payload))
-        else:
-            existing.payload = payload
+    action = _store_narrative(database, trade_date, payload)
     return {"trade_date": trade_date.isoformat(), "action": action}
