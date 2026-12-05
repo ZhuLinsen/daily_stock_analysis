@@ -782,6 +782,27 @@ class PortfolioApiTestCase(unittest.TestCase):
         )
         self.assertEqual(snap_resp.status_code, 200, snap_resp.text)
 
+        invalid_analysis_resp = self.client.post(
+            "/api/v1/portfolio/positions/INVALID.AX/analysis",
+            json={"account_id": account_id},
+        )
+        self.assertEqual(invalid_analysis_resp.status_code, 400, invalid_analysis_resp.text)
+        self.assertEqual(invalid_analysis_resp.json()["error"], "validation_error")
+
+        with patch("api.v1.endpoints.portfolio.get_task_queue") as mock_get_queue:
+            fake_task = MagicMock(
+                task_id="task-aapl-1",
+                trace_id="trace-aapl-1",
+                stock_code="AAPL",
+                analysis_phase="auto",
+            )
+            mock_get_queue.return_value.submit_tasks_batch.return_value = ([fake_task], [])
+            valid_analysis_resp = self.client.post(
+                "/api/v1/portfolio/positions/AAPL/analysis",
+                json={"account_id": account_id},
+            )
+        self.assertEqual(valid_analysis_resp.status_code, 202, valid_analysis_resp.text)
+
     def test_backdated_sell_fifo_eps_split_conflict_returns_409_and_keeps_snapshot_healthy(self) -> None:
         account = self.client.post(
             "/api/v1/portfolio/accounts",

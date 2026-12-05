@@ -1396,7 +1396,7 @@ class PortfolioService:
         return canonical_stock_code(symbol)
 
     @staticmethod
-    def _normalize_symbol_for_position(symbol: str) -> str:
+    def _normalize_symbol_for_position(symbol: str, *, strict: bool = False) -> str:
         if not (symbol or "").strip():
             return ""
 
@@ -1413,6 +1413,8 @@ class PortfolioService:
         try:
             return canonical_stock_code(normalize_stock_code(symbol))
         except ValueError:
+            if strict:
+                raise
             return raw
 
     @staticmethod
