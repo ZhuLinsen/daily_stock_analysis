@@ -438,6 +438,8 @@ A Flex Web Service token can only download pre-configured Flex reports; it canno
 
 #### Market Review Structured Fields (Issue #1584)
 
+The A-share recap prioritizes themes. It filters out broad categories before ranking concept quotes by price change. If concept quotes are unavailable, it applies the same filter to the Eastmoney board-movers feed used by the Web hotspot page and labels the rankings as a sample. If neither feed provides usable theme moves, the recap shows industry rankings for reference. Each direction shows up to five entries and excludes flat moves. When you view or share a past recap with structured data, its rankings also filter out broad categories and moves in the wrong direction, and show industry rankings when no valid themes remain.
+
 While keeping the existing Markdown report and history records fully compatible, the market review now carries the following optional structured fields (legacy consumers ignore unknown keys; when a field is absent, Web/history/push rendering is byte-identical to the previous behavior):
 
 - `summary`: market temperature (0-100; falls back to the market-light score when the LLM omits it), market status (weak pullback / choppy divergence / broad strength / index-strong-stock-weak, etc.), position advice (e.g. 0-30%), and a one-line core conclusion naming the structure (broad rally / broad selloff / heavyweight support / growth selloff / risk-appetite pullback).
@@ -1544,6 +1546,8 @@ The portfolio page loads AI signals as a non-blocking enhancement: portfolio sna
 Regular stock history report details no longer embed the extracted `source_type=analysis` signals and no longer issue a `source_report_id=<recordId>` query when the report details open. To inspect structured AI recommendations, use `/decision-signals` and filter by source report ID, open the `/decision-signals?sourceReportId=<recordId>` deep link, or search by stock. When source report ID is filled or provided through that URL parameter, the Web UI sends an exact `source_type=analysis + source_report_id=<recordId>` query without adding default `status=active` or other list filters, preserving the best-effort lazy backfill semantics for older reports.
 
 ## Backtesting
+
+The quantitative dashboard compounds individual signal samples in sequence, including samples from the same day or with overlapping holding periods. For example, two same-day samples returning 10% each yield a compounded sample return of 21%. Equity, drawdown, and Sharpe describe the sample sequence. The calculation has no capital allocation or concurrent-position model.
 
 The backtesting module automatically validates historical AI analysis records against actual price movements, evaluating the accuracy of analysis recommendations.
 

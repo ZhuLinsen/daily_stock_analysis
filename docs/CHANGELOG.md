@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] A 股大盘复盘优先展示题材涨跌榜，过滤宽泛概念、平盘及反向条目，概念行情超时或无有效题材时自动降级东方财富板块异动样本并标注口径，两路均不可用时回退行业参考；Web、IM Markdown 推送与分享图统一使用「题材 / 领涨题材 Top 5 / 领跌题材 Top 5」口径并自动净化旧历史复盘脏表。
 - [修复] 修复 Anthropic Claude 5+ 系列模型因请求携带已弃用 `temperature` 参数失败的问题（Fixes #2712）：在 `src/llm/generation_params.py` 为 Claude 5+ 系列省略 `temperature`（保留 Claude 3/4 行为），并在 `src/llm/errors.py` 识别参数 `deprecated` 报错以触发一次性去掉参数重试与缓存自愈。
 - [修复] 修复 Web 剪贴板复制按钮在内容刚渲染完成时点击被延迟 `useEffect` 静默取消的竞态问题：将 `ReportMarkdownPanel`、`ReportDetails`、`JsonViewer`、`MarketReviewReportView`、`ReportDiagnostics` 与 `ChatPage` 中随内容/会话变更作废旧复制令牌的逻辑由异步 `useEffect` 改为 commit 期同步执行的 `useLayoutEffect`，消除真实快速点击与 `web-gate` 单测（`ReportMarkdownPanel.test.tsx`）偶发丢失「已复制」状态的问题。
 - [修复] 修复 macOS 安装脚本（`scripts/install-macos.sh`）、桌面端启动迁移与 Windows NSIS 更新备份恢复（`apps/dsa-desktop/main.js`、`main.py`）逐文件拷贝 SQLite 伴生文件可能引发的 WAL 串库覆盖风险：将 `stock_analysis.db` 与 `-wal`/`-shm`/`-journal` 视为原子整体，目标主库为有效常规文件时跳过整组旧数据库文件，异常目标态（孤立伴生文件、悬空软链/目录）与不完整源库 fail-closed；目标库不存在时优先通过内置后端的 SQLite Online Backup API（无宿主 `sqlite3`/`python` 依赖）迁移已提交记录并校验 `PRAGMA integrity_check`，使用原子无覆盖硬链发布与两阶段安装回滚，失败时阻断后端启动并支持重试恢复，同时补齐真实 SQLite WAL 与热回滚日志回归测试。

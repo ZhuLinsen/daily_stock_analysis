@@ -290,8 +290,8 @@ def test_deprecated_yaml_deployment_top_k_recovers_and_caches_end_to_end() -> No
             },
         )
 
-    # Claude 5.5 strips top_k before the HTTP call. Exercise recovery with a
-    # model that still sends the deployment default to the provider.
+    # This test relies on the current LiteLLM adapter forwarding the deployment
+    # default for this fixture model so the mocked provider can reject it.
     model_list = [
         {
             "model_name": "anthropic-top-k",
