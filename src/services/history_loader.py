@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import math
 from datetime import date, datetime, timedelta
 from threading import Lock
 from typing import Any, List, Optional, Tuple
@@ -22,6 +23,47 @@ _CACHE_MIN_RECORDS = 30
 
 class HistoryIdentityError(ValueError):
     """A strict tool identity cannot be preserved by the history read path."""
+
+
+def finite_volume_ratio(value: Any) -> Any:
+    """Return a finite volume ratio, or None when the ratio is unavailable.
+
+    A nonpositive prior average cannot produce a ratio. That missing value
+    stays null; it is not replaced with the legacy 1.0 fill. Finite ints and
+    floats, including the first bar's 1.0, pass through unchanged.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    try:
+        if value is None or pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        return value
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return value
+    return number if math.isfinite(number) else None
+
+
+def _restore_unavailable_volume_ratios(frame: pd.DataFrame) -> None:
+    """Keep missing volume ratios as None after rebuilding bars into a frame.
+
+    SQLite stores an unavailable ratio as NULL and the first bar as 1.0.
+    Building one DataFrame from that mix promotes the column to float64 and
+    turns NULL into NaN. Writing None back into the float column does the
+    same, so the column becomes object dtype only when a ratio is missing.
+    """
+    if frame is None or frame.empty or "volume_ratio" not in frame.columns:
+        return
+    restored = [finite_volume_ratio(value) for value in frame["volume_ratio"].tolist()]
+    if any(value is None for value in restored):
+        frame["volume_ratio"] = pd.Series(restored, index=frame.index, dtype=object)
+
 
 # ---------------------------------------------------------------------------
 # Frozen target date (ContextVar) – set once per stock in pipeline, read by
@@ -180,6 +222,7 @@ def load_history_df(
         latest_date = max((_bar_date(bar) for bar in bars), default=date.min)
         if bars:
             db_df = pd.DataFrame([b.to_dict() for b in bars])
+            _restore_unavailable_volume_ratios(db_df)
             db_latest_date = latest_date
         if bars and latest_date >= end and len(bars) >= required_records:
             logger.debug(

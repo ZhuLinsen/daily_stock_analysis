@@ -17,6 +17,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -164,6 +165,9 @@ class StockDaily(Base):
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
+        volume_ratio = self.volume_ratio
+        if volume_ratio is not None and not math.isfinite(volume_ratio):
+            volume_ratio = None  # 兼容旧日线记录中持久化的无穷量比
         return {
             'code': self.code,
             'date': self.date,
@@ -177,7 +181,7 @@ class StockDaily(Base):
             'ma5': self.ma5,
             'ma10': self.ma10,
             'ma20': self.ma20,
-            'volume_ratio': self.volume_ratio,
+            'volume_ratio': volume_ratio,
             'data_source': self.data_source,
             'canonical_id': self.canonical_id,
         }
