@@ -37,6 +37,10 @@ Fail-closed & origin-bound credential guarantees:
 - `os.environ/VAR` references in `api_key`, `api_base`, `base_url`, and `extra_headers` are expanded centrally; unset endpoint env vars fail closed.
 - Provider env keys and `extra_headers` stay strictly origin-bound (`scheme + host + port`), and cross-origin HTTP 302 redirects are blocked with `follow_redirects=False`.
 
+### MiniMax M4
+
+Select `MiniMax-M4` in the MiniMax channel for text, images and tools. In a `LITELLM_CONFIG` YAML deployment, set `litellm_params.reasoning_effort` to `low`, `medium`, `high`, `xhigh` or `max`. Omitting the parameter uses MiniMax's `max` default. M4 always uses adaptive thinking, including when reusing a Messages configuration that previously disabled thinking. For Messages, set the base URL to `https://api.minimax.io/anthropic` (international) or `https://api.minimax.cn/anthropic` (mainland). The native transport sends this level as `reasoning_effort` for Chat Completions, `output_config.effort` for Messages, or `reasoning.effort` for Responses. The context window is 1,000,000 tokens and the maximum output is 262,144 tokens. [MiniMax API reference](https://platform.minimax.io/docs/api-reference/text-anthropic-api)
+
 ## Three Third-Party Relay Modes
 
 1. **OpenAI-Compatible Relay (`openai_chat` / `openai_responses`)**: works with One-API, New-API, OpenRouter, AIHubmix, Modelflare, x6.ai, SiliconFlow, Requesty, Cloudflare/Vercel AI Gateway, Ollama (`http://127.0.0.1:11434` auto-normalizes to `/v1/chat/completions`), vLLM, LM Studio, and Hermes no-proxy loopback. Preserves custom paths (`/v1`, `/api/v3`, `/api/paas/v4`, `/v6`, `/compatible-mode/v1`) and passes opaque model IDs (`claude-sonnet-4-6`, `Qwen/Qwen3-235B`, `anthropic/claude-sonnet-4`) verbatim.

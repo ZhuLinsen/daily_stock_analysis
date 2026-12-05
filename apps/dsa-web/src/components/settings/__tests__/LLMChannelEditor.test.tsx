@@ -1110,7 +1110,7 @@ describe('LLMChannelEditor', () => {
   });
 
   it.each([
-    ['minimax', /MiniMax 官方/i, 'https://api.minimax.io/v1', 'MiniMax-M3.1-Flash,MiniMax-M3'],
+    ['minimax', /MiniMax 官方/i, 'https://api.minimax.io/v1', 'MiniMax-M3.1-Flash,MiniMax-M3,MiniMax-M4'],
     ['volcengine', /火山方舟/i, 'https://ark.cn-beijing.volces.com/api/v3', 'doubao-seed-2-1-lite-260915,doubao-seed-2-1-pro-260915'],
   ])('uses %s OpenAI-compatible defaults when adding the official preset', async (preset, buttonName, baseUrl, models) => {
     render(
@@ -1265,8 +1265,8 @@ describe('LLMChannelEditor', () => {
       'https://api.minimax.io/v1',
     ]);
     expect(screen.getAllByLabelText('模型（逗号分隔）').map((input) => (input as HTMLInputElement).value)).toEqual([
-      'MiniMax-M3.1-Flash,MiniMax-M3',
-      'MiniMax-M3.1-Flash,MiniMax-M3',
+      'MiniMax-M3.1-Flash,MiniMax-M3,MiniMax-M4',
+      'MiniMax-M3.1-Flash,MiniMax-M3,MiniMax-M4',
     ]);
     expect(screen.getAllByRole('link', { name: 'MiniMax OpenAI API' })).toHaveLength(1);
   });
@@ -1306,7 +1306,7 @@ describe('LLMChannelEditor', () => {
         expect.objectContaining({ key: 'LLM_CHANNELS', value: 'minimax' }),
         expect.objectContaining({ key: 'LLM_MINIMAX_PROTOCOL', value: 'openai' }),
         expect.objectContaining({ key: 'LLM_MINIMAX_BASE_URL', value: 'https://api.minimax.io/v1' }),
-        expect.objectContaining({ key: 'LLM_MINIMAX_MODELS', value: 'MiniMax-M3.1-Flash,MiniMax-M3' }),
+        expect.objectContaining({ key: 'LLM_MINIMAX_MODELS', value: 'MiniMax-M3.1-Flash,MiniMax-M3,MiniMax-M4' }),
       ]),
     );
   });
@@ -2172,6 +2172,27 @@ describe('LLMChannelEditor', () => {
         expect.objectContaining({ key: 'VISION_MODEL', value: 'xai/grok-vision-beta' }),
       ]),
     );
+  });
+
+  it.each([
+    ['MiniMax-M3.1-Flash,MiniMax-M3', 'deepseek-flash,deepseek-v4-pro'],
+    ['MiniMax-M3.1-Flash,my-custom-model', 'MiniMax-M3.1-Flash,my-custom-model'],
+  ])('handles a saved MiniMax list (%s) when switching to another preset', (saved, expected) => {
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'minimax' },
+          { key: 'LLM_MINIMAX_MODELS', value: saved },
+          { key: 'LLM_MINIMAX_BASE_URL', value: 'https://api.minimax.io/v1' },
+          { key: 'LLM_MINIMAX_PROTOCOL', value: 'openai' },
+        ]}
+        configVersion="v1" maskToken="******" onSaved={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /MiniMax 官方/i }));
+    fireEvent.change(screen.getByPlaceholderText('primary'), { target: { value: 'deepseek' } });
+    expect(screen.getByDisplayValue(expected)).toBeInTheDocument();
+    expect(screen.getByDisplayValue('https://api.deepseek.com')).toBeInTheDocument();
   });
 
   it('keeps saved legacy and custom models while filtering MiniMax discovery recommendations', async () => {

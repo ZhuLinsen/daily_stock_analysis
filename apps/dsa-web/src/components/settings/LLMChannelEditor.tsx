@@ -1997,7 +1997,8 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
           }
           updated.protocol = newPreset.protocol;
           updated.apiSurface = 'chat_completions';
-          if (!updated.models || updated.models === (oldPreset?.placeholderModels ?? '')) {
+          if (!updated.models || updated.models === oldPreset?.placeholderModels
+              || oldPreset?.previousPlaceholderModels?.includes(updated.models)) {
             updated.models = newPreset.placeholderModels;
           }
         }
