@@ -325,8 +325,17 @@ def run_via_playwright_shell(cmd_str: str) -> subprocess.CompletedProcess:
             env=run_env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
-    return subprocess.run(cmd_str, shell=True, capture_output=True, text=True)
+    return subprocess.run(
+        cmd_str,
+        shell=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
 
 
 def quote_for_host_shell(arg: str) -> str:
@@ -421,6 +430,8 @@ PY
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
         )
     finally:
@@ -485,3 +496,231 @@ PY
         assert REPO_AKSHARE_CACHE.stat().st_mtime_ns == cache_mtime_before
     else:
         assert not REPO_AKSHARE_CACHE.exists()
+
+
+@pytest.mark.parametrize(
+    "caller_encoding_mode",
+    [
+        "unset",
+        "cp1252",
+    ],
+)
+def test_web_auth_smoke_script_handles_non_ascii_temp_path_without_utf8_mode(
+    tmp_path: Path, caller_encoding_mode: str
+) -> None:
+    """scripts/web_auth_smoke.sh must survive non-ASCII Chinese temp paths without PYTHONUTF8 pre-set."""
+    bash_bin = _find_posix_bash()
+    if bash_bin is None:
+        pytest.skip("POSIX bash is unavailable on this host")
+
+    node_bin = shutil.which("node")
+
+    non_ascii_tmp = tmp_path / "中文 冒烟 & 路径"
+    non_ascii_tmp.mkdir()
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    probe_report = non_ascii_tmp / "探针 结果.json"
+    probe_script = non_ascii_tmp / "探针 脚本.py"
+    probe_script.write_text(
+        """
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+db_path = Path(os.environ["DATABASE_PATH"])
+env_file = Path(os.environ["ENV_FILE"])
+akshare_cache = Path(os.environ["DSA_AKSHARE_NAME_CACHE_PATH"])
+
+# Emit Chinese text to piped stdout to verify the isolated backend runs in UTF-8 mode.
+sys.stdout.write("探针输出: 股票 冒烟 贵州茅台\\n")
+sys.stdout.flush()
+
+with sqlite3.connect(str(db_path)) as conn:
+    row = conn.execute(
+        "SELECT code, name, analysis_summary FROM analysis_history WHERE query_id = 'browser-smoke'"
+    ).fetchone()
+
+payload = {
+    "utf8_mode": sys.flags.utf8_mode,
+    "stdout_encoding": sys.stdout.encoding,
+    "pythonutf8_env": os.environ.get("PYTHONUTF8"),
+    "pythonioencoding_env": os.environ.get("PYTHONIOENCODING"),
+    "database_path": str(db_path),
+    "database_exists": db_path.is_file(),
+    "env_file_exists": env_file.is_file(),
+    "akshare_cache_path": str(akshare_cache),
+    "seeded_row": list(row) if row else None,
+}
+Path(sys.argv[1]).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+""".lstrip(),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    npm_args_file = tmp_path / f"npm_capture_{caller_encoding_mode}.json"
+    npm_shim = fake_bin / "npm"
+    npm_shim.write_text(
+        f"""#!/bin/sh
+set -eu
+"{sys.executable}" -X utf8 - "$0" "$@" <<'PY'
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+capture_path = Path({str(npm_args_file)!r})
+probe_script = {str(probe_script)!r}
+probe_report = {str(probe_report)!r}
+node_bin = {node_bin!r}
+
+backend_cmd = os.environ["DSA_WEB_SMOKE_BACKEND_CMD"]
+uvicorn_suffix = " -m uvicorn server:app --host 127.0.0.1 --port 8000"
+if not backend_cmd.endswith(uvicorn_suffix):
+    raise AssertionError(f"unexpected backend command suffix: {{backend_cmd!r}}")
+
+
+def run_via_playwright_shell(cmd_str: str) -> subprocess.CompletedProcess:
+    # Mirror Playwright's webServerPlugin: child_process.spawn(command, {{ shell: true }})
+    if node_bin:
+        node_script = (
+            "const cp = require('child_process');"
+            "const r = cp.spawnSync(process.env.DSA_TEST_SHELL_CMD, {{ shell: true, encoding: 'utf8' }});"
+            "process.stdout.write(r.stdout || '');"
+            "process.stderr.write(r.stderr || '');"
+            "if (r.error) {{ console.error(r.error); process.exit(127); }}"
+            "process.exit(r.status === null ? 1 : r.status);"
+        )
+        run_env = os.environ.copy()
+        run_env["DSA_TEST_SHELL_CMD"] = cmd_str
+        return subprocess.run(
+            [node_bin, "-e", node_script],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    return subprocess.run(
+        cmd_str,
+        shell=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def quote_for_host_shell(arg: str) -> str:
+    if os.name == "nt":
+        escaped = arg.replace('"', '\\\\"')
+        if escaped.endswith("\\\\"):
+            escaped += "\\\\"
+        return f'"{{escaped}}"'
+    return shlex.quote(arg)
+
+
+help_res = run_via_playwright_shell(backend_cmd + " --help")
+if help_res.returncode != 0:
+    raise AssertionError(
+        f"backend command failed under shell:true (rc={{help_res.returncode}})\\n"
+        f"CMD: {{backend_cmd}}\\nSTDOUT: {{help_res.stdout}}\\nSTDERR: {{help_res.stderr}}"
+    )
+
+runner_prefix = backend_cmd[: -len(uvicorn_suffix)]
+probe_cmd = " ".join(
+    [
+        runner_prefix,
+        quote_for_host_shell(probe_script),
+        quote_for_host_shell(probe_report),
+    ]
+)
+probe_res = run_via_playwright_shell(probe_cmd)
+if probe_res.returncode != 0:
+    raise AssertionError(
+        f"backend probe failed under shell:true (rc={{probe_res.returncode}})\\n"
+        f"CMD: {{probe_cmd}}\\nSTDOUT: {{probe_res.stdout}}\\nSTDERR: {{probe_res.stderr}}"
+    )
+
+capture_path.write_text(
+    json.dumps(
+        {{
+            "backend_cmd": backend_cmd,
+            "used_node_shell": bool(node_bin),
+            "help_stdout_has_uvicorn": ("uvicorn" in help_res.stdout.lower()),
+            "probe_stdout": probe_res.stdout,
+            "caller_pythonutf8": os.environ.get("PYTHONUTF8"),
+            "caller_pythonioencoding": os.environ.get("PYTHONIOENCODING"),
+        }},
+        ensure_ascii=False,
+    ),
+    encoding="utf-8",
+)
+PY
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.chmod(npm_shim, 0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+    env["DSA_WEB_SMOKE_PYTHON"] = sys.executable
+    env["TMPDIR"] = str(non_ascii_tmp)
+    env["TEMP"] = str(non_ascii_tmp)
+    env["TMP"] = str(non_ascii_tmp)
+    env.pop("PYTHONUTF8", None)
+    env.pop("PYTHONIOENCODING", None)
+    if caller_encoding_mode == "cp1252":
+        env["PYTHONUTF8"] = "0"
+        env["PYTHONIOENCODING"] = "cp1252"
+
+    completed = subprocess.run(
+        [bash_bin, "scripts/web_auth_smoke.sh"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+
+    assert completed.returncode == 0, (
+        f"web_auth_smoke.sh failed under non-ASCII temp path "
+        f"(mode={caller_encoding_mode}, rc={completed.returncode})\n"
+        f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
+    )
+
+    npm_capture = json.loads(npm_args_file.read_text(encoding="utf-8"))
+    probe = json.loads(probe_report.read_text(encoding="utf-8"))
+
+    if caller_encoding_mode == "unset":
+        assert npm_capture["caller_pythonutf8"] is None
+        assert npm_capture["caller_pythonioencoding"] is None
+    else:
+        assert npm_capture["caller_pythonutf8"] == "0"
+        assert npm_capture["caller_pythonioencoding"] == "cp1252"
+
+    assert "中文 冒烟 & 路径" in npm_capture["backend_cmd"]
+    assert "run_isolated.py" in npm_capture["backend_cmd"]
+    assert npm_capture["help_stdout_has_uvicorn"] is True
+    assert "股票 冒烟 贵州茅台" in npm_capture["probe_stdout"]
+    if node_bin:
+        assert npm_capture["used_node_shell"] is True
+
+    assert probe["utf8_mode"] == 1
+    assert probe["pythonutf8_env"] == "1"
+    assert probe["pythonioencoding_env"] == "utf-8"
+    assert probe["database_exists"] is True
+    assert probe["env_file_exists"] is True
+    assert probe["seeded_row"] == ["600519", "贵州茅台", "浏览器冒烟测试报告"]
+
+    workspace_dir = Path(probe["database_path"]).resolve().parent
+    assert workspace_dir.is_relative_to(non_ascii_tmp.resolve())
+    assert "中文 冒烟 & 路径" in str(workspace_dir)
+    assert not workspace_dir.exists()

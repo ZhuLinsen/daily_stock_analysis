@@ -19,7 +19,7 @@ fi
 
 export TZ=Asia/Shanghai
 export DSA_WEB_SMOKE_REPORT_DATE=2026-01-02
-DSA_WEB_SMOKE_PASSWORD=$("$python_bin" -c 'import secrets, sys; sys.stdout.write(secrets.token_urlsafe(24))')
+DSA_WEB_SMOKE_PASSWORD=$(PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$python_bin" -c 'import secrets, sys; sys.stdout.write(secrets.token_urlsafe(24))')
 DSA_WEB_SMOKE_PASSWORD="${DSA_WEB_SMOKE_PASSWORD%$'\r'}"
 export DSA_WEB_SMOKE_PASSWORD
 
@@ -38,12 +38,17 @@ EOF
 # cmd.exe (used by Playwright webServer with shell: true).
 isolated_runner="$workspace/run_isolated.py"
 DSA_WEB_SMOKE_BACKEND_CMD="$(
-  "$python_bin" - "$workspace" "$isolated_runner" <<'PY'
+  PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$python_bin" -X utf8 - "$workspace" "$isolated_runner" <<'PY'
 import json
 import os
 import shlex
 import sys
 from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 
 workspace_dir = os.path.abspath(sys.argv[1])
 runner_path = os.path.abspath(sys.argv[2])
@@ -86,6 +91,8 @@ for key in allowlist_keys:
 clean_env.update(
     {
         "TZ": "Asia/Shanghai",
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
         "DATABASE_PATH": os.path.join(workspace_dir, "smoke.db"),
         "ENV_FILE": os.path.join(workspace_dir, ".env"),
         "LOG_DIR": os.path.join(workspace_dir, "logs"),
@@ -103,7 +110,8 @@ clean_env.update(
     }
 )
 
-runner_source = f"""import os
+runner_source = f"""# -*- coding: utf-8 -*-
+import os
 import subprocess
 import sys
 
@@ -150,7 +158,12 @@ except OSError:
 def format_shell_command(args: list[str]) -> str:
     if os.name == "nt":
         def quote_cmd(arg: str, force: bool = False) -> str:
-            if force or not arg or any(ch in arg for ch in ' \t&|<>()^;,"'):
+            if (
+                force
+                or not arg
+                or not arg.isascii()
+                or any(ch in arg for ch in ' \t&|<>()^;,"')
+            ):
                 escaped = arg.replace('"', '\\"')
                 if escaped.endswith("\\"):
                     escaped += "\\"
@@ -158,7 +171,8 @@ def format_shell_command(args: list[str]) -> str:
             return arg
 
         return " ".join(
-            quote_cmd(arg, force=(idx < 2)) for idx, arg in enumerate(args)
+            quote_cmd(arg, force=(idx == 0 or os.path.sep in arg or "/" in arg))
+            for idx, arg in enumerate(args)
         )
     return " ".join(shlex.quote(arg) for arg in args)
 
@@ -167,6 +181,8 @@ python_exe = os.path.abspath(sys.executable)
 backend_cmd = format_shell_command(
     [
         python_exe,
+        "-X",
+        "utf8",
         runner_path,
         "-m",
         "uvicorn",
@@ -183,7 +199,7 @@ PY
 DSA_WEB_SMOKE_BACKEND_CMD="${DSA_WEB_SMOKE_BACKEND_CMD%$'\r'}"
 export DSA_WEB_SMOKE_BACKEND_CMD
 
-"$python_bin" "$isolated_runner" \
+PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$python_bin" -X utf8 "$isolated_runner" \
   "DSA_WEB_SMOKE_PASSWORD=$DSA_WEB_SMOKE_PASSWORD" \
   "DSA_WEB_SMOKE_REPORT_DATE=$DSA_WEB_SMOKE_REPORT_DATE" \
   -- - <<'PY'
