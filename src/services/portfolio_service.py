@@ -247,29 +247,32 @@ class PortfolioService:
         trade_uid: Optional[str] = None,
         dedup_hash: Optional[str] = None,
         note: Optional[str] = None,
+        defer_future_validation: bool = False,
     ) -> Dict[str, Any]:
         """Insert one trade into an already-open write transaction.
 
-        The caller owns the transaction, so a batch commits atomically: a
-        concurrent writer cannot interleave between this insert and an earlier
-        read (e.g. the same-day conflict check) made through the same session.
+        A batch may defer validation of later sales until all of a symbol's
+        trades have been staged. It must then validate the affected position
+        timelines before releasing its savepoint.
         """
-        return self._record_trade_in_session(
-            session=session,
-            account_id=account_id,
-            symbol=symbol,
-            trade_date=trade_date,
-            side=side,
-            quantity=quantity,
-            price=price,
-            fee=fee,
-            tax=tax,
-            market=market,
-            currency=currency,
-            trade_uid=trade_uid,
-            dedup_hash=dedup_hash,
-            note=note,
-        )
+        with session.begin_nested():
+            return self._record_trade_in_session(
+                session=session,
+                account_id=account_id,
+                symbol=symbol,
+                trade_date=trade_date,
+                side=side,
+                quantity=quantity,
+                price=price,
+                fee=fee,
+                tax=tax,
+                market=market,
+                currency=currency,
+                trade_uid=trade_uid,
+                dedup_hash=dedup_hash,
+                note=note,
+                defer_future_validation=defer_future_validation,
+            )
 
     def _record_trade_in_session(
         self,
@@ -288,6 +291,7 @@ class PortfolioService:
         trade_uid: Optional[str] = None,
         dedup_hash: Optional[str] = None,
         note: Optional[str] = None,
+        defer_future_validation: bool = False,
     ) -> Dict[str, Any]:
         side_norm = (side or "").strip().lower()
         if side_norm not in VALID_SIDES:
@@ -315,6 +319,8 @@ class PortfolioService:
                 session=session,
             )
             if side_norm == "sell":
+                self._normalize_symbol_for_position(symbol, strict=True)
+            if side_norm == "sell" and defer_future_validation:
                 self._validate_sell_quantity(
                     account_id=account_id,
                     symbol=symbol,
@@ -340,6 +346,11 @@ class PortfolioService:
                 note=(note or "").strip() or None,
                 dedup_hash=dedup_hash_norm,
             )
+            if side_norm == "sell" and not defer_future_validation:
+                self.validate_position_timeline_in_session(
+                    session=session, account_id=account_id, symbol=symbol_norm,
+                    market=market_norm, currency=currency_norm,
+                )
             return {"id": int(row.id)}
         except (DuplicateTradeUidError, DuplicateTradeDedupHashError) as exc:
             raise PortfolioConflictError(str(exc)) from exc
@@ -801,33 +812,50 @@ class PortfolioService:
         quantity: float,
         session: Optional[Any] = None,
     ) -> None:
-        key = (
-            self._normalize_symbol_for_position(symbol),
-            self._normalize_market(market),
-            self._normalize_currency(currency),
-        )
-        available_quantity = self._calculate_available_quantity(
+        key = self._position_key(symbol, market, currency, strict=True)
+        fifo_lots, avg_state = self._replay_position_quantities(
             account_id=account_id,
             key=key,
             as_of_date=trade_date,
             session=session,
         )
-        if available_quantity + EPS < quantity:
-            raise PortfolioOversellError(
-                symbol=key[0],
-                trade_date=trade_date,
-                requested_quantity=quantity,
-                available_quantity=available_quantity,
-            )
+        self._consume_fifo_lots(fifo_lots, quantity, key[0], trade_date)
+        self._consume_avg_position(avg_state, quantity, key[0], trade_date)
 
-    def _calculate_available_quantity(
+    def validate_position_timeline_in_session(
+        self, *, session: Any, account_id: int, symbol: str, market: str, currency: str,
+    ) -> None:
+        """Check the staged position and all later sales under both FIFO and avg replay."""
+        self._replay_position_quantities(
+            account_id=account_id,
+            key=self._position_key(symbol, market, currency, strict=True),
+            as_of_date=date.max,
+            session=session,
+        )
+
+    @classmethod
+    def _position_key(
+        cls,
+        symbol: str,
+        market: str,
+        currency: str,
+        *,
+        strict: bool = False,
+    ) -> Tuple[str, str, str]:
+        return (
+            cls._normalize_symbol_for_position(symbol, strict=strict),
+            cls._normalize_market(market),
+            cls._normalize_currency(currency),
+        )
+
+    def _replay_position_quantities(
         self,
         *,
         account_id: int,
         key: Tuple[str, str, str],
         as_of_date: date,
         session: Optional[Any] = None,
-    ) -> float:
+    ) -> Tuple[List[Dict[str, Any]], _AvgState]:
         if session is None:
             trades = self.repo.list_trades(account_id, as_of=as_of_date)
             corporate_actions = self.repo.list_corporate_actions(account_id, as_of=as_of_date)
@@ -839,31 +867,31 @@ class PortfolioService:
                 as_of=as_of_date,
             )
 
+        target_symbol, target_market, target_currency = key
         events = []
         for row in corporate_actions:
-            event_key = (
-                self._normalize_symbol_for_position(row.symbol),
-                self._normalize_market(row.market),
-                self._normalize_currency(row.currency),
-            )
-            if event_key == key:
+            if (
+                (row.market or "").strip().lower() == target_market
+                and (row.currency or "").strip().upper() == target_currency
+                and self._normalize_symbol_for_position(row.symbol) == target_symbol
+            ):
                 events.append(("corp", row.effective_date, row.id, row))
         for row in trades:
-            event_key = (
-                self._normalize_symbol_for_position(row.symbol),
-                self._normalize_market(row.market),
-                self._normalize_currency(row.currency),
-            )
-            if event_key == key:
+            if (
+                (row.market or "").strip().lower() == target_market
+                and (row.currency or "").strip().upper() == target_currency
+                and self._normalize_symbol_for_position(row.symbol) == target_symbol
+            ):
                 events.append(("trade", row.trade_date, row.id, row))
 
-        # Quantity validation only depends on position-changing events for one symbol.
+        # Quantity validation only depends on position-changing events for one position.
         # Cash ledger entries do not affect shares held, so we keep the same corp->trade
         # ordering as full replay without pulling unrelated cash events into this path.
         event_priority = {"corp": 1, "trade": 2}
         events.sort(key=lambda item: (item[1], event_priority[item[0]], item[2]))
 
-        quantity_held = 0.0
+        fifo_lots: List[Dict[str, Any]] = []
+        avg_state = _AvgState()
         for event_type, event_date, _, event in events:
             if event_type == "corp":
                 action_type = (event.action_type or "").strip().lower()
@@ -874,7 +902,9 @@ class PortfolioService:
                     raise ValueError(f"Invalid split_ratio for {key[0]}")
                 if abs(split_ratio - 1.0) <= EPS:
                     continue
-                quantity_held *= split_ratio
+                for lot in fifo_lots:
+                    lot["remaining_quantity"] *= split_ratio
+                avg_state.quantity *= split_ratio
                 continue
 
             qty = float(event.quantity or 0.0)
@@ -882,22 +912,16 @@ class PortfolioService:
                 raise ValueError(f"Invalid trade quantity for {key[0]}")
             side = (event.side or "").strip().lower()
             if side == "buy":
-                quantity_held += qty
+                fifo_lots.append({"remaining_quantity": qty, "unit_cost": 0.0})
+                avg_state.quantity += qty
                 continue
             if side != "sell":
                 raise ValueError(f"Unsupported trade side: {event.side}")
-            if quantity_held + EPS < qty:
-                raise PortfolioOversellError(
-                    symbol=key[0],
-                    trade_date=event_date,
-                    requested_quantity=qty,
-                    available_quantity=quantity_held,
-                )
-            quantity_held -= qty
-            if quantity_held <= EPS:
-                quantity_held = 0.0
 
-        return quantity_held
+            self._consume_fifo_lots(fifo_lots, qty, key[0], event_date)
+            self._consume_avg_position(avg_state, qty, key[0], event_date)
+
+        return fifo_lots, avg_state
 
     def _replay_account(
         self,
@@ -1381,7 +1405,7 @@ class PortfolioService:
         return canonical_stock_code(symbol)
 
     @staticmethod
-    def _normalize_symbol_for_position(symbol: str) -> str:
+    def _normalize_symbol_for_position(symbol: str, *, strict: bool = False) -> str:
         if not (symbol or "").strip():
             return ""
 
@@ -1395,7 +1419,12 @@ class PortfolioService:
                 exchange = "SH" if suffix == "SS" else suffix
                 return f"{exchange}{base}"
 
-        return canonical_stock_code(normalize_stock_code(symbol))
+        try:
+            return canonical_stock_code(normalize_stock_code(symbol))
+        except ValueError:
+            if strict:
+                raise
+            return raw
 
     @staticmethod
     def _normalize_symbol(symbol: str) -> str:
@@ -1773,57 +1802,84 @@ class PortfolioService:
         self,
         *,
         account_id: int,
-        wanted: Iterable[Tuple[str, date]],
-    ) -> List[Tuple[str, date]]:
-        """Return ``(symbol, date)`` pairs that already hold ledger trades.
+        wanted: Iterable[Tuple[str, str, str, date]],
+    ) -> List[Tuple[str, str, str, date]]:
+        """Return ``(symbol, market, currency, date)`` keys that already hold ledger trades.
 
-        The ledger replays by ``(trade_date, id)``, so a symbol's same-day rows
-        that already exist cannot be interleaved with new ones in execution-time
-        order — the stored ids decide. Broker imports use this to refuse the
-        ambiguous case instead of silently producing a wrong FIFO order.
+        The ledger replays each ``(normalized_symbol, market, currency)`` position
+        independently by ``(trade_date, id)``, so a position's same-day rows that
+        already exist cannot be interleaved with new ones in execution-time order
+        — the stored ids decide. Broker imports use this to refuse the ambiguous
+        case instead of silently producing a wrong FIFO order.
         """
-        pairs, dates = self._same_day_wanted(wanted)
-        if not pairs:
+        keys, dates = self._same_day_wanted(wanted)
+        if not keys:
             return []
         rows = self.repo.list_trades(account_id, max(dates))
-        return self._same_day_conflicts(rows, pairs, dates)
+        return self._same_day_conflicts(rows, keys, dates)
 
     def find_same_day_trade_conflicts_in_session(
         self,
         *,
         session: Any,
         account_id: int,
-        wanted: Iterable[Tuple[str, date]],
-    ) -> List[Tuple[str, date]]:
+        wanted: Iterable[Tuple[str, str, str, date]],
+    ) -> List[Tuple[str, str, str, date]]:
         """Session-scoped variant of :meth:`find_same_day_trade_conflicts`.
 
         Reads through the same transaction as the subsequent inserts, so the
         check and the batch share one snapshot and cannot be raced by a
         concurrent writer.
         """
-        pairs, dates = self._same_day_wanted(wanted)
-        if not pairs:
+        keys, dates = self._same_day_wanted(wanted)
+        if not keys:
             return []
         rows = self.repo.list_trades_in_session(session=session, account_id=account_id, as_of=max(dates))
-        return self._same_day_conflicts(rows, pairs, dates)
+        return self._same_day_conflicts(rows, keys, dates)
 
-    @staticmethod
-    def _same_day_wanted(wanted: Iterable[Tuple[str, date]]) -> Tuple[Set[Tuple[str, date]], Set[date]]:
-        pairs = {
-            (str(symbol or "").strip().upper(), day)
-            for symbol, day in wanted
-            if symbol and day
-        }
-        return pairs, {day for _, day in pairs}
+    @classmethod
+    def _same_day_wanted(
+        cls,
+        wanted: Iterable[Tuple[str, str, str, date]],
+    ) -> Tuple[Set[Tuple[str, str, str, date]], Set[date]]:
+        keys: Set[Tuple[str, str, str, date]] = set()
+        for symbol, market, currency, day in wanted:
+            if not (symbol and market and currency and day):
+                continue
+            keys.add(
+                (
+                    cls._normalize_symbol_for_position(symbol),
+                    cls._normalize_market(market),
+                    cls._normalize_currency(currency),
+                    day,
+                )
+            )
+        return keys, {day for _, _, _, day in keys}
 
-    @staticmethod
-    def _same_day_conflicts(rows: Iterable[Any], pairs: Set[Tuple[str, date]], dates: Set[date]) -> List[Tuple[str, date]]:
-        conflicts = {
-            (str(row.symbol or "").strip().upper(), row.trade_date)
-            for row in rows
-            if row.trade_date in dates
-            and (str(row.symbol or "").strip().upper(), row.trade_date) in pairs
-        }
+    @classmethod
+    def _same_day_conflicts(
+        cls,
+        rows: Iterable[Any],
+        wanted_keys: Set[Tuple[str, str, str, date]],
+        dates: Set[date],
+    ) -> List[Tuple[str, str, str, date]]:
+        wanted_scopes = {(market, currency, day) for _, market, currency, day in wanted_keys}
+        conflicts: Set[Tuple[str, str, str, date]] = set()
+        for row in rows:
+            if row.trade_date not in dates:
+                continue
+            row_market = (row.market or "").strip().lower()
+            row_currency = (row.currency or "").strip().upper()
+            if (row_market, row_currency, row.trade_date) not in wanted_scopes:
+                continue
+            row_key = (
+                cls._normalize_symbol_for_position(row.symbol),
+                row_market,
+                row_currency,
+                row.trade_date,
+            )
+            if row_key in wanted_keys:
+                conflicts.add(row_key)
         return sorted(conflicts)
 
     def _has_trade_dedup_hash(
@@ -1943,3 +1999,8 @@ class PortfolioService:
         if market == "us":
             return "USD"
         return "CNY"
+
+
+def normalize_position_key(symbol: str, market: str, currency: str) -> Tuple[str, str, str]:
+    """Return canonical ledger position key ``(normalized_symbol, market, currency)``."""
+    return PortfolioService._position_key(symbol, market, currency)
