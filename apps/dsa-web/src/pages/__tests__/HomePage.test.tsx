@@ -2892,6 +2892,73 @@ describe('HomePage', () => {
     expect(analysisApi.getStatus).toHaveBeenCalledWith('task-1');
   });
 
+  it('displays polled market review stage message and falls back gracefully when message is absent', async () => {
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 0,
+      page: 1,
+      limit: 20,
+      items: [],
+    });
+    vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+      status: 'accepted',
+      sendNotification: true,
+      message: '大盘复盘任务已提交',
+      region: 'cn',
+      taskId: 'task-stage-1',
+    });
+    vi.mocked(analysisApi.getStatus).mockResolvedValue({
+      taskId: 'task-stage-1',
+      status: 'processing',
+      progress: 70,
+      message: '正在调用大模型生成复盘报告（等待模型响应）...',
+      region: 'cn',
+    });
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+
+    expect(await screen.findByText('大盘复盘进行中')).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        '任务状态：processing（70%）· 正在调用大模型生成复盘报告（等待模型响应）...；实际市场：cn',
+      ),
+    ).toBeInTheDocument();
+
+    unmount();
+
+    vi.mocked(analysisApi.triggerMarketReview).mockResolvedValue({
+      status: 'accepted',
+      sendNotification: true,
+      message: '大盘复盘任务已提交',
+      region: 'cn',
+      taskId: 'task-stage-fallback',
+    });
+    vi.mocked(analysisApi.getStatus).mockResolvedValue({
+      taskId: 'task-stage-fallback',
+      status: 'processing',
+      progress: 10,
+      region: 'cn',
+    });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+
+    expect(await screen.findByText('大盘复盘进行中')).toBeInTheDocument();
+    expect(
+      await screen.findByText('任务状态：processing（10%）；实际市场：cn'),
+    ).toBeInTheDocument();
+  });
+
   it('submits a one-time multi-market override without saving system config', async () => {
     vi.mocked(historyApi.getList).mockResolvedValue({
       total: 0,

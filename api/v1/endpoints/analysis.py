@@ -192,6 +192,19 @@ def _run_market_review_background(
         }
         if query_id:
             review_kwargs["query_id"] = query_id
+
+            def _on_progress(progress: int, message: str) -> None:
+                try:
+                    get_task_queue().update_task_progress(query_id, progress, message)
+                except Exception as exc:
+                    logger.debug(
+                        "[MarketReview] component=market_review action=update_task_progress "
+                        "status=failed task_id=%s error=%s",
+                        query_id,
+                        exc,
+                    )
+
+            review_kwargs["progress_callback"] = _on_progress
         logger.info(
             "[MarketReview] component=market_review action=background_start "
             "trigger_source=api task_id=%s region=%s",
@@ -1213,11 +1226,15 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                         task.task_id,
                     )
 
+        raw_message = getattr(task, "message", None)
+        task_message = raw_message if isinstance(raw_message, str) else None
+
         return TaskStatus(
             task_id=task.task_id,
             trace_id=_get_task_trace_id(task),
             status=task.status.value,
             progress=task.progress,
+            message=task_message,
             result=result,
             market_review_report=market_review_report,
             market_review_payload=market_review_payload,

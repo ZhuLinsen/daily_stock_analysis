@@ -957,12 +957,36 @@ const HomePage: React.FC = () => {
             const progress = typeof status.progress === 'number'
               ? `${status.progress}%`
               : t('home.progressActive');
+            const stageMessage = typeof status.message === 'string'
+              ? status.message.trim()
+              : '';
+            let noticeMessage: string;
+            if (status.region && stageMessage) {
+              noticeMessage = t('home.taskStatusWithRegionAndMessage', {
+                status: status.status,
+                progress,
+                message: stageMessage,
+                region: status.region,
+              });
+            } else if (status.region) {
+              noticeMessage = t('home.taskStatusWithRegion', {
+                status: status.status,
+                progress,
+                region: status.region,
+              });
+            } else if (stageMessage) {
+              noticeMessage = t('home.taskStatusWithMessage', {
+                status: status.status,
+                progress,
+                message: stageMessage,
+              });
+            } else {
+              noticeMessage = t('home.taskStatus', { status: status.status, progress });
+            }
             setMarketReviewNotice({
               variant: 'warning',
               title: t('home.marketReviewInProgress'),
-              message: status.region
-                ? t('home.taskStatusWithRegion', { status: status.status, progress, region: status.region })
-                : t('home.taskStatus', { status: status.status, progress }),
+              message: noticeMessage,
             });
             return true;
           }

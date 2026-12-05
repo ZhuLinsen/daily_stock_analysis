@@ -227,7 +227,9 @@ const zh = {
   'home.strategy': '策略',
   'home.submitMarketReview': '提交中',
   'home.taskStatus': '任务状态：{status}（{progress}）',
+  'home.taskStatusWithMessage': '任务状态：{status}（{progress}）· {message}',
   'home.taskStatusWithRegion': '任务状态：{status}（{progress}）；实际市场：{region}',
+  'home.taskStatusWithRegionAndMessage': '任务状态：{status}（{progress}）· {message}；实际市场：{region}',
   'home.unknownTaskStatus': '收到未知任务状态：{status}',
 
   'decisionSignals.action': '动作',
@@ -1331,7 +1333,9 @@ const en: Record<UiTextKey, string> = {
   'home.strategy': 'Strategy',
   'home.submitMarketReview': 'Submitting',
   'home.taskStatus': 'Task status: {status} ({progress})',
+  'home.taskStatusWithMessage': 'Task status: {status} ({progress}) · {message}',
   'home.taskStatusWithRegion': 'Task status: {status} ({progress}); effective region: {region}',
+  'home.taskStatusWithRegionAndMessage': 'Task status: {status} ({progress}) · {message}; effective region: {region}',
   'home.unknownTaskStatus': 'Received unknown task status: {status}',
 
   'decisionSignals.action': 'Action',
