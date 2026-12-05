@@ -1813,8 +1813,9 @@ def _skips_stock_entry(args: argparse.Namespace, config: Config) -> bool:
 
 def _reload_runtime_config() -> Config:
     """Reload config from the latest persisted `.env` values for scheduled runs."""
+    Config.capture_bootstrap_process_env()
     _reload_env_file_values_preserving_overrides()
-    Config.reset_instance()
+    Config.reset_instance(preserve_bootstrap_process_env=True)
     new_config = get_config()
 
     # Drop the module-level ToolRegistry so the next

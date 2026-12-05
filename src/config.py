@@ -1757,6 +1757,10 @@ class Config:
     wecom_aibot_bot_id: Optional[str] = None        # 智能机器人 Bot ID
     wecom_aibot_secret: Optional[str] = None        # 长连接专用 Secret
     wecom_aibot_reply_stream: bool = False          # 是否用 stream 流式回复（默认关）
+    # 企微智能机器人主动推送（Issue #755 Phase 2，默认关）：分析报告经通知
+    # 体系推送到指定会话；需长连接已启用且凭据齐备
+    wecom_aibot_push_enabled: bool = False          # 是否启用主动推送渠道（默认关）
+    wecom_aibot_push_chat_id: Optional[str] = None  # 推送目标会话 chatid（单聊=用户 userid，群聊=群 ID）
     
     # Telegram 机器人 - 已有 telegram_bot_token, telegram_chat_id
     telegram_webhook_secret: Optional[str] = None   # Webhook 密钥
@@ -1788,6 +1792,8 @@ class Config:
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
     _BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
+    _BOOTSTRAP_PROCESS_ENV_CAPTURED = False
+    _BOOTSTRAP_PROCESS_ENV_VALUES = {}
 
     def __post_init__(self) -> None:
         _log = logging.getLogger(__name__)
@@ -2742,6 +2748,9 @@ class Config:
             wecom_aibot_bot_id=os.getenv('WECOM_AIBOT_BOT_ID'),
             wecom_aibot_secret=os.getenv('WECOM_AIBOT_SECRET'),
             wecom_aibot_reply_stream=os.getenv('WECOM_AIBOT_REPLY_STREAM', 'false').lower() == 'true',
+            # 企微智能机器人主动推送（Phase 2，默认关）
+            wecom_aibot_push_enabled=os.getenv('WECOM_AIBOT_PUSH_ENABLED', 'false').lower() == 'true',
+            wecom_aibot_push_chat_id=os.getenv('WECOM_AIBOT_PUSH_CHAT_ID'),
             # Telegram
             telegram_webhook_secret=os.getenv('TELEGRAM_WEBHOOK_SECRET'),
             # Discord 机器人扩展配置
@@ -3418,6 +3427,31 @@ class Config:
         return default
 
     @classmethod
+    def capture_bootstrap_process_env(cls) -> None:
+        """Snapshot process-level environment variables before dotenv mutates os.environ."""
+        if cls._BOOTSTRAP_PROCESS_ENV_CAPTURED:
+            return
+        cls._BOOTSTRAP_PROCESS_ENV_VALUES = {
+            str(key).upper(): "" if value is None else str(value)
+            for key, value in os.environ.items()
+        }
+        cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = True
+
+    @classmethod
+    def get_bootstrap_process_env_value(cls, key: str) -> Optional[str]:
+        """Return the bootstrap process env value for key if captured before dotenv loaded."""
+        if not cls._BOOTSTRAP_PROCESS_ENV_CAPTURED:
+            return None
+        return cls._BOOTSTRAP_PROCESS_ENV_VALUES.get(str(key).upper())
+
+    @classmethod
+    def has_captured_bootstrap_runtime_env_override(cls, key: str) -> bool:
+        """Return whether key has an already-captured bootstrap override without mutating state."""
+        if not cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED:
+            return False
+        return str(key).upper() in cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES
+
+    @classmethod
     def _capture_bootstrap_runtime_env_overrides(cls) -> None:
         """Remember process-provided runtime env overrides before dotenv mutates os.environ.
 
@@ -3434,6 +3468,7 @@ class Config:
         do **not** flag the key, so that a later ``.env`` update by WebUI can
         take effect on config reload without requiring a container restart.
         """
+        cls.capture_bootstrap_process_env()
         if cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED:
             return
 
@@ -3639,12 +3674,15 @@ class Config:
         return resolve_llm_transport_mode(os.getenv("LLM_TRANSPORT_MODE"))
 
     @classmethod
-    def reset_instance(cls) -> None:
-        """重置单例（主要用于测试）"""
+    def reset_instance(cls, *, preserve_bootstrap_process_env: bool = False) -> None:
+        """重置单例（主要用于测试；运行期热重载可保留进程启动期环境变量快照）"""
         cls._instance = None
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
         cls._BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
+        if not preserve_bootstrap_process_env:
+            cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = False
+            cls._BOOTSTRAP_PROCESS_ENV_VALUES = {}
         from src.llm.transport import reset_transport_cache
 
         reset_transport_cache()

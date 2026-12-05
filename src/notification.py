@@ -83,6 +83,7 @@ from src.notification_sender import (
     SlackSender,
     TelegramSender,
     WechatSender,
+    WecomAibotSender,
     WECHAT_IMAGE_MAX_BYTES,
     resolve_gotify_message_endpoint,
     resolve_ntfy_endpoint,
@@ -198,6 +199,7 @@ class NotificationChannel(Enum):
     DISCORD = "discord"    # Discord 机器人 (Bot)
     SLACK = "slack"        # Slack
     ASTRBOT = "astrbot"
+    WECOM_AIBOT = "wecom_aibot"  # 企微智能机器人（长连接主动推送，默认关）
     UNKNOWN = "unknown"    # 未知
 
 
@@ -249,6 +251,7 @@ class ChannelDetector:
             NotificationChannel.DISCORD: "Discord机器人",
             NotificationChannel.SLACK: "Slack",
             NotificationChannel.ASTRBOT: "ASTRBOT机器人",
+            NotificationChannel.WECOM_AIBOT: "企微智能机器人推送",
             NotificationChannel.UNKNOWN: "未知渠道",
         }
         return names.get(channel, "未知渠道")
@@ -268,7 +271,8 @@ class NotificationService(
     Serverchan3Sender,
     SlackSender,
     TelegramSender,
-    WechatSender
+    WechatSender,
+    WecomAibotSender
 ):
     """
     通知服务
@@ -325,6 +329,7 @@ class NotificationService(
         Serverchan3Sender.__init__(self, config)
         SlackSender.__init__(self, config)
         TelegramSender.__init__(self, config)
+        WecomAibotSender.__init__(self, config)
         WechatSender.__init__(self, config)
         DingtalkSender.__init__(self, config)
 
@@ -562,6 +567,17 @@ class NotificationService(
 
         if getattr(config, "astrbot_url", None):
             channels.append(NotificationChannel.ASTRBOT)
+
+        # 企微智能机器人主动推送（Issue #755 Phase 2，默认关）：总开关 +
+        # 推送开关 + 长连接凭据 + 目标 chatid 全部齐备才激活
+        if (
+            getattr(config, "wecom_aibot_enabled", False)
+            and getattr(config, "wecom_aibot_push_enabled", False)
+            and getattr(config, "wecom_aibot_bot_id", None)
+            and getattr(config, "wecom_aibot_secret", None)
+            and (getattr(config, "wecom_aibot_push_chat_id", None) or "").strip()
+        ):
+            channels.append(NotificationChannel.WECOM_AIBOT)
 
         return channels
 
@@ -847,6 +863,21 @@ class NotificationService(
                 logger.warning("WeCom AI Bot reply content is empty, skipping")
                 return False
 
+            # OR-COR-1f63b4e7 第三条路径收口：aibot_send_msg markdown body 有
+            # 4096 字节上限，超长 /analyze 报告整条塞单条消息会被服务端拒绝。
+            # 上限取能力表声明值（不在本文件私设魔法数），对齐
+            # runtime_scheduler 中继与 sender 层的函数内延迟 import 先例，
+            # 规避 notification.py ↔ notification_sender 循环导入。
+            from src.notification_sender.wecom_aibot_sender import (
+                WECOM_AIBOT_MAX_TEXT_BYTES,
+            )
+
+            content_bytes = len(sanitized_content.encode("utf-8"))
+            if content_bytes > WECOM_AIBOT_MAX_TEXT_BYTES:
+                return self._send_wecom_aibot_reply_chunked(
+                    client, chat_id, sanitized_content, WECOM_AIBOT_MAX_TEXT_BYTES
+                )
+
             return client.send_to_chat(chat_id, sanitized_content)
         except ImportError as e:
             logger.error(f"Failed to import WeCom AI Bot module: {e}")
@@ -854,6 +885,43 @@ class NotificationService(
         except Exception as e:
             logger.error(f"WeCom AI Bot session reply exception: {e}")
             return False
+
+    def _send_wecom_aibot_reply_chunked(
+        self,
+        client,
+        chat_id: str,
+        content: str,
+        max_bytes: int,
+    ) -> bool:
+        """Chunk an oversized WeCom AI Bot session reply within max_bytes.
+
+        与 sender 层（``WecomAibotSender._send_chunked``）同构的送达语义：
+        按序逐块发送，任一块失败（返回 False）或抛异常即停止后续块、
+        记录已送达进度并返回 False（不虚报成功）。``max_bytes`` 必须由
+        调用方作形参传入——上限常量只在父方法局部导入，助手作用域不可见。
+        """
+        from src.formatters import chunk_content_by_max_bytes
+
+        chunks = chunk_content_by_max_bytes(content, max_bytes, add_page_marker=True)
+        total = len(chunks)
+        delivered = 0
+        for index, chunk in enumerate(chunks, start=1):
+            try:
+                ok = client.send_to_chat(chat_id, chunk)
+            except Exception as e:
+                logger.error(
+                    f"WeCom AI Bot reply chunk {index}/{total} raised, "
+                    f"delivered {delivered} chunks before failure: {e}"
+                )
+                return False
+            if not ok:
+                logger.error(
+                    f"WeCom AI Bot reply chunk {index}/{total} failed, "
+                    f"delivered {delivered} chunks before failure"
+                )
+                return False
+            delivered += 1
+        return True
 
     def _send_feishu_stream_reply(self, chat_id: str, content: str) -> bool:
         """
@@ -2744,6 +2812,8 @@ class NotificationService(
             return self.send_to_slack(content)
         if channel == NotificationChannel.ASTRBOT:
             return self.send_to_astrbot(sanitized_content)
+        if channel == NotificationChannel.WECOM_AIBOT:
+            return self.send_to_wecom_aibot_chat(sanitized_content)
         logger.warning(f"Unsupported notification channel: {channel}")
         return False
 

@@ -206,13 +206,15 @@ _ENV_FILE_MANAGED_KEYS: Optional[Set[str]] = None
 
 
 def _read_env_file_managed_keys() -> Optional[Set[str]]:
-    """Snapshot the .env-managed keys, excluding deployment-injected ones.
+    """Snapshot the .env-managed keys (uppercase), excluding deployment-injected ones.
 
     Mirrors ``main._reload_env_file_values_preserving_overrides``: a key the
     deployment (Docker ``environment:``/``-e``, shell) placed in the process
     env before ``.env`` loading (``src.config.PRE_DOTENV_PROCESS_ENV``) is a
     process-level override, and removing its file copy must not clear it from
-    ``os.environ``.
+    ``os.environ``. Bare key-only lines count as defined keys so they are
+    never pruned (matching #2749, where bare keys keep their runtime env
+    value and ``ConfigManager.read_config_map`` no longer returns them).
 
     Returns ``None`` when the file cannot be read so callers can fall back to
     lazy capture; this must never crash module import.
@@ -221,8 +223,12 @@ def _read_env_file_managed_keys() -> Optional[Set[str]]:
         values = dotenv_values(ConfigManager._resolve_env_path())
     except Exception:  # pragma: no cover - defensive
         return None
-    injected = src.config.PRE_DOTENV_PROCESS_ENV
-    return {str(key) for key in values if key is not None and key not in injected}
+    injected = {str(key).upper() for key in src.config.PRE_DOTENV_PROCESS_ENV}
+    return {
+        str(key).upper()
+        for key in values
+        if key is not None and str(key).upper() not in injected
+    }
 
 
 # Captured at process bootstrap (module import), not lazily at the first full
@@ -251,18 +257,30 @@ def _prune_env_file_removed_keys(current_keys: Set[str]) -> None:
 
     Keys that never appeared in the .env file (Docker ``environment:``/-e
     injections such as PATH) are never tracked, so they are never pruned.
-    Keys present in the process env before ``.env`` loading
-    (``src.config.PRE_DOTENV_PROCESS_ENV``) are likewise exempt even when a
-    duplicate copy once lived in the file, matching the scheduled-reload
-    semantics in ``main._reload_env_file_values_preserving_overrides``.
+    Keys present in the process env before ``.env`` loading are exempt even
+    when a duplicate copy once lived in the file, matching the
+    scheduled-reload semantics in
+    ``main._reload_env_file_values_preserving_overrides``. Two snapshots of
+    that notion are honored (issue #2749): ``src.config.PRE_DOTENV_PROCESS_ENV``
+    (captured at ``src.config`` import) and ``Config.capture_bootstrap_process_env``
+    (the canonical uppercase snapshot behind the WebUI warnings); a removed
+    key counts as deployment-injected if either snapshot knows it.
     """
     global _ENV_FILE_MANAGED_KEYS
-    injected = src.config.PRE_DOTENV_PROCESS_ENV
-    managed_keys = {key for key in current_keys if key not in injected}
+    managed_keys = {str(key).upper() for key in current_keys}
     if _ENV_FILE_MANAGED_KEYS is None:
         _ENV_FILE_MANAGED_KEYS = managed_keys
         return
+    injected = {
+        str(key).upper() for key in src.config.PRE_DOTENV_PROCESS_ENV
+    } | {
+        str(key).upper()
+        for key in _ENV_FILE_MANAGED_KEYS - managed_keys
+        if Config.get_bootstrap_process_env_value(key) is not None
+    }
     for key in _ENV_FILE_MANAGED_KEYS - managed_keys:
+        if key in injected:
+            continue
         os.environ.pop(key, None)
     _ENV_FILE_MANAGED_KEYS = managed_keys
 
@@ -615,17 +633,49 @@ class SystemConfigService:
 
         return cls._build_display_config_map(runtime_map)
 
+    @classmethod
+    def _merge_runtime_and_saved_config_map(
+        cls,
+        saved_config_map: Dict[str, str],
+        runtime_config_map: Dict[str, str],
+    ) -> Dict[str, str]:
+        """Merge persisted `.env` values with process environment values to match runtime `Config` precedence.
+
+        At runtime:
+        - `STOCK_LIST` follows the shared watchlist/batch refresh contract:
+          non-empty persisted `.env` wins, falling back to `os.environ` only
+          when `.env` has no non-empty `STOCK_LIST`.
+        - Other keys in `Config._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS` prefer
+          `.env` unless `Config` captured an explicit bootstrap process-env
+          override.
+        - All remaining keys follow `os.environ > .env` on cold start
+          (`load_dotenv(override=False)`), and after an in-process WebUI save
+          (`setup_env(override=True)`), `os.environ` is synchronized with `.env`.
+        """
+        merged: Dict[str, str] = dict(saved_config_map)
+        for key, runtime_value in runtime_config_map.items():
+            if key == "STOCK_LIST":
+                if not (saved_config_map.get("STOCK_LIST") or "").strip():
+                    merged[key] = runtime_value
+            elif key in Config._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS:
+                if key not in saved_config_map or Config.has_captured_bootstrap_runtime_env_override(key):
+                    merged[key] = runtime_value
+            else:
+                merged[key] = runtime_value
+        return merged
+
     def get_config(self, include_schema: bool = True, mask_token: str = "******") -> Dict[str, Any]:
         """Return display config values with mask metadata for server-masked fields."""
         with self._manager.locked():
             config_version = self._manager.get_config_version()
             saved_config_map = self._build_display_config_map(self._manager.read_config_map())
+            bare_env_keys = self._manager.read_bare_keys()
             runtime_config_map = self._build_runtime_display_config_map(saved_config_map)
             updated_at = self._manager.get_updated_at()
-        config_map = {
-            **runtime_config_map,
-            **saved_config_map,
-        }
+        config_map = self._merge_runtime_and_saved_config_map(
+            saved_config_map,
+            runtime_config_map,
+        )
         registered_keys = set(get_registered_field_keys())
         all_keys = set(config_map.keys()) | registered_keys
         if include_schema:
@@ -643,12 +693,29 @@ class SystemConfigService:
 
         items: List[Dict[str, Any]] = []
         for key in all_keys:
-            raw_value_exists = key in saved_config_map
             raw_value = config_map.get(key, "")
+            is_saved_in_file = key in saved_config_map
+            is_runtime_override = key in runtime_config_map and (
+                (is_saved_in_file and raw_value != saved_config_map.get(key))
+                or (not is_saved_in_file and key in bare_env_keys)
+            )
+            raw_value_exists = is_saved_in_file and not is_runtime_override
             field_schema = schema_by_key[key]
-            display_value = self._resolve_display_value(raw_value, field_schema, raw_value_exists)
+            display_value = self._resolve_display_value(
+                raw_value,
+                field_schema,
+                raw_value_exists or is_runtime_override,
+            )
+            is_sensitive_field = (
+                bool(field_schema.get("is_sensitive", False))
+                or field_schema.get("ui_control") == "password"
+                or self._is_extra_headers_key(key)
+            )
             is_masked = False
-            if key in self._SERVER_MASKED_CONFIG_KEYS and display_value:
+            if (
+                key in self._SERVER_MASKED_CONFIG_KEYS
+                or (is_runtime_override and is_sensitive_field)
+            ) and display_value:
                 display_value = mask_token
                 is_masked = True
             item: Dict[str, Any] = {
@@ -2888,6 +2955,7 @@ class SystemConfigService:
                 raise ConfigConflictError(current_version=current_version)
 
         with self._manager.locked():
+            Config.capture_bootstrap_process_env()
             updated_keys, skipped_masked_keys, new_version = self._manager.apply_updates(
                 updates=updates,
                 sensitive_keys=sensitive_keys,
@@ -2909,11 +2977,15 @@ class SystemConfigService:
                         # reload keeps deleted credentials (e.g. a removed
                         # SERVERCHAN3_SENDKEY) alive for every consumer that
                         # reads os.getenv, such as the manual analysis
-                        # pipeline (issue #2735).
+                        # pipeline (issue #2735). Bare key-only lines keep
+                        # their runtime env value (#2749 semantics) and
+                        # read_config_map no longer returns them, so they
+                        # still count as defined via read_bare_keys().
                         _prune_env_file_removed_keys(
                             set(self._manager.read_config_map())
+                            | self._manager.read_bare_keys()
                         )
-                        Config.reset_instance()
+                        Config.reset_instance(preserve_bootstrap_process_env=True)
                         self._reload_runtime_singletons()
                         setup_env(override=True)
                         config = Config.get_instance()
@@ -2927,6 +2999,16 @@ class SystemConfigService:
             self._build_explainability_warnings(
                 submitted_keys=submitted_keys,
                 reload_now=reload_now,
+            )
+        )
+        warnings.extend(
+            self._build_bootstrap_env_override_warnings(
+                updates=updates,
+                skipped_masked_keys=skipped_masked_keys,
+                sensitive_keys=sensitive_keys,
+                mask_token=mask_token,
+                reload_now=reload_now,
+                reload_triggered=reload_triggered,
             )
         )
         update_map = dict(updates)
@@ -3091,6 +3173,70 @@ class SystemConfigService:
         return warnings
 
     @staticmethod
+    def _build_bootstrap_env_override_warnings(
+        *,
+        updates: Sequence[Tuple[str, str]],
+        skipped_masked_keys: Sequence[str],
+        sensitive_keys: Set[str],
+        mask_token: str,
+        reload_now: bool,
+        reload_triggered: bool = False,
+    ) -> List[str]:
+        """Warn when modifying keys originally injected via process/container environment."""
+        skipped = set(skipped_masked_keys)
+        effective_keys: List[str] = []
+        pending_keys: List[str] = []
+        seen: Set[str] = set()
+        for raw_key, new_value in updates:
+            key = raw_key.upper()
+            if key in seen or key in skipped:
+                continue
+            if key in sensitive_keys and new_value == mask_token:
+                continue
+            seen.add(key)
+            bootstrap_value = Config.get_bootstrap_process_env_value(key)
+            if bootstrap_value is None or bootstrap_value == new_value:
+                continue
+            current_env_value = os.environ.get(key)
+            applied_in_process = reload_triggered and (
+                current_env_value == new_value
+                or (
+                    key == "STOCK_LIST"
+                    and split_stock_list(current_env_value or "") == split_stock_list(new_value)
+                )
+            )
+            if applied_in_process:
+                effective_keys.append(key)
+            else:
+                pending_keys.append(key)
+
+        warnings: List[str] = []
+        if effective_keys:
+            keys_text = ", ".join(effective_keys)
+            warnings.append(
+                (
+                    f"{keys_text} 来源于进程/容器启动环境变量（如 Docker env_file 或 environment）。"
+                    "本次修改已在当前进程立即生效并写入 .env，但仅执行 docker restart 后容器仍会重新注入旧环境变量并覆盖 .env；"
+                    "如需持久化生效，请同步更新宿主机 .env / 容器环境变量并重建容器（docker compose up -d --force-recreate）。"
+                )
+            )
+        if pending_keys:
+            keys_text = ", ".join(pending_keys)
+            status_clause = (
+                "本次修改已写入 .env（未重载运行态）"
+                if not reload_now
+                else "本次修改已写入 .env，但当前进程运行态尚未同步更新"
+            )
+            warnings.append(
+                (
+                    f"{keys_text} 来源于进程/容器启动环境变量（如 Docker env_file 或 environment）。"
+                    f"{status_clause}，且重启容器后仍会被旧环境变量覆盖；"
+                    "如需持久化生效，请同步更新宿主机 .env / 容器环境变量并重建容器（docker compose up -d --force-recreate）。"
+                )
+            )
+        return warnings
+
+    @staticmethod
     def _build_runtime_model_cleanup_warnings(
         *,
         previous_map: Dict[str, str],
@@ -3215,6 +3361,9 @@ class SystemConfigService:
         saved_config_map = self._manager.read_config_map()
         display_config_map = self._build_display_config_map(saved_config_map)
         runtime_config_map = self._build_runtime_display_config_map(display_config_map)
+        # Validate against the post-reload effective config: setup_env(override=True)
+        # overwrites os.environ for every key explicitly assigned in .env, while keys
+        # absent from .env (or bare key-only lines) keep their runtime env value.
         effective_map = {
             **runtime_config_map,
             **display_config_map,
@@ -3231,7 +3380,13 @@ class SystemConfigService:
             if (
                 (is_sensitive or key in self._SERVER_MASKED_CONFIG_KEYS or self._is_extra_headers_key(key))
                 and value == mask_token
-                and (saved_config_map.get(key) or key in self._SERVER_MASKED_CONFIG_KEYS or self._is_extra_headers_key(key))
+                and (
+                    effective_map.get(key)
+                    or runtime_config_map.get(key)
+                    or saved_config_map.get(key)
+                    or key in self._SERVER_MASKED_CONFIG_KEYS
+                    or self._is_extra_headers_key(key)
+                )
             ):
                 continue
 

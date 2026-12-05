@@ -29,6 +29,7 @@ from api.v1.schemas.system_config import (
 import src.auth as auth
 from src.config import Config
 from src.core.config_manager import ConfigManager
+from src.core.config_registry import get_registered_field_keys
 from src.services.system_config_service import SystemConfigService
 
 
@@ -42,6 +43,10 @@ class SystemConfigApiTestCase(unittest.TestCase):
         auth._password_hash_stored = None
         auth._rate_limit = {}
 
+        self._env_guard = patch.dict(os.environ, {}, clear=False)
+        self._env_guard.start()
+        for key in get_registered_field_keys():
+            os.environ.pop(key, None)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.env_path = Path(self.temp_dir.name) / ".env"
         self.env_path.write_text(
@@ -57,8 +62,6 @@ class SystemConfigApiTestCase(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
-        self._orig_dsa_desktop_mode = os.environ.get("DSA_DESKTOP_MODE")
-        self._orig_database_path = os.environ.get("DATABASE_PATH")
         os.environ["ENV_FILE"] = str(self.env_path)
         os.environ["DATABASE_PATH"] = str(Path(self.temp_dir.name) / "system_config_api_test.db")
         Config.reset_instance()
@@ -71,15 +74,7 @@ class SystemConfigApiTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         Config.reset_instance()
         self._verify_session_patch.stop()
-        os.environ.pop("ENV_FILE", None)
-        if self._orig_dsa_desktop_mode is None:
-            os.environ.pop("DSA_DESKTOP_MODE", None)
-        else:
-            os.environ["DSA_DESKTOP_MODE"] = self._orig_dsa_desktop_mode
-        if self._orig_database_path is None:
-            os.environ.pop("DATABASE_PATH", None)
-        else:
-            os.environ["DATABASE_PATH"] = self._orig_database_path
+        self._env_guard.stop()
         self.temp_dir.cleanup()
 
     @staticmethod
@@ -1001,6 +996,105 @@ class SystemConfigApiTestCase(unittest.TestCase):
             )
             self.assertEqual(resp_env.status_code, 422)
             self.assertNotIn("os.environ/OPENAI_API_KEY", resp_env.text)
+
+    def test_get_config_api_masks_runtime_overridden_sensitive_key_without_plaintext_leak(self) -> None:
+        """OR-COR-c32353e3 / OR-COR-a705cca1: GET /api/v1/system/config must never
+        return plaintext for a runtime-overridden sensitive key such as SERVERCHAN3_SENDKEY.
+        """
+        self.env_path.write_text(
+            "STOCK_LIST=600519\nLOG_LEVEL=INFO\nSERVERCHAN3_SENDKEY=\n",
+            encoding="utf-8",
+        )
+        self.manager = ConfigManager(env_path=self.env_path)
+        self.service = SystemConfigService(manager=self.manager)
+
+        with patch.dict(
+            os.environ,
+            {
+                "ENV_FILE": str(self.env_path),
+                "SERVERCHAN3_SENDKEY": "sctp123t_secret_leak_check",
+            },
+            clear=False,
+        ):
+            Config.reset_instance()
+            Config.get_instance()
+
+            app = FastAPI()
+            app.include_router(system_config.router, prefix="/api/v1/system")
+            app.dependency_overrides[system_config.get_system_config_service] = lambda: self.service
+
+            async def fetch_config() -> httpx.Response:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    return await client.get("/api/v1/system/config")
+
+            resp = asyncio.run(fetch_config())
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotIn("sctp123t_secret_leak_check", resp.text)
+            data = resp.json()
+            item_map = {item["key"]: item for item in data["items"]}
+            self.assertEqual(item_map["SERVERCHAN3_SENDKEY"]["value"], data["mask_token"])
+            self.assertTrue(item_map["SERVERCHAN3_SENDKEY"]["is_masked"])
+            self.assertFalse(item_map["SERVERCHAN3_SENDKEY"]["raw_value_exists"])
+
+    @patch.object(SystemConfigService, "_reload_runtime_singletons")
+    def test_auth_toggle_preserves_bootstrap_process_env_snapshot_for_recreate_warning(
+        self,
+        _mock_reload_runtime_singletons,
+    ) -> None:
+        """OR-COR-cec6e313: toggling admin auth must preserve the process bootstrap env
+        snapshot so clearing a container-injected key afterwards still warns --force-recreate.
+        """
+        from api.v1.endpoints.auth import _apply_auth_enabled
+
+        self.env_path.write_text(
+            "STOCK_LIST=600519\nLOG_LEVEL=INFO\nSERVERCHAN3_SENDKEY=\nADMIN_AUTH_ENABLED=false\n",
+            encoding="utf-8",
+        )
+        self.manager = ConfigManager(env_path=self.env_path)
+        self.service = SystemConfigService(manager=self.manager)
+
+        with patch.dict(
+            os.environ,
+            {
+                "ENV_FILE": str(self.env_path),
+                "SERVERCHAN3_SENDKEY": "sctp123t_old_sendkey",
+            },
+            clear=True,
+        ):
+            Config.reset_instance()
+            self.assertEqual(Config.get_instance().serverchan3_sendkey, "sctp123t_old_sendkey")
+
+            # 1. Save an unrelated key (setup_env(override=True) empties os.environ SERVERCHAN3_SENDKEY).
+            unrelated = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "LOG_LEVEL", "value": "DEBUG"}],
+                reload_now=True,
+            )
+            self.assertTrue(unrelated["success"])
+            self.assertEqual(os.environ.get("SERVERCHAN3_SENDKEY"), "")
+
+            # 2. Toggle admin auth (must NOT wipe/re-capture bootstrap snapshot from post-reload env).
+            with patch("api.v1.endpoints.auth.get_system_config_service", return_value=self.service):
+                self.assertTrue(_apply_auth_enabled(True, request=self._build_request()))
+
+            # 3. Enter a new SendKey, save, then clear it -> recreate warning must STILL fire.
+            updated = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "SERVERCHAN3_SENDKEY", "value": "sctp999_new_sendkey"}],
+                reload_now=True,
+            )
+            self.assertTrue(updated["success"])
+
+            cleared = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "SERVERCHAN3_SENDKEY", "value": ""}],
+                reload_now=True,
+            )
+            self.assertTrue(cleared["success"])
+            env_warnings = [w for w in cleared["warnings"] if "SERVERCHAN3_SENDKEY" in w]
+            self.assertEqual(len(env_warnings), 1, cleared["warnings"])
+            self.assertIn("docker compose up -d --force-recreate", env_warnings[0])
 
 
 if __name__ == "__main__":

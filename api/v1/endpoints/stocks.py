@@ -13,7 +13,6 @@
 
 import logging
 from typing import Optional
-import re
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile, Depends
 
@@ -30,8 +29,6 @@ from api.v1.schemas.stocks import (
 )
 from api.v1.schemas.history import WatchlistRequest, WatchlistResponse
 from api.v1.schemas.common import ErrorResponse
-from data_provider.us_index_mapping import normalize_us_hyphen_symbol
-from src.services.market_symbol_utils import is_suffix_market_symbol
 from src.services.image_stock_extractor import (
     ALLOWED_MIME,
     MAX_SIZE_BYTES,
@@ -45,9 +42,12 @@ from src.services.import_parser import (
 from src.services.stock_service import StockService
 from src.services.stock_profile_service import InvalidStockProfileCode, StockProfileService
 from src.services.run_diagnostics import sanitize_diagnostic_text
-from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 from src.services.system_config_service import ConfigConflictError, SystemConfigService
-from src.services.watchlist_service import canonicalize_watchlist_code, edit_watchlist, watchlist_match_key
+from src.services.watchlist_service import (
+    edit_watchlist,
+    validate_watchlist_code,
+    watchlist_match_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,55 +57,20 @@ router = APIRouter()
 ALLOWED_MIME_STR = ", ".join(ALLOWED_MIME)
 
 
-# Stock code validation patterns (aligned with frontend validateStockCode)
-_STOCK_CODE_RE = re.compile(
-    r"^(?:\d{6}"                              # A-share 6-digit
-    r"|(?:SH|SZ|BJ)\d{6}"                     # exchange-prefixed A-share
-    r"|\d{6}\.(?:SH|SZ|SS|BJ)"                # exchange-suffixed A-share
-    r"|\d{1,5}\.HK"                           # HK suffix format
-    r"|HK\d{1,5}"                             # HK prefix format
-    r"|\d{5}"                                 # bare 5-digit HK code
-    r"|\d{4,5}\.T"                            # Japan Yahoo suffix format
-    r"|\d{6}\.(?:KS|KQ)"                     # Korea Yahoo suffix format
-    r"|\d{4,6}\.(?:TW|TWO)"                  # Taiwan Yahoo suffix format
-    r"|[A-Z]{1,5}(?:\.(?:US|[A-Z]))?"         # US ticker
-    r")$",
-    re.IGNORECASE,
-)
-
-
 def _validate_stock_code(code: str, *, allow_watchlist_aliases: bool = False) -> str:
-    """Validate a stock code, accepting supported aliases in the watchlist."""
+    """Validate a stock code, accepting supported aliases in the watchlist.
 
-    stripped = code.strip()
-    if not stripped:
+    Delegates to the shared, HTTP-free :func:`validate_watchlist_code` so the
+    Web API and the bot ``/watchlist`` command accept and reject the exact
+    same codes (anti-drift).
+    """
+    try:
+        return validate_watchlist_code(code, allow_watchlist_aliases=allow_watchlist_aliases)
+    except ValueError as exc:
         raise HTTPException(
             status_code=400,
-            detail={"error": "invalid_stock_code", "message": "股票代码不能为空"},
-        )
-    if _STOCK_CODE_RE.fullmatch(stripped):
-        return stripped
-    if is_suffix_market_symbol(stripped, "au"):
-        return stripped.upper()
-    us_symbol = normalize_us_hyphen_symbol(stripped)
-    if us_symbol:
-        return us_symbol
-    if allow_watchlist_aliases:
-        if parse_analysis_target(stripped).asset_type == ParseStatus.INDEX:
-            return stripped
-        try:
-            normalized = canonicalize_watchlist_code(stripped)
-        except ValueError:  # e.g. malformed .AX symbols; report as 400, not 500
-            normalized = ""
-        if _STOCK_CODE_RE.fullmatch(normalized):
-            return normalized
-    raise HTTPException(
-        status_code=400,
-        detail={
-            "error": "invalid_stock_code",
-            "message": f"'{stripped}' 不是合法的股票代码格式",
-        },
-    )
+            detail={"error": "invalid_stock_code", "message": str(exc)},
+        ) from exc
 
 
 @router.post(
