@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from datetime import date, timedelta
 from threading import Lock
@@ -559,12 +560,43 @@ class PortfolioRiskService:
         near_threshold = stop_loss_pct * near_ratio
 
         warnings: List[Dict[str, Any]] = []
+        evaluated_count = 0
+        unavailable_count = 0
+        unavailable_symbols: List[str] = []
         for account in snapshot.get("accounts", []):
             for pos in account.get("positions", []):
-                avg_cost = float(pos.get("avg_cost", 0.0) or 0.0)
-                last_price = float(pos.get("last_price", 0.0) or 0.0)
-                if avg_cost <= 0:
+                try:
+                    avg_cost = float(pos.get("avg_cost", 0.0) or 0.0)
+                except (TypeError, ValueError):
                     continue
+                if not math.isfinite(avg_cost) or avg_cost <= 0:
+                    continue
+
+                price_available = pos.get("price_available")
+                raw_last_price = pos.get("last_price")
+                parsed_price: Optional[float] = None
+                if raw_last_price is not None:
+                    try:
+                        parsed_price = float(raw_last_price)
+                    except (TypeError, ValueError):
+                        parsed_price = None
+
+                is_unavailable = (
+                    price_available is False
+                    or parsed_price is None
+                    or not math.isfinite(parsed_price)
+                    or parsed_price < 0
+                    or (price_available is None and parsed_price <= 0)
+                )
+                if is_unavailable:
+                    unavailable_count += 1
+                    symbol = str(pos.get("symbol") or "").strip()
+                    if symbol and symbol not in unavailable_symbols:
+                        unavailable_symbols.append(symbol)
+                    continue
+
+                evaluated_count += 1
+                last_price = parsed_price
                 loss_pct = max(0.0, (avg_cost - last_price) / avg_cost * 100.0)
                 if loss_pct < near_threshold:
                     continue
@@ -585,5 +617,8 @@ class PortfolioRiskService:
             "near_alert": len(warnings) > 0,
             "triggered_count": sum(1 for item in warnings if item["is_triggered"]),
             "near_count": len(warnings),
+            "evaluated_count": evaluated_count,
+            "unavailable_count": unavailable_count,
+            "unavailable_symbols": unavailable_symbols[:20],
             "items": warnings[:20],
         }
