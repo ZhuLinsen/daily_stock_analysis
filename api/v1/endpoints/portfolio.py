@@ -502,7 +502,11 @@ def _resolve_position_analysis_context(
     if not target:
         raise ValueError("symbol must not be empty")
 
-    snapshot = service.get_portfolio_snapshot(account_id=account_id, cost_method="fifo")
+    snapshot = service.get_portfolio_snapshot(
+        account_id=account_id,
+        cost_method="fifo",
+        read_only=True,
+    )
     matches = []
     for account in snapshot.get("accounts") or []:
         for position in account.get("positions") or []:
