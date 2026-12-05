@@ -472,6 +472,11 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     assert "${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}" not in build_text
     assert "${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}" not in merge_text
 
+    assert release["concurrency"] == {
+        "group": "release-${{ inputs.release_tag || github.ref_name }}",
+        "cancel-in-progress": "false",
+    }
+
     merge_steps = jobs["docker-merge-manifest"]["steps"]
     step_names = [step.get("name", "") or step.get("uses", "") for step in merge_steps]
     idx_stage = step_names.index("Stage immutable GHCR multi-arch manifest")
@@ -484,11 +489,38 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     for phase in (idx_stage, idx_hub_stage):
         stage_run = merge_steps[phase]["run"]
         assert ":latest" not in stage_run
-        assert "release_tag" not in stage_run
+        assert ":${RELEASE_TAG}\"" not in stage_run
+        assert "sha-${" not in stage_run
+        assert "stage-${RELEASE_TAG}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" in stage_run
+        assert "--raw" in stage_run
+        assert "actual != expected" in stage_run
 
-    promotion = jobs["promote-docker"]
-    assert "publish-release" in promotion["needs"]
-    assert "docker-merge-manifest" in promotion["needs"]
-    assert promotion["concurrency"]["group"] == "release-docker-latest"
-    assert promotion["concurrency"]["cancel-in-progress"] == "false"
-    assert "bash scripts/promote_release_images.sh" in promotion["steps"][-1]["run"]
+    assert "promote-docker" not in jobs
+    version_promotion = jobs["promote-docker-version"]
+    assert "publish-release" in version_promotion["needs"]
+    assert "docker-merge-manifest" in version_promotion["needs"]
+    assert version_promotion["concurrency"] == {
+        "group": "release-docker-tag-${{ needs.pre-release-gate.outputs.release_tag }}",
+        "cancel-in-progress": "false",
+    }
+    version_runs = "\n".join(str(step.get("run", "")) for step in version_promotion["steps"])
+    assert "bash scripts/promote_release_images.sh --mode version" in version_runs
+    assert "should_promote_latest" in version_promotion["outputs"]
+
+    latest_promotion = jobs["promote-docker-latest"]
+    assert "promote-docker-version" in latest_promotion["needs"]
+    assert "docker-merge-manifest" in latest_promotion["needs"]
+    assert latest_promotion["if"] == "${{ needs.promote-docker-version.outputs.should_promote_latest == 'true' }}"
+    assert latest_promotion["concurrency"] == {
+        "group": "release-docker-latest",
+        "cancel-in-progress": "false",
+    }
+    latest_run = latest_promotion["steps"][-1]["run"]
+    assert "RELEASE_HIGHEST_STABLE_TAG" in latest_run
+    assert "bash scripts/promote_release_images.sh --mode latest" in latest_run
+
+    manual_publish = _workflow(".github/workflows/ghcr-dockerhub.yml")
+    assert manual_publish["concurrency"] == {
+        "group": "release-docker-latest",
+        "cancel-in-progress": "false",
+    }

@@ -12,8 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: docker-manual-publish-${{ github.ref }}-${{ inputs.image_tag }}
-  cancel-in-progress: true
+  group: release-docker-latest
+  cancel-in-progress: false
 
 env:
   GHCR_REGISTRY: ghcr.io

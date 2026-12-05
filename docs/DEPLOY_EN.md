@@ -113,7 +113,16 @@ If you explicitly set `--user` / Compose `user:`, or use read-only mounts, rootl
 
 ### Recovery after an image promotion failure
 
-Release CI stages multi-architecture image manifests and publishes the GitHub Release after image attestation and desktop artifact checks. It then verifies version tags in each enabled registry before advancing `latest`. If Docker promotion fails, the workflow restores any `latest` still pointing at this run’s image when a previous digest exists. The job summary records rollback commands. For a first release with no previous digest, rerun the same release workflow to finish promotion. Check for a newer release before rerunning an older tag.
+Release CI stages multi-architecture manifests under a release- and run-unique tag (`stage-<tag>-<run_id>-<attempt>`), verifies child architecture digests, completes image attestation and desktop artifact checks, and publishes the GitHub Release. Public Docker tag promotion then runs in two separate stages:
+
+1. **Version tag promotion (`promote-docker-version`)**: Runs in a per-release concurrency group and verifies/publishes `:<tag>` in each enabled registry without querying `latest`, so overlapping releases never drop version tags and transient `latest` read errors cannot block versioned images.
+2. **`latest` promotion (`promote-docker-latest`)**: Shares the serialized `release-docker-latest` concurrency group with the manual Docker publish workflow (`.github/workflows/ghcr-dockerhub.yml`) and skips advancing `latest` whenever a newer stable SemVer release already exists, preventing older reruns or slower jobs from downgrading `latest`.
+
+Verification and recovery steps (distinguish **completing version tags** from **restoring `latest`**):
+
+1. **Inspect both registries by version tag first**: Before rerunning, verify `:<tag>` and its digest in both GHCR and Docker Hub (for example via `docker buildx imagetools inspect <repo>:<tag>` or pulling `docker pull <repo>:<tag>`) to confirm whether a version tag or only `latest` needs attention.
+2. **Complete missing version tags**: If `:<tag>` is missing or mismatched in any enabled registry, rerun the Release workflow for that tag. If a newer stable release already exists, the rerun preserves `latest` and only updates the version tag.
+3. **Check or restore `latest`**: When `latest` promotion fails, the workflow only restores `latest` tags still pointing at this run's digest using `--prefer-index=false` (preserving exact digests for both single-arch manifests and multi-arch indexes) and logs per-registry outcomes (lookup failure, skipped restore, restored, or `manual check required`) in the job summary. For a first release with no previous digest, or when the summary flags `manual check required`, verify the registry state and run the recorded `docker buildx imagetools create --prefer-index=false -t <repo>:latest <repo>@<old_digest>` command—or rerun the workflow after confirming no newer stable release supersedes it.
 
 ## Option 2: Direct Deployment
 

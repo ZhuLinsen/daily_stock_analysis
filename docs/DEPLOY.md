@@ -117,7 +117,16 @@ Docker 镜像启动入口会自动创建并修复 `./data`、`./logs`、`./repor
 
 ### 镜像发布失败后的恢复
 
-发布 CI 先暂存多架构 Docker 清单，完成溯源校验及桌面产物后发布 GitHub Release。随后验证每个启用仓库的版本标签，再推进 `latest`。Docker 推广失败时，工作流只恢复仍指向此次镜像的 `latest`，并在任务摘要记录旧摘要与恢复命令。首次发布没有旧摘要时，重跑同一个版本的发布工作流以补齐渠道。重跑前请核对是否已有更新版本发布。
+发布 CI 先使用按版本与运行实例隔离的暂存标签（`stage-<tag>-<run_id>-<attempt>`）合并多架构 Docker 清单并校验子架构摘要一致，完成溯源校验及桌面产物后发布 GitHub Release。随后分为两个独立阶段推进公开标签：
+
+1. **版本标签推广（`promote-docker-version`）**：按版本独立并发，直接校验并写入各启用仓库的 `:<tag>` 标签，不依赖 `latest` 查询，避免并发发布排队取消或 `latest` 查询故障阻断版本镜像。
+2. **`latest` 推广（`promote-docker-latest`）**：与手动镜像发布工作流（`.github/workflows/ghcr-dockerhub.yml`）共享 `release-docker-latest` 串行并发组；若仓库已存在更新的稳定版 SemVer Release，自动跳过 `latest` 更新，避免旧版重跑或慢速任务降级 `latest`。
+
+失败后的核对与恢复步骤（先区分**补齐版本标签**与**恢复 `latest`**）：
+
+1. **先按版本标签核对两仓库摘要**：重跑前先检查 GHCR 与 Docker Hub 对应版本标签及摘要（如 `docker buildx imagetools inspect <repo>:<tag>` 或按版本拉取 `docker pull <repo>:<tag>`），确认缺失的是版本标签还是 `latest`。
+2. **仅补齐版本标签**：若任一启用仓库缺少 `:<tag>` 或摘要不一致，直接重跑该标签的 Release 工作流即可；若已有更新稳定版发布，重跑会自动跳过 `latest`，不会造成降级。
+3. **检查或恢复 `latest`**：`latest` 推广失败时，工作流仅恢复仍指向本次发布摘要的 `latest`，并使用 `--prefer-index=false` 保持单架构/多架构原清单摘要不变，同时在任务摘要中逐仓库记录查询失败、跳过恢复、恢复成功及需要人工核对（`manual check required`）的结果。若首次发布无旧摘要，或摘要提示需人工核对，请按任务摘要中的 `docker buildx imagetools create --prefer-index=false -t <repo>:latest <repo>@<old_digest>` 命令恢复，或确认无更新版本后重跑该版本工作流。
 
 ## 🖥️ 方案二：直接部署
 
