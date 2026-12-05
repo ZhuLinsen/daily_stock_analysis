@@ -3007,6 +3007,13 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
             captured["context"] = kwargs.get("context")
             return {"candidates": []}
 
+        from_env = ScreeningPipelineConfig.from_env
+
+        def observe_environment(**kwargs):
+            self.assertEqual(screening_service.os.environ["OPENAI_API_KEY"], "outer-openai-key")
+            self.assertEqual(screening_service.os.environ["OPENAI_BASE_URL"], "https://outer-openai.example/v1")
+            return from_env(**kwargs)
+
         fake_module = _make_screening_core(screen=MagicMock(side_effect=screen_impl))
 
         with (
@@ -3018,6 +3025,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
                 },
                 clear=False,
             ),
+            patch.object(ScreeningPipelineConfig, "from_env", side_effect=observe_environment),
             _patch_screening_core(fake_module),
         ):
             payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)

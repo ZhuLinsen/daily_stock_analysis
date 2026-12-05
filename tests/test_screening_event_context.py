@@ -50,7 +50,7 @@ def screening_run(monkeypatch):
         for index in range(1, 5)
     ])
     monkeypatch.setattr(screening_service, "_get_screening_status_snapshot", lambda: ({}, True, None))
-    monkeypatch.setattr(PipelineConfig, "from_env", lambda: runtime)
+    monkeypatch.setattr(PipelineConfig, "from_env", lambda *, overrides=None: runtime)
     monkeypatch.setattr(pipeline, "load_all_strategies", lambda path: {strategy.name: strategy})
     monkeypatch.setattr(pipeline, "fetch_snapshot_with_fallback", lambda *args, **kwargs: snapshot.copy())
     monkeypatch.setattr(screening_service, "_get_dsa_fetcher_manager", lambda: SimpleNamespace(
