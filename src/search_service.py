@@ -1644,6 +1644,148 @@ class MiniMaxSearchProvider(BaseSearchProvider):
             return '未知来源'
 
 
+class DeepSeekSearchProvider(BaseSearchProvider):
+    """
+    DeepSeek Search 搜索引擎
+
+    特点：
+    - 独立的结构化搜索工具 API（非 chat-completions 合成回答）
+    - 与 DeepSeek LLM 共用同一把 API Key（Bearer 鉴权），按成功请求次数计费
+    - 返回结构化 results 列表：title/url/snippet/summary/date/site_name 等
+    - 无原生时间范围参数；时效过滤在客户端按 date 字段完成
+
+    文档：https://api-docs.deepseek.com/guides/search/
+    """
+
+    API_ENDPOINT = "https://api.deepseek.com/v1/tools/search"
+    # 官方契约：query 最长 128 字符，超长请求返回 HTTP 400，且会被基类记为密钥错误
+    MAX_QUERY_CHARS = 128
+    # 必须小于 screening 热点搜索链的硬预算（12s，DSA_SCREENING_HOTSPOT_SEARCH_TIMEOUT_SECONDS），
+    # 否则单次慢请求会耗尽整条链的期限，SearXNG 兜底永远没有机会执行；对齐
+    # SearXNG/SerpAPI/Brave 的 10s 惯例
+    REQUEST_TIMEOUT_SECONDS = 10
+
+    def __init__(self, api_keys: List[str]):
+        super().__init__(api_keys, "DeepSeek")
+
+    def _do_search(self, query: str, api_key: str, max_results: int, days: int = 7) -> SearchResponse:
+        """执行 DeepSeek 搜索（接口不支持时间过滤，时效由 date 字段与上层过滤保证）"""
+        try:
+            # 官方 API 限制 query ≤ 128 字符：超长直接截断，避免 HTTP 400 被
+            # 基类计入密钥错误并影响多密钥轮换
+            sent_query = query
+            if len(query) > self.MAX_QUERY_CHARS:
+                sent_query = query[: self.MAX_QUERY_CHARS]
+                logger.info(
+                    "[DeepSeek] query exceeds %s char API limit, truncated (original=%d chars)",
+                    self.MAX_QUERY_CHARS,
+                    len(query),
+                )
+            response = _post_with_retry(
+                self.API_ENDPOINT,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "query": sent_query,
+                    # API 上限 50；额外多取 1 条以缓解 count 与去重/过滤后的差值
+                    "count": min(max(max_results, 1) + 1, 50),
+                },
+                timeout=self.REQUEST_TIMEOUT_SECONDS,
+            )
+
+            if response.status_code != 200:
+                try:
+                    error_data = response.json()
+                    error = error_data.get("error") or {}
+                    error_msg = (
+                        error.get("message")
+                        or error_data.get("message")
+                        or f"HTTP {response.status_code}: {response.text[:200]}"
+                    )
+                except ValueError:
+                    error_msg = f"HTTP {response.status_code}: {response.text[:200]}"
+                logger.warning(f"[DeepSeek] search failed: {error_msg}")
+                return SearchResponse(
+                    query=query,
+                    results=[],
+                    provider=self.name,
+                    success=False,
+                    error_message=error_msg,
+                )
+
+            data = response.json()
+            results = []
+            for item in (data.get("results") or []):
+                url = item.get("url") or ""
+                if not url:
+                    continue
+
+                # 客户端时间过滤（date 为 RFC 3339 UTC，可为 null；无法解析时保留结果）
+                date_val = item.get("date")
+                if date_val and not self._is_within_days(date_val, days):
+                    continue
+
+                # snippet 为前端短摘要，summary 为面向模型的长摘要；优先短摘要，缺失时回退长摘要
+                snippet = (item.get("snippet") or item.get("summary") or "").strip()
+                results.append(SearchResult(
+                    title=item.get("title", ""),
+                    snippet=snippet[:500],
+                    url=url,
+                    source=item.get("site_name") or self._extract_domain(url),
+                    published_date=date_val,
+                ))
+
+                if len(results) >= max_results:
+                    break
+
+            logger.info(f"[DeepSeek] search completed, query='{query}', parsed {len(results)} results")
+            return SearchResponse(
+                query=query,
+                results=results,
+                provider=self.name,
+                success=True,
+            )
+
+        except requests.exceptions.Timeout:
+            error_msg = "request timed out"
+        except requests.exceptions.RequestException as e:
+            error_msg = f"network request failed: {str(e)}"
+        except Exception as e:
+            error_msg = f"unexpected error: {str(e)}"
+        logger.error(f"[DeepSeek] {error_msg}")
+        return SearchResponse(
+            query=query,
+            results=[],
+            provider=self.name,
+            success=False,
+            error_message=error_msg,
+        )
+
+    @staticmethod
+    def _is_within_days(date_str: Optional[str], days: int) -> bool:
+        """检查 RFC 3339 日期是否在最近 *days* 天内；无法解析时保留结果。"""
+        if not date_str:
+            return True
+        try:
+            from dateutil import parser as dateutil_parser
+            dt = dateutil_parser.parse(date_str)
+            now = datetime.now(timezone.utc) if dt.tzinfo else datetime.now()
+            return (now - dt) <= timedelta(days=days + 1)  # +1 缓冲
+        except Exception:
+            return True
+
+    @staticmethod
+    def _extract_domain(url: str) -> str:
+        """从 URL 提取域名作为来源"""
+        try:
+            domain = urlparse(url).netloc.replace('www.', '')
+            return domain or '未知来源'
+        except Exception:
+            return '未知来源'
+
+
 class BraveSearchProvider(BaseSearchProvider):
     """
     Brave Search 搜索引擎
@@ -2433,6 +2575,8 @@ class SearchService:
         brave_keys: Optional[List[str]] = None,
         serpapi_keys: Optional[List[str]] = None,
         minimax_keys: Optional[List[str]] = None,
+        deepseek_keys: Optional[List[str]] = None,
+        deepseek_search_enabled: bool = False,
         searxng_base_urls: Optional[List[str]] = None,
         searxng_public_instances_enabled: bool = False,
         searxng_timeout_seconds: Optional[int] = None,
@@ -2449,6 +2593,9 @@ class SearchService:
             brave_keys: Brave Search API Key 列表
             serpapi_keys: SerpAPI Key 列表
             minimax_keys: MiniMax API Key 列表
+            deepseek_keys: DeepSeek API Key 列表（与 LLM 复用同一批密钥）
+            deepseek_search_enabled: 是否启用 DeepSeek 搜索（默认关闭；避免只配置了
+                DeepSeek LLM 的存量用户被静默切到付费搜索）
             searxng_base_urls: SearXNG 实例地址列表（自建无配额兜底）
             searxng_public_instances_enabled: 未配置自建实例时，是否自动使用公共 SearXNG 实例
             news_max_age_days: 新闻最大时效（天）
@@ -2461,6 +2608,8 @@ class SearchService:
             "brave_keys": list(brave_keys or []),
             "serpapi_keys": list(serpapi_keys or []),
             "minimax_keys": list(minimax_keys or []),
+            "deepseek_keys": list(deepseek_keys or []),
+            "deepseek_search_enabled": bool(deepseek_search_enabled),
             "searxng_base_urls": list(searxng_base_urls or []),
             "searxng_public_instances_enabled": bool(searxng_public_instances_enabled),
             "searxng_timeout_seconds": searxng_timeout_seconds,
@@ -2516,7 +2665,12 @@ class SearchService:
             self._providers.append(MiniMaxSearchProvider(minimax_keys))
             logger.info(f"Configured MiniMax search with {len(minimax_keys)} API key(s)")
 
-        # 7. SearXNG（自建实例优先；未配置时可自动发现公共实例）
+        # 7. DeepSeek Search（复用 LLM 密钥，默认关闭，需显式启用）
+        if deepseek_search_enabled and deepseek_keys:
+            self._providers.append(DeepSeekSearchProvider(deepseek_keys))
+            logger.info(f"Configured DeepSeek search with {len(deepseek_keys)} API key(s)")
+
+        # 8. SearXNG（自建实例优先；未配置时可自动发现公共实例）
         searxng_provider = SearXNGSearchProvider(
             searxng_base_urls,
             use_public_instances=bool(searxng_public_instances_enabled and not searxng_base_urls),
@@ -4595,14 +4749,16 @@ class SearchService:
         
         logger.info("Searching stock events: %s(%s), event_count=%d", stock_name, stock_code, len(event_types))
         
-        # 依次尝试各个搜索引擎
+        # 依次尝试各个搜索引擎（成功但为空的结果不落地、不缓存，
+        # 与 search_stock_news/search_topic_news 的回退口径一致：
+        # 否则排在 SearXNG 前的引擎返回 200 空列表时会吞掉兜底实例的证据）
         for provider in self._providers:
             if not provider.is_available:
                 continue
-            
+
             response = provider.search(query, max_results=5)
-            
-            if response.success:
+
+            if response.success and response.results:
                 self._put_cache(cache_key, response)
                 return response
         
@@ -5182,6 +5338,8 @@ def get_search_service() -> SearchService:
                     brave_keys=config.brave_api_keys,
                     serpapi_keys=config.serpapi_keys,
                     minimax_keys=config.minimax_api_keys,
+                    deepseek_keys=getattr(config, "deepseek_api_keys", None),
+                    deepseek_search_enabled=getattr(config, "deepseek_search_enabled", False),
                     searxng_base_urls=config.searxng_base_urls,
                     searxng_public_instances_enabled=config.searxng_public_instances_enabled,
                     searxng_timeout_seconds=getattr(config, "searxng_timeout_seconds", None),

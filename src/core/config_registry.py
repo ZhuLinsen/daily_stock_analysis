@@ -1266,6 +1266,36 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "validation": {},
         "display_order": 53,
     },
+    "DEEPSEEK_SEARCH_ENABLED": {
+        "title": "DeepSeek Search",
+        "description": (
+            "Opt in to DeepSeek Search for news retrieval. Reuses the existing DeepSeek LLM "
+            "API keys (DEEPSEEK_API_KEYS/DEEPSEEK_API_KEY) and is billed per successful "
+            "request. Default: false; set true to enable."
+        ),
+        "category": "data_source",
+        "data_type": "boolean",
+        "ui_control": "switch",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "false",
+        "options": [],
+        "validation": {},
+        "display_order": 54,
+        "help_key": "settings.data_source.DEEPSEEK_SEARCH_ENABLED",
+        "examples": [
+            "DEEPSEEK_SEARCH_ENABLED=false",
+            "DEEPSEEK_SEARCH_ENABLED=true",
+        ],
+        "docs": [
+            {
+                "label": "完整指南：搜索服务配置",
+                "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide.md#搜索服务配置",
+            },
+        ],
+        "warning_codes": ["paid_search_opt_in"],
+    },
     "ENABLE_REALTIME_QUOTE": {
         "title": "Enable Realtime Quote",
         "description": "Enable realtime market quotes. Disable to only use historical close prices.",
@@ -5092,6 +5122,15 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
         ],
         "docs": _DOC_FULL_GUIDE_SEARCH,
         "warning_codes": ["public_instance_stability"],
+    },
+    "DEEPSEEK_SEARCH_ENABLED": {
+        "help_key": "settings.data_source.DEEPSEEK_SEARCH_ENABLED",
+        "examples": [
+            "DEEPSEEK_SEARCH_ENABLED=false",
+            "DEEPSEEK_SEARCH_ENABLED=true",
+        ],
+        "docs": _DOC_FULL_GUIDE_SEARCH,
+        "warning_codes": ["paid_search_opt_in"],
     },
     "BIAS_THRESHOLD": {
         "help_key": "settings.data_source.BIAS_THRESHOLD",

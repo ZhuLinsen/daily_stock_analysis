@@ -252,6 +252,42 @@ def parse_env_bool(value: Optional[str], default: bool = False) -> bool:
     return normalized not in _FALSEY_ENV_VALUES
 
 
+_TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
+
+
+def parse_env_bool_strict(
+    value: Optional[str],
+    default: bool = False,
+    *,
+    field_name: str = "",
+) -> bool:
+    """Parse a boolean env value that fails closed on unrecognized spellings.
+
+    Unlike ``parse_env_bool`` (lenient: any unknown non-empty value counts as
+    true), this variant treats unrecognized values as false and logs a warning.
+    Use it for paid opt-in switches where a typo such as ``flase`` must never
+    silently enable billing while dashboards keep showing the feature as off.
+    """
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if not normalized:
+        return default
+    if normalized in _TRUTHY_ENV_VALUES:
+        return True
+    if normalized in _FALSEY_ENV_VALUES:
+        return False
+    logger.warning(
+        "%s=%r is not a recognized boolean value (expected one of %s or %s); "
+        "failing closed to false",
+        field_name or "Environment variable",
+        value,
+        sorted(_TRUTHY_ENV_VALUES),
+        sorted(_FALSEY_ENV_VALUES),
+    )
+    return False
+
+
 def parse_env_int(
     value: Optional[str],
     default: int,
@@ -1405,6 +1441,7 @@ class Config:
     serpapi_keys: List[str] = field(default_factory=list)  # SerpAPI Keys
     searxng_base_urls: List[str] = field(default_factory=list)  # SearXNG instance URLs (self-hosted, no quota)
     searxng_public_instances_enabled: bool = False  # Opt in to public discovery when base URLs are absent
+    deepseek_search_enabled: bool = False  # Opt in to DeepSeek Search (reuses deepseek_api_keys; paid per request)
     searxng_timeout_seconds: int = 10  # 自建 SearXNG 单次搜索超时（秒）
 
     # === Social Sentiment (US stocks only, api.adanos.org) ===
@@ -2172,6 +2209,15 @@ class Config:
             default=False,
         )
 
+        # DeepSeek Search（默认关闭；密钥复用 deepseek_api_keys，避免存量 LLM 用户被静默切到付费搜索）
+        # 付费开关走 fail-closed 解析：拼写错误（如 flase/disabled）必须保持关闭，
+        # 与 Actions 诊断和 Web 设置界面的判定口径一致。
+        deepseek_search_enabled = parse_env_bool_strict(
+            os.getenv('DEEPSEEK_SEARCH_ENABLED'),
+            default=False,
+            field_name='DEEPSEEK_SEARCH_ENABLED',
+        )
+
         # 企微消息类型与最大字节数逻辑
         wechat_msg_type = os.getenv('WECHAT_MSG_TYPE', 'markdown')
         wechat_msg_type_lower = wechat_msg_type.lower()
@@ -2349,6 +2395,7 @@ class Config:
             serpapi_keys=serpapi_keys,
             searxng_base_urls=searxng_base_urls,
             searxng_public_instances_enabled=searxng_public_instances_enabled,
+            deepseek_search_enabled=deepseek_search_enabled,
             searxng_timeout_seconds=parse_env_int(
                 os.getenv('SEARXNG_TIMEOUT_SECONDS'), 10, field_name='SEARXNG_TIMEOUT_SECONDS', minimum=1
             ),
@@ -3692,6 +3739,7 @@ class Config:
             or self.tavily_api_keys
             or self.brave_api_keys
             or self.serpapi_keys
+            or (self.deepseek_search_enabled and self.deepseek_api_keys)
             or self.has_searxng_enabled()
         )
 
