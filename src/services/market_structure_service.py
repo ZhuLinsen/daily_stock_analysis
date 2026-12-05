@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import date
 from typing import Any, Dict, List, Optional
 
@@ -673,8 +674,9 @@ class MarketStructureService:
                     return None
                 if text.endswith("%"):
                     text = text[:-1].strip()
-                return float(text)
-            return float(value)
+                value = text
+            number = float(value)
+            return number if math.isfinite(number) else None
         except (TypeError, ValueError):
             return None
 

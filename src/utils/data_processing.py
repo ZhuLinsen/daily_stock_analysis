@@ -45,6 +45,17 @@ def parse_json_field(value: Any) -> Any:
     return value
 
 
+def normalize_non_finite_json_values(value: Any) -> Any:
+    """Replace non-finite floats with None without mutating the payload."""
+    if isinstance(value, (list, tuple)):
+        return [normalize_non_finite_json_values(item) for item in value]
+    if isinstance(value, dict):
+        return {key: normalize_non_finite_json_values(item) for key, item in value.items()}
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def _non_empty_dict(value: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(value, dict):
         return None
