@@ -329,6 +329,7 @@ def _prepare_stock(s: Any) -> Dict[str, Any]:
         "sectors": list(getattr(s, "sectors", ()) or ()),
         "data_sources": getattr(s, "data_sources", ""),
         "empty_news_disclosure": getattr(s, "empty_news_disclosure", ""),
+        "decision_context": getattr(s, "decision_context", ""),
     }
 
 

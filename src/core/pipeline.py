@@ -4914,7 +4914,12 @@ class StockAnalysisPipeline:
                     elif channel == NotificationChannel.PUSHPLUS:
                         channel_success, channel_error = _send_channel_safely(
                             channel.value,
-                            lambda: self.notifier.send_to_pushplus(report),
+                            lambda: self.notifier.send_to_pushplus(
+                                report,
+                                viewmodel=batch_viewmodel,
+                            ) if batch_viewmodel is not None and _supports_explicit_keyword(
+                                self.notifier.send_to_pushplus, "viewmodel"
+                            ) else self.notifier.send_to_pushplus(report),
                         )
                         non_wechat_success = channel_success or non_wechat_success
                         _record_channel_result(
@@ -4991,7 +4996,12 @@ class StockAnalysisPipeline:
                     elif channel == NotificationChannel.WECOM_AIBOT:
                         channel_success, channel_error = _send_channel_safely(
                             channel.value,
-                            lambda: self.notifier.send_to_wecom_aibot_chat(report),
+                            lambda: self.notifier.send_to_wecom_aibot_chat(
+                                report,
+                                viewmodel=batch_viewmodel,
+                            ) if batch_viewmodel is not None and _supports_explicit_keyword(
+                                self.notifier.send_to_wecom_aibot_chat, "viewmodel"
+                            ) else self.notifier.send_to_wecom_aibot_chat(report),
                         )
                         non_wechat_success = channel_success or non_wechat_success
                         _record_channel_result(

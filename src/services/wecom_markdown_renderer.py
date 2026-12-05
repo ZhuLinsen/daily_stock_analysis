@@ -352,6 +352,10 @@ def _build_stock_sections(
             head.append(f'> <font color="comment">{ui["horizon"]}：{time_s}</font>')
     sections.append("\n".join(head))
 
+    decision_context = _clean_text(getattr(s, "decision_context", ""))
+    if decision_context:
+        sections.append(decision_context)
+
     # Alert-First Risks
     risks = [_clean_text(r) for r in (getattr(s, "risk_alerts", ()) or ()) if _clean_text(r)]
     if risks:

@@ -204,6 +204,7 @@ body{padding:8px 4px!important}
 </td></tr>
 </table>
 {% endif %}
+{% if s.decision_context %}<div style="margin:8px 0;padding:9px 12px;background:#f8fafc;border-left:3px solid #64748b;color:#475569;font-size:12.5px;line-height:1.55;white-space:pre-line">{{ s.decision_context }}</div>{% endif %}
 {% if s.empty_news_disclosure %}
 <div style="background:#fffbeb;border:1px solid #fde68a;border-radius:6px;padding:7px 10px;font-size:12px;color:#92400e;margin-bottom:10px;word-break:break-word">{{ s.empty_news_disclosure }}</div>
 {% endif %}

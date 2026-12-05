@@ -299,6 +299,10 @@ def _render_stock_block(s: Any, ui: Dict[str, str]) -> str:
         quote = f"{one}（{_inline_esc(ui['horizon'])}：{time_s}）" if time_s else one
         lines.append(f"<blockquote>{quote}</blockquote>")
 
+    decision_context = getattr(s, "decision_context", "")
+    if decision_context:
+        lines.append(_inline_esc(decision_context))
+
     risks = list(getattr(s, "risk_alerts", ()) or ())
     if risks:
         lines.append(f"🚨 <b>{_inline_esc(ui['risk_alerts'])}</b>")

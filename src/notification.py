@@ -582,6 +582,7 @@ class NotificationService(
             fundamentals_fn=self._extract_fundamentals_for_viewmodel,
             empty_news_fn=self._empty_news_disclosure,
             market_review=market_review,
+            history_by_code=self._get_history_compare_context(results).get("history_by_code", {}),
         )
 
     @staticmethod

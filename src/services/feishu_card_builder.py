@@ -220,6 +220,10 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
             content += f"\n<font color='grey'>{time_s}</font>"
         elems.append({"tag": "markdown", "content": content})
 
+    decision_context = _esc_md(getattr(s, "decision_context", ""))
+    if decision_context:
+        elems.append({"tag": "markdown", "content": decision_context})
+
     # Alert-First risk alerts
     risks = list(getattr(s, "risk_alerts", ()) or ())
     if risks:
