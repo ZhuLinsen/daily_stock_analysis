@@ -25,6 +25,11 @@ class MarketSentimentTaskResult(BaseModel):
     quality_status: QualityStatus
 
 
+class MarketSentimentNarrativeTaskResult(BaseModel):
+    trade_date: date
+    action: Literal["inserted", "overwritten"]
+
+
 class MarketSentimentTaskStatus(BaseModel):
     task_id: str
     trace_id: str
@@ -32,7 +37,18 @@ class MarketSentimentTaskStatus(BaseModel):
     progress: int
     message: str | None = None
     error: str | None = None
-    result: MarketSentimentTaskResult | None = None
+    result: MarketSentimentTaskResult | MarketSentimentNarrativeTaskResult | None = None
+
+
+class MarketSentimentNarrativeFields(BaseModel):
+    analysis: str | None = None
+    next_day_watch: str | None = None
+    risk_notes: str | None = None
+
+
+class MarketSentimentNarrative(MarketSentimentNarrativeFields):
+    generated_at: datetime
+    model: str | None = None
 
 
 class MarketSentimentSnapshotResponse(BaseModel):
@@ -44,6 +60,7 @@ class MarketSentimentSnapshotResponse(BaseModel):
     metrics: dict[str, Any]
     provider_trace: dict[str, Any]
     completeness: dict[str, bool]
+    narrative: MarketSentimentNarrative | None = None
 
 
 class MarketSentimentSnapshotList(BaseModel):
