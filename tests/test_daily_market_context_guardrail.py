@@ -6,7 +6,12 @@ from __future__ import annotations
 import math
 
 from src.analyzer import AnalysisResult
+from src.core.pipeline import StockAnalysisPipeline
 from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
+from src.services.decision_signal_extractor import (
+    build_decision_signal_payload_from_report,
+    resolve_decision_signal_action_fields,
+)
 
 
 def _result() -> AnalysisResult:
@@ -375,3 +380,187 @@ def test_conservative_market_context_still_softens_english_substring_false_frien
         assert "daily_market_context_buy_softened" in adjustments
         assert result.decision_type == "hold"
         assert result.operation_advice == "Watch"
+
+
+def test_conservative_market_context_does_not_leak_negation_across_sentence_boundaries() -> None:
+    high_risk_context = {
+        "region": "us",
+        "trade_date": "2026-06-06",
+        "summary": "Market cooling and elevated risk.",
+        "risk_tags": ["high_risk"],
+    }
+    for advice in (
+        "No reason to wait. Buy now.",
+        "Why wait? Buy now.",
+        "Not only a strong buy but also a top pick.",
+    ):
+        result = _result()
+        result.decision_type = "buy"
+        result.operation_advice = advice
+        result.action = "buy"
+        result.sentiment_score = 82
+        result.confidence_level = "High"
+        advice_before = result.operation_advice
+
+        adjustments = apply_daily_market_context_guardrail(
+            result,
+            daily_market_context=high_risk_context,
+            report_language="en",
+        )
+        StockAnalysisPipeline._refresh_decision_action_for_final_result(
+            result,
+            report_type="simple",
+            previous_operation_advice=advice_before,
+        )
+
+        assert "daily_market_context_buy_softened" in adjustments
+        assert result.decision_type == "hold"
+        assert result.operation_advice == "Watch"
+        assert result.sentiment_score == 52
+        assert result.action == "watch"
+        assert resolve_decision_signal_action_fields(result, report_type="simple")["action"] == "watch"
+
+
+def test_conservative_market_context_negated_buy_never_publishes_buy_action_or_signal() -> None:
+    high_risk_context = {
+        "region": "us",
+        "trade_date": "2026-06-06",
+        "summary": "Market cooling and elevated risk.",
+        "risk_tags": ["high_risk"],
+    }
+    result = _result()
+    result.decision_type = "buy"
+    result.operation_advice = "Not a strong buy."
+    result.sentiment_score = 82
+    result.dashboard = {"sentiment_score": 82, "operation_advice": "Not a strong buy."}
+    advice_before = result.operation_advice
+
+    adjustments = apply_daily_market_context_guardrail(
+        result,
+        daily_market_context=high_risk_context,
+        report_language="en",
+    )
+    StockAnalysisPipeline._refresh_decision_action_for_final_result(
+        result,
+        report_type="simple",
+        previous_operation_advice=advice_before,
+    )
+
+    assert adjustments == []
+    assert result.operation_advice == "Not a strong buy."
+    assert result.action == "avoid"
+    signal_payload = build_decision_signal_payload_from_report(
+        result,
+        trace_id="trace-negated-buy",
+        query_source="cli",
+        report_type="simple",
+        profile_source="auto_default",
+    )
+    assert signal_payload is not None
+    assert signal_payload["action"] == "avoid"
+
+    # Explicit bullish action overrides negation bypass so the guardrail still softens.
+    explicit_buy = _result()
+    explicit_buy.decision_type = "buy"
+    explicit_buy.operation_advice = "Not a strong buy."
+    explicit_buy.action = "buy"
+    explicit_buy.sentiment_score = 82
+    advice_before = explicit_buy.operation_advice
+
+    adjustments_explicit = apply_daily_market_context_guardrail(
+        explicit_buy,
+        daily_market_context=high_risk_context,
+        report_language="en",
+    )
+    StockAnalysisPipeline._refresh_decision_action_for_final_result(
+        explicit_buy,
+        report_type="simple",
+        previous_operation_advice=advice_before,
+    )
+    assert "daily_market_context_buy_softened" in adjustments_explicit
+    assert explicit_buy.operation_advice == "Watch"
+    assert explicit_buy.action == "watch"
+
+
+def test_conservative_market_context_preserves_reduce_with_avoiding_aggressive_buy() -> None:
+    high_risk_context = {
+        "region": "us",
+        "trade_date": "2026-06-06",
+        "summary": "Market cooling and elevated risk.",
+        "risk_tags": ["high_risk"],
+    }
+    for score in (35, 52):
+        result = _result()
+        result.decision_type = "sell"
+        result.operation_advice = "Recommend avoiding aggressive buy entries. Reduce exposure."
+        result.action = "reduce"
+        result.sentiment_score = score
+        result.dashboard = {"sentiment_score": score, "operation_advice": result.operation_advice}
+        advice_before = result.operation_advice
+
+        adjustments = apply_daily_market_context_guardrail(
+            result,
+            daily_market_context=high_risk_context,
+            report_language="en",
+        )
+        StockAnalysisPipeline._refresh_decision_action_for_final_result(
+            result,
+            report_type="simple",
+            previous_operation_advice=advice_before,
+        )
+
+        assert adjustments == []
+        assert result.decision_type == "sell"
+        assert result.operation_advice == "Recommend avoiding aggressive buy entries. Reduce exposure."
+        assert result.action == "reduce"
+
+
+def test_conservative_market_context_caps_calibration_adjusted_score_with_non_finite_dashboard_score() -> None:
+    result = _result()
+    result.decision_type = "buy"
+    result.operation_advice = "Buy now."
+    result.sentiment_score = 82
+    result.dashboard = {
+        "sentiment_score": math.inf,
+        "operation_advice": "Buy now.",
+        "decision_type": "buy",
+        "decision_score_calibration": {
+            "raw_score": 82,
+            "adjusted_score": 82,
+            "final_action": "buy",
+        },
+    }
+    advice_before = result.operation_advice
+
+    adjustments = apply_daily_market_context_guardrail(
+        result,
+        daily_market_context={
+            "region": "us",
+            "trade_date": "2026-06-06",
+            "summary": "Market cooling and elevated risk.",
+            "risk_tags": ["high_risk"],
+        },
+        report_language="en",
+    )
+    StockAnalysisPipeline._refresh_decision_action_for_final_result(
+        result,
+        report_type="simple",
+        previous_operation_advice=advice_before,
+    )
+
+    assert "daily_market_context_buy_softened" in adjustments
+    assert result.sentiment_score == 52
+    assert result.dashboard["sentiment_score"] == 52
+    assert result.dashboard["decision_score_calibration"]["adjusted_score"] == 52
+    assert result.dashboard["decision_score_calibration"]["final_action"] == "watch"
+    assert result.action == "watch"
+    signal_payload = build_decision_signal_payload_from_report(
+        result,
+        trace_id="trace-inf-calibration",
+        query_source="cli",
+        report_type="simple",
+        profile_source="auto_default",
+    )
+    assert signal_payload is not None
+    assert signal_payload["action"] == "watch"
+    assert signal_payload["score"] == 52

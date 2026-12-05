@@ -13,6 +13,7 @@ from src.report_language import (
     localize_operation_advice,
     normalize_report_language,
 )
+from src.schemas.decision_action import normalize_decision_action
 
 
 _CONSERVATIVE_TAGS = {"high_risk", "market_cooling", "conservative", "low_position_cap"}
@@ -43,8 +44,12 @@ _AGGRESSIVE_BUY_MARKERS_KO = (
     "비중 확대",
 )
 _NEGATION_HINTS_ZH = ("暂不", "不建议", "不应", "不宜", "不能", "无法", "不允许", "禁止", "避免", "不要", "别", "先不")
-_NEGATION_HINTS_EN = ("not", "do not", "don't", "don’t", "no", "never", "avoid")
+_NEGATION_HINTS_EN = ("not", "do not", "don't", "don’t", "no", "never", "avoid", "avoids", "avoided", "avoiding")
 _NEGATION_HINTS_KO = ("권하지 않", "하지 않", "하지 마", "불가", "금지", "피하", "보류", "않", "말")
+_CLAUSE_SEPARATOR_RE = re.compile(r"[，,。；;:：？?!！）（()]|(?<!\d)\.(?!\d)")
+_ENGLISH_NON_NEGATION_NOT_RE = re.compile(
+    r"(?<![a-z0-9_])not(?!\s+(?:only|just|merely|simply)(?![a-z0-9_]))(?![a-z0-9_])"
+)
 _NEGATION_LOOKBACK = 16
 _NEGATION_LOOKBACK_EN = 24
 _GUARDRAIL_SENTIMENT_SCORE = 52
@@ -95,9 +100,10 @@ def apply_daily_market_context_guardrail(
         result.confidence_level = localize_confidence_level("medium", language)
         adjustments.append("confidence_capped_daily_market_context")
 
-    result.sentiment_score = _cap_conservative_sentiment_score(
+    capped_score = _cap_conservative_sentiment_score(
         getattr(result, "sentiment_score", 0)
     )
+    result.sentiment_score = capped_score
 
     dashboard = getattr(result, "dashboard", None)
     if not isinstance(dashboard, dict):
@@ -108,6 +114,7 @@ def apply_daily_market_context_guardrail(
         dashboard,
         softened_advice=softened_advice,
         language=language,
+        capped_score=capped_score,
     )
 
     phase_decision = dashboard.get("phase_decision")
@@ -124,12 +131,33 @@ def _sync_softened_dashboard_fields(
     *,
     softened_advice: str,
     language: str,
+    capped_score: int = _GUARDRAIL_SENTIMENT_SCORE,
 ) -> None:
-    dashboard["sentiment_score"] = _cap_conservative_sentiment_score(
-        dashboard.get("sentiment_score", _GUARDRAIL_SENTIMENT_SCORE)
+    dashboard["sentiment_score"] = min(
+        capped_score,
+        _cap_conservative_sentiment_score(dashboard.get("sentiment_score", capped_score)),
     )
     dashboard["operation_advice"] = softened_advice
     dashboard["decision_type"] = "hold"
+
+    score_calibration = dashboard.get("decision_score_calibration")
+    if isinstance(score_calibration, dict):
+        score_calibration["adjusted_score"] = min(
+            capped_score,
+            _cap_conservative_sentiment_score(
+                score_calibration.get("adjusted_score", capped_score)
+            ),
+        )
+        score_calibration["final_action"] = "watch"
+        if not str(score_calibration.get("guardrail_reason") or "").strip():
+            score_calibration["guardrail_reason"] = "daily_market_context_buy_softened"
+
+    stability = dashboard.get("decision_stability")
+    if isinstance(stability, dict) and stability.get("adjusted_score") is not None:
+        stability["adjusted_score"] = min(
+            capped_score,
+            _cap_conservative_sentiment_score(stability.get("adjusted_score", capped_score)),
+        )
 
     core = dashboard.get("core_conclusion")
     if isinstance(core, dict):
@@ -224,16 +252,25 @@ def _is_conservative_context(context: Any) -> bool:
 
 def _has_aggressive_buy_signal(result: Any, *, language: str) -> bool:
     decision_type = str(getattr(result, "decision_type", "") or "").lower()
+    advice = str(getattr(result, "operation_advice", "") or "")
+    markers = _buy_markers(language)
     if decision_type == "buy":
-        advice = str(getattr(result, "operation_advice", "") or "")
-        markers = _buy_markers(language)
         if _contains_any(advice, markers, language=language):
             return True
         if _contains_any(advice, markers, language=language, require_negation=True):
+            explicit_action = normalize_decision_action(getattr(result, "action", None))
+            inferred_action = explicit_action or normalize_decision_action(advice)
+            if inferred_action in {"buy", "add"}:
+                return True
             return False
         return True
-    advice = str(getattr(result, "operation_advice", "") or "")
-    return _contains_any(advice, _buy_markers(language), language=language)
+    if _contains_any(advice, markers, language=language):
+        return True
+    if _contains_any(advice, markers, language=language, require_negation=True):
+        explicit_action = normalize_decision_action(getattr(result, "action", None))
+        inferred_action = explicit_action or normalize_decision_action(advice)
+        return inferred_action in {"buy", "add"}
+    return False
 
 
 def _buy_markers(language: str) -> tuple[str, ...]:
@@ -284,21 +321,24 @@ def _contains_negation_near_marker(
     *,
     language: str = "zh",
 ) -> bool:
-    separators = ("，", ",", "。", "；", ";", "：", ":", "？", "!", "！", "）", ")", "（", "(")
     tail = context
-    sep_pos = -1
-    for separator in separators:
-        candidate = context.rfind(separator)
-        if candidate > sep_pos:
-            sep_pos = candidate
-    if sep_pos >= 0:
-        tail = context[sep_pos + 1 :]
+    sep_match = None
+    for match in _CLAUSE_SEPARATOR_RE.finditer(context):
+        sep_match = match
+    if sep_match is not None:
+        tail = context[sep_match.end() :]
     if language == "en":
-        return any(
-            re.search(rf"(?<![a-z0-9_]){re.escape(hint.strip())}(?![a-z0-9_])", tail)
-            for hint in negation_hints
-            if hint.strip()
-        )
+        for raw_hint in negation_hints:
+            hint = raw_hint.strip()
+            if not hint:
+                continue
+            if hint == "not":
+                if _ENGLISH_NON_NEGATION_NOT_RE.search(tail):
+                    return True
+                continue
+            if re.search(rf"(?<![a-z0-9_]){re.escape(hint)}(?![a-z0-9_])", tail):
+                return True
+        return False
     return any(hint in tail for hint in negation_hints)
 
 
