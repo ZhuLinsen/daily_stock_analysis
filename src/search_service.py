@@ -45,6 +45,7 @@ from src.data.stock_mapping import (
     canonicalize_foreign_stock_code,
     foreign_stock_english_aliases,
 )
+from src.services.assetfeed_classifier import filter_promo
 from src.services.run_diagnostics import record_provider_run, record_provider_run_started
 
 logger = logging.getLogger(__name__)
@@ -3546,6 +3547,8 @@ class SearchService:
                 dropped_adult_spam += 1
                 continue
             candidates.append(item)
+
+        candidates = filter_promo(candidates)  # no-op unless ASSETFEED_API_KEY is set
 
         meaningful_candidates = [
             item

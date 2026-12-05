@@ -166,6 +166,7 @@ daily_stock_analysis/
 | `TAVILY_API_KEYS` | [Tavily](https://tavily.com/) 搜索 API（新闻搜索） | 可选 |
 | `BOCHA_API_KEYS` | [博查搜索](https://open.bocha.cn/) Web Search API（中文搜索优化，支持AI摘要，多个key用逗号分隔） | 可选 |
 | `BRAVE_API_KEYS` | [Brave Search](https://brave.com/search/api/) API（隐私优先，美股优化，多个key用逗号分隔） | 可选 |
+| `ASSETFEED_API_KEY` | [AssetFeed 分类器](https://assetfeed.com/models/classifier?utm_source=zhulinsen-daily_stock_analysis&utm_medium=integration) API Key（可选；为每条新闻标注方向，并在进入 LLM 提示词前过滤标记为纯推广的内容；服务不可用时保留原结果；密钥见 [assetfeed.com/api-keys](https://assetfeed.com/api-keys?utm_source=zhulinsen-daily_stock_analysis&utm_medium=integration)） | 可选 |
 | `MINIMAX_API_KEYS` | [MiniMax](https://platform.minimax.io/) Coding Plan Web Search（结构化搜索结果） | 可选 |
 | `SEARXNG_BASE_URLS` | SearXNG 自建实例（无配额兜底，需在 settings.yml 启用 format: json）；留空时仅在显式启用公共实例发现后使用 `searx.space` | 可选 |
 | `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 是否在 `SEARXNG_BASE_URLS` 为空时自动从 `searx.space` 获取公共实例（默认 `false`）。公共实例普遍限流或未开启 JSON 输出，开启后每次分析可能多耗 30~60 秒且新闻面为空 | 可选 |
