@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import math
+
 from src.analyzer import AnalysisResult
 from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
 
@@ -299,3 +301,77 @@ def test_conservative_market_context_does_not_soften_do_not_buy_in_english() -> 
     assert adjustments == []
     assert result.decision_type == "buy"
     assert result.operation_advice == "Do not buy now; sell into strength."
+
+
+def test_conservative_market_context_caps_non_finite_sentiment_scores() -> None:
+    for bad_score in (math.inf, -math.inf, math.nan, "inf", 10**400, True):
+        result = _result()
+        result.sentiment_score = bad_score
+        result.dashboard["sentiment_score"] = bad_score
+
+        adjustments = apply_daily_market_context_guardrail(
+            result,
+            daily_market_context={
+                "region": "cn",
+                "trade_date": "2026-06-06",
+                "summary": "大盘退潮，高风险，建议观望，仓位上限30%。",
+                "risk_tags": ["high_risk", "low_position_cap"],
+            },
+            report_language="zh",
+        )
+
+        assert "daily_market_context_buy_softened" in adjustments
+        assert result.sentiment_score == 52
+        assert result.dashboard["sentiment_score"] == 52
+
+
+def test_conservative_market_context_respects_sentence_start_english_negation() -> None:
+    for decision_type, advice in (
+        ("buy", "Not recommended to buy now; wait for confirmation."),
+        ("hold", "Not recommended to buy now; keep watching."),
+        ("buy", "Not a strong buy."),
+    ):
+        result = _result()
+        result.decision_type = decision_type
+        result.operation_advice = advice
+
+        adjustments = apply_daily_market_context_guardrail(
+            result,
+            daily_market_context={
+                "region": "us",
+                "trade_date": "2026-06-06",
+                "summary": "Market cooling and elevated risk. Cautious on new positions.",
+            },
+            report_language="en",
+        )
+
+        assert adjustments == []
+        assert result.decision_type == decision_type
+        assert result.operation_advice == advice
+
+
+def test_conservative_market_context_still_softens_english_substring_false_friends_and_positive_tail() -> None:
+    for advice in (
+        "Notable strong buy setup.",
+        "Note: buy now on breakout.",
+        "Wait near piano support, buy now on volume.",
+        "Not recommended to buy now, but aggressive buy on pullback.",
+    ):
+        result = _result()
+        result.decision_type = "buy"
+        result.operation_advice = advice
+        result.confidence_level = "High"
+
+        adjustments = apply_daily_market_context_guardrail(
+            result,
+            daily_market_context={
+                "region": "us",
+                "trade_date": "2026-06-06",
+                "summary": "Market cooling and elevated risk. Cautious on new positions.",
+            },
+            report_language="en",
+        )
+
+        assert "daily_market_context_buy_softened" in adjustments
+        assert result.decision_type == "hold"
+        assert result.operation_advice == "Watch"

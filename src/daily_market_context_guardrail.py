@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
+import re
 from typing import Any, List
 
 from src.report_language import (
@@ -41,9 +43,10 @@ _AGGRESSIVE_BUY_MARKERS_KO = (
     "비중 확대",
 )
 _NEGATION_HINTS_ZH = ("暂不", "不建议", "不应", "不宜", "不能", "无法", "不允许", "禁止", "避免", "不要", "别", "先不")
-_NEGATION_HINTS_EN = (" not ", "do not", "don't", "no ", "never", "avoid")
+_NEGATION_HINTS_EN = ("not", "do not", "don't", "don’t", "no", "never", "avoid")
 _NEGATION_HINTS_KO = ("권하지 않", "하지 않", "하지 마", "불가", "금지", "피하", "보류", "않", "말")
 _NEGATION_LOOKBACK = 16
+_NEGATION_LOOKBACK_EN = 24
 _GUARDRAIL_SENTIMENT_SCORE = 52
 
 
@@ -78,7 +81,11 @@ def apply_daily_market_context_guardrail(
     if str(getattr(result, "decision_type", "") or "").lower() == "buy":
         result.decision_type = "hold"
         adjustments.append("daily_market_context_buy_softened")
-    elif _contains_any(str(getattr(result, "operation_advice", "") or ""), _buy_markers(language)):
+    elif _contains_any(
+        str(getattr(result, "operation_advice", "") or ""),
+        _buy_markers(language),
+        language=language,
+    ):
         adjustments.append("daily_market_context_buy_softened")
 
     softened_advice = _softened_operation_advice(language)
@@ -246,6 +253,7 @@ def _contains_any(
 ) -> bool:
     lowered = text.lower()
     negation_hints = _negation_hints_for(language)
+    lookback = _NEGATION_LOOKBACK_EN if language == "en" else _NEGATION_LOOKBACK
     for marker in markers:
         marker_lower = marker.lower()
         marker_pos = 0
@@ -253,8 +261,14 @@ def _contains_any(
             marker_pos = lowered.find(marker_lower, marker_pos)
             if marker_pos == -1:
                 break
-            context = lowered[max(0, marker_pos - _NEGATION_LOOKBACK):marker_pos]
-            has_negation = _contains_negation_near_marker(context, negation_hints)
+            start = max(0, marker_pos - lookback)
+            if language == "en" and start > 0 and lowered[start - 1].isalnum():
+                while start < marker_pos and lowered[start].isalnum():
+                    start += 1
+            context = lowered[start:marker_pos]
+            has_negation = _contains_negation_near_marker(
+                context, negation_hints, language=language
+            )
             if require_negation:
                 if has_negation:
                     return True
@@ -264,7 +278,12 @@ def _contains_any(
     return False
 
 
-def _contains_negation_near_marker(context: str, negation_hints: tuple[str, ...]) -> bool:
+def _contains_negation_near_marker(
+    context: str,
+    negation_hints: tuple[str, ...],
+    *,
+    language: str = "zh",
+) -> bool:
     separators = ("，", ",", "。", "；", ";", "：", ":", "？", "!", "！", "）", ")", "（", "(")
     tail = context
     sep_pos = -1
@@ -274,15 +293,25 @@ def _contains_negation_near_marker(context: str, negation_hints: tuple[str, ...]
             sep_pos = candidate
     if sep_pos >= 0:
         tail = context[sep_pos + 1 :]
+    if language == "en":
+        return any(
+            re.search(rf"(?<![a-z0-9_]){re.escape(hint.strip())}(?![a-z0-9_])", tail)
+            for hint in negation_hints
+            if hint.strip()
+        )
     return any(hint in tail for hint in negation_hints)
 
 
 def _cap_conservative_sentiment_score(value: Any) -> int:
-    try:
-        score = int(float(value))
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return _GUARDRAIL_SENTIMENT_SCORE
-    return min(_GUARDRAIL_SENTIMENT_SCORE, max(0, score))
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return _GUARDRAIL_SENTIMENT_SCORE
+    if not math.isfinite(numeric):
+        return _GUARDRAIL_SENTIMENT_SCORE
+    return min(_GUARDRAIL_SENTIMENT_SCORE, max(0, int(numeric)))
 
 def _is_high_confidence(value: Any) -> bool:
     return str(value or "").strip().lower() in {"高", "high", "높음"}
