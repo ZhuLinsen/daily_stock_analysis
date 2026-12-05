@@ -23,10 +23,90 @@ A股自选股智能分析系统 - 主调度程序
 """
 from __future__ import annotations
 
-import json
-import multiprocessing
 import os
 from pathlib import Path
+
+if os.getenv("DSA_SQLITE_BACKUP_HELPER") == "1":
+    import sqlite3
+    import sys
+
+    _src_path = os.getenv("DSA_SQLITE_BACKUP_SRC", "")
+    _dst_path = os.getenv("DSA_SQLITE_BACKUP_DST", "")
+    _read_only = os.getenv("DSA_SQLITE_BACKUP_READONLY") == "1"
+    if not _src_path or not _dst_path:
+        print(
+            "DSA_SQLITE_BACKUP_ERROR: missing DSA_SQLITE_BACKUP_SRC or DSA_SQLITE_BACKUP_DST",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    _src = None
+    _dst = None
+    try:
+        if _read_only:
+            _src_uri = f"{Path(os.path.abspath(_src_path)).as_uri()}?mode=ro"
+            _src = sqlite3.connect(_src_uri, uri=True, timeout=5.0)
+        else:
+            _src = sqlite3.connect(_src_path, timeout=5.0)
+        _dst = sqlite3.connect(_dst_path, timeout=5.0)
+        _src.backup(_dst)
+        _dst.commit()
+        _row = _dst.execute("PRAGMA integrity_check").fetchone()
+        if not _row or _row[0] != "ok":
+            raise RuntimeError(f"integrity_check failed: {_row}")
+    except Exception as _exc:
+        print(f"DSA_SQLITE_BACKUP_ERROR: {_exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if _dst is not None:
+            _dst.close()
+        if _src is not None:
+            _src.close()
+    sys.exit(0)
+
+if os.getenv("DSA_SQLITE_EMPTY_CHECK_HELPER") == "1":
+    import sqlite3
+    import sys
+
+    _check_path = os.getenv("DSA_SQLITE_CHECK_DB", "")
+    if not _check_path:
+        print("DSA_SQLITE_EMPTY_CHECK_ERROR: missing DSA_SQLITE_CHECK_DB", file=sys.stderr)
+        sys.exit(2)
+
+    _conn = None
+    try:
+        _check_uri = f"{Path(os.path.abspath(_check_path)).as_uri()}?mode=ro"
+        _conn = sqlite3.connect(_check_uri, uri=True, timeout=5.0)
+        _qc = _conn.execute("PRAGMA quick_check").fetchone()
+        if not _qc or _qc[0] != "ok":
+            raise RuntimeError(f"quick_check failed: {_qc}")
+        _tables = [
+            row[0]
+            for row in _conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+            if isinstance(row[0], str)
+        ]
+        _has_rows = False
+        for _tbl in _tables:
+            _escaped = _tbl.replace('"', '""')
+            if _conn.execute(f'SELECT 1 FROM "{_escaped}" LIMIT 1').fetchone() is not None:
+                _has_rows = True
+                break
+        if _has_rows:
+            print("DSA_SQLITE_EMPTY_CHECK_OK:non_empty")
+            sys.exit(10)
+        print("DSA_SQLITE_EMPTY_CHECK_OK:empty")
+    except Exception as _exc:
+        print(f"DSA_SQLITE_EMPTY_CHECK_ERROR: {_exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if _conn is not None:
+            _conn.close()
+    sys.exit(0)
+
+import json
+import multiprocessing
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from dotenv import dotenv_values
@@ -90,7 +170,7 @@ from datetime import date, datetime, timezone, timedelta
 from src.webui_frontend import prepare_webui_frontend_assets
 from src.config import get_config, Config
 from src.logging_config import setup_logging
-from src.brokers.futu.portfolio import FutuPortfolioError
+from src.brokers.errors import BrokerPortfolioError
 from src.core.analysis_run_marker import (
     record_analysis_run_marker,
     should_skip_startup_immediate_run,
@@ -317,6 +397,7 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
   python main.py --stocks 600519,000001  # 指定分析特定股票
   python main.py --stocks sh000016,000300.CSI,930955.CSI  # 指定分析已登记指数（sh/sz 前缀或 .CSI alias）
   python main.py --portfolio futu   # 使用 Futu 真实正股持仓（覆盖 --stocks）
+  python main.py --portfolio ibkr   # 使用 IBKR Flex 查询中的真实正股持仓（覆盖 --stocks）
   python main.py --no-notify        # 不发送推送通知
   python main.py --check-notify     # 检查通知配置，不发送通知
   python main.py --single-notify    # 启用单股推送模式（每分析完一只立即推送）
@@ -347,8 +428,8 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         '--portfolio',
         type=str.lower,
-        choices=('futu',),
-        help='使用券商真实持仓作为股票列表；当前支持 futu，并覆盖 --stocks/STOCK_LIST'
+        choices=('futu', 'ibkr'),
+        help='使用券商真实持仓作为股票列表；当前支持 futu、ibkr，并覆盖 --stocks/STOCK_LIST'
     )
 
     parser.add_argument(
@@ -687,18 +768,28 @@ def _resolve_portfolio_stock_codes(args: argparse.Namespace) -> Optional[List[st
     portfolio = str(getattr(args, "portfolio", "") or "").strip().lower()
     if not portfolio:
         return None
-    if portfolio != "futu":  # argparse prevents this for CLI callers; keep API callers safe.
+    if portfolio == "futu":
+        from src.brokers.futu.portfolio import load_futu_stock_codes as load_stock_codes
+    elif portfolio == "ibkr":
+        from src.brokers.ibkr.portfolio import load_ibkr_stock_codes as load_stock_codes
+    else:  # argparse prevents this for CLI callers; keep API callers safe.
         raise ValueError(f"不支持的 portfolio: {portfolio}")
-
-    from src.brokers.futu.portfolio import load_futu_stock_codes
 
     stock_codes = [
         canonical_stock_code(code)
-        for code in load_futu_stock_codes()
+        for code in load_stock_codes()
         if (code or "").strip()
     ]
-    logger.info("portfolio=futu overrode stocks/STOCK_LIST, using %d real equity position(s)", len(stock_codes))
+    logger.info("portfolio=%s overrode stocks/STOCK_LIST, using %d real equity position(s)", portfolio, len(stock_codes))
     return stock_codes
+
+
+_PORTFOLIO_DISPLAY_NAMES = {"futu": "Futu", "ibkr": "IBKR"}
+
+
+def _portfolio_display_name(args: argparse.Namespace) -> str:
+    portfolio = str(getattr(args, "portfolio", "") or "").strip().lower()
+    return _PORTFOLIO_DISPLAY_NAMES.get(portfolio, portfolio or "券商")
 
 
 def _resolve_gate_expected_stock_codes(
@@ -984,7 +1075,7 @@ def run_full_analysis(
     """
     执行完整的分析流程（个股 + 大盘复盘）
 
-    这是定时任务调用的主函数。Futu 持仓解析失败始终传播给调用方；
+    这是定时任务调用的主函数。券商（Futu / IBKR）持仓解析失败始终传播给调用方；
     ``raise_errors`` 只控制持仓解析成功后的分析流程异常语义。
     ``analysis_targets`` 与 ``stock_codes`` 对齐，携带结构化分析目标
     （指数目标用于推导 market=cn 与能力矩阵）。
@@ -1004,10 +1095,12 @@ def run_full_analysis(
         getattr(config, 'market_review_enabled', False)
         and not getattr(args, 'no_market_review', False)
     )
+    broker_name = _portfolio_display_name(args)
     if portfolio_is_empty and not market_review_requested:
         logger.info(
-            "No eligible Futu positions in live account, "
-            "skipping stock analysis and market review for this run."
+            "No eligible %s positions in live account, "
+            "skipping stock analysis and market review for this run.",
+            broker_name,
         )
         _run_auto_backtest(config)
         return True
@@ -1057,8 +1150,9 @@ def run_full_analysis(
         if should_skip:
             if portfolio_is_empty:
                 logger.info(
-                    "No eligible Futu positions in live account; "
-                    "no stock analysis or market review needed, skipping run."
+                    "No eligible %s positions in live account; "
+                    "no stock analysis or market review needed, skipping run.",
+                    broker_name,
                 )
             else:
                 logger.info(
@@ -1177,9 +1271,9 @@ def run_full_analysis(
         # 1. 运行个股分析
         if skip_futu_stock_analysis:
             if portfolio_is_empty:
-                logger.info("No eligible Futu positions in live account, skipping stock analysis.")
+                logger.info("No eligible %s positions in live account, skipping stock analysis.", broker_name)
             else:
-                logger.info("No Futu positions left to analyze after trading-day filter, skipping stock analysis.")
+                logger.info("No %s positions left to analyze after trading-day filter, skipping stock analysis.", broker_name)
             results = []
         else:
             results = pipeline.run(
@@ -2295,11 +2389,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 analysis_ok = _run_analysis_with_runtime_scheduler_lock(
                     config, args, stock_codes, analysis_targets
                 )
-            except FutuPortfolioError as exc:
+            except BrokerPortfolioError as exc:
                 if not start_serve:
                     raise
+                broker_label = _portfolio_display_name(args)
                 logger.exception(
-                    "Futu portfolio import failed, Web/API server continues running: %s",
+                    "%s portfolio import failed, Web/API server continues running: %s",
+                    broker_label,
                     exc,
                 )
             else:

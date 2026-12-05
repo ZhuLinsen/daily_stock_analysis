@@ -63,7 +63,7 @@ daily_stock_analysis/
 | `ANTHROPIC_API_KEY` | Anthropic Claude API Key | 可选 |
 | `OPENAI_API_KEY` | OpenAI 兼容 API Key（支持 DeepSeek、通义千问等） | 可选 |
 | `OPENAI_BASE_URL` | OpenAI 兼容 API 地址（如 `https://api.deepseek.com`） | 可选 |
-| `OPENAI_MODEL` | 模型名称（如 `gemini-3.6-flash`、`deepseek-flash`、`gpt-6.1-sol`） | 可选 |
+| `OPENAI_MODEL` | 模型名称（如 `gemini-4-hydrogen`、`deepseek-flash`、`gpt-6.2-sol`） | 可选 |
 | `AIHUBMIX_KEY` | [AIHubMix](https://inferera.com/?aff=CfMq) API Key（自动适配 Base URL） | 可选 |
 | `ANSPIRE_API_KEYS` | [Anspire](https://open.anspire.cn/dsa?share_code=QFBC0FYC) API Key（可选，模型与搜索共用；可用性以账号权限为准） | 可选 |
 
@@ -262,7 +262,7 @@ daily_stock_analysis/
 | `AGENT_SEARCH_TOOL_TIMEOUT_S` | Agent `search` 类工具默认超时秒数；`0` 表示关闭，回退到全局预算 | `0` | 否 |
 | `AGENT_ANALYSIS_TOOL_TIMEOUT_S` | Agent `analysis` 类工具默认超时秒数；`0` 表示关闭，回退到全局预算 | `0` | 否 |
 | `AGENT_ACTION_TOOL_TIMEOUT_S` | Agent `action` 类工具默认超时秒数；`0` 表示关闭，回退到全局预算 | `0` | 否 |
-| `LITELLM_MODEL` | 主模型，格式 `provider/model`（如 `gemini/gemini-3.6-flash`），推荐优先使用 | - | 否 |
+| `LITELLM_MODEL` | 主模型，格式 `provider/model`（如 `gemini/gemini-4-hydrogen`），推荐优先使用 | - | 否 |
 | `AGENT_LITELLM_MODEL` | 「默认模型」问股的主模型（可选）；留空继承主模型，无 provider 前缀按 `openai/<model>` 解析；Codex 不使用此项 | - | 否 |
 | `AGENT_CONTEXT_COMPRESSION_ENABLED` | 「默认模型」问股可见历史的 LLM 压缩开关；Codex 使用最近 20 条可见对话且保留该配置 | `false` | 否 |
 | `AGENT_CONTEXT_COMPRESSION_PROFILE` | 问股上下文压缩策略：`cost` / `balanced` / `long_context_raw_first` | `balanced` | 否 |
@@ -286,14 +286,14 @@ daily_stock_analysis/
 | `LLM_USAGE_HMAC_SECRET` | LLM 用量遥测 message HMAC 密钥；留空时自动使用数据目录中的本地密钥文件 | - | 否 |
 | `LLM_USAGE_HMAC_KEY_VERSION` | LLM 用量遥测 HMAC 密钥版本标签，轮换密钥时同步更新 | `local-v1` | 否 |
 | `GEMINI_API_KEY` | Google Gemini API Key | - | 可选 |
-| `GEMINI_MODEL` | 主模型名称（legacy，`LITELLM_MODEL` 优先） | `gemini-3.6-flash` | 否 |
+| `GEMINI_MODEL` | 主模型名称（legacy，`LITELLM_MODEL` 优先） | `gemini-4-hydrogen` | 否 |
 | `GEMINI_MODEL_FALLBACK` | 备选模型（legacy） | `gemini-3.5-flash-lite` | 否 |
 | `OPENAI_API_KEY` | OpenAI 兼容 API Key | - | 可选 |
 | `OPENAI_BASE_URL` | OpenAI 兼容 API 地址 | - | 可选 |
 | `OLLAMA_API_BASE` | Ollama 本地服务地址（如 `http://localhost:11434`），详见 [LLM 配置指南](LLM_CONFIG_GUIDE.md) | - | 可选 |
-| `OPENAI_MODEL` | OpenAI 模型名称（legacy，如 `gpt-6.1-sol`） | `gpt-6.1-sol` | 可选 |
+| `OPENAI_MODEL` | OpenAI 模型名称（legacy，如 `gpt-6.2-sol`） | `gpt-6.2-sol` | 可选 |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API Key | - | 可选 |
-| `ANTHROPIC_MODEL` | Claude 模型名称 | `claude-sonnet-4-6` | 可选 |
+| `ANTHROPIC_MODEL` | Claude 模型名称 | `claude-sonnet-5-5` | 可选 |
 | `ANTHROPIC_TEMPERATURE` | Claude 温度参数（0.0-1.0） | `0.7` | 可选 |
 | `ANTHROPIC_MAX_TOKENS` | Claude 响应最大 token 数 | `8192` | 可选 |
 | `AIHUBMIX_KEY` | [AIHubmix](https://inferera.com/?aff=CfMq) API Key（自动适配 `https://aihubmix.com/v1`） | - | 可选 |
@@ -423,6 +423,15 @@ daily_stock_analysis/
 
 兼容与回退说明：该改动不新增/修改模型、provider、Base URL、LiteLLM route、配置清理或回写逻辑；若出现异常，只能通过回滚本次提交恢复旧排序行为，不涉及历史配置迁移。
 
+### IBKR 持仓导入配置
+
+| 变量名 | 说明 | 默认值 | 必填 |
+|--------|------|--------|:----:|
+| `IBKR_FLEX_TOKEN` | IBKR Flex Web Service token（Client Portal → Performance & Reports → Flex Queries → Flex Web Service Configuration）。按密钥处理，不要提交到仓库；可在 IBKR 侧设置过期时间和 IP 白名单。 | 空 | `--portfolio ibkr` 时必填 |
+| `IBKR_FLEX_QUERY_ID` | Activity Flex Query 的数字 ID，查询需包含 Open Positions 分区。 | 空 | `--portfolio ibkr` 时必填 |
+
+Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、改单或撤单；本集成只调用 `SendRequest` / `GetStatement` 两个只读接口。
+
 ### Futu 持仓导入配置
 
 | 变量名 | 说明 | 默认值 | 必填 |
@@ -487,6 +496,7 @@ daily_stock_analysis/
 > - TickFlow 官方 quickstart 提供了 `quotes.get(universes=["CN_Equity_A"])` 用法，但不同 API Key 不一定拥有对应权限；批量日 K、深度和财务等能力也按权限 fail-open。
 > - TickFlow 实际返回的 `change_pct` / `amplitude` 为比例值；系统已在接入层统一转换为百分比值，确保与现有数据源字段语义一致。
 > - A 股大盘复盘报告采用盘后工作台式结构：固定包含盘面信号、指数明细、板块 Top 表、近三日市场线索、明日交易计划和风险提示；盘面信号以 `66/100（偏暖，可进攻）` 这类纯文本分数表达，避免色块进度条在不同终端显示不一致；近三日市场线索只列标题、来源和链接，不再展示搜索摘要片段；若部分数据源缺失，则保留可用区块并在对应位置降级展示。
+> - A 股复盘的「板块主线」优先展示题材的实际涨跌幅。概念行情先筛掉宽泛分类，再按涨跌幅取榜。概念行情不可用时，使用与 Web 热点页同源的东方财富板块异动样本，沿用相同的筛选规则并明确标注样本口径。两路都取不到有效数据时，展示行业参考。领涨、领跌各最多五项，平盘不计入。查看或分享带结构化数据的历史复盘时，榜单也会筛掉宽泛分类及方向不符的概念，无有效题材时展示行业参考。
 > - 字段契约：
 >   - `fundamental_context.belong_boards` = 个股关联板块列表；A 股从 AkShare 板块名单写入，美股/港股从 yfinance `info.sector` / `info.industry` 写入，无数据时为 `[]`；
 >   - `fundamental_context.boards.data` = `sector_rankings`（板块涨跌榜，结构 `{top, bottom}`，HK/US 当前不提供）；
@@ -769,6 +779,7 @@ python main.py --no-market-review     # 仅个股分析
 python main.py --etf-rotation         # ETF 轮动信号 + 规则回测（不调用 LLM，见 docs/etf-rotation.md）
 python main.py --stocks 600519,300750 # 指定股票
 python main.py --portfolio futu       # 使用 Futu 真实 LONG 正股持仓（覆盖 --stocks/STOCK_LIST）
+python main.py --portfolio ibkr       # 使用 IBKR Flex Query 中的真实 LONG 正股持仓（覆盖 --stocks/STOCK_LIST）
 python main.py --dry-run              # 仅获取数据，不 AI 分析
 python main.py --no-notify            # 不发送推送
 python main.py --schedule             # 定时任务模式
@@ -854,6 +865,23 @@ GitHub Actions 每日工作流（`.github/workflows/00-daily-analysis.yml`）把
 - **任务 / SSE / API 元数据**：任务列表与 SSE 事件对已提交的 `analysis_target` 暴露可选 `asset_type`（`stock`/`index`），不重新猜测；历史列表项与 stock-bar 项也追加可选 `asset_type`。不认识该字段的旧客户端直接忽略，字段可选追加不破坏既有契约。
 - **Web Dashboard 身份键**：任务/报告/历史的 `assetType` 优先，且被后端保证为 parser canonical 的代码只做**大小写折叠**（`SH000016`→`sh000016`），**禁止**再用前缀/后缀正则猜 canonical（否则 `000300.CSI` 会被误猜成 `csi000300`、`sz399300` 被误当成独立 canonical，违反注册表唯一判型真源）；仅 watchlist 原始字符串缺少类型时，才使用已加载 `stocks.index.json` 中 `assetType=index` 行的 canonical/display/显式 alias **精确命中**（不做先 normalize 再匹配、不用前缀正则猜测；加载期间禁用批量分析，加载失败或请求超过 10 秒时按既有股票语义 fail-open）。行选中、active task 与完成自动选中均按资产类型分桶，指数行与同码股票行状态独立，完成后自动选中正确的 canonical 指数报告。
 
+### IBKR 账本同步
+
+在 IBKR Client Portal 中创建一个包含 Trades / CashTransactions 分区的 Activity Flex Query（如需比对持仓可再勾选 Open Positions），记录其 Query ID，并配置 `IBKR_FLEX_STATEMENT_QUERY_ID`（未设置时回退到 `IBKR_FLEX_QUERY_ID`），然后运行：
+
+```bash
+python -m src.brokers.ibkr.sync
+```
+
+首次导入可用 `--since 2024-01-01` 回填历史（按 ≤365 天分窗），默认同步最近约 400 天；`--dry-run` 只下载并解析报表，**完全不写数据库**（不会初始化账本、也不会执行启动迁移），因此可安全用于首次导入前的预览。首次真正导入前建议先备份 `data/stock_analysis.db`；如遇错账，按 `note LIKE 'ibkr_flex%'` 清理对应流水（成交与现金流水都带此前缀，现金流水保留券商 description）或整库恢复备份，随后重新同步。目标账本账户固定按 `broker=IBKR` 匹配：只有一个 IBKR 账户时自动使用，存在多个时用 `--account-id` 指定，且显式传入的 ID 也必须是 `broker=IBKR` 的活跃账户（否则直接报错）；如果没有 broker=IBKR 的账户，同步会直接失败而不会写入其他券商账户，避免混记两个券商的持仓与现金。Flex 报表必须同时包含 Trades 与 CashTransactions 分区，缺少任一分区都会明确报错；Trades 分区还必须选择 **Executions** 明细级别（只选 Orders 会报错）。字段契约按「缺字段 = 模板配置错误，必须报错；字段存在但值非法 = 单行跳过并记录原因」执行：
+
+| 分区 | 必须勾选的字段 |
+|---|---|
+| Trades | `Asset Class`、`Symbol`、`Listing Exchange`、`Currency`、`Quantity`、`Trade Price`、`Trade Date`、`Date/Time`、`Trade ID`、`Open/Close Indicator`、`Account ID` |
+| CashTransactions | `Type`、`Account ID`、`Currency`、`Amount`、`Transaction ID`、`Date/Time`（或 `Report Date`） |
+
+上述字段缺失或为空都会直接报错，避免把配置错误的查询当成「没有成交/没有现金流水」。日期格式支持 `yyyymmdd` 与 `yyyy-MM-dd`，含 `;HHMMSS` 时间后缀也可。`Date/Time`（`dateTime`，或仅映射时间的 `tradeTime`）为**必填**：同一交易日的成交按成交时刻排序入账，不会退化为按 `tradeID` 排序（`tradeID` 不是时间序列，先卖后买会被判为超卖并阻断该标的）。该顺序只在**单次同步内**成立：账本重放按 `(trade_date, id)` 排序，因此若某标的在待导入日期上已有账本成交，两者无法按时刻正确交错，同步会显式报错拒绝写入，而不是猜测顺序；请先清理这些同日记录或单独导入该日期。该检查与整批写入共享同一个写事务，并发的 API/手工写入无法插入到两者之间。该字段缺失即报错，时间值无法解析则按单行跳过。Flex 的 `Date/Time Separator`、`Date Format`、`Time Format` 均可自由配置：`20260102;093000`、`20260102,09:30:00`、`20260102 093000`、`20260102093000` 均可识别，排序只使用时刻部分；完全不含时刻的值会按单行跳过而不是猜测。`Description` 为可选字段。同步是幂等的：成交按 IBKR `tradeID` 去重，存取款按现金流水的 `source_uid`（IBKR `transactionID`）去重，且 `(account_id, source_uid)` 上有部分唯一索引，并发同步也不会重复入账。导入范围仅限股票成交（按 `buySell` 方向）与 Deposits/Withdrawals；货币兑换（FX）、分红、预扣税、费用、公司行为（拆合股）以及不支持交易所（如 BM / SBF / LSE / IBIS）的持仓会记录日志后跳过。本地账本为多头模型，无法表示空头：标记为平仓（IBKR `openCloseIndicator=C`）的买入成交（即空头平仓）与标记为开仓（`=O`）的卖出成交（即空头开仓）会逐笔跳过，避免把空头误记成多头；同一标的后续带正确标记的开多仍会正常导入。只有卖出因可卖数量不足而失败时才会阻断该标的的本轮后续成交。跳过数量在同步摘要的 `trades_skipped_unbalanced` 中给出。现金流水与部分唯一索引由启动时的自动迁移补齐，历史数据不受影响。同步结果会以 JSON 输出导入 / 去重 / 跳过 / 错误计数。
+
 ### Futu 真实持仓作为分析列表
 
 标准源码安装（`pip install -r requirements.txt`）、官方 Docker 镜像和 Windows/macOS Desktop backend 已默认包含锁定的 `futu-api==10.8.6808`。仅在使用裁剪过的自定义 Python 环境时，才需要按 [Futu OpenAPI SDK 安装说明](https://openapi.futunn.com/futu-api-doc/en/intro/intro.html) 手动补装。启动并登录 Futu OpenD 后运行：
@@ -872,6 +900,21 @@ python main.py --portfolio futu
 OpenD 默认地址为 `127.0.0.1:11111`，可用 `FUTU_OPEND_HOST` / `FUTU_OPEND_PORT` 覆盖。锁定的 `futu-api==10.8.6808` 网络层使用 IPv4 socket，因此 `FUTU_OPEND_HOST` 应填写 IPv4 地址或可解析到 IPv4 的主机名，不支持 `::1` 等 IPv6 地址。在 Docker 容器中，`127.0.0.1` 指向容器自身；OpenD 运行在宿主机时，macOS / Windows 可设置 `FUTU_OPEND_HOST=host.docker.internal`，Linux 需要先为容器增加 `host.docker.internal:host-gateway` 映射后再使用该主机名。跨主机连接会传输真实账户与持仓信息；[Futu 官方建议实盘连接配置协议加密](https://openapi.futunn.com/futu-api-doc/en/ftapi/protocol.html)。本功能不修改进程级 SDK 加密配置，建议优先让 OpenD 与本程序同机，或使用受信网络 / 本机端口转发。未设置 `FUTU_SECURITY_FIRM` 时只使用 Futu SDK 官方的 `SecurityFirm.NONE` 自动识别一次，不会枚举多个券商或在部分探测失败后静默拼接结果；需要固定券商时可显式配置该变量。
 
 若同时传入 `--stocks`，Futu 持仓优先；定时模式会在每轮执行前重新读取真实持仓，而不是复用启动时快照。若没有符合条件的 Futu 持仓，本轮会跳过个股分析且不会回退到 `STOCK_LIST`；已启用的大盘复盘仍按原配置执行，大盘复盘也未请求时不会刷新股票索引或构造分析管线，已启用的自动回测仍作为独立步骤执行。单次 CLI 仅在 SDK、OpenD、账户发现、持仓读取或证券分类等持仓解析边界失败时返回非零退出码；持仓解析成功后的交易日历、分析管线和报告异常仍沿用原分析流程的记录与容错语义。已启动服务与定时调度会记录持仓导入错误并继续运行。该能力只读取账户和持仓，不执行下单、改单、撤单或交易解锁。现有分析日志会记录本轮股票代码，但不会记录账户 ID、持仓数量、成本或资金；分享运行日志前请按需脱敏。
+
+
+### IBKR 真实持仓作为分析列表
+
+在 IBKR Client Portal 中创建 Activity Flex Query（勾选 Open Positions 分区，格式 XML），并开启 Flex Web Service 获取 token，然后配置 `IBKR_FLEX_TOKEN` 与 `IBKR_FLEX_QUERY_ID` 并运行：
+
+> 只需包含 Open Positions 分区即可；若查询还包含 Trades / Cash Transactions / Corporate Actions 等分区，这些内容会被下载但不会被读取。建议为持仓单独创建一个最小化 positions-only 查询，避免每次刷新持仓都拉取完整报表。
+
+```bash
+python main.py --portfolio ibkr
+```
+
+`--portfolio ibkr` 每次分析前都会通过 Flex Web Service 重新下载报表（`SendRequest` 获取 reference code 后轮询 `GetStatement`；报表生成中、服务繁忙或限流时有限次重试），不需要额外依赖。持仓取自 Open Positions 分区，反映 IBKR 最近一次报表日（通常为上一交易日）的持仓。只有 `assetCategory=STK` 且数量为正的持仓会进入分析，同一持仓的多个 lot 会按代码去重；期权、期货、外汇及空头持仓会被排除。代码转换仅支持 `listingExchange` 为 NASDAQ / NYSE / ARCA / AMEX / BATS（美股；`BRK B` 这类类股会跳过）、SEHK（港股，如 `700` → `HK00700`）和 TSEJ（日股，如 `7203` → `7203.T`，也支持 `130A` 这类字母数字代码 → `130A.T`）的持仓；其他交易所（如 BM、SBF、LSE、IBIS）的持仓会在日志中以 `代码@交易所` 列出并跳过。Flex 查询缺少 Open Positions 分区、token / query id 无效、XML 无法解析、或股票持仓缺少代码 / 数量无效时，整次导入会明确失败，不会返回静默截断的结果；错误信息与日志不会包含 token。
+
+`--stocks` 覆盖、定时模式每轮重新读取、无符合条件持仓时跳过个股分析、单次 CLI 失败退出码以及服务 / 调度模式下记录错误后继续运行的语义，与 Futu 持仓导入一致。
 
 ---
 
@@ -1523,7 +1566,7 @@ STOCK_LIST=600519,hk00700,hk01810
 ```bash
 # Gemini（主力）
 GEMINI_API_KEY=xxx
-GEMINI_MODEL=gemini-3.6-flash
+GEMINI_MODEL=gemini-4-hydrogen
 
 # OpenAI 兼容（备选）
 OPENAI_API_KEY=xxx
@@ -1543,11 +1586,11 @@ OPENAI_MODEL=deepseek-flash
 ```env
 # 主模型：3 个 Gemini Key 轮换，任一 429 时 Router 自动切换下一个 Key
 GEMINI_API_KEYS=key1,key2,key3
-LITELLM_MODEL=gemini/gemini-3.6-flash
+LITELLM_MODEL=gemini/gemini-4-hydrogen
 
 # 跨模型降级：主模型全部 Key 均失败时，按序尝试 Claude → GPT
 # 需配置对应 API Key：ANTHROPIC_API_KEY、OPENAI_API_KEY
-LITELLM_FALLBACK_MODELS=anthropic/claude-sonnet-4-6,openai/gpt-6.1-terra
+LITELLM_FALLBACK_MODELS=anthropic/claude-sonnet-5-5,openai/gpt-6.1-terra
 ```
 
 **预期行为**：首次请求用 `key1`；若 429，Router 下次用 `key2`；若 3 个 Key 均不可用，则切换到 Claude，再失败则切换到 GPT。
@@ -1572,7 +1615,7 @@ LITELLM_FALLBACK_MODELS=anthropic/claude-sonnet-4-6,openai/gpt-6.1-terra
 
 - **模型优先级**：`VISION_MODEL` > `LITELLM_MODEL` > 根据已有 API Key 推断（`OPENAI_VISION_MODEL` 已废弃，请改用 `VISION_MODEL`）
 - **Provider 回退**：主模型失败时，按 `VISION_PROVIDER_PRIORITY`（默认 `gemini,anthropic,openai`）自动切换到下一个可用 provider
-- **主模型不支持 Vision 时**：若主模型为 DeepSeek 等非 Vision 模型，可显式配置 `VISION_MODEL=openai/gpt-6.1-sol` 或 `gemini/gemini-3.6-flash` 供图片提取使用
+- **主模型不支持 Vision 时**：若主模型为 DeepSeek 等非 Vision 模型，可显式配置 `VISION_MODEL=openai/gpt-6.2-sol` 或 `gemini/gemini-4-hydrogen` 供图片提取使用
 - **配置校验**：若配置了 `VISION_MODEL` 但未配置对应 provider 的 API Key，启动时会输出 warning，图片提取功能将不可用
 
 ### 调试模式
@@ -1677,6 +1720,8 @@ P5 在 Web `/decision-signals` 页面筛选区下方展示当前 outcome engine 
 普通个股历史报告详情不再内嵌展示该报告提取出的 `source_type=analysis` 信号，也不会因打开报告详情而发起 `source_report_id=<recordId>` 的信号查询；需要查看结构化 AI 建议时统一进入 `/decision-signals` 页面筛选来源报告 ID、打开 `/decision-signals?sourceReportId=<recordId>` deep link，或按股票查询。填写来源报告 ID 或使用该 URL 参数时，Web 会发起 `source_type=analysis + source_report_id=<recordId>` 的精确查询，不叠加默认 `status=active` 等其他列表筛选，以保留旧报告 best-effort 懒回填语义。
 
 ## 回测功能
+
+量化看板按信号样本的顺序逐笔复利，同日或持有期重叠的样本也分别计入。例如同日两份信号各涨 10%，样本复利收益为 21%。净值、回撤和夏普等指标都基于这个样本序列，计算中没有模拟组合的资金分配和并发持仓。
 
 回测模块自动对历史 AI 分析记录进行事后验证，评估分析建议的准确性。
 

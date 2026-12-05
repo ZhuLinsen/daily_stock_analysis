@@ -304,7 +304,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "LITELLM_MODEL": {
         "title": "Primary Model",
-        "description": "Primary model in provider/model format (e.g. gemini/gemini-3.6-flash, deepseek/deepseek-flash, anthropic/claude-sonnet-4-6). If empty, it is auto-inferred from available API keys or channel declarations.",
+        "description": "Primary model in provider/model format (e.g. gemini/gemini-4-hydrogen, deepseek/deepseek-flash, anthropic/claude-sonnet-5-5). If empty, it is auto-inferred from available API keys or channel declarations.",
         "category": "ai_model",
         "data_type": "string",
         "ui_control": "text",
@@ -318,7 +318,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.LITELLM_MODEL",
         "examples": [
             "LITELLM_MODEL=deepseek/deepseek-flash",
-            "LITELLM_MODEL=gemini/gemini-3.6-flash",
+            "LITELLM_MODEL=gemini/gemini-4-hydrogen",
             "LITELLM_MODEL=ollama/qwen3:8b",
         ],
         "docs": [
@@ -353,7 +353,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.AGENT_LITELLM_MODEL",
         "examples": [
             "AGENT_LITELLM_MODEL=deepseek/deepseek-v4-pro",
-            "AGENT_LITELLM_MODEL=gemini/gemini-3.6-flash",
+            "AGENT_LITELLM_MODEL=gemini/gemini-4-hydrogen",
         ],
         "docs": [
             {
@@ -369,7 +369,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "LITELLM_FALLBACK_MODELS": {
         "title": "Fallback Models",
-        "description": "Comma-separated fallback models tried when the primary model fails (e.g. anthropic/claude-sonnet-4-6,openai/gpt-6.1-terra). Useful for cross-provider redundancy.",
+        "description": "Comma-separated fallback models tried when the primary model fails (e.g. anthropic/claude-sonnet-5-5,openai/gpt-6.1-terra). Useful for cross-provider redundancy.",
         "category": "ai_model",
         "data_type": "string",
         "ui_control": "text",
@@ -1442,7 +1442,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.provider_keys",
         "examples": [
             "GEMINI_API_KEY=your_gemini_api_key",
-            "LITELLM_MODEL=gemini/gemini-3.6-flash",
+            "LITELLM_MODEL=gemini/gemini-4-hydrogen",
         ],
         "docs": [
             {
@@ -1479,7 +1479,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "is_sensitive": False,
         "is_required": False,
         "is_editable": True,
-        "default_value": "gemini-3.6-flash",
+        "default_value": "gemini-4-hydrogen",
         "options": [],
         "validation": {},
         "display_order": 20,
@@ -1529,7 +1529,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "examples": [
             "OPENAI_API_KEY=sk-xxxx",
             "OPENAI_BASE_URL=https://api.example.com/v1",
-            "LITELLM_MODEL=openai/gpt-6.1-sol",
+            "LITELLM_MODEL=openai/gpt-6.2-sol",
         ],
         "docs": [
             {
@@ -1596,7 +1596,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "is_sensitive": False,
         "is_required": False,
         "is_editable": True,
-        "default_value": "gpt-6.1-sol",
+        "default_value": "gpt-6.2-sol",
         "options": [],
         "validation": {},
         "display_order": 60,
@@ -1645,7 +1645,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.provider_keys",
         "examples": [
             "ANTHROPIC_API_KEY=sk-ant-xxxx",
-            "LITELLM_MODEL=anthropic/claude-sonnet-4-6",
+            "LITELLM_MODEL=anthropic/claude-sonnet-5-5",
         ],
         "docs": [
             {
@@ -1675,14 +1675,14 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "ANTHROPIC_MODEL": {
         "title": "Anthropic Model",
-        "description": "Claude 模型名称（如 claude-sonnet-4-6）。",
+        "description": "Claude 模型名称（如 claude-sonnet-5-5）。",
         "category": "ai_model",
         "data_type": "string",
         "ui_control": "text",
         "is_sensitive": False,
         "is_required": False,
         "is_editable": True,
-        "default_value": "claude-sonnet-4-6",
+        "default_value": "claude-sonnet-5-5",
         "options": [],
         "validation": {},
         "display_order": 36,
@@ -4839,7 +4839,7 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.provider_keys",
         "examples": [
             "GEMINI_API_KEYS=your_gemini_key_1,your_gemini_key_2",
-            "LITELLM_MODEL=gemini/gemini-3.6-flash",
+            "LITELLM_MODEL=gemini/gemini-4-hydrogen",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["secret_value", "comma_separated_keys"],
@@ -4847,8 +4847,8 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
     "GEMINI_MODEL": {
         "help_key": "settings.ai_model.legacy_provider_params",
         "examples": [
-            "GEMINI_MODEL=gemini-3.6-flash",
-            "LITELLM_MODEL=gemini/gemini-3.6-flash",
+            "GEMINI_MODEL=gemini-4-hydrogen",
+            "LITELLM_MODEL=gemini/gemini-4-hydrogen",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["legacy_provider_setting"],
@@ -4883,8 +4883,8 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
     "OPENAI_MODEL": {
         "help_key": "settings.ai_model.legacy_provider_params",
         "examples": [
-            "OPENAI_MODEL=gpt-6.1-sol",
-            "LITELLM_MODEL=openai/gpt-6.1-sol",
+            "OPENAI_MODEL=gpt-6.2-sol",
+            "LITELLM_MODEL=openai/gpt-6.2-sol",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["legacy_provider_setting"],
@@ -4892,8 +4892,8 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
     "OPENAI_VISION_MODEL": {
         "help_key": "settings.ai_model.legacy_provider_params",
         "examples": [
-            "OPENAI_VISION_MODEL=gpt-6.1-sol",
-            "VISION_MODEL=openai/gpt-6.1-sol",
+            "OPENAI_VISION_MODEL=gpt-6.2-sol",
+            "VISION_MODEL=openai/gpt-6.2-sol",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["legacy_provider_setting"],
@@ -4911,7 +4911,7 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.ai_model.provider_keys",
         "examples": [
             "ANTHROPIC_API_KEYS=sk-ant-xxxx,sk-ant-yyyy",
-            "LITELLM_MODEL=anthropic/claude-sonnet-4-6",
+            "LITELLM_MODEL=anthropic/claude-sonnet-5-5",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["secret_value", "comma_separated_keys"],
@@ -4919,8 +4919,8 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
     "ANTHROPIC_MODEL": {
         "help_key": "settings.ai_model.legacy_provider_params",
         "examples": [
-            "ANTHROPIC_MODEL=claude-sonnet-4-6",
-            "LITELLM_MODEL=anthropic/claude-sonnet-4-6",
+            "ANTHROPIC_MODEL=claude-sonnet-5-5",
+            "LITELLM_MODEL=anthropic/claude-sonnet-5-5",
         ],
         "docs": _DOC_LLM_CONFIG,
         "warning_codes": ["legacy_provider_setting"],

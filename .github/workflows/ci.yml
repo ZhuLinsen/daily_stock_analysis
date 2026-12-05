@@ -11,7 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # Supersede stale PR runs. Each main push can cover a different set of paths.
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -27,6 +28,7 @@ jobs:
       desktop: ${{ steps.desktop-filter.outputs.desktop_code }}
       site: ${{ steps.site-filter.outputs.site_code }}
       futu_packaging: ${{ steps.filter.outputs.futu_packaging }}
+      desktop_upgrade: ${{ steps.filter.outputs.desktop_upgrade }}
     steps:
       - name: 📥 Checkout
         uses: actions/checkout@v5
@@ -55,8 +57,10 @@ jobs:
               - '!apps/dsa-web/**/*.test.tsx'
               - '!apps/dsa-web/tests/**'
               - '!apps/dsa-web/e2e/**'
+            desktop_upgrade:
+              - '{apps/dsa-desktop/main.js,apps/dsa-desktop/installer.nsh,apps/dsa-desktop/package*.json,main.py,scripts/build-desktop.ps1,scripts/build-desktop-macos.sh,scripts/install-macos.sh,scripts/smoke-desktop-upgrade.py,.github/workflows/ci.yml}'
             futu_packaging:
-              - '{requirements.txt,main.py,src/brokers/futu/**,scripts/build-backend.ps1,scripts/build-backend-macos.sh,scripts/build-desktop-macos.sh,scripts/macos-signature-audit.sh,scripts/build-all.ps1,scripts/build-all-macos.sh,apps/dsa-desktop/**,.github/workflows/ci.yml,.github/workflows/release.yml}'
+              - '{requirements.txt,main.py,src/brokers/futu/**,scripts/build-backend.ps1,scripts/build-backend-macos.sh,scripts/build-desktop-macos.sh,scripts/macos-signature-audit.sh,scripts/build-all.ps1,scripts/build-all-macos.sh,scripts/build-desktop.ps1,scripts/install-macos.sh,scripts/smoke-desktop-upgrade.py,apps/dsa-desktop/**,.github/workflows/ci.yml,.github/workflows/release.yml}'
               - '!**/*.md'
       - name: 🧭 Filter backend-safe frontend paths
         id: backend-filter
@@ -329,6 +333,18 @@ jobs:
       - name: 🧊 Build and verify frozen backend
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/build-backend.ps1
+      - name: 📦 Build native NSIS installer for upgrade smoke
+        if: needs.changes.outputs.desktop_upgrade == 'true'
+        shell: pwsh
+        run: |
+          Push-Location apps/dsa-desktop
+          npm version 99.0.0 --no-git-tag-version --allow-same-version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          powershell -ExecutionPolicy Bypass -File scripts/build-desktop.ps1
+      - name: 🧪 Verify NSIS upgrade, WAL restore, and restart
+        if: needs.changes.outputs.desktop_upgrade == 'true'
+        run: python scripts/smoke-desktop-upgrade.py apps/dsa-desktop/dist/daily-stock-analysis-windows-installer-v99.0.0.exe
 
   desktop-futu-package-macos:
     name: desktop-futu-package-macos
@@ -356,6 +372,17 @@ jobs:
         run: bash scripts/build-backend-macos.sh
       - name: 📦 Build and verify ad-hoc signed desktop package
         run: bash scripts/build-desktop-macos.sh
+      - name: 🧪 Verify macOS installer script on real macOS
+        run: |
+          python3 -m pip install --quiet pytest
+          python3 -m pytest -q tests/test_macos_install_script.py
+      - name: 🧪 Verify sudo and DMG upgrade with real SQLite WAL state
+        if: needs.changes.outputs.desktop_upgrade == 'true'
+        run: |
+          shopt -s nullglob
+          dmgs=(apps/dsa-desktop/dist/*.dmg)
+          test "${#dmgs[@]}" -eq 1
+          python3 scripts/smoke-desktop-upgrade.py "${dmgs[0]}"
 
   web-gate:
     name: web-gate
@@ -466,6 +493,7 @@ jobs:
           DESKTOP_WIN_RESULT: ${{ needs.desktop-futu-package-windows.result }}
           DESKTOP_MAC_RESULT: ${{ needs.desktop-futu-package-macos.result }}
         run: |
+          failed=0
           for required in \
             "changes:$CHANGES_RESULT" \
             "ai-governance:$AI_GOVERNANCE_RESULT" \
@@ -473,8 +501,8 @@ jobs:
             name="${required%%:*}"
             result="${required#*:}"
             if [ "$result" != "success" ]; then
-              echo "Required job failed: $name=$result" >&2
-              exit 1
+              echo "::error::Required job did not succeed: $name=$result"
+              failed=1
             fi
           done
           for optional in \
@@ -487,8 +515,11 @@ jobs:
             name="${optional%%:*}"
             result="${optional#*:}"
             if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
-              echo "Triggered job did not succeed: $name=$result" >&2
-              exit 1
+              echo "::error::Triggered job did not succeed: $name=$result"
+              failed=1
             fi
           done
+          if [ "$failed" -ne 0 ]; then
+            exit "$failed"
+          fi
           echo "ci-gate passed"

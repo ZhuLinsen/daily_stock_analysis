@@ -23,6 +23,9 @@ _UNSUPPORTED_PARAM_MARKERS = (
     "not allowed",
     "invalid parameter",
     "does not support",
+    "is deprecated",
+    "has been deprecated",
+    "deprecated parameter",
 )
 
 _TEMPERATURE_VALUE_PATTERN = r"-?\d+(?:\.\d+)?"
@@ -158,7 +161,7 @@ def classify_litellm_generation_param_error(
             reason="stream_options_unsupported",
         )
 
-    for param in ("top_p", "presence_penalty", "frequency_penalty", "seed"):
+    for param in ("top_p", "top_k", "presence_penalty", "frequency_penalty", "seed"):
         if param in text and any(marker in text for marker in _UNSUPPORTED_PARAM_MARKERS):
             return GenerationParamRecovery(
                 omit_params=(param,),

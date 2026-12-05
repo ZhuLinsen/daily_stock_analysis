@@ -9,6 +9,8 @@ otherwise Yahoo Finance returns 404 and the daily-data chain breaks.
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from data_provider.yfinance_fetcher import YfinanceFetcher
 
 
@@ -118,8 +120,12 @@ class TestETFAndSuffixUnchanged:
     def test_sz_etf_159915(self) -> None:
         assert YfinanceFetcher()._convert_stock_code("159915") == "159915.SZ"
 
-    def test_us_ticker(self) -> None:
-        assert YfinanceFetcher()._convert_stock_code("AAPL") == "AAPL"
+    @pytest.mark.parametrize(
+        ("code", "expected"),
+        [("AAPL", "AAPL"), ("tsla", "TSLA"), ("BRK.B", "BRK-B"), ("HK09988", "9988.HK")],
+    )
+    def test_us_share_classes_and_hk_prefix_cases(self, code, expected) -> None:
+        assert YfinanceFetcher()._convert_stock_code(code) == expected
 
     def test_jp_suffix(self) -> None:
         assert YfinanceFetcher()._convert_stock_code("7203.T") == "7203.T"

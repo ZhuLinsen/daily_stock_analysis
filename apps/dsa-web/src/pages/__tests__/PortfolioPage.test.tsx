@@ -2677,7 +2677,7 @@ describe('PortfolioPage FX refresh', () => {
     fireEvent.change(accountSelect, { target: { value: '1' } });
     await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: false }));
 
-    const refreshDataBtn = screen.getByRole('button', { name: '刷新数据' });
+    const refreshDataBtn = await screen.findByRole('button', { name: '刷新数据' });
     const refreshFxBtn = screen.getByRole('button', { name: '刷新汇率' });
 
     // Start FX refresh first; it resolves into reloadSnapshotAndRiskForScope later
@@ -3131,7 +3131,9 @@ describe('PortfolioPage FX refresh', () => {
     fireEvent.change(accountSelect, { target: { value: '1' } });
     expect(await screen.findByText('INIT_POS')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: '刷新汇率' }));
+    const refreshFxBtn = screen.getByRole('button', { name: '刷新汇率' });
+    await waitFor(() => expect(refreshFxBtn).toBeEnabled());
+    fireEvent.click(refreshFxBtn);
     await waitFor(() => expect(acc1SnapCalls).toBe(2));
 
     fireEvent.change(screen.getByPlaceholderText('股票代码（例如 600519）'), { target: { value: '600519' } });

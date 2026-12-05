@@ -25,7 +25,7 @@ from src.llm.hermes import is_reserved_hermes_name
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_POST_ANALYZERS = ["scorecard"]
-DEFAULT_LLM_MODEL = "gemini/gemini-3.6-flash"
+DEFAULT_LLM_MODEL = "gemini/gemini-4-hydrogen"
 DEFAULT_SNAPSHOT_SOURCE_PRIORITY = ["sina", "efinance", "akshare_em", "em_datacenter"]
 TUSHARE_FIRST_SOURCE_PRIORITY = ["tushare", "sina", "efinance", "akshare_em", "em_datacenter"]
 _ENV_FILE_CACHE: dict[Path, tuple[tuple[int, int], dict[str, str]]] = {}
@@ -534,9 +534,9 @@ def _resolve_llm_model(channels: list[dict[str, object]]) -> str:
     if os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEYS"):
         return _normalize_litellm_model(os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL), "gemini")
     if os.getenv("OPENAI_API_KEY"):
-        return _normalize_litellm_model(os.getenv("OPENAI_MODEL", "gpt-6.1-sol"), "openai")
+        return _normalize_litellm_model(os.getenv("OPENAI_MODEL", "gpt-6.2-sol"), "openai")
     if os.getenv("AIHUBMIX_KEY"):
-        return _normalize_litellm_model(os.getenv("OPENAI_MODEL", "gpt-6.1-sol"), "openai")
+        return _normalize_litellm_model(os.getenv("OPENAI_MODEL", "gpt-6.2-sol"), "openai")
     return DEFAULT_LLM_MODEL
 
 

@@ -83,11 +83,13 @@ docs: 更新 README 部署说明
 
 | 检查项 | 说明 | 必须通过 |
 |--------|------|:--------:|
-| backend-gate | `scripts/ci_gate.sh`（py_compile + flake8 严重错误 + 本地核心脚本 + offline pytest） | ✅ |
+| backend-gate | `scripts/ci_gate.sh`（py_compile + flake8 严重错误 + 英文日志检查 + 离线 pytest（含代码识别和 YFinance 转换）） | ✅ |
 | docker-build | Docker 镜像构建与关键模块导入 smoke | ✅ |
 | web-gate | 按路径执行前端 lint、构建、测试与 Playwright 截图，产物名为 `web-ui-evidence-<head SHA>` | ✅（触发时） |
 | pr-review | 暂停 PR 自动触发，仅保留维护者通过 `workflow_dispatch` 按 PR 编号手动运行；通过 GitHub API 读取 PR 元数据和 diff，不检出或执行 fork PR 代码 | ❌（辅助项） |
 | network-smoke | 定时/手动执行 `pytest -m network` + `scripts/test.sh quick`（非阻断） | ❌（观测项） |
+
+`./scripts/test.sh code` 和 `./scripts/test.sh yfinance` 仍可单独运行，与离线 CI 使用同一套 pytest 用例；请先安装 `.github/requirements-ci.txt` 中的测试依赖。
 
 **本地运行检查：**
 

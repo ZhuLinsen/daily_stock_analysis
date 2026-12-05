@@ -77,6 +77,12 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   # For Azure AI Foundry models, use azure_ai/<model>
   ```
 
+  **Automatic Entra tokens (optional):** Run `python -m pip install azure-identity` in DSA's Python environment, set `AZURE_USE_DEFAULT_CREDENTIAL=true`, and omit the API key and manual token. `azure/` uses `AZURE_API_BASE` (or `AZURE_OPENAI_ENDPOINT`); `azure_ai/` uses `AZURE_AI_API_BASE` first (then `AZURE_API_BASE`). Requests must match that exact origin on an official Azure HTTPS endpoint on port 443; redirects are not followed. For channels, use the `openai` protocol, explicitly prefix models with `azure/` or `azure_ai/`, and use a matching Base URL. Existing API keys, manual tokens, and supplied auth headers take precedence.
+
+  Use `az login` locally or an authorized managed identity on Azure. The identity needs model inference permission on the target resource. Classic and Foundry `/models` use `https://cognitiveservices.azure.com/.default`; `/openai/v1` (including Responses) uses `https://ai.azure.com/.default`. `--doctor` checks configuration offline; the channel test can verify token acquisition and inference. Stock Docker images, packaged desktop builds, and GitHub Actions workflows do not install `azure-identity` or configure Azure sign-in. Install the dependency and configure identity in a runtime you manage.
+
+  **Fetch Models** uses automatic tokens for eligible keyless channels. First enter an Azure-prefixed model and use a Base URL that supports `/models`, such as `/openai/v1` for Azure OpenAI. If token acquisition fails, the router records a failure for that deployment. Both non-streaming and streaming calls can switch to another deployment of the same model alias if retry attempts and time remain. To return to manual authentication, set `AZURE_USE_DEFAULT_CREDENTIAL=false` and use your existing Azure API key or `AZURE_AD_TOKEN`.
+
 - **Cohere** (zero extra deps via Cohere's OpenAI-compatible endpoint):
 
   ```env
@@ -85,8 +91,8 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   ```
 
 - **Google Vertex AI** (supports Gemini and Claude on Vertex):
-  - **Express API Key (zero extra deps)**: set `VERTEXAI_API_KEY=...` and `LITELLM_MODEL=vertex_ai/gemini-2.5-pro`.
-  - **GCP ADC / Service Account**: install optional `pip install google-auth`, then set `GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json`, `VERTEXAI_PROJECT=your-project`, `VERTEXAI_LOCATION=us-central1` (or `global`), and `LITELLM_MODEL=vertex_ai/gemini-2.5-pro` (or `vertex_ai/claude-sonnet-4-6`).
+  - **Express API Key (zero extra deps)**: set `VERTEXAI_API_KEY=...` and `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen`.
+  - **GCP ADC / Service Account**: install optional `pip install google-auth`, then set `GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json`, `VERTEXAI_PROJECT=your-project`, `VERTEXAI_LOCATION=us-central1` (or `global`), and `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen` (or `vertex_ai/claude-sonnet-4-6`).
 
 - **AWS Bedrock / SageMaker**: direct AWS IAM SigV4 is not built in. Connect via an OpenAI-compatible endpoint or relay using `LLM_CHANNELS=custom` (`LLM_CUSTOM_BASE_URL`, `LLM_CUSTOM_API_KEY`, `LLM_CUSTOM_MODELS`).
 
@@ -149,7 +155,7 @@ model_list:
 Used for extracting stock codes from uploaded screenshots (falls back to the primary model or `VISION_PROVIDER_PRIORITY` if unset):
 
 ```env
-VISION_MODEL=openai/gpt-6.1-sol
+VISION_MODEL=openai/gpt-6.2-sol
 VISION_PROVIDER_PRIORITY=gemini,anthropic,openai
 ```
 
@@ -174,7 +180,7 @@ AGENT_BACKEND=auto                          # Ask-Stock Agent supports auto | li
 
 ## 6. Parameter Adaptation, Context Compression & Telemetry
 
-- **Automatic strict-temperature handling**: `LLM_TEMPERATURE` (default `0.7`) is never rewritten in `.env`; at request time DSA adapts `kimi-k2.6` (`1.0`/`0.6`), omits `temperature` for `GPT-5`/`o`-series models, and repairs explicit upstream unsupported-parameter errors once per request.
+- **Automatic strict-temperature handling**: `LLM_TEMPERATURE` (default `0.7`) is never rewritten in `.env`; at request time DSA adapts `kimi-k2.6` (`1.0`/`0.6`), omits `temperature` for `GPT-5`/`GPT-6`/`o`-series and `Claude 5+` models (including YAML deployment-level default `temperature`, while preserving caller temperature when a mixed-provider alias fails over to a standard model), and repairs explicit upstream unsupported/deprecated parameter errors (e.g. `temperature`, `top_k`) once per request.
 - **Usage HMAC & Prompt Cache** (optional): `LLM_USAGE_HMAC_SECRET` (auto-generates `.llm_usage_hmac_secret` locally when unset), `LLM_PROMPT_CACHE_TELEMETRY_ENABLED=true`, `LLM_PROMPT_CACHE_HINTS_ENABLED=false`, `LLM_PROMPT_CACHE_DIAGNOSTICS_LEVEL=off`.
 
 ### Ask-Stock Visible Context Compression

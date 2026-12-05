@@ -88,6 +88,8 @@ _FILTERED_REQUEST_KWARGS = frozenset(
         "_dsa_deadline_monotonic",
         "_dsa_skip_sensitive_caller_headers",
         "_dsa_disable_env_expansion",
+        "_dsa_omit_params",
+        "_dsa_requested_temperature",
     }
 )
 
@@ -149,6 +151,10 @@ def _merge_request_defaults(
             merged[k] = v
     if kwargs.get("_dsa_disable_response_format"):
         merged.pop("response_format", None)
+    omit_params = kwargs.get("_dsa_omit_params")
+    if isinstance(omit_params, (tuple, list, set, frozenset)):
+        for param in omit_params:
+            merged.pop(str(param), None)
     return merged
 
 
@@ -1374,7 +1380,7 @@ def prepare_openai_request(
                 vertex_credentials=entry.vertex_credentials,
                 timeout=auth_timeout,
             )
-    elif entry.auth_mode == "api_key":
+    elif entry.auth_mode in {"api_key", "azure_default_credential"}:
         if entry.provider in {"azure", "azure_ai"} and has_header_case_insensitive(headers, "authorization"):
             # P1-B: If a per-call Authorization header overrides an Azure api-key deployment,
             # remove any stale api-key header so Azure never receives dual conflicting auth headers.
@@ -1386,6 +1392,10 @@ def prepare_openai_request(
             and not has_header_case_insensitive(headers, "authorization")
         ):
             headers["api-key"] = str(api_key)
+        elif entry.auth_mode == "azure_default_credential" and not has_header_case_insensitive(headers, "api-key"):
+            from src.llm.azure_auth import apply_azure_default_credential
+
+            apply_azure_default_credential(headers, url=url, provider=entry.provider, timeout=auth_timeout)
     elif entry.auth_mode == "bearer" and entry.provider in {"azure", "azure_ai"}:
         # P0-3: Explicit Azure Entra Bearer token takes precedence and emits strictly ONE auth header.
         if api_key and not has_header_case_insensitive(headers, "authorization"):
@@ -1404,13 +1414,28 @@ def prepare_openai_request(
             headers["Authorization"] = f"Bearer {api_key}"
 
     caller_kwargs = _extract_caller_kwargs(kwargs)
+    omit_params = kwargs.get("_dsa_omit_params")
+    omit_set = (
+        {str(param) for param in omit_params}
+        if isinstance(omit_params, (tuple, list, set, frozenset))
+        else set()
+    )
+    effective_defaults = (
+        {
+            k: v
+            for k, v in entry.request_defaults.items()
+            if k not in omit_set
+        }
+        if omit_set and isinstance(entry.request_defaults, Mapping)
+        else entry.request_defaults
+    )
     if entry.protocol == "openai_responses":
         payload = build_responses_api_payload(
             wire_model=entry.wire_model,
             messages=messages,
             stream=stream,
             deployment_extra_body=entry.extra_body,
-            deployment_request_defaults=entry.request_defaults,
+            deployment_request_defaults=effective_defaults,
             **caller_kwargs,
         )
     else:
@@ -1419,11 +1444,13 @@ def prepare_openai_request(
             messages=messages,
             stream=stream,
             deployment_extra_body=entry.extra_body,
-            deployment_request_defaults=entry.request_defaults,
+            deployment_request_defaults=effective_defaults,
             endpoint_url=url,
             provider=entry.provider or "openai",
             **caller_kwargs,
         )
+    for param in omit_set:
+        payload.pop(param, None)
 
     return url, headers, payload, req_timeout
 
