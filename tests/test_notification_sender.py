@@ -2361,12 +2361,151 @@ class TestServerchan3Sender(unittest.TestCase):
         self.assertFalse(result)
 
     @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
-    def test_send_success_returns_true(self, mock_post):
-        mock_post.return_value = _response(200, {"code": 0})
-        cfg = _config(serverchan3_sendkey="SCT123")
+    def test_send_returns_false_when_sendkey_is_whitespace(self, mock_post):
+        cfg = _config(serverchan3_sendkey="   \t\n ")
         sender = Serverchan3Sender(cfg)
         result = sender.send_to_serverchan3("hello")
+        self.assertFalse(result)
+        mock_post.assert_not_called()
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_success_returns_true(self, mock_post):
+        mock_post.return_value = _response(200, {"code": 0})
+        cfg = _config(serverchan3_sendkey="SCT12345TAbCdEf")
+        sender = Serverchan3Sender(cfg)
+        result = sender.send_to_serverchan3("hello", title="Daily Report", timeout_seconds=15)
         self.assertTrue(result)
+        mock_post.assert_called_once_with(
+            "https://sctapi.ftqq.com/SCT12345TAbCdEf.send",
+            json={"title": "Daily Report", "desp": "hello", "options": {}},
+            headers={"Content-Type": "application/json;charset=utf-8"},
+            timeout=15,
+        )
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_routes_serverchan_max_and_preserves_case_with_trimming(self, mock_post):
+        mock_post.return_value = _response(200, {"code": 0, "message": "ok", "data": {}})
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        cfg = _config(serverchan3_sendkey=f"  {key}  ")
+        sender = Serverchan3Sender(cfg)
+
+        result = sender.send_to_serverchan3("market summary", title="Max Title")
+
+        self.assertTrue(result)
+        mock_post.assert_called_once_with(
+            f"https://12345.max.ft07.com/{key}.send",
+            json={"title": "Max Title", "desp": "market summary", "options": {}},
+            headers={"Content-Type": "application/json;charset=utf-8"},
+            timeout=10,
+        )
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_routes_serverchan3_sctp(self, mock_post):
+        mock_post.return_value = _response(200, {"code": 0})
+        key = "sctp12345tAbCdEf"
+        cfg = _config(serverchan3_sendkey=f" {key}\n")
+        sender = Serverchan3Sender(cfg)
+
+        result = sender.send_to_serverchan3("sc3 body", title="SC3 Title")
+
+        self.assertTrue(result)
+        mock_post.assert_called_once_with(
+            f"https://12345.push.ft07.com/send/{key}.send",
+            json={"title": "SC3 Title", "desp": "sc3 body", "options": {}},
+            headers={"Content-Type": "application/json;charset=utf-8"},
+            timeout=10,
+        )
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_rejects_invalid_scx_keys_without_fallback_or_secret_leak(self, mock_post):
+        from src.notification_sender.serverchan3_sender import build_serverchan_url
+
+        invalid_keys = [
+            "scx-0-abc",
+            "scx-abc-def",
+            "scx-1-",
+            "scx-1",
+            "scx-123456789012345678901-abc",
+        ]
+        for bad_key in invalid_keys:
+            with self.subTest(bad_key=bad_key):
+                with self.assertRaises(ValueError) as ctx:
+                    build_serverchan_url(bad_key)
+                self.assertNotIn(bad_key, str(ctx.exception))
+
+                cfg = _config(serverchan3_sendkey=bad_key)
+                sender = Serverchan3Sender(cfg)
+                with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+                    result = sender.send_to_serverchan3("hello")
+                self.assertFalse(result)
+                mock_post.assert_not_called()
+                joined_logs = "\n".join(logs.output)
+                self.assertNotIn(bad_key, joined_logs)
+                self.assertNotIn("sctapi.ftqq.com", joined_logs)
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_rejects_invalid_sctp_key_without_fallback_or_secret_leak(self, mock_post):
+        bad_key = "sctpInvalidKeyNoUid"
+        cfg = _config(serverchan3_sendkey=bad_key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("hello")
+
+        self.assertFalse(result)
+        mock_post.assert_not_called()
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(bad_key, joined_logs)
+        self.assertNotIn("sctapi.ftqq.com", joined_logs)
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_redacts_sendkey_and_url_on_request_exception(self, mock_post):
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        url = f"https://12345.max.ft07.com/{key}.send"
+        mock_post.side_effect = RuntimeError(f"Connection failed to {url} path /{key}.send")
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("hello")
+
+        self.assertFalse(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(key, joined_logs)
+        self.assertNotIn("12345.max.ft07.com", joined_logs)
+
+    def test_build_serverchan_url_case_sensitivity_and_uid_bounds(self):
+        from src.notification_sender.serverchan3_sender import build_serverchan_url
+
+        max_20 = "scx-12345678901234567890-TokenCase"
+        self.assertEqual(
+            build_serverchan_url(max_20),
+            f"https://12345678901234567890.max.ft07.com/{max_20}.send",
+        )
+        # Prefix check is strictly case-sensitive: uppercase SCX- is not routed to max.ft07.com
+        upper_key = "SCX-12345-AbCd"
+        self.assertEqual(
+            build_serverchan_url(upper_key),
+            f"https://sctapi.ftqq.com/{upper_key}.send",
+        )
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_redacts_sendkey_on_non_200_response_body(self, mock_post):
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        resp = mock.MagicMock()
+        resp.status_code = 403
+        resp.text = f"forbidden for https://12345.max.ft07.com/{key}.send"
+        mock_post.return_value = resp
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("hello")
+
+        self.assertFalse(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(key, joined_logs)
+        self.assertNotIn("12345.max.ft07.com", joined_logs)
 
     @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
     def test_send_strips_hidden_market_region_metadata_from_desp(self, mock_post):

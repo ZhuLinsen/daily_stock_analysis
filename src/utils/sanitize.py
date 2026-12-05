@@ -180,6 +180,8 @@ def _is_webhook_url(hostname: str, path: str) -> bool:
         return True
     if hostname in {"sctapi.ftqq.com", "sc.ftqq.com"}:
         return True
+    if re.fullmatch(r"[0-9]+\.(?:push|max)\.ft07\.com", hostname) and normalized_path.endswith(".send"):
+        return True
     if hostname.startswith("hooks."):
         return True
     if {"hook", "webhook", "webhooks"} & set(path_segments):

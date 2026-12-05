@@ -1070,6 +1070,19 @@ class TestLLMUsageNormalizer(unittest.TestCase):
             },
         )
 
+    def test_sanitize_redacts_serverchan_max_and_sc3_urls_only(self):
+        from src.utils.sanitize import sanitize_decision_signal_text
+
+        max_url = "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send"
+        sc3_url = "https://12345.push.ft07.com/send/sctp12345tAbCdEf.send"
+        docs_url = "https://doc.max.ft07.com/"
+
+        sanitized = sanitize_decision_signal_text(f"max={max_url} sc3={sc3_url} docs={docs_url}")
+
+        self.assertNotIn("scx-12345-AbCdEfGhIjKlMnOpQrStUvWx", sanitized)
+        self.assertNotIn("sctp12345tAbCdEf", sanitized)
+        self.assertIn("https://doc.max.ft07.com/", sanitized)
+
 
 class TestLLMUsageHMAC(unittest.TestCase):
     def tearDown(self):
