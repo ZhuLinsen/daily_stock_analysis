@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [文档] 明确轻量化 PR 真人核验与 AI 辅助贡献规范：在 `.github/PULL_REQUEST_TEMPLATE.md`、中英文 `docs/CONTRIBUTING*.md` 与 `AGENTS.md` 补充 AI 使用声明、真人逐行核验要求及纯 AI 盲交/商业推广 PR 处置红线，兼顾代码质量与低摩擦贡献体验。
 - [修复] 修复 WebUI 配置展示、通知测试与运行时 `Config` 环境变量优先级不一致的问题（Fixes #2735）：将 `SystemConfigService.get_config()` 对齐运行时优先级（非 `.env` 优先键保持 `os.environ > .env`，`STOCK_LIST` 与自选/批量分析保持非空 `.env` 优先，其余 `.env` 优先键在捕获到启动期环境变量覆盖时优先显示运行态），对由进程环境覆盖 `.env` 暴露的敏感字段返回服务端脱敏占位符且标记 `raw_value_exists=false` 以防明文泄露或误覆写渠道回退地址，保存前校验按 `setup_env(override=True)` 重载后真实生效态执行，`ConfigManager` 将无等号裸键正确改写为显式 `KEY=` 赋值以保证清空生效；同时在全运行期重载链路（配置保存、管理员认证切换、定时重载）保留启动期环境变量快照，在 WebUI 修改或清空由进程/容器环境变量注入的配置时返回明确提示，指引更新宿主机 `.env`/容器环境变量并执行 `docker compose up -d --force-recreate` 持久化。
 - [修复] 修复大盘复盘执行期间长期停留在 `processing (10%)` 且缺少阶段说明的问题（Fixes #2731）：在 `MarketAnalyzer` 与 `run_market_review` 接入可选、fail-open 的阶段进度回调（覆盖指数/市场统计/板块题材/资讯检索/等待 LLM 生成/整理报告/保存与推送，多市场顺序执行按 `[15, 88]` 单调分段并附市场前缀），后台任务通过 `TaskQueue.update_task_progress` 实时推进进度并广播 SSE；`GET /api/v1/analysis/status/{task_id}` 新增可选 `message` 字段，Web 首页大盘复盘轮询提示同步展示当前阶段说明与实时百分比。
 - [修复] 修复大盘复盘执行期间长期停留在 `processing (10%)` 且缺少阶段说明的问题（Fixes #2731）：在 `MarketAnalyzer` 与 `run_market_review` 接入可选、fail-open 的阶段进度回调（覆盖指数/市场统计/板块题材/资讯检索/等待 LLM 生成/整理报告/保存与推送，多市场顺序执行按 `[15, 88]` 单调分段并附市场前缀），后台任务通过 `TaskQueue.update_task_progress` 实时推进进度并广播 SSE；`GET /api/v1/analysis/status/{task_id}` 新增可选 `message` 字段，Web 首页轮询与任务面板按当前界面语言本地化阶段文案，并对重叠轮询、延迟响应与任务列表快照增加单调进度及终态保护，防止进度回退或清空已完成报告。
