@@ -21,9 +21,9 @@ Open your forked repository and navigate to: `Settings → Secrets and variables
 | --- | --- | --- |
 | `MODELFLARE_KEY` | Modelflare model gateway key; the backend derives the default base URL and model automatically | Recommended |
 | `GEMINI_API_KEY` | Google Gemini API Key | Optional |
-| `DEEPSEEK_API_KEY` | Official DeepSeek API Key (defaults to `deepseek/deepseek-flash`; legacy alias `deepseek/deepseek-v4-flash` remains supported; upstream current IDs are `deepseek-flash` and `deepseek-v4-pro`, or `LITELLM_MODEL=deepseek/deepseek-flash` / `LITELLM_MODEL=deepseek/deepseek-v4-pro` when set explicitly) | Optional |
+| `DEEPSEEK_API_KEY` | Official DeepSeek API Key (prefers `deepseek/deepseek-flash` by default; legacy alias `deepseek/deepseek-v4-flash` is retained temporarily for compatibility—see the [DeepSeek API changelog](https://api-docs.deepseek.com/updates/); set `LITELLM_MODEL=deepseek/deepseek-flash` / `LITELLM_MODEL=deepseek/deepseek-v4-pro` explicitly or use channel mode `LLM_CHANNELS=deepseek` + `LLM_DEEPSEEK_MODELS=deepseek-flash,deepseek-v4-pro`) | Optional |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API Key | Optional |
-| `OPENAI_API_KEY` | OpenAI or compatible relay key (**must** pair with `OPENAI_BASE_URL` and `OPENAI_MODEL` in Variables/Secrets; custom relays accept raw IDs including `/` directly such as `OPENAI_MODEL=Qwen/Qwen3-32B`, while explicit `LITELLM_MODEL` keeps the `openai/` prefix such as `LITELLM_MODEL=openai/Qwen/Qwen3-32B`) | Optional |
+| `OPENAI_API_KEY` | OpenAI or compatible relay key (**must** pair with `OPENAI_BASE_URL` and `OPENAI_MODEL` in Variables/Secrets; custom relays accept raw non-`openai/` IDs including `/` directly such as `OPENAI_MODEL=Qwen/Qwen3-32B`, while upstream IDs starting with `openai/` such as `openai/gpt-4o` must be written `openai/openai/gpt-4o`; explicit `LITELLM_MODEL` keeps the `openai/` prefix such as `LITELLM_MODEL=openai/Qwen/Qwen3-32B`) | Optional |
 
 **Option B: Multi-Field Aggregator Channels such as x6.ai (requires Variables + Secret)**
 
@@ -36,7 +36,7 @@ LLM_X6AI_BASE_URL=https://api.x6.ai/v1
 LLM_X6AI_MODELS=anthropic/claude-haiku-5-5-discount
 ```
 
-Verify the exact model ID in your account dashboard and test connection results (raw `vendor/model` IDs work directly over the native HTTPX transport, and legacy `openai/anthropic/...` strings remain 100% compatible). See [LLM Providers Reference](/en/docs/configuration/llm-providers/), [Native HTTPX Transport](/en/docs/configuration/llm-native-transport/), and [LLM Configuration Guide](/en/docs/configuration/llm-guide/) for custom gateway patterns.
+The model ID above is an example only—verify availability against the [x6.ai Models API docs](https://x6.ai/zh/docs/api/models), your account model list, and a connection test. Raw `vendor/model` IDs that do not start with `openai/` work directly over the native HTTPX transport (legacy `openai/anthropic/...` strings remain supported); if a console model ID starts with `openai/` such as `openai/gpt-4o`, write `openai/openai/gpt-4o` so only the outer routing prefix is stripped. See [LLM Providers Reference](/en/docs/configuration/llm-providers/), [Native HTTPX Transport](/en/docs/configuration/llm-native-transport/), and [LLM Configuration Guide](/en/docs/configuration/llm-guide/) for custom gateway patterns.
 
 **Configure Your Watchlist & Notification Channels:**
 

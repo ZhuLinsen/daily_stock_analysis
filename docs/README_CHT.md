@@ -99,9 +99,9 @@
 | `DEEPSEEK_API_KEY` | DeepSeek 官方 API Key | 可選 |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API Key | 可選 |
 | `OPENAI_API_KEY` | OpenAI 兼容中轉站 / 官方 API Key | 可選 |
-| `OPENAI_BASE_URL` / `OPENAI_MODEL` | 使用 OpenAI 兼容中轉站時填寫（支援原始模型 ID，無需 `openai/` 前綴） | 可選 |
+| `OPENAI_BASE_URL` / `OPENAI_MODEL` | 使用 OpenAI 兼容中轉站時填寫（支援原始模型 ID；若上游 ID 本身以 `openai/` 開頭如 `openai/gpt-4o`，需寫為 `openai/openai/gpt-4o`） | 可選 |
 
-> **使用 [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns)（推薦，低成本接入 Claude、GPT 等 100+ 模型）**：x6.ai 採用渠道模式，除在 **Secrets** 新增 `LLM_X6AI_API_KEY` 外，須同步在 **Variables** 配置 `LLM_CHANNELS=x6ai`、`LLM_X6AI_PROTOCOL=openai`、`LLM_X6AI_BASE_URL=https://api.x6.ai/v1` 與 `LLM_X6AI_MODELS=<控制台模型ID>`（僅填 `LLM_X6AI_API_KEY` 不會生效）。Ollama 更適合本地 / Docker 部署，GitHub Actions 推薦使用雲端 API。
+> **使用 [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns)（推薦，低成本接入 Claude、GPT 等 100+ 模型）**：x6.ai 採用渠道模式，除在 **Secrets** 新增 `LLM_X6AI_API_KEY` 外，須同步在 **Variables** 配置 `LLM_CHANNELS=x6ai`、`LLM_X6AI_PROTOCOL=openai`、`LLM_X6AI_BASE_URL=https://api.x6.ai/v1` 與 `LLM_X6AI_MODELS=<控制台模型ID>`（僅填 `LLM_X6AI_API_KEY` 不會生效；若控制台模型 ID 本身以 `openai/` 開頭如 `openai/gpt-4o`，需寫為 `openai/openai/gpt-4o` 以保留上游前綴，可用模型以 [x6.ai 模型 API 文件](https://x6.ai/zh/docs/api/models) 與帳號連線測試為準）。Ollama 更適合本地 / Docker 部署，GitHub Actions 推薦使用雲端 API。
 
 **通知渠道配置（至少配置一個）**
 

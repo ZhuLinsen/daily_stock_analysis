@@ -99,9 +99,9 @@ Start with one provider and one API key. For multi-model routing, image recognit
 | `DEEPSEEK_API_KEY` | Official DeepSeek API key | Optional |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API key | Optional |
 | `OPENAI_API_KEY` | OpenAI-compatible relay or official OpenAI API key | Optional |
-| `OPENAI_BASE_URL` / `OPENAI_MODEL` | Fill these when using an OpenAI-compatible relay (accepts raw model IDs without an `openai/` prefix) | Optional |
+| `OPENAI_BASE_URL` / `OPENAI_MODEL` | Fill these when using an OpenAI-compatible relay (accepts raw model IDs directly; if an upstream ID starts with `openai/` such as `openai/gpt-4o`, write `openai/openai/gpt-4o`) | Optional |
 
-> **Using [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) (Recommended multi-model aggregator for Claude, GPT & 100+ models)**: x6.ai uses channel mode—besides adding `LLM_X6AI_API_KEY` in **Secrets**, also set `LLM_CHANNELS=x6ai`, `LLM_X6AI_PROTOCOL=openai`, `LLM_X6AI_BASE_URL=https://api.x6.ai/v1`, and `LLM_X6AI_MODELS=<model-id>` in **Variables** (`LLM_X6AI_API_KEY` alone does not activate a route). Ollama is better suited for local or Docker deployment.
+> **Using [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) (Recommended multi-model aggregator for Claude, GPT & 100+ models)**: x6.ai uses channel mode—besides adding `LLM_X6AI_API_KEY` in **Secrets**, also set `LLM_CHANNELS=x6ai`, `LLM_X6AI_PROTOCOL=openai`, `LLM_X6AI_BASE_URL=https://api.x6.ai/v1`, and `LLM_X6AI_MODELS=<model-id>` in **Variables** (`LLM_X6AI_API_KEY` alone does not activate a route; if a console model ID starts with `openai/` such as `openai/gpt-4o`, write `openai/openai/gpt-4o` so the upstream prefix is preserved—verify available models via the [x6.ai Models API docs](https://x6.ai/zh/docs/api/models) and your account connection test). Ollama is better suited for local or Docker deployment.
 
 **Notification channels (configure at least one)**
 

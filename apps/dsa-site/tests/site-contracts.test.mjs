@@ -216,6 +216,10 @@ test('landing page and docs honor review regression guards', () => {
   assert.equal(envConfig.includes('deepseek-chat'), false);
   assert.equal(envConfig.includes('BHP.AX'), true);
   assert.equal(envConfig.includes('OPENAI_MODEL=Qwen/Qwen3-32B'), true);
+  assert.equal(envConfig.includes('LLM_CHANNELS=deepseek'), true);
+  assert.equal(envConfig.includes('LLM_DEEPSEEK_MODELS=deepseek-flash,deepseek-v4-pro'), true);
+  assert.equal(envConfig.includes('unsupported_provider_requires_gateway'), true);
+  assert.equal(envConfig.includes('openai/openai/gpt-4o'), true);
 
   const enEnvConfig = fs.readFileSync(path.join(SITE_ROOT, 'src', 'content', 'docs', 'en', 'docs', 'getting-started', 'env-config.mdx'), 'utf8');
   assert.equal(enEnvConfig.includes('deepseek-chat'), false);
@@ -224,6 +228,11 @@ test('landing page and docs honor review regression guards', () => {
   assert.equal(enEnvConfig.includes('LITELLM_MODEL=openai/Qwen/Qwen3-32B'), true);
   assert.equal(enEnvConfig.includes('LITELLM_MODEL=deepseek/deepseek-flash'), true);
   assert.equal(enEnvConfig.includes('LITELLM_MODEL=deepseek/deepseek-v4-pro'), true);
+  assert.equal(enEnvConfig.includes('LLM_CHANNELS=deepseek'), true);
+  assert.equal(enEnvConfig.includes('LLM_DEEPSEEK_MODELS=deepseek-flash,deepseek-v4-pro'), true);
+  assert.equal(enEnvConfig.includes('unsupported_provider_requires_gateway'), true);
+  assert.equal(enEnvConfig.includes('openai/openai/gpt-4o'), true);
+  assert.doesNotMatch(enEnvConfig, /100% backward-compatible/i);
   assert.doesNotMatch(enEnvConfig, /LiteLLM routes to/i);
   assert.doesNotMatch(enEnvConfig, /must\*\* include the `openai\/` prefix/i);
 
@@ -241,6 +250,7 @@ test('landing page and docs honor review regression guards', () => {
   assert.equal(actionsDoc.includes('LLM_CHANNELS=x6ai'), true);
   assert.equal(actionsDoc.includes('LLM_X6AI_BASE_URL=https://api.x6.ai/v1'), true);
   assert.equal(actionsDoc.includes('LLM_X6AI_MODELS='), true);
+  assert.equal(actionsDoc.includes('openai/openai/gpt-4o'), true);
   assert.equal(actionsDoc.includes('BHP.AX'), true);
   assert.doesNotMatch(actionsDoc, /\|\s*`LLM_X6AI_API_KEY`\s*\|/);
 
@@ -248,6 +258,7 @@ test('landing page and docs honor review regression guards', () => {
   assert.equal(enActionsDoc.includes('LLM_CHANNELS=x6ai'), true);
   assert.equal(enActionsDoc.includes('LLM_X6AI_BASE_URL=https://api.x6.ai/v1'), true);
   assert.equal(enActionsDoc.includes('LLM_X6AI_MODELS='), true);
+  assert.equal(enActionsDoc.includes('openai/openai/gpt-4o'), true);
   assert.equal(enActionsDoc.includes('OPENAI_MODEL=Qwen/Qwen3-32B'), true);
   assert.equal(enActionsDoc.includes('LITELLM_MODEL=openai/Qwen/Qwen3-32B'), true);
   assert.equal(enActionsDoc.includes('LITELLM_MODEL=deepseek/deepseek-flash'), true);
