@@ -413,6 +413,7 @@ def run_doctor_diagnostics(config: Config) -> Dict[str, Any]:
         if config_status == "ok":
             config_status = "warn"
 
+    is_cli_generation_backend = generation_backend_raw in LOCAL_CLI_GENERATION_BACKEND_IDS
     llm_ready = not has_llm_config_error
     existing_error_messages = {entry["message"] for entry in config_errors}
     invalid_native_routes = _find_invalid_native_routes(config)
@@ -428,7 +429,7 @@ def run_doctor_diagnostics(config: Config) -> Dict[str, Any]:
         config_status = "error"
         llm_ready = False
 
-    if generation_backend_raw in LOCAL_CLI_GENERATION_BACKEND_IDS:
+    if is_cli_generation_backend:
         try:
             backend = LocalCliGenerationBackend(
                 config,
@@ -448,7 +449,28 @@ def run_doctor_diagnostics(config: Config) -> Dict[str, Any]:
             })
             config_status = "error"
             llm_ready = False
-    llm_status = "ok" if llm_ready else "error"
+
+    if not configured_models and not has_llm_config_error and not is_cli_generation_backend:
+        seen_direct: set[str] = set()
+        for candidate in (
+            getattr(config, "litellm_model", ""),
+            getattr(config, "agent_litellm_model", ""),
+            *(getattr(config, "litellm_fallback_models", None) or []),
+        ):
+            model_name = str(candidate or "").strip()
+            if model_name and not model_name.startswith("__legacy_") and model_name not in seen_direct:
+                seen_direct.add(model_name)
+                configured_models.append(model_name)
+
+    if has_llm_config_error:
+        llm_ready = False
+        llm_status = "error"
+    elif len(configured_models) == 0 and not is_cli_generation_backend:
+        llm_ready = False
+        llm_status = "warn"
+    else:
+        llm_ready = True
+        llm_status = "ok"
 
     try:
         notify_diag = run_notification_diagnostics(config)
@@ -587,9 +609,17 @@ def run_doctor_diagnostics(config: Config) -> Dict[str, Any]:
         extra_notify_warnings += 1
 
     extra_watchlist_warnings = 0 if (watchlist_count > 0 or "STOCK_LIST" in error_fields or "STOCK_LIST" in warning_fields) else 1
+    extra_llm_warnings = (
+        1
+        if (
+            llm_status == "warn"
+            and not any(_is_llm_issue_field(f) for f in (warning_fields | error_fields))
+        )
+        else 0
+    )
 
     total_errors = len(config_errors) + extra_notify_errors + (0 if storage_status == "ok" else 1)
-    total_warnings = len(config_warnings) + extra_notify_warnings + extra_watchlist_warnings
+    total_warnings = len(config_warnings) + extra_notify_warnings + extra_watchlist_warnings + extra_llm_warnings
 
     return {
         "status": overall_status,

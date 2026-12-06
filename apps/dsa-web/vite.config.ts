@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig, type Plugin, type UserConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'path'
@@ -211,40 +211,64 @@ const getVendorChunkName = (id: string): string | undefined => {
   )
 }
 
-// https://vite.dev/config/
-export default defineConfig({
-  define: {
-    __APP_PACKAGE_VERSION__: JSON.stringify(appVersion),
-    __APP_REVISION__: JSON.stringify(appRevision),
-    __APP_BUILD_TIME__: JSON.stringify(buildTime),
-  },
-  plugins: [
-    buildMetadataPlugin(),
-    tailwindcss(),
-    react({
-      babel: {
-        plugins: [['babel-plugin-react-compiler']],
-      },
-    }),
-  ],
-  server: {
-    host: '0.0.0.0',  // 允许公网访问
-    port: 5173,       // 默认端口
-    proxy: {
-      '/api': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-    },
-  },
-  build: {
-    // 打包输出到项目根目录的 static 文件夹
-    outDir: path.resolve(__dirname, '../../static'),
-    emptyOutDir: true,
-    rollupOptions: {
-      output: {
-        manualChunks: getVendorChunkName,
-      },
-    },
+export const SMOKE_SAME_ORIGIN_API_ENV = 'DSA_WEB_SMOKE_SAME_ORIGIN_API'
+
+export const isSmokeSameOriginApiEnabled = (
+  env: Record<string, string | undefined> = process.env,
+) => env[SMOKE_SAME_ORIGIN_API_ENV] === 'true'
+
+const sameOriginSmokeApiPlugin = (): Plugin => ({
+  name: 'dsa-smoke-same-origin-api',
+  configResolved(resolvedConfig) {
+    resolvedConfig.env.VITE_API_URL = ''
   },
 })
+
+export const createViteConfig = (
+  env: Record<string, string | undefined> = process.env,
+): UserConfig => {
+  const forceSameOriginApi = isSmokeSameOriginApiEnabled(env)
+
+  return {
+    ...(forceSameOriginApi ? { envDir: false as const } : {}),
+    define: {
+      __APP_PACKAGE_VERSION__: JSON.stringify(appVersion),
+      __APP_REVISION__: JSON.stringify(appRevision),
+      __APP_BUILD_TIME__: JSON.stringify(buildTime),
+      ...(forceSameOriginApi ? { 'import.meta.env.VITE_API_URL': JSON.stringify('') } : {}),
+    },
+    plugins: [
+      ...(forceSameOriginApi ? [sameOriginSmokeApiPlugin()] : []),
+      buildMetadataPlugin(),
+      tailwindcss(),
+      react({
+        babel: {
+          plugins: [['babel-plugin-react-compiler']],
+        },
+      }),
+    ],
+    server: {
+      host: '0.0.0.0',  // 允许公网访问
+      port: 5173,       // 默认端口
+      proxy: {
+        '/api': {
+          target: 'http://127.0.0.1:8000',
+          changeOrigin: true,
+        },
+      },
+    },
+    build: {
+      // 打包输出到项目根目录的 static 文件夹
+      outDir: path.resolve(__dirname, '../../static'),
+      emptyOutDir: true,
+      rollupOptions: {
+        output: {
+          manualChunks: getVendorChunkName,
+        },
+      },
+    },
+  }
+}
+
+// https://vite.dev/config/
+export default defineConfig(() => createViteConfig(process.env))

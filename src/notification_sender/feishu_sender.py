@@ -638,6 +638,8 @@ class FeishuSender:
     def _app_card_request_bytes(self, card_payload: str) -> int:
         # The SDK escapes the card JSON again as the request body's content string.
         lark_mod = _get_lark_module()
+        if lark_mod is None:
+            raise RuntimeError("lark-oapi SDK is unavailable")
         body = self._build_app_message_body("interactive", card_payload, "0" * 36)
         return len(lark_mod.JSON.marshal(body).encode("utf-8"))
 
