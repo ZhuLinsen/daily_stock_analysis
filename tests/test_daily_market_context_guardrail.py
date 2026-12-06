@@ -742,3 +742,108 @@ def test_downgrade_reason_preserves_negated_add_hold_across_refresh_and_signal()
     assert signal_payload is not None
     assert signal_payload["action"] == "hold"
     assert signal_payload["score"] == 82
+
+
+def test_persisted_calibration_downgrade_reason_preserves_hold_across_display_paths() -> None:
+    from types import SimpleNamespace
+
+    from api.v1.endpoints.analysis import _ensure_report_action_fields
+    from api.v1.endpoints.history import _extract_guardrail_reason as history_extract_guardrail_reason
+    from src.schemas.decision_action import build_action_fields
+    from src.schemas.decision_scale import extract_decision_guardrail_reason
+    from src.services.backtest_service import BacktestService
+    from src.services.decision_signal_reassess_service import (
+        _extract_guardrail_reason as reassess_extract_guardrail_reason,
+    )
+    from src.services.decision_signal_service import DecisionSignalService
+    from src.services.report_builder_service import extract_guardrail_reason as report_extract_guardrail_reason
+
+    raw_result = {
+        "sentiment_score": 82,
+        "operation_advice": "Not recommended to add aggressively.",
+        "action": "hold",
+        "report_language": "en",
+        "dashboard": {
+            "decision_score_calibration": {
+                "downgrade_reason": "Avoid raising concentration",
+            },
+        },
+    }
+    expected_reason = "Avoid raising concentration"
+    assert extract_decision_guardrail_reason(raw_result) == expected_reason
+    assert history_extract_guardrail_reason(raw_result) == expected_reason
+    assert report_extract_guardrail_reason(raw_result) == expected_reason
+    assert (
+        DecisionSignalService._history_guardrail_reason(
+            raw=raw_result,
+            operation_advice=raw_result["operation_advice"],
+            score=82,
+            raw_action="hold",
+        )
+        == expected_reason
+    )
+    assert (
+        reassess_extract_guardrail_reason(
+            raw_result,
+            score=82,
+            raw_action="hold",
+        )
+        == expected_reason
+    )
+
+    history_action = build_action_fields(
+        operation_advice=raw_result["operation_advice"],
+        explicit_action=raw_result["action"],
+        report_type="simple",
+        report_language="en",
+        sentiment_score=82,
+        guardrail_reason=history_extract_guardrail_reason(raw_result),
+        align_with_score=True,
+    )
+    assert history_action["action"] == "hold"
+
+    enriched_report = _ensure_report_action_fields(
+        {
+            "meta": {"report_type": "simple", "report_language": "en"},
+            "summary": {
+                "sentiment_score": 82,
+                "operation_advice": raw_result["operation_advice"],
+                "action": "hold",
+            },
+            "details": {"raw_result": raw_result},
+        }
+    )
+    assert enriched_report["summary"]["action"] == "hold"
+
+    backtest_row = SimpleNamespace(
+        analysis_history_id=1,
+        code="AAPL",
+        analysis_date=None,
+        eval_window_days=10,
+        engine_version="v1.2",
+        eval_status="completed",
+        evaluated_at=None,
+        operation_advice=raw_result["operation_advice"],
+        position_recommendation="cash",
+        start_price=None,
+        end_close=None,
+        max_high=None,
+        min_low=None,
+        stock_return_pct=None,
+        direction_expected="flat",
+        direction_correct=None,
+        outcome="neutral",
+        stop_loss=None,
+        take_profit=None,
+        hit_stop_loss=None,
+        hit_take_profit=None,
+        first_hit=None,
+        first_hit_date=None,
+        first_hit_trading_days=None,
+        simulated_entry_price=None,
+        simulated_exit_price=None,
+        simulated_exit_reason=None,
+        simulated_return_pct=None,
+    )
+    backtest_item = BacktestService._result_to_dict(backtest_row, raw_result=raw_result)
+    assert backtest_item["action"] == "hold"

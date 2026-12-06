@@ -32,7 +32,11 @@ from src.schemas.decision_profile import (
     normalize_decision_profile,
     normalize_decision_profile_filter,
 )
-from src.schemas.decision_scale import action_for_score, score_action_conflicts_without_guardrail
+from src.schemas.decision_scale import (
+    action_for_score,
+    extract_decision_guardrail_reason,
+    score_action_conflicts_without_guardrail,
+)
 from src.services.portfolio_service import VALID_MARKETS
 from src.storage import (
     AnalysisHistory,
@@ -578,25 +582,9 @@ class DecisionSignalService:
         score: Optional[int],
         raw_action: Optional[str],
     ) -> Optional[str]:
-        dashboard = raw.get("dashboard") if isinstance(raw.get("dashboard"), dict) else {}
-        calibration = (
-            dashboard.get("decision_score_calibration")
-            if isinstance(dashboard.get("decision_score_calibration"), dict)
-            else {}
-        )
-        stability = (
-            dashboard.get("decision_stability")
-            if isinstance(dashboard.get("decision_stability"), dict)
-            else {}
-        )
-        for candidate in (
-            calibration.get("guardrail_reason"),
-            stability.get("reason"),
-            raw.get("guardrail_reason"),
-        ):
-            text = str(candidate or "").strip()
-            if text:
-                return text
+        reason = extract_decision_guardrail_reason(raw)
+        if reason:
+            return reason
 
         if score_action_conflicts_without_guardrail(score=score, action=raw_action):
             candidates = [operation_advice]
