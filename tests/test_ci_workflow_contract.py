@@ -24,15 +24,17 @@ def _workflow(relative_path: str) -> dict:
     return yaml.load(_read(relative_path), Loader=yaml.BaseLoader)
 
 
-def _change_filters(ci: dict) -> tuple[dict, dict, dict]:
+def _change_filters(ci: dict) -> tuple[dict, dict]:
     changes_job = ci["jobs"]["changes"]
-    filter_step = next(
-        step for step in changes_job["steps"] if step.get("id") == "filter"
-    )
-    backend_filter_step = next(
-        step for step in changes_job["steps"] if step.get("id") == "backend-filter"
-    )
-    return changes_job, filter_step, backend_filter_step
+    filter_steps = [
+        step
+        for step in changes_job["steps"]
+        if str(step.get("uses", "")).startswith("dorny/paths-filter@")
+    ]
+    assert len(filter_steps) == 1
+    filter_step = filter_steps[0]
+    assert filter_step.get("id") == "filter"
+    return changes_job, filter_step
 
 
 def _expand_brace_pattern(pattern: str) -> list[str]:
@@ -63,30 +65,12 @@ def _filter_output(changed_paths: list[str], rules: list[str]) -> bool:
 
 def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None:
     ci = _workflow(".github/workflows/ci.yml")
-    changes_job, filter_step, backend_filter_step = _change_filters(ci)
+    changes_job, filter_step = _change_filters(ci)
     filters = str(filter_step["with"]["filters"])
     parsed_filters = yaml.load(filters, Loader=yaml.BaseLoader)
-    backend_filters = yaml.load(
-        str(backend_filter_step["with"]["filters"]),
-        Loader=yaml.BaseLoader,
-    )
-    frontend_filter_step = next(
-        step for step in changes_job["steps"] if step.get("id") == "frontend-filter"
-    )
-    frontend_filters = yaml.load(
-        str(frontend_filter_step["with"]["filters"]),
-        Loader=yaml.BaseLoader,
-    )
-    site_filter_step = next(
-        step for step in changes_job["steps"] if step.get("id") == "site-filter"
-    )
-    site_filters = yaml.load(
-        str(site_filter_step["with"]["filters"]),
-        Loader=yaml.BaseLoader,
-    )
 
     assert changes_job["outputs"]["backend"] == (
-        "${{ steps.backend-filter.outputs.backend_non_web == 'true' || "
+        "${{ steps.filter.outputs.backend_non_web == 'true' || "
         "steps.filter.outputs.backend_web_contract == 'true' || "
         "(github.event_name != 'pull_request' && "
         "steps.filter.outputs.backend_contract_assets == 'true') }}"
@@ -96,23 +80,33 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     )
     assert changes_job["outputs"]["docker"] == "${{ steps.filter.outputs.docker }}"
     assert changes_job["outputs"]["frontend"] == (
-        "${{ steps.frontend-filter.outputs.frontend_code }}"
+        "${{ steps.filter.outputs.frontend_code }}"
     )
     assert changes_job["outputs"]["frontend_runtime"] == (
-        "${{ steps.frontend-filter.outputs.frontend_runtime }}"
+        "${{ steps.filter.outputs.frontend_runtime }}"
+    )
+    assert changes_job["outputs"]["desktop"] == (
+        "${{ steps.filter.outputs.desktop_code }}"
+    )
+    assert changes_job["outputs"]["site"] == (
+        "${{ steps.filter.outputs.site_code }}"
+    )
+    assert changes_job["outputs"]["futu_packaging"] == (
+        "${{ steps.filter.outputs.futu_packaging }}"
+    )
+    assert changes_job["outputs"]["desktop_upgrade"] == (
+        "${{ steps.filter.outputs.desktop_upgrade }}"
     )
     assert filter_step["with"]["predicate-quantifier"] == "every"
-    assert backend_filter_step["with"]["predicate-quantifier"] == "every"
-    assert frontend_filter_step["with"]["predicate-quantifier"] == "every"
-    assert site_filter_step["with"]["predicate-quantifier"] == "every"
-    assert len(site_filters["site_code"]) == 1
-    assert set(_expand_brace_pattern(site_filters["site_code"][0])) == {
+    assert "main_entrypoint" not in parsed_filters
+    assert len(parsed_filters["site_code"]) == 1
+    assert set(_expand_brace_pattern(parsed_filters["site_code"][0])) == {
         "apps/dsa-site/**",
         "docs/**",
         "strategies/README.md",
         ".github/workflows/ci.yml",
     }
-    assert backend_filters["backend_non_web"] == [
+    assert parsed_filters["backend_non_web"] == [
         "**",
         "!apps/dsa-web/**",
         "!apps/dsa-site/**",
@@ -121,17 +115,21 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "!**/*.md",
         "!LICENSE",
     ]
-    assert frontend_filters["frontend_code"] == [
+    assert parsed_filters["frontend_code"] == [
         "{apps/dsa-web/**,scripts/web_auth_smoke.sh}",
         "!**/*.md",
     ]
-    assert frontend_filters["frontend_runtime"] == [
+    assert parsed_filters["frontend_runtime"] == [
         "{apps/dsa-web/**,scripts/web_auth_smoke.sh}",
         "!**/*.md",
         "!apps/dsa-web/src/**/__tests__/**",
         "!apps/dsa-web/**/*.test.ts",
         "!apps/dsa-web/**/*.test.tsx",
         "!apps/dsa-web/tests/**",
+    ]
+    assert parsed_filters["desktop_code"] == [
+        "apps/dsa-desktop/**",
+        "!**/*.md",
     ]
     assert "docker:" in filters
     assert "docker/**" in filters
@@ -183,6 +181,8 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         if step["name"] == "✅ Docs and fixture contract tests"
     )
     assert "grep -lE" in docs_test_step["run"]
+    assert '"$grep_rc" -eq 1' in docs_test_step["run"]
+    assert '"$grep_rc" -ne 0' in docs_test_step["run"]
     assert 'pytest -m "not network"' in docs_test_step["run"]
     assert backend_gate_job["needs"] == [
         "changes",
@@ -254,7 +254,7 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     assert shard_step["env"] == {
         "PYTEST_SPLITS": "3",
         "PYTEST_GROUP": "${{ matrix.shard }}",
-        "PYTEST_FIRST_SHARD_OVERHEAD": "20",
+        "PYTEST_FIRST_SHARD_OVERHEAD": "33",
     }
 
     requirements = _read(".github/requirements-ci.txt")
@@ -287,34 +287,63 @@ def test_ci_gate_reports_each_failed_job_and_still_accepts_skipped_optional_jobs
     assert "desktop-futu-package-macos=skipped" not in failure.stdout
 
 
+def test_docs_contract_tests_step_skips_cleanly_when_no_files_match(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("Bash is required to exercise docs-contract-tests guard")
+
+    docs_job = _workflow(".github/workflows/ci.yml")["jobs"]["docs-contract-tests"]
+    step = next(
+        s for s in docs_job["steps"] if s.get("name") == "✅ Docs and fixture contract tests"
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_unrelated.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    # Put a failing python stub on PATH to prove pytest is never invoked on zero matches.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_py = fake_bin / "python"
+    fake_py.write_text("#!/usr/bin/env bash\necho 'UNEXPECTED_PYTEST_CALL' >&2\nexit 99\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    env = os.environ | {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+    res = subprocess.run(
+        [bash, "-euo", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "No docs/fixture contract test files matched" in res.stdout
+    assert "UNEXPECTED_PYTEST_CALL" not in res.stderr
+
+    # A real grep error (exit code 2, e.g. missing tests directory) must fail the gate.
+    empty_dir = tmp_path / "missing_tests"
+    empty_dir.mkdir()
+    err_res = subprocess.run(
+        [bash, "-euo", "pipefail", "-c", step["run"]],
+        cwd=empty_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert err_res.returncode >= 2
+    assert "Failed to discover docs/fixture contract tests" in err_res.stderr
+    assert "UNEXPECTED_PYTEST_CALL" not in err_res.stderr
+
+
 def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
     """Model heavy-job outputs for docs-only, code, and mixed changes."""
     ci = _workflow(".github/workflows/ci.yml")
-    changes_job, filter_step, backend_filter_step = _change_filters(ci)
+    changes_job, filter_step = _change_filters(ci)
     filters = yaml.load(
         str(filter_step["with"]["filters"]),
         Loader=yaml.BaseLoader,
     )
-    backend_filters = yaml.load(
-        str(backend_filter_step["with"]["filters"]),
-        Loader=yaml.BaseLoader,
-    )["backend_non_web"]
-    frontend_filter_step = next(
-        step for step in changes_job["steps"] if step.get("id") == "frontend-filter"
-    )
-    frontend_filter_map = yaml.load(
-        str(frontend_filter_step["with"]["filters"]),
-        Loader=yaml.BaseLoader,
-    )
-    frontend_filters = frontend_filter_map["frontend_code"]
-    frontend_runtime_filters = frontend_filter_map["frontend_runtime"]
-    site_filter_step = next(
-        step for step in changes_job["steps"] if step.get("id") == "site-filter"
-    )
-    site_filters = yaml.load(
-        str(site_filter_step["with"]["filters"]),
-        Loader=yaml.BaseLoader,
-    )["site_code"]
+    backend_filters = filters["backend_non_web"]
+    frontend_filters = filters["frontend_code"]
+    frontend_runtime_filters = filters["frontend_runtime"]
+    site_filters = filters["site_code"]
 
     def outputs(changed_paths: list[str]) -> tuple[bool, bool, bool, bool, bool, bool]:
         backend_pr = (
@@ -330,7 +359,7 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
             _filter_output(changed_paths, filters["futu_packaging"]),
         )
 
-    assert backend_filter_step["with"]["predicate-quantifier"] == "every"
+    assert filter_step["with"]["predicate-quantifier"] == "every"
     assert outputs(["docs/CHANGELOG.md"]) == (False, True, False, False, False, False)
     assert outputs(["docs/architecture/api_spec.json"])[0] is False
     assert outputs(["docs/architecture/api_spec.json"])[1] is True
@@ -352,9 +381,26 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
     assert outputs(["apps/dsa-desktop/README.md"]) == (False, False, False, False, False, False)
     assert outputs(["src/config.py"]) == (True, False, True, False, False, False)
     assert outputs(["src/services/screening/pipeline.py"]) == (True, False, True, False, False, False)
+    assert outputs(["bot/dispatcher.py"]) == (True, False, True, False, False, False)
+    assert outputs(["data_provider/base.py"]) == (True, False, True, False, False, False)
+    assert outputs(["strategies/bull_trend.yaml"]) == (True, False, True, False, False, False)
+    assert outputs(["templates/report_markdown.j2"]) == (True, False, True, False, False, False)
+    assert outputs(["templates/email_report.html.j2"]) == (True, False, True, False, False, False)
+    assert outputs(["api/app.py"]) == (True, False, True, False, False, False)
+    assert outputs(["server.py"]) == (True, False, True, False, False, False)
+    assert outputs(["main.py"]) == (True, False, True, False, False, True)
+    assert _filter_output(["main.py"], filters["desktop_upgrade"]) is True
+    assert _filter_output(["main.py"], filters["futu_packaging"]) is True
+    assert _filter_output(["apps/dsa-desktop/main.js"], filters["desktop_upgrade"]) is True
+    assert _filter_output(["apps/dsa-desktop/main.js"], filters["futu_packaging"]) is True
+    assert _filter_output(["src/brokers/futu/client.py"], filters["futu_packaging"]) is True
     assert outputs(["requirements.txt"]) == (True, False, True, False, False, True)
     assert outputs(["docker/Dockerfile"]) == (True, False, True, False, False, False)
+    assert outputs([".dockerignore"]) == (True, False, True, False, False, False)
+    assert outputs(["scripts/web_auth_smoke.sh"]) == (True, False, False, True, True, False)
 
+    docker_step_names = [step.get("name") for step in ci["jobs"]["docker-build"]["steps"]]
+    assert "🐳 Docker smoke" not in docker_step_names
     docker_smoke_step = next(
         step for step in ci["jobs"]["docker-build"]["steps"] if step.get("name") == "🔍 Docker smoke imports"
     )
