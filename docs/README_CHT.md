@@ -31,6 +31,29 @@
 
 </div>
 
+## 🚀 快速開始
+
+### 從原始碼開啟本機工作台（macOS / Linux）
+
+先安裝 Git、Python 3.11 或 3.12，以及 Node.js 24（內含 npm）。Linux 建議使用 Python 3.11。
+
+```bash
+git clone https://github.com/ZhuLinsen/daily_stock_analysis.git
+cd daily_stock_analysis
+./scripts/setup
+./scripts/start
+```
+
+`setup` 會建立 `.venv`、安裝專案相依套件、建置網頁，並在首次安裝時從範本建立 `.env`。`start` 會在服務就緒後開啟瀏覽器，預設網址為 `http://127.0.0.1:8000`。請保持終端機開啟，按 `Ctrl+C` 停止。
+
+**產生第一份報告**：開啟「設定 → AI 模型」，新增一個渠道，測試連線並儲存，再回首頁選擇股票並執行分析。首次開啟工作台無需模型金鑰。設定方式見 [AI 模型設定指南](LLM_CONFIG_GUIDE.md)。
+
+### 其他執行方式
+
+- **Windows / macOS 桌面版**：下載 [桌面安裝包](https://github.com/ZhuLinsen/daily_stock_analysis/releases)，參閱 [桌面版安裝指南](beginner-client-setup.md)。
+- **每日排程推播**：依照 [GitHub Actions 部署指南](DEPLOY.md#-方案四github-actions-部署免服务器) 設定股票、模型與通知渠道。
+- **伺服器 / NAS**：參閱 [Docker 部署指南](DEPLOY.md)。本機連接埠、更新和命令列選項見 [本機部署說明](DEPLOY.md#-方案二直接部署)。
+
 > [!TIP]
 > 🔎 **不知道選哪檔股？** 開源選股 [AlphaSift](https://github.com/ZhuLinsen/alphasift) 每日選股+策略追蹤 → [**免安裝線上看今日選股**](https://alphasift.zhulinsen.tech/?lang=zh&utm_source=dsa_readme)
 
@@ -73,124 +96,6 @@
 | 社交輿情 | Stock Sentiment API（Reddit / X / Polymarket，僅美股，可選） |
 
 > 專案預設內建 AkShare、Baostock、YFinance 等免費行情源，可零配置執行；免費源受上游限流、介面變動和網路波動影響，穩定性不保證。長期定時、批量分析或更穩定行情建議配置 Tushare、Longbridge 等 token 型數據源，適用市場、Actions 映射和 fallback 規則見 [數據源配置](./full-guide.md#数据源配置)。
-
-## 🚀 快速開始
-
-### 方式一：[GitHub Actions（推薦）](https://www.bilibili.com/video/BV11FEb66EXG/)
-
-> 5 分鐘完成部署，零成本，無需伺服器。
-
-#### 1. Fork 本倉庫
-
-點擊右上角 `Fork` 按鈕（順便點個 Star 支援一下）。
-
-#### 2. 配置 Secrets
-
-`Settings` -> `Secrets and variables` -> `Actions` -> `New repository secret`
-
-**AI 模型配置（至少配置一個）**
-
-預設先選一個模型服務商並填寫 API Key；需要多模型、圖片識別、本地模型或高級路由時，再參考 [LLM 配置指南](./LLM_CONFIG_GUIDE.md)。
-
-| Secret 名稱 | 說明 | 必填 |
-|-------------|------|:----:|
-| `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) API Key，低成本接入全球熱門大模型 | **推薦** |
-| `LLM_X6AI_API_KEY` | [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) API Key，低成本接入 Claude、GPT 等 100+ 模型 | **推薦** |
-| `GEMINI_API_KEY` | Google Gemini API Key | 可選 |
-| `ANTHROPIC_API_KEY` | Anthropic Claude API Key | 可選 |
-| `OPENAI_API_KEY` | OpenAI 兼容 API Key（支援 DeepSeek、通義千問等） | 可選 |
-| `OPENAI_BASE_URL` / `OPENAI_MODEL` | 使用 OpenAI 兼容服務時填寫 | 可選 |
-
-> Ollama 更適合本地 / Docker 部署，GitHub Actions 推薦使用雲端 API。
-
-**通知渠道配置（至少配置一個）**
-
-| Secret 名稱 | 說明 |
-|-------------|------|
-| `WECHAT_WEBHOOK_URL` | 企業微信機器人 |
-| `FEISHU_WEBHOOK_URL` | 飛書機器人 |
-| `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` | Telegram |
-| `DISCORD_WEBHOOK_URL` | Discord Webhook |
-| `SLACK_BOT_TOKEN` + `SLACK_CHANNEL_ID` | Slack Bot |
-| `EMAIL_SENDER` + `EMAIL_PASSWORD` | 郵件推送 |
-
-更多渠道、簽名校驗、分組郵件、Markdown 轉圖片等配置見 [通知渠道詳細配置](./full-guide.md#通知渠道详细配置)。
-
-**自選股配置（必填）**
-
-| Secret 名稱 | 說明 | 必填 |
-|-------------|------|:----:|
-| `STOCK_LIST` | 自選股代碼，如 `600519,hk00700,AAPL,7203.T,005930.KS,2330.TW`；已登記指數顯式代碼（如 `sh000016`、`930606.CSI`）經一次性 `--stocks` 或 GitHub Actions 入口支持，規則見 [指數自選股配置](./full-guide.md#指数自选股配置) | ✅ |
-
-**新聞源配置（推薦）**
-
-新聞源會顯著影響輿情、公告、事件和催化因素品質，建議至少配置一個搜尋服務。
-
-| Secret 名稱 | 說明 | 必填 |
-|-------------|------|:----:|
-| `SERPAPI_API_KEYS` | [SerpAPI](https://serpapi.com/github-daily-stock-analysis)：搜尋引擎結果補強，適合即時金融新聞 | **推薦** |
-| `TAVILY_API_KEYS` | Tavily：通用新聞搜尋 API | 可選 |
-| `BOCHA_API_KEYS` | 博查搜尋：中文搜尋優化，支援 AI 摘要 | 可選 |
-| `BRAVE_API_KEYS` | Brave Search：隱私優先，美股資訊補強 | 可選 |
-| `MINIMAX_API_KEYS` | MiniMax：結構化搜尋結果 | 可選 |
-| `SEARXNG_BASE_URLS` | SearXNG 自建實例：無配額兜底，適合私有部署 | 可選 |
-
-更多搜尋源、社交輿情和降級規則見 [搜尋服務配置](./full-guide.md#搜索服务配置)。
-
-**行情數據源配置（可選）**
-
-> 預設使用 AkShare、Baostock、YFinance 等免費數據源，日誌中「未配置」的提示不影響執行。
-> 如需更穩定的行情，可按市場配置以下 Secret：
-
-| Secret 名稱 | 適用市場 | 說明 |
-|-------------|:--------:|------|
-| `TUSHARE_TOKEN` | A 股 | 提升歷史行情穩定性 |
-| `LONGBRIDGE_OAUTH_CLIENT_ID` + `LONGBRIDGE_OAUTH_TOKEN_CACHE_B64` | 港股/美股 | 補齊量比、換手率、PE 等欄位 |
-
-> 詳見 [數據源配置](./full-guide.md#数据源配置)。
-
-#### 3. 啟用 Actions
-
-`Actions` 標籤 -> `I understand my workflows, go ahead and enable them`
-
-#### 4. 手動測試
-
-`Actions` -> `每日股票分析` -> `Run workflow` -> `Run workflow`
-
-#### 完成
-
-預設每個工作日 18:00（北京時間）自動執行，也可手動觸發。預設非交易日（含 A/H/US 節假日）不執行；強制運行、交易日檢查、斷點續傳等規則見 [完整指南](./full-guide.md#定时任务配置)。
-
-### 方式二：[客戶端配置教程](https://www.bilibili.com/video/BV11FEb66Eyr/) / 本地運行 / Docker 部署
-
-Windows 原始碼安裝建議使用較短的專案路徑（例如 `C:\dsa`）。若遇到相依套件路徑過長的錯誤，請參閱 [安裝疑難排解](./FAQ.md#windows-依赖安装路径过长)。
-
-```bash
-# 克隆項目
-git clone https://github.com/ZhuLinsen/daily_stock_analysis.git && cd daily_stock_analysis
-
-# 安裝依賴
-pip install -r requirements.txt
-
-# 配置環境變數
-cp .env.example .env && vim .env
-
-# 運行分析
-python main.py
-```
-
-常用命令：
-
-```bash
-python main.py --debug
-python main.py --dry-run
-python main.py --stocks 600519,hk00700,AAPL,2330.TW
-python main.py --market-review
-python main.py --schedule
-python main.py --serve-only
-```
-
-> Docker 部署、定時任務、雲端伺服器訪問請參考 [完整指南](./full-guide.md)；桌面客戶端打包請參考 [桌面端打包說明](./desktop-package.md)。
 
 ## 📱 推送效果
 

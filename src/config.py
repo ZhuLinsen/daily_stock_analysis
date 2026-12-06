@@ -3987,6 +3987,7 @@ class Config:
                         "LITELLM_CONFIG / LLM_CHANNELS 可用模型渠道。"
                     ),
                     field="LITELLM_CONFIG",
+                    code="missing_llm_configuration",
                 ))
         elif not local_generation_backend and not self.litellm_model:
             issues.append(ConfigIssue(
@@ -4189,6 +4190,7 @@ class Config:
                 severity="warning",
                 message="未配置通知渠道，将不发送推送通知",
                 field="WECHAT_WEBHOOK_URL",
+                code="no_notification_channel",
             ))
 
         has_telegram_token = bool((self.telegram_bot_token or "").strip())

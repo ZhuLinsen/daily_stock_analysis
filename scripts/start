@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    printf '%s\n' '用法：./scripts/start [--no-open] [--port 端口]' '启动本地 Web 工作台，按 Ctrl+C 停止。'
+}
+
+fail() {
+    printf '[start] %s\n' "$*" >&2
+    exit 1
+}
+
+open_browser=true
+port=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --no-open) open_browser=false ;;
+        --port)
+            shift
+            port=${1:-}
+            case "$port" in
+                ''|*[!0-9]*) usage >&2; exit 2 ;;
+            esac
+            if ! { [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; } 2>/dev/null; then
+                usage >&2
+                exit 2
+            fi ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+cd "$(dirname "$0")/.."
+venv_python=.venv/bin/python
+[ -x "$venv_python" ] || fail '找不到本地 Python 环境。请先运行 ./scripts/setup。'
+"$venv_python" -c 'import dotenv, fastapi, uvicorn' || fail 'Python 依赖无法加载。请重新运行 ./scripts/setup。'
+"$venv_python" scripts/check_static_assets.py --require-entry >/dev/null ||
+    fail 'Web 页面尚未构建或产物不完整。请重新运行 ./scripts/setup。'
+
+set -- --serve-only --host 127.0.0.1 --local-web-console
+if [ -n "$port" ]; then
+    set -- "$@" --port "$port"
+fi
+if [ "$open_browser" = true ]; then
+    set -- "$@" --open-browser
+fi
+printf '%s\n' '[start] 正在启动工作台，请稍候…'
+WEBUI_AUTO_BUILD=false exec "$venv_python" main.py "$@"

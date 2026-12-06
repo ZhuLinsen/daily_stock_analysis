@@ -117,7 +117,27 @@ Docker 镜像启动入口会自动创建并修复 `./data`、`./logs`、`./repor
 
 ## 🖥️ 方案二：直接部署
 
-### 1. 安装 Python 环境
+### 本地 Web 工作台（macOS / Linux）
+
+准备 Git、Python 3.11 或 3.12，以及 Node.js 24（含 npm）。Linux 推荐 Python 3.11。脚本也接受 Node.js 20.19+、22.12+ 和 26，npm 需为 10 或更新版本。
+
+```bash
+git clone https://github.com/ZhuLinsen/daily_stock_analysis.git
+cd daily_stock_analysis
+./scripts/setup
+./scripts/start
+```
+
+- `setup` 把 Python 和 Web 依赖安装到项目目录，构建 `static/`，并在未指定 `ENV_FILE` 且 `.env` 不存在时从模板创建 `.env`。已有配置和数据库可继续使用。从 Git 更新代码后，再运行一次 `./scripts/setup`。
+- `start` 只监听 `127.0.0.1`，默认端口为 `8000`，也可使用已有的 `WEBUI_PORT` 配置。端口被占用可运行 `./scripts/start --port 8001`。无桌面环境可加 `--no-open`，地址会显示在终端。按 `Ctrl+C` 停止。
+- 第一次打开页面无需模型密钥。要分析股票，请在「设置 → AI 模型」添加渠道并测试连接。需要检查本地配置时，可运行 `./.venv/bin/python main.py --doctor`。
+- `setup` 显示安装进度，出错时附上该步骤的原始输出。`start` 显示访问地址和日志目录。终端保留警告、错误和失败的 HTTP 请求，完整访问记录在 `LOG_DIR`（默认 `logs/`）下的 `stock_analysis_*.log`。
+
+Windows 用户可使用 [桌面客户端](beginner-client-setup.md)。远程访问和长期托管见下方手动部署或 [Docker Compose](#-方案一docker-compose-部署推荐)。
+
+### 手动部署与命令行
+
+#### 1. 安装 Python 环境
 
 ```bash
 # 安装 Python 3.10+
@@ -129,7 +149,7 @@ python3.10 -m venv /opt/stock-analyzer/venv
 source /opt/stock-analyzer/venv/bin/activate
 ```
 
-### 2. 安装依赖
+#### 2. 安装依赖
 
 ```bash
 cd /opt/stock-analyzer
@@ -138,14 +158,14 @@ pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 > **零额外 LLM SDK 依赖**：OpenAI、Anthropic、Gemini、DeepSeek、Azure OpenAI/Foundry、Cohere、Vertex AI Express、Ollama 及任意第三方中转站均通过原生 `httpx` 运行，仅安装 `requirements.txt` 即可。仅当使用 Google Vertex AI 的 GCP ADC / Service Account 认证时，需额外安装 `pip install google-auth`；AWS Bedrock / SageMaker 请通过 OpenAI 兼容端点或中转网关接入（`LLM_CHANNELS=custom`）。
 
-### 3. 配置环境变量
+#### 3. 配置环境变量
 
 ```bash
 cp .env.example .env
 vim .env  # 填入配置
 ```
 
-### 4. 运行
+#### 4. 运行
 
 ```bash
 # 单次运行

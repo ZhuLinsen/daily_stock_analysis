@@ -12,13 +12,14 @@ files out of sync, so the browser receives a 404 (often as JSON) for the
 main bundle and refuses to execute it.
 
 Usage:
-    python scripts/check_static_assets.py [<static_dir>]
+    python scripts/check_static_assets.py [--require-entry] [<static_dir>]
 
 Exits 0 when consistent, non-zero with a human-readable message otherwise.
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from pathlib import Path
@@ -68,10 +69,11 @@ def check_static_dir(static_dir: Path) -> Tuple[List[str], List[str]]:
 
 
 def main(argv: List[str]) -> int:
-    if len(argv) > 1:
-        static_dir = Path(argv[1]).resolve()
-    else:
-        static_dir = (Path(__file__).resolve().parent.parent / "static").resolve()
+    parser = argparse.ArgumentParser(description="Check the Web UI static bundle.")
+    parser.add_argument("static_dir", nargs="?", type=Path, default=Path(__file__).resolve().parents[1] / "static")
+    parser.add_argument("--require-entry", action="store_true", help="Require a JavaScript entry asset.")
+    args = parser.parse_args(argv[1:])
+    static_dir = args.static_dir.resolve()
 
     print(f"[check_static_assets] inspecting {static_dir}")
 
@@ -85,6 +87,10 @@ def main(argv: List[str]) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if args.require_entry and not any(Path(ref).suffix in (".js", ".mjs") for ref in referenced):
+        print("[check_static_assets] ERROR: index.html has no Web UI JavaScript entry asset.", file=sys.stderr)
+        return 1
 
     if not referenced:
         print(

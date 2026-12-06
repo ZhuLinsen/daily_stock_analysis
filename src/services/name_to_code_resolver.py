@@ -289,6 +289,7 @@ def _spawn_refresh_locked() -> concurrent.futures.Future:
     def _worker():
         global _akshare_cache, _akshare_failure_cache, _akshare_inflight
         result: Optional[Dict[str, str]] = None
+        refresh_error: Optional[Exception] = None
         try:
             try:
                 df = _fetch_akshare_df()
@@ -296,7 +297,7 @@ def _spawn_refresh_locked() -> concurrent.futures.Future:
                     # 空数据视同失败退避：短时间内重试只会得到同样的空结果
                     result = _build_name_map_from_df(df)
             except Exception as e:
-                logger.warning(f"[NameResolver] AkShare fallback failed: {e}")
+                refresh_error = e
         finally:
             # 先清账并唤醒全部等待者，再做日志/落盘等 best-effort 副作用：
             # 慢日志 handler 或慢磁盘不得拖住等待者拿结果（曾把落盘排在
@@ -315,6 +316,9 @@ def _spawn_refresh_locked() -> concurrent.futures.Future:
                     _akshare_inflight = None
             # 成功/失败都精确唤醒全部等待者；失败以 result=None 表达
             fut.set_result(result)
+            if refresh_error is not None:
+                logger.warning("AkShare stock-name refresh failed; local name lookup remains available")
+                logger.debug("AkShare stock-name refresh failure details: %s", refresh_error)
             if result:
                 logger.info(
                     f"[NameResolver] AkShare cache loaded: {len(result)} name->code mappings"
