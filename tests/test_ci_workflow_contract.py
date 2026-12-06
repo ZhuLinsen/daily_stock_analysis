@@ -122,11 +122,11 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "!LICENSE",
     ]
     assert frontend_filters["frontend_code"] == [
-        "apps/dsa-web/**",
+        "{apps/dsa-web/**,scripts/web_auth_smoke.sh}",
         "!**/*.md",
     ]
     assert frontend_filters["frontend_runtime"] == [
-        "apps/dsa-web/**",
+        "{apps/dsa-web/**,scripts/web_auth_smoke.sh}",
         "!**/*.md",
         "!apps/dsa-web/src/**/__tests__/**",
         "!apps/dsa-web/**/*.test.ts",
@@ -210,6 +210,9 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     assert build_step["if"] == expected_runtime_if
     smoke_step = next(s for s in web_gate_job["steps"] if s.get("run") == "npm run test:smoke")
     assert smoke_step["if"] == expected_runtime_if
+    auth_step = next(s for s in web_gate_job["steps"] if s.get("run") == "bash scripts/web_auth_smoke.sh")
+    assert auth_step["if"] == expected_runtime_if
+    assert auth_step["working-directory"] == "."
     fixture_step = next(
         s
         for s in web_gate_job["steps"]
@@ -414,9 +417,13 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
 def test_browser_fixture_and_default_smoke_entrypoints_stay_separate() -> None:
     smoke = _read("apps/dsa-web/playwright.config.ts")
     fixture = _read("apps/dsa-web/playwright.fixture.config.ts")
+    auth_smoke = _read("scripts/web_auth_smoke.sh")
     assert "testIgnore: '**/fixtures/**'" in smoke
+    assert "outputDir: './test-results/smoke'" in smoke
     assert "testDir: './e2e/fixtures'" in fixture
+    assert "outputDir: './test-results/fixtures'" in fixture
     assert "webServer:" in fixture
+    assert "--output=test-results/auth-smoke" in auth_smoke
     steps = _workflow(".github/workflows/ci.yml")["jobs"]["web-gate"]["steps"]
     default = next(step for step in steps if step.get("run") == "npm run test:smoke")
     assert default["env"]["DSA_WEB_SMOKE_PASSWORD"] == ""

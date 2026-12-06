@@ -141,6 +141,7 @@ $pyInstallerArgs = @(
   '--runtime-hook', $runtimeHook,
   '--add-data', 'static;static',
   '--add-data', 'strategies;strategies',
+  '--add-data', 'templates;templates',
   '--add-data', 'src/assets/share_image;src/assets/share_image',
   '--collect-data', 'tiktoken',
   '--collect-data', 'akshare',
@@ -321,6 +322,21 @@ if (-not (Test-Path $packagedScreeningStrategies)) {
 $packagedScreeningStrategyCount = @(Get-ChildItem -Path $packagedScreeningStrategies -Filter '*.yaml' -File).Count
 if ($packagedScreeningStrategyCount -ne $sourceScreeningStrategyCount) {
   throw "Packaged screening strategies count mismatch: expected $sourceScreeningStrategyCount, got $packagedScreeningStrategyCount."
+}
+
+Write-Host 'Verifying packaged Jinja2 templates...'
+$packagedTemplates = Join-Path 'dist\backend\stock_analysis' '_internal\templates'
+if (-not (Test-Path $packagedTemplates)) {
+  $packagedTemplates = Join-Path 'dist\backend\stock_analysis' 'templates'
+}
+if (-not (Test-Path $packagedTemplates)) {
+  throw 'Packaged templates directory not found under dist\backend\stock_analysis.'
+}
+foreach ($requiredTemplate in @('email_report.html.j2', 'report_markdown.j2')) {
+  $packagedTemplateFile = Join-Path $packagedTemplates $requiredTemplate
+  if (-not (Test-Path $packagedTemplateFile)) {
+    throw "Packaged template missing under dist\backend\stock_analysis: templates/$requiredTemplate"
+  }
 }
 
 Write-Host 'Backend build completed.'
