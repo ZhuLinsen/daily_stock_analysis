@@ -1284,6 +1284,79 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertEqual(len(trades), 2)
         self.assertEqual({item["currency"] for item in trades}, {"CNY"})
 
+        # Buying 10 more without currency stays coherent with the legacy CNY position,
+        # so selling 15 combined shares in a single Web-style request succeeds with 200.
+        add_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "005930.KS",
+                "trade_date": "2026-01-04",
+                "side": "buy",
+                "quantity": 10,
+                "price": 71000.0,
+                "fee": 0,
+                "tax": 0,
+            },
+        )
+        self.assertEqual(add_resp.status_code, 200)
+        bulk_sell_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "005930.KS",
+                "trade_date": "2026-01-05",
+                "side": "sell",
+                "quantity": 15,
+                "price": 73000.0,
+                "fee": 0,
+                "tax": 0,
+            },
+        )
+        self.assertEqual(bulk_sell_resp.status_code, 200)
+
+    def test_fx_refresh_includes_foreign_currency_cash_dividend_for_cny_base_account(self) -> None:
+        account = self.service.create_account(
+            name="CNY-KR-Dividend",
+            broker="Demo",
+            market="kr",
+            base_currency="CNY",
+        )
+        aid = account["id"]
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="005930.KS",
+            effective_date=date(2026, 1, 2),
+            action_type="cash_dividend",
+            currency="KRW",
+            cash_dividend_per_share=100.0,
+        )
+
+        fetched_pairs: list[tuple[str, str]] = []
+
+        def _fake_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
+            del as_of_date
+            fetched_pairs.append((from_currency, to_currency))
+            if (from_currency, to_currency) == ("KRW", "CNY"):
+                return 0.0052
+            return None
+
+        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_fake_fetch):
+            summary = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 3))
+
+        self.assertEqual(fetched_pairs, [("KRW", "CNY")])
+        self.assertEqual(summary["pair_count"], 1)
+        self.assertEqual(summary["updated_count"], 1)
+        converted, stale, method = self.service.convert_amount(
+            amount=1000.0,
+            from_currency="KRW",
+            to_currency="CNY",
+            as_of_date=date(2026, 1, 3),
+        )
+        self.assertAlmostEqual(converted, 5.2, places=4)
+        self.assertFalse(stale)
+        self.assertEqual(method, "direct_rate")
+
     def test_import_and_risk_endpoints(self) -> None:
         create_resp = self.client.post(
             "/api/v1/portfolio/accounts",

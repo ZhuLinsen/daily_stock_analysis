@@ -27,6 +27,9 @@ class SniperPointsAndAuAlertTestCase(unittest.TestCase):
             ("¥1,480.00, 乖离率<3%", 1480.0),
             ("Stop-loss: $172.00 if RSI14 < 30", 172.0),
             ("Stop-loss: $172.00, current price $180.00", 172.0),
+            ("Stop-loss: 48 (Current price: A$ 50)", 48.0),
+            ("Stop-loss: 48 (Current price: $ 50)", 48.0),
+            ("止损位：48（现价：¥ 50）", 48.0),
             ("跌破前低（48元）", 48.0),
             ("止损位：跌破前低（48元），分2批退出", 48.0),
             ("止损位：跌破前低（48元），回调3后执行", 48.0),
@@ -61,6 +64,17 @@ class SniperPointsAndAuAlertTestCase(unittest.TestCase):
 
             after_close = datetime(2026, 3, 10, 16, 12, tzinfo=sydney_tz)
             kept = _drop_partial_today(df, stock_code="BHP.AX", now=after_close)
+            self.assertEqual(list(kept["date"]), ["2026-03-09", "2026-03-10"])
+
+        # Calendar-enabled branch: when exchange_calendars is enabled, _drop_partial_today
+        # delegates to get_effective_trading_date and still honors the ASX 16:11 close boundary.
+        with patch("src.services.alert_indicators._XCALS_AVAILABLE", True):
+            before_close = datetime(2026, 3, 10, 16, 10, tzinfo=sydney_tz)
+            dropped = _drop_partial_today(df, stock_code="BHP.AX", now=before_close)
+            self.assertEqual(list(dropped["date"]), ["2026-03-09"])
+
+            at_close = datetime(2026, 3, 10, 16, 11, tzinfo=sydney_tz)
+            kept = _drop_partial_today(df, stock_code="BHP.AX", now=at_close)
             self.assertEqual(list(kept["date"]), ["2026-03-09", "2026-03-10"])
 
 

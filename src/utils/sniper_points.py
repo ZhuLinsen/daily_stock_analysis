@@ -38,7 +38,7 @@ _PERCENT_OR_NON_PRICE_SUFFIX_RE = re.compile(
 _CURRENT_PRICE_PREFIX_RE = re.compile(
     r"(?:(?:current|latest|last|market)\s+price|当前价(?:格)?|目前价(?:格)?|现价)"
     r"\s*(?:is|of|at|为|是|在|约|大约)?\s*[:：]?\s*(?:about|around|approx(?:imately)?|约|大约)?\s*"
-    r"(?:(?:HK|US|NT|AU|A)\$|[¥￥$₩€£]|(?:AUD|USD|HKD|CNY|RMB|JPY|KRW|TWD|EUR|GBP)\s*)?$",
+    r"(?:(?:(?:HK|US|NT|AU|A)\$|[¥￥$₩€£]|(?<![A-Za-z])(?:AUD|USD|HKD|CNY|RMB|JPY|KRW|TWD|EUR|GBP)\b)\s*)?$",
     re.IGNORECASE,
 )
 _CURRENCY_PREFIX_RE = re.compile(

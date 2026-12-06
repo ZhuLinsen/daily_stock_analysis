@@ -53,7 +53,7 @@ export interface QuantTelemetrySummary {
 const INDICATOR_PREFIX_RE = /(?:MA|BOLL|RSI|KDJ|MACD|WR|BIAS|T\+)\s*(?:\d+\s*\/\s*)*$/i;
 const NON_PRICE_UNIT_RE = /^(?:%|percent(?:age)?\b|百分之|퍼센트|日|周|週|月|年|天|个交易日|倍|거래일|일|주|개월|년|배|(?:[-‐‑–]\s*)?(?:(?:trading\s+)?(?:days?|sessions?|periods?)|weeks?|months?|years?|times?|x|d)\b)/i;
 const MOVING_AVERAGE_PERIOD_LIST_RE = /\b\d+(?:\.\d+)?(?:(?:\s*[-‐‑–—/,、·，]+\s*(?:(?:and|or|to|&|和|및|와)\s*)?|\s+(?:and|or|to|&|和|및|와)\s*|(?:和|및|와)\s*)\d+(?:\.\d+)?){1,}\s*(?:[-‐‑–—]\s*)?(?:(?:trading\s+)?(?:days?|sessions?|periods?|weeks?|months?|years?|d)|日|周|週|月|年|天|거래일|일|주|개월|년|배|MA|moving\s+averages?)(?![A-Za-z])/giu;
-const CURRENCY_PREFIX_SOURCE = '(?:(?:HK|US|NT|AU|A)\\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\\s*)';
+const CURRENCY_PREFIX_SOURCE = '(?:(?:(?:HK|US|NT|AU|A)\\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\\b)\\s*)';
 const CURRENT_PRICE_CONTEXT_RE = new RegExp(
   `(?:current|latest|last|market)\\s+price(?:\\s+(?:is|of|at))?\\s*[:：]?\\s*(?:about|around|approx(?:imately)?|approximately)?\\s*${CURRENCY_PREFIX_SOURCE}?$`,
   'i',
@@ -68,7 +68,7 @@ const KOREAN_CURRENT_PRICE_CONTEXT_RE = new RegExp(
 );
 
 const PRICE_UNIT_AFTER_RE = /^\s*(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY|dollars?|euros?)\b|元|美元|美金|港元|港币|港幣|澳元|澳币|日元|新台币|新臺幣|円|원)/iu;
-const PRICE_UNIT_BEFORE_RE = /(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\s*)$/iu;
+const PRICE_UNIT_BEFORE_RE = /(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\b)\s*$/iu;
 const RATIO_CONTEXT_RE = /(?:risk\s*[-/]?\s*(?:to\s*[-/]?\s*)?(?:reward|return)|reward\s*(?:[-/]?\s*to\s*[-/]?\s*risk|[-/]\s*risk)|risk\s*reward|ratio|R\s*\/\s*R|风险\s*(?:回报|收益)|回报比|收益比|比率|손익\s*비)/iu;
 
 function isRatioCandidate(segment: string, start: number, end: number): boolean {

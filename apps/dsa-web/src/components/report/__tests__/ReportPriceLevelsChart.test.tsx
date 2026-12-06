@@ -175,6 +175,8 @@ describe('ReportPriceLevelsChart helpers & component', () => {
     expect(parseStrategyPriceLevel('Take profit: A$10/12, sell in two tranches')).toBe(10);
     expect(parseStrategyPriceLevel('1,250.50 AUD')).toBe(1250.5);
     expect(parseStrategyPriceLevel('(A$48)')).toBe(48);
+    expect(parseStrategyPriceLevel('Stop-loss: 48 (Current price: A$ 50)')).toBe(48);
+    expect(parseStrategyPriceLevel('Current price: A$ 50, stop-loss: A$ 48')).toBe(48);
     expect(parseStrategyPriceLevel('+12%')).toBeNull();
     expect(parseStrategyPriceLevel('-2.5')).toBeNull();
   });

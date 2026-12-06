@@ -1882,7 +1882,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
                 self.assertEqual(action_currency_by_date["2026-01-04"], "CNY")
                 self.assertEqual(action_currency_by_date["2026-01-08"], native_currency)
 
-    def test_mixed_legacy_cny_and_native_holdings_apply_corporate_actions_to_both(self) -> None:
+    def test_legacy_cny_holdings_continue_coherently_across_omitted_currency_buy_corp_and_single_sell(self) -> None:
         cases = [
             ("kr", "005930.KS", "KRW"),
             ("jp", "7203.T", "JPY"),
@@ -1891,27 +1891,20 @@ class PortfolioServiceTestCase(unittest.TestCase):
         for market, symbol, native_currency in cases:
             with self.subTest(market=market):
                 account = self.service.create_account(
-                    name=f"mixed-{market}",
+                    name=f"coherent-{market}",
                     broker="Demo",
                     market=market,
                     base_currency=native_currency,
                 )
                 aid = account["id"]
 
-                # Fund exact purchase amounts in both currencies so post-trade cash starts at 0.
+                # Fund purchase amount in CNY so post-trade cash starts at 0.
                 self.service.record_cash_ledger(
                     account_id=aid,
                     event_date=date(2026, 1, 1),
                     direction="in",
-                    amount=1000.0,
+                    amount=2000.0,
                     currency="CNY",
-                )
-                self.service.record_cash_ledger(
-                    account_id=aid,
-                    event_date=date(2026, 1, 1),
-                    direction="in",
-                    amount=1000.0,
-                    currency=native_currency,
                 )
                 self.service.repo.save_fx_rate(
                     from_currency="CNY",
@@ -1922,7 +1915,8 @@ class PortfolioServiceTestCase(unittest.TestCase):
                     is_stale=False,
                 )
 
-                # Legacy pre-upgrade buy (10 shares in CNY) + post-upgrade buy (10 shares in native currency).
+                # Legacy pre-upgrade buy (10 shares in CNY) + post-upgrade omitted-currency buy (10 shares)
+                # must stay in the same legacy CNY position instead of splitting across two currency buckets.
                 self.service.record_trade(
                     account_id=aid,
                     symbol=symbol,
@@ -1941,7 +1935,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
                     price=100.0,
                 )
 
-                # Omitted-currency dividend (5/share) must credit all 20 shares (= 100 in native currency).
+                # Omitted-currency dividend (5/share) credits all 20 shares (= 100 CNY -> 1000 native).
                 self.service.record_corporate_action(
                     account_id=aid,
                     symbol=symbol,
@@ -1949,7 +1943,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
                     action_type="cash_dividend",
                     cash_dividend_per_share=5.0,
                 )
-                # Omitted-currency 2:1 split must split both the 10 native and 10 legacy CNY shares -> 20 + 20.
+                # Omitted-currency 2:1 split splits all 20 shares -> 40 shares at avg_cost 50.
                 self.service.record_corporate_action(
                     account_id=aid,
                     symbol=symbol,
@@ -1965,22 +1959,21 @@ class PortfolioServiceTestCase(unittest.TestCase):
                         cost_method=cost_method,
                     )
                     acct = snapshot["accounts"][0]
-                    # Cash should equal exactly 20 shares * 5.0 dividend in native currency.
-                    self.assertAlmostEqual(acct["total_cash"], 100.0, places=4)
-                    by_currency = {pos["currency"]: pos for pos in acct["positions"]}
-                    self.assertEqual(set(by_currency.keys()), {"CNY", native_currency})
-                    self.assertAlmostEqual(by_currency["CNY"]["quantity"], 20.0, places=4)
-                    self.assertAlmostEqual(by_currency["CNY"]["avg_cost"], 50.0, places=4)
-                    self.assertAlmostEqual(by_currency[native_currency]["quantity"], 20.0, places=4)
-                    self.assertAlmostEqual(by_currency[native_currency]["avg_cost"], 50.0, places=4)
+                    # 20 shares * 5 CNY dividend = 100 CNY * 10 FX = 1000 native currency.
+                    self.assertAlmostEqual(acct["total_cash"], 1000.0, places=4)
+                    self.assertEqual(len(acct["positions"]), 1)
+                    pos = acct["positions"][0]
+                    self.assertEqual(pos["currency"], "CNY")
+                    self.assertAlmostEqual(pos["quantity"], 40.0, places=4)
+                    self.assertAlmostEqual(pos["avg_cost"], 50.0, places=4)
 
-                # Selling all 20 native shares then all 20 split-adjusted legacy CNY shares must succeed.
+                # A single omitted-currency sell exceeding the pre-upgrade lot (35 of 40 shares) must succeed.
                 self.service.record_trade(
                     account_id=aid,
                     symbol=symbol,
                     trade_date=date(2026, 1, 6),
                     side="sell",
-                    quantity=20,
+                    quantity=35,
                     price=55.0,
                 )
                 with self.assertRaises(PortfolioOversellError):
@@ -1989,7 +1982,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
                         symbol=symbol,
                         trade_date=date(2026, 1, 7),
                         side="sell",
-                        quantity=21,
+                        quantity=6,
                         price=55.0,
                     )
                 self.service.record_trade(
@@ -1997,28 +1990,41 @@ class PortfolioServiceTestCase(unittest.TestCase):
                     symbol=symbol,
                     trade_date=date(2026, 1, 7),
                     side="sell",
-                    quantity=20,
+                    quantity=5,
                     price=55.0,
                 )
 
-                closed_snapshot = self.service.get_portfolio_snapshot(
+                # Once closed, a new omitted-currency buy starts cleanly in the native market currency.
+                self.service.record_trade(
                     account_id=aid,
-                    as_of=date(2026, 1, 7),
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 8),
+                    side="buy",
+                    quantity=10,
+                    price=60.0,
+                )
+                reopened = self.service.get_portfolio_snapshot(
+                    account_id=aid,
+                    as_of=date(2026, 1, 8),
                     cost_method="fifo",
                 )
-                self.assertEqual(closed_snapshot["accounts"][0]["positions"], [])
+                self.assertEqual(len(reopened["accounts"][0]["positions"]), 1)
+                self.assertEqual(reopened["accounts"][0]["positions"][0]["currency"], native_currency)
 
-        # Non-legacy markets (e.g. us) keep strict currency isolation on corporate actions.
-        us_account = self.service.create_account(
-            name="us-strict-currency",
+    def test_preupgrade_explicit_dual_currency_corporate_actions_are_not_double_applied(self) -> None:
+        account = self.service.create_account(
+            name="kr-dual-explicit",
             broker="Demo",
-            market="us",
-            base_currency="USD",
+            market="kr",
+            base_currency="KRW",
         )
-        us_id = us_account["id"]
+        aid = account["id"]
+
+        # Pre-upgrade account holds explicit CNY (10 shares) and explicit KRW (10 shares)
+        # with separate explicit 2:1 split events recorded for each currency.
         self.service.record_trade(
-            account_id=us_id,
-            symbol="AAPL",
+            account_id=aid,
+            symbol="005930.KS",
             trade_date=date(2026, 1, 2),
             side="buy",
             quantity=10,
@@ -2026,30 +2032,40 @@ class PortfolioServiceTestCase(unittest.TestCase):
             currency="CNY",
         )
         self.service.record_trade(
-            account_id=us_id,
-            symbol="AAPL",
-            trade_date=date(2026, 1, 3),
+            account_id=aid,
+            symbol="005930.KS",
+            trade_date=date(2026, 1, 2),
             side="buy",
             quantity=10,
             price=100.0,
-            currency="USD",
+            currency="KRW",
         )
         self.service.record_corporate_action(
-            account_id=us_id,
-            symbol="AAPL",
-            effective_date=date(2026, 1, 4),
+            account_id=aid,
+            symbol="005930.KS",
+            effective_date=date(2026, 1, 3),
             action_type="split_adjustment",
             split_ratio=2.0,
-            currency="USD",
+            currency="CNY",
         )
-        us_snapshot = self.service.get_portfolio_snapshot(
-            account_id=us_id,
-            as_of=date(2026, 1, 4),
-            cost_method="fifo",
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="005930.KS",
+            effective_date=date(2026, 1, 3),
+            action_type="split_adjustment",
+            split_ratio=2.0,
+            currency="KRW",
         )
-        us_by_currency = {pos["currency"]: pos for pos in us_snapshot["accounts"][0]["positions"]}
-        self.assertAlmostEqual(us_by_currency["USD"]["quantity"], 20.0, places=4)
-        self.assertAlmostEqual(us_by_currency["CNY"]["quantity"], 10.0, places=4)
+
+        for cost_method in ("fifo", "avg"):
+            snapshot = self.service.get_portfolio_snapshot(
+                account_id=aid,
+                as_of=date(2026, 1, 4),
+                cost_method=cost_method,
+            )
+            by_currency = {pos["currency"]: pos for pos in snapshot["accounts"][0]["positions"]}
+            self.assertAlmostEqual(by_currency["CNY"]["quantity"], 20.0, places=4)
+            self.assertAlmostEqual(by_currency["KRW"]["quantity"], 20.0, places=4)
 
 
 if __name__ == "__main__":

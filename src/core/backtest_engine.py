@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Optional, Protocol, Sequence
 
 
 OVERALL_SENTINEL_CODE = "__overall__"
+_LEGACY_PRE_V1_2_VERSIONS = frozenset({"v1", "1", "1.0", "v1.1", "1.1"})
 
 
 class DailyBarLike(Protocol):
@@ -51,6 +52,16 @@ class EvaluationConfig:
 
 class BacktestEngine:
     """Long-only daily-bar backtesting engine."""
+
+    @staticmethod
+    def uses_v1_2_semantics(engine_version: Optional[str]) -> bool:
+        """Return False for explicit legacy v1/v1.1 engines to preserve version parity."""
+        if engine_version is None:
+            return True
+        normalized = str(engine_version).strip().lower()
+        if not normalized:
+            return True
+        return normalized not in _LEGACY_PRE_V1_2_VERSIONS
 
     # Operation advice keywords (Chinese + English)
     _BULLISH_KEYWORDS = (
@@ -236,6 +247,7 @@ class BacktestEngine:
             take_profit=take_profit,
             window_bars=window_bars,
             end_close=end_close,
+            use_gap_open_stop_fill=cls.uses_v1_2_semantics(config.engine_version),
         )
 
         simulated_entry_price = start_price if position == "long" else None
@@ -454,7 +466,11 @@ class BacktestEngine:
 
         advice_breakdown = cls._compute_advice_breakdown(completed)
         diagnostics = cls._compute_diagnostics(results_list)
-        quant_metrics = cls._compute_quant_metrics(completed, eval_window_days=int(eval_window_days))
+        quant_metrics = cls._compute_quant_metrics(
+            completed,
+            eval_window_days=int(eval_window_days),
+            engine_version=engine_version,
+        )
         diagnostics["quant_metrics"] = quant_metrics
 
         return {
@@ -700,6 +716,7 @@ class BacktestEngine:
         take_profit: Optional[float],
         window_bars: List[DailyBarLike],
         end_close: Optional[float],
+        use_gap_open_stop_fill: bool = True,
     ) -> tuple[
         Optional[bool],
         Optional[bool],
@@ -758,7 +775,11 @@ class BacktestEngine:
         for idx, bar in enumerate(window_bars, start=1):
             low = bar.low
             high = bar.high
-            open_price = cls._finite_optional_float(getattr(bar, "open", None))
+            open_price = (
+                cls._finite_optional_float(getattr(bar, "open", None))
+                if use_gap_open_stop_fill
+                else None
+            )
             if open_price is not None and open_price <= 0:
                 open_price = None
             stop_hit = stop_loss is not None and (
@@ -782,7 +803,7 @@ class BacktestEngine:
             first_hit_days = idx
             stop_fill_price = (
                 min(stop_loss, open_price)
-                if stop_loss is not None and open_price is not None
+                if use_gap_open_stop_fill and stop_loss is not None and open_price is not None
                 else stop_loss
             )
 
@@ -909,15 +930,19 @@ class BacktestEngine:
         completed: List[BacktestResultLike],
         *,
         eval_window_days: int,
+        engine_version: Optional[str] = "v1.2",
     ) -> Dict[str, Any]:
         """Compute quantitative risk-adjusted metrics and equity curve from completed rows.
 
-        Trade-level expectancy, win/loss payoff, and consecutive win/loss streaks are
-        computed strictly across active ``long`` trades so ``cash`` (wait/hold-off) rows
-        do not dilute expectancy or reset active streaks. Portfolio compounding and
-        Sharpe/Sortino group concurrent same-``analysis_date`` ``long`` signals into an
-        equal-weight daily cohort instead of compounding same-day stocks serially.
+        Under ``v1.2+``, trade-level expectancy, win/loss payoff, and consecutive
+        win/loss streaks are computed strictly across active ``long`` trades so
+        ``cash`` (wait/hold-off) rows do not dilute expectancy or reset active
+        streaks, and portfolio compounding / Sharpe / Sortino group concurrent
+        same-``analysis_date`` ``long`` signals into an equal-weight daily cohort.
+        Explicit legacy ``v1`` / ``v1.1`` engine versions preserve per-sample
+        sequential compounding so cached and date-filtered summaries remain consistent.
         """
+        use_v1_2 = cls.uses_v1_2_semantics(engine_version)
         ordered_rows = [
             row
             for _, row in sorted(enumerate(completed), key=cls._quant_chronological_sort_key)
@@ -925,6 +950,7 @@ class BacktestEngine:
 
         exit_reason_counts: Dict[str, int] = {}
         sample_count = 0
+        ordered_returns: List[float] = []
         active_returns: List[float] = []
         cohorts: List[Dict[str, Any]] = []
 
@@ -938,12 +964,13 @@ class BacktestEngine:
                 continue
 
             sample_count += 1
+            ordered_returns.append(trade_ret)
             row_date, date_label = cls._parse_analysis_date(getattr(row, "analysis_date", None))
             is_active = (getattr(row, "position_recommendation", None) or "") == "long"
             if is_active:
                 active_returns.append(trade_ret)
 
-            if row_date is not None and cohorts and cohorts[-1]["row_date"] == row_date:
+            if use_v1_2 and row_date is not None and cohorts and cohorts[-1]["row_date"] == row_date:
                 cohorts[-1]["items"].append((row, trade_ret, is_active))
             else:
                 cohorts.append(
@@ -987,28 +1014,33 @@ class BacktestEngine:
 
         for cohort in cohorts:
             items = cohort["items"]
-            long_items = [(r, ret) for r, ret, active in items if active]
-            if long_items:
-                cohort_ret = sum(ret for _, ret in long_items) / len(long_items)
-                active_cohort_returns.append(cohort_ret)
-                if len(long_items) == 1:
-                    rep_row = long_items[0][0]
-                    cohort_code = getattr(rep_row, "code", None)
-                    cohort_outcome = getattr(rep_row, "outcome", None)
-                else:
-                    codes = [str(getattr(r, "code", None) or "") for r, _ in long_items if getattr(r, "code", None)]
-                    unique_codes = list(dict.fromkeys(codes))
-                    cohort_code = (
-                        unique_codes[0]
-                        if len(unique_codes) == 1
-                        else (f"{unique_codes[0]}+{len(long_items) - 1}" if unique_codes else None)
-                    )
-                    cohort_outcome = "win" if cohort_ret > 0 else ("loss" if cohort_ret < 0 else "neutral")
-            else:
-                cohort_ret = 0.0
-                rep_row = items[0][0]
+            if not use_v1_2:
+                rep_row, cohort_ret, _ = items[0]
                 cohort_code = getattr(rep_row, "code", None)
                 cohort_outcome = getattr(rep_row, "outcome", None)
+            else:
+                long_items = [(r, ret) for r, ret, active in items if active]
+                if long_items:
+                    cohort_ret = sum(ret for _, ret in long_items) / len(long_items)
+                    active_cohort_returns.append(cohort_ret)
+                    if len(long_items) == 1:
+                        rep_row = long_items[0][0]
+                        cohort_code = getattr(rep_row, "code", None)
+                        cohort_outcome = getattr(rep_row, "outcome", None)
+                    else:
+                        codes = [str(getattr(r, "code", None) or "") for r, _ in long_items if getattr(r, "code", None)]
+                        unique_codes = list(dict.fromkeys(codes))
+                        cohort_code = (
+                            unique_codes[0]
+                            if len(unique_codes) == 1
+                            else (f"{unique_codes[0]}+{len(long_items) - 1}" if unique_codes else None)
+                        )
+                        cohort_outcome = "win" if cohort_ret > 0 else ("loss" if cohort_ret < 0 else "neutral")
+                else:
+                    cohort_ret = 0.0
+                    rep_row = items[0][0]
+                    cohort_code = getattr(rep_row, "code", None)
+                    cohort_outcome = getattr(rep_row, "outcome", None)
 
             step_factor = max(0.0, 1.0 + cohort_ret / 100.0)
             if equity_zeroed or step_factor <= 0.0:
@@ -1047,8 +1079,9 @@ class BacktestEngine:
             )
 
         active_trade_count = len(active_returns)
-        pos_wins = [r for r in active_returns if r > 0]
-        neg_losses = [r for r in active_returns if r < 0]
+        metric_returns = active_returns if use_v1_2 else ordered_returns
+        pos_wins = [r for r in metric_returns if r > 0]
+        neg_losses = [r for r in metric_returns if r < 0]
         gross_profit = sum(pos_wins)
         gross_loss = abs(sum(neg_losses))
         profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 1e-9 else None
@@ -1060,7 +1093,7 @@ class BacktestEngine:
             else None
         )
 
-        expectancy_pct = round(sum(active_returns) / active_trade_count, 2) if active_trade_count > 0 else None
+        expectancy_pct = round(sum(metric_returns) / len(metric_returns), 2) if metric_returns else None
         if equity_zeroed:
             cumulative_return_pct: Optional[float] = -100.0
         elif log_equity <= 700.0:
@@ -1073,18 +1106,19 @@ class BacktestEngine:
         ann_factor = math.sqrt(252.0 / max(1, int(eval_window_days or 1)))
         sharpe_ratio: Optional[float] = None
         sortino_ratio: Optional[float] = None
-        cohort_count = len(active_cohort_returns)
-        if cohort_count >= 2:
-            cohort_mean = sum(active_cohort_returns) / cohort_count
-            variance = sum((r - cohort_mean) ** 2 for r in active_cohort_returns) / (cohort_count - 1)
+        risk_returns = active_cohort_returns if use_v1_2 else ordered_returns
+        risk_count = len(risk_returns)
+        if risk_count >= 2:
+            risk_mean = sum(risk_returns) / risk_count
+            variance = sum((r - risk_mean) ** 2 for r in risk_returns) / (risk_count - 1)
             stdev = math.sqrt(variance) if variance > 0 else 0.0
             if stdev > 1e-9:
-                sharpe_ratio = round((cohort_mean / stdev) * ann_factor, 2)
+                sharpe_ratio = round((risk_mean / stdev) * ann_factor, 2)
 
-            downside_sq = sum(min(0.0, r) ** 2 for r in active_cohort_returns) / cohort_count
+            downside_sq = sum(min(0.0, r) ** 2 for r in risk_returns) / risk_count
             downside_rms = math.sqrt(downside_sq) if downside_sq > 0 else 0.0
             if downside_rms > 1e-9:
-                sortino_ratio = round((cohort_mean / downside_rms) * ann_factor, 2)
+                sortino_ratio = round((risk_mean / downside_rms) * ann_factor, 2)
 
         calmar_ratio: Optional[float] = None
         if (
@@ -1103,7 +1137,7 @@ class BacktestEngine:
                     calmar_val = cagr_pct / max_drawdown_pct
                     if math.isfinite(calmar_val):
                         calmar_ratio = round(calmar_val, 2)
-        max_wins, max_losses = cls._quant_streak_counts(active_returns)
+        max_wins, max_losses = cls._quant_streak_counts(metric_returns)
 
         return {
             "sample_count": sample_count,
@@ -1118,8 +1152,8 @@ class BacktestEngine:
             "sharpe_ratio": sharpe_ratio,
             "sortino_ratio": sortino_ratio,
             "calmar_ratio": calmar_ratio,
-            "best_trade_pct": round(max(active_returns), 2) if active_returns else None,
-            "worst_trade_pct": round(min(active_returns), 2) if active_returns else None,
+            "best_trade_pct": round(max(metric_returns), 2) if metric_returns else None,
+            "worst_trade_pct": round(min(metric_returns), 2) if metric_returns else None,
             "max_consecutive_wins": max_wins,
             "max_consecutive_losses": max_losses,
             "exit_reason_breakdown": dict(sorted(exit_reason_counts.items())),
