@@ -2767,7 +2767,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------
     "SERVERCHAN3_SENDKEY": {
         "title": "ServerChan3 SendKey",
-        "description": "Server酱3 SendKey for push notifications.",
+        "description": "ServerChan SendKey for push notifications (supports Max scx-, SC3 sctp, and Turbo SCT prefixes).",
         "category": "notification",
         "data_type": "string",
         "ui_control": "password",
