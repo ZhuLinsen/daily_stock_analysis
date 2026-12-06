@@ -343,37 +343,36 @@ class McpReadOnlySurface:
             }
 
     def _resolve_stock(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        has_query = args.get("query") is not None
-        has_queries = args.get("queries") is not None
+        has_query = "query" in args
+        has_queries = "queries" in args
         if has_query and has_queries:
             return {
                 "ok": False,
                 "error": "invalid_arguments",
                 "message": "Provide either 'query' or 'queries', not both",
             }
-        if "queries" in args and not has_query:
+        if has_queries:
             return resolve_stock_queries(args["queries"])
-        if "query" in args and not isinstance(args["query"], str):
-            return {
-                "ok": False,
-                "error": "invalid_arguments",
-                "message": "query must be a string",
-            }
-        return resolve_stock_query(args.get("query") or "")
+        if has_query:
+            if not isinstance(args["query"], str):
+                return {
+                    "ok": False,
+                    "error": "invalid_arguments",
+                    "message": "query must be a string",
+                }
+            return resolve_stock_query(args["query"])
+        return resolve_stock_query("")
 
     def _start_stock_analysis(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        raw_code_arg = args.get("stock_code")
-        if "stock_code" in args and raw_code_arg is not None and not isinstance(raw_code_arg, str):
+        if "stock_code" in args and not isinstance(args["stock_code"], str):
             return {"ok": False, "error": "invalid_arguments", "message": "stock_code must be a string"}
-        raw_code = str(raw_code_arg or "").strip()
+        raw_code = str(args.get("stock_code") or "").strip()
         if not raw_code:
             return {"ok": False, "error": "invalid_arguments", "message": "stock_code is required"}
-        raw_report_type = args.get("report_type")
-        if raw_report_type is not None and not isinstance(raw_report_type, str):
-            return {"ok": False, "error": "invalid_arguments", "message": "report_type must be a string"}
-        if raw_report_type is None or raw_report_type.strip() == "":
-            report_type = "detailed"
-        else:
+        if "report_type" in args:
+            raw_report_type = args["report_type"]
+            if not isinstance(raw_report_type, str):
+                return {"ok": False, "error": "invalid_arguments", "message": "report_type must be a string"}
             report_type = raw_report_type.strip().lower()
             if report_type not in _ALLOWED_REPORT_TYPES:
                 return {
@@ -381,6 +380,8 @@ class McpReadOnlySurface:
                     "error": "invalid_arguments",
                     "message": f"report_type must be one of {sorted(_ALLOWED_REPORT_TYPES)}",
                 }
+        else:
+            report_type = "detailed"
         if "force_refresh" in args and not isinstance(args["force_refresh"], bool):
             return {"ok": False, "error": "invalid_arguments", "message": "force_refresh must be a boolean"}
         force_refresh = bool(args.get("force_refresh", False))
@@ -427,10 +428,9 @@ class McpReadOnlySurface:
         }
 
     def _get_analysis_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        raw_task_id = args.get("task_id")
-        if "task_id" in args and raw_task_id is not None and not isinstance(raw_task_id, str):
+        if "task_id" in args and not isinstance(args["task_id"], str):
             return {"ok": False, "error": "invalid_arguments", "message": "task_id must be a string"}
-        task_id = str(raw_task_id or "").strip()
+        task_id = str(args.get("task_id") or "").strip()
         if not task_id:
             return {"ok": False, "error": "invalid_arguments", "message": "task_id is required"}
 
@@ -445,10 +445,9 @@ class McpReadOnlySurface:
         return {"ok": True, "task": redacted}
 
     def _get_latest_report(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        raw_code_arg = args.get("stock_code")
-        if "stock_code" in args and raw_code_arg is not None and not isinstance(raw_code_arg, str):
+        if "stock_code" in args and not isinstance(args["stock_code"], str):
             return {"ok": False, "error": "invalid_arguments", "message": "stock_code must be a string"}
-        raw_code = str(raw_code_arg or "").strip()
+        raw_code = str(args.get("stock_code") or "").strip()
         if not raw_code:
             return {"ok": False, "error": "invalid_arguments", "message": "stock_code is required"}
         resolved = resolve_stock_query(raw_code)
@@ -489,8 +488,8 @@ def _import_mcp_sdk() -> Tuple[Any, Any, Any]:
     return Server, stdio_server, types
 
 
-def _register_call_tool(server: Any, handler: Any) -> None:
-    """Register tools/call without SDK pre-validation so all errors stay JSON."""
+def _register_call_tool(server: Any, handler: Any, types: Any) -> None:
+    """Register tools/call without SDK pre-validation while preserving CallToolResult."""
     call_tool = server.call_tool
     try:
         params = inspect.signature(call_tool).parameters
@@ -498,8 +497,47 @@ def _register_call_tool(server: Any, handler: Any) -> None:
         params = {}
     if "validate_input" in params:
         call_tool(validate_input=False)(handler)
-    else:
-        call_tool()(handler)
+        return
+
+    # Legacy MCP SDKs (e.g. mcp==1.0.0) wrap the @server.call_tool() return value
+    # inside CallToolResult(content=list(results), isError=False), which breaks when
+    # returning a CallToolResult directly and discards isError. Bind directly to
+    # request_handlers[CallToolRequest] when supported by the Server instance.
+    request_handlers = getattr(server, "request_handlers", None)
+    call_tool_request = getattr(types, "CallToolRequest", None)
+    server_result_cls = getattr(types, "ServerResult", None)
+    if isinstance(request_handlers, dict) and call_tool_request is not None and server_result_cls is not None:
+        async def legacy_call_tool_handler(req: Any) -> Any:
+            try:
+                req_params = getattr(req, "params", None)
+                tool_name = getattr(req_params, "name", "")
+                arguments = getattr(req_params, "arguments", None)
+                call_result = await handler(tool_name, {} if arguments is None else arguments)
+                return server_result_cls(call_result)
+            except Exception as exc:
+                payload = json.dumps(
+                    {
+                        "ok": False,
+                        "error": "tool_execution_error",
+                        "message": str(redact_diagnostic_value(str(exc))),
+                    },
+                    ensure_ascii=False,
+                )
+                return server_result_cls(
+                    types.CallToolResult(
+                        content=[types.TextContent(type="text", text=payload)],
+                        isError=True,
+                    )
+                )
+
+        request_handlers[call_tool_request] = legacy_call_tool_handler
+        return
+
+    async def legacy_content_handler(name: str, arguments: Optional[Dict[str, Any]]) -> Any:
+        call_result = await handler(name, arguments)
+        return getattr(call_result, "content", call_result)
+
+    call_tool()(legacy_content_handler)
 
 
 def build_mcp_server(surface: McpReadOnlySurface) -> Tuple[Any, Any]:
@@ -530,7 +568,7 @@ def build_mcp_server(surface: McpReadOnlySurface) -> Tuple[Any, Any]:
             isError=_mcp_tool_result_is_error(result),
         )
 
-    _register_call_tool(server, handle_call_tool)
+    _register_call_tool(server, handle_call_tool, types)
 
     return server, types
 
