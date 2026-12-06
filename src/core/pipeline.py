@@ -466,7 +466,10 @@ class StockAnalysisPipeline:
         self.fetcher_manager = DataFetcherManager()
         # 不再单独创建 akshare_fetcher，统一使用 fetcher_manager 获取增强数据
         self.trend_analyzer = StockTrendAnalyzer()  # 技术分析器
-        self.analyzer = GeminiAnalyzer(config=self.config, skills=self.analysis_skills)
+        self.analyzer = GeminiAnalyzer(
+            config=self.config,
+            skills=self._resolve_effective_request_skills(),
+        )
         self.notifier = NotificationService(source_message=source_message)
         self.market_structure_service = MarketStructureService(fetcher_manager=self.fetcher_manager)
         self.market_hotspot_service: Optional[MarketHotspotService] = None
@@ -1801,10 +1804,11 @@ class StockAnalysisPipeline:
         """Return whether request/config skills may auto-enable Agent mode.
 
         Deployments that explicitly disabled Agent mode (``AGENT_MODE=false``)
-        or only provide normal text generation without an Agent-safe tool
-        calling route (e.g. Hermes-only or local CLI generation-only setups)
-        stay on the standard ``GeminiAnalyzer`` path, which still applies the
-        validated skill prompt instructions.
+        or only provide normal text generation without a usable Agent-safe
+        tool-calling route (e.g. Hermes-only, local CLI generation-only, or
+        stale removed-alias ``AGENT_LITELLM_MODEL`` setups) stay on the
+        standard ``GeminiAnalyzer`` path, which still applies the validated
+        skill prompt instructions.
         """
         config = self.config
         is_available_fn = getattr(config, "is_agent_available", None)
@@ -1819,20 +1823,28 @@ class StockAnalysisPipeline:
             getattr(config, "litellm_model", None), str
         )
         if has_real_route_attrs:
-            from src.agent.agent_backend import resolve_agent_backend_id
-            from src.agent.litellm_route_resolution import resolve_agent_litellm_route
+            from src.agent.litellm_route_resolution import can_auto_enable_agent_for_config
 
-            try:
-                resolve_agent_backend_id(config)
-            except ValueError:
-                return False
-            resolution = resolve_agent_litellm_route(config)
-            if not resolution.available:
-                return False
-            raw_model_list = getattr(config, "llm_model_list", None) or []
-            if raw_model_list and not resolution.model_list:
-                return False
+            return can_auto_enable_agent_for_config(config)
         return True
+
+    def _resolve_effective_request_skills(self) -> Optional[List[str]]:
+        """Resolve validated request skills for analyzer and Agent prompt selection.
+
+        - ``None`` stays ``None`` (defer to ``config.agent_skills``).
+        - Explicit ``[]`` stays ``[]`` (explicitly clear to built-in default).
+        - Non-empty lists are validated against installed skills; if every
+          requested skill has been removed/uninstalled, return ``None`` so all
+          analysis entrypoints consistently defer to ``config.agent_skills``
+          (falling back to the built-in default only when ``AGENT_SKILLS`` is
+          unset).
+        """
+        if self.analysis_skills is None:
+            return None
+        if len(self.analysis_skills) == 0:
+            return []
+        validated = self._resolve_validated_request_skills(include_all=True)
+        return validated if validated else None
 
     def _resolve_validated_request_skills(self, *, include_all: bool = False) -> List[str]:
         """Return deduplicated, installed skill IDs from ``self.analysis_skills``."""
@@ -1877,9 +1889,10 @@ class StockAnalysisPipeline:
                 and analysis_target.asset_type == ParseStatus.INDEX
             )
 
+            effective_request_skills = self._resolve_effective_request_skills()
             requested_skills = (
-                self.analysis_skills
-                if self.analysis_skills is not None
+                effective_request_skills
+                if effective_request_skills is not None
                 else (getattr(self.config, 'agent_skills', None) or None)
             )
             # Build executor from shared factory (ToolRegistry and SkillManager prototype are cached)

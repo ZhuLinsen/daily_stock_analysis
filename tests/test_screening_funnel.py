@@ -1220,4 +1220,419 @@ def test_hermes_only_and_agent_disabled_deployments_stay_on_standard_generation_
     assert finished_task.status == TaskStatus.COMPLETED
 
 
+def test_all_three_screening_handoffs_share_removed_skill_and_all_wildcard_policy(tmp_path, monkeypatch) -> None:
+    """Codex P2 #1: batch, post-analysis DSA, and Web single-stock agree on removed skills and 'all'."""
+    from src.analyzer import GeminiAnalyzer
+    from src.core.pipeline import StockAnalysisPipeline
+    from src.enums import ReportType
+    from src.services.screening.dsa import call_dsa_analysis
+    from src.services.screening.normalize import normalize_analysis_skills
+
+    # 1. 'all' wildcard is stripped consistently across screening normalization, batch, and DSA
+    assert normalize_analysis_skills(["all", "ALL", " growth_quality "]) == ["growth_quality"]
+    assert normalize_analysis_skills(["all"]) == []
+
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {"summary": "ok"}
+    with patch("src.services.screening.dsa.requests.post", return_value=mock_resp) as mock_post:
+        call_dsa_analysis(
+            "https://dsa.example/api/v1/analysis/analyze",
+            stock_code="600519",
+            analysis_skills=["all"],
+        )
+        assert "skills" not in mock_post.call_args.kwargs["json"]
+
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'screen_parity.db'}")
+    db.save_screening_run({
+        "run_id": "run-all-wildcard",
+        "strategy": "custom_all",
+        "market": "cn",
+        "analysis_skills": ["all"],
+        "candidate_count": 1,
+        "candidates": [{"code": "600519", "name": "贵州茅台", "score": 88.0}],
+    })
+    db.save_screening_run({
+        "run_id": "run-removed-only",
+        "strategy": "custom_removed",
+        "market": "cn",
+        "analysis_skills": ["removed_custom_skill"],
+        "candidate_count": 1,
+        "candidates": [{"code": "000858", "name": "五粮液", "score": 85.0}],
+    })
+
+    monkeypatch.setattr(AnalysisTaskQueue, "_instance", None)
+    queue = AnalysisTaskQueue(max_workers=1)
+    with patch.object(queue, "_executor"):
+        all_res = analyze_screening_candidates("run-all-wildcard", top_n=1, task_queue=queue, db_manager=db)
+        removed_res = analyze_screening_candidates("run-removed-only", top_n=1, task_queue=queue, db_manager=db)
+    assert all_res["analysis_skills"] == []
+    assert queue.get_task(all_res["submitted"][0]["task_id"]).skills is None
+    assert removed_res["analysis_skills"] == []
+    assert queue.get_task(removed_res["submitted"][0]["task_id"]).skills is None
+
+    # 2. When post-analysis DSA or Web single-stock forwards a stale removed skill ID,
+    #    StockAnalysisPipeline defers to configured AGENT_SKILLS (same as batch skills=None)
+    #    on BOTH standard GeminiAnalyzer AND Agent build_agent_executor paths.
+    cfg = Config()
+    cfg.agent_mode = False
+    cfg._agent_mode_explicit = True
+    cfg.agent_skills = ["momentum_quality"]
+    cfg.report_language = "zh"
+
+    with patch("src.core.pipeline.get_db"), \
+         patch("src.core.pipeline.DataFetcherManager"), \
+         patch("src.core.pipeline.NotificationService"), \
+         patch("src.core.pipeline.SearchService"), \
+         patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
+        pipeline_removed = StockAnalysisPipeline(
+            config=cfg,
+            analysis_skills=["removed_custom_skill"],
+        )
+        pipeline_batch = StockAnalysisPipeline(
+            config=cfg,
+            analysis_skills=None,
+        )
+        prompt_removed = pipeline_removed.analyzer._get_analysis_system_prompt("zh", "600519")
+        prompt_batch = pipeline_batch.analyzer._get_analysis_system_prompt("zh", "600519")
+
+    from src.agent.factory import resolve_skill_prompt_state
+
+    assert prompt_removed == prompt_batch
+    expected_skill_prompt = resolve_skill_prompt_state(cfg, skills=["momentum_quality"]).skill_instructions
+    assert expected_skill_prompt in prompt_removed
+
+    # Verify Agent path also forwards configured AGENT_SKILLS when all request skills were removed
+    cfg_agent = Config()
+    cfg_agent.agent_mode = True
+    cfg_agent._agent_mode_explicit = True
+    cfg_agent.agent_skills = ["momentum_quality"]
+    cfg_agent.report_language = "zh"
+    captured_requested = []
+
+    def _capture_build_executor(config, skills=None):
+        captured_requested.append(skills)
+        fake = MagicMock()
+        fake.run.return_value = SimpleNamespace(success=False, error="stop", content="", dashboard=None)
+        return fake
+
+    with patch("src.core.pipeline.get_db"), \
+         patch("src.core.pipeline.DataFetcherManager"), \
+         patch("src.core.pipeline.GeminiAnalyzer"), \
+         patch("src.core.pipeline.NotificationService"), \
+         patch("src.core.pipeline.SearchService"), \
+         patch("src.agent.factory.build_agent_executor", side_effect=_capture_build_executor):
+        p_removed = StockAnalysisPipeline(config=cfg_agent, analysis_skills=["removed_custom_skill"])
+        p_removed._analyze_with_agent("600519", ReportType.SIMPLE, "q-rem", "贵州茅台", None, None)
+        p_explicit_empty = StockAnalysisPipeline(config=cfg_agent, analysis_skills=[])
+        p_explicit_empty._analyze_with_agent("600519", ReportType.SIMPLE, "q-emp", "贵州茅台", None, None)
+
+    assert captured_requested[0] == ["momentum_quality"]
+    assert captured_requested[1] == []
+
+
+def test_can_auto_enable_agent_checks_stock_analysis_generation_backend_not_chat_backend() -> None:
+    """Codex P2 #2: retained chat AGENT_BACKEND=codex_app_server must not block LiteLLM stock analysis,
+    while invalid AGENT_GENERATION_BACKEND must block auto-enablement."""
+    from src.core.pipeline import StockAnalysisPipeline
+
+    def _make_cfg(*, agent_backend: str, agent_generation_backend: str) -> Config:
+        cfg = Config()
+        cfg.agent_mode = False
+        cfg._agent_mode_explicit = False
+        cfg.agent_backend = agent_backend
+        cfg.agent_generation_backend = agent_generation_backend
+        cfg.generation_backend = "litellm"
+        cfg.litellm_model = "openai/gpt-4o-mini"
+        cfg.agent_litellm_model = ""
+        cfg.litellm_fallback_models = []
+        cfg.llm_model_list = [
+            {
+                "model_name": "openai/gpt-4o-mini",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-test"},
+            }
+        ]
+        return cfg
+
+    with patch("src.core.pipeline.get_db"), \
+         patch("src.core.pipeline.DataFetcherManager"), \
+         patch("src.core.pipeline.GeminiAnalyzer"), \
+         patch("src.core.pipeline.NotificationService"), \
+         patch("src.core.pipeline.SearchService"):
+        # Retained retired chat backend + valid LiteLLM stock-analysis route -> Agent auto-enable allowed
+        p_retained_chat = StockAnalysisPipeline(
+            config=_make_cfg(agent_backend="codex_app_server", agent_generation_backend="auto"),
+            analysis_skills=["growth_quality"],
+        )
+        assert p_retained_chat._can_auto_enable_agent() is True
+
+        # Invalid stock-analysis AGENT_GENERATION_BACKEND -> blocked before entering LLMToolAdapter
+        p_invalid_gen = StockAnalysisPipeline(
+            config=_make_cfg(agent_backend="auto", agent_generation_backend="bogus_backend"),
+            analysis_skills=["growth_quality"],
+        )
+        assert p_invalid_gen._can_auto_enable_agent() is False
+
+        # Explicit generation-only local CLI AGENT_GENERATION_BACKEND -> blocked
+        p_cli_gen = StockAnalysisPipeline(
+            config=_make_cfg(agent_backend="auto", agent_generation_backend="codex_cli"),
+            analysis_skills=["growth_quality"],
+        )
+        assert p_cli_gen._can_auto_enable_agent() is False
+
+        # Removed channel alias in AGENT_LITELLM_MODEL with no direct credentials or usable fallback -> blocked
+        cfg_removed_alias = _make_cfg(agent_backend="auto", agent_generation_backend="auto")
+        cfg_removed_alias.agent_litellm_model = "openai/removed-channel-alias"
+        cfg_removed_alias.openai_api_keys = []
+        p_removed_alias = StockAnalysisPipeline(
+            config=cfg_removed_alias,
+            analysis_skills=["growth_quality"],
+        )
+        assert p_removed_alias._can_auto_enable_agent() is False
+
+        # Same removed alias WITH a usable fallback deployment -> allowed
+        cfg_with_fallback = _make_cfg(agent_backend="auto", agent_generation_backend="auto")
+        cfg_with_fallback.agent_litellm_model = "openai/removed-channel-alias"
+        cfg_with_fallback.litellm_fallback_models = ["openai/gpt-4o-mini"]
+        cfg_with_fallback.openai_api_keys = []
+        p_with_fallback = StockAnalysisPipeline(
+            config=cfg_with_fallback,
+            analysis_skills=["growth_quality"],
+        )
+        assert p_with_fallback._can_auto_enable_agent() is True
+
+        # Direct provider credentials (e.g. legacy Anthropic key without channels) -> preserved
+        cfg_direct = _make_cfg(agent_backend="auto", agent_generation_backend="auto")
+        cfg_direct.llm_model_list = []
+        cfg_direct.agent_litellm_model = "anthropic/claude-sonnet-4-6"
+        cfg_direct.anthropic_api_keys = ["sk-ant-valid-direct-key"]
+        p_direct = StockAnalysisPipeline(
+            config=cfg_direct,
+            analysis_skills=["growth_quality"],
+        )
+        assert p_direct._can_auto_enable_agent() is True
+
+        # Direct-env provider (e.g. Ollama) alongside configured channels -> preserved
+        cfg_direct_env = _make_cfg(agent_backend="auto", agent_generation_backend="auto")
+        cfg_direct_env.agent_litellm_model = "ollama/llama3.2"
+        p_direct_env = StockAnalysisPipeline(
+            config=cfg_direct_env,
+            analysis_skills=["growth_quality"],
+        )
+        assert p_direct_env._can_auto_enable_agent() is True
+
+        # CLI-only deployment with empty llm_model_list, no API keys, and stale AGENT_LITELLM_MODEL -> blocked
+        cfg_cli_stale = Config()
+        cfg_cli_stale.agent_mode = False
+        cfg_cli_stale._agent_mode_explicit = False
+        cfg_cli_stale.agent_backend = "auto"
+        cfg_cli_stale.agent_generation_backend = "auto"
+        cfg_cli_stale.generation_backend = "codex_cli"
+        cfg_cli_stale.litellm_model = ""
+        cfg_cli_stale.agent_litellm_model = "openai/old-model"
+        cfg_cli_stale.litellm_fallback_models = []
+        cfg_cli_stale.llm_model_list = []
+        cfg_cli_stale.openai_api_keys = []
+        with patch.dict(os.environ, {}, clear=True):
+            p_cli_stale = StockAnalysisPipeline(
+                config=cfg_cli_stale,
+                analysis_skills=["growth_quality"],
+            )
+            assert p_cli_stale._can_auto_enable_agent() is False
+
+        # Alias containing both a ready deployment AND an unsupported deployment is rejected
+        # as a whole by NativeUnifiedRouter -> must not auto-enable Agent
+        cfg_mixed_alias = _make_cfg(agent_backend="auto", agent_generation_backend="auto")
+        cfg_mixed_alias.litellm_model = "shared-alias"
+        cfg_mixed_alias.agent_litellm_model = ""
+        cfg_mixed_alias.llm_model_list = [
+            {
+                "model_name": "shared-alias",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-test"},
+            },
+            {
+                "model_name": "shared-alias",
+                "litellm_params": {"model": "bedrock/anthropic.claude-3-sonnet", "api_key": "sk-bad"},
+            },
+        ]
+        p_mixed_alias = StockAnalysisPipeline(
+            config=cfg_mixed_alias,
+            analysis_skills=["growth_quality"],
+        )
+        assert p_mixed_alias._can_auto_enable_agent() is False
+
+        # Malformed deployment (e.g. model_info.priority: inf -> OverflowError in resolve_deployment)
+        # must be isolated per alias instead of aborting stock analysis, allowing healthy fallback
+        cfg_malformed = _make_cfg(agent_backend="auto", agent_generation_backend="auto")
+        cfg_malformed.litellm_model = "broken-alias"
+        cfg_malformed.agent_litellm_model = ""
+        cfg_malformed.litellm_fallback_models = ["healthy-alias"]
+        cfg_malformed.llm_model_list = [
+            {
+                "model_name": "broken-alias",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-test"},
+                "model_info": {"priority": float("inf")},
+            },
+            {
+                "model_name": "healthy-alias",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-healthy"},
+            },
+        ]
+        p_malformed_with_fallback = StockAnalysisPipeline(
+            config=cfg_malformed,
+            analysis_skills=["growth_quality"],
+        )
+        assert p_malformed_with_fallback._can_auto_enable_agent() is True
+
+        cfg_malformed_only = _make_cfg(agent_backend="auto", agent_generation_backend="auto")
+        cfg_malformed_only.litellm_model = "broken-alias"
+        cfg_malformed_only.agent_litellm_model = ""
+        cfg_malformed_only.litellm_fallback_models = []
+        cfg_malformed_only.llm_model_list = [cfg_malformed.llm_model_list[0]]
+        p_malformed_only = StockAnalysisPipeline(
+            config=cfg_malformed_only,
+            analysis_skills=["growth_quality"],
+        )
+        assert p_malformed_only._can_auto_enable_agent() is False
+
+        # Header-authenticated OpenAI-compatible route (extra_headers.api-key, no api_key) -> ready
+        cfg_header_auth = _make_cfg(agent_backend="auto", agent_generation_backend="auto")
+        cfg_header_auth.litellm_model = "gateway-alias"
+        cfg_header_auth.agent_litellm_model = ""
+        cfg_header_auth.llm_model_list = [
+            {
+                "model_name": "gateway-alias",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": "https://gateway.example.com/v1",
+                    "extra_headers": {"api-key": "sk-header-only"},
+                },
+            }
+        ]
+        p_header_auth = StockAnalysisPipeline(
+            config=cfg_header_auth,
+            analysis_skills=["growth_quality"],
+        )
+        assert p_header_auth._can_auto_enable_agent() is True
+
+
+def test_blank_agent_mode_treated_as_unset_and_unreadable_custom_skill_dir_keeps_builtins(tmp_path, monkeypatch) -> None:
+    """Codex Round-2 P2s: blank AGENT_MODE= behaves like unset; PermissionError scanning AGENT_SKILL_DIR keeps builtins."""
+    from pathlib import Path
+    from src.agent.factory import get_skill_manager
+
+    # 1. Blank AGENT_MODE= is normalized as unset (_agent_mode_explicit=False), while AGENT_MODE=false is explicit
+    monkeypatch.setattr(Config, "_instance", None)
+    with patch.dict(
+        os.environ,
+        {
+            "AGENT_MODE": "",
+            "LLM_CHANNELS": "primary",
+            "LLM_PRIMARY_PROTOCOL": "openai",
+            "LLM_PRIMARY_BASE_URL": "https://api.example.com/v1",
+            "LLM_PRIMARY_API_KEY": "sk-test-valid-key",
+            "LLM_PRIMARY_MODELS": "gpt-test",
+            "LITELLM_MODEL": "openai/gpt-test",
+        },
+        clear=True,
+    ), patch("src.config.setup_env"):
+        cfg_blank = Config._load_from_env()
+        assert cfg_blank.agent_mode is False
+        assert cfg_blank._agent_mode_explicit is False
+        assert cfg_blank.is_agent_available() is True
+
+    with patch.dict(
+        os.environ,
+        {
+            "AGENT_MODE": "false",
+            "LLM_CHANNELS": "primary",
+            "LLM_PRIMARY_PROTOCOL": "openai",
+            "LLM_PRIMARY_BASE_URL": "https://api.example.com/v1",
+            "LLM_PRIMARY_API_KEY": "sk-test-valid-key",
+            "LLM_PRIMARY_MODELS": "gpt-test",
+            "LITELLM_MODEL": "openai/gpt-test",
+        },
+        clear=True,
+    ), patch("src.config.setup_env"):
+        cfg_false = Config._load_from_env()
+        assert cfg_false.agent_mode is False
+        assert cfg_false._agent_mode_explicit is True
+        assert cfg_false.is_agent_available() is False
+
+    # 2. Unreadable custom skill directory (PermissionError on Path.is_dir) still returns built-in skills
+    unreadable_dir = tmp_path / "restricted_skills"
+    original_is_dir = Path.is_dir
+
+    def _raising_is_dir(self):
+        if str(self) == str(unreadable_dir):
+            raise PermissionError("Permission denied")
+        return original_is_dir(self)
+
+    with patch.object(Path, "is_dir", _raising_is_dir):
+        sm = get_skill_manager(SimpleNamespace(agent_skill_dir=str(unreadable_dir)))
+    assert sm.get("bull_trend") is not None
+    assert sm.get("growth_quality") is not None
+
+
+def test_deleted_custom_skill_invalidates_catalog_cache_for_screening_funnel(tmp_path, monkeypatch) -> None:
+    """Codex Round-2 P2: deleting a previously loaded custom skill from the same AGENT_SKILL_DIR
+    must invalidate the cached SkillManager so analyze-top stops forwarding it and defers to AGENT_SKILLS."""
+    custom_dir = tmp_path / "custom_skills"
+    custom_dir.mkdir()
+    custom_skill_file = custom_dir / "ephemeral_alpha.yaml"
+    custom_skill_file.write_text(
+        """name: ephemeral_alpha
+display_name: Ephemeral Alpha
+description: Temporary custom strategy skill
+instructions: |
+  Evaluate ephemeral alpha conditions.
+""",
+        encoding="utf-8",
+    )
+
+    cfg = Config()
+    cfg.agent_skill_dir = str(custom_dir)
+    cfg.agent_skills = ["momentum_quality"]
+
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'screen_deleted_skill.db'}")
+    db.save_screening_run({
+        "run_id": "run-ephemeral",
+        "strategy": "custom_ephemeral",
+        "market": "cn",
+        "analysis_skills": ["ephemeral_alpha"],
+        "candidate_count": 1,
+        "candidates": [{"code": "600519", "name": "贵州茅台", "score": 90.0}],
+    })
+
+    monkeypatch.setattr(AnalysisTaskQueue, "_instance", None)
+    with patch("src.config.get_config", return_value=cfg):
+        # First pass loads and caches custom_dir containing ephemeral_alpha
+        queue_before = AnalysisTaskQueue(max_workers=1)
+        with patch.object(queue_before, "_executor"):
+            res_before = analyze_screening_candidates(
+                "run-ephemeral",
+                top_n=1,
+                task_queue=queue_before,
+                db_manager=db,
+            )
+        assert res_before["analysis_skills"] == ["ephemeral_alpha"]
+        assert queue_before.get_task(res_before["submitted"][0]["task_id"]).skills == ["ephemeral_alpha"]
+
+        # Delete the custom skill file from the SAME AGENT_SKILL_DIR without changing the path
+        custom_skill_file.unlink()
+
+        monkeypatch.setattr(AnalysisTaskQueue, "_instance", None)
+        queue_after = AnalysisTaskQueue(max_workers=1)
+        with patch.object(queue_after, "_executor"):
+            res_after = analyze_screening_candidates(
+                "run-ephemeral",
+                top_n=1,
+                task_queue=queue_after,
+                db_manager=db,
+            )
+        assert res_after["analysis_skills"] == []
+        assert queue_after.get_task(res_after["submitted"][0]["task_id"]).skills is None
+
+
+
+
 

@@ -2469,7 +2469,7 @@ describe('StockScreeningPage', () => {
           runId: 'run-persisted-skills',
           strategy: 'custom_growth',
           market: 'cn',
-          analysisSkills: ['growth_quality', 'growth_quality'],
+          analysisSkills: ['growth_quality', 'growth_quality', 'all', 'ALL'],
           candidateCount: 1,
           candidates: [
             { rank: 1, code: '600519', name: '贵州茅台', score: 90, reason: 'persisted', raw: {} },

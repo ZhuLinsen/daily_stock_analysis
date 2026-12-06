@@ -107,7 +107,12 @@ def safe_string_list(value: object, *, max_len: int = 80) -> list[str]:
 
 
 def normalize_analysis_skills(value: object) -> list[str]:
-    """Normalize and deduplicate screening ``analysis_skills`` while preserving order."""
+    """Normalize and deduplicate screening ``analysis_skills`` while preserving order.
+
+    The wildcard ``all`` is excluded because screening strategy mappings target
+    specific analysis skills; omitted or empty mappings defer to the receiving
+    instance's configured ``AGENT_SKILLS`` or default skill policy.
+    """
     if isinstance(value, str):
         raw_items: list[object] = value.split(",")
     elif isinstance(value, (list, tuple)):
@@ -121,7 +126,7 @@ def normalize_analysis_skills(value: object) -> list[str]:
         if not isinstance(item, str):
             continue
         cleaned = item.strip()
-        if cleaned and cleaned not in seen:
+        if cleaned and cleaned.lower() != "all" and cleaned not in seen:
             seen.add(cleaned)
             normalized.append(cleaned)
     return normalized

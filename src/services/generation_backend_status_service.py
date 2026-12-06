@@ -14,6 +14,7 @@ from src.config import (
     ANSPIRE_LLM_MODEL_DEFAULT,
     Config,
     _get_litellm_provider,
+    _safe_urlparse,
     _uses_direct_env_provider,
     channel_allows_empty_api_key,
     get_configured_llm_models,
@@ -681,7 +682,9 @@ class GenerationBackendStatusService:
         )
 
     def _build_backend_config(self) -> SimpleNamespace:
-        model_list = self._build_litellm_model_list(self._effective_map)
+        model_list, blocks_legacy_fallback = self._build_litellm_model_list_with_flags(
+            self._effective_map
+        )
         route_models = get_configured_llm_models(model_list)
         litellm_model = (self._effective_map.get("LITELLM_MODEL") or "").strip()
         uses_legacy_router = bool(model_list) and all(
@@ -718,6 +721,7 @@ class GenerationBackendStatusService:
             opencode_cli_model=(self._effective_map.get("OPENCODE_CLI_MODEL") or "").strip(),
             litellm_model=litellm_model,
             llm_model_list=model_list,
+            llm_blocks_legacy_fallback=blocks_legacy_fallback,
         )
 
     def _fallback_from_map(self) -> str:
@@ -745,6 +749,7 @@ class GenerationBackendStatusService:
             litellm_model=config.litellm_model,
             litellm_fallback_models=self._split_csv(self._effective_map.get("LITELLM_FALLBACK_MODELS") or ""),
             llm_model_list=config.llm_model_list,
+            llm_blocks_legacy_fallback=config.llm_blocks_legacy_fallback,
             gemini_api_keys=self._split_csv(
                 self._effective_map.get("GEMINI_API_KEYS")
                 or self._effective_map.get("GEMINI_API_KEY")
@@ -768,22 +773,46 @@ class GenerationBackendStatusService:
         )
 
     @classmethod
-    def _build_litellm_model_list(cls, effective_map: Dict[str, str]) -> List[Dict[str, Any]]:
+    def _build_litellm_model_list_with_flags(
+        cls,
+        effective_map: Dict[str, str],
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        # Priority 1: LITELLM_CONFIG (fall through when file is missing/empty,
+        # matching Config._load_from_env()).
         litellm_config_path = (effective_map.get("LITELLM_CONFIG") or "").strip()
         if litellm_config_path:
-            return Config._parse_litellm_yaml(litellm_config_path)
+            parsed_yaml_models = Config._parse_litellm_yaml(litellm_config_path)
+            if get_configured_llm_models(parsed_yaml_models):
+                return parsed_yaml_models, False
 
-        channels = cls._parse_llm_channels_from_map(effective_map)
-        if channels:
-            return Config._channels_to_model_list(channels)
-
-        return Config._legacy_keys_to_model_list(
-            cls._split_csv(effective_map.get("GEMINI_API_KEYS") or effective_map.get("GEMINI_API_KEY") or ""),
-            cls._split_csv(effective_map.get("ANTHROPIC_API_KEYS") or effective_map.get("ANTHROPIC_API_KEY") or ""),
-            cls._openai_keys_from_map(effective_map),
-            cls._openai_base_url_from_map(effective_map),
-            cls._split_csv(effective_map.get("DEEPSEEK_API_KEYS") or effective_map.get("DEEPSEEK_API_KEY") or ""),
+        # Priority 2: LLM_CHANNELS (skip legacy fallback when invalid explicit
+        # channel/Hermes config blocks it, matching Config._load_from_env()).
+        channels, blocks_legacy_fallback = cls._parse_llm_channels_from_map_with_flags(
+            effective_map
         )
+        if channels:
+            channel_model_list = Config._channels_to_model_list(channels)
+            if channel_model_list:
+                return channel_model_list, blocks_legacy_fallback
+        if blocks_legacy_fallback:
+            return [], True
+
+        # Priority 3: Legacy env vars.
+        return (
+            Config._legacy_keys_to_model_list(
+                cls._split_csv(effective_map.get("GEMINI_API_KEYS") or effective_map.get("GEMINI_API_KEY") or ""),
+                cls._split_csv(effective_map.get("ANTHROPIC_API_KEYS") or effective_map.get("ANTHROPIC_API_KEY") or ""),
+                cls._openai_keys_from_map(effective_map),
+                cls._openai_base_url_from_map(effective_map),
+                cls._split_csv(effective_map.get("DEEPSEEK_API_KEYS") or effective_map.get("DEEPSEEK_API_KEY") or ""),
+            ),
+            False,
+        )
+
+    @classmethod
+    def _build_litellm_model_list(cls, effective_map: Dict[str, str]) -> List[Dict[str, Any]]:
+        model_list, _ = cls._build_litellm_model_list_with_flags(effective_map)
+        return model_list
 
     @classmethod
     def _openai_keys_from_map(cls, effective_map: Dict[str, str]) -> List[str]:
@@ -833,28 +862,45 @@ class GenerationBackendStatusService:
         return ""
 
     @classmethod
-    def _parse_llm_channels_from_map(cls, effective_map: Dict[str, str]) -> List[Dict[str, Any]]:
+    def _parse_llm_channels_from_map_with_flags(
+        cls,
+        effective_map: Dict[str, str],
+    ) -> Tuple[List[Dict[str, Any]], bool]:
         channels: List[Dict[str, Any]] = []
+        blocks_legacy_fallback = False
         for raw_name in cls._split_csv(resolve_llm_channel_names(effective_map)):
             name = raw_name.strip()
             if not name:
                 continue
             lower = name.lower()
             prefix = f"LLM_{name.upper()}"
+
+            base_url = resolve_llm_channel_base_url(name, effective_map.get(f"{prefix}_BASE_URL")) or None
+            if lower == "anspire" and not base_url:
+                base_url = (effective_map.get("ANSPIRE_LLM_BASE_URL") or ANSPIRE_LLM_BASE_URL_DEFAULT).strip() or None
+            if base_url:
+                parsed_base_url = _safe_urlparse(base_url)
+                if (
+                    parsed_base_url is None
+                    or parsed_base_url.scheme.lower() not in {"http", "https"}
+                    or not parsed_base_url.netloc
+                ):
+                    blocks_legacy_fallback = True
+                    continue
+
             enabled_raw = effective_map.get(f"{prefix}_ENABLED")
             if lower == "anspire" and not (enabled_raw or "").strip():
                 enabled_raw = effective_map.get("ANSPIRE_LLM_ENABLED")
             if not parse_env_bool(enabled_raw, default=True):
                 continue
 
-            base_url = resolve_llm_channel_base_url(name, effective_map.get(f"{prefix}_BASE_URL")) or None
-            if lower == "anspire" and not base_url:
-                base_url = (effective_map.get("ANSPIRE_LLM_BASE_URL") or ANSPIRE_LLM_BASE_URL_DEFAULT).strip() or None
             protocol_raw = (effective_map.get(f"{prefix}_PROTOCOL") or "").strip()
             if lower == "anspire" and not protocol_raw:
                 protocol_raw = "openai"
             api_surface_raw = (effective_map.get(f"{prefix}_API_SURFACE") or "").strip()
             if not is_supported_llm_channel_api_surface_value(api_surface_raw):
+                if is_reserved_hermes_name(name):
+                    blocks_legacy_fallback = True
                 continue
             api_surface = normalize_llm_channel_api_surface(api_surface_raw)
 
@@ -877,6 +923,7 @@ class GenerationBackendStatusService:
 
             if is_reserved_hermes_name(name):
                 if api_surface == "responses":
+                    blocks_legacy_fallback = True
                     continue
                 result = parse_hermes_channel(
                     enabled=True,
@@ -887,6 +934,7 @@ class GenerationBackendStatusService:
                     extra_headers_raw=(effective_map.get(f"{prefix}_EXTRA_HEADERS") or "").strip(),
                     models=raw_models or [HERMES_DEFAULT_MODEL],
                 )
+                blocks_legacy_fallback = blocks_legacy_fallback or result.blocks_legacy_fallback
                 if result.channel is not None:
                     channels.append(result.channel)
                 continue
@@ -916,13 +964,18 @@ class GenerationBackendStatusService:
                 }
             )
         surface_conflicts = set(find_llm_channel_surface_conflicts(channels))
-        if not surface_conflicts:
-            return channels
-        return [
-            channel
-            for channel in channels
-            if not set(channel.get("models") or []).intersection(surface_conflicts)
-        ]
+        if surface_conflicts:
+            channels = [
+                channel
+                for channel in channels
+                if not set(channel.get("models") or []).intersection(surface_conflicts)
+            ]
+        return channels, blocks_legacy_fallback
+
+    @classmethod
+    def _parse_llm_channels_from_map(cls, effective_map: Dict[str, str]) -> List[Dict[str, Any]]:
+        channels, _ = cls._parse_llm_channels_from_map_with_flags(effective_map)
+        return channels
 
     @staticmethod
     def _parse_json_object(value: str) -> Optional[Dict[str, Any]]:

@@ -1335,7 +1335,7 @@ const StockScreeningPage: React.FC = () => {
       new Set(
         rawSkills
           .map((item) => String(item || '').trim())
-          .filter(Boolean),
+          .filter((item) => Boolean(item) && item.toLowerCase() !== 'all'),
       ),
     );
     navigate('/', {

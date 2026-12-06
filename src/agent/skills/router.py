@@ -151,11 +151,6 @@ class SkillRouter:
     @staticmethod
     def _get_available_skills() -> list:
         try:
-            from src.agent.factory import _SKILL_MANAGER_PROTOTYPE
-
-            if _SKILL_MANAGER_PROTOTYPE is not None:
-                return list(_SKILL_MANAGER_PROTOTYPE.list_skills())
-
             from src.agent.factory import get_skill_manager
 
             sm = get_skill_manager()
