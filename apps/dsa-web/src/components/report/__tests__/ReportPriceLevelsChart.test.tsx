@@ -168,6 +168,13 @@ describe('ReportPriceLevelsChart helpers & component', () => {
     expect(parseStrategyPriceLevel('Take profit when RSI rises above 70 and price reaches $60')).toBe(60);
     expect(parseStrategyPriceLevel('Ideal buy: $.50')).toBe(0.5);
     expect(parseStrategyPriceLevel('Stop loss: if price falls below 50¢')).toBe(0.5);
+    expect(parseStrategyPriceLevel('AUD 40.00')).toBe(40);
+    expect(parseStrategyPriceLevel('A$40.50, max 5% risk')).toBe(40.5);
+    expect(parseStrategyPriceLevel('Current price: A$42.00; buy at A$40.00')).toBe(40);
+    expect(parseStrategyPriceLevel('Current price: AUD 42.00; stop loss AUD 38.50')).toBe(38.5);
+    expect(parseStrategyPriceLevel('Take profit: A$10/12, sell in two tranches')).toBe(10);
+    expect(parseStrategyPriceLevel('1,250.50 AUD')).toBe(1250.5);
+    expect(parseStrategyPriceLevel('(A$48)')).toBe(48);
     expect(parseStrategyPriceLevel('+12%')).toBeNull();
     expect(parseStrategyPriceLevel('-2.5')).toBeNull();
   });

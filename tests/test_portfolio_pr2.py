@@ -925,6 +925,100 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertEqual(payload["stale_count"], 0)
         self.assertEqual(payload["error_count"], 1)
 
+    def test_fx_refresh_fetches_base_to_cny_for_pure_non_cny_accounts_and_prevents_1_to_1_fallback(self) -> None:
+        kr_account = self.service.create_account(
+            name="KR",
+            broker="Demo",
+            market="kr",
+            base_currency="KRW",
+        )
+        kr_id = kr_account["id"]
+        self.service.record_cash_ledger(
+            account_id=kr_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=1_000_000.0,
+            currency="KRW",
+        )
+        self.service.record_trade(
+            account_id=kr_id,
+            symbol="005930.KS",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=70_000.0,
+            market="kr",
+        )
+        self._save_close("005930.KS", date(2026, 1, 2), 70_000.0)
+        self._save_close("005930.KS", date(2026, 1, 3), 75_000.0)
+
+        cn_account = self.service.create_account(
+            name="CN",
+            broker="Demo",
+            market="cn",
+            base_currency="CNY",
+        )
+        cn_id = cn_account["id"]
+        self.service.record_cash_ledger(
+            account_id=cn_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=5000.0,
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=cn_id,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=500.0,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 2), 500.0)
+        self._save_close("600519", date(2026, 1, 3), 500.0)
+
+        # Duplicate KRW account to verify refresh_fx_rates deduplicates (KRW, CNY) in a single run
+        self.service.create_account(
+            name="KR-2",
+            broker="Demo",
+            market="kr",
+            base_currency="KRW",
+        )
+
+        fetched_pairs: list[tuple[str, str]] = []
+
+        def _fake_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
+            del as_of_date
+            fetched_pairs.append((from_currency, to_currency))
+            if (from_currency, to_currency) == ("KRW", "CNY"):
+                return 0.0052
+            return None
+
+        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_fake_fetch):
+            summary = self.service.refresh_fx_rates(as_of=date(2026, 1, 3))
+
+        self.assertEqual(fetched_pairs, [("KRW", "CNY")])
+        self.assertEqual(summary["pair_count"], 1)
+        self.assertEqual(summary["updated_count"], 1)
+        self.assertEqual(summary["error_count"], 0)
+
+        snapshot = self.service.get_portfolio_snapshot(as_of=date(2026, 1, 3), cost_method="fifo")
+        self.assertFalse(snapshot["fx_stale"])
+        # KR market value = 750,000 KRW * 0.0052 = 3,900 CNY; CN market value = 5,000 CNY -> 8,900 CNY (not 755,000!)
+        self.assertAlmostEqual(snapshot["total_market_value"], 8900.0, places=4)
+
+        risk_report = self.risk_service.get_risk_report(as_of=date(2026, 1, 3), cost_method="fifo")
+        top_by_symbol = {row["symbol"]: row for row in risk_report["concentration"]["top_positions"]}
+        self.assertAlmostEqual(top_by_symbol["005930.KS"]["market_value_base"], 3900.0, places=4)
+        self.assertAlmostEqual(top_by_symbol["600519"]["market_value_base"], 5000.0, places=4)
+        # Historical backfill days (Jan 1-2) before first FX refresh (Jan 3) must use Jan 3 FX rate
+        # instead of 1:1 CNY fallback, avoiding a false ~99% drawdown alert on a profitable KRW account.
+        self.assertEqual(risk_report["drawdown"]["max_drawdown_pct"], 0.0)
+        self.assertFalse(risk_report["drawdown"]["alert"])
+        self.assertTrue(risk_report["drawdown"]["fx_stale"])
+
     def test_import_and_risk_endpoints(self) -> None:
         create_resp = self.client.post(
             "/api/v1/portfolio/accounts",

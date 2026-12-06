@@ -522,12 +522,24 @@ class PortfolioRiskService:
         stale_flag = False
         for row in rows:
             key = row.snapshot_date.isoformat()
-            converted, stale, _ = self.portfolio_service.convert_amount(
-                amount=float(row.total_equity or 0.0),
-                from_currency=str(row.base_currency or "CNY"),
+            equity_val = float(row.total_equity or 0.0)
+            from_curr = str(row.base_currency or "CNY")
+            converted, stale, conv_method = self.portfolio_service.convert_amount(
+                amount=equity_val,
+                from_currency=from_curr,
                 to_currency="CNY",
                 as_of_date=row.snapshot_date,
             )
+            if conv_method == "fallback_1_to_1" and row.snapshot_date < as_of_date:
+                as_of_converted, _, as_of_method = self.portfolio_service.convert_amount(
+                    amount=equity_val,
+                    from_currency=from_curr,
+                    to_currency="CNY",
+                    as_of_date=as_of_date,
+                )
+                if as_of_method != "fallback_1_to_1":
+                    converted = as_of_converted
+                    stale = True
             grouped[key] = grouped.get(key, 0.0) + converted
             stale_flag = stale_flag or stale or bool(row.fx_stale)
 

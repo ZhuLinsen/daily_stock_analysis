@@ -1725,6 +1725,46 @@ class PortfolioServiceTestCase(unittest.TestCase):
                     with repo.portfolio_write_session():
                         pass
 
+    def test_default_currency_for_all_supported_markets(self) -> None:
+        expected = {
+            "cn": "CNY",
+            "hk": "HKD",
+            "us": "USD",
+            "jp": "JPY",
+            "kr": "KRW",
+            "tw": "TWD",
+            "au": "AUD",
+        }
+        for market, expected_currency in expected.items():
+            with self.subTest(market=market):
+                self.assertEqual(PortfolioService._default_currency_for_market(market), expected_currency)
+                account = self.service.create_account(
+                    name=f"default-{market}",
+                    broker="Demo",
+                    market=market,
+                    base_currency=expected_currency,
+                )
+                aid = account["id"]
+                symbol_map = {
+                    "cn": "600519",
+                    "hk": "HK00700",
+                    "us": "AAPL",
+                    "jp": "7203.T",
+                    "kr": "005930.KS",
+                    "tw": "2330.TW",
+                    "au": "BHP.AX",
+                }
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol_map[market],
+                    trade_date=date(2026, 1, 2),
+                    side="buy",
+                    quantity=10,
+                    price=100,
+                )
+                trades = self.service.list_trade_events(account_id=aid)["items"]
+                self.assertEqual(trades[0]["currency"], expected_currency)
+
 
 if __name__ == "__main__":
     unittest.main()

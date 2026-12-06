@@ -1,0 +1,62 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for sniper_points parser and ASX alert market close handling."""
+
+from __future__ import annotations
+
+from datetime import datetime, time
+import unittest
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from src.services.alert_indicators import _MARKET_CLOSE_TIMES, _drop_partial_today
+from src.utils.sniper_points import parse_sniper_value
+
+
+class SniperPointsAndAuAlertTestCase(unittest.TestCase):
+    def test_parse_sniper_value_ignores_trailing_percentages_indicators_and_ratios(self) -> None:
+        cases = [
+            ("Stop-loss: $172.00, max 5% risk", 172.0),
+            ("172.00元，最大回撤5%", 172.0),
+            ("172.00元，风控提示：最大回撤5%", 172.0),
+            ("AUD 40.00", 40.0),
+            ("A$40.00, max 5% risk", 40.0),
+            ("HK$380.50, stop 4%", 380.5),
+            ("USD 172.00, R/R 1:2", 172.0),
+            ("¥1,480.00, 乖离率<3%", 1480.0),
+            ("Stop-loss: $172.00 if RSI14 < 30", 172.0),
+            ("Stop-loss: $172.00, current price $180.00", 172.0),
+            ("跌破前低（48元）", 48.0),
+            ("Stop-loss: ($48)", 48.0),
+            ("max 5% risk", None),
+            ("最大回撤5%", None),
+            ("MA5 / MA10 / MA20 / MA60 / RSI14", None),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(parse_sniper_value(raw), expected)
+
+    def test_asx_market_close_time_drops_partial_intraday_bar_before_1611_sydney(self) -> None:
+        self.assertEqual(_MARKET_CLOSE_TIMES.get("au"), time(16, 11))
+
+        sydney_tz = ZoneInfo("Australia/Sydney")
+        df = pd.DataFrame(
+            [
+                {"date": "2026-03-09", "open": 40.0, "high": 41.0, "low": 39.5, "close": 40.5},
+                {"date": "2026-03-10", "open": 40.5, "high": 41.2, "low": 40.1, "close": 41.0},
+            ]
+        )
+
+        with patch("src.services.alert_indicators._XCALS_AVAILABLE", False):
+            before_close = datetime(2026, 3, 10, 16, 5, tzinfo=sydney_tz)
+            dropped = _drop_partial_today(df, stock_code="BHP.AX", now=before_close)
+            self.assertEqual(list(dropped["date"]), ["2026-03-09"])
+
+            after_close = datetime(2026, 3, 10, 16, 12, tzinfo=sydney_tz)
+            kept = _drop_partial_today(df, stock_code="BHP.AX", now=after_close)
+            self.assertEqual(list(kept["date"]), ["2026-03-09", "2026-03-10"])
+
+
+if __name__ == "__main__":
+    unittest.main()

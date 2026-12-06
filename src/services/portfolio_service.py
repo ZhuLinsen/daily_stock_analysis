@@ -39,6 +39,7 @@ VALID_COST_METHODS = {"fifo", "avg"}
 VALID_SIDES = {"buy", "sell"}
 VALID_CASH_DIRECTIONS = {"in", "out"}
 VALID_CORPORATE_ACTIONS = {"cash_dividend", "split_adjustment"}
+AGGREGATE_CURRENCY = "CNY"
 PORTFOLIO_FX_REFRESH_DISABLED_REASON = "portfolio_fx_update_disabled"
 PORTFOLIO_REALTIME_QUOTE_MAX_WORKERS = 4
 
@@ -620,7 +621,7 @@ class PortfolioService:
             account_rows = self.repo.list_accounts(include_inactive=False)
 
         accounts_payload: List[Dict[str, Any]] = []
-        aggregate_currency = "CNY"
+        aggregate_currency = AGGREGATE_CURRENCY
         aggregate = {
             "total_cash": 0.0,
             "total_market_value": 0.0,
@@ -773,11 +774,13 @@ class PortfolioService:
             "stale_count": 0,
             "error_count": 0,
         }
+        seen_pairs: Set[Tuple[str, str]] = set()
         for account in account_rows:
             item = self._refresh_account_fx_rates(
                 account=account,
                 as_of_date=as_of_date,
                 refresh_enabled=refresh_enabled,
+                seen_pairs=seen_pairs,
             )
             summary["pair_count"] += item["pair_count"]
             summary["updated_count"] += item["updated_count"]
@@ -1634,16 +1637,19 @@ class PortfolioService:
             as_of_date=as_of_date,
         )
 
-    def _list_account_refresh_fx_currencies(
+    def _list_account_refresh_fx_pairs(
         self,
         *,
         account: Any,
         as_of_date: date,
         strict: bool = True,
-    ) -> List[str]:
-        """Return distinct non-base currencies participating in refresh for one account."""
+    ) -> List[Tuple[str, str]]:
+        """Return distinct ``(from_currency, to_currency)`` pairs needed to value one account and aggregate to CNY."""
         base_currency = self._normalize_currency(account.base_currency)
-        currencies: Set[str] = set()
+        pairs: Set[Tuple[str, str]] = set()
+        if base_currency != AGGREGATE_CURRENCY:
+            pairs.add((base_currency, AGGREGATE_CURRENCY))
+
         rows = list(self.repo.list_trades(account.id, as_of=as_of_date))
         rows.extend(self.repo.list_cash_ledger(account.id, as_of=as_of_date))
         for row in rows:
@@ -1660,8 +1666,23 @@ class PortfolioService:
                 )
                 continue
             if currency != base_currency:
-                currencies.add(currency)
-        return sorted(currencies)
+                pairs.add((currency, base_currency))
+        return sorted(pairs)
+
+    def _list_account_refresh_fx_currencies(
+        self,
+        *,
+        account: Any,
+        as_of_date: date,
+        strict: bool = True,
+    ) -> List[str]:
+        """Return distinct source currencies participating in FX refresh for one account."""
+        pairs = self._list_account_refresh_fx_pairs(
+            account=account,
+            as_of_date=as_of_date,
+            strict=strict,
+        )
+        return sorted({from_currency for from_currency, _ in pairs})
 
     def _refresh_account_fx_rates(
         self,
@@ -1669,39 +1690,43 @@ class PortfolioService:
         account: Any,
         as_of_date: date,
         refresh_enabled: bool,
+        seen_pairs: Optional[Set[Tuple[str, str]]] = None,
     ) -> Dict[str, int]:
         """Refresh FX pairs for one account and keep stale fallback on failures."""
-        refresh_currencies = self._list_account_refresh_fx_currencies(
+        refresh_pairs = self._list_account_refresh_fx_pairs(
             account=account,
             as_of_date=as_of_date,
             strict=refresh_enabled,
         )
+        if seen_pairs is not None:
+            refresh_pairs = [pair for pair in refresh_pairs if pair not in seen_pairs]
+            seen_pairs.update(refresh_pairs)
+
         if not refresh_enabled:
             return {
-                "pair_count": len(refresh_currencies),
+                "pair_count": len(refresh_pairs),
                 "updated_count": 0,
                 "stale_count": 0,
                 "error_count": 0,
             }
 
-        base_currency = self._normalize_currency(account.base_currency)
         summary = {
-            "pair_count": len(refresh_currencies),
+            "pair_count": len(refresh_pairs),
             "updated_count": 0,
             "stale_count": 0,
             "error_count": 0,
         }
-        for from_currency in refresh_currencies:
+        for from_currency, to_currency in refresh_pairs:
             try:
                 rate = self._fetch_fx_rate_from_yfinance(
                     from_currency=from_currency,
-                    to_currency=base_currency,
+                    to_currency=to_currency,
                     as_of_date=as_of_date,
                 )
                 if rate is not None and rate > 0:
                     self.repo.save_fx_rate(
                         from_currency=from_currency,
-                        to_currency=base_currency,
+                        to_currency=to_currency,
                         rate_date=as_of_date,
                         rate=rate,
                         source="yfinance",
@@ -1713,20 +1738,20 @@ class PortfolioService:
                 logger.warning(
                     "FX online fetch failed for %s/%s on %s: %s",
                     from_currency,
-                    base_currency,
+                    to_currency,
                     as_of_date.isoformat(),
                     exc,
                 )
 
             fallback = self.repo.get_latest_fx_rate(
                 from_currency=from_currency,
-                to_currency=base_currency,
+                to_currency=to_currency,
                 as_of=as_of_date,
             )
             if fallback is not None and float(fallback.rate or 0.0) > 0:
                 self.repo.save_fx_rate(
                     from_currency=from_currency,
-                    to_currency=base_currency,
+                    to_currency=to_currency,
                     rate_date=as_of_date,
                     rate=float(fallback.rate),
                     source=(fallback.source or "cache_fallback"),
@@ -1992,13 +2017,14 @@ class PortfolioService:
 
     @staticmethod
     def _default_currency_for_market(market: str) -> str:
-        if market == "au":
-            return "AUD"
-        if market == "hk":
-            return "HKD"
-        if market == "us":
-            return "USD"
-        return "CNY"
+        return {
+            "au": "AUD",
+            "hk": "HKD",
+            "jp": "JPY",
+            "kr": "KRW",
+            "tw": "TWD",
+            "us": "USD",
+        }.get(market, "CNY")
 
 
 def normalize_position_key(symbol: str, market: str, currency: str) -> Tuple[str, str, str]:
