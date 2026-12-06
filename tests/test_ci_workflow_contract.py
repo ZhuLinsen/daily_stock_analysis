@@ -491,37 +491,46 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     assert {"platform": "linux/arm64", "arch": "arm64", "runner": "ubuntu-24.04-arm"} in docker_matrix
     assert set(jobs["docker-merge-manifest"]["needs"]) == {
         "pre-release-gate",
+        "release-notes",
         "docker-build",
         "desktop-windows",
         "desktop-macos",
     }
     assert set(jobs["publish-release"]["needs"]) == {
         "pre-release-gate",
+        "release-notes",
         "docker-merge-manifest",
         "desktop-windows",
         "desktop-macos",
     }
+    assert "permissions" not in jobs["pre-release-gate"]
+    assert jobs["release-notes"]["needs"] == ["pre-release-gate"]
+    assert jobs["release-notes"]["permissions"]["contents"] == "write"
     pre_outputs = jobs["pre-release-gate"]["outputs"]
-    assert "ghcr_repo" in pre_outputs
+    assert "ghcr_repo" not in pre_outputs
     assert "dockerhub_repo" not in pre_outputs
-    assert any(
-        "tr '[:upper:]' '[:lower:]'" in str(step.get("run", ""))
-        for step in jobs["pre-release-gate"]["steps"]
-    )
-    assert any(
-        "tr '[:upper:]' '[:lower:]'" in str(step.get("run", ""))
-        for step in jobs["docker-build"]["steps"]
-    )
-    assert any(
-        "tr '[:upper:]' '[:lower:]'" in str(step.get("run", ""))
-        for step in jobs["docker-merge-manifest"]["steps"]
-    )
+    for job_name in ("docker-build", "docker-merge-manifest"):
+        resolve_ghcr = next(
+            step
+            for step in jobs[job_name]["steps"]
+            if step.get("name") == "Resolve GHCR repository"
+        )
+        assert "tr '[:upper:]' '[:lower:]'" in str(resolve_ghcr.get("run", ""))
+        assert 'echo "GHCR_REPO=${GHCR_REPO}" >> "$GITHUB_ENV"' in str(resolve_ghcr.get("run", ""))
+        resolve_dockerhub = next(
+            step
+            for step in jobs[job_name]["steps"]
+            if step.get("name") == "Resolve Docker Hub repository"
+        )
+        assert "tr '[:upper:]' '[:lower:]'" in str(resolve_dockerhub.get("run", ""))
     build_text = yaml.dump(jobs["docker-build"], sort_keys=False, width=4096)
     merge_text = yaml.dump(jobs["docker-merge-manifest"], sort_keys=False, width=4096)
-    assert "needs.pre-release-gate.outputs.ghcr_repo" in build_text
-    assert "needs.pre-release-gate.outputs.ghcr_repo" in merge_text
+    assert "needs.pre-release-gate.outputs.ghcr_repo" not in build_text
+    assert "needs.pre-release-gate.outputs.ghcr_repo" not in merge_text
     assert "needs.pre-release-gate.outputs.dockerhub_repo" not in build_text
     assert "needs.pre-release-gate.outputs.dockerhub_repo" not in merge_text
+    assert "${{ env.GHCR_REPO }}" in build_text
+    assert "${{ env.GHCR_REPO }}" in merge_text
     assert "${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}" not in build_text
     assert "${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}" not in merge_text
 
