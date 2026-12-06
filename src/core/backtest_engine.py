@@ -237,20 +237,21 @@ class BacktestEngine:
         direction_expected = cls.infer_direction_expected(operation_advice)
         position = cls.infer_position_recommendation(operation_advice)
 
-        if raw_end_close is not None and (end_close is None or stock_return_pct is None):
-            return {
-                "analysis_date": analysis_date,
-                "eval_window_days": eval_days,
-                "engine_version": config.engine_version,
-                "eval_status": "error",
-                "operation_advice": operation_advice,
-                "position_recommendation": position,
-                "direction_expected": direction_expected,
-                "start_price": start_price_value,
-                "end_close": None,
-                "max_high": max_high,
-                "min_low": min_low,
-            }
+        if end_close is None or stock_return_pct is None:
+            if raw_end_close is not None or position != "long":
+                return {
+                    "analysis_date": analysis_date,
+                    "eval_window_days": eval_days,
+                    "engine_version": config.engine_version,
+                    "eval_status": "error",
+                    "operation_advice": operation_advice,
+                    "position_recommendation": position,
+                    "direction_expected": direction_expected,
+                    "start_price": start_price_value,
+                    "end_close": None,
+                    "max_high": max_high,
+                    "min_low": min_low,
+                }
 
         outcome, direction_correct = cls._classify_outcome(
             stock_return_pct=stock_return_pct,
@@ -821,25 +822,33 @@ class BacktestEngine:
             raw_open = getattr(bar, "open", None) if use_gap_open_stop_fill else None
             low = cls._finite_optional_float(raw_low)
             high = cls._finite_optional_float(raw_high)
-            open_price = cls._finite_optional_float(raw_open) if use_gap_open_stop_fill else None
+            raw_open_parsed = cls._finite_optional_float(raw_open) if use_gap_open_stop_fill else None
+            open_price = raw_open_parsed if (raw_open_parsed is not None and raw_open_parsed > 0) else None
+            open_stop_hit = (
+                stop_loss_value is not None
+                and open_price is not None
+                and open_price <= stop_loss_value
+            )
+            open_tp_hit = (
+                take_profit_value is not None
+                and open_price is not None
+                and open_price >= take_profit_value
+            )
             # NaN written via save_daily_data becomes SQLite NULL, so any missing or
-            # non-finite bound on an active target makes hit ordering undecidable.
+            # non-finite bound on an active target (not already resolved by open) makes
+            # hit ordering undecidable.
             if (
-                (stop_loss_value is not None and low is None)
-                or (take_profit_value is not None and high is None)
-                or (use_gap_open_stop_fill and raw_open is not None and open_price is None)
+                (stop_loss_value is not None and not open_stop_hit and low is None)
+                or (take_profit_value is not None and not open_tp_hit and high is None)
+                or (use_gap_open_stop_fill and raw_open is not None and raw_open_parsed is None)
             ):
                 return (None, None, "not_applicable", None, None, None, None)
 
-            if open_price is not None and open_price <= 0:
-                open_price = None
-            stop_hit = stop_loss_value is not None and (
-                (low is not None and low <= stop_loss_value)
-                or (open_price is not None and open_price <= stop_loss_value)
+            stop_hit = open_stop_hit or (
+                stop_loss_value is not None and low is not None and low <= stop_loss_value
             )
-            tp_hit = take_profit_value is not None and (
-                (high is not None and high >= take_profit_value)
-                or (open_price is not None and open_price >= take_profit_value)
+            tp_hit = open_tp_hit or (
+                take_profit_value is not None and high is not None and high >= take_profit_value
             )
 
             if stop_hit:

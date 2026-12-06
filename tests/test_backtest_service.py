@@ -4235,6 +4235,155 @@ class BacktestServiceTestCase(unittest.TestCase):
             self.assertEqual(summary["avg_simulated_return_pct"], 10.0)
             self.assertEqual(summary["quant_metrics"]["sample_count"], 1)
 
+    def test_cash_wait_with_null_end_close_from_nan_daily_save_returns_error(self) -> None:
+        code = "600599"
+        self.db.save_daily_data(
+            pd.DataFrame(
+                [
+                    {"date": date(2024, 1, 5), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0},
+                    {"date": date(2024, 1, 8), "open": 100.0, "high": 102.0, "low": 98.0, "close": float("nan"), "volume": 1000.0},
+                ]
+            ),
+            code=code,
+        )
+        with self.db.get_session() as session:
+            history = AnalysisHistory(
+                query_id="q_cash_null_end_close",
+                code=code,
+                name="贵州茅台",
+                report_type="simple",
+                sentiment_score=50,
+                operation_advice="观望",
+                trend_prediction="震荡",
+                raw_result="{}",
+                created_at=datetime(2024, 1, 5, 20, 0),
+                context_snapshot=_phase_snapshot(date(2024, 1, 5), phase="closing_auction", market="cn"),
+            )
+            session.add(history)
+            session.commit()
+
+        service = BacktestService(self.db)
+        with patch.object(service, "_try_fill_daily_data"):
+            stats = service.run_backtest(code=code, eval_window_days=1, min_age_days=0)
+
+        self.assertEqual(stats["completed"], 0)
+        self.assertEqual(stats["errors"], 1)
+        rows = BacktestRepository(self.db).list_results(code=code, eval_window_days=1, engine_version="v1.2")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].eval_status, "error")
+        self.assertIsNone(rows[0].simulated_return_pct)
+
+    def test_unfiltered_summary_handles_over_2000_rows_with_legacy_corrupted_row(self) -> None:
+        from datetime import timedelta
+
+        code = "000001"
+        base_date = date(2020, 1, 1)
+        total_clean = 2000
+        with self.db.get_session() as session:
+            histories = [
+                AnalysisHistory(
+                    query_id=f"q_2k_{i}",
+                    code=code,
+                    name="平安银行",
+                    report_type="simple",
+                    sentiment_score=80,
+                    operation_advice="买入",
+                    trend_prediction="看涨",
+                    raw_result="{}",
+                    created_at=datetime(2020, 1, 1, 20, 0) + timedelta(days=i),
+                )
+                for i in range(total_clean + 1)
+            ]
+            session.add_all(histories)
+            session.flush()
+
+            results = [
+                BacktestResult(
+                    analysis_history_id=histories[0].id,
+                    code=code,
+                    analysis_date=base_date,
+                    eval_window_days=1,
+                    engine_version="v1.2",
+                    eval_status="completed",
+                    evaluated_at=datetime(2020, 1, 2, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=float("inf"),
+                    stock_return_pct=float("inf"),
+                    direction_expected="up",
+                    direction_correct=False,
+                    outcome="loss",
+                    simulated_return_pct=0.0,
+                )
+            ]
+            for i in range(1, total_clean + 1):
+                d = base_date + timedelta(days=i)
+                results.append(
+                    BacktestResult(
+                        analysis_history_id=histories[i].id,
+                        code=code,
+                        analysis_date=d,
+                        eval_window_days=1,
+                        engine_version="v1.2",
+                        eval_status="completed",
+                        evaluated_at=datetime(d.year, d.month, d.day, 23, 0),
+                        operation_advice="买入",
+                        position_recommendation="long",
+                        start_price=100.0,
+                        end_close=110.0,
+                        stock_return_pct=10.0,
+                        direction_expected="up",
+                        direction_correct=True,
+                        outcome="win",
+                        simulated_return_pct=10.0,
+                    )
+                )
+            session.add_all(results)
+            # Case 1: Stale/unrefreshed summary including the corrupted row (completed_count=2001)
+            session.add(
+                BacktestSummary(
+                    scope="stock",
+                    code=code,
+                    eval_window_days=1,
+                    engine_version="v1.2",
+                    computed_at=datetime(2026, 1, 1, 0, 0),
+                    total_evaluations=total_clean + 1,
+                    completed_count=total_clean + 1,
+                    win_count=total_clean,
+                    loss_count=1,
+                    win_rate_pct=99.9,
+                    avg_stock_return_pct=10.0,
+                    avg_simulated_return_pct=5.0,
+                )
+            )
+            session.commit()
+
+        service = BacktestService(self.db)
+        unrefreshed = service.get_summary(scope="stock", code=code, eval_window_days=1)
+        self.assertIsNotNone(unrefreshed)
+        assert unrefreshed is not None
+        self.assertEqual(unrefreshed["completed_count"], total_clean)
+        self.assertEqual(unrefreshed["win_rate_pct"], 100.0)
+        self.assertEqual(unrefreshed["avg_simulated_return_pct"], 10.0)
+
+        # Case 2: Already-refreshed summary matches clean completed count (2000) -> skips dynamic recompute
+        with self.db.get_session() as session:
+            summary_row = session.query(BacktestSummary).filter_by(scope="stock", code=code).one()
+            summary_row.completed_count = total_clean
+            summary_row.loss_count = 0
+            summary_row.win_rate_pct = 100.0
+            summary_row.avg_simulated_return_pct = 10.0
+            session.commit()
+
+        with patch.object(service, "_build_dynamic_summary") as mock_dynamic:
+            refreshed = service.get_summary(scope="stock", code=code, eval_window_days=1)
+            mock_dynamic.assert_not_called()
+        self.assertIsNotNone(refreshed)
+        assert refreshed is not None
+        self.assertEqual(refreshed["completed_count"], total_clean)
+        self.assertEqual(refreshed["win_rate_pct"], 100.0)
+
 
 if __name__ == "__main__":
     unittest.main()

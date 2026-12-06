@@ -640,6 +640,47 @@ class BacktestEngineTestCase(unittest.TestCase):
         self.assertEqual(res_intraday["simulated_exit_price"], 95.0)
         self.assertAlmostEqual(res_intraday["simulated_return_pct"], -5.0)
 
+    def test_gap_down_open_stop_loss_succeeds_without_intraday_low_and_rejects_nonfinite_open(self):
+        @dataclass
+        class OhlcBar:
+            date: date
+            open: float | None
+            high: float | None
+            low: float | None
+            close: float
+
+        cfg = EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0, engine_version="v1.2")
+        res = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=90.0, high=92.0, low=None, close=91.0),
+            ],
+            stop_loss=95.0,
+            take_profit=None,
+            config=cfg,
+        )
+        self.assertEqual(res["eval_status"], "completed")
+        self.assertTrue(res["hit_stop_loss"])
+        self.assertEqual(res["first_hit"], "stop_loss")
+        self.assertEqual(res["simulated_exit_price"], 90.0)
+        self.assertAlmostEqual(res["simulated_return_pct"], -10.0)
+
+        res_bad_open = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=math.nan, high=92.0, low=89.0, close=91.0),
+            ],
+            stop_loss=95.0,
+            take_profit=None,
+            config=cfg,
+        )
+        self.assertEqual(res_bad_open["first_hit"], "not_applicable")
+        self.assertIsNone(res_bad_open["simulated_return_pct"])
+
 
 if __name__ == "__main__":
     unittest.main()

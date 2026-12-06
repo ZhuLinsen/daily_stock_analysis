@@ -833,14 +833,20 @@ class BacktestService:
         if summary is None:
             return None
         scope_code = None if scope == "overall" else code
-        needs_recompute = self._summary_needs_sanitized_recompute(
-            summary
-        ) or self.repo.has_corrupted_completed_results(
+        needs_recompute = self._summary_needs_sanitized_recompute(summary)
+        if not needs_recompute and self.repo.has_corrupted_completed_results(
             code=scope_code,
             eval_window_days=summary.eval_window_days,
             engine_version=summary.engine_version,
             **identity_kwargs,
-        )
+        ):
+            clean_completed = self.repo.count_clean_completed_results(
+                code=scope_code,
+                eval_window_days=summary.eval_window_days,
+                engine_version=summary.engine_version,
+                **identity_kwargs,
+            )
+            needs_recompute = int(summary.completed_count or 0) != clean_completed
         if needs_recompute:
             cache_key = (
                 scope,
@@ -865,7 +871,7 @@ class BacktestService:
                 code=scope_code,
                 eval_window_days=summary.eval_window_days,
                 engine_version=summary.engine_version,
-                limit=self.MAX_DYNAMIC_SUMMARY_ROWS + 1,
+                limit=None,
                 **identity_kwargs,
             )
             recomputed = self._build_dynamic_summary(
@@ -874,7 +880,7 @@ class BacktestService:
                 code=lookup_code,
                 eval_window_days=summary.eval_window_days,
                 engine_version=summary.engine_version,
-                max_rows=self.MAX_DYNAMIC_SUMMARY_ROWS,
+                max_rows=None,
             )
             if len(cache) >= 64:
                 cache.clear()
