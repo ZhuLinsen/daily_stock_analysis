@@ -150,6 +150,18 @@ def test_highlights_strips_conventional_prefixes_including_improve() -> None:
     assert module._highlights(section) == ["新增行情", "优化体验", "修复告警"]
 
 
+def test_changelog_text_reads_tagged_revision_for_default_changelog(monkeypatch) -> None:
+    module = _load_release_notes_module()
+    monkeypatch.setattr(
+        module,
+        "_run_git",
+        lambda *args: "## [3.36.0]\n### 发布亮点\n- improve: 优化体验\n"
+        if args == ("show", "v3.36.0:docs/CHANGELOG.md")
+        else pytest.fail(f"unexpected git args: {args}"),
+    )
+    assert "### 发布亮点" in module._changelog_text("v3.36.0")
+
+
 def test_archive_keeps_published_edits_and_moves_only_released_pending_items(monkeypatch, tmp_path):
     module = _load_release_notes_module()
     changelog = tmp_path / "CHANGELOG.md"

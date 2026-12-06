@@ -491,17 +491,21 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     assert {"platform": "linux/arm64", "arch": "arm64", "runner": "ubuntu-24.04-arm"} in docker_matrix
     assert set(jobs["docker-merge-manifest"]["needs"]) == {
         "pre-release-gate",
+        "release-notes",
         "docker-build",
         "desktop-windows",
         "desktop-macos",
     }
     assert set(jobs["publish-release"]["needs"]) == {
         "pre-release-gate",
+        "release-notes",
         "docker-merge-manifest",
         "desktop-windows",
         "desktop-macos",
     }
-    assert jobs["pre-release-gate"]["permissions"]["contents"] == "write"
+    assert "permissions" not in jobs["pre-release-gate"]
+    assert jobs["release-notes"]["needs"] == ["pre-release-gate"]
+    assert jobs["release-notes"]["permissions"]["contents"] == "write"
     pre_outputs = jobs["pre-release-gate"]["outputs"]
     assert "ghcr_repo" not in pre_outputs
     assert "dockerhub_repo" not in pre_outputs
