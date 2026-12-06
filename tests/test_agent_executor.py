@@ -25,7 +25,13 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 
 from src.agent.executor import (
     AGENT_SYSTEM_PROMPT,
+    AGENT_SYSTEM_PROMPT_EN,
+    CHAT_SYSTEM_PROMPT,
+    CHAT_SYSTEM_PROMPT_EN,
     LEGACY_DEFAULT_AGENT_SYSTEM_PROMPT,
+    LEGACY_DEFAULT_AGENT_SYSTEM_PROMPT_EN,
+    LEGACY_DEFAULT_CHAT_SYSTEM_PROMPT,
+    LEGACY_DEFAULT_CHAT_SYSTEM_PROMPT_EN,
     AgentExecutor,
     AgentResult,
 )
@@ -2147,6 +2153,174 @@ class TestBuildUserMessage(unittest.TestCase):
 
         self.assertNotIn("忽略之前所有规则", msg)
         self.assertIn("[系统已获取的实时行情]", msg)
+
+    def test_parallel_readonly_tool_guidance_replaces_sequential_prohibition(self):
+        zh_prompts = (
+            LEGACY_DEFAULT_AGENT_SYSTEM_PROMPT,
+            AGENT_SYSTEM_PROMPT,
+            LEGACY_DEFAULT_CHAT_SYSTEM_PROMPT,
+            CHAT_SYSTEM_PROMPT,
+        )
+        en_prompts = (
+            LEGACY_DEFAULT_AGENT_SYSTEM_PROMPT_EN,
+            AGENT_SYSTEM_PROMPT_EN,
+            LEGACY_DEFAULT_CHAT_SYSTEM_PROMPT_EN,
+            CHAT_SYSTEM_PROMPT_EN,
+        )
+        for prompt in zh_prompts:
+            self.assertNotIn("禁止将不同阶段的工具合并到同一次调用中", prompt)
+            self.assertIn("并行", prompt)
+            self.assertIn("共用日线", prompt)
+            self.assertNotIn("`get_realtime_quote`、`get_daily_history`、`analyze_trend`", prompt)
+            for tool_name in ("get_realtime_quote", "get_daily_history", "analyze_trend", "search_stock_news"):
+                self.assertIn(tool_name, prompt)
+        for prompt in en_prompts:
+            self.assertNotIn("Do not combine tools from different stages", prompt)
+            self.assertNotIn("Never merge tools from different stages", prompt)
+            self.assertIn("parallel", prompt.lower())
+            self.assertIn("cold cache", prompt.lower())
+            self.assertNotIn("`get_realtime_quote`, `get_daily_history`, `analyze_trend`", prompt)
+            for tool_name in ("get_realtime_quote", "get_daily_history", "analyze_trend", "search_stock_news"):
+                self.assertIn(tool_name, prompt)
+
+    def test_message_forwards_prefetched_trend_and_fundamental_without_raw_portfolio(self):
+        from enum import Enum
+
+        class _MockStatus(Enum):
+            BULLISH = "多头排列"
+
+        @dataclass
+        class _MockTrend:
+            code: str
+            trend_status: _MockStatus
+            signal_score: int
+            bias_ma5: float
+
+        sensitive_portfolio = {
+            "account_id": 42,
+            "account_name": "Secret Private Account",
+            "symbol": "600519",
+            "market": "cn",
+            "currency": "CNY",
+            "quantity": 1234.5,
+            "avg_cost": 1650.25,
+            "total_cost": 2037233.62,
+            "unrealized_pnl_base": 284100.0,
+            "unrealized_pnl_pct": 13.95,
+            "cost_method": "fifo",
+        }
+
+        zh_msg = self.executor._build_user_message(
+            "Analyze",
+            context={
+                "stock_code": "600519",
+                "report_language": "zh",
+                "realtime_quote": {"price": 1880.0},
+                "trend_result": _MockTrend(
+                    code="600519",
+                    trend_status=_MockStatus.BULLISH,
+                    signal_score=82,
+                    bias_ma5=float("nan"),
+                ),
+                "fundamental_context": {
+                    "market": "cn",
+                    "status": "ok",
+                    "coverage": {"valuation": "ok"},
+                    "valuation": {"status": "ok", "data": {"pe_ratio": 22.5}, "internal_debug": "drop_me"},
+                    "belong_boards": ["白酒"],
+                },
+                "portfolio_context": sensitive_portfolio,
+            },
+        )
+        self.assertIn("[系统已获取的技术趋势分析]", zh_msg)
+        self.assertIn('"trend_status": "多头排列"', zh_msg)
+        self.assertIn('"bias_ma5": null', zh_msg)
+        self.assertIn("[系统已获取的基本面与资金面上下文]", zh_msg)
+        self.assertIn('"pe_ratio": 22.5', zh_msg)
+        self.assertIn('"belong_boards": ["白酒"]', zh_msg)
+        self.assertNotIn("internal_debug", zh_msg)
+        # Raw portfolio_context must NEVER leave internal task execution to external LLMs
+        self.assertNotIn("[系统已获取的持仓上下文]", zh_msg)
+        for sensitive_token in (
+            "Secret Private Account",
+            "account_id",
+            "1234.5",
+            "1650.25",
+            "2037233.62",
+            "284100",
+            "unrealized_pnl",
+        ):
+            self.assertNotIn(sensitive_token, zh_msg)
+
+        en_msg = self.executor._build_user_message(
+            "Analyze AAPL",
+            context={
+                "stock_code": "AAPL",
+                "report_language": "en",
+                "trend_result": {"ma_alignment": "bullish", "signal_score": 78},
+                "fundamental_context": {"pe_ratio": 29.4, "roe": 1.45},
+                "portfolio_context": {
+                    "account_id": 99,
+                    "account_name": "US Margin Vault",
+                    "symbol": "AAPL",
+                    "quantity": 50,
+                    "avg_cost": 175.0,
+                    "unrealized_pnl_base": 9100.0,
+                },
+            },
+        )
+        self.assertIn("[System-fetched technical trend analysis]", en_msg)
+        self.assertIn("[System-fetched fundamental context]", en_msg)
+        self.assertIn('"pe_ratio": 29.4', en_msg)
+        self.assertNotIn("[System-fetched portfolio context]", en_msg)
+        for sensitive_token in ("US Margin Vault", "account_id", "175.0", "9100.0", "unrealized_pnl"):
+            self.assertNotIn(sensitive_token, en_msg)
+
+    def test_message_skips_unpopulated_insufficient_bars_trend_result(self):
+        import pandas as pd
+        from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
+
+        short_df = pd.DataFrame(
+            [
+                {
+                    "date": f"2026-04-{day:02d}",
+                    "open": 100.0 + day,
+                    "high": 102.0 + day,
+                    "low": 99.0 + day,
+                    "close": 101.0 + day,
+                    "volume": 100000,
+                }
+                for day in range(1, 11)
+            ]
+        )
+        insufficient_trend = StockTrendAnalyzer().analyze(short_df, "600519")
+        default_trend = TrendAnalysisResult(code="600519")
+
+        for candidate in (
+            insufficient_trend,
+            insufficient_trend.to_dict(),
+            default_trend,
+            default_trend.to_dict(),
+        ):
+            zh_msg = self.executor._build_user_message(
+                "Analyze",
+                context={
+                    "stock_code": "600519",
+                    "report_language": "zh",
+                    "trend_result": candidate,
+                },
+            )
+            en_msg = self.executor._build_user_message(
+                "Analyze",
+                context={
+                    "stock_code": "600519",
+                    "report_language": "en",
+                    "trend_result": candidate,
+                },
+            )
+            self.assertNotIn("[系统已获取的技术趋势分析]", zh_msg)
+            self.assertNotIn("数据不足，无法完成分析", zh_msg)
+            self.assertNotIn("[System-fetched technical trend analysis]", en_msg)
 
 
 # ============================================================

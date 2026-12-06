@@ -685,6 +685,89 @@ raise SystemExit(main.main(["--doctor", "--json"]))
             self.assertTrue(relay_vision_report["checks"]["llm"]["ready"])
             self.assertEqual(relay_vision_report["checks"]["config"]["errors"], [])
 
+    def test_doctor_does_not_import_lark_oapi_or_open_loopback_sockets(self) -> None:
+        repo_root = str(Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_file = Path(tmpdir) / ".env"
+            env_file.write_text("", encoding="utf-8")
+            probe_code = """
+import socket, sys
+def _blocked_socketpair(*args, **kwargs):
+    raise AssertionError("unexpected socket.socketpair during CLI doctor import")
+socket.socketpair = _blocked_socketpair
+import src.notification_sender.feishu_sender as fs
+assert "lark_oapi" not in sys.modules, "feishu_sender imported lark_oapi eagerly"
+import main
+rc = main.main(["--doctor", "--json"])
+assert "lark_oapi" not in sys.modules, "doctor imported lark_oapi"
+raise SystemExit(rc)
+"""
+            env = {k: v for k, v in os.environ.items() if k != "LITELLM_LOCAL_MODEL_COST_MAP"}
+            env.update({
+                "PYTHONPATH": repo_root,
+                "ENV_FILE": str(env_file),
+                "STOCK_LIST": "600519",
+                "GEMINI_API_KEY": "AIzaFakeKey1234567890",
+                "LITELLM_MODEL": "gemini/gemini-2.5-flash",
+                "WECHAT_WEBHOOK_URL": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+                "DATABASE_PATH": f"{tmpdir}/doctor.db",
+                "LOG_DIR": tmpdir,
+            })
+            proc = subprocess.run(
+                [sys.executable, "-W", "error::DeprecationWarning", "-c", probe_code],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            parsed = json.loads(proc.stdout)
+            self.assertEqual(parsed["status"], "ok")
+            self.assertTrue(parsed["checks"]["llm"]["ready"])
+            self.assertGreaterEqual(parsed["checks"]["llm"]["configured_models_count"], 1)
+
+    def test_doctor_warns_and_marks_not_ready_when_zero_models_without_cli_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zero_model_cfg = Config(
+                stock_list=["600519"],
+                gemini_api_keys=["AIzaFakeKey1234567890"],
+                litellm_model="",
+                litellm_fallback_models=[],
+                llm_model_list=[
+                    {
+                        "model_name": "__legacy_gemini__",
+                        "litellm_params": {
+                            "model": "__legacy_gemini__",
+                            "api_key": "AIzaFakeKey1234567890",
+                        },
+                    }
+                ],
+                wechat_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+                database_path=f"{tmpdir}/doctor.db",
+                log_dir=tmpdir,
+            )
+            report = run_doctor_diagnostics(zero_model_cfg)
+            self.assertEqual(report["checks"]["llm"]["configured_models_count"], 0)
+            self.assertEqual(report["checks"]["llm"]["status"], "warn")
+            self.assertFalse(report["checks"]["llm"]["ready"])
+            self.assertEqual(report["status"], "warn")
+            self.assertGreaterEqual(report["summary"]["warnings"], 1)
+
+            cli_cfg = Config(
+                stock_list=["600519"],
+                generation_backend="codex_cli",
+                generation_fallback_backend="",
+                wechat_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+                database_path=f"{tmpdir}/doctor.db",
+                log_dir=tmpdir,
+            )
+            with patch("src.llm.local_cli_backend.shutil.which", return_value=sys.executable):
+                cli_report = run_doctor_diagnostics(cli_cfg)
+            self.assertEqual(cli_report["checks"]["llm"]["configured_models_count"], 0)
+            self.assertEqual(cli_report["checks"]["llm"]["status"], "ok")
+            self.assertTrue(cli_report["checks"]["llm"]["ready"])
+
 
 def _stub_notify(serp_secret: str, router_secret: str):
     from src.services.notification_diagnostics import NotificationDiagnosticIssue, NotificationDiagnosticResult

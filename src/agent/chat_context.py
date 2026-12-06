@@ -223,7 +223,17 @@ def build_agent_chat_context_bundle(
     for msg in state.messages:
         msg_id = _coerce_int(msg.get("_message_id"), default=0)
         if msg_id and msg_id in traces_by_anchor:
-            merged.extend(traces_by_anchor[msg_id])
+            for trace_msg in traces_by_anchor[msg_id]:
+                if trace_msg.get("final_answer_reasoning") and msg.get("role") == "assistant":
+                    if trace_msg.get("reasoning_content") is not None:
+                        msg = dict(msg)
+                        msg["reasoning_content"] = trace_msg["reasoning_content"]
+                        if trace_msg.get(TRACE_PROVIDER_KEY):
+                            msg["_trace_reasoning_provider"] = trace_msg[TRACE_PROVIDER_KEY]
+                        if trace_msg.get(TRACE_MODEL_KEY):
+                            msg["_trace_reasoning_model"] = trace_msg[TRACE_MODEL_KEY]
+                else:
+                    merged.append(trace_msg)
         merged.append(msg)
 
     return AgentChatContextBundle(

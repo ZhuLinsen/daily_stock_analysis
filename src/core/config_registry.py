@@ -2767,7 +2767,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------
     "SERVERCHAN3_SENDKEY": {
         "title": "ServerChan3 SendKey",
-        "description": "Server酱3 SendKey for push notifications.",
+        "description": "ServerChan SendKey for push notifications (supports Max scx-, SC3 sctp, and Turbo SCT prefixes).",
         "category": "notification",
         "data_type": "string",
         "ui_control": "password",
@@ -4066,13 +4066,13 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "is_sensitive": False,
         "is_required": False,
         "is_editable": True,
-        "default_value": "v1.1",
+        "default_value": "v1.2",
         "options": [],
         "validation": {},
         "display_order": 40,
         "help_key": "settings.backtest.BACKTEST_ENGINE_VERSION",
         "examples": [
-            "BACKTEST_ENGINE_VERSION=v1.1",
+            "BACKTEST_ENGINE_VERSION=v1.2",
         ],
         "docs": [
             {

@@ -68,10 +68,31 @@ _akshare_inflight: Optional[concurrent.futures.Future] = None
 # 磁盘缓存：成功拉取后原子落盘，重启时懒加载为 stale 数据。股票名称表
 # 变化频率极低，跨重启复用把"冷启动等待"压缩到仅剩磁盘也无数据的场景。
 # 路径遵循 data/cache 约定（该目录已 gitignore）。
-_AKSHARE_DISK_CACHE_PATH = (
+AKSHARE_NAME_CACHE_PATH_ENV = "DSA_AKSHARE_NAME_CACHE_PATH"
+AKSHARE_WARMUP_SUPPRESS_ENV = "DSA_AKSHARE_WARMUP_SUPPRESS"
+_DEFAULT_AKSHARE_DISK_CACHE_PATH = (
     Path(__file__).resolve().parents[2] / "data" / "cache" / "akshare_name_map.json"
 )
+_AKSHARE_DISK_CACHE_PATH = _DEFAULT_AKSHARE_DISK_CACHE_PATH
 _akshare_disk_checked = False
+
+
+def _is_truthy_env(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _get_akshare_disk_cache_path() -> Path:
+    """返回当前生效的 AkShare 名称表磁盘缓存路径。
+
+    优先保留测试对 ``_AKSHARE_DISK_CACHE_PATH`` 的 monkeypatch，其次读取
+    ``DSA_AKSHARE_NAME_CACHE_PATH`` 环境变量，未配置时回落到仓库默认缓存路径。
+    """
+    if _AKSHARE_DISK_CACHE_PATH != _DEFAULT_AKSHARE_DISK_CACHE_PATH:
+        return _AKSHARE_DISK_CACHE_PATH
+    env_path = os.getenv(AKSHARE_NAME_CACHE_PATH_ENV, "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return _AKSHARE_DISK_CACHE_PATH
 
 # stockDB 读写锁：意图解析在 asyncio.to_thread 工作线程中并发执行，
 # extend_AkShare 的原地合并与迭代 stockDB 的读路径不加锁会触发
@@ -212,7 +233,7 @@ def _try_load_disk_cache_locked() -> None:
         return
     _akshare_disk_checked = True
     try:
-        payload = json.loads(_AKSHARE_DISK_CACHE_PATH.read_text(encoding="utf-8"))
+        payload = json.loads(_get_akshare_disk_cache_path().read_text(encoding="utf-8"))
         ts = payload.get("ts")
         raw_map = payload.get("map")
         if isinstance(ts, (int, float)) and isinstance(raw_map, dict):
@@ -241,7 +262,7 @@ def _persist_akshare_map(name_map: Dict[str, str]) -> None:
     os.replace 前互相覆盖对方尚未写完的文件。
     """
     try:
-        path = _AKSHARE_DISK_CACHE_PATH
+        path = _get_akshare_disk_cache_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         tmp.write_text(
@@ -362,8 +383,14 @@ def warmup_akshare_cache() -> None:
 
     命中磁盘缓存则零网络加载；否则发起后台单飞拉取。冷启动等待发生在
     本 daemon 线程内，不阻塞调用方。重复调用共享同一在途句柄，不会
-    触发多次网络拉取。
+    触发多次网络拉取。设置 ``DSA_AKSHARE_WARMUP_SUPPRESS=true`` 时跳过预热。
     """
+    if _is_truthy_env(AKSHARE_WARMUP_SUPPRESS_ENV):
+        logger.debug(
+            "[NameResolver] AkShare warmup suppressed via %s",
+            AKSHARE_WARMUP_SUPPRESS_ENV,
+        )
+        return
 
     def _warm():
         try:

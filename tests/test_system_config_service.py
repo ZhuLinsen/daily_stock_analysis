@@ -1130,12 +1130,15 @@ class SystemConfigServiceTestCase(unittest.TestCase):
     def test_enabling_agent_analysis_validates_model_dependencies(self) -> None:
         """Turning on Agent analysis must not bypass the model check.
 
-        Regular stock analysis switches to the Agent path on AGENT_MODE, or on
-        AGENT_SKILLS naming something other than "all", and that path builds its
-        own LLMToolAdapter instead of following AGENT_BACKEND. A save that only
-        flips one of those keys can therefore activate a model dependency that is
-        already broken, and every later analysis fails with no error at save time.
+        Regular stock analysis switches to the Agent path on AGENT_MODE=true,
+        or on AGENT_SKILLS naming something other than "all" when AGENT_MODE is
+        unset and a usable Agent-safe LiteLLM route exists, and that path builds
+        its own LLMToolAdapter instead of following AGENT_BACKEND. A save that
+        flips one of those keys can therefore activate a model dependency that
+        is already broken, and every later analysis fails with no error at save
+        time.
         """
+        # 1. Explicit AGENT_MODE=true always activates Agent analysis even from AGENT_MODE=false.
         self._rewrite_env(
             *self._env_with_broken_agent_model_only(),
             "AGENT_MODE=false",
@@ -1143,10 +1146,33 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         )
         with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
             self._assert_only_agent_model_issue()
+            before = self.env_path.read_bytes()
+            with self.assertRaises(ConfigValidationError) as exc:
+                self.service.update(
+                    config_version=self.manager.get_config_version(),
+                    items=[{"key": "AGENT_MODE", "value": "true"}],
+                    reload_now=False,
+                )
+            self._assert_only_agent_model_issue(exc.exception.issues)
+            self.assertEqual(self.env_path.read_bytes(), before)
 
+        # 2. When AGENT_MODE is unset and a usable Agent-safe primary route exists,
+        #    configuring named AGENT_SKILLS activates Agent analysis and validates LLM graph errors.
+        self._rewrite_env(
+            "LLM_CHANNELS=hermes,primary",
+            "LLM_HERMES_API_KEY=sk-hermes-test-value",
+            "LLM_HERMES_MODELS=shared-mixed",
+            "LLM_PRIMARY_PROTOCOL=openai",
+            "LLM_PRIMARY_BASE_URL=https://api.example.com/v1",
+            "LLM_PRIMARY_API_KEY=sk-primary-test-value",
+            "LLM_PRIMARY_MODELS=gpt-test,shared-mixed",
+            "LITELLM_MODEL=openai/gpt-test",
+            "LITELLM_FALLBACK_MODELS=openai/shared-mixed",
+            "AGENT_SKILLS=",
+        )
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
             before = self.env_path.read_bytes()
             for key, value in [
-                ("AGENT_MODE", "true"),
                 ("AGENT_SKILLS", "bull_trend"),
                 ("AGENT_SKILLS", "bull_trend,risk_control"),
             ]:
@@ -1157,17 +1183,277 @@ class SystemConfigServiceTestCase(unittest.TestCase):
                             items=[{"key": key, "value": value}],
                             reload_now=False,
                         )
-                    self._assert_only_agent_model_issue(exc.exception.issues)
+                    self.assertTrue(
+                        any(
+                            issue["code"] == "mixed_hermes_route_unsupported"
+                            for issue in exc.exception.issues
+                        ),
+                        exc.exception.issues,
+                    )
                     self.assertEqual(self.env_path.read_bytes(), before)
+
+        # 3. Blank AGENT_MODE= is treated as unset (auto), AND runtime fallback derivation
+        #    from multiple channel models catches a stale AGENT_LITELLM_MODEL alias on skill save.
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "LLM_CHANNELS=primary",
+            "LLM_PRIMARY_PROTOCOL=openai",
+            "LLM_PRIMARY_BASE_URL=https://api.example.com/v1",
+            "LLM_PRIMARY_API_KEY=sk-primary-test-value",
+            "LLM_PRIMARY_MODELS=gpt-test,gpt-fallback",
+            "LITELLM_MODEL=openai/gpt-test",
+            "AGENT_LITELLM_MODEL=openai/stale-removed-alias",
+            "AGENT_MODE=",
+            "AGENT_SKILLS=",
+        )
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
+            before = self.env_path.read_bytes()
+            with self.assertRaises(ConfigValidationError) as exc:
+                self.service.update(
+                    config_version=self.manager.get_config_version(),
+                    items=[{"key": "AGENT_SKILLS", "value": "bull_trend"}],
+                    reload_now=False,
+                )
+            self.assertTrue(
+                any(
+                    issue["key"] == "AGENT_LITELLM_MODEL"
+                    for issue in exc.exception.issues
+                ),
+                exc.exception.issues,
+            )
+            self.assertEqual(self.env_path.read_bytes(), before)
+
+        # 4. Clearing AGENT_MODE from false to blank while named AGENT_SKILLS already exists
+        #    re-enables auto-Agent and must also validate Agent model dependencies.
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "LLM_CHANNELS=primary",
+            "LLM_PRIMARY_PROTOCOL=openai",
+            "LLM_PRIMARY_BASE_URL=https://api.example.com/v1",
+            "LLM_PRIMARY_API_KEY=sk-primary-test-value",
+            "LLM_PRIMARY_MODELS=gpt-test,gpt-fallback",
+            "LITELLM_MODEL=openai/gpt-test",
+            "AGENT_LITELLM_MODEL=openai/stale-removed-alias",
+            "AGENT_MODE=false",
+            "AGENT_SKILLS=bull_trend",
+        )
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
+            before = self.env_path.read_bytes()
+            with self.assertRaises(ConfigValidationError) as exc:
+                self.service.update(
+                    config_version=self.manager.get_config_version(),
+                    items=[{"key": "AGENT_MODE", "value": ""}],
+                    reload_now=False,
+                )
+            self.assertTrue(
+                any(
+                    issue["key"] == "AGENT_LITELLM_MODEL"
+                    for issue in exc.exception.issues
+                ),
+                exc.exception.issues,
+            )
+            self.assertEqual(self.env_path.read_bytes(), before)
+
+        # 5. LITELLM_CONFIG using os.environ/OPENAI_API_KEY where OPENAI_API_KEY only lives
+        #    in pending .env (not os.environ) resolves credentials against effective_map before
+        #    probing, catching stale AGENT_LITELLM_MODEL on skill save.
+        yaml_path = self.env_path.parent / "litellm_pending_env.yaml"
+        yaml_path.write_text(
+            "model_list:\n"
+            "  - model_name: openai/gpt-primary\n"
+            "    litellm_params:\n"
+            "      model: openai/gpt-4o-mini\n"
+            "      api_key: os.environ/OPENAI_API_KEY\n"
+            "  - model_name: openai/gpt-fallback\n"
+            "    litellm_params:\n"
+            "      model: openai/gpt-4o\n"
+            "      api_key: os.environ/OPENAI_API_KEY\n",
+            encoding="utf-8",
+        )
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            f"LITELLM_CONFIG={yaml_path}",
+            "OPENAI_API_KEY=sk-pending-yaml-key",
+            "LITELLM_MODEL=openai/gpt-primary",
+            "AGENT_LITELLM_MODEL=openai/stale-yaml-alias",
+            "AGENT_SKILLS=",
+        )
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
+            before = self.env_path.read_bytes()
+            with self.assertRaises(ConfigValidationError) as exc:
+                self.service.update(
+                    config_version=self.manager.get_config_version(),
+                    items=[{"key": "AGENT_SKILLS", "value": "bull_trend"}],
+                    reload_now=False,
+                )
+            self.assertTrue(
+                any(
+                    issue["key"] == "AGENT_LITELLM_MODEL"
+                    for issue in exc.exception.issues
+                ),
+                exc.exception.issues,
+            )
+            self.assertEqual(self.env_path.read_bytes(), before)
+
+        # 6. Missing LITELLM_CONFIG falls through to LLM_CHANNELS (matching
+        #    Config._load_from_env()), so named AGENT_SKILLS still activates Agent.
+        missing_yaml = Path(self.temp_dir.name) / "does_not_exist.yaml"
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            f"LITELLM_CONFIG={missing_yaml}",
+            "LLM_CHANNELS=primary",
+            "LLM_PRIMARY_PROTOCOL=openai",
+            "LLM_PRIMARY_BASE_URL=https://api.example.com/v1",
+            "LLM_PRIMARY_API_KEY=sk-primary-test-value",
+            "LLM_PRIMARY_MODELS=gpt-test,gpt-fallback",
+            "LITELLM_MODEL=openai/gpt-test",
+            "AGENT_LITELLM_MODEL=openai/stale-channel-alias",
+            "AGENT_SKILLS=",
+        )
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
+            before = self.env_path.read_bytes()
+            with self.assertRaises(ConfigValidationError) as exc:
+                self.service.update(
+                    config_version=self.manager.get_config_version(),
+                    items=[{"key": "AGENT_SKILLS", "value": "bull_trend"}],
+                    reload_now=False,
+                )
+            self.assertTrue(
+                any(
+                    issue["key"] == "AGENT_LITELLM_MODEL"
+                    for issue in exc.exception.issues
+                ),
+                exc.exception.issues,
+            )
+            self.assertEqual(self.env_path.read_bytes(), before)
+
+        # 7. Switching AGENT_GENERATION_BACKEND from codex_cli to litellm when named
+        #    AGENT_SKILLS already exists, AGENT_MODE is unset, and chat retains retired
+        #    AGENT_BACKEND=codex_app_server activates stock-analysis Agent and must validate.
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "LLM_CHANNELS=primary",
+            "LLM_PRIMARY_PROTOCOL=openai",
+            "LLM_PRIMARY_BASE_URL=https://api.example.com/v1",
+            "LLM_PRIMARY_API_KEY=sk-primary-test-value",
+            "LLM_PRIMARY_MODELS=gpt-test,gpt-fallback",
+            "LITELLM_MODEL=openai/gpt-test",
+            "AGENT_LITELLM_MODEL=openai/stale-channel-alias",
+            "AGENT_BACKEND=codex_app_server",
+            "AGENT_GENERATION_BACKEND=codex_cli",
+            "AGENT_SKILLS=bull_trend",
+        )
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
+            before = self.env_path.read_bytes()
+            with self.assertRaises(ConfigValidationError) as exc:
+                self.service.update(
+                    config_version=self.manager.get_config_version(),
+                    items=[{"key": "AGENT_GENERATION_BACKEND", "value": "litellm"}],
+                    reload_now=False,
+                )
+            self.assertTrue(
+                any(
+                    issue["key"] == "AGENT_LITELLM_MODEL"
+                    for issue in exc.exception.issues
+                ),
+                exc.exception.issues,
+            )
+            self.assertEqual(self.env_path.read_bytes(), before)
+
+        # 8. With GENERATION_BACKEND=codex_cli, an invalid Hermes channel blocking legacy
+        #    fallback, and a legacy OPENAI_API_KEY, saving only AGENT_SKILLS does NOT invent
+        #    a legacy route and stays exempt (prompt-only standard generation).
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "GENERATION_BACKEND=codex_cli",
+            "LLM_CHANNELS=hermes",
+            "LLM_HERMES_API_KEY=sk-hermes-test",
+            "LLM_HERMES_API_SURFACE=responses",
+            "LLM_HERMES_MODELS=hermes-agent",
+            "OPENAI_API_KEY=sk-legacy-suppressed-key",
+            "AGENT_SKILLS=",
+        )
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
+            result = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "AGENT_SKILLS", "value": "bull_trend"}],
+                reload_now=False,
+            )
+            self.assertTrue(result["success"])
+
+        # 9. When a custom OpenAI-compatible channel is missing its required BASE_URL
+        #    (so _channels_to_model_list drops all channel deployments) and a valid
+        #    legacy OPENAI_API_KEY exists, runtime falls back to legacy keys and
+        #    auto-enables Agent for named AGENT_SKILLS -- so save validation must run.
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "LLM_CHANNELS=custom",
+            "LLM_CUSTOM_PROTOCOL=openai",
+            "LLM_CUSTOM_API_KEY=sk-custom-no-base",
+            "LLM_CUSTOM_MODELS=custom-model",
+            "OPENAI_API_KEY=sk-legacy-fallback-key",
+            "AGENT_LITELLM_MODEL=openai/stale-legacy-alias",
+            "AGENT_SKILLS=",
+        )
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
+            before = self.env_path.read_bytes()
+            with self.assertRaises(ConfigValidationError) as exc:
+                self.service.update(
+                    config_version=self.manager.get_config_version(),
+                    items=[{"key": "AGENT_SKILLS", "value": "bull_trend"}],
+                    reload_now=False,
+                )
+            self.assertTrue(
+                any(
+                    issue["key"] == "AGENT_LITELLM_MODEL"
+                    for issue in exc.exception.issues
+                ),
+                exc.exception.issues,
+            )
+            self.assertEqual(self.env_path.read_bytes(), before)
+
+        # 10. With a disabled LLM_CHANNELS entry and a legacy GEMINI_API_KEY,
+        #     Config._load_from_env() derives the default Gemini fallback when
+        #     LITELLM_FALLBACK_MODELS is unset. Saving named AGENT_SKILLS activates
+        #     Agent via that Gemini fallback and must reject a broken AGENT_LITELLM_MODEL.
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "LLM_CHANNELS=disabled_ch",
+            "LLM_DISABLED_CH_ENABLED=false",
+            "LLM_DISABLED_CH_PROTOCOL=openai",
+            "LLM_DISABLED_CH_BASE_URL=https://disabled.example.com/v1",
+            "LLM_DISABLED_CH_API_KEY=sk-disabled-key",
+            "LLM_DISABLED_CH_MODELS=gpt-disabled",
+            "GEMINI_API_KEY=AIzaSy-test-legacy-gemini-key",
+            "AGENT_LITELLM_MODEL=openai/missing-openai-key",
+            "AGENT_SKILLS=",
+        )
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
+            before = self.env_path.read_bytes()
+            with self.assertRaises(ConfigValidationError) as exc:
+                self.service.update(
+                    config_version=self.manager.get_config_version(),
+                    items=[{"key": "AGENT_SKILLS", "value": "bull_trend"}],
+                    reload_now=False,
+                )
+            self.assertTrue(
+                any(
+                    issue["key"] == "AGENT_LITELLM_MODEL"
+                    for issue in exc.exception.issues
+                ),
+                exc.exception.issues,
+            )
+            self.assertEqual(self.env_path.read_bytes(), before)
 
     def test_agent_analysis_keys_that_do_not_activate_stay_exempt(self) -> None:
         """The gate must agree with what the pipeline will actually do.
 
         AGENT_SKILLS=all keeps the regular analysis path, an empty value means no
-        skills, and AGENT_MODE=false is an explicit opt-out -- none of them turn
-        the Agent on, so a broken Agent model must not block them. The regular
-        primary model is valid here, so a successful save can only mean the Agent
-        check was skipped.
+        skills, AGENT_MODE=false is an explicit opt-out, and an unset AGENT_MODE
+        with no usable Agent-safe route (e.g. Hermes-only AGENT_LITELLM_MODEL)
+        also keeps named AGENT_SKILLS prompt-only on the valid standard model --
+        none of them turn the Agent on, so a broken Agent model must not block
+        them. Explicit AGENT_LITELLM_MODEL edits still validate and fail.
         """
         self._rewrite_env(
             *self._env_with_broken_agent_model_only(),
@@ -1176,18 +1462,58 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         )
         with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
             self._assert_only_agent_model_issue()
-            for key, value in [
-                ("AGENT_SKILLS", "all"),
-                ("AGENT_SKILLS", ""),
-                ("AGENT_MODE", "false"),
+            for items in [
+                [{"key": "AGENT_SKILLS", "value": "all"}],
+                [{"key": "AGENT_SKILLS", "value": ""}],
+                [{"key": "AGENT_MODE", "value": "false"}],
+                [{"key": "AGENT_SKILLS", "value": "bull_trend"}],
+                [{"key": "AGENT_SKILLS", "value": "bull_trend,risk_control"}],
             ]:
-                with self.subTest(key=key, value=value):
+                with self.subTest(items=items):
                     result = self.service.update(
                         config_version=self.manager.get_config_version(),
-                        items=[{"key": key, "value": value}],
+                        items=items,
                         reload_now=False,
                     )
                     self.assertTrue(result["success"])
+
+        # Setting AGENT_MODE=false and named AGENT_SKILLS in the same batch also stays exempt.
+        self._rewrite_env(
+            *self._env_with_broken_agent_model_only(),
+            "AGENT_SKILLS=",
+        )
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
+            result = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[
+                    {"key": "AGENT_MODE", "value": "false"},
+                    {"key": "AGENT_SKILLS", "value": "bull_trend"},
+                ],
+                reload_now=False,
+            )
+            self.assertTrue(result["success"])
+
+        # When AGENT_MODE is unset and existing AGENT_LITELLM_MODEL is Hermes-only (not usable),
+        # saving prompt-only AGENT_SKILLS stays exempt while explicit AGENT_LITELLM_MODEL edits still fail.
+        self._rewrite_env(
+            *self._env_with_broken_agent_model_only(),
+            "AGENT_SKILLS=",
+        )
+        with patch.dict(os.environ, {"ENV_FILE": str(self.env_path)}, clear=True):
+            result = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "AGENT_SKILLS", "value": "bull_trend"}],
+                reload_now=False,
+            )
+            self.assertTrue(result["success"])
+
+            with self.assertRaises(ConfigValidationError) as exc:
+                self.service.update(
+                    config_version=self.manager.get_config_version(),
+                    items=[{"key": "AGENT_LITELLM_MODEL", "value": "openai/hermes-agent"}],
+                    reload_now=False,
+                )
+            self._assert_only_agent_model_issue(exc.exception.issues)
 
     def test_switching_agent_generation_backend_validates_when_chat_uses_litellm(self) -> None:
         """AGENT_GENERATION_BACKEND only routes through the graph when chat does.

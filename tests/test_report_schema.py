@@ -381,3 +381,51 @@ class TestAnalyzerSchemaFallback(unittest.TestCase):
         self.assertEqual(result.trend_prediction, "Bullish")
         self.assertEqual(result.operation_advice, "Buy")
         self.assertEqual(result.confidence_level, "Low")
+
+    def test_validate_json_response_accepts_explicit_json_fence_with_plain_text_preamble(self) -> None:
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        analyzer._config_override = SimpleNamespace(generation_backend="litellm")
+
+        fenced_with_preamble = """贵州茅台（600519）
+```json
+{
+  "stock_name": "贵州茅台",
+  "sentiment_score": 76,
+  "trend_prediction": "看多",
+  "operation_advice": "持有",
+  "analysis_summary": "技术面与量能配合稳健"
+}
+```"""
+        analyzer._validate_json_response(fenced_with_preamble)
+        _, parsed = analyzer._extract_analysis_json_object(fenced_with_preamble)
+        self.assertEqual(parsed["stock_name"], "贵州茅台")
+        self.assertEqual(parsed["sentiment_score"], 76)
+
+    def test_validate_json_response_rejects_json_fence_when_outside_contains_json_delimiters(self) -> None:
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        analyzer._config_override = SimpleNamespace(generation_backend="litellm")
+
+        for ambiguous_payload in (
+            '{"sentiment_score": 40}\n```json\n{"sentiment_score": 80, "trend_prediction": "看多"}\n```',
+            '[1, 2]\n```json\n{"sentiment_score": 80, "trend_prediction": "看多"}\n```',
+            '```json\n{"sentiment_score": 80, "trend_prediction": "看多"}\n```\n```',
+        ):
+            with self.subTest(payload=ambiguous_payload):
+                with self.assertRaises(Exception) as context:
+                    analyzer._validate_json_response(ambiguous_payload)
+                self.assertEqual(getattr(context.exception, "details", {}).get("reason"), "ambiguous_json")
+
+    def test_format_prompt_does_not_request_prose_stock_name_before_json(self) -> None:
+        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
+            analyzer = GeminiAnalyzer(
+                config=SimpleNamespace(news_max_age_days=3, news_strategy_profile="short")
+            )
+        zh_prompt = analyzer._format_prompt({"code": "600519", "today": {}}, "股票600519", report_language="zh")
+        en_prompt = analyzer._format_prompt({"code": "AAPL", "today": {}}, "Stock AAPL", report_language="en")
+
+        self.assertNotIn("请在分析开头", zh_prompt)
+        self.assertNotIn("输出正确的股票名称格式", zh_prompt)
+        self.assertIn("`stock_name`", zh_prompt)
+        self.assertNotIn("at the beginning of the analysis", en_prompt)
+        self.assertNotIn("output the correct stock name format", en_prompt)
+        self.assertIn("`stock_name`", en_prompt)

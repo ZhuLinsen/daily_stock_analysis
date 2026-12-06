@@ -254,6 +254,53 @@ class ConfigManagerTestCase(unittest.TestCase):
         )
         self.assertEqual(self.manager.read_config_map()["SERVERCHAN3_SENDKEY"], "")
 
+    def test_read_config_map_never_interpolates_desktop_session_token(self) -> None:
+        secret_token = "deadbeef" * 8
+        self.env_path.write_text(
+            "\n".join(
+                [
+                    "API_PORT=8000",
+                    "WEBUI_PORT=${API_PORT}",
+                    "STOCK_LIST=${DSA_DESKTOP_SESSION_TOKEN}",
+                    "LOG_LEVEL=$DSA_DESKTOP_SESSION_TOKEN",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"DSA_DESKTOP_SESSION_TOKEN": secret_token}, clear=False):
+            config_map = self.manager.read_config_map()
+
+        self.assertEqual(config_map["WEBUI_PORT"], "8000")
+        self.assertNotIn(secret_token, config_map["STOCK_LIST"])
+        self.assertNotIn(secret_token, config_map["LOG_LEVEL"])
+
+    def test_apply_updates_rejects_invalid_env_keys_and_strips_cr_from_values(self) -> None:
+        self.env_path.write_text("STOCK_LIST=600519\n", encoding="utf-8")
+
+        for bad_key in (
+            "'DSA_DESKTOP_SESSION_TOKEN'",
+            '"DSA_DESKTOP_SESSION_TOKEN"',
+            "export DSA_DESKTOP_SESSION_TOKEN",
+            " DSA_DESKTOP_SESSION_TOKEN ",
+            "STOCK_LIST\nDSA_DESKTOP_SESSION_TOKEN",
+            "BAD-KEY",
+        ):
+            with self.assertRaises(ValueError):
+                self.manager.apply_updates(
+                    updates=[(bad_key, "tampered")],
+                    sensitive_keys=set(),
+                    mask_token="******",
+                )
+
+        self.manager.apply_updates(
+            updates=[("STOCK_LIST", "600519\rDSA_DESKTOP_SESSION_TOKEN=forged")],
+            sensitive_keys=set(),
+            mask_token="******",
+        )
+        lines = self.env_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines, ["STOCK_LIST=600519DSA_DESKTOP_SESSION_TOKEN=forged"])
+
 
 if __name__ == "__main__":
     unittest.main()

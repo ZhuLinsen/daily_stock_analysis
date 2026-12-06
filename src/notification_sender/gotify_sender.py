@@ -11,7 +11,7 @@ from urllib.parse import urlparse, urlunparse
 import requests
 
 from src.config import Config
-from src.formatters import strip_hidden_markdown_metadata
+from src.formatters import markdown_tables_to_key_value_rows, strip_hidden_markdown_metadata
 
 
 logger = logging.getLogger(__name__)
@@ -83,6 +83,7 @@ class GotifySender:
             date_str = datetime.now().strftime("%Y-%m-%d")
             title = f"📈 股票分析报告 - {date_str}"
         sanitized_content = strip_hidden_markdown_metadata(content).strip()
+        formatted_content = markdown_tables_to_key_value_rows(sanitized_content, bullet="•")
 
         headers = {
             "Content-Type": "application/json; charset=utf-8",
@@ -91,7 +92,7 @@ class GotifySender:
         }
         payload = {
             "title": title,
-            "message": sanitized_content,
+            "message": formatted_content,
             "extras": {
                 "client::display": {
                     "contentType": "text/markdown",

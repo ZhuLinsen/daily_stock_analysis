@@ -14,12 +14,12 @@ function resolveBackendCommand() {
 
   const unixVenvPython = path.join(repoRoot, '.venv', 'bin', 'python');
   if (fs.existsSync(unixVenvPython)) {
-    return `${unixVenvPython} main.py --webui-only --host 127.0.0.1 --port 8000`;
+    return '.venv/bin/python main.py --webui-only --host 127.0.0.1 --port 8000';
   }
 
   const windowsVenvPython = path.join(repoRoot, '.venv', 'Scripts', 'python.exe');
   if (fs.existsSync(windowsVenvPython)) {
-    return `"${windowsVenvPython}" main.py --webui-only --host 127.0.0.1 --port 8000`;
+    return '.venv\\Scripts\\python.exe main.py --webui-only --host 127.0.0.1 --port 8000';
   }
 
   return 'python main.py --webui-only --host 127.0.0.1 --port 8000';
@@ -27,6 +27,7 @@ function resolveBackendCommand() {
 
 export default defineConfig({
   testDir: './e2e',
+  outputDir: './test-results/smoke',
   // API-mocked fixtures own their server in playwright.fixture.config.ts.
   testIgnore: '**/fixtures/**',
   fullyParallel: false,
@@ -51,6 +52,10 @@ export default defineConfig({
         {
           command: 'npm run dev -- --host 127.0.0.1 --port 4173',
           cwd: currentDir,
+          env: {
+            VITE_API_URL: '',
+            DSA_WEB_SMOKE_SAME_ORIGIN_API: 'true',
+          },
           url: 'http://127.0.0.1:4173',
           reuseExistingServer: !process.env.CI,
           timeout: 120_000,

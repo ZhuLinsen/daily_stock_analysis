@@ -46,11 +46,17 @@
 
 import logging
 import threading
-from typing import Optional
+import time
+from typing import Any, List, Optional
 
 from src.config import Config
-from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
+from src.formatters import (
+    chunk_content_by_max_bytes,
+    format_wechat_markdown,
+    strip_hidden_markdown_metadata,
+)
 from src.notification_capabilities import get_channel_profile
+from src.services.wecom_markdown_renderer import render_wecom_markdown_chunks
 
 
 logger = logging.getLogger(__name__)
@@ -91,15 +97,25 @@ class WecomAibotSender:
         )
         self._wecom_aibot_enabled = bool(getattr(config, 'wecom_aibot_enabled', False))
 
-    def send_to_wecom_aibot_chat(self, content: str) -> bool:
+    def send_to_wecom_aibot_chat(
+        self,
+        content: str,
+        *,
+        viewmodel: Optional[Any] = None,
+        timeout_seconds: Optional[float] = None,
+        allow_lazy_start: bool = True,
+    ) -> bool:
         """
         推送消息到企微智能机器人指定会话（aibot_send_msg）
 
-        顺序：开关/chat_id 检查（零副作用前置）→ 内容清洗 → 惰性启动 →
+        顺序：开关/chat_id 检查（零副作用前置）→ 内容清洗/ViewModel 语义渲染 → 惰性启动 →
         ``client.send_to_chat``（内部单点等待认证就绪 + 双窗口配额 + 回执）。
 
         Args:
             content: Markdown 格式的消息内容
+            viewmodel: 可选结构化报告 ViewModel；提供时优先复用企微语义配色分片
+            timeout_seconds: 可选总超时预算（秒）；覆盖认证等待与回执等待总耗时
+            allow_lazy_start: 是否允许在客户端未运行时惰性拉起单例（测试探测场景传 False）
 
         Returns:
             是否发送成功（未启用/未配置/不可用/失败/异常一律显式 False）
@@ -118,28 +134,45 @@ class WecomAibotSender:
             )
             return False
 
-        sanitized_content = strip_hidden_markdown_metadata(content).strip()
-        if not sanitized_content:
+        deadline = (
+            time.monotonic() + max(0.0, float(timeout_seconds))
+            if timeout_seconds is not None
+            else None
+        )
+
+        vm_chunks: List[str] = []
+        if viewmodel is not None:
+            try:
+                vm_chunks = render_wecom_markdown_chunks(
+                    viewmodel, max_bytes=WECOM_AIBOT_MAX_TEXT_BYTES
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[WeCom Aibot Push] semantic markdown render failed, falling back to legacy markdown: %s",
+                    exc,
+                )
+                vm_chunks = []
+
+        sanitized_content = strip_hidden_markdown_metadata(content or "").strip()
+        if not vm_chunks and not sanitized_content:
             logger.warning(
                 "[WeCom Aibot Push] message content is empty, skipping push notification"
             )
             return False
 
-        # spawn 子进程守卫（OR-COR-84d93ecb + OR-COR-a35bdd10）：runtime_scheduler
-        # 用 spawn 子进程跑分析，子进程无法复用父进程已启动的长连接单例——此处若
-        # 惰性 start_background，会以同一 Bot ID 新建连接且认证成功，服务端会把
-        # 父进程的对话连接踢下线。但报告是已完成分析的真实产出：直接失败会把
-        # 「只配置企微渠道的 Web/API 定时任务」的报告静默丢掉（调度状态却显示
-        # 成功）。因此子进程内把（chat_id, 内容）记入 runtime_scheduler 收集器，
-        # 随 worker 结果协议交回父进程，由持有连接的父进程代发——本进程不启动、
-        # 不发送，返回 True 语义为「已转交父进程投递」。
+        formatted_content = (
+            format_wechat_markdown(sanitized_content) if sanitized_content else ""
+        )
+
+        # spawn 子进程守卫（OR-COR-84d93ecb + OR-COR-a35bdd10）
         from src.services.runtime_scheduler import (
             is_runtime_scheduler_child_process,
             record_pending_wecom_report,
         )
 
         if is_runtime_scheduler_child_process():
-            record_pending_wecom_report(str(chat_id).strip(), sanitized_content)
+            deferred_payload = "\n\n".join(vm_chunks) if vm_chunks else formatted_content
+            record_pending_wecom_report(str(chat_id).strip(), deferred_payload)
             logger.info(
                 "[WeCom Aibot Push] runtime-scheduler spawn child cannot share "
                 "the parent long connection (starting a second connection for "
@@ -148,46 +181,63 @@ class WecomAibotSender:
             )
             return True
 
-        client = self._ensure_push_client_started()
+        client = self._ensure_push_client_started(allow_lazy_start=allow_lazy_start)
         if client is None:
             return False
 
         chat_id = str(chat_id).strip()
         try:
-            content_bytes = len(sanitized_content.encode("utf-8"))
+            if vm_chunks:
+                if len(vm_chunks) == 1:
+                    return self._send_single_to_chat(client, chat_id, vm_chunks[0], deadline=deadline)
+                return self._send_chunks_list(client, chat_id, vm_chunks, deadline=deadline)
+
+            content_bytes = len(formatted_content.encode("utf-8"))
             if content_bytes > WECOM_AIBOT_MAX_TEXT_BYTES:
-                # OR-COR-1f63b4e7：超限报告按能力表声明的上限分块发送，
-                # 单条 markdown body 不再超限（对齐 wechat sender 先例）。
                 logger.info(
                     "[WeCom Aibot Push] message exceeds the declared limit "
                     "(%d bytes > %d), sending in chunks",
                     content_bytes,
                     WECOM_AIBOT_MAX_TEXT_BYTES,
                 )
-                return self._send_chunked(client, chat_id, sanitized_content)
-            return bool(client.send_to_chat(chat_id, sanitized_content))
+                return self._send_chunked(client, chat_id, formatted_content, deadline=deadline)
+            return self._send_single_to_chat(client, chat_id, formatted_content, deadline=deadline)
         except Exception as exc:
             logger.error("[WeCom Aibot Push] push to chat failed: %s", exc)
             return False
 
-    def _send_chunked(self, client: object, chat_id: str, content: str) -> bool:
-        """按声明字节上限分块依次发送（wechat sender 同款范式）。
+    @staticmethod
+    def _send_single_to_chat(
+        client: Any,
+        chat_id: str,
+        text: str,
+        *,
+        deadline: Optional[float] = None,
+    ) -> bool:
+        if deadline is None:
+            return bool(client.send_to_chat(chat_id, text))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning(
+                "[WeCom Aibot Push] push timeout budget exhausted before sending to chat: %s",
+                chat_id,
+            )
+            return False
+        return bool(client.send_to_chat(chat_id, text, timeout_seconds=remaining))
 
-        每块依次 ``send_to_chat``；任一块失败即显式 ``False`` 并在日志中
-        记录已发送进度（"第 i/共 n 块失败，已送达 j 块"），剩余块不再
-        发送——不虚报成功，也不静默吞掉失败位置。
-
-        Returns:
-            是否全部块发送成功
-        """
-        chunks = chunk_content_by_max_bytes(
-            content, WECOM_AIBOT_MAX_TEXT_BYTES, add_page_marker=True
-        )
+    def _send_chunks_list(
+        self,
+        client: object,
+        chat_id: str,
+        chunks: List[str],
+        *,
+        deadline: Optional[float] = None,
+    ) -> bool:
         total_chunks = len(chunks)
         delivered = 0
         for index, chunk in enumerate(chunks):
             try:
-                ok = bool(client.send_to_chat(chat_id, chunk))
+                ok = self._send_single_to_chat(client, chat_id, chunk, deadline=deadline)
             except Exception as exc:
                 logger.error(
                     "[WeCom Aibot Push] chunk %d/%d raised (%s); %d/%d "
@@ -212,15 +262,31 @@ class WecomAibotSender:
             delivered += 1
         return delivered == total_chunks
 
-    def _ensure_push_client_started(self) -> Optional[object]:
+    def _send_chunked(
+        self,
+        client: object,
+        chat_id: str,
+        content: str,
+        *,
+        deadline: Optional[float] = None,
+    ) -> bool:
+        """按声明字节上限分块依次发送（wechat sender 同款范式）。"""
+        chunks = chunk_content_by_max_bytes(
+            content, WECOM_AIBOT_MAX_TEXT_BYTES, add_page_marker=True
+        )
+        return self._send_chunks_list(client, chat_id, chunks, deadline=deadline)
+
+    def _ensure_push_client_started(self, *, allow_lazy_start: bool = True) -> Optional[object]:
         """确保长连接客户端已启动（惰性启动：锁 + 双检，恰好一次启动）。
 
         客户端工厂（``get_wecom_aibot_client``）未配置凭据/缺 SDK 时返回
         None（零线程副作用）；总开关 ``WECOM_AIBOT_ENABLED`` 关闭时不代启
         （避免 push 误配置拉起对话机器人），返回 None 由调用方按失败处理。
+        当 ``allow_lazy_start=False`` 时仅复用当前进程已运行的单例，绝不新建
+        或启动连接。
         """
         try:
-            return self._ensure_push_client_started_locked()
+            return self._ensure_push_client_started_locked(allow_lazy_start=allow_lazy_start)
         except Exception as exc:
             # 工厂/start_background 异常不得逃逸：文档承诺显式失败（None），
             # 由调用方按未发送处理，而不是让 CLI/定时任务整趟崩溃。
@@ -231,10 +297,13 @@ class WecomAibotSender:
             )
             return None
 
-    def _ensure_push_client_started_locked(self) -> Optional[object]:
+    def _ensure_push_client_started_locked(self, *, allow_lazy_start: bool = True) -> Optional[object]:
         """惰性启动主体（锁 + 双检，恰好一次启动）；异常安全由外层保证。"""
         # 延迟导入：bot 层反向依赖 src 通知层会成环，方法内导入保持无环
-        from bot.platforms.wecom_aibot import get_wecom_aibot_client
+        from bot.platforms.wecom_aibot import (
+            get_running_wecom_aibot_client,
+            get_wecom_aibot_client,
+        )
 
         if not self._wecom_aibot_enabled:
             logger.warning(
@@ -242,6 +311,15 @@ class WecomAibotSender:
                 "the long-connection client, skipping push notification"
             )
             return None
+
+        if not allow_lazy_start:
+            client = get_running_wecom_aibot_client()
+            if client is None:
+                logger.warning(
+                    "[WeCom Aibot Push] no active in-process long-connection client "
+                    "available (lazy-start disabled), skipping push"
+                )
+            return client
 
         client = get_wecom_aibot_client()
         if client is None:

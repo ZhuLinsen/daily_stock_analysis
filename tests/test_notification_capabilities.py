@@ -56,13 +56,17 @@ class NotificationCapabilityProfileTestCase(unittest.TestCase):
         self.assertEqual(normalize_channel_name(None), "unknown")
         self.assertEqual(normalize_channel_name("  Telegram  "), "telegram")
 
-    def test_renderer_presets_are_reserved_and_disabled_by_default(self):
+    def test_renderer_presets_reflect_active_and_reserved_channels(self):
         preset_channels = {preset.channel for preset in all_renderer_presets()}
 
-        self.assertTrue({"wechat", "feishu", "telegram", "slack", "dingtalk"}.issubset(preset_channels))
+        self.assertTrue({"email", "wechat", "feishu", "telegram", "slack", "dingtalk"}.issubset(preset_channels))
+        self.assertEqual(CHANNEL_RENDERER_PRESETS["email"].rich_renderer, "email_card_html")
         self.assertEqual(CHANNEL_RENDERER_PRESETS["feishu"].rich_renderer, "feishu_interactive_card")
         self.assertEqual(CHANNEL_RENDERER_PRESETS["telegram"].markdown, "markdown_v2")
-        self.assertTrue(all(not preset.enabled_by_default for preset in all_renderer_presets()))
+        for active in ("email", "wechat", "feishu", "telegram"):
+            self.assertTrue(CHANNEL_RENDERER_PRESETS[active].enabled_by_default)
+        for reserved in ("dingtalk", "slack"):
+            self.assertFalse(CHANNEL_RENDERER_PRESETS[reserved].enabled_by_default)
 
     def test_get_renderer_preset_accepts_enum_or_string(self):
         self.assertEqual(get_renderer_preset(NotificationChannel.WECHAT).text_renderer, "wecom_markdown")

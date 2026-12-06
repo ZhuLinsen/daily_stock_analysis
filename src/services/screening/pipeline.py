@@ -28,6 +28,7 @@ from src.services.screening.filter import (
 from src.services.screening.industry import enrich_industry_concepts
 from src.services.screening.models import Pick, ScreenResult
 from src.services.screening.normalize import (
+    normalize_analysis_skills,
     normalize_code,
     safe_bool as _safe_bool,
     safe_float as _safe_float,
@@ -182,6 +183,7 @@ def _screen_with_config(
         raise ValueError(f"Strategy '{strategy}' not found. Available: {available}")
 
     strat = strategies[strategy]
+    effective_analysis_skills = normalize_analysis_skills(strat.analysis_skills)
     screening = strat.screening
     if market not in screening.market_scope:
         raise ValueError(
@@ -276,6 +278,7 @@ def _screen_with_config(
             source_errors=source_errors,
             strategy_version=strat.version,
             strategy_category=strat.category,
+            analysis_skills=list(effective_analysis_skills),
             effective_factor_weights=normalized_factor_weights(screening),
             post_analyzers=analyzer_names,
             daily_enriched=False,
@@ -368,6 +371,7 @@ def _screen_with_config(
             market=market,
             strategy_version=strat.version,
             strategy_category=strat.category,
+            analysis_skills=list(effective_analysis_skills),
             effective_factor_weights=normalized_factor_weights(screening),
             snapshot_count=snapshot_count,
             after_filter_count=0,
@@ -568,6 +572,7 @@ def _screen_with_config(
             config=config,
             max_picks=post_max_picks,
             scorecard_profile=screening.scorecard_profile,
+            analysis_skills=list(effective_analysis_skills),
         )
         degradation.extend(post_degradation)
 
@@ -591,6 +596,7 @@ def _screen_with_config(
         market=market,
         strategy_version=strat.version,
         strategy_category=strat.category,
+        analysis_skills=list(effective_analysis_skills),
         effective_factor_weights=normalized_factor_weights(screening),
         snapshot_count=snapshot_count,
         after_filter_count=after_filter_count,
