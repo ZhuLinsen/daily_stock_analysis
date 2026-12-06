@@ -2165,6 +2165,185 @@ def test_openai_responses_sse_tool_call_id_aliasing_and_done_only_arguments() ->
     assert json.loads(tcs_3[0].function.arguments) == {"code": "000001"}
     assert chunks_3[-1].choices[0].finish_reason == "tool_calls"
 
+    # 6. Interleaved call_id (prefix) and item_id (suffix) with NO output_index, linked at done.
+    # Suffix MUST NOT be emitted prematurely before unlinked prefix.
+    sse_interleaved = (
+        b'data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","name":"get_quote","arguments":""}}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_1","delta":"{\\"code\\":"}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\\"600519\\"}"}\n\n'
+        b'data: {"type":"response.output_item.done","item":{"id":"fc_1","call_id":"call_1","type":"function_call","name":"get_quote","arguments":"{\\"code\\":\\"600519\\"}"}}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r_inter","model":"gpt-5","status":"completed","output":[{"id":"fc_1","call_id":"call_1","type":"function_call","name":"get_quote","arguments":"{\\"code\\":\\"600519\\"}"}]}}\n\n'
+    )
+    chunks_inter = list(iter_openai_stream_chunks(resp_spec, [sse_interleaved]))
+    tcs_inter = [tc for ch in chunks_inter for tc in (ch.choices[0].delta.tool_calls or [])]
+    assert {tc.index for tc in tcs_inter} == {0}
+    assert [tc.id for tc in tcs_inter if tc.id][-1] == "call_1"
+    assert [tc.function.name for tc in tcs_inter if tc.function and tc.function.name] == ["get_quote"]
+    assert json.loads("".join(tc.function.arguments or "" for tc in tcs_inter if tc.function)) == {"code": "600519"}
+    assert chunks_inter[-1].choices[0].finish_reason == "tool_calls"
+
+    # 7. Multi-alternating call_id / item_id deltas where output_item.done omits arguments:
+    # Sequence-ordered merge still reconstructs exact JSON.
+    sse_alternating_empty_done = (
+        b'data: {"type":"response.output_item.added","item":{"id":"fc_alt","type":"function_call","name":"get_quote","arguments":""}}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_alt","delta":"{\\"a\\":"}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","item_id":"fc_alt","delta":"1,"}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_alt","delta":"\\"b\\":"}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","item_id":"fc_alt","delta":"2}"}\n\n'
+        b'data: {"type":"response.output_item.done","item":{"id":"fc_alt","call_id":"call_alt","type":"function_call","name":"get_quote","arguments":""}}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r_alt","model":"gpt-5","status":"completed","output":[]}}\n\n'
+    )
+    chunks_alt = list(iter_openai_stream_chunks(resp_spec, [sse_alternating_empty_done]))
+    tcs_alt = [tc for ch in chunks_alt for tc in (ch.choices[0].delta.tool_calls or [])]
+    assert {tc.index for tc in tcs_alt} == {0}
+    assert [tc.id for tc in tcs_alt if tc.id][-1] == "call_alt"
+    assert json.loads("".join(tc.function.arguments or "" for tc in tcs_alt if tc.function)) == {"a": 1, "b": 2}
+    assert chunks_alt[-1].choices[0].finish_reason == "tool_calls"
+
+
+def test_multi_protocol_yaml_alias_preserves_anthropic_thinking_and_sanitizes_openai_failover_e2e() -> None:
+    """E2E: Same YAML alias with OpenAI relay (priority=10) listed before Anthropic (priority=0) keeps thinking on Anthropic and strips on OpenAI failover."""
+    phase = [1]
+    anthropic_bodies: List[Dict[str, Any]] = []
+    openai_bodies: List[Dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        body = json.loads(request.content.decode("utf-8"))
+        if "/v1/messages" in url_str:
+            anthropic_bodies.append(body)
+            if phase[0] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "msg_pool_1",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [
+                            {"type": "thinking", "thinking": "pool thinking", "signature": "sig_pool_1"},
+                            {"type": "redacted_thinking", "data": "cipher_pool_1"},
+                            {"type": "text", "text": "Fetching quote."},
+                            {"type": "tool_use", "id": "toolu_p1", "name": "get_quote", "input": {"code": "600519"}},
+                        ],
+                        "stop_reason": "tool_use",
+                        "usage": {"input_tokens": 20, "output_tokens": 12},
+                    },
+                )
+            if phase[0] == 2:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "msg_pool_2",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [{"type": "text", "text": "Anthropic pool continuation ok."}],
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 30, "output_tokens": 8},
+                    },
+                )
+            return httpx.Response(429, json={"error": {"type": "rate_limit_error", "message": "429"}})
+
+        # Intra-alias failover to the priority=10 OpenAI-compatible relay deployment.
+        openai_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-pool-relay",
+                "model": "claude-sonnet-4-6",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "OpenAI relay failover ok."},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38},
+            },
+        )
+
+    transport = create_native_transport(http_transport=httpx.MockTransport(_handler))
+    cfg = Config(
+        litellm_model="claude-pool",
+        agent_litellm_model="claude-pool",
+        llm_model_list=[
+            {
+                "model_name": "claude-pool",
+                "litellm_params": {
+                    "model": "openai/claude-sonnet-4-6",
+                    "api_base": "https://relay.example/v1",
+                    "api_key": "sk-relay",
+                    "priority": 10,
+                },
+            },
+            {
+                "model_name": "claude-pool",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-6",
+                    "api_key": "sk-ant",
+                    "priority": 0,
+                    "extra_body": {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+                },
+            },
+        ],
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_quote",
+                "description": "Get stock quote",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+            },
+        }
+    ]
+    with use_transport(transport):
+        adapter = LLMToolAdapter(cfg)
+        step1 = adapter.call_with_tools(messages=[{"role": "user", "content": "Analyze 600519"}], tools=tools)
+        assert len(step1.tool_calls) == 1
+
+        history = [
+            {"role": "user", "content": "Analyze 600519"},
+            {
+                "role": "assistant",
+                "content": step1.content,
+                "_trace_provider": step1.provider,
+                "_trace_model": step1.model,
+                "provider_blocks": step1.provider_blocks,
+                "reasoning_content": step1.reasoning_content,
+                "tool_calls": [
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                    for tc in step1.tool_calls
+                ],
+            },
+            {"role": "tool", "name": "get_quote", "tool_call_id": "toolu_p1", "content": '{"price": 1555}'},
+        ]
+
+        # Step 2 hits the same priority=0 Anthropic deployment: signed thinking blocks MUST be preserved verbatim.
+        phase[0] = 2
+        step2 = adapter.call_with_tools(messages=history, tools=tools)
+        assert step2.content == "Anthropic pool continuation ok."
+
+        replayed_ant_asst = [m for m in anthropic_bodies[1]["messages"] if m.get("role") == "assistant"][0]
+        assert [b.get("type") for b in replayed_ant_asst["content"]] == [
+            "thinking",
+            "redacted_thinking",
+            "text",
+            "tool_use",
+        ]
+        assert replayed_ant_asst["content"][0]["signature"] == "sig_pool_1"
+        assert replayed_ant_asst["content"][1]["data"] == "cipher_pool_1"
+
+        # Step 3 rate-limits Anthropic so pool fails over intra-alias to priority=10 OpenAI relay:
+        # OpenAI transport MUST strip thinking/redacted_thinking blocks cleanly before hitting the wire.
+        phase[0] = 3
+        step3 = adapter.call_with_tools(messages=history, tools=tools)
+        assert step3.content == "OpenAI relay failover ok."
+
+        assert len(openai_bodies) == 1
+        replayed_oa_asst = [m for m in openai_bodies[0]["messages"] if m.get("role") == "assistant"][0]
+        assert replayed_oa_asst["content"] == "Fetching quote."
+        assert replayed_oa_asst["tool_calls"][0]["id"] == "toolu_p1"
+
 
 def test_scalar_timeout_connect_cap_and_pooled_client_keepalive_limits() -> None:
     """Scalar float timeouts cap connect/pool <= 10s & write <= 30s while keeping full read; pooled clients keep warm sockets 45s."""
@@ -2204,4 +2383,3 @@ def test_scalar_timeout_connect_cap_and_pooled_client_keepalive_limits() -> None
     assert getattr(pool_obj, "_max_keepalive_connections", None) == 32
     assert getattr(pool_obj, "_max_connections", None) == 100
     assert getattr(pool_obj, "_keepalive_expiry", None) == pytest.approx(45.0)
-

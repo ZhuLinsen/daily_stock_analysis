@@ -57,7 +57,7 @@ from src.llm.generation_params import (
     resolve_anthropic_max_tokens_for_route,
     resolve_litellm_wire_model,
 )
-from src.llm.native_resolve import resolve_target_wire_protocol
+from src.llm.native_resolve import resolve_target_wire_protocol, resolve_target_wire_protocols
 from src.llm.usage import attach_message_hmacs, extract_usage_payload, normalize_litellm_usage
 from src.llm.provider_cache import (
     build_provider_cache_route_context,
@@ -1052,6 +1052,7 @@ class LLMToolAdapter:
         target_model: Optional[str],
         target_provider: str,
         target_protocol: str = "",
+        target_protocols: Optional[Iterable[str]] = None,
         has_tool_calls: bool,
     ) -> Any:
         """Select protocol-safe assistant content without leaking opaque thinking blocks across models."""
@@ -1060,10 +1061,17 @@ class LLMToolAdapter:
             return cls._strip_opaque_content_blocks(raw_content, empty_as_none=has_tool_calls)
 
         norm_target_provider = str(target_provider or "").strip().lower()
+        norm_protocols = {
+            str(p or "").strip().lower()
+            for p in (target_protocols or ())
+            if str(p or "").strip()
+        }
         norm_target_protocol = str(target_protocol or "").strip().lower()
+        if norm_target_protocol:
+            norm_protocols.add(norm_target_protocol)
         is_anthropic_protocol = (
-            norm_target_protocol == "anthropic"
-            if norm_target_protocol
+            "anthropic" in norm_protocols
+            if norm_protocols
             else norm_target_provider == "anthropic"
         )
         raw_pblocks = msg.get("provider_blocks")
@@ -1150,7 +1158,7 @@ class LLMToolAdapter:
         """Convert internal message format to OpenAI-compatible format for litellm."""
         openai_messages: List[Dict[str, Any]] = []
         target_provider = self._trace_provider_for_target(target_model)
-        target_protocol = self._target_protocol_for_target(target_model)
+        target_protocols = self._target_protocols_for_target(target_model)
         norm_target_provider = str(target_provider or "").strip().lower()
         open_tool_call_ids: Optional[set[str]] = None
 
@@ -1200,7 +1208,7 @@ class LLMToolAdapter:
                         trace_matches_target=True,
                         target_model=target_model,
                         target_provider=target_provider,
-                        target_protocol=target_protocol,
+                        target_protocols=target_protocols,
                         has_tool_calls=True,
                     )
                     openai_msg: Dict[str, Any] = {
@@ -1256,7 +1264,7 @@ class LLMToolAdapter:
                     trace_matches_target=False,
                     target_model=target_model,
                     target_provider=target_provider,
-                    target_protocol=target_protocol,
+                    target_protocols=target_protocols,
                     has_tool_calls=True,
                 )
                 neutral_msg: Dict[str, Any] = {
@@ -1285,7 +1293,7 @@ class LLMToolAdapter:
                         trace_matches_target=True,
                         target_model=target_model,
                         target_provider=target_provider,
-                        target_protocol=target_protocol,
+                        target_protocols=target_protocols,
                         has_tool_calls=False,
                     )
                     if role == "assistant"
@@ -1318,6 +1326,17 @@ class LLMToolAdapter:
             or []
         )
         return resolve_target_wire_protocol(target_model, model_list)
+
+    def _target_protocols_for_target(self, target_model: Optional[str]) -> set[str]:
+        if not target_model:
+            return set()
+        resolution = getattr(self, "_route_resolution", None)
+        model_list = (
+            getattr(resolution, "model_list", None)
+            or getattr(getattr(self, "_config", None), "llm_model_list", [])
+            or []
+        )
+        return resolve_target_wire_protocols(target_model, model_list)
 
     def _parse_litellm_response(
         self,

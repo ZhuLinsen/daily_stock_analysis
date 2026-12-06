@@ -2563,55 +2563,33 @@ def resolve_deployment(
     )
 
 
-def resolve_target_wire_protocol(
-    target_model: Optional[str],
-    model_list: Optional[Iterable[Mapping[str, Any]]] = None,
+def _infer_entry_wire_protocol(
+    entry: Optional[Mapping[str, Any]],
+    fallback_model: str,
 ) -> str:
-    """Resolve the effective native wire protocol for ``target_model``.
-
-    Uses :func:`resolve_deployment` first when possible, and falls back to pure
-    protocol routing inference when credentials or cloud project variables are
-    not configured (e.g., offline message conversion or isolated tests).
-    """
-    normalized = str(target_model or "").strip()
-    if not normalized:
-        return ""
-
-    matched_entry: Optional[Mapping[str, Any]] = None
-    if model_list:
-        lower_target = normalized.lower()
-        exact_match: Optional[Mapping[str, Any]] = None
-        ci_match: Optional[Mapping[str, Any]] = None
-        wire_match: Optional[Mapping[str, Any]] = None
-        for entry in model_list:
-            if not isinstance(entry, Mapping):
-                continue
-            alias = str(entry.get("model_name") or "").strip()
-            params = entry.get("litellm_params")
-            wire = str(params.get("model") or "").strip() if isinstance(params, Mapping) else ""
-            if alias == normalized:
-                exact_match = entry
-                break
-            if ci_match is None and alias.lower() == lower_target:
-                ci_match = entry
-            if wire_match is None and wire and (wire == normalized or wire.lower() == lower_target):
-                wire_match = entry
-        matched_entry = exact_match or ci_match or wire_match
-
-    if matched_entry is not None:
-        resolved = resolve_deployment(dict(matched_entry))
+    """Resolve the effective wire protocol for one deployment entry or bare model string."""
+    if entry is not None:
+        resolved = resolve_deployment(dict(entry))
         if isinstance(resolved, DeploymentSpec):
             return resolved.protocol
-        raw_params = dict(matched_entry.get("litellm_params") or {}) if isinstance(matched_entry.get("litellm_params"), Mapping) else {}
-        raw_info = dict(matched_entry.get("model_info") or {}) if isinstance(matched_entry.get("model_info"), Mapping) else {}
-        raw_model = str(raw_params.get("model") or normalized).strip()
+        raw_params = (
+            dict(entry.get("litellm_params") or {})
+            if isinstance(entry.get("litellm_params"), Mapping)
+            else {}
+        )
+        raw_info = (
+            dict(entry.get("model_info") or {})
+            if isinstance(entry.get("model_info"), Mapping)
+            else {}
+        )
+        raw_model = str(raw_params.get("model") or fallback_model).strip()
     else:
-        resolved = resolve_deployment(normalized)
+        resolved = resolve_deployment(fallback_model)
         if isinstance(resolved, DeploymentSpec):
             return resolved.protocol
         raw_params = {}
         raw_info = {}
-        raw_model = normalized
+        raw_model = fallback_model
 
     disable_env_expansion = bool(raw_params.get("_dsa_disable_env_expansion"))
 
@@ -2708,6 +2686,88 @@ def resolve_target_wire_protocol(
         if lowered_bare.startswith("gemini"):
             return "gemini"
     return "openai_chat"
+
+
+def _matching_deployments_for_target(
+    target_model: str,
+    model_list: Optional[Iterable[Mapping[str, Any]]] = None,
+) -> list[Mapping[str, Any]]:
+    """Collect all deployments matching ``target_model`` (exact alias, else CI alias, else wire model)."""
+    if not model_list:
+        return []
+    lower_target = target_model.lower()
+    exact_matches: list[Mapping[str, Any]] = []
+    ci_matches: list[Mapping[str, Any]] = []
+    wire_matches: list[Mapping[str, Any]] = []
+    for entry in model_list:
+        if not isinstance(entry, Mapping):
+            continue
+        alias = str(entry.get("model_name") or "").strip()
+        params = entry.get("litellm_params")
+        wire = str(params.get("model") or "").strip() if isinstance(params, Mapping) else ""
+        if alias == target_model:
+            exact_matches.append(entry)
+        elif alias.lower() == lower_target:
+            ci_matches.append(entry)
+        elif wire and (wire == target_model or wire.lower() == lower_target):
+            wire_matches.append(entry)
+    return exact_matches or ci_matches or wire_matches
+
+
+def resolve_target_wire_protocols(
+    target_model: Optional[str],
+    model_list: Optional[Iterable[Mapping[str, Any]]] = None,
+) -> set[str]:
+    """Resolve the set of candidate native wire protocols for ``target_model``.
+
+    A single YAML router alias may contain multiple deployments of different
+    protocols (selected dynamically by priority, cooldown, and round-robin
+    inside the native pool). Inspecting every matching deployment ensures
+    pre-dispatch message conversion never prematurely strips thinking blocks
+    required by an Anthropic sibling deployment.
+    """
+    normalized = str(target_model or "").strip()
+    if not normalized:
+        return set()
+    matched_entries = _matching_deployments_for_target(normalized, model_list)
+    if matched_entries:
+        protocols = {
+            _infer_entry_wire_protocol(entry, normalized)
+            for entry in matched_entries
+        }
+        return {p for p in protocols if p}
+    inferred = _infer_entry_wire_protocol(None, normalized)
+    return {inferred} if inferred else set()
+
+
+def resolve_target_wire_protocol(
+    target_model: Optional[str],
+    model_list: Optional[Iterable[Mapping[str, Any]]] = None,
+) -> str:
+    """Resolve the primary (lowest-priority-number) native wire protocol for ``target_model``."""
+    normalized = str(target_model or "").strip()
+    if not normalized:
+        return ""
+    matched_entries = _matching_deployments_for_target(normalized, model_list)
+    if matched_entries:
+        def _entry_priority(entry: Mapping[str, Any]) -> int:
+            raw_params = entry.get("litellm_params")
+            raw_info = entry.get("model_info")
+            raw_p = None
+            if isinstance(raw_params, Mapping) and raw_params.get("priority") is not None:
+                raw_p = raw_params.get("priority")
+            elif isinstance(raw_info, Mapping) and raw_info.get("priority") is not None:
+                raw_p = raw_info.get("priority")
+            elif entry.get("priority") is not None:
+                raw_p = entry.get("priority")
+            try:
+                return int(raw_p) if raw_p is not None else 0
+            except (TypeError, ValueError):
+                return 0
+
+        primary_entry = min(matched_entries, key=_entry_priority)
+        return _infer_entry_wire_protocol(primary_entry, normalized)
+    return _infer_entry_wire_protocol(None, normalized)
 
 
 def check_deployment_auth_readiness(spec: DeploymentSpec) -> Optional[Tuple[str, str]]:

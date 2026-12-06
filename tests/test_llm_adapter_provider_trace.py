@@ -836,3 +836,46 @@ def test_convert_messages_preserves_signed_thinking_blocks_for_vertex_claude_and
     assert relay_converted[1]["content"] == "Checking quote."
 
 
+def test_convert_messages_multi_protocol_yaml_alias_preserves_anthropic_thinking_blocks() -> None:
+    """When one YAML alias has both OpenAI relay (first/priority=10) and Anthropic (priority=0), keep thinking blocks."""
+    adapter = LLMToolAdapter.__new__(LLMToolAdapter)
+    adapter._config = SimpleNamespace(
+        llm_model_list=[
+            {
+                "model_name": "claude-mixed-alias",
+                "litellm_params": {
+                    "model": "openai/claude-sonnet-4-6",
+                    "api_base": "https://relay.example/v1",
+                    "api_key": "sk-relay",
+                    "priority": 10,
+                },
+            },
+            {
+                "model_name": "claude-mixed-alias",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-6",
+                    "api_key": "sk-ant",
+                    "priority": 0,
+                },
+            },
+        ]
+    )
+    signed_blocks = [
+        {"type": "thinking", "thinking": "deep plan", "signature": "sig_mixed"},
+        {"type": "redacted_thinking", "data": "cipher_mixed"},
+        {"type": "text", "text": "Checking quote."},
+    ]
+    messages = [
+        {"role": "user", "content": "Analyze 600519"},
+        {
+            "role": "assistant",
+            "content": "Checking quote.",
+            "_trace_provider": "openai",
+            "_trace_model": "claude-mixed-alias",
+            "provider_blocks": signed_blocks,
+            "tool_calls": [{"id": "toolu_m1", "name": "get_quote", "arguments": {"code": "600519"}}],
+        },
+        {"role": "tool", "tool_call_id": "toolu_m1", "content": '{"price": 1550}'},
+    ]
+    converted = adapter._convert_messages(messages, target_model="claude-mixed-alias")
+    assert converted[1]["content"] == signed_blocks
