@@ -47,6 +47,17 @@ async function login(page: Page) {
   await expect(stockInput).toBeVisible({ timeout: 10_000 });
 }
 
+async function openSavedReport(page: Page) {
+  const history = page.getByRole('button', { name: '历史', exact: true });
+  await expect(history).toBeVisible();
+  const fixtureDate = process.env.DSA_WEB_SMOKE_REPORT_DATE;
+  if (fixtureDate) {
+    await page.getByLabel('数据日期').filter({ visible: true }).fill(fixtureDate);
+  }
+  await page.getByRole('button', { name: /.+ 历史记录$/ }).first().click();
+  await page.getByRole('button', { name: '完整分析报告' }).click();
+}
+
 test.describe('ReportMarkdown component', () => {
   test('copy markdown source code', async ({ page, context }) => {
     // Grant clipboard permissions
@@ -54,23 +65,7 @@ test.describe('ReportMarkdown component', () => {
 
     await login(page);
 
-    // Navigate to history page
-    await page.getByRole('link', { name: '首页' }).click();
-    await page.waitForLoadState('domcontentloaded');
-    // Wait for history panel to load
-    await expect(page.getByText('历史分析')).toBeVisible({ timeout: 10_000 });
-
-    // Click on the first history item to select it
-    const firstHistoryItem = page.locator('.home-history-item').first();
-    await expect(firstHistoryItem).toBeVisible({ timeout: 10_000 });
-    await firstHistoryItem.click();
-    // Wait for detailed report button to be enabled (indicates selection is complete)
-    const detailedReportButton = page.getByRole('button', { name: '完整分析报告' });
-    await expect(detailedReportButton).toBeEnabled({ timeout: 3000 });
-
-    // Click the "完整分析报告" button to open the markdown drawer
-    await expect(detailedReportButton).toBeVisible({ timeout: 5000 });
-    await detailedReportButton.click();
+    await openSavedReport(page);
 
     // Verify drawer content is visible
     await expect(page.getByRole('dialog').getByText('完整分析报告')).toBeVisible();
@@ -81,16 +76,13 @@ test.describe('ReportMarkdown component', () => {
     await copyMarkdownButton.click();
 
     // Verify clipboard contains markdown content
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).not.toBe('');
     const clipboardText = await page.evaluate(() => navigator.clipboard.readText());
     expect(clipboardText).toBeTruthy();
     expect(clipboardText.length).toBeGreaterThan(0);
 
-    // Verify checkmark icon is shown
-    const checkmarkIcon = page.locator('button[aria-label="复制 Markdown 源码"] svg.text-success');
-    await expect(checkmarkIcon).toBeVisible();
-
-    // Wait for icon to revert (icon disappears after 2 seconds)
-    await expect(checkmarkIcon).not.toBeVisible({ timeout: 3500 });
+    await expect(page.getByRole('button', { name: '已复制' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '复制 Markdown 源码' })).toBeVisible({ timeout: 5000 });
   });
 
   test('copy plain text', async ({ page, context }) => {
@@ -99,23 +91,7 @@ test.describe('ReportMarkdown component', () => {
 
     await login(page);
 
-    // Navigate to history page
-    await page.getByRole('link', { name: '首页' }).click();
-    await page.waitForLoadState('domcontentloaded');
-    // Wait for history panel to load
-    await expect(page.getByText('历史分析')).toBeVisible({ timeout: 10_000 });
-
-    // Click on the first history item to select it
-    const firstHistoryItem = page.locator('.home-history-item').first();
-    await expect(firstHistoryItem).toBeVisible({ timeout: 10_000 });
-    await firstHistoryItem.click();
-    // Wait for detailed report button to be enabled (indicates selection is complete)
-    const detailedReportButton = page.getByRole('button', { name: '完整分析报告' });
-    await expect(detailedReportButton).toBeEnabled({ timeout: 3000 });
-
-    // Click the "完整分析报告" button to open the markdown drawer
-    await expect(detailedReportButton).toBeVisible({ timeout: 5000 });
-    await detailedReportButton.click();
+    await openSavedReport(page);
 
     // Verify drawer content is visible
     await expect(page.getByRole('dialog').getByText('完整分析报告')).toBeVisible();
@@ -126,6 +102,7 @@ test.describe('ReportMarkdown component', () => {
     await copyPlainTextButton.click();
 
     // Verify clipboard contains text without markdown symbols
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).not.toBe('');
     const clipboardText = await page.evaluate(() => navigator.clipboard.readText());
     expect(clipboardText).toBeTruthy();
     expect(clipboardText.length).toBeGreaterThan(0);
@@ -140,12 +117,8 @@ test.describe('ReportMarkdown component', () => {
     );
     expect(hasTableSeparators).toBeFalsy();
 
-    // Verify checkmark icon is shown
-    const checkmarkIcon = page.locator('button[aria-label="复制纯文本"] svg.text-success');
-    await expect(checkmarkIcon).toBeVisible();
-
-    // Wait for icon to revert (icon disappears after 2 seconds)
-    await expect(checkmarkIcon).not.toBeVisible({ timeout: 3500 });
+    await expect(page.getByRole('button', { name: '已复制' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '复制纯文本' })).toBeVisible({ timeout: 5000 });
   });
 
   test('mobile responsive layout', async ({ page }) => {
@@ -153,15 +126,9 @@ test.describe('ReportMarkdown component', () => {
     await page.setViewportSize({ width: 390, height: 844 });
 
     await login(page);
+    await page.getByRole('button', { name: '历史记录', exact: true }).click();
 
-    // On mobile, a report should already be selected (showing in main content)
-    // Wait for main content to load
-    await expect(page.getByPlaceholder('输入股票代码或名称，如 600519、贵州茅台、AAPL')).toBeVisible({ timeout: 10_000 });
-
-    // Click the "完整分析报告" button to open the markdown drawer
-    const detailedReportButton = page.getByRole('button', { name: '完整分析报告' });
-    await expect(detailedReportButton).toBeVisible({ timeout: 5000 });
-    await detailedReportButton.click();
+    await openSavedReport(page);
 
     // Verify drawer content is visible (this ensures drawer is fully open)
     await expect(page.getByRole('dialog').getByText('完整分析报告')).toBeVisible({ timeout: 10000 });
@@ -178,44 +145,23 @@ test.describe('ReportMarkdown component', () => {
     await expect(copyPlainTextButton).toBeEnabled();
   });
 
-  test('buttons are disabled during loading', async ({ page }) => {
-    await login(page);
-
-    // Navigate to history page
-    await page.getByRole('link', { name: '首页' }).click();
-    await page.waitForLoadState('domcontentloaded');
-    // Wait for history panel to load
-    await expect(page.getByText('历史分析')).toBeVisible({ timeout: 10_000 });
-
-    // Click on the first history item to select it
-    const firstHistoryItem = page.locator('.home-history-item').first();
-    await expect(firstHistoryItem).toBeVisible({ timeout: 10_000 });
-    await firstHistoryItem.click();
-    // Wait for detailed report button to be enabled (indicates selection is complete)
-    const detailedReportButton = page.getByRole('button', { name: '完整分析报告' });
-    await expect(detailedReportButton).toBeEnabled({ timeout: 3000 });
-
-    // Click the "完整分析报告" button to open the markdown drawer
-    await expect(detailedReportButton).toBeVisible({ timeout: 5000 });
-    await detailedReportButton.click();
-
-    // Immediately check if buttons are disabled (right after drawer opens)
-    const copyMarkdownButton = page.getByRole('button', { name: '复制 Markdown 源码' });
-    const copyPlainTextButton = page.getByRole('button', { name: '复制纯文本' });
-
-    // Wait for drawer to open and buttons to appear
-    await expect(copyMarkdownButton).toBeVisible({ timeout: 5000 });
-    await expect(copyPlainTextButton).toBeVisible();
-
-    // Wait for content to finish loading (buttons become enabled)
-    await expect(copyMarkdownButton).toBeEnabled({ timeout: 5000 });
-
-    // Check buttons are enabled after content loads
-    // Note: Loading may be very fast for cached content
-    const isMarkdownEnabled = await copyMarkdownButton.isEnabled();
-    const isPlainTextEnabled = await copyPlainTextButton.isEnabled();
-
-    // At least one button should be enabled
-    expect(isMarkdownEnabled || isPlainTextEnabled).toBeTruthy();
+  test('copy actions enable when the Markdown response arrives', async ({ page }) => {
+    let finishRequest!: () => void;
+    const holdResponse = new Promise<void>((resolve) => { finishRequest = resolve; });
+    await page.route('**/api/v1/history/*/markdown', async (route) => {
+      const response = await route.fetch();
+      await holdResponse;
+      await route.fulfill({ response });
+    });
+    try {
+      await login(page);
+      await openSavedReport(page);
+      await expect(page.getByRole('button', { name: '复制 Markdown 源码' })).toBeDisabled();
+      await expect(page.getByRole('button', { name: '复制纯文本' })).toBeDisabled();
+    } finally {
+      finishRequest();
+    }
+    await expect(page.getByRole('button', { name: '复制 Markdown 源码' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: '复制纯文本' })).toBeEnabled();
   });
 });
