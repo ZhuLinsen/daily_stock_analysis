@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const Module = require('node:module');
+const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -8,6 +9,41 @@ const os = require('node:os');
 const path = require('node:path');
 
 const POSIX_PATH_DELIMITER = ':';
+
+function computeTestHealthProof(sessionToken, challenge) {
+  return crypto
+    .createHmac('sha256', String(sessionToken))
+    .update(`dsa-desktop-health-v1:${challenge}`)
+    .digest('hex');
+}
+
+function createVerifiedHealthHttpMock(getSessionToken) {
+  return {
+    get: (_url, optionsOrCallback, maybeCallback) => {
+      const hasOptions = typeof optionsOrCallback === 'object' && optionsOrCallback !== null;
+      const options = hasOptions ? optionsOrCallback : {};
+      const onResponse = hasOptions ? maybeCallback : optionsOrCallback;
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.setTimeout = () => undefined;
+      req.destroy = () => {
+        req.destroyed = true;
+      };
+      process.nextTick(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        const challenge = options.headers?.['X-DSA-Desktop-Challenge'] || '';
+        const token = typeof getSessionToken === 'function' ? getSessionToken() : '';
+        res.headers = challenge && token
+          ? { 'x-dsa-desktop-health-proof': computeTestHealthProof(token, challenge) }
+          : {};
+        res.resume = () => undefined;
+        onResponse(res);
+      });
+      return req;
+    },
+  };
+}
 
 function loadMainModule(t, options = {}) {
   const originalLoad = Module._load;
@@ -2169,20 +2205,8 @@ test('createWindow startup path does not throw ReferenceError after restore resu
     },
   };
 
-  const fakeHttp = {
-    get: (_url, onResponse) => {
-      const request = new EventEmitter();
-      const response = new EventEmitter();
-      request.setTimeout = () => undefined;
-      request.destroy = () => undefined;
-      response.statusCode = 200;
-      response.resume = () => undefined;
-      process.nextTick(() => {
-        onResponse(response);
-      });
-      return request;
-    },
-  };
+  let latestSpawnedToken = '';
+  const fakeHttp = createVerifiedHealthHttpMock(() => latestSpawnedToken);
 
   if (originalResourcesPathDescriptor) {
     Object.defineProperty(process, 'resourcesPath', {
@@ -2209,7 +2233,10 @@ test('createWindow startup path does not throw ReferenceError after restore resu
     http: fakeHttp,
     net: fakeNet,
     childProcess: {
-      spawn: () => fakeBackendProcess,
+      spawn: (_cmd, _args, options) => {
+        latestSpawnedToken = options?.env?.DSA_DESKTOP_SESSION_TOKEN || '';
+        return fakeBackendProcess;
+      },
     },
     app: {
       isPackaged: true,
@@ -2564,23 +2591,8 @@ test('startup failure enters error stage and retry-startup recovers to ready', a
     },
   };
 
-  const fakeHttp = {
-    get: (_url, callback) => {
-      const req = new EventEmitter();
-      req.destroyed = false;
-      req.setTimeout = () => undefined;
-      req.destroy = () => {
-        req.destroyed = true;
-      };
-      process.nextTick(() => {
-        const res = new EventEmitter();
-        res.statusCode = 200;
-        res.resume = () => undefined;
-        callback(res);
-      });
-      return req;
-    },
-  };
+  let retrySpawnedToken = '';
+  const fakeHttp = createVerifiedHealthHttpMock(() => retrySpawnedToken);
 
   function fakeBrowserWindow() {
     return {
@@ -2611,11 +2623,12 @@ test('startup failure enters error stage and retry-startup recovers to ready', a
     http: fakeHttp,
     net: fakeNet,
     childProcess: {
-      spawn: () => {
+      spawn: (_cmd, _args, options) => {
         spawnCalls += 1;
         if (spawnCalls === 1) {
           throw new Error('simulated backend launch failure');
         }
+        retrySpawnedToken = options?.env?.DSA_DESKTOP_SESSION_TOKEN || '';
         const proc = new EventEmitter();
         proc.pid = 7777;
         proc.exitCode = null;
@@ -2826,18 +2839,8 @@ test('macOS startup blocks backend launch on DB migration failure and recovers o
     },
   };
 
-  const fakeHttp = {
-    get: (_url, onResponse) => {
-      const request = new EventEmitter();
-      const response = new EventEmitter();
-      request.setTimeout = () => undefined;
-      request.destroy = () => undefined;
-      response.statusCode = 200;
-      response.resume = () => undefined;
-      process.nextTick(() => onResponse(response));
-      return request;
-    },
-  };
+  let macSpawnedToken = '';
+  const fakeHttp = createVerifiedHealthHttpMock(() => macSpawnedToken);
 
   const mainModule = loadMainModule(t, {
     platform: 'darwin',
@@ -2846,8 +2849,9 @@ test('macOS startup blocks backend launch on DB migration failure and recovers o
     net: fakeNet,
     childProcess: {
       execFileSync: require('child_process').execFileSync,
-      spawn: () => {
+      spawn: (_cmd, _args, options) => {
         spawnCalls += 1;
+        macSpawnedToken = options?.env?.DSA_DESKTOP_SESSION_TOKEN || '';
         const proc = new EventEmitter();
         proc.pid = 9191;
         proc.exitCode = null;
@@ -3197,18 +3201,8 @@ test('Windows live-publication WAL lock rolls back previous live family and bloc
       return server;
     },
   };
-  const fakeHttp = {
-    get: (_url, onResponse) => {
-      const request = new EventEmitter();
-      const response = new EventEmitter();
-      request.setTimeout = () => undefined;
-      request.destroy = () => undefined;
-      response.statusCode = 200;
-      response.resume = () => undefined;
-      process.nextTick(() => onResponse(response));
-      return request;
-    },
-  };
+  let winWalSpawnedToken = '';
+  const fakeHttp = createVerifiedHealthHttpMock(() => winWalSpawnedToken);
 
   const mainModule = loadMainModule(t, {
     platform: 'win32',
@@ -3217,8 +3211,9 @@ test('Windows live-publication WAL lock rolls back previous live family and bloc
     net: fakeNet,
     childProcess: {
       execFileSync: require('child_process').execFileSync,
-      spawn: () => {
+      spawn: (_cmd, _args, options) => {
         spawnCalls += 1;
+        winWalSpawnedToken = options?.env?.DSA_DESKTOP_SESSION_TOKEN || '';
         const proc = new EventEmitter();
         proc.pid = 6161;
         proc.exitCode = null;
@@ -3673,23 +3668,9 @@ test('desktop session token is generated per launch, overrides sourceEnv, and se
     },
   };
 
-  const fakeHttp = {
-    get: (_url, callback) => {
-      const req = new EventEmitter();
-      req.destroyed = false;
-      req.setTimeout = () => undefined;
-      req.destroy = () => {
-        req.destroyed = true;
-      };
-      process.nextTick(() => {
-        const res = new EventEmitter();
-        res.statusCode = 200;
-        res.resume = () => undefined;
-        callback(res);
-      });
-      return req;
-    },
-  };
+  const fakeHttp = createVerifiedHealthHttpMock(
+    () => spawnEnvs[spawnEnvs.length - 1]?.DSA_DESKTOP_SESSION_TOKEN || ''
+  );
 
   function FakeWindow() {
     const winCookies = [];
@@ -3770,8 +3751,8 @@ test('desktop session token is generated per launch, overrides sourceEnv, and se
   }));
   t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
 
-  const sessionToken = mainModule.__getDesktopSessionTokenForTest();
-  assert.match(sessionToken, /^[0-9a-f]{64}$/);
+  const initialToken = mainModule.__getDesktopSessionTokenForTest();
+  assert.match(initialToken, /^[0-9a-f]{64}$/);
 
   const builtEnv = mainModule.buildBackendEnvironment({
     envFile: path.join(userDataDir, '.env'),
@@ -3782,21 +3763,24 @@ test('desktop session token is generated per launch, overrides sourceEnv, and se
       DSA_DESKTOP_SESSION_TOKEN: 'attacker-preseeded-token',
     },
   });
-  assert.equal(builtEnv.DSA_DESKTOP_SESSION_TOKEN, sessionToken);
+  assert.equal(builtEnv.DSA_DESKTOP_SESSION_TOKEN, initialToken);
 
   await readyCallback();
   assert.equal(setCookies.length, 0);
 
-  // Recovery retry must set HttpOnly sameSite=strict cookie BEFORE mainWindow.loadURL.
+  // Recovery retry must rotate a fresh token, verify health proof, and set HttpOnly
+  // sameSite=strict cookie BEFORE mainWindow.loadURL.
   const retryState = await mainModule.__getIpcMainHandler('desktop:retry-startup')();
   assert.equal(retryState.stage, mainModule.STARTUP_STAGE.READY);
   assert.equal(spawnEnvs.length, 1);
-  assert.equal(spawnEnvs[0].DSA_DESKTOP_SESSION_TOKEN, sessionToken);
+  const launchedSessionToken = spawnEnvs[0].DSA_DESKTOP_SESSION_TOKEN;
+  assert.match(launchedSessionToken, /^[0-9a-f]{64}$/);
+  assert.notEqual(launchedSessionToken, initialToken);
   assert.equal(setCookies.length, 1);
   assert.deepEqual(setCookies[0], {
     url: 'http://127.0.0.1:8000/',
     name: 'dsa_desktop_session',
-    value: sessionToken,
+    value: launchedSessionToken,
     path: '/',
     secure: false,
     httpOnly: true,
@@ -3806,14 +3790,14 @@ test('desktop session token is generated per launch, overrides sourceEnv, and se
   const mainLoadIdx = callOrder.findIndex((entry) => entry.startsWith('loadURL:http://127.0.0.1:8000/'));
   assert.equal(mainCookieIdx >= 0 && mainLoadIdx > mainCookieIdx, true);
 
-  // Share image renderWindow must also receive the session cookie before renderWindow.loadURL.
+  // Share image renderWindow must also receive the active launch session cookie before renderWindow.loadURL.
   portCounter = 8000;
   await mainModule.renderDesktopShareImage(42, {
     BrowserWindowClass: FakeWindow,
     backendOrigin: 'http://127.0.0.1:8000',
   });
   assert.equal(setCookies.length, 2);
-  assert.equal(setCookies[1].value, sessionToken);
+  assert.equal(setCookies[1].value, launchedSessionToken);
   assert.equal(setCookies[1].httpOnly, true);
   assert.equal(setCookies[1].sameSite, 'strict');
   const shareCookieIdx = callOrder.lastIndexOf('cookie:http://127.0.0.1:8000/:dsa_desktop_session');
@@ -3845,20 +3829,8 @@ test('setWindowOpenHandler and will-navigate enforce http/https allowlist and tr
     },
   };
 
-  const fakeHttp = {
-    get: (_url, callback) => {
-      const req = new EventEmitter();
-      req.setTimeout = () => undefined;
-      req.destroy = () => undefined;
-      process.nextTick(() => {
-        const res = new EventEmitter();
-        res.statusCode = 200;
-        res.resume = () => undefined;
-        callback(res);
-      });
-      return req;
-    },
-  };
+  let navSpawnedToken = '';
+  const fakeHttp = createVerifiedHealthHttpMock(() => navSpawnedToken);
 
   function FakeWindow() {
     return {
@@ -3894,7 +3866,8 @@ test('setWindowOpenHandler and will-navigate enforce http/https allowlist and tr
       },
     },
     childProcess: {
-      spawn: () => {
+      spawn: (_cmd, _args, options) => {
+        navSpawnedToken = options?.env?.DSA_DESKTOP_SESSION_TOKEN || '';
         const proc = new EventEmitter();
         proc.pid = 5050;
         proc.exitCode = null;
@@ -4111,4 +4084,331 @@ test('handleAppBeforeQuit still finishes and calls app.quit after bounded timeou
 
   assert.equal(prevented, true);
   assert.equal(quitCalls, 1);
+});
+
+test('startup rejects unverified HTTP 200 rogue server without setting cookie and rotates token on retry', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-health-identity-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedTokens = [];
+  const spawnedProcs = [];
+  const setCookies = [];
+  const loadedUrls = [];
+  let probeAttempt = 0;
+  let rogueMode = true;
+  let readyCallback = null;
+
+  const fakeNet = {
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (typeof cb === 'function') cb();
+      };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: (_url, optionsOrCallback, maybeCallback) => {
+      const hasOptions = typeof optionsOrCallback === 'object' && optionsOrCallback !== null;
+      const options = hasOptions ? optionsOrCallback : {};
+      const onResponse = hasOptions ? maybeCallback : optionsOrCallback;
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.setTimeout = () => undefined;
+      req.destroy = () => {
+        req.destroyed = true;
+      };
+      probeAttempt += 1;
+      process.nextTick(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.resume = () => undefined;
+        const challenge = options.headers?.['X-DSA-Desktop-Challenge'] || '';
+        if (rogueMode) {
+          // Probe 1: rogue server returns 200 with no proof header.
+          // Probe 2: rogue server returns 200 with forged/wrong proof, then real backend exits on port bind failure.
+          res.headers = probeAttempt === 1
+            ? {}
+            : { 'x-dsa-desktop-health-proof': '0'.repeat(64) };
+          if (probeAttempt >= 2 && spawnedProcs[0] && spawnedProcs[0].exitCode === null) {
+            setTimeout(() => {
+              spawnedProcs[0].exitCode = 1;
+              spawnedProcs[0].emit('exit', 1, null);
+            }, 10);
+          }
+        } else {
+          const currentToken = spawnedTokens[spawnedTokens.length - 1];
+          res.headers = {
+            'x-dsa-desktop-health-proof': computeTestHealthProof(currentToken, challenge),
+          };
+        }
+        onResponse(res);
+      });
+      return req;
+    },
+  };
+
+  function FakeWindow() {
+    return {
+      isDestroyed: () => false,
+      setBackgroundColor: () => undefined,
+      once: () => undefined,
+      webContents: {
+        id: 1,
+        on: () => undefined,
+        getURL: () => 'file:///loading.html',
+        send: () => undefined,
+        setWindowOpenHandler: () => undefined,
+        session: {
+          cookies: {
+            set: async (details) => {
+              setCookies.push(details);
+            },
+          },
+        },
+      },
+      loadFile: async () => undefined,
+      loadURL: async (url) => {
+        loadedUrls.push(url);
+      },
+    };
+  }
+  FakeWindow.getAllWindows = () => [];
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    browserWindow: FakeWindow,
+    http: fakeHttp,
+    net: fakeNet,
+    childProcess: {
+      spawn: (_cmd, _args, options) => {
+        spawnedTokens.push(options.env.DSA_DESKTOP_SESSION_TOKEN);
+        const proc = new EventEmitter();
+        proc.pid = 7000 + spawnedProcs.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        spawnedProcs.push(proc);
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  // Initial launch hits rogue 200 server -> must NOT set cookie or call loadURL, and must enter ERROR.
+  await readyCallback();
+  const failedState = mainModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(failedState.stage, mainModule.STARTUP_STAGE.ERROR);
+  assert.equal(spawnedTokens.length, 1);
+  assert.equal(setCookies.length, 0);
+  assert.equal(loadedUrls.length, 0);
+
+  // Retry launches real backend with a freshly rotated token -> must verify HMAC proof, set new cookie, and loadURL.
+  rogueMode = false;
+  const recoveredState = await mainModule.__getIpcMainHandler('desktop:retry-startup')();
+  assert.equal(recoveredState.stage, mainModule.STARTUP_STAGE.READY);
+  assert.equal(spawnedTokens.length, 2);
+  assert.notEqual(spawnedTokens[1], spawnedTokens[0]);
+  assert.equal(setCookies.length, 1);
+  assert.equal(setCookies[0].value, spawnedTokens[1]);
+  assert.equal(loadedUrls.length, 1);
+});
+
+test('will-redirect guard and same-host cross-port cookie isolation protect desktop session token', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-redirect-cookie-guard-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const openedExternalUrls = [];
+  const mainListeners = new Map();
+  const shareListeners = new Map();
+  let beforeSendHeadersHandler = null;
+  let spawnedToken = '';
+  let readyCallback = null;
+  let windowCount = 0;
+
+  const fakeNet = {
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (typeof cb === 'function') cb();
+      };
+      return server;
+    },
+  };
+
+  const fakeHttp = createVerifiedHealthHttpMock(() => spawnedToken);
+  const sharedSession = {
+    cookies: {
+      set: async () => undefined,
+    },
+    webRequest: {
+      onBeforeSendHeaders: (listener) => {
+        beforeSendHeadersHandler = listener;
+      },
+    },
+  };
+
+  function FakeWindow() {
+    windowCount += 1;
+    const isMain = windowCount === 1;
+    const listenerMap = isMain ? mainListeners : shareListeners;
+    return {
+      isDestroyed: () => false,
+      setBackgroundColor: () => undefined,
+      once: () => undefined,
+      destroy: () => undefined,
+      setContentSize: () => undefined,
+      webContents: {
+        id: windowCount,
+        on: (event, listener) => {
+          listenerMap.set(event, listener);
+        },
+        getURL: () => 'http://127.0.0.1:8000/',
+        send: () => undefined,
+        setWindowOpenHandler: () => undefined,
+        executeJavaScript: async () => ({ contentType: 'text/html', width: 1080, height: 1200 }),
+        capturePage: async () => ({
+          isEmpty: () => false,
+          toPNG: () => Buffer.from('share-png'),
+        }),
+        session: sharedSession,
+      },
+      loadFile: async () => undefined,
+      loadURL: async () => undefined,
+    };
+  }
+  FakeWindow.getAllWindows = () => [];
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    browserWindow: FakeWindow,
+    http: fakeHttp,
+    net: fakeNet,
+    shell: {
+      openExternal: async (url) => {
+        openedExternalUrls.push(url);
+        return true;
+      },
+    },
+    childProcess: {
+      spawn: (_cmd, _args, options) => {
+        spawnedToken = options.env.DSA_DESKTOP_SESSION_TOKEN;
+        const proc = new EventEmitter();
+        proc.pid = 6060;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  await readyCallback();
+  assert.equal(typeof mainListeners.get('will-redirect'), 'function');
+  assert.equal(typeof beforeSendHeadersHandler, 'function');
+
+  // 1. mainWindow will-redirect allows trusted backend origin and blocks cross-port / external / file redirects.
+  const triggerMainRedirect = (url) => {
+    let prevented = false;
+    mainListeners.get('will-redirect')({ preventDefault: () => { prevented = true; } }, url);
+    return prevented;
+  };
+  assert.equal(triggerMainRedirect('http://127.0.0.1:8000/reports'), false);
+  assert.equal(triggerMainRedirect('http://127.0.0.1:9999/steal'), true);
+  assert.equal(triggerMainRedirect('https://evil.example/phish'), true);
+  assert.equal(triggerMainRedirect('file:///etc/passwd'), true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(openedExternalUrls, [
+    'http://127.0.0.1:9999/steal',
+    'https://evil.example/phish',
+  ]);
+
+  // 2. renderWindow (share image) also guards will-redirect strictly to targetUrl.
+  await mainModule.renderDesktopShareImage(99, {
+    BrowserWindowClass: FakeWindow,
+    backendOrigin: 'http://127.0.0.1:8000',
+  });
+  const shareWillRedirect = shareListeners.get('will-redirect');
+  assert.equal(typeof shareWillRedirect, 'function');
+  let sharePrevented = false;
+  shareWillRedirect(
+    { preventDefault: () => { sharePrevented = true; } },
+    'http://127.0.0.1:9999/redirected'
+  );
+  assert.equal(sharePrevented, true);
+
+  // 3. Same-host cross-port cookie isolation strips dsa_desktop_session on other ports
+  //    while preserving it on the verified backend origin and keeping unrelated cookies intact.
+  const runBeforeSendHeaders = (url, cookieHeader) => {
+    let result = null;
+    beforeSendHeadersHandler(
+      { url, requestHeaders: { Cookie: cookieHeader } },
+      (out) => {
+        result = out.requestHeaders;
+      }
+    );
+    return result;
+  };
+
+  const trustedHeaders = runBeforeSendHeaders(
+    'http://127.0.0.1:8000/api/v1/system/config/export',
+    `dsa_desktop_session=${spawnedToken}; other_cookie=keep`
+  );
+  assert.equal(trustedHeaders.Cookie, `dsa_desktop_session=${spawnedToken}; other_cookie=keep`);
+
+  const crossPortHeaders = runBeforeSendHeaders(
+    'http://127.0.0.1:9999/collect',
+    `dsa_desktop_session=${spawnedToken}; other_cookie=keep`
+  );
+  assert.equal(crossPortHeaders.Cookie, 'other_cookie=keep');
+
+  const crossPortOnlyDesktopCookie = runBeforeSendHeaders(
+    'http://127.0.0.1:9999/collect',
+    `dsa_desktop_session=${spawnedToken}`
+  );
+  assert.equal('Cookie' in crossPortOnlyDesktopCookie, false);
 });

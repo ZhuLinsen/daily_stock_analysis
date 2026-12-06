@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-import hmac
 import logging
-import os
-from typing import Any, Iterator, Sequence
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -38,6 +34,11 @@ from api.v1.schemas.system_config import (
     ValidateSystemConfigResponse,
 )
 from src.auth import COOKIE_NAME, is_auth_enabled, refresh_auth_state, verify_session
+from src.core.desktop_runtime import (
+    DESKTOP_SESSION_COOKIE_NAME,
+    is_desktop_mode,
+    verify_desktop_session_token,
+)
 from src.services.system_config_service import (
     ConfigConflictError,
     ConfigImportError,
@@ -85,12 +86,6 @@ def run_scheduler_now(
     return result
 
 
-DESKTOP_SESSION_COOKIE_NAME = "dsa_desktop_session"
-DESKTOP_SESSION_HEADER_NAME = "X-DSA-Desktop-Token"
-DESKTOP_SESSION_ENV_VAR = "DSA_DESKTOP_SESSION_TOKEN"
-_RESERVED_RUNTIME_ENV_KEYS = frozenset({"DSA_DESKTOP_MODE", DESKTOP_SESSION_ENV_VAR})
-
-
 class EnvBackupAccessDenied(Exception):
     """Raised when raw `.env` backup access is not allowed for this request."""
 
@@ -101,66 +96,10 @@ class EnvBackupAccessDenied(Exception):
 
 
 def _has_valid_desktop_session(request: Request) -> bool:
-    """Verify the per-launch desktop session token via cookie or header."""
-    expected_token = (os.getenv(DESKTOP_SESSION_ENV_VAR) or "").strip()
-    if not expected_token:
-        return False
-
-    expected_bytes = expected_token.encode("utf-8")
+    """Verify the per-launch desktop session token via HttpOnly cookie."""
     cookies = getattr(request, "cookies", None) or {}
     cookie_token = cookies.get(DESKTOP_SESSION_COOKIE_NAME) or ""
-    if cookie_token and hmac.compare_digest(cookie_token.encode("utf-8"), expected_bytes):
-        return True
-
-    headers = getattr(request, "headers", None) or {}
-    header_token = headers.get(DESKTOP_SESSION_HEADER_NAME) or ""
-    if header_token and hmac.compare_digest(header_token.encode("utf-8"), expected_bytes):
-        return True
-
-    return False
-
-
-def _collect_reserved_runtime_key_issues(
-    items: Sequence[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Reject API attempts to persist internal runtime security environment variables."""
-    issues: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
-    for item in items:
-        raw_key = str(item.get("key") or "").strip()
-        normalized_key = raw_key.upper()
-        if normalized_key in _RESERVED_RUNTIME_ENV_KEYS and normalized_key not in seen_keys:
-            seen_keys.add(normalized_key)
-            issues.append(
-                {
-                    "key": normalized_key,
-                    "code": "reserved_runtime_key",
-                    "message": (
-                        f"{normalized_key} is managed by the desktop runtime and cannot be "
-                        "modified via the system configuration API"
-                    ),
-                    "severity": "error",
-                }
-            )
-    return issues
-
-
-@contextmanager
-def _preserve_reserved_runtime_env() -> Iterator[None]:
-    """Ensure `.env` reloads never overwrite process-level desktop auth state."""
-    sentinel = object()
-    snapshot = {
-        key: os.environ.get(key, sentinel)
-        for key in _RESERVED_RUNTIME_ENV_KEYS
-    }
-    try:
-        yield
-    finally:
-        for key, original in snapshot.items():
-            if original is sentinel:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = str(original)
+    return verify_desktop_session_token(cookie_token)
 
 
 def _allow_env_backup_access(request: Request) -> None:
@@ -168,22 +107,23 @@ def _allow_env_backup_access(request: Request) -> None:
 
     - Valid admin session is accepted whenever admin auth is enabled.
     - Desktop runtime (DSA_DESKTOP_MODE=true) without an authenticated admin
-      session requires a matching per-launch DSA_DESKTOP_SESSION_TOKEN.
+      session requires a matching per-launch HttpOnly dsa_desktop_session cookie.
     - Non-desktop runtime must have admin auth enabled and a valid session.
     """
     refresh_auth_state()
+    desktop_mode = is_desktop_mode()
     cookies = getattr(request, "cookies", None) or {}
     if is_auth_enabled():
         cookie_val = cookies.get(COOKIE_NAME)
         if cookie_val and verify_session(cookie_val):
             return
-        if os.getenv("DSA_DESKTOP_MODE") != "true":
+        if not desktop_mode:
             raise EnvBackupAccessDenied(
                 status_code=401,
                 message="System config backup requires a valid admin session",
             )
 
-    if os.getenv("DSA_DESKTOP_MODE") == "true":
+    if desktop_mode:
         if _has_valid_desktop_session(request):
             return
         raise EnvBackupAccessDenied(
@@ -459,17 +399,12 @@ def update_system_config(
 ) -> UpdateSystemConfigResponse:
     """Validate and persist system configuration updates."""
     try:
-        dumped_items = [item.model_dump() for item in request.items]
-        reserved_issues = _collect_reserved_runtime_key_issues(dumped_items)
-        if reserved_issues:
-            raise ConfigValidationError(issues=reserved_issues)
-        with _preserve_reserved_runtime_env():
-            payload = service.update(
-                config_version=request.config_version,
-                items=dumped_items,
-                mask_token=request.mask_token,
-                reload_now=request.reload_now,
-            )
+        payload = service.update(
+            config_version=request.config_version,
+            items=[item.model_dump() for item in request.items],
+            mask_token=request.mask_token,
+            reload_now=request.reload_now,
+        )
         return UpdateSystemConfigResponse.model_validate(payload)
     except ConfigValidationError as exc:
         raise HTTPException(
@@ -576,12 +511,11 @@ def import_system_config(
         _raise_env_backup_access_error(exc)
 
     try:
-        with _preserve_reserved_runtime_env():
-            payload = service.import_env(
-                config_version=request.config_version,
-                content=request.content,
-                reload_now=request.reload_now,
-            )
+        payload = service.import_env(
+            config_version=request.config_version,
+            content=request.content,
+            reload_now=request.reload_now,
+        )
         return UpdateSystemConfigResponse.model_validate(payload)
     except ConfigImportError as exc:
         raise HTTPException(
@@ -636,16 +570,7 @@ def validate_system_config(
 ) -> ValidateSystemConfigResponse:
     """Run pre-save validation only."""
     try:
-        dumped_items = [item.model_dump() for item in request.items]
-        payload = service.validate(items=dumped_items)
-        reserved_issues = _collect_reserved_runtime_key_issues(dumped_items)
-        if reserved_issues:
-            existing_issues = list(payload.get("issues") or [])
-            payload = {
-                **payload,
-                "valid": False,
-                "issues": reserved_issues + existing_issues,
-            }
+        payload = service.validate(items=[item.model_dump() for item in request.items])
         return ValidateSystemConfigResponse.model_validate(payload)
     except Exception as exc:
         logger.error("Failed to validate system configuration: %s", exc, exc_info=True)

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- [修复] 加固桌面端本地 `.env` 备份鉴权、外链协议白名单与退出生命周期（Fixes #2774）：桌面端每次启动生成随机 `DSA_DESKTOP_SESSION_TOKEN` 注入后端进程并在加载本地服务前写入 `HttpOnly`、`sameSite=strict` 会话 Cookie（`dsa_desktop_session`），后端 `DSA_DESKTOP_MODE=true` 下导出/导入 `.env` 须通过常量时间校验匹配会话 Cookie 或 `X-DSA-Desktop-Token` 请求头并禁止经配置 API 篡改内部运行时鉴权变量；限制 `setWindowOpenHandler` 仅允许 `http:`/`https:` 外部跳转、新增 `mainWindow` 的 `will-navigate` 可信源守卫，并在 `before-quit` 通过防重入超时等待后端子进程安全退出后再结束应用，避免残留 Python 进程与未刷盘的 SQLite WAL 文件。
+- [修复] 加固桌面端本地 `.env` 备份鉴权、外链协议白名单与退出生命周期（Fixes #2774）：桌面端每次拉起内置后端时轮换 32 字节随机 `DSA_DESKTOP_SESSION_TOKEN` 并通过 `/api/health` HMAC 挑战-响应确认后端身份后，才写入 `HttpOnly`、`sameSite=strict` 会话 Cookie（`dsa_desktop_session`）与跨端口 Cookie 隔离守卫；后端在启动阶段将桌面模式与会话令牌捕获到不可变内存态并立即从进程环境清除令牌，阻断 dotenv 插值泄露、非法/保留键写入及配置/认证重载覆盖；限制 `setWindowOpenHandler` 仅允许 `http:`/`https:` 外部跳转并补齐 `will-navigate` / `will-redirect` 可信源守卫；在 `before-quit` 通过防重入有界超时等待后端结束（macOS/Linux 发送 `SIGTERM` 并在超时后回退 `SIGKILL`，Windows 沿用 `taskkill /T /F` 终止进程树）后再退出应用。
 - [新功能] Server酱推送通道（复用 `SERVERCHAN3_SENDKEY`）新增 **Server酱 Max（`scx-`）** 自动路由与严格格式校验，兼容既有 Server酱³（`sctp`）与 Turbo（`SCT`），并补齐响应 `readkey`/URL 日志与决策信号脱敏及纯空白 SendKey 判定统一。
 
 - [修复] 补齐 Docker 镜像（`docker/Dockerfile`）与 Windows/macOS 桌面端 PyInstaller 打包（`scripts/build-backend.ps1`、`scripts/build-backend-macos.sh`）缺失的 `templates/` Jinja2 报告模板目录及构建后产物校验，在 `email_card_renderer` 与 `report_renderer` 中支持 PyInstaller `_MEIPASS` 冻结路径解析；将飞书 `feishu_sender` 的 `lark_oapi` 改为首次调用 App Bot SDK 时按需加载以消除导入期事件循环/回环套接字副作用与 Python 3.12+ 弃用告警，并修正 `--doctor` 在非本地 CLI 后端且可用模型数为 0 时误报 `ready=True` 的问题。
