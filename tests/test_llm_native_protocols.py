@@ -2906,6 +2906,30 @@ def test_strict_openai_azure_and_empty_reasoning_relay_never_leak_reasoning_cont
     )
     assert ds_relay["messages"][1]["reasoning_content"] == "leaked upstream thought"
 
+    # Custom/self-hosted gateway model ID (e.g. local vLLM / MiniMax proxy) preserves reasoning_content,
+    # while OpenAI/Claude/Gemini model families on relays still strip it.
+    custom_gw = build_chat_completions_payload(
+        wire_model="custom-model",
+        messages=history_with_rc,
+        provider="openai",
+        endpoint_url="http://127.0.0.1:8000/v1/chat/completions",
+    )
+    assert custom_gw["messages"][1]["reasoning_content"] == "leaked upstream thought"
+    relay_claude = build_chat_completions_payload(
+        wire_model="anthropic/claude-sonnet-4-6",
+        messages=history_with_rc,
+        provider="openai",
+        endpoint_url="https://relay.example.com/v1/chat/completions",
+    )
+    assert "reasoning_content" not in relay_claude["messages"][1]
+    relay_gemini = build_chat_completions_payload(
+        wire_model="google/gemini-2.5-flash",
+        messages=history_with_rc,
+        provider="openai",
+        endpoint_url="https://relay.example.com/v1/chat/completions",
+    )
+    assert "reasoning_content" not in relay_gemini["messages"][1]
+
     # 3. E2E intra-alias failover from Anthropic (thinking block) -> Official OpenAI (api.openai.com)
     # strips reasoning_content completely on the Official OpenAI wire request.
     phase = [1]

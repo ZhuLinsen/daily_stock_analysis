@@ -369,27 +369,53 @@ _REASONING_CONTENT_PROVIDERS: frozenset[str] = frozenset(
         "xiaomi_mimo",
     }
 )
-_REASONING_CONTENT_MODEL_PREFIXES: tuple[str, ...] = (
-    "deepseek",
-    "qwq",
-    "qwen",
-    "kimi",
-    "moonshot",
-    "glm",
-    "minimax",
-    "doubao",
-    "mimo",
+_REASONING_CONTENT_HOSTS: frozenset[str] = frozenset(
+    {
+        "api.deepseek.com",
+        "api.minimax.io",
+        "api.minimax.com",
+        "api.minimaxi.com",
+        "api.minimax.chat",
+        "api.moonshot.ai",
+        "api.moonshot.cn",
+        "dashscope.aliyuncs.com",
+        "dashscope-intl.aliyuncs.com",
+        "open.bigmodel.cn",
+        "api.z.ai",
+        "ark.cn-beijing.volces.com",
+        "ark.ap-southeast.bytepluses.com",
+        "api.xiaomimimo.com",
+    }
 )
-_REASONING_CONTENT_MODEL_KEYWORDS: tuple[str, ...] = (
-    "-thinking",
-    "-reasoning",
-    "-reasoner",
-    "-r1",
+_NON_REASONING_CONTENT_MODEL_PREFIXES: tuple[str, ...] = (
+    "gpt-",
+    "gpt5",
+    "gpt6",
+    "chatgpt-",
+    "codex",
+    "o1",
+    "o3",
+    "o4",
+    "claude-",
+    "gemini-",
 )
 _GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 _GEMINI_STRICT_THOUGHT_SIGNATURE_RE = re.compile(
     r"(?:^|[/.:])gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)"
 )
+
+
+def _is_non_reasoning_content_model(wire_model: str) -> bool:
+    """Return True for OpenAI/Anthropic/Gemini model families that never use ``messages[].reasoning_content``."""
+    parts = [p for p in re.split(r"[/:\s@]+", str(wire_model or "").lower()) if p]
+    for p in parts:
+        if p in {"o1", "o3", "o4", "claude", "gemini", "codex"}:
+            return True
+        if p.startswith(("o1-", "o3-", "o4-")):
+            return True
+        if any(p.startswith(prefix) for prefix in _NON_REASONING_CONTENT_MODEL_PREFIXES if prefix not in {"o1", "o3", "o4"}):
+            return True
+    return False
 
 
 def _allows_assistant_reasoning_content(
@@ -430,19 +456,15 @@ def _allows_assistant_reasoning_content(
     if isinstance(enable_thinking, bool):
         return enable_thinking
 
-    if norm_provider in _REASONING_CONTENT_PROVIDERS or host == "api.deepseek.com":
+    if norm_provider in _REASONING_CONTENT_PROVIDERS or host in _REASONING_CONTENT_HOSTS:
         return True
 
-    parts = [p for p in re.split(r"[/:\s@]+", str(wire_model or "").lower()) if p]
-    for p in parts:
-        if any(
-            p == prefix or p.startswith((f"{prefix}-", f"{prefix}.", f"{prefix}_"))
-            for prefix in _REASONING_CONTENT_MODEL_PREFIXES
-        ) or p.startswith("qwen"):
-            return True
-        if any(kw in p for kw in _REASONING_CONTENT_MODEL_KEYWORDS):
-            return True
-    return False
+    if _is_non_reasoning_content_model(wire_model):
+        return False
+
+    # Custom/self-hosted OpenAI-compatible gateways (e.g. vLLM/SGLang/Ollama/private relays
+    # serving non-OpenAI/Claude/Gemini custom model IDs) may natively round-trip reasoning_content.
+    return True
 
 
 def _is_deepseek_auto_thinking_model(wire_model: str) -> bool:
