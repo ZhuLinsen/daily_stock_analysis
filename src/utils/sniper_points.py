@@ -27,9 +27,12 @@ _INDICATOR_THRESHOLD_PREFIX_RE = re.compile(
 )
 _UNARY_MINUS_PREFIX_RE = re.compile(r"(?:^|[\s:：=<>≤≥(（,，;；])[-−]\s*$")
 _PERCENT_PREFIX_RE = re.compile(r"百分之\s*(?:约|約)?\s*$")
+_ORDINAL_PREFIX_RE = re.compile(r"第\s*$")
 _PERCENT_OR_NON_PRICE_SUFFIX_RE = re.compile(
     r"^\s*(?:[%％]|percent(?:age)?\b|pct\b|bps?\b|퍼센트|"
-    r"倍|个交易日|日均线|日线|根\s*K线|(?:trading\s+)?days?\b|weeks?\b|months?\b|years?\b|times?\b|x\b)",
+    r"倍|批|次|档|份|笔|步|个交易日|日均线|日线|根\s*K线|"
+    r"(?:trading\s+)?days?\b|weeks?\b|months?\b|years?\b|times?\b|x\b|"
+    r"tranches?\b|batches?\b|lots?\b|steps?\b|parts?\b)",
     re.IGNORECASE,
 )
 _CURRENT_PRICE_PREFIX_RE = re.compile(
@@ -82,7 +85,7 @@ def _extract_candidates(segment: str) -> Tuple[List[float], List[float]]:
             continue
         if _INDICATOR_PREFIX_RE.search(prefix) or _INDICATOR_THRESHOLD_PREFIX_RE.search(prefix):
             continue
-        if _PERCENT_PREFIX_RE.search(prefix) or _PERCENT_OR_NON_PRICE_SUFFIX_RE.match(suffix):
+        if _PERCENT_PREFIX_RE.search(prefix) or _ORDINAL_PREFIX_RE.search(prefix) or _PERCENT_OR_NON_PRICE_SUFFIX_RE.match(suffix):
             continue
         if _CURRENT_PRICE_PREFIX_RE.search(prefix):
             continue
@@ -141,18 +144,23 @@ def parse_sniper_value(value: Any) -> Optional[float]:
             stripped_main = stripped_main[:pos]
     stripped_main = stripped_main.strip()
 
+    main_currency: List[float] = []
+    main_plain: List[float] = []
     if stripped_main:
-        currency_candidates, plain_candidates = _extract_candidates(stripped_main)
-        if currency_candidates:
-            return currency_candidates[-1]
-        if plain_candidates:
-            return plain_candidates[-1]
+        main_currency, main_plain = _extract_candidates(stripped_main)
+        if main_currency:
+            return main_currency[-1]
 
-    currency_candidates, plain_candidates = _extract_candidates(text)
-    if currency_candidates:
-        return currency_candidates[-1]
-    if plain_candidates:
-        return plain_candidates[-1]
+    # Prefer explicit currency-tagged prices anywhere in the full text (including
+    # parenthesized notes such as "跌破前低（48元），分2批退出") over plain numbers
+    # outside parentheses.
+    full_currency, full_plain = _extract_candidates(text)
+    if full_currency:
+        return full_currency[-1]
+    if main_plain:
+        return main_plain[-1]
+    if full_plain:
+        return full_plain[-1]
     return None
 
 

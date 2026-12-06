@@ -1765,6 +1765,123 @@ class PortfolioServiceTestCase(unittest.TestCase):
                 trades = self.service.list_trade_events(account_id=aid)["items"]
                 self.assertEqual(trades[0]["currency"], expected_currency)
 
+    def test_legacy_cny_holdings_in_jp_kr_tw_support_omitted_currency_sell_and_corporate_actions(self) -> None:
+        cases = [
+            ("kr", "005930.KS", "KRW"),
+            ("jp", "7203.T", "JPY"),
+            ("tw", "2330.TW", "TWD"),
+        ]
+        for market, symbol, native_currency in cases:
+            with self.subTest(market=market):
+                account = self.service.create_account(
+                    name=f"legacy-{market}",
+                    broker="Demo",
+                    market=market,
+                    base_currency=native_currency,
+                )
+                aid = account["id"]
+
+                # Simulate pre-upgrade buy saved with legacy default currency="CNY".
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 2),
+                    side="buy",
+                    quantity=10,
+                    price=100.0,
+                    currency="CNY",
+                )
+
+                # Omitted-currency dividend and split must attach to the legacy CNY position.
+                self.service.record_corporate_action(
+                    account_id=aid,
+                    symbol=symbol,
+                    effective_date=date(2026, 1, 3),
+                    action_type="cash_dividend",
+                    cash_dividend_per_share=2.0,
+                )
+                self.service.record_corporate_action(
+                    account_id=aid,
+                    symbol=symbol,
+                    effective_date=date(2026, 1, 4),
+                    action_type="split_adjustment",
+                    split_ratio=2.0,
+                )
+
+                actions = self.service.list_corporate_action_events(account_id=aid)["items"]
+                self.assertEqual(len(actions), 2)
+                self.assertEqual({item["currency"] for item in actions}, {"CNY"})
+
+                # After 2:1 split, 20 legacy CNY shares exist; omitted-currency partial sell must succeed.
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 5),
+                    side="sell",
+                    quantity=5,
+                    price=60.0,
+                )
+
+                # Oversell guard still applies to the remaining 15 shares.
+                with self.assertRaises(PortfolioOversellError):
+                    self.service.record_trade(
+                        account_id=aid,
+                        symbol=symbol,
+                        trade_date=date(2026, 1, 6),
+                        side="sell",
+                        quantity=20,
+                        price=60.0,
+                    )
+
+                # Close remaining 15 legacy CNY shares without specifying currency.
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 6),
+                    side="sell",
+                    quantity=15,
+                    price=60.0,
+                )
+
+                # Once legacy CNY holding is closed, new omitted-currency buys use the native market currency.
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 7),
+                    side="buy",
+                    quantity=4,
+                    price=65.0,
+                )
+                self.service.record_corporate_action(
+                    account_id=aid,
+                    symbol=symbol,
+                    effective_date=date(2026, 1, 8),
+                    action_type="cash_dividend",
+                    cash_dividend_per_share=1.0,
+                )
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 9),
+                    side="sell",
+                    quantity=2,
+                    price=70.0,
+                )
+
+                trades_desc = self.service.list_trade_events(account_id=aid)["items"]
+                currencies_by_date = {(item["trade_date"], item["side"]): item["currency"] for item in trades_desc}
+                self.assertEqual(currencies_by_date[("2026-01-02", "buy")], "CNY")
+                self.assertEqual(currencies_by_date[("2026-01-05", "sell")], "CNY")
+                self.assertEqual(currencies_by_date[("2026-01-06", "sell")], "CNY")
+                self.assertEqual(currencies_by_date[("2026-01-07", "buy")], native_currency)
+                self.assertEqual(currencies_by_date[("2026-01-09", "sell")], native_currency)
+
+                latest_actions = self.service.list_corporate_action_events(account_id=aid)["items"]
+                action_currency_by_date = {item["effective_date"]: item["currency"] for item in latest_actions}
+                self.assertEqual(action_currency_by_date["2026-01-03"], "CNY")
+                self.assertEqual(action_currency_by_date["2026-01-04"], "CNY")
+                self.assertEqual(action_currency_by_date["2026-01-08"], native_currency)
+
 
 if __name__ == "__main__":
     unittest.main()
