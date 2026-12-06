@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type React from 'react';
 import { getParsedApiError } from '../../api/error';
 import { systemConfigApi } from '../../api/systemConfig';
@@ -135,6 +135,12 @@ interface RuntimeConfig {
   temperature: string;
 }
 
+export interface LLMChannelEditorActions {
+  prepareSaveItems: () =>
+    | { ok: true; items: Array<{ key: string; value: string }> }
+    | { ok: false };
+}
+
 interface LLMChannelEditorProps {
   items: Array<{ key: string; value: string; rawValueExists?: boolean }>;
   configVersion: string;
@@ -143,7 +149,9 @@ interface LLMChannelEditorProps {
   onSaved: (updatedItems: Array<{ key: string; value: string }>) => void | Promise<void>;
   onDraftItemsChange?: (items: Array<{ key: string; value: string }>) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  onDirtyCountChange?: (count: number) => void;
   onSavingChange?: (saving: boolean) => void;
+  onRegisterActions?: (actions: LLMChannelEditorActions | null) => void;
   draftResetToken?: number;
   llmYamlActive?: boolean;
   disabled?: boolean;
@@ -1656,7 +1664,9 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   onSaved,
   onDraftItemsChange,
   onDirtyChange,
+  onDirtyCountChange,
   onSavingChange,
+  onRegisterActions,
   draftResetToken = 0,
   llmYamlActive,
   disabled = false,
@@ -1924,10 +1934,34 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     return channels.some((channel, index) => !channelsAreEqual(channel, initialChannels[index]));
   }, [channels, initialChannels, initialRuntimeConfig, runtimeConfig]);
 
+  const dirtyCount = useMemo(() => {
+    if (!hasChanges) {
+      return 0;
+    }
+    const maxLen = Math.max(channels.length, initialChannels.length);
+    let changedChannels = 0;
+    for (let index = 0; index < maxLen; index += 1) {
+      const current = channels[index];
+      const previous = initialChannels[index];
+      if (!current || !previous || !channelsAreEqual(current, previous)) {
+        changedChannels += 1;
+      }
+    }
+    const changedRuntime = managesRuntimeConfig
+      ? runtimeConfigChangedKeys(runtimeConfig, initialRuntimeConfig).size
+      : 0;
+    return Math.max(1, changedChannels + changedRuntime);
+  }, [channels, hasChanges, initialChannels, initialRuntimeConfig, managesRuntimeConfig, runtimeConfig]);
+
   useEffect(() => {
     onDirtyChange?.(hasChanges);
     return () => onDirtyChange?.(false);
   }, [hasChanges, onDirtyChange]);
+
+  useEffect(() => {
+    onDirtyCountChange?.(dirtyCount);
+    return () => onDirtyCountChange?.(0);
+  }, [dirtyCount, onDirtyCountChange]);
 
   useEffect(() => {
     onSavingChange?.(isSaving);
@@ -2085,14 +2119,14 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     setIsCollapsed(false);
   };
 
-  const handleSave = async () => {
-    if (busy || saveInFlightRef.current) {
-      return;
-    }
+  const validateAndBuildSaveItems = useCallback(():
+    | { ok: true; items: Array<{ key: string; value: string }> }
+    | { ok: false } => {
     const hasEmptyName = channels.some((channel) => !channel.name.trim());
     if (hasEmptyName) {
+      setIsCollapsed(false);
       setSaveMessage({ type: 'local-error', key: 'validationEmptyChannelName' });
-      return;
+      return { ok: false };
     }
 
     if (managesRuntimeConfig) {
@@ -2104,8 +2138,9 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         return origin?.hasHermes && origin.hasNonHermes;
       });
       if (mixedPrimary || mixedFallback) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationMixedHermesRoute' });
-        return;
+        return { ok: false };
       }
 
       const nonCanonicalRouteAlias = (
@@ -2115,8 +2150,9 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         || runtimeConfig.fallbackModels.some((model) => hasCanonicalRouteAliasMismatch(model, availableModels))
       );
       if (nonCanonicalRouteAlias) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationNonCanonicalRouteAlias' });
-        return;
+        return { ok: false };
       }
     }
 
@@ -2131,32 +2167,88 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       const invalidPrimaryModel = runtimeConfigForSave.primaryModel
         && !isRuntimeModelAvailable(runtimeConfigForSave.primaryModel, availableModels, savedItemMap);
       if (invalidPrimaryModel) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationInvalidPrimaryModel' });
-        return;
+        return { ok: false };
       }
 
       const invalidAgentPrimaryModel = runtimeConfigForSave.agentPrimaryModel
         && !isRuntimeModelAvailable(runtimeConfigForSave.agentPrimaryModel, agentSafeModels, savedItemMap);
       if (invalidAgentPrimaryModel) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationInvalidAgentPrimaryModel' });
-        return;
+        return { ok: false };
       }
 
       const invalidFallbackModel = runtimeConfigForSave.fallbackModels.some(
         (model) => !isRuntimeModelAvailable(model, availableModels, savedItemMap),
       );
       if (invalidFallbackModel) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationInvalidFallbackModel' });
-        return;
+        return { ok: false };
       }
 
       const invalidVisionModel = runtimeConfigForSave.visionModel
         && !isRuntimeModelAvailable(runtimeConfigForSave.visionModel, visionSafeModels, savedItemMap);
       if (invalidVisionModel) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationInvalidVisionModel' });
-        return;
+        return { ok: false };
       }
     }
+
+    const updateItems = buildFilteredChannelUpdateItems({
+      channels,
+      initialChannels,
+      initialNames,
+      initialItemSourceByKey,
+      savedItemMap,
+      runtimeConfig: runtimeConfigForSave,
+      initialRuntimeConfig,
+      managesRuntimeConfig,
+    });
+    return { ok: true, items: updateItems };
+  }, [
+    agentSafeModels,
+    availableModels,
+    channels,
+    initialChannels,
+    initialItemSourceByKey,
+    initialNames,
+    initialRuntimeConfig,
+    managesRuntimeConfig,
+    routeProvenanceMap,
+    runtimeConfig,
+    savedItemMap,
+    visionSafeModels,
+  ]);
+
+  useEffect(() => {
+    if (!onRegisterActions) {
+      return;
+    }
+    onRegisterActions({
+      prepareSaveItems: () => {
+        setSaveMessage(null);
+        setSaveWarnings([]);
+        return validateAndBuildSaveItems();
+      },
+    });
+    return () => {
+      onRegisterActions(null);
+    };
+  }, [onRegisterActions, validateAndBuildSaveItems]);
+
+  const handleSave = async () => {
+    if (busy || saveInFlightRef.current) {
+      return;
+    }
+    const prepared = validateAndBuildSaveItems();
+    if (!prepared.ok) {
+      return;
+    }
+    const updateItems = prepared.items;
 
     saveInFlightRef.current = true;
     setIsSaving(true);
@@ -2164,16 +2256,6 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     setSaveWarnings([]);
 
     try {
-      const updateItems = buildFilteredChannelUpdateItems({
-        channels,
-        initialChannels,
-        initialNames,
-        initialItemSourceByKey,
-        savedItemMap,
-        runtimeConfig: runtimeConfigForSave,
-        initialRuntimeConfig,
-        managesRuntimeConfig,
-      });
       const response = await systemConfigApi.update({
         configVersion,
         maskToken,

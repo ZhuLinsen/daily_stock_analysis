@@ -1520,6 +1520,96 @@ describe('SettingsPage', () => {
     expect(notifyScreeningConfigChanged).not.toHaveBeenCalled();
   });
 
+  it('enables top Save Configuration for LLM-only edits and saves STOCK_LIST + LLM channel edits atomically in one click', async () => {
+    editorTestMode.real = true;
+    const baseState = buildSystemConfigState({
+      activeCategory: 'ai_model',
+      hasDirty: false,
+      dirtyCount: 0,
+      getChangedItems: () => [],
+    });
+    save.mockImplementation(async (items: Array<{ key: string; value: string }>) => {
+      const updatedMap = new Map(items.map((item) => [item.key, item.value]));
+      useSystemConfigMock.mockReturnValue({
+        ...baseState,
+        activeCategory: 'base',
+        hasDirty: false,
+        dirtyCount: 0,
+        getChangedItems: () => [],
+        itemsByCategory: {
+          ...baseState.itemsByCategory,
+          ai_model: baseState.itemsByCategory.ai_model.map((item) => {
+            const key = String(item.key ?? '');
+            return updatedMap.has(key) ? { ...item, value: updatedMap.get(key) } : item;
+          }),
+        },
+      });
+      return { success: true };
+    });
+    useSystemConfigMock.mockReturnValue(baseState);
+
+    const page = renderSettingsPage();
+    fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+    fireEvent.change(await screen.findByLabelText('Base URL'), { target: { value: 'https://unified-relay.example/v1' } });
+
+    const topSaveButton = screen.getByRole('button', { name: /保存配置/ });
+    await waitFor(() => expect(topSaveButton).toBeEnabled());
+    expect(topSaveButton).toHaveTextContent('保存配置 (1)');
+
+    // Switch to base category and also edit STOCK_LIST so both drafts are dirty simultaneously.
+    useSystemConfigMock.mockReturnValue({
+      ...baseState,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,AAPL' }],
+    });
+    page.rerenderSettingsPage();
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toHaveTextContent('保存配置 (2)'));
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置 (2)' }));
+
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    const submittedItems = save.mock.calls[0][0] as Array<{ key: string; value: string }>;
+    expect(submittedItems).toEqual(
+      expect.arrayContaining([
+        { key: 'STOCK_LIST', value: '600519,AAPL' },
+        { key: 'LLM_PRIMARY_BASE_URL', value: 'https://unified-relay.example/v1' },
+      ]),
+    );
+    expect(updateSystemConfig).not.toHaveBeenCalled();
+
+    page.rerenderSettingsPage();
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toBeDisabled());
+  });
+
+  it('blocks atomic top save and reveals AI model validation error when a hidden LLM channel draft is invalid', async () => {
+    editorTestMode.real = true;
+    const baseState = buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false, dirtyCount: 0 });
+    useSystemConfigMock.mockReturnValue(baseState);
+
+    const page = renderSettingsPage();
+    fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+    fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: '' } });
+
+    useSystemConfigMock.mockReturnValue({
+      ...baseState,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,BHP.AX' }],
+    });
+    page.rerenderSettingsPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: '保存配置 (2)' }));
+
+    expect(save).not.toHaveBeenCalled();
+    expect(setActiveCategory).toHaveBeenCalledWith('ai_model');
+    useSystemConfigMock.mockReturnValue({ ...baseState, activeCategory: 'ai_model', hasDirty: true, dirtyCount: 1 });
+    page.rerenderSettingsPage();
+    expect(await screen.findByText('渠道名称不能为空，且只能包含字母、数字或下划线。')).toBeInTheDocument();
+  });
+
   it('runs Screening enable flow from the settings card', async () => {
     const configState = buildSystemConfigState();
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({

@@ -986,6 +986,15 @@ const SettingsPage: React.FC = () => {
     && schedulerOverrideFromUi !== schedulerRuntimeEnabled;
   const hasRuntimeSchedulerMismatchInDraft = hasRuntimeSchedulerMismatch
     && !currentChangedItems.some((item) => item.key === 'SCHEDULE_ENABLED');
+  const [llmChannelDirtyCount, setLlmChannelDirtyCount] = useState(0);
+  const llmChannelEditorActionsRef = useRef<{
+    prepareSaveItems: () => { ok: true; items: SystemConfigUpdateItem[] } | { ok: false };
+  } | null>(null);
+  const handleRegisterLlmChannelActions = useCallback((actions: {
+    prepareSaveItems: () => { ok: true; items: SystemConfigUpdateItem[] } | { ok: false };
+  } | null) => {
+    llmChannelEditorActionsRef.current = actions;
+  }, []);
   const effectiveHasDirty = hasDirty || hasRuntimeSchedulerMismatchInDraft;
   const hasUnsavedEdits = effectiveHasDirty || llmChannelHasDirty;
   const hasPendingSave = isSaving || llmChannelIsSaving || isImportingEnv;
@@ -995,6 +1004,7 @@ const SettingsPage: React.FC = () => {
     setSchedulerOverrideFromUi(null);
     setLlmChannelDraftItems([]);
     setLlmChannelHasDirty(false);
+    setLlmChannelDirtyCount(0);
     setLocalDraftResetToken((current) => current + 1);
   };
   const resetAllDrafts = () => {
@@ -1002,7 +1012,8 @@ const SettingsPage: React.FC = () => {
       clearAllDrafts();
     }
   };
-  const effectiveDirtyCount = dirtyCount + (hasRuntimeSchedulerMismatchInDraft ? 1 : 0);
+  const effectiveLlmDirtyCount = llmChannelHasDirty ? Math.max(1, llmChannelDirtyCount) : 0;
+  const effectiveDirtyCount = dirtyCount + (hasRuntimeSchedulerMismatchInDraft ? 1 : 0) + effectiveLlmDirtyCount;
 
   // Guard every draft owner, including editor-local changes that are not yet
   // serializable as valid configuration update items.
@@ -1213,8 +1224,27 @@ const SettingsPage: React.FC = () => {
   };
 
   const handleSaveConfig = async () => {
-    if (isImportingEnv) {
+    if (hasPendingSave) {
       return;
+    }
+    let llmItemsToSave: SystemConfigUpdateItem[] = [];
+    const hadLlmDirty = llmChannelHasDirty;
+    if (hadLlmDirty) {
+      if (llmChannelEditorActionsRef.current) {
+        const prepared = llmChannelEditorActionsRef.current.prepareSaveItems();
+        if (!prepared.ok) {
+          if (activeCategory !== 'ai_model') {
+            setActiveCategory('ai_model');
+          }
+          if (searchQuery) {
+            setSearchQuery('');
+          }
+          return;
+        }
+        llmItemsToSave = prepared.items;
+      } else {
+        llmItemsToSave = llmChannelDraftItems;
+      }
     }
     const changedItems = getChangedItems();
     const syncRuntimeSchedulerState =
@@ -1225,12 +1255,25 @@ const SettingsPage: React.FC = () => {
     const schedulerSyncItem: SystemConfigUpdateItem[] = syncRuntimeSchedulerState
       ? [{ key: 'SCHEDULE_ENABLED', value: schedulerOverrideFromUi ? 'true' : 'false' }]
       : [];
-    const changedItemsToSave = [...changedItems, ...schedulerSyncItem];
+    const mergedByKey = new Map<string, SystemConfigUpdateItem>();
+    for (const item of [...changedItems, ...schedulerSyncItem, ...llmItemsToSave]) {
+      mergedByKey.set(item.key, item);
+    }
+    const changedItemsToSave = Array.from(mergedByKey.values());
     const changedScreeningItem = changedItems.find((item) => item.key === 'SCREENING_ENABLED');
     const changedSchedulerSettings = changedItemsToSave.some((item) => SCHEDULER_SETTING_KEYS.has(item.key));
     const result = await save(changedItemsToSave);
     if (!result.success) {
       return;
+    }
+    if (hadLlmDirty || llmItemsToSave.length > 0) {
+      setLlmChannelDraftItems([]);
+      setLlmChannelHasDirty(false);
+      setLlmChannelDirtyCount(0);
+      setLocalDraftResetToken((current) => current + 1);
+    }
+    if (syncRuntimeSchedulerState) {
+      setSchedulerOverrideFromUi(null);
     }
     notifySystemConfigChanged();
     if (changedSchedulerSettings) {
@@ -1431,7 +1474,7 @@ const SettingsPage: React.FC = () => {
               size="sm"
               className="px-2.5"
               onClick={() => void handleSaveConfig()}
-              disabled={!effectiveHasDirty || isSaving || isLoading || isImportingEnv}
+              disabled={!hasUnsavedEdits || hasPendingSave || isLoading}
               isLoading={isSaving}
               loadingText={t('settings.saving')}
             >
@@ -1848,7 +1891,9 @@ const SettingsPage: React.FC = () => {
                 <LLMChannelEditor
                   draftResetToken={localDraftResetToken}
                   onDirtyChange={setLlmChannelHasDirty}
+                  onDirtyCountChange={setLlmChannelDirtyCount}
                   onSavingChange={setLlmChannelIsSaving}
+                  onRegisterActions={handleRegisterLlmChannelActions}
                   items={itemsByCategory.ai_model || []}
                   configVersion={configVersion}
                   maskToken={maskToken}
