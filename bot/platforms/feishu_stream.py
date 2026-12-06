@@ -21,43 +21,115 @@ pip install lark-oapi
 https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/server-side-sdk/python--sdk/handle-events
 """
 
+import importlib.util
 import json
 import logging
+import sys
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Optional, Callable
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 import time
+
+if TYPE_CHECKING:
+    import lark_oapi as lark
+    from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 
 logger = logging.getLogger(__name__)
 
 FEISHU_DOMAIN = "https://open.feishu.cn"
 LARK_DOMAIN = "https://open.larksuite.com"
 
-# 尝试导入飞书 SDK
-try:
-    import lark_oapi as lark
-    from lark_oapi import ws
-    from lark_oapi.api.im.v1 import (
-        P2ImMessageReceiveV1,
-        ReplyMessageRequest,
-        ReplyMessageRequestBody,
-        CreateMessageRequest,
-        CreateMessageRequestBody,
-    )
-    from lark_oapi.core.const import (
-        FEISHU_DOMAIN as SDK_FEISHU_DOMAIN,
-        LARK_DOMAIN as SDK_LARK_DOMAIN,
-    )
+_LARK_SDK_LOCK = threading.Lock()
+_LARK_STREAM_CACHE: Dict[str, Any] = {}
 
-    FEISHU_DOMAIN = SDK_FEISHU_DOMAIN
-    LARK_DOMAIN = SDK_LARK_DOMAIN
-    FEISHU_SDK_AVAILABLE = True
-except ImportError:
-    FEISHU_SDK_AVAILABLE = False
-    logger.warning("[Feishu Stream] lark-oapi SDK not installed, Stream mode unavailable")
-    logger.warning("[Feishu Stream] Please run: pip install lark-oapi")
+
+def _detect_lark_sdk_available() -> bool:
+    """Probe lark_oapi availability without eagerly importing the SDK."""
+    if "lark_oapi" in sys.modules:
+        existing = sys.modules["lark_oapi"]
+        if existing is None:
+            return False
+        existing_spec = getattr(existing, "__spec__", None)
+        if existing_spec is not None and existing_spec.origin is None and existing_spec.loader is None:
+            return False
+        return True
+    try:
+        spec = importlib.util.find_spec("lark_oapi")
+    except (ValueError, ImportError):
+        return False
+    return spec is not None and (spec.origin is not None or spec.loader is not None)
+
+
+FEISHU_SDK_AVAILABLE = _detect_lark_sdk_available()
+
+# Explicit module-level mock hooks (always local in __dict__ so cold
+# unittest.mock.patch never triggers real imports or delattr corruption).
+lark: Any = None
+ws: Any = None
+P2ImMessageReceiveV1: Any = None
+ReplyMessageRequest: Any = None
+ReplyMessageRequestBody: Any = None
+CreateMessageRequest: Any = None
+CreateMessageRequestBody: Any = None
+
+
+def _load_lark_stream_sdk() -> bool:
+    """Lazy-load lark-oapi symbols into private cache on demand."""
+    global FEISHU_SDK_AVAILABLE, FEISHU_DOMAIN, LARK_DOMAIN
+
+    if not FEISHU_SDK_AVAILABLE:
+        return False
+    if _LARK_STREAM_CACHE:
+        return True
+    with _LARK_SDK_LOCK:
+        if _LARK_STREAM_CACHE:
+            return True
+        try:
+            import lark_oapi as _sdk_lark
+            from lark_oapi import ws as _sdk_ws
+            from lark_oapi.api.im.v1 import (
+                CreateMessageRequest as _sdk_create_msg_req,
+                CreateMessageRequestBody as _sdk_create_msg_body,
+                P2ImMessageReceiveV1 as _sdk_p2_msg,
+                ReplyMessageRequest as _sdk_reply_msg_req,
+                ReplyMessageRequestBody as _sdk_reply_msg_body,
+            )
+            from lark_oapi.core.const import (
+                FEISHU_DOMAIN as _sdk_feishu_domain,
+                LARK_DOMAIN as _sdk_lark_domain,
+            )
+        except ImportError:
+            FEISHU_SDK_AVAILABLE = False
+            logger.warning("[Feishu Stream] lark-oapi SDK not installed, Stream mode unavailable")
+            logger.warning("[Feishu Stream] Please run: pip install lark-oapi")
+            return False
+
+        FEISHU_DOMAIN = _sdk_feishu_domain
+        LARK_DOMAIN = _sdk_lark_domain
+        _LARK_STREAM_CACHE.update(
+            {
+                "lark": _sdk_lark,
+                "ws": _sdk_ws,
+                "P2ImMessageReceiveV1": _sdk_p2_msg,
+                "ReplyMessageRequest": _sdk_reply_msg_req,
+                "ReplyMessageRequestBody": _sdk_reply_msg_body,
+                "CreateMessageRequest": _sdk_create_msg_req,
+                "CreateMessageRequestBody": _sdk_create_msg_body,
+            }
+        )
+        return True
+
+
+def _resolve_sdk_symbol(name: str) -> Any:
+    """Return a patched module global if set, otherwise lazy-load from private cache."""
+    override = globals().get(name)
+    if override is not None:
+        return override
+    if _load_lark_stream_sdk():
+        return _LARK_STREAM_CACHE.get(name)
+    return None
 
 from bot.models import BotMessage, BotResponse, ChatType
 from src.formatters import format_feishu_markdown, chunk_content_by_max_bytes
@@ -98,7 +170,8 @@ class FeishuReplyClient:
             app_secret: 飞书应用密钥
             domain: 飞书 API 区域（feishu/lark）或 SDK API 域名
         """
-        if not FEISHU_SDK_AVAILABLE:
+        sdk_lark = _resolve_sdk_symbol("lark") if FEISHU_SDK_AVAILABLE else None
+        if sdk_lark is None:
             raise ImportError("lark-oapi SDK 未安装")
 
         config = get_config()
@@ -109,11 +182,11 @@ class FeishuReplyClient:
         )
         self._domain = _resolve_feishu_domain(configured_domain)
 
-        self._client = lark.Client.builder() \
+        self._client = sdk_lark.Client.builder() \
             .app_id(app_id) \
             .app_secret(app_secret) \
             .domain(self._domain) \
-            .log_level(lark.LogLevel.WARNING) \
+            .log_level(sdk_lark.LogLevel.WARNING) \
             .build()
 
         # 获取配置的最大字节数
@@ -161,10 +234,12 @@ class FeishuReplyClient:
 
             if message_id:
                 # 回复消息
-                request = ReplyMessageRequest.builder() \
+                reply_req_cls = _resolve_sdk_symbol("ReplyMessageRequest")
+                reply_body_cls = _resolve_sdk_symbol("ReplyMessageRequestBody")
+                request = reply_req_cls.builder() \
                     .message_id(message_id) \
                     .request_body(
-                    ReplyMessageRequestBody.builder()
+                    reply_body_cls.builder()
                     .content(content_json)
                     .msg_type("interactive")
                     .build()
@@ -173,10 +248,12 @@ class FeishuReplyClient:
                 response = self._client.im.v1.message.reply(request)
             else:
                 # 主动发送消息
-                request = CreateMessageRequest.builder() \
+                create_req_cls = _resolve_sdk_symbol("CreateMessageRequest")
+                create_body_cls = _resolve_sdk_symbol("CreateMessageRequestBody")
+                request = create_req_cls.builder() \
                     .receive_id_type(receive_id_type) \
                     .request_body(
-                    CreateMessageRequestBody.builder()
+                    create_body_cls.builder()
                     .receive_id(chat_id)
                     .content(content_json)
                     .msg_type("interactive")
@@ -608,7 +685,7 @@ class FeishuStreamClient:
                 "飞书 Stream 模式需要配置 FEISHU_APP_ID 和 FEISHU_APP_SECRET"
             )
 
-        self._ws_client: Optional[ws.Client] = None
+        self._ws_client: Optional[Any] = None
         self._reply_client: Optional[FeishuReplyClient] = None
         self._message_handler: Optional[FeishuStreamHandler] = None
         self._background_thread: Optional[threading.Thread] = None
@@ -649,10 +726,11 @@ class FeishuStreamClient:
         encrypt_key = getattr(config, 'feishu_encrypt_key', '') or ''
         verification_token = getattr(config, 'feishu_verification_token', '') or ''
 
-        event_handler = lark.EventDispatcherHandler.builder(
+        sdk_lark = _resolve_sdk_symbol("lark")
+        event_handler = sdk_lark.EventDispatcherHandler.builder(
             encrypt_key=encrypt_key,
             verification_token=verification_token,
-            level=lark.LogLevel.WARNING
+            level=sdk_lark.LogLevel.WARNING
         ).register_p2_im_message_receive_v1(
             handler.handle_message
         ).build()
@@ -671,12 +749,14 @@ class FeishuStreamClient:
         event_handler = self._create_event_handler()
 
         # 创建 WebSocket 客户端
-        self._ws_client = ws.Client(
+        sdk_ws = _resolve_sdk_symbol("ws")
+        sdk_lark = _resolve_sdk_symbol("lark")
+        self._ws_client = sdk_ws.Client(
             app_id=self._app_id,
             app_secret=self._app_secret,
             event_handler=event_handler,
             domain=self._domain,
-            log_level=lark.LogLevel.WARNING,
+            log_level=sdk_lark.LogLevel.WARNING,
             auto_reconnect=True
         )
 
