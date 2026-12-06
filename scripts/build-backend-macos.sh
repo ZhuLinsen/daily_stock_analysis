@@ -124,7 +124,7 @@ for module in "${hidden_imports[@]}"; do
 done
 
 pushd "${ROOT_DIR}" >/dev/null
-cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --runtime-hook "${SCRIPT_DIR}/pyinstaller_runtime_compat.py" --add-data "static:static" --add-data "strategies:strategies" --add-data "src/assets/share_image:src/assets/share_image" --collect-data tiktoken --collect-data akshare --collect-data fxmacrodata_public)
+cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --runtime-hook "${SCRIPT_DIR}/pyinstaller_runtime_compat.py" --add-data "static:static" --add-data "strategies:strategies" --add-data "templates:templates" --add-data "src/assets/share_image:src/assets/share_image" --collect-data tiktoken --collect-data akshare --collect-data fxmacrodata_public)
 cmd+=("--collect-all" "src.services.screening")
 cmd+=("--collect-all" "futu")
 cmd+=("--collect-all" "py_mini_racer")
@@ -317,5 +317,21 @@ if [[ "${packaged_screening_strategy_count}" != "${source_screening_strategy_cou
   echo "ERROR: packaged screening strategies count mismatch: expected ${source_screening_strategy_count}, got ${packaged_screening_strategy_count}."
   exit 1
 fi
+
+log "Verifying packaged Jinja2 templates..."
+packaged_templates="${ROOT_DIR}/dist/backend/stock_analysis/_internal/templates"
+if [[ ! -d "${packaged_templates}" ]]; then
+  packaged_templates="${ROOT_DIR}/dist/backend/stock_analysis/templates"
+fi
+if [[ ! -d "${packaged_templates}" ]]; then
+  echo "ERROR: packaged templates directory not found under dist/backend/stock_analysis."
+  exit 1
+fi
+for required_template in email_report.html.j2 report_markdown.j2; do
+  if [[ ! -f "${packaged_templates}/${required_template}" ]]; then
+    echo "ERROR: packaged template missing under dist/backend/stock_analysis: templates/${required_template}."
+    exit 1
+  fi
+done
 
 log "Backend build completed."
