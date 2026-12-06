@@ -4475,6 +4475,91 @@ describe('HomePage', () => {
     expect(vi.mocked(analysisApi.analyzeAsync)).not.toHaveBeenCalled();
   });
 
+  it('auto-selects matching saved report for ?stock= deep-link using canonical code matching', async () => {
+    const tencentReport = {
+      meta: {
+        id: 22,
+        queryId: 'q-22',
+        stockCode: 'HK00700',
+        stockName: '腾讯控股',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '腾讯游戏与广告稳健增长',
+        operationAdvice: '逢低布局',
+        trendPrediction: '震荡上行',
+        sentimentScore: 84,
+      },
+    };
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 2,
+      items: [
+        {
+          id: 10,
+          stockCode: '600519',
+          stockName: '贵州茅台',
+          reportType: 'detailed',
+          sentimentScore: 78,
+          operationAdvice: '持有',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-19T09:00:00+08:00',
+        },
+        {
+          id: 22,
+          stockCode: 'HK00700',
+          stockName: '腾讯控股',
+          reportType: 'detailed',
+          sentimentScore: 84,
+          operationAdvice: '买入',
+          analysisCount: 2,
+          lastAnalysisTime: '2026-03-19T08:00:00+08:00',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      return Promise.resolve({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [
+          { ...historyItem, id: 10 },
+          {
+            id: 22,
+            queryId: 'q-22',
+            stockCode: 'HK00700',
+            stockName: '腾讯控股',
+            sentimentScore: 84,
+            operationAdvice: '买入',
+            createdAt: '2026-03-19T08:00:00Z',
+          },
+        ],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 22
+        ? Promise.resolve(tencentReport)
+        : Promise.resolve({ ...historyReport, meta: { ...historyReport.meta, id: recordId } })
+    ));
+
+    // Bare 5-digit "00700" canonicalizes to "HK00700" and must select record 22 over first item 10.
+    render(
+      <MemoryRouter initialEntries={['/?stock=00700']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    const input = await screen.findByPlaceholderText(/输入股票代码/);
+    await waitFor(() => expect((input as HTMLInputElement).value).toBe('00700'));
+    expect(await screen.findByText('腾讯游戏与广告稳健增长')).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(22);
+    expect(vi.mocked(analysisApi.analyzeAsync)).not.toHaveBeenCalled();
+  });
+
   it('filters strategies by quant category and keyword before submitting stock analysis', async () => {
     vi.mocked(agentApi.getSkills).mockResolvedValue({
       default_skill_id: 'bull_trend',

@@ -93,6 +93,89 @@ class ReportBuilderParityTestCase(unittest.TestCase):
         )
         self.assertEqual(endpoint_model.model_dump(mode="json"), rest_payload)
 
+    def test_builder_strips_echoed_sniper_and_position_prefixes_without_mutating_caller(self) -> None:
+        raw_result = {
+            "operation_advice": "买入",
+            "sentiment_score": 82,
+            "action": "buy",
+            "dashboard": {
+                "core_conclusion": {
+                    "position_advice": {
+                        "no_position": "建议仓位：回踩 MA5 分批建仓 30%",
+                        "has_position": "继续持有，跌破 MA20 减仓",
+                    }
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "理想买入点：23.30元（回踩MA5支撑）",
+                        "secondary_buy": "次优买入点：22.80元（MA10附近）",
+                        "stop_loss": "止损位：—",
+                        "take_profit": "Target: $30.00",
+                    },
+                    "position_strategy": {
+                        "suggested_position": "Position Size: 30%-40%",
+                    },
+                },
+            },
+        }
+        report_data = {
+            "meta": {"query_id": "q-clean-1", "stock_code": "600519", "report_language": "zh"},
+            "summary": {"operation_advice": "买入", "sentiment_score": 82},
+            "strategy": {
+                "ideal_buy": "理想买入点：23.30元（回踩MA5支撑）",
+                "secondary_buy": "Secondary Entry: 22.80元",
+                "stop_loss": "止损位：N/A",
+                "take_profit": "目标位：28.50元（前高压力）",
+            },
+            "details": {"raw_result": raw_result},
+            "structured_report": {
+                "position_advice": "建议仓位：30%",
+                "sniper_points": {"ideal_buy": "理想买入点：23.30元"},
+            },
+        }
+
+        payload = build_analysis_report_payload(
+            report_data=report_data,
+            query_id="q-clean-1",
+            stock_code="600519",
+            stock_name="贵州茅台",
+        )
+
+        self.assertEqual(
+            payload["strategy"],
+            {
+                "ideal_buy": "23.30元（回踩MA5支撑）",
+                "secondary_buy": "22.80元",
+                "stop_loss": None,
+                "take_profit": "28.50元（前高压力）",
+            },
+        )
+        cleaned_dash = payload["details"]["raw_result"]["dashboard"]
+        self.assertEqual(
+            cleaned_dash["battle_plan"]["sniper_points"],
+            {
+                "ideal_buy": "23.30元（回踩MA5支撑）",
+                "secondary_buy": "22.80元（MA10附近）",
+                "stop_loss": None,
+                "take_profit": "$30.00",
+            },
+        )
+        self.assertEqual(
+            cleaned_dash["battle_plan"]["position_strategy"]["suggested_position"],
+            "30%-40%",
+        )
+        self.assertEqual(
+            cleaned_dash["core_conclusion"]["position_advice"]["no_position"],
+            "回踩 MA5 分批建仓 30%",
+        )
+        self.assertEqual(payload["structured_report"]["position_advice"], "30%")
+        self.assertEqual(payload["structured_report"]["sniper_points"]["ideal_buy"], "23.30元")
+        # Caller input dicts must remain untouched.
+        self.assertEqual(
+            raw_result["dashboard"]["battle_plan"]["sniper_points"]["ideal_buy"],
+            "理想买入点：23.30元（回踩MA5支撑）",
+        )
+
 
 class McpReadOnlySurfaceTestCase(unittest.TestCase):
     def test_mcp_surface_excludes_portfolio_and_macro_by_default(self) -> None:

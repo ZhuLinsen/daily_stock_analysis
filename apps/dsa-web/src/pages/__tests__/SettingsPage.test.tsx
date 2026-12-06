@@ -1432,6 +1432,9 @@ describe('SettingsPage', () => {
 
     const { container } = renderSettingsPage();
 
+    expect(screen.queryByText('Provider Prompt Cache 高级设置')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '全部设置' }));
+
     const promptCacheSummary = screen.getByText('Provider Prompt Cache 高级设置').closest('summary');
     const promptCacheDetails = promptCacheSummary?.closest('details');
     const telemetryField = screen.getByTestId('settings-field-LLM_PROMPT_CACHE_TELEMETRY_ENABLED');

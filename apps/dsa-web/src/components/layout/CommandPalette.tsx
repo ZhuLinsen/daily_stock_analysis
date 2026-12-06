@@ -2,6 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Search, Sparkles } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
+import { useStockIndex } from '../../hooks/useStockIndex';
+import type { Market } from '../../types/stockIndex';
+import { searchStocks } from '../../utils/searchStocks';
+import { normalizeStockCode } from '../../utils/stockCode';
 
 interface CommandPaletteProps {
   isOpen: boolean;
@@ -34,7 +38,29 @@ const STATIC_COMMANDS: PaletteItem[] = [
   { id: 'cfg-notify', titleZh: '设置 -> 推送通知', titleEn: 'Settings -> Notifications', subtitleZh: '配置微信/飞书/Telegram/Discord 并一键测试', subtitleEn: 'Configure & test webhooks', keywords: 'notify webhook wechat feishu telegram discord 通知 推送 飞书 微信', to: '/settings?category=notification' },
 ];
 
-const TICKER_PATTERN = /^[A-Za-z0-9.]{2,12}$/;
+const TICKER_PATTERN = /^[A-Za-z0-9.-]{2,12}$/;
+const STOCK_SUGGESTION_LIMIT = 6;
+
+const MARKET_BADGE_CONFIG: Record<Market, { labels: { zh: string; en: string }; className: string }> = {
+  CN: { labels: { zh: 'A股', en: 'CN' }, className: 'border-danger/25 bg-danger/10 text-danger' },
+  HK: { labels: { zh: '港股', en: 'HK' }, className: 'border-success/25 bg-success/10 text-success' },
+  US: { labels: { zh: '美股', en: 'US' }, className: 'border-cyan/25 bg-cyan/10 text-cyan' },
+  JP: { labels: { zh: '日股', en: 'JP' }, className: 'border-indigo-500/25 bg-indigo-500/10 text-indigo-500' },
+  KR: { labels: { zh: '韩股', en: 'KR' }, className: 'border-rose-500/25 bg-rose-500/10 text-rose-500' },
+  INDEX: { labels: { zh: '指数', en: 'Index' }, className: 'border-purple/25 bg-purple/10 text-purple' },
+  ETF: { labels: { zh: 'ETF', en: 'ETF' }, className: 'border-warning/25 bg-warning/10 text-warning' },
+  BSE: { labels: { zh: '北交所', en: 'BSE' }, className: 'border-orange-500/25 bg-orange-500/10 text-orange-500' },
+};
+
+interface RenderedPaletteItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  to: string;
+  isTicker?: boolean;
+  codeBadge?: string;
+  market?: Market;
+}
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(
@@ -45,6 +71,7 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 const CommandPaletteDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const navigate = useNavigate();
   const { language, t } = useUiLanguage();
+  const { index: stockIndex } = useStockIndex();
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -105,7 +132,7 @@ const CommandPaletteDialog: React.FC<{ onClose: () => void }> = ({ onClose }) =>
   const items = useMemo(() => {
     const trimmed = query.trim();
     const lowered = trimmed.toLowerCase();
-    const list: Array<{ id: string; title: string; subtitle: string; to: string; isTicker?: boolean }> = [];
+    const list: RenderedPaletteItem[] = [];
 
     for (const cmd of STATIC_COMMANDS) {
       const title = language === 'en' ? cmd.titleEn : cmd.titleZh;
@@ -118,19 +145,44 @@ const CommandPaletteDialog: React.FC<{ onClose: () => void }> = ({ onClose }) =>
       }
     }
 
-    if (trimmed && TICKER_PATTERN.test(trimmed)) {
-      const upper = trimmed.toUpperCase();
+    const matchedStocks = trimmed && stockIndex.length > 0
+      ? searchStocks(trimmed, stockIndex, { limit: STOCK_SUGGESTION_LIMIT })
+      : [];
+
+    for (const suggestion of matchedStocks) {
+      const targetCode = suggestion.market === 'INDEX' ? suggestion.canonicalCode : suggestion.displayCode;
       list.push({
-        id: `ticker-${upper}`,
-        title: t('palette.stockAction', { code: upper }),
-        subtitle: t('palette.stockHint'),
-        to: `/?stock=${encodeURIComponent(upper)}`,
+        id: `stock-${suggestion.canonicalCode}`,
+        title: suggestion.nameZh,
+        codeBadge: suggestion.displayCode,
+        market: suggestion.market,
+        subtitle: t('palette.stockAction', { code: targetCode }),
+        to: `/?stock=${encodeURIComponent(targetCode)}`,
         isTicker: true,
       });
     }
 
+    if (trimmed && TICKER_PATTERN.test(trimmed)) {
+      const upper = trimmed.toUpperCase();
+      const normalizedInput = normalizeStockCode(trimmed).toUpperCase();
+      const hasExactTickerMatch = matchedStocks.some((suggestion) => (
+        suggestion.canonicalCode.toUpperCase() === upper
+        || suggestion.displayCode.toUpperCase() === upper
+        || (suggestion.market !== 'INDEX' && normalizeStockCode(suggestion.displayCode).toUpperCase() === normalizedInput)
+      ));
+      if (!hasExactTickerMatch) {
+        list.push({
+          id: `ticker-${upper}`,
+          title: t('palette.stockAction', { code: upper }),
+          subtitle: t('palette.stockHint'),
+          to: `/?stock=${encodeURIComponent(upper)}`,
+          isTicker: true,
+        });
+      }
+    }
+
     return list;
-  }, [language, query, t]);
+  }, [language, query, stockIndex, t]);
 
   const activeIndex = items.length > 0 ? Math.min(selectedIndex, items.length - 1) : 0;
 
@@ -220,8 +272,20 @@ const CommandPaletteDialog: React.FC<{ onClose: () => void }> = ({ onClose }) =>
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
-                      {item.isTicker ? <Sparkles className="h-3.5 w-3.5 text-[hsl(var(--primary))]" aria-hidden="true" /> : null}
+                      {item.isTicker ? <Sparkles className="h-3.5 w-3.5 shrink-0 text-[hsl(var(--primary))]" aria-hidden="true" /> : null}
+                      {item.market ? (
+                        <span
+                          className={`inline-flex shrink-0 items-center justify-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
+                            MARKET_BADGE_CONFIG[item.market]?.className ?? 'border-border/60 bg-elevated/75 text-muted-text'
+                          }`}
+                        >
+                          {MARKET_BADGE_CONFIG[item.market]?.labels[language] ?? item.market}
+                        </span>
+                      ) : null}
                       <span className="truncate">{item.title}</span>
+                      {item.codeBadge ? (
+                        <span className="shrink-0 font-mono text-xs text-muted-text">{item.codeBadge}</span>
+                      ) : null}
                     </div>
                     <p className="truncate text-xs text-muted-text">{item.subtitle}</p>
                   </div>

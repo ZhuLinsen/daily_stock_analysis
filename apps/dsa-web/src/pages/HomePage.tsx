@@ -331,7 +331,9 @@ const HomePage: React.FC = () => {
   const [isLoadingTodayAnalysisItems, setIsLoadingTodayAnalysisItems] = useState(false);
   const [todayAnalysisLoadFailed, setTodayAnalysisLoadFailed] = useState(false);
   const [todayAnalysisRefreshVersion, setTodayAnalysisRefreshVersion] = useState(0);
+  const [isHistoryInitialLoadSettled, setIsHistoryInitialLoadSettled] = useState(false);
   const [isStockBarInitialLoadSettled, setIsStockBarInitialLoadSettled] = useState(false);
+  const [pendingDeepLinkStock, setPendingDeepLinkStock] = useState<string | null>(null);
   const [completedTaskRefreshPendingCounts, setCompletedTaskRefreshPendingCounts] = useState<Map<string, number>>(
     new Map(),
   );
@@ -342,7 +344,9 @@ const HomePage: React.FC = () => {
   const marketReviewPollSeqRef = useRef(0);
   const marketReviewAppliedSeqRef = useRef(0);
   const marketReviewMaxProgressRef = useRef<number | null>(null);
+  const historyLoadStartedRef = useRef(false);
   const stockBarLoadStartedRef = useRef(false);
+  const lastHandledNavigationKeyRef = useRef<string | null>(null);
   const taskPanelPreferenceSettledRef = useRef(readTaskPanelCollapsedPreference() !== null);
   const dashboardScrollRef = useRef<HTMLElement | null>(null);
   const strategyMenuRef = useRef<HTMLDivElement | null>(null);
@@ -384,6 +388,8 @@ const HomePage: React.FC = () => {
     duplicateErrorResolvedValue,
     error,
     isAnalyzing,
+    historyItems,
+    isLoadingHistory,
     selectedReport,
     isLoadingReport,
     isHistoryTrendOpen,
@@ -698,6 +704,16 @@ const HomePage: React.FC = () => {
   });
 
   useEffect(() => {
+    if (isLoadingHistory) {
+      historyLoadStartedRef.current = true;
+      return;
+    }
+    if (historyLoadStartedRef.current || historyItems.length > 0) {
+      setIsHistoryInitialLoadSettled(true);
+    }
+  }, [historyItems.length, isLoadingHistory]);
+
+  useEffect(() => {
     if (isLoadingStockBar) {
       stockBarLoadStartedRef.current = true;
       return;
@@ -836,6 +852,7 @@ const HomePage: React.FC = () => {
   }, [stopMarketReviewPolling]);
 
   const handleHistoryItemClick = useCallback((recordId: number) => {
+    setPendingDeepLinkStock(null);
     setSamplePreviewOpen(false);
     clearMarketReviewState();
     void selectHistoryItem(recordId);
@@ -861,6 +878,7 @@ const HomePage: React.FC = () => {
       analysisSkills?: string[],
       originalQueryOverride?: string,
     ) => {
+      setPendingDeepLinkStock(null);
       setSamplePreviewOpen(false);
       void submitAnalysis({
         stockCode,
@@ -879,15 +897,82 @@ const HomePage: React.FC = () => {
     const queryCode = !stateCode ? (new URLSearchParams(location.search).get('stock') || '').trim() : '';
     const stockCode = stateCode || queryCode;
     if (!stockCode) {
+      lastHandledNavigationKeyRef.current = null;
       return;
     }
+    const navKey = `${location.key}:${location.pathname}:${location.search}:${stateCode}:${Boolean(state?.autoAnalyze)}`;
+    if (lastHandledNavigationKeyRef.current === navKey) {
+      return;
+    }
+    lastHandledNavigationKeyRef.current = navKey;
     const stockName = typeof state?.stockName === 'string' ? state.stockName.trim() : '';
     setQuery(stockCode);
     navigate(location.pathname, { replace: true, state: null });
     if (state?.autoAnalyze) {
+      setPendingDeepLinkStock(null);
       handleSubmitAnalysis(stockCode, stockName || undefined, 'import', state.skills);
+      return;
     }
-  }, [handleSubmitAnalysis, location.pathname, location.search, location.state, navigate, setQuery]);
+    setPendingDeepLinkStock(stockCode);
+  }, [handleSubmitAnalysis, location.key, location.pathname, location.search, location.state, navigate, setQuery]);
+
+  useEffect(() => {
+    if (!pendingDeepLinkStock || !isStockIndexReady) {
+      return;
+    }
+    const targetKey = getWatchlistCodeKey(pendingDeepLinkStock);
+    if (!targetKey || targetKey === 'MARKET') {
+      setPendingDeepLinkStock(null);
+      return;
+    }
+
+    let matchedId: number | undefined;
+    const stockBarMatch = stockBarItemByCode.get(targetKey);
+    if (stockBarMatch) {
+      matchedId = stockBarMatch.id;
+    }
+    for (const item of historyItems) {
+      if (item.stockCode === 'MARKET' || item.reportType === 'market_review') {
+        continue;
+      }
+      if (getStockCodeKey(item.stockCode, item.assetType) !== targetKey) {
+        continue;
+      }
+      if (matchedId === undefined || item.id > matchedId) {
+        matchedId = item.id;
+      }
+    }
+
+    if (matchedId !== undefined) {
+      if (isLoadingHistory) {
+        return;
+      }
+      setPendingDeepLinkStock(null);
+      setSamplePreviewOpen(false);
+      clearMarketReviewState();
+      if (selectedReport?.meta.id !== matchedId) {
+        void selectHistoryItem(matchedId);
+      }
+      return;
+    }
+
+    if (isHistoryInitialLoadSettled && isStockBarInitialLoadSettled && !isLoadingHistory && !isLoadingStockBar) {
+      setPendingDeepLinkStock(null);
+    }
+  }, [
+    clearMarketReviewState,
+    getWatchlistCodeKey,
+    historyItems,
+    isHistoryInitialLoadSettled,
+    isLoadingHistory,
+    isLoadingStockBar,
+    isStockBarInitialLoadSettled,
+    isStockIndexReady,
+    pendingDeepLinkStock,
+    selectHistoryItem,
+    selectedReport?.meta.id,
+    stockBarItemByCode,
+  ]);
 
   const handleAskFollowUp = useCallback(() => {
     if (selectedReport?.meta.id === undefined || selectedReport.meta.reportType === 'market_review') {
@@ -1600,7 +1685,10 @@ const HomePage: React.FC = () => {
               <div className="relative min-w-0 flex-1">
                 <StockAutocomplete
                   value={query}
-                  onChange={setQuery}
+                  onChange={(nextQuery) => {
+                    setPendingDeepLinkStock(null);
+                    setQuery(nextQuery);
+                  }}
                   onSubmit={(stockCode, stockName, selectionSource) => {
                     handleSubmitAnalysis(stockCode, stockName, selectionSource);
                   }}

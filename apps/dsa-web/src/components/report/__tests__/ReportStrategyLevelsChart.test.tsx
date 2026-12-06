@@ -326,4 +326,29 @@ describe('ReportStrategy Levels Chart', () => {
     expect(screen.queryByText(/年化波动:/)).not.toBeInTheDocument();
     expect(screen.queryByText(/回撤:/)).not.toBeInTheDocument();
   });
+
+  it('strips echoed sniper prefixes and separates crisp prices from parenthetical rationale notes', () => {
+    const { container } = render(
+      <ReportStrategy
+        recordId={0}
+        stockCode="600519"
+        language="zh"
+        strategy={{
+          idealBuy: '理想买入点：23.30元（回踩MA5支撑）',
+          secondaryBuy: 'Secondary Entry: 22.80元 (MA10 pullback)',
+          stopLoss: '止损位：—',
+          takeProfit: '目标位：跌破前高反抽（28.50元）',
+        }}
+      />,
+    );
+
+    const values = Array.from(container.querySelectorAll('.home-strategy-value')).map(
+      (node) => node.textContent,
+    );
+    expect(values).toEqual(['23.30元', '22.80元', '—', '28.50元']);
+    expect(screen.getByText('回踩MA5支撑')).toBeInTheDocument();
+    expect(screen.getByText('MA10 pullback')).toBeInTheDocument();
+    expect(screen.getByText('跌破前高反抽')).toBeInTheDocument();
+    expect(screen.queryByText(/理想买入点：/)).not.toBeInTheDocument();
+  });
 });
