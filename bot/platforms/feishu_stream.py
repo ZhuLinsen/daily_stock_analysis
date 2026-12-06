@@ -21,45 +21,207 @@ pip install lark-oapi
 https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/server-side-sdk/python--sdk/handle-events
 """
 
+import asyncio
+import importlib.util
+import inspect
 import json
 import logging
 import os
+import sys
 import threading
+import warnings
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Any, Optional, Callable
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 from urllib.parse import urlsplit
 import time
+
+if TYPE_CHECKING:
+    import lark_oapi as lark
+    from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 
 logger = logging.getLogger(__name__)
 
 FEISHU_DOMAIN = "https://open.feishu.cn"
 LARK_DOMAIN = "https://open.larksuite.com"
 
-# 尝试导入飞书 SDK
-try:
-    import lark_oapi as lark
-    from lark_oapi import ws
-    from lark_oapi.api.im.v1 import (
-        P2ImMessageReceiveV1,
-        ReplyMessageRequest,
-        ReplyMessageRequestBody,
-        CreateMessageRequest,
-        CreateMessageRequestBody,
-    )
-    from lark_oapi.core.const import (
-        FEISHU_DOMAIN as SDK_FEISHU_DOMAIN,
-        LARK_DOMAIN as SDK_LARK_DOMAIN,
-    )
+_LARK_SDK_LOCK = threading.Lock()
+_LARK_STREAM_CACHE: Dict[str, Any] = {}
 
-    FEISHU_DOMAIN = SDK_FEISHU_DOMAIN
-    LARK_DOMAIN = SDK_LARK_DOMAIN
-    FEISHU_SDK_AVAILABLE = True
-except ImportError:
-    FEISHU_SDK_AVAILABLE = False
-    logger.warning("[Feishu Stream] lark-oapi SDK not installed, Stream mode unavailable")
-    logger.warning("[Feishu Stream] Please run: pip install lark-oapi")
+
+def _detect_lark_sdk_available() -> bool:
+    """Probe lark_oapi availability without eagerly importing the SDK."""
+    if "lark_oapi" in sys.modules:
+        existing = sys.modules["lark_oapi"]
+        if existing is None:
+            return False
+        existing_spec = getattr(existing, "__spec__", None)
+        if existing_spec is not None and existing_spec.origin is None and existing_spec.loader is None:
+            return False
+        return True
+    try:
+        spec = importlib.util.find_spec("lark_oapi")
+    except (ValueError, ImportError):
+        return False
+    return spec is not None and (spec.origin is not None or spec.loader is not None)
+
+
+FEISHU_SDK_AVAILABLE = _detect_lark_sdk_available()
+
+# Explicit module-level mock hooks (always local in __dict__ so cold
+# unittest.mock.patch never triggers real imports or delattr corruption).
+lark: Any = None
+ws: Any = None
+P2ImMessageReceiveV1: Any = None
+ReplyMessageRequest: Any = None
+ReplyMessageRequestBody: Any = None
+CreateMessageRequest: Any = None
+CreateMessageRequestBody: Any = None
+
+
+def _load_lark_stream_sdk() -> bool:
+    """Lazy-load lark-oapi symbols into private cache on demand."""
+    global FEISHU_SDK_AVAILABLE, FEISHU_DOMAIN, LARK_DOMAIN, _LARK_STREAM_CACHE
+
+    if not FEISHU_SDK_AVAILABLE:
+        return False
+    if _LARK_STREAM_CACHE:
+        return True
+    with _LARK_SDK_LOCK:
+        if not FEISHU_SDK_AVAILABLE:
+            return False
+        if _LARK_STREAM_CACHE:
+            return True
+        try:
+            import lark_oapi as _sdk_lark
+            from lark_oapi import ws as _sdk_ws
+            from lark_oapi.api.im.v1 import (
+                CreateMessageRequest as _sdk_create_msg_req,
+                CreateMessageRequestBody as _sdk_create_msg_body,
+                P2ImMessageReceiveV1 as _sdk_p2_msg,
+                ReplyMessageRequest as _sdk_reply_msg_req,
+                ReplyMessageRequestBody as _sdk_reply_msg_body,
+            )
+            from lark_oapi.core.const import (
+                FEISHU_DOMAIN as _sdk_feishu_domain,
+                LARK_DOMAIN as _sdk_lark_domain,
+            )
+        except ImportError:
+            FEISHU_SDK_AVAILABLE = False
+            logger.warning("[Feishu Stream] lark-oapi SDK not installed, Stream mode unavailable")
+            logger.warning("[Feishu Stream] Please run: pip install lark-oapi")
+            return False
+
+        FEISHU_DOMAIN = _sdk_feishu_domain
+        LARK_DOMAIN = _sdk_lark_domain
+        _LARK_STREAM_CACHE = {
+            "lark": _sdk_lark,
+            "ws": _sdk_ws,
+            "P2ImMessageReceiveV1": _sdk_p2_msg,
+            "ReplyMessageRequest": _sdk_reply_msg_req,
+            "ReplyMessageRequestBody": _sdk_reply_msg_body,
+            "CreateMessageRequest": _sdk_create_msg_req,
+            "CreateMessageRequestBody": _sdk_create_msg_body,
+        }
+        return True
+
+
+def _resolve_sdk_symbol(name: str) -> Any:
+    """Return a patched module global if set, otherwise lazy-load from private cache."""
+    override = globals().get(name)
+    if override is not None:
+        return override
+    if _load_lark_stream_sdk():
+        return _LARK_STREAM_CACHE.get(name)
+    return None
+
+
+def _ensure_stream_sdk_available() -> bool:
+    """Ensure Stream SDK symbols are available via mock hooks or lazy import."""
+    if not FEISHU_SDK_AVAILABLE:
+        return False
+    if globals().get("lark") is not None and globals().get("ws") is not None:
+        return True
+    return _load_lark_stream_sdk()
+
+
+class _StartAbortedError(BaseException):
+    """Internal signal raised when stop() cancels an in-flight start() or reconnect."""
+
+
+class _StreamLoopOwnershipError(RuntimeError):
+    """Raised when another FeishuStreamClient already owns lark_oapi.ws.client.loop."""
+
+
+_ACTIVE_SDK_STREAM_LOCK = threading.Lock()
+_ACTIVE_SDK_STREAM_OWNER: Optional[tuple["FeishuStreamClient", int]] = None
+
+
+def _get_real_ws_client_module(sdk_ws: Any) -> Optional[Any]:
+    """Return lark_oapi.ws.client module when sdk_ws.Client is the real SDK class."""
+    client_cls = getattr(sdk_ws, "Client", None)
+    if not inspect.isclass(client_cls):
+        return None
+    mod = sys.modules.get(getattr(client_cls, "__module__", ""))
+    if mod is None or not hasattr(mod, "loop"):
+        return None
+    return mod
+
+
+def _get_installed_thread_event_loop() -> Optional[asyncio.AbstractEventLoop]:
+    """Return the calling thread's installed asyncio loop without creating one."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    policy = asyncio.get_event_loop_policy()
+    local_state = getattr(policy, "_local", None)
+    if local_state is not None:
+        return getattr(local_state, "_loop", None)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return policy.get_event_loop()
+    except RuntimeError:
+        return None
+
+
+class _StopGuardedSDKLoop:
+    """Forwards lark_oapi.ws.client.loop calls to worker_loop while persisting stop() across phases."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        is_active: Callable[[], bool],
+        on_abort: Callable[[], None],
+    ) -> None:
+        self._loop = loop
+        self._is_active = is_active
+        self._on_abort = on_abort
+
+    def run_until_complete(self, future: Any) -> Any:
+        if not self._is_active():
+            if inspect.iscoroutine(future):
+                future.close()
+            self._on_abort()
+            raise _StartAbortedError()
+        result = self._loop.run_until_complete(future)
+        if not self._is_active():
+            self._on_abort()
+            raise _StartAbortedError()
+        return result
+
+    def create_task(self, coro: Any, *args: Any, **kwargs: Any) -> Any:
+        if not self._is_active():
+            if inspect.iscoroutine(coro):
+                coro.close()
+            self._on_abort()
+            raise _StartAbortedError()
+        return self._loop.create_task(coro, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loop, name)
 
 from bot.models import BotMessage, BotResponse, ChatType
 from src.formatters import format_feishu_markdown, chunk_content_by_max_bytes
@@ -100,7 +262,8 @@ class FeishuReplyClient:
             app_secret: 飞书应用密钥
             domain: 飞书 API 区域（feishu/lark）或 SDK API 域名
         """
-        if not FEISHU_SDK_AVAILABLE:
+        sdk_lark = _resolve_sdk_symbol("lark") if FEISHU_SDK_AVAILABLE else None
+        if sdk_lark is None:
             raise ImportError("lark-oapi SDK 未安装")
 
         config = get_config()
@@ -111,11 +274,11 @@ class FeishuReplyClient:
         )
         self._domain = _resolve_feishu_domain(configured_domain)
 
-        self._client = lark.Client.builder() \
+        self._client = sdk_lark.Client.builder() \
             .app_id(app_id) \
             .app_secret(app_secret) \
             .domain(self._domain) \
-            .log_level(lark.LogLevel.WARNING) \
+            .log_level(sdk_lark.LogLevel.WARNING) \
             .build()
 
         # 获取配置的最大字节数
@@ -165,11 +328,15 @@ class FeishuReplyClient:
         or ``"ambiguous"`` (network/transport exception where delivery is unknown).
         """
         try:
+            create_req_cls = _resolve_sdk_symbol("CreateMessageRequest")
+            create_body_cls = _resolve_sdk_symbol("CreateMessageRequestBody")
+            if create_req_cls is None or create_body_cls is None:
+                raise ImportError("lark-oapi SDK 未安装")
             request = (
-                CreateMessageRequest.builder()
+                create_req_cls.builder()
                 .receive_id_type(receive_id_type)
                 .request_body(
-                    CreateMessageRequestBody.builder()
+                    create_body_cls.builder()
                     .receive_id(chat_id)
                     .content(card_json)
                     .msg_type("interactive")
@@ -323,10 +490,14 @@ class FeishuReplyClient:
 
             if message_id:
                 # 回复消息
-                request = ReplyMessageRequest.builder() \
+                reply_req_cls = _resolve_sdk_symbol("ReplyMessageRequest")
+                reply_body_cls = _resolve_sdk_symbol("ReplyMessageRequestBody")
+                if reply_req_cls is None or reply_body_cls is None:
+                    raise ImportError("lark-oapi SDK 未安装")
+                request = reply_req_cls.builder() \
                     .message_id(message_id) \
                     .request_body(
-                    ReplyMessageRequestBody.builder()
+                    reply_body_cls.builder()
                     .content(content_json)
                     .msg_type("interactive")
                     .build()
@@ -335,10 +506,14 @@ class FeishuReplyClient:
                 response = self._client.im.v1.message.reply(request)
             else:
                 # 主动发送消息
-                request = CreateMessageRequest.builder() \
+                create_req_cls = _resolve_sdk_symbol("CreateMessageRequest")
+                create_body_cls = _resolve_sdk_symbol("CreateMessageRequestBody")
+                if create_req_cls is None or create_body_cls is None:
+                    raise ImportError("lark-oapi SDK 未安装")
+                request = create_req_cls.builder() \
                     .receive_id_type(receive_id_type) \
                     .request_body(
-                    CreateMessageRequestBody.builder()
+                    create_body_cls.builder()
                     .receive_id(chat_id)
                     .content(content_json)
                     .msg_type("interactive")
@@ -759,7 +934,7 @@ class FeishuStreamClient:
             app_secret: 应用密钥（不传则从配置读取）
             domain: 飞书 API 区域（feishu/lark）或 SDK API 域名
         """
-        if not FEISHU_SDK_AVAILABLE:
+        if not _ensure_stream_sdk_available():
             raise ImportError(
                 "lark-oapi SDK 未安装。\n"
                 "请运行: pip install lark-oapi"
@@ -782,11 +957,27 @@ class FeishuStreamClient:
                 "飞书 Stream 模式需要配置 FEISHU_APP_ID 和 FEISHU_APP_SECRET"
             )
 
-        self._ws_client: Optional[ws.Client] = None
+        self._ws_client: Optional[Any] = None
+        self._worker_loop: Optional[asyncio.AbstractEventLoop] = None
         self._reply_client: Optional[FeishuReplyClient] = None
         self._message_handler: Optional[FeishuStreamHandler] = None
         self._background_thread: Optional[threading.Thread] = None
+        self._lifecycle_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._start_generation = 0
+        self._thread_local = threading.local()
         self._running = False
+
+    def _is_generation_active_locked(self, generation: int) -> bool:
+        return (
+            self._running
+            and not self._stop_event.is_set()
+            and self._start_generation == generation
+        )
+
+    def _is_generation_active(self, generation: int) -> bool:
+        with self._lifecycle_lock:
+            return self._is_generation_active_locked(generation)
 
     def _create_message_handler(self) -> Callable[[BotMessage], BotResponse]:
         """创建消息处理函数"""
@@ -800,19 +991,39 @@ class FeishuStreamClient:
 
     def _create_event_handler(self) -> 'lark.EventDispatcherHandler':
         """创建事件分发处理器"""
+        active_generation = getattr(self._thread_local, "generation", None)
+
         # 创建回复客户端
-        self._reply_client = FeishuReplyClient(
+        reply_client = FeishuReplyClient(
             self._app_id,
             self._app_secret,
             domain=self._domain,
         )
 
+        sdk_lark = _resolve_sdk_symbol("lark")
+        if sdk_lark is None:
+            raise ImportError("lark-oapi SDK 未安装")
+
+        if active_generation is not None and not self._is_generation_active(active_generation):
+            raise _StartAbortedError()
+
         # 创建消息处理器
         handler = FeishuStreamHandler(
             self._create_message_handler(),
-            self._reply_client
+            reply_client
         )
-        self._message_handler = handler
+
+        aborted = False
+        with self._lifecycle_lock:
+            if active_generation is not None and not self._is_generation_active_locked(active_generation):
+                aborted = True
+            else:
+                self._reply_client = reply_client
+                self._message_handler = handler
+
+        if aborted:
+            handler.shutdown(wait=False)
+            raise _StartAbortedError()
 
         # 创建并注册事件处理器
         # 注意：encrypt_key 和 verification_token 在长连接模式下不是必需的
@@ -823,15 +1034,90 @@ class FeishuStreamClient:
         encrypt_key = getattr(config, 'feishu_encrypt_key', '') or ''
         verification_token = getattr(config, 'feishu_verification_token', '') or ''
 
-        event_handler = lark.EventDispatcherHandler.builder(
+        event_handler = sdk_lark.EventDispatcherHandler.builder(
             encrypt_key=encrypt_key,
             verification_token=verification_token,
-            level=lark.LogLevel.WARNING
+            level=sdk_lark.LogLevel.WARNING
         ).register_p2_im_message_receive_v1(
             handler.handle_message
         ).build()
 
         return event_handler
+
+    def _wrap_ws_client_start_guard(self, ws_client: Any, generation: int) -> None:
+        """Guard a real lark_oapi.ws.Client against connecting or reconnecting after stop()."""
+        orig_get_conn_url = getattr(ws_client, "_get_conn_url", None)
+        if inspect.ismethod(orig_get_conn_url):
+            def _guarded_get_conn_url() -> str:
+                if not self._is_generation_active(generation):
+                    ws_client._auto_reconnect = False
+                    raise _StartAbortedError()
+                try:
+                    conn_url = orig_get_conn_url()
+                except Exception:
+                    if not self._is_generation_active(generation):
+                        ws_client._auto_reconnect = False
+                        raise _StartAbortedError()
+                    raise
+                if not self._is_generation_active(generation):
+                    ws_client._auto_reconnect = False
+                    raise _StartAbortedError()
+                return conn_url
+
+            ws_client._get_conn_url = _guarded_get_conn_url
+
+        orig_reconnect = getattr(ws_client, "_reconnect", None)
+        if inspect.ismethod(orig_reconnect):
+            async def _guarded_reconnect(*args: Any, **kwargs: Any) -> Any:
+                if not self._is_generation_active(generation):
+                    ws_client._auto_reconnect = False
+                    raise _StartAbortedError()
+                return await orig_reconnect(*args, **kwargs)
+
+            ws_client._reconnect = _guarded_reconnect
+
+    @staticmethod
+    def _cancel_worker_loop_tasks(worker_loop: asyncio.AbstractEventLoop) -> None:
+        """Cancel all active tasks on the dedicated Stream worker event loop."""
+        for task in asyncio.all_tasks(worker_loop):
+            task.cancel()
+
+    @staticmethod
+    def _teardown_worker_loop(
+        worker_loop: asyncio.AbstractEventLoop,
+        ws_client: Optional[Any],
+    ) -> None:
+        """Cancel pending SDK tasks, close any open WS connection, and close worker_loop."""
+        try:
+            pending = asyncio.all_tasks(worker_loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                worker_loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True)
+                )
+        except BaseException:
+            pass
+
+        if (
+            ws_client is not None
+            and getattr(ws_client, "_conn", None) is not None
+            and inspect.ismethod(getattr(ws_client, "_disconnect", None))
+        ):
+            try:
+                worker_loop.run_until_complete(ws_client._disconnect())
+            except BaseException:
+                pass
+
+        try:
+            worker_loop.run_until_complete(worker_loop.shutdown_asyncgens())
+        except BaseException:
+            pass
+
+        try:
+            worker_loop.close()
+        except BaseException:
+            pass
 
     def start(self) -> None:
         """
@@ -839,26 +1125,173 @@ class FeishuStreamClient:
 
         此方法会阻塞当前线程，直到客户端停止。
         """
+        global _ACTIVE_SDK_STREAM_OWNER
+
+        bg_generation = getattr(self._thread_local, "bg_generation", None)
+        acquired_sdk_owner = False
+        owner_token: Optional[tuple["FeishuStreamClient", int]] = None
+        if bg_generation is None:
+            if not _ensure_stream_sdk_available():
+                raise ImportError(
+                    "lark-oapi SDK 未安装。\n"
+                    "请运行: pip install lark-oapi"
+                )
+            direct_ws_mod = _get_real_ws_client_module(_resolve_sdk_symbol("ws"))
+            with _ACTIVE_SDK_STREAM_LOCK:
+                if direct_ws_mod is not None and _ACTIVE_SDK_STREAM_OWNER is not None:
+                    raise _StreamLoopOwnershipError(
+                        "Another FeishuStreamClient start is already active in this process; "
+                        "lark-oapi ws.client shares one process-wide event loop"
+                    )
+                with self._lifecycle_lock:
+                    if self._background_thread and self._background_thread.is_alive():
+                        raise _StreamLoopOwnershipError(
+                            "FeishuStreamClient background thread is already active"
+                        )
+                    self._start_generation += 1
+                    self._stop_event.clear()
+                    self._running = True
+                    generation = self._start_generation
+                if direct_ws_mod is not None:
+                    owner_token = (self, generation)
+                    _ACTIVE_SDK_STREAM_OWNER = owner_token
+                    acquired_sdk_owner = True
+        else:
+            with self._lifecycle_lock:
+                generation = bg_generation
+                if not self._is_generation_active_locked(generation):
+                    return
+
         logger.info("[Feishu Stream] Starting...")
 
-        # 创建事件处理器
-        event_handler = self._create_event_handler()
+        prev_generation = getattr(self._thread_local, "generation", None)
+        self._thread_local.generation = generation
+        ws_client: Optional[Any] = None
+        ws_client_mod: Optional[Any] = None
+        worker_loop: Optional[asyncio.AbstractEventLoop] = None
+        guarded_sdk_loop: Optional[_StopGuardedSDKLoop] = None
+        prev_sdk_loop: Any = None
+        prev_thread_loop: Optional[asyncio.AbstractEventLoop] = None
+        set_thread_loop = False
+        try:
+            # 创建事件处理器
+            event_handler = self._create_event_handler()
 
-        # 创建 WebSocket 客户端
-        self._ws_client = ws.Client(
-            app_id=self._app_id,
-            app_secret=self._app_secret,
-            event_handler=event_handler,
-            domain=self._domain,
-            log_level=lark.LogLevel.WARNING,
-            auto_reconnect=True
-        )
+            if not self._is_generation_active(generation):
+                return
 
-        self._running = True
-        logger.info("[Feishu Stream] Client started, waiting for messages...")
+            # 创建 WebSocket 客户端
+            sdk_ws = _resolve_sdk_symbol("ws")
+            sdk_lark = _resolve_sdk_symbol("lark")
+            if sdk_ws is None or sdk_lark is None:
+                raise ImportError("lark-oapi SDK 未安装")
 
-        # 启动（阻塞）
-        self._ws_client.start()
+            if not self._is_generation_active(generation):
+                return
+
+            ws_client_mod = _get_real_ws_client_module(sdk_ws)
+            if ws_client_mod is not None:
+                expected_owner = (self, generation)
+                with _ACTIVE_SDK_STREAM_LOCK:
+                    if _ACTIVE_SDK_STREAM_OWNER not in (None, expected_owner):
+                        raise _StreamLoopOwnershipError(
+                            "Another FeishuStreamClient start is already active in this process; "
+                            "lark-oapi ws.client shares one process-wide event loop"
+                        )
+                    if _ACTIVE_SDK_STREAM_OWNER is None:
+                        _ACTIVE_SDK_STREAM_OWNER = expected_owner
+                        owner_token = expected_owner
+                        acquired_sdk_owner = True
+
+                worker_loop = asyncio.new_event_loop()
+                with self._lifecycle_lock:
+                    if not self._is_generation_active_locked(generation):
+                        return
+                    self._worker_loop = worker_loop
+
+                prev_thread_loop = _get_installed_thread_event_loop()
+                asyncio.set_event_loop(worker_loop)
+                set_thread_loop = True
+
+                def _disable_ws_auto_reconnect() -> None:
+                    if ws_client is not None and isinstance(
+                        getattr(ws_client, "_auto_reconnect", None), bool
+                    ):
+                        ws_client._auto_reconnect = False
+
+                guarded_sdk_loop = _StopGuardedSDKLoop(
+                    worker_loop,
+                    lambda: self._is_generation_active(generation),
+                    _disable_ws_auto_reconnect,
+                )
+                prev_sdk_loop = getattr(ws_client_mod, "loop", None)
+                ws_client_mod.loop = guarded_sdk_loop
+
+            ws_client = sdk_ws.Client(
+                app_id=self._app_id,
+                app_secret=self._app_secret,
+                event_handler=event_handler,
+                domain=self._domain,
+                log_level=sdk_lark.LogLevel.WARNING,
+                auto_reconnect=True
+            )
+            self._wrap_ws_client_start_guard(ws_client, generation)
+
+            if not self._is_generation_active(generation):
+                return
+
+            logger.info("[Feishu Stream] Client started, waiting for messages...")
+
+            with self._lifecycle_lock:
+                if not self._is_generation_active_locked(generation):
+                    return
+                self._ws_client = ws_client
+
+            # 启动（阻塞）
+            ws_client.start()
+        except _StartAbortedError:
+            with self._lifecycle_lock:
+                if ws_client is not None and self._ws_client is ws_client:
+                    self._ws_client = None
+            logger.debug("[Feishu Stream] Startup aborted because client was stopped")
+            return
+        except asyncio.CancelledError:
+            if not self._is_generation_active(generation):
+                with self._lifecycle_lock:
+                    if ws_client is not None and self._ws_client is ws_client:
+                        self._ws_client = None
+                logger.debug("[Feishu Stream] Stream loop cancelled because client was stopped")
+                return
+            if bg_generation is None:
+                with self._lifecycle_lock:
+                    if self._start_generation == generation:
+                        self._running = False
+                        self._stop_event.set()
+            raise
+        except Exception:
+            if bg_generation is None:
+                with self._lifecycle_lock:
+                    if self._start_generation == generation:
+                        self._running = False
+                        self._stop_event.set()
+            raise
+        finally:
+            if worker_loop is not None:
+                with self._lifecycle_lock:
+                    if self._worker_loop is worker_loop:
+                        self._worker_loop = None
+                    if ws_client is not None and self._ws_client is ws_client:
+                        self._ws_client = None
+                self._teardown_worker_loop(worker_loop, ws_client)
+                if ws_client_mod is not None and getattr(ws_client_mod, "loop", None) is guarded_sdk_loop:
+                    ws_client_mod.loop = prev_sdk_loop
+                if set_thread_loop:
+                    asyncio.set_event_loop(prev_thread_loop)
+            if acquired_sdk_owner and owner_token is not None:
+                with _ACTIVE_SDK_STREAM_LOCK:
+                    if _ACTIVE_SDK_STREAM_OWNER == owner_token:
+                        _ACTIVE_SDK_STREAM_OWNER = None
+            self._thread_local.generation = prev_generation
 
     def start_background(self) -> None:
         """
@@ -866,43 +1299,133 @@ class FeishuStreamClient:
 
         适用于与其他服务（如 WebUI）同时运行的场景。
         """
-        if self._background_thread and self._background_thread.is_alive():
-            logger.warning("[Feishu Stream] Client is already running")
-            return
+        global _ACTIVE_SDK_STREAM_OWNER
 
-        self._running = True
-        self._background_thread = threading.Thread(
-            target=self._run_in_background,
-            daemon=True,
-            name="FeishuStreamClient"
-        )
-        self._background_thread.start()
+        if not _ensure_stream_sdk_available():
+            raise ImportError(
+                "lark-oapi SDK 未安装。\n"
+                "请运行: pip install lark-oapi"
+            )
+
+        sdk_ws = _resolve_sdk_symbol("ws")
+        uses_real_sdk_loop = _get_real_ws_client_module(sdk_ws) is not None
+        owner_token: Optional[tuple["FeishuStreamClient", int]] = None
+
+        with _ACTIVE_SDK_STREAM_LOCK:
+            if uses_real_sdk_loop and _ACTIVE_SDK_STREAM_OWNER is not None:
+                logger.warning(
+                    "[Feishu Stream] Another FeishuStreamClient start is already active; refusing overlapping start"
+                )
+                return
+
+            with self._lifecycle_lock:
+                if self._background_thread and self._background_thread.is_alive():
+                    if self._running:
+                        logger.warning("[Feishu Stream] Client is already running")
+                    else:
+                        logger.warning(
+                            "[Feishu Stream] Previous background thread is still alive; refusing to start a second thread"
+                        )
+                    return
+
+                self._start_generation += 1
+                generation = self._start_generation
+                if uses_real_sdk_loop:
+                    owner_token = (self, generation)
+                    _ACTIVE_SDK_STREAM_OWNER = owner_token
+                self._stop_event.clear()
+                self._running = True
+                thread = threading.Thread(
+                    target=self._run_in_background,
+                    args=(generation, owner_token),
+                    daemon=True,
+                    name="FeishuStreamClient"
+                )
+                self._background_thread = thread
+
+        try:
+            thread.start()
+        except Exception:
+            with self._lifecycle_lock:
+                if self._start_generation == generation:
+                    self._running = False
+                    self._stop_event.set()
+                    if self._background_thread is thread:
+                        self._background_thread = None
+            if owner_token is not None:
+                with _ACTIVE_SDK_STREAM_LOCK:
+                    if _ACTIVE_SDK_STREAM_OWNER == owner_token:
+                        _ACTIVE_SDK_STREAM_OWNER = None
+            raise
         logger.info("[Feishu Stream] Background client started")
 
-    def _run_in_background(self) -> None:
+    def _run_in_background(
+        self,
+        generation: Optional[int] = None,
+        owner_token: Optional[tuple["FeishuStreamClient", int]] = None,
+    ) -> None:
         """后台运行（处理异常和重连）"""
-        import time
+        global _ACTIVE_SDK_STREAM_OWNER
 
-        while self._running:
-            try:
-                self.start()
-            except Exception as e:
-                logger.error(f"[Feishu Stream] Runtime exception: {e}")
-                if self._running:
-                    logger.info("[Feishu Stream] Reconnecting in 5 seconds...")
-                    time.sleep(5)
+        if generation is None:
+            with self._lifecycle_lock:
+                generation = self._start_generation
+
+        prev_bg_generation = getattr(self._thread_local, "bg_generation", None)
+        self._thread_local.bg_generation = generation
+        try:
+            while self._is_generation_active(generation):
+                try:
+                    self.start()
+                except (ImportError, _StreamLoopOwnershipError) as e:
+                    logger.error(f"[Feishu Stream] Stopping background client: {e}")
+                    with self._lifecycle_lock:
+                        if self._start_generation == generation:
+                            self._running = False
+                            self._stop_event.set()
+                    break
+                except Exception as e:
+                    logger.error(f"[Feishu Stream] Runtime exception: {e}")
+                    if self._is_generation_active(generation):
+                        logger.info("[Feishu Stream] Reconnecting in 5 seconds...")
+                        self._stop_event.wait(5)
+        finally:
+            self._thread_local.bg_generation = prev_bg_generation
+            if owner_token is not None:
+                with _ACTIVE_SDK_STREAM_LOCK:
+                    if _ACTIVE_SDK_STREAM_OWNER == owner_token:
+                        _ACTIVE_SDK_STREAM_OWNER = None
 
     def stop(self) -> None:
         """停止客户端"""
-        self._running = False
-        if self._message_handler is not None:
-            self._message_handler.shutdown(wait=False)
+        with self._lifecycle_lock:
+            self._start_generation += 1
+            self._running = False
+            self._stop_event.set()
+            handler = self._message_handler
+            self._message_handler = None
+            ws_client = self._ws_client
+            if ws_client is not None and isinstance(getattr(ws_client, "_auto_reconnect", None), bool):
+                ws_client._auto_reconnect = False
+            worker_loop = self._worker_loop
+            self._worker_loop = None
+            if worker_loop is not None and not worker_loop.is_closed():
+                try:
+                    worker_loop.call_soon_threadsafe(
+                        self._cancel_worker_loop_tasks,
+                        worker_loop,
+                    )
+                except RuntimeError:
+                    pass
+        if handler is not None:
+            handler.shutdown(wait=False)
         logger.info("[Feishu Stream] Client stopped")
 
     @property
     def is_running(self) -> bool:
         """是否正在运行"""
-        return self._running
+        with self._lifecycle_lock:
+            return self._running
 
 
 # 全局客户端实例
@@ -932,6 +1455,10 @@ def start_feishu_stream_background() -> bool:
     """
     client = get_feishu_stream_client()
     if client:
-        client.start_background()
-        return True
+        try:
+            client.start_background()
+        except ImportError as e:
+            logger.warning(f"[Feishu Stream] Failed to start client: {e}")
+            return False
+        return client.is_running
     return False

@@ -3406,5 +3406,134 @@ class DingtalkMultiDigitChunkBudgetTests(unittest.TestCase):
         self.assertEqual("".join(reconstructed), content)
 
 
+class FeishuLarkLazyImportTests(unittest.TestCase):
+    """Ensure lark_oapi is lazily imported on first App Bot / Stream use."""
+
+    def test_importing_notification_and_bot_platforms_does_not_load_lark_oapi(self):
+        import subprocess
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[1]
+        script = (
+            "import importlib.util, sys; "
+            "import src.notification_sender.feishu_sender as fs; "
+            "import src.notification; "
+            "import bot.platforms as bp; "
+            "expected = importlib.util.find_spec('lark_oapi') is not None; "
+            "assert 'lark_oapi' not in sys.modules, 'lark_oapi should not be eagerly imported'; "
+            "assert fs.FEISHU_SDK_AVAILABLE is expected; "
+            "assert fs.FEISHU_FILE_SDK_AVAILABLE is expected; "
+            "assert bp.FEISHU_SDK_AVAILABLE is expected; "
+            "print('LAZY_OK')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("LAZY_OK", proc.stdout)
+
+    def test_feishu_app_bot_lazy_loads_sdk_on_first_client_init_and_respects_mocks(self):
+        import importlib.util
+        import subprocess
+        from pathlib import Path
+
+        from src.notification_sender import feishu_sender
+
+        # 1. Mock compatibility: patching _lark or lark bypasses real SDK client construction.
+        fake_lark = mock.MagicMock()
+        fake_client = mock.MagicMock()
+        fake_lark.Client.builder.return_value.app_id.return_value.app_secret.return_value.domain.return_value.log_level.return_value.build.return_value = fake_client
+        cfg = _config(
+            feishu_app_id="cli_lazy_app",
+            feishu_app_secret="secret_lazy",
+            feishu_chat_id="oc_lazy_chat",
+        )
+        with mock.patch.object(feishu_sender, "FEISHU_SDK_AVAILABLE", True), \
+             mock.patch.object(feishu_sender, "_lark", fake_lark, create=True):
+            sender = FeishuSender(cfg)
+            self.assertIs(sender._ensure_app_client(), fake_client)
+
+        with mock.patch.object(feishu_sender, "FEISHU_SDK_AVAILABLE", True), \
+             mock.patch.object(feishu_sender, "lark", fake_lark, create=True):
+            sender = FeishuSender(cfg)
+            self.assertIs(sender._ensure_app_client(), fake_client)
+
+        # 2. Clean subprocess: cold patch("_lark") does NOT trigger real import or break later real init.
+        if importlib.util.find_spec("lark_oapi") is not None:
+            repo_root = Path(__file__).resolve().parents[1]
+            script = "\n".join([
+                "import sys",
+                "from unittest import mock",
+                "from src.config import Config",
+                "from src.notification_sender import feishu_sender as fs",
+                "from src.notification_sender.feishu_sender import FeishuSender",
+                "wh = FeishuSender(Config(feishu_webhook_url='https://feishu.example/hook'))",
+                "assert 'lark_oapi' not in sys.modules",
+                "fake_lark = mock.MagicMock()",
+                "fake_client = object()",
+                "fake_lark.Client.builder.return_value.app_id.return_value.app_secret.return_value.domain.return_value.log_level.return_value.build.return_value = fake_client",
+                "with mock.patch.object(fs, '_lark', fake_lark):",
+                "    s1 = FeishuSender(Config(feishu_app_id='cli_a', feishu_app_secret='sec_a', feishu_chat_id='oc_1'))",
+                "    assert s1._ensure_app_client() is fake_client",
+                "    assert 'lark_oapi' not in sys.modules",
+                "assert fs._lark is None and 'lark_oapi' not in sys.modules",
+                "s2 = FeishuSender(Config(feishu_app_id='cli_a', feishu_app_secret='sec_a', feishu_chat_id='oc_1'))",
+                "client = s2._ensure_app_client()",
+                "assert client is not None and client is not fake_client and 'lark_oapi' in sys.modules",
+                "print('APP_BOT_LAZY_LOAD_OK')",
+            ])
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("APP_BOT_LAZY_LOAD_OK", proc.stdout)
+
+    def test_detect_lark_sdk_available_handles_fake_module_and_none_entry(self):
+        import types
+        from importlib.machinery import ModuleSpec
+        from src.notification_sender import feishu_sender
+        from bot.platforms import feishu_stream
+
+        fake_mod = types.ModuleType("lark_oapi")  # __spec__ is None
+        for mod in (feishu_sender, feishu_stream):
+            with mock.patch.dict(sys.modules, {"lark_oapi": fake_mod}):
+                self.assertTrue(mod._detect_lark_sdk_available())
+            with mock.patch.dict(sys.modules, {"lark_oapi": None}):
+                self.assertFalse(mod._detect_lark_sdk_available())
+            saved = sys.modules.pop("lark_oapi", None)
+            try:
+                ns_spec = ModuleSpec(name="lark_oapi", loader=None, is_package=True)
+                with mock.patch("importlib.util.find_spec", return_value=ns_spec):
+                    self.assertFalse(mod._detect_lark_sdk_available())
+                with mock.patch("importlib.util.find_spec", side_effect=ValueError("spec is None")):
+                    self.assertFalse(mod._detect_lark_sdk_available())
+            finally:
+                if saved is not None:
+                    sys.modules["lark_oapi"] = saved
+
+    def test_app_card_request_bytes_raises_runtime_error_when_sdk_unavailable(self):
+        from src.notification_sender import feishu_sender
+
+        cfg = _config(
+            feishu_app_id="cli_lazy_app",
+            feishu_app_secret="secret_lazy",
+            feishu_chat_id="oc_lazy_chat",
+        )
+        sender = FeishuSender(cfg)
+        with mock.patch.object(feishu_sender, "FEISHU_SDK_AVAILABLE", False), \
+             mock.patch.object(feishu_sender, "_lark", None), \
+             mock.patch.object(feishu_sender, "lark", None):
+            with self.assertRaises(RuntimeError):
+                sender._app_card_request_bytes('{"elements":[]}')
+
+
 if __name__ == "__main__":
     unittest.main()
