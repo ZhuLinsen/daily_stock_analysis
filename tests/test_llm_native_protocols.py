@@ -2260,6 +2260,295 @@ def test_openai_responses_sse_tool_call_id_aliasing_and_done_only_arguments() ->
     assert json.loads(joined_dbl) == {"code": "600519"}
     assert chunks_dbl[-1].choices[0].finish_reason == "tool_calls"
 
+    # 9. Exact OR-COR-59e8eec5 counterexample: added(item.id=fc_1) -> delta(call_id=call_1, prefix) ->
+    # delta(item_id=fc_1, suffix) -> output_item.done(ONLY item.id=fc_1, NO arguments) ->
+    # response.completed links BOTH IDs and supplies full arguments.
+    # output_item.done MUST NOT flush the buffered suffix prematurely!
+    sse_link_only_at_completed = (
+        b'data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","name":"get_quote","arguments":""}}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_1","delta":"{\\"code\\":"}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\\"600519\\"}"}\n\n'
+        b'data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","name":"get_quote"}}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r_comp","model":"gpt-5","status":"completed","output":[{"id":"fc_1","call_id":"call_1","type":"function_call","name":"get_quote","arguments":"{\\"code\\":\\"600519\\"}"}]}}\n\n'
+    )
+    chunks_comp = list(iter_openai_stream_chunks(resp_spec, [sse_link_only_at_completed]))
+    tcs_comp = [tc for ch in chunks_comp for tc in (ch.choices[0].delta.tool_calls or [])]
+    assert {tc.index for tc in tcs_comp} == {0}
+    assert [tc.id for tc in tcs_comp if tc.id][-1] == "call_1"
+    joined_comp = "".join(tc.function.arguments or "" for tc in tcs_comp if tc.function)
+    assert joined_comp == '{"code":"600519"}'
+    assert json.loads(joined_comp) == {"code": "600519"}
+    assert chunks_comp[-1].choices[0].finish_reason == "tool_calls"
+
+    # 10. Same late-link sequence where response.completed ALSO omits arguments:
+    # Sequence-ordered terminal merge reconstructs prefix + suffix cleanly.
+    sse_link_only_at_completed_no_args = (
+        b'data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","name":"get_quote","arguments":""}}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_1","delta":"{\\"code\\":"}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\\"600519\\"}"}\n\n'
+        b'data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","name":"get_quote"}}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r_comp2","model":"gpt-5","status":"completed","output":[{"id":"fc_1","call_id":"call_1","type":"function_call","name":"get_quote","arguments":""}]}}\n\n'
+    )
+    chunks_comp2 = list(iter_openai_stream_chunks(resp_spec, [sse_link_only_at_completed_no_args]))
+    tcs_comp2 = [tc for ch in chunks_comp2 for tc in (ch.choices[0].delta.tool_calls or [])]
+    assert {tc.index for tc in tcs_comp2} == {0}
+    assert [tc.id for tc in tcs_comp2 if tc.id][-1] == "call_1"
+    joined_comp2 = "".join(tc.function.arguments or "" for tc in tcs_comp2 if tc.function)
+    assert joined_comp2 == '{"code":"600519"}'
+    assert json.loads(joined_comp2) == {"code": "600519"}
+    assert chunks_comp2[-1].choices[0].finish_reason == "tool_calls"
+
+
+def test_deepseek_flash_chat_roundtrips_original_plain_text_reasoning_content_e2e() -> None:
+    """E2E: AgentExecutor.chat with deepseek-flash persists and replays original non-empty reasoning_content for plain-text turns."""
+    from src.agent.executor import AgentExecutor
+    from src.agent.tools.registry import ToolDefinition, ToolParameter, ToolRegistry
+    from src.storage import DatabaseManager
+
+    DatabaseManager.reset_instance()
+    Config.reset_instance()
+    db = DatabaseManager(db_url="sqlite:///:memory:")
+    seen_bodies: List[Dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        if len(seen_bodies) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-ds-chat-t1",
+                    "model": "deepseek-flash",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "600519 fundamentals are stable.",
+                                "reasoning_content": "checked revenue and cash flow",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 15, "total_tokens": 35},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-ds-chat-t2",
+                "model": "deepseek-flash",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Valuation is around 20x PE.",
+                            "reasoning_content": "checked PE multiple",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52},
+            },
+        )
+
+    transport = create_native_transport(http_transport=httpx.MockTransport(_handler))
+    cfg = Config(
+        litellm_model="deepseek/deepseek-flash",
+        agent_litellm_model="deepseek/deepseek-flash",
+        agent_context_compression_enabled=False,
+        llm_model_list=[
+            {
+                "model_name": "deepseek/deepseek-flash",
+                "litellm_params": {"model": "deepseek/deepseek-flash", "api_key": "sk-ds-flash"},
+            }
+        ],
+    )
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="get_quote",
+            description="Get stock quote",
+            parameters=[ToolParameter(name="code", type="string", description="Stock code")],
+            handler=lambda code="": {"code": code, "price": 1555},
+        )
+    )
+    try:
+        with use_transport(transport):
+            adapter = LLMToolAdapter(cfg)
+            executor = AgentExecutor(registry, adapter, max_steps=3)
+            turn1 = executor.chat("Analyze 600519", "ds-plain-reasoning-session")
+            assert turn1.success
+            assert turn1.content == "600519 fundamentals are stable."
+
+            # Provider trace stores final-answer reasoning without leaking it into visible messages.
+            visible_rows = db.get_conversation_messages("ds-plain-reasoning-session")
+            assert [r["role"] for r in visible_rows] == ["user", "assistant"]
+            assert visible_rows[1]["content"] == "600519 fundamentals are stable."
+            assert "reasoning_content" not in visible_rows[1]
+            assert len(db.get_agent_provider_turns("ds-plain-reasoning-session")) == 1
+
+            turn2 = executor.chat("What about valuation?", "ds-plain-reasoning-session")
+            assert turn2.success
+            assert turn2.content == "Valuation is around 20x PE."
+
+            # Cross-model fallback to non-DeepSeek preserves visible assistant text while stripping reasoning_content.
+            from src.agent.chat_context import build_agent_chat_context_bundle
+
+            bundle = build_agent_chat_context_bundle(
+                "ds-plain-reasoning-session",
+                adapter,
+                cfg,
+                db_manager=db,
+            )
+            fallback_msgs = adapter._convert_messages(
+                bundle.context_messages,
+                target_model="openai/gpt-4o",
+            )
+            fallback_assts = [m for m in fallback_msgs if m.get("role") == "assistant"]
+            assert [m["content"] for m in fallback_assts] == [
+                "600519 fundamentals are stable.",
+                "Valuation is around 20x PE.",
+            ]
+            assert all("reasoning_content" not in m for m in fallback_assts)
+
+        assert len(seen_bodies) == 2
+        assert seen_bodies[1]["tools"]
+        replayed_assts = [m for m in seen_bodies[1]["messages"] if m.get("role") == "assistant"]
+        assert len(replayed_assts) == 1
+        assert replayed_assts[0]["content"] == "600519 fundamentals are stable."
+        assert replayed_assts[0]["reasoning_content"] == "checked revenue and cash flow"
+    finally:
+        DatabaseManager.reset_instance()
+        Config.reset_instance()
+
+
+def test_gemini4_same_alias_generate_content_to_openai_compat_preserves_genuine_thought_signature_e2e() -> None:
+    """E2E: Same-alias failover from Gemini GenerateContent to Google OpenAI-compat preserves real thoughtSignature."""
+    phase = [1]
+    openai_compat_bodies: List[Dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        body = json.loads(request.content.decode("utf-8"))
+        if ":generateContent" in url_str:
+            if phase[0] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "responseId": "gem_h_1",
+                        "modelVersion": "gemini-4-hydrogen",
+                        "candidates": [
+                            {
+                                "index": 0,
+                                "content": {
+                                    "role": "model",
+                                    "parts": [
+                                        {
+                                            "functionCall": {
+                                                "id": "call_gem_1",
+                                                "name": "get_quote",
+                                                "args": {"code": "600519"},
+                                            },
+                                            "thoughtSignature": "REAL_SIG_HYDROGEN_999",
+                                        }
+                                    ],
+                                },
+                                "finishReason": "STOP",
+                            }
+                        ],
+                        "usageMetadata": {"promptTokenCount": 15, "candidatesTokenCount": 10},
+                    },
+                )
+            return httpx.Response(503, json={"error": {"code": 503, "message": "overloaded"}})
+
+        openai_compat_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-gem-compat",
+                "model": "gemini-4-hydrogen",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "OpenAI-compat Gemini completed."},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
+            },
+        )
+
+    transport = create_native_transport(http_transport=httpx.MockTransport(_handler))
+    cfg = Config(
+        litellm_model="gemini-h-pool",
+        agent_litellm_model="gemini-h-pool",
+        llm_model_list=[
+            {
+                "model_name": "gemini-h-pool",
+                "litellm_params": {
+                    "model": "gemini/gemini-4-hydrogen",
+                    "api_key": "AIzaSyPrimaryTest123456",
+                    "priority": 0,
+                },
+            },
+            {
+                "model_name": "gemini-h-pool",
+                "litellm_params": {
+                    "model": "openai/gemini-4-hydrogen",
+                    "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "api_key": "AIzaSyBackupTest123456",
+                    "priority": 10,
+                },
+            },
+        ],
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_quote",
+                "description": "Get stock quote",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+            },
+        }
+    ]
+    with use_transport(transport):
+        adapter = LLMToolAdapter(cfg)
+        step1 = adapter.call_with_tools(messages=[{"role": "user", "content": "Analyze 600519"}], tools=tools)
+        assert len(step1.tool_calls) == 1
+        assert step1.tool_calls[0].thought_signature == "REAL_SIG_HYDROGEN_999"
+
+        history = [
+            {"role": "user", "content": "Analyze 600519"},
+            {
+                "role": "assistant",
+                "content": step1.content,
+                "_trace_provider": step1.provider,
+                "_trace_model": step1.model,
+                "provider_blocks": step1.provider_blocks,
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                        "thought_signature": tc.thought_signature,
+                        "provider_specific_fields": tc.provider_specific_fields,
+                    }
+                    for tc in step1.tool_calls
+                ],
+            },
+            {"role": "tool", "name": "get_quote", "tool_call_id": "call_gem_1", "content": '{"price": 1555}'},
+        ]
+        phase[0] = 2
+        step2 = adapter.call_with_tools(messages=history, tools=tools)
+        assert step2.content == "OpenAI-compat Gemini completed."
+
+    assert len(openai_compat_bodies) == 1
+    wire_asst = [m for m in openai_compat_bodies[0]["messages"] if m.get("role") == "assistant"][0]
+    assert wire_asst["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "REAL_SIG_HYDROGEN_999"
+
 
 def test_deepseek_flash_multi_turn_plain_text_history_with_tools_backfills_reasoning_content_e2e() -> None:
     """E2E: Turn 1 returns plain text + reasoning_content; Turn 2 chat replay with tools backfills reasoning_content=''."""

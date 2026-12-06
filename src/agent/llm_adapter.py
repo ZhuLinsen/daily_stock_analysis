@@ -1301,7 +1301,18 @@ class LLMToolAdapter:
                 ),
             }
             if role == "assistant" and msg.get("reasoning_content") is not None:
-                converted_msg["reasoning_content"] = msg["reasoning_content"]
+                rt_model = msg.get("_trace_reasoning_model")
+                rt_provider = str(msg.get("_trace_reasoning_provider") or "").strip().lower()
+                if rt_model and target_model is not None:
+                    if trace_model_matches(
+                        rt_provider,
+                        rt_model,
+                        target_model,
+                        current_provider=target_provider,
+                    ) or (rt_provider == "deepseek" and norm_target_provider == "deepseek"):
+                        converted_msg["reasoning_content"] = msg["reasoning_content"]
+                else:
+                    converted_msg["reasoning_content"] = msg["reasoning_content"]
             openai_messages.append(converted_msg)
         return openai_messages
 

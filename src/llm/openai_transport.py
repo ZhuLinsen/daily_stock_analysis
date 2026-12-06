@@ -348,6 +348,22 @@ def _is_deepseek_auto_thinking_model(wire_model: str) -> bool:
     )
 
 
+def _is_google_openai_compat_target(
+    wire_model: str,
+    *,
+    provider: str = "",
+    endpoint_url: str = "",
+) -> bool:
+    """Return True when targeting a Gemini model over Google's OpenAI-compatible endpoint."""
+    if "gemini" not in str(wire_model or "").strip().lower():
+        return False
+    norm_provider = str(provider or "").strip().lower()
+    if norm_provider in {"gemini", "vertex_ai", "vertex_ai_beta"}:
+        return True
+    url_lower = str(endpoint_url or "").lower()
+    return "generativelanguage.googleapis.com" in url_lower or "aiplatform.googleapis.com" in url_lower
+
+
 def _requires_google_openai_compat_thought_signature(
     wire_model: str,
     *,
@@ -357,11 +373,11 @@ def _requires_google_openai_compat_thought_signature(
     """Return True when targeting Gemini 3+/4+ over Google's OpenAI-compatible endpoint."""
     if not _GEMINI_STRICT_THOUGHT_SIGNATURE_RE.search(str(wire_model or "").strip().lower()):
         return False
-    norm_provider = str(provider or "").strip().lower()
-    if norm_provider in {"gemini", "vertex_ai", "vertex_ai_beta"}:
-        return True
-    url_lower = str(endpoint_url or "").lower()
-    return "generativelanguage.googleapis.com" in url_lower or "aiplatform.googleapis.com" in url_lower
+    return _is_google_openai_compat_target(
+        wire_model,
+        provider=provider,
+        endpoint_url=endpoint_url,
+    )
 
 
 def _requires_assistant_reasoning_content(wire_model: str, body: Mapping[str, Any]) -> bool:
@@ -378,7 +394,11 @@ def _requires_assistant_reasoning_content(wire_model: str, body: Mapping[str, An
     return _is_deepseek_auto_thinking_model(wire_model)
 
 
-def _sanitize_chat_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _sanitize_chat_messages(
+    messages: List[Dict[str, Any]],
+    *,
+    preserve_google_thought_signature: bool = False,
+) -> List[Dict[str, Any]]:
     """Strip internal trace/provider fields from wire Chat messages while keeping ``reasoning_content``."""
     sanitized: List[Dict[str, Any]] = []
     for msg in messages:
@@ -420,6 +440,29 @@ def _sanitize_chat_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, An
                     if "extra_content" not in tc_out and isinstance(raw_psf, Mapping):
                         if isinstance(raw_psf.get("extra_content"), Mapping):
                             tc_out["extra_content"] = copy.deepcopy(dict(raw_psf["extra_content"]))
+                    # When targeting Google's OpenAI-compat endpoint for Gemini, also bridge a genuine
+                    # native Gemini thought_signature (from GenerateContent) into extra_content.google
+                    # so cross-protocol failover within the same Gemini model never replaces a real
+                    # signature with the bypass placeholder.
+                    if preserve_google_thought_signature:
+                        existing_extra = tc_out.get("extra_content")
+                        existing_google = (
+                            existing_extra.get("google")
+                            if isinstance(existing_extra, Mapping)
+                            else None
+                        )
+                        has_existing_sig = isinstance(existing_google, Mapping) and bool(
+                            existing_google.get("thought_signature")
+                            or existing_google.get("thoughtSignature")
+                        )
+                        if not has_existing_sig:
+                            sig_str, _ = _extract_tool_call_thought_sig_and_psf(tc)
+                            if sig_str:
+                                extra_obj = tc_out.setdefault("extra_content", {})
+                                if isinstance(extra_obj, dict):
+                                    google_obj = extra_obj.setdefault("google", {})
+                                    if isinstance(google_obj, dict):
+                                        google_obj["thought_signature"] = sig_str
                     cleaned_tcs.append(tc_out)
                 cleaned["tool_calls"] = cleaned_tcs
             else:
@@ -451,9 +494,17 @@ def build_chat_completions_payload(
         "response_format" in kwargs and kwargs.get("response_format") is None
     )
 
+    preserve_google_sig = _is_google_openai_compat_target(
+        wire_model,
+        provider=provider,
+        endpoint_url=endpoint_url,
+    )
     body: Dict[str, Any] = {
         "model": wire_model,
-        "messages": _sanitize_chat_messages(messages),
+        "messages": _sanitize_chat_messages(
+            messages,
+            preserve_google_thought_signature=preserve_google_sig,
+        ),
         "stream": bool(stream),
     }
 
@@ -1509,6 +1560,7 @@ def _iter_responses_stream_chunks(
         raw_args: Any = None,
         extra_chunks: Optional[Iterable[tuple[int, str]]] = None,
         forced_tc_idx: Optional[int] = None,
+        is_terminal_flush: bool = False,
     ) -> Optional[NativeStreamChunk]:
         nonlocal saw_tool_calls
         saw_tool_calls = True
@@ -1527,8 +1579,6 @@ def _iter_responses_stream_chunks(
             forced_tc_idx=forced_tc_idx,
         )
         st = tool_state_by_index[tc_idx]
-        slot_buffered: List[tuple[int, str]] = list(st["buffered_chunks"])
-        st["buffered_chunks"].clear()
 
         explicit_cid = str(effective_call_id or "")
         if explicit_cid and (not st["has_explicit_call_id"] or st["call_id"] != explicit_cid):
@@ -1555,40 +1605,57 @@ def _iter_responses_stream_chunks(
             raw_args not in (None, "")
             or absorbed_full not in (None, "")
         )
-        if raw_args is not None and raw_args != "":
-            if isinstance(raw_args, str):
-                full_args = raw_args
-            else:
-                full_args = json.dumps(raw_args, ensure_ascii=False)
-        elif absorbed_full not in (None, ""):
-            full_args = str(absorbed_full)
-        elif st["args_finalized"]:
-            # Complete arguments were already finalized/emitted by an earlier done frame;
-            # never append stale earlier unlinked fragments absorbed during late ID linkage.
+        slot_incomplete_identity = (not st["has_explicit_call_id"]) or (not st["has_item_id"])
+        defer_buffered_args = (
+            not explicit_full_supplied
+            and not is_terminal_flush
+            and bool(pending_unlinked_calls)
+            and slot_incomplete_identity
+        )
+
+        if defer_buffered_args:
+            if absorbed.get("chunks"):
+                st["buffered_chunks"].extend(absorbed["chunks"])
+            if extra_chunks:
+                st["buffered_chunks"].extend(extra_chunks)
             full_args = ""
         else:
-            raw_buffered_chunks: List[tuple[int, str]] = [
-                c
-                for c in (
-                    list(absorbed.get("chunks") or [])
-                    + slot_buffered
-                    + list(extra_chunks or [])
-                )
-                if c[1]
-            ]
-            if st["emitted_args"]:
-                raw_buffered_chunks = [
-                    c for c in raw_buffered_chunks if c[0] > st["last_emitted_arg_seq"]
-                ]
-            ordered_buffered = _merge_ordered_arg_chunks(raw_buffered_chunks)
-            if ordered_buffered:
-                full_args = st["emitted_args"] + ordered_buffered if st["emitted_args"] else ordered_buffered
-                st["last_emitted_arg_seq"] = max(
-                    st["last_emitted_arg_seq"],
-                    max(seq for seq, _ in raw_buffered_chunks),
-                )
-            else:
+            slot_buffered: List[tuple[int, str]] = list(st["buffered_chunks"])
+            st["buffered_chunks"].clear()
+            if raw_args is not None and raw_args != "":
+                if isinstance(raw_args, str):
+                    full_args = raw_args
+                else:
+                    full_args = json.dumps(raw_args, ensure_ascii=False)
+            elif absorbed_full not in (None, ""):
+                full_args = str(absorbed_full)
+            elif st["args_finalized"]:
+                # Complete arguments were already finalized/emitted by an earlier done frame;
+                # never append stale earlier unlinked fragments absorbed during late ID linkage.
                 full_args = ""
+            else:
+                raw_buffered_chunks: List[tuple[int, str]] = [
+                    c
+                    for c in (
+                        list(absorbed.get("chunks") or [])
+                        + slot_buffered
+                        + list(extra_chunks or [])
+                    )
+                    if c[1]
+                ]
+                if st["emitted_args"]:
+                    raw_buffered_chunks = [
+                        c for c in raw_buffered_chunks if c[0] > st["last_emitted_arg_seq"]
+                    ]
+                ordered_buffered = _merge_ordered_arg_chunks(raw_buffered_chunks)
+                if ordered_buffered:
+                    full_args = st["emitted_args"] + ordered_buffered if st["emitted_args"] else ordered_buffered
+                    st["last_emitted_arg_seq"] = max(
+                        st["last_emitted_arg_seq"],
+                        max(seq for seq, _ in raw_buffered_chunks),
+                    )
+                else:
+                    full_args = ""
 
         emitted_args: str = st["emitted_args"]
         if not full_args:
@@ -1650,6 +1717,7 @@ def _iter_responses_stream_chunks(
                 output_index=out_idx,
                 name=out_item.get("name"),
                 raw_args=out_item.get("arguments"),
+                is_terminal_flush=True,
             )
             if reconciled is not None:
                 chunks_out.append(reconciled)
@@ -1676,6 +1744,7 @@ def _iter_responses_stream_chunks(
                         raw_args=entry.get("full_args"),
                         extra_chunks=entry.get("chunks") or [],
                         forced_tc_idx=candidate_slots[0],
+                        is_terminal_flush=True,
                     )
                     if reconciled is not None:
                         chunks_out.append(reconciled)
@@ -1688,13 +1757,17 @@ def _iter_responses_stream_chunks(
                     name=entry.get("name"),
                     raw_args=entry.get("full_args"),
                     extra_chunks=entry.get("chunks") or [],
+                    is_terminal_flush=True,
                 )
                 if reconciled is not None:
                     chunks_out.append(reconciled)
 
         for idx, st in list(tool_state_by_index.items()):
             if st["buffered_chunks"]:
-                reconciled = _finalize_function_call(forced_tc_idx=idx)
+                reconciled = _finalize_function_call(
+                    forced_tc_idx=idx,
+                    is_terminal_flush=True,
+                )
                 if reconciled is not None:
                     chunks_out.append(reconciled)
         return chunks_out
