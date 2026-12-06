@@ -1649,7 +1649,8 @@ for (const failure of ['retired backup deletion', 'backup retirement', 'partial 
     if (failure !== 'retired backup deletion') {
       // If we cannot record that the snapshot is retired, startup must not
       // start the backend before a safe retry.
-      assert.ok(result.failed.some((msg) => msg.startsWith('data/stock_analysis.db') && msg.includes('rename blocked')));
+      const expectedDbPrefix = path.join('data', 'stock_analysis.db');
+      assert.ok(result.failed.some((msg) => msg.startsWith(expectedDbPrefix) && msg.includes('rename blocked')));
       assert.ok(attempted);
       assert.equal(fs.existsSync(manifestPath), true);
       assert.deepEqual(mainModule.restorePackagedRuntimeStateFromBackup().failed, []);
@@ -3645,4 +3646,469 @@ test('macOS desktop migration resolves persisted installer pending-migration mar
     ['000001', 'pending-wal-row'],
     ['600519', 'pending-migrated-row'],
   ]);
+});
+
+test('desktop session token is generated per launch, overrides sourceEnv, and sets HttpOnly strict cookie before loadURL', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-session-cookie-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const callOrder = [];
+  const spawnEnvs = [];
+  const setCookies = [];
+  let portCounter = 8120;
+  let readyCallback = null;
+
+  const fakeNet = {
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (typeof cb === 'function') cb();
+      };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: (_url, callback) => {
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.setTimeout = () => undefined;
+      req.destroy = () => {
+        req.destroyed = true;
+      };
+      process.nextTick(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.resume = () => undefined;
+        callback(res);
+      });
+      return req;
+    },
+  };
+
+  function FakeWindow() {
+    const winCookies = [];
+    return {
+      isDestroyed: () => false,
+      setBackgroundColor: () => undefined,
+      once: () => undefined,
+      destroy: () => undefined,
+      setContentSize: () => undefined,
+      webContents: {
+        id: 1,
+        on: () => undefined,
+        getURL: () => `http://127.0.0.1:${portCounter}/?desktop_version=3.36.0`,
+        send: () => undefined,
+        setWindowOpenHandler: () => undefined,
+        executeJavaScript: async () => ({ contentType: 'text/html', width: 1080, height: 1200 }),
+        capturePage: async () => ({
+          isEmpty: () => false,
+          toPNG: () => Buffer.from('share-png'),
+        }),
+        session: {
+          cookies: {
+            set: async (details) => {
+              winCookies.push(details);
+              setCookies.push(details);
+              callOrder.push(`cookie:${details.url}:${details.name}`);
+            },
+          },
+        },
+      },
+      loadFile: async (filePath) => {
+        callOrder.push(`loadFile:${path.basename(filePath)}`);
+      },
+      loadURL: async (url) => {
+        callOrder.push(`loadURL:${url}`);
+      },
+    };
+  }
+  FakeWindow.getAllWindows = () => [];
+
+  let failFirstSpawn = true;
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    browserWindow: FakeWindow,
+    http: fakeHttp,
+    net: fakeNet,
+    childProcess: {
+      spawn: (_cmd, _args, options) => {
+        if (failFirstSpawn) {
+          failFirstSpawn = false;
+          throw new Error('initial spawn error');
+        }
+        spawnEnvs.push(options.env);
+        const proc = new EventEmitter();
+        proc.pid = 9090;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  const sessionToken = mainModule.__getDesktopSessionTokenForTest();
+  assert.match(sessionToken, /^[0-9a-f]{64}$/);
+
+  const builtEnv = mainModule.buildBackendEnvironment({
+    envFile: path.join(userDataDir, '.env'),
+    dbPath: path.join(userDataDir, 'data', 'stock_analysis.db'),
+    logDir: path.join(userDataDir, 'logs'),
+    port: 8000,
+    sourceEnv: {
+      DSA_DESKTOP_SESSION_TOKEN: 'attacker-preseeded-token',
+    },
+  });
+  assert.equal(builtEnv.DSA_DESKTOP_SESSION_TOKEN, sessionToken);
+
+  await readyCallback();
+  assert.equal(setCookies.length, 0);
+
+  // Recovery retry must set HttpOnly sameSite=strict cookie BEFORE mainWindow.loadURL.
+  const retryState = await mainModule.__getIpcMainHandler('desktop:retry-startup')();
+  assert.equal(retryState.stage, mainModule.STARTUP_STAGE.READY);
+  assert.equal(spawnEnvs.length, 1);
+  assert.equal(spawnEnvs[0].DSA_DESKTOP_SESSION_TOKEN, sessionToken);
+  assert.equal(setCookies.length, 1);
+  assert.deepEqual(setCookies[0], {
+    url: 'http://127.0.0.1:8000/',
+    name: 'dsa_desktop_session',
+    value: sessionToken,
+    path: '/',
+    secure: false,
+    httpOnly: true,
+    sameSite: 'strict',
+  });
+  const mainCookieIdx = callOrder.indexOf('cookie:http://127.0.0.1:8000/:dsa_desktop_session');
+  const mainLoadIdx = callOrder.findIndex((entry) => entry.startsWith('loadURL:http://127.0.0.1:8000/'));
+  assert.equal(mainCookieIdx >= 0 && mainLoadIdx > mainCookieIdx, true);
+
+  // Share image renderWindow must also receive the session cookie before renderWindow.loadURL.
+  portCounter = 8000;
+  await mainModule.renderDesktopShareImage(42, {
+    BrowserWindowClass: FakeWindow,
+    backendOrigin: 'http://127.0.0.1:8000',
+  });
+  assert.equal(setCookies.length, 2);
+  assert.equal(setCookies[1].value, sessionToken);
+  assert.equal(setCookies[1].httpOnly, true);
+  assert.equal(setCookies[1].sameSite, 'strict');
+  const shareCookieIdx = callOrder.lastIndexOf('cookie:http://127.0.0.1:8000/:dsa_desktop_session');
+  const shareLoadIdx = callOrder.indexOf('loadURL:http://127.0.0.1:8000/api/v1/history/42/share-image-html');
+  assert.equal(shareCookieIdx > mainLoadIdx && shareLoadIdx > shareCookieIdx, true);
+});
+
+test('setWindowOpenHandler and will-navigate enforce http/https allowlist and trusted origin guard', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-nav-guard-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const openedExternalUrls = [];
+  const webContentsListeners = new Map();
+  let windowOpenHandler = null;
+  let readyCallback = null;
+
+  const fakeNet = {
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (typeof cb === 'function') cb();
+      };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: (_url, callback) => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      process.nextTick(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.resume = () => undefined;
+        callback(res);
+      });
+      return req;
+    },
+  };
+
+  function FakeWindow() {
+    return {
+      isDestroyed: () => false,
+      setBackgroundColor: () => undefined,
+      once: () => undefined,
+      webContents: {
+        id: 1,
+        on: (event, listener) => {
+          webContentsListeners.set(event, listener);
+        },
+        getURL: () => 'http://127.0.0.1:8000/',
+        send: () => undefined,
+        setWindowOpenHandler: (handler) => {
+          windowOpenHandler = handler;
+        },
+      },
+      loadFile: async () => undefined,
+      loadURL: async () => undefined,
+    };
+  }
+  FakeWindow.getAllWindows = () => [];
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    browserWindow: FakeWindow,
+    http: fakeHttp,
+    net: fakeNet,
+    shell: {
+      openExternal: async (url) => {
+        openedExternalUrls.push(url);
+        return true;
+      },
+    },
+    childProcess: {
+      spawn: () => {
+        const proc = new EventEmitter();
+        proc.pid = 5050;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  await readyCallback();
+  assert.equal(typeof windowOpenHandler, 'function');
+  const willNavigate = webContentsListeners.get('will-navigate');
+  assert.equal(typeof willNavigate, 'function');
+
+  // 1) setWindowOpenHandler blocks dangerous schemes and allows only http/https.
+  for (const unsafeUrl of [
+    'file:///C:/Windows/System32/calc.exe',
+    'smb://attacker.example/share/payload',
+    'ms-msdt:/id PCWDiagnostic /skip force',
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'mailto:victim@example.com',
+    'not a valid url',
+  ]) {
+    const res = windowOpenHandler({ url: unsafeUrl });
+    assert.deepEqual(res, { action: 'deny' });
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(openedExternalUrls, []);
+
+  assert.deepEqual(windowOpenHandler({ url: 'https://github.com/ZhuLinsen/daily_stock_analysis' }), {
+    action: 'deny',
+  });
+  assert.deepEqual(windowOpenHandler({ url: 'http://finance.sina.com.cn/realstock' }), {
+    action: 'deny',
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(openedExternalUrls, [
+    'https://github.com/ZhuLinsen/daily_stock_analysis',
+    'http://finance.sina.com.cn/realstock',
+  ]);
+
+  // 2) will-navigate allows trusted backend origin and loading.html, prevents & routes external http/https,
+  //    and blocks dangerous non-http protocols without calling openExternal.
+  openedExternalUrls.length = 0;
+  const triggerNavigate = (url) => {
+    let prevented = false;
+    willNavigate(
+      {
+        preventDefault: () => {
+          prevented = true;
+        },
+      },
+      url
+    );
+    return prevented;
+  };
+
+  assert.equal(triggerNavigate('http://127.0.0.1:8000/settings?tab=llm'), false);
+  const loadingFileUrl = require('node:url')
+    .pathToFileURL(path.resolve(__dirname, '..', 'renderer', 'loading.html'))
+    .toString();
+  assert.equal(triggerNavigate(`${loadingFileUrl}?error=timeout`), false);
+
+  // Untrusted local port, external https site, arbitrary local file, and custom schemes must preventDefault.
+  assert.equal(triggerNavigate('https://example.com/phishing'), true);
+  assert.equal(triggerNavigate('http://127.0.0.1:9999/untrusted-port'), true);
+  assert.equal(triggerNavigate('file:///C:/Windows/win.ini'), true);
+  assert.equal(triggerNavigate('ms-msdt:/id PCWDiagnostic'), true);
+  assert.equal(triggerNavigate('javascript:alert(document.domain)'), true);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(openedExternalUrls, [
+    'https://example.com/phishing',
+    'http://127.0.0.1:9999/untrusted-port',
+  ]);
+});
+
+test('before-quit prevents default once, awaits stopBackend with re-entrancy guard, and quits cleanly', async (t) => {
+  const appListeners = new Map();
+  let quitCalls = 0;
+  let releaseBackendExit = null;
+  let killCalls = 0;
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    app: {
+      on: (event, handler) => {
+        appListeners.set(event, handler);
+      },
+      quit: () => {
+        quitCalls += 1;
+        const beforeQuit = appListeners.get('before-quit');
+        if (beforeQuit) {
+          let reentrantPrevented = false;
+          beforeQuit({
+            preventDefault: () => {
+              reentrantPrevented = true;
+            },
+          });
+          assert.equal(reentrantPrevented, false);
+        }
+      },
+    },
+  });
+
+  const beforeQuit = appListeners.get('before-quit');
+  assert.equal(typeof beforeQuit, 'function');
+
+  // 1) When no backend is running, before-quit must NOT preventDefault (keeps quitAndInstall working).
+  let idlePrevented = false;
+  beforeQuit({
+    preventDefault: () => {
+      idlePrevented = true;
+    },
+  });
+  assert.equal(idlePrevented, false);
+  assert.equal(quitCalls, 0);
+
+  // 2) When backend is running, before-quit prevents default once, ignores duplicate concurrent triggers,
+  //    waits for backend exit, and calls app.quit() cleanly.
+  const fakeBackend = new EventEmitter();
+  fakeBackend.pid = 7171;
+  fakeBackend.exitCode = null;
+  fakeBackend.signalCode = null;
+  fakeBackend.kill = () => {
+    killCalls += 1;
+  };
+  const exitGate = new Promise((resolve) => {
+    releaseBackendExit = () => {
+      fakeBackend.exitCode = 0;
+      fakeBackend.emit('exit', 0, null);
+      resolve();
+    };
+  });
+  mainModule.__setBackendProcessForTest(fakeBackend);
+  t.after(() => mainModule.__setBackendProcessForTest(null));
+
+  let firstPrevented = false;
+  beforeQuit({
+    preventDefault: () => {
+      firstPrevented = true;
+    },
+  });
+  assert.equal(firstPrevented, true);
+  assert.equal(killCalls, 1);
+  assert.equal(quitCalls, 0);
+
+  // Duplicate before-quit while stopBackend is still awaiting must still preventDefault without double-stopping.
+  let duplicatePrevented = false;
+  beforeQuit({
+    preventDefault: () => {
+      duplicatePrevented = true;
+    },
+  });
+  assert.equal(duplicatePrevented, true);
+  assert.equal(killCalls, 1);
+  assert.equal(quitCalls, 0);
+
+  releaseBackendExit();
+  await exitGate;
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(quitCalls, 1);
+  assert.equal(mainModule.__getBackendProcessForTest(), null);
+});
+
+test('handleAppBeforeQuit still finishes and calls app.quit after bounded timeout when backend hangs', async (t) => {
+  let quitCalls = 0;
+  const mainModule = loadMainModule(t, {
+    platform: 'linux',
+    app: {
+      quit: () => {
+        quitCalls += 1;
+      },
+    },
+  });
+
+  const hungBackend = new EventEmitter();
+  hungBackend.pid = 8282;
+  hungBackend.exitCode = null;
+  hungBackend.signalCode = null;
+  hungBackend.kill = () => undefined;
+  mainModule.__setBackendProcessForTest(hungBackend);
+  t.after(() => mainModule.__setBackendProcessForTest(null));
+
+  let prevented = false;
+  await mainModule.handleAppBeforeQuit(
+    {
+      preventDefault: () => {
+        prevented = true;
+      },
+    },
+    { timeoutMs: 25, sigkillAfterMs: 10 }
+  );
+
+  assert.equal(prevented, true);
+  assert.equal(quitCalls, 1);
 });

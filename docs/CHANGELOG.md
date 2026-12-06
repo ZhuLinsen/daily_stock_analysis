@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 加固桌面端本地 `.env` 备份鉴权、外链协议白名单与退出生命周期（Fixes #2774）：桌面端每次启动生成随机 `DSA_DESKTOP_SESSION_TOKEN` 注入后端进程并在加载本地服务前写入 `HttpOnly`、`sameSite=strict` 会话 Cookie（`dsa_desktop_session`），后端 `DSA_DESKTOP_MODE=true` 下导出/导入 `.env` 须通过常量时间校验匹配会话 Cookie 或 `X-DSA-Desktop-Token` 请求头并禁止经配置 API 篡改内部运行时鉴权变量；限制 `setWindowOpenHandler` 仅允许 `http:`/`https:` 外部跳转、新增 `mainWindow` 的 `will-navigate` 可信源守卫，并在 `before-quit` 通过防重入超时等待后端子进程安全退出后再结束应用，避免残留 Python 进程与未刷盘的 SQLite WAL 文件。
 - [文档] 明确轻量化 PR 真人核验与 AI 辅助贡献规范：在 `.github/PULL_REQUEST_TEMPLATE.md`、中英文 `docs/CONTRIBUTING*.md` 与 `AGENTS.md` 补充 AI 使用声明、真人逐行核验要求及纯 AI 盲交/商业推广 PR 处置红线，兼顾代码质量与低摩擦贡献体验。
 - [新功能] 新增运行时报告 ViewModel（`src/services/report_viewmodel.py`，零数据库迁移、零新增开关），在保留全量内容的前提下升级多端原生渲染：Email 采用 375px/900px 零横向溢出金融研报卡片 HTML，飞书升级为 Card JSON 2.0（`column_set` 浅灰底色点位网格 + `collapsible_panel` 分层折叠 + `lark_md` 安全转义，失败自动降级 Card 1.0），Telegram 升级为原生 HTML（`<pre>` 对齐指数表 + 粗体层级 + `<blockquote expandable>` + 纯文本降级），企业微信（Webhook & AI Bot）新增语义配色 Markdown（`<font color="info|warning|comment">` + 模块级语义分片 ≤4096B），PushPlus 单封 ≤19.5KB 复用卡片 HTML 发送，覆盖单股、批量、大盘复盘与合并推送。
 - [改进] 补齐其余全部推送渠道的可读性与边界可靠性：钉钉（含自定义 Webhook）压平管道表格并按 ASCII JSON 线缆字节严控 ≤20KB 分片；Discord（含自定义 Webhook）压平管道表格并按 2000 字符完整分片（修复自定义 Webhook 硬截断 1900 字丢尾）；Gotify 压平管道表格；Pushover 与 Bark 经 `markdown_to_plain_text` 压平表格并清理 Markdown 符号；Server酱³ 校验 JSON `code`/`errno` 业务错误码并生成紧凑 `short` 摘要；Slack（含自定义 Webhook）转义控制字符 `&`/`<`/`>`。

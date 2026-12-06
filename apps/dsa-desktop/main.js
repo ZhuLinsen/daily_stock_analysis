@@ -2,6 +2,8 @@ const { app, BrowserWindow, clipboard, dialog, ipcMain, shell, nativeTheme } = r
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
+const { fileURLToPath } = require('url');
 const childProcess = require('child_process');
 const { spawn } = childProcess;
 const net = require('net');
@@ -26,6 +28,9 @@ let electronAutoUpdaterConfigured = false;
 let electronUpdateCheckInFlight = false;
 let desktopUpdateCheckInFlight = false;
 let desktopBackendOrigin = '';
+let desktopSessionToken = crypto.randomBytes(32).toString('hex');
+let isQuittingAfterBackendStop = false;
+let quitBackendStopInFlight = false;
 
 const STARTUP_STAGE = {
   INITIALIZING: 'initializing',
@@ -52,6 +57,11 @@ const DESKTOP_UPDATE_BACKUP_DIR = '.dsa-desktop-update-backup';
 const DESKTOP_UPDATE_BACKUP_STAGING_PREFIX = `${DESKTOP_UPDATE_BACKUP_DIR}.staging-`;
 const DESKTOP_UPDATE_BACKUP_MANIFEST_FILE = 'runtime-state.json';
 const DESKTOP_BACKEND_DEFAULT_HOST = '127.0.0.1';
+const DESKTOP_SESSION_COOKIE_NAME = 'dsa_desktop_session';
+const DESKTOP_SESSION_ENV_VAR = 'DSA_DESKTOP_SESSION_TOKEN';
+const ALLOWED_EXTERNAL_PROTOCOLS = Object.freeze(new Set(['http:', 'https:']));
+const DESKTOP_QUIT_STOP_TIMEOUT_MS = 5000;
+const DESKTOP_QUIT_SIGKILL_AFTER_MS = 2000;
 const DESKTOP_SHARE_IMAGE_WIDTH = 1080;
 const DESKTOP_SHARE_IMAGE_INITIAL_HEIGHT = 720;
 const DESKTOP_SHARE_IMAGE_MAX_HEIGHT = 20000;
@@ -1792,12 +1802,136 @@ function buildBackendArgs({ host, port }) {
   ];
 }
 
+function ensureDesktopSessionToken() {
+  if (typeof desktopSessionToken !== 'string' || !desktopSessionToken.trim()) {
+    desktopSessionToken = crypto.randomBytes(32).toString('hex');
+  }
+  return desktopSessionToken;
+}
+
+async function configureDesktopSessionCookie(
+  targetWindow,
+  targetUrl,
+  { token = ensureDesktopSessionToken() } = {}
+) {
+  if (!targetWindow || (typeof targetWindow.isDestroyed === 'function' && targetWindow.isDestroyed())) {
+    return false;
+  }
+  const cookiesApi = targetWindow.webContents?.session?.cookies;
+  if (!cookiesApi || typeof cookiesApi.set !== 'function') {
+    return false;
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(targetUrl);
+  } catch (_error) {
+    throw new Error(`Invalid backend URL for desktop session cookie: ${targetUrl}`);
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(`Unsupported backend protocol for desktop session cookie: ${parsedUrl.protocol}`);
+  }
+
+  const originUrl = new URL('/', parsedUrl.origin).toString();
+  await cookiesApi.set({
+    url: originUrl,
+    name: DESKTOP_SESSION_COOKIE_NAME,
+    value: token,
+    path: '/',
+    secure: parsedUrl.protocol === 'https:',
+    httpOnly: true,
+    sameSite: 'strict',
+  });
+  return true;
+}
+
+function normalizeSafeExternalUrl(candidateUrl) {
+  if (typeof candidateUrl !== 'string') {
+    return null;
+  }
+  const trimmed = candidateUrl.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol) || !parsed.hostname) {
+      return null;
+    }
+    return parsed.toString();
+  } catch (_error) {
+    return null;
+  }
+}
+
+async function openSafeExternalUrl(candidateUrl) {
+  const safeUrl = normalizeSafeExternalUrl(candidateUrl);
+  if (!safeUrl) {
+    logLine(`[security] blocked unsafe external URL: ${redactDiagnosticText(String(candidateUrl || ''))}`);
+    return false;
+  }
+  try {
+    await shell.openExternal(safeUrl);
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logLine(`[security] failed to open external URL: ${redactDiagnosticText(message)}`);
+    return false;
+  }
+}
+
+function isTrustedMainWindowNavigationUrl(
+  candidateUrl,
+  {
+    backendOrigin = desktopBackendOrigin,
+    loadingFilePath = path.join(__dirname, 'renderer', 'loading.html'),
+  } = {}
+) {
+  if (typeof candidateUrl !== 'string' || !candidateUrl.trim()) {
+    return false;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidateUrl.trim());
+  } catch (_error) {
+    return false;
+  }
+
+  if (parsed.protocol === 'file:') {
+    if (!loadingFilePath) {
+      return false;
+    }
+    try {
+      const targetFilePath = path.resolve(fileURLToPath(parsed));
+      const expectedLoadingPath = path.resolve(loadingFilePath);
+      return isWindows
+        ? targetFilePath.toLowerCase() === expectedLoadingPath.toLowerCase()
+        : targetFilePath === expectedLoadingPath;
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && backendOrigin) {
+    try {
+      const expectedOrigin = new URL(backendOrigin).origin;
+      return parsed.origin === expectedOrigin;
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 function buildBackendEnvironment({
   envFile,
   dbPath,
   logDir,
   port = null,
   host = null,
+  sessionToken = undefined,
   sourceEnv = process.env,
 }) {
   const selectedPort = Number(port);
@@ -1805,9 +1939,14 @@ function buildBackendEnvironment({
     normalizeBackendHost(host) || resolveBackendBindHost({ envFile, sourceEnv }),
     DESKTOP_BACKEND_DEFAULT_HOST
   );
+  const resolvedSessionToken =
+    typeof sessionToken === 'string' && sessionToken.trim()
+      ? sessionToken.trim()
+      : ensureDesktopSessionToken();
   const env = {
     ...sourceEnv,
     DSA_DESKTOP_MODE: 'true',
+    [DESKTOP_SESSION_ENV_VAR]: resolvedSessionToken,
     ENV_FILE: envFile,
     DATABASE_PATH: dbPath,
     LOG_DIR: logDir,
@@ -2110,6 +2249,7 @@ function waitForHealth(
 function startBackend({ port, envFile, dbPath, logDir, host = null }) {
   const backendPath = resolveBackendPath();
   backendStartError = null;
+  isQuittingAfterBackendStop = false;
   const launchStartedAt = Date.now();
   const bindHost = normalizeBackendBindHost(
     normalizeBackendHost(host) || resolveBackendBindHost({ envFile }),
@@ -2370,6 +2510,7 @@ async function renderDesktopShareImage(
       }
     });
 
+    await configureDesktopSessionCookie(renderWindow, targetUrl);
     await renderWindow.loadURL(targetUrl);
     const pageMetrics = await renderWindow.webContents.executeJavaScript(`({
       contentType: document.contentType,
@@ -2534,7 +2675,7 @@ async function maybePromptDesktopUpdate(state) {
   });
 
   if (result.response === 1) {
-    await shell.openExternal(sanitizeReleaseUrl(state.releaseUrl));
+    await openSafeExternalUrl(sanitizeReleaseUrl(state.releaseUrl));
   }
 }
 
@@ -3234,6 +3375,7 @@ async function runDesktopStartupSequence({
 
     const mainPageStartedAt = Date.now();
     const mainPageUrl = buildMainPageUrl(port, Date.now(), backendConnectHost);
+    await configureDesktopSessionCookie(mainWindow, mainPageUrl);
     await mainWindow.loadURL(mainPageUrl);
     logStartup(`Main page loadURL resolved in ${Date.now() - mainPageStartedAt}ms url=${mainPageUrl}`);
     logStartup(`Main UI loaded in ${Date.now() - startupStartedAt}ms`);
@@ -3249,6 +3391,7 @@ async function runDesktopStartupSequence({
     }
     return desktopStartupState;
   } catch (error) {
+    desktopBackendOrigin = '';
     logStartup(`Startup failed while waiting for health: ${String(error)}`);
     setDesktopStartupState({
       stage: STARTUP_STAGE.ERROR,
@@ -3279,8 +3422,7 @@ ipcMain.handle('desktop:get-update-state', () => desktopUpdateState);
 ipcMain.handle('desktop:check-for-updates', () => performDesktopUpdateCheck({ manual: true }));
 ipcMain.handle('desktop:install-downloaded-update', () => installDownloadedUpdate());
 ipcMain.handle('desktop:open-release-page', async (_event, releaseUrl) => {
-  await shell.openExternal(sanitizeReleaseUrl(releaseUrl));
-  return true;
+  return openSafeExternalUrl(sanitizeReleaseUrl(releaseUrl));
 });
 ipcMain.handle('desktop:render-share-image', async (event, recordId) => {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
@@ -3418,8 +3560,27 @@ async function createWindow() {
   );
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    void openSafeExternalUrl(url);
     return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    if (
+      isTrustedMainWindowNavigationUrl(navigationUrl, {
+        backendOrigin: desktopBackendOrigin,
+        loadingFilePath: loadingPath,
+      })
+    ) {
+      return;
+    }
+    event.preventDefault();
+    if (normalizeSafeExternalUrl(navigationUrl)) {
+      void openSafeExternalUrl(navigationUrl);
+    } else {
+      logLine(
+        `[security] blocked untrusted mainWindow navigation: ${redactDiagnosticText(String(navigationUrl || ''))}`
+      );
+    }
   });
 
   await runDesktopStartupSequence({
@@ -3428,6 +3589,53 @@ async function createWindow() {
     macMigrationResult,
     isRetry: false,
   });
+}
+
+function hasRunningBackendProcess() {
+  return Boolean(
+    backendProcess && backendProcess.exitCode === null && !backendProcess.signalCode
+  );
+}
+
+async function handleAppBeforeQuit(
+  event,
+  {
+    timeoutMs = DESKTOP_QUIT_STOP_TIMEOUT_MS,
+    sigkillAfterMs = DESKTOP_QUIT_SIGKILL_AFTER_MS,
+  } = {}
+) {
+  if (isQuittingAfterBackendStop) {
+    return true;
+  }
+  if (!hasRunningBackendProcess()) {
+    if (backendProcess) {
+      clearBackendProcessIfCurrent(backendProcess);
+    }
+    return true;
+  }
+
+  if (event && typeof event.preventDefault === 'function') {
+    event.preventDefault();
+  }
+  if (quitBackendStopInFlight) {
+    return false;
+  }
+
+  quitBackendStopInFlight = true;
+  try {
+    const stopped = await stopBackend({ timeoutMs, sigkillAfterMs });
+    if (!stopped) {
+      logLine(`[shutdown] backend process did not exit within ${timeoutMs}ms; continuing app quit`);
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logLine(`[shutdown] stopBackend failed during before-quit: ${redactDiagnosticText(message)}`);
+  } finally {
+    quitBackendStopInFlight = false;
+    isQuittingAfterBackendStop = true;
+    app.quit();
+  }
+  return false;
 }
 
 app.whenReady().then(createWindow);
@@ -3439,18 +3647,24 @@ app.on('activate', () => {
 });
 
 app.on('window-all-closed', () => {
-  void stopBackend();
   if (process.platform !== 'darwin') {
     app.quit();
+    return;
   }
+  void stopBackend();
 });
 
-app.on('before-quit', () => {
-  void stopBackend();
+app.on('before-quit', (event) => {
+  void handleAppBeforeQuit(event);
 });
 
 module.exports = {
+  ALLOWED_EXTERNAL_PROTOCOLS,
   DEFAULT_REQUEST_TIMEOUT_MS,
+  DESKTOP_QUIT_SIGKILL_AFTER_MS,
+  DESKTOP_QUIT_STOP_TIMEOUT_MS,
+  DESKTOP_SESSION_COOKIE_NAME,
+  DESKTOP_SESSION_ENV_VAR,
   GITHUB_OWNER,
   GITHUB_REPO,
   LATEST_RELEASE_API_URL,
@@ -3467,6 +3681,7 @@ module.exports = {
   buildBackendArgs,
   checkForDesktopUpdates,
   compareVersions,
+  configureDesktopSessionCookie,
   copyDesktopStartupDiagnostics,
   evaluateReleaseUpdate,
   buildBackendUrl,
@@ -3477,9 +3692,13 @@ module.exports = {
   findAvailablePort,
   buildMainPageUrl,
   buildDesktopShareImageUrl,
+  handleAppBeforeQuit,
+  isTrustedMainWindowNavigationUrl,
   migrateMacPackagedRuntimeState,
+  normalizeSafeExternalUrl,
   normalizeVersionString,
   openDesktopLogsDir,
+  openSafeExternalUrl,
   parseSemver,
   readEnvFileValue,
   redactDiagnosticText,
@@ -3492,10 +3711,17 @@ module.exports = {
   sanitizeReleaseUrl,
   startBackend,
   stopBackend,
+  __getDesktopSessionTokenForTest() {
+    return ensureDesktopSessionToken();
+  },
   __getBackendProcessForTest() {
     return backendProcess;
   },
-  __setBackendProcessForTest,
+  __setBackendProcessForTest(processRef = null) {
+    isQuittingAfterBackendStop = false;
+    quitBackendStopInFlight = false;
+    return __setBackendProcessForTest(processRef);
+  },
   __setMainWindowForTest(mainWindowRef = null) {
     mainWindow = mainWindowRef;
   },
