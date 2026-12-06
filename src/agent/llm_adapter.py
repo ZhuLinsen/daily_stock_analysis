@@ -118,7 +118,7 @@ _REASONING_EFFORT_LOW_MODELS: Dict[str, dict] = {
 }
 
 # Custom model pricing for models not in LiteLLM's built-in price list.
-# Official MiniMax pricing: https://platform.minimax.io/docs/guides/pricing-paygo
+# Official global USD pricing: https://platform.minimax.io/docs/pricing/overview
 # - MiniMax-M3.1-Flash: $0.15/M input, $0.60/M output, $0.015/M cache reads.
 # - MiniMax-M3: $0.3/M input tokens, $1.2/M output tokens for prompts <=512K input
 #   tokens. Officially supports up to 1M input tokens with a separate higher
@@ -132,6 +132,17 @@ _REASONING_EFFORT_LOW_MODELS: Dict[str, dict] = {
 #   accurate cost. Still listed as a Legacy Model on the official pricing
 #   page; remove only after we have user-facing migration guidance.
 _CUSTOM_MODEL_PRICING: Dict[str, dict] = {
+    "MiniMax-M4": {
+        "supports_function_calling": True,
+        "supports_vision": True,
+        "supports_audio_input": False,
+        "supports_audio_output": False,
+        "context_window": 1000000,
+        "max_tokens": 262144,
+        "input_cost_per_token": 0.0000008,
+        "output_cost_per_token": 0.0000031,
+        "cache_read_input_token_cost": 0.00000005,
+    },
     "MiniMax-M3.1-Flash": {
         "supports_function_calling": True,
         "supports_vision": True,

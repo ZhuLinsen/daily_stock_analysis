@@ -693,7 +693,27 @@ def _convert_response_format_for_responses(response_format: Any) -> Optional[Dic
     return None
 
 
-def _extract_responses_reasoning_items(msg: Mapping[str, Any]) -> List[Dict[str, Any]]:
+def _responses_reasoning_item(
+    block: Mapping[str, Any], model: str, *, require_summary: bool = False
+) -> Dict[str, Any]:
+    """Carry the wire fields needed to replay a stateless Responses reasoning item."""
+    item: Dict[str, Any] = {"type": "reasoning"}
+    if block.get("id"):
+        item["id"] = block["id"]
+    if isinstance(block.get("summary"), list):
+        item["summary"] = copy.deepcopy(block["summary"])
+    elif require_summary:
+        item["summary"] = []
+    if block.get("encrypted_content") is not None:
+        item["encrypted_content"] = block["encrypted_content"]
+    if model.lower() == "minimax-m4":
+        for key in ("content", "status"):
+            if key in block:
+                item[key] = copy.deepcopy(block[key])
+    return item
+
+
+def _extract_responses_reasoning_items(msg: Mapping[str, Any], model: str) -> List[Dict[str, Any]]:
     """Collect encrypted reasoning items from ``provider_blocks`` or list ``content`` for stateless replay."""
     items: List[Dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -709,16 +729,7 @@ def _extract_responses_reasoning_items(msg: Mapping[str, Any]) -> List[Dict[str,
                 continue
             if item_id:
                 seen_ids.add(item_id)
-            replayed: Dict[str, Any] = {"type": "reasoning"}
-            if item_id:
-                replayed["id"] = item_id
-            if isinstance(blk.get("summary"), list):
-                replayed["summary"] = copy.deepcopy(blk["summary"])
-            else:
-                replayed["summary"] = []
-            if blk.get("encrypted_content") is not None:
-                replayed["encrypted_content"] = blk["encrypted_content"]
-            items.append(replayed)
+            items.append(_responses_reasoning_item(blk, model, require_summary=True))
 
     _collect(msg.get("provider_blocks"))
     _collect(msg.get("content"))
@@ -800,16 +811,7 @@ def build_responses_api_payload(
                     btype = str(blk.get("type") or "")
                     if btype == "reasoning":
                         _flush_pending_text()
-                        r_item: Dict[str, Any] = {"type": "reasoning"}
-                        if blk.get("id"):
-                            r_item["id"] = blk["id"]
-                        if blk.get("summary") is not None:
-                            r_item["summary"] = copy.deepcopy(blk["summary"])
-                        else:
-                            r_item["summary"] = []
-                        if blk.get("encrypted_content") is not None:
-                            r_item["encrypted_content"] = blk["encrypted_content"]
-                        input_items.append(r_item)
+                        input_items.append(_responses_reasoning_item(blk, wire_model, require_summary=True))
                     elif btype == "function_call":
                         _flush_pending_text()
                         cid = str(blk.get("call_id") or blk.get("id") or f"call_{uuid.uuid4().hex[:8]}")
@@ -837,7 +839,7 @@ def build_responses_api_payload(
                         }
                     )
             else:
-                for reasoning_item in _extract_responses_reasoning_items(msg):
+                for reasoning_item in _extract_responses_reasoning_items(msg, wire_model):
                     input_items.append(reasoning_item)
                 converted_content = (
                     _convert_content_parts_for_responses(raw_content, role="assistant")
@@ -1061,16 +1063,11 @@ def parse_responses_api_response(
                 )
             )
         elif itype == "reasoning":
-            reasoning_block: Dict[str, Any] = {"type": "reasoning"}
-            if item.get("id"):
-                reasoning_block["id"] = item["id"]
+            reasoning_block = _responses_reasoning_item(item, default_model or str(payload.get("model") or ""))
             if isinstance(item.get("summary"), list):
-                reasoning_block["summary"] = copy.deepcopy(item["summary"])
                 for summary_item in item["summary"]:
                     if isinstance(summary_item, Mapping) and summary_item.get("text"):
                         reasoning_parts.append(str(summary_item["text"]))
-            if item.get("encrypted_content") is not None:
-                reasoning_block["encrypted_content"] = item["encrypted_content"]
             provider_blocks.append(reasoning_block)
 
     if not text_parts and isinstance(payload.get("output_text"), str) and payload.get("output_text"):
@@ -1122,16 +1119,6 @@ def _iter_responses_stream_chunks(
     response_id = f"resp-{uuid.uuid4().hex[:12]}"
     model_name = default_model
 
-    def _build_reasoning_block(item: Mapping[str, Any]) -> Dict[str, Any]:
-        block: Dict[str, Any] = {"type": "reasoning"}
-        if item.get("id"):
-            block["id"] = item["id"]
-        if isinstance(item.get("summary"), list):
-            block["summary"] = copy.deepcopy(item["summary"])
-        if item.get("encrypted_content") is not None:
-            block["encrypted_content"] = item["encrypted_content"]
-        return block
-
     def _collect_unemitted_reasoning(resp_mapping: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         # F7: Emit canonical reasoning items in wire order without duplicating IDs whose
         # ciphertext arrived on response.completed instead of response.output_item.done.
@@ -1145,7 +1132,7 @@ def _iter_responses_stream_chunks(
                     continue
                 emitted_reasoning_ids.add(rkey)
                 prior = pending_reasoning_blocks.pop(rkey, None)
-                block = _build_reasoning_block(out_item)
+                block = _responses_reasoning_item(out_item, default_model or model_name)
                 if prior and block.get("encrypted_content") is None and prior.get("encrypted_content") is not None:
                     block["encrypted_content"] = prior["encrypted_content"]
                 missing.append(block)
@@ -1246,7 +1233,7 @@ def _iter_responses_stream_chunks(
                     item.get("id")
                     or f"idx:{data.get('output_index', len(emitted_reasoning_ids) + len(pending_reasoning_blocks))}"
                 )
-                rblock = _build_reasoning_block(item)
+                rblock = _responses_reasoning_item(item, default_model or model_name)
                 has_cipher = item.get("encrypted_content") is not None
                 if rkey not in emitted_reasoning_ids:
                     if has_cipher and not pending_reasoning_blocks:

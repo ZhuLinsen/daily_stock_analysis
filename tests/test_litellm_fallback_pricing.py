@@ -44,7 +44,13 @@ class LiteLLMFallbackPricingTestCase(unittest.TestCase):
         with patch.object(llm_adapter, "register_model") as register, \
                 patch.object(llm_adapter, "get_model_cost", return_value={}):
             llm_adapter._FALLBACK_MODEL_PRICING_REGISTERED.clear()
-            llm_adapter.register_fallback_model_pricing(["openai/MiniMax-M3.1-Flash", "openai/MiniMax-M3"])
+            llm_adapter.register_fallback_model_pricing(["openai/MiniMax-M3.1-Flash", "openai/MiniMax-M3", "openai/MiniMax-M4"])
+        m4 = register.call_args_list[2].args[0]["MiniMax-M4"]
+        self.assertEqual((m4["context_window"], m4["max_tokens"]), (1000000, 262144))
+        self.assertTrue(m4["supports_vision"] and m4["supports_function_calling"])
+        self.assertEqual(m4["input_cost_per_token"], 0.0000008)
+        self.assertEqual(m4["output_cost_per_token"], 0.0000031)
+        self.assertEqual(m4["cache_read_input_token_cost"], 0.00000005)
         flash = register.call_args_list[0].args[0]["MiniMax-M3.1-Flash"]
         self.assertEqual(flash["context_window"], 1000000)
         self.assertEqual(flash["max_tokens"], 524288)

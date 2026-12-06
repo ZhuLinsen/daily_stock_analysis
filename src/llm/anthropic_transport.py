@@ -298,12 +298,14 @@ def _convert_anthropic_tool_choice(tool_choice: Any) -> Optional[Dict[str, Any]]
 def _resolve_thinking_config(
     kwargs: Mapping[str, Any],
     merged_extra: Mapping[str, Any],
+    *,
+    use_effort_budget: bool,
 ) -> Optional[Dict[str, Any]]:
     explicit = kwargs.get("thinking") or merged_extra.get("thinking")
     if isinstance(explicit, Mapping):
         return copy.deepcopy(dict(explicit))
     raw_effort = kwargs.get("reasoning_effort") or merged_extra.get("reasoning_effort")
-    if raw_effort is None:
+    if not use_effort_budget or raw_effort is None:
         return None
     effort = str(raw_effort).strip().lower()
     if effort in _REASONING_EFFORT_BUDGETS:
@@ -478,12 +480,13 @@ def build_anthropic_payload(
         merged_extra.update(kwargs["extra_body"])
 
     model = wire_model.lower()
-    uses_adaptive_thinking = model in {"claude-sonnet-5-5", "claude-opus-5-5"}
-    thinking_cfg = _resolve_thinking_config(kwargs, merged_extra)
-    if uses_adaptive_thinking and thinking_cfg:
-        if thinking_cfg.get("type") == "enabled":
+    is_claude_55 = model in {"claude-sonnet-5-5", "claude-opus-5-5"}
+    is_minimax_m4 = model == "minimax-m4"
+    thinking_cfg = _resolve_thinking_config(kwargs, merged_extra, use_effort_budget=not is_minimax_m4)
+    if (is_claude_55 or is_minimax_m4) and thinking_cfg:
+        if thinking_cfg.get("type") == "enabled" or (is_minimax_m4 and thinking_cfg.get("type") == "disabled"):
             thinking_cfg = {"type": "adaptive"}
-        elif thinking_cfg.get("type") == "disabled":
+        elif is_claude_55 and thinking_cfg.get("type") == "disabled":
             thinking_cfg = {"type": "between_tools"} if model == "claude-sonnet-5-5" else None
     thinking_enabled = (
         isinstance(thinking_cfg, Mapping)
@@ -555,9 +558,10 @@ def build_anthropic_payload(
         if value is not None and key not in {"thinking", "reasoning_effort"} and not str(key).startswith("_dsa_"):
             body[key] = copy.deepcopy(value)
 
-    if uses_adaptive_thinking:
+    if is_claude_55:
         for param in ("temperature", "top_p", "top_k"):
             body.pop(param, None)
+    if is_claude_55 or is_minimax_m4:
         effort = str(kwargs.get("reasoning_effort") or merged_extra.get("reasoning_effort") or "").lower()
         if effort in {"low", "medium", "high", "xhigh", "max"}:
             output_config = body.setdefault("output_config", {})
