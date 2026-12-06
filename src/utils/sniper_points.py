@@ -18,14 +18,14 @@ _PAREN_GROUP_RE = re.compile(r"[（(][^（）()]*[）)]")
 
 _INDICATOR_PREFIX_RE = re.compile(
     r"(?<![A-Za-z])(?:MA|EMA|SMA|WMA|BOLL|RSI|KDJ|MACD|WR|BIAS|CCI|ATR|T\+|M)"
-    r"(?:\s*\d+\s*[/,、-]\s*)*\s*$",
+    r"(?:\s*\d+\s*[/／]\s*)*\s*$",
     re.IGNORECASE,
 )
 _INDICATOR_THRESHOLD_PREFIX_RE = re.compile(
     r"(?<![A-Za-z])(?:RSI|CCI|WR|KDJ|BIAS)\d*\s*(?:[<>=≤≥]|低于|小于|高于|大于|below|above|under|over)\s*$",
     re.IGNORECASE,
 )
-_UNARY_MINUS_PREFIX_RE = re.compile(r"(?:^|[\s:：=<>≤≥(（,，;；])[-−]\s*$")
+_UNARY_MINUS_PREFIX_RE = re.compile(r"(?:^|[\s:：=<>≤≥(（,，;；])[-−]$")
 _PERCENT_PREFIX_RE = re.compile(r"百分之\s*(?:约|約)?\s*$")
 _ORDINAL_PREFIX_RE = re.compile(r"第\s*$")
 _PERCENT_OR_NON_PRICE_SUFFIX_RE = re.compile(
@@ -51,7 +51,7 @@ _CURRENCY_SUFFIX_RE = re.compile(
     r"dollars?\b)",
     re.IGNORECASE,
 )
-_RATIO_SPAN_RE = re.compile(r"\d+(?:\.\d+)?\s*[:：/／]\s*\d+(?:\.\d+)?")
+_RATIO_SPAN_RE = re.compile(r"(?<![A-Za-z.\d])\d+(?:\.\d+)?\s*[:：/／]\s*\d+(?:\.\d+)?")
 _RATIO_CONTEXT_RE = re.compile(
     r"(?:R\s*/\s*R|risk\s*[-/]?\s*reward|reward\s*[-/]?\s*risk|ratio|回报比|收益比|盈亏比|比率|손익비)",
     re.IGNORECASE,
@@ -62,6 +62,8 @@ def _is_ratio_member(segment: str, start: int, end: int) -> bool:
     for match in _RATIO_SPAN_RE.finditer(segment):
         m_start, m_end = match.span()
         if start < m_start or end > m_end:
+            continue
+        if _INDICATOR_PREFIX_RE.search(segment[:m_start]):
             continue
         if _CURRENCY_PREFIX_RE.search(segment[:m_start]) or _CURRENCY_SUFFIX_RE.match(segment[m_end:]):
             continue

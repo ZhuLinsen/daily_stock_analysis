@@ -72,10 +72,14 @@ const PRICE_UNIT_BEFORE_RE = /(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD
 const RATIO_CONTEXT_RE = /(?:risk\s*[-/]?\s*(?:to\s*[-/]?\s*)?(?:reward|return)|reward\s*(?:[-/]?\s*to\s*[-/]?\s*risk|[-/]\s*risk)|risk\s*reward|ratio|R\s*\/\s*R|风险\s*(?:回报|收益)|回报比|收益比|比率|손익\s*비)/iu;
 
 function isRatioCandidate(segment: string, start: number, end: number): boolean {
-  for (const match of segment.matchAll(/\d+(?:\.\d+)?\s*([:：∶︓﹕꞉/／]|比|to)\s*\d+(?:\.\d+)?/gi)) {
+  for (const match of segment.matchAll(/(?<![A-Za-z.\d])\d+(?:\.\d+)?\s*([:：∶︓﹕꞉/／]|比|to)\s*\d+(?:\.\d+)?/gi)) {
     const matchStart = match.index ?? 0;
     const matchEnd = matchStart + match[0].length;
     if (start < matchStart || end > matchEnd) {
+      continue;
+    }
+
+    if (INDICATOR_PREFIX_RE.test(segment.slice(0, matchStart))) {
       continue;
     }
 

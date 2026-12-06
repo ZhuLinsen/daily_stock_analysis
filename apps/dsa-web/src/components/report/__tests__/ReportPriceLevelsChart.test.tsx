@@ -177,6 +177,15 @@ describe('ReportPriceLevelsChart helpers & component', () => {
     expect(parseStrategyPriceLevel('(A$48)')).toBe(48);
     expect(parseStrategyPriceLevel('Stop-loss: 48 (Current price: A$ 50)')).toBe(48);
     expect(parseStrategyPriceLevel('Current price: A$ 50, stop-loss: A$ 48')).toBe(48);
+    expect(parseStrategyPriceLevel('Pullback to MA20, 185.50')).toBe(185.5);
+    expect(parseStrategyPriceLevel('Support near EMA20, 185.50 USD')).toBe(185.5);
+    expect(parseStrategyPriceLevel('回踩MA20, 12.50元')).toBe(12.5);
+    expect(parseStrategyPriceLevel('跌破MA20、12.50元')).toBe(12.5);
+    expect(parseStrategyPriceLevel('回踩MA20 - 12.50元')).toBe(12.5);
+    expect(parseStrategyPriceLevel('T+1, 25.50元')).toBe(25.5);
+    expect(parseStrategyPriceLevel('MA20: 185.50')).toBe(185.5);
+    expect(parseStrategyPriceLevel('MA5：12.50')).toBe(12.5);
+    expect(parseStrategyPriceLevel('T+1: 25.50')).toBe(25.5);
     expect(parseStrategyPriceLevel('+12%')).toBeNull();
     expect(parseStrategyPriceLevel('-2.5')).toBeNull();
   });
