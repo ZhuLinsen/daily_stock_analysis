@@ -1550,7 +1550,7 @@ Regular stock history report details no longer embed the extracted `source_type=
 
 ## Backtesting
 
-The quantitative dashboard compounds individual signal samples in sequence, including samples from the same day or with overlapping holding periods. For example, two same-day samples returning 10% each yield a compounded sample return of 21%. Equity, drawdown, and Sharpe describe the sample sequence. The calculation has no capital allocation or concurrent-position model.
+The quantitative dashboard computes per-trade expectancy, profit factor, win/loss streaks, and Sharpe/Sortino from active `long` trades only (excluding `cash`/wait zero-return samples from diluting metrics), and aggregates concurrent `long` signals on the same `analysis_date` as an equal-weight daily cohort before compounding across dates (for example, two same-day `long` signals returning +10% each contribute a +10% daily cohort return rather than 21% serial compounding). Equity, drawdown, and Sharpe describe this date-grouped sample sequence; holding windows across different analysis dates may still overlap, and the calculation does not model full portfolio capital allocation or margin constraints. When a daily bar gaps down below the stop-loss (`open < stop_loss`), simulated exit fills at `min(stop_loss, open)`.
 
 The backtesting module automatically validates historical AI analysis records against actual price movements, evaluating the accuracy of analysis recommendations.
 
@@ -1580,12 +1580,12 @@ Set the following variables in `.env` (all optional, have defaults):
 | `BACKTEST_ENABLED` | `true` | Whether to auto-run backtest after daily analysis |
 | `BACKTEST_EVAL_WINDOW_DAYS` | `10` | Evaluation window (trading days) |
 | `BACKTEST_MIN_AGE_DAYS` | `14` | Only backtest records older than N days to avoid incomplete data |
-| `BACKTEST_ENGINE_VERSION` | `v1.1` | Engine version, used to distinguish results when logic is updated |
+| `BACKTEST_ENGINE_VERSION` | `v1.2` | Engine version, used to distinguish results when logic is updated |
 | `BACKTEST_NEUTRAL_BAND_PCT` | `2.0` | Neutral band threshold (%), ±2% treated as range-bound |
 
 ### Intraday backtest semantics
 
-With the default `BACKTEST_ENGINE_VERSION=v1.1`, analyses in `intraday`, `lunch_break`, or `closing_auction` use session T's close as the evaluation entry anchor and forward bars from the next trading session. The already observed T-1 → T move is excluded. `premarket` keeps the T-1 close anchor. This daily-bar convention does not assume execution at the intraday analysis price. Explicitly setting `BACKTEST_ENGINE_VERSION=v1` restores the legacy T-1 intraday anchor; results remain isolated by engine version and default queries exclude v1 results.
+With the default `BACKTEST_ENGINE_VERSION=v1.2`, analyses in `intraday`, `lunch_break`, or `closing_auction` keep the `v1.1` session-T close entry anchor and forward bars from the next trading session (excluding the already observed T-1 → T move; `premarket` keeps the T-1 close anchor), and additionally apply gap-down open stop-loss fills (`min(stop_loss, open)`), active-`long` quant metrics, and same-`analysis_date` equal-weight compounding. Stored results and cached summaries are isolated by engine version so default queries never mix legacy `v1.1` or `v1` records; explicitly setting `BACKTEST_ENGINE_VERSION=v1` still restores the legacy T-1 intraday anchor. If `.env` previously pinned `BACKTEST_ENGINE_VERSION=v1.1`, update it to `v1.2` (or remove the override) and rerun backtesting so `v1.2` results and summaries are generated cleanly.
 
 For a long plan, stop-loss must be below the evaluation entry and take-profit must be above it. If either supplied target is invalid, the original targets and direction evaluation are preserved, `simulated_exit_reason=invalid_targets`, and simulated exit price, return and both hit flags are null. These plans are excluded from simulated-return averages and target-hit rates. Target validation also applies to explicit v1; the v1 fallback restores only the old anchor convention. Existing stored results are not automatically recalculated; rerun the backtest API with `force=true` to reevaluate them.
 

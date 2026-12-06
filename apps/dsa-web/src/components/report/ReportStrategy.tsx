@@ -241,7 +241,7 @@ export const ReportStrategy: React.FC<ReportStrategyProps> = ({
     };
     setChartState(pendingState);
     try {
-      const res = await stocksApi.getHistory(symbol, 60, 'daily');
+      const res = await stocksApi.getHistory(symbol, 180, 'daily');
       setChartState(current => activeReportKeyRef.current === reportKey
         && requestSeqRef.current === requestSeq
         && current.requestSeq === requestSeq

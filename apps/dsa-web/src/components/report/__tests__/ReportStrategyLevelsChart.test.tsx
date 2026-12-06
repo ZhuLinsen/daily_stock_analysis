@@ -42,7 +42,7 @@ describe('ReportStrategy Levels Chart', () => {
     expect(screen.queryByRole('button', { name: '价格点位图' })).not.toBeInTheDocument();
   });
 
-  it('fetches 60D daily K-line history only when clicking Levels Chart', async () => {
+  it('fetches 180D daily K-line history only when clicking Levels Chart', async () => {
     mockGetStockHistory.mockResolvedValue({
       stockCode: 'TSLA',
       period: 'daily',
@@ -60,7 +60,7 @@ describe('ReportStrategy Levels Chart', () => {
 
     expect(mockGetStockHistory).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '价格点位图' }));
-    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('TSLA', 60, 'daily'));
+    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('TSLA', 180, 'daily'));
     expect(await screen.findByTestId('composed-chart')).toBeInTheDocument();
 
     const toggle = screen.getByRole('button', { name: '价格点位图' });
@@ -138,7 +138,7 @@ describe('ReportStrategy Levels Chart', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: '价格点位图' }));
-    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('TSLA', 60, 'daily'));
+    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('TSLA', 180, 'daily'));
 
     // Switch to AAPL before TSLA settles
     rerender(
@@ -164,7 +164,7 @@ describe('ReportStrategy Levels Chart', () => {
 
     // Expanding AAPL fetches AAPL bars cleanly
     fireEvent.click(screen.getByRole('button', { name: '价格点位图' }));
-    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('AAPL', 60, 'daily'));
+    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('AAPL', 180, 'daily'));
     expect(await screen.findByText('192.00')).toBeInTheDocument();
   });
 
@@ -225,7 +225,7 @@ describe('ReportStrategy Levels Chart', () => {
     expect(toggle).toBeEnabled();
     fireEvent.click(toggle);
     expect(await screen.findByText('225.00')).toBeInTheDocument();
-    expect(mockGetStockHistory).toHaveBeenNthCalledWith(2, 'TSLA', 60, 'daily');
+    expect(mockGetStockHistory).toHaveBeenNthCalledWith(2, 'TSLA', 180, 'daily');
 
     await act(async () => settleStale());
     expect(screen.getByText('225.00')).toBeInTheDocument();
