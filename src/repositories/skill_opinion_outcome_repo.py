@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import and_, case, func, select
 
@@ -62,8 +62,23 @@ class SkillOpinionOutcomeRepository:
         analysis_history_id: Optional[int] = None,
         skill_id: Optional[str] = None,
         stock_code: Optional[str] = None,
+        stock_codes: Optional[Sequence[str]] = None,
+        max_history_created_at: Optional[datetime] = None,
+        candidate_filter: Optional[Callable[[SkillOpinionOutcomeCandidate], bool]] = None,
     ) -> List[SkillOpinionOutcomeCandidate]:
         """Return at most ``limit`` missing or pending sample-by-horizon keys."""
+
+        normalized_stock_codes: Optional[List[str]] = None
+        if stock_codes is not None:
+            normalized_stock_codes = list(
+                dict.fromkeys(
+                    str(code).strip()
+                    for code in stock_codes
+                    if str(code or "").strip()
+                )
+            )
+            if not normalized_stock_codes:
+                return []
 
         candidates: List[SkillOpinionOutcomeCandidate] = []
         with self.db.get_session() as session:
@@ -88,10 +103,16 @@ class SkillOpinionOutcomeRepository:
                     )
                 if skill_id is not None:
                     conditions.append(SkillOpinionSampleRecord.skill_id == skill_id)
-                if stock_code is not None:
+                if normalized_stock_codes is not None:
+                    conditions.append(
+                        SkillOpinionSampleRecord.stock_code.in_(normalized_stock_codes)
+                    )
+                elif stock_code is not None:
                     conditions.append(SkillOpinionSampleRecord.stock_code == stock_code)
+                if max_history_created_at is not None:
+                    conditions.append(AnalysisHistory.created_at <= max_history_created_at)
 
-                rows = session.execute(
+                base_stmt = (
                     select(
                         SkillOpinionSampleRecord,
                         AnalysisHistory,
@@ -110,17 +131,45 @@ class SkillOpinionOutcomeRepository:
                         ),
                         SkillOpinionSampleRecord.id,
                     )
-                    .limit(limit)
-                ).all()
-                candidates.extend(
-                    SkillOpinionOutcomeCandidate(
-                        sample=sample,
-                        history=history,
-                        horizon=horizon,
-                        existing_outcome=outcome,
-                    )
-                    for sample, history, outcome in rows
                 )
+
+                if candidate_filter is None:
+                    rows = session.execute(base_stmt.limit(limit)).all()
+                    candidates.extend(
+                        SkillOpinionOutcomeCandidate(
+                            sample=sample,
+                            history=history,
+                            horizon=horizon,
+                            existing_outcome=outcome,
+                        )
+                        for sample, history, outcome in rows
+                    )
+                    continue
+
+                horizon_matches: List[SkillOpinionOutcomeCandidate] = []
+                page_offset = 0
+                page_size = min(max(limit, 200), 1000)
+                while len(horizon_matches) < limit:
+                    rows = session.execute(
+                        base_stmt.offset(page_offset).limit(page_size)
+                    ).all()
+                    if not rows:
+                        break
+                    for sample, history, outcome in rows:
+                        candidate = SkillOpinionOutcomeCandidate(
+                            sample=sample,
+                            history=history,
+                            horizon=horizon,
+                            existing_outcome=outcome,
+                        )
+                        if candidate_filter(candidate):
+                            horizon_matches.append(candidate)
+                            if len(horizon_matches) >= limit:
+                                break
+                    if len(rows) < page_size:
+                        break
+                    page_offset += len(rows)
+                candidates.extend(horizon_matches[:limit])
 
         horizon_rank = {horizon: index for index, horizon in enumerate(horizons)}
         candidates.sort(

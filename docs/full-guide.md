@@ -502,7 +502,7 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 >   - `fundamental_context.boards.data` = `sector_rankings`（板块涨跌榜，结构 `{top, bottom}`，HK/US 当前不提供）；
 >   - `fundamental_context.concept_boards.data` = `concept_rankings`（概念/题材涨跌榜，结构 `{top, bottom}`，当前仅 A 股提供；不可用时 fail-open 为空或缺失）；
 >   - `fundamental_context.earnings.data.financial_report` = 财报摘要（报告期、营收、归母净利润、经营现金流、ROE，及 `currency` 来源 `info.financialCurrency`，HK ADR 常见为 CNY）；
->   - `fundamental_context.earnings.data.dividend` = 分红指标（仅现金分红税前口径，含 `events`、`ttm_cash_dividend_per_share`、`ttm_dividend_yield_pct`、`currency`）。`currency` 独立读取自 `info.currency`，与 `financial_report.currency` 可能不同（HK ADR 财报 CNY、分红 HKD）；TTM yield 默认按 `ttm_cash / latest_price * 100`（同币种）即时重算，仅在 TTM cash 或 latest price 缺失时回退到 yfinance `trailingAnnualDividendYield` 或 `dividendYield`；
+>   - `fundamental_context.earnings.data.dividend` = 分红指标（仅现金分红税前口径，含 `events`、`upcoming_events`、`next_ex_dividend_date`、`days_until_ex_dividend`、`next_cash_dividend_per_share`、`ttm_cash_dividend_per_share`、`ttm_dividend_yield_pct`、`currency`）。A 股分红以 `Asia/Shanghai` 市场自然日切分历史与未来事件（并纳入基本面缓存 key，跨零点自动失效）：`event_date <= 市场日` 计入历史 `events` 与 TTM 统计，`event_date > 市场日` 独立保留至 `upcoming_events` 并输出 `days_until_ex_dividend` 倒计时（零前视污染 TTM）；AkShare 适配依次兼容东方财富 `stock_fhps_detail_em`、新浪 `stock_history_dividend_detail`、巨潮 `stock_dividend_cninfo` 真实字段并在解析为空时自动回退。`currency` 独立读取自 `info.currency`，与 `financial_report.currency` 可能不同（HK ADR 财报 CNY、分红 HKD）；TTM yield 默认按 `ttm_cash / latest_price * 100`（同币种）即时重算，仅在 TTM cash 或 latest price 缺失时回退到 yfinance `trailingAnnualDividendYield` 或 `dividendYield`；
 >   - `get_stock_info.belong_boards` = 个股所属板块列表；
 >   - `get_stock_info.boards` 为兼容别名，值与 `belong_boards` 相同（未来仅在大版本考虑移除）；
 >   - `get_stock_info.sector_rankings` 与 `fundamental_context.boards.data` 保持一致。
@@ -1735,7 +1735,7 @@ P5 在 Web `/decision-signals` 页面筛选区下方展示当前 outcome engine 
 
 ## 回测功能
 
-量化看板按信号样本的顺序逐笔复利，同日或持有期重叠的样本也分别计入。例如同日两份信号各涨 10%，样本复利收益为 21%。净值、回撤和夏普等指标都基于这个样本序列，计算中没有模拟组合的资金分配和并发持仓。
+量化看板仅将活跃多头（`long`）交易纳入单笔期望、盈亏比、连胜/连败与夏普/索提诺统计（排除 `cash`/观望的 0% 收益样本稀释）；同一 `analysis_date` 的并发多头信号按等权组合计算当日收益后再跨日复利（例如同日两份多头信号各涨 10%，当日等权组合收益为 10% 而非 21%）。净值、回撤和夏普等指标基于该按分析日聚合的样本序列，跨日持有期可能存在重叠，计算中不模拟完整组合的动态资金分配与保证金约束。若多头持仓在某根日线跳空低开跌穿止损位（`open < stop_loss`），模拟退出价按 `min(stop_loss, open)` 成交。
 
 回测模块自动对历史 AI 分析记录进行事后验证，评估分析建议的准确性。
 
@@ -1765,12 +1765,12 @@ P5 在 Web `/decision-signals` 页面筛选区下方展示当前 outcome engine 
 | `BACKTEST_ENABLED` | `true` | 是否在每日分析后自动运行回测 |
 | `BACKTEST_EVAL_WINDOW_DAYS` | `10` | 评估窗口（交易日数） |
 | `BACKTEST_MIN_AGE_DAYS` | `14` | 仅回测 N 天前的记录，避免数据不完整 |
-| `BACKTEST_ENGINE_VERSION` | `v1.1` | 引擎版本号，升级逻辑时用于区分结果 |
+| `BACKTEST_ENGINE_VERSION` | `v1.2` | 引擎版本号，升级逻辑时用于区分结果 |
 | `BACKTEST_NEUTRAL_BAND_PCT` | `2.0` | 中性区间阈值（%），±2% 内视为震荡 |
 
 ### 盘中回测口径
 
-默认 `BACKTEST_ENGINE_VERSION=v1.1` 时，`intraday`、`lunch_break`、`closing_auction` 分析以交易日 T 的收盘价为评估入场锚点，从下一交易日起取前向 K 线，不计入已发生的 T-1 → T 涨跌；盘前 `premarket` 仍以 T-1 收盘为锚点。这是日线评估口径，不代表按盘中分析价成交。显式设置 `BACKTEST_ENGINE_VERSION=v1` 可回退到旧的盘中 T-1 起点，结果按引擎版本隔离，默认查询不会混入 v1 结果。
+默认 `BACKTEST_ENGINE_VERSION=v1.2` 时，延续 `v1.1` 的盘中入场锚点口径（`intraday`、`lunch_break`、`closing_auction` 分析以交易日 T 的收盘价为评估入场锚点，从下一交易日起取前向 K 线，不计入已发生的 T-1 → T 涨跌；盘前 `premarket` 仍以 T-1 收盘为锚点），并启用跳空低开止损按开盘价成交（`min(stop_loss, open)`）、活跃 `long` 指标口径与同 `analysis_date` 等权组合复利。结果与缓存汇总按引擎版本隔离，默认查询不会混入旧版 `v1.1` 或 `v1` 结果；显式设置 `BACKTEST_ENGINE_VERSION=v1` 仍可回退到旧的盘中 T-1 起点。若 `.env` 曾显式固定 `BACKTEST_ENGINE_VERSION=v1.1`，升级后建议更新为 `v1.2`（或移除覆盖项）并重新运行回测，以按新口径独立产出并缓存结果。
 
 多头方案的止损必须低于评估入场价，止盈必须高于评估入场价；任一已提供的目标无效时，保留原始点位及方向评估，`simulated_exit_reason=invalid_targets`，模拟退出价、模拟收益和两个命中标志均为空，不计入模拟收益均值或止盈止损触发率。该校验也适用于显式 v1；v1 回退只恢复旧的起点口径。修复前已保存的结果不会自动重算，可通过回测 API 的 `force=true` 重新评估。
 
@@ -1810,7 +1810,8 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 
 ### 功能特性
 
-- 📝 **配置管理** - 查看/修改自选股列表
+- 📝 **配置管理** - 查看/修改自选股列表；系统设置页在无搜索词时默认以「精简模式（核心项）」展示高频核心配置，可随时通过页面顶部的模式开关切换为「全部设置」或直接跨分类搜索全部参数
+- ⌨️ **全局快捷面板与深链选股** - 任意页面按 `⌘K` / `Ctrl+K` 可检索页面命令及本地股票索引（支持代码、中文名称、别名、拼音缩写及指数规范码，未收录的合法代码保留直达入口并优先响应回车）；进入 `/?stock=CODE` 深链时，首页在预填代码的同时按资产类型与规范化代码自动选中并加载已保存的最新报告（列表范围外会按代码补查历史），用户手动输入、点击报告或触发大盘复盘后立即让位于人工操作
 - 🗂️ **首页三视图** - 首页提供「历史 / 自选 / 今日」工作区，默认进入历史视图；移动端抽屉内三个列表均由各自的内层视口承接纵向触摸滚动，外层卡片不会截断手势，桌面端仍保留卡片边界裁剪；自选股行可用鼠标或键盘打开已确认的最新分析详情，提示始终跟随当前的查找中、查找失败或确认无详情状态；任何 stock-bar 请求及完成任务后的数据刷新都会在开始时进入待确认状态，重新确认或状态未知期间不会开放旧 stock-bar 或 fallback 报告；自选页刷新会同时重试列表和详情状态，逐股票详情补查使用固定并发上限，并在刷新或页面状态切换时取消已失效批次；支持批量提交全部或仅提交“今日未分析”股票
 - 📌 **任务面板折叠** - 首页任务面板可折叠/展开，折叠后保留 pending/processing 摘要并把更多侧栏空间让给自选股列表；折叠状态在当前页面会话内保持
 - 🧭 **界面语言切换** - 登录态与退出态均支持界面语言快速切换（`zh` / `en`），独立于 `REPORT_LANGUAGE`，用于静态 UI 文案与导航骨架 选股页面的控件、任务状态、历史记录和金额单位也会随界面语言切换。公司名称、自定义策略和数据源返回的分析文字保留原文。首页策略选择器与问股页策略选择区会将内置策略的名称和说明显示为英文；同 ID 策略的名称与说明分别仅在仍与内置原文一致时翻译，否则保留接口返回的原文。问股页快捷提问会作为消息原文发送，暂不随界面语言翻译。

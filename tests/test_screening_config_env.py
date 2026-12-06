@@ -285,6 +285,20 @@ class ScreeningConfigIntEnvTestCase(unittest.TestCase):
                         side_effect=lambda items, **_kwargs: (items, {"enriched": False}),
                     ),
                     patch.object(
+                        screening_service,
+                        "get_dsa_realtime_quote",
+                        return_value={},
+                    ),
+                    patch.object(
+                        screening_service,
+                        "get_dsa_candidate_context",
+                        return_value={},
+                    ),
+                    patch(
+                        "data_provider.base.DataFetcherManager.get_realtime_quote",
+                        return_value=None,
+                    ),
+                    patch.object(
                         screening_daily,
                         "daily_history_is_stale",
                         return_value=False,

@@ -4,10 +4,10 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   const report = {
     id: 1, stock_code: 'EXAMPLE', stock_name: 'Example', query_id: 'example',
     report_type: 'detailed', report_language: 'en', created_at: '2026-11-20T10:00:00Z',
-    current_price: 179,
+    current_price: 219,
   };
-  const bars = Array.from({ length: 80 }, (_, i) => ({
-    date: new Date(Date.UTC(2026, 6, 6 + Math.floor(i / 5) * 7 + i % 5)).toISOString().slice(0, 10),
+  const bars = Array.from({ length: 120 }, (_, i) => ({
+    date: new Date(Date.UTC(2026, 4, 4 + Math.floor(i / 5) * 7 + i % 5)).toISOString().slice(0, 10),
     open: 99 + i, high: 101 + i, low: 98 + i, close: 100 + i,
   }));
   let historyRequests = 0;
@@ -56,7 +56,7 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   expect(historyRequests).toBe(0);
   const request = page.waitForRequest('**/api/v1/stocks/EXAMPLE/history?*');
   await toggle.click();
-  expect(Object.fromEntries(new URL((await request).url()).searchParams)).toEqual({ period: 'daily', days: '60' });
+  expect(Object.fromEntries(new URL((await request).url()).searchParams)).toEqual({ period: 'daily', days: '180' });
 
   await expect(page.getByText('No daily K-line history available for price overlay.')).toBeVisible();
   const retry = page.getByRole('button', { name: 'Retry', exact: true });
@@ -65,12 +65,18 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   await retry.click();
 
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-  await expect(card.getByText('179.00', { exact: true })).toBeVisible();
+  await expect(card.getByText('219.00', { exact: true })).toBeVisible();
   await expect(card.getByText('(60D)', { exact: false })).toBeVisible();
   for (const label of ['MA5', 'MA20', 'Buy 145', '2nd 140', 'SL 130', 'TP 185']) {
     await expect(card.getByText(label, { exact: true })).toBeVisible();
   }
   await expect(card.locator('path.recharts-line-curve')).toHaveCount(2);
+  await card.getByRole('button', { name: 'MA60', exact: true }).click();
+  await expect(card.locator('path.recharts-line-curve')).toHaveCount(3);
+  await card.getByRole('button', { name: 'All', exact: true }).click();
+  await expect(card.getByText('(120D)', { exact: false })).toBeVisible();
+  await card.getByRole('button', { name: '60D', exact: true }).click();
+  await expect(card.getByText('(60D)', { exact: false })).toBeVisible();
   const screenshotPath = testInfo.outputPath('report-price-levels-expanded.png');
   await card.screenshot({ path: screenshotPath, animations: 'disabled' });
   await testInfo.attach('Expanded report price levels', { path: screenshotPath, contentType: 'image/png' });

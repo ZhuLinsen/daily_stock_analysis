@@ -544,7 +544,11 @@ export function useSystemConfig() {
       setSaveErrorState(resolvedError);
       setToastNotice({ kind: 'error', error: resolvedError });
       setRetryAction('save');
-      return { success: false, message: currentIsEn ? 'Save failed' : '保存失败' };
+      return {
+        success: false,
+        message: currentIsEn ? 'Save failed' : '保存失败',
+        ...(error instanceof SystemConfigValidationError ? { issues: error.issues } : {}),
+      };
     } finally {
       saveInFlightRef.current = false;
       if (mountedRef.current) {

@@ -18,10 +18,19 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlparse
-from dotenv import load_dotenv, dotenv_values
+from dotenv import load_dotenv as _dotenv_load_dotenv, dotenv_values
 from dataclasses import dataclass, field
 
 from src.core.config_manager import unescape_compose_sensitive_env_value
+from src.core.desktop_runtime import (
+    RESERVED_DESKTOP_SECRET_ENV_KEYS,
+    RESERVED_RUNTIME_ENV_KEYS,
+    capture_desktop_runtime_auth,
+    reset_desktop_runtime_auth,
+    resolve_dotenv_variables,
+)
+
+load_dotenv = _dotenv_load_dotenv
 from src.report_language import (
     is_supported_report_language_value,
     normalize_report_language,
@@ -1243,6 +1252,7 @@ def setup_env(override: bool = False):
                   Default is False to preserve behavior on initial load where
                   system environment variables take precedence.
     """
+    capture_desktop_runtime_auth()
     Config._capture_bootstrap_runtime_env_overrides()
     from src.utils.mini_racer_guard import ensure_mini_racer_thread_safety
 
@@ -1257,12 +1267,31 @@ def setup_env(override: bool = False):
     preexisting_compose_sensitive_keys = {
         key for key in compose_sensitive_keys if key in os.environ
     }
-    load_dotenv(dotenv_path=env_path, override=override)
-    try:
-        raw_env_values = dotenv_values(env_path, interpolate=False)
-    except Exception as exc:  # pragma: no cover - defensive branch
-        logger.warning("Failed to read raw .env values from %s: %s", env_path, exc)
-        return
+    if load_dotenv is not _dotenv_load_dotenv:
+        load_dotenv(dotenv_path=env_path, override=override)
+        try:
+            raw_env_values = dotenv_values(env_path, interpolate=False)
+        except Exception as exc:  # pragma: no cover - defensive branch
+            logger.warning("Failed to read raw .env values from %s: %s", env_path, exc)
+            return
+    else:
+        try:
+            raw_env_values = dotenv_values(env_path, interpolate=False) if env_path.exists() else {}
+        except Exception as exc:  # pragma: no cover - defensive branch
+            logger.warning("Failed to read raw .env values from %s: %s", env_path, exc)
+            return
+        resolved_env_values = resolve_dotenv_variables(
+            raw_env_values,
+            override=override,
+            excluded_env_keys=RESERVED_DESKTOP_SECRET_ENV_KEYS,
+            excluded_file_keys=RESERVED_RUNTIME_ENV_KEYS,
+        )
+        for env_key, env_value in resolved_env_values.items():
+            if env_value is None:
+                continue
+            if env_key in os.environ and not override:
+                continue
+            os.environ[env_key] = env_value
 
     key = "CUSTOM_WEBHOOK_BODY_TEMPLATE"
     if key in raw_env_values and (
@@ -1606,7 +1635,7 @@ class Config:
     backtest_enabled: bool = True
     backtest_eval_window_days: int = 10
     backtest_min_age_days: int = 14
-    backtest_engine_version: str = "v1.1"
+    backtest_engine_version: str = "v1.2"
     backtest_neutral_band_pct: float = 2.0
 
     # === ETF 轮动配置（仅 --etf-rotation 使用）===
@@ -2625,7 +2654,7 @@ class Config:
             backtest_enabled=os.getenv('BACKTEST_ENABLED', 'true').lower() == 'true',
             backtest_eval_window_days=parse_env_int(os.getenv('BACKTEST_EVAL_WINDOW_DAYS'), 10, field_name='BACKTEST_EVAL_WINDOW_DAYS', minimum=1),
             backtest_min_age_days=parse_env_int(os.getenv('BACKTEST_MIN_AGE_DAYS'), 14, field_name='BACKTEST_MIN_AGE_DAYS', minimum=1),
-            backtest_engine_version=os.getenv('BACKTEST_ENGINE_VERSION', 'v1.1'),
+            backtest_engine_version=os.getenv('BACKTEST_ENGINE_VERSION', 'v1.2'),
             backtest_neutral_band_pct=parse_env_float(
                 os.getenv('BACKTEST_NEUTRAL_BAND_PCT'),
                 2.0,
@@ -3426,6 +3455,7 @@ class Config:
         cls._BOOTSTRAP_PROCESS_ENV_VALUES = {
             str(key).upper(): "" if value is None else str(value)
             for key, value in os.environ.items()
+            if str(key).upper() not in RESERVED_DESKTOP_SECRET_ENV_KEYS
         }
         cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = True
 
@@ -3675,6 +3705,7 @@ class Config:
         if not preserve_bootstrap_process_env:
             cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = False
             cls._BOOTSTRAP_PROCESS_ENV_VALUES = {}
+            reset_desktop_runtime_auth()
         from src.llm.transport import reset_transport_cache
 
         reset_transport_cache()

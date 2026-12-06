@@ -17,7 +17,9 @@
 """
 
 import logging
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields, is_dataclass
+import math
 from typing import Any, Dict, List, Optional
 from enum import Enum
 
@@ -29,6 +31,137 @@ from src.utils.rsi import wilder_rsi
 from src.schemas.decision_scale import signal_key_for_score
 
 logger = logging.getLogger(__name__)
+
+INSUFFICIENT_DATA_RISK_FACTOR = "数据不足，无法完成分析"
+_TREND_DEFAULT_NUMERIC_FIELDS = (
+    "current_price",
+    "ma5",
+    "ma10",
+    "ma20",
+    "ma60",
+    "trend_strength",
+    "signal_score",
+    "bias_ma5",
+    "bias_ma10",
+    "bias_ma20",
+    "volume_ratio_5d",
+    "macd_dif",
+    "macd_dea",
+    "macd_bar",
+    "rsi_6",
+    "rsi_12",
+    "rsi_24",
+)
+_TREND_NONEMPTY_TEXT_OR_COLLECTION_FIELDS = (
+    "ma_alignment",
+    "volume_trend",
+    "macd_signal",
+    "rsi_signal",
+    "signal_reasons",
+    "quant_factors",
+    "resistance_levels",
+    "support_levels",
+)
+_TREND_BOOL_FLAG_FIELDS = ("support_ma5", "support_ma10")
+_TREND_ALL_SCHEMA_FIELDS = frozenset(
+    {
+        "code",
+        "risk_factors",
+        "trend_status",
+        "volume_status",
+        "buy_signal",
+        "macd_status",
+        "rsi_status",
+        *_TREND_DEFAULT_NUMERIC_FIELDS,
+        *_TREND_NONEMPTY_TEXT_OR_COLLECTION_FIELDS,
+        *_TREND_BOOL_FLAG_FIELDS,
+    }
+)
+
+
+def _is_finite_nonzero_number(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(num) and num != 0.0
+
+
+def _extract_trend_mapping(trend_result: Any) -> Optional[Mapping[str, Any]]:
+    if trend_result is None:
+        return None
+    if isinstance(trend_result, Mapping):
+        return trend_result
+    to_dict = getattr(trend_result, "to_dict", None)
+    if callable(to_dict):
+        try:
+            mapped = to_dict()
+            if isinstance(mapped, Mapping):
+                return mapped
+        except Exception:
+            return None
+    if is_dataclass(trend_result) and not isinstance(trend_result, type):
+        return {f.name: getattr(trend_result, f.name) for f in fields(trend_result)}
+    return None
+
+
+def is_trend_result_populated(trend_result: Any) -> bool:
+    """Return True only when *trend_result* contains computed technical metrics.
+
+    ``StockTrendAnalyzer.analyze()`` returns a non-None default all-zero
+    ``TrendAnalysisResult`` with ``INSUFFICIENT_DATA_RISK_FACTOR`` when fewer
+    than 20 bars are available. Treating that placeholder as ready data misleads
+    callers (single-agent prompt injection and AnalysisContextPack technical
+    availability).
+    """
+    data = _extract_trend_mapping(trend_result)
+    if not data:
+        return False
+
+    risk_factors = data.get("risk_factors")
+    has_insufficient_marker = isinstance(risk_factors, (list, tuple, set)) and (
+        INSUFFICIENT_DATA_RISK_FACTOR in risk_factors
+    )
+    has_core_price_or_ma = any(
+        _is_finite_nonzero_number(data.get(key))
+        for key in ("current_price", "ma5", "ma10", "ma20", "ma60")
+    )
+    if has_insufficient_marker and not has_core_price_or_ma:
+        return False
+
+    if any(_is_finite_nonzero_number(data.get(key)) for key in _TREND_DEFAULT_NUMERIC_FIELDS):
+        return True
+
+    for key in _TREND_NONEMPTY_TEXT_OR_COLLECTION_FIELDS:
+        val = data.get(key)
+        if isinstance(val, str):
+            if val.strip():
+                return True
+        elif val:
+            return True
+
+    if any(bool(data.get(key)) for key in _TREND_BOOL_FLAG_FIELDS):
+        return True
+
+    default_statuses = {
+        "trend_status": {None, "", TrendStatus.CONSOLIDATION, TrendStatus.CONSOLIDATION.value},
+        "volume_status": {None, "", VolumeStatus.NORMAL, VolumeStatus.NORMAL.value},
+        "buy_signal": {None, "", BuySignal.WAIT, BuySignal.WAIT.value},
+        "macd_status": {None, "", MACDStatus.BULLISH, MACDStatus.BULLISH.value},
+        "rsi_status": {None, "", RSIStatus.NEUTRAL, RSIStatus.NEUTRAL.value},
+    }
+    for key, defaults in default_statuses.items():
+        val = data.get(key)
+        if val not in defaults:
+            return True
+
+    for key, val in data.items():
+        if key not in _TREND_ALL_SCHEMA_FIELDS and val not in (None, "", False, 0, 0.0, [], {}):
+            return True
+
+    return False
 
 
 class TrendStatus(Enum):
@@ -223,7 +356,7 @@ class StockTrendAnalyzer:
         
         if df is None or df.empty or len(df) < 20:
             logger.warning(f"{code} insufficient data for trend analysis")
-            result.risk_factors.append("数据不足，无法完成分析")
+            result.risk_factors.append(INSUFFICIENT_DATA_RISK_FACTOR)
             return result
         
         # 确保数据按日期排序

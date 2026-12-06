@@ -15,13 +15,18 @@ from typing import List, Optional, Tuple, Union
 
 from bot.commands.base import BotCommand
 from bot.models import BotMessage, BotResponse
-from src.services.stock_code_utils import is_code_like, resolve_index_stock_code_for_analysis
+from src.services.stock_code_utils import (
+    is_code_like,
+    normalize_code,
+    resolve_index_stock_code_for_analysis,
+)
 from src.services.stock_list_parser import (
     AnalysisTarget,
     ParseStatus,
     default_index_registry,
     parse_analysis_target,
 )
+from src.services.watchlist_service import validate_watchlist_code
 
 logger = logging.getLogger(__name__)
 
@@ -209,35 +214,47 @@ class AnalyzeCommand(BotCommand):
             reason = target.unsupported_reason or f"无法识别标的: {raw}"
             return None, f"无法分析 `{raw}`：{reason}"
 
-        # 5) Legacy stock-code gate — case-insensitive, exactly the shapes the
-        #    old ``validate_args`` accepted. Matches keep the legacy code
-        #    path (no structured target), including lowercase real tickers
-        #    like ``usfd`` -> ``USFD``.
-        upper = raw.upper()
-        if (
-            re.fullmatch(r"\d{6}", upper)
-            or re.fullmatch(r"HK\d{5}", upper)
-            or re.fullmatch(r"[A-Z]{1,5}(?:\.[A-Z]{1,2})?", upper)
-        ):
-            return resolve_index_stock_code_for_analysis(raw), None
+        # 5) 7-market stock-code gate aligned with ``validate_watchlist_code`` /
+        #    ``stock_list_parser`` so stocks added via ``/watchlist add``
+        #    (A-share/suffixed, HK, US, JP ``.T``, KR ``.KS``/``.KQ``,
+        #    TW ``.TW``/``.TWO``, AU ``.AX``) resolve identically without
+        #    carrying an INDEX target. Mismatched exchange suffixes/prefixes
+        #    (e.g. ``600519.BJ``, ``SH000001``) and unregistered ``sh999999``
+        #    index placeholders are explicitly rejected.
+        try:
+            validated = validate_watchlist_code(raw, allow_watchlist_aliases=False)
+        except ValueError:
+            validated = None
+
+        if validated is not None:
+            upper_target = parse_analysis_target(validated.upper(), registry=registry)
+            if upper_target.asset_type == ParseStatus.UNSUPPORTED:
+                reason = upper_target.unsupported_reason or f"无法识别标的: {raw}"
+                return None, f"无法分析 `{raw}`：{reason}"
+            if normalize_code(validated) is None or (
+                re.fullmatch(r"(?:sh|sz)\d{6}", normalized)
+                and normalized[2:].startswith("999")
+            ):
+                return None, (
+                    f"无效的标的代码: `{raw}`"
+                    f"（支持 A股 / 港股 / 美股 / 日股.T / 韩股.KS|.KQ / 台股.TW|.TWO / 澳股.AX / 已登记指数）"
+                )
+            return resolve_index_stock_code_for_analysis(validated), None
 
         # 6) Any remaining parser-UNSUPPORTED input is an explicit error —
         #    never sent into stock-name resolution. This covers malformed
-        #    code shapes the parser rejected (``us1``, ``600519.BJ``,
-        #    ``1234567.SH``) that the legacy gate above did not claim.
+        #    code shapes the parser rejected (``us1``, ``1234567.SH``,
+        #    ``123.T``) that ``validate_watchlist_code`` did not claim.
         if target.asset_type == ParseStatus.UNSUPPORTED:
             reason = target.unsupported_reason or f"无法识别标的: {raw}"
             return None, f"无法分析 `{raw}`：{reason}"
 
-        # 7) Code-like inputs the legacy gate rejected are explicit errors —
-        #    never submitted, never routed into stock-name resolution. This
-        #    includes ``sh``/``sz`` prefixed six-digit forms (``sh999999``)
-        #    that ``is_code_like`` misses because the bare digits classify as
-        #    a different exchange.
-        if is_code_like(raw) or re.fullmatch(r"(?:sh|sz)\d{6}", normalized):
+        # 7) Code-like or bare-numeric inputs that failed validation are
+        #    explicit errors — never routed into stock-name resolution.
+        if is_code_like(raw) or re.fullmatch(r"(?:(?:sh|sz|bj)\d+|\d+)", normalized):
             return None, (
                 f"无效的标的代码: `{raw}`"
-                f"（A股6位数字 / HK+5位数字 / 美股1-5个字母 / 已登记指数代码或名称）"
+                f"（支持 A股 / 港股 / 美股 / 日股.T / 韩股.KS|.KQ / 台股.TW|.TWO / 澳股.AX / 已登记指数）"
             )
 
         # 8) Name input → stock-name fallback.

@@ -63,7 +63,6 @@ const QUICK_QUESTIONS: Array<{
 ];
 
 const MAX_SELECTED_SKILLS = 3;
-const CONTEXT_COMPRESSION_CONFIG_KEY = 'AGENT_CONTEXT_COMPRESSION_ENABLED';
 
 const isStageDoneSuccessful = (status?: string): boolean => {
   if (!status) return true;
@@ -102,15 +101,6 @@ const ChatPage: React.FC = () => {
     type: 'success' | 'error';
     messageKey: 'chat.sendSuccessMessage' | 'chat.sendFailedMessage';
     rawMessage?: string;
-  } | null>(null);
-  const [contextCompressionEnabled, setContextCompressionEnabled] = useState(false);
-  const [contextCompressionLoaded, setContextCompressionLoaded] = useState(false);
-  const [contextCompressionSaving, setContextCompressionSaving] = useState(false);
-  const [contextCompressionConfigVersion, setContextCompressionConfigVersion] = useState('');
-  const [contextCompressionMaskToken, setContextCompressionMaskToken] = useState('******');
-  const [contextCompressionError, setContextCompressionError] = useState<{
-    message: string | null;
-    fallbackKey: 'chat.contextCompressionReadError' | 'chat.contextCompressionSaveError';
   } | null>(null);
   const [copyStatusByMessage, setCopyStatusByMessage] = useState<Record<string, 'copied' | 'failed'>>({});
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
@@ -374,83 +364,6 @@ const ChatPage: React.FC = () => {
   useEffect(() => {
     void loadAgentStatus();
   }, [loadAgentStatus]);
-
-  useEffect(() => {
-    let active = true;
-
-    void systemConfigApi.getConfig(false)
-      .then((config) => {
-        if (!active) {
-          return;
-        }
-        const enabledItem = config.items.find((item) => item.key === CONTEXT_COMPRESSION_CONFIG_KEY);
-        setContextCompressionEnabled(String(enabledItem?.value ?? '').trim().toLowerCase() === 'true');
-        setContextCompressionConfigVersion(config.configVersion);
-        setContextCompressionMaskToken(config.maskToken || '******');
-        setContextCompressionLoaded(true);
-        setContextCompressionError(null);
-      })
-      .catch((error) => {
-        if (!active) {
-          return;
-        }
-        const parsed = getParsedApiError(error);
-        setContextCompressionLoaded(false);
-        setContextCompressionError({
-          message: parsed.message || null,
-          fallbackKey: 'chat.contextCompressionReadError',
-        });
-        console.error('Failed to load context compression setting:', error);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const updateContextCompressionEnabled = useCallback(
-    async (nextEnabled: boolean) => {
-      if (!contextCompressionLoaded || contextCompressionSaving) {
-        return;
-      }
-
-      const previousEnabled = contextCompressionEnabled;
-      setContextCompressionEnabled(nextEnabled);
-      setContextCompressionSaving(true);
-      setContextCompressionError(null);
-
-      try {
-        const result = await systemConfigApi.update({
-          configVersion: contextCompressionConfigVersion,
-          maskToken: contextCompressionMaskToken,
-          reloadNow: true,
-          items: [
-            {
-              key: CONTEXT_COMPRESSION_CONFIG_KEY,
-              value: nextEnabled ? 'true' : 'false',
-            },
-          ],
-        });
-        setContextCompressionConfigVersion(result.configVersion || contextCompressionConfigVersion);
-      } catch (error) {
-        const parsed = getParsedApiError(error);
-        setContextCompressionEnabled(previousEnabled);
-        setContextCompressionError({
-          message: parsed.message || null,
-          fallbackKey: 'chat.contextCompressionSaveError',
-        });
-      } finally {
-        setContextCompressionSaving(false);
-      }
-    },
-    [
-      contextCompressionConfigVersion,
-      contextCompressionEnabled,
-      contextCompressionLoaded,
-      contextCompressionMaskToken,
-      contextCompressionSaving,
-    ],
-  );
 
   const availableSkillIds = new Set(skills.map((skill) => skill.id));
   const quickQuestions = QUICK_QUESTIONS.filter((question) => availableSkillIds.size === 0 || availableSkillIds.has(question.skill));
@@ -792,8 +705,11 @@ const ChatPage: React.FC = () => {
     if (last.type === 'thinking') return last.message || t('chat.stageThinking');
     if (last.type === 'tool_start')
       return `${last.display_name || last.tool}...`;
-    if (last.type === 'tool_done')
-      return t('chat.stageToolDone', { tool: last.display_name || last.tool || '' });
+    if (last.type === 'tool_done') {
+      const doneText = t('chat.stageToolDone', { tool: last.display_name || last.tool || '' });
+      const summary = typeof last.summary === 'string' ? last.summary.trim() : '';
+      return summary ? `${doneText} · ${summary}` : doneText;
+    }
     if (last.type === 'stage_start')
       return last.message || `Starting ${last.stage || 'stage'}...`;
     if (last.type === 'stage_done')
@@ -888,13 +804,24 @@ const ChatPage: React.FC = () => {
         } else {
           text = step.message || step.type;
         }
+        const stepSummary =
+          step.type === 'tool_done' && typeof step.summary === 'string'
+            ? step.summary.trim()
+            : '';
         return (
           <div
             key={idx}
             className={cn('chat-progress-item', statusClass)}
           >
             <span className={cn('chat-progress-dot', iconClass)} />
-            <span className="leading-relaxed">{text}</span>
+            <span className="leading-relaxed">
+              {text}
+              {stepSummary ? (
+                <span className="ml-1.5 font-mono text-[11px] text-muted-text/80">
+                  · {stepSummary}
+                </span>
+              ) : null}
+            </span>
           </div>
         );
       })}
@@ -1463,41 +1390,6 @@ const ChatPage: React.FC = () => {
                   variant="info"
                   title={t('chat.followUpLoadingTitle')}
                   message={t('chat.followUpLoadingMessage')}
-                  className="rounded-xl px-3 py-2 text-xs shadow-none"
-                />
-              ) : null}
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/6 bg-surface/25 px-3 py-2">
-                <label
-                  className={cn(
-                    'inline-flex items-center gap-2 text-sm',
-                    contextCompressionLoaded && !contextCompressionSaving
-                      ? 'cursor-pointer text-foreground'
-                      : 'cursor-not-allowed text-muted-text',
-                  )}
-                >
-                  <input
-                    type="checkbox"
-                    checked={contextCompressionEnabled}
-                    disabled={!contextCompressionLoaded || contextCompressionSaving}
-                    onChange={(event) => void updateContextCompressionEnabled(event.target.checked)}
-                    className="chat-skill-checkbox"
-                  />
-                  <span className="font-medium">{t('chat.contextCompressionLabel')}</span>
-                  <span className="text-xs text-muted-text">{t('chat.contextCompressionHint')}</span>
-                </label>
-                <span className="text-xs text-muted-text">
-                  {contextCompressionSaving
-                    ? t('chat.contextCompressionSaving')
-                    : contextCompressionEnabled
-                      ? t('common.enabled')
-                      : t('common.disabled')}
-                </span>
-              </div>
-              {contextCompressionError ? (
-                <InlineAlert
-                  variant="danger"
-                  title={t('chat.contextCompressionErrorTitle')}
-                  message={contextCompressionError.message || t(contextCompressionError.fallbackKey)}
                   className="rounded-xl px-3 py-2 text-xs shadow-none"
                 />
               ) : null}
