@@ -65,7 +65,7 @@ SCREENING_EASTMONEY_JITTER_SEC=0.3
 
 两个候选入口都要求开启 `SCREENING_ENABLED`，关闭时返回 HTTP 403。`run_id` 对应的历史记录缺失时返回 HTTP 404。晋升响应中的 `added` 列出本次新增代码，`already_present` 列出已有代码。晋升保留已登记指数的身份，美股类别股以 `BRK.B` 形式写入自选，`BAC-PL` 等带两字母后缀的 Yahoo 代码保留连字符。首页可直接批量分析含旧格式 `BRK-B` 的自选。Web 和桌面端的自选操作按资产身份区分同码指数和个股，包括使用旧 `.SS` 后缀的上证指数。共用配置文件的 API worker 通过相邻的锁文件串行校验和写入，配置文件所在目录需可写。晋升或首页编辑遇到版本冲突会重新读取自选，最多尝试 4 次，持续冲突时返回 HTTP 409。
 
-两个入口都可在 JSON 请求体中指定 `top_n`。`analyze-top` 还接受 `report_type`，默认 `detailed`，也可选择 `simple`、`full` 或 `brief`。接口返回 HTTP 200 时仍需检查逐股结果。用 `submitted` 中的 `task_id` 轮询 `GET /api/v1/analysis/status/{task_id}`。`duplicates` 列出已有活动任务的候选，`failed` 列出提交失败的候选和错误。`failed` 非空时 `ok` 为 `false`，已提交任务继续运行。
+两个入口都可在 JSON 请求体中指定 `top_n`。`analyze-top` 还接受 `report_type`，默认 `detailed`，也可选择 `simple`、`full` 或 `brief`，并自动解析当次选股策略声明的 `analysis_skills` 透传至后台分析队列（自定义未声明策略保持 `skills=None` 默认行为）。接口返回 HTTP 200 时仍需检查逐股结果。用 `submitted` 中的 `task_id` 轮询 `GET /api/v1/analysis/status/{task_id}`。`duplicates` 列出已有活动任务的候选，`failed` 列出提交失败的候选和错误。`failed` 非空时 `ok` 为 `false`，已提交任务继续运行。
 
 ## 单股条件检查（提供快照）
 
@@ -168,7 +168,7 @@ DSA 中存在两类用途不同的策略文件：
 | `src/services/screening/strategies/*.yaml` | 从全市场筛出哪些候选 | `src/services/screening/strategy.py` | 快照过滤、因子评分、风险和排序 |
 | `strategies/*.yaml` | 对单只股票如何分析和形成结论 | `src/agent/skills/base.py` | DSA Agent/报告分析 |
 
-即使 `shrink_pullback`、`volume_breakout` 同名，两者也使用不同目录、Schema 和 loader，不会相互覆盖。筛选策略可通过 `analysis_skills` 声明下一阶段建议使用的分析 skill；Web 的“进一步深度分析”会显式携带这些 skill。未声明映射的筛选策略继续使用用户当前选择或默认分析策略，不做含义不可靠的强行映射。
+即使 `shrink_pullback`、`volume_breakout` 同名，两者也使用不同目录、Schema 和 loader，不会相互覆盖。筛选策略可通过 `analysis_skills` 声明下一阶段建议使用的分析 skill；Web 的“进一步深度分析”、`POST /api/v1/screening/runs/{run_id}/analyze-top` 批量分析及后置 `dsa` 分析器均会显式携带这些 skill。未声明映射的自定义筛选策略继续使用用户当前选择或默认分析策略，不做含义不可靠的强行映射。
 
 ## DSA 原生能力复用
 

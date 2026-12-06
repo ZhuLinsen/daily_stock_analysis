@@ -11,6 +11,7 @@ required_tools:
   - analyze_trend
 aliases: [一阳穿三阴, 一阳夹三阴]
 default_priority: 110
+market_regimes: [trending_up, sideways]
 
 instructions: |
   **一阳夹三阴（One Yang Three Yin Strategy）**

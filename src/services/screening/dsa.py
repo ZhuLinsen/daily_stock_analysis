@@ -44,6 +44,7 @@ def analyze_picks_with_dsa(
     timeout_sec: float = 120.0,
     force_refresh: bool = False,
     notify: bool = False,
+    analysis_skills: list[str] | None = None,
 ) -> tuple[list[Pick], list[str]]:
     """Run DSA deep analysis for up to ``max_picks`` candidates in place.
 
@@ -75,6 +76,7 @@ def analyze_picks_with_dsa(
                 timeout_sec=timeout_sec,
                 force_refresh=force_refresh,
                 notify=notify,
+                analysis_skills=analysis_skills,
             )
             pick.deep_analysis_status = "completed"
             pick.deep_analysis_query_id = str(result.get("query_id", ""))
@@ -155,6 +157,7 @@ def call_dsa_analysis(
     timeout_sec: float = 120.0,
     force_refresh: bool = False,
     notify: bool = False,
+    analysis_skills: list[str] | None = None,
 ) -> dict:
     """Call the DSA sync analysis endpoint and return parsed JSON."""
     payload = {
@@ -167,6 +170,13 @@ def call_dsa_analysis(
         "selection_source": "import",
         "notify": notify,
     }
+    normalized_skills = [
+        str(skill).strip()
+        for skill in (analysis_skills or [])
+        if isinstance(skill, str) and str(skill).strip()
+    ]
+    if normalized_skills:
+        payload["skills"] = normalized_skills
     if query_id:
         # The current DSA public API does not require query_id,
         # but we keep it in the payload for forward compatibility.

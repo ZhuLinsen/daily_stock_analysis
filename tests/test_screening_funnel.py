@@ -594,3 +594,92 @@ def test_screening_promotion_returns_409_after_four_conflicts(tmp_path) -> None:
     assert response.status_code == 409
     assert response.json()["error"] == "config_conflict"
     assert service.get_watchlist_snapshot.call_count == service.update.call_count == 4
+
+
+def test_builtin_screening_strategies_declare_valid_analysis_skills() -> None:
+    from src.agent.skills.base import _BUILTIN_SKILLS_DIR, load_skills_from_directory
+    from src.services.screening.strategy import list_strategies
+
+    builtin_skill_ids = {skill.name for skill in load_skills_from_directory(_BUILTIN_SKILLS_DIR)}
+    screening_strategies = list_strategies()
+    assert len(screening_strategies) >= 10
+
+    for strat in screening_strategies:
+        assert strat.analysis_skills, f"Screening strategy '{strat.name}' should declare analysis_skills"
+        invalid = [sk for sk in strat.analysis_skills if sk not in builtin_skill_ids]
+        assert invalid == [], f"Screening strategy '{strat.name}' references unknown skills: {invalid}"
+
+
+def test_analyze_screening_candidates_forwards_strategy_analysis_skills(tmp_path, monkeypatch) -> None:
+    from src.services.screening.dsa import call_dsa_analysis
+
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'screen_skills.db'}")
+    db.save_screening_run({
+        "run_id": "run-oversold",
+        "strategy": "oversold_reversal",
+        "market": "cn",
+        "candidate_count": 2,
+        "candidates": [
+            {"code": "600519", "name": "贵州茅台", "score": 88.0},
+            {"code": "000858", "name": "五粮液", "score": 83.0},
+        ],
+    })
+    db.save_screening_run({
+        "run_id": "run-custom-unmapped",
+        "strategy": "custom_unmapped",
+        "market": "cn",
+        "candidate_count": 1,
+        "candidates": [{"code": "300750", "name": "宁德时代", "score": 86.0}],
+    })
+
+    monkeypatch.setattr(AnalysisTaskQueue, "_instance", None)
+    queue = AnalysisTaskQueue(max_workers=1)
+    with patch.object(queue, "_executor"):
+        oversold_res = analyze_screening_candidates(
+            "run-oversold",
+            top_n=2,
+            task_queue=queue,
+            db_manager=db,
+        )
+        unmapped_res = analyze_screening_candidates(
+            "run-custom-unmapped",
+            top_n=1,
+            task_queue=queue,
+            db_manager=db,
+        )
+
+    assert oversold_res["ok"] is True
+    assert oversold_res["strategy"] == "oversold_reversal"
+    assert oversold_res["analysis_skills"] == ["bottom_volume", "rsi_mean_reversion"]
+    for item in oversold_res["submitted"]:
+        task = queue.get_task(item["task_id"])
+        assert task is not None
+        assert task.selection_source == "import"
+        assert task.skills == ["bottom_volume", "rsi_mean_reversion"]
+
+    assert unmapped_res["ok"] is True
+    assert unmapped_res["analysis_skills"] == []
+    unmapped_task = queue.get_task(unmapped_res["submitted"][0]["task_id"])
+    assert unmapped_task is not None
+    assert unmapped_task.skills is None
+
+    # Sync L3 DSA post-analysis helper also forwards analysis_skills only when non-empty
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {"summary": "ok"}
+    with patch("src.services.screening.dsa.requests.post", return_value=mock_resp) as mock_post:
+        call_dsa_analysis(
+            "https://dsa.example/api/v1/analysis/analyze",
+            stock_code="600519",
+            analysis_skills=["rsi_mean_reversion", "expectation_repricing"],
+        )
+        assert mock_post.call_args.kwargs["json"]["skills"] == [
+            "rsi_mean_reversion",
+            "expectation_repricing",
+        ]
+        call_dsa_analysis(
+            "https://dsa.example/api/v1/analysis/analyze",
+            stock_code="600519",
+            analysis_skills=[],
+        )
+        assert "skills" not in mock_post.call_args.kwargs["json"]
+

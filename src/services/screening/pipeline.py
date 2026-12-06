@@ -568,6 +568,7 @@ def _screen_with_config(
             config=config,
             max_picks=post_max_picks,
             scorecard_profile=screening.scorecard_profile,
+            analysis_skills=strat.analysis_skills,
         )
         degradation.extend(post_degradation)
 
