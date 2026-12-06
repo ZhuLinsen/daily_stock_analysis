@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -290,6 +293,167 @@ def test_multi_market_review_builds_viewmodel_and_avoids_foreign_cny_turnover():
     assert sent_vm.leading_boards[0].name == "算力光模块"
 
 
+def test_multi_market_cn_tw_rendered_cards_preserve_ohl_foreign_turnover_and_all_board_tables():
+    """OR-COR-2d1cc153 / OR-COR-59a7c5c4: multi-market structured rendering must NOT drop
+    index Open/High/Low, foreign-currency turnover, or unrendered industry/foreign board tables."""
+    from src.services.email_card_renderer import render_email_card_html
+    from src.services.feishu_card_builder import build_feishu_cards_v2
+    from src.services.telegram_html_renderer import render_telegram_html_chunks
+    from src.services.wecom_markdown_renderer import render_wecom_markdown_chunks
+
+    cn_ov = _sample_cn_overview()
+    cn_ov.indices[0].open = 3320.00
+    cn_ov.indices[0].high = 3360.50
+    cn_ov.indices[0].low = 3315.00
+    cn_ov.top_sectors = [{"name": "半导体", "change_pct": 3.18}, {"name": "消费电子", "change_pct": 2.44}]
+
+    tw_ov = MarketOverview(
+        date="2026-12-06",
+        indices=[
+            MarketIndex(
+                code="TWII",
+                name="台湾加权指数",
+                current=23100.00,
+                change_pct=0.85,
+                open=22950.00,
+                high=23150.00,
+                low=22900.00,
+                amplitude=1.09,
+                amount=4.205e11,
+            ),
+        ],
+        top_sectors=[{"name": "电子零组件", "change_pct": 2.90}],
+    )
+
+    cn_report = (
+        "## 2026-12-06 A股大盘复盘\n\n"
+        "### 主要指数行情\n"
+        "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+        "|------|------|--------|------|------|------|------|-----------|\n"
+        "| 上证指数 | 3350.25 | 🔴 +1.15% | 3320.00 | 3360.50 | 3315.00 | 1.42% | 5600 |\n\n"
+        "#### 领涨题材 Top 5\n"
+        "| 排名 | 题材 | 涨跌幅 |\n"
+        "|------|------|--------|\n"
+        "| 1 | 算力光模块 | +4.62% |\n\n"
+        "#### 行业板块领涨 Top 5\n"
+        "| 排名 | 行业板块 | 涨跌幅 |\n"
+        "|------|----------|--------|\n"
+        "| 1 | 半导体 | +3.18% |\n"
+        "| 2 | 消费电子 | +2.44% |\n"
+    )
+    tw_report = (
+        "## 2026-12-06 台股大盘复盘\n\n"
+        "### 主要指数行情\n"
+        "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(十亿新台币) |\n"
+        "|------|------|--------|------|------|------|------|-----------|\n"
+        "| 台湾加权指数 | 23100.00 | 🔴 +0.85% | 22950.00 | 23150.00 | 22900.00 | 1.09% | 420.50 |\n\n"
+        "#### 台股领涨板块\n"
+        "| 排名 | 板块 | 涨跌幅 |\n"
+        "|------|------|--------|\n"
+        "| 1 | 电子零组件 | +2.90% |\n"
+    )
+
+    def _build_analyzer(search_service=None, analyzer=None, region="cn", config=None):
+        ma = MagicMock()
+        if region == "cn":
+            ma.run_daily_review_with_snapshot.return_value = SimpleNamespace(
+                overview=cn_ov,
+                report=cn_report,
+                market_light_snapshot=None,
+                structured_payload={"region": "cn", "date": "2026-12-06", "markdown_report": cn_report},
+            )
+        else:
+            ma.run_daily_review_with_snapshot.return_value = SimpleNamespace(
+                overview=tw_ov,
+                report=tw_report,
+                market_light_snapshot=None,
+                structured_payload={"region": "tw", "date": "2026-12-06", "markdown_report": tw_report},
+            )
+        return ma
+
+    notifier = NotificationService()
+    captured = {}
+
+    def _fake_send(content: str, viewmodel=None, **kwargs):
+        captured["content"] = content
+        captured["viewmodel"] = viewmodel
+        return True
+
+    notifier.is_available = lambda: True  # type: ignore[method-assign]
+    notifier.send = _fake_send  # type: ignore[method-assign]
+
+    cfg = SimpleNamespace(report_language="zh", market_review_region="cn,tw")
+    with patch("src.core.market_review.MarketAnalyzer", side_effect=_build_analyzer), \
+         patch("src.core.market_review._persist_market_review_history"):
+        res = run_market_review(
+            notifier=notifier,
+            config=cfg,
+            send_notification=True,
+            return_structured=True,
+            save_report_file=False,
+            persist_history=False,
+        )
+
+    mv = captured["viewmodel"]
+    assert isinstance(mv, MarketReviewViewModel)
+    assert isinstance(res, MarketReviewRunResult)
+
+    # Render across ALL FOUR real structured renderers and assert zero data loss
+    email_out = render_email_card_html(mv)
+    assert email_out is not None
+    feishu_out = json.dumps(build_feishu_cards_v2(mv), ensure_ascii=False)
+    tg_out = "\n".join(render_telegram_html_chunks(mv))
+    wecom_out = "\n".join(render_wecom_markdown_chunks(mv))
+
+    for channel_name, rendered in (
+        ("email", email_out),
+        ("feishu", feishu_out),
+        ("telegram", tg_out),
+        ("wecom", wecom_out),
+    ):
+        # TW Open/High/Low & foreign-currency turnover preserved
+        assert "22950.00" in rendered, f"{channel_name} dropped TW Open"
+        assert "23150.00" in rendered, f"{channel_name} dropped TW High"
+        assert "22900.00" in rendered, f"{channel_name} dropped TW Low"
+        assert "420.50" in rendered, f"{channel_name} dropped TW turnover"
+        assert "十亿新台币" in rendered, f"{channel_name} dropped TW turnover unit"
+        # CN Open/High/Low preserved
+        assert "3320.00" in rendered, f"{channel_name} dropped CN Open"
+        # Unrendered industry & TW sector tables preserved
+        assert "半导体" in rendered, f"{channel_name} dropped CN industry table"
+        assert "+3.18%" in rendered, f"{channel_name} dropped CN industry change"
+        assert "电子零组件" in rendered, f"{channel_name} dropped TW sector table"
+        # Redundant already-rendered CN theme table omitted (zero duplicate heading)
+        assert "领涨题材 Top 5" not in rendered, f"{channel_name} duplicated theme table heading"
+        assert "算力光模块" in rendered
+
+    # Edge case: TW table where Open/High/Low are N/A and ONLY foreign turnover is populated
+    # must STILL be preserved (since TW IndexVM omits foreign turnover), whereas a fully-covered
+    # compact CN index table IS cleanly omitted.
+    from dataclasses import replace
+
+    turnover_only_md = (
+        "## 2026-12-06 大盘复盘\n\n"
+        "### A股简表\n"
+        "| 指数 | 最新 | 涨跌幅 | 振幅 | 成交额(亿) |\n"
+        "|------|------|--------|------|-----------|\n"
+        "| 上证指数 | 3350.25 | +1.15% | 1.42% | 5600 |\n\n"
+        "### 台股成交额表\n"
+        "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(十亿新台币) |\n"
+        "|------|------|--------|------|------|------|------|-----------|\n"
+        "| 台湾加权指数 | 23100.00 | +0.85% | N/A | N/A | N/A | 1.09% | 420.50 |\n"
+    )
+    mv_edge = replace(mv, summary_markdown=turnover_only_md)
+    for rendered in (
+        render_email_card_html(mv_edge) or "",
+        json.dumps(build_feishu_cards_v2(mv_edge), ensure_ascii=False),
+        "\n".join(render_telegram_html_chunks(mv_edge)),
+        "\n".join(render_wecom_markdown_chunks(mv_edge)),
+    ):
+        assert "420.50" in rendered and "十亿新台币" in rendered
+        assert "A股简表" not in rendered
+
+
 def test_daily_market_context_reconstructs_viewmodel_from_history_payload():
     payload = {
         "region": "cn",
@@ -504,52 +668,166 @@ def test_telegram_and_wecom_aibot_fallback_flatten_pipe_tables_safely():
 # ---------------------------------------------------------------------------
 
 
+@contextmanager
+def _running_event_loop():
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        yield loop
+    finally:
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except RuntimeError:
+            pass
+        thread.join(timeout=5)
+        loop.close()
+
+
 def test_wecom_aibot_synchronous_reply_chunks_over_4096_bytes():
+    """OR-COR-fbd74691 / OR-COR-602d5284: multi-chunk synchronous replies run on a real
+    event loop, await each chunk ACK in order, and abort subsequent chunks on rejection/timeout."""
     from bot.platforms.wecom_aibot import WecomAibotHandler
 
-    sdk_client = MagicMock()
-    sent_bodies = []
+    oversized = "深研结论" * 750  # 3000 Chinese chars = 9000 UTF-8 bytes > 4096B
+    frame = {"headers": {"req_id": "req-sync-1"}, "body": {"chatid": "chat-sync"}}
 
-    async def _noop_coro():
+    # Case A: All chunks ACK with errcode=0 -> full delivery in order, quota debited per chunk
+    sent_ok = []
+
+    async def _reply_ok(_frame, body):
+        sent_ok.append(body["markdown"]["content"])
+        return {"errcode": 0, "errmsg": "ok"}
+
+    sdk_ok = SimpleNamespace(reply=_reply_ok)
+    handler_ok = WecomAibotHandler(sdk_client=sdk_ok, reply_stream_enabled=False)
+    with _running_event_loop() as loop:
+        handler_ok._loop = loop
+        try:
+            assert handler_ok._reply_to_frame(frame, oversized) is True
+            assert len(sent_ok) >= 3
+            for chunk in sent_ok:
+                assert len(chunk.encode("utf-8")) <= 4096
+            assert "".join(sent_ok).count("深研结论") == 750
+            assert len(handler_ok._outbound_minute_limiter._requests["chat-sync"]) == len(sent_ok)
+        finally:
+            handler_ok._loop = None
+            handler_ok.shutdown(wait=False)
+
+    # Case B: Chunk 1 returns non-zero errcode -> abort immediately, chunk 2 NEVER sent, quota refunded
+    sent_reject_dict = []
+
+    async def _reply_first_reject_dict(_frame, body):
+        sent_reject_dict.append(body["markdown"]["content"])
+        if len(sent_reject_dict) == 1:
+            return {"errcode": 40001, "errmsg": "rejected"}
+        return {"errcode": 0, "errmsg": "ok"}
+
+    handler_rej = WecomAibotHandler(
+        sdk_client=SimpleNamespace(reply=_reply_first_reject_dict),
+        reply_stream_enabled=False,
+    )
+    with _running_event_loop() as loop:
+        handler_rej._loop = loop
+        try:
+            assert handler_rej._reply_to_frame(frame, oversized) is False
+            assert len(sent_reject_dict) == 1
+            assert len(handler_rej._outbound_minute_limiter._requests["chat-sync"]) == 0
+        finally:
+            handler_rej._loop = None
+            handler_rej.shutdown(wait=False)
+
+    # Case C: Chunk 1 raises real SDK errcode RuntimeError -> abort immediately, quota refunded
+    sent_reject_exc = []
+
+    async def _reply_first_reject_exc(_frame, body):
+        sent_reject_exc.append(body["markdown"]["content"])
+        if len(sent_reject_exc) == 1:
+            raise RuntimeError("Reply ack error: errcode=45009, errmsg=rate limit")
+        return {"errcode": 0, "errmsg": "ok"}
+
+    handler_exc = WecomAibotHandler(
+        sdk_client=SimpleNamespace(reply=_reply_first_reject_exc),
+        reply_stream_enabled=False,
+    )
+    with _running_event_loop() as loop:
+        handler_exc._loop = loop
+        try:
+            assert handler_exc._reply_to_frame(frame, oversized) is False
+            assert len(sent_reject_exc) == 1
+            assert len(handler_exc._outbound_minute_limiter._requests["chat-sync"]) == 0
+        finally:
+            handler_exc._loop = None
+            handler_exc.shutdown(wait=False)
+
+    # Case D: Chunk 1 succeeds, chunk 2 rejected -> chunk 3 NEVER sent, chunk 1 kept & chunk 2 refunded
+    sent_second_fail = []
+
+    async def _reply_second_reject(_frame, body):
+        sent_second_fail.append(body["markdown"]["content"])
+        if len(sent_second_fail) == 2:
+            return {"errcode": 40001, "errmsg": "rejected on chunk 2"}
+        return {"errcode": 0, "errmsg": "ok"}
+
+    handler_mid = WecomAibotHandler(
+        sdk_client=SimpleNamespace(reply=_reply_second_reject),
+        reply_stream_enabled=False,
+    )
+    with _running_event_loop() as loop:
+        handler_mid._loop = loop
+        try:
+            assert handler_mid._reply_to_frame(frame, oversized) is False
+            assert len(sent_second_fail) == 2
+            assert len(handler_mid._outbound_minute_limiter._requests["chat-sync"]) == 1
+        finally:
+            handler_mid._loop = None
+            handler_mid.shutdown(wait=False)
+
+    # Case E: Chunk 1 ACK times out -> abort immediately, chunk 2 NEVER sent, quota conservatively kept
+    sent_timeout = []
+
+    async def _reply_hang(_frame, body):
+        sent_timeout.append(body["markdown"]["content"])
+        await asyncio.sleep(5.0)
         return {"errcode": 0}
 
-    def _fake_reply(frame, body):
-        sent_bodies.append(body["markdown"]["content"])
-        return _noop_coro()
+    handler_to = WecomAibotHandler(
+        sdk_client=SimpleNamespace(reply=_reply_hang),
+        reply_stream_enabled=False,
+    )
+    handler_to._CHUNK_REPLY_ACK_TIMEOUT_SECONDS = 0.15
+    with _running_event_loop() as loop:
+        handler_to._loop = loop
+        try:
+            assert handler_to._reply_to_frame(frame, oversized) is False
+            assert len(sent_timeout) == 1
+            assert len(handler_to._outbound_minute_limiter._requests["chat-sync"]) == 1
+        finally:
+            handler_to._loop = None
+            handler_to.shutdown(wait=False)
 
-    sdk_client.reply.side_effect = _fake_reply
-    handler = WecomAibotHandler(sdk_client=sdk_client, reply_stream_enabled=False)
-    loop = asyncio.new_event_loop()
-    handler._loop = loop
 
-    scheduled = []
+def _make_real_wecom_singleton(bot_id: str = "bot-1", secret: str = "sec-1"):
+    import bot.platforms.wecom_aibot as wecom_mod
 
-    def _fake_schedule(coro):
-        scheduled.append(coro)
-        coro.close()
-        fut = MagicMock()
-        return fut
-
-    try:
-        oversized = "深研结论" * 750  # 3000 Chinese chars = 9000 UTF-8 bytes > 4096B
-        frame = {"headers": {"req_id": "req-sync-1"}, "body": {"chatid": "chat-sync"}}
-        with patch.object(handler, "_schedule_reply", side_effect=_fake_schedule):
-            assert handler._reply_to_frame(frame, oversized) is True
-
-        assert len(sent_bodies) >= 3
-        for chunk in sent_bodies:
-            assert len(chunk.encode("utf-8")) <= 4096
-        assert "".join(sent_bodies).count("深研结论") == 750
-        # Quota debited once per chunk
-        assert len(handler._outbound_minute_limiter._requests["chat-sync"]) == len(sent_bodies)
-    finally:
-        handler._loop = None
-        loop.close()
-        handler.shutdown(wait=False)
+    cfg = SimpleNamespace(
+        wecom_aibot_enabled=True,
+        wecom_aibot_bot_id=bot_id,
+        wecom_aibot_secret=secret,
+        wecom_aibot_reply_stream=False,
+    )
+    with patch.object(wecom_mod, "get_config", return_value=cfg), \
+         patch.object(wecom_mod, "WECOM_AIBOT_SDK_AVAILABLE", True):
+        return wecom_mod.WecomAibotClient(bot_id=bot_id, secret=secret)
 
 
 def test_system_config_service_supports_wecom_aibot_notification_test(tmp_path: Path):
-    # Schema accepts wecom_aibot without Pydantic 422
+    """OR-COR-60214cb9 / OR-COR-e0216b8b: notification test strictly reuses the active
+    in-process singleton with matching credentials and NEVER spawns a temporary client."""
+    import bot.platforms.wecom_aibot as wecom_mod
+    from src.core.config_manager import ConfigManager
+    from src.services.runtime_scheduler import RUNTIME_SCHEDULER_CHILD_ENV
+
     req = NotificationTestRequest(
         channel="wecom_aibot",
         items=[
@@ -560,29 +838,193 @@ def test_system_config_service_supports_wecom_aibot_notification_test(tmp_path: 
     )
     assert req.channel == "wecom_aibot"
 
-    from src.core.config_manager import ConfigManager
-
     env_file = tmp_path / ".env"
     env_file.write_text("", encoding="utf-8")
     svc = SystemConfigService(manager=ConfigManager(env_path=env_file))
+    items_payload = [item.model_dump() for item in req.items]
 
-    # Missing config keys returns structured config_missing instead of ValueError/422
+    # 1. Missing config keys -> structured config_missing
     missing_res = svc.test_notification_channel(channel="wecom_aibot", items=[])
     assert missing_res["success"] is False
     assert missing_res["error_code"] == "config_missing"
     assert "WECOM_AIBOT_BOT_ID" in missing_res["message"]
 
-    # Valid test dispatches cleanly via mocked client
-    fake_client = MagicMock()
-    fake_client.is_running = True
-    fake_client.send_to_chat.return_value = True
-    with patch("bot.platforms.wecom_aibot.get_wecom_aibot_client", return_value=fake_client):
-        ok_res = svc.test_notification_channel(
+    # 2. No running in-process singleton (e.g. bot runs in another process/container):
+    #    must fail safely WITHOUT constructing or starting any temporary client.
+    wecom_mod._reset_wecom_aibot_client()
+    with patch.object(wecom_mod, "WECOM_AIBOT_SDK_AVAILABLE", True), \
+         patch.object(
+             wecom_mod,
+             "WecomAibotClient",
+             side_effect=AssertionError("Must never instantiate a temporary WecomAibotClient"),
+         ):
+        no_client_res = svc.test_notification_channel(
             channel="wecom_aibot",
-            items=[item.model_dump() for item in req.items],
+            items=items_payload,
         )
+    assert no_client_res["success"] is False
+    assert no_client_res["error_code"] == "client_not_running"
+
+    # 3. Runtime-scheduler child process -> explicitly refused (never kicks off parent connection)
+    with patch.dict("os.environ", {RUNTIME_SCHEDULER_CHILD_ENV: "1"}), \
+         patch.object(wecom_mod, "WECOM_AIBOT_SDK_AVAILABLE", True):
+        child_res = svc.test_notification_channel(
+            channel="wecom_aibot",
+            items=items_payload,
+        )
+    assert child_res["success"] is False
+    assert child_res["error_code"] == "connection_not_owned"
+
+    # 4. Running singleton with DIFFERENT credentials -> refused, active client untouched
+    other_client = _make_real_wecom_singleton(bot_id="bot-other", secret="sec-other")
+    other_client._running = True
+    try:
+        wecom_mod._wecom_aibot_client = other_client
+        with patch.object(wecom_mod, "WECOM_AIBOT_SDK_AVAILABLE", True), \
+             patch.object(other_client, "stop", side_effect=AssertionError("Must never stop active client")), \
+             patch.object(other_client, "start_background", side_effect=AssertionError("Must never restart")):
+            mismatch_res = svc.test_notification_channel(
+                channel="wecom_aibot",
+                items=items_payload,
+            )
+        assert mismatch_res["success"] is False
+        assert mismatch_res["error_code"] == "credential_mismatch"
+    finally:
+        other_client._running = False
+        wecom_mod._reset_wecom_aibot_client()
+
+    # 5. Running singleton with MATCHING credentials -> sends via existing connection cleanly
+    live_client = _make_real_wecom_singleton(bot_id="bot-1", secret="sec-1")
+    sent_payloads = []
+
+    async def _send_ok(chatid, body):
+        sent_payloads.append((chatid, body))
+        return {"errcode": 0, "errmsg": "ok"}
+
+    with _running_event_loop() as loop:
+        live_client._loop = loop
+        live_client._handler._loop = loop
+        live_client._sdk_client = SimpleNamespace(send_message=_send_ok)
+        live_client._running = True
+        wecom_mod._wecom_aibot_client = live_client
+        try:
+            with patch.object(wecom_mod, "WECOM_AIBOT_SDK_AVAILABLE", True), \
+                 patch.object(live_client, "start_background", side_effect=AssertionError("Must never start")), \
+                 patch.object(live_client, "stop", side_effect=AssertionError("Must never stop")):
+                ok_res = svc.test_notification_channel(
+                    channel="wecom_aibot",
+                    items=items_payload,
+                    timeout_seconds=5.0,
+                )
+        finally:
+            live_client._running = False
+            live_client._loop = None
+            live_client._handler._loop = None
+            live_client._handler.shutdown(wait=False)
+            wecom_mod._reset_wecom_aibot_client()
+
     assert ok_res["success"] is True
-    fake_client.send_to_chat.assert_called_once()
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0][0] == "chat-1"
+    assert "DSA 通知测试" in sent_payloads[0][1]["markdown"]["content"]
+
+
+def test_wecom_aibot_notification_test_enforces_timeout_seconds_across_auth_and_ack(tmp_path: Path):
+    """OR-COR-26644ff7 / OR-COR-4f2db13f: timeout_seconds bounds BOTH wait_for_auth_ready
+    and send ACK wait; expired auth budget must abort without sending late messages."""
+    import bot.platforms.wecom_aibot as wecom_mod
+    from src.core.config_manager import ConfigManager
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    svc = SystemConfigService(manager=ConfigManager(env_path=env_file))
+    items_payload = [
+        {"key": "WECOM_AIBOT_BOT_ID", "value": "bot-to"},
+        {"key": "WECOM_AIBOT_SECRET", "value": "sec-to"},
+        {"key": "WECOM_AIBOT_PUSH_CHAT_ID", "value": "chat-to"},
+    ]
+
+    # Case A: Auth gate stays closed beyond timeout_seconds=1.0 -> aborts around 1s (NOT 10s),
+    #         zero wire writes, zero quota consumed.
+    client_auth_to = _make_real_wecom_singleton(bot_id="bot-to", secret="sec-to")
+    send_calls_a = []
+
+    async def _send_a(chatid, body):
+        send_calls_a.append((chatid, body))
+        return {"errcode": 0}
+
+    with _running_event_loop() as loop:
+        client_auth_to._loop = loop
+        client_auth_to._handler._loop = loop
+        client_auth_to._sdk_client = SimpleNamespace(send_message=_send_a)
+        client_auth_to._auth_ready_event = threading.Event()  # Closed gate
+        client_auth_to._running = True
+        wecom_mod._wecom_aibot_client = client_auth_to
+        try:
+            started = time.monotonic()
+            with patch.object(wecom_mod, "WECOM_AIBOT_SDK_AVAILABLE", True):
+                res_a = svc.test_notification_channel(
+                    channel="wecom_aibot",
+                    items=items_payload,
+                    timeout_seconds=1.0,
+                )
+            elapsed_a = time.monotonic() - started
+        finally:
+            client_auth_to._running = False
+            client_auth_to._loop = None
+            client_auth_to._handler._loop = None
+            client_auth_to._handler.shutdown(wait=False)
+            wecom_mod._reset_wecom_aibot_client()
+
+    assert res_a["success"] is False
+    assert elapsed_a < 2.5, f"Auth wait ignored timeout_seconds=1.0 (took {elapsed_a:.2f}s)"
+    assert send_calls_a == []
+    assert client_auth_to._handler._outbound_minute_limiter.get_remaining("chat-to") == 30
+
+    # Case B: Auth completes in 0.25s, ACK stalls for 5s with timeout_seconds=1.0 ->
+    #         aborts around ~1.0s total (NOT 15s default ACK timeout).
+    client_ack_to = _make_real_wecom_singleton(bot_id="bot-to", secret="sec-to")
+    send_calls_b = []
+
+    async def _send_slow_ack(chatid, body):
+        send_calls_b.append(chatid)
+        await asyncio.sleep(5.0)
+        return {"errcode": 0}
+
+    with _running_event_loop() as loop:
+        client_ack_to._loop = loop
+        client_ack_to._handler._loop = loop
+        client_ack_to._sdk_client = SimpleNamespace(send_message=_send_slow_ack)
+        client_ack_to._auth_ready_event = threading.Event()
+        client_ack_to._running = True
+        wecom_mod._wecom_aibot_client = client_ack_to
+
+        def _auth_soon():
+            time.sleep(0.25)
+            client_ack_to._on_authenticated()
+
+        auth_thread = threading.Thread(target=_auth_soon, daemon=True)
+        auth_thread.start()
+        try:
+            started = time.monotonic()
+            with patch.object(wecom_mod, "WECOM_AIBOT_SDK_AVAILABLE", True):
+                res_b = svc.test_notification_channel(
+                    channel="wecom_aibot",
+                    items=items_payload,
+                    timeout_seconds=1.0,
+                )
+            elapsed_b = time.monotonic() - started
+        finally:
+            auth_thread.join(timeout=2)
+            client_ack_to._running = False
+            client_ack_to._loop = None
+            client_ack_to._handler._loop = None
+            client_ack_to._handler.shutdown(wait=False)
+            wecom_mod._reset_wecom_aibot_client()
+
+    assert res_b["success"] is False
+    assert send_calls_b == ["chat-to"]
+    assert elapsed_b < 2.5, f"ACK wait ignored remaining timeout_seconds=1.0 budget (took {elapsed_b:.2f}s)"
 
 
 def test_jpy_and_krw_currency_suffixes_never_mislabel_as_rmb():

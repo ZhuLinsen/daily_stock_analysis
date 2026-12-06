@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- [修复] 修复默认每日分析（`DAILY_MARKET_CONTEXT_ENABLED=true` 复用大盘上下文时的合并与独立推送）、多市场大盘复盘（`MARKET_REVIEW_REGION=both` 或多区域组合）及飞书/Telegram/企微机器人交互命令（`/analyze`、`/batch`、`/market`）绕过 `#2758` 结构化 `ViewModel` 回退旧版 Markdown 的问题，并补齐 Telegram 与企微 AI Bot 在 `viewmodel=None` 回退路径下的管道表格压平、企微 AI Bot 同步回复（`/ask`、`/chat`、`/research`）超 4096 UTF-8 字节分片与 Web 通知渠道测试注册（`wecom_aibot`）、钉钉 Stream 非 `@` 回复漏发、日股/韩股（`JPY`/`KRW`）财报分红币种后缀及 `/analyze`、`/ask`、`/research` 七市场代码校验对齐。
+- [修复] 修复默认每日分析（`DAILY_MARKET_CONTEXT_ENABLED=true` 复用大盘上下文时的合并与独立推送）、多市场大盘复盘（`MARKET_REVIEW_REGION=both` 或多区域组合，并确保卡片仅去重已完整呈现的指数/板块表、不丢失开高低/外币成交额及未入卡行业或外盘板块表）及飞书/Telegram/企微机器人交互命令（`/analyze`、`/batch`、`/market`）绕过 `#2758` 结构化 `ViewModel` 回退旧版 Markdown 的问题，并补齐 Telegram 与企微 AI Bot 在 `viewmodel=None` 回退路径下的管道表格压平、企微 AI Bot 同步回复（`/ask`、`/chat`、`/research`）超 4096 UTF-8 字节逐片等待回执分片（首片拒绝立即中止并退款）与 Web 通知渠道测试注册（`wecom_aibot`，仅复用当前进程运行中的同凭据长连接单例并全链路严格遵守 `timeout_seconds`）、钉钉 Stream 非 `@` 回复漏发、日股/韩股（`JPY`/`KRW`）财报分红币种后缀及 `/analyze`、`/ask`、`/research` 七市场代码校验对齐。
 
 - [新功能] Server酱推送通道（复用 `SERVERCHAN3_SENDKEY`）新增 **Server酱 Max（`scx-`）** 自动路由与严格格式校验，兼容既有 Server酱³（`sctp`）与 Turbo（`SCT`），并补齐响应 `readkey`/URL 日志与决策信号脱敏及纯空白 SendKey 判定统一。
 
