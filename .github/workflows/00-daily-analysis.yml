@@ -481,7 +481,7 @@ jobs:
           # 实时行情数据源优先级（未设置时由运行时按已配置的 Key 自动选择）
           # 可选值: tickplus, tencent, akshare_sina, efinance, akshare_em, tickflow, tushare
           # 推荐 TickPlus；未显式配置顺序时，TICKPLUS_API_KEY 自动启用 tickplus 优先。
-          REALTIME_SOURCE_PRIORITY: ${{ vars.REALTIME_SOURCE_PRIORITY || secrets.REALTIME_SOURCE_PRIORITY }}
+          REALTIME_SOURCE_PRIORITY: ${{ vars.REALTIME_SOURCE_PRIORITY }}
           # 推荐的统一进阶配置入口：将任意多行 .env 内容放入单一 Secret/Variable（兼容并补充下方单项配置，
           # 显式设置的单项 Secret/Variable 优先，未设置或自定义渠道/进阶参数自动从 DSA_ENV_FILE 生效）
           DSA_ENV_FILE: ${{ secrets.DSA_ENV_FILE || vars.DSA_ENV_FILE }}

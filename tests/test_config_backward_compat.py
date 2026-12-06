@@ -106,5 +106,4 @@ def test_daily_analysis_workflow_supports_dsa_env_file() -> None:
     env = analyze_step["env"]
     assert env["DSA_ENV_FILE"] == "${{ secrets.DSA_ENV_FILE || vars.DSA_ENV_FILE }}"
     assert "vars.LOG_LEVEL" in env["LOG_LEVEL"]
-    assert "secrets.REALTIME_SOURCE_PRIORITY" in env["REALTIME_SOURCE_PRIORITY"]
     assert "DSA_ENV_FILE" in analyze_step["run"]

@@ -2142,7 +2142,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # 配置日志（输出到控制台和文件；同时尊重 CLI --debug 与 .env DEBUG=true）
     try:
-        _setup_runtime_logging(config.log_dir, debug=args.debug or config.debug)
+        _setup_runtime_logging(
+            config.log_dir,
+            debug=bool(args.debug or getattr(config, "debug", False)),
+        )
     except Exception as exc:
         logger.exception("Failed to switch to configured log directory: %s", exc)
         return 1
