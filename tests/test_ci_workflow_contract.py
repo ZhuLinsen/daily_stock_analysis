@@ -489,7 +489,18 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     docker_matrix = jobs["docker-build"]["strategy"]["matrix"]["include"]
     assert {"platform": "linux/amd64", "arch": "amd64", "runner": "ubuntu-24.04"} in docker_matrix
     assert {"platform": "linux/arm64", "arch": "arm64", "runner": "ubuntu-24.04-arm"} in docker_matrix
+    assert set(jobs["pre-release-gate"]["needs"]) == {"validate-release"}
+    assert jobs["pre-release-gate"]["strategy"]["fail-fast"] == "false"
+    assert jobs["pre-release-gate"]["strategy"]["matrix"]["shard"] == ["1", "2", "3"]
+    assert set(jobs["docker-build"]["needs"]) == {
+        "validate-release",
+        "pre-release-gate",
+        "release-notes",
+    }
+    assert set(jobs["desktop-windows"]["needs"]) == {"validate-release"}
+    assert set(jobs["desktop-macos"]["needs"]) == {"validate-release"}
     assert set(jobs["docker-merge-manifest"]["needs"]) == {
+        "validate-release",
         "pre-release-gate",
         "release-notes",
         "docker-build",
@@ -497,16 +508,18 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
         "desktop-macos",
     }
     assert set(jobs["publish-release"]["needs"]) == {
+        "validate-release",
         "pre-release-gate",
         "release-notes",
         "docker-merge-manifest",
         "desktop-windows",
         "desktop-macos",
     }
+    assert "permissions" not in jobs["validate-release"]
     assert "permissions" not in jobs["pre-release-gate"]
-    assert jobs["release-notes"]["needs"] == ["pre-release-gate"]
+    assert jobs["release-notes"]["needs"] == ["validate-release"]
     assert jobs["release-notes"]["permissions"]["contents"] == "write"
-    pre_outputs = jobs["pre-release-gate"]["outputs"]
+    pre_outputs = jobs["validate-release"]["outputs"]
     assert "ghcr_repo" not in pre_outputs
     assert "dockerhub_repo" not in pre_outputs
     for job_name in ("docker-build", "docker-merge-manifest"):
@@ -525,10 +538,12 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
         assert "tr '[:upper:]' '[:lower:]'" in str(resolve_dockerhub.get("run", ""))
     build_text = yaml.dump(jobs["docker-build"], sort_keys=False, width=4096)
     merge_text = yaml.dump(jobs["docker-merge-manifest"], sort_keys=False, width=4096)
-    assert "needs.pre-release-gate.outputs.ghcr_repo" not in build_text
-    assert "needs.pre-release-gate.outputs.ghcr_repo" not in merge_text
-    assert "needs.pre-release-gate.outputs.dockerhub_repo" not in build_text
-    assert "needs.pre-release-gate.outputs.dockerhub_repo" not in merge_text
+    assert "needs.validate-release.outputs.ghcr_repo" not in build_text
+    assert "needs.validate-release.outputs.ghcr_repo" not in merge_text
+    assert "needs.validate-release.outputs.dockerhub_repo" not in build_text
+    assert "needs.validate-release.outputs.dockerhub_repo" not in merge_text
+    assert "needs.pre-release-gate.outputs." not in build_text
+    assert "needs.pre-release-gate.outputs." not in merge_text
     assert "${{ env.GHCR_REPO }}" in build_text
     assert "${{ env.GHCR_REPO }}" in merge_text
     assert "${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}" not in build_text
