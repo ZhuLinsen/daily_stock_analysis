@@ -2140,9 +2140,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(format_doctor_report(report))
         return 0 if report.get("status") != "error" else 1
 
-    # 配置日志（输出到控制台和文件）
+    # 配置日志（输出到控制台和文件；同时尊重 CLI --debug 与 .env DEBUG=true）
     try:
-        _setup_runtime_logging(config.log_dir, debug=args.debug)
+        _setup_runtime_logging(config.log_dir, debug=args.debug or config.debug)
     except Exception as exc:
         logger.exception("Failed to switch to configured log directory: %s", exc)
         return 1

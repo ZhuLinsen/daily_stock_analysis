@@ -241,7 +241,7 @@ const ESSENTIAL_SETTING_KEYS = new Set([
   'STOCK_LIST',
   'REPORT_LANGUAGE',
   'MARKET_REVIEW_ENABLED',
-  'LLM_CHANNELS',
+  'LITELLM_MODEL',
   'MODELFLARE_KEY',
   'AIHUBMIX_KEY',
   'GEMINI_API_KEY',
@@ -251,14 +251,18 @@ const ESSENTIAL_SETTING_KEYS = new Set([
   'OLLAMA_API_BASE',
   'TUSHARE_TOKEN',
   'TICKPLUS_API_KEY',
+  'TAVILY_API_KEYS',
+  'BOCHA_API_KEYS',
   'WECHAT_WEBHOOK_URL',
   'FEISHU_WEBHOOK_URL',
+  'DINGTALK_WEBHOOK_URL',
   'TELEGRAM_BOT_TOKEN',
   'TELEGRAM_CHAT_ID',
   'EMAIL_SENDER',
-  'SCHEDULE_ENABLED',
-  'SCHEDULE_TIME',
+  'EMAIL_PASSWORD',
+  'EMAIL_RECEIVERS',
   'AGENT_MODE',
+  'BACKTEST_ENABLED',
 ]);
 
 function getConfigItem(items: SystemConfigItem[], key: string) {
@@ -1105,6 +1109,19 @@ const SettingsPage: React.FC = () => {
     ? Math.max(0, activeItems.length - effectiveVisibleItems.length)
     : 0;
   const hasActiveConfigItems = effectiveVisibleItems.length > 0 || effectivePromptCacheAdvancedItems.length > 0;
+  const navItemsByCategory = useMemo(() => {
+    const filtered: Record<string, SystemConfigItem[]> = {};
+    for (const category of categories) {
+      const cat = category.category;
+      const visible = (itemsByCategory[cat] || []).filter(
+        (item) => !isItemHiddenInSettings(cat, item, aiModelHasConfiguredChannels, aiModelHasConfiguredYaml),
+      );
+      const essential = visible.filter((item) => ESSENTIAL_SETTING_KEYS.has(item.key));
+      filtered[cat] = settingsMode === 'essential' && essential.length > 0 ? essential : visible;
+    }
+    return filtered;
+  }, [categories, itemsByCategory, aiModelHasConfiguredChannels, aiModelHasConfiguredYaml, settingsMode]);
+
   const trimmedSearchQuery = searchQuery.trim().toLowerCase();
   const searchMatches = useMemo(() => {
     if (!trimmedSearchQuery) {
@@ -1639,7 +1656,7 @@ const SettingsPage: React.FC = () => {
           <aside className="lg:sticky lg:top-4 lg:self-start">
             <SettingsCategoryNav
               categories={categories}
-              itemsByCategory={itemsByCategory}
+              itemsByCategory={navItemsByCategory}
               activeCategory={activeCategory}
               onSelect={setActiveCategory}
             />
