@@ -16,11 +16,12 @@ A股自选股智能分析系统 - 通知层
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import List, Dict, Any, Optional, Tuple, TYPE_CHECKING
+from typing import List, Dict, Any, Mapping, Optional, Sequence, Tuple, TYPE_CHECKING
 from enum import Enum
 
 from src.config import Config, get_config
@@ -67,6 +68,13 @@ from src.utils.data_processing import (
     signal_attribution_has_content,
     signal_attribution_weight_items,
     normalize_model_used,
+)
+from src.services.report_renderer import (
+    build_checklist_markdown_lines,
+    clean_position_value,
+    clean_sniper_value,
+    flagged_checklist_items,
+    format_attribution_weights_line,
 )
 from src.notification_sender import (
     AstrbotSender,
@@ -495,6 +503,105 @@ class NotificationService(
 
     def _should_show_llm_model(self) -> bool:
         return bool(getattr(self._config, "report_show_llm_model", self._report_show_llm_model))
+
+    def _extract_fundamentals_for_viewmodel(
+        self,
+        result: AnalysisResult,
+        labels: Mapping[str, str],
+    ) -> Tuple[Sequence[Any], Sequence[Any], Sequence[str]]:
+        """Project financial summary, dividend and related boards for rich renderers."""
+        from src.services.report_viewmodel import MetricVM
+
+        blocks = self._get_fundamental_blocks(result)
+        report = blocks.get("financial_report") or {}
+        growth = blocks.get("growth") or {}
+        currency = report.get("currency") if isinstance(report.get("currency"), str) else None
+
+        fin_pairs = (
+            (labels.get("report_date_label", "报告期"), self._format_text(report.get("report_date"))),
+            (labels.get("revenue_label", "营业收入"), self._format_amount_cn(report.get("revenue"), currency)),
+            (labels.get("net_profit_label", "归母净利润"), self._format_amount_cn(report.get("net_profit_parent"), currency)),
+            (labels.get("operating_cash_flow_label", "经营现金流"), self._format_amount_cn(report.get("operating_cash_flow"), currency)),
+            (labels.get("roe_label", "ROE"), self._format_percent(report.get("roe") if report.get("roe") is not None else growth.get("roe"))),
+            (labels.get("revenue_yoy_label", "营收同比"), self._format_percent(growth.get("revenue_yoy"))),
+            (labels.get("net_profit_yoy_label", "净利同比"), self._format_percent(growth.get("net_profit_yoy"))),
+            (labels.get("gross_margin_label", "毛利率"), self._format_percent(growth.get("gross_margin"))),
+        )
+        financials = [MetricVM(label=k, value=v) for k, v in fin_pairs if v and v != "N/A"]
+
+        dividend_data = blocks.get("dividend") or {}
+        div_currency = dividend_data.get("currency") if isinstance(dividend_data.get("currency"), str) else currency
+        events = dividend_data.get("events") if isinstance(dividend_data.get("events"), list) else []
+        latest_event = events[0] if events and isinstance(events[0], dict) else {}
+        ttm_count = dividend_data.get("ttm_event_count")
+        div_pairs = (
+            (labels.get("ttm_cash_dividend_label", "近12月每股分红"), self._format_per_share(dividend_data.get("ttm_cash_dividend_per_share"), div_currency)),
+            (labels.get("ttm_event_count_label", "分红次数"), str(ttm_count) if isinstance(ttm_count, int) else "N/A"),
+            (labels.get("ttm_dividend_yield_label", "TTM 股息率"), self._format_percent(dividend_data.get("ttm_dividend_yield_pct"))),
+            (labels.get("latest_ex_dividend_label", "最近除息日"), self._format_text(latest_event.get("ex_dividend_date") or latest_event.get("event_date"))),
+        )
+        dividend = [MetricVM(label=k, value=v) for k, v in div_pairs if v and v != "N/A"]
+
+        sectors: List[str] = []
+        for raw in (blocks.get("belong_boards") or [])[:6]:
+            if isinstance(raw, dict):
+                name = str(raw.get("name") or "").strip()
+            else:
+                name = str(raw or "").strip()
+            if name and name not in sectors:
+                sectors.append(name)
+
+        return financials, dividend, sectors
+
+    def build_report_viewmodel(
+        self,
+        results: List[AnalysisResult],
+        *,
+        report_date: Optional[str] = None,
+        summary_only: Optional[bool] = None,
+        markdown_fallback: str = "",
+        market_review: Optional[Any] = None,
+        history_by_code: Optional[Dict[str, Any]] = None,
+    ):
+        """Build the runtime DashboardReportViewModel for channel-native renderers."""
+        from src.services.report_viewmodel import build_dashboard_viewmodel
+
+        report_language = self._get_report_language(results)
+        effective_summary_only = (
+            bool(getattr(self, "_report_summary_only", False))
+            if summary_only is None
+            else bool(summary_only)
+        )
+        effective_history = (
+            history_by_code
+            if history_by_code is not None
+            else self._get_history_compare_context(results).get("history_by_code", {})
+        )
+        return build_dashboard_viewmodel(
+            results,
+            report_language=report_language,
+            report_date=report_date,
+            summary_only=effective_summary_only,
+            show_llm_model=self._should_show_llm_model(),
+            markdown_fallback=markdown_fallback,
+            market_status_line=self._public_market_status_line(results, report_language),
+            fundamentals_fn=self._extract_fundamentals_for_viewmodel,
+            empty_news_fn=self._empty_news_disclosure,
+            market_review=market_review,
+            history_by_code=effective_history,
+        )
+
+    @staticmethod
+    def _supports_viewmodel_kwarg(fn: Any) -> bool:
+        """Return True only when callable explicitly accepts a ``viewmodel`` parameter."""
+        try:
+            param = inspect.signature(fn).parameters.get("viewmodel")
+        except (TypeError, ValueError):
+            return False
+        return param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
 
     @staticmethod
     def detect_configured_channels(config: Config) -> List[NotificationChannel]:
@@ -1257,21 +1364,7 @@ class NotificationService(
     @staticmethod
     def _clean_sniper_value(value: Any) -> str:
         """Normalize sniper point values and remove redundant label prefixes."""
-        if value is None:
-            return 'N/A'
-        if isinstance(value, (int, float)):
-            return str(value)
-        if not isinstance(value, str):
-            return str(value)
-        if not value or value == 'N/A':
-            return value
-        prefixes = ['理想买入点：', '次优买入点：', '止损位：', '目标位：',
-                     '理想买入点:', '次优买入点:', '止损位:', '目标位:',
-                     'Ideal Entry:', 'Secondary Entry:', 'Stop Loss:', 'Target:']
-        for prefix in prefixes:
-            if value.startswith(prefix):
-                return value[len(prefix):]
-        return value
+        return clean_sniper_value(value)
 
     @staticmethod
     def _phase_decision_list(value: Any) -> List[str]:
@@ -1605,7 +1698,7 @@ class NotificationService(
                     if price_data:
                         bias_status = price_data.get('bias_status', 'N/A')
                         report_lines.extend([
-                            f"| {labels['price_metrics_label']} | {labels['current_price_label']} |",
+                            f"| {labels['price_metrics_label']} | {labels['metric_value_label']} |",
                             "|---------|------|",
                             f"| {labels['current_price_label']} | {price_data.get('current_price', 'N/A')} |",
                             f"| {labels['ma5_label']} | {price_data.get('ma5', 'N/A')} |",
@@ -1663,12 +1756,12 @@ class NotificationService(
                         report_lines.extend([
                             f"**📍 {labels['action_points_heading']}**",
                             "",
-                            f"| {labels['action_points_heading']} | {labels['current_price_label']} |",
+                            f"| {labels['level_label']} | {labels['level_price_label']} |",
                             "|---------|------|",
-                            f"| 🎯 {labels['ideal_buy_label']} | {self._clean_sniper_value(sniper.get('ideal_buy', 'N/A'))} |",
-                            f"| 🔵 {labels['secondary_buy_label']} | {self._clean_sniper_value(sniper.get('secondary_buy', 'N/A'))} |",
-                            f"| 🛑 {labels['stop_loss_label']} | {self._clean_sniper_value(sniper.get('stop_loss', 'N/A'))} |",
-                            f"| 🎊 {labels['take_profit_label']} | {self._clean_sniper_value(sniper.get('take_profit', 'N/A'))} |",
+                            f"| {labels['ideal_buy_label']} | {self._clean_sniper_value(sniper.get('ideal_buy', 'N/A'))} |",
+                            f"| {labels['secondary_buy_label']} | {self._clean_sniper_value(sniper.get('secondary_buy', 'N/A'))} |",
+                            f"| {labels['stop_loss_label']} | {self._clean_sniper_value(sniper.get('stop_loss', 'N/A'))} |",
+                            f"| {labels['take_profit_label']} | {self._clean_sniper_value(sniper.get('take_profit', 'N/A'))} |",
                             "",
                         ])
                     # 仓位策略
@@ -1676,42 +1769,31 @@ class NotificationService(
                     position = position if isinstance(position, dict) else {}
                     if position:
                         report_lines.extend([
-                            f"**💰 {labels['suggested_position_label']}**: {position.get('suggested_position', 'N/A')}",
+                            f"**💰 {labels['suggested_position_label']}**: {clean_position_value(position.get('suggested_position'))}",
                             f"- {labels['entry_plan_label']}: {position.get('entry_plan', 'N/A')}",
                             f"- {labels['risk_control_label']}: {position.get('risk_control', 'N/A')}",
                             "",
                         ])
-                    # 检查清单
+                    # 检查清单（风险 / 缺失 / 通过 分组，风险置顶）
                     checklist = battle.get('action_checklist') if battle else None
                     if isinstance(checklist, list) and checklist:
-                        report_lines.extend([
-                            f"**✅ {labels['checklist_heading']}**",
-                            "",
-                        ])
-                        for item in checklist:
-                            report_lines.append(f"- {item}")
-                        report_lines.append("")
+                        report_lines.extend(build_checklist_markdown_lines(checklist, labels))
 
                 # ========== 信号归因分析 ==========
                 signal_attr = dashboard.get('signal_attribution', {}) if dashboard else {}
                 if signal_attribution_has_content(signal_attr):
                     report_lines.extend([
-                        f"### 🎯 {labels['signal_attribution_heading']}",
+                        f"### 🧭 {labels['signal_attribution_heading']}",
                         "",
                     ])
-                    weight_items = signal_attribution_weight_items(signal_attr)
-                    if weight_items:
-                        report_lines.append(f"**{labels['attribution_weights_label']}**:")
-                        weight_labels = {
-                            "technical_indicators": ("📈", labels['technical_indicators_label']),
-                            "news_sentiment": ("📰", labels['news_sentiment_label']),
-                            "fundamentals": ("📊", labels['fundamentals_label']),
-                            "market_conditions": ("🌐", labels['market_conditions_label']),
-                        }
-                        for key, value in weight_items:
-                            icon, label = weight_labels[key]
-                            report_lines.append(f"- {icon} {label}: {value}%")
-                        report_lines.append("")
+                    weights_line = format_attribution_weights_line(
+                        signal_attribution_weight_items(signal_attr), labels
+                    )
+                    if weights_line:
+                        report_lines.extend([
+                            f"**{labels['attribution_weights_label']}**: {weights_line}",
+                            "",
+                        ])
 
                     # 最强信号
                     if signal_attr.get('strongest_bullish_signal'):
@@ -1904,9 +1986,14 @@ class NotificationService(
                 # 狙击点位
                 sniper = self._as_dict(battle.get('sniper_points'))
                 if sniper:
-                    ideal_buy = str(sniper.get('ideal_buy', ''))
-                    stop_loss = str(sniper.get('stop_loss', ''))
-                    take_profit = str(sniper.get('take_profit', ''))
+                    ideal_buy, stop_loss, take_profit = (
+                        value if value != 'N/A' else ''
+                        for value in (
+                            clean_sniper_value(sniper.get('ideal_buy')),
+                            clean_sniper_value(sniper.get('stop_loss')),
+                            clean_sniper_value(sniper.get('take_profit')),
+                        )
+                    )
                     points = []
                     if ideal_buy:
                         points.append(f"🎯{labels['ideal_buy_label']}:{ideal_buy[:15]}")
@@ -1958,8 +2045,8 @@ class NotificationService(
                 # 检查清单简化版
                 checklist = self._as_list(battle.get('action_checklist'))
                 if checklist:
-                    # 只显示不通过的项目
-                    failed_checks = [str(c) for c in checklist if str(c).startswith('❌') or str(c).startswith('⚠️')]
+                    # 只显示风险 / 缺失项（已去除"检查项N："编号，风险置顶）
+                    failed_checks = flagged_checklist_items(checklist)
                     if failed_checks:
                         lines.append(f"**{labels['failed_checks_heading']}**:")
                         for check in failed_checks[:3]:
@@ -2225,9 +2312,9 @@ class NotificationService(
                 f"| {labels['ideal_buy_label']} | {labels['stop_loss_label']} | {labels['take_profit_label']} |",
                 "|------|------|------|",
             ])
-            ideal_buy = sniper.get('ideal_buy', '-')
-            stop_loss = sniper.get('stop_loss', '-')
-            take_profit = sniper.get('take_profit', '-')
+            ideal_buy = clean_sniper_value(sniper.get('ideal_buy'))
+            stop_loss = clean_sniper_value(sniper.get('stop_loss'))
+            take_profit = clean_sniper_value(sniper.get('take_profit'))
             lines.append(f"| {ideal_buy} | {stop_loss} | {take_profit} |")
             lines.append("")
 
@@ -2235,23 +2322,18 @@ class NotificationService(
         signal_attr = self._as_dict(dashboard.get('signal_attribution'))
         if signal_attribution_has_content(signal_attr):
             lines.extend([
-                f"### 🎯 {labels.get('signal_attribution_heading', '信号归因分析')}",
+                f"### 🧭 {labels.get('signal_attribution_heading', '信号归因分析')}",
                 "",
             ])
-            # 归因权重
-            weight_items = signal_attribution_weight_items(signal_attr)
-            if weight_items:
-                lines.append(f"**{labels.get('attribution_weights_label', '归因权重')}**:")
-                weight_labels = {
-                    "technical_indicators": ("📈", labels.get('technical_indicators_label', '技术指标')),
-                    "news_sentiment": ("📰", labels.get('news_sentiment_label', '新闻舆情')),
-                    "fundamentals": ("📊", labels.get('fundamentals_label', '基本面')),
-                    "market_conditions": ("🌐", labels.get('market_conditions_label', '市场环境')),
-                }
-                for key, value in weight_items:
-                    icon, label = weight_labels[key]
-                    lines.append(f"- {icon} {label}: {value}%")
-                lines.append("")
+            # 归因权重（单行紧凑展示）
+            weights_line = format_attribution_weights_line(
+                signal_attribution_weight_items(signal_attr), labels
+            )
+            if weights_line:
+                lines.extend([
+                    f"**{labels.get('attribution_weights_label', '归因权重')}**: {weights_line}",
+                    "",
+                ])
 
             # 最强信号
             bullish = signal_attr.get('strongest_bullish_signal')
@@ -2757,12 +2839,15 @@ class NotificationService(
         email_stock_codes: Optional[List[str]],
         email_send_to_all: bool,
         route_type: Optional[str] = None,
+        viewmodel: Optional[Any] = None,
     ) -> bool:
         use_image = self._should_use_image_for_channel(channel, image_bytes)
         sanitized_content = strip_hidden_markdown_metadata(content).strip()
         if channel == NotificationChannel.WECHAT:
             if use_image:
                 return self._send_wechat_image(image_bytes)
+            if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_to_wechat):
+                return self.send_to_wechat(content, viewmodel=viewmodel)
             return self.send_to_wechat(content)
         if channel == NotificationChannel.FEISHU:
             if getattr(self, "_feishu_send_as_file", False) and route_type == "report":
@@ -2771,12 +2856,16 @@ class NotificationService(
                     sanitized_content, filename=f"report_{date_str}.md"
                 )
                 return self.send_feishu_file(filepath)
+            if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_to_feishu):
+                return self.send_to_feishu(sanitized_content, viewmodel=viewmodel)
             return self.send_to_feishu(sanitized_content)
         if channel == NotificationChannel.DINGTALK:
             return self.send_to_dingtalk(sanitized_content)
         if channel == NotificationChannel.TELEGRAM:
             if use_image:
                 return self._send_telegram_photo(image_bytes)
+            if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_to_telegram):
+                return self.send_to_telegram(content, viewmodel=viewmodel)
             return self.send_to_telegram(content)
         if channel == NotificationChannel.EMAIL:
             receivers = None
@@ -2786,6 +2875,12 @@ class NotificationService(
                 receivers = self.get_receivers_for_stocks(email_stock_codes)
             if use_image:
                 return self._send_email_with_inline_image(image_bytes, receivers=receivers)
+            if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_to_email):
+                return self.send_to_email(
+                    sanitized_content,
+                    receivers=receivers,
+                    viewmodel=viewmodel,
+                )
             return self.send_to_email(
                 sanitized_content,
                 receivers=receivers,
@@ -2797,6 +2892,8 @@ class NotificationService(
         if channel == NotificationChannel.GOTIFY:
             return self.send_to_gotify(sanitized_content)
         if channel == NotificationChannel.PUSHPLUS:
+            if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_to_pushplus):
+                return self.send_to_pushplus(sanitized_content, viewmodel=viewmodel)
             return self.send_to_pushplus(sanitized_content)
         if channel == NotificationChannel.SERVERCHAN3:
             return self.send_to_serverchan3(sanitized_content)
@@ -2813,6 +2910,8 @@ class NotificationService(
         if channel == NotificationChannel.ASTRBOT:
             return self.send_to_astrbot(sanitized_content)
         if channel == NotificationChannel.WECOM_AIBOT:
+            if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_to_wecom_aibot_chat):
+                return self.send_to_wecom_aibot_chat(sanitized_content, viewmodel=viewmodel)
             return self.send_to_wecom_aibot_chat(sanitized_content)
         logger.warning(f"Unsupported notification channel: {channel}")
         return False
@@ -2827,6 +2926,7 @@ class NotificationService(
         dedup_key: Optional[str] = None,
         cooldown_key: Optional[str] = None,
         structured_payload: Optional[Dict[str, Any]] = None,
+        viewmodel: Optional[Any] = None,
     ) -> NotificationDispatchResult:
         """
         Send a notification and return per-channel diagnostics.
@@ -2980,13 +3080,18 @@ class NotificationService(
             channel_name = ChannelDetector.get_channel_name(channel)
             started_at = time.monotonic()
             try:
+                static_kwargs: Dict[str, Any] = {
+                    "image_bytes": image_bytes,
+                    "email_stock_codes": email_stock_codes,
+                    "email_send_to_all": email_send_to_all,
+                    "route_type": route_type,
+                }
+                if viewmodel is not None and self._supports_viewmodel_kwarg(self._send_to_static_channel):
+                    static_kwargs["viewmodel"] = viewmodel
                 result = self._send_to_static_channel(
                     channel,
                     content,
-                    image_bytes=image_bytes,
-                    email_stock_codes=email_stock_codes,
-                    email_send_to_all=email_send_to_all,
-                    route_type=route_type,
+                    **static_kwargs,
                 )
                 latency_ms = int((time.monotonic() - started_at) * 1000)
 
@@ -3049,6 +3154,7 @@ class NotificationService(
         dedup_key: Optional[str] = None,
         cooldown_key: Optional[str] = None,
         structured_payload: Optional[Dict[str, Any]] = None,
+        viewmodel: Optional[Any] = None,
     ) -> bool:
         """
         统一发送接口 - 向所有已配置的渠道发送。
@@ -3056,16 +3162,18 @@ class NotificationService(
         Returns:
             是否至少有一个渠道发送成功
         """
-        result = self.send_with_results(
-            content,
-            email_stock_codes=email_stock_codes,
-            email_send_to_all=email_send_to_all,
-            route_type=route_type,
-            severity=severity,
-            dedup_key=dedup_key,
-            cooldown_key=cooldown_key,
-            structured_payload=structured_payload,
-        )
+        dispatch_kwargs: Dict[str, Any] = {
+            "email_stock_codes": email_stock_codes,
+            "email_send_to_all": email_send_to_all,
+            "route_type": route_type,
+            "severity": severity,
+            "dedup_key": dedup_key,
+            "cooldown_key": cooldown_key,
+            "structured_payload": structured_payload,
+        }
+        if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_with_results):
+            dispatch_kwargs["viewmodel"] = viewmodel
+        result = self.send_with_results(content, **dispatch_kwargs)
         return bool(result.success)
 
     def save_report_to_file(

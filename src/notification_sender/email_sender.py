@@ -6,7 +6,7 @@ Email 发送提醒服务
 1. 通过 SMTP 发送 Email 消息
 """
 import logging
-from typing import Optional, List
+from typing import Any, Optional, List
 from datetime import datetime
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -18,6 +18,7 @@ import smtplib
 from data_provider.base import normalize_stock_code
 from src.config import Config
 from src.formatters import markdown_to_html_document, strip_hidden_markdown_metadata
+from src.services.email_card_renderer import render_email_card_html
 
 
 logger = logging.getLogger(__name__)
@@ -138,6 +139,7 @@ class EmailSender:
         receivers: Optional[List[str]] = None,
         *,
         timeout_seconds: Optional[float] = None,
+        viewmodel: Optional[Any] = None,
     ) -> bool:
         """
         通过 SMTP 发送邮件（自动识别 SMTP 服务器）
@@ -146,6 +148,7 @@ class EmailSender:
             content: 邮件内容（支持 Markdown，会转换为 HTML）
             subject: 邮件主题（可选，默认自动生成）
             receivers: 收件人列表（可选，默认使用配置的 receivers）
+            viewmodel: 可选结构化报告 ViewModel；提供时优先渲染机构研报卡片 HTML，失败自动回退 Markdown HTML
             
         Returns:
             是否发送成功
@@ -165,10 +168,18 @@ class EmailSender:
                 date_str = datetime.now().strftime('%Y-%m-%d')
                 subject = f"📈 股票智能分析报告 - {date_str}"
 
-            sanitized_content = strip_hidden_markdown_metadata(content).strip()
-            
-            # 将 Markdown 转换为简单 HTML
-            html_content = markdown_to_html_document(sanitized_content)
+            sanitized_content = strip_hidden_markdown_metadata(content or "").strip()
+            if not sanitized_content and viewmodel is not None:
+                sanitized_content = strip_hidden_markdown_metadata(
+                    str(getattr(viewmodel, "markdown_fallback", "") or "")
+                ).strip()
+
+            # 优先使用结构化 ViewModel 渲染卡片 HTML，失败或未提供时回退 Markdown HTML
+            html_content: Optional[str] = None
+            if viewmodel is not None:
+                html_content = render_email_card_html(viewmodel)
+            if not html_content:
+                html_content = markdown_to_html_document(sanitized_content)
             
             # 构建邮件
             msg = MIMEMultipart('alternative')

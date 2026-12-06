@@ -64,6 +64,7 @@ class MarketReviewRunResult:
 
     report: str
     market_review_payload: Dict[str, Any] = field(default_factory=dict)
+    viewmodel: Optional[Any] = None
 
 
 def _refresh_market_review_history_diagnostics(*, query_id: str) -> None:
@@ -289,6 +290,9 @@ def run_market_review(
                 exc,
             )
 
+    primary_overview: Optional[Any] = None
+    review_viewmodel: Optional[Any] = None
+
     try:
         if len(run_markets) > 1:
             # 多市场顺序执行，合并报告
@@ -390,6 +394,7 @@ def run_market_review(
                 )
             else:
                 review_result = market_analyzer.run_daily_review_with_snapshot()
+            primary_overview = getattr(review_result, "overview", None)
             review_report = review_result.report
             market_light_snapshots = {}
             _collect_market_light_snapshot(
@@ -480,13 +485,26 @@ def run_market_review(
                     "route_type": "report",
                 }
                 try:
-                    supports_payload = (
-                        "structured_payload" in inspect.signature(notifier.send).parameters
-                    )
+                    send_params = inspect.signature(notifier.send).parameters
                 except (TypeError, ValueError):
-                    supports_payload = False
-                if supports_payload:
+                    send_params = {}
+                if "structured_payload" in send_params:
                     send_kwargs["structured_payload"] = market_review_payload
+                if "viewmodel" in send_params and primary_overview is not None:
+                    try:
+                        from src.services.report_viewmodel import build_market_review_viewmodel
+
+                        review_viewmodel = build_market_review_viewmodel(
+                            primary_overview,
+                            report_markdown=report_content,
+                            report_language=getattr(runtime_config, "report_language", "zh"),
+                        )
+                        send_kwargs["viewmodel"] = review_viewmodel
+                    except Exception as vm_exc:
+                        logger.warning(
+                            "[MarketReview] Failed to build market review ViewModel; falling back to Markdown: %s",
+                            vm_exc,
+                        )
                 success = notifier.send(report_content, **send_kwargs)
                 _record_market_review_notification_run(
                     query_id=history_query_id,
@@ -542,9 +560,24 @@ def run_market_review(
                 )
             
             if return_structured:
+                if review_viewmodel is None and primary_overview is not None:
+                    try:
+                        from src.services.report_viewmodel import build_market_review_viewmodel
+
+                        review_viewmodel = build_market_review_viewmodel(
+                            primary_overview,
+                            report_markdown=markdown_report,
+                            report_language=getattr(runtime_config, "report_language", "zh"),
+                        )
+                    except Exception as vm_exc:
+                        logger.warning(
+                            "[MarketReview] Failed to build structured return ViewModel: %s",
+                            vm_exc,
+                        )
                 return MarketReviewRunResult(
                     report=review_report,
                     market_review_payload=market_review_payload,
+                    viewmodel=review_viewmodel,
                 )
             if merge_notification:
                 return merge_markdown_report
