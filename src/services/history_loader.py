@@ -8,6 +8,7 @@ Fixes #1066 – eliminates 45+ redundant HTTP requests per stock in Agent mode.
 """
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 import contextvars
 import logging
 from datetime import date, datetime, timedelta
@@ -16,7 +17,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
-from src.core.stock_execution_context import raise_if_stock_cancelled
+from src.core.stock_execution_context import (
+    is_current_stock_cancelled,
+    raise_if_stock_cancelled,
+)
 
 logger = logging.getLogger(__name__)
 _CACHE_MIN_RECORDS = 30
@@ -207,7 +211,7 @@ def load_history_df(
                 stock_code, len(db_df), days,
             )
             return db_df, "db_cache"
-    except HistoryIdentityError:
+    except (HistoryIdentityError, CancelledError):
         raise
     except Exception as e:
         logger.debug("load_history_df(%s): DB read failed: %s", stock_code, e)
@@ -251,8 +255,13 @@ def load_history_df(
     df: Optional[pd.DataFrame] = None
     source: str = "none"
     try:
+        raise_if_stock_cancelled()
         manager = _get_fetcher_manager()
-        for _attempt in range(2):
+        while True:
+            raise_if_stock_cancelled()
+            if is_tool_cancellation_requested():
+                break
+
             leader = False
             with _inflight_lock:
                 entries = _inflight_fetches.get(flight_key, [])
@@ -271,11 +280,28 @@ def load_history_df(
 
             if leader:
                 try:
+                    raise_if_stock_cancelled()
                     fetched_df, fetched_source = _run_network_fetch(manager)
-                    flight.df = fetched_df.copy(deep=True) if fetched_df is not None else None
-                    flight.source = fetched_source
-                    df = fetched_df
-                    source = fetched_source
+                    if is_current_stock_cancelled():
+                        flight.cancelled = True
+                        raise_if_stock_cancelled()
+                    if (
+                        (fetched_df is None or fetched_df.empty)
+                        and is_tool_cancellation_requested()
+                    ):
+                        flight.cancelled = True
+                    else:
+                        flight.df = (
+                            fetched_df.copy(deep=True)
+                            if fetched_df is not None
+                            else None
+                        )
+                        flight.source = fetched_source
+                        df = fetched_df
+                        source = fetched_source
+                except CancelledError:
+                    flight.cancelled = True
+                    raise
                 except Exception as e:
                     logger.warning(
                         "load_history_df(%s): DataFetcherManager failed: %s",
@@ -305,6 +331,7 @@ def load_history_df(
                 raise_if_stock_cancelled()
                 if is_tool_cancellation_requested():
                     break
+            raise_if_stock_cancelled()
             if not flight.event.is_set():
                 break
             if flight.cancelled:
@@ -325,6 +352,8 @@ def load_history_df(
                 or (fetched_latest_date, len(df)) >= (db_latest_date, len(db_df))
             ):
                 return df, source
+    except CancelledError:
+        raise
     except Exception as e:
         logger.warning("load_history_df(%s): DataFetcherManager failed: %s", stock_code, e)
 

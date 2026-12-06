@@ -376,6 +376,164 @@ class HistoryLoaderTestCase(unittest.TestCase):
         df1.attrs["_history_source"] = "mutated"
         self.assertNotIn("_history_source", df2.attrs)
 
+    def test_single_flight_leader_per_tool_timeout_propagates_cancelled_and_follower_retries_fresh(self):
+        from concurrent.futures import CancelledError, ThreadPoolExecutor
+        import contextvars
+        import threading
+        import time
+        from src.agent.tools.execution import TOOL_CANCEL_EVENT
+        from src.core.stock_execution_context import (
+            StockCancellationToken,
+            raise_if_stock_cancelled,
+            set_current_stock_cancellation,
+            track_stock_worker_abandonment,
+        )
+        from src.services.history_loader import _inflight_fetches, load_history_df
+
+        target = date(2026, 4, 18)
+        stale_date = date(2026, 4, 10)
+        stale_bars = []
+        for idx in range(30):
+            bar = MagicMock()
+            bar_day = stale_date - timedelta(days=idx)
+            bar.date = bar_day
+            bar.to_dict.return_value = {"date": bar_day.isoformat(), "close": 90.0 + idx}
+            stale_bars.append(bar)
+
+        fresh_df = pd.DataFrame(
+            [{"date": (target - timedelta(days=idx)).isoformat(), "close": 120.0 + idx} for idx in range(30)]
+        )
+
+        leader_entered = threading.Event()
+        leader_release = threading.Event()
+        leader_cancel_event = threading.Event()
+        follower_cancel_event = threading.Event()
+        call_count = 0
+        call_lock = threading.Lock()
+
+        class _AsymmetricTimeoutManager:
+            def get_daily_data(self, stock_code, end_date=None, days=60, **kwargs):
+                nonlocal call_count
+                with call_lock:
+                    call_count += 1
+                    attempt = call_count
+                if attempt == 1:
+                    leader_entered.set()
+                    leader_release.wait(timeout=2.0)
+                    raise_if_stock_cancelled()
+                    return None, "none"
+                raise_if_stock_cancelled()
+                return fresh_df.copy(), "FreshProvider"
+
+        manager = _AsymmetricTimeoutManager()
+        stale_db = MagicMock()
+        stale_db.get_data_range.return_value = stale_bars
+
+        stock_token = StockCancellationToken()
+        prev_token = set_current_stock_cancellation(stock_token)
+        try:
+            leader_ctx = contextvars.copy_context()
+            leader_ctx.run(track_stock_worker_abandonment, leader_cancel_event)
+            leader_ctx.run(TOOL_CANCEL_EVENT.set, leader_cancel_event)
+
+            follower_ctx = contextvars.copy_context()
+            follower_ctx.run(track_stock_worker_abandonment, follower_cancel_event)
+            follower_ctx.run(TOOL_CANCEL_EVENT.set, follower_cancel_event)
+
+            with patch("src.storage.get_db", return_value=stale_db), \
+                 patch("src.services.history_loader._get_fetcher_manager", return_value=manager):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    leader_fut = pool.submit(leader_ctx.run, load_history_df, "600519", 60, target)
+                    self.assertTrue(leader_entered.wait(timeout=2.0))
+                    follower_fut = pool.submit(follower_ctx.run, load_history_df, "600519", 60, target)
+                    # Let follower join the in-flight leader before cancelling leader
+                    time.sleep(0.08)
+                    leader_cancel_event.set()
+                    leader_release.set()
+
+                    with self.assertRaises(CancelledError):
+                        leader_fut.result(timeout=2.0)
+
+                    follower_df, follower_source = follower_fut.result(timeout=2.0)
+
+            self.assertEqual(call_count, 2)
+            self.assertEqual(follower_source, "FreshProvider")
+            self.assertIsNotNone(follower_df)
+            self.assertEqual(len(follower_df), 30)
+            self.assertEqual(_inflight_fetches, {})
+        finally:
+            set_current_stock_cancellation(prev_token)
+
+    def test_single_flight_whole_stock_cancellation_propagates_without_stale_fallback(self):
+        from concurrent.futures import CancelledError, ThreadPoolExecutor
+        import contextvars
+        import threading
+        import time
+        from src.core.stock_execution_context import (
+            StockCancellationToken,
+            raise_if_stock_cancelled,
+            set_current_stock_cancellation,
+        )
+        from src.services.history_loader import _inflight_fetches, load_history_df
+
+        target = date(2026, 4, 18)
+        stale_date = date(2026, 4, 10)
+        stale_bars = []
+        for idx in range(30):
+            bar = MagicMock()
+            bar_day = stale_date - timedelta(days=idx)
+            bar.date = bar_day
+            bar.to_dict.return_value = {"date": bar_day.isoformat(), "close": 90.0 + idx}
+            stale_bars.append(bar)
+
+        leader_entered = threading.Event()
+        leader_release = threading.Event()
+        call_count = 0
+        call_lock = threading.Lock()
+
+        class _CancellableManager:
+            def get_daily_data(self, stock_code, end_date=None, days=60, **kwargs):
+                nonlocal call_count
+                with call_lock:
+                    call_count += 1
+                leader_entered.set()
+                leader_release.wait(timeout=2.0)
+                raise_if_stock_cancelled()
+                return None, "none"
+
+        manager = _CancellableManager()
+        stale_db = MagicMock()
+        stale_db.get_data_range.return_value = stale_bars
+
+        stock_token = StockCancellationToken()
+        prev_token = set_current_stock_cancellation(stock_token)
+        try:
+            leader_ctx = contextvars.copy_context()
+            follower_ctx = contextvars.copy_context()
+
+            with patch("src.storage.get_db", return_value=stale_db), \
+                 patch("src.services.history_loader._get_fetcher_manager", return_value=manager):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    leader_fut = pool.submit(leader_ctx.run, load_history_df, "600519", 60, target)
+                    self.assertTrue(leader_entered.wait(timeout=2.0))
+                    follower_fut = pool.submit(follower_ctx.run, load_history_df, "600519", 60, target)
+                    time.sleep(0.08)
+
+                    # Whole-stock cancellation must propagate CancelledError out of both
+                    # leader and follower rather than falling back to db_cache_stale.
+                    stock_token.cancel()
+                    leader_release.set()
+
+                    with self.assertRaises(CancelledError):
+                        leader_fut.result(timeout=2.0)
+                    with self.assertRaises(CancelledError):
+                        follower_fut.result(timeout=2.0)
+
+            self.assertEqual(call_count, 1)
+            self.assertEqual(_inflight_fetches, {})
+        finally:
+            set_current_stock_cancellation(prev_token)
+
 
 if __name__ == "__main__":
     unittest.main()
