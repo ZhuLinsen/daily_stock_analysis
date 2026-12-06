@@ -52,11 +52,13 @@ _SENSITIVE_COMPACT_KEY_PHRASES = {
 _SENSITIVE_COMPACT_KEY_PATTERN = re.compile(
     r"authorization|cookie|password|readkey|secret|sendkey|token(?!s)|webhook"
 )
-_URL_PATTERN = re.compile(
-    r"https?://[^\s,;)\]}\"`<>“”‘’「」『』《》（）【】]+",
+_URL_PATTERN = re.compile(r"https?://[^\s,;)\]}]+", re.IGNORECASE)
+_TRAILING_URL_PUNCTUATION = "\"'`<>“”‘’「」『』《》（）【】.。，；！？:"
+_SERVERCHAN_EMBEDDED_URL_PATTERN = re.compile(
+    r"https?://[0-9]+\.(?:push|max)\.ft07\.com/(?:send/)?"
+    r"[^\s,;)\]}\"'`<>“”‘’「」『』《》（）【】。，；！？]+",
     re.IGNORECASE,
 )
-_TRAILING_URL_PUNCTUATION = "'.。，；！？:"
 _BEARER_PATTERN = re.compile(r"\b(bearer\s+)[^\s,;&]+", re.IGNORECASE)
 _AUTHORIZATION_HEADER_PATTERN = re.compile(
     r"\b(authorization|proxy[_-]?authorization)(\s*[:=]\s*)"
@@ -147,6 +149,11 @@ def _sanitize_decision_signal_payload_values(obj: Any) -> Any:
 
 def _redact_sensitive_url_match(match: re.Match[str]) -> str:
     raw_url = match.group(0)
+    embedded_sc = _SERVERCHAN_EMBEDDED_URL_PATTERN.match(raw_url)
+    if embedded_sc is not None:
+        sc_url = embedded_sc.group(0).rstrip(".。，；！？:")
+        if sc_url and _is_sensitive_url(sc_url):
+            return f"[REDACTED_URL]{raw_url[len(sc_url):]}"
     url = raw_url.rstrip(_TRAILING_URL_PUNCTUATION)
     trailing = raw_url[len(url):]
     if url and _is_sensitive_url(url):

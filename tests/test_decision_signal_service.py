@@ -921,6 +921,41 @@ def test_decision_signal_sanitizer_redacts_single_quote_userinfo_and_quoted_max_
     assert "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx" not in str(item["metadata"])
 
 
+def test_decision_signal_sanitizer_preserves_fullwidth_and_curly_quote_urls_redaction(
+    isolated_db,
+) -> None:
+    report_url = "https://example.com/报表（盘后）?client_secret=SUPERSECRET123"
+    curly_cred_url = "https://user:p”ss@example.com/path"
+    wrapped_max = "通道地址 “https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send”已失效"
+
+    sanitized = sanitize_decision_signal_text(
+        f"report {report_url} cred {curly_cred_url} {wrapped_max}"
+    )
+
+    assert "SUPERSECRET123" not in sanitized
+    assert "p”ss" not in sanitized
+    assert "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx" not in sanitized
+    assert "”已失效" in sanitized
+    assert sanitized.count("[REDACTED_URL]") == 3
+
+    service = DecisionSignalService(db_manager=isolated_db)
+    created = service.create_signal(
+        _payload(
+            source_report_id=400,
+            trace_id="trace-fullwidth-curly-quote-urls",
+            reason=f"report {report_url} cred {curly_cred_url} {wrapped_max}",
+            metadata={"report": report_url, "cred": curly_cred_url, "max": wrapped_max},
+        )
+    )
+    item = created["item"]
+    assert "SUPERSECRET123" not in (item["reason"] or "")
+    assert "p”ss" not in (item["reason"] or "")
+    assert "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx" not in (item["reason"] or "")
+    assert "SUPERSECRET123" not in str(item["metadata"])
+    assert "p”ss" not in str(item["metadata"])
+    assert "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx" not in str(item["metadata"])
+
+
 @pytest.mark.parametrize(
     ("raw_text", "expected_text", "leaked_fragments"),
     [

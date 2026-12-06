@@ -2419,7 +2419,7 @@ class TestServerchan3Sender(unittest.TestCase):
         self.assertTrue(result)
         mock_post.assert_called_once_with(
             "https://sctapi.ftqq.com/SCT12345TAbCdEf.send",
-            json={"title": "Daily Report", "desp": "hello", "options": {}},
+            json={"title": "Daily Report", "desp": "hello", "options": {}, "short": "hello"},
             headers={"Content-Type": "application/json;charset=utf-8"},
             timeout=15,
         )
@@ -2436,7 +2436,7 @@ class TestServerchan3Sender(unittest.TestCase):
         self.assertTrue(result)
         mock_post.assert_called_once_with(
             f"https://12345.max.ft07.com/{key}.send",
-            json={"title": "Max Title", "desp": "market summary", "options": {}},
+            json={"title": "Max Title", "desp": "market summary", "options": {}, "short": "market summary"},
             headers={"Content-Type": "application/json;charset=utf-8"},
             timeout=10,
         )
@@ -2482,10 +2482,54 @@ class TestServerchan3Sender(unittest.TestCase):
         self.assertTrue(result)
         mock_post.assert_called_once_with(
             f"https://12345.push.ft07.com/send/{key}.send",
-            json={"title": "SC3 Title", "desp": "sc3 body", "options": {}},
+            json={"title": "SC3 Title", "desp": "sc3 body", "options": {}, "short": "sc3 body"},
             headers={"Content-Type": "application/json;charset=utf-8"},
             timeout=10,
         )
+
+    def test_whitespace_serverchan_sendkey_treated_as_unconfigured_across_layers(self):
+        from bot.commands.status import StatusCommand
+        from src.config import Config
+        from src.notification import NotificationChannel, NotificationService
+
+        cfg = _config(serverchan3_sendkey="   \t\n ")
+        channels = NotificationService.detect_configured_channels(cfg)
+        self.assertNotIn(NotificationChannel.SERVERCHAN3, channels)
+
+        real_cfg = Config(serverchan3_sendkey="   \t\n ")
+        issues = real_cfg.validate_structured()
+        self.assertTrue(
+            any("未配置通知渠道" in issue.message for issue in issues),
+            f"Expected missing notification warning, got: {[i.message for i in issues]}",
+        )
+
+        status_cmd = StatusCommand()
+        status = status_cmd._collect_status(real_cfg)
+        self.assertFalse(status["notify_push"])
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_max_api_error_returns_false_and_redacts_secrets(self, mock_post):
+        readkey = "SCTSECRETREADKEYERR999"
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        mock_post.return_value = _response(
+            200,
+            {
+                "code": 40001,
+                "message": f"failed for https://12345.max.ft07.com/{key}.send",
+                "data": {"readkey": readkey},
+            },
+        )
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("market summary", title="Max Title")
+
+        self.assertFalse(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(readkey, joined_logs)
+        self.assertNotIn(key, joined_logs)
+        self.assertIn("[REDACTED]", joined_logs)
 
     @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
     def test_send_rejects_invalid_scx_keys_without_fallback_or_secret_leak(self, mock_post):

@@ -4175,7 +4175,7 @@ class Config:
                 and _has_gotify_base_url(self.gotify_url)
             )
             or self.pushplus_token
-            or self.serverchan3_sendkey
+            or (self.serverchan3_sendkey or "").strip()
             or self.custom_webhook_urls
             or self.astrbot_url
             or (self.discord_bot_token and self.discord_main_channel_id)
