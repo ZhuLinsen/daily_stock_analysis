@@ -489,6 +489,25 @@ def _find_column(df: pd.DataFrame, canonical: str) -> Optional[Any]:
     return None
 
 
+def _strip_tz_timestamp(value: Any) -> Any:
+    if value is None:
+        return pd.NaT
+    try:
+        if pd.isna(value):
+            return pd.NaT
+    except (TypeError, ValueError):
+        pass
+    try:
+        ts = pd.Timestamp(value)
+    except (TypeError, ValueError, OverflowError):
+        return pd.NaT
+    if pd.isna(ts):
+        return pd.NaT
+    if ts.tzinfo is not None:
+        return ts.tz_localize(None)
+    return ts
+
+
 def _parse_scalar_naive_timestamp(value: Any) -> Any:
     if value is None:
         return pd.NaT
@@ -521,16 +540,39 @@ def _coerce_naive_datetime_series(series: pd.Series) -> pd.Series:
             [_parse_scalar_naive_timestamp(value) for value in series],
             index=series.index,
         ).pipe(pd.to_datetime, errors="coerce")
-    if parsed.dtype == object or int(parsed.isna().sum()) > int(series.isna().sum()):
-        # On pandas 2.x, object Series with mixed offsets or mixed naive/aware
-        # values can silently coerce differing entries to NaT; parse element-wise.
-        return pd.Series(
-            [_parse_scalar_naive_timestamp(value) for value in series],
-            index=series.index,
-        ).pipe(pd.to_datetime, errors="coerce")
+    if parsed.dtype == object:
+        # Preserve already-parsed elements; only fall back element-wise for
+        # entries that vectorized parsing left as NaT/None on non-missing input.
+        values = [
+            _parse_scalar_naive_timestamp(raw)
+            if (pd.isna(val) and raw is not None and not _is_missing_scalar(raw))
+            else _strip_tz_timestamp(val)
+            for raw, val in zip(series.tolist(), parsed.tolist())
+        ]
+        return pd.to_datetime(pd.Series(values, index=series.index), errors="coerce")
     if isinstance(parsed.dtype, pd.DatetimeTZDtype):
-        return parsed.dt.tz_localize(None)
+        parsed = parsed.dt.tz_localize(None)
+    needs_fallback = parsed.isna() & series.notna()
+    if needs_fallback.any():
+        fallback = pd.to_datetime(
+            pd.Series(
+                [_parse_scalar_naive_timestamp(value) for value in series.loc[needs_fallback]],
+                index=series.index[needs_fallback],
+            ),
+            errors="coerce",
+        )
+        if isinstance(fallback.dtype, pd.DatetimeTZDtype):
+            fallback = fallback.dt.tz_localize(None)
+        parsed = parsed.copy()
+        parsed.loc[needs_fallback] = fallback.astype(parsed.dtype)
     return parsed
+
+
+def _is_missing_scalar(value: Any) -> bool:
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
 
 
 def _date_series(df: pd.DataFrame) -> pd.Series:
