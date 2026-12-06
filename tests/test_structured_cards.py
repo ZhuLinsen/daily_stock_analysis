@@ -1344,3 +1344,40 @@ def test_context_sections_render_cleanly_across_all_four_rich_channels():
         assert ch.count("<font ") == ch.count("</font>")
     lp_all = "".join(lp_chunks)
     assert "**超长前置标题**" in lp_all and "尾标正文KEEP_ME" in lp_all
+
+
+def test_email_card_renderer_prefers_pyinstaller_meipass_and_packaging_bundles_templates(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+    from src.services.email_card_renderer import _resolve_templates_dir
+
+    bundled_templates = tmp_path / "templates"
+    bundled_templates.mkdir(parents=True, exist_ok=True)
+    (bundled_templates / "email_report.html.j2").write_text(
+        "<!DOCTYPE html><html lang=\"{{ html_lang }}\"><body>MEIPASS:{{ doc_title }}</body></html>",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    assert _resolve_templates_dir() == bundled_templates
+    vm = _sample_market_review()
+    rendered = render_email_card_html(vm)
+    assert rendered is not None
+    assert "MEIPASS:2026-04-20 大盘复盘" in rendered
+
+    empty_bundle = tmp_path / "empty_bundle"
+    empty_bundle.mkdir()
+    monkeypatch.setattr(sys, "_MEIPASS", str(empty_bundle), raising=False)
+    assert (_resolve_templates_dir() / "email_report.html.j2").is_file()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    dockerfile = (repo_root / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    win_script = (repo_root / "scripts" / "build-backend.ps1").read_text(encoding="utf-8")
+    mac_script = (repo_root / "scripts" / "build-backend-macos.sh").read_text(encoding="utf-8")
+
+    assert "COPY templates/ ./templates/" in dockerfile
+    assert "'--add-data', 'templates;templates'" in win_script
+    assert '--add-data "templates:templates"' in mac_script
+    for script_text in (win_script, mac_script):
+        assert "email_report.html.j2" in script_text
+        assert "report_markdown.j2" in script_text
