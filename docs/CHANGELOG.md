@@ -78,6 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [新功能] 新增 A 股收盘情绪快照后端，支持手动提交后台任务、查看规则指标及按实际交易日查询历史趋势。
 - [新功能] 新增可选跨资产上下文通道（cross-asset-v1，Issue #1910 一期，默认关闭）：显式开启 `CROSS_ASSET_CONTEXT_ENABLED=true` 后，个股分析 Prompt 注入“外围环境与跨资产”低敏摘要（一期数据源为 yfinance：港/美/日/韩/台指数 + 富时A50 尽力而为 + VIX + 美债10Y），`risk_appetite` 由确定性投票规则生成，四级 fail-open 降级不中断主分析；Prompt 段落带 UNTRUSTED 哨兵、限行与数值溢出守卫，不配置时主流程零行为差异（Refs #1910）。
 - [文档] 在 `AGENTS.md`、中英文贡献指南、PR 模板与 `analyze-pr` 规范中确立“产品做减法、只做必要高价值改动、把核心功能做简单可靠”的演进与审查原则。
+- [改进] 打通策略观点与决策信号的闭环后验评估及持仓/基本面上下文复用（Fixes #2767）：在 `BacktestService.run_backtest`（覆盖自动回测、CLI `--backtest` 与 API）按相同的标的/市场/别名集合、日期范围与 `min_age_days` 约束，以非阻断方式联动 `SkillOpinionOutcomeService` 与 `DecisionSignalOutcomeService`（支持日线历史别名窗口解析）落库后验结果以激活 `AGENT_SKILL_AUTOWEIGHT`；单股流水线在未显式传入 `portfolio_context` 时按市场隔离与兼容 `SS` 前缀零网络请求自动读取本地 SQLite 有效持仓，`AgentOrchestrator._build_context` 与 `BaseAgent._inject_cached_data` 保留预取的 `fundamental_context` 并严格将 `portfolio_context` 脱敏为仅含持仓状态的低敏摘要（不向外部 LLM 发送账户 ID/名称/数量/成本/盈亏），且仅复用与当前分析标的匹配且未超时取消的 Agent 已捕获资讯证据落库以避免重复实时检索。
 - [新功能] 将分析报告组装逻辑下沉至共享服务层（`src/services/report_builder_service.py`），并新增可选的只读 stdio MCP 服务（`python -m src.mcp_server`，可选依赖 `mcp>=1.0.0,<2`，默认关闭持仓与配置写入且分析默认不推送）；文档补充分析会消耗模型额度并可能更新本地缓存的提示。
 - [新功能] Web 与桌面端已保存个股报告的策略点位区新增按需价格点位图，展示近 60 个交易日、MA5/MA20 及可解析的狙击点位参考线。
 - [修复] 数据源超时但个股按时完成时复用分析槽位，取消后跳过迟到的报告和新闻写入，保留 LiteLLM 同模型部署重试。识别英文止损点位倒挂，按发行人筛选同名公告，并保留复合风险警报。

@@ -28,6 +28,11 @@ from typing import Any, Callable, Dict, List, Optional
 
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.dashboard_payload import sanitize_agent_dashboard_payload
+from src.agent.news_evidence import (
+    NewsEvidenceAccumulator,
+    get_current_news_evidence,
+    set_news_evidence_accumulator,
+)
 from src.agent.protocols import StageFailureReason
 from src.agent.stream_events import stream_event
 from src.agent.tools.registry import ToolRegistry
@@ -1188,8 +1193,10 @@ def _execute_tools(
     abandoned_tools = threading.Event()
     pool = stock_child_thread_pool(min(len(plan), 5), "agent-tool", abandon_workers_when=abandoned_tools)
     stock_token = get_current_stock_cancellation()
+    parent_news_evidence = get_current_news_evidence()
     futures: Dict[Any, Any] = {}
     cancel_of: Dict[Any, threading.Event] = {}
+    staged_news_of: Dict[Any, NewsEvidenceAccumulator] = {}
     # ``deadline_of`` maps a Future to a single-element holder list; the worker
     # writes the deadline into it when it *starts* running (see
     # ``_exec_with_deadline``).  ``None`` until then means "still queued / no
@@ -1205,6 +1212,10 @@ def _execute_tools(
             cancel_event = threading.Event()
             ctx = contextvars.copy_context()
             ctx.run(TOOL_CANCEL_EVENT.set, cancel_event)
+            staged_news: Optional[NewsEvidenceAccumulator] = None
+            if parent_news_evidence is not None:
+                staged_news = NewsEvidenceAccumulator()
+                ctx.run(set_news_evidence_accumulator, staged_news)
             deadline_holder: List[Optional[float]] = [None]
             if stock_token is not None:
                 # A reusable pool thread follows the pool's lifetime. Work
@@ -1213,6 +1224,8 @@ def _execute_tools(
             fut = pool.submit(ctx.run, _exec_with_deadline, tc, per_tool_timeout, deadline_holder)
             futures[fut] = tc
             cancel_of[fut] = cancel_event
+            if staged_news is not None:
+                staged_news_of[fut] = staged_news
             timeout_of[fut] = per_tool_timeout or 0.0
             deadline_of[fut] = deadline_holder
 
@@ -1253,7 +1266,11 @@ def _execute_tools(
             raise_if_stock_cancelled()
             for fut in done:
                 pending.discard(fut)
-                _record(futures[fut], timed_out=False, out=fut.result())
+                out = fut.result()
+                staged_news = staged_news_of.get(fut)
+                if parent_news_evidence is not None and staged_news is not None:
+                    parent_news_evidence.merge_from(staged_news)
+                _record(futures[fut], timed_out=False, out=out)
 
             now = time.monotonic()
             for fut in list(pending):
