@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+import math
 from typing import Any, Dict, List, Optional, Sequence
 
 from src.schemas.analysis_context_pack import (
@@ -377,44 +378,57 @@ def _build_fundamentals_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisC
     coverage = context.get("coverage") if isinstance(context.get("coverage"), dict) else {}
     source_chain = context.get("source_chain") if isinstance(context.get("source_chain"), list) else []
     source = _source_from_chain(source_chain)
+    upcoming_dividends = _extract_upcoming_dividends(context)
+    warnings = _build_upcoming_dividend_warnings(upcoming_dividends)
     metadata = {
         "status": raw_status or None,
         "coverage": coverage,
         "source_chain": source_chain,
+        "upcoming_dividends": upcoming_dividends,
     }
     metadata = {key: value for key, value in metadata.items() if value not in (None, {}, [])}
 
+    items: Dict[str, AnalysisContextItem] = {
+        "status": AnalysisContextItem(
+            status=status,
+            value=raw_status or None,
+            source=source,
+            missing_reason=missing_reason,
+        ),
+        "coverage": AnalysisContextItem(
+            status=_fundamental_payload_status(status, bool(coverage)),
+            value=coverage or None,
+            source=source,
+            missing_reason=_fundamental_payload_missing_reason(
+                raw_status,
+                bool(coverage),
+                "fundamental_coverage_missing",
+            ),
+        ),
+        "source_chain": AnalysisContextItem(
+            status=_fundamental_payload_status(status, bool(source_chain)),
+            value=source_chain or None,
+            source=source,
+            missing_reason=_fundamental_payload_missing_reason(
+                raw_status,
+                bool(source_chain),
+                "fundamental_source_chain_missing",
+            ),
+        ),
+    }
+    if upcoming_dividends is not None:
+        items["upcoming_dividends"] = AnalysisContextItem(
+            status=ContextFieldStatus.AVAILABLE,
+            value=upcoming_dividends,
+            source=source,
+            warnings=list(warnings),
+        )
+
     return AnalysisContextBlock(
         status=status,
-        items={
-            "status": AnalysisContextItem(
-                status=status,
-                value=raw_status or None,
-                source=source,
-                missing_reason=missing_reason,
-            ),
-            "coverage": AnalysisContextItem(
-                status=_fundamental_payload_status(status, bool(coverage)),
-                value=coverage or None,
-                source=source,
-                missing_reason=_fundamental_payload_missing_reason(
-                    raw_status,
-                    bool(coverage),
-                    "fundamental_coverage_missing",
-                ),
-            ),
-            "source_chain": AnalysisContextItem(
-                status=_fundamental_payload_status(status, bool(source_chain)),
-                value=source_chain or None,
-                source=source,
-                missing_reason=_fundamental_payload_missing_reason(
-                    raw_status,
-                    bool(source_chain),
-                    "fundamental_source_chain_missing",
-                ),
-            ),
-        },
+        items=items,
         source=source,
+        warnings=warnings,
         metadata=metadata,
     )
 
@@ -781,3 +795,96 @@ def _source_from_chain(source_chain: Any) -> Optional[str]:
     if isinstance(first, dict):
         return _source_text(first.get("provider") or first.get("source"))
     return _source_text(first)
+
+
+def _extract_upcoming_dividends(context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    earnings_block = context.get("earnings")
+    if not isinstance(earnings_block, Mapping):
+        return None
+    earnings_data = (
+        earnings_block.get("data")
+        if isinstance(earnings_block.get("data"), Mapping)
+        else earnings_block
+    )
+    dividend = earnings_data.get("dividend")
+    if not isinstance(dividend, Mapping):
+        return None
+
+    raw_upcoming = dividend.get("upcoming_events")
+    upcoming_events: List[Dict[str, Any]] = []
+    if isinstance(raw_upcoming, list):
+        for item in raw_upcoming[:5]:
+            if not isinstance(item, Mapping):
+                continue
+            cleaned_item: Dict[str, Any] = {}
+            for date_key in ("event_date", "ex_dividend_date", "record_date", "announcement_date"):
+                raw_date = item.get(date_key)
+                if isinstance(raw_date, str) and raw_date.strip():
+                    cleaned_item[date_key] = raw_date.strip()[:10]
+            cash = item.get("cash_dividend_per_share")
+            if (
+                not isinstance(cash, bool)
+                and isinstance(cash, (int, float))
+                and math.isfinite(float(cash))
+                and float(cash) > 0
+            ):
+                cleaned_item["cash_dividend_per_share"] = round(float(cash), 6)
+            for days_key in ("days_until_ex_dividend", "days_until_event"):
+                raw_days = item.get(days_key)
+                if not isinstance(raw_days, bool) and isinstance(raw_days, int) and raw_days >= 0:
+                    cleaned_item[days_key] = raw_days
+            if cleaned_item:
+                upcoming_events.append(cleaned_item)
+
+    raw_next_ex = dividend.get("next_ex_dividend_date")
+    next_ex_date = (
+        raw_next_ex.strip()[:10]
+        if isinstance(raw_next_ex, str) and raw_next_ex.strip()
+        else None
+    )
+    raw_days_until = dividend.get("days_until_ex_dividend")
+    days_until_ex = (
+        raw_days_until
+        if not isinstance(raw_days_until, bool) and isinstance(raw_days_until, int) and raw_days_until >= 0
+        else None
+    )
+    raw_next_cash = dividend.get("next_cash_dividend_per_share")
+    next_cash = (
+        round(float(raw_next_cash), 6)
+        if not isinstance(raw_next_cash, bool)
+        and isinstance(raw_next_cash, (int, float))
+        and math.isfinite(float(raw_next_cash))
+        and float(raw_next_cash) > 0
+        else None
+    )
+
+    if not upcoming_events and not next_ex_date:
+        return None
+
+    summary: Dict[str, Any] = {
+        "next_ex_dividend_date": next_ex_date,
+        "days_until_ex_dividend": days_until_ex,
+        "upcoming_events": upcoming_events,
+    }
+    if next_cash is not None:
+        summary["next_cash_dividend_per_share"] = next_cash
+    return summary
+
+
+def _build_upcoming_dividend_warnings(
+    upcoming_dividends: Optional[Dict[str, Any]],
+) -> List[str]:
+    if not upcoming_dividends:
+        return []
+    next_ex = upcoming_dividends.get("next_ex_dividend_date")
+    days = upcoming_dividends.get("days_until_ex_dividend")
+    if isinstance(next_ex, str) and next_ex:
+        if isinstance(days, int) and days >= 0:
+            return [f"upcoming_ex_dividend:{next_ex}(T+{days}d)"]
+        return [f"upcoming_ex_dividend:{next_ex}"]
+    upcoming_events = upcoming_dividends.get("upcoming_events")
+    if isinstance(upcoming_events, list) and upcoming_events:
+        first_date = upcoming_events[0].get("event_date")
+        if isinstance(first_date, str) and first_date:
+            return [f"upcoming_dividend:{first_date}"]
+    return ["upcoming_dividend"]

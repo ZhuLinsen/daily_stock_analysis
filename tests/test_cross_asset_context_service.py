@@ -411,3 +411,133 @@ class TestNonFiniteSnapshotSanitization:
         # the CACHED context must be the sanitized one, not the poisoned one
         assert first.indices["DJI"].status == "error"
         assert first.data_quality.indices.ok_count == 2
+
+
+class TestCalmVixRatesAndInverseFxVoting:
+    """Issue #1910 vote-deadlock fix: calm/falling VIX, extreme 10Y yield moves,
+    and XXXUSD FX pairs cast directionally consistent votes."""
+
+    def test_calm_declining_vix_and_sharp_vix_drop_cast_positive_vote(self):
+        calm_drop = _snapshot(
+            indices={"a": _item(change_pct=0.8), "b": _item(change_pct=0.6)},
+            volatility={"VIX": _item(value=14.2, change_pct=-2.5)},
+        )
+        appetite, net, effective = compute_risk_appetite(calm_drop)
+        assert appetite == "risk_on"
+        assert net == 3
+        assert effective == 3
+
+        vol_crush = _snapshot(
+            indices={"a": _item(change_pct=0.9), "b": _item(change_pct=0.4)},
+            volatility={"VIX": _item(value=18.4, change_pct=-6.0)},
+        )
+        appetite_crush, net_crush, effective_crush = compute_risk_appetite(vol_crush)
+        assert appetite_crush == "risk_on"
+        assert net_crush == 3
+        assert effective_crush == 3
+
+    def test_extreme_rates_moves_vote_and_respect_vix_stress(self):
+        yield_surge = {
+            "indices": {"a": _item(change_pct=-0.9), "b": _item(change_pct=-1.1)},
+            "fx": {},
+            "rates": {"US10Y": _item(value=4.45, change_pct=1.8)},
+            "commodities": {},
+            "crypto": {},
+            "volatility": {"VIX": _item(value=17.5, change_pct=1.2)},
+        }
+        context = build_cross_asset_context(
+            market="us", trade_date=TRADE_DATE, snapshot=yield_surge
+        )
+        assert context.risk_appetite == "risk_off"
+        assert "rates_surge" in context.risk_tags
+
+        # During VIX stress (>= 20), falling 10Y yields reflect flight-to-safety, not risk-on relief
+        flight_to_safety = {
+            "indices": {"a": _item(change_pct=-1.0), "b": _item(change_pct=-0.8)},
+            "fx": {},
+            "rates": {"US10Y": _item(value=3.95, change_pct=-2.2)},
+            "commodities": {},
+            "crypto": {},
+            "volatility": {"VIX": _item(value=22.0, change_pct=8.0)},
+        }
+        appetite, net, effective = compute_risk_appetite(flight_to_safety)
+        assert appetite == "risk_off"
+        assert net == -3
+        assert effective == 3
+
+    def test_audusd_and_eurusd_normalize_usd_strength_direction(self):
+        # AUDUSD falling (-1.1%) means USD stronger / AUD weaker -> risk-off (-1) + usd_strength tag
+        aud_weak = _snapshot(
+            indices={"AXJO": _item(change_pct=-0.8), "SPX": _item(change_pct=-0.9)},
+            fx={"AUDUSD": _item(value=0.65, change_pct=-1.1)},
+            volatility={"VIX": _item(value=18.0, change_pct=2.0)},
+        )
+        off_ctx = build_cross_asset_context(
+            market="au", trade_date=TRADE_DATE, snapshot=aud_weak
+        )
+        assert off_ctx.risk_appetite == "risk_off"
+        assert "usd_strength" in off_ctx.risk_tags
+
+        # AUDUSD rising (+0.9%) means AUD stronger / USD weaker -> risk-on (+1), no usd_strength tag
+        aud_strong = _snapshot(
+            indices={"AXJO": _item(change_pct=0.8), "SPX": _item(change_pct=0.9)},
+            fx={"AUDUSD": _item(value=0.67, change_pct=0.9)},
+            volatility={"VIX": _item(value=17.0, change_pct=0.5)},
+        )
+        on_ctx = build_cross_asset_context(
+            market="au", trade_date=TRADE_DATE, snapshot=aud_strong
+        )
+        assert on_ctx.risk_appetite == "risk_on"
+        assert "usd_strength" not in on_ctx.risk_tags
+
+
+class TestSevenMarketsVoteSufficiency:
+    """Actual CrossAssetFetcher symbol maps for all 7 markets must break out of
+    the former ``max_possible_votes <= 2 < MIN_EFFECTIVE_VOTES`` deadlock even
+    when VIX (< 20, mildly up) and US10Y (mild move) cast zero votes."""
+
+    @pytest.mark.parametrize("market", ["cn", "hk", "us", "jp", "kr", "tw", "au"])
+    def test_configured_fetcher_reaches_risk_on_and_risk_off_under_calm_vix(self, market):
+        from data_provider.cross_asset_fetcher import CrossAssetFetcher
+
+        inverse_fx_symbols = {"AUDUSD=X", "EURUSD=X"}
+
+        def _risk_on_yf(symbol: str, trade_date=None):
+            # Simulate CHA50CFD missing on Yahoo so CN still proves sufficiency via live proxies
+            if symbol == "CHA50CFD":
+                return None
+            if symbol == "^VIX":
+                return (TRADE_DATE, 17.2, 17.0)  # calm VIX ticking up -> 0 votes
+            if symbol == "^TNX":
+                return (TRADE_DATE, 4.20, 4.19)  # mild +0.24% -> 0 votes
+            if symbol in inverse_fx_symbols:
+                return (TRADE_DATE, 1.05, 1.04)  # local currency stronger -> +1
+            if symbol.endswith("=X") or symbol == "DX-Y.NYB":
+                return (TRADE_DATE, 100.0, 101.0)  # USD weaker -> +1
+            return (TRADE_DATE, 102.0, 100.0)  # equity index up -> +1
+
+        def _risk_off_yf(symbol: str, trade_date=None):
+            if symbol == "CHA50CFD":
+                return None
+            if symbol == "^VIX":
+                return (TRADE_DATE, 18.5, 18.0)  # still < 20 -> 0 votes
+            if symbol == "^TNX":
+                return (TRADE_DATE, 4.20, 4.19)  # mild -> 0 votes
+            if symbol in inverse_fx_symbols:
+                return (TRADE_DATE, 1.03, 1.05)  # local currency weaker / USD stronger -> -1
+            if symbol.endswith("=X") or symbol == "DX-Y.NYB":
+                return (TRADE_DATE, 102.0, 100.0)  # USD stronger -> -1
+            return (TRADE_DATE, 98.0, 100.0)  # equity index down -> -1
+
+        fetcher = CrossAssetFetcher()
+        with patch.object(CrossAssetFetcher, "_fetch_yf_series", new=staticmethod(_risk_on_yf)):
+            on_snapshot = fetcher.fetch_market_snapshot(market, TRADE_DATE)
+        on_appetite, _on_net, on_effective = compute_risk_appetite(on_snapshot)
+        assert on_effective >= MIN_EFFECTIVE_VOTES
+        assert on_appetite == "risk_on"
+
+        with patch.object(CrossAssetFetcher, "_fetch_yf_series", new=staticmethod(_risk_off_yf)):
+            off_snapshot = fetcher.fetch_market_snapshot(market, TRADE_DATE)
+        off_appetite, _off_net, off_effective = compute_risk_appetite(off_snapshot)
+        assert off_effective >= MIN_EFFECTIVE_VOTES
+        assert off_appetite == "risk_off"

@@ -35,15 +35,20 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from data_provider.cross_asset_fetcher import CrossAssetFetcher, _change_pct
+from data_provider.cross_asset_fetcher import (
+    SUPPORTED_MARKETS,
+    CrossAssetFetcher,
+    _change_pct,
+    get_configured_symbol_table,
+)
 from src.schemas.cross_asset_context import CROSS_ASSET_GROUPS
 
 TRADE_DATE = date(2026, 10, 22)
 FRESH_AS_OF = TRADE_DATE
 OLD_AS_OF = TRADE_DATE - timedelta(days=5)
 
-# Phase-1 defers fx/commodities/crypto providers: their groups stay empty.
-_PHASE1_EMPTY_GROUPS = ("fx", "commodities", "crypto")
+# Commodities and crypto providers remain deferred: their groups stay empty.
+_PHASE1_EMPTY_GROUPS = ("commodities", "crypto")
 
 
 def _fake_yf_series(
@@ -581,3 +586,46 @@ class TestBudgetExceededSurfacesTimeout:
             assert item.status == "error"
             assert item.error == "timeout"
             _assert_quadruple(item)
+
+    @pytest.mark.parametrize("market", sorted(SUPPORTED_MARKETS))
+    def test_expired_budget_marks_fx_items_as_timeout(self, market):
+        fetcher = CrossAssetFetcher()
+        timeout_group = fetcher._timeout_group_items(market, "fx", TRADE_DATE)
+        assert timeout_group
+        for item in timeout_group.values():
+            assert item.status == "error"
+            assert item.error == "timeout"
+            _assert_quadruple(item)
+
+
+class TestMultiMarketFxAndBenchmarks:
+    """Every supported market configures >= 3 equity benchmarks and real Yahoo FX pairs."""
+
+    @pytest.mark.parametrize("market", sorted(SUPPORTED_MARKETS))
+    def test_all_seven_markets_populate_fx_and_multi_index_benchmarks(self, market):
+        index_table = get_configured_symbol_table(market, "indices")
+        fx_table = get_configured_symbol_table(market, "fx")
+        assert len(index_table) >= 3
+        assert len(fx_table) >= 1
+
+        fetcher = CrossAssetFetcher()
+        with _patch_yf({}, default=(FRESH_AS_OF, 102.0, 100.0)):
+            snapshot = fetcher.fetch_market_snapshot(market, TRADE_DATE)
+
+        assert set(snapshot["indices"].keys()) == set(index_table.keys())
+        assert set(snapshot["fx"].keys()) == set(fx_table.keys())
+        for group in ("indices", "fx", "volatility", "rates"):
+            for item in snapshot[group].values():
+                assert item.status == "ok"
+                _assert_quadruple(item)
+
+    def test_regional_and_fx_tickers_match_yahoo_conventions(self):
+        assert get_configured_symbol_table("cn", "fx")["USDCNY"][0] == "CNY=X"
+        assert get_configured_symbol_table("cn", "fx")["USDCNH"][0] == "USDCNH=X"
+        assert get_configured_symbol_table("jp", "fx")["USDJPY"][0] == "JPY=X"
+        assert get_configured_symbol_table("kr", "fx")["USDKRW"][0] == "KRW=X"
+        assert get_configured_symbol_table("tw", "fx")["USDTWD"][0] == "TWD=X"
+        assert get_configured_symbol_table("au", "fx")["AUDUSD"][0] == "AUDUSD=X"
+        assert "SOX" in get_configured_symbol_table("kr", "indices")
+        assert "SOX" in get_configured_symbol_table("tw", "indices")
+        assert "SPX" in get_configured_symbol_table("au", "indices")

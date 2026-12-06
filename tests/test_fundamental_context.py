@@ -729,6 +729,110 @@ class TestFundamentalContext(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 DataFetcherManager._has_meaningful_payload(sentinel)
 
+    def test_upcoming_ex_dividend_preserved_in_context_without_inflating_ttm_yield(self) -> None:
+        from datetime import datetime, timedelta
+        import pandas as pd
+        from data_provider.fundamental_adapter import _build_dividend_payload
+        from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
+        from src.services.analysis_context_builder import (
+            AnalysisContextBuilder,
+            PipelineAnalysisArtifacts,
+        )
+
+        now_date = datetime.now().date()
+        past_ex = (now_date - timedelta(days=90)).isoformat()
+        tomorrow_ex = (now_date + timedelta(days=1)).isoformat()
+        dividend_df = pd.DataFrame(
+            {
+                "股票代码": ["600519", "600519"],
+                "除息日": [past_ex, tomorrow_ex],
+                "分配方案": ["10派10元(含税)", "10派30元(含税)"],
+            }
+        )
+        div_payload = _build_dividend_payload(
+            dividend_df, stock_code="600519", reference_date=now_date
+        )
+
+        manager = DataFetcherManager(fetchers=[])
+        cfg = SimpleNamespace(
+            enable_fundamental_pipeline=True,
+            fundamental_cache_ttl_seconds=0,
+            fundamental_stage_timeout_seconds=1.5,
+            fundamental_fetch_timeout_seconds=0.8,
+            fundamental_retry_max=1,
+        )
+        quote = SimpleNamespace(
+            price=100.0,
+            pe_ratio=20.0,
+            pb_ratio=5.0,
+            total_mv=1.0e12,
+            circ_mv=1.0e12,
+            source=SimpleNamespace(value="tencent"),
+        )
+        empty_block = {"status": "not_supported", "source_chain": []}
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(manager, "get_realtime_quote", return_value=quote), \
+                patch(
+                    "data_provider.fundamental_adapter.AkshareFundamentalAdapter.get_fundamental_bundle",
+                    return_value={
+                        "status": "partial",
+                        "growth": {},
+                        "earnings": {"dividend": div_payload},
+                        "institution": {},
+                        "source_chain": ["dividend:stock_fhps_detail_em"],
+                        "errors": [],
+                    },
+                ), \
+                patch.object(manager, "get_capital_flow_context", return_value=empty_block), \
+                patch.object(manager, "get_dragon_tiger_context", return_value=empty_block), \
+                patch.object(manager, "get_board_context", return_value=empty_block):
+            ctx = manager.get_fundamental_context("600519", budget_seconds=1.5)
+
+        enriched_div = ctx["earnings"]["data"]["dividend"]
+        # Historical TTM counts ONLY the 1.0/share past dividend -> 1.0% yield at price=100
+        # (NOT 4.0% from prematurely adding tomorrow's 3.0/share dividend).
+        self.assertAlmostEqual(enriched_div["ttm_cash_dividend_per_share"], 1.0, places=6)
+        self.assertAlmostEqual(enriched_div["ttm_dividend_yield_pct"], 1.0, places=6)
+        self.assertEqual(enriched_div["next_ex_dividend_date"], tomorrow_ex)
+        self.assertEqual(enriched_div["days_until_ex_dividend"], 1)
+        self.assertEqual(len(enriched_div["upcoming_events"]), 1)
+
+        pack = AnalysisContextBuilder.build(
+            PipelineAnalysisArtifacts(
+                code="600519",
+                stock_name="贵州茅台",
+                market="cn",
+                phase={"market": "cn", "phase": "postmarket"},
+                base_context={
+                    "date": now_date.isoformat(),
+                    "today": {"close": 100.0},
+                    "yesterday": {"close": 99.0},
+                },
+                enhanced_context={"today": {"close": 100.0}},
+                realtime_quote={"price": 100.0, "source": "tencent"},
+                trend_result={"trend_status": "多头排列"},
+                chip_data={"source": "akshare", "date": now_date.isoformat()},
+                fundamental_context=ctx,
+                news_context="分红实施公告",
+                news_result_count=1,
+                metadata={"trigger_source": "api"},
+            )
+        )
+        fundamentals_block = pack.blocks["fundamentals"]
+        self.assertIn("upcoming_dividends", fundamentals_block.items)
+        self.assertEqual(
+            fundamentals_block.items["upcoming_dividends"].value["next_ex_dividend_date"],
+            tomorrow_ex,
+        )
+        self.assertEqual(
+            fundamentals_block.items["upcoming_dividends"].value["days_until_ex_dividend"],
+            1,
+        )
+        prompt_zh = format_analysis_context_pack_prompt_section(pack, report_language="zh")
+        prompt_en = format_analysis_context_pack_prompt_section(pack, report_language="en")
+        self.assertIn(f"upcoming_ex_dividend:{tomorrow_ex}(T+1d)", prompt_zh)
+        self.assertIn(f"upcoming_ex_dividend:{tomorrow_ex}(T+1d)", prompt_en)
+
 
 if __name__ == "__main__":
     unittest.main()

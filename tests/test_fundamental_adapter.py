@@ -124,9 +124,16 @@ class TestFundamentalAdapter(unittest.TestCase):
 
         dividend_payload = result["earnings"].get("dividend", {})
         events = dividend_payload.get("events", [])
-        self.assertEqual(len(events), 2)  # duplicate + future day filtered
+        self.assertEqual(len(events), 2)  # duplicate deduped; future day isolated from historical events
         self.assertEqual(dividend_payload.get("ttm_event_count"), 1)
         self.assertAlmostEqual(dividend_payload.get("ttm_cash_dividend_per_share"), 0.3, places=6)
+        upcoming = dividend_payload.get("upcoming_events", [])
+        self.assertEqual(len(upcoming), 1)
+        self.assertEqual(upcoming[0].get("ex_dividend_date"), future_day)
+        self.assertAlmostEqual(upcoming[0].get("cash_dividend_per_share"), 0.5, places=6)
+        self.assertEqual(dividend_payload.get("next_ex_dividend_date"), future_day)
+        self.assertEqual(dividend_payload.get("days_until_ex_dividend"), 10)
+        self.assertAlmostEqual(dividend_payload.get("next_cash_dividend_per_share"), 0.5, places=6)
 
     def test_build_dividend_payload_returns_empty_when_code_not_matched(self) -> None:
         now = datetime.now().strftime("%Y-%m-%d")
@@ -169,6 +176,34 @@ class TestFundamentalAdapter(unittest.TestCase):
         payload = _build_dividend_payload(df, stock_code="600519")
         self.assertEqual(payload.get("ttm_event_count"), 1)
         self.assertAlmostEqual(payload.get("ttm_cash_dividend_per_share"), 0.3, places=6)
+
+    def test_build_dividend_payload_preserves_future_only_ex_dividend_without_ttm_leakage(self) -> None:
+        ref_date = datetime(2026, 12, 6).date()
+        tomorrow = (ref_date + timedelta(days=1)).isoformat()
+        next_month = (ref_date + timedelta(days=20)).isoformat()
+        df = pd.DataFrame(
+            {
+                "股票代码": ["600519", "600519", "600519", "600519"],
+                "除权除息日": [next_month, tomorrow, tomorrow, tomorrow],
+                "股权登记日": [
+                    (ref_date + timedelta(days=19)).isoformat(),
+                    ref_date.isoformat(),
+                    ref_date.isoformat(),
+                    ref_date.isoformat(),
+                ],
+                "分配方案": ["10派8元(含税)", "10派15元(含税)", "10派15元(含税)", "10派9元(税后)"],
+            }
+        )
+
+        payload = _build_dividend_payload(df, stock_code="600519", reference_date=ref_date)
+        self.assertEqual(payload.get("events"), [])
+        self.assertEqual(payload.get("ttm_event_count"), 0)
+        self.assertIsNone(payload.get("ttm_cash_dividend_per_share"))
+        upcoming = payload.get("upcoming_events", [])
+        self.assertEqual([item["ex_dividend_date"] for item in upcoming], [tomorrow, next_month])
+        self.assertEqual(payload.get("next_ex_dividend_date"), tomorrow)
+        self.assertEqual(payload.get("days_until_ex_dividend"), 1)
+        self.assertAlmostEqual(payload.get("next_cash_dividend_per_share"), 1.5, places=6)
 
 
 if __name__ == "__main__":

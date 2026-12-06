@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -213,15 +213,23 @@ def _build_dividend_payload(
     dividend_df: pd.DataFrame,
     stock_code: str,
     max_events: int = 5,
+    *,
+    reference_date: Optional[date] = None,
 ) -> Dict[str, Any]:
     work_df = _filter_rows_by_code(dividend_df, stock_code)
     if work_df.empty:
         return {}
 
-    now_date = datetime.now().date()
+    if isinstance(reference_date, datetime):
+        now_date = reference_date.date()
+    elif isinstance(reference_date, date):
+        now_date = reference_date
+    else:
+        now_date = datetime.now().date()
     ttm_start_date = now_date - timedelta(days=365)
     dedupe_keys = set()
     events: List[Dict[str, Any]] = []
+    upcoming_events: List[Dict[str, Any]] = []
 
     for _, row in work_df.iterrows():
         if not isinstance(row, pd.Series):
@@ -233,8 +241,6 @@ def _build_dividend_payload(
         if event_dt is None:
             continue
         event_date = event_dt.date()
-        if event_date > now_date:
-            continue
 
         per_share = _extract_cash_dividend_per_share(row)
         if per_share is None or per_share <= 0:
@@ -245,21 +251,48 @@ def _build_dividend_payload(
             continue
         dedupe_keys.add(dedupe_key)
 
+        ex_date_obj = ex_dt.date() if ex_dt else None
+        record_date_obj = record_dt.date() if record_dt else None
+        announce_date_obj = announce_dt.date() if announce_dt else None
+
+        if event_date > now_date:
+            days_until_ex = (
+                (ex_date_obj - now_date).days
+                if ex_date_obj is not None and ex_date_obj > now_date
+                else None
+            )
+            upcoming_events.append(
+                {
+                    "event_date": event_date.isoformat(),
+                    "ex_dividend_date": ex_date_obj.isoformat() if ex_date_obj else None,
+                    "record_date": record_date_obj.isoformat() if record_date_obj else None,
+                    "announcement_date": announce_date_obj.isoformat() if announce_date_obj else None,
+                    "cash_dividend_per_share": round(per_share, 6),
+                    "is_pre_tax": True,
+                    "days_until_ex_dividend": days_until_ex,
+                    "days_until_event": (event_date - now_date).days,
+                }
+            )
+            continue
+
         events.append(
             {
                 "event_date": event_date.isoformat(),
-                "ex_dividend_date": ex_dt.date().isoformat() if ex_dt else None,
-                "record_date": record_dt.date().isoformat() if record_dt else None,
-                "announcement_date": announce_dt.date().isoformat() if announce_dt else None,
+                "ex_dividend_date": ex_date_obj.isoformat() if ex_date_obj else None,
+                "record_date": record_date_obj.isoformat() if record_date_obj else None,
+                "announcement_date": announce_date_obj.isoformat() if announce_date_obj else None,
                 "cash_dividend_per_share": round(per_share, 6),
                 "is_pre_tax": True,
             }
         )
 
-    if not events:
+    if not events and not upcoming_events:
         return {}
 
     events.sort(key=lambda item: item.get("event_date") or "", reverse=True)
+    upcoming_events.sort(
+        key=lambda item: item.get("ex_dividend_date") or item.get("event_date") or ""
+    )
     ttm_events: List[Dict[str, Any]] = []
     for item in events:
         event_dt = _safe_datetime(item.get("event_date"))
@@ -269,8 +302,23 @@ def _build_dividend_payload(
         if ttm_start_date <= event_date <= now_date:
             ttm_events.append(item)
 
-    return {
-        "events": events[:max(1, max_events)],
+    bounded_limit = max(1, max_events)
+    next_ex_event = next(
+        (item for item in upcoming_events if item.get("ex_dividend_date")),
+        None,
+    )
+    next_ex_dividend_date = (
+        next_ex_event["ex_dividend_date"] if next_ex_event is not None else None
+    )
+    days_until_ex_dividend = (
+        next_ex_event["days_until_ex_dividend"] if next_ex_event is not None else None
+    )
+
+    payload: Dict[str, Any] = {
+        "events": events[:bounded_limit],
+        "upcoming_events": upcoming_events[:bounded_limit],
+        "next_ex_dividend_date": next_ex_dividend_date,
+        "days_until_ex_dividend": days_until_ex_dividend,
         "ttm_event_count": len(ttm_events),
         "ttm_cash_dividend_per_share": (
             round(sum(float(item.get("cash_dividend_per_share") or 0.0) for item in ttm_events), 6)
@@ -279,6 +327,10 @@ def _build_dividend_payload(
         "coverage": "cash_dividend_pre_tax",
         "as_of": now_date.isoformat(),
     }
+    if upcoming_events:
+        anchor_upcoming = next_ex_event or upcoming_events[0]
+        payload["next_cash_dividend_per_share"] = anchor_upcoming.get("cash_dividend_per_share")
+    return payload
 
 
 def _extract_latest_row(df: pd.DataFrame, stock_code: str) -> Optional[pd.Series]:
