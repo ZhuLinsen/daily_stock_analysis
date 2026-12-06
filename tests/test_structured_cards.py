@@ -1212,3 +1212,135 @@ def test_zero_truncation_on_long_market_review_and_oversized_blocks_across_all_r
         assert len(ch.encode("utf-8")) <= 700
     wecom_all = "".join(wecom_chunks)
     assert "北向资金" in wecom_all and "第25条终极结论" in wecom_all and "尾标END999" in wecom_all
+
+
+def test_context_sections_render_cleanly_across_all_four_rich_channels():
+    from src.services.report_viewmodel import ContextSectionVM
+
+    sections = (
+        ContextSectionVM(
+            title="🛡️ 阶段决策",
+            lines=(
+                "执行窗口: 尾盘确认 · 即时动作: 观望等待 · 下次检查: 14:45",
+                "观察条件: 回踩MA5企稳；量比回落",
+                "置信依据: 均线结构尚在修复",
+            ),
+        ),
+        ContextSectionVM(
+            title="🧩 多策略综合",
+            lines=(
+                "综合信号: 买入 | 共识度: 中度共识 | 冲突: 中等 (4) | 置信度: 78%",
+                "支持策略: 趋势跟踪/买入/85%",
+                "反对策略: 均值回归/卖出/64%",
+                "已忽略 1 条无效策略意见",
+                "中等: 第4条冲突不可被截断（均值回归）",
+            ),
+        ),
+        ContextSectionVM(
+            title="📜 历史信号对比",
+            lines=(
+                "2026-04-19 15:05 · 评分 62 · 买入 · 看多",
+                "2026-04-18 15:00 · 评分 48 · 观望 · 震荡",
+            ),
+        ),
+    )
+    stock = replace(_sample_stock(), context_sections=sections)
+    vm = _sample_dashboard(include_market=False, stocks=(stock,))
+
+    # 1. Email HTML: zero raw ###, Alert-First (risk_alerts before context_sections), all data intact
+    email_html = render_email_card_html(vm)
+    assert email_html is not None
+    assert "###" not in email_html
+    assert "尾盘确认" in email_html and "78%" in email_html and "第4条冲突不可被截断" in email_html
+    assert "2026-04-19 15:05" in email_html
+    assert email_html.index("短期乖离率偏高") < email_html.index("阶段决策")
+
+    # 2. Email HTML 5-stock size budget stays strictly below Gmail 102 KB clip threshold
+    five_stocks = tuple(replace(stock, code=f"60010{i}", name=f"样例股{i}") for i in range(5))
+    five_html = render_email_card_html(_sample_dashboard(include_market=True, stocks=five_stocks))
+    assert five_html is not None
+    assert len(five_html.encode("utf-8")) < 102_000
+
+    # 3. Feishu Card 2.0: zero raw ###, context_sections live inside collapsible_panel (Alert-First preserved)
+    feishu_cards = build_feishu_cards_v2(vm)
+    assert len(feishu_cards) == 1
+    body_elems = feishu_cards[0]["body"]["elements"]
+    panels = [el for el in body_elems if el.get("tag") == "collapsible_panel"]
+    assert len(panels) == 1
+    panel_str = json.dumps(panels[0], ensure_ascii=False)
+    top_str = json.dumps([el for el in body_elems if el.get("tag") != "collapsible_panel"], ensure_ascii=False)
+    assert "###" not in json.dumps(feishu_cards, ensure_ascii=False)
+    assert "阶段决策" in panel_str and "第4条冲突不可被截断" in panel_str and "2026-04-19 15:05" in panel_str
+    assert "阶段决策" not in top_str
+
+    # 4. Telegram HTML: zero raw ###, real line breaks preserved inside <blockquote expandable>, zero <i>
+    tg_chunks = render_telegram_html_chunks(vm)
+    assert len(tg_chunks) == 1
+    tg = tg_chunks[0]
+    assert "###" not in tg
+    assert "<i>" not in tg
+    assert "<b>▸ 🛡️ 阶段决策</b>\n• 执行窗口: 尾盘确认" in tg
+    assert "• 中等: 第4条冲突不可被截断（均值回归）" in tg
+    assert tg.index("短期乖离率偏高") < tg.index("<blockquote expandable>") < tg.index("阶段决策")
+
+    # 5. WeCom Markdown: zero raw ###, real line breaks preserved, Alert-First (risk before context_sections)
+    wecom_chunks = render_wecom_markdown_chunks(vm, max_bytes=4000)
+    assert len(wecom_chunks) == 1
+    wc = wecom_chunks[0]
+    assert "###" not in wc
+    assert "**▸ 🛡️ 阶段决策**\n• <font color=\"comment\">执行窗口: 尾盘确认" in wc
+    assert "第4条冲突不可被截断" in wc
+    assert wc.index("短期乖离率偏高") < wc.index("阶段决策")
+
+    # 6. Stress: emoji + embedded newlines + raw <font>/<at> tags + tight chunk budgets
+    stress_sec = (
+        ContextSectionVM(
+            title="🧩 多策略综合",
+            lines=(
+                "第一行说明 🚀 <font color='red'>注入</font> <at id=all>提醒</at>\n第二行明细 📈 保留换行",
+                "超长单行策略推演明细🚀" * 35 + "TAIL_END",
+            ),
+        ),
+    )
+    stress_vm = _sample_dashboard(include_market=False, stocks=(replace(_sample_stock(), context_sections=stress_sec),))
+
+    # Feishu ASCII wire budget + Card 2.0 -> 1.0 fallback tag stripping
+    f_cards = build_feishu_cards_v2(stress_vm, max_card_bytes=5500, ensure_ascii_budget=True)
+    assert len(f_cards) >= 1
+    for c in f_cards:
+        assert len(json.dumps(c, ensure_ascii=True).encode("utf-8")) <= 5500
+        fb = extract_card_v2_fallback_markdown(c)
+        assert "<font" not in fb and "</font>" not in fb and "<text_tag" not in fb
+    f_all = json.dumps(f_cards, ensure_ascii=False)
+    assert "<at id=all>" not in f_all and "TAIL_END" in f_all
+
+    # Telegram UTF-16 budget + embedded newline preserved as separate bullet + balanced tags
+    tg_stress = render_telegram_html_chunks(stress_vm, max_utf16=600)
+    assert len(tg_stress) >= 2
+    for ch in tg_stress:
+        assert utf16_len(ch) <= 600
+        assert ch.count("<b>") == ch.count("</b>")
+        assert ch.count("<blockquote") == ch.count("</blockquote>")
+    tg_all = "\n".join(tg_stress)
+    assert "• 第一行说明 🚀" in tg_all and "• 第二行明细 📈 保留换行" in tg_all and "TAIL_END" in tg_all
+
+    # WeCom byte budget + embedded newline split + balanced <font> tags across every chunk
+    wc_stress = render_wecom_markdown_chunks(stress_vm, max_bytes=600)
+    assert len(wc_stress) >= 3
+    for ch in wc_stress:
+        assert len(ch.encode("utf-8")) <= 600
+        assert ch.count("<font ") == ch.count("</font>")
+    wc_all = "\n".join(wc_stress)
+    assert "第二行明细 📈 保留换行" in wc_all and "TAIL_END" in wc_all
+
+    # WeCom long-prefix + <font> line never drops prefix or body when prefix exceeds budget
+    from src.services.wecom_markdown_renderer import _pack_sections_by_bytes
+
+    long_pfx_line = ("**超长前置标题**" * 45) + '<font color="comment">尾标正文KEEP_ME</font>'
+    lp_chunks = _pack_sections_by_bytes([long_pfx_line], 512)
+    assert len(lp_chunks) >= 2
+    for ch in lp_chunks:
+        assert len(ch.encode("utf-8")) <= 512
+        assert ch.count("<font ") == ch.count("</font>")
+    lp_all = "".join(lp_chunks)
+    assert "**超长前置标题**" in lp_all and "尾标正文KEEP_ME" in lp_all

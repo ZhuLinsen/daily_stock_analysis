@@ -179,12 +179,47 @@ def _pack_sections_by_bytes(sections: List[str], max_bytes: int, *, sep: str = "
                     if line_buf:
                         chunks.append("\n".join(line_buf))
                         line_buf, line_bytes = [], 0
-                    rem = ln
-                    while rem:
-                        part, rem = slice_at_max_bytes(rem, max_bytes)
-                        if not part:
-                            break
-                        chunks.append(part)
+                    m_font = re.match(
+                        r'^(?P<pfx>[^<]*)(?P<open><font color="[a-z]+">)(?P<body>.+)(?P<close></font>)$',
+                        ln,
+                    )
+                    if (
+                        m_font
+                        and "<font" not in m_font.group("body")
+                        and "</font>" not in m_font.group("body")
+                        and _utf8_bytes(m_font.group("open") + m_font.group("close")) + 4 <= max_bytes
+                    ):
+                        pfx, op, body, cl = (
+                            m_font.group("pfx"),
+                            m_font.group("open"),
+                            m_font.group("body"),
+                            m_font.group("close"),
+                        )
+                        tag_bytes = _utf8_bytes(op + cl)
+                        if pfx and _utf8_bytes(pfx) + tag_bytes + 4 > max_bytes:
+                            rem_pfx = pfx
+                            while rem_pfx:
+                                part, rem_pfx = slice_at_max_bytes(rem_pfx, max_bytes)
+                                if not part:
+                                    break
+                                chunks.append(part)
+                            pfx = ""
+                        first = True
+                        while body:
+                            cur_pfx = pfx if first else ""
+                            avail = max_bytes - _utf8_bytes(cur_pfx) - tag_bytes
+                            part, body = slice_at_max_bytes(body, avail)
+                            if not part:
+                                break
+                            chunks.append(f"{cur_pfx}{op}{part}{cl}")
+                            first = False
+                    else:
+                        rem = ln
+                        while rem:
+                            part, rem = slice_at_max_bytes(rem, max_bytes)
+                            if not part:
+                                break
+                            chunks.append(part)
                     continue
                 add = ln_b + (1 if line_buf else 0)
                 if line_buf and line_bytes + add > max_bytes:
@@ -352,10 +387,6 @@ def _build_stock_sections(
             head.append(f'> <font color="comment">{ui["horizon"]}：{time_s}</font>')
     sections.append("\n".join(head))
 
-    decision_context = _clean_text(getattr(s, "decision_context", ""))
-    if decision_context:
-        sections.append(decision_context)
-
     # Alert-First Risks
     risks = [_clean_text(r) for r in (getattr(s, "risk_alerts", ()) or ()) if _clean_text(r)]
     if risks:
@@ -432,6 +463,20 @@ def _build_stock_sections(
         if getattr(attr, "bear_signal", ""):
             a_lines.append(f'<font color="warning">▼ {ui["bear"]}</font>：{_clean_text(attr.bear_signal)}')
         sections.append("\n".join(a_lines))
+
+    # Structured optional context blocks (phase_decision, strategy_synthesis, history)
+    for sec in list(getattr(s, "context_sections", ()) or ()):
+        sec_lines = [
+            _clean_text(sub)
+            for ln in (getattr(sec, "lines", ()) or ())
+            for sub in str(ln).splitlines()
+            if _clean_text(sub)
+        ]
+        if sec_lines:
+            block = [f"**▸ {_clean_text(sec.title)}**"] + [
+                f'• <font color="comment">{ln}</font>' for ln in sec_lines
+            ]
+            sections.append("\n".join(block))
 
     # Compact Secondary Details (muted grey hierarchy, 100% full data preserved)
     sec_lines: List[str] = []

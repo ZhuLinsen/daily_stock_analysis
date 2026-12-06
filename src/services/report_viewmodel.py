@@ -24,13 +24,23 @@ from src.report_language import (
     get_signal_level,
     is_chip_structure_unavailable,
     localize_chip_health,
+    localize_conflict_severity,
+    localize_consensus_level,
+    localize_operation_advice,
+    localize_strategy_conflict_description,
+    localize_strategy_signal,
+    localize_strategy_skill,
+    localize_strategy_synthesis_summary,
     localize_trend_prediction,
     normalize_report_language,
+    normalize_strategy_synthesis_payload,
+    strategy_invalid_opinion_count,
 )
 from src.schemas.decision_action import (
     display_action_fields_for_result,
     display_decision_type_for_result,
     display_operation_advice_for_result,
+    localize_action_label,
 )
 from src.services.report_renderer import (
     CHECKLIST_STATUS_ICONS,
@@ -99,6 +109,12 @@ class AttributionVM:
 
 
 @dataclass(frozen=True)
+class ContextSectionVM:
+    title: str
+    lines: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class StockReportViewModel:
     code: str
     name: str
@@ -135,9 +151,8 @@ class StockReportViewModel:
     empty_news_disclosure: str
     financials: Tuple[MetricVM, ...] = ()
     dividend: Tuple[MetricVM, ...] = ()
-    # Content which is present in the canonical Markdown report but is not part
-    # of the compact card fields above.
-    decision_context: str = ""
+    # Structured optional context blocks (phase_decision, strategy_synthesis, history)
+    context_sections: Tuple[ContextSectionVM, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -398,6 +413,179 @@ def _stock_tone(action: str, bucket: str, has_urgent_risk: bool) -> str:
     return "hold"
 
 
+def _row_field(row: Any, key: str) -> Any:
+    return row.get(key) if isinstance(row, Mapping) else getattr(row, key, None)
+
+
+def _format_skill_entries(items: Any, lang: str) -> List[str]:
+    out: List[str] = []
+    for item in items if isinstance(items, (list, tuple)) else ():
+        if isinstance(item, Mapping):
+            skill_id = _text(item.get("skill_id"))
+            if not skill_id:
+                continue
+            label = localize_strategy_skill(skill_id, lang)
+            signal = _text(item.get("signal"))
+            if signal:
+                label += f"/{localize_strategy_signal(signal, lang)}"
+            conf = item.get("confidence")
+            if isinstance(conf, (int, float)) and not isinstance(conf, bool):
+                label += f"/{conf:.0%}"
+            out.append(label)
+        else:
+            skill_id = _text(item)
+            if skill_id:
+                out.append(localize_strategy_skill(skill_id, lang))
+    return out
+
+
+def _build_context_sections(
+    dashboard: Mapping[str, Any],
+    history_rows: Optional[Sequence[Any]],
+    labels: Mapping[str, str],
+    lang: str,
+) -> Tuple[ContextSectionVM, ...]:
+    """Project optional phase_decision, strategy_synthesis, and history into structured sections."""
+    sections: List[ContextSectionVM] = []
+
+    # 1. Phase decision (action window, immediate action, next check, watch conditions, limitations)
+    phase = _mapping(dashboard.get("phase_decision"))
+    if phase:
+        pd_lines: List[str] = []
+        trio = " · ".join(
+            f"{labels.get(lbl_key, fallback)}: {_text(phase.get(key))}"
+            for key, lbl_key, fallback in (
+                ("action_window", "action_window_label", "执行窗口"),
+                ("immediate_action", "immediate_action_label", "即时动作"),
+                ("next_check_time", "next_check_time_label", "下次检查"),
+            )
+            if _text(phase.get(key))
+        )
+        if trio:
+            pd_lines.append(trio)
+        phase_ctx = _mapping(phase.get("phase_context"))
+        phase_name = _text(phase_ctx.get("phase")) or _text(phase_ctx.get("label"))
+        if phase_name:
+            pd_lines.append(phase_name)
+        watch_conds = _string_tuple(phase.get("watch_conditions"))
+        if watch_conds:
+            pd_lines.append(f"{labels.get('watch_conditions_label', '观察条件')}: " + "；".join(watch_conds))
+        conf_reason = _text(phase.get("confidence_reason"))
+        if conf_reason:
+            pd_lines.append(f"{labels.get('confidence_reason_label', '置信依据')}: {conf_reason}")
+        data_limits = _string_tuple(phase.get("data_limitations"))
+        if data_limits:
+            pd_lines.append(f"{labels.get('data_limitations_label', '数据限制')}: " + "；".join(data_limits))
+        if pd_lines:
+            sections.append(ContextSectionVM(
+                title=f"🛡️ {labels.get('phase_decision_heading', '阶段决策')}",
+                lines=tuple(pd_lines),
+            ))
+
+    # 2. Strategy synthesis (100% lossless: signal, consensus, conflict+count, confidence, skills, ALL conflicts)
+    raw_strategy = dashboard.get("strategy_synthesis")
+    strategy = normalize_strategy_synthesis_payload(raw_strategy)
+    if strategy:
+        ss_lines: List[str] = []
+        conf_raw = strategy.get("confidence")
+        conf_text = f"{conf_raw:.0%}" if isinstance(conf_raw, (int, float)) and not isinstance(conf_raw, bool) else ""
+        conflict_count = strategy.get("conflict_count", 0)
+        conflict_count = int(conflict_count) if isinstance(conflict_count, (int, float)) and not isinstance(conflict_count, bool) else 0
+        metrics_parts = [
+            f"{labels.get('strategy_final_signal_label', '综合信号')}: {localize_strategy_signal(strategy.get('final_signal'), lang)}"
+            if _text(strategy.get("final_signal")) else "",
+            f"{labels.get('strategy_consensus_level_label', '共识度')}: {localize_consensus_level(strategy.get('consensus_level'), lang)}"
+            if _text(strategy.get("consensus_level")) else "",
+            f"{labels.get('strategy_conflict_label', '冲突')}: {localize_conflict_severity(strategy.get('conflict_severity', 'none'), lang)} ({conflict_count})"
+            if _text(strategy.get("conflict_severity")) or conflict_count else "",
+            f"{labels.get('strategy_confidence_label', '置信度')}: {conf_text}" if conf_text else "",
+        ]
+        metrics_line = " | ".join(p for p in metrics_parts if p)
+        if metrics_line:
+            ss_lines.append(metrics_line)
+        summary_text = (
+            _text(localize_strategy_synthesis_summary(strategy, lang))
+            or _text(strategy.get("summary"))
+            or _text(strategy.get("summary_text"))
+        )
+        if summary_text:
+            ss_lines.append(f"{labels.get('strategy_summary_label', '综合摘要')}: {summary_text}")
+        none_label = labels.get("none_label", "无")
+        sup = _format_skill_entries(strategy.get("supporting_skills"), lang)
+        opp = _format_skill_entries(strategy.get("opposing_skills"), lang)
+        ss_lines.append(
+            f"{labels.get('strategy_supporting_skills_label', '支持策略')}: " + ("、".join(sup) if sup else none_label)
+        )
+        ss_lines.append(
+            f"{labels.get('strategy_opposing_skills_label', '反对策略')}: " + ("、".join(opp) if opp else none_label)
+        )
+        invalid_count = strategy_invalid_opinion_count(strategy)
+        if invalid_count > 0:
+            tpl = labels.get("strategy_invalid_opinions_label", "已忽略 {count} 条无效策略意见")
+            ss_lines.append(tpl.format(count=invalid_count))
+        conflicts_raw = strategy.get("conflicts")
+        for conflict in conflicts_raw if isinstance(conflicts_raw, (list, tuple)) else ():
+            if not isinstance(conflict, Mapping):
+                continue
+            ctype = _text(conflict.get("conflict_type"))
+            type_desc = _text(localize_strategy_conflict_description(ctype, lang)) if ctype else ""
+            raw_desc = _text(conflict.get("description"))
+            if type_desc and raw_desc and raw_desc != type_desc:
+                desc = f"{type_desc}: {raw_desc}"
+            else:
+                desc = type_desc or raw_desc
+            if not desc:
+                continue
+            sev = localize_conflict_severity(conflict.get("severity", "medium"), lang)
+            parts_raw = conflict.get("participants")
+            participants = [
+                localize_strategy_skill(p, lang)
+                for p in (parts_raw if isinstance(parts_raw, (list, tuple)) else ())
+                if _text(p)
+            ]
+            suffix = f"（{'、'.join(participants)}）" if participants else ""
+            ss_lines.append(f"{sev}: {desc}{suffix}")
+        if ss_lines:
+            sections.append(ContextSectionVM(
+                title=f"🧩 {labels.get('strategy_synthesis_heading', '多策略综合')}",
+                lines=tuple(ss_lines),
+            ))
+
+    # 3. History comparison (handles both ORM/dataclass objects and dicts)
+    h_lines: List[str] = []
+    hist_iter = (
+        history_rows
+        if isinstance(history_rows, Sequence) and not isinstance(history_rows, (str, bytes))
+        else ()
+    )
+    for row in hist_iter:
+        if row is None or isinstance(row, (str, bytes)):
+            continue
+        created_raw = _text(_row_field(row, "created_at"))
+        created = created_raw[:16] if created_raw else ""
+        score_raw = _to_float(_row_field(row, "sentiment_score"))
+        score_s = f"{labels.get('score_label', '评分')} {int(round(score_raw))}" if score_raw is not None else ""
+        action_raw = _text(_row_field(row, "action"))
+        advice_raw = _text(_row_field(row, "operation_advice"))
+        action_s = (
+            (_text(localize_action_label(action_raw, lang)) if action_raw else "")
+            or (_text(localize_operation_advice(advice_raw, lang)) if advice_raw else "")
+            or _text(_row_field(row, "action_label"))
+        )
+        trend_raw = _text(_row_field(row, "trend_prediction"))
+        trend_s = _text(localize_trend_prediction(trend_raw, lang)) if trend_raw else ""
+        line = " · ".join(p for p in (created, score_s, action_s, trend_s) if p)
+        if line:
+            h_lines.append(line)
+    if h_lines:
+        sections.append(ContextSectionVM(
+            title=f"📜 {labels.get('history_compare_heading', '历史信号对比')}",
+            lines=tuple(h_lines),
+        ))
+
+    return tuple(sections)
+
+
 def build_stock_viewmodel(
     result: Any,
     *,
@@ -405,7 +593,7 @@ def build_stock_viewmodel(
     show_llm_model: bool = True,
     fundamentals_fn: Optional[FundamentalsFn] = None,
     empty_news_fn: Optional[Callable[[Any, str], str]] = None,
-    history_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    history_rows: Optional[Sequence[Any]] = None,
 ) -> StockReportViewModel:
     lang = normalize_report_language(report_language or getattr(result, "report_language", None))
     labels = get_report_labels(lang)
@@ -444,64 +632,7 @@ def build_stock_viewmodel(
     if empty_news_fn is not None:
         disclosure = _text(empty_news_fn(result, lang))
 
-    phase = _mapping(dashboard.get("phase_decision"))
-    strategy = _mapping(dashboard.get("strategy_synthesis"))
-    context_lines: List[str] = []
-    if any(_text(phase.get(key)) for key in ("action_window", "immediate_action", "next_check_time", "confidence_reason")) or phase.get("watch_conditions") or phase.get("data_limitations"):
-        context_lines.append("### 🛡️ " + labels.get("phase_decision_heading", "盘中决策护栏"))
-        context_lines.append(" | ".join(
-            value for value in (
-                _text(phase.get("action_window")),
-                _text(phase.get("immediate_action")),
-                _text(phase.get("next_check_time")),
-            ) if value
-        ))
-        phase_context = _mapping(phase.get("phase_context"))
-        if phase_context:
-            phase_name = _text(phase_context.get("phase")) or _text(phase_context.get("label"))
-            if phase_name:
-                context_lines.append("市场阶段: " + phase_name)
-        for label, key in (("观察条件", "watch_conditions"), ("数据限制", "data_limitations")):
-            values = _string_tuple(phase.get(key))
-            if values:
-                context_lines.append(f"{label}: " + "；".join(values))
-        if _text(phase.get("confidence_reason")):
-            context_lines.append("置信度理由: " + _text(phase.get("confidence_reason")))
-    if strategy:
-        context_lines.append("### 🧩 " + labels.get("strategy_synthesis_heading", "多策略综合"))
-        summary = _text(strategy.get("summary")) or _text(strategy.get("summary_text"))
-        values = [
-            _text(strategy.get("final_signal")),
-            _text(strategy.get("consensus_level")),
-            _text(strategy.get("conflict_severity")),
-            summary,
-        ]
-        context_lines.append(" | ".join(value for value in values if value))
-        for label, key in (("支持策略", "supporting_skills"), ("反对策略", "opposing_skills")):
-            items = strategy.get(key) if isinstance(strategy.get(key), (list, tuple)) else ()
-            names = [
-                _text(item.get("skill_id") if isinstance(item, Mapping) else item)
-                for item in items
-            ]
-            names = [name for name in names if name]
-            if names:
-                context_lines.append(f"{label}: " + "、".join(names))
-        conflicts = strategy.get("conflicts") if isinstance(strategy.get("conflicts"), (list, tuple)) else ()
-        for conflict in conflicts[:3]:
-            if isinstance(conflict, Mapping):
-                conflict_text = "：".join(
-                    value for value in (_text(conflict.get("conflict_type")), _text(conflict.get("description"))) if value
-                )
-                if conflict_text:
-                    context_lines.append("策略冲突: " + conflict_text)
-    rows = [row for row in (history_rows or ()) if isinstance(row, Mapping)]
-    if rows:
-        context_lines.append("### 📜 " + labels.get("history_compare_heading", "历史对比"))
-        for row in rows:
-            context_lines.append(" | ".join(
-                _text(row.get(key)) for key in ("created_at", "sentiment_score", "action_label", "operation_advice", "trend_prediction")
-                if _text(row.get(key))
-            ))
+    context_sections = _build_context_sections(dashboard, history_rows, labels, lang)
 
     return StockReportViewModel(
         code=_text(getattr(result, "code", "")),
@@ -544,7 +675,7 @@ def build_stock_viewmodel(
         empty_news_disclosure=disclosure,
         financials=tuple(financials),
         dividend=tuple(dividend),
-        decision_context="\n".join(line for line in context_lines if line),
+        context_sections=context_sections,
     )
 
 
@@ -567,7 +698,7 @@ def build_dashboard_viewmodel(
     fundamentals_fn: Optional[FundamentalsFn] = None,
     empty_news_fn: Optional[Callable[[Any, str], str]] = None,
     market_review: Optional[MarketReviewViewModel] = None,
-    history_by_code: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
+    history_by_code: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> DashboardReportViewModel:
     result_list = list(results or [])
     lang = normalize_report_language(
@@ -583,7 +714,10 @@ def build_dashboard_viewmodel(
                 show_llm_model=show_llm_model,
                 fundamentals_fn=fundamentals_fn,
                 empty_news_fn=empty_news_fn,
-                history_rows=(history_by_code or {}).get(getattr(r, "code", ""), ()),
+                history_rows=(
+                    history_by_code.get(getattr(r, "code", ""), ())
+                    if isinstance(history_by_code, Mapping) else ()
+                ),
             )
             for r in result_list
         ),

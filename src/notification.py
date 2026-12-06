@@ -561,6 +561,7 @@ class NotificationService(
         summary_only: Optional[bool] = None,
         markdown_fallback: str = "",
         market_review: Optional[Any] = None,
+        history_by_code: Optional[Dict[str, Any]] = None,
     ):
         """Build the runtime DashboardReportViewModel for channel-native renderers."""
         from src.services.report_viewmodel import build_dashboard_viewmodel
@@ -570,6 +571,11 @@ class NotificationService(
             bool(getattr(self, "_report_summary_only", False))
             if summary_only is None
             else bool(summary_only)
+        )
+        effective_history = (
+            history_by_code
+            if history_by_code is not None
+            else self._get_history_compare_context(results).get("history_by_code", {})
         )
         return build_dashboard_viewmodel(
             results,
@@ -582,7 +588,7 @@ class NotificationService(
             fundamentals_fn=self._extract_fundamentals_for_viewmodel,
             empty_news_fn=self._empty_news_disclosure,
             market_review=market_review,
-            history_by_code=self._get_history_compare_context(results).get("history_by_code", {}),
+            history_by_code=effective_history,
         )
 
     @staticmethod

@@ -299,10 +299,6 @@ def _render_stock_block(s: Any, ui: Dict[str, str]) -> str:
         quote = f"{one}（{_inline_esc(ui['horizon'])}：{time_s}）" if time_s else one
         lines.append(f"<blockquote>{quote}</blockquote>")
 
-    decision_context = getattr(s, "decision_context", "")
-    if decision_context:
-        lines.append(_inline_esc(decision_context))
-
     risks = list(getattr(s, "risk_alerts", ()) or ())
     if risks:
         lines.append(f"🚨 <b>{_inline_esc(ui['risk_alerts'])}</b>")
@@ -389,6 +385,16 @@ def _render_stock_block(s: Any, ui: Dict[str, str]) -> str:
         detail_lines.append(f"{_inline_esc(n.label)}：{_inline_esc(n.value)}")
     if getattr(s, "empty_news_disclosure", ""):
         detail_lines.append(_inline_esc(s.empty_news_disclosure))
+    for sec in list(getattr(s, "context_sections", ()) or ()):
+        sec_lines = [
+            _inline_esc(sub)
+            for ln in (getattr(sec, "lines", ()) or ())
+            for sub in str(ln).splitlines()
+            if _inline_esc(sub)
+        ]
+        if sec_lines:
+            detail_lines.append(f"<b>▸ {_inline_esc(sec.title)}</b>")
+            detail_lines.extend(f"• {ln}" for ln in sec_lines)
     if getattr(s, "sectors", ()):
         detail_lines.append(f"{_inline_esc(ui['boards'])}：" + " / ".join(_inline_esc(sec) for sec in s.sectors))
     if getattr(s, "data_sources", ""):

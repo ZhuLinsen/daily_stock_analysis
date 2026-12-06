@@ -220,10 +220,6 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
             content += f"\n<font color='grey'>{time_s}</font>"
         elems.append({"tag": "markdown", "content": content})
 
-    decision_context = _esc_md(getattr(s, "decision_context", ""))
-    if decision_context:
-        elems.append({"tag": "markdown", "content": decision_context})
-
     # Alert-First risk alerts
     risks = list(getattr(s, "risk_alerts", ()) or ())
     if risks:
@@ -354,6 +350,13 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
     empty_news = _esc_md(getattr(s, "empty_news_disclosure", ""))
     if empty_news:
         detail_elems.append({"tag": "markdown", "content": f"<font color='orange'>{empty_news}</font>"})
+
+    for sec in list(getattr(s, "context_sections", ()) or ()):
+        sec_lines = [f"**{_esc_md(sec.title)}**"] + [
+            f"• {_esc_md(ln)}" for ln in (getattr(sec, "lines", ()) or ()) if ln
+        ]
+        if len(sec_lines) > 1:
+            detail_elems.append({"tag": "markdown", "content": "\n".join(sec_lines)})
 
     meta_lines: List[str] = []
     sectors = list(getattr(s, "sectors", ()) or ())

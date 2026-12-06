@@ -390,6 +390,202 @@ class TestNotificationViewModelWiring(unittest.TestCase):
         self.assertEqual(captured["content"], "body")
         self.assertIs(captured["viewmodel"], vm)
 
+    def test_context_sections_project_phase_strategy_and_object_or_dict_history(self) -> None:
+        from datetime import datetime
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from src.notification import NotificationService
+
+        dash = _screenshot_dashboard()
+        dash["phase_decision"] = {
+            "action_window": "尾盘确认",
+            "immediate_action": "观望等待回踩",
+            "next_check_time": "14:45",
+            "watch_conditions": ["回踩MA5缩量企稳", "量比回落至2.0以下"],
+            "confidence_reason": "均线结构尚未完全修复",
+            "data_limitations": ["缺少盘后龙虎榜数据"],
+        }
+        dash["strategy_synthesis"] = {
+            "final_signal": "buy",
+            "consensus_level": "moderate",
+            "conflict_severity": "medium",
+            "conflict_count": 4,
+            "confidence": 0.78,
+            "opinion_count": 3,
+            "summary_params": {"invalid_opinion_count": 1},
+            "supporting_skills": [
+                {"skill_id": "trend_following", "signal": "buy", "confidence": 0.85},
+                {"skill_id": "volume_breakout", "signal": "strong_buy", "confidence": 0.72},
+            ],
+            "opposing_skills": [
+                {"skill_id": "mean_reversion", "signal": "sell", "confidence": 0.64},
+            ],
+            "conflicts": [
+                {
+                    "conflict_type": "trend_vs_reversion",
+                    "description": "趋势看多但短线超买回调",
+                    "severity": "high",
+                    "participants": ["trend_following", "mean_reversion"],
+                },
+                {"conflict_type": "volume_divergence", "severity": "medium", "participants": ["volume_breakout"]},
+                {"severity": "low", "description": "短线乖离偏高分歧", "participants": ["trend_following"]},
+                {"severity": "medium", "description": "第4条冲突不可被截断", "participants": ["mean_reversion"]},
+            ],
+        }
+        result = _result(dashboard=dash)
+
+        # Mix attribute-bearing object (ORM/SimpleNamespace) and dict history rows
+        hist_rows = [
+            SimpleNamespace(
+                created_at=datetime(2026, 4, 19, 15, 5),
+                sentiment_score=62,
+                action_label="",
+                action="buy",
+                operation_advice="买入",
+                trend_prediction="看多",
+            ),
+            {
+                "created_at": "2026-04-18 15:00:00",
+                "sentiment_score": 48,
+                "action_label": "观望",
+                "trend_prediction": "震荡",
+            },
+        ]
+
+        service = NotificationService()
+        with patch.object(service, "_get_history_compare_context", return_value={"history_by_code": {"600487": hist_rows}}):
+            vm = service.build_report_viewmodel([result], markdown_fallback="# md")
+
+        sections = vm.stocks[0].context_sections
+        self.assertEqual(len(sections), 3)
+        for sec in sections:
+            self.assertFalse(sec.title.startswith("#"))
+            for ln in sec.lines:
+                self.assertNotIn("###", ln)
+
+        # 1. Phase decision
+        phase_sec = sections[0]
+        self.assertIn("🛡️", phase_sec.title)
+        phase_text = "\n".join(phase_sec.lines)
+        self.assertIn("尾盘确认", phase_text)
+        self.assertIn("14:45", phase_text)
+        self.assertIn("回踩MA5缩量企稳", phase_text)
+        self.assertIn("均线结构尚未完全修复", phase_text)
+        self.assertIn("缺少盘后龙虎榜数据", phase_text)
+
+        # 2. Strategy synthesis (100% lossless: confidence, conflict_count, invalid_opinion_count, per-skill signal/conf, all 4 conflicts)
+        strat_sec = sections[1]
+        self.assertIn("🧩", strat_sec.title)
+        strat_text = "\n".join(strat_sec.lines)
+        self.assertIn("78%", strat_text)
+        self.assertIn("(4)", strat_text)
+        self.assertIn("85%", strat_text)
+        self.assertIn("64%", strat_text)
+        self.assertIn("另有 1 个策略解析失败", strat_text)
+        self.assertIn("trend_vs_reversion: 趋势看多但短线超买回调", strat_text)
+        self.assertIn("短线乖离偏高分歧", strat_text)
+        self.assertIn("第4条冲突不可被截断", strat_text)
+
+        # 3. History comparison (both SimpleNamespace and dict rows projected)
+        hist_sec = sections[2]
+        self.assertIn("📜", hist_sec.title)
+        self.assertEqual(len(hist_sec.lines), 2)
+        self.assertIn("2026-04-19 15:05", hist_sec.lines[0])
+        self.assertIn("62", hist_sec.lines[0])
+        self.assertIn("2026-04-18 15:00", hist_sec.lines[1])
+        self.assertIn("48", hist_sec.lines[1])
+
+    def test_context_sections_malformed_containers_and_english_history_localization(self) -> None:
+        dash = _screenshot_dashboard()
+        dash["strategy_synthesis"] = {
+            "final_signal": "buy",
+            "consensus_level": "strong",
+            "conflict_severity": "low",
+            "conflict_count": 1,
+            "confidence": 0.9,
+            "conflicts": [
+                {"conflict_type": "signal_clash", "description": "custom detail", "participants": "not_a_list"},
+                {"description": "int participants", "participants": 42},
+            ],
+        }
+        # Non-iterable / string history_rows must not raise TypeError or iterate char-by-char
+        vm_bad = build_dashboard_viewmodel(
+            [_result(code="600487", dashboard=dash), _result(code="600519", dashboard={})],
+            history_by_code={"600487": 12345, "600519": "bad_str"},  # type: ignore[dict-item]
+        )
+        strat_sec = [s for s in vm_bad.stocks[0].context_sections if "🧩" in s.title][0]
+        strat_text = "\n".join(strat_sec.lines)
+        self.assertIn("signal_clash: custom detail", strat_text)
+        self.assertNotIn("n、o、t", strat_text)
+        self.assertEqual(vm_bad.stocks[1].context_sections, ())
+
+        # English report localizes `action` first instead of leaking Chinese `action_label`
+        vm_en = build_stock_viewmodel(
+            _result(lang="en", dashboard={}),
+            report_language="en",
+            history_rows=[
+                {"created_at": "2026-04-19 15:00", "sentiment_score": 75, "action": "buy", "action_label": "买入", "trend_prediction": "看多"},
+            ],
+        )
+        hist_line = vm_en.context_sections[0].lines[0]
+        self.assertIn("Buy", hist_line)
+        self.assertNotIn("买入", hist_line)
+
+    def test_pipeline_batch_send_forwards_viewmodel_to_pushplus_and_wecom_aibot(self) -> None:
+        from types import SimpleNamespace
+        from src.core.pipeline import NotificationChannel, StockAnalysisPipeline
+        from src.enums import ReportType
+
+        pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipeline.config = SimpleNamespace(stock_email_groups=[])
+        vm = build_dashboard_viewmodel([_result()])
+        seen = {}
+
+        class _BatchNotifier:
+            def __init__(self):
+                self._markdown_to_image_channels = set()
+                self._markdown_to_image_max_chars = 15000
+
+            def generate_dashboard_report(self, results):
+                return "# report"
+
+            def save_report_to_file(self, report):
+                return "/tmp/report.md"
+
+            def is_available(self):
+                return True
+
+            def get_available_channels(self):
+                return [NotificationChannel.PUSHPLUS, NotificationChannel.WECOM_AIBOT]
+
+            def get_channels_for_route(self, route_type, channels=None):
+                return list(channels if channels is not None else self.get_available_channels())
+
+            def send_to_context(self, report):
+                return False
+
+            def _should_use_image_for_channel(self, channel, image_bytes):
+                return False
+
+            def build_report_viewmodel(self, results, **kwargs):
+                return vm
+
+            def send_to_pushplus(self, content, *, viewmodel=None):
+                seen["pushplus"] = (content, viewmodel)
+                return True
+
+            def send_to_wecom_aibot_chat(self, content, *, viewmodel=None):
+                seen["wecom_aibot"] = (content, viewmodel)
+                return True
+
+        pipeline.notifier = _BatchNotifier()
+        pipeline._send_notifications([_result()], ReportType.FULL)
+
+        self.assertIn("pushplus", seen)
+        self.assertIn("wecom_aibot", seen)
+        self.assertIs(seen["pushplus"][1], vm)
+        self.assertIs(seen["wecom_aibot"][1], vm)
+
 
 if __name__ == "__main__":
     unittest.main()
