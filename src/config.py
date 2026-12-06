@@ -1564,8 +1564,8 @@ class Config:
     pushplus_token: Optional[str] = None  # PushPlus Token
     pushplus_topic: Optional[str] = None  # PushPlus 群组编码（一对多推送）
 
-    # Server酱3 推送配置
-    serverchan3_sendkey: Optional[str] = None  # Server酱3 SendKey
+    # Server酱 推送配置（兼容 Max / Server酱³ / Turbo）
+    serverchan3_sendkey: Optional[str] = None  # Server酱 SendKey（支持 scx- / sctp / SCT 前缀）
 
     # 分析间隔时间（秒）- 用于避免API限流
     analysis_delay: float = 0.0  # 个股分析与大盘分析之间的延迟
@@ -4175,7 +4175,7 @@ class Config:
                 and _has_gotify_base_url(self.gotify_url)
             )
             or self.pushplus_token
-            or self.serverchan3_sendkey
+            or (self.serverchan3_sendkey or "").strip()
             or self.custom_webhook_urls
             or self.astrbot_url
             or (self.discord_bot_token and self.discord_main_channel_id)
