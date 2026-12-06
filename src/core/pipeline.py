@@ -30,7 +30,7 @@ import pandas as pd
 from src.config import FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT, get_config, Config
 from src.storage import get_db
 from data_provider import DataFetcherManager
-from data_provider.base import canonical_stock_code, is_bse_code, normalize_stock_code
+from data_provider.base import is_bse_code, normalize_stock_code
 from data_provider.realtime_types import ChipDistribution
 from src.analyzer import (
     GeminiAnalyzer,
@@ -105,7 +105,7 @@ from src.services.decision_signal_extractor import (
     extract_and_persist_from_analysis_result,
     resolve_decision_signal_action_fields,
 )
-from src.services.stock_list_parser import AnalysisTarget, ParseStatus
+from src.services.stock_list_parser import AnalysisTarget, ParseStatus, parse_analysis_target
 from src.services.decision_signal_summary import summarize_decision_signal
 from src.core.stock_execution_context import (
     StockCancellationToken,
@@ -3954,15 +3954,23 @@ class StockAnalysisPipeline:
         if not candidate_code:
             return False
 
-        is_index = (
-            analysis_target is not None
-            and analysis_target.asset_type == ParseStatus.INDEX
-        )
+        target_parsed = analysis_target if analysis_target is not None else parse_analysis_target(code)
+        is_index = target_parsed.asset_type == ParseStatus.INDEX
+
+        captured_asset_type = str(captured.asset_type or "").strip().lower()
+        if captured_asset_type in {ParseStatus.INDEX, ParseStatus.STOCK}:
+            captured_is_index = captured_asset_type == ParseStatus.INDEX
+        else:
+            captured_is_index = parse_analysis_target(candidate_code).asset_type == ParseStatus.INDEX
+
+        if is_index != captured_is_index:
+            return False
+
         if is_index:
             expected_ids = {
                 str(value).strip().upper()
                 for value in (
-                    getattr(analysis_target, "canonical_id", None),
+                    getattr(target_parsed, "canonical_id", None),
                     code,
                 )
                 if str(value or "").strip()
@@ -3972,14 +3980,62 @@ class StockAnalysisPipeline:
         target_identity = resolve_daily_stock_identity(code)
         captured_identity = resolve_daily_stock_identity(candidate_code)
         if target_identity is not None and captured_identity is not None:
-            return (
-                target_identity.market == captured_identity.market
-                and target_identity.normalized_code == captured_identity.normalized_code
-            )
+            if (
+                target_identity.market != captured_identity.market
+                or target_identity.normalized_code != captured_identity.normalized_code
+            ):
+                return False
+            explicit_target_ex = StockAnalysisPipeline._explicit_cn_exchange_prefix(code)
+            explicit_captured_ex = StockAnalysisPipeline._explicit_cn_exchange_prefix(candidate_code)
+            if (
+                explicit_target_ex is not None
+                and explicit_captured_ex is not None
+                and explicit_target_ex != explicit_captured_ex
+            ):
+                return False
+            return True
 
-        target_canonical = canonical_stock_code(normalize_stock_code(code))
-        captured_canonical = canonical_stock_code(normalize_stock_code(candidate_code))
-        return bool(target_canonical) and target_canonical == captured_canonical
+        if target_identity is not None or captured_identity is not None:
+            return False
+
+        return code.strip().upper() == candidate_code.strip().upper()
+
+    @staticmethod
+    def _portfolio_market_symbol_candidates(code: str, target_market: str) -> List[str]:
+        """Return same-market bare/suffix ledger aliases for international equity positions.
+
+        Callers MUST still enforce ``position_market == target_market`` when matching
+        replayed positions so same-number cross-market holdings remain strictly isolated.
+        """
+        raw_upper = str(code or "").strip().upper()
+        norm_upper = str(normalize_stock_code(code) or "").strip().upper()
+        market_norm = str(target_market or "").strip().lower()
+        candidates: List[str] = []
+
+        def _add(value: str) -> None:
+            item = str(value or "").strip().upper()
+            if item and item not in candidates:
+                candidates.append(item)
+
+        suffixes_by_market = {
+            "jp": (".T",),
+            "kr": (".KS", ".KQ"),
+            "tw": (".TW", ".TWO"),
+            "au": (".AX",),
+            "us": (".US",),
+        }
+        market_suffixes = suffixes_by_market.get(market_norm, ())
+        for value in (raw_upper, norm_upper):
+            if not value:
+                continue
+            for suffix in market_suffixes:
+                if value.endswith(suffix):
+                    stem = value[: -len(suffix)].strip()
+                    if stem:
+                        _add(stem)
+        if market_norm == "us" and norm_upper and "." not in norm_upper:
+            _add(f"{norm_upper}.US")
+        return candidates
 
     @staticmethod
     def _explicit_cn_exchange_prefix(symbol: str) -> Optional[str]:
@@ -4030,6 +4086,7 @@ class StockAnalysisPipeline:
                 for item in (
                     *_symbol_scope_lookup_values(code, market),
                     *service._build_symbol_filter_values(code),
+                    *self._portfolio_market_symbol_candidates(code, target_market),
                 )
                 if str(item or "").strip()
             }

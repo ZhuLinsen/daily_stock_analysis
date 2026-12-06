@@ -401,6 +401,8 @@ class BacktestService:
                 "force": force,
                 "limit": bounded_limit,
             }
+            if code_candidates:
+                signal_kwargs["stock_codes"] = list(code_candidates)
             if min_age_days is not None:
                 signal_kwargs["min_age_days"] = int(min_age_days)
             if analysis_date_from is not None:

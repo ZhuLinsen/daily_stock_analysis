@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, desc, func, select
 
+from src.repositories.backtest_repo import BacktestRepository
 from src.storage import (
+    AnalysisHistory,
     DatabaseManager,
     DecisionSignalFeedbackRecord,
     DecisionSignalOutcomeRecord,
@@ -92,6 +94,33 @@ class DecisionSignalOutcomeRepository:
                 )
             ).scalars().all()
             return list(rows)
+
+    def list_linked_history_dates_for_reports(
+        self,
+        *,
+        report_ids: List[int],
+    ) -> Dict[int, Optional[date]]:
+        """Resolve BacktestRepository analysis dates for linked AnalysisHistory rows."""
+        unique_ids = sorted({int(rid) for rid in report_ids if rid is not None})
+        if not unique_ids:
+            return {}
+        resolved: Dict[int, Optional[date]] = {}
+        with self.db.get_session() as session:
+            rows = session.execute(
+                select(
+                    AnalysisHistory.id,
+                    AnalysisHistory.context_snapshot,
+                    AnalysisHistory.created_at,
+                ).where(AnalysisHistory.id.in_(unique_ids))
+            ).all()
+            for report_id, context_snapshot, created_at in rows:
+                analysis_date = BacktestRepository.parse_analysis_date_from_snapshot(
+                    context_snapshot
+                )
+                if analysis_date is None and created_at is not None:
+                    analysis_date = created_at.date()
+                resolved[int(report_id)] = analysis_date
+        return resolved
 
     def get_outcome(
         self,

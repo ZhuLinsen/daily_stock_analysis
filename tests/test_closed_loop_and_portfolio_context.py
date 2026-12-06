@@ -223,15 +223,15 @@ def test_backtest_sidecar_outcome_failures_and_large_limits_do_not_break_backtes
     assert skill_kwargs["analysis_date_to"] == date(2024, 1, 31)
     assert skill_kwargs["limit"] == 500
 
-    mock_signal_run.assert_called_once_with(
-        stock_code="600519",
-        market="cn",
-        force=True,
-        limit=500,
-        min_age_days=5,
-        analysis_date_from=date(2024, 1, 1),
-        analysis_date_to=date(2024, 1, 31),
-    )
+    signal_kwargs = mock_signal_run.call_args.kwargs
+    assert signal_kwargs["stock_code"] == "600519"
+    assert "SH600519" in signal_kwargs["stock_codes"]
+    assert signal_kwargs["market"] == "cn"
+    assert signal_kwargs["force"] is True
+    assert signal_kwargs["limit"] == 500
+    assert signal_kwargs["min_age_days"] == 5
+    assert signal_kwargs["analysis_date_from"] == date(2024, 1, 1)
+    assert signal_kwargs["analysis_date_to"] == date(2024, 1, 31)
 
 
 def test_orchestrator_and_base_agent_never_send_sensitive_portfolio_fields_to_llm(
@@ -541,7 +541,27 @@ def test_local_portfolio_hydration_isolates_cross_market_same_number_symbols(
     assert pipeline._resolve_local_portfolio_context("08035.HK") is None
     assert pipeline._resolve_local_portfolio_context("HK08035") is None
 
-    # Once an actual HK position exists, 08035.HK matches ONLY the HK position.
+    # OR-COM-3b606cef: analyzing JP 8035.T must find the same-market bare 8035 JP holding.
+    with isolated_db.get_session() as session:
+        session.add(
+            StockDaily(
+                code="8035.T",
+                date=date(2026, 5, 20),
+                open=25500.0,
+                high=26100.0,
+                low=25400.0,
+                close=26000.0,
+            )
+        )
+        session.commit()
+    hydrated_jp = pipeline._resolve_local_portfolio_context("8035.T")
+    assert hydrated_jp is not None
+    assert hydrated_jp["account_id"] == int(jp_account["id"])
+    assert hydrated_jp["market"] == "jp"
+    assert hydrated_jp["quantity"] == 50.0
+    assert hydrated_jp["price_source"] == "history_close"
+
+    # Once an actual HK position exists, 08035.HK matches ONLY HK and 8035.T matches ONLY JP.
     hk_account = portfolio_service.create_account(
         name="HK Account",
         broker="manual",
@@ -565,6 +585,12 @@ def test_local_portfolio_hydration_isolates_cross_market_same_number_symbols(
     assert hydrated_hk["account_id"] == int(hk_account["id"])
     assert hydrated_hk["market"] == "hk"
     assert hydrated_hk["quantity"] == 200.0
+
+    hydrated_jp_after = pipeline._resolve_local_portfolio_context("8035.T")
+    assert hydrated_jp_after is not None
+    assert hydrated_jp_after["account_id"] == int(jp_account["id"])
+    assert hydrated_jp_after["market"] == "jp"
+    assert hydrated_jp_after["quantity"] == 50.0
 
 
 def test_local_portfolio_hydration_and_trade_filter_support_legacy_ss_prefix(
@@ -1274,3 +1300,451 @@ def test_single_hk_backtest_isolates_signal_market_evaluates_legacy_skill_sample
         )
         assert cn_signal_outcome.outcome == "miss"
         assert cn_signal_outcome.stock_return_pct == -10.0
+
+
+def test_agent_mode_does_not_attach_index_news_to_same_number_stock_report(
+    isolated_db: DatabaseManager,
+    monkeypatch,
+) -> None:
+    """OR-COR-52f525fe: searching index sh000001 during Ping An Bank (000001) analysis must never attach index news."""
+    index_resp = SearchResponse(
+        query="上证指数 最新消息",
+        results=[
+            SearchResult(
+                title="上证指数午后拉升站上3200点",
+                snippet="权重股带动大盘走强",
+                url="https://example.invalid/sh000001-index-1",
+                source="证券时报",
+                published_date="2026-05-20",
+            )
+        ],
+        provider="bocha",
+        success=True,
+    )
+    pingan_fallback_resp = SearchResponse(
+        query="平安银行 最新消息",
+        results=[
+            SearchResult(
+                title="平安银行零售转型稳步推进",
+                snippet="净息差趋稳",
+                url="https://example.invalid/sz000001-pingan-1",
+                source="财联社",
+                published_date="2026-05-20",
+            )
+        ],
+        provider="bocha",
+        success=True,
+    )
+
+    tool_search_service = MagicMock()
+    tool_search_service.is_available = True
+    tool_search_service.search_stock_news.return_value = index_resp
+    monkeypatch.setattr(search_tools, "_get_db", lambda: isolated_db)
+    monkeypatch.setattr(search_tools, "_get_search_service", lambda: tool_search_service)
+
+    mock_cfg = MagicMock()
+    mock_cfg.max_workers = 1
+    mock_cfg.agent_mode = True
+    mock_cfg.agent_max_steps = 6
+    mock_cfg.agent_skills = []
+    mock_cfg.save_context_snapshot = False
+    mock_cfg.report_language = "zh"
+    mock_cfg.agent_litellm_model = "test-model"
+
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.config = mock_cfg
+    pipeline.db = isolated_db
+    pipeline.search_service = MagicMock()
+    pipeline.search_service.is_available = True
+    pipeline.search_service.search_stock_news.return_value = pingan_fallback_resp
+    pipeline.social_sentiment_service = None
+    pipeline.intelligence_service = None
+    pipeline.analysis_skills = None
+    pipeline.save_context_snapshot = False
+    pipeline.query_id = "q-pingan-000001"
+    pipeline.trace_id = "t-pingan-000001"
+    pipeline.query_source = "cli"
+    pipeline.source_message = None
+    pipeline.portfolio_context = None
+    pipeline.progress_callback = None
+    pipeline._ensure_agent_history = MagicMock()
+    pipeline._load_agent_analysis_context = MagicMock(return_value={})
+    pipeline._load_persisted_intelligence_context = MagicMock(return_value=None)
+    pipeline._append_daily_data_source = MagicMock()
+    pipeline._extract_decision_signal_after_history_save = MagicMock()
+
+    def fake_index_only_run(_message, context=None):
+        del context
+        tool_out = search_tools._handle_search_stock_news("sh000001", "上证指数")
+        assert tool_out["success"] is True
+        return AgentResult(
+            success=True,
+            content="{}",
+            dashboard={
+                "stock_name": "平安银行",
+                "sentiment_score": 68,
+                "trend_prediction": "震荡",
+                "operation_advice": "持有",
+                "decision_type": "hold",
+            },
+            provider="test",
+        )
+
+    mock_executor = MagicMock()
+    mock_executor.run.side_effect = fake_index_only_run
+    with patch("src.agent.factory.build_agent_executor", return_value=mock_executor):
+        result = pipeline._analyze_with_agent(
+            code="000001",
+            report_type=ReportType.SIMPLE,
+            query_id="q-pingan-000001",
+            stock_name="平安银行",
+            realtime_quote=None,
+            chip_data=None,
+        )
+
+    assert result is not None
+    # Fallback search MUST still run for stock 000001 because sh000001 is an index, not stock 000001.
+    pipeline.search_service.search_stock_news.assert_called_once()
+    with isolated_db.get_session() as session:
+        index_row = (
+            session.query(NewsIntel)
+            .filter(NewsIntel.url == "https://example.invalid/sh000001-index-1")
+            .one()
+        )
+        pingan_query_rows = (
+            session.query(NewsIntel)
+            .filter(NewsIntel.query_id == "q-pingan-000001")
+            .all()
+        )
+    assert index_row.code == "sh000001"
+    assert index_row.name == "上证指数"
+    assert index_row.query_id != "q-pingan-000001"
+    assert [row.url for row in pingan_query_rows] == ["https://example.invalid/sz000001-pingan-1"]
+    assert pingan_query_rows[0].code == "000001"
+    assert pingan_query_rows[0].name == "平安银行"
+
+
+def test_runner_timeout_during_tool_serialization_discards_staged_news_evidence(
+    isolated_db: DatabaseManager,
+    monkeypatch,
+) -> None:
+    """OR-COR-7329c3da: if runner times out a search tool AFTER handler records evidence (e.g. during serialization),
+    parent news_evidence must contain 0 count and 0 captured responses.
+    """
+    from src.agent.llm_adapter import ToolCall
+    from src.agent.runner import _execute_tools
+    from src.agent.tools import execution as tool_execution
+    from src.agent.tools.registry import ToolRegistry
+
+    dim_response = SearchResponse(
+        query="贵州茅台 最新消息",
+        results=[
+            SearchResult(
+                title="茅台序列化超时测试新闻",
+                snippet="测试内容",
+                url="https://example.invalid/serialize-timeout-1",
+                source="财联社",
+                published_date="2026-05-20",
+            )
+        ],
+        provider="bocha",
+        success=True,
+    )
+    fake_search = MagicMock()
+    fake_search.is_available = True
+    fake_search.search_comprehensive_intel.return_value = {"latest_news": dim_response}
+    fake_search.format_intel_report.return_value = "intel report"
+    monkeypatch.setattr(search_tools, "_get_db", lambda: isolated_db)
+    monkeypatch.setattr(search_tools, "_get_search_service", lambda: fake_search)
+
+    registry = ToolRegistry()
+    registry.register(search_tools.search_comprehensive_intel_tool)
+
+    # Scenario A: tool handler completes and commits into its staged accumulator,
+    # then serialize_tool_result blocks past the runner's per-tool timeout.
+    entered_serialize = threading.Event()
+    release_serialize = threading.Event()
+    original_serialize = tool_execution.serialize_tool_result
+
+    def slow_serialize(res):
+        entered_serialize.set()
+        release_serialize.wait(timeout=5)
+        return original_serialize(res)
+
+    monkeypatch.setattr(tool_execution, "serialize_tool_result", slow_serialize)
+
+    token = activate_news_evidence_scope()
+    parent_evidence = get_current_news_evidence()
+    assert parent_evidence is not None
+    tool_calls_log = []
+    try:
+        batch_results = _execute_tools(
+            tool_calls=[
+                ToolCall(
+                    id="call-timeout-ser-1",
+                    name="search_comprehensive_intel",
+                    arguments={"stock_code": "600519", "stock_name": "贵州茅台"},
+                )
+            ],
+            tool_registry=registry,
+            step=1,
+            progress_callback=None,
+            tool_calls_log=tool_calls_log,
+            tool_call_timeout_seconds=0.05,
+        )
+        assert entered_serialize.is_set()
+        release_serialize.set()
+    finally:
+        release_serialize.set()
+        reset_news_evidence_scope(token)
+
+    assert len(batch_results) == 1
+    assert tool_calls_log[0].get("timeout") is True
+    assert parent_evidence.total == 0
+    assert parent_evidence.captured_responses == []
+
+    # Scenario B: normal non-timed-out completion merges staged evidence into parent accumulator.
+    monkeypatch.setattr(tool_execution, "serialize_tool_result", original_serialize)
+    token_ok = activate_news_evidence_scope()
+    parent_evidence_ok = get_current_news_evidence()
+    assert parent_evidence_ok is not None
+    tool_calls_log_ok = []
+    try:
+        _execute_tools(
+            tool_calls=[
+                ToolCall(
+                    id="call-ok-ser-2",
+                    name="search_comprehensive_intel",
+                    arguments={"stock_code": "600519", "stock_name": "贵州茅台"},
+                )
+            ],
+            tool_registry=registry,
+            step=1,
+            progress_callback=None,
+            tool_calls_log=tool_calls_log_ok,
+            tool_call_timeout_seconds=5.0,
+        )
+    finally:
+        reset_news_evidence_scope(token_ok)
+
+    assert tool_calls_log_ok[0].get("timeout") is not True
+    assert parent_evidence_ok.total == 1
+    assert len(parent_evidence_ok.captured_responses) == 1
+    assert parent_evidence_ok.captured_responses[0].stock_code == "600519"
+
+
+def test_date_scoped_force_backtest_aligns_linked_signal_to_history_snapshot_date(
+    isolated_db: DatabaseManager,
+) -> None:
+    """OR-COR-d65f66d8: when premarket Monday analysis uses Friday enhanced_context.date,
+    date-scoped force backtest must align linked DecisionSignalRecord filtering to the report's analysis date.
+    """
+    monday_premarket = datetime(2024, 2, 5, 8, 30, 0)
+    friday_snapshot = json.dumps(
+        {
+            "enhanced_context": {"date": "2024-02-02"},
+            "market_phase_summary": {
+                "phase": "premarket",
+                "market": "cn",
+                "session_date": "2024-02-05",
+                "effective_daily_bar_date": "2024-02-02",
+            },
+        }
+    )
+
+    with isolated_db.get_session() as session:
+        history = AnalysisHistory(
+            query_id="q-premarket-align",
+            code="600519",
+            name="贵州茅台",
+            report_type="simple",
+            sentiment_score=80,
+            operation_advice="买入",
+            trend_prediction="看多",
+            analysis_summary="premarket monday",
+            created_at=monday_premarket,
+            context_snapshot=friday_snapshot,
+        )
+        session.add(history)
+        session.flush()
+
+        linked_signal = DecisionSignalRecord(
+            trace_id="trace-premarket-align",
+            stock_code="600519",
+            stock_name="贵州茅台",
+            market="cn",
+            market_phase="premarket",
+            trigger_source="schedule",
+            action="buy",
+            action_label="买入",
+            horizon="1d",
+            reason="premarket monday",
+            source_type="analysis",
+            source_report_id=history.id,
+            plan_quality="complete",
+            status="active",
+            created_at=monday_premarket,
+            metadata_json=json.dumps({"market_phase_summary": {"session_date": "2024-02-05"}}),
+        )
+        session.add(linked_signal)
+        session.flush()
+
+        # Pre-seed sentinel outcome on linked signal that force=True would overwrite if out-of-range.
+        session.add(
+            DecisionSignalOutcomeRecord(
+                signal_id=linked_signal.id,
+                horizon="1d",
+                engine_version=DECISION_SIGNAL_OUTCOME_ENGINE_VERSION,
+                action="buy",
+                market="cn",
+                eval_status="completed",
+                outcome="miss",
+                direction_expected="up",
+                direction_correct=False,
+                anchor_date=date(2024, 2, 5),
+                eval_window_days=1,
+                start_price=100.0,
+                end_close=96.0,
+                stock_return_pct=-4.0,
+            )
+        )
+        session.add_all(
+            [
+                StockDaily(code="600519", date=date(2024, 2, 2), open=99.0, high=101.0, low=98.0, close=100.0),
+                StockDaily(code="600519", date=date(2024, 2, 5), open=100.0, high=102.0, low=99.0, close=100.0),
+                StockDaily(code="600519", date=date(2024, 2, 6), open=101.0, high=106.0, low=100.0, close=105.0),
+            ]
+        )
+        session.commit()
+        linked_signal_id = int(linked_signal.id)
+
+    service = BacktestService(isolated_db)
+
+    # 1. Force backtest strictly for Monday 2024-02-05 -> Friday-dated report is excluded,
+    #    and its linked signal MUST NOT be overwritten.
+    monday_stats = service.run_backtest(
+        code="600519",
+        force=True,
+        eval_window_days=1,
+        min_age_days=0,
+        analysis_date_from=date(2024, 2, 5),
+        analysis_date_to=date(2024, 2, 5),
+        limit=100,
+    )
+    assert monday_stats["processed"] == 0
+    with isolated_db.get_session() as session:
+        outcome_after_monday = (
+            session.query(DecisionSignalOutcomeRecord)
+            .filter(DecisionSignalOutcomeRecord.signal_id == linked_signal_id)
+            .one()
+        )
+        assert outcome_after_monday.outcome == "miss"
+        assert outcome_after_monday.stock_return_pct == -4.0
+
+    # 2. Force backtest strictly for Friday 2024-02-02 -> Friday-dated report IS included,
+    #    and its linked signal IS re-evaluated.
+    friday_stats = service.run_backtest(
+        code="600519",
+        force=True,
+        eval_window_days=1,
+        min_age_days=0,
+        analysis_date_from=date(2024, 2, 2),
+        analysis_date_to=date(2024, 2, 2),
+        limit=100,
+    )
+    assert friday_stats["processed"] == 1
+    assert friday_stats["completed"] == 1
+    with isolated_db.get_session() as session:
+        outcome_after_friday = (
+            session.query(DecisionSignalOutcomeRecord)
+            .filter(DecisionSignalOutcomeRecord.signal_id == linked_signal_id)
+            .one()
+        )
+        assert outcome_after_friday.outcome == "hit"
+        assert outcome_after_friday.stock_return_pct == pytest.approx(5.0)
+
+
+def test_us_suffix_backtest_evaluates_aapl_us_decision_signal(
+    isolated_db: DatabaseManager,
+) -> None:
+    """OR-COM-e945fd3c: backtesting AAPL.US must evaluate API-persisted market=us stock_code=AAPL.US signals."""
+    created_at = datetime(2024, 2, 1, 21, 30, 0)
+    us_snapshot = json.dumps(
+        {
+            "enhanced_context": {"date": "2024-02-01"},
+            "market_phase_summary": {
+                "phase": "postmarket",
+                "market": "us",
+                "session_date": "2024-02-01",
+                "effective_daily_bar_date": "2024-02-01",
+            },
+        }
+    )
+
+    with isolated_db.get_session() as session:
+        history = AnalysisHistory(
+            query_id="q-aapl-us-bt",
+            code="AAPL.US",
+            name="Apple Inc.",
+            report_type="simple",
+            sentiment_score=84,
+            operation_advice="Buy",
+            trend_prediction="Bullish",
+            analysis_summary="us buy",
+            created_at=created_at,
+            context_snapshot=us_snapshot,
+        )
+        session.add(history)
+        session.flush()
+
+        aapl_us_signal = DecisionSignalRecord(
+            trace_id="trace-aapl-us-1",
+            stock_code="AAPL.US",
+            stock_name="Apple Inc.",
+            market="us",
+            market_phase="postmarket",
+            trigger_source="api",
+            action="buy",
+            action_label="Buy",
+            horizon="3d",
+            reason="strong momentum",
+            source_type="manual",
+            source_report_id=None,
+            plan_quality="complete",
+            status="active",
+            created_at=created_at,
+            metadata_json=json.dumps({"market_phase_summary": {"session_date": "2024-02-01"}}),
+        )
+        session.add(aapl_us_signal)
+        session.flush()
+
+        session.add_all(
+            [
+                StockDaily(code="AAPL", date=date(2024, 2, 1), open=185.0, high=187.0, low=184.0, close=186.0),
+                StockDaily(code="AAPL", date=date(2024, 2, 2), open=186.0, high=190.0, low=185.0, close=189.0),
+                StockDaily(code="AAPL", date=date(2024, 2, 5), open=189.0, high=193.0, low=188.0, close=192.0),
+                StockDaily(code="AAPL", date=date(2024, 2, 6), open=192.0, high=196.0, low=191.0, close=195.0),
+            ]
+        )
+        session.commit()
+        signal_id = int(aapl_us_signal.id)
+
+    stats = BacktestService(isolated_db).run_backtest(
+        code="AAPL.US",
+        force=True,
+        eval_window_days=3,
+        min_age_days=0,
+        limit=100,
+    )
+    assert stats["completed"] == 1
+
+    with isolated_db.get_session() as session:
+        outcome = (
+            session.query(DecisionSignalOutcomeRecord)
+            .filter(DecisionSignalOutcomeRecord.signal_id == signal_id)
+            .one()
+        )
+    assert outcome.eval_status == "completed"
+    assert outcome.outcome == "hit"
+    assert outcome.start_price == pytest.approx(186.0)
+    assert outcome.end_close == pytest.approx(195.0)

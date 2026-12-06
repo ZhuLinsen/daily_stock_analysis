@@ -33,6 +33,7 @@ class CapturedNewsResponse:
     response: Any
     stock_code: str = ""
     query_code: str = ""
+    asset_type: str = ""
 
 
 class NewsEvidenceAccumulator:
@@ -61,6 +62,7 @@ class NewsEvidenceAccumulator:
         *,
         stock_code: str = "",
         query_code: str = "",
+        asset_type: str = "",
     ) -> None:
         """记录一次搜索工具真实返回的 SearchResponse（绑定规范化标的身份），供分析后落库复用。"""
         if not response or not getattr(response, "success", False):
@@ -71,6 +73,7 @@ class NewsEvidenceAccumulator:
         dim = str(dimension or "latest_news").strip() or "latest_news"
         norm_stock = str(stock_code or "").strip()
         norm_query = str(query_code or "").strip()
+        norm_asset_type = str(asset_type or "").strip().lower()
         with self._lock:
             self._captured_responses.append(
                 CapturedNewsResponse(
@@ -78,8 +81,20 @@ class NewsEvidenceAccumulator:
                     response=response,
                     stock_code=norm_stock,
                     query_code=norm_query,
+                    asset_type=norm_asset_type,
                 )
             )
+
+    def merge_from(self, other: "NewsEvidenceAccumulator") -> None:
+        """Merge staged evidence from a completed, non-timed-out tool call."""
+        with other._lock:
+            other_total = other._total
+            other_responses = list(other._captured_responses)
+        if other_total == 0 and not other_responses:
+            return
+        with self._lock:
+            self._total += other_total
+            self._captured_responses.extend(other_responses)
 
     @property
     def total(self) -> int:
@@ -117,6 +132,11 @@ def activate_news_evidence_scope() -> Token:
     return _CURRENT_ACCUMULATOR.set(NewsEvidenceAccumulator())
 
 
+def set_news_evidence_accumulator(accumulator: Optional[NewsEvidenceAccumulator]) -> Token:
+    """Bind a specific NewsEvidenceAccumulator (e.g., per-tool staged accumulator)."""
+    return _CURRENT_ACCUMULATOR.set(accumulator)
+
+
 def get_current_news_evidence() -> Optional[NewsEvidenceAccumulator]:
     return _CURRENT_ACCUMULATOR.get()
 
@@ -149,6 +169,7 @@ def record_news_response(
     *,
     stock_code: str = "",
     query_code: str = "",
+    asset_type: str = "",
 ) -> None:
     """记录 Agent 搜索工具拿到的有效 SearchResponse（含标的归属），供分析结束后持久化复用。"""
     accumulator = _CURRENT_ACCUMULATOR.get()
@@ -159,4 +180,5 @@ def record_news_response(
         response,
         stock_code=stock_code,
         query_code=query_code,
+        asset_type=asset_type,
     )

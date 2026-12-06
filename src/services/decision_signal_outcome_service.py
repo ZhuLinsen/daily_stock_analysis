@@ -9,7 +9,7 @@ import json
 import logging
 import math
 import re
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from src.core.backtest_engine import BacktestEngine, EvaluationConfig
 from src.repositories.decision_signal_outcome_repo import (
@@ -113,6 +113,7 @@ class DecisionSignalOutcomeService:
         force: bool = False,
         market: Optional[str] = None,
         stock_code: Optional[str] = None,
+        stock_codes: Optional[Sequence[str]] = None,
         action: Optional[str] = None,
         source_type: Optional[str] = None,
         status: Optional[str] = None,
@@ -141,7 +142,11 @@ class DecisionSignalOutcomeService:
             if min_age_days is not None
             else None
         )
-        stock_codes_norm = DecisionSignalService._stock_filter_codes(stock_code, market=market_norm)
+        stock_codes_norm = self._resolve_stock_filter_codes(
+            stock_code=stock_code,
+            stock_codes=stock_codes,
+            market=market_norm,
+        )
         horizons_norm = self._normalize_horizons(horizons)
         safe_limit = max(1, min(int(limit), 500))
 
@@ -224,21 +229,75 @@ class DecisionSignalOutcomeService:
             "engine_version": DECISION_SIGNAL_OUTCOME_ENGINE_VERSION,
         }
 
+    @staticmethod
+    def _resolve_stock_filter_codes(
+        *,
+        stock_code: Optional[str],
+        stock_codes: Optional[Sequence[str]],
+        market: Optional[str],
+    ) -> Optional[List[str]]:
+        if stock_codes is None:
+            return DecisionSignalService._stock_filter_codes(stock_code, market=market)
+        if isinstance(stock_codes, (str, bytes)):
+            raise ValueError("stock_codes must be a sequence of non-blank strings")
+        resolved: List[str] = []
+
+        def _add(value: str) -> None:
+            text = str(value or "").strip()
+            if text and text not in resolved:
+                resolved.append(text)
+
+        for raw in stock_codes:
+            text = str(raw or "").strip()
+            if not text:
+                raise ValueError("stock_codes must not contain blank values")
+            for candidate in DecisionSignalService._stock_filter_codes(text, market=market) or []:
+                _add(candidate)
+            _add(text.upper())
+        if stock_code:
+            for candidate in DecisionSignalService._stock_filter_codes(stock_code, market=market) or []:
+                _add(candidate)
+        if not resolved:
+            raise ValueError("stock_codes must not be empty")
+        return resolved
+
+    def _linked_history_dates_for_page(
+        self,
+        signals: List[DecisionSignalRecord],
+    ) -> Dict[int, Optional[date]]:
+        report_ids = [
+            int(signal.source_report_id)
+            for signal in signals
+            if signal.source_report_id is not None
+        ]
+        if not report_ids:
+            return {}
+        return self.repo.list_linked_history_dates_for_reports(report_ids=report_ids)
+
     def _matches_analysis_date_range(
         self,
         signal: DecisionSignalRecord,
         *,
         analysis_date_from: Optional[date],
         analysis_date_to: Optional[date],
+        linked_history_dates: Optional[Dict[int, Optional[date]]] = None,
     ) -> bool:
         if analysis_date_from is None and analysis_date_to is None:
             return True
-        anchor_date = self._anchor_date(signal)
-        if anchor_date is None:
+        effective_date: Optional[date] = None
+        if (
+            signal.source_report_id is not None
+            and linked_history_dates is not None
+            and int(signal.source_report_id) in linked_history_dates
+        ):
+            effective_date = linked_history_dates[int(signal.source_report_id)]
+        if effective_date is None:
+            effective_date = self._anchor_date(signal)
+        if effective_date is None:
             return False
-        if analysis_date_from is not None and anchor_date < analysis_date_from:
+        if analysis_date_from is not None and effective_date < analysis_date_from:
             return False
-        if analysis_date_to is not None and anchor_date > analysis_date_to:
+        if analysis_date_to is not None and effective_date > analysis_date_to:
             return False
         return True
 
@@ -270,11 +329,13 @@ class DecisionSignalOutcomeService:
             )
             if not page:
                 break
+            linked_dates = self._linked_history_dates_for_page(page)
             for signal in page:
                 if self._matches_analysis_date_range(
                     signal,
                     analysis_date_from=analysis_date_from,
                     analysis_date_to=analysis_date_to,
+                    linked_history_dates=linked_dates,
                 ):
                     matched.append(signal)
                     if len(matched) >= limit:
@@ -318,6 +379,11 @@ class DecisionSignalOutcomeService:
             if not page:
                 break
 
+            linked_dates = (
+                self._linked_history_dates_for_page(page)
+                if (analysis_date_from is not None or analysis_date_to is not None)
+                else None
+            )
             date_scoped_page = [
                 signal
                 for signal in page
@@ -325,6 +391,7 @@ class DecisionSignalOutcomeService:
                     signal,
                     analysis_date_from=analysis_date_from,
                     analysis_date_to=analysis_date_to,
+                    linked_history_dates=linked_dates,
                 )
             ]
             if not date_scoped_page:

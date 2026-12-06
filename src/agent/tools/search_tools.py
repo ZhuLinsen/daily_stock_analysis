@@ -64,6 +64,16 @@ def _canonical_search_code(stock_code: str) -> str:
     return canonical_stock_code(normalize_stock_code(raw))
 
 
+def _resolve_search_asset_type(stock_code: str) -> str:
+    identity = get_tool_stock_identity(stock_code)
+    if identity is not None:
+        return str(identity.asset_type or "").strip().lower()
+    from src.services.stock_list_parser import parse_analysis_target
+
+    target = parse_analysis_target(stock_code)
+    return str(target.asset_type or "").strip().lower()
+
+
 def _resolve_search_subject(stock_code: str, stock_name: str) -> tuple[str, str]:
     identity = get_tool_stock_identity(stock_code)
     if identity is not None:
@@ -125,6 +135,7 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
     service = _get_search_service()
     query_code, query_name = _resolve_search_subject(stock_code, stock_name)
     canonical_code = _canonical_search_code(stock_code)
+    asset_type = _resolve_search_asset_type(stock_code)
 
     if not service.is_available:
         return {"error": "No search engine available (no API keys configured)"}
@@ -164,6 +175,7 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
         response,
         stock_code=canonical_code,
         query_code=query_code,
+        asset_type=asset_type,
     )
 
     return {
@@ -216,6 +228,7 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
     service = _get_search_service()
     query_code, query_name = _resolve_search_subject(stock_code, stock_name)
     canonical_code = _canonical_search_code(stock_code)
+    asset_type = _resolve_search_asset_type(stock_code)
 
     if not service.is_available:
         return {"error": "No search engine available (no API keys configured)"}
@@ -286,6 +299,7 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
             response,
             stock_code=canonical_code,
             query_code=query_code,
+            asset_type=asset_type,
         )
 
     return {
