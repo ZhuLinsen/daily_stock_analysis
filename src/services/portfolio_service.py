@@ -953,6 +953,46 @@ class PortfolioService:
             cls._normalize_currency(currency),
         )
 
+    @classmethod
+    def _corporate_action_matches_position_currency(
+        cls,
+        *,
+        market: str,
+        action_currency: str,
+        position_currency: str,
+    ) -> bool:
+        """Return whether a corporate action applies to a position currency.
+
+        In jp/kr/tw accounts, pre-upgrade positions were recorded with ``CNY``
+        while post-upgrade positions use the native market currency. A native-
+        currency corporate action applies to both native and legacy ``CNY``
+        holdings of the same symbol/market.
+        """
+        if action_currency == position_currency:
+            return True
+        return (
+            market in LEGACY_CNY_DEFAULT_MARKETS
+            and action_currency == cls._default_currency_for_market(market)
+            and position_currency == AGGREGATE_CURRENCY
+        )
+
+    @classmethod
+    def _corporate_action_target_keys(
+        cls,
+        *,
+        symbol: str,
+        market: str,
+        action_currency: str,
+    ) -> List[Tuple[str, str, str]]:
+        keys = [(symbol, market, action_currency)]
+        if (
+            market in LEGACY_CNY_DEFAULT_MARKETS
+            and action_currency == cls._default_currency_for_market(market)
+            and action_currency != AGGREGATE_CURRENCY
+        ):
+            keys.append((symbol, market, AGGREGATE_CURRENCY))
+        return keys
+
     def _replay_position_quantities(
         self,
         *,
@@ -975,9 +1015,15 @@ class PortfolioService:
         target_symbol, target_market, target_currency = key
         events = []
         for row in corporate_actions:
+            row_market = (row.market or "").strip().lower()
+            row_currency = (row.currency or "").strip().upper()
             if (
-                (row.market or "").strip().lower() == target_market
-                and (row.currency or "").strip().upper() == target_currency
+                row_market == target_market
+                and self._corporate_action_matches_position_currency(
+                    market=row_market,
+                    action_currency=row_currency,
+                    position_currency=target_currency,
+                )
                 and self._normalize_symbol_for_position(row.symbol) == target_symbol
             ):
                 events.append(("corp", row.effective_date, row.id, row))
@@ -1154,37 +1200,43 @@ class PortfolioService:
                 continue
 
             if event_type == "corp":
-                key = (
-                    self._normalize_symbol_for_position(event.symbol),
-                    self._normalize_market(event.market),
-                    self._normalize_currency(event.currency),
+                symbol_key = self._normalize_symbol_for_position(event.symbol)
+                market_key = self._normalize_market(event.market)
+                currency_key = self._normalize_currency(event.currency)
+                target_keys = self._corporate_action_target_keys(
+                    symbol=symbol_key,
+                    market=market_key,
+                    action_currency=currency_key,
                 )
                 action_type = (event.action_type or "").strip().lower()
                 if action_type == "cash_dividend":
                     per_share = float(event.cash_dividend_per_share or 0.0)
                     if per_share <= 0:
                         continue
-                    qty_held = self._held_quantity(
-                        key=key,
-                        cost_method=cost_method,
-                        fifo_lots=fifo_lots,
-                        avg_state=avg_state,
+                    qty_held = sum(
+                        self._held_quantity(
+                            key=target_key,
+                            cost_method=cost_method,
+                            fifo_lots=fifo_lots,
+                            avg_state=avg_state,
+                        )
+                        for target_key in target_keys
                     )
                     if qty_held > EPS:
-                        cash_balances[key[2]] += qty_held * per_share
+                        cash_balances[currency_key] += qty_held * per_share
                 elif action_type == "split_adjustment":
                     split_ratio = float(event.split_ratio or 0.0)
                     if split_ratio <= 0:
                         raise ValueError(f"Invalid split_ratio for {event.symbol}")
                     if abs(split_ratio - 1.0) <= EPS:
                         continue
-                    if cost_method == "fifo":
-                        for lot in fifo_lots[key]:
-                            lot["remaining_quantity"] *= split_ratio
-                            lot["unit_cost"] /= split_ratio
-                    else:
-                        state = avg_state[key]
-                        state.quantity *= split_ratio
+                    for target_key in target_keys:
+                        if cost_method == "fifo":
+                            for lot in fifo_lots.get(target_key, ()):
+                                lot["remaining_quantity"] *= split_ratio
+                                lot["unit_cost"] /= split_ratio
+                        elif target_key in avg_state:
+                            avg_state[target_key].quantity *= split_ratio
                 else:
                     raise ValueError(f"Unsupported corporate action type: {event.action_type}")
 
