@@ -168,3 +168,21 @@ def list_items(
         ))
     except Exception as exc:
         raise _internal_error("List intelligence items failed", exc)
+
+
+@router.get("/local-import", summary="Preview local report evidence for a symbol")
+def preview_local_import(
+    code: str = Query(..., min_length=1, max_length=32),
+    stock_name: str = Query("", max_length=100),
+) -> dict:
+    """Only read the configured directory; never accept an arbitrary client path."""
+    from src.config import get_config
+    from src.services.local_intelligence import load_local_intelligence
+    from src.core.trading_calendar import get_market_now
+
+    config = get_config()
+    return load_local_intelligence(
+        config.local_intelligence_dir, code, stock_name,
+        days=config.get_effective_news_window_days(),
+        today=get_market_now("cn").date(),
+    ).to_dict()

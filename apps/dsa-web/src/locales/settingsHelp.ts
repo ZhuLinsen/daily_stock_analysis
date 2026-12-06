@@ -455,6 +455,14 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['影响使用 Pytdx 数据源时的行情连接目标和可用性。'],
     notes: ['服务器不可达时应依赖数据源 fallback，不建议只配置单个不稳定地址。'],
   },
+  'settings.data_source.LOCAL_INTELLIGENCE_DIR': {
+    title: '本地资讯目录',
+    summary: '每次个股分析读取本机近期报告，作为待核验补充材料。',
+    usage: '填写后端所在电脑的目录并保存，再输入股票代码预览；留空关闭。',
+    valueNotes: ['支持 UTF-8 HTML、Markdown、TXT，文件名建议含完整日期。'],
+    impact: ['普通分析与 Agent 均使用选入材料；不改动原文件或实时行情。'],
+    notes: ['报告日期不等于新闻发布日期；材料可能提供给当前模型并存入分析历史。Docker 需只读挂载；云端不能读取本机路径。'],
+  },
   'settings.data_source.news_window': {
     title: '新闻时间窗口',
     summary: '控制纳入分析上下文的新闻时效范围。',
@@ -1824,6 +1832,14 @@ const settingsHelpEnUS: SettingsHelpMap = {
     valueNotes: ['Separate multiple servers with English commas; runtime data-source logic tries them as configured.'],
     impact: ['Affects quote connectivity and availability when the Pytdx data source is used.'],
     notes: ['If a server is unreachable, rely on data-source fallback and avoid a single unstable endpoint.'],
+  },
+  'settings.data_source.LOCAL_INTELLIGENCE_DIR': {
+    title: 'Local Intelligence Directory',
+    summary: 'Read recent local reports as unverified secondary evidence on each stock analysis.',
+    usage: 'Save a directory on the backend host, then preview by symbol. Empty disables import.',
+    valueNotes: ['Supports UTF-8 HTML, Markdown and TXT; use dated filenames.'],
+    impact: ['Both normal and Agent analysis use selected material; files and live quotes are unchanged.'],
+    notes: ['Report dates are not publication dates. Content may be sent to the current model and retained in history. Docker requires a read-only mount; cloud runners cannot access local paths.'],
   },
   'settings.data_source.news_window': {
     title: 'News Window',

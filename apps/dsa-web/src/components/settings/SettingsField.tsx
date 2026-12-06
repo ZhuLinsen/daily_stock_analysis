@@ -8,6 +8,7 @@ import { getFieldDescriptionZh, getFieldOptionLabel, getFieldTitleZh } from '../
 import type { UiLanguage, UiTextKey } from '../../i18n/uiText';
 import { cn } from '../../utils/cn';
 import { SettingsHelpButton } from './SettingsHelpButton';
+import { LocalIntelligencePreview } from './LocalIntelligencePreview';
 
 function normalizeSelectOptions(key: string, options: SystemConfigFieldSchema['options'] = [], locale: UiLanguage) {
   return options.map((option) => {
@@ -298,6 +299,8 @@ export const SettingsField: React.FC<SettingsFieldProps> = ({
           language,
           t,
         )}
+
+        {item.key === 'LOCAL_INTELLIGENCE_DIR' ? <LocalIntelligencePreview /> : null}
 
         {schema?.isSensitive ? (
           <p className="mt-2 text-[11px] leading-5 text-secondary-text">

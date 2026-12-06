@@ -3577,6 +3577,25 @@ class StockAnalysisPipeline:
                 logger.warning("Failed to write back notification diagnostic snapshot (fail-open): %s", exc)
 
     def _load_persisted_intelligence_context(
+        self, *, code: str, stock_name: str, market: str, limit: int = 6,
+    ) -> Optional[str]:
+        """Combine configured local reports and persisted feeds for both analysis paths."""
+        from src.services.local_intelligence import load_local_intelligence
+
+        directory = getattr(self.config, "local_intelligence_dir", "")
+        local_context = None
+        if isinstance(directory, str) and directory.strip():
+            local_context = load_local_intelligence(
+                directory, code, stock_name,
+                days=self.config.get_effective_news_window_days(),
+                today=get_market_now(market).date(),
+            ).context()
+        contexts = [local_context, self._load_feed_intelligence_context(
+            code=code, stock_name=stock_name, market=market, limit=limit,
+        )]
+        return "\n\n".join(item for item in contexts if item) or None
+
+    def _load_feed_intelligence_context(
         self,
         *,
         code: str,
