@@ -88,6 +88,17 @@ WEB_SETTINGS_HIDDEN_FROM_UI = {
     "SCHEDULE_STARTUP_DEDUP",
 }
 
+DESKTOP_SETTINGS_HIDDEN_FROM_UI = {
+    # Electron Desktop hard-overrides these runtime/server knobs in apps/dsa-desktop/main.js.
+    "WEBUI_HOST",
+    "WEBUI_PORT",
+    "WEBUI_ENABLED",
+    "WEBUI_AUTO_BUILD",
+    "LOG_DIR",
+    "FEISHU_STREAM_ENABLED",
+    "DINGTALK_STREAM_ENABLED",
+}
+
 _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     "STOCK_LIST": {
         "title": "Stock List",

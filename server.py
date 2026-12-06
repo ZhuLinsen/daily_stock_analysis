@@ -45,14 +45,17 @@ __all__ = ['app']
 
 
 if __name__ == "__main__":
+    import os
     import uvicorn
 
     from api.middlewares.security_guard import uvicorn_proxy_kwargs
 
+    host = os.getenv("WEBUI_HOST", os.getenv("API_HOST", "0.0.0.0"))
+    port = int(os.getenv("WEBUI_PORT", os.getenv("API_PORT", str(config.webui_port or 8000))))
     uvicorn.run(
         "server:app",
-        host="0.0.0.0",
-        port=8000,
+        host=host,
+        port=port,
         reload=True,
         **uvicorn_proxy_kwargs(),
     )
