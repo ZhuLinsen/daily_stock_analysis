@@ -744,3 +744,95 @@ def test_convert_messages_preserves_deepseek_reasoning_within_deepseek_and_strip
     same_relay = adapter._convert_messages(relay_messages, target_model="openai/claude-via-relay")
     assert same_relay[1]["content"] == "Visible text"
 
+
+def test_convert_messages_preserves_signed_thinking_blocks_for_vertex_claude_and_strips_for_openai_relay() -> None:
+    """Anthropic wire-protocol targets (including Vertex AI Claude) keep signed thinking blocks on same-model replay."""
+    adapter = LLMToolAdapter.__new__(LLMToolAdapter)
+    adapter._config = SimpleNamespace(
+        llm_model_list=[
+            {
+                "model_name": "anthropic/claude-via-openai-relay",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-6",
+                    "api_base": "https://relay.example/v1",
+                    "api_key": "sk-relay",
+                },
+                "model_info": {"dsa_channel_protocol": "openai"},
+            },
+            {
+                "model_name": "vertex-claude-alias",
+                "litellm_params": {
+                    "model": "vertex_ai/claude-sonnet-4-6",
+                },
+            },
+        ]
+    )
+
+    signed_blocks = [
+        {"type": "thinking", "thinking": "step-by-step plan", "signature": "sig_vertex_123"},
+        {"type": "redacted_thinking", "data": "opaque_cipher"},
+        {"type": "text", "text": "Checking quote."},
+    ]
+
+    for vertex_model in (
+        "vertex_ai/claude-sonnet-4-6",
+        "vertex_ai/anthropic/claude-sonnet-4-6",
+        "vertex_ai_beta/claude-sonnet-4-6",
+    ):
+        provider_ns = vertex_model.split("/", 1)[0]
+        messages = [
+            {"role": "user", "content": "Analyze 600519"},
+            {
+                "role": "assistant",
+                "content": "Checking quote.",
+                "_trace_provider": provider_ns,
+                "_trace_model": vertex_model,
+                "provider_blocks": signed_blocks,
+                "tool_calls": [{"id": "toolu_1", "name": "get_quote", "arguments": {"code": "600519"}}],
+            },
+            {"role": "tool", "tool_call_id": "toolu_1", "content": '{"price": 1550}'},
+        ]
+        same_model = adapter._convert_messages(messages, target_model=vertex_model)
+        assert same_model[1]["content"] == signed_blocks, vertex_model
+
+        # Cross-model fallback away from Vertex Claude must still strip opaque thinking blocks.
+        cross_model = adapter._convert_messages(messages, target_model="anthropic/claude-sonnet-4-6")
+        assert cross_model[1]["content"] == "Checking quote."
+        assert cross_model[1]["tool_calls"][0]["id"] == "toolu_1"
+
+    # Router alias pointing to vertex_ai/claude-sonnet-4-6 also preserves signed thinking blocks.
+    alias_messages = [
+        {"role": "user", "content": "Analyze 600519"},
+        {
+            "role": "assistant",
+            "content": "Checking quote.",
+            "_trace_provider": "vertex_ai",
+            "_trace_model": "vertex-claude-alias",
+            "provider_blocks": signed_blocks,
+            "tool_calls": [{"id": "toolu_alias", "name": "get_quote", "arguments": {"code": "600519"}}],
+        },
+        {"role": "tool", "tool_call_id": "toolu_alias", "content": '{"price": 1550}'},
+    ]
+    same_alias = adapter._convert_messages(alias_messages, target_model="vertex-claude-alias")
+    assert same_alias[1]["content"] == signed_blocks
+
+    # An anthropic/ model served behind an OpenAI-compatible relay resolves to openai_chat and strips thinking blocks.
+    relay_messages = [
+        {"role": "user", "content": "Analyze 600519"},
+        {
+            "role": "assistant",
+            "content": "Checking quote.",
+            "_trace_provider": "anthropic",
+            "_trace_model": "anthropic/claude-via-openai-relay",
+            "provider_blocks": signed_blocks,
+            "tool_calls": [{"id": "call_r1", "name": "get_quote", "arguments": {"code": "600519"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_r1", "content": '{"price": 1550}'},
+    ]
+    relay_converted = adapter._convert_messages(
+        relay_messages,
+        target_model="anthropic/claude-via-openai-relay",
+    )
+    assert relay_converted[1]["content"] == "Checking quote."
+
+

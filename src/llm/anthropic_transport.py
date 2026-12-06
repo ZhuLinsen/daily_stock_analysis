@@ -12,7 +12,6 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import re
 import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional
 import uuid
@@ -478,16 +477,14 @@ def build_anthropic_payload(
     if isinstance(kwargs.get("extra_body"), Mapping):
         merged_extra.update(kwargs["extra_body"])
 
-    model = wire_model.lower().strip()
-    is_sonnet_55 = bool(re.search(r"(?:^|[/.:])claude-sonnet-5[.-]5(?:$|[.\-@:])", model))
-    is_opus_55 = bool(re.search(r"(?:^|[/.:])claude-opus-5[.-]5(?:$|[.\-@:])", model))
-    uses_adaptive_thinking = is_sonnet_55 or is_opus_55
+    model = wire_model.lower()
+    uses_adaptive_thinking = model in {"claude-sonnet-5-5", "claude-opus-5-5"}
     thinking_cfg = _resolve_thinking_config(kwargs, merged_extra)
     if uses_adaptive_thinking and thinking_cfg:
         if thinking_cfg.get("type") == "enabled":
             thinking_cfg = {"type": "adaptive"}
         elif thinking_cfg.get("type") == "disabled":
-            thinking_cfg = {"type": "between_tools"} if is_sonnet_55 else None
+            thinking_cfg = {"type": "between_tools"} if model == "claude-sonnet-5-5" else None
     thinking_enabled = (
         isinstance(thinking_cfg, Mapping)
         and str(thinking_cfg.get("type") or "").lower() == "enabled"

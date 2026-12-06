@@ -2563,6 +2563,153 @@ def resolve_deployment(
     )
 
 
+def resolve_target_wire_protocol(
+    target_model: Optional[str],
+    model_list: Optional[Iterable[Mapping[str, Any]]] = None,
+) -> str:
+    """Resolve the effective native wire protocol for ``target_model``.
+
+    Uses :func:`resolve_deployment` first when possible, and falls back to pure
+    protocol routing inference when credentials or cloud project variables are
+    not configured (e.g., offline message conversion or isolated tests).
+    """
+    normalized = str(target_model or "").strip()
+    if not normalized:
+        return ""
+
+    matched_entry: Optional[Mapping[str, Any]] = None
+    if model_list:
+        lower_target = normalized.lower()
+        exact_match: Optional[Mapping[str, Any]] = None
+        ci_match: Optional[Mapping[str, Any]] = None
+        wire_match: Optional[Mapping[str, Any]] = None
+        for entry in model_list:
+            if not isinstance(entry, Mapping):
+                continue
+            alias = str(entry.get("model_name") or "").strip()
+            params = entry.get("litellm_params")
+            wire = str(params.get("model") or "").strip() if isinstance(params, Mapping) else ""
+            if alias == normalized:
+                exact_match = entry
+                break
+            if ci_match is None and alias.lower() == lower_target:
+                ci_match = entry
+            if wire_match is None and wire and (wire == normalized or wire.lower() == lower_target):
+                wire_match = entry
+        matched_entry = exact_match or ci_match or wire_match
+
+    if matched_entry is not None:
+        resolved = resolve_deployment(dict(matched_entry))
+        if isinstance(resolved, DeploymentSpec):
+            return resolved.protocol
+        raw_params = dict(matched_entry.get("litellm_params") or {}) if isinstance(matched_entry.get("litellm_params"), Mapping) else {}
+        raw_info = dict(matched_entry.get("model_info") or {}) if isinstance(matched_entry.get("model_info"), Mapping) else {}
+        raw_model = str(raw_params.get("model") or normalized).strip()
+    else:
+        resolved = resolve_deployment(normalized)
+        if isinstance(resolved, DeploymentSpec):
+            return resolved.protocol
+        raw_params = {}
+        raw_info = {}
+        raw_model = normalized
+
+    disable_env_expansion = bool(raw_params.get("_dsa_disable_env_expansion"))
+
+    def _resolve_val(value: Any) -> Any:
+        return value if disable_env_expansion else resolve_env_reference(value)
+
+    eff_custom_provider = str(_resolve_val(raw_params.get("custom_llm_provider")) or "").strip().lower()
+    eff_channel_protocol = str(
+        raw_info.get("dsa_channel_protocol")
+        or _resolve_val(raw_params.get("dsa_channel_protocol"))
+        or raw_info.get("channel_protocol")
+        or _resolve_val(raw_params.get("channel_protocol"))
+        or ""
+    ).strip().lower()
+    raw_wire_protocol = str(_resolve_val(raw_params.get("wire_protocol")) or "").strip()
+    raw_surface = str(
+        raw_info.get("dsa_api_surface")
+        or _resolve_val(raw_params.get("api_surface"))
+        or ""
+    ).strip()
+    eff_surface = _normalize_api_surface(raw_surface)
+    _, client_base_url, _ = extract_client_overrides(raw_params)
+    explicit_api_base = str(
+        _resolve_val(raw_params.get("base_url"))
+        or _resolve_val(raw_params.get("api_base"))
+        or client_base_url
+        or ""
+    ).strip()
+    explicit_base_lower = explicit_api_base.lower()
+    try:
+        explicit_base_path = urlsplit(explicit_api_base).path.rstrip("/").lower() if explicit_api_base else ""
+    except ValueError:
+        explicit_base_path = ""
+
+    model_prefix = raw_model.split("/", 1)[0].strip().lower() if "/" in raw_model else ""
+
+    for candidate_prov in (eff_custom_provider, eff_channel_protocol, model_prefix):
+        if candidate_prov in NATIVE_VERTEX_WIRE_PROVIDERS:
+            inner_vertex_model = (
+                raw_model.split("/", 1)[1].strip()
+                if "/" in raw_model and model_prefix in NATIVE_VERTEX_WIRE_PROVIDERS
+                else raw_model
+            )
+            inner_lower = inner_vertex_model.lower()
+            if inner_lower.startswith("anthropic/") or inner_lower.startswith("claude"):
+                return "anthropic"
+            if "/endpoints/openapi" in explicit_base_lower or explicit_base_lower.rstrip("/").endswith("/chat/completions"):
+                return "openai_chat"
+            if inner_lower.startswith("google/") or inner_lower.startswith("gemini"):
+                return "gemini"
+            return "openai_chat"
+
+    norm_wp = _normalize_wire_protocol(raw_wire_protocol)
+    if norm_wp is not None and not norm_wp.startswith("__invalid__:"):
+        return norm_wp
+
+    if eff_surface == "responses":
+        return "openai_responses"
+    if eff_surface == "chat_completions":
+        return "openai_chat"
+
+    _enc_provider, _enc_wire, enc_surface = _parse_responses_encoding(raw_model)
+    if enc_surface == "responses" or explicit_base_path.endswith("/responses"):
+        return "openai_responses"
+
+    if eff_custom_provider in NATIVE_ANTHROPIC_WIRE_PROVIDERS:
+        return "anthropic"
+    if eff_custom_provider in NATIVE_GEMINI_WIRE_PROVIDERS:
+        return "gemini"
+    if eff_custom_provider in NATIVE_OPENAI_WIRE_PROVIDERS or eff_custom_provider == "ark":
+        return "openai_chat"
+
+    if model_prefix in NATIVE_ANTHROPIC_WIRE_PROVIDERS:
+        return "openai_chat" if (eff_channel_protocol == "openai" and explicit_api_base) else "anthropic"
+    if model_prefix in NATIVE_GEMINI_WIRE_PROVIDERS:
+        return "openai_chat" if (eff_channel_protocol == "openai" and explicit_api_base) else "gemini"
+    if model_prefix in NATIVE_OPENAI_WIRE_PROVIDERS:
+        return "openai_chat"
+
+    if eff_channel_protocol in NATIVE_ANTHROPIC_WIRE_PROVIDERS:
+        return "anthropic"
+    if eff_channel_protocol in NATIVE_GEMINI_WIRE_PROVIDERS:
+        return "gemini"
+    if eff_channel_protocol in NATIVE_OPENAI_WIRE_PROVIDERS:
+        return "openai_chat"
+
+    if explicit_api_base:
+        return _detect_protocol_from_api_base(explicit_api_base)
+
+    if "/" not in raw_model:
+        lowered_bare = raw_model.lower()
+        if lowered_bare.startswith("claude"):
+            return "anthropic"
+        if lowered_bare.startswith("gemini"):
+            return "gemini"
+    return "openai_chat"
+
+
 def check_deployment_auth_readiness(spec: DeploymentSpec) -> Optional[Tuple[str, str]]:
     """Return ``(reason, detail)`` when a resolved ``DeploymentSpec`` lacks required authentication."""
     if spec.allow_keyless:

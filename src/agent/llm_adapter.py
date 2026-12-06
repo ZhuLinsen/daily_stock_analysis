@@ -57,6 +57,7 @@ from src.llm.generation_params import (
     resolve_anthropic_max_tokens_for_route,
     resolve_litellm_wire_model,
 )
+from src.llm.native_resolve import resolve_target_wire_protocol
 from src.llm.usage import attach_message_hmacs, extract_usage_payload, normalize_litellm_usage
 from src.llm.provider_cache import (
     build_provider_cache_route_context,
@@ -1050,6 +1051,7 @@ class LLMToolAdapter:
         trace_matches_target: bool,
         target_model: Optional[str],
         target_provider: str,
+        target_protocol: str = "",
         has_tool_calls: bool,
     ) -> Any:
         """Select protocol-safe assistant content without leaking opaque thinking blocks across models."""
@@ -1058,9 +1060,15 @@ class LLMToolAdapter:
             return cls._strip_opaque_content_blocks(raw_content, empty_as_none=has_tool_calls)
 
         norm_target_provider = str(target_provider or "").strip().lower()
+        norm_target_protocol = str(target_protocol or "").strip().lower()
+        is_anthropic_protocol = (
+            norm_target_protocol == "anthropic"
+            if norm_target_protocol
+            else norm_target_provider == "anthropic"
+        )
         raw_pblocks = msg.get("provider_blocks")
         if isinstance(raw_pblocks, list) and raw_pblocks:
-            if target_model is not None and norm_target_provider != "anthropic":
+            if target_model is not None and not is_anthropic_protocol:
                 non_claude_blocks = [
                     blk
                     for blk in raw_pblocks
@@ -1093,7 +1101,7 @@ class LLMToolAdapter:
 
         if (
             target_model is not None
-            and norm_target_provider != "anthropic"
+            and not is_anthropic_protocol
             and isinstance(raw_content, list)
         ):
             return cls._strip_opaque_content_blocks(raw_content, empty_as_none=has_tool_calls)
@@ -1142,6 +1150,7 @@ class LLMToolAdapter:
         """Convert internal message format to OpenAI-compatible format for litellm."""
         openai_messages: List[Dict[str, Any]] = []
         target_provider = self._trace_provider_for_target(target_model)
+        target_protocol = self._target_protocol_for_target(target_model)
         norm_target_provider = str(target_provider or "").strip().lower()
         open_tool_call_ids: Optional[set[str]] = None
 
@@ -1191,6 +1200,7 @@ class LLMToolAdapter:
                         trace_matches_target=True,
                         target_model=target_model,
                         target_provider=target_provider,
+                        target_protocol=target_protocol,
                         has_tool_calls=True,
                     )
                     openai_msg: Dict[str, Any] = {
@@ -1246,6 +1256,7 @@ class LLMToolAdapter:
                     trace_matches_target=False,
                     target_model=target_model,
                     target_provider=target_provider,
+                    target_protocol=target_protocol,
                     has_tool_calls=True,
                 )
                 neutral_msg: Dict[str, Any] = {
@@ -1274,6 +1285,7 @@ class LLMToolAdapter:
                         trace_matches_target=True,
                         target_model=target_model,
                         target_provider=target_provider,
+                        target_protocol=target_protocol,
                         has_tool_calls=False,
                     )
                     if role == "assistant"
@@ -1295,6 +1307,17 @@ class LLMToolAdapter:
             or []
         )
         return resolved_provider_namespace(target_model, model_list)
+
+    def _target_protocol_for_target(self, target_model: Optional[str]) -> str:
+        if not target_model:
+            return ""
+        resolution = getattr(self, "_route_resolution", None)
+        model_list = (
+            getattr(resolution, "model_list", None)
+            or getattr(getattr(self, "_config", None), "llm_model_list", [])
+            or []
+        )
+        return resolve_target_wire_protocol(target_model, model_list)
 
     def _parse_litellm_response(
         self,

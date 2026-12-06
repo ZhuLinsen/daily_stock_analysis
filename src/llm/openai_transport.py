@@ -326,14 +326,42 @@ def _extract_reasoning_text(raw: Any) -> Optional[str]:
     return None
 
 
+_DEEPSEEK_AUTO_THINKING_PREFIXES: tuple[str, ...] = (
+    "deepseek-reasoner",
+    "deepseek-r1",
+    "deepseek-flash",
+    "deepseek-v4",
+)
+_GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+_GEMINI_STRICT_THOUGHT_SIGNATURE_RE = re.compile(
+    r"(?:^|[/.:])gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)"
+)
+
+
 def _is_deepseek_auto_thinking_model(wire_model: str) -> bool:
     """Return True for DeepSeek models whose thinking mode is enabled by default on the wire."""
-    parts = [p for p in re.split(r"[/:\s]+", str(wire_model or "").lower()) if p]
+    parts = [p for p in re.split(r"[/:\s@]+", str(wire_model or "").lower()) if p]
     return any(
-        p in {"deepseek-reasoner", "deepseek-r1"}
-        or p.startswith(("deepseek-reasoner-", "deepseek-r1-"))
+        p == prefix or p.startswith((f"{prefix}-", f"{prefix}."))
         for p in parts
+        for prefix in _DEEPSEEK_AUTO_THINKING_PREFIXES
     )
+
+
+def _requires_google_openai_compat_thought_signature(
+    wire_model: str,
+    *,
+    provider: str = "",
+    endpoint_url: str = "",
+) -> bool:
+    """Return True when targeting Gemini 3+/4+ over Google's OpenAI-compatible endpoint."""
+    if not _GEMINI_STRICT_THOUGHT_SIGNATURE_RE.search(str(wire_model or "").strip().lower()):
+        return False
+    norm_provider = str(provider or "").strip().lower()
+    if norm_provider in {"gemini", "vertex_ai", "vertex_ai_beta"}:
+        return True
+    url_lower = str(endpoint_url or "").lower()
+    return "generativelanguage.googleapis.com" in url_lower or "aiplatform.googleapis.com" in url_lower
 
 
 def _requires_assistant_reasoning_content(wire_model: str, body: Mapping[str, Any]) -> bool:
@@ -524,6 +552,34 @@ def build_chat_completions_payload(
                 and wire_msg.get("reasoning_content") is None
             ):
                 wire_msg["reasoning_content"] = ""
+
+    if _requires_google_openai_compat_thought_signature(
+        wire_model,
+        provider=provider,
+        endpoint_url=endpoint_url,
+    ):
+        for wire_msg in body["messages"]:
+            if not (isinstance(wire_msg, dict) and wire_msg.get("role") == "assistant"):
+                continue
+            wire_tcs = wire_msg.get("tool_calls")
+            if not isinstance(wire_tcs, list) or not wire_tcs:
+                continue
+            has_sig = any(
+                isinstance(tc, Mapping)
+                and isinstance(tc.get("extra_content"), Mapping)
+                and isinstance(tc["extra_content"].get("google"), Mapping)
+                and bool(
+                    tc["extra_content"]["google"].get("thought_signature")
+                    or tc["extra_content"]["google"].get("thoughtSignature")
+                )
+                for tc in wire_tcs
+            )
+            if not has_sig and isinstance(wire_tcs[0], dict):
+                extra_content = wire_tcs[0].setdefault("extra_content", {})
+                if isinstance(extra_content, dict):
+                    google_ext = extra_content.setdefault("google", {})
+                    if isinstance(google_ext, dict):
+                        google_ext["thought_signature"] = _GEMINI_SKIP_THOUGHT_SIGNATURE
 
     return body
 
@@ -1224,6 +1280,7 @@ def _iter_responses_stream_chunks(
     """Stream Responses API SSE frames as Chat Completions-compatible :class:`NativeStreamChunk`."""
     tool_index_by_key: Dict[str, int] = {}
     tool_state_by_index: Dict[int, Dict[str, Any]] = {}
+    pending_unlinked_calls: List[Dict[str, Any]] = []
     next_tool_index = 0
     emitted_reasoning_ids: set[str] = set()
     pending_reasoning_blocks: Dict[str, Dict[str, Any]] = {}
@@ -1232,13 +1289,12 @@ def _iter_responses_stream_chunks(
     response_id = f"resp-{uuid.uuid4().hex[:12]}"
     model_name = default_model
 
-    def _resolve_tool_index(
+    def _build_lookup_keys(
         *,
         item_id: Any = None,
         call_id: Any = None,
         output_index: Any = None,
-    ) -> int:
-        nonlocal next_tool_index
+    ) -> List[str]:
         lookup_keys: List[str] = []
         if item_id is not None and str(item_id):
             lookup_keys.append(f"id:{item_id}")
@@ -1248,22 +1304,63 @@ def _iter_responses_stream_chunks(
             lookup_keys.append(f"id:{call_id}")
         if output_index is not None and str(output_index) != "":
             lookup_keys.append(f"out:{output_index}")
+        return lookup_keys
 
-        tc_idx: Optional[int] = None
-        for key in lookup_keys:
+    def _find_existing_tool_index(
+        *,
+        item_id: Any = None,
+        call_id: Any = None,
+        output_index: Any = None,
+    ) -> Optional[int]:
+        for key in _build_lookup_keys(
+            item_id=item_id,
+            call_id=call_id,
+            output_index=output_index,
+        ):
             if key in tool_index_by_key:
-                tc_idx = tool_index_by_key[key]
-                break
-        if tc_idx is None:
-            tc_idx = next_tool_index
-            next_tool_index += 1
+                return tool_index_by_key[key]
+        return None
 
+    def _bind_tool_keys(
+        tc_idx: int,
+        *,
+        item_id: Any = None,
+        call_id: Any = None,
+        output_index: Any = None,
+    ) -> None:
         if item_id is not None and str(item_id):
             tool_index_by_key[f"id:{item_id}"] = tc_idx
         if call_id is not None and str(call_id):
             tool_index_by_key[f"call:{call_id}"] = tc_idx
         if output_index is not None and str(output_index) != "":
             tool_index_by_key[f"out:{output_index}"] = tc_idx
+
+    def _resolve_tool_index(
+        *,
+        item_id: Any = None,
+        call_id: Any = None,
+        output_index: Any = None,
+        forced_tc_idx: Optional[int] = None,
+    ) -> int:
+        nonlocal next_tool_index
+        tc_idx = (
+            forced_tc_idx
+            if forced_tc_idx is not None
+            else _find_existing_tool_index(
+                item_id=item_id,
+                call_id=call_id,
+                output_index=output_index,
+            )
+        )
+        if tc_idx is None:
+            tc_idx = next_tool_index
+            next_tool_index += 1
+        _bind_tool_keys(
+            tc_idx,
+            item_id=item_id,
+            call_id=call_id,
+            output_index=output_index,
+        )
         tool_state_by_index.setdefault(
             tc_idx,
             {
@@ -1276,6 +1373,106 @@ def _iter_responses_stream_chunks(
         )
         return tc_idx
 
+    def _buffer_unlinked_fragment(
+        *,
+        item_id: Any = None,
+        call_id: Any = None,
+        output_index: Any = None,
+        name: Any = None,
+        args_delta: Optional[str] = None,
+        args_full: Optional[str] = None,
+    ) -> None:
+        keys = set(
+            _build_lookup_keys(
+                item_id=item_id,
+                call_id=call_id,
+                output_index=output_index,
+            )
+        )
+        target_entry: Optional[Dict[str, Any]] = None
+        if keys:
+            for entry in pending_unlinked_calls:
+                if keys & entry["keys"]:
+                    target_entry = entry
+                    break
+        if target_entry is None:
+            target_entry = {
+                "keys": set(),
+                "item_id": None,
+                "call_id": None,
+                "output_index": None,
+                "name": "",
+                "args": "",
+                "has_full_args": False,
+            }
+            pending_unlinked_calls.append(target_entry)
+        target_entry["keys"].update(keys)
+        if item_id is not None and str(item_id):
+            target_entry["item_id"] = str(item_id)
+        if call_id is not None and str(call_id):
+            target_entry["call_id"] = str(call_id)
+        if output_index is not None and str(output_index) != "":
+            target_entry["output_index"] = output_index
+        if name and not target_entry["name"]:
+            target_entry["name"] = str(name)
+        if args_full is not None:
+            if args_full or not target_entry["args"]:
+                target_entry["args"] = args_full
+                target_entry["has_full_args"] = True
+        elif args_delta and not target_entry["has_full_args"]:
+            target_entry["args"] += args_delta
+
+    def _absorb_pending_unlinked(
+        *,
+        item_id: Any = None,
+        call_id: Any = None,
+        output_index: Any = None,
+    ) -> Dict[str, Any]:
+        keys = set(
+            _build_lookup_keys(
+                item_id=item_id,
+                call_id=call_id,
+                output_index=output_index,
+            )
+        )
+        if not keys or not pending_unlinked_calls:
+            return {}
+        matched: List[Dict[str, Any]] = []
+        remaining: List[Dict[str, Any]] = []
+        for entry in pending_unlinked_calls:
+            if keys & entry["keys"]:
+                matched.append(entry)
+            else:
+                remaining.append(entry)
+        if not matched:
+            return {}
+        pending_unlinked_calls[:] = remaining
+        merged_item_id: Optional[str] = None
+        merged_call_id: Optional[str] = None
+        merged_name = ""
+        merged_args = ""
+        has_full = False
+        for entry in matched:
+            if entry.get("item_id") and not merged_item_id:
+                merged_item_id = entry["item_id"]
+            if entry.get("call_id") and not merged_call_id:
+                merged_call_id = entry["call_id"]
+            if entry.get("name") and not merged_name:
+                merged_name = entry["name"]
+            entry_args = str(entry.get("args") or "")
+            if entry.get("has_full_args"):
+                if entry_args or not merged_args:
+                    merged_args = entry_args
+                    has_full = True
+            elif entry_args and not has_full:
+                merged_args += entry_args
+        return {
+            "item_id": merged_item_id,
+            "call_id": merged_call_id,
+            "name": merged_name,
+            "args": merged_args,
+        }
+
     def _finalize_function_call(
         *,
         item_id: Any = None,
@@ -1283,37 +1480,47 @@ def _iter_responses_stream_chunks(
         output_index: Any = None,
         name: Any = None,
         raw_args: Any = None,
+        forced_tc_idx: Optional[int] = None,
     ) -> Optional[NativeStreamChunk]:
         nonlocal saw_tool_calls
         saw_tool_calls = True
-        tc_idx = _resolve_tool_index(
+        absorbed = _absorb_pending_unlinked(
             item_id=item_id,
             call_id=call_id,
             output_index=output_index,
         )
+        effective_item_id = item_id or absorbed.get("item_id")
+        effective_call_id = call_id or absorbed.get("call_id")
+        effective_name = name or absorbed.get("name")
+        tc_idx = _resolve_tool_index(
+            item_id=effective_item_id,
+            call_id=effective_call_id,
+            output_index=output_index,
+            forced_tc_idx=forced_tc_idx,
+        )
         st = tool_state_by_index[tc_idx]
 
-        explicit_cid = str(call_id or "")
+        explicit_cid = str(effective_call_id or "")
         if explicit_cid and (not st["has_explicit_call_id"] or st["call_id"] != explicit_cid):
             cid_to_send: Optional[str] = explicit_cid
             st["call_id"] = explicit_cid
             st["has_explicit_call_id"] = True
         elif not st["call_id"]:
-            fallback_cid = str(item_id or f"call_{tc_idx}")
+            fallback_cid = str(effective_item_id or f"call_{tc_idx}")
             cid_to_send = fallback_cid
             st["call_id"] = fallback_cid
         else:
             cid_to_send = None
 
-        fn_name = str(name or "")
+        fn_name = str(effective_name or "")
         if fn_name and not st["name"]:
             name_to_send: Optional[str] = fn_name
             st["name"] = fn_name
         else:
             name_to_send = None
 
-        if raw_args is None:
-            full_args = ""
+        if raw_args is None or raw_args == "":
+            full_args = str(absorbed.get("args") or "")
         elif isinstance(raw_args, str):
             full_args = raw_args
         else:
@@ -1376,6 +1583,43 @@ def _iter_responses_stream_chunks(
                 output_index=out_idx,
                 name=out_item.get("name"),
                 raw_args=out_item.get("arguments"),
+            )
+            if reconciled is not None:
+                chunks_out.append(reconciled)
+        return chunks_out
+
+    def _flush_pending_unlinked_calls() -> List[NativeStreamChunk]:
+        chunks_out: List[NativeStreamChunk] = []
+        if not pending_unlinked_calls:
+            return chunks_out
+        entries = list(pending_unlinked_calls)
+        pending_unlinked_calls.clear()
+        if len(entries) == 1 and not entries[0].get("name"):
+            candidate_slots = [
+                idx
+                for idx, st in tool_state_by_index.items()
+                if not st["has_explicit_call_id"] and not st["emitted_args"]
+            ]
+            if len(candidate_slots) == 1:
+                entry = entries[0]
+                reconciled = _finalize_function_call(
+                    item_id=entry.get("item_id"),
+                    call_id=entry.get("call_id"),
+                    output_index=entry.get("output_index"),
+                    name=entry.get("name"),
+                    raw_args=entry.get("args"),
+                    forced_tc_idx=candidate_slots[0],
+                )
+                if reconciled is not None:
+                    chunks_out.append(reconciled)
+                return chunks_out
+        for entry in entries:
+            reconciled = _finalize_function_call(
+                item_id=entry.get("item_id"),
+                call_id=entry.get("call_id"),
+                output_index=entry.get("output_index"),
+                name=entry.get("name"),
+                raw_args=entry.get("args"),
             )
             if reconciled is not None:
                 chunks_out.append(reconciled)
@@ -1472,18 +1716,23 @@ def _iter_responses_stream_chunks(
             item = data.get("item")
             if isinstance(item, Mapping) and item.get("type") == "function_call":
                 saw_tool_calls = True
-                tc_index = _resolve_tool_index(
+                absorbed = _absorb_pending_unlinked(
                     item_id=item.get("id"),
                     call_id=item.get("call_id"),
                     output_index=data.get("output_index"),
                 )
+                explicit_cid = str(item.get("call_id") or absorbed.get("call_id") or "")
+                tc_index = _resolve_tool_index(
+                    item_id=item.get("id") or absorbed.get("item_id"),
+                    call_id=explicit_cid or None,
+                    output_index=data.get("output_index"),
+                )
                 st = tool_state_by_index[tc_index]
-                explicit_cid = str(item.get("call_id") or "")
                 call_id = explicit_cid or str(item.get("id") or f"call_{tc_index}")
-                name = str(item.get("name") or "")
+                name = str(item.get("name") or absorbed.get("name") or "")
                 raw_init_args = item.get("arguments")
-                if raw_init_args is None:
-                    initial_args = ""
+                if raw_init_args is None or raw_init_args == "":
+                    initial_args = str(absorbed.get("args") or "")
                 elif isinstance(raw_init_args, str):
                     initial_args = raw_init_args
                 else:
@@ -1546,31 +1795,71 @@ def _iter_responses_stream_chunks(
                 if reconciled_chunk is not None:
                     yield reconciled_chunk
         elif etype == "response.function_call_arguments.delta":
-            fallback_out_idx = (
-                data.get("output_index", 0)
-                if not data.get("item_id") and not data.get("call_id")
-                else data.get("output_index")
+            raw_item_id = data.get("item_id")
+            raw_call_id = data.get("call_id")
+            raw_out_idx = data.get("output_index")
+            delta_args = str(data.get("delta") or "")
+
+            tc_index: Optional[int] = None
+            if not raw_item_id and not raw_call_id and raw_out_idx is None:
+                if "out:0" in tool_index_by_key:
+                    tc_index = tool_index_by_key["out:0"]
+                elif len(tool_state_by_index) == 1:
+                    tc_index = next(iter(tool_state_by_index))
+                else:
+                    raw_out_idx = 0
+            if tc_index is None:
+                tc_index = _find_existing_tool_index(
+                    item_id=raw_item_id,
+                    call_id=raw_call_id,
+                    output_index=raw_out_idx,
+                )
+
+            if tc_index is None:
+                # Defer unlinked fragments whose item_id/call_id has not yet been associated
+                # with a known output_item.added slot so a later done frame linking both IDs
+                # never leaves behind a split/orphan tool index.
+                _buffer_unlinked_fragment(
+                    item_id=raw_item_id,
+                    call_id=raw_call_id,
+                    output_index=raw_out_idx,
+                    name=data.get("name"),
+                    args_delta=delta_args,
+                )
+                continue
+
+            _bind_tool_keys(
+                tc_index,
+                item_id=raw_item_id,
+                call_id=raw_call_id,
+                output_index=raw_out_idx,
             )
-            tc_index = _resolve_tool_index(
-                item_id=data.get("item_id"),
-                call_id=data.get("call_id"),
-                output_index=fallback_out_idx,
+            absorbed = _absorb_pending_unlinked(
+                item_id=raw_item_id,
+                call_id=raw_call_id,
+                output_index=raw_out_idx,
             )
             st = tool_state_by_index[tc_index]
-            delta_args = str(data.get("delta") or "")
+            buffered_prefix = str(absorbed.get("args") or "")
+            if buffered_prefix and not st["emitted_args"]:
+                combined_delta_args = buffered_prefix + delta_args
+            else:
+                combined_delta_args = delta_args
+            eff_call_id = raw_call_id or absorbed.get("call_id")
             cid_delta: Optional[str] = None
-            if data.get("call_id") and (not st["has_explicit_call_id"] or st["call_id"] != str(data["call_id"])):
-                cid_delta = str(data["call_id"])
+            if eff_call_id and (not st["has_explicit_call_id"] or st["call_id"] != str(eff_call_id)):
+                cid_delta = str(eff_call_id)
                 st["call_id"] = cid_delta
                 st["has_explicit_call_id"] = True
+            eff_name = data.get("name") or absorbed.get("name")
             name_delta: Optional[str] = None
-            if data.get("name") and not st["name"]:
-                name_delta = str(data["name"])
+            if eff_name and not st["name"]:
+                name_delta = str(eff_name)
                 st["name"] = name_delta
-            if delta_args or cid_delta is not None or name_delta is not None:
+            if combined_delta_args or cid_delta is not None or name_delta is not None:
                 saw_tool_calls = True
-                if delta_args:
-                    st["emitted_args"] += delta_args
+                if combined_delta_args:
+                    st["emitted_args"] += combined_delta_args
                 st["emitted_any"] = True
                 yield NativeStreamChunk(
                     id=response_id,
@@ -1585,7 +1874,7 @@ def _iter_responses_stream_chunks(
                                         index=tc_index,
                                         function=NativeFunctionCall(
                                             name=name_delta,
-                                            arguments=delta_args or None,
+                                            arguments=combined_delta_args or None,
                                         ),
                                     )
                                 ]
@@ -1594,23 +1883,57 @@ def _iter_responses_stream_chunks(
                     ],
                 )
         elif etype == "response.function_call_arguments.done":
-            fallback_out_idx = (
-                data.get("output_index", 0)
-                if not data.get("item_id") and not data.get("call_id")
-                else data.get("output_index")
-            )
+            raw_item_id = data.get("item_id")
+            raw_call_id = data.get("call_id")
+            raw_out_idx = data.get("output_index")
+            raw_done_args = data.get("arguments")
+            if raw_done_args is None:
+                done_args_str = ""
+            elif isinstance(raw_done_args, str):
+                done_args_str = raw_done_args
+            else:
+                done_args_str = json.dumps(raw_done_args, ensure_ascii=False)
+
+            tc_index = None
+            if not raw_item_id and not raw_call_id and raw_out_idx is None:
+                if "out:0" in tool_index_by_key:
+                    tc_index = tool_index_by_key["out:0"]
+                elif len(tool_state_by_index) == 1:
+                    tc_index = next(iter(tool_state_by_index))
+                else:
+                    raw_out_idx = 0
+            if tc_index is None:
+                tc_index = _find_existing_tool_index(
+                    item_id=raw_item_id,
+                    call_id=raw_call_id,
+                    output_index=raw_out_idx,
+                )
+
+            if tc_index is None:
+                _buffer_unlinked_fragment(
+                    item_id=raw_item_id,
+                    call_id=raw_call_id,
+                    output_index=raw_out_idx,
+                    name=data.get("name"),
+                    args_full=done_args_str,
+                )
+                continue
+
             reconciled_chunk = _finalize_function_call(
-                item_id=data.get("item_id"),
-                call_id=data.get("call_id"),
-                output_index=fallback_out_idx,
+                item_id=raw_item_id,
+                call_id=raw_call_id,
+                output_index=raw_out_idx,
                 name=data.get("name"),
-                raw_args=data.get("arguments"),
+                raw_args=raw_done_args,
+                forced_tc_idx=tc_index,
             )
             if reconciled_chunk is not None:
                 yield reconciled_chunk
         elif etype == "response.incomplete":
             saw_terminal = True
             for tc_chunk in _collect_unemitted_tool_chunks(resp_obj):
+                yield tc_chunk
+            for tc_chunk in _flush_pending_unlinked_calls():
                 yield tc_chunk
             missing_reasoning = _collect_unemitted_reasoning(resp_obj)
             usage = _normalize_usage((resp_obj or {}).get("usage") or data.get("usage"))
@@ -1630,6 +1953,8 @@ def _iter_responses_stream_chunks(
         elif etype == "response.completed":
             saw_terminal = True
             for tc_chunk in _collect_unemitted_tool_chunks(resp_obj):
+                yield tc_chunk
+            for tc_chunk in _flush_pending_unlinked_calls():
                 yield tc_chunk
             missing_reasoning = _collect_unemitted_reasoning(resp_obj)
             usage = _normalize_usage((resp_obj or {}).get("usage") or data.get("usage"))

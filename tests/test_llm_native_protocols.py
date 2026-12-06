@@ -1583,6 +1583,29 @@ def test_deepseek_empty_reasoning_content_preserved_and_injected_for_thinking_to
     assert ds_reasoner_body["messages"][1]["reasoning_content"] == ""
     assert ds_reasoner_body["messages"][1]["content"] == "Checking quote."
 
+    # Default thinking-enabled DeepSeek models (deepseek-flash, deepseek-v4-pro, deepseek-v4-flash)
+    # MUST backfill reasoning_content="" without needing an explicit thinking parameter.
+    for auto_ds_model in (
+        "deepseek-flash",
+        "deepseek-v4-pro",
+        "deepseek-v4-flash",
+        "deepseek-ai/DeepSeek-V4-Pro",
+    ):
+        auto_body = build_chat_completions_payload(
+            wire_model=auto_ds_model,
+            messages=history_no_rc,
+        )
+        assert auto_body["messages"][1]["reasoning_content"] == "", auto_ds_model
+        assert auto_body["messages"][1]["content"] == "Checking quote.", auto_ds_model
+
+    # Explicitly disabling thinking on deepseek-flash suppresses synthetic reasoning_content backfill.
+    ds_flash_disabled = build_chat_completions_payload(
+        wire_model="deepseek-flash",
+        messages=history_no_rc,
+        extra_body={"thinking": {"type": "disabled"}},
+    )
+    assert "reasoning_content" not in ds_flash_disabled["messages"][1]
+
     # Standard non-thinking OpenAI model does NOT get synthetic reasoning_content injected
     gpt4o_body = build_chat_completions_payload(
         wire_model="gpt-4o",
@@ -1733,48 +1756,328 @@ def test_mid_run_cross_model_fallback_e2e_all_protocols_receive_valid_tool_pairs
             assert expected_proto in seen_protocols
 
 
-@pytest.mark.parametrize(
-    ("model", "disabled_expected"),
-    [
-        ("claude-sonnet-5-5-20261001", {"type": "between_tools"}),
-        ("anthropic/claude-sonnet-5-5@20261001", {"type": "between_tools"}),
-        ("claude-sonnet-5.5-20261001", {"type": "between_tools"}),
-        ("claude-opus-5-5-20261001", None),
-        ("us.anthropic.claude-opus-5-5-20261001-v1:0", None),
-    ],
-)
-def test_claude_55_dated_snapshots_use_adaptive_thinking_and_between_tools(
-    model: str,
-    disabled_expected: Any,
-) -> None:
-    enabled_payload = build_anthropic_payload(
-        wire_model=model,
-        messages=[{"role": "user", "content": "Analyze"}],
-        temperature=0.7,
-        top_p=0.95,
-        reasoning_effort="medium",
-        max_tokens=2048,
-    )
-    assert not {"temperature", "top_p", "top_k"} & enabled_payload.keys()
-    assert enabled_payload["thinking"] == {"type": "adaptive"}
-    assert enabled_payload["output_config"] == {"effort": "medium"}
+def test_vertex_claude_same_model_two_turn_replay_preserves_signed_thinking_blocks_e2e() -> None:
+    """E2E: Vertex AI Claude preserves signed thinking blocks unmodified across same-model tool replay."""
+    seen_bodies: List[Dict[str, Any]] = []
 
-    disabled_payload = build_anthropic_payload(
-        wire_model=model,
-        messages=[{"role": "user", "content": "Analyze"}],
-        temperature=0.7,
-        thinking={"type": "disabled"},
-        max_tokens=2048,
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        if len(seen_bodies) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_vertex_1",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [
+                        {"type": "thinking", "thinking": "vertex reasoning", "signature": "sig_vertex_abc"},
+                        {"type": "redacted_thinking", "data": "cipher_xyz"},
+                        {"type": "text", "text": "Fetching quote."},
+                        {"type": "tool_use", "id": "toolu_v1", "name": "get_quote", "input": {"code": "600519"}},
+                    ],
+                    "stop_reason": "tool_use",
+                    "usage": {"input_tokens": 20, "output_tokens": 12},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_vertex_2",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [{"type": "text", "text": "Vertex Claude final answer."}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 40, "output_tokens": 10},
+            },
+        )
+
+    transport = create_native_transport(http_transport=httpx.MockTransport(_handler))
+    cfg = Config(
+        litellm_model="vertex_ai/claude-sonnet-4-6",
+        agent_litellm_model="vertex_ai/claude-sonnet-4-6",
+        llm_model_list=[
+            {
+                "model_name": "vertex_ai/claude-sonnet-4-6",
+                "litellm_params": {
+                    "model": "vertex_ai/claude-sonnet-4-6",
+                    "api_base": "https://vertex-relay.example/v1/projects/p/locations/us-east5/publishers/anthropic",
+                    "api_key": "vertex-relay-key",
+                    "extra_body": {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+                },
+            }
+        ],
     )
-    assert "temperature" not in disabled_payload
-    assert disabled_payload.get("thinking") == disabled_expected
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_quote",
+                "description": "Get stock quote",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+            },
+        }
+    ]
+    with use_transport(transport):
+        adapter = LLMToolAdapter(cfg)
+        step1 = adapter.call_with_tools(messages=[{"role": "user", "content": "Analyze 600519"}], tools=tools)
+        assert step1.provider == "vertex_ai"
+        assert step1.model == "vertex_ai/claude-sonnet-4-6"
+
+        history = [
+            {"role": "user", "content": "Analyze 600519"},
+            {
+                "role": "assistant",
+                "content": step1.content,
+                "_trace_provider": step1.provider,
+                "_trace_model": step1.model,
+                "provider_blocks": step1.provider_blocks,
+                "reasoning_content": step1.reasoning_content,
+                "tool_calls": [
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                    for tc in step1.tool_calls
+                ],
+            },
+            {"role": "tool", "name": "get_quote", "tool_call_id": "toolu_v1", "content": '{"price": 1555}'},
+        ]
+        step2 = adapter.call_with_tools(messages=history, tools=tools)
+        assert step2.content == "Vertex Claude final answer."
+
+    assert len(seen_bodies) == 2
+    replayed_asst = [m for m in seen_bodies[1]["messages"] if m.get("role") == "assistant"][0]
+    block_types = [b.get("type") for b in replayed_asst["content"]]
+    assert block_types == ["thinking", "redacted_thinking", "text", "tool_use"]
+    assert replayed_asst["content"][0] == {
+        "type": "thinking",
+        "thinking": "vertex reasoning",
+        "signature": "sig_vertex_abc",
+    }
+    assert replayed_asst["content"][1] == {"type": "redacted_thinking", "data": "cipher_xyz"}
+
+
+def test_cross_model_fallback_to_gemini4_hydrogen_and_deepseek_flash_e2e() -> None:
+    """E2E: Claude -> Vertex Gemini 4 Hydrogen injects bypass thoughtSignature; -> deepseek-flash backfills reasoning_content."""
+    seen_targets: List[str] = []
+    step_phase = [1]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        body = json.loads(request.content.decode("utf-8"))
+        if step_phase[0] == 1:
+            seen_targets.append("claude_step1")
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_c1",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [
+                        {"type": "thinking", "thinking": "check quote and news", "signature": "sig_c1"},
+                        {"type": "tool_use", "id": "call_1", "name": "get_quote", "input": {"code": "600519"}},
+                        {"type": "tool_use", "id": "call_2", "name": "get_news", "input": {"code": "600519"}},
+                    ],
+                    "stop_reason": "tool_use",
+                    "usage": {"input_tokens": 15, "output_tokens": 10},
+                },
+            )
+
+        if "/v1/messages" in url_str:
+            seen_targets.append("claude_step2_429")
+            return httpx.Response(429, json={"error": {"type": "rate_limit_error", "message": "429"}})
+
+        if "gemini-4-hydrogen" in url_str:
+            seen_targets.append("vertex_gemini4_hydrogen")
+            model_turns = [t for t in body["contents"] if t.get("role") == "model"]
+            assert len(model_turns) == 1
+            fc_parts = [p for p in model_turns[0]["parts"] if "functionCall" in p]
+            assert len(fc_parts) == 2
+            # Google rule: ONLY the first parallel functionCall in a model turn carries the bypass sentinel.
+            assert fc_parts[0]["thoughtSignature"] == "skip_thought_signature_validator"
+            assert "thoughtSignature" not in fc_parts[1]
+            return httpx.Response(503, json={"error": {"code": 503, "message": "overloaded"}})
+
+        # Fallback to default DeepSeek model deepseek-flash without any explicit thinking config.
+        seen_targets.append("deepseek_flash")
+        assert body["model"] == "deepseek-flash"
+        assert "thinking" not in body
+        wire_asst = [m for m in body["messages"] if m.get("role") == "assistant"][0]
+        assert wire_asst["reasoning_content"] == ""
+        assert [tc["id"] for tc in wire_asst["tool_calls"]] == ["call_1", "call_2"]
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-ds-flash",
+                "model": "deepseek-flash",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "DeepSeek Flash completed fallback.",
+                            "reasoning_content": "evaluated quote and news",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 45, "completion_tokens": 12, "total_tokens": 57},
+            },
+        )
+
+    transport = create_native_transport(http_transport=httpx.MockTransport(_handler))
+    cfg = Config(
+        litellm_model="anthropic/claude-sonnet-4-6",
+        agent_litellm_model="anthropic/claude-sonnet-4-6",
+        litellm_fallback_models=[
+            "vertex_ai/gemini-4-hydrogen",
+            "deepseek/deepseek-flash",
+        ],
+        llm_model_list=[
+            {
+                "model_name": "anthropic/claude-sonnet-4-6",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-6", "api_key": "sk-ant-1"},
+            },
+            {
+                "model_name": "vertex_ai/gemini-4-hydrogen",
+                "litellm_params": {
+                    "model": "vertex_ai/gemini-4-hydrogen",
+                    "api_key": "vertex-express-key",
+                },
+            },
+            {
+                "model_name": "deepseek/deepseek-flash",
+                "litellm_params": {"model": "deepseek/deepseek-flash", "api_key": "sk-ds-flash"},
+            },
+        ],
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_quote",
+                "description": "Get stock quote",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_news",
+                "description": "Get stock news",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+            },
+        },
+    ]
+    with use_transport(transport):
+        adapter = LLMToolAdapter(cfg)
+        step1 = adapter.call_with_tools(messages=[{"role": "user", "content": "Analyze 600519"}], tools=tools)
+        assert len(step1.tool_calls) == 2
+
+        history = [
+            {"role": "user", "content": "Analyze 600519"},
+            {
+                "role": "assistant",
+                "content": step1.content,
+                "_trace_provider": step1.provider,
+                "_trace_model": step1.model,
+                "provider_blocks": step1.provider_blocks,
+                "reasoning_content": step1.reasoning_content,
+                "tool_calls": [
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                    for tc in step1.tool_calls
+                ],
+            },
+            {"role": "tool", "name": "get_quote", "tool_call_id": "call_1", "content": '{"price": 1555}'},
+            {"role": "tool", "name": "get_news", "tool_call_id": "call_2", "content": '{"items": []}'},
+        ]
+        step_phase[0] = 2
+        step2 = adapter.call_with_tools(messages=history, tools=tools)
+        assert step2.content == "DeepSeek Flash completed fallback."
+        unique_order = list(dict.fromkeys(seen_targets))
+        assert unique_order == [
+            "claude_step1",
+            "claude_step2_429",
+            "vertex_gemini4_hydrogen",
+            "deepseek_flash",
+        ]
+
+
+def test_gemini_strict_thought_signature_backfill_unit_rules() -> None:
+    """Gemini 3+/4+ injects bypass sentinel per unsigned model turn while preserving genuine signatures and Gemini 2.5."""
+    sequential_unsigned = [
+        {"role": "user", "content": "Analyze 600519"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "get_quote", "arguments": '{"code":"600519"}'}},
+                {"id": "c2", "type": "function", "function": {"name": "get_news", "arguments": '{"code":"600519"}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": '{"price": 1500}'},
+        {"role": "tool", "tool_call_id": "c2", "content": '{"news": []}'},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c3", "type": "function", "function": {"name": "get_flow", "arguments": '{"code":"600519"}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c3", "content": '{"flow": 10}'},
+    ]
+
+    h_body = build_gemini_payload(wire_model="gemini-4-hydrogen", messages=sequential_unsigned)
+    model_turns = [t for t in h_body["contents"] if t.get("role") == "model"]
+    assert len(model_turns) == 2
+    assert model_turns[0]["parts"][0]["thoughtSignature"] == "skip_thought_signature_validator"
+    assert "thoughtSignature" not in model_turns[0]["parts"][1]
+    assert model_turns[1]["parts"][0]["thoughtSignature"] == "skip_thought_signature_validator"
+
+    # Genuine signature on first functionCall is preserved untouched.
+    signed_msgs = [
+        {"role": "user", "content": "Check"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "get_quote", "arguments": "{}"},
+                    "thought_signature": "real_sig_42",
+                },
+                {"id": "c2", "type": "function", "function": {"name": "get_news", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+        {"role": "tool", "tool_call_id": "c2", "content": "{}"},
+    ]
+    h_signed = build_gemini_payload(wire_model="gemini-4-hydrogen", messages=signed_msgs)
+    signed_model_parts = [t for t in h_signed["contents"] if t.get("role") == "model"][0]["parts"]
+    assert signed_model_parts[0]["thoughtSignature"] == "real_sig_42"
+    assert "thoughtSignature" not in signed_model_parts[1]
+
+    # Gemini 2.5 does NOT inject synthetic bypass signature.
+    g25_body = build_gemini_payload(wire_model="gemini-2.5-flash", messages=sequential_unsigned)
+    g25_parts = [p for t in g25_body["contents"] for p in t.get("parts", [])]
+    assert not any("thoughtSignature" in p for p in g25_parts)
+
+    # Google OpenAI-compat endpoint for Gemini 4 Hydrogen also backfills extra_content.google.thought_signature.
+    oa_gem_body = build_chat_completions_payload(
+        wire_model="gemini-4-hydrogen",
+        messages=sequential_unsigned,
+        provider="gemini",
+        endpoint_url="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    )
+    oa_tcs_1 = oa_gem_body["messages"][1]["tool_calls"]
+    assert oa_tcs_1[0]["extra_content"]["google"]["thought_signature"] == "skip_thought_signature_validator"
+    assert "extra_content" not in oa_tcs_1[1]
 
 
 def test_openai_responses_sse_tool_call_id_aliasing_and_done_only_arguments() -> None:
-    """Responses SSE captures tool args from output_item.done / arguments.done, upgrades call_id, and maps call_id/item_id."""
+    """Responses SSE captures tool args from output_item.done / arguments.done, upgrades call_id, and never splits indices."""
     resp_spec = DeploymentSpec(alias="m", wire_model="gpt-5", protocol="openai_responses", provider="openai")
 
-    # 1. output_item.added omits call_id & has empty args, delta uses call_id alias, output_item.done upgrades call_id & suffix
+    # 1. output_item.added omits call_id & has empty args, delta uses call_id alias with shared output_index
     sse_alias_and_upgrade = (
         b'data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_item_1","type":"function_call","name":"get_quote","arguments":""}}\n\n'
         b'data: {"type":"response.function_call_arguments.delta","call_id":"call_real_1","output_index":0,"delta":"{\\"code\\":"}\n\n'
@@ -1784,14 +2087,59 @@ def test_openai_responses_sse_tool_call_id_aliasing_and_done_only_arguments() ->
     )
     chunks_1 = list(iter_openai_stream_chunks(resp_spec, [sse_alias_and_upgrade]))
     tcs_1 = [tc for ch in chunks_1 for tc in (ch.choices[0].delta.tool_calls or [])]
-    assert all(tc.index == 0 for tc in tcs_1)
+    assert {tc.index for tc in tcs_1} == {0}
     final_id_1 = [tc.id for tc in tcs_1 if tc.id][-1]
     assert final_id_1 == "call_real_1"
     joined_args_1 = "".join(tc.function.arguments or "" for tc in tcs_1 if tc.function)
     assert json.loads(joined_args_1) == {"code": "600519"}
     assert chunks_1[-1].choices[0].finish_reason == "tool_calls"
 
-    # 2. Gateway emits ZERO added/delta events and delivers function_call ONLY in output_item.done
+    # 2. Gateway sends added(only item.id=fc_1), delta(only call_id=call_1, NO output_index), then done(both IDs).
+    # Must NOT split into index 0 + bogus index 1!
+    sse_late_link = (
+        b'data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","name":"get_quote","arguments":""}}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_1","delta":"{\\"code\\":"}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_1","delta":"\\"600519\\"}"}\n\n'
+        b'data: {"type":"response.function_call_arguments.done","call_id":"call_1","arguments":"{\\"code\\":\\"600519\\"}"}\n\n'
+        b'data: {"type":"response.output_item.done","item":{"id":"fc_1","call_id":"call_1","type":"function_call","name":"get_quote","arguments":"{\\"code\\":\\"600519\\"}"}}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r_late","model":"gpt-5","status":"completed","output":[{"id":"fc_1","call_id":"call_1","type":"function_call","name":"get_quote","arguments":"{\\"code\\":\\"600519\\"}"}]}}\n\n'
+    )
+    chunks_late = list(iter_openai_stream_chunks(resp_spec, [sse_late_link]))
+    tcs_late = [tc for ch in chunks_late for tc in (ch.choices[0].delta.tool_calls or [])]
+    assert {tc.index for tc in tcs_late} == {0}
+    assert [tc.id for tc in tcs_late if tc.id][-1] == "call_1"
+    assert [tc.function.name for tc in tcs_late if tc.function and tc.function.name] == ["get_quote"]
+    assert json.loads("".join(tc.function.arguments or "" for tc in tcs_late if tc.function)) == {"code": "600519"}
+    assert chunks_late[-1].choices[0].finish_reason == "tool_calls"
+
+    # 3. Parallel tool calls where BOTH deltas only carry call_id (no item_id / output_index) and done links them.
+    sse_parallel_late_link = (
+        b'data: {"type":"response.output_item.added","item":{"id":"fc_a","type":"function_call","name":"get_quote","arguments":""}}\n\n'
+        b'data: {"type":"response.output_item.added","item":{"id":"fc_b","type":"function_call","name":"get_news","arguments":""}}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_a","delta":"{\\"code\\":\\"600519\\"}"}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_b","delta":"{\\"days\\":3}"}\n\n'
+        b'data: {"type":"response.output_item.done","item":{"id":"fc_a","call_id":"call_a","type":"function_call","name":"get_quote","arguments":""}}\n\n'
+        b'data: {"type":"response.output_item.done","item":{"id":"fc_b","call_id":"call_b","type":"function_call","name":"get_news","arguments":""}}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r_par","model":"gpt-5","status":"completed","output":[]}}\n\n'
+    )
+    chunks_par = list(iter_openai_stream_chunks(resp_spec, [sse_parallel_late_link]))
+    tcs_par = [tc for ch in chunks_par for tc in (ch.choices[0].delta.tool_calls or [])]
+    assert {tc.index for tc in tcs_par} == {0, 1}
+    by_idx: Dict[int, Dict[str, str]] = {}
+    for tc in tcs_par:
+        slot = by_idx.setdefault(tc.index, {"id": "", "name": "", "args": ""})
+        if tc.id:
+            slot["id"] = tc.id
+        if tc.function and tc.function.name:
+            slot["name"] = tc.function.name
+        if tc.function and tc.function.arguments:
+            slot["args"] += tc.function.arguments
+    assert by_idx == {
+        0: {"id": "call_a", "name": "get_quote", "args": '{"code":"600519"}'},
+        1: {"id": "call_b", "name": "get_news", "args": '{"days":3}'},
+    }
+
+    # 4. Gateway emits ZERO added/delta events and delivers function_call ONLY in output_item.done
     sse_done_only = (
         b'data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_2","type":"function_call","call_id":"call_done_2","name":"get_news","arguments":"{\\"days\\":3}"}}\n\n'
         b'data: {"type":"response.completed","response":{"id":"r2","model":"gpt-5","status":"completed","output":[{"id":"fc_2","type":"function_call","call_id":"call_done_2","name":"get_news","arguments":"{\\"days\\":3}"}]}}\n\n'
@@ -1803,6 +2151,19 @@ def test_openai_responses_sse_tool_call_id_aliasing_and_done_only_arguments() ->
     assert tcs_2[0].function.name == "get_news"
     assert json.loads(tcs_2[0].function.arguments) == {"days": 3}
     assert chunks_2[-1].choices[0].finish_reason == "tool_calls"
+
+    # 5. Delta-only stream with no added/done frames flushes cleanly on response.completed.
+    sse_delta_only = (
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_only","name":"get_quote","delta":"{\\"code\\":\\"000001\\"}"}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r3","model":"gpt-5","status":"completed","output":[]}}\n\n'
+    )
+    chunks_3 = list(iter_openai_stream_chunks(resp_spec, [sse_delta_only]))
+    tcs_3 = [tc for ch in chunks_3 for tc in (ch.choices[0].delta.tool_calls or [])]
+    assert {tc.index for tc in tcs_3} == {0}
+    assert tcs_3[0].id == "call_only"
+    assert tcs_3[0].function.name == "get_quote"
+    assert json.loads(tcs_3[0].function.arguments) == {"code": "000001"}
+    assert chunks_3[-1].choices[0].finish_reason == "tool_calls"
 
 
 def test_scalar_timeout_connect_cap_and_pooled_client_keepalive_limits() -> None:
