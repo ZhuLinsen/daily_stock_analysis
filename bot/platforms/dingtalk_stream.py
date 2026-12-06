@@ -104,15 +104,19 @@ class DingtalkStreamHandler:
                         # 发送回复
                         if response and response.text:
                             # 构建 @用户 前缀（群聊场景下需要在文本中包含 @用户名）
-                            if response.at_user and incoming.sender_nick:
-                                if response.markdown:
-                                    self.reply_markdown(
-                                        title="股票分析助手",
-                                        text=f"@{incoming.sender_nick} " + response.text,
-                                        incoming_message=incoming
-                                    )
-                                else:
-                                    self.reply_text(response.text, incoming)
+                            prefix = (
+                                f"@{incoming.sender_nick} "
+                                if response.at_user and getattr(incoming, "sender_nick", None)
+                                else ""
+                            )
+                            if response.markdown:
+                                self.reply_markdown(
+                                    title="股票分析助手",
+                                    text=prefix + response.text,
+                                    incoming_message=incoming
+                                )
+                            else:
+                                self.reply_text(response.text, incoming)
 
                     return AckMessage.STATUS_OK, 'OK'
 

@@ -5741,18 +5741,6 @@ Generate the Decision Dashboard for **{stock_name}({code})**, output strictly in
 > - `risk_alerts` 中不得出现基金管理人相关的公司经营风险
 
 """
-        if english:
-            prompt += f"""
-### ⚠️ Important: output the correct stock name format
-The correct stock name format is "Stock name (stock code)", e.g. "Apple (AAPL)".
-If the stock name shown above is "Stock {code}" or incorrect, **state the correct company name explicitly** at the beginning of the analysis.
-"""
-        else:
-            prompt += f"""
-### ⚠️ 重要：输出正确的股票名称格式
-正确的股票名称格式为“股票名称（股票代码）”，例如“贵州茅台（600519）”。
-如果上方显示的股票名称为"股票{code}"或不正确，请在分析开头**明确输出该股票的正确中文全称**。
-"""
         if english and use_legacy_default_prompt:
             prompt += """
 
@@ -5797,7 +5785,7 @@ If the stock name shown above is "Stock {code}" or incorrect, **state the correc
             prompt += f"""
 
 ### Decision Dashboard requirements:
-- **Stock name**: must output the correct company name (e.g. "Apple" rather than "Stock AAPL")
+- **Stock name**: set `stock_name` inside the JSON object to the correct company name (e.g. "Apple" rather than "Stock AAPL"); do not output prose before or after the JSON
 - **Core conclusion**: say clearly in one sentence whether to buy, sell or wait
 - **Position-specific advice**: what to do without a position vs. what to do as a holder
 - **Concrete sniper levels**: buy price, stop-loss price, target price (to two decimals)
@@ -5810,7 +5798,7 @@ Output the complete Decision Dashboard in JSON format."""
             prompt += f"""
 
 ### 决策仪表盘要求：
-- **股票名称**：必须输出正确的中文全称（如"贵州茅台"而非"股票600519"）
+- **股票名称**：在 JSON 对象的 `stock_name` 字段中输出正确的中文全称（如"贵州茅台"而非"股票600519"），切勿在 JSON 之外输出额外说明文字
 - **核心结论**：一句话说清该买/该卖/该等
 - **持仓分类建议**：空仓者怎么做 vs 持仓者怎么做
 - **具体狙击点位**：买入价、止损价、目标价（精确到分）
@@ -6072,12 +6060,17 @@ Output the complete Decision Dashboard in JSON format."""
             raise ValueError("ambiguous_json")
         if len(fenced_matches) == 1:
             match = fenced_matches[0]
-            outside = (text[:match.start()] + text[match.end():]).strip()
-            if outside:
-                raise ValueError("ambiguous_json")
             fence_lang = (match.group("lang") or "").strip().lower()
             if fence_lang not in {"", "json"}:
                 raise ValueError("ambiguous_json")
+            outside = (text[:match.start()] + text[match.end():]).strip()
+            if outside:
+                if (
+                    fence_lang != "json"
+                    or "```" in outside
+                    or any(ch in outside for ch in ("{", "[", "}", "]"))
+                ):
+                    raise ValueError("ambiguous_json")
             json_str = match.group("body").strip()
             data = self._load_analysis_json_candidate(json_str)
             return json_str, data

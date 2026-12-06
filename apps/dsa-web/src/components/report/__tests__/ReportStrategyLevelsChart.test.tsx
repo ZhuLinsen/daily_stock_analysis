@@ -42,7 +42,7 @@ describe('ReportStrategy Levels Chart', () => {
     expect(screen.queryByRole('button', { name: '价格点位图' })).not.toBeInTheDocument();
   });
 
-  it('fetches 60D daily K-line history only when clicking Levels Chart', async () => {
+  it('fetches 180D daily K-line history only when clicking Levels Chart', async () => {
     mockGetStockHistory.mockResolvedValue({
       stockCode: 'TSLA',
       period: 'daily',
@@ -60,7 +60,7 @@ describe('ReportStrategy Levels Chart', () => {
 
     expect(mockGetStockHistory).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '价格点位图' }));
-    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('TSLA', 60, 'daily'));
+    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('TSLA', 180, 'daily'));
     expect(await screen.findByTestId('composed-chart')).toBeInTheDocument();
 
     const toggle = screen.getByRole('button', { name: '价格点位图' });
@@ -138,7 +138,7 @@ describe('ReportStrategy Levels Chart', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: '价格点位图' }));
-    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('TSLA', 60, 'daily'));
+    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('TSLA', 180, 'daily'));
 
     // Switch to AAPL before TSLA settles
     rerender(
@@ -164,7 +164,7 @@ describe('ReportStrategy Levels Chart', () => {
 
     // Expanding AAPL fetches AAPL bars cleanly
     fireEvent.click(screen.getByRole('button', { name: '价格点位图' }));
-    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('AAPL', 60, 'daily'));
+    await waitFor(() => expect(mockGetStockHistory).toHaveBeenCalledWith('AAPL', 180, 'daily'));
     expect(await screen.findByText('192.00')).toBeInTheDocument();
   });
 
@@ -225,7 +225,7 @@ describe('ReportStrategy Levels Chart', () => {
     expect(toggle).toBeEnabled();
     fireEvent.click(toggle);
     expect(await screen.findByText('225.00')).toBeInTheDocument();
-    expect(mockGetStockHistory).toHaveBeenNthCalledWith(2, 'TSLA', 60, 'daily');
+    expect(mockGetStockHistory).toHaveBeenNthCalledWith(2, 'TSLA', 180, 'daily');
 
     await act(async () => settleStale());
     expect(screen.getByText('225.00')).toBeInTheDocument();
@@ -325,5 +325,78 @@ describe('ReportStrategy Levels Chart', () => {
     expect(await screen.findByText(/未复权历史行情/)).toBeInTheDocument();
     expect(screen.queryByText(/年化波动:/)).not.toBeInTheDocument();
     expect(screen.queryByText(/回撤:/)).not.toBeInTheDocument();
+  });
+
+  it('strips echoed sniper prefixes and separates crisp prices from parenthetical rationale notes', () => {
+    const { container } = render(
+      <ReportStrategy
+        recordId={0}
+        stockCode="600519"
+        language="zh"
+        strategy={{
+          idealBuy: '理想买入点：23.30元（回踩MA5支撑）',
+          secondaryBuy: 'Secondary Entry: 22.80元 (MA10 pullback)',
+          stopLoss: '止损位：—',
+          takeProfit: '目标位：跌破前高反抽（28.50元）',
+        }}
+      />,
+    );
+
+    const values = Array.from(container.querySelectorAll('.home-strategy-value')).map(
+      (node) => node.textContent,
+    );
+    expect(values).toEqual(['23.30元', '22.80元', '—', '28.50元']);
+    expect(screen.getByText('回踩MA5支撑')).toBeInTheDocument();
+    expect(screen.getByText('MA10 pullback')).toBeInTheDocument();
+    expect(screen.getByText('跌破前高反抽')).toBeInTheDocument();
+    expect(screen.queryByText(/理想买入点：/)).not.toBeInTheDocument();
+  });
+
+  it('preserves fullwidth thousands commas and price range dashes without mis-splitting into notes', () => {
+    const { container } = render(
+      <ReportStrategy
+        recordId={0}
+        stockCode="600519"
+        language="zh"
+        strategy={{
+          idealBuy: '1，480元',
+          secondaryBuy: '1，480元，回踩MA5支撑',
+          stopLoss: '23.30–24.10元',
+          takeProfit: '23.30–24.10元 — 突破前高',
+        }}
+      />,
+    );
+
+    const values = Array.from(container.querySelectorAll('.home-strategy-value')).map(
+      (node) => node.textContent,
+    );
+    expect(values).toEqual(['1，480元', '1，480元', '23.30–24.10元', '23.30–24.10元']);
+    expect(screen.getByText('回踩MA5支撑')).toBeInTheDocument();
+    expect(screen.getByText('突破前高')).toBeInTheDocument();
+    expect(screen.queryByText('480元')).not.toBeInTheDocument();
+    expect(screen.queryByText('24.10元')).not.toBeInTheDocument();
+  });
+
+  it('keeps em-dash ranges and multi-price comma strings intact as primary values', () => {
+    const { container } = render(
+      <ReportStrategy
+        recordId={0}
+        stockCode="00700"
+        language="zh"
+        strategy={{
+          idealBuy: '23.30—24.10元',
+          secondaryBuy: '150.5,160港元',
+          stopLoss: '23.30元–24.10元',
+          takeProfit: '1,480.50–1,520.00元；分批止盈',
+        }}
+      />,
+    );
+
+    const values = Array.from(container.querySelectorAll('.home-strategy-value')).map(
+      (node) => node.textContent,
+    );
+    expect(values).toEqual(['23.30—24.10元', '150.5,160港元', '23.30元–24.10元', '1,480.50–1,520.00元']);
+    expect(screen.getByText('分批止盈')).toBeInTheDocument();
+    expect(screen.queryByText('160港元')).not.toBeInTheDocument();
   });
 });

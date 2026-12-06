@@ -72,6 +72,40 @@ class DailyMarketContext:
     history_id: Optional[int] = None
     query_id: Optional[str] = None
     full_report: Optional[str] = None
+    viewmodel: Optional[Any] = None
+    market_review_payload: Optional[Dict[str, Any]] = None
+
+    def resolve_viewmodel(
+        self,
+        *,
+        report_markdown: str = "",
+        report_language: Optional[str] = None,
+    ) -> Optional[Any]:
+        """Build or refresh a ``MarketReviewViewModel`` from cached structured data or Markdown."""
+        from dataclasses import replace as _replace
+        from src.core.market_review import build_market_review_viewmodel_from_context
+        from src.services.report_viewmodel import MarketReviewViewModel
+
+        effective_md = str(report_markdown or self.full_report or self.summary or "")
+        effective_lang = report_language or (
+            str(self.market_review_payload.get("language"))
+            if isinstance(self.market_review_payload, Mapping) and self.market_review_payload.get("language")
+            else "zh"
+        )
+        if isinstance(self.viewmodel, MarketReviewViewModel):
+            if effective_md and effective_md != self.viewmodel.summary_markdown:
+                return _replace(
+                    self.viewmodel,
+                    summary_markdown=effective_md,
+                    markdown_fallback=effective_md,
+                )
+            return self.viewmodel
+        return build_market_review_viewmodel_from_context(
+            payload=self.market_review_payload,
+            report_markdown=effective_md,
+            report_language=effective_lang,
+            report_date=self.trade_date.isoformat(),
+        )
 
     def to_safe_dict(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -460,12 +494,14 @@ class DailyMarketContextService:
                 trigger_source="daily_market_context",
             )
 
+            runtime_viewmodel = None
             if (
                 hasattr(result, "market_review_payload")
                 and hasattr(result, "report")
             ):
                 payload = result.market_review_payload or {}
                 fallback_summary = result.report
+                runtime_viewmodel = getattr(result, "viewmodel", None)
             elif isinstance(result, str):
                 payload = {"region": region, "markdown_report": result}
                 fallback_summary = result
@@ -480,6 +516,7 @@ class DailyMarketContextService:
                 fallback_summary=fallback_summary,
                 fallback_full_report=fallback_summary,
                 query_id=caller_query_id,
+                viewmodel=runtime_viewmodel,
             )
         except Exception as exc:
             logger.warning(
@@ -608,6 +645,7 @@ class DailyMarketContextService:
         created_at: Optional[datetime] = None,
         history_id: Optional[int] = None,
         query_id: Optional[str] = None,
+        viewmodel: Optional[Any] = None,
     ) -> Optional[DailyMarketContext]:
         normalized_region = _normalize_region(region)
         scoped_payload = _payload_for_region(payload, normalized_region)
@@ -621,6 +659,7 @@ class DailyMarketContextService:
             scoped_payload=scoped_payload,
             fallback_full_report=fallback_full_report,
         )
+        payload_copy = dict(scoped_payload) if isinstance(scoped_payload, Mapping) and scoped_payload else None
         return DailyMarketContext(
             region=normalized_region,
             trade_date=trade_date,
@@ -632,6 +671,8 @@ class DailyMarketContextService:
             history_id=history_id if isinstance(history_id, int) else None,
             query_id=query_id if isinstance(query_id, str) and query_id else None,
             full_report=full_report,
+            viewmodel=viewmodel,
+            market_review_payload=payload_copy,
         )
 
 

@@ -292,6 +292,44 @@ class TestWechatSender(unittest.TestCase):
         self.assertEqual(payload["msgtype"], "markdown")
         self.assertEqual(payload["markdown"]["content"], "## title\nbody")
 
+    def test_gen_wechat_payload_markdown_flattens_pipe_tables(self):
+        cfg = _config(wechat_webhook_url="u", wechat_msg_type="markdown")
+        sender = WechatSender(cfg)
+        md = "| 股票 | 信号 |\n| --- | --- |\n| 600519 | 强势 |"
+        payload = sender._gen_wechat_payload(md)
+        self.assertEqual(payload["msgtype"], "markdown")
+        self.assertIn("• 600519：强势", payload["markdown"]["content"])
+        self.assertNotIn("| --- |", payload["markdown"]["content"])
+
+    @mock.patch("src.notification_sender.wechat_sender.time.sleep")
+    @mock.patch("src.notification_sender.wechat_sender.requests.post")
+    def test_send_wechat_chunked_does_not_reformat_split_fenced_code_and_respects_max_bytes(self, mock_post, _sleep):
+        mock_post.return_value = _response(200, {"errcode": 0})
+        cfg = _config(
+            wechat_webhook_url="https://wechat.example/hook",
+            wechat_msg_type="markdown",
+            wechat_max_bytes=220,
+        )
+        sender = WechatSender(cfg)
+        fenced = (
+            "```markdown\n"
+            "| ColA | ColB |\n"
+            "| --- | --- |\n"
+            + "\n".join(f"| Row{i} | Value{i}_padding_text |" for i in range(10))
+            + "\n```"
+        )
+
+        result = sender.send_to_wechat(fenced)
+
+        self.assertTrue(result)
+        self.assertGreater(mock_post.call_count, 1)
+        sent_chunks = [c.kwargs["json"]["markdown"]["content"] for c in mock_post.call_args_list]
+        for chunk in sent_chunks:
+            self.assertLessEqual(len(chunk.encode("utf-8")), 220)
+            # Fenced code rows must NOT be re-expanded into bullet rows on later chunks.
+            self.assertNotIn("• Row", chunk)
+        self.assertTrue(any("| Row0 | Value0_padding_text |" in c for c in sent_chunks))
+
     def test_gen_wechat_payload_text(self):
         cfg = _config(wechat_webhook_url="u", wechat_msg_type="text")
         sender = WechatSender(cfg)
@@ -403,7 +441,8 @@ class TestFeishuSender(unittest.TestCase):
         rendered = payload["card"]["elements"][0]["text"]["content"]
         self.assertIn("**日报**", rendered)
         self.assertIn("**📊 分析结果摘要**", rendered)
-        self.assertIn("• 股票：600519 | 信号：强势", rendered)
+        self.assertIn("• 600519：强势", rendered)
+        self.assertNotIn("股票：600519", rendered)
         self.assertIn("[详情](https://example.com/report)", rendered)
         self.assertNotIn("| --- |", rendered)
 
@@ -1550,7 +1589,10 @@ class TestCustomWebhookSender(unittest.TestCase):
         payload = sender._build_custom_webhook_payload("https://api.day.app/key", report)
 
         self.assertTrue(payload["body"].endswith("..."))
-        self.assertTrue(report.startswith(payload["body"][:-3]))
+        from src.formatters import markdown_to_plain_text
+        expected_plain = markdown_to_plain_text(report)
+        self.assertTrue(expected_plain.startswith(payload["body"][:-3]))
+        self.assertNotIn("**", payload["body"])
         self.assertLessEqual(sender._bark_encoded_bytes(payload["body"]), 3000)
         self.assertLess(self._apns_payload_bytes(payload), 4096)
 
@@ -2361,12 +2403,224 @@ class TestServerchan3Sender(unittest.TestCase):
         self.assertFalse(result)
 
     @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
-    def test_send_success_returns_true(self, mock_post):
-        mock_post.return_value = _response(200, {"code": 0})
-        cfg = _config(serverchan3_sendkey="SCT123")
+    def test_send_returns_false_when_sendkey_is_whitespace(self, mock_post):
+        cfg = _config(serverchan3_sendkey="   \t\n ")
         sender = Serverchan3Sender(cfg)
         result = sender.send_to_serverchan3("hello")
+        self.assertFalse(result)
+        mock_post.assert_not_called()
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_success_returns_true(self, mock_post):
+        mock_post.return_value = _response(200, {"code": 0})
+        cfg = _config(serverchan3_sendkey="SCT12345TAbCdEf")
+        sender = Serverchan3Sender(cfg)
+        result = sender.send_to_serverchan3("hello", title="Daily Report", timeout_seconds=15)
         self.assertTrue(result)
+        mock_post.assert_called_once_with(
+            "https://sctapi.ftqq.com/SCT12345TAbCdEf.send",
+            json={"title": "Daily Report", "desp": "hello", "options": {}, "short": "hello"},
+            headers={"Content-Type": "application/json;charset=utf-8"},
+            timeout=15,
+        )
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_routes_serverchan_max_and_preserves_case_with_trimming(self, mock_post):
+        mock_post.return_value = _response(200, {"code": 0, "message": "ok", "data": {}})
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        cfg = _config(serverchan3_sendkey=f"  {key}  ")
+        sender = Serverchan3Sender(cfg)
+
+        result = sender.send_to_serverchan3("market summary", title="Max Title")
+
+        self.assertTrue(result)
+        mock_post.assert_called_once_with(
+            f"https://12345.max.ft07.com/{key}.send",
+            json={"title": "Max Title", "desp": "market summary", "options": {}, "short": "market summary"},
+            headers={"Content-Type": "application/json;charset=utf-8"},
+            timeout=10,
+        )
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_max_success_redacts_readkey_and_sendkey_in_info_logs(self, mock_post):
+        readkey = "SCTSECRETREADKEY987654"
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        mock_post.return_value = _response(
+            200,
+            {
+                "code": 0,
+                "message": f"ok via https://12345.max.ft07.com/{key}.send",
+                "data": {
+                    "pushid": "10086",
+                    "readkey": readkey,
+                    "errno": 0,
+                },
+            },
+        )
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="INFO") as logs:
+            result = sender.send_to_serverchan3("market summary", title="Max Title")
+
+        self.assertTrue(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(readkey, joined_logs)
+        self.assertNotIn(key, joined_logs)
+        self.assertIn("10086", joined_logs)
+        self.assertIn("[REDACTED]", joined_logs)
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_routes_serverchan3_sctp(self, mock_post):
+        mock_post.return_value = _response(200, {"code": 0})
+        key = "sctp12345tAbCdEf"
+        cfg = _config(serverchan3_sendkey=f" {key}\n")
+        sender = Serverchan3Sender(cfg)
+
+        result = sender.send_to_serverchan3("sc3 body", title="SC3 Title")
+
+        self.assertTrue(result)
+        mock_post.assert_called_once_with(
+            f"https://12345.push.ft07.com/send/{key}.send",
+            json={"title": "SC3 Title", "desp": "sc3 body", "options": {}, "short": "sc3 body"},
+            headers={"Content-Type": "application/json;charset=utf-8"},
+            timeout=10,
+        )
+
+    def test_whitespace_serverchan_sendkey_treated_as_unconfigured_across_layers(self):
+        from bot.commands.status import StatusCommand
+        from src.config import Config
+        from src.notification import NotificationChannel, NotificationService
+
+        cfg = _config(serverchan3_sendkey="   \t\n ")
+        channels = NotificationService.detect_configured_channels(cfg)
+        self.assertNotIn(NotificationChannel.SERVERCHAN3, channels)
+
+        real_cfg = Config(serverchan3_sendkey="   \t\n ")
+        issues = real_cfg.validate_structured()
+        self.assertTrue(
+            any("未配置通知渠道" in issue.message for issue in issues),
+            f"Expected missing notification warning, got: {[i.message for i in issues]}",
+        )
+
+        status_cmd = StatusCommand()
+        status = status_cmd._collect_status(real_cfg)
+        self.assertFalse(status["notify_push"])
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_max_api_error_returns_false_and_redacts_secrets(self, mock_post):
+        readkey = "SCTSECRETREADKEYERR999"
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        mock_post.return_value = _response(
+            200,
+            {
+                "code": 40001,
+                "message": f"failed for https://12345.max.ft07.com/{key}.send",
+                "data": {"readkey": readkey},
+            },
+        )
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("market summary", title="Max Title")
+
+        self.assertFalse(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(readkey, joined_logs)
+        self.assertNotIn(key, joined_logs)
+        self.assertIn("[REDACTED]", joined_logs)
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_rejects_invalid_scx_keys_without_fallback_or_secret_leak(self, mock_post):
+        from src.notification_sender.serverchan3_sender import build_serverchan_url
+
+        invalid_keys = [
+            "scx-0-abc",
+            "scx-abc-def",
+            "scx-1-",
+            "scx-1",
+            "scx-123456789012345678901-abc",
+        ]
+        for bad_key in invalid_keys:
+            with self.subTest(bad_key=bad_key):
+                with self.assertRaises(ValueError) as ctx:
+                    build_serverchan_url(bad_key)
+                self.assertNotIn(bad_key, str(ctx.exception))
+
+                cfg = _config(serverchan3_sendkey=bad_key)
+                sender = Serverchan3Sender(cfg)
+                with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+                    result = sender.send_to_serverchan3("hello")
+                self.assertFalse(result)
+                mock_post.assert_not_called()
+                joined_logs = "\n".join(logs.output)
+                self.assertNotIn(bad_key, joined_logs)
+                self.assertNotIn("sctapi.ftqq.com", joined_logs)
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_rejects_invalid_sctp_key_without_fallback_or_secret_leak(self, mock_post):
+        bad_key = "sctpInvalidKeyNoUid"
+        cfg = _config(serverchan3_sendkey=bad_key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("hello")
+
+        self.assertFalse(result)
+        mock_post.assert_not_called()
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(bad_key, joined_logs)
+        self.assertNotIn("sctapi.ftqq.com", joined_logs)
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_redacts_sendkey_and_url_on_request_exception(self, mock_post):
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        url = f"https://12345.max.ft07.com/{key}.send"
+        mock_post.side_effect = RuntimeError(f"Connection failed to {url} path /{key}.send")
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("hello")
+
+        self.assertFalse(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(key, joined_logs)
+        self.assertNotIn("12345.max.ft07.com", joined_logs)
+
+    def test_build_serverchan_url_case_sensitivity_and_uid_bounds(self):
+        from src.notification_sender.serverchan3_sender import build_serverchan_url
+
+        max_20 = "scx-12345678901234567890-TokenCase"
+        self.assertEqual(
+            build_serverchan_url(max_20),
+            f"https://12345678901234567890.max.ft07.com/{max_20}.send",
+        )
+        # Prefix check is strictly case-sensitive: uppercase SCX- is not routed to max.ft07.com
+        upper_key = "SCX-12345-AbCd"
+        self.assertEqual(
+            build_serverchan_url(upper_key),
+            f"https://sctapi.ftqq.com/{upper_key}.send",
+        )
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_redacts_sendkey_on_non_200_response_body(self, mock_post):
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        resp = mock.MagicMock()
+        resp.status_code = 403
+        resp.text = f"forbidden for https://12345.max.ft07.com/{key}.send"
+        mock_post.return_value = resp
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("hello")
+
+        self.assertFalse(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(key, joined_logs)
+        self.assertNotIn("12345.max.ft07.com", joined_logs)
 
     @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
     def test_send_strips_hidden_market_region_metadata_from_desp(self, mock_post):
@@ -2471,6 +2725,63 @@ class TestSlackSender(unittest.TestCase):
         payload = json.loads(mock_post.call_args.kwargs["data"].decode("utf-8"))
         self.assertIn("## 日报", payload["text"])
         self.assertIn("[详情](https://example.com/report)", payload["text"])
+        block_text = payload["blocks"][0]["text"]["text"]
+        self.assertIn("*日报*", block_text)
+        self.assertIn("<https://example.com/report|详情>", block_text)
+        self.assertNotIn("## 日报", block_text)
+
+    @mock.patch("src.notification_sender.slack_sender.requests.post")
+    def test_send_slack_blocks_convert_markdown_tables(self, mock_post):
+        resp = mock.MagicMock()
+        resp.status_code = 200
+        resp.text = "ok"
+        mock_post.return_value = resp
+        cfg = _config(slack_webhook_url="https://hooks.slack.com/services/T/B/xxx")
+        sender = SlackSender(cfg)
+        md = "## 日报\n\n| 股票 | 信号 |\n| --- | --- |\n| 600519 | 强势 |"
+
+        result = sender.send_to_slack(md)
+
+        self.assertTrue(result)
+        payload = json.loads(mock_post.call_args.kwargs["data"].decode("utf-8"))
+        block_text = payload["blocks"][0]["text"]["text"]
+        self.assertIn("*日报*", block_text)
+        self.assertIn("• 600519：强势", block_text)
+        self.assertNotIn("| --- |", block_text)
+
+    def test_build_blocks_filters_whitespace_only_segments(self):
+        cfg = _config(slack_webhook_url="https://hooks.slack.com/services/T/B/xxx")
+        sender = SlackSender(cfg)
+        content = ("A" * 2995) + "\n" + (" " * 20) + "\n" + ("B" * 20)
+        blocks = sender._build_blocks(content, already_formatted=True)
+        self.assertTrue(all(b["text"]["text"].strip() for b in blocks))
+
+    @mock.patch("src.notification_sender.slack_sender.requests.post")
+    def test_send_slack_formats_full_document_before_chunking_and_caps_50_blocks(self, mock_post):
+        resp = mock.MagicMock()
+        resp.status_code = 200
+        resp.text = "ok"
+        mock_post.return_value = resp
+        cfg = _config(slack_webhook_url="https://hooks.slack.com/services/T/B/xxx")
+        sender = SlackSender(cfg)
+        # > 39KB markdown containing a table spanning the 39KB boundary.
+        padding = "X" * 38950
+        table = "\n\n| 股票 | 信号 |\n| --- | --- |\n" + "\n".join(f"| S{i:04d} | 买入 |" for i in range(40))
+        result = sender.send_to_slack(padding + table)
+
+        self.assertTrue(result)
+        self.assertGreaterEqual(mock_post.call_count, 2)
+        all_block_texts = []
+        for call in mock_post.call_args_list:
+            payload = json.loads(call.kwargs["data"].decode("utf-8"))
+            self.assertLessEqual(len(payload["blocks"]), 50)
+            for blk in payload["blocks"]:
+                self.assertTrue(blk["text"]["text"].strip())
+                all_block_texts.append(blk["text"]["text"])
+        combined = "\n".join(all_block_texts)
+        self.assertIn("• S0000：买入", combined)
+        self.assertIn("• S0039：买入", combined)
+        self.assertNotIn("| --- |", combined)
 
     @mock.patch("src.notification_sender.slack_sender.requests.post")
     def test_send_strips_hidden_market_region_metadata_from_text_payload(self, mock_post):
@@ -2716,7 +3027,8 @@ class TestTelegramSender(unittest.TestCase):
         rendered = payload["text"]
         self.assertIn("日报", rendered)
         self.assertIn("📊 分析结果摘要", rendered)
-        self.assertIn("| 股票 | 信号 |", rendered)
+        self.assertIn("• 600519：强势", rendered)
+        self.assertNotIn("| --- |", rendered)
         self.assertIn("[详情](https://example.com/report)", rendered)
         self.assertNotIn("# 日报", rendered)
 
@@ -3052,6 +3364,175 @@ class TestFeishuStructuredCard(unittest.TestCase):
         self.assertEqual(payload["msg_type"], "text")
         self.assertEqual(payload["content"]["text"], f"{keyword}\nReport")
         self.assertLessEqual(len(requests.Request("POST", url, json=payload).prepare().body), 20000)
+
+
+class DingtalkMultiDigitChunkBudgetTests(unittest.TestCase):
+    """Regression for OR-COR-a5f9e1d2: >=100 chunks must stay <= max_bytes on the wire."""
+
+    @mock.patch("src.notification_sender.dingtalk_sender.time.sleep")
+    @mock.patch("src.notification_sender.dingtalk_sender.requests.post")
+    def test_dingtalk_three_digit_chunk_headers_stay_within_wire_budget(self, mock_post, _mock_sleep):
+        from src.notification_sender.dingtalk_sender import DingtalkSender
+
+        mock_post.return_value = _response(200, {"errcode": 0, "errmsg": "ok"})
+        sender = DingtalkSender(_config(dingtalk_webhook_url="https://oapi.dingtalk.com/robot/send?access_token=tok"))
+        # Pick a small max_bytes so >=100 chunks are produced fast while exercising
+        # the exact same pagination budget logic as 20,000B with >2M ASCII bytes.
+        tight_limit = 160
+        content = "A" * 9500
+        with mock.patch("src.notification_sender.dingtalk_sender.DINGTALK_MAX_WIRE_BYTES", tight_limit):
+            ok = sender.send_to_dingtalk(content, title="Report")
+
+        self.assertTrue(ok)
+        total = mock_post.call_count
+        self.assertGreaterEqual(total, 100)
+
+        reconstructed = []
+        for idx, call in enumerate(mock_post.call_args_list):
+            payload = call.kwargs["json"]
+            wire_bytes = len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
+            self.assertLessEqual(
+                wire_bytes,
+                tight_limit,
+                f"chunk {idx + 1}/{total} exceeded wire budget: {wire_bytes} > {tight_limit}",
+            )
+            self.assertTrue(payload["markdown"]["title"].endswith(f"({idx + 1}/{total})"))
+            text = payload["markdown"]["text"]
+            if idx == 0:
+                self.assertTrue(text.startswith("### Report\n\n"))
+                text = text[len("### Report\n\n"):]
+            reconstructed.append(text)
+
+        self.assertEqual("".join(reconstructed), content)
+
+
+class FeishuLarkLazyImportTests(unittest.TestCase):
+    """Ensure lark_oapi is lazily imported on first App Bot / Stream use."""
+
+    def test_importing_notification_and_bot_platforms_does_not_load_lark_oapi(self):
+        import subprocess
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[1]
+        script = (
+            "import importlib.util, sys; "
+            "import src.notification_sender.feishu_sender as fs; "
+            "import src.notification; "
+            "import bot.platforms as bp; "
+            "expected = importlib.util.find_spec('lark_oapi') is not None; "
+            "assert 'lark_oapi' not in sys.modules, 'lark_oapi should not be eagerly imported'; "
+            "assert fs.FEISHU_SDK_AVAILABLE is expected; "
+            "assert fs.FEISHU_FILE_SDK_AVAILABLE is expected; "
+            "assert bp.FEISHU_SDK_AVAILABLE is expected; "
+            "print('LAZY_OK')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("LAZY_OK", proc.stdout)
+
+    def test_feishu_app_bot_lazy_loads_sdk_on_first_client_init_and_respects_mocks(self):
+        import importlib.util
+        import subprocess
+        from pathlib import Path
+
+        from src.notification_sender import feishu_sender
+
+        # 1. Mock compatibility: patching _lark or lark bypasses real SDK client construction.
+        fake_lark = mock.MagicMock()
+        fake_client = mock.MagicMock()
+        fake_lark.Client.builder.return_value.app_id.return_value.app_secret.return_value.domain.return_value.log_level.return_value.build.return_value = fake_client
+        cfg = _config(
+            feishu_app_id="cli_lazy_app",
+            feishu_app_secret="secret_lazy",
+            feishu_chat_id="oc_lazy_chat",
+        )
+        with mock.patch.object(feishu_sender, "FEISHU_SDK_AVAILABLE", True), \
+             mock.patch.object(feishu_sender, "_lark", fake_lark, create=True):
+            sender = FeishuSender(cfg)
+            self.assertIs(sender._ensure_app_client(), fake_client)
+
+        with mock.patch.object(feishu_sender, "FEISHU_SDK_AVAILABLE", True), \
+             mock.patch.object(feishu_sender, "lark", fake_lark, create=True):
+            sender = FeishuSender(cfg)
+            self.assertIs(sender._ensure_app_client(), fake_client)
+
+        # 2. Clean subprocess: cold patch("_lark") does NOT trigger real import or break later real init.
+        if importlib.util.find_spec("lark_oapi") is not None:
+            repo_root = Path(__file__).resolve().parents[1]
+            script = "\n".join([
+                "import sys",
+                "from unittest import mock",
+                "from src.config import Config",
+                "from src.notification_sender import feishu_sender as fs",
+                "from src.notification_sender.feishu_sender import FeishuSender",
+                "wh = FeishuSender(Config(feishu_webhook_url='https://feishu.example/hook'))",
+                "assert 'lark_oapi' not in sys.modules",
+                "fake_lark = mock.MagicMock()",
+                "fake_client = object()",
+                "fake_lark.Client.builder.return_value.app_id.return_value.app_secret.return_value.domain.return_value.log_level.return_value.build.return_value = fake_client",
+                "with mock.patch.object(fs, '_lark', fake_lark):",
+                "    s1 = FeishuSender(Config(feishu_app_id='cli_a', feishu_app_secret='sec_a', feishu_chat_id='oc_1'))",
+                "    assert s1._ensure_app_client() is fake_client",
+                "    assert 'lark_oapi' not in sys.modules",
+                "assert fs._lark is None and 'lark_oapi' not in sys.modules",
+                "s2 = FeishuSender(Config(feishu_app_id='cli_a', feishu_app_secret='sec_a', feishu_chat_id='oc_1'))",
+                "client = s2._ensure_app_client()",
+                "assert client is not None and client is not fake_client and 'lark_oapi' in sys.modules",
+                "print('APP_BOT_LAZY_LOAD_OK')",
+            ])
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("APP_BOT_LAZY_LOAD_OK", proc.stdout)
+
+    def test_detect_lark_sdk_available_handles_fake_module_and_none_entry(self):
+        import types
+        from importlib.machinery import ModuleSpec
+        from src.notification_sender import feishu_sender
+        from bot.platforms import feishu_stream
+
+        fake_mod = types.ModuleType("lark_oapi")  # __spec__ is None
+        for mod in (feishu_sender, feishu_stream):
+            with mock.patch.dict(sys.modules, {"lark_oapi": fake_mod}):
+                self.assertTrue(mod._detect_lark_sdk_available())
+            with mock.patch.dict(sys.modules, {"lark_oapi": None}):
+                self.assertFalse(mod._detect_lark_sdk_available())
+            saved = sys.modules.pop("lark_oapi", None)
+            try:
+                ns_spec = ModuleSpec(name="lark_oapi", loader=None, is_package=True)
+                with mock.patch("importlib.util.find_spec", return_value=ns_spec):
+                    self.assertFalse(mod._detect_lark_sdk_available())
+                with mock.patch("importlib.util.find_spec", side_effect=ValueError("spec is None")):
+                    self.assertFalse(mod._detect_lark_sdk_available())
+            finally:
+                if saved is not None:
+                    sys.modules["lark_oapi"] = saved
+
+    def test_app_card_request_bytes_raises_runtime_error_when_sdk_unavailable(self):
+        from src.notification_sender import feishu_sender
+
+        cfg = _config(
+            feishu_app_id="cli_lazy_app",
+            feishu_app_secret="secret_lazy",
+            feishu_chat_id="oc_lazy_chat",
+        )
+        sender = FeishuSender(cfg)
+        with mock.patch.object(feishu_sender, "FEISHU_SDK_AVAILABLE", False), \
+             mock.patch.object(feishu_sender, "_lark", None), \
+             mock.patch.object(feishu_sender, "lark", None):
+            with self.assertRaises(RuntimeError):
+                sender._app_card_request_bytes('{"elements":[]}')
 
 
 if __name__ == "__main__":

@@ -46,6 +46,18 @@ cp .env.example .env
 
 Use the PR title to describe what changes when it lands. Explain who benefits, which entry points are affected and how you verified the result. Include screenshots for visible Web, desktop or report changes. GitHub generates release notes from merged PR titles and labels. Maintainers confirm the category and archive the release, so contributors can skip editing `docs/CHANGELOG.md`.
 
+### AI Assistance & Human Review Policy
+
+Following mainstream open-source practices (such as Ghostty, LLVM, curl, and the Rust ecosystem), this project takes a **"welcome assistance, require human ownership, keep friction low"** approach:
+
+- **Human review & ownership are required**: AI-assisted coding and test drafting are welcome, but the human submitter must **read and understand every line of the `git diff`**, verify key behavior, be able to explain the changes without AI, and take full responsibility for correctness and follow-up maintenance.
+- **No unnecessary bureaucracy for genuine contributors**: We do not require lengthy AI questionnaires, special commit trailers (please do not add AI `Co-Authored-By` trailers), or rigid prose-checking CI gates—simply complete the brief AI disclosure and human-review checkbox in the PR template.
+- **PRs that may be closed directly without deep review**:
+  1. Unreviewed autonomous AI PRs, or drive-by bots/agents batch-opening PRs across open issues;
+  2. Commercial/promotional PRs, links with marketing tracking parameters (e.g. `utm_*`), or undisclosed transmission of user data to third-party services;
+  3. Substantial external-format / broker statement parsers submitted without real anonymized samples or real end-to-end verification.
+- **Discuss larger additions first**: Before adding a new data provider, search engine, broker parser, third-party dependency, or substantial feature, open an Issue first to align on necessity and samples. Regular bug fixes, doc corrections, and small focused improvements can go straight to a PR.
+
 ### Commit Message Convention
 
 This project follows [Conventional Commits](https://www.conventionalcommits.org/):

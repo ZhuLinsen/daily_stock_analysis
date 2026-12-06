@@ -2427,4 +2427,101 @@ describe('StockScreeningPage', () => {
     expect(screen.getByText(/来源：screening · 质量：unknown/)).toBeInTheDocument();
     expect(screen.queryByText('涨跌幅：+0.00%')).not.toBeInTheDocument();
   });
+
+  it('uses persisted run analysisSkills instead of mutable strategy catalog on single-stock deep analysis', async () => {
+    getScreeningStatus.mockResolvedValue({ enabled: true, available: true });
+    getStrategies.mockResolvedValue({
+      enabled: true,
+      strategyCount: 1,
+      strategies: [
+        {
+          id: 'custom_growth',
+          name: 'Custom Growth',
+          description: 'Mutated strategy catalog',
+          analysisSkills: ['bull_trend'],
+          marketScope: ['cn'],
+        },
+      ],
+    });
+    const runWithPersisted = {
+      runId: 'run-persisted-skills',
+      strategy: 'custom_growth',
+      market: 'cn',
+      candidateCount: 1,
+    };
+    const runWithEmpty = {
+      runId: 'run-empty-skills',
+      strategy: 'custom_growth',
+      market: 'cn',
+      candidateCount: 1,
+    };
+    getHistory.mockResolvedValue({
+      enabled: true,
+      runs: [runWithPersisted, runWithEmpty],
+      runCount: 2,
+    });
+    getRun
+      .mockResolvedValueOnce({
+        ...runWithPersisted,
+        enabled: true,
+        result: {
+          enabled: true,
+          runId: 'run-persisted-skills',
+          strategy: 'custom_growth',
+          market: 'cn',
+          analysisSkills: ['growth_quality', 'growth_quality', 'all', 'ALL'],
+          candidateCount: 1,
+          candidates: [
+            { rank: 1, code: '600519', name: '贵州茅台', score: 90, reason: 'persisted', raw: {} },
+          ],
+        },
+      })
+      .mockResolvedValueOnce({
+        ...runWithEmpty,
+        enabled: true,
+        result: {
+          enabled: true,
+          runId: 'run-empty-skills',
+          strategy: 'custom_growth',
+          market: 'cn',
+          analysisSkills: [],
+          candidateCount: 1,
+          candidates: [
+            { rank: 1, code: '000858', name: '五粮液', score: 85, reason: 'explicit empty', raw: {} },
+          ],
+        },
+      });
+
+    render(<StockScreeningPage />);
+    const historyButtons = await screen.findAllByRole('button', { name: /Custom Growth/ });
+    fireEvent.click(historyButtons[0]);
+
+    expect(await screen.findByText('贵州茅台')).toBeInTheDocument();
+    const expandFirst = screen.queryByRole('button', { name: '展开查看' });
+    if (expandFirst) fireEvent.click(expandFirst);
+    fireEvent.click(screen.getByRole('button', { name: '进一步深度分析' }));
+    expect(navigate).toHaveBeenLastCalledWith('/', {
+      state: {
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        autoAnalyze: true,
+        selectionSource: 'screening_result',
+        skills: ['growth_quality'],
+      },
+    });
+
+    fireEvent.click(historyButtons[1]);
+    expect(await screen.findByText('五粮液')).toBeInTheDocument();
+    const expandSecond = screen.queryByRole('button', { name: '展开查看' });
+    if (expandSecond) fireEvent.click(expandSecond);
+    fireEvent.click(screen.getByRole('button', { name: '进一步深度分析' }));
+    expect(navigate).toHaveBeenLastCalledWith('/', {
+      state: {
+        stockCode: '000858',
+        stockName: '五粮液',
+        autoAnalyze: true,
+        selectionSource: 'screening_result',
+      },
+    });
+  });
 });

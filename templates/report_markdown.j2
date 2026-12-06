@@ -91,7 +91,7 @@
 
 {% set price_data = data_persp.get('price_position', {}) %}
 {% if price_data %}
-| {{ labels.price_metrics_label }} | {{ labels.current_price_label }} |
+| {{ labels.price_metrics_label }} | {{ labels.metric_value_label }} |
 |---------|------|
 | {{ labels.current_price_label }} | {{ md_cell(price_data.get('current_price')) }} |
 | {{ labels.ma5_label }} | {{ md_cell(price_data.get('ma5')) }} |
@@ -152,16 +152,10 @@
 {% set signal_attr = dashboard.get('signal_attribution') or {} %}
 {% set signal_attr_weights = signal_attribution_weight_items(signal_attr) %}
 {% if signal_attribution_has_content(signal_attr) %}
-### 🎯 {{ labels.signal_attribution_heading }}
+### 🧭 {{ labels.signal_attribution_heading }}
 
 {% if signal_attr_weights %}
-**{{ labels.attribution_weights_label }}**:
-{% for key, value in signal_attr_weights %}
-{% if key == 'technical_indicators' %}- 📈 {{ labels.technical_indicators_label }}: {{ value }}%{% endif %}
-{% if key == 'news_sentiment' %}- 📰 {{ labels.news_sentiment_label }}: {{ value }}%{% endif %}
-{% if key == 'fundamentals' %}- 💼 {{ labels.fundamentals_label }}: {{ value }}%{% endif %}
-{% if key == 'market_conditions' %}- 🌐 {{ labels.market_conditions_label }}: {{ value }}%{% endif %}
-{% endfor %}
+**{{ labels.attribution_weights_label }}**: {{ attribution_weights_line(signal_attr_weights) }}
 {% endif %}
 
 {% if signal_attr.get('strongest_bullish_signal') %}
@@ -200,26 +194,25 @@
 {% if sniper %}
 **📍 {{ labels.action_points_heading }}**
 
-| {{ labels.action_points_heading }} | {{ labels.current_price_label }} |
+| {{ labels.level_label }} | {{ labels.level_price_label }} |
 |---------|------|
-| 🎯 {{ labels.ideal_buy_label }} | {{ clean_sniper(sniper.get('ideal_buy')) }} |
-| 🔵 {{ labels.secondary_buy_label }} | {{ clean_sniper(sniper.get('secondary_buy')) }} |
-| 🛑 {{ labels.stop_loss_label }} | {{ clean_sniper(sniper.get('stop_loss')) }} |
-| 🎊 {{ labels.take_profit_label }} | {{ clean_sniper(sniper.get('take_profit')) }} |
+| {{ labels.ideal_buy_label }} | {{ clean_sniper(sniper.get('ideal_buy')) }} |
+| {{ labels.secondary_buy_label }} | {{ clean_sniper(sniper.get('secondary_buy')) }} |
+| {{ labels.stop_loss_label }} | {{ clean_sniper(sniper.get('stop_loss')) }} |
+| {{ labels.take_profit_label }} | {{ clean_sniper(sniper.get('take_profit')) }} |
 {% endif %}
 
 {% set position = battle.get('position_strategy', {}) %}
 {% if position %}
-**💰 {{ labels.suggested_position_label }}**: {{ position.get('suggested_position', 'N/A') }}
+**💰 {{ labels.suggested_position_label }}**: {{ clean_position(position.get('suggested_position')) }}
 - {{ labels.entry_plan_label }}: {{ position.get('entry_plan', 'N/A') }}
 - {{ labels.risk_control_label }}: {{ position.get('risk_control', 'N/A') }}
 {% endif %}
 
 {% set checklist = battle.get('action_checklist', []) %}
 {% if checklist %}
-**✅ {{ labels.checklist_heading }}**
-{% for item in checklist %}
-- {{ item }}
+{% for line in checklist_lines(checklist) -%}
+{{ line }}
 {% endfor %}
 {% endif %}
 {% endif %}

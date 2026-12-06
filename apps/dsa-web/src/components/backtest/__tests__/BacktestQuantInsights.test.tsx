@@ -7,7 +7,7 @@ function makePerf(overrides: Partial<PerformanceMetrics> = {}): PerformanceMetri
   return {
     scope: 'overall',
     evalWindowDays: 10,
-    engineVersion: 'v1.1',
+    engineVersion: 'v1.2',
     totalEvaluations: 4,
     completedCount: 4,
     insufficientCount: 0,
@@ -55,7 +55,7 @@ describe('BacktestQuantInsights', () => {
     );
 
     expect(screen.getByText('All signal samples')).toBeInTheDocument();
-    expect(screen.getByText(/same-day and overlapping samples/)).toBeInTheDocument();
+    expect(screen.getByText(/Same-day active long signals are equal-weighted/)).toBeInTheDocument();
     const svg = screen.getByRole('img', { name: 'Chronological Simulated Equity Curve' });
     const polyline = svg.querySelector('polyline');
     expect(polyline).not.toBeNull();
@@ -103,6 +103,24 @@ describe('BacktestQuantInsights', () => {
     expect(screen.getByText('#11 · 2026-03-11')).toBeInTheDocument();
     expect(screen.getByText('#14 · 2026-03-14')).toBeInTheDocument();
     expect(screen.getByText('Showing latest 4 trades (starts at #11, not 0% origin)')).toBeInTheDocument();
+  });
+
+  it('shows legacy per-sample compounding explanation for explicit v1.1 summaries', () => {
+    const perf = makePerf({
+      engineVersion: 'v1.1',
+      quantMetrics: {
+        sampleCount: 2,
+        activeTradeCount: 2,
+        cumulativeReturnPct: 21.0,
+        equityCurve: [
+          { index: 1, date: '2026-01-02', code: '600519', returnPct: 10, equityPct: 10, outcome: 'win' },
+          { index: 2, date: '2026-01-02', code: 'AAPL', returnPct: 10, equityPct: 21, outcome: 'win' },
+        ],
+      },
+    });
+
+    render(<BacktestQuantInsights overallPerf={perf} stockPerf={null} language="en" />);
+    expect(screen.getByText(/Each signal sample compounds separately/)).toBeInTheDocument();
   });
 
   it('hydrates snake_case diagnostics.quant_metrics fallback and localizes advice labels in EN mode', () => {

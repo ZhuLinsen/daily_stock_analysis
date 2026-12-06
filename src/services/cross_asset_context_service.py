@@ -9,9 +9,7 @@ Boundary rules (maintainer-confirmed):
   ``risk_appetite="unknown"`` context so the main analysis continues
   (fail-open, same semantics as daily_market_context).
 - ``risk_appetite`` is a deterministic, threshold-constants-driven vote over
-  ``status == "ok"`` items in indices/fx/volatility — no LLM involved. The
-  fx voting branch is part of the cross-asset-v1 contract and stays; in
-  phase 1 the FX provider is deferred so no fx items are ever fed in.
+  ``status == "ok"`` items in indices/fx/volatility/rates — no LLM involved.
 
 Phase-1 note: ``sector_links`` ("why should this stock watch these external
 assets", including the industry-keyword rules) are deferred to a later PR —
@@ -43,10 +41,16 @@ logger = logging.getLogger(__name__)
 MIN_EFFECTIVE_VOTES = 3
 NET_RISK_ON_THRESHOLD = 2
 NET_RISK_OFF_THRESHOLD = -2
+VIX_CALM_LEVEL = 16.0
 VIX_ELEVATED_LEVEL = 20.0
 VIX_HIGH_LEVEL = 25.0
+VIX_CALM_VOTE = 1
 VIX_ELEVATED_VOTE = -1
 VIX_HIGH_VOTE = -2
+VIX_RELIEF_CHANGE_PCT = -5.0
+RATES_EXTREME_CHANGE_PCT = 1.5
+RATES_SURGE_VOTE = -1
+RATES_RELIEF_VOTE = 1
 
 # In-process cache: one full fetch per (market, trade_date) per process.
 _CACHE_TTL_SECONDS = 24 * 3600.0
@@ -112,16 +116,36 @@ def sanitize_non_finite_items(
     return sanitized if replaced else snapshot
 
 
+def _fx_usd_change_pct(key: str, change_pct: Optional[float]) -> Optional[float]:
+    """Normalize FX change_pct so > 0 always means USD strength / local weakness.
+
+    Pairs quoted as XXXUSD (e.g. AUDUSD, EURUSD, GBPUSD, NZDUSD) rise when the
+    non-USD currency strengthens, so their sign is inverted relative to
+    USDXXX / DXY tickers.
+    """
+
+    if change_pct is None:
+        return None
+    normalized_key = str(key or "").strip().upper().removesuffix("=X")
+    if normalized_key.endswith("USD") and not normalized_key.startswith("USD"):
+        return -change_pct
+    return change_pct
+
+
 def compute_risk_appetite(snapshot: Dict[str, Dict[str, CrossAssetItem]]) -> Tuple[str, int, int]:
     """Deterministic risk_appetite vote.
 
     Returns ``(risk_appetite, net_votes, effective_votes)``.
-    Voting universe: ``status == "ok"`` items in indices/fx/volatility.
+    Voting universe: ``status == "ok"`` items in indices/fx/volatility/rates.
 
     - indices: change_pct > 0 → +1 (risk-on), < 0 → -1 (risk-off)
-    - fx (USD-based pairs): change_pct > 0 (USD stronger / local weaker) → -1,
-      < 0 → +1
-    - volatility (VIX): level >= 25 → -2; 20 <= level < 25 → -1; below → no vote
+    - fx (USD-normalized): USD stronger / local weaker → -1, weaker USD → +1
+    - volatility (VIX): level >= 25 → -2; 20 <= level < 25 → -1;
+      calm declining VIX (level < 16 with change_pct < 0) or sharp vol relief
+      (change_pct <= -5%) → +1
+    - rates (10Y yield): sharp yield surge (change_pct >= +1.5%) → -1;
+      sharp yield drop (change_pct <= -1.5%) when VIX is observed and below
+      stress (< 20) → +1 (unobserved VIX cannot corroborate benign rate relief)
 
     ``unknown`` when effective votes < MIN_EFFECTIVE_VOTES or both the
     indices and volatility groups have no ok items.
@@ -131,8 +155,9 @@ def compute_risk_appetite(snapshot: Dict[str, Dict[str, CrossAssetItem]]) -> Tup
     effective = 0
     indices_has_ok = False
     volatility_has_ok = False
+    vix_stressed = False
 
-    for key, item in (snapshot.get("indices") or {}).items():
+    for _key, item in (snapshot.get("indices") or {}).items():
         if item.status != "ok" or item.change_pct is None:
             continue
         indices_has_ok = True
@@ -143,13 +168,16 @@ def compute_risk_appetite(snapshot: Dict[str, Dict[str, CrossAssetItem]]) -> Tup
             net -= 1
             effective += 1
 
-    for _key, item in (snapshot.get("fx") or {}).items():
+    for key, item in (snapshot.get("fx") or {}).items():
         if item.status != "ok" or item.change_pct is None:
             continue
-        if item.change_pct > 0:
+        usd_change = _fx_usd_change_pct(key, item.change_pct)
+        if usd_change is None:
+            continue
+        if usd_change > 0:
             net -= 1
             effective += 1
-        elif item.change_pct < 0:
+        elif usd_change < 0:
             net += 1
             effective += 1
 
@@ -160,8 +188,30 @@ def compute_risk_appetite(snapshot: Dict[str, Dict[str, CrossAssetItem]]) -> Tup
         if item.value >= VIX_HIGH_LEVEL:
             net += VIX_HIGH_VOTE
             effective += 1
+            vix_stressed = True
         elif item.value >= VIX_ELEVATED_LEVEL:
             net += VIX_ELEVATED_VOTE
+            effective += 1
+            vix_stressed = True
+        elif item.change_pct is not None and (
+            (item.value < VIX_CALM_LEVEL and item.change_pct < 0)
+            or item.change_pct <= VIX_RELIEF_CHANGE_PCT
+        ):
+            net += VIX_CALM_VOTE
+            effective += 1
+
+    for _key, item in (snapshot.get("rates") or {}).items():
+        if item.status != "ok" or item.change_pct is None:
+            continue
+        if item.change_pct >= RATES_EXTREME_CHANGE_PCT:
+            net += RATES_SURGE_VOTE
+            effective += 1
+        elif (
+            item.change_pct <= -RATES_EXTREME_CHANGE_PCT
+            and volatility_has_ok
+            and not vix_stressed
+        ):
+            net += RATES_RELIEF_VOTE
             effective += 1
 
     if effective < MIN_EFFECTIVE_VOTES or (not indices_has_ok and not volatility_has_ok):
@@ -213,13 +263,33 @@ def build_impact_summary(
             index_signals.append((abs(item.change_pct or 0.0), text))
     index_signals.sort(reverse=True)
     signals.extend(text for _weight, text in index_signals[:2])
+    fx_signals: List[Tuple[float, str]] = []
     for key, item in (snapshot.get("fx") or {}).items():
         if item.status == "ok" and item.value is not None:
             text = _format_signal(key, item)
             if text:
-                signals.append(text)
-                break
-    signals_text = "，".join(signals[:3]) if signals else "有效外部数据不足"
+                fx_signals.append((abs(item.change_pct or 0.0), text))
+    fx_signals.sort(reverse=True)
+
+    rate_signals: List[Tuple[float, str]] = []
+    for key, item in (snapshot.get("rates") or {}).items():
+        if item.status == "ok" and item.value is not None:
+            text = _format_signal(key, item)
+            if text:
+                rate_signals.append((abs(item.change_pct or 0.0), text))
+    rate_signals.sort(reverse=True)
+
+    # Keep decisive rates/FX signals visible even when VIX + two indices already exist.
+    if rate_signals and rate_signals[0][0] >= RATES_EXTREME_CHANGE_PCT:
+        signals.append(rate_signals[0][1])
+        if fx_signals:
+            signals.append(fx_signals[0][1])
+    else:
+        if fx_signals:
+            signals.append(fx_signals[0][1])
+        if rate_signals:
+            signals.append(rate_signals[0][1])
+    signals_text = "，".join(signals[:4]) if signals else "有效外部数据不足"
 
     if risk_appetite == "risk_off":
         return (
@@ -245,10 +315,15 @@ def build_risk_tags(
         elif vix_item.value >= VIX_ELEVATED_LEVEL:
             tags.append("vix_elevated")
     if any(
-        item.status == "ok" and (item.change_pct or 0.0) > 0
-        for item in (snapshot.get("fx") or {}).values()
+        item.status == "ok" and (_fx_usd_change_pct(key, item.change_pct) or 0.0) > 0
+        for key, item in (snapshot.get("fx") or {}).items()
     ):
         tags.append("usd_strength")
+    if any(
+        item.status == "ok" and (item.change_pct or 0.0) >= RATES_EXTREME_CHANGE_PCT
+        for item in (snapshot.get("rates") or {}).values()
+    ):
+        tags.append("rates_surge")
     down_indices = sum(
         1
         for item in (snapshot.get("indices") or {}).values()

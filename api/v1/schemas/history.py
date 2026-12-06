@@ -262,6 +262,29 @@ class AnalysisContextPackOverview(BaseModel):
     metadata: AnalysisContextPackOverviewMetadata = Field(default_factory=AnalysisContextPackOverviewMetadata)
 
 
+class StrategyConsensusSummary(BaseModel):
+    """多策略共识摘要条（issue #2071 轻量表达）
+
+    仅暴露多/空/中性观点分布与共识度提示；内部合成结构
+    （weighted_score / raw confidence / deliberation / revision_projection）
+    刻意不出现在该契约中。
+    """
+
+    bull_count: int = Field(..., ge=0, description="看多观点数")
+    bear_count: int = Field(..., ge=0, description="看空观点数")
+    neutral_count: int = Field(..., ge=0, description="中性观点数")
+    total_count: int = Field(..., ge=0, description="有效观点总数")
+    consensus_level: Literal["high", "medium", "low", "insufficient", "unknown"] = Field(
+        ...,
+        description="共识度等级",
+    )
+    conflict_count: int = Field(..., ge=0, description="检测到的策略分歧数")
+    conflict_severity: Literal["none", "low", "medium", "high", "unknown"] = Field(
+        ...,
+        description="最高分歧严重度",
+    )
+
+
 class ReportDetails(BaseModel):
     """报告详情区"""
 
@@ -272,6 +295,10 @@ class ReportDetails(BaseModel):
     )
     raw_result: Optional[Any] = Field(None, description="原始分析结果（JSON）")
     context_snapshot: Optional[Any] = Field(None, description="分析时上下文快照（JSON）")
+    strategy_consensus: Optional[StrategyConsensusSummary] = Field(
+        None,
+        description="多策略共识摘要条（仅有 synthesis 数据时出现，默认部署为 None）",
+    )
     analysis_context_pack_overview: Optional[AnalysisContextPackOverview] = Field(
         None,
         description="本次分析输入上下文包低敏摘要",

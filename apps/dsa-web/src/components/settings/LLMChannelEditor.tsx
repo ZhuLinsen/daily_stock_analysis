@@ -1,10 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type React from 'react';
 import { getParsedApiError } from '../../api/error';
 import { systemConfigApi } from '../../api/systemConfig';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import type { UiLanguage } from '../../i18n/uiText';
-import type { LLMApiSurface, LLMCapabilityCheck, LLMCapabilityCheckResult } from '../../types/systemConfig';
+import type {
+  ConfigValidationIssue,
+  LLMApiSurface,
+  LLMCapabilityCheck,
+  LLMCapabilityCheckResult,
+} from '../../types/systemConfig';
 import { ApiErrorAlert, Badge, Button, InlineAlert, Input, Select, StatusDot, Tooltip } from '../common';
 import type { ChannelProtocol } from './llmProviderTemplates';
 import {
@@ -97,6 +102,7 @@ interface ChannelConfig {
 
 type LocalValidationMessageKey =
   | 'validationEmptyChannelName'
+  | 'validationDuplicateChannelName'
   | 'validationMixedHermesRoute'
   | 'validationNonCanonicalRouteAlias'
   | 'validationInvalidPrimaryModel'
@@ -135,6 +141,20 @@ interface RuntimeConfig {
   temperature: string;
 }
 
+const RUNTIME_FIELD_SOURCE_KEYS: Record<keyof RuntimeConfig, readonly string[]> = {
+  primaryModel: ['LITELLM_MODEL'],
+  agentPrimaryModel: ['AGENT_LITELLM_MODEL'],
+  fallbackModels: ['LITELLM_FALLBACK_MODELS'],
+  visionModel: ['VISION_MODEL'],
+  temperature: ['LLM_TEMPERATURE', 'GEMINI_TEMPERATURE', 'ANTHROPIC_TEMPERATURE', 'OPENAI_TEMPERATURE'],
+};
+
+export interface LLMChannelEditorActions {
+  prepareSaveItems: () =>
+    | { ok: true; items: Array<{ key: string; value: string }>; changedKeys: string[] }
+    | { ok: false };
+}
+
 interface LLMChannelEditorProps {
   items: Array<{ key: string; value: string; rawValueExists?: boolean }>;
   configVersion: string;
@@ -143,7 +163,10 @@ interface LLMChannelEditorProps {
   onSaved: (updatedItems: Array<{ key: string; value: string }>) => void | Promise<void>;
   onDraftItemsChange?: (items: Array<{ key: string; value: string }>) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  onDirtyCountChange?: (count: number) => void;
   onSavingChange?: (saving: boolean) => void;
+  onRegisterActions?: (actions: LLMChannelEditorActions | null) => void;
+  externalValidationIssues?: ConfigValidationIssue[];
   draftResetToken?: number;
   llmYamlActive?: boolean;
   disabled?: boolean;
@@ -1545,7 +1568,7 @@ function channelNamesAreSafe(channels: ChannelConfig[]): boolean {
   return channels.every((channel) => /^[a-z0-9_]+$/.test(channel.name.trim()));
 }
 
-function buildFilteredChannelUpdateItems({
+function buildFilteredChannelUpdateResult({
   channels,
   initialChannels,
   initialNames,
@@ -1563,10 +1586,10 @@ function buildFilteredChannelUpdateItems({
   runtimeConfig: RuntimeConfig;
   initialRuntimeConfig: RuntimeConfig;
   managesRuntimeConfig: boolean;
-}): Array<{ key: string; value: string }> {
+}): { items: Array<{ key: string; value: string }>; changedKeys: string[] } {
   const changedKeys = new Set<string>([
     ...buildChangedItemKeys(channels, initialChannels, initialItemSourceByKey, savedItemMap),
-    ...runtimeConfigChangedKeys(runtimeConfig, initialRuntimeConfig),
+    ...(managesRuntimeConfig ? runtimeConfigChangedKeys(runtimeConfig, initialRuntimeConfig) : []),
   ]);
   const usesSimpleModelflare = Boolean(savedItemMap.get('MODELFLARE_KEY'))
     && !(savedItemMap.get('LLM_CHANNELS') || '').trim()
@@ -1589,15 +1612,27 @@ function buildFilteredChannelUpdateItems({
     const previous = initialChannels.find((channel) => channel.name.toLowerCase() === 'modelflare');
     if (current?.apiKey !== previous?.apiKey) {
       updates.push({ key: 'MODELFLARE_KEY', value: current?.apiKey || '' });
+      changedKeys.add('MODELFLARE_KEY');
     }
-    return updates.filter((item) => item.key !== 'LLM_MODELFLARE_API_KEY' && item.key !== 'LLM_MODELFLARE_API_KEYS');
+    return {
+      items: updates.filter((item) => item.key !== 'LLM_MODELFLARE_API_KEY' && item.key !== 'LLM_MODELFLARE_API_KEYS'),
+      changedKeys: Array.from(changedKeys),
+    };
   }
   const removedModelflare = initialNames.some((name) => name.toLowerCase() === 'modelflare')
     && !channels.some((channel) => channel.name.toLowerCase() === 'modelflare');
   if (removedModelflare && managesRuntimeConfig && (savedItemMap.get('MODELFLARE_KEY') || '').trim()) {
     updates.push({ key: 'MODELFLARE_KEY', value: '' });
+    changedKeys.add('MODELFLARE_KEY');
   }
-  return updates;
+  return {
+    items: updates,
+    changedKeys: Array.from(changedKeys),
+  };
+}
+
+function buildFilteredChannelUpdateItems(params: Parameters<typeof buildFilteredChannelUpdateResult>[0]): Array<{ key: string; value: string }> {
+  return buildFilteredChannelUpdateResult(params).items;
 }
 
 function buildChannelDraftItems({
@@ -1656,7 +1691,10 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   onSaved,
   onDraftItemsChange,
   onDirtyChange,
+  onDirtyCountChange,
   onSavingChange,
+  onRegisterActions,
+  externalValidationIssues = [],
   draftResetToken = 0,
   llmYamlActive,
   disabled = false,
@@ -1710,6 +1748,14 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
 
   const channelsFingerprint = useMemo(() => JSON.stringify(initialChannels), [initialChannels]);
   const runtimeFingerprint = useMemo(() => JSON.stringify(initialRuntimeConfig), [initialRuntimeConfig]);
+  const runtimeRawFingerprint = useMemo(
+    () => JSON.stringify(
+      Object.values(RUNTIME_FIELD_SOURCE_KEYS)
+        .flat()
+        .map((key) => [key, savedItemMap.get(key) ?? '']),
+    ),
+    [savedItemMap],
+  );
 
   const [channels, setChannels] = useState<ChannelConfig[]>(initialChannels);
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfig>(initialRuntimeConfig);
@@ -1739,8 +1785,10 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   const prevDraftResetTokenRef = useRef(draftResetToken);
   const prevChannelsRef = useRef(channelsFingerprint);
   const prevRuntimeRef = useRef(runtimeFingerprint);
+  const prevRuntimeRawRef = useRef(runtimeRawFingerprint);
   const previousInitialChannelsRef = useRef(initialChannels);
   const previousInitialRuntimeConfigRef = useRef(initialRuntimeConfig);
+  const previousSavedItemMapRef = useRef(savedItemMap);
   const removedInitialChannelNamesRef = useRef<Set<string>>(new Set());
   const pendingSaveFeedbackFingerprintRef = useRef<{
     channels: string;
@@ -1755,16 +1803,20 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   const capabilityRequestIdRef = useRef(0);
 
   useEffect(() => {
-    if (prevChannelsRef.current === channelsFingerprint && prevRuntimeRef.current === runtimeFingerprint
+    if (prevChannelsRef.current === channelsFingerprint
+      && prevRuntimeRef.current === runtimeFingerprint
+      && prevRuntimeRawRef.current === runtimeRawFingerprint
       && prevDraftResetTokenRef.current === draftResetToken) {
       return;
     }
     const isExplicitReset = prevDraftResetTokenRef.current !== draftResetToken;
     const previousInitialChannels = previousInitialChannelsRef.current;
     const previousInitialRuntimeConfig = previousInitialRuntimeConfigRef.current;
+    const previousSavedItemMap = previousSavedItemMapRef.current;
     prevDraftResetTokenRef.current = draftResetToken;
     prevChannelsRef.current = channelsFingerprint;
     prevRuntimeRef.current = runtimeFingerprint;
+    prevRuntimeRawRef.current = runtimeRawFingerprint;
     // Keep snapshots for channels that temporarily disappear from `items`.
     // The shorthand MODELFLARE_KEY path can do exactly that while its draft
     // value is cleared and then entered again.
@@ -1774,6 +1826,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       ...previousInitialChannels.filter((channel) => !nextInitialChannelNames.has(channel.name.toLowerCase())),
     ];
     previousInitialRuntimeConfigRef.current = initialRuntimeConfig;
+    previousSavedItemMapRef.current = savedItemMap;
     const pendingSaveFeedbackFingerprint = pendingSaveFeedbackFingerprintRef.current;
     const resetAfterSave = pendingSaveFeedbackFingerprint?.resetAfterSave === true;
     const preserveSaveFeedback = !resetAfterSave
@@ -1818,7 +1871,8 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
           }
           const merged = { ...nextInitial };
           (['name', 'protocol', 'apiSurface', 'baseUrl', 'apiKey', 'models', 'enabled'] as const).forEach((field) => {
-            if (currentChannel[field] !== previousInitial[field]) {
+            const incomingFieldChanged = nextInitial[field] !== previousInitial[field];
+            if (!incomingFieldChanged && currentChannel[field] !== previousInitial[field]) {
               Object.assign(merged, { [field]: currentChannel[field] });
             }
           });
@@ -1843,7 +1897,15 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       setRuntimeConfig((currentRuntime) => {
         const merged = { ...initialRuntimeConfig };
         (['primaryModel', 'agentPrimaryModel', 'fallbackModels', 'visionModel', 'temperature'] as const).forEach((field) => {
-          if (JSON.stringify(currentRuntime[field]) !== JSON.stringify(previousInitialRuntimeConfig[field])) {
+          const incomingFieldChanged =
+            JSON.stringify(initialRuntimeConfig[field]) !== JSON.stringify(previousInitialRuntimeConfig[field])
+            || RUNTIME_FIELD_SOURCE_KEYS[field].some(
+              (sourceKey) => (savedItemMap.get(sourceKey) ?? '') !== (previousSavedItemMap.get(sourceKey) ?? ''),
+            );
+          if (
+            !incomingFieldChanged
+            && JSON.stringify(currentRuntime[field]) !== JSON.stringify(previousInitialRuntimeConfig[field])
+          ) {
             Object.assign(merged, { [field]: currentRuntime[field] });
           }
         });
@@ -1863,7 +1925,22 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       setSaveWarnings([]);
     }
     setIsCollapsed(false);
-  }, [channelsFingerprint, runtimeFingerprint, initialChannels, initialRuntimeConfig, draftResetToken]);
+  }, [
+    channelsFingerprint,
+    runtimeFingerprint,
+    runtimeRawFingerprint,
+    initialChannels,
+    initialRuntimeConfig,
+    savedItemMap,
+    draftResetToken,
+  ]);
+
+  useEffect(() => {
+    if (externalValidationIssues.length > 0) {
+      setIsCollapsed(false);
+      setSaveMessage(null);
+    }
+  }, [externalValidationIssues]);
 
   const routeProvenanceMap = useMemo(() => {
     if (!managesRuntimeConfig) {
@@ -1924,10 +2001,34 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     return channels.some((channel, index) => !channelsAreEqual(channel, initialChannels[index]));
   }, [channels, initialChannels, initialRuntimeConfig, runtimeConfig]);
 
+  const dirtyCount = useMemo(() => {
+    if (!hasChanges) {
+      return 0;
+    }
+    const maxLen = Math.max(channels.length, initialChannels.length);
+    let changedChannels = 0;
+    for (let index = 0; index < maxLen; index += 1) {
+      const current = channels[index];
+      const previous = initialChannels[index];
+      if (!current || !previous || !channelsAreEqual(current, previous)) {
+        changedChannels += 1;
+      }
+    }
+    const changedRuntime = managesRuntimeConfig
+      ? runtimeConfigChangedKeys(runtimeConfig, initialRuntimeConfig).size
+      : 0;
+    return Math.max(1, changedChannels + changedRuntime);
+  }, [channels, hasChanges, initialChannels, initialRuntimeConfig, managesRuntimeConfig, runtimeConfig]);
+
   useEffect(() => {
     onDirtyChange?.(hasChanges);
     return () => onDirtyChange?.(false);
   }, [hasChanges, onDirtyChange]);
+
+  useEffect(() => {
+    onDirtyCountChange?.(dirtyCount);
+    return () => onDirtyCountChange?.(0);
+  }, [dirtyCount, onDirtyCountChange]);
 
   useEffect(() => {
     onSavingChange?.(isSaving);
@@ -2085,14 +2186,37 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     setIsCollapsed(false);
   };
 
-  const handleSave = async () => {
-    if (busy || saveInFlightRef.current) {
-      return;
-    }
-    const hasEmptyName = channels.some((channel) => !channel.name.trim());
-    if (hasEmptyName) {
+  const validateAndBuildSaveItems = useCallback(():
+    | {
+        ok: true;
+        items: Array<{ key: string; value: string }>;
+        changedKeys: string[];
+        sanitizedRuntimeConfig: RuntimeConfig;
+      }
+    | { ok: false } => {
+    const hasInvalidName = channels.some((channel) => {
+      const trimmed = channel.name.trim();
+      return !trimmed || !/^[a-z0-9_]+$/i.test(trimmed);
+    });
+    if (hasInvalidName) {
+      setIsCollapsed(false);
       setSaveMessage({ type: 'local-error', key: 'validationEmptyChannelName' });
-      return;
+      return { ok: false };
+    }
+
+    const seenChannelNames = new Set<string>();
+    const hasDuplicateName = channels.some((channel) => {
+      const normalized = channel.name.trim().toLowerCase();
+      if (seenChannelNames.has(normalized)) {
+        return true;
+      }
+      seenChannelNames.add(normalized);
+      return false;
+    });
+    if (hasDuplicateName) {
+      setIsCollapsed(false);
+      setSaveMessage({ type: 'local-error', key: 'validationDuplicateChannelName' });
+      return { ok: false };
     }
 
     if (managesRuntimeConfig) {
@@ -2104,8 +2228,9 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         return origin?.hasHermes && origin.hasNonHermes;
       });
       if (mixedPrimary || mixedFallback) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationMixedHermesRoute' });
-        return;
+        return { ok: false };
       }
 
       const nonCanonicalRouteAlias = (
@@ -2115,48 +2240,111 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         || runtimeConfig.fallbackModels.some((model) => hasCanonicalRouteAliasMismatch(model, availableModels))
       );
       if (nonCanonicalRouteAlias) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationNonCanonicalRouteAlias' });
-        return;
+        return { ok: false };
       }
     }
 
     const runtimeConfigForSave = managesRuntimeConfig
       ? sanitizeRuntimeConfigForSave(runtimeConfig, availableModels, agentSafeModels, visionSafeModels, savedItemMap)
       : runtimeConfig;
-    if (!runtimeConfigsAreEqual(runtimeConfigForSave, runtimeConfig)) {
-      setRuntimeConfig(runtimeConfigForSave);
-    }
 
     if (managesRuntimeConfig) {
       const invalidPrimaryModel = runtimeConfigForSave.primaryModel
         && !isRuntimeModelAvailable(runtimeConfigForSave.primaryModel, availableModels, savedItemMap);
       if (invalidPrimaryModel) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationInvalidPrimaryModel' });
-        return;
+        return { ok: false };
       }
 
       const invalidAgentPrimaryModel = runtimeConfigForSave.agentPrimaryModel
         && !isRuntimeModelAvailable(runtimeConfigForSave.agentPrimaryModel, agentSafeModels, savedItemMap);
       if (invalidAgentPrimaryModel) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationInvalidAgentPrimaryModel' });
-        return;
+        return { ok: false };
       }
 
       const invalidFallbackModel = runtimeConfigForSave.fallbackModels.some(
         (model) => !isRuntimeModelAvailable(model, availableModels, savedItemMap),
       );
       if (invalidFallbackModel) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationInvalidFallbackModel' });
-        return;
+        return { ok: false };
       }
 
       const invalidVisionModel = runtimeConfigForSave.visionModel
         && !isRuntimeModelAvailable(runtimeConfigForSave.visionModel, visionSafeModels, savedItemMap);
       if (invalidVisionModel) {
+        setIsCollapsed(false);
         setSaveMessage({ type: 'local-error', key: 'validationInvalidVisionModel' });
-        return;
+        return { ok: false };
       }
     }
+
+    const updateResult = buildFilteredChannelUpdateResult({
+      channels,
+      initialChannels,
+      initialNames,
+      initialItemSourceByKey,
+      savedItemMap,
+      runtimeConfig: runtimeConfigForSave,
+      initialRuntimeConfig,
+      managesRuntimeConfig,
+    });
+    return {
+      ok: true,
+      items: updateResult.items,
+      changedKeys: updateResult.changedKeys,
+      sanitizedRuntimeConfig: runtimeConfigForSave,
+    };
+  }, [
+    agentSafeModels,
+    availableModels,
+    channels,
+    initialChannels,
+    initialItemSourceByKey,
+    initialNames,
+    initialRuntimeConfig,
+    managesRuntimeConfig,
+    routeProvenanceMap,
+    runtimeConfig,
+    savedItemMap,
+    visionSafeModels,
+  ]);
+
+  useEffect(() => {
+    if (!onRegisterActions) {
+      return;
+    }
+    onRegisterActions({
+      prepareSaveItems: () => {
+        setSaveMessage(null);
+        setSaveWarnings([]);
+        const prepared = validateAndBuildSaveItems();
+        if (!prepared.ok) {
+          return { ok: false };
+        }
+        return { ok: true, items: prepared.items, changedKeys: prepared.changedKeys };
+      },
+    });
+    return () => {
+      onRegisterActions(null);
+    };
+  }, [onRegisterActions, validateAndBuildSaveItems]);
+
+  const handleSave = async () => {
+    if (busy || saveInFlightRef.current) {
+      return;
+    }
+    const prepared = validateAndBuildSaveItems();
+    if (!prepared.ok) {
+      return;
+    }
+    const updateItems = prepared.items;
 
     saveInFlightRef.current = true;
     setIsSaving(true);
@@ -2164,16 +2352,6 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     setSaveWarnings([]);
 
     try {
-      const updateItems = buildFilteredChannelUpdateItems({
-        channels,
-        initialChannels,
-        initialNames,
-        initialItemSourceByKey,
-        savedItemMap,
-        runtimeConfig: runtimeConfigForSave,
-        initialRuntimeConfig,
-        managesRuntimeConfig,
-      });
       const response = await systemConfigApi.update({
         configVersion,
         maskToken,
@@ -2191,6 +2369,9 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
           runtime: JSON.stringify(parseRuntimeConfigFromItems(updateItems)),
           resetAfterSave,
         };
+        if (!runtimeConfigsAreEqual(prepared.sanitizedRuntimeConfig, runtimeConfig)) {
+          setRuntimeConfig(prepared.sanitizedRuntimeConfig);
+        }
       }
       // Still notify parent so unmounting mid-save (e.g., parent reload overlay) never leaves stale configVersion/items.
       await onSaved(updateItems);
@@ -2793,6 +2974,23 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
           ) : null}
 
           {saveMessage?.type === 'error' ? <ApiErrorAlert error={getParsedApiError(saveMessage.rawError, language)} /> : null}
+
+          {!saveMessage && externalValidationIssues.length > 0 ? (
+            <InlineAlert
+              variant="danger"
+              title={text.serverValidationIssuesTitle}
+              message={(
+                <div className="space-y-1">
+                  {externalValidationIssues.map((issue, index) => (
+                    <p key={`${issue.key}-${issue.code}-${index}`}>
+                      {issue.key ? `${issue.key}: ${issue.message}` : issue.message}
+                    </p>
+                  ))}
+                </div>
+              )}
+              className="rounded-lg px-3 py-2 text-sm shadow-none"
+            />
+          ) : null}
         </div>
       ) : null}
     </div>

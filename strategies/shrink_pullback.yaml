@@ -10,10 +10,12 @@ required_tools:
   - get_daily_history
   - analyze_trend
   - get_realtime_quote
+  - search_stock_news
+  - get_chip_distribution
 aliases: [缩量回踩, 回踩]
 default_router: true
-default_priority: 40
-market_regimes: [trending_down, sideways]
+default_priority: 15
+market_regimes: [trending_up, sideways]
 
 instructions: |
   **缩量回踩（Shrink Volume Pullback Strategy）**

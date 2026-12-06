@@ -14,10 +14,15 @@ from src.analysis_context_pack_overview import (
 from src.config import Config
 from src.data.stock_index_loader import resolve_index_stock_code
 from src.market_phase_summary import rebuild_market_phase_summary_for_stock_code
-from src.report_language import get_localized_stock_name, normalize_report_language
+from src.report_language import (
+    get_localized_stock_name,
+    normalize_report_language,
+    project_consensus_summary,
+)
 from src.schemas.decision_action import build_action_fields
 from src.services.analysis_service import asset_type_from_canonical_code
 from src.services.empty_news import empty_news_disclosure_from_stored
+from src.services.report_renderer import clean_position_value, clean_sniper_value
 from src.utils.data_processing import (
     extract_board_detail_fields,
     extract_fundamental_detail_fields,
@@ -79,9 +84,145 @@ def extract_guardrail_reason(raw_result: Any) -> Optional[str]:
 def stringify_report_strategy_value(value: Any) -> Optional[str]:
     if value is None:
         return None
-    if isinstance(value, str):
+    cleaned = clean_sniper_value(value)
+    return None if cleaned == "N/A" else cleaned
+
+
+def _clean_optional_position_text(value: Any) -> Any:
+    if not isinstance(value, str):
         return value
-    return str(value)
+    cleaned = clean_position_value(value)
+    return None if cleaned == "N/A" else cleaned
+
+
+def _clean_position_advice_block(pos_advice: Any) -> Any:
+    if isinstance(pos_advice, str):
+        return _clean_optional_position_text(pos_advice)
+    if not isinstance(pos_advice, dict):
+        return pos_advice
+    updated: Optional[Dict[str, Any]] = None
+    for key in ("no_position", "has_position", "suggested_position"):
+        if key not in pos_advice or not isinstance(pos_advice.get(key), str):
+            continue
+        cleaned_val = _clean_optional_position_text(pos_advice[key])
+        if cleaned_val != pos_advice[key]:
+            if updated is None:
+                updated = dict(pos_advice)
+            updated[key] = cleaned_val
+    return updated if updated is not None else pos_advice
+
+
+def _clean_sniper_points_block(sniper_points: Any) -> Any:
+    if not isinstance(sniper_points, dict):
+        return sniper_points
+    updated: Optional[Dict[str, Any]] = None
+    for key in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit"):
+        if key not in sniper_points or not isinstance(sniper_points.get(key), str):
+            continue
+        cleaned_val = stringify_report_strategy_value(sniper_points[key])
+        if cleaned_val != sniper_points[key]:
+            if updated is None:
+                updated = dict(sniper_points)
+            updated[key] = cleaned_val
+    return updated if updated is not None else sniper_points
+
+
+def _clean_echoed_report_payload_dict(payload: Any) -> Any:
+    """Strip echoed sniper and position prefixes without mutating caller dicts."""
+    if not isinstance(payload, dict) or not payload:
+        return payload
+
+    root_copy: Optional[Dict[str, Any]] = None
+
+    if "position_advice" in payload:
+        cleaned_pos = _clean_position_advice_block(payload["position_advice"])
+        if cleaned_pos is not payload["position_advice"]:
+            root_copy = dict(payload)
+            root_copy["position_advice"] = cleaned_pos
+
+    if "sniper_points" in payload:
+        cleaned_sniper = _clean_sniper_points_block(payload["sniper_points"])
+        if cleaned_sniper is not payload["sniper_points"]:
+            if root_copy is None:
+                root_copy = dict(payload)
+            root_copy["sniper_points"] = cleaned_sniper
+
+    dashboard = payload.get("dashboard")
+    if isinstance(dashboard, dict):
+        dash_copy: Optional[Dict[str, Any]] = None
+
+        core = dashboard.get("core_conclusion")
+        if isinstance(core, dict) and "position_advice" in core:
+            cleaned_core_pos = _clean_position_advice_block(core["position_advice"])
+            if cleaned_core_pos is not core["position_advice"]:
+                dash_copy = dict(dashboard)
+                core_copy = dict(core)
+                core_copy["position_advice"] = cleaned_core_pos
+                dash_copy["core_conclusion"] = core_copy
+
+        battle = dashboard.get("battle_plan")
+        if isinstance(battle, dict):
+            battle_copy: Optional[Dict[str, Any]] = None
+            if "sniper_points" in battle:
+                cleaned_battle_sniper = _clean_sniper_points_block(battle["sniper_points"])
+                if cleaned_battle_sniper is not battle["sniper_points"]:
+                    battle_copy = dict(battle)
+                    battle_copy["sniper_points"] = cleaned_battle_sniper
+            pos_strategy = battle.get("position_strategy")
+            if isinstance(pos_strategy, dict) and isinstance(pos_strategy.get("suggested_position"), str):
+                cleaned_suggested = _clean_optional_position_text(pos_strategy["suggested_position"])
+                if cleaned_suggested != pos_strategy["suggested_position"]:
+                    if battle_copy is None:
+                        battle_copy = dict(battle)
+                    pos_strategy_copy = dict(pos_strategy)
+                    pos_strategy_copy["suggested_position"] = cleaned_suggested
+                    battle_copy["position_strategy"] = pos_strategy_copy
+            if battle_copy is not None:
+                if dash_copy is None:
+                    dash_copy = dict(dashboard)
+                dash_copy["battle_plan"] = battle_copy
+
+        if dash_copy is not None:
+            if root_copy is None:
+                root_copy = dict(payload)
+            root_copy["dashboard"] = dash_copy
+
+    return root_copy if root_copy is not None else payload
+
+
+def extract_strategy_consensus(
+    raw_result: Any,
+    *,
+    stock_code: Optional[str] = None,
+    query_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Project ``raw_result.dashboard.strategy_synthesis`` into the compact strip.
+
+    Fail-open by design. Normal absence (no synthesis payload — the default
+    ``AGENT_MODE=false`` deployment) returns None early without touching the
+    projection at all, so non-agent requests pay neither the projection cost
+    nor any agent-stack import (issue #2071). Only a *present* payload that
+    then fails to project is logged — that indicates contract drift worth
+    surfacing, not a missing key.
+    """
+    if not isinstance(raw_result, dict):
+        return None
+    try:
+        dashboard = raw_result.get("dashboard")
+        if not isinstance(dashboard, dict) or "strategy_synthesis" not in dashboard:
+            return None
+        synthesis = dashboard.get("strategy_synthesis")
+        if synthesis is None:
+            return None
+        return project_consensus_summary(synthesis)
+    except Exception as exc:
+        logger.warning(
+            "strategy consensus projection failed (fail-open): query_id=%s stock_code=%s err=%s",
+            query_id,
+            stock_code,
+            exc,
+        )
+        return None
 
 
 def _looks_like_raw_result_payload(candidate: Any) -> bool:
@@ -283,21 +424,32 @@ def build_analysis_report_payload(
     if news_disclosure is None and isinstance(details_data, dict):
         news_disclosure = details_data.get("empty_news_disclosure")
 
+    strategy_consensus = None
+    for raw_candidate in (raw_result_data, fallback_raw_result_payload):
+        strategy_consensus = extract_strategy_consensus(
+            raw_candidate,
+            stock_code=str(stock_code or raw_stock_code or ""),
+            query_id=str(query_id or ""),
+        )
+        if strategy_consensus is not None:
+            break
+
     details: Optional[Dict[str, Any]] = None
     has_board_details = (
         bool(extracted_boards.get("belong_boards"))
         or extracted_boards.get("sector_rankings") is not None
         or extracted_boards.get("concept_rankings") is not None
     )
-    if (
-        details_data
+    has_baseline_details = (
+        bool(details_data)
         or any(extracted_fundamental.values())
         or has_board_details
         or market_structure is not None
         or context_snapshot is not None
         or analysis_context_pack_overview is not None
         or news_disclosure is not None
-    ):
+    )
+    if has_baseline_details:
         concept_rankings = extracted_boards.get("concept_rankings")
         if concept_rankings is None and api_context_snapshot is not None:
             try:
@@ -315,7 +467,7 @@ def build_analysis_report_payload(
         details = {
             "news_content": details_data.get("news_summary") or details_data.get("news_content"),
             "empty_news_disclosure": news_disclosure,
-            "raw_result": raw_result_data,
+            "raw_result": _clean_echoed_report_payload_dict(raw_result_data),
             "context_snapshot": api_context_snapshot,
             "analysis_context_pack_overview": analysis_context_pack_overview,
             "financial_report": extracted_fundamental.get("financial_report"),
@@ -324,14 +476,20 @@ def build_analysis_report_payload(
             "sector_rankings": extracted_boards.get("sector_rankings"),
             "concept_rankings": concept_rankings,
             "market_structure": market_structure,
+            "strategy_consensus": strategy_consensus,
         }
+    elif strategy_consensus is not None:
+        # Summary-only details (review B1): the baseline returned details=None
+        # here, so the consensus strip must never widen the payload — expose
+        # only the compact projection, never raw_result / context_snapshot.
+        details = {"strategy_consensus": strategy_consensus}
 
     return {
         "meta": meta,
         "summary": summary,
         "strategy": strategy,
         "details": details,
-        "structured_report": report_data.get("structured_report"),
+        "structured_report": _clean_echoed_report_payload_dict(report_data.get("structured_report")),
     }
 
 
