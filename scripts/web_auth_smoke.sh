@@ -34,14 +34,14 @@ EOF
 
 # Generate a cross-platform Python launcher that builds an explicit allowlist
 # environment (preserving native Windows/POSIX PATH and runtime variables) and
-# outputs a shell-ready command compatible with both POSIX /bin/sh and Windows
-# cmd.exe (used by Playwright webServer with shell: true).
+# exports its executable/runner paths via environment variables so Playwright's
+# shell: true command never embeds raw paths (preventing Windows cmd.exe from
+# expanding literal %VAR% directory segments such as %USERNAME%).
 isolated_runner="$workspace/run_isolated.py"
-DSA_WEB_SMOKE_BACKEND_CMD="$(
+launcher_meta="$(
   PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$python_bin" -X utf8 - "$workspace" "$isolated_runner" <<'PY'
 import json
 import os
-import shlex
 import sys
 from pathlib import Path
 
@@ -154,50 +154,29 @@ try:
 except OSError:
     pass
 
-
-def format_shell_command(args: list[str]) -> str:
-    if os.name == "nt":
-        def quote_cmd(arg: str, force: bool = False) -> str:
-            if (
-                force
-                or not arg
-                or not arg.isascii()
-                or any(ch in arg for ch in ' \t&|<>()^;,"')
-            ):
-                escaped = arg.replace('"', '\\"')
-                if escaped.endswith("\\"):
-                    escaped += "\\"
-                return f'"{escaped}"'
-            return arg
-
-        return " ".join(
-            quote_cmd(arg, force=(idx == 0 or os.path.sep in arg or "/" in arg))
-            for idx, arg in enumerate(args)
-        )
-    return " ".join(shlex.quote(arg) for arg in args)
-
-
 python_exe = os.path.abspath(sys.executable)
-backend_cmd = format_shell_command(
-    [
-        python_exe,
-        "-X",
-        "utf8",
-        runner_path,
-        "-m",
-        "uvicorn",
-        "server:app",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "8000",
-    ]
-)
-sys.stdout.write(backend_cmd)
+if os.name == "nt":
+    backend_cmd = (
+        '"%DSA_WEB_SMOKE_PYTHON_EXE%" -X utf8 "%DSA_WEB_SMOKE_RUNNER%" '
+        '-m uvicorn server:app --host 127.0.0.1 --port 8000'
+    )
+else:
+    backend_cmd = (
+        '"$DSA_WEB_SMOKE_PYTHON_EXE" -X utf8 "$DSA_WEB_SMOKE_RUNNER" '
+        '-m uvicorn server:app --host 127.0.0.1 --port 8000'
+    )
+sys.stdout.write(f"{python_exe}\n{runner_path}\n{backend_cmd}\n")
 PY
 )"
+{
+  IFS= read -r DSA_WEB_SMOKE_PYTHON_EXE
+  IFS= read -r DSA_WEB_SMOKE_RUNNER
+  IFS= read -r DSA_WEB_SMOKE_BACKEND_CMD
+} <<< "$launcher_meta"
+DSA_WEB_SMOKE_PYTHON_EXE="${DSA_WEB_SMOKE_PYTHON_EXE%$'\r'}"
+DSA_WEB_SMOKE_RUNNER="${DSA_WEB_SMOKE_RUNNER%$'\r'}"
 DSA_WEB_SMOKE_BACKEND_CMD="${DSA_WEB_SMOKE_BACKEND_CMD%$'\r'}"
-export DSA_WEB_SMOKE_BACKEND_CMD
+export DSA_WEB_SMOKE_PYTHON_EXE DSA_WEB_SMOKE_RUNNER DSA_WEB_SMOKE_BACKEND_CMD
 
 PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$python_bin" -X utf8 "$isolated_runner" \
   "DSA_WEB_SMOKE_PASSWORD=$DSA_WEB_SMOKE_PASSWORD" \

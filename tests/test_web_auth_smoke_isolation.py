@@ -204,6 +204,9 @@ POISON_KEYS = [
     "DSA_CLI_SCHEDULER_OWNS_SCHEDULE",
     "DSA_RUNTIME_SCHEDULER_ARGS",
     "VITE_API_URL",
+    "DSA_WEB_SMOKE_PYTHON_EXE",
+    "DSA_WEB_SMOKE_RUNNER",
+    "DSA_WEB_SMOKE_BACKEND_CMD",
 ]
 leaked = {k: os.environ[k] for k in POISON_KEYS if k in os.environ}
 
@@ -377,6 +380,8 @@ capture_path.write_text(
         {{
             "npm_args": sys.argv[2:],
             "backend_cmd": backend_cmd,
+            "python_exe": os.environ.get("DSA_WEB_SMOKE_PYTHON_EXE", ""),
+            "runner_path": os.environ.get("DSA_WEB_SMOKE_RUNNER", ""),
             "used_node_shell": bool(node_bin),
             "help_stdout_has_uvicorn": ("uvicorn" in help_res.stdout.lower()),
             "vite_api_url_present": ("VITE_API_URL" in os.environ),
@@ -456,7 +461,9 @@ PY
     assert npm_capture["has_password"] is True
     assert npm_capture["vite_api_url_present"] is False
     assert npm_capture["same_origin_api_flag"] == "true"
-    assert "run_isolated.py" in npm_capture["backend_cmd"]
+    assert "DSA_WEB_SMOKE_PYTHON_EXE" in npm_capture["backend_cmd"]
+    assert "DSA_WEB_SMOKE_RUNNER" in npm_capture["backend_cmd"]
+    assert npm_capture["runner_path"].endswith("run_isolated.py")
     assert "run_isolated.sh" not in npm_capture["backend_cmd"]
     assert npm_capture["help_stdout_has_uvicorn"] is True
     if node_bin:
@@ -650,6 +657,7 @@ capture_path.write_text(
     json.dumps(
         {{
             "backend_cmd": backend_cmd,
+            "runner_path": os.environ.get("DSA_WEB_SMOKE_RUNNER", ""),
             "used_node_shell": bool(node_bin),
             "help_stdout_has_uvicorn": ("uvicorn" in help_res.stdout.lower()),
             "probe_stdout": probe_res.stdout,
@@ -706,8 +714,10 @@ PY
         assert npm_capture["caller_pythonutf8"] == "0"
         assert npm_capture["caller_pythonioencoding"] == "cp1252"
 
-    assert "中文 冒烟 & 路径" in npm_capture["backend_cmd"]
-    assert "run_isolated.py" in npm_capture["backend_cmd"]
+    assert "中文 冒烟 & 路径" in npm_capture["runner_path"]
+    assert npm_capture["runner_path"].endswith("run_isolated.py")
+    assert "中文 冒烟 & 路径" not in npm_capture["backend_cmd"]
+    assert "DSA_WEB_SMOKE_RUNNER" in npm_capture["backend_cmd"]
     assert npm_capture["help_stdout_has_uvicorn"] is True
     assert "股票 冒烟 贵州茅台" in npm_capture["probe_stdout"]
     if node_bin:
@@ -723,4 +733,204 @@ PY
     workspace_dir = Path(probe["database_path"]).resolve().parent
     assert workspace_dir.is_relative_to(non_ascii_tmp.resolve())
     assert "中文 冒烟 & 路径" in str(workspace_dir)
+    assert not workspace_dir.exists()
+
+
+def test_web_auth_smoke_script_handles_percent_env_var_temp_path(tmp_path: Path) -> None:
+    """scripts/web_auth_smoke.sh must not let Windows cmd.exe expand literal %USERNAME% in temp paths."""
+    bash_bin = _find_posix_bash()
+    if bash_bin is None:
+        pytest.skip("POSIX bash is unavailable on this host")
+
+    node_bin = shutil.which("node")
+
+    percent_tmp = tmp_path / "qa %USERNAME% & 中文"
+    percent_tmp.mkdir()
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    probe_report = percent_tmp / "probe_report.json"
+    probe_script = percent_tmp / "probe_percent.py"
+    probe_script.write_text(
+        """
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+db_path = Path(os.environ["DATABASE_PATH"])
+env_file = Path(os.environ["ENV_FILE"])
+
+with sqlite3.connect(str(db_path)) as conn:
+    row = conn.execute(
+        "SELECT code, name, analysis_summary FROM analysis_history WHERE query_id = 'browser-smoke'"
+    ).fetchone()
+
+leaked_launcher_keys = {
+    k: os.environ[k]
+    for k in ("DSA_WEB_SMOKE_PYTHON_EXE", "DSA_WEB_SMOKE_RUNNER", "DSA_WEB_SMOKE_BACKEND_CMD")
+    if k in os.environ
+}
+
+payload = {
+    "database_path": str(db_path),
+    "database_exists": db_path.is_file(),
+    "env_file_exists": env_file.is_file(),
+    "seeded_row": list(row) if row else None,
+    "leaked_launcher_keys": leaked_launcher_keys,
+}
+Path(sys.argv[1]).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+""".lstrip(),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    npm_args_file = tmp_path / "npm_capture_percent.json"
+    npm_shim = fake_bin / "npm"
+    npm_shim.write_text(
+        f"""#!/bin/sh
+set -eu
+"{sys.executable}" -X utf8 - "$0" "$@" <<'PY'
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+capture_path = Path({str(npm_args_file)!r})
+probe_script = {str(probe_script)!r}
+probe_report = {str(probe_report)!r}
+node_bin = {node_bin!r}
+
+backend_cmd = os.environ["DSA_WEB_SMOKE_BACKEND_CMD"]
+uvicorn_suffix = " -m uvicorn server:app --host 127.0.0.1 --port 8000"
+if not backend_cmd.endswith(uvicorn_suffix):
+    raise AssertionError(f"unexpected backend command suffix: {{backend_cmd!r}}")
+
+
+def run_via_playwright_shell(cmd_str: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    run_env = os.environ.copy()
+    if extra_env:
+        run_env.update(extra_env)
+    if node_bin:
+        node_script = (
+            "const cp = require('child_process');"
+            "const r = cp.spawnSync(process.env.DSA_TEST_SHELL_CMD, {{ shell: true, encoding: 'utf8' }});"
+            "process.stdout.write(r.stdout || '');"
+            "process.stderr.write(r.stderr || '');"
+            "if (r.error) {{ console.error(r.error); process.exit(127); }}"
+            "process.exit(r.status === null ? 1 : r.status);"
+        )
+        run_env["DSA_TEST_SHELL_CMD"] = cmd_str
+        return subprocess.run(
+            [node_bin, "-e", node_script],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    return subprocess.run(
+        cmd_str,
+        shell=True,
+        env=run_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+help_res = run_via_playwright_shell(backend_cmd + " --help")
+if help_res.returncode != 0:
+    raise AssertionError(
+        f"backend command failed under shell:true (rc={{help_res.returncode}})\\n"
+        f"CMD: {{backend_cmd}}\\nSTDOUT: {{help_res.stdout}}\\nSTDERR: {{help_res.stderr}}"
+    )
+
+runner_prefix = backend_cmd[: -len(uvicorn_suffix)]
+if os.name == "nt":
+    probe_cmd = f'{{runner_prefix}} "%DSA_TEST_PROBE_SCRIPT%" "%DSA_TEST_PROBE_REPORT%"'
+else:
+    probe_cmd = f'{{runner_prefix}} "$DSA_TEST_PROBE_SCRIPT" "$DSA_TEST_PROBE_REPORT"'
+
+probe_res = run_via_playwright_shell(
+    probe_cmd,
+    extra_env={{
+        "DSA_TEST_PROBE_SCRIPT": probe_script,
+        "DSA_TEST_PROBE_REPORT": probe_report,
+    }},
+)
+if probe_res.returncode != 0:
+    raise AssertionError(
+        f"backend probe failed under shell:true (rc={{probe_res.returncode}})\\n"
+        f"CMD: {{probe_cmd}}\\nSTDOUT: {{probe_res.stdout}}\\nSTDERR: {{probe_res.stderr}}"
+    )
+
+capture_path.write_text(
+    json.dumps(
+        {{
+            "backend_cmd": backend_cmd,
+            "python_exe": os.environ.get("DSA_WEB_SMOKE_PYTHON_EXE", ""),
+            "runner_path": os.environ.get("DSA_WEB_SMOKE_RUNNER", ""),
+            "used_node_shell": bool(node_bin),
+            "help_stdout_has_uvicorn": ("uvicorn" in help_res.stdout.lower()),
+        }},
+        ensure_ascii=False,
+    ),
+    encoding="utf-8",
+)
+PY
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.chmod(npm_shim, 0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+    env["DSA_WEB_SMOKE_PYTHON"] = sys.executable
+    env["USERNAME"] = "expanded_user_should_not_appear"
+    env["TMPDIR"] = str(percent_tmp)
+    env["TEMP"] = str(percent_tmp)
+    env["TMP"] = str(percent_tmp)
+
+    completed = subprocess.run(
+        [bash_bin, "scripts/web_auth_smoke.sh"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+
+    assert completed.returncode == 0, (
+        f"web_auth_smoke.sh failed under literal %USERNAME% temp path "
+        f"(rc={completed.returncode})\nSTDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
+    )
+
+    npm_capture = json.loads(npm_args_file.read_text(encoding="utf-8"))
+    probe = json.loads(probe_report.read_text(encoding="utf-8"))
+
+    assert "%USERNAME%" not in npm_capture["backend_cmd"]
+    assert "DSA_WEB_SMOKE_RUNNER" in npm_capture["backend_cmd"]
+    assert "DSA_WEB_SMOKE_PYTHON_EXE" in npm_capture["backend_cmd"]
+    assert "qa %USERNAME% & 中文" in npm_capture["runner_path"]
+    assert npm_capture["runner_path"].endswith("run_isolated.py")
+    assert npm_capture["help_stdout_has_uvicorn"] is True
+    if node_bin:
+        assert npm_capture["used_node_shell"] is True
+
+    assert probe["database_exists"] is True
+    assert probe["env_file_exists"] is True
+    assert probe["seeded_row"] == ["600519", "贵州茅台", "浏览器冒烟测试报告"]
+    assert probe["leaked_launcher_keys"] == {}
+
+    workspace_dir = Path(probe["database_path"]).resolve().parent
+    assert workspace_dir.is_relative_to(percent_tmp.resolve())
+    assert "qa %USERNAME% & 中文" in str(workspace_dir)
+    assert "expanded_user_should_not_appear" not in str(workspace_dir)
     assert not workspace_dir.exists()
