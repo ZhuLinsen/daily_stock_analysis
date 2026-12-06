@@ -39,6 +39,28 @@ def _create_stocks_client() -> TestClient:
 
 
 class TestStockHistoryMetadata(unittest.TestCase):
+    def test_history_preserves_zero_and_converts_nan_to_none(self) -> None:
+        df = pd.DataFrame({
+            "date": ["2026-11-19", "2026-11-20"],
+            "close": [100.0, 100.0],
+            "volume": [0, float("nan")],
+            "amount": [0, float("nan")],
+            "pct_chg": [0.0, float("nan")],
+        })
+        stub_manager = _StubFetcherManager(df, "TestFetcher")
+        with patch("data_provider.base.DataFetcherManager", return_value=stub_manager):
+            result = StockService().get_history_data("600519", days=2)
+            self.assertEqual(len(result["data"]), 2)
+            for field in ("volume", "amount", "change_percent"):
+                with self.subTest(field=field):
+                    self.assertEqual(result["data"][0][field], 0.0)
+                    self.assertIsNone(result["data"][1][field])
+
+            resp = _create_stocks_client().get("/api/v1/stocks/600519/history?days=2")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["data"], result["data"])
+
     def test_efinance_close_only_sets_ohlc_synthesized_end_to_end(self) -> None:
         dates = pd.bdate_range("2026-10-01", periods=15).strftime("%Y-%m-%d").tolist()
         raw_df = pd.DataFrame(
