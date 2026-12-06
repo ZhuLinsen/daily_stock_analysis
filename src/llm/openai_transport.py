@@ -12,6 +12,7 @@ import json
 import re
 import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional
+from urllib.parse import urlsplit
 import uuid
 
 from src.llm.native_resolve import (
@@ -310,7 +311,7 @@ def _sanitize_chat_content(content: Any, *, has_tool_calls: bool = False) -> Any
 
 
 def _extract_reasoning_text(raw: Any) -> Optional[str]:
-    """Extract ``reasoning_content`` or ``reasoning`` preserving explicit empty string ``""``."""
+    """Extract ``reasoning_content`` (preserving explicit ``""``) or non-empty ``reasoning``."""
     if not isinstance(raw, Mapping):
         return None
     rc = raw.get("reasoning_content")
@@ -321,8 +322,6 @@ def _extract_reasoning_text(raw: Any) -> Optional[str]:
         return r
     if rc is not None:
         return str(rc)
-    if r is not None:
-        return str(r)
     return None
 
 
@@ -332,10 +331,118 @@ _DEEPSEEK_AUTO_THINKING_PREFIXES: tuple[str, ...] = (
     "deepseek-flash",
     "deepseek-v4",
 )
+_STRICT_NO_REASONING_CONTENT_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "azure",
+        "azure_ai",
+        "gemini",
+        "vertex_ai",
+        "vertex_ai_beta",
+        "cohere",
+        "cohere_chat",
+    }
+)
+_STRICT_NO_REASONING_CONTENT_HOSTS: frozenset[str] = frozenset(
+    {
+        "api.openai.com",
+        "generativelanguage.googleapis.com",
+        "aiplatform.googleapis.com",
+        "api.cohere.ai",
+        "api.cohere.com",
+    }
+)
+_STRICT_NO_REASONING_CONTENT_HOST_SUFFIXES: tuple[str, ...] = (
+    ".openai.azure.com",
+    ".services.ai.azure.com",
+    ".cognitiveservices.azure.com",
+    "-aiplatform.googleapis.com",
+)
+_REASONING_CONTENT_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "deepseek",
+        "moonshot",
+        "dashscope",
+        "zai",
+        "minimax",
+        "volcengine",
+        "ark",
+        "xiaomi_mimo",
+    }
+)
+_REASONING_CONTENT_MODEL_PREFIXES: tuple[str, ...] = (
+    "deepseek",
+    "qwq",
+    "qwen",
+    "kimi",
+    "moonshot",
+    "glm",
+    "minimax",
+    "doubao",
+    "mimo",
+)
+_REASONING_CONTENT_MODEL_KEYWORDS: tuple[str, ...] = (
+    "-thinking",
+    "-reasoning",
+    "-reasoner",
+    "-r1",
+)
 _GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 _GEMINI_STRICT_THOUGHT_SIGNATURE_RE = re.compile(
     r"(?:^|[/.:])gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)"
 )
+
+
+def _allows_assistant_reasoning_content(
+    wire_model: str,
+    body: Mapping[str, Any],
+    *,
+    provider: str = "",
+    endpoint_url: str = "",
+) -> bool:
+    """Return True only when the target ``openai_chat`` endpoint/model accepts ``messages[].reasoning_content``."""
+    norm_provider = str(provider or "").strip().lower()
+    if norm_provider in _STRICT_NO_REASONING_CONTENT_PROVIDERS:
+        return False
+    if is_official_openai_url(endpoint_url):
+        return False
+    host = ""
+    if endpoint_url:
+        try:
+            host = (urlsplit(endpoint_url).hostname or "").strip().lower()
+        except ValueError:
+            host = ""
+    if host in _STRICT_NO_REASONING_CONTENT_HOSTS or host.endswith(
+        _STRICT_NO_REASONING_CONTENT_HOST_SUFFIXES
+    ):
+        return False
+
+    thinking_cfg = body.get("thinking")
+    if isinstance(thinking_cfg, Mapping):
+        t_type = str(thinking_cfg.get("type") or "").strip().lower()
+        if t_type in {"disabled", "disable", "off", "none"} or thinking_cfg.get("enabled") is False:
+            return False
+        if t_type in {"enabled", "enable", "on", "thinking"} or thinking_cfg.get("enabled") is True:
+            return True
+    elif isinstance(thinking_cfg, bool):
+        return thinking_cfg
+
+    enable_thinking = body.get("enable_thinking")
+    if isinstance(enable_thinking, bool):
+        return enable_thinking
+
+    if norm_provider in _REASONING_CONTENT_PROVIDERS or host == "api.deepseek.com":
+        return True
+
+    parts = [p for p in re.split(r"[/:\s@]+", str(wire_model or "").lower()) if p]
+    for p in parts:
+        if any(
+            p == prefix or p.startswith((f"{prefix}-", f"{prefix}.", f"{prefix}_"))
+            for prefix in _REASONING_CONTENT_MODEL_PREFIXES
+        ) or p.startswith("qwen"):
+            return True
+        if any(kw in p for kw in _REASONING_CONTENT_MODEL_KEYWORDS):
+            return True
+    return False
 
 
 def _is_deepseek_auto_thinking_model(wire_model: str) -> bool:
@@ -594,7 +701,16 @@ def build_chat_completions_payload(
     ):
         body["max_completion_tokens"] = body.pop("max_tokens")
 
-    if _requires_assistant_reasoning_content(wire_model, body):
+    if not _allows_assistant_reasoning_content(
+        wire_model,
+        body,
+        provider=provider,
+        endpoint_url=endpoint_url,
+    ):
+        for wire_msg in body["messages"]:
+            if isinstance(wire_msg, dict):
+                wire_msg.pop("reasoning_content", None)
+    elif _requires_assistant_reasoning_content(wire_model, body):
         has_wire_tools = bool(body.get("tools"))
         for wire_msg in body["messages"]:
             if (

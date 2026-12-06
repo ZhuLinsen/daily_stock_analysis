@@ -93,12 +93,25 @@ def test_openai_chat_payload_max_completion_tokens_stream_options_store_and_sani
     assert "stream_options" not in relay_payload
     assert relay_payload["store"] is False
     wire_msg = relay_payload["messages"][0]
-    assert wire_msg["reasoning_content"] == "step by step"
+    assert "reasoning_content" not in wire_msg
     assert "provider_specific_fields" not in wire_msg
     assert "thinking_blocks" not in wire_msg
     assert "_dsa_trace_provider" not in wire_msg
     assert "provider_specific_fields" not in wire_msg["tool_calls"][0]
     assert wire_msg["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "sig-g"
+
+    # 1b. DeepSeek model on direct/relay endpoint preserves reasoning_content while stripping internal trace keys
+    ds_payload = build_chat_completions_payload(
+        wire_model="deepseek-reasoner",
+        messages=messages,
+        provider="deepseek",
+        endpoint_url="https://api.deepseek.com/v1/chat/completions",
+    )
+    ds_wire_msg = ds_payload["messages"][0]
+    assert ds_wire_msg["reasoning_content"] == "step by step"
+    assert "provider_specific_fields" not in ds_wire_msg
+    assert "thinking_blocks" not in ds_wire_msg
+    assert "_dsa_trace_provider" not in ds_wire_msg
 
     # 2. Official api.openai.com streaming -> auto include_usage
     official_payload = build_chat_completions_payload(
@@ -2446,13 +2459,18 @@ def test_gemini4_same_alias_generate_content_to_openai_compat_preserves_genuine_
                                     "role": "model",
                                     "parts": [
                                         {
+                                            "thought": True,
+                                            "text": "hidden gemini reasoning",
+                                            "thoughtSignature": "REAL_THOUGHT_SIG_001",
+                                        },
+                                        {
                                             "functionCall": {
                                                 "id": "call_gem_1",
                                                 "name": "get_quote",
                                                 "args": {"code": "600519"},
                                             },
                                             "thoughtSignature": "REAL_SIG_HYDROGEN_999",
-                                        }
+                                        },
                                     ],
                                 },
                                 "finishReason": "STOP",
@@ -2518,6 +2536,7 @@ def test_gemini4_same_alias_generate_content_to_openai_compat_preserves_genuine_
         adapter = LLMToolAdapter(cfg)
         step1 = adapter.call_with_tools(messages=[{"role": "user", "content": "Analyze 600519"}], tools=tools)
         assert len(step1.tool_calls) == 1
+        assert step1.reasoning_content == "hidden gemini reasoning"
         assert step1.tool_calls[0].thought_signature == "REAL_SIG_HYDROGEN_999"
 
         history = [
@@ -2528,6 +2547,7 @@ def test_gemini4_same_alias_generate_content_to_openai_compat_preserves_genuine_
                 "_trace_provider": step1.provider,
                 "_trace_model": step1.model,
                 "provider_blocks": step1.provider_blocks,
+                "reasoning_content": step1.reasoning_content,
                 "tool_calls": [
                     {
                         "id": tc.id,
@@ -2547,6 +2567,7 @@ def test_gemini4_same_alias_generate_content_to_openai_compat_preserves_genuine_
 
     assert len(openai_compat_bodies) == 1
     wire_asst = [m for m in openai_compat_bodies[0]["messages"] if m.get("role") == "assistant"][0]
+    assert "reasoning_content" not in wire_asst
     assert wire_asst["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "REAL_SIG_HYDROGEN_999"
 
 
@@ -2781,7 +2802,216 @@ def test_multi_protocol_yaml_alias_preserves_anthropic_thinking_and_sanitizes_op
         assert len(openai_bodies) == 1
         replayed_oa_asst = [m for m in openai_bodies[0]["messages"] if m.get("role") == "assistant"][0]
         assert replayed_oa_asst["content"] == "Fetching quote."
+        assert "reasoning_content" not in replayed_oa_asst
         assert replayed_oa_asst["tool_calls"][0]["id"] == "toolu_p1"
+
+
+def test_strict_openai_azure_and_empty_reasoning_relay_never_leak_reasoning_content() -> None:
+    """Strict OpenAI/Azure/Google endpoints strip reasoning_content; empty 'reasoning': '' on relays never becomes ''."""
+    from src.llm.openai_transport import parse_chat_completion_stream_chunk
+
+    # 1. Relay returning "reasoning": "" on gpt-4o (non-streaming & streaming) produces reasoning_content=None.
+    parsed_empty_r = parse_chat_completion_response(
+        {
+            "id": "chatcmpl-empty-r",
+            "model": "gpt-4o",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "reasoning": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_r0",
+                                "type": "function",
+                                "function": {"name": "get_quote", "arguments": '{"code":"600519"}'},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        },
+        default_model="gpt-4o",
+    )
+    assert parsed_empty_r.choices[0].message.reasoning_content is None
+
+    stream_empty_r = parse_chat_completion_stream_chunk(
+        {
+            "id": "chatcmpl-empty-r-s",
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi", "reasoning": ""}}],
+        },
+        default_model="gpt-4o",
+    )
+    assert stream_empty_r is not None
+    assert stream_empty_r.choices[0].delta.reasoning_content is None
+
+    # 2. Strict endpoints (Official OpenAI, Azure OpenAI, Google OpenAI-compat) and thinking=disabled strip reasoning_content.
+    history_with_rc = [
+        {"role": "user", "content": "Analyze 600519"},
+        {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "leaked upstream thought",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "get_quote", "arguments": '{"code":"600519"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": '{"price": 1555}'},
+    ]
+
+    official_oa = build_chat_completions_payload(
+        wire_model="gpt-4o",
+        messages=history_with_rc,
+        provider="openai",
+        endpoint_url="https://api.openai.com/v1/chat/completions",
+    )
+    assert "reasoning_content" not in official_oa["messages"][1]
+
+    azure_oa = build_chat_completions_payload(
+        wire_model="deepseek-r1-deploy",
+        messages=history_with_rc,
+        provider="azure",
+        endpoint_url="https://my-resource.openai.azure.com/openai/deployments/deepseek-r1-deploy/chat/completions?api-version=2024-10-21",
+        extra_body={"thinking": {"type": "enabled"}},
+    )
+    assert "reasoning_content" not in azure_oa["messages"][1]
+
+    google_oa = build_chat_completions_payload(
+        wire_model="gemini-4-hydrogen",
+        messages=history_with_rc,
+        provider="gemini",
+        endpoint_url="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    )
+    assert "reasoning_content" not in google_oa["messages"][1]
+
+    ds_disabled = build_chat_completions_payload(
+        wire_model="deepseek-flash",
+        messages=history_with_rc,
+        provider="deepseek",
+        endpoint_url="https://api.deepseek.com/v1/chat/completions",
+        extra_body={"thinking": {"type": "disabled"}},
+    )
+    assert "reasoning_content" not in ds_disabled["messages"][1]
+
+    # DeepSeek via compatible third-party relay (SiliconFlow / OpenRouter) STILL keeps reasoning_content.
+    ds_relay = build_chat_completions_payload(
+        wire_model="deepseek-ai/DeepSeek-V3.2",
+        messages=history_with_rc,
+        provider="openai",
+        endpoint_url="https://api.siliconflow.cn/v1/chat/completions",
+    )
+    assert ds_relay["messages"][1]["reasoning_content"] == "leaked upstream thought"
+
+    # 3. E2E intra-alias failover from Anthropic (thinking block) -> Official OpenAI (api.openai.com)
+    # strips reasoning_content completely on the Official OpenAI wire request.
+    phase = [1]
+    official_openai_bodies: List[Dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        body = json.loads(request.content.decode("utf-8"))
+        if "/v1/messages" in url_str:
+            if phase[0] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "msg_ant_oa_1",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [
+                            {"type": "thinking", "thinking": "anthropic secret thought", "signature": "sig_oa_1"},
+                            {"type": "text", "text": "Checking quote."},
+                            {"type": "tool_use", "id": "call_oa_1", "name": "get_quote", "input": {"code": "600519"}},
+                        ],
+                        "stop_reason": "tool_use",
+                        "usage": {"input_tokens": 15, "output_tokens": 10},
+                    },
+                )
+            return httpx.Response(429, json={"error": {"type": "rate_limit_error", "message": "429"}})
+
+        official_openai_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-official-oa",
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Official OpenAI succeeded."},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38},
+            },
+        )
+
+    transport = create_native_transport(http_transport=httpx.MockTransport(_handler))
+    cfg = Config(
+        litellm_model="mixed-official-pool",
+        agent_litellm_model="mixed-official-pool",
+        llm_model_list=[
+            {
+                "model_name": "mixed-official-pool",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-6",
+                    "api_key": "sk-ant-1",
+                    "priority": 0,
+                },
+            },
+            {
+                "model_name": "mixed-official-pool",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "sk-oa-official",
+                    "priority": 10,
+                },
+            },
+        ],
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_quote",
+                "description": "Get stock quote",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+            },
+        }
+    ]
+    with use_transport(transport):
+        adapter = LLMToolAdapter(cfg)
+        step1 = adapter.call_with_tools(messages=[{"role": "user", "content": "Analyze 600519"}], tools=tools)
+        assert step1.reasoning_content == "anthropic secret thought"
+        history = [
+            {"role": "user", "content": "Analyze 600519"},
+            {
+                "role": "assistant",
+                "content": step1.content,
+                "_trace_provider": step1.provider,
+                "_trace_model": step1.model,
+                "provider_blocks": step1.provider_blocks,
+                "reasoning_content": step1.reasoning_content,
+                "tool_calls": [
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                    for tc in step1.tool_calls
+                ],
+            },
+            {"role": "tool", "name": "get_quote", "tool_call_id": "call_oa_1", "content": '{"price": 1555}'},
+        ]
+        phase[0] = 2
+        step2 = adapter.call_with_tools(messages=history, tools=tools)
+        assert step2.content == "Official OpenAI succeeded."
+
+    assert len(official_openai_bodies) == 1
+    oa_wire_asst = [m for m in official_openai_bodies[0]["messages"] if m.get("role") == "assistant"][0]
+    assert oa_wire_asst["content"] == "Checking quote."
+    assert "reasoning_content" not in oa_wire_asst
+    assert oa_wire_asst["tool_calls"][0]["id"] == "call_oa_1"
 
 
 def test_scalar_timeout_connect_cap_and_pooled_client_keepalive_limits() -> None:
