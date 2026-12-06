@@ -332,6 +332,34 @@ def test_technical_missing_and_realtime_overlay_statuses_are_explicit() -> None:
     assert explicit_block.metadata["estimated_fields"] == ["close", "ma5"]
 
 
+def test_technical_block_marks_insufficient_bars_placeholder_trend_as_missing() -> None:
+    import pandas as pd
+    from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
+
+    short_df = pd.DataFrame(
+        [
+            {
+                "date": f"2026-04-{day:02d}",
+                "open": 100.0 + day,
+                "high": 101.0 + day,
+                "low": 99.0 + day,
+                "close": 100.5 + day,
+                "volume": 10000,
+            }
+            for day in range(1, 11)
+        ]
+    )
+    placeholder = StockTrendAnalyzer().analyze(short_df, "600519")
+    default_empty = TrendAnalysisResult(code="600519")
+
+    for candidate in (placeholder, placeholder.to_dict(), default_empty, default_empty.to_dict()):
+        block = AnalysisContextBuilder.build(
+            _artifacts(trend_result=candidate)
+        ).blocks["technical"]
+        assert block.status == ContextFieldStatus.MISSING
+        assert block.items["trend_result"].missing_reason == "trend_result_missing"
+
+
 def test_chip_missing_defaults_to_missing_and_explicit_not_supported() -> None:
     missing = AnalysisContextBuilder.build(_artifacts(chip_data=None)).blocks["chip"]
     assert missing.status == ContextFieldStatus.MISSING

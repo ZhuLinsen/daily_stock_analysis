@@ -486,28 +486,32 @@ class PortfolioApiTestCase(unittest.TestCase):
         self._save_close("600519", date(2026, 1, 1), 100.0)
         self._save_close("600519", date(2026, 1, 2), 70.0)
 
-        before_archive = self.client.get(
-            "/api/v1/portfolio/risk",
-            params={"as_of": "2026-01-02", "cost_method": "fifo"},
-        )
-        self.assertEqual(before_archive.status_code, 200, before_archive.text)
-        before_payload = before_archive.json()
-        self.assertGreaterEqual(before_payload["drawdown"]["series_points"], 2)
-        self.assertGreater(before_payload["drawdown"]["max_drawdown_pct"], 10.0)
-        self.assertTrue(before_payload["drawdown"]["alert"])
+        with patch(
+            "src.services.portfolio_risk_service.PortfolioRiskService._fetch_belong_boards",
+            return_value=[],
+        ):
+            before_archive = self.client.get(
+                "/api/v1/portfolio/risk",
+                params={"as_of": "2026-01-02", "cost_method": "fifo"},
+            )
+            self.assertEqual(before_archive.status_code, 200, before_archive.text)
+            before_payload = before_archive.json()
+            self.assertGreaterEqual(before_payload["drawdown"]["series_points"], 2)
+            self.assertGreater(before_payload["drawdown"]["max_drawdown_pct"], 10.0)
+            self.assertTrue(before_payload["drawdown"]["alert"])
 
-        delete_resp = self.client.delete(f"/api/v1/portfolio/accounts/{account_id}")
-        self.assertEqual(delete_resp.status_code, 200)
+            delete_resp = self.client.delete(f"/api/v1/portfolio/accounts/{account_id}")
+            self.assertEqual(delete_resp.status_code, 200)
 
-        after_archive = self.client.get(
-            "/api/v1/portfolio/risk",
-            params={"as_of": "2026-01-02", "cost_method": "fifo"},
-        )
-        self.assertEqual(after_archive.status_code, 200, after_archive.text)
-        after_payload = after_archive.json()
-        self.assertAlmostEqual(after_payload["concentration"]["total_market_value"], 0.0, places=6)
-        self.assertEqual(after_payload["drawdown"]["series_points"], 0)
-        self.assertAlmostEqual(after_payload["drawdown"]["max_drawdown_pct"], 0.0, places=6)
+            after_archive = self.client.get(
+                "/api/v1/portfolio/risk",
+                params={"as_of": "2026-01-02", "cost_method": "fifo"},
+            )
+            self.assertEqual(after_archive.status_code, 200, after_archive.text)
+            after_payload = after_archive.json()
+            self.assertAlmostEqual(after_payload["concentration"]["total_market_value"], 0.0, places=6)
+            self.assertEqual(after_payload["drawdown"]["series_points"], 0)
+            self.assertAlmostEqual(after_payload["drawdown"]["max_drawdown_pct"], 0.0, places=6)
         self.assertAlmostEqual(after_payload["drawdown"]["current_drawdown_pct"], 0.0, places=6)
         self.assertFalse(after_payload["drawdown"]["alert"])
 

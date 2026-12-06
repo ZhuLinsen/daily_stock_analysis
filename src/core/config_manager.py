@@ -16,6 +16,12 @@ from typing import Callable, Dict, Iterable, Iterator, List, Literal, Optional, 
 
 from dotenv import dotenv_values
 
+from src.core.desktop_runtime import (
+    RESERVED_DESKTOP_SECRET_ENV_KEYS,
+    VALID_ENV_KEY_RE,
+    resolve_dotenv_variables,
+)
+
 _ASSIGNMENT_PATTERN = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 _BARE_KEY_PATTERN = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:#.*)?$")
 _FALLBACK_REWRITE_ERRNOS = {errno.EBUSY, errno.EXDEV}
@@ -171,13 +177,17 @@ class ConfigManager:
 
         raw_values = dotenv_values(self._env_path, interpolate=False)
         if normalize_values:
-            values = dotenv_values(self._env_path)
+            values = resolve_dotenv_variables(
+                raw_values,
+                override=True,
+                excluded_env_keys=RESERVED_DESKTOP_SECRET_ENV_KEYS,
+            )
             for raw_key, raw_value in raw_values.items():
                 if (
                     raw_key is not None
                     and str(raw_key).upper() in _COMPOSE_ESCAPED_ENV_VALUE_KEYS
                 ):
-                    values[raw_key] = raw_value
+                    values[str(raw_key)] = raw_value
         else:
             values = raw_values
         config_map: Dict[str, str] = {}
@@ -242,6 +252,8 @@ class ConfigManager:
             skipped_masked: List[str] = []
 
             for key, value in updates:
+                if not isinstance(key, str) or not VALID_ENV_KEY_RE.fullmatch(key):
+                    raise ValueError(f"Invalid environment variable key: {key!r}")
                 key_upper = key.upper()
                 current_value = current_values.get(key_upper)
 
@@ -253,7 +265,7 @@ class ConfigManager:
                 stored_value = stored_values.get(key_upper)
                 canonical_stored_value = escape_compose_sensitive_env_value(
                     key_upper,
-                    value.replace("\n", ""),
+                    value.replace("\r", "").replace("\n", ""),
                 )
                 if current_value == value and (
                     key_upper not in _COMPOSE_ESCAPED_ENV_VALUE_KEYS
@@ -274,7 +286,9 @@ class ConfigManager:
         key_to_index = self._find_last_key_indexes(entries)
 
         for key, value in updates.items():
-            line_value = value.replace("\n", "")
+            if not isinstance(key, str) or not VALID_ENV_KEY_RE.fullmatch(key):
+                raise ValueError(f"Invalid environment variable key: {key!r}")
+            line_value = value.replace("\r", "").replace("\n", "")
             line_value = escape_compose_sensitive_env_value(key, line_value)
             if key in key_to_index:
                 entries[key_to_index[key]] = ConfigLineEntry.assignment(key, line_value)

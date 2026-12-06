@@ -48,6 +48,7 @@ from src.report_language import (
 )
 from src.services.history_service import HistoryService, MarkdownReportGenerationError
 from src.services.analysis_service import asset_type_from_canonical_code
+from src.services.report_builder_service import extract_strategy_consensus
 from src.schemas.decision_action import build_action_fields
 from src.utils.data_processing import (
     normalize_model_used,
@@ -722,6 +723,11 @@ def get_history_detail(
             sector_rankings=extracted_boards.get("sector_rankings"),
             concept_rankings=extracted_boards.get("concept_rankings"),
             market_structure=market_structure,
+            strategy_consensus=extract_strategy_consensus(
+                raw_result,
+                stock_code=str(result.get("storage_stock_code") or result.get("stock_code") or ""),
+                query_id=str(result.get("query_id") or ""),
+            ),
         )
         
         return AnalysisReport(

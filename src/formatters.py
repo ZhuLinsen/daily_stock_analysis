@@ -7,8 +7,10 @@
 提供各种内容格式化工具函数，用于将通用格式转换为平台特定格式。
 """
 
+import html as _html
+from html.parser import HTMLParser
 import re
-from typing import Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import markdown2
 
@@ -101,133 +103,366 @@ def _slice_at_effective_len(s: str, effective_len: int, special_char_len: int = 
     return s_, s[len(s_):]
 
 
+_EMAIL_FONT_STACK = (
+    "-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB',"
+    "'Microsoft YaHei','Segoe UI',Helvetica,Arial,sans-serif"
+)
+_EMAIL_MONO_STACK = "SFMono-Regular,Consolas,'Liberation Mono',Menlo,monospace"
+_HTML_VOID_ELEMENTS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+_NUMERIC_TOKEN_RE = re.compile(
+    r"^[+\-~$¥€£₩]?\d[\d,]*(?:\.\d+)?"
+    r"(?:\s*(?:%|‰|元|港元|美元|新台币|万亿|万|亿|万股|亿股|手|股|倍|成|日|天|次|家))?"
+    r"(?:\s*[（(][+\-]?\d[\d,]*(?:\.\d+)?%?[)）])?$"
+)
+_DATE_OR_NA_RE = re.compile(
+    r"^(?:\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?(?:\s+\d{1,2}:\d{2})?|N/A|--?)$",
+    re.IGNORECASE,
+)
+_LEADING_DECOR_RE = re.compile(r"^[\s🔴🟢🟡⚪🟠🔵🟣⚫️⬆️⬇️↗️↘️📈📉🎯🛑🎊✅⚠️❌💡📌📊📰🧩🛡️💰💼🆕•·\-]+")
+_PROSE_PUNCT_RE = re.compile(r"[。；;，,（(]")
+
+
+def _strip_cell_decor(text: str) -> str:
+    return _LEADING_DECOR_RE.sub("", (text or "").strip()).strip()
+
+
+def _is_numeric_like_cell(text: str) -> bool:
+    cleaned = _strip_cell_decor(text)
+    if not cleaned:
+        return False
+    return bool(_NUMERIC_TOKEN_RE.match(cleaned) or _DATE_OR_NA_RE.match(cleaned))
+
+
+def _is_compact_metric_cell(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return True
+    cleaned = _strip_cell_decor(raw)
+    if _is_numeric_like_cell(cleaned):
+        return True
+    if _PROSE_PUNCT_RE.search(cleaned):
+        return False
+    if len(cleaned) <= 12:
+        return True
+    return False
+
+
+def _merge_inline_style(attrs: List[Tuple[str, Optional[str]]], extra_style: str) -> List[Tuple[str, Optional[str]]]:
+    merged: List[Tuple[str, Optional[str]]] = []
+    found_style = False
+    for k, v in attrs:
+        if k.lower() == "style":
+            existing = (v or "").strip().rstrip(";")
+            combined = f"{extra_style};{existing}" if existing else extra_style
+            merged.append((k, combined))
+            found_style = True
+        else:
+            merged.append((k, v))
+    if not found_style:
+        merged.append(("style", extra_style))
+    return merged
+
+
+def _format_html_attrs(attrs: List[Tuple[str, Optional[str]]]) -> str:
+    parts: List[str] = []
+    for k, v in attrs:
+        if v is None:
+            parts.append(k)
+        else:
+            parts.append(f'{k}="{_html.escape(v, quote=True)}"')
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def _extract_cell_alignment(attrs: List[Tuple[str, Optional[str]]], default: str = "left") -> str:
+    for k, v in attrs:
+        key = k.lower()
+        val = (v or "").lower()
+        if key == "align" and val in {"left", "right", "center"}:
+            return val
+        if key == "style":
+            m = re.search(r"text-align\s*:\s*(left|right|center)", val)
+            if m:
+                return m.group(1)
+    return default
+
+
+class _EmailHtmlEnhancer(HTMLParser):
+    """Inject compact mobile-safe inline styles and scroll wrappers into markdown2 HTML.
+
+    Bulk typography/borders live in the document ``<style>`` block to keep HTML
+    well under Gmail's ~102 KB clipping ceiling, while critical anti-wrapping
+    rules (``overflow-x:auto``, ``width:max-content``, ``white-space:nowrap;
+    word-break:keep-all``) are duplicated inline so stripped-CSS mail clients
+    never wrap financial numbers vertically.
+    """
+
+    _TAG_INLINE_STYLES: Dict[str, str] = {
+        "h1": "font-size:20px;color:#0f172a;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px",
+        "h2": "font-size:17px;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px",
+        "h3": "font-size:15px;color:#1e293b;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px",
+        "blockquote": "margin:10px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb;color:#334155",
+        "hr": "border:none;border-top:1px solid #e2e8f0;margin:16px 0",
+        "pre": "margin:10px 0;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;overflow-x:auto",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._out: List[str] = []
+        self._table_stack: List[Dict[str, Any]] = []
+
+    def get_html(self) -> str:
+        return "".join(self._out)
+
+    @staticmethod
+    def _render_table_frame(frame: Dict[str, Any]) -> str:
+        # Finalize any unclosed cell/row gracefully so malformed HTML never drops content.
+        if frame["cell"] is not None:
+            if frame["row"] is None:
+                frame["row"] = {"section": frame["section"], "cells": []}
+            frame["row"]["cells"].append(frame["cell"])
+            frame["cell"] = None
+        if frame["row"] is not None:
+            if frame["row"]["cells"]:
+                frame["rows"].append(frame["row"])
+            frame["row"] = None
+
+        rows = frame["rows"]
+        orphan_html = "".join(frame["orphan_html"])
+        if not rows:
+            return f"<table>{orphan_html}</table>" if orphan_html else ""
+
+        col_count = max((len(r["cells"]) for r in rows), default=0)
+        is_wide = col_count >= 4
+
+        # Precompute numeric columns for consistent wide-table header/body alignment.
+        numeric_cols: set[int] = set()
+        if is_wide:
+            body_rows = [r for r in rows if r["section"] != "thead"]
+            for col_idx in range(1, col_count):
+                samples = [
+                    "".join(r["cells"][col_idx]["plain"]).strip()
+                    for r in body_rows
+                    if col_idx < len(r["cells"]) and "".join(r["cells"][col_idx]["plain"]).strip()
+                ]
+                if samples and sum(1 for s in samples if _is_numeric_like_cell(s)) * 2 >= len(samples):
+                    numeric_cols.add(col_idx)
+
+        wrap_style = "width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin:12px 0"
+        if is_wide:
+            table_cls = "dsa-table dsa-table-wide"
+            table_style = "border-collapse:collapse;width:max-content;min-width:100%"
+        else:
+            table_cls = "dsa-table dsa-table-narrow"
+            table_style = "border-collapse:collapse;width:100%"
+
+        parts = [
+            f'<div class="dsa-table-wrap" style="{wrap_style}">',
+            f'<table class="{table_cls}" cellpadding="6" cellspacing="0" style="{table_style}">',
+        ]
+        open_section: Optional[str] = None
+        for row in rows:
+            sec = row["section"]
+            if sec != open_section:
+                if open_section is not None:
+                    parts.append(f"</{open_section}>")
+                parts.append(f"<{sec}>")
+                open_section = sec
+            parts.append("<tr>")
+
+            for col_idx, cell in enumerate(row["cells"]):
+                tag = cell["tag"]
+                plain = "".join(cell["plain"]).strip()
+                inner = "".join(cell["html"]).strip()
+                default_align = "right" if (
+                    col_idx in numeric_cols
+                    or (is_wide and col_idx > 0 and _is_numeric_like_cell(plain))
+                ) else "left"
+                align = _extract_cell_alignment(cell["attrs"], default=default_align)
+                align_css = f";text-align:{align}" if align != "left" else ""
+                if tag == "th":
+                    style = f"white-space:nowrap;word-break:keep-all{align_css}"
+                else:
+                    is_nowrap = (len(plain) <= 28) if is_wide else _is_compact_metric_cell(plain)
+                    if is_nowrap:
+                        style = f"white-space:nowrap;word-break:keep-all{align_css}"
+                    elif is_wide:
+                        style = f"white-space:normal;overflow-wrap:break-word;min-width:140px;max-width:260px{align_css}"
+                    else:
+                        style = f"white-space:normal;overflow-wrap:break-word;min-width:140px{align_css}"
+                clean_attrs = [
+                    (k, v) for k, v in cell["attrs"] if k.lower() not in {"style", "align"}
+                ]
+                clean_attrs.append(("style", style))
+                parts.append(f"<{tag}{_format_html_attrs(clean_attrs)}>{inner}</{tag}>")
+            parts.append("</tr>")
+
+        if open_section is not None:
+            parts.append(f"</{open_section}>")
+        parts.append("</table></div>")
+        if orphan_html:
+            parts.append(orphan_html)
+        return "".join(parts)
+
+    def _emit_popped_table(self, frame: Dict[str, Any]) -> None:
+        rendered = self._render_table_frame(frame)
+        if not rendered:
+            return
+        if self._table_stack:
+            parent = self._table_stack[-1]
+            if parent["cell"] is not None:
+                parent["cell"]["html"].append(rendered)
+            else:
+                parent["orphan_html"].append(rendered)
+        else:
+            self._out.append(rendered)
+
+    def close(self) -> None:
+        super().close()
+        while self._table_stack:
+            self._emit_popped_table(self._table_stack.pop())
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag_l = tag.lower()
+        if tag_l == "table":
+            self._table_stack.append({
+                "rows": [],
+                "section": "tbody",
+                "row": None,
+                "cell": None,
+                "orphan_html": [],
+            })
+            return
+
+        if self._table_stack:
+            frame = self._table_stack[-1]
+            if tag_l in {"thead", "tbody", "tfoot"}:
+                frame["section"] = tag_l
+            elif tag_l == "tr":
+                frame["row"] = {"section": frame["section"], "cells": []}
+            elif tag_l in {"th", "td"}:
+                frame["cell"] = {"tag": tag_l, "attrs": list(attrs), "html": [], "plain": []}
+            elif frame["cell"] is not None:
+                frame["cell"]["html"].append(f"<{tag_l}{_format_html_attrs(attrs)}>")
+            else:
+                frame["orphan_html"].append(f"<{tag_l}{_format_html_attrs(attrs)}>")
+            return
+
+        styled_attrs = list(attrs)
+        if tag_l in self._TAG_INLINE_STYLES:
+            styled_attrs = _merge_inline_style(styled_attrs, self._TAG_INLINE_STYLES[tag_l])
+
+        self._out.append(f"<{tag_l}{_format_html_attrs(styled_attrs)}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if tag_l == "table" and self._table_stack:
+            self._emit_popped_table(self._table_stack.pop())
+            return
+
+        if self._table_stack:
+            frame = self._table_stack[-1]
+            if tag_l in {"th", "td"} and frame["cell"] is not None:
+                if frame["row"] is None:
+                    frame["row"] = {"section": frame["section"], "cells": []}
+                frame["row"]["cells"].append(frame["cell"])
+                frame["cell"] = None
+            elif tag_l == "tr" and frame["row"] is not None:
+                if frame["row"]["cells"]:
+                    frame["rows"].append(frame["row"])
+                frame["row"] = None
+            elif tag_l not in _HTML_VOID_ELEMENTS and tag_l not in {"thead", "tbody", "tfoot"}:
+                if frame["cell"] is not None:
+                    frame["cell"]["html"].append(f"</{tag_l}>")
+                else:
+                    frame["orphan_html"].append(f"</{tag_l}>")
+            return
+
+        if tag_l not in _HTML_VOID_ELEMENTS:
+            self._out.append(f"</{tag_l}>")
+
+    def handle_data(self, data: str) -> None:
+        escaped = _html.escape(data, quote=False)
+        if self._table_stack:
+            frame = self._table_stack[-1]
+            if frame["cell"] is not None:
+                frame["cell"]["html"].append(escaped)
+                frame["cell"]["plain"].append(data)
+            elif data.strip():
+                frame["orphan_html"].append(escaped)
+            return
+        self._out.append(escaped)
+
+
+def _enhance_email_html(raw_html: str) -> str:
+    parser = _EmailHtmlEnhancer()
+    parser.feed(raw_html)
+    parser.close()
+    return parser.get_html()
+
+
 def markdown_to_html_document(markdown_text: str) -> str:
     """
-    Convert Markdown to a complete HTML document (for email, md2img, etc.).
+    Convert Markdown to a complete HTML document (for email, AstrBot, etc.).
 
-    Uses markdown2 with table and code block support, wraps with inline CSS
-    for compact, readable layout. Reused by notification email and md2img.
+    Uses markdown2 with table and code block support, wraps with responsive CSS
+    AND email-client-safe inline styles + horizontal-scroll table wrappers so
+    wide financial tables (e.g. 3000.62 / 1688.50) never wrap digits vertically
+    on mobile mail clients (QQ Mail, NetEase, Apple Mail, Gmail, Outlook).
 
     Args:
         markdown_text: Raw Markdown content.
 
     Returns:
-        Full HTML document string with DOCTYPE, head, and body.
+        Full HTML document string with DOCTYPE, viewport meta, head, and body.
     """
-    html_content = markdown2.markdown(
+    raw_html = markdown2.markdown(
         markdown_text,
         extras=["tables", "fenced-code-blocks", "break-on-newline", "cuddled-lists"],
     )
+    html_content = _enhance_email_html(raw_html)
 
-    css_style = """
-            body {
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-                line-height: 1.5;
-                color: #24292e;
-                font-size: 14px;
-                padding: 15px;
-                max-width: 900px;
-                margin: 0 auto;
-            }
-            h1 {
-                font-size: 20px;
-                border-bottom: 1px solid #eaecef;
-                padding-bottom: 0.3em;
-                margin-top: 1.2em;
-                margin-bottom: 0.8em;
-                color: #0366d6;
-            }
-            h2 {
-                font-size: 18px;
-                border-bottom: 1px solid #eaecef;
-                padding-bottom: 0.3em;
-                margin-top: 1.0em;
-                margin-bottom: 0.6em;
-            }
-            h3 {
-                font-size: 16px;
-                margin-top: 0.8em;
-                margin-bottom: 0.4em;
-            }
-            p {
-                margin-top: 0;
-                margin-bottom: 8px;
-            }
-            table {
-                border-collapse: collapse;
-                width: 100%;
-                margin: 12px 0;
-                display: block;
-                overflow-x: auto;
-                font-size: 13px;
-            }
-            th, td {
-                border: 1px solid #dfe2e5;
-                padding: 6px 10px;
-                text-align: left;
-            }
-            th {
-                background-color: #f6f8fa;
-                font-weight: 600;
-            }
-            tr:nth-child(2n) {
-                background-color: #f8f8f8;
-            }
-            tr:hover {
-                background-color: #f1f8ff;
-            }
-            blockquote {
-                color: #6a737d;
-                border-left: 0.25em solid #dfe2e5;
-                padding: 0 1em;
-                margin: 0 0 10px 0;
-            }
-            code {
-                padding: 0.2em 0.4em;
-                margin: 0;
-                font-size: 85%;
-                background-color: rgba(27,31,35,0.05);
-                border-radius: 3px;
-                font-family: SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
-            }
-            pre {
-                padding: 12px;
-                overflow: auto;
-                line-height: 1.45;
-                background-color: #f6f8fa;
-                border-radius: 3px;
-                margin-bottom: 10px;
-            }
-            hr {
-                height: 0.25em;
-                padding: 0;
-                margin: 16px 0;
-                background-color: #e1e4e8;
-                border: 0;
-            }
-            ul, ol {
-                padding-left: 20px;
-                margin-bottom: 10px;
-            }
-            li {
-                margin: 2px 0;
-            }
-        """
+    css_style = (
+        f"body{{margin:0;padding:16px 10px;background:#f1f5f9;color:#1e293b;font-family:{_EMAIL_FONT_STACK};font-size:14px;line-height:1.6;-webkit-text-size-adjust:100%}}"
+        ".dsa-report-card{max-width:740px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box}"
+        "h1{font-size:20px;line-height:1.35;font-weight:700;color:#0f172a;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px}"
+        "h2{font-size:17px;line-height:1.4;font-weight:700;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px}"
+        "h3{font-size:15px;line-height:1.4;font-weight:600;color:#1e293b;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px}"
+        "h4{font-size:14px;font-weight:600;color:#334155;margin:12px 0 6px}"
+        "p{margin:0 0 10px;line-height:1.65}ul,ol{margin:4px 0 10px;padding-left:20px}li{margin:3px 0;line-height:1.6}"
+        "strong{color:#0f172a;font-weight:600}a{color:#2563eb;text-decoration:none}"
+        "blockquote{margin:10px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb;border-radius:0 6px 6px 0;color:#334155;font-size:13.5px}"
+        f"code{{padding:2px 5px;font-size:88%;background:#f1f5f9;color:#0f172a;border-radius:4px;font-family:{_EMAIL_MONO_STACK}}}"
+        f"pre{{margin:10px 0;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;overflow-x:auto;font-family:{_EMAIL_MONO_STACK};font-size:12.5px;line-height:1.45}}"
+        "pre code{padding:0;background:none}hr{border:none;border-top:1px solid #e2e8f0;margin:16px 0}"
+        ".dsa-table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin:12px 0;border:1px solid #e2e8f0;border-radius:8px;background:#fff}"
+        ".dsa-table{border-collapse:collapse;table-layout:auto;font-size:13px;line-height:1.45;margin:0}"
+        ".dsa-table-wide{width:max-content;min-width:100%}.dsa-table-narrow{width:100%}"
+        ".dsa-table th{background:#f8fafc;color:#334155;font-weight:600;padding:7px 10px;border-bottom:1px solid #cbd5e1;text-align:left;white-space:nowrap;word-break:keep-all;overflow-wrap:normal}"
+        ".dsa-table td{padding:7px 10px;border-bottom:1px solid #e2e8f0;color:#1e293b;text-align:left;font-variant-numeric:tabular-nums}"
+        ".dsa-table tbody tr:nth-child(even) td{background:#f8fafc}.dsa-table tr:hover td{background:#f1f5f9}"
+        "@media only screen and (max-width:600px){"
+        "body{padding:8px 6px!important;font-size:14px!important}"
+        ".dsa-report-card{padding:14px 12px!important;border-radius:6px!important}"
+        "h1{font-size:18px!important}h2{font-size:16px!important}h3{font-size:15px!important}"
+        ".dsa-table{font-size:12px!important}.dsa-table th,.dsa-table td{padding:6px 8px!important}}"
+    )
 
-    return f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="utf-8">
-            <style>
-                {css_style}
-            </style>
-        </head>
-        <body>
-            {html_content}
-        </body>
-        </html>
-        """
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>{css_style}</style>
+</head>
+<body style="margin:0;padding:16px 10px;background-color:#f1f5f9;color:#1e293b;font-family:{_EMAIL_FONT_STACK};font-size:14px;line-height:1.6;-webkit-text-size-adjust:100%;">
+<div class="dsa-report-card" style="max-width:740px;margin:0 auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box;">
+{html_content}
+</div>
+</body>
+</html>"""
 
 
 def markdown_to_plain_text(markdown_text: str) -> str:
@@ -240,7 +475,17 @@ def markdown_to_plain_text(markdown_text: str) -> str:
 
     # 移除 Markdown reference definitions（例如隐藏元数据标记）
     text = strip_markdown_reference_definitions(text)
-    
+
+    # 先将 Markdown 管道表格压平为可读键值条目，避免残余竖线杂乱
+    text = markdown_tables_to_key_value_rows(text, bullet="•")
+
+    # 展开 Markdown 链接与图片，避免纯文本端裸露 [文本](url)
+    text = re.sub(r'!\[([^\]]*)\]\([^)]+\)', r'\1', text)
+    text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
+
+    # 移除行内反引号 `code` -> code
+    text = re.sub(r'`([^`]+)`', r'\1', text)
+
     # 移除标题标记 # ## ###
     text = re.sub(r'^#{1,6}\s+', '', text, flags=re.MULTILINE)
     
@@ -550,6 +795,12 @@ def _flush_table_as_key_value_rows(buffer: List[str], output: List[str], *, bull
     if not buffer:
         return
 
+    # Only treat buffered pipe-prefixed lines as a Markdown table when an explicit
+    # separator row (e.g. | --- | --- |) is present; otherwise preserve verbatim.
+    if len(buffer) < 2 or not any(_is_markdown_table_separator(raw) for raw in buffer):
+        output.extend(buffer)
+        return
+
     rows = []
     for raw in buffer:
         if _is_markdown_table_separator(raw):
@@ -558,11 +809,14 @@ def _flush_table_as_key_value_rows(buffer: List[str], output: List[str], *, bull
         if parsed:
             rows.append(parsed)
 
-    if not rows:
+    if len(rows) < 2:
+        output.extend(buffer)
         return
 
     header = rows[0]
     data_rows = rows[1:] if len(rows) > 1 else []
+    clean_headers = [_strip_inline_markdown(h) or f"列{i + 1}" for i, h in enumerate(header)]
+
     for row in data_rows:
         if len(row) < len(header):
             row = row + [""] * (len(header) - len(row))
@@ -570,9 +824,38 @@ def _flush_table_as_key_value_rows(buffer: List[str], output: List[str], *, bull
             output.append(f"{bullet} {_format_two_column_table_row(header, row)}")
             continue
 
+        if len(header) >= 4:
+            # Render wide tables (4+ cols, e.g. 8-col indices / 10-col OHLCV) as
+            # compact tmuxbot-style micro-cards instead of a 250-char pipe wall.
+            first_cell = _strip_inline_markdown(row[0]) if row else ""
+            use_title_header = (
+                len(data_rows) >= 2
+                and bool(first_cell)
+                and not _is_numeric_like_cell(first_cell)
+            )
+            start_idx = 1 if use_title_header else 0
+            metric_items: List[str] = []
+            for idx in range(start_idx, len(row)):
+                val = _strip_inline_markdown(row[idx])
+                if not val:
+                    continue
+                key = clean_headers[idx] if idx < len(clean_headers) else f"列{idx + 1}"
+                metric_items.append(f"{key} {val}")
+
+            groups = [metric_items[i:i + 4] for i in range(0, len(metric_items), 4)]
+            if use_title_header:
+                output.append(f"{bullet} **{first_cell}**")
+                for grp in groups:
+                    output.append("  " + " · ".join(grp))
+            elif groups:
+                output.append(f"{bullet} " + " · ".join(groups[0]))
+                for grp in groups[1:]:
+                    output.append("  " + " · ".join(grp))
+            continue
+
         pairs = []
         for idx, cell in enumerate(row):
-            key = _strip_inline_markdown(header[idx]) if idx < len(header) else f"列{idx + 1}"
+            key = clean_headers[idx] if idx < len(clean_headers) else f"列{idx + 1}"
             pairs.append(f"{key}：{_strip_inline_markdown(cell)}")
         output.append(f"{bullet} {' | '.join(pairs)}")
 
@@ -601,6 +884,8 @@ def _transform_outside_fenced_code_blocks(content: str, transform: Callable[[str
 
 def _markdown_tables_to_key_value_rows_unprotected(content: str, *, bullet: str) -> str:
     """Convert pipe tables to compact key-value rows for chat clients."""
+    if "|" not in content:
+        return content
 
     lines: List[str] = []
     table_buffer: List[str] = []
@@ -630,6 +915,287 @@ def markdown_tables_to_key_value_rows(content: str, *, bullet: str = "•") -> s
         content,
         lambda text: _markdown_tables_to_key_value_rows_unprotected(text, bullet=bullet),
     ).strip()
+
+
+_REDUNDANT_INDEX_TABLE_RE = re.compile(r"^(?:指数|主要指数|index|지수)$", re.IGNORECASE)
+_REDUNDANT_BOARD_RANK_RE = re.compile(r"^(?:排名|rank|순위)$", re.IGNORECASE)
+_REDUNDANT_BOARD_COL_RE = re.compile(
+    r"(?:题材|板块|行业|概念|sector|concept|theme|테마|업종)", re.IGNORECASE
+)
+_INDEX_CLOSE_COL_RE = re.compile(
+    r"^(?:最新|收盘|收盘点位|当前|点位|last|close|price|종가|현재가)$", re.IGNORECASE
+)
+_INDEX_CHANGE_COL_RE = re.compile(
+    r"^(?:涨跌幅|涨跌|change(?:\s*%)?|pct|등락률)$", re.IGNORECASE
+)
+_INDEX_AMPLITUDE_COL_RE = re.compile(r"^(?:振幅|amplitude|진폭)$", re.IGNORECASE)
+_INDEX_TURNOVER_COL_RE = re.compile(
+    r"^(?:成交额|turnover|거래대금)(?:\s*[\(（].*[\)）])?$", re.IGNORECASE
+)
+_PCT_TOKEN_RE = re.compile(r"([+-]?\d+(?:\.\d+)?%)")
+_PLACEHOLDER_CELL_VALUES = frozenset(
+    {"", "-", "--", "—", "–", "n/a", "na", "none", "null", "暂无"}
+)
+_AMPLITUDE_METRIC_LABELS = frozenset({"振幅", "amplitude", "진폭"})
+_TURNOVER_METRIC_LABELS = frozenset({"成交额", "turnover", "거래대금"})
+
+
+def _norm_market_label(text: str) -> str:
+    return re.sub(r"\s+", " ", _strip_inline_markdown(text or "")).strip().lower()
+
+
+def _is_placeholder_cell(text: str) -> bool:
+    return _strip_inline_markdown(text or "").strip().lower() in _PLACEHOLDER_CELL_VALUES
+
+
+def _extract_pct_token(text: str) -> str:
+    match = _PCT_TOKEN_RE.search(_strip_inline_markdown(text or ""))
+    return match.group(1) if match else ""
+
+
+def _parse_table_data_rows(table_lines: List[str], num_cols: int) -> List[List[str]]:
+    rows: List[List[str]] = []
+    for raw in table_lines[2:]:
+        if _is_markdown_table_separator(raw):
+            continue
+        cells = _parse_markdown_table_row(raw)
+        if not cells:
+            continue
+        if len(cells) < num_cols:
+            cells = cells + [""] * (num_cols - len(cells))
+        rows.append(cells)
+    return rows
+
+
+def _index_coverage_map(structured_indices: Any) -> Dict[str, tuple[bool, bool]]:
+    coverage: Dict[str, tuple[bool, bool]] = {}
+    for idx in structured_indices or ():
+        name = _norm_market_label(
+            idx.get("name", "") if isinstance(idx, dict) else getattr(idx, "name", "")
+        )
+        if not name:
+            continue
+        extras = idx.get("extras", ()) if isinstance(idx, dict) else (getattr(idx, "extras", ()) or ())
+        has_amp = False
+        has_turn = False
+        for metric in extras:
+            label = (
+                metric.get("label", "") if isinstance(metric, dict) else getattr(metric, "label", "")
+            )
+            value = (
+                metric.get("value", "") if isinstance(metric, dict) else getattr(metric, "value", "")
+            )
+            if not str(value or "").strip():
+                continue
+            norm_lbl = str(label or "").strip().lower()
+            if norm_lbl in _AMPLITUDE_METRIC_LABELS:
+                has_amp = True
+            elif norm_lbl in _TURNOVER_METRIC_LABELS:
+                has_turn = True
+        prev_amp, prev_turn = coverage.get(name, (False, False))
+        coverage[name] = (prev_amp or has_amp, prev_turn or has_turn)
+    return coverage
+
+
+def _board_coverage_sets(structured_boards: Any) -> tuple[set[str], set[tuple[str, str]]]:
+    names: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
+    for board in structured_boards or ():
+        name = _norm_market_label(
+            board.get("name", "") if isinstance(board, dict) else getattr(board, "name", "")
+        )
+        if not name:
+            continue
+        names.add(name)
+        pct = _extract_pct_token(
+            board.get("change_pct", "") if isinstance(board, dict) else getattr(board, "change_pct", "")
+        )
+        if pct:
+            pairs.add((name, pct))
+    return names, pairs
+
+
+def _is_redundant_market_table(
+    table_lines: List[str],
+    *,
+    has_structured_indices: bool,
+    has_structured_boards: bool,
+    structured_indices: Optional[Any] = None,
+    structured_boards: Optional[Any] = None,
+) -> bool:
+    if len(table_lines) < 2 or not _is_markdown_table_separator(table_lines[1]):
+        return False
+    headers = [_strip_inline_markdown(c).strip() for c in _parse_markdown_table_row(table_lines[0])]
+    if not headers:
+        return False
+    first = headers[0]
+
+    if has_structured_indices and _REDUNDANT_INDEX_TABLE_RE.match(first):
+        data_rows = _parse_table_data_rows(table_lines, len(headers))
+        if not data_rows:
+            return False
+        amp_cols: List[int] = []
+        turn_cols: List[int] = []
+        extra_cols: List[int] = []
+        for col_idx, header in enumerate(headers[1:], start=1):
+            if _INDEX_CLOSE_COL_RE.match(header) or _INDEX_CHANGE_COL_RE.match(header):
+                continue
+            if _INDEX_AMPLITUDE_COL_RE.match(header):
+                amp_cols.append(col_idx)
+            elif _INDEX_TURNOVER_COL_RE.match(header):
+                turn_cols.append(col_idx)
+            else:
+                extra_cols.append(col_idx)
+
+        # Never drop an index table containing non-empty extra columns (e.g. Open/High/Low).
+        for row in data_rows:
+            if any(not _is_placeholder_cell(row[c]) for c in extra_cols):
+                return False
+
+        if structured_indices is not None:
+            coverage = _index_coverage_map(structured_indices)
+            for row in data_rows:
+                row_name = _norm_market_label(row[0])
+                if not row_name or row_name not in coverage:
+                    return False
+                has_amp, has_turn = coverage[row_name]
+                if not has_amp and any(not _is_placeholder_cell(row[c]) for c in amp_cols):
+                    return False
+                if not has_turn and any(not _is_placeholder_cell(row[c]) for c in turn_cols):
+                    return False
+        return True
+
+    if has_structured_boards and _REDUNDANT_BOARD_RANK_RE.match(first):
+        board_col_idx = next(
+            (idx for idx, h in enumerate(headers[1:], start=1) if _REDUNDANT_BOARD_COL_RE.search(h)),
+            None,
+        )
+        if board_col_idx is None:
+            return False
+        data_rows = _parse_table_data_rows(table_lines, len(headers))
+        if not data_rows:
+            return False
+        change_cols: List[int] = []
+        extra_cols = []
+        for col_idx, header in enumerate(headers[1:], start=1):
+            if col_idx == board_col_idx:
+                continue
+            if _INDEX_CHANGE_COL_RE.match(header):
+                change_cols.append(col_idx)
+            else:
+                extra_cols.append(col_idx)
+
+        for row in data_rows:
+            if any(not _is_placeholder_cell(row[c]) for c in extra_cols):
+                return False
+
+        if structured_boards is not None:
+            covered_names, covered_pairs = _board_coverage_sets(structured_boards)
+            for row in data_rows:
+                board_name = _norm_market_label(row[board_col_idx])
+                if not board_name or board_name not in covered_names:
+                    return False
+                for chg_idx in change_cols:
+                    pct = _extract_pct_token(row[chg_idx])
+                    if pct and (board_name, pct) not in covered_pairs:
+                        return False
+        return True
+
+    return False
+
+
+def extract_market_review_summary_lines(
+    markdown_text: str,
+    *,
+    skip_title: str = "",
+    has_structured_indices: bool = False,
+    has_structured_boards: bool = False,
+    structured_indices: Optional[Any] = None,
+    structured_boards: Optional[Any] = None,
+    unwrap_links: bool = True,
+    strip_bold: bool = True,
+) -> List[str]:
+    """Extract 100% of market-review commentary and non-redundant tables losslessly.
+
+    Tables already rendered structurally with full field coverage (major indices
+    / top-5 theme rankings) and their immediately preceding empty headings are
+    omitted to avoid duplication; tables containing additional non-empty columns
+    (such as Open/High/Low or foreign-currency turnover) or unrendered boards
+    are preserved and flattened via ``markdown_tables_to_key_value_rows`` with
+    zero line-count truncation.
+    """
+    raw_lines = [ln.strip() for ln in (markdown_text or "").splitlines()]
+    norm_skip = re.sub(r"\s+", "", skip_title or "")
+    out: List[str] = []
+    i = 0
+    n = len(raw_lines)
+    pending_heading: Optional[str] = None
+
+    def _clean_line(raw: str) -> str:
+        s = re.sub(r"^#{1,6}\s+", "", raw)
+        s = re.sub(r"^>\s*", "", s)
+        s = re.sub(r"^[-*]\s+", "• ", s)
+        if unwrap_links:
+            s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+        if strip_bold:
+            s = s.replace("**", "").replace("__", "")
+        return s.strip()
+
+    def _emit(text: str) -> None:
+        if not text:
+            return
+        if norm_skip and norm_skip in re.sub(r"\s+", "", text):
+            return
+        out.append(text)
+
+    while i < n:
+        s = raw_lines[i]
+        if not s or re.match(r"^-{3,}$", s):
+            i += 1
+            continue
+
+        # Collect contiguous pipe-table block
+        if s.startswith("|"):
+            tbl: List[str] = []
+            while i < n and raw_lines[i].startswith("|"):
+                tbl.append(raw_lines[i])
+                i += 1
+            if _is_redundant_market_table(
+                tbl,
+                has_structured_indices=has_structured_indices,
+                has_structured_boards=has_structured_boards,
+                structured_indices=structured_indices,
+                structured_boards=structured_boards,
+            ):
+                # Drop orphaned heading that only introduced this redundant table
+                pending_heading = None
+                continue
+            if pending_heading:
+                _emit(pending_heading)
+                pending_heading = None
+            flattened = markdown_tables_to_key_value_rows("\n".join(tbl), bullet="•")
+            for fl in flattened.splitlines():
+                cleaned = _clean_line(fl)
+                if cleaned:
+                    _emit(cleaned)
+            continue
+
+        if re.match(r"^#{1,6}\s+", s):
+            cleaned_h = _clean_line(s)
+            if cleaned_h and not (norm_skip and norm_skip in re.sub(r"\s+", "", cleaned_h)):
+                pending_heading = cleaned_h
+            else:
+                pending_heading = None
+            i += 1
+            continue
+
+        if pending_heading:
+            _emit(pending_heading)
+            pending_heading = None
+        _emit(_clean_line(s))
+        i += 1
+
+    return out
 
 
 def _chunk_by_max_bytes(content: str, max_bytes: int) -> List[str]:
@@ -790,7 +1356,7 @@ def _format_feishu_markdown_unprotected(content: str) -> str:
         # 转换引用块
         elif line.startswith('> '):
             quote = line[2:].strip()
-            line = quote
+            line = f"💬 {quote}" if quote else ""
         # 转换分隔线
         elif line.strip() == '---':
             line = '────────'
@@ -815,7 +1381,7 @@ def format_feishu_markdown(content: str) -> str:
     - 飞书不支持 Markdown 标题（# / ## / ###），用加粗代替
     - 引用块使用前缀替代
     - 分隔线统一为细线
-    - 表格转换为条目列表
+    - 2 列表格转为紧凑条目，4+ 列宽表转为分组微卡片，代码块内保持原样
 
     Args:
         content: 原始 Markdown 内容
@@ -824,83 +1390,17 @@ def format_feishu_markdown(content: str) -> str:
         转换后的飞书 Markdown 格式内容
 
     Example:
-        >>> markdown = "# 标题\\n> 引用\\n| 列1 | 列2 |"
+        >>> markdown = "# 标题\\n> 引用\\n| 列1 | 列2 |\\n| --- | --- |\\n| 键 | 值 |"
         >>> formatted = format_feishu_markdown(markdown)
         >>> print(formatted)
         **标题**
         💬 引用
-        • 列1：值1 | 列2：值2
+        • 键：值
     """
-    def _flush_table_rows(buffer: List[str], output: List[str]) -> None:
-        """将表格缓冲区中的行转换为飞书格式"""
-        if not buffer:
-            return
-
-        def _parse_row(row: str) -> List[str]:
-            """解析表格行，提取单元格"""
-            return _parse_markdown_table_row(row)
-
-        rows = []
-        for raw in buffer:
-            # 跳过分隔行（如 |---|---|）
-            if re.match(r'^\s*\|?\s*[:-]+\s*(\|\s*[:-]+\s*)+\|?\s*$', raw):
-                continue
-            parsed = _parse_row(raw)
-            if parsed:
-                rows.append(parsed)
-
-        if not rows:
-            return
-
-        header = rows[0]
-        data_rows = rows[1:] if len(rows) > 1 else []
-        for row in data_rows:
-            if len(row) < len(header):
-                row = row + [""] * (len(header) - len(row))
-            pairs = []
-            for idx, cell in enumerate(row):
-                key = header[idx] if idx < len(header) else f"列{idx + 1}"
-                pairs.append(f"{key}：{cell}")
-            output.append(f"• {' | '.join(pairs)}")
-
-    lines = []
-    table_buffer: List[str] = []
-
-    for raw_line in content.splitlines():
-        line = raw_line.rstrip()
-
-        # 处理表格行
-        if line.strip().startswith('|'):
-            table_buffer.append(line)
-            continue
-
-        # 刷新表格缓冲区
-        if table_buffer:
-            _flush_table_rows(table_buffer, lines)
-            table_buffer = []
-
-        # 转换标题（# ## ### 等）
-        if re.match(r'^#{1,6}\s+', line):
-            title = re.sub(r'^#{1,6}\s+', '', line).strip()
-            line = f"**{title}**" if title else ""
-        # 转换引用块
-        elif line.startswith('> '):
-            quote = line[2:].strip()
-            line = f"💬 {quote}" if quote else ""
-        # 转换分隔线
-        elif line.strip() == '---':
-            line = '────────'
-        # 转换列表项
-        elif line.startswith('- '):
-            line = f"• {line[2:].strip()}"
-
-        lines.append(line)
-
-    # 处理末尾的表格
-    if table_buffer:
-        _flush_table_rows(table_buffer, lines)
-
-    return "\n".join(lines).strip()
+    return _transform_outside_fenced_code_blocks(
+        content,
+        _format_feishu_markdown_unprotected,
+    ).strip()
 
 
 def _format_telegram_markdown_unprotected(content: str) -> str:
@@ -941,11 +1441,43 @@ def format_wechat_markdown(content: str) -> str:
 
 
 def _format_slack_mrkdwn_unprotected(content: str) -> str:
-    """Convert common report Markdown to Slack mrkdwn."""
+    """Convert common report Markdown to Slack mrkdwn with control-char escaping."""
 
     result = _markdown_tables_to_key_value_rows_unprotected(content, bullet="•")
-    result = re.sub(r'!\[([^\]]*)\]\(([^)]+)\)', r'<\2|\1>', result)
-    result = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'<\2|\1>', result)
+    placeholders: list[str] = []
+
+    def _stash_link(match: re.Match[str]) -> str:
+        label = match.group(1) or match.group(2)
+        url = match.group(2)
+        safe_url = url.replace("&", "&amp;")
+        safe_label = (
+            label.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        )
+        token = f"\x00SLACKLINK{len(placeholders)}\x00"
+        placeholders.append(f"<{safe_url}|{safe_label}>")
+        return token
+
+    # Protect markdown image/link tokens before escaping raw &, <, >
+    result = re.sub(r'!\[([^\]]*)\]\(([^)]+)\)', _stash_link, result)
+    result = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', _stash_link, result)
+
+    # Escape Slack control characters outside links while keeping line-leading '>' blockquotes
+    escaped_lines: list[str] = []
+    for line in result.splitlines():
+        bq_match = re.match(r'^(\s*>\s?)(.*)$', line)
+        if bq_match:
+            prefix, rest = bq_match.group(1), bq_match.group(2)
+            rest = rest.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            escaped_lines.append(prefix + rest)
+        else:
+            escaped_lines.append(
+                line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            )
+    result = "\n".join(escaped_lines)
+
+    for idx, token_val in enumerate(placeholders):
+        result = result.replace(f"\x00SLACKLINK{idx}\x00", token_val)
+
     result = re.sub(r'^#{1,6}\s+(.+)$', r'*\1*', result, flags=re.MULTILINE)
     result = re.sub(r'\*\*(.+?)\*\*', r'*\1*', result)
     result = re.sub(r'^\s*---+\s*$', '────────', result, flags=re.MULTILINE)

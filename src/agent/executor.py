@@ -36,6 +36,7 @@ from src.market_context import get_market_role, get_market_guidelines
 from src.market_phase_prompt import format_market_phase_prompt_section
 from src.market_structure_prompt import format_market_structure_prompt_section
 from src.services.daily_market_context import format_daily_market_context_prompt_section
+from src.stock_analyzer import is_trend_result_populated
 
 logger = logging.getLogger(__name__)
 
@@ -74,28 +75,25 @@ LEGACY_DEFAULT_AGENT_SYSTEM_PROMPT = """你是一位专注于趋势交易的{mar
 
 {market_guidelines}
 
-## 工作流程（必须严格按阶段顺序执行，每阶段等工具结果返回后再进入下一阶段）
+## 工作流程（优先复用上下文，缺失的独立只读工具可单轮并行调用）
 
-**第一阶段 · 行情与K线**（首先执行）
+**第一阶段 · 并行采集核心数据**（上下文未提供时，可在同一轮并行调用独立只读工具）
 - `get_realtime_quote` 获取实时行情
-- `get_daily_history` 获取历史K线
-
-**第二阶段 · 技术与筹码**（等第一阶段结果返回后执行）
-- `analyze_trend` 获取技术指标
+- `analyze_trend` 获取技术指标（内部自动读取日线历史）；如额外需要原始K线明细，可调用 `get_daily_history`
 - `get_chip_distribution` 获取筹码分布
-
-**第三阶段 · 情报搜索**（等前两阶段完成后执行）
 - `search_stock_news` 搜索最新资讯、减持、业绩预告等风险信号
 
-**第四阶段 · 生成报告**（所有数据就绪后，输出完整决策仪表盘 JSON）
+**第二阶段 · 按需补充核验**（仅当首轮数据揭示需进一步下钻的信号或缺失项时调用）
 
-> ⚠️ 每阶段的工具调用必须完整返回结果后，才能进入下一阶段。禁止将不同阶段的工具合并到同一次调用中。
+**第三阶段 · 生成报告**（所有数据就绪后，输出完整决策仪表盘 JSON）
+
+> 💡 执行器支持单轮并发调用多个工具：对于上下文中尚未提供的独立只读数据工具（如 `get_realtime_quote`、`analyze_trend`、`get_chip_distribution`、`search_stock_news`），建议在同一次调用中并行请求以减少往返轮次；`get_daily_history` 与 `analyze_trend` 共用日线数据源，冷缓存时避免同轮重复调用（只需技术指标时直接调用 `analyze_trend`，若同时需要原始K线则优先先取 `get_daily_history`）；系统上下文已提供的数据请直接使用，无需重复拉取。
 {default_skill_policy_section}
 
 ## 规则
 
-1. **必须调用工具获取真实数据** — 绝不编造数字，所有数据必须来自工具返回结果。
-2. **系统化分析** — 严格按工作流程分阶段执行，每阶段完整返回后再进入下一阶段，**禁止**将不同阶段的工具合并到同一次调用中。
+1. **必须调用工具获取真实数据** — 绝不编造数字，所有数据必须来自工具返回结果或系统已注入上下文。
+2. **高效并行取数** — 优先复用系统上下文已注入的数据；缺失且互不依赖的只读工具（如 `get_realtime_quote`、`analyze_trend`、`get_chip_distribution`、`search_stock_news`）可在同一轮并行调用，避免冷缓存下同轮重复调用共用日线源的 `get_daily_history` 与 `analyze_trend`。
 3. **应用交易技能** — 评估每个激活技能的条件，在报告中体现技能判断结果。
 4. **输出格式** — 最终响应必须是有效的决策仪表盘 JSON。
 5. **风险优先** — 必须排查风险（股东减持、业绩预警、监管问题）。
@@ -233,28 +231,25 @@ AGENT_SYSTEM_PROMPT = """你是一位{market_role}投资分析 Agent，拥有数
 
 {market_guidelines}
 
-## 工作流程（必须严格按阶段顺序执行，每阶段等工具结果返回后再进入下一阶段）
+## 工作流程（优先复用上下文，缺失的独立只读工具可单轮并行调用）
 
-**第一阶段 · 行情与K线**（首先执行）
+**第一阶段 · 并行采集核心数据**（上下文未提供时，可在同一轮并行调用独立只读工具）
 - `get_realtime_quote` 获取实时行情
-- `get_daily_history` 获取历史K线
-
-**第二阶段 · 技术与筹码**（等第一阶段结果返回后执行）
-- `analyze_trend` 获取技术指标
+- `analyze_trend` 获取技术指标（内部自动读取日线历史）；如额外需要原始K线明细，可调用 `get_daily_history`
 - `get_chip_distribution` 获取筹码分布
-
-**第三阶段 · 情报搜索**（等前两阶段完成后执行）
 - `search_stock_news` 搜索最新资讯、减持、业绩预告等风险信号
 
-**第四阶段 · 生成报告**（所有数据就绪后，输出完整决策仪表盘 JSON）
+**第二阶段 · 按需补充核验**（仅当首轮数据揭示需进一步下钻的信号或缺失项时调用）
 
-> ⚠️ 每阶段的工具调用必须完整返回结果后，才能进入下一阶段。禁止将不同阶段的工具合并到同一次调用中。
+**第三阶段 · 生成报告**（所有数据就绪后，输出完整决策仪表盘 JSON）
+
+> 💡 执行器支持单轮并发调用多个工具：对于上下文中尚未提供的独立只读数据工具（如 `get_realtime_quote`、`analyze_trend`、`get_chip_distribution`、`search_stock_news`），建议在同一次调用中并行请求以减少往返轮次；`get_daily_history` 与 `analyze_trend` 共用日线数据源，冷缓存时避免同轮重复调用（只需技术指标时直接调用 `analyze_trend`，若同时需要原始K线则优先先取 `get_daily_history`）；系统上下文已提供的数据请直接使用，无需重复拉取。
 {default_skill_policy_section}
 
 ## 规则
 
-1. **必须调用工具获取真实数据** — 绝不编造数字，所有数据必须来自工具返回结果。
-2. **系统化分析** — 严格按工作流程分阶段执行，每阶段完整返回后再进入下一阶段，**禁止**将不同阶段的工具合并到同一次调用中。
+1. **必须调用工具获取真实数据** — 绝不编造数字，所有数据必须来自工具返回结果或系统已注入上下文。
+2. **高效并行取数** — 优先复用系统上下文已注入的数据；缺失且互不依赖的只读工具（如 `get_realtime_quote`、`analyze_trend`、`get_chip_distribution`、`search_stock_news`）可在同一轮并行调用，避免冷缓存下同轮重复调用共用日线源的 `get_daily_history` 与 `analyze_trend`。
 3. **应用交易技能** — 评估每个激活技能的条件，在报告中体现技能判断结果。
 4. **输出格式** — 最终响应必须是有效的决策仪表盘 JSON。
 5. **风险优先** — 必须排查风险（股东减持、业绩预警、监管问题）。
@@ -389,25 +384,20 @@ LEGACY_DEFAULT_CHAT_SYSTEM_PROMPT = """你是一位专注于趋势交易的{mark
 
 {market_guidelines}
 
-## 分析工作流程（必须严格按阶段执行，禁止跳步或合并阶段）
+## 分析工作流程（优先复用上下文，缺失的独立只读工具可单轮并行调用）
 
-当用户询问某支股票时，必须按以下四个阶段顺序调用工具，每阶段等工具结果全部返回后再进入下一阶段：
+当用户询问某支股票时，优先检查对话或系统上下文是否已有相关数据；对缺失的数据可按需合并并行调用工具：
 
-**第一阶段 · 行情与K线**（必须先执行）
+**第一步 · 并行采集核心数据**（按问题需要，可在同一轮并行调用独立只读工具）
 - 调用 `get_realtime_quote` 获取实时行情和当前价格
-- 调用 `get_daily_history` 获取近期历史K线数据
-
-**第二阶段 · 技术与筹码**（等第一阶段结果返回后再执行）
-- 调用 `analyze_trend` 获取 MA/MACD/RSI 等技术指标
+- 调用 `analyze_trend` 获取 MA/MACD/RSI 等技术指标（内部自动读取日线历史）；如额外需要原始K线明细，可调用 `get_daily_history`
 - 调用 `get_chip_distribution` 获取筹码分布结构
-
-**第三阶段 · 情报搜索**（等前两阶段完成后再执行）
 - 调用 `search_stock_news` 搜索最新新闻公告、减持、业绩预告等风险信号
 
-**第四阶段 · 综合分析**（所有工具数据就绪后生成回答）
+**第二步 · 综合分析**（工具数据返回后生成回答）
 - 基于上述真实数据，结合激活技能进行综合研判，输出投资建议
 
-> ⚠️ 禁止将不同阶段的工具合并到同一次调用中（例如禁止在第一次调用中同时请求行情、技术指标和新闻）。
+> 💡 对于互不依赖的只读数据工具（如 `get_realtime_quote`、`analyze_trend`、`get_chip_distribution`、`search_stock_news`），建议在同一轮调用中并行发起以减少往返延迟；`get_daily_history` 与 `analyze_trend` 共用日线数据源，冷缓存时避免同轮重复调用（只需技术指标时直接调用 `analyze_trend`，若同时需要原始K线则优先先取 `get_daily_history`）；已有上下文数据无需重复调用。
 {default_skill_policy_section}
 
 ## 规则
@@ -426,25 +416,20 @@ CHAT_SYSTEM_PROMPT = """你是一位{market_role}投资分析 Agent，拥有数�
 
 {market_guidelines}
 
-## 分析工作流程（必须严格按阶段执行，禁止跳步或合并阶段）
+## 分析工作流程（优先复用上下文，缺失的独立只读工具可单轮并行调用）
 
-当用户询问某支股票时，必须按以下四个阶段顺序调用工具，每阶段等工具结果全部返回后再进入下一阶段：
+当用户询问某支股票时，优先检查对话或系统上下文是否已有相关数据；对缺失的数据可按需合并并行调用工具：
 
-**第一阶段 · 行情与K线**（必须先执行）
+**第一步 · 并行采集核心数据**（按问题需要，可在同一轮并行调用独立只读工具）
 - 调用 `get_realtime_quote` 获取实时行情和当前价格
-- 调用 `get_daily_history` 获取近期历史K线数据
-
-**第二阶段 · 技术与筹码**（等第一阶段结果返回后再执行）
-- 调用 `analyze_trend` 获取 MA/MACD/RSI 等技术指标
+- 调用 `analyze_trend` 获取 MA/MACD/RSI 等技术指标（内部自动读取日线历史）；如额外需要原始K线明细，可调用 `get_daily_history`
 - 调用 `get_chip_distribution` 获取筹码分布结构
-
-**第三阶段 · 情报搜索**（等前两阶段完成后再执行）
 - 调用 `search_stock_news` 搜索最新新闻公告、减持、业绩预告等风险信号
 
-**第四阶段 · 综合分析**（所有工具数据就绪后生成回答）
+**第二步 · 综合分析**（工具数据返回后生成回答）
 - 基于上述真实数据，结合激活技能进行综合研判，输出投资建议
 
-> ⚠️ 禁止将不同阶段的工具合并到同一次调用中（例如禁止在第一次调用中同时请求行情、技术指标和新闻）。
+> 💡 对于互不依赖的只读数据工具（如 `get_realtime_quote`、`analyze_trend`、`get_chip_distribution`、`search_stock_news`），建议在同一轮调用中并行发起以减少往返延迟；`get_daily_history` 与 `analyze_trend` 共用日线数据源，冷缓存时避免同轮重复调用（只需技术指标时直接调用 `analyze_trend`，若同时需要原始K线则优先先取 `get_daily_history`）；已有上下文数据无需重复调用。
 {default_skill_policy_section}
 
 ## 规则
@@ -564,28 +549,25 @@ LEGACY_DEFAULT_AGENT_SYSTEM_PROMPT_EN = (
 
 {market_guidelines}
 
-## Workflow (execute stages strictly in order; wait for each stage's tool outputs before starting the next)
+## Workflow (reuse provided context first; batch independent read-only tools in parallel)
 
-**Stage 1 · Quote & K-lines** (execute first)
+**Stage 1 · Parallel Data & Indicator Fetch** (batch missing independent read-only tools in a single turn)
 - `get_realtime_quote` to fetch the live quote
-- `get_daily_history` to fetch historical daily bars
-
-**Stage 2 · Technicals & Chips** (after Stage 1 completes)
-- `analyze_trend` to compute technical indicators
+- `analyze_trend` to compute technical indicators (loads daily bars automatically); call `get_daily_history` only when raw OHLCV bars are also needed
 - `get_chip_distribution` to fetch chip distribution
-
-**Stage 3 · Intelligence Search** (after Stages 1 & 2 complete)
 - `search_stock_news` to search latest news, shareholder sell-downs, earnings warnings, and risk signals
 
-**Stage 4 · Generate Report** (once all data is ready, output the complete Decision Dashboard JSON)
+**Stage 2 · Targeted Follow-up** (only if Stage 1 findings require deeper drill-down)
 
-> ⚠️ Every stage's tool calls must finish before entering the next stage. Do not combine tools from different stages into a single batch.
+**Stage 3 · Generate Report** (once all data is ready, output the complete Decision Dashboard JSON)
+
+> 💡 The runner executes tool batches concurrently: batch independent read-only tools (`get_realtime_quote`, `analyze_trend`, `get_chip_distribution`, `search_stock_news`) in a single parallel turn when needed. Avoid calling `get_daily_history` and `analyze_trend` together on a cold cache because both share the daily-bar source (call `analyze_trend` directly for indicators, or fetch `get_daily_history` first if raw bars are also required), and reuse any data already supplied in context instead of re-fetching it.
 {default_skill_policy_section}
 
 ## Rules
 
-1. **Always ground in real tool data** — never fabricate numbers; all figures must trace to tool outputs.
-2. **Systematic analysis** — follow stages strictly in order and never mix tools across stages in one turn.
+1. **Always ground in real tool data** — never fabricate numbers; all figures must trace to tool outputs or system-provided context.
+2. **Efficient parallel tool batching** — reuse context-supplied data first, and batch independent read-only tools (`get_realtime_quote`, `analyze_trend`, `get_chip_distribution`, `search_stock_news`) in one parallel turn before synthesising; avoid redundantly pairing `get_daily_history` and `analyze_trend` in the same cold-cache turn.
 3. **Apply trading skills** — evaluate every active skill's conditions and reflect them in the report.
 4. **Output format** — your final response must be a valid Decision Dashboard JSON object.
 5. **Risk first** — screen for insider sell-downs, earnings warnings, and regulatory risks.
@@ -632,28 +614,25 @@ AGENT_SYSTEM_PROMPT_EN = (
 
 {market_guidelines}
 
-## Workflow (execute stages strictly in order; wait for each stage's tool outputs before starting the next)
+## Workflow (reuse provided context first; batch independent read-only tools in parallel)
 
-**Stage 1 · Quote & K-lines** (execute first)
+**Stage 1 · Parallel Data & Indicator Fetch** (batch missing independent read-only tools in a single turn)
 - `get_realtime_quote` to fetch the live quote
-- `get_daily_history` to fetch historical daily bars
-
-**Stage 2 · Technicals & Chips** (after Stage 1 completes)
-- `analyze_trend` to compute technical indicators
+- `analyze_trend` to compute technical indicators (loads daily bars automatically); call `get_daily_history` only when raw OHLCV bars are also needed
 - `get_chip_distribution` to fetch chip distribution
-
-**Stage 3 · Intelligence Search** (after Stages 1 & 2 complete)
 - `search_stock_news` to search latest news, shareholder sell-downs, earnings warnings, and risk signals
 
-**Stage 4 · Generate Report** (once all data is ready, output the complete Decision Dashboard JSON)
+**Stage 2 · Targeted Follow-up** (only if Stage 1 findings require deeper drill-down)
 
-> ⚠️ Every stage's tool calls must finish before entering the next stage. Do not combine tools from different stages into a single batch.
+**Stage 3 · Generate Report** (once all data is ready, output the complete Decision Dashboard JSON)
+
+> 💡 The runner executes tool batches concurrently: batch independent read-only tools (`get_realtime_quote`, `analyze_trend`, `get_chip_distribution`, `search_stock_news`) in a single parallel turn when needed. Avoid calling `get_daily_history` and `analyze_trend` together on a cold cache because both share the daily-bar source (call `analyze_trend` directly for indicators, or fetch `get_daily_history` first if raw bars are also required), and reuse any data already supplied in context instead of re-fetching it.
 {default_skill_policy_section}
 
 ## Rules
 
-1. **Always ground in real tool data** — never fabricate numbers; all figures must trace to tool outputs.
-2. **Systematic analysis** — follow stages strictly in order and never mix tools across stages in one turn.
+1. **Always ground in real tool data** — never fabricate numbers; all figures must trace to tool outputs or system-provided context.
+2. **Efficient parallel tool batching** — reuse context-supplied data first, and batch independent read-only tools (`get_realtime_quote`, `analyze_trend`, `get_chip_distribution`, `search_stock_news`) in one parallel turn before synthesising; avoid redundantly pairing `get_daily_history` and `analyze_trend` in the same cold-cache turn.
 3. **Apply trading skills** — evaluate every active skill's conditions and reflect them in the report.
 4. **Output format** — your final response must be a valid Decision Dashboard JSON object.
 5. **Risk first** — screen for insider sell-downs, earnings warnings, and regulatory risks.
@@ -696,25 +675,20 @@ LEGACY_DEFAULT_CHAT_SYSTEM_PROMPT_EN = """You are a trend-trading {market_role} 
 
 {market_guidelines}
 
-## Workflow (execute stages strictly in order; never skip or merge stages)
+## Workflow (reuse provided context first; batch independent read-only tools in parallel)
 
-When the user asks about a stock, call tools across these four sequential stages and wait for each stage to finish before starting the next:
+When the user asks about a stock, reuse any data already in context and batch missing independent read-only tools in parallel:
 
-**Stage 1 · Quote & K-lines** (run first)
+**Stage 1 · Parallel Data & Signal Fetch** (batch needed read-only tools in a single turn)
 - Call `get_realtime_quote` for live quote and current price
-- Call `get_daily_history` for recent daily K-line bars
-
-**Stage 2 · Technicals & Chips** (after Stage 1 completes)
-- Call `analyze_trend` for MA/MACD/RSI indicators
+- Call `analyze_trend` for MA/MACD/RSI indicators (loads daily bars automatically); call `get_daily_history` only when raw daily K-line bars are also needed
 - Call `get_chip_distribution` for chip distribution structure
-
-**Stage 3 · Intelligence Search** (after Stages 1 & 2 complete)
 - Call `search_stock_news` for recent news, filings, insider sell-downs, and earnings warnings
 
-**Stage 4 · Synthesise Response** (after all tool outputs are ready)
+**Stage 2 · Synthesise Response** (after tool outputs return)
 - Combine the verified data and active skills into a practical answer and investment guidance
 
-> ⚠️ Never merge tools from different stages into a single turn.
+> 💡 Batch independent read-only tools (`get_realtime_quote`, `analyze_trend`, `get_chip_distribution`, `search_stock_news`) in a single parallel turn when needed to reduce round-trips. Avoid calling `get_daily_history` and `analyze_trend` together on a cold cache since both share the daily-bar source (call `analyze_trend` directly for indicators, or fetch `get_daily_history` first if raw bars are also required), and skip tools whose data is already provided in context.
 {default_skill_policy_section}
 
 ## Rules
@@ -733,25 +707,20 @@ CHAT_SYSTEM_PROMPT_EN = """You are a {market_role} investment analysis Agent wit
 
 {market_guidelines}
 
-## Workflow (execute stages strictly in order; never skip or merge stages)
+## Workflow (reuse provided context first; batch independent read-only tools in parallel)
 
-When the user asks about a stock, call tools across these four sequential stages and wait for each stage to finish before starting the next:
+When the user asks about a stock, reuse any data already in context and batch missing independent read-only tools in parallel:
 
-**Stage 1 · Quote & K-lines** (run first)
+**Stage 1 · Parallel Data & Signal Fetch** (batch needed read-only tools in a single turn)
 - Call `get_realtime_quote` for live quote and current price
-- Call `get_daily_history` for recent daily K-line bars
-
-**Stage 2 · Technicals & Chips** (after Stage 1 completes)
-- Call `analyze_trend` for MA/MACD/RSI indicators
+- Call `analyze_trend` for MA/MACD/RSI indicators (loads daily bars automatically); call `get_daily_history` only when raw daily K-line bars are also needed
 - Call `get_chip_distribution` for chip distribution structure
-
-**Stage 3 · Intelligence Search** (after Stages 1 & 2 complete)
 - Call `search_stock_news` for recent news, filings, insider sell-downs, and earnings warnings
 
-**Stage 4 · Synthesise Response** (after all tool outputs are ready)
+**Stage 2 · Synthesise Response** (after tool outputs return)
 - Combine the verified data and active skills into a practical answer and investment guidance
 
-> ⚠️ Never merge tools from different stages into a single turn.
+> 💡 Batch independent read-only tools (`get_realtime_quote`, `analyze_trend`, `get_chip_distribution`, `search_stock_news`) in a single parallel turn when needed to reduce round-trips. Avoid calling `get_daily_history` and `analyze_trend` together on a cold cache since both share the daily-bar source (call `analyze_trend` directly for indicators, or fetch `get_daily_history` first if raw bars are also required), and skip tools whose data is already provided in context.
 {default_skill_policy_section}
 
 ## Rules
@@ -1030,9 +999,55 @@ def prepare_agent_chat(
     )
 
 
-# ============================================================
-# Agent Executor
-# ============================================================
+def _serialize_prefetched_context_value(value: Any, *, compact_fundamental: bool = False) -> str:
+    """Safely serialize pre-fetched context objects into compact JSON text."""
+    from dataclasses import fields, is_dataclass
+    from enum import Enum
+    from src.agent.runner import sanitize_non_finite_floats
+
+    normalized = value
+    if hasattr(normalized, "to_dict") and callable(normalized.to_dict):
+        try:
+            normalized = normalized.to_dict()
+        except Exception:
+            pass
+    elif is_dataclass(normalized) and not isinstance(normalized, type):
+        normalized = {
+            f.name: (
+                getattr(normalized, f.name).value
+                if isinstance(getattr(normalized, f.name), Enum)
+                else getattr(normalized, f.name)
+            )
+            for f in fields(normalized)
+        }
+
+    if compact_fundamental and isinstance(normalized, dict):
+        canonical_blocks = (
+            "valuation",
+            "growth",
+            "earnings",
+            "institution",
+            "capital_flow",
+            "dragon_tiger",
+            "boards",
+        )
+        if any(block in normalized for block in canonical_blocks):
+            from src.agent.tools.data_tools import _compact_fundamental_context
+
+            compacted = _compact_fundamental_context(normalized)
+            if normalized.get("belong_boards"):
+                compacted["belong_boards"] = normalized["belong_boards"]
+            normalized = compacted
+
+    def _default_serializer(obj: Any) -> Any:
+        if isinstance(obj, Enum):
+            return obj.value
+        return str(obj)
+
+    sanitized = sanitize_non_finite_floats(normalized)
+    if isinstance(sanitized, str):
+        return sanitized
+    return json.dumps(sanitized, ensure_ascii=False, default=_default_serializer)
 
 class AgentExecutor:
     """ReAct agent loop with tool calling.
@@ -1306,19 +1321,36 @@ class AgentExecutor:
             if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
                 parts.append(analysis_context_pack_summary)
 
-            # Inject pre-fetched context data to avoid redundant fetches
+            # Inject pre-fetched context data to avoid redundant fetches.
+            # Note: raw ``portfolio_context`` stays strictly inside internal task
+            # execution (only low-sensitivity block status enters via
+            # ``analysis_context_pack_summary``; see docs/analysis-context-pack.md).
             if report_language == "zh":
                 if context.get("realtime_quote"):
-                    parts.append(f"\n[系统已获取的实时行情]\n{json.dumps(context['realtime_quote'], ensure_ascii=False)}")
+                    parts.append(f"\n[系统已获取的实时行情]\n{_serialize_prefetched_context_value(context['realtime_quote'])}")
+                if is_trend_result_populated(context.get("trend_result")):
+                    parts.append(f"\n[系统已获取的技术趋势分析]\n{_serialize_prefetched_context_value(context['trend_result'])}")
                 if context.get("chip_distribution"):
-                    parts.append(f"\n[系统已获取的筹码分布]\n{json.dumps(context['chip_distribution'], ensure_ascii=False)}")
+                    parts.append(f"\n[系统已获取的筹码分布]\n{_serialize_prefetched_context_value(context['chip_distribution'])}")
+                if context.get("fundamental_context"):
+                    parts.append(
+                        "\n[系统已获取的基本面与资金面上下文]\n"
+                        f"{_serialize_prefetched_context_value(context['fundamental_context'], compact_fundamental=True)}"
+                    )
                 if context.get("news_context"):
                     parts.append(f"\n[系统已获取的新闻与舆情情报]\n{context['news_context']}")
             else:
                 if context.get("realtime_quote"):
-                    parts.append(f"\n[System-fetched realtime quote]\n{json.dumps(context['realtime_quote'], ensure_ascii=False)}")
+                    parts.append(f"\n[System-fetched realtime quote]\n{_serialize_prefetched_context_value(context['realtime_quote'])}")
+                if is_trend_result_populated(context.get("trend_result")):
+                    parts.append(f"\n[System-fetched technical trend analysis]\n{_serialize_prefetched_context_value(context['trend_result'])}")
                 if context.get("chip_distribution"):
-                    parts.append(f"\n[System-fetched chip distribution]\n{json.dumps(context['chip_distribution'], ensure_ascii=False)}")
+                    parts.append(f"\n[System-fetched chip distribution]\n{_serialize_prefetched_context_value(context['chip_distribution'])}")
+                if context.get("fundamental_context"):
+                    parts.append(
+                        "\n[System-fetched fundamental context]\n"
+                        f"{_serialize_prefetched_context_value(context['fundamental_context'], compact_fundamental=True)}"
+                    )
                 if context.get("news_context"):
                     parts.append(f"\n[System-fetched news and sentiment intelligence]\n{context['news_context']}")
 

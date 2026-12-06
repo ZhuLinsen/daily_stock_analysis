@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import tempfile
@@ -12,7 +13,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 from sqlalchemy.exc import OperationalError
@@ -1937,6 +1938,480 @@ class PortfolioServiceTestCase(unittest.TestCase):
                 currency="CNY",
                 split_ratio=0.99999999,
             )
+
+    def test_empty_position_split_edits_allow_unaffected_legacy_oversell(self) -> None:
+        aid = self.service.create_account(name="EmptySplitLegacy", broker="Demo", market="cn", base_currency="CNY")["id"]
+        empty_forward_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 1),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=2.0,
+        )
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 3),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        # Simulate pre-existing legacy oversell by deleting buy directly in repo.
+        with self.service.repo.portfolio_write_session() as session:
+            self.service.repo.delete_trade_in_session(session=session, trade_id=buy["id"])
+
+        # Editing splits on an empty Jan 1 position does not introduce or worsen oversell.
+        self.assertTrue(self.service.delete_corporate_action_event(empty_forward_split["id"]))
+        reverse_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 1),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=0.5,
+        )
+        self.assertGreater(reverse_split["id"], 0)
+
+        # Adding a second non-empty buy + split whose removal worsens Jan 3 still rejects.
+        aid2 = self.service.create_account(name="NonEmptySplit", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid2,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=5,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        active_split = self.service.record_corporate_action(
+            account_id=aid2,
+            symbol="600519",
+            effective_date=date(2026, 1, 2),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=2.0,
+        )
+        self.service.record_trade(
+            account_id=aid2,
+            symbol="600519",
+            trade_date=date(2026, 1, 3),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_corporate_action_event(active_split["id"])
+
+    def test_tiny_avg_cost_missing_price_counts_as_unavailable_in_risk_report(self) -> None:
+        from src.services.portfolio_risk_service import PortfolioRiskService
+        from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
+
+        aid = self.service.create_account(name="TinyCost", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=100,
+            price=0.000000001,
+            market="cn",
+            currency="CNY",
+        )
+        risk_service = PortfolioRiskService(portfolio_service=self.service)
+        with patch.object(
+            self.service,
+            "_resolve_position_price",
+            return_value=MagicMock(
+                last_price=0.0,
+                source="missing",
+                provider=None,
+                price_date=None,
+                is_stale=True,
+                is_available=False,
+            ),
+        ):
+            report = risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 3))
+
+        stop_loss = report["stop_loss"]
+        self.assertEqual(stop_loss["evaluated_count"], 0)
+        self.assertEqual(stop_loss["unavailable_count"], 1)
+        self.assertEqual(stop_loss["unavailable_symbols"], ["600519"])
+
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account",
+            target=str(aid),
+            alert_type="portfolio_stop_loss",
+            parameters={"mode": "near"},
+            metadata={"persisted_rule_id": 9, "effective_target": f"account:{aid}"},
+        )
+        alert_res = evaluate_portfolio_risk_alert(
+            rule,
+            risk_service=type("_RS", (), {"get_risk_report": staticmethod(lambda **_kw: report)})(),
+        )
+        self.assertEqual(alert_res["record_status"], "degraded")
+        self.assertIsNone(alert_res["observed_value"])
+        self.assertFalse(json.loads(alert_res["diagnostics"])["data_available"])
+
+    def test_default_currency_for_all_supported_markets(self) -> None:
+        expected = {
+            "cn": "CNY",
+            "hk": "HKD",
+            "us": "USD",
+            "jp": "JPY",
+            "kr": "KRW",
+            "tw": "TWD",
+            "au": "AUD",
+        }
+        for market, expected_currency in expected.items():
+            with self.subTest(market=market):
+                self.assertEqual(PortfolioService._default_currency_for_market(market), expected_currency)
+                account = self.service.create_account(
+                    name=f"default-{market}",
+                    broker="Demo",
+                    market=market,
+                    base_currency=expected_currency,
+                )
+                aid = account["id"]
+                symbol_map = {
+                    "cn": "600519",
+                    "hk": "HK00700",
+                    "us": "AAPL",
+                    "jp": "7203.T",
+                    "kr": "005930.KS",
+                    "tw": "2330.TW",
+                    "au": "BHP.AX",
+                }
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol_map[market],
+                    trade_date=date(2026, 1, 2),
+                    side="buy",
+                    quantity=10,
+                    price=100,
+                )
+                trades = self.service.list_trade_events(account_id=aid)["items"]
+                self.assertEqual(trades[0]["currency"], expected_currency)
+
+    def test_legacy_cny_holdings_in_jp_kr_tw_support_omitted_currency_sell_and_corporate_actions(self) -> None:
+        cases = [
+            ("kr", "005930.KS", "KRW"),
+            ("jp", "7203.T", "JPY"),
+            ("tw", "2330.TW", "TWD"),
+        ]
+        for market, symbol, native_currency in cases:
+            with self.subTest(market=market):
+                account = self.service.create_account(
+                    name=f"legacy-{market}",
+                    broker="Demo",
+                    market=market,
+                    base_currency=native_currency,
+                )
+                aid = account["id"]
+
+                # Simulate pre-upgrade buy saved with legacy default currency="CNY".
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 2),
+                    side="buy",
+                    quantity=10,
+                    price=100.0,
+                    currency="CNY",
+                )
+
+                # Omitted-currency dividend and split must attach to the legacy CNY position.
+                self.service.record_corporate_action(
+                    account_id=aid,
+                    symbol=symbol,
+                    effective_date=date(2026, 1, 3),
+                    action_type="cash_dividend",
+                    cash_dividend_per_share=2.0,
+                )
+                self.service.record_corporate_action(
+                    account_id=aid,
+                    symbol=symbol,
+                    effective_date=date(2026, 1, 4),
+                    action_type="split_adjustment",
+                    split_ratio=2.0,
+                )
+
+                actions = self.service.list_corporate_action_events(account_id=aid)["items"]
+                self.assertEqual(len(actions), 2)
+                self.assertEqual({item["currency"] for item in actions}, {"CNY"})
+
+                # After 2:1 split, 20 legacy CNY shares exist; omitted-currency partial sell must succeed.
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 5),
+                    side="sell",
+                    quantity=5,
+                    price=60.0,
+                )
+
+                # Oversell guard still applies to the remaining 15 shares.
+                with self.assertRaises(PortfolioOversellError):
+                    self.service.record_trade(
+                        account_id=aid,
+                        symbol=symbol,
+                        trade_date=date(2026, 1, 6),
+                        side="sell",
+                        quantity=20,
+                        price=60.0,
+                    )
+
+                # Close remaining 15 legacy CNY shares without specifying currency.
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 6),
+                    side="sell",
+                    quantity=15,
+                    price=60.0,
+                )
+
+                # Once legacy CNY holding is closed, new omitted-currency buys use the native market currency.
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 7),
+                    side="buy",
+                    quantity=4,
+                    price=65.0,
+                )
+                self.service.record_corporate_action(
+                    account_id=aid,
+                    symbol=symbol,
+                    effective_date=date(2026, 1, 8),
+                    action_type="cash_dividend",
+                    cash_dividend_per_share=1.0,
+                )
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 9),
+                    side="sell",
+                    quantity=2,
+                    price=70.0,
+                )
+
+                trades_desc = self.service.list_trade_events(account_id=aid)["items"]
+                currencies_by_date = {(item["trade_date"], item["side"]): item["currency"] for item in trades_desc}
+                self.assertEqual(currencies_by_date[("2026-01-02", "buy")], "CNY")
+                self.assertEqual(currencies_by_date[("2026-01-05", "sell")], "CNY")
+                self.assertEqual(currencies_by_date[("2026-01-06", "sell")], "CNY")
+                self.assertEqual(currencies_by_date[("2026-01-07", "buy")], native_currency)
+                self.assertEqual(currencies_by_date[("2026-01-09", "sell")], native_currency)
+
+                latest_actions = self.service.list_corporate_action_events(account_id=aid)["items"]
+                action_currency_by_date = {item["effective_date"]: item["currency"] for item in latest_actions}
+                self.assertEqual(action_currency_by_date["2026-01-03"], "CNY")
+                self.assertEqual(action_currency_by_date["2026-01-04"], "CNY")
+                self.assertEqual(action_currency_by_date["2026-01-08"], native_currency)
+
+    def test_legacy_cny_holdings_continue_coherently_across_omitted_currency_buy_corp_and_single_sell(self) -> None:
+        cases = [
+            ("kr", "005930.KS", "KRW"),
+            ("jp", "7203.T", "JPY"),
+            ("tw", "2330.TW", "TWD"),
+        ]
+        for market, symbol, native_currency in cases:
+            with self.subTest(market=market):
+                account = self.service.create_account(
+                    name=f"coherent-{market}",
+                    broker="Demo",
+                    market=market,
+                    base_currency=native_currency,
+                )
+                aid = account["id"]
+
+                # Fund purchase amount in CNY so post-trade cash starts at 0.
+                self.service.record_cash_ledger(
+                    account_id=aid,
+                    event_date=date(2026, 1, 1),
+                    direction="in",
+                    amount=2000.0,
+                    currency="CNY",
+                )
+                self.service.repo.save_fx_rate(
+                    from_currency="CNY",
+                    to_currency=native_currency,
+                    rate_date=date(2026, 1, 1),
+                    rate=10.0,
+                    source="manual",
+                    is_stale=False,
+                )
+
+                # Legacy pre-upgrade buy (10 shares in CNY) + post-upgrade omitted-currency buy (10 shares)
+                # must stay in the same legacy CNY position instead of splitting across two currency buckets.
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 2),
+                    side="buy",
+                    quantity=10,
+                    price=100.0,
+                    currency="CNY",
+                )
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 3),
+                    side="buy",
+                    quantity=10,
+                    price=100.0,
+                )
+
+                # Omitted-currency dividend (5/share) credits all 20 shares (= 100 CNY -> 1000 native).
+                self.service.record_corporate_action(
+                    account_id=aid,
+                    symbol=symbol,
+                    effective_date=date(2026, 1, 4),
+                    action_type="cash_dividend",
+                    cash_dividend_per_share=5.0,
+                )
+                # Omitted-currency 2:1 split splits all 20 shares -> 40 shares at avg_cost 50.
+                self.service.record_corporate_action(
+                    account_id=aid,
+                    symbol=symbol,
+                    effective_date=date(2026, 1, 5),
+                    action_type="split_adjustment",
+                    split_ratio=2.0,
+                )
+
+                for cost_method in ("fifo", "avg"):
+                    snapshot = self.service.get_portfolio_snapshot(
+                        account_id=aid,
+                        as_of=date(2026, 1, 5),
+                        cost_method=cost_method,
+                    )
+                    acct = snapshot["accounts"][0]
+                    # 20 shares * 5 CNY dividend = 100 CNY * 10 FX = 1000 native currency.
+                    self.assertAlmostEqual(acct["total_cash"], 1000.0, places=4)
+                    self.assertEqual(len(acct["positions"]), 1)
+                    pos = acct["positions"][0]
+                    self.assertEqual(pos["currency"], "CNY")
+                    self.assertAlmostEqual(pos["quantity"], 40.0, places=4)
+                    self.assertAlmostEqual(pos["avg_cost"], 50.0, places=4)
+
+                # A single omitted-currency sell exceeding the pre-upgrade lot (35 of 40 shares) must succeed.
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 6),
+                    side="sell",
+                    quantity=35,
+                    price=55.0,
+                )
+                with self.assertRaises(PortfolioOversellError):
+                    self.service.record_trade(
+                        account_id=aid,
+                        symbol=symbol,
+                        trade_date=date(2026, 1, 7),
+                        side="sell",
+                        quantity=6,
+                        price=55.0,
+                    )
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 7),
+                    side="sell",
+                    quantity=5,
+                    price=55.0,
+                )
+
+                # Once closed, a new omitted-currency buy starts cleanly in the native market currency.
+                self.service.record_trade(
+                    account_id=aid,
+                    symbol=symbol,
+                    trade_date=date(2026, 1, 8),
+                    side="buy",
+                    quantity=10,
+                    price=60.0,
+                )
+                reopened = self.service.get_portfolio_snapshot(
+                    account_id=aid,
+                    as_of=date(2026, 1, 8),
+                    cost_method="fifo",
+                )
+                self.assertEqual(len(reopened["accounts"][0]["positions"]), 1)
+                self.assertEqual(reopened["accounts"][0]["positions"][0]["currency"], native_currency)
+
+    def test_preupgrade_explicit_dual_currency_corporate_actions_are_not_double_applied(self) -> None:
+        account = self.service.create_account(
+            name="kr-dual-explicit",
+            broker="Demo",
+            market="kr",
+            base_currency="KRW",
+        )
+        aid = account["id"]
+
+        # Pre-upgrade account holds explicit CNY (10 shares) and explicit KRW (10 shares)
+        # with separate explicit 2:1 split events recorded for each currency.
+        self.service.record_trade(
+            account_id=aid,
+            symbol="005930.KS",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=100.0,
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="005930.KS",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=100.0,
+            currency="KRW",
+        )
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="005930.KS",
+            effective_date=date(2026, 1, 3),
+            action_type="split_adjustment",
+            split_ratio=2.0,
+            currency="CNY",
+        )
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="005930.KS",
+            effective_date=date(2026, 1, 3),
+            action_type="split_adjustment",
+            split_ratio=2.0,
+            currency="KRW",
+        )
+
+        for cost_method in ("fifo", "avg"):
+            snapshot = self.service.get_portfolio_snapshot(
+                account_id=aid,
+                as_of=date(2026, 1, 4),
+                cost_method=cost_method,
+            )
+            by_currency = {pos["currency"]: pos for pos in snapshot["accounts"][0]["positions"]}
+            self.assertAlmostEqual(by_currency["CNY"]["quantity"], 20.0, places=4)
+            self.assertAlmostEqual(by_currency["KRW"]["quantity"], 20.0, places=4)
 
 
 if __name__ == "__main__":

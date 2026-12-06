@@ -18,7 +18,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from bot.commands.base import BotCommand
 from bot.models import BotMessage, BotResponse
 from data_provider.base import canonical_stock_code
+from data_provider.us_index_mapping import normalize_us_hyphen_symbol
 from src.config import get_config
+from src.services.stock_code_utils import (
+    normalize_code,
+    resolve_index_stock_code_for_analysis,
+)
+from src.services.stock_list_parser import ParseStatus, parse_analysis_target
+from src.services.watchlist_service import validate_watchlist_code
 from src.storage import get_db
 
 logger = logging.getLogger(__name__)
@@ -47,15 +54,40 @@ class AskCommand(BotCommand):
     def usage(self) -> str:
         return "/ask <股票代码[,代码2,...]> [技能名称]"
 
+    @staticmethod
+    def _validate_and_normalize_token(raw_token: str) -> Optional[str]:
+        """Return canonical 7-market stock/index code when valid, else ``None``."""
+        cleaned = (raw_token or "").strip().strip(",，").strip()
+        if not cleaned:
+            return None
+
+        target = parse_analysis_target(cleaned)
+        if target.asset_type == ParseStatus.INDEX:
+            return target.canonical_id
+
+        try:
+            validated = validate_watchlist_code(cleaned, allow_watchlist_aliases=False)
+        except ValueError:
+            return None
+
+        upper_target = parse_analysis_target(validated.upper())
+        if upper_target.asset_type == ParseStatus.UNSUPPORTED:
+            return None
+        lowered = cleaned.casefold()
+        if normalize_code(validated) is None or (
+            re.fullmatch(r"(?:sh|sz)\d{6}", lowered) and lowered[2:].startswith("999")
+        ):
+            return None
+        return (
+            normalize_us_hyphen_symbol(validated)
+            or resolve_index_stock_code_for_analysis(validated)
+        )
+
     def _merge_code_args(self, args: List[str]) -> tuple[str, List[str]]:
         """Merge stock code arguments separated by commas or explicit ``vs`` markers."""
         if not args:
             return "", []
 
-        code_like = re.compile(
-            r"^,?(\d{6}|hk\d{5}|[A-Za-z]{1,5}(\.[A-Za-z]{1,2})?),?$",
-            re.IGNORECASE,
-        )
         raw_codes_parts = [args[0]]
         rest_args = list(args[1:])
 
@@ -63,7 +95,11 @@ class AskCommand(BotCommand):
             token = rest_args[0]
             prev = raw_codes_parts[-1].rstrip()
 
-            if token.lower() == "vs" and len(rest_args) > 1 and code_like.match(rest_args[1]):
+            if (
+                token.lower() == "vs"
+                and len(rest_args) > 1
+                and self._validate_and_normalize_token(rest_args[1]) is not None
+            ):
                 raw_codes_parts.append(rest_args[1])
                 rest_args = rest_args[2:]
                 continue
@@ -74,7 +110,7 @@ class AskCommand(BotCommand):
                 or token.lstrip().startswith(",")
                 or token.lstrip().startswith("，")
             )
-            if code_like.match(token) and has_comma_separator:
+            if has_comma_separator and self._validate_and_normalize_token(token) is not None:
                 raw_codes_parts.append(token)
                 rest_args = rest_args[1:]
                 continue
@@ -87,19 +123,22 @@ class AskCommand(BotCommand):
 
     def _parse_stock_codes(self, raw: str) -> List[str]:
         """Parse one or more stock codes from the first argument."""
-        parts = [p.strip().upper() for p in raw.replace("，", ",").split(",") if p.strip()]
-        return [canonical_stock_code(part) for part in parts]
+        parts = [p.strip() for p in raw.replace("，", ",").split(",") if p.strip()]
+        parsed: List[str] = []
+        for part in parts:
+            resolved = self._validate_and_normalize_token(part)
+            parsed.append(resolved if resolved is not None else canonical_stock_code(part.upper()))
+        return parsed
 
     def _validate_single_code(self, code: str) -> Optional[str]:
-        """Validate a single stock code format."""
-        normalized = code.upper()
-        is_a_stock = re.match(r"^\d{6}$", normalized)
-        is_hk_stock = re.match(r"^HK\d{5}$", normalized)
-        is_us_stock = re.match(r"^[A-Z]{1,5}(\.[A-Z]{1,2})?$", normalized)
-
-        if not (is_a_stock or is_hk_stock or is_us_stock):
-            return f"无效的股票代码: {normalized}（A股6位数字 / 港股HK+5位数字 / 美股1-5个字母）"
-        return None
+        """Validate a single 7-market stock or registered index code format."""
+        if self._validate_and_normalize_token(code) is not None:
+            return None
+        normalized = (code or "").strip().upper()
+        return (
+            f"无效的股票代码: {normalized}"
+            f"（支持 A股 / 港股 / 美股 / 日股.T / 韩股.KS|.KQ / 台股.TW|.TWO / 澳股.AX / 已登记指数）"
+        )
 
     def validate_args(self, args: List[str]) -> Optional[str]:
         """Validate arguments."""

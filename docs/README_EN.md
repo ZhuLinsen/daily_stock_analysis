@@ -21,7 +21,7 @@
   </a>
 </p>
 
-**AI-powered stock analysis system for A-shares / Hong Kong / US / Japanese / Korean / Taiwan stocks**
+**AI-powered stock analysis system for A-shares / Hong Kong / US / Japanese / Korean / Taiwan / Australian (ASX) stocks**
 
 Analyze your watchlist daily -> generate a decision dashboard -> push to Telegram / Discord / Slack / Email / WeChat Work / Feishu.
 
@@ -55,7 +55,7 @@ English | [简体中文](../README.md) | [繁體中文](README_CHT.md)
 | Capability | Coverage |
 |------------|----------|
 | AI decision reports | Core conclusion, score, trend, entry/exit levels, risk alerts, catalysts, and action checklist |
-| Multi-market data | Covers A-shares, Hong Kong, US, Japanese, Korean, Taiwan stocks, and ETFs, with quotes, K-lines, technical indicators, news, announcements, fundamentals, and report context. Data-source coverage and market boundaries are documented in [market boundaries](./market-support_EN.md) |
+| Multi-market data | Covers A-shares, Hong Kong, US, Japanese, Korean, Taiwan, Australian (ASX) stocks, and ETFs, with quotes, K-lines, technical indicators, news, announcements, fundamentals, and report context. Data-source coverage and market boundaries are documented in [market boundaries](./market-support_EN.md) |
 | Web / desktop workspace | Manual analysis, task progress, history, full Markdown reports, backtest, portfolio, settings, and light/dark themes |
 | Agent strategy chat | Multi-turn Q&A with 20 built-in strategies across Web/Bot/API |
 | Smart import & autocomplete | Image, CSV/Excel, clipboard import; code/name/pinyin/alias autocomplete |
@@ -94,14 +94,14 @@ Start with one provider and one API key. For multi-model routing, image recognit
 
 | Secret Name | Description | Required |
 |-------------|-------------|:--------:|
-| `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) API key for leading global models at lower cost | **Recommended** |
-| `LLM_X6AI_API_KEY` | [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) API key for affordable access to 100+ models, including Claude and GPT | **Recommended** |
+| `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) single-key API key for leading global models at lower cost | **Recommended** |
 | `GEMINI_API_KEY` | Google Gemini API key | Optional |
+| `DEEPSEEK_API_KEY` | Official DeepSeek API key | Optional |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API key | Optional |
-| `OPENAI_API_KEY` | OpenAI-compatible API key, including DeepSeek and Qwen-compatible services | Optional |
-| `OPENAI_BASE_URL` / `OPENAI_MODEL` | Fill these when using an OpenAI-compatible provider | Optional |
+| `OPENAI_API_KEY` | OpenAI-compatible relay or official OpenAI API key | Optional |
+| `OPENAI_BASE_URL` / `OPENAI_MODEL` | Fill these when using an OpenAI-compatible relay (accepts raw model IDs directly; if an upstream ID starts with `openai/` such as `openai/gpt-4o`, write `openai/openai/gpt-4o`) | Optional |
 
-> Ollama is better suited for local or Docker deployment. GitHub Actions is usually smoother with a cloud API.
+> **Using [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) (Recommended multi-model aggregator for Claude, GPT & 100+ models)**: x6.ai uses channel mode—besides adding `LLM_X6AI_API_KEY` in **Secrets**, also set `LLM_CHANNELS=x6ai`, `LLM_X6AI_PROTOCOL=openai`, `LLM_X6AI_BASE_URL=https://api.x6.ai/v1`, and `LLM_X6AI_MODELS=<model-id>` in **Variables** (`LLM_X6AI_API_KEY` alone does not activate a route; if a console model ID starts with `openai/` such as `openai/gpt-4o`, write `openai/openai/gpt-4o` so the upstream prefix is preserved—verify available models via the [x6.ai Models API docs](https://x6.ai/zh/docs/api/models) and your account connection test). Ollama is better suited for local or Docker deployment.
 
 **Notification channels (configure at least one)**
 
@@ -120,7 +120,7 @@ More channels, signatures, email groups, and Markdown-to-image settings are in [
 
 | Secret Name | Description | Required |
 |-------------|-------------|:--------:|
-| `STOCK_LIST` | Watchlist codes, such as `600519,hk00700,AAPL,7203.T,005930.KS,2330.TW`; registered-index explicit codes (e.g. `sh000016`, `930606.CSI`) are supported via the one-shot `--stocks` argument or the GitHub Actions entry — see [Index watchlist configuration](./full-guide_EN.md#index-watchlist-configuration) | ✅ |
+| `STOCK_LIST` | Watchlist codes, such as `600519,hk00700,AAPL,7203.T,005930.KS,2330.TW,BHP.AX`; registered-index explicit codes (e.g. `sh000016`, `930606.CSI`) are supported via the one-shot `--stocks` argument or the GitHub Actions entry — see [Index watchlist configuration](./full-guide_EN.md#index-watchlist-configuration) | ✅ |
 
 **News sources (recommended)**
 
@@ -185,7 +185,7 @@ Common commands:
 ```bash
 python main.py --debug --no-notify   # verbose debug logs (runs full analysis and market review; suppresses notifications only)
 python main.py --dry-run --no-market-review --no-notify   # stock-pipeline dry-run without market review or push
-python main.py --stocks 600519,hk00700,AAPL,2330.TW --no-market-review  # specific tickers only (skip default market review)
+python main.py --stocks 600519,hk00700,AAPL,2330.TW,BHP.AX --no-market-review  # specific tickers only (skip default market review)
 python main.py --market-review
 python main.py --schedule
 python main.py --serve-only

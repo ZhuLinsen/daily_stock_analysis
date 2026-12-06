@@ -5,6 +5,7 @@
  */
 
 import {
+  clearStockIndexCache,
   loadStockIndex,
   compressIndex,
   findStockInIndex,
@@ -83,6 +84,7 @@ describe('stockIndexLoader', () => {
   ];
 
   beforeEach(() => {
+    clearStockIndexCache();
     vi.clearAllMocks();
   });
 
@@ -271,6 +273,37 @@ describe('stockIndexLoader', () => {
       expect(result.data[0].canonicalCode).toBe('600519.SH');
       expect(result.data[1].canonicalCode).toBe('sh000300');
       expect(result.data[1].nameZh).toBe('沪深300');
+    });
+
+    test('caches successful loads and deduplicates concurrent requests without caching failures', async () => {
+      mockFetch.mockRejectedValueOnce(new Error('transient error'));
+      const failed = await loadStockIndex();
+      expect(failed.fallback).toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      let resolveFetch!: (res: Response) => void;
+      mockFetch.mockImplementationOnce(
+        () => new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+      );
+
+      const firstPromise = loadStockIndex();
+      const secondPromise = loadStockIndex();
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      resolveFetch({
+        ok: true,
+        json: async () => mockIndexData,
+      } as unknown as Response);
+
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+      expect(first.loaded).toBe(true);
+      expect(second).toBe(first);
+
+      const third = await loadStockIndex();
+      expect(third).toBe(first);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
     });
   });
 

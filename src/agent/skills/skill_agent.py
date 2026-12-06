@@ -23,24 +23,47 @@ from src.report_language import localize_strategy_skill, normalize_report_langua
 logger = logging.getLogger(__name__)
 
 
+DEFAULT_SKILL_TOOL_NAMES: tuple[str, ...] = (
+    "get_daily_history",
+    "analyze_trend",
+    "get_realtime_quote",
+    "calculate_quant_factors",
+    "get_chip_distribution",
+    "get_stock_info",
+    "get_sector_rankings",
+    "search_stock_news",
+)
+
+
 class SkillAgent(BaseAgent):
     """Agent that evaluates a single trading skill for a stock."""
 
     max_steps = 4
+    tool_names = list(DEFAULT_SKILL_TOOL_NAMES)
 
-    def __init__(self, skill_id: Optional[str] = None, strategy_id: Optional[str] = None, **kwargs):
+    def __init__(
+        self,
+        skill_id: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        skill_manager=None,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         resolved_skill_id = skill_id or strategy_id
         if not resolved_skill_id:
             raise ValueError("skill_id is required")
         self.skill_id = resolved_skill_id
         self.agent_name = build_skill_agent_name(resolved_skill_id)
-        self._skill = self._load_skill(resolved_skill_id)
+        self._skill = (
+            skill_manager.get(resolved_skill_id)
+            if skill_manager is not None
+            else self._load_skill(resolved_skill_id)
+        )
 
-        if self._skill:
-            tool_names = self._skill.required_tools
-            if tool_names:
-                self.tool_names = list(tool_names)
+        if self._skill and self._skill.required_tools:
+            self.tool_names = list(self._skill.required_tools)
+        else:
+            self.tool_names = list(DEFAULT_SKILL_TOOL_NAMES)
 
     @staticmethod
     def _load_skill(skill_id: str):

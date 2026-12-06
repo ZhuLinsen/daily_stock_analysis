@@ -36,23 +36,43 @@ class _QuantRow:
     analysis_history_id: int | None = None
     code: str | None = "600519"
     eval_window_days: int = 10
-    engine_version: str = "v1.1"
+    engine_version: str = "v1.2"
 
 
 class BacktestQuantMetricsTestCase(unittest.TestCase):
-    def test_same_day_signals_compound_as_independent_samples(self) -> None:
+    def test_same_day_signals_group_into_equal_weight_cohort(self) -> None:
         rows = [
             _QuantRow(code=code, analysis_date=date(2026, 2, 10), analysis_history_id=index,
-                      simulated_return_pct=10.0)
-            for index, code in enumerate(("600519", "AAPL"), 1)
+                      simulated_return_pct=ret)
+            for index, (code, ret) in enumerate(
+                (("600519", 10.0), ("AAPL", 20.0), ("00700", 0.0)),
+                1,
+            )
         ]
+        # Add a same-day cash ("观望") row that must not dilute the active cohort
+        rows.append(
+            _QuantRow(
+                code="TSLA",
+                analysis_date=date(2026, 2, 10),
+                analysis_history_id=4,
+                position_recommendation="cash",
+                outcome="neutral",
+                simulated_return_pct=0.0,
+                simulated_exit_reason="cash",
+                operation_advice="观望",
+            )
+        )
         summary = BacktestEngine.compute_summary(
             results=rows, scope="overall", code=OVERALL_SENTINEL_CODE,
-            eval_window_days=10, engine_version="v1.1",
+            eval_window_days=10, engine_version="v1.2",
         )
         quant = summary["quant_metrics"]
-        self.assertEqual(quant["sample_count"], 2)
-        self.assertAlmostEqual(quant["cumulative_return_pct"], 21.0)
+        self.assertEqual(quant["sample_count"], 4)
+        self.assertEqual(quant["active_trade_count"], 3)
+        self.assertAlmostEqual(quant["cumulative_return_pct"], 10.0)
+        self.assertAlmostEqual(quant["expectancy_pct"], 10.0)
+        self.assertEqual(len(quant["equity_curve"]), 1)
+        self.assertEqual(quant["equity_curve"][0]["return_pct"], 10.0)
 
     def test_computes_profit_factor_drawdown_ratios_and_chronological_equity(self) -> None:
         rows = [
@@ -103,7 +123,7 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
             scope="overall",
             code=OVERALL_SENTINEL_CODE,
             eval_window_days=10,
-            engine_version="v1.1",
+            engine_version="v1.2",
         )
         qm = summary["quant_metrics"]
         self.assertIsNotNone(qm)
@@ -114,7 +134,8 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
         self.assertEqual(qm["avg_win_pct"], 12.5)
         self.assertEqual(qm["avg_loss_pct"], -5.0)
         self.assertEqual(qm["payoff_ratio"], 2.5)
-        self.assertEqual(qm["expectancy_pct"], 5.0)
+        # Active trades: [10.0, -5.0, 15.0] -> mean = 20.0 / 3 = 6.67% (undiluted by cash 0%)
+        self.assertEqual(qm["expectancy_pct"], 6.67)
         # (1.10) * (0.95) * (1.15) * (1.0) - 1 = 0.20174999999999987 -> 20.17%
         self.assertEqual(qm["cumulative_return_pct"], 20.17)
         self.assertEqual(qm["max_drawdown_pct"], 5.0)
@@ -145,16 +166,16 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
             scope="overall",
             code=OVERALL_SENTINEL_CODE,
             eval_window_days=10,
-            engine_version="v1.1",
+            engine_version="v1.2",
         )
         self.assertEqual(empty_summary["quant_metrics"]["sample_count"], 0)
         self.assertIsNone(empty_summary["quant_metrics"]["profit_factor"])
         self.assertEqual(empty_summary["quant_metrics"]["equity_curve"], [])
 
-        # Constant positive returns: no losses and zero stdev -> None profit_factor/sharpe
+        # Constant positive returns across 50 trading dates: no losses and zero stdev -> None profit_factor/sharpe
         rows = [
             _QuantRow(
-                analysis_date=date(2026, 1, 1),
+                analysis_date=date(2026, 1, 1) + timedelta(days=i - 1),
                 analysis_history_id=i,
                 simulated_return_pct=2.0,
                 stock_return_pct=2.0,
@@ -174,7 +195,7 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
             scope="stock",
             code="AAPL",
             eval_window_days=5,
-            engine_version="v1.1",
+            engine_version="v1.2",
         )["quant_metrics"]
         self.assertEqual(qm["sample_count"], 50)
         self.assertEqual(len(qm["equity_curve"]), 40)
@@ -190,7 +211,7 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
             scope="overall",
             code=OVERALL_SENTINEL_CODE,
             eval_window_days=10,
-            engine_version="v1.1",
+            engine_version="v1.2",
             total_evaluations=5,
             completed_count=5,
             insufficient_count=0,
@@ -215,7 +236,7 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
             scope="overall",
             code=OVERALL_SENTINEL_CODE,
             eval_window_days=10,
-            engine_version="v1.1",
+            engine_version="v1.2",
         )
         model = BacktestService._build_summary_model(summary_data)
         hydrated = BacktestService._summary_to_dict(model)
@@ -242,7 +263,7 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
             scope="overall",
             code=OVERALL_SENTINEL_CODE,
             eval_window_days=10,
-            engine_version="v1.1",
+            engine_version="v1.2",
         )["quant_metrics"]
         curve = quant["equity_curve"]
         self.assertEqual(len(curve), 40)
@@ -283,7 +304,7 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
             scope="overall",
             code=OVERALL_SENTINEL_CODE,
             eval_window_days=10,
-            engine_version="v1.1",
+            engine_version="v1.2",
         )["quant_metrics"]
         self.assertEqual(quant["max_drawdown_pct"], 0.01)
         self.assertIsNone(quant["calmar_ratio"])
@@ -314,7 +335,7 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
         service.repo.list_results.return_value = rows
 
         mock_config = SimpleNamespace(
-            backtest_engine_version="v1.1",
+            backtest_engine_version="v1.2",
             backtest_eval_window_days=10,
         )
         with patch("src.services.backtest_service.get_config", return_value=mock_config):
@@ -336,7 +357,7 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
         base_day = date(2020, 1, 1)
         rows = [
             _QuantRow(
-                analysis_date=base_day + timedelta(days=idx % 365),
+                analysis_date=base_day + timedelta(days=idx),
                 analysis_history_id=idx + 1,
                 outcome="win",
                 simulated_return_pct=50.0,
@@ -350,7 +371,7 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
             scope="overall",
             code=OVERALL_SENTINEL_CODE,
             eval_window_days=10,
-            engine_version="v1.1",
+            engine_version="v1.2",
         )
         json.dumps(summary, allow_nan=False)
         qm = summary["quant_metrics"]
@@ -377,7 +398,7 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
             scope="overall",
             code=OVERALL_SENTINEL_CODE,
             eval_window_days=10,
-            engine_version="v1.1",
+            engine_version="v1.2",
         )["quant_metrics"]
         self.assertEqual(only_invalid["sample_count"], 0)
         self.assertEqual(only_invalid["active_trade_count"], 0)
@@ -398,37 +419,39 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
             scope="overall",
             code=OVERALL_SENTINEL_CODE,
             eval_window_days=10,
-            engine_version="v1.1",
+            engine_version="v1.2",
         )["quant_metrics"]
         self.assertEqual(with_cash["sample_count"], 1)
         self.assertEqual(with_cash["active_trade_count"], 0)
         self.assertEqual(with_cash["cumulative_return_pct"], 0.0)
 
     def test_same_day_rerun_does_not_change_drawdown_or_streaks(self) -> None:
-        day = date(2026, 3, 10)
+        day1 = date(2026, 3, 10)
+        day2 = date(2026, 3, 11)
         base_time = datetime(2026, 3, 20, 10, 0, 0)
-        returns = [-20.0, -20.0, 25.0, 25.0]
+        # Day 1 cohort: [25.0, 25.0] -> +25% peak; Day 2 cohort: [-20.0, -20.0] -> -20% drawdown
+        schedule = [(day1, 25.0), (day1, 25.0), (day2, -20.0), (day2, -20.0)]
         rows_initial = [
             _QuantRow(
-                analysis_date=day,
+                analysis_date=d,
                 analysis_history_id=idx + 1,
                 evaluated_at=base_time + timedelta(seconds=idx),
                 outcome="loss" if ret < 0 else "win",
                 simulated_return_pct=ret,
                 stock_return_pct=ret,
             )
-            for idx, ret in enumerate(returns)
+            for idx, (d, ret) in enumerate(schedule)
         ]
         rows_rerun = [
             _QuantRow(
-                analysis_date=day,
+                analysis_date=d,
                 analysis_history_id=idx + 1,
-                evaluated_at=base_time + timedelta(days=5) if idx == 1 else base_time + timedelta(seconds=idx),
+                evaluated_at=base_time + timedelta(days=5) if idx == 2 else base_time + timedelta(seconds=idx),
                 outcome="loss" if ret < 0 else "win",
                 simulated_return_pct=ret,
                 stock_return_pct=ret,
             )
-            for idx, ret in enumerate(returns)
+            for idx, (d, ret) in enumerate(schedule)
         ]
 
         q_initial = BacktestEngine.compute_summary(
@@ -436,19 +459,62 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
             scope="overall",
             code=OVERALL_SENTINEL_CODE,
             eval_window_days=10,
-            engine_version="v1.1",
+            engine_version="v1.2",
         )["quant_metrics"]
         q_rerun = BacktestEngine.compute_summary(
             results=rows_rerun,
             scope="overall",
             code=OVERALL_SENTINEL_CODE,
             eval_window_days=10,
-            engine_version="v1.1",
+            engine_version="v1.2",
         )["quant_metrics"]
-        self.assertEqual(q_initial["max_drawdown_pct"], 36.0)
+        self.assertEqual(q_initial["max_drawdown_pct"], 20.0)
+        self.assertEqual(q_initial["max_consecutive_wins"], 2)
         self.assertEqual(q_initial["max_consecutive_losses"], 2)
         self.assertEqual(q_rerun["max_drawdown_pct"], q_initial["max_drawdown_pct"])
         self.assertEqual(q_rerun["max_consecutive_losses"], q_initial["max_consecutive_losses"])
+
+    def test_cash_wait_rows_do_not_reset_active_streaks_or_dilute_sharpe(self) -> None:
+        active_only = [
+            _QuantRow(analysis_date=date(2026, 1, 5), analysis_history_id=1, simulated_return_pct=8.0, outcome="win"),
+            _QuantRow(analysis_date=date(2026, 1, 12), analysis_history_id=2, simulated_return_pct=12.0, outcome="win"),
+            _QuantRow(analysis_date=date(2026, 1, 20), analysis_history_id=3, simulated_return_pct=-4.0, outcome="loss"),
+        ]
+        with_interleaved_cash = [
+            active_only[0],
+            _QuantRow(
+                analysis_date=date(2026, 1, 8),
+                analysis_history_id=10,
+                position_recommendation="cash",
+                outcome="neutral",
+                simulated_return_pct=0.0,
+                simulated_exit_reason="cash",
+                operation_advice="观望",
+            ),
+            active_only[1],
+            _QuantRow(
+                analysis_date=date(2026, 1, 15),
+                analysis_history_id=11,
+                position_recommendation="cash",
+                outcome="neutral",
+                simulated_return_pct=0.0,
+                simulated_exit_reason="cash",
+                operation_advice="观望",
+            ),
+            active_only[2],
+        ]
+        q_active = BacktestEngine.compute_summary(
+            results=active_only, scope="overall", code=OVERALL_SENTINEL_CODE, eval_window_days=5, engine_version="v1.2",
+        )["quant_metrics"]
+        q_mixed = BacktestEngine.compute_summary(
+            results=with_interleaved_cash, scope="overall", code=OVERALL_SENTINEL_CODE, eval_window_days=5, engine_version="v1.2",
+        )["quant_metrics"]
+
+        self.assertEqual(q_mixed["max_consecutive_wins"], 2)
+        self.assertEqual(q_mixed["expectancy_pct"], q_active["expectancy_pct"])
+        self.assertEqual(q_mixed["sharpe_ratio"], q_active["sharpe_ratio"])
+        self.assertEqual(q_mixed["sortino_ratio"], q_active["sortino_ratio"])
+        self.assertEqual(q_mixed["profit_factor"], q_active["profit_factor"])
 
     def test_calmar_ratio_annualizes_cagr_across_spans_and_omits_short_windows(self) -> None:
         # 1.20 * 0.90 = 1.08 (+8% cumulative return) with 10% max drawdown over 6 months vs 2 years.
@@ -466,13 +532,13 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
         ]
 
         q_6m = BacktestEngine.compute_summary(
-            results=six_months, scope="overall", code=OVERALL_SENTINEL_CODE, eval_window_days=10, engine_version="v1.1",
+            results=six_months, scope="overall", code=OVERALL_SENTINEL_CODE, eval_window_days=10, engine_version="v1.2",
         )["quant_metrics"]
         q_2y = BacktestEngine.compute_summary(
-            results=two_years, scope="overall", code=OVERALL_SENTINEL_CODE, eval_window_days=10, engine_version="v1.1",
+            results=two_years, scope="overall", code=OVERALL_SENTINEL_CODE, eval_window_days=10, engine_version="v1.2",
         )["quant_metrics"]
         q_short = BacktestEngine.compute_summary(
-            results=short_span, scope="overall", code=OVERALL_SENTINEL_CODE, eval_window_days=10, engine_version="v1.1",
+            results=short_span, scope="overall", code=OVERALL_SENTINEL_CODE, eval_window_days=10, engine_version="v1.2",
         )["quant_metrics"]
 
         self.assertEqual(q_6m["cumulative_return_pct"], 8.0)
@@ -504,7 +570,7 @@ class BacktestQuantMetricsTestCase(unittest.TestCase):
         service._has_matching_analysis_for_run = MagicMock(return_value=True)
 
         mock_config = SimpleNamespace(
-            backtest_engine_version="v1.1",
+            backtest_engine_version="v1.2",
             backtest_eval_window_days=10,
             backtest_min_age_days=14,
             backtest_neutral_band_pct=2.0,
