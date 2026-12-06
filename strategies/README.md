@@ -21,6 +21,16 @@ instructions: |
   可以引用工具名称（如 get_daily_history、analyze_trend）来指导 AI 使用哪些数据。
 ```
 
+> **默认只读工具白名单**：当策略省略 `required_tools`（或配置为空列表）时，`SkillAgent` 不会暴露全局全部工具，而是默认收敛到以下 8 项核心只读个股分析工具：`get_daily_history`、`analyze_trend`、`get_realtime_quote`、`calculate_quant_factors`、`get_chip_distribution`、`get_stock_info`、`get_sector_rankings`、`search_stock_news`。若策略正文需要上述范围之外的其他工具（例如大盘指数、深度情报或财务指标），请在 `required_tools` 中显式声明，例如：
+>
+> ```yaml
+> required_tools:
+>   - get_daily_history
+>   - analyze_trend
+>   - get_market_indices
+>   - search_comprehensive_intel
+> ```
+
 ### 完整模板
 
 ```yaml
@@ -36,7 +46,7 @@ core_rules: [1, 2]
 
 # 策略需要使用的工具列表，可选
 # 可用工具：get_daily_history, analyze_trend, calculate_quant_factors, get_realtime_quote,
-#           get_sector_rankings, search_stock_news, get_stock_info
+#           get_chip_distribution, get_sector_rankings, search_stock_news, get_stock_info
 required_tools:
   - get_daily_history
   - analyze_trend

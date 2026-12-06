@@ -36,17 +36,17 @@ except ImportError:
     start_dingtalk_stream_background = lambda: False
 
 # 飞书 Stream 模式（可选）
+_feishu_stream_module = None
 try:
+    from bot.platforms import feishu_stream as _feishu_stream_module
     from bot.platforms.feishu_stream import (
         FeishuStreamClient,
         FeishuStreamHandler,
         FeishuReplyClient,
         get_feishu_stream_client,
         start_feishu_stream_background,
-        FEISHU_SDK_AVAILABLE,
     )
 except ImportError:
-    FEISHU_SDK_AVAILABLE = False
     FeishuStreamClient = None
     FeishuStreamHandler = None
     FeishuReplyClient = None
@@ -93,3 +93,16 @@ __all__ = [
     'start_wecom_aibot_background',
     'WECOM_AIBOT_SDK_AVAILABLE',
 ]
+
+
+def __getattr__(name: str):
+    """Dynamically forward FEISHU_SDK_AVAILABLE to avoid stale cached booleans."""
+    if name == "FEISHU_SDK_AVAILABLE":
+        if _feishu_stream_module is None:
+            return False
+        return _feishu_stream_module.FEISHU_SDK_AVAILABLE
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

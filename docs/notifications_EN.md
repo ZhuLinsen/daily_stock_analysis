@@ -17,7 +17,7 @@ This document specifies the P0–P7 notification baseline: supported channels, c
 | ntfy | Static config | `NTFY_URL` | `NTFY_TOKEN`, `WEBHOOK_VERIFY_SSL` | `NTFY_URL` must include the topic path, e.g., `https://ntfy.sh/my-topic` |
 | Gotify | Static config | `GOTIFY_URL`, `GOTIFY_TOKEN` | `WEBHOOK_VERIFY_SSL` | `GOTIFY_URL` is the server base URL without `/message`; token is sent via the `X-Gotify-Key` header |
 | PushPlus | Static config | `PUSHPLUS_TOKEN` | `PUSHPLUS_TOPIC` | `PUSHPLUS_TOPIC` applies only when token is set |
-| ServerChan3 | Static config | `SERVERCHAN3_SENDKEY` | - | Mobile app push |
+| ServerChan3 | Static config | `SERVERCHAN3_SENDKEY` | - | Mobile app push; auto-routes ServerChan Max (`scx-`), SC3 (`sctp`), and Turbo (`SCT`) SendKeys |
 | Custom Webhook | Static config | `CUSTOM_WEBHOOK_URLS` | `CUSTOM_WEBHOOK_BEARER_TOKEN`, `CUSTOM_WEBHOOK_BODY_TEMPLATE`, `WEBHOOK_VERIFY_SSL` | Comma-separated list of webhook URLs |
 | Discord | Static config | `DISCORD_WEBHOOK_URL` or `DISCORD_BOT_TOKEN` + `DISCORD_MAIN_CHANNEL_ID` | `DISCORD_INTERACTIONS_PUBLIC_KEY` | Works via either Webhook or Bot token |
 | Slack | Static config | `SLACK_WEBHOOK_URL` or `SLACK_BOT_TOKEN` + `SLACK_CHANNEL_ID` | - | Bot is preferred for combined text + image channel posts |

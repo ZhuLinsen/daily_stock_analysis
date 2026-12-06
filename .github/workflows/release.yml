@@ -28,13 +28,12 @@ env:
 
 jobs:
   pre-release-gate:
-    name: Pre-release Gate & Release Notes
+    name: Pre-release Gate
     runs-on: ubuntu-24.04
     outputs:
       release_tag: ${{ steps.release_ref.outputs.release_tag }}
       version: ${{ steps.release_ref.outputs.version }}
       revision: ${{ steps.release_ref.outputs.revision }}
-      ghcr_repo: ${{ steps.release_ref.outputs.ghcr_repo }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -42,10 +41,12 @@ jobs:
 
       - name: Resolve and validate release tag
         id: release_ref
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            RELEASE_TAG="${{ inputs.release_tag }}"
+            RELEASE_TAG="${INPUT_RELEASE_TAG}"
             [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
             git fetch --tags --force
             git rev-parse "$RELEASE_TAG" >/dev/null
@@ -64,7 +65,6 @@ jobs:
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
           echo "revision=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
-          echo "ghcr_repo=$(printf '%s/%s' "${GHCR_REGISTRY}" "${GHCR_IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@v6
         with:
@@ -94,16 +94,33 @@ jobs:
       - name: Run backend gate before publish
         run: ./scripts/ci_gate.sh
 
+  release-notes:
+    name: Generate Release Notes
+    needs: [pre-release-gate]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
       - name: Generate release notes from merged PRs and labels
         env:
-          RELEASE_TAG: ${{ steps.release_ref.outputs.release_tag }}
+          RELEASE_TAG: ${{ needs.pre-release-gate.outputs.release_tag }}
           GH_REPO: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python .github/scripts/build_release_notes.py /tmp/release_body.md
 
       - uses: actions/upload-artifact@v6
         with:
-          name: release-notes-${{ steps.release_ref.outputs.release_tag }}
+          name: release-notes-${{ needs.pre-release-gate.outputs.release_tag }}
           path: /tmp/release_body.md
           retention-days: 7
           if-no-files-found: error
@@ -177,6 +194,11 @@ jobs:
           print('release-smoke-ok')
           "
 
+      - name: Resolve GHCR repository
+        run: |
+          GHCR_REPO="$(printf '%s/%s' "${GHCR_REGISTRY}" "${GHCR_IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          echo "GHCR_REPO=${GHCR_REPO}" >> "$GITHUB_ENV"
+
       - name: Push GHCR image by digest
         id: push_ghcr
         uses: docker/build-push-action@v6
@@ -186,7 +208,7 @@ jobs:
           context: .
           file: docker/Dockerfile
           platforms: ${{ matrix.platform }}
-          outputs: type=image,name=${{ needs.pre-release-gate.outputs.ghcr_repo }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ env.GHCR_REPO }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             DSA_WEB_VERSION=${{ needs.pre-release-gate.outputs.version }}
             DSA_WEB_REVISION=${{ needs.pre-release-gate.outputs.revision }}
@@ -231,7 +253,7 @@ jobs:
 
   docker-merge-manifest:
     name: Docker Merge Multi-Arch Manifest & Attest
-    needs: [pre-release-gate, docker-build, desktop-windows, desktop-macos]
+    needs: [pre-release-gate, release-notes, docker-build, desktop-windows, desktop-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -262,6 +284,11 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Resolve GHCR repository
+        run: |
+          GHCR_REPO="$(printf '%s/%s' "${GHCR_REGISTRY}" "${GHCR_IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          echo "GHCR_REPO=${GHCR_REPO}" >> "$GITHUB_ENV"
+
       - name: Resolve Docker Hub repository
         if: ${{ env.HAS_DOCKERHUB_TOKEN == 'true' && env.HAS_DOCKERHUB_USERNAME == 'true' }}
         run: |
@@ -272,7 +299,7 @@ jobs:
         id: prev_digests
         run: |
           set -euo pipefail
-          GHCR_PREV="$(docker buildx imagetools inspect "${{ needs.pre-release-gate.outputs.ghcr_repo }}:latest" --format '{{json .Manifest.Digest}}' 2>/dev/null | tr -d '"' || true)"
+          GHCR_PREV="$(docker buildx imagetools inspect "${GHCR_REPO}:latest" --format '{{json .Manifest.Digest}}' 2>/dev/null | tr -d '"' || true)"
           echo "ghcr_latest=${GHCR_PREV}" >> "$GITHUB_OUTPUT"
           DOCKERHUB_PREV=""
           if [[ "${{ env.HAS_DOCKERHUB_TOKEN }}" == "true" && "${{ env.HAS_DOCKERHUB_USERNAME }}" == "true" && -n "${DOCKERHUB_REPO:-}" ]]; then
@@ -286,7 +313,7 @@ jobs:
           set -euo pipefail
           AMD64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/ghcr-amd64.txt)"
           ARM64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/ghcr-arm64.txt)"
-          REPO="${{ needs.pre-release-gate.outputs.ghcr_repo }}"
+          REPO="${GHCR_REPO}"
           REV_TAG="sha-${{ needs.pre-release-gate.outputs.revision }}"
           docker buildx imagetools create \
             -t "${REPO}:${REV_TAG}" \
@@ -298,7 +325,7 @@ jobs:
       - name: Attest GHCR build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-name: ${{ needs.pre-release-gate.outputs.ghcr_repo }}
+          subject-name: ${{ env.GHCR_REPO }}
           subject-digest: ${{ steps.merge_ghcr.outputs.digest }}
           push-to-registry: true
 
@@ -307,7 +334,7 @@ jobs:
           set -euo pipefail
           AMD64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/ghcr-amd64.txt)"
           ARM64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/ghcr-arm64.txt)"
-          REPO="${{ needs.pre-release-gate.outputs.ghcr_repo }}"
+          REPO="${GHCR_REPO}"
           RELEASE_TAG="${{ needs.pre-release-gate.outputs.release_tag }}"
           docker buildx imagetools create \
             -t "${REPO}:${RELEASE_TAG}" \
@@ -338,9 +365,9 @@ jobs:
         run: |
           echo "### Docker release published" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- GHCR: \`${{ needs.pre-release-gate.outputs.ghcr_repo }}:${{ needs.pre-release-gate.outputs.release_tag }}\` (\`${{ steps.merge_ghcr.outputs.digest }}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- GHCR: \`${GHCR_REPO}:${{ needs.pre-release-gate.outputs.release_tag }}\` (\`${{ steps.merge_ghcr.outputs.digest }}\`)" >> "$GITHUB_STEP_SUMMARY"
           if [[ -n "${{ steps.prev_digests.outputs.ghcr_latest }}" ]]; then
-            echo "  - Previous GHCR \`latest\`: \`${{ steps.prev_digests.outputs.ghcr_latest }}\` (rollback: \`docker buildx imagetools create -t ${{ needs.pre-release-gate.outputs.ghcr_repo }}:latest ${{ needs.pre-release-gate.outputs.ghcr_repo }}@${{ steps.prev_digests.outputs.ghcr_latest }}\`)" >> "$GITHUB_STEP_SUMMARY"
+            echo "  - Previous GHCR \`latest\`: \`${{ steps.prev_digests.outputs.ghcr_latest }}\` (rollback: \`docker buildx imagetools create -t ${GHCR_REPO}:latest ${GHCR_REPO}@${{ steps.prev_digests.outputs.ghcr_latest }}\`)" >> "$GITHUB_STEP_SUMMARY"
           fi
           if [[ "${{ env.HAS_DOCKERHUB_TOKEN }}" == "true" && "${{ env.HAS_DOCKERHUB_USERNAME }}" == "true" ]]; then
             echo "- Docker Hub: \`${DOCKERHUB_REPO}:${{ needs.pre-release-gate.outputs.release_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
@@ -541,7 +568,7 @@ jobs:
   publish-release:
     name: Publish Atomic GitHub Release
     runs-on: ubuntu-24.04
-    needs: [pre-release-gate, docker-merge-manifest, desktop-windows, desktop-macos]
+    needs: [pre-release-gate, release-notes, docker-merge-manifest, desktop-windows, desktop-macos]
     permissions:
       contents: write
     env:

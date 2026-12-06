@@ -542,7 +542,7 @@ class TestReportRenderer(unittest.TestCase):
         self.assertIn("| 2026-03-20 09:30 | 0 | 止损 \\| 减仓 立即执行 | 弱势 \\| 破位 |", out)
         self.assertIn("| 🆕 **空仓者** | 分批低吸 \\| 等待放量 不宜追高 |", out)
         self.assertIn("| 盘中 \\| 尾盘 | 观望 等待突破 | 14:30 |", out)
-        self.assertIn("| 🎯 理想买入点 | 10.5 \\| 10.8 分批吸纳 |", out)
+        self.assertIn("| 理想买入点 | 10.5 \\| 10.8 分批吸纳 |", out)
         self.assertIn("| 10.90 | 0 | 0 | ak \\| em v2 |", out)
 
         table_lines = [line for line in out.splitlines() if line.startswith("|")]
@@ -605,7 +605,7 @@ class TestReportRenderer(unittest.TestCase):
         )
         out = render("markdown", [r], summary_only=False)
         self.assertIsNotNone(out)
-        self.assertIn("| 🛑 止损位 | 100 \\| 跌破即退出 |", out)
+        self.assertIn("| 止损位 | 100 \\| 跌破即退出 |", out)
         self.assertNotIn("100 \\\\| 跌破即退出", out)
         self.assertIn("| 🆕 **空仓者** | 分批 \\| 轻仓 |", out)
         self.assertNotIn("分批 \\\\| 轻仓", out)
@@ -629,3 +629,29 @@ class TestReportRenderer(unittest.TestCase):
         feishu = format_feishu_markdown(md)
         self.assertIn("• 行动窗口：盘中 仅在放量 | 跌破撤单 | 当前动作：保持观望 | 下次检查：14:30", feishu)
         self.assertNotIn("列4", feishu)
+
+    def test_resolve_templates_dir_prefers_pyinstaller_meipass_bundle(self) -> None:
+        """Frozen PyInstaller runtime (_MEIPASS) resolves bundled templates before repo fallback."""
+        import tempfile
+        from pathlib import Path
+        from src.services.report_renderer import _resolve_templates_dir
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bundled_templates = Path(tmpdir) / "templates"
+            bundled_templates.mkdir(parents=True, exist_ok=True)
+            (bundled_templates / "report_markdown.j2").write_text(
+                "FROZEN_BUNDLE:{{ results[0].code }}",
+                encoding="utf-8",
+            )
+            with patch("src.services.report_renderer.get_config", return_value=_make_renderer_config()), \
+                 patch.object(sys, "_MEIPASS", tmpdir, create=True):
+                self.assertEqual(_resolve_templates_dir(), bundled_templates)
+                rendered = render("markdown", [_make_result(code="600519")], summary_only=True)
+                self.assertEqual(rendered, "FROZEN_BUNDLE:600519")
+
+            # Falls back cleanly to repo templates when _MEIPASS lacks templates/
+            with tempfile.TemporaryDirectory() as empty_meipass:
+                with patch("src.services.report_renderer.get_config", return_value=_make_renderer_config()), \
+                     patch.object(sys, "_MEIPASS", empty_meipass, create=True):
+                    resolved = _resolve_templates_dir()
+                    self.assertTrue((resolved / "report_markdown.j2").is_file())
