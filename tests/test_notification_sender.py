@@ -3153,5 +3153,45 @@ class TestFeishuStructuredCard(unittest.TestCase):
         self.assertLessEqual(len(requests.Request("POST", url, json=payload).prepare().body), 20000)
 
 
+class DingtalkMultiDigitChunkBudgetTests(unittest.TestCase):
+    """Regression for OR-COR-a5f9e1d2: >=100 chunks must stay <= max_bytes on the wire."""
+
+    @mock.patch("src.notification_sender.dingtalk_sender.time.sleep")
+    @mock.patch("src.notification_sender.dingtalk_sender.requests.post")
+    def test_dingtalk_three_digit_chunk_headers_stay_within_wire_budget(self, mock_post, _mock_sleep):
+        from src.notification_sender.dingtalk_sender import DingtalkSender
+
+        mock_post.return_value = _response(200, {"errcode": 0, "errmsg": "ok"})
+        sender = DingtalkSender(_config(dingtalk_webhook_url="https://oapi.dingtalk.com/robot/send?access_token=tok"))
+        # Pick a small max_bytes so >=100 chunks are produced fast while exercising
+        # the exact same pagination budget logic as 20,000B with >2M ASCII bytes.
+        tight_limit = 160
+        content = "A" * 9500
+        with mock.patch("src.notification_sender.dingtalk_sender.DINGTALK_MAX_WIRE_BYTES", tight_limit):
+            ok = sender.send_to_dingtalk(content, title="Report")
+
+        self.assertTrue(ok)
+        total = mock_post.call_count
+        self.assertGreaterEqual(total, 100)
+
+        reconstructed = []
+        for idx, call in enumerate(mock_post.call_args_list):
+            payload = call.kwargs["json"]
+            wire_bytes = len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
+            self.assertLessEqual(
+                wire_bytes,
+                tight_limit,
+                f"chunk {idx + 1}/{total} exceeded wire budget: {wire_bytes} > {tight_limit}",
+            )
+            self.assertTrue(payload["markdown"]["title"].endswith(f"({idx + 1}/{total})"))
+            text = payload["markdown"]["text"]
+            if idx == 0:
+                self.assertTrue(text.startswith("### Report\n\n"))
+                text = text[len("### Report\n\n"):]
+            reconstructed.append(text)
+
+        self.assertEqual("".join(reconstructed), content)
+
+
 if __name__ == "__main__":
     unittest.main()

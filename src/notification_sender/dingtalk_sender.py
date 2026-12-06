@@ -39,22 +39,15 @@ class DingtalkSender:
         return len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
 
     @classmethod
-    def _split_chunks_by_wire_bytes(
+    def _split_with_sample_title(
         cls,
         content: str,
-        safe_title: str,
         *,
-        max_bytes: int = DINGTALK_MAX_WIRE_BYTES,
+        sample_title: str,
+        first_prefix: str,
+        max_bytes: int,
     ) -> List[str]:
-        """Split content losslessly so every serialized JSON request fits ``max_bytes``."""
-        base_title = safe_title or "通知 (Notification)"
-        first_prefix = f"### {safe_title}\n\n" if safe_title else ""
-
-        if cls._payload_wire_bytes(base_title, first_prefix + content) <= max_bytes:
-            return [content]
-
-        # Reserve worst-case pagination suffix in title (e.g. " (99/99)")
-        sample_title = f"{base_title} (99/99)"
+        """Split content losslessly using ``sample_title`` as worst-case title budget."""
         chunks: List[str] = []
         remaining = content
         is_first = True
@@ -86,6 +79,40 @@ class DingtalkSender:
             is_first = False
 
         return [c for c in chunks if c]
+
+    @classmethod
+    def _split_chunks_by_wire_bytes(
+        cls,
+        content: str,
+        safe_title: str,
+        *,
+        max_bytes: int = DINGTALK_MAX_WIRE_BYTES,
+    ) -> List[str]:
+        """Split content losslessly so every serialized JSON request fits ``max_bytes``."""
+        base_title = safe_title or "通知 (Notification)"
+        first_prefix = f"### {safe_title}\n\n" if safe_title else ""
+
+        if cls._payload_wire_bytes(base_title, first_prefix + content) <= max_bytes:
+            return [content]
+
+        # Converge pagination suffix digit width (e.g. "(99/99)" -> "(999/999)") so
+        # multi-digit chunk headers (>=100 chunks) never push any payload past max_bytes.
+        digits = 2
+        while True:
+            sample_count = "9" * digits
+            sample_title = f"{base_title} ({sample_count}/{sample_count})"
+            chunks = cls._split_with_sample_title(
+                content,
+                sample_title=sample_title,
+                first_prefix=first_prefix,
+                max_bytes=max_bytes,
+            )
+            if not chunks:
+                return []
+            needed_digits = len(str(len(chunks)))
+            if needed_digits <= digits:
+                return chunks
+            digits = needed_digits
 
     def send_to_dingtalk(self, content: str, title: str = "", timeout_seconds: int = 10) -> bool:
         """发送 Markdown 消息到钉钉群 (Send DingTalk Markdown message)"""
