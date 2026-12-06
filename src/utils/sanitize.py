@@ -147,15 +147,42 @@ def _sanitize_decision_signal_payload_values(obj: Any) -> Any:
     return obj
 
 
+def _url_has_sensitive_query_or_fragment(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    return (
+        _has_sensitive_url_params(parsed.query)
+        or _has_sensitive_url_params(parsed.fragment)
+    )
+
+
 def _redact_sensitive_url_match(match: re.Match[str]) -> str:
     raw_url = match.group(0)
+    url = raw_url.rstrip(_TRAILING_URL_PUNCTUATION)
+    trailing = raw_url[len(url):]
     embedded_sc = _SERVERCHAN_EMBEDDED_URL_PATTERN.match(raw_url)
     if embedded_sc is not None:
         sc_url = embedded_sc.group(0).rstrip(".。，；！？:")
         if sc_url and _is_sensitive_url(sc_url):
-            return f"[REDACTED_URL]{raw_url[len(sc_url):]}"
-    url = raw_url.rstrip(_TRAILING_URL_PUNCTUATION)
-    trailing = raw_url[len(url):]
+            remainder = raw_url[len(sc_url):]
+            if not remainder:
+                return "[REDACTED_URL]"
+            next_url = _URL_PATTERN.search(remainder)
+            if next_url is not None:
+                before_next_url = remainder[: next_url.start()]
+                redacted_from_next = _URL_PATTERN.sub(
+                    _redact_sensitive_url_match, remainder[next_url.start() :]
+                )
+                if _has_sensitive_url_params(
+                    before_next_url.lstrip("?&#")
+                ) or _url_has_sensitive_query_or_fragment(f"{sc_url}{before_next_url}"):
+                    return f"[REDACTED_URL]{redacted_from_next}"
+                return f"[REDACTED_URL]{before_next_url}{redacted_from_next}"
+            if _url_has_sensitive_query_or_fragment(url):
+                return f"[REDACTED_URL]{trailing}"
+            return f"[REDACTED_URL]{remainder}"
     if url and _is_sensitive_url(url):
         return f"[REDACTED_URL]{trailing}"
     return raw_url

@@ -956,6 +956,63 @@ def test_decision_signal_sanitizer_preserves_fullwidth_and_curly_quote_urls_reda
     assert "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx" not in str(item["metadata"])
 
 
+def test_decision_signal_sanitizer_redacts_serverchan_query_secrets_and_adjacent_urls(
+    isolated_db,
+) -> None:
+    max_with_fullwidth_query = (
+        "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send"
+        "?tag=报表（盘后）&client_secret=MAX_SECRET_999"
+    )
+    sc3_with_fullwidth_query = (
+        "https://12345.push.ft07.com/send/sctp12345tAbCdEfGhIjKlMnOpQrStUv.send"
+        "?tag=通知（盘后）&client_secret=SC3_SECRET_888"
+    )
+    glued_max_and_report = (
+        "“https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send”"
+        "https://example.com/report?client_secret=GLUED_SECRET_777"
+    )
+
+    for sample, secret in (
+        (max_with_fullwidth_query, "MAX_SECRET_999"),
+        (sc3_with_fullwidth_query, "SC3_SECRET_888"),
+        (glued_max_and_report, "GLUED_SECRET_777"),
+    ):
+        sanitized = sanitize_decision_signal_text(sample)
+        assert secret not in sanitized
+        assert "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx" not in sanitized
+        assert "sctp12345tAbCdEfGhIjKlMnOpQrStUv" not in sanitized
+
+    assert sanitize_decision_signal_text(glued_max_and_report) == "“[REDACTED_URL]”[REDACTED_URL]"
+
+    service = DecisionSignalService(db_manager=isolated_db)
+    created = service.create_signal(
+        _payload(
+            source_report_id=401,
+            trace_id="trace-serverchan-query-and-glued-urls",
+            reason=(
+                f"max={max_with_fullwidth_query} "
+                f"sc3={sc3_with_fullwidth_query} "
+                f"glued={glued_max_and_report}"
+            ),
+            metadata={
+                "max": max_with_fullwidth_query,
+                "sc3": sc3_with_fullwidth_query,
+                "glued": glued_max_and_report,
+            },
+        )
+    )
+    item = created["item"]
+    for leaked in (
+        "MAX_SECRET_999",
+        "SC3_SECRET_888",
+        "GLUED_SECRET_777",
+        "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx",
+        "sctp12345tAbCdEfGhIjKlMnOpQrStUv",
+    ):
+        assert leaked not in (item["reason"] or "")
+        assert leaked not in str(item["metadata"])
+
+
 @pytest.mark.parametrize(
     ("raw_text", "expected_text", "leaked_fragments"),
     [
