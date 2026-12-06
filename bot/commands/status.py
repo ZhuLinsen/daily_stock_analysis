@@ -137,7 +137,7 @@ class StatusCommand(BotCommand):
                 getattr(config, "pushover_user_key", None)
                 and getattr(config, "pushover_api_token", None)
             )
-            or getattr(config, "serverchan3_sendkey", None)
+            or (getattr(config, "serverchan3_sendkey", None) or "").strip()
         )
         
         return status
