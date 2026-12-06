@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 优化 Web 工作台搜索、深链选股、策略狙击卡片与设置页默认体验（Fixes #2765）：全局快捷面板（`⌘K` / `Ctrl+K`）接入本地股票索引，支持中文名称、别名、拼音缩写及市场标签检索跳转（索引未就绪时保留代码兜底）；首页 `/?stock=CODE` 深链在预填代码的同时按规范化代码自动选中并加载已保存的最新报告；`report_builder_service.py` 与 `ReportStrategy.tsx` 清洗重复的狙击点位/仓位建议前缀并将价格主值与括号依据分行展示；设置页在无搜索词时默认启用「精简模式（核心项）」，降低首次上手认知负担。
 - [改进] CI 减负与离线测试提速：合并 `.github/workflows/ci.yml` 5 次重复 `dorny/paths-filter` 为单步过滤；为 `docker-build` 路径过滤补齐 `templates/**`（与 `docker/Dockerfile` 保持一致）并保留全部容器运行时目录（`*.py`/`api/**`/`bot/**`/`data_provider/**`/`src/**`/`strategies/**`/`templates/**`）与 `main.py` 桌面打包/升级触发，同时删除冗余 `🐳 Docker smoke` 空跑步骤；为 `docs-contract-tests` 增加 `grep` 退出码守卫（仅无匹配时安全跳过、读取/正则错误立即失败）；校准 Shard 1 前置补偿（`20s → 33s`）并刷新 `.github/ci-test-durations.json` 离线测试耗时基线；在 `setup.cfg` 注册 `benchmark` 标记并按第三方模块/安装路径精准过滤指定依赖告警（不屏蔽本仓代码告警）；修复 `test_screening_config_env.py` / `test_portfolio_api.py` 离线单测真实外网请求，消除 `test_llm_transport.py` 重复 AST 解析与 `test_agent_active_stock_integration.py` / `test_phase6b_f1_f2.py` 重复重载 3.2MB 股票索引缓存，并消除 `conftest.py` `_ThreadlessTestClient` 收集告警。
 - [新功能] Server酱推送通道（复用 `SERVERCHAN3_SENDKEY`）新增 **Server酱 Max（`scx-`）** 自动路由与严格格式校验，兼容既有 Server酱³（`sctp`）与 Turbo（`SCT`），并补齐响应 `readkey`/URL 日志与决策信号脱敏及纯空白 SendKey 判定统一。
 

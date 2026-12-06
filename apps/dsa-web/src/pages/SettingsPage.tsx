@@ -816,7 +816,7 @@ const SettingsPage: React.FC = () => {
   const [llmChannelIsSaving, setLlmChannelIsSaving] = useState(false);
   const [llmChannelDraftItems, setLlmChannelDraftItems] = useState<SystemConfigUpdateItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [settingsMode, setSettingsMode] = useState<'all' | 'essential'>('all');
+  const [settingsMode, setSettingsMode] = useState<'all' | 'essential'>('essential');
   const envBackupImportRef = useRef<HTMLInputElement | null>(null);
   const setupStatusRequestIdRef = useRef(0);
   const lastAppliedCategorySearchRef = useRef<string | null>(null);
@@ -1056,8 +1056,9 @@ const SettingsPage: React.FC = () => {
   const visibleActiveItems = activeCategory === 'ai_model'
     ? activeItems.filter((item) => !isPromptCacheAdvancedSetting(item))
     : activeItems;
-  const effectiveVisibleItems = settingsMode === 'essential'
-    ? visibleActiveItems.filter((item) => ESSENTIAL_SETTING_KEYS.has(item.key))
+  const essentialVisibleItems = visibleActiveItems.filter((item) => ESSENTIAL_SETTING_KEYS.has(item.key));
+  const effectiveVisibleItems = settingsMode === 'essential' && essentialVisibleItems.length > 0
+    ? essentialVisibleItems
     : visibleActiveItems;
   const effectivePromptCacheAdvancedItems = settingsMode === 'essential' ? [] : promptCacheAdvancedItems;
   const hiddenEssentialCount = settingsMode === 'essential'
