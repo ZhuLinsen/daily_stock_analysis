@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 import math
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -378,7 +378,8 @@ def _build_fundamentals_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisC
     coverage = context.get("coverage") if isinstance(context.get("coverage"), dict) else {}
     source_chain = context.get("source_chain") if isinstance(context.get("source_chain"), list) else []
     source = _source_from_chain(source_chain)
-    upcoming_dividends = _extract_upcoming_dividends(context)
+    session_date = _resolve_analysis_session_date(artifacts)
+    upcoming_dividends = _extract_upcoming_dividends(context, reference_date=session_date)
     warnings = _build_upcoming_dividend_warnings(upcoming_dividends)
     metadata = {
         "status": raw_status or None,
@@ -797,7 +798,36 @@ def _source_from_chain(source_chain: Any) -> Optional[str]:
     return _source_text(first)
 
 
-def _extract_upcoming_dividends(context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _parse_iso_date(value: Any) -> Optional[date]:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str) and len(value.strip()) >= 10:
+        try:
+            return date.fromisoformat(value.strip()[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_analysis_session_date(artifacts: PipelineAnalysisArtifacts) -> Optional[date]:
+    phase = artifacts.phase if isinstance(artifacts.phase, Mapping) else {}
+    for candidate in (
+        phase.get("session_date"),
+        (artifacts.base_context or {}).get("date") if isinstance(artifacts.base_context, Mapping) else None,
+    ):
+        parsed = _parse_iso_date(candidate)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _extract_upcoming_dividends(
+    context: Dict[str, Any],
+    *,
+    reference_date: Optional[date] = None,
+) -> Optional[Dict[str, Any]]:
     earnings_block = context.get("earnings")
     if not isinstance(earnings_block, Mapping):
         return None
@@ -809,6 +839,13 @@ def _extract_upcoming_dividends(context: Dict[str, Any]) -> Optional[Dict[str, A
     dividend = earnings_data.get("dividend")
     if not isinstance(dividend, Mapping):
         return None
+
+    dividend_as_of = _parse_iso_date(dividend.get("as_of"))
+    realign_to_ref = (
+        reference_date is not None
+        and dividend_as_of is not None
+        and reference_date > dividend_as_of
+    )
 
     raw_upcoming = dividend.get("upcoming_events")
     upcoming_events: List[Dict[str, Any]] = []
@@ -833,6 +870,18 @@ def _extract_upcoming_dividends(context: Dict[str, Any]) -> Optional[Dict[str, A
                 raw_days = item.get(days_key)
                 if not isinstance(raw_days, bool) and isinstance(raw_days, int) and raw_days >= 0:
                     cleaned_item[days_key] = raw_days
+            if realign_to_ref and reference_date is not None:
+                ev_date = _parse_iso_date(
+                    cleaned_item.get("ex_dividend_date") or cleaned_item.get("event_date")
+                )
+                if ev_date is None or ev_date <= reference_date:
+                    continue
+                ex_date = _parse_iso_date(cleaned_item.get("ex_dividend_date"))
+                cleaned_item["days_until_event"] = (ev_date - reference_date).days
+                if ex_date is not None and ex_date > reference_date:
+                    cleaned_item["days_until_ex_dividend"] = (ex_date - reference_date).days
+                else:
+                    cleaned_item.pop("days_until_ex_dividend", None)
             if cleaned_item:
                 upcoming_events.append(cleaned_item)
 
@@ -857,6 +906,25 @@ def _extract_upcoming_dividends(context: Dict[str, Any]) -> Optional[Dict[str, A
         and float(raw_next_cash) > 0
         else None
     )
+
+    if realign_to_ref and reference_date is not None:
+        next_ex_item = next(
+            (item for item in upcoming_events if item.get("ex_dividend_date")),
+            None,
+        )
+        if next_ex_item is not None:
+            next_ex_date = next_ex_item["ex_dividend_date"]
+            days_until_ex = next_ex_item.get("days_until_ex_dividend")
+            next_cash = next_ex_item.get("cash_dividend_per_share", next_cash)
+        elif next_ex_date is not None:
+            parsed_next_ex = _parse_iso_date(next_ex_date)
+            if parsed_next_ex is None or parsed_next_ex <= reference_date:
+                next_ex_date = None
+                days_until_ex = None
+            else:
+                days_until_ex = (parsed_next_ex - reference_date).days
+        else:
+            days_until_ex = None
 
     if not upcoming_events and not next_ex_date:
         return None

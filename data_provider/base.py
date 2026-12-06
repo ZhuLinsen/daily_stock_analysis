@@ -14,13 +14,14 @@
 3. 指数退避重试机制
 """
 
+import inspect
 import logging
 import random
 import time
 from threading import BoundedSemaphore, Event, RLock, Thread
 from abc import ABC, abstractmethod
 from contextvars import ContextVar, copy_context
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional, List, Tuple, Dict, Any
 
 import pandas as pd
@@ -1644,18 +1645,61 @@ class DataFetcherManager:
             # Best-effort cleanup during interpreter shutdown.
             pass
 
-    def _get_fundamental_cache_key(self, stock_code: str, budget_seconds: Optional[float] = None) -> str:
-        """生成基本面缓存 key（包含预算分桶以避免低预算结果污染高预算请求）。"""
+    @staticmethod
+    def _get_market_today(market: str) -> date:
+        """Return the current calendar date in the target market's local timezone."""
+        try:
+            from src.core.trading_calendar import get_market_now
+
+            return get_market_now(market).date()
+        except Exception:
+            if market == "cn":
+                return datetime.now(timezone(timedelta(hours=8))).date()
+            return datetime.now().date()
+
+    def _call_fundamental_bundle(
+        self,
+        stock_code: str,
+        *,
+        reference_date: date,
+    ) -> Any:
+        fn = self._fundamental_adapter.get_fundamental_bundle
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_ref_date = "reference_date" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_ref_date = False
+        if accepts_ref_date:
+            return fn(stock_code, reference_date=reference_date)
+        return fn(stock_code)
+
+    def _get_fundamental_cache_key(
+        self,
+        stock_code: str,
+        budget_seconds: Optional[float] = None,
+        *,
+        market_date: Optional[date] = None,
+    ) -> str:
+        """生成基本面缓存 key（包含市场日期与预算分桶，避免跨市场日倒计时陈旧与低预算污染高预算请求）。"""
         normalized_code = normalize_stock_code(stock_code)
+        if isinstance(market_date, datetime):
+            resolved_date = market_date.date()
+        elif isinstance(market_date, date):
+            resolved_date = market_date
+        else:
+            resolved_date = self._get_market_today(_market_tag(normalized_code))
+        date_token = resolved_date.isoformat()
         if budget_seconds is None:
-            return f"{normalized_code}|budget=default"
+            return f"{normalized_code}|date={date_token}|budget=default"
         try:
             budget = max(0.0, float(budget_seconds))
         except (TypeError, ValueError):
             budget = 0.0
         # 100ms bucket to balance cache reuse and scenario isolation.
         budget_bucket = int(round(budget * 10))
-        return f"{normalized_code}|budget={budget_bucket}"
+        return f"{normalized_code}|date={date_token}|budget={budget_bucket}"
 
     def _prune_fundamental_cache(self, ttl_seconds: int, max_entries: int) -> None:
         """Prune expired and overflow fundamental cache items."""
@@ -4210,7 +4254,10 @@ class DataFetcherManager:
 
         cache_ttl = int(config.fundamental_cache_ttl_seconds)
         cache_max_entries = max(0, int(getattr(config, "fundamental_cache_max_entries", 256)))
-        cache_key = self._get_fundamental_cache_key(stock_code, stage_timeout)
+        market_today = self._get_market_today(market)
+        cache_key = self._get_fundamental_cache_key(
+            stock_code, stage_timeout, market_date=market_today
+        )
         if cache_ttl > 0:
             self._prune_fundamental_cache(cache_ttl, cache_max_entries)
             with self._fundamental_cache_lock:
@@ -4573,7 +4620,10 @@ class DataFetcherManager:
 
         cache_ttl = int(config.fundamental_cache_ttl_seconds)
         cache_max_entries = max(0, int(getattr(config, "fundamental_cache_max_entries", 256)))
-        cache_key = self._get_fundamental_cache_key(stock_code, stage_timeout)
+        market_today = self._get_market_today(market)
+        cache_key = self._get_fundamental_cache_key(
+            stock_code, stage_timeout, market_date=market_today
+        )
         if cache_ttl > 0:
             self._prune_fundamental_cache(cache_ttl, cache_max_entries)
             with self._fundamental_cache_lock:
@@ -4650,7 +4700,7 @@ class DataFetcherManager:
         else:
             bundle_timeout = min(fetch_timeout, remaining_seconds)
             bundle_payload, bundle_err_msg, bundle_ms = self._run_with_retry(
-                lambda: self._fundamental_adapter.get_fundamental_bundle(stock_code),
+                lambda: self._call_fundamental_bundle(stock_code, reference_date=market_today),
                 bundle_timeout,
                 "fundamental_bundle",
                 quarantine_key=("akshare", "fundamental_bundle"),

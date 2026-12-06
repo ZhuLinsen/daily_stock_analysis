@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- [修复] 修复跨资产上下文在 A/日/韩/台/澳市场因有效信号数不足恒定降级为 `unknown` 及基本面分红适配器丢弃已公告未来除权除息事件的问题（Fixes #2771）：在 `CrossAssetFetcher` 为七个市场补齐 Yahoo 外汇货币对（`CNY=X`/`USDCNH=X`/`HKD=X`/`JPY=X`/`KRW=X`/`TWD=X`/`AUDUSD=X` 等）与区域/全球股指基准代理（含 `kr`/`tw` 半导体基准 `^SOX` 等），在 `CrossAssetContextService.compute_risk_appetite` 归一化 `AUDUSD`/`EURUSD` 等反向美元报价方向并支持低波动回落 VIX 与美债 10Y 收益率大幅波动参与投票；同时在 `fundamental_adapter` 保留 `event_date > now_date` 的已公告未来分红至 `upcoming_events` / `next_ex_dividend_date` / `days_until_ex_dividend` 并透传至 `AnalysisContextBuilder` 基本面上下文，严格保持历史 `ttm_cash_dividend_per_share` 与 `ttm_dividend_yield_pct` 零前视偏差。
+- [修复] 修复跨资产上下文在 A/日/韩/台/澳市场因有效信号数不足恒定降级为 `unknown` 及基本面分红适配器丢弃已公告未来除权除息事件的问题（Fixes #2771）：在 `CrossAssetFetcher` 为七个市场补齐 Yahoo 外汇货币对（`CNY=X`/`USDCNH=X`/`HKD=X`/`JPY=X`/`KRW=X`/`TWD=X`/`AUDUSD=X` 等）与区域/全球股指基准代理（含 `kr`/`tw` 半导体基准 `^SOX` 等），调整抓数顺序为 `indices → volatility → rates → fx` 并对单次 `Ticker.history` 传入受剩余预算约束的 `timeout` 防止慢速外汇拖垮股指投票；在 `CrossAssetContextService.compute_risk_appetite` 归一化 `AUDUSD`/`EURUSD` 等反向美元报价方向、支持低波动回落 VIX 与美债 10Y 收益率大幅波动投票（美债收益率回落仅在观测到非压力 VIX `<20` 时计 risk-on 票），并在摘要保留决定性外汇/利率信号；同时在 `fundamental_adapter` 适配东方财富/新浪/巨潮真实分红字段与解析失败自动回退数据源，按 `Asia/Shanghai` 市场日切分历史与 `upcoming_events` / `next_ex_dividend_date` / `days_until_ex_dividend` 并将市场日纳入基本面缓存 key，防止跨日倒计时陈旧并严格保持历史 `ttm_cash_dividend_per_share` 与 `ttm_dividend_yield_pct` 零前视偏差。
 
 - [新功能] Server酱推送通道（复用 `SERVERCHAN3_SENDKEY`）新增 **Server酱 Max（`scx-`）** 自动路由与严格格式校验，兼容既有 Server酱³（`sctp`）与 Turbo（`SCT`），并补齐响应 `readkey`/URL 日志与决策信号脱敏及纯空白 SendKey 判定统一。
 

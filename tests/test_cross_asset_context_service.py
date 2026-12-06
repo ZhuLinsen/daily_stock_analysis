@@ -541,3 +541,108 @@ class TestSevenMarketsVoteSufficiency:
         off_appetite, _off_net, off_effective = compute_risk_appetite(off_snapshot)
         assert off_effective >= MIN_EFFECTIVE_VOTES
         assert off_appetite == "risk_off"
+
+
+class TestOpenReviewCrossAssetRegressions:
+    """Regressions for OpenReview blockers OR-COR-8ef86848 and OR-COR-aeb09096/db8fd5c9."""
+
+    def test_falling_rates_does_not_vote_risk_on_when_vix_is_missing(self):
+        """OR-COR-8ef86848: AU snapshot with ASX 200 + AORD up, VIX/FX/SPX missing,
+        and US10Y falling from 4.20 -> 4.10 (-2.38%) must NOT cast a decisive
+        rates risk-on vote without observed non-stressed VIX."""
+        from data_provider.cross_asset_fetcher import CrossAssetFetcher
+
+        def _make_seam(vix_series):
+            def _seam(symbol: str, trade_date=None, *, timeout=None):
+                if symbol == "^AXJO":
+                    return (TRADE_DATE, 8200.0, 8100.0)
+                if symbol == "^AORD":
+                    return (TRADE_DATE, 8450.0, 8350.0)
+                if symbol == "^TNX":
+                    return (TRADE_DATE, 4.10, 4.20)  # -2.38% <= -1.5%
+                if symbol == "^VIX":
+                    return vix_series
+                return None  # FX (AUDUSD=X) and ^GSPC missing
+
+            return _seam
+
+        cfg = SimpleNamespace(cross_asset_context_enabled=True)
+
+        # Case 1: VIX missing -> rates drop cannot corroborate risk-on -> 2 votes -> unknown
+        svc_missing = CrossAssetContextService(fetcher=CrossAssetFetcher(), config=cfg)
+        with patch.object(CrossAssetFetcher, "_fetch_yf_series", new=staticmethod(_make_seam(None))):
+            ctx_missing = svc_missing.get_context("au", TRADE_DATE)
+        assert ctx_missing.risk_appetite == "unknown"
+        assert "volatility:no_ok_data" in ctx_missing.data_quality.limitations
+
+        # Case 2: VIX stressed (26) -> VIX casts -2, rates drop casts 0 -> net 0 -> neutral
+        svc_stressed = CrossAssetContextService(fetcher=CrossAssetFetcher(), config=cfg)
+        with patch.object(
+            CrossAssetFetcher,
+            "_fetch_yf_series",
+            new=staticmethod(_make_seam((TRADE_DATE, 26.0, 24.0))),
+        ):
+            ctx_stressed = svc_stressed.get_context("au", TRADE_DATE)
+        assert ctx_stressed.risk_appetite == "neutral"
+
+        # Case 3: VIX observed and calm (16.5, non-voting itself) -> rates drop corroborated -> risk_on
+        svc_calm = CrossAssetContextService(fetcher=CrossAssetFetcher(), config=cfg)
+        with patch.object(
+            CrossAssetFetcher,
+            "_fetch_yf_series",
+            new=staticmethod(_make_seam((TRADE_DATE, 16.5, 16.4))),
+        ):
+            ctx_calm = svc_calm.get_context("au", TRADE_DATE)
+        assert ctx_calm.risk_appetite == "risk_on"
+
+    def test_service_caches_risk_on_not_timeout_unknown_when_fx_stalls(self):
+        """OR-COR-aeb09096 / OR-COR-db8fd5c9 end-to-end through CrossAssetContextService."""
+        from data_provider.cross_asset_fetcher import CrossAssetFetcher
+
+        clock = [2000.0]
+
+        def _fake_monotonic() -> float:
+            return clock[0]
+
+        def _seam(symbol: str, trade_date=None, *, timeout=None):
+            if symbol == "DX-Y.NYB":
+                clock[0] += 8.1
+                return None
+            clock[0] += 0.05
+            if symbol == "^VIX":
+                return (TRADE_DATE, 17.2, 17.0)
+            if symbol == "^TNX":
+                return (TRADE_DATE, 4.20, 4.19)
+            return (TRADE_DATE, 102.0, 100.0)
+
+        cfg = SimpleNamespace(
+            cross_asset_context_enabled=True,
+            cross_asset_context_timeout_seconds=8,
+            cross_asset_context_stale_days=2,
+        )
+        service = CrossAssetContextService(config=cfg)
+        with patch("data_provider.cross_asset_fetcher.time.monotonic", side_effect=_fake_monotonic), \
+                patch.object(CrossAssetFetcher, "_fetch_yf_series", new=staticmethod(_seam)):
+            first = service.get_context("us", TRADE_DATE)
+            second = service.get_context("us", TRADE_DATE)
+
+        assert first is second
+        assert first.risk_appetite == "risk_on"
+        assert first.data_quality.indices.ok_count == 3
+
+    def test_impact_summary_retains_decisive_rates_signal_alongside_vix_and_two_indices(self):
+        snapshot = {
+            "indices": {
+                "SPX": _item(value=5800.0, change_pct=-0.8),
+                "IXIC": _item(value=18200.0, change_pct=-1.2),
+            },
+            "fx": {"DXY": _item(value=105.0, change_pct=0.2)},
+            "rates": {"US10Y": _item(value=4.55, change_pct=2.4)},
+            "commodities": {},
+            "crypto": {},
+            "volatility": {"VIX": _item(value=17.5, change_pct=0.5)},
+        }
+        ctx = build_cross_asset_context(market="us", trade_date=TRADE_DATE, snapshot=snapshot)
+        assert ctx.risk_appetite == "risk_off"
+        assert "VIX" in ctx.impact_summary
+        assert "US10Y" in ctx.impact_summary or "4.55" in ctx.impact_summary

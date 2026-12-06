@@ -25,6 +25,7 @@ implementation):
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import time
@@ -42,11 +43,10 @@ SUPPORTED_MARKETS = frozenset({"cn", "hk", "us", "jp", "kr", "tw", "au"})
 # - volatility(VIX): ``CROSS_ASSET_CONTEXT_STALE_DAYS`` (48h default)
 _INDEX_STALE_THRESHOLD_DAYS = 1
 
-# Fetch priority order: voting-relevant groups first (risk voting uses
-# indices/fx/volatility/rates), so an exhausted budget only drops the
-# lowest-value groups (they surface as error="timeout" in data_quality, never
-# silently).
-_FETCH_ORDER = ("volatility", "fx", "rates", "indices")
+# Fetch priority order: core equity indices and volatility first, followed by
+# rates and supplementary FX pairs so a slow or failing FX ticker can never
+# exhaust the snapshot budget before primary equity voting signals are read.
+_FETCH_ORDER = ("indices", "volatility", "rates", "fx")
 
 # --- yfinance symbol tables -------------------------------------------------
 # HK mapping mirrors YfinanceFetcher._get_hk_main_indices (frozen by
@@ -381,6 +381,37 @@ class CrossAssetFetcher:
     # ------------------------------------------------------------------
     # yfinance item plumbing
     # ------------------------------------------------------------------
+    def _per_item_timeout(self, remaining: float) -> float:
+        """Bound each individual Yahoo request to both remaining budget and a per-item cap."""
+        cap = max(1.0, self._timeout_seconds * 0.35)
+        return max(0.1, min(remaining, cap))
+
+    @staticmethod
+    def _is_timeout_error(exc: Exception) -> bool:
+        if isinstance(exc, TimeoutError):
+            return True
+        name = type(exc).__name__.lower()
+        return "timeout" in name or "timed out" in str(exc).lower()
+
+    def _invoke_yf_series(
+        self,
+        symbol: str,
+        trade_date: date,
+        *,
+        timeout: Optional[float] = None,
+    ) -> Optional[Tuple[date, float, float]]:
+        fn = self._fetch_yf_series
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_timeout = "timeout" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = False
+        if accepts_timeout:
+            return fn(symbol, trade_date, timeout=timeout)
+        return fn(symbol, trade_date)
+
     def _safe_yf_item(
         self,
         *,
@@ -392,11 +423,15 @@ class CrossAssetFetcher:
         source: str,
         deadline: float,
     ) -> CrossAssetItem:
-        if self._budget_exceeded(deadline):
+        remaining = self._budget_remaining(deadline)
+        if remaining <= 0:
             return self._timeout_item(name=name, trade_date=trade_date)
+        per_item_timeout = self._per_item_timeout(remaining)
         try:
-            series = self._fetch_yf_series(symbol, trade_date)
+            series = self._invoke_yf_series(symbol, trade_date, timeout=per_item_timeout)
         except Exception as exc:
+            if self._is_timeout_error(exc) or self._budget_exceeded(deadline):
+                return self._timeout_item(name=name, trade_date=trade_date)
             return self._error_item(name=name, error=f"{type(exc).__name__}: {exc}", trade_date=trade_date)
         if series is None:
             return CrossAssetItem(
@@ -420,7 +455,12 @@ class CrossAssetFetcher:
         )
 
     @staticmethod
-    def _fetch_yf_series(symbol: str, trade_date: date) -> Optional[Tuple[date, float, float]]:
+    def _fetch_yf_series(
+        symbol: str,
+        trade_date: date,
+        *,
+        timeout: Optional[float] = None,
+    ) -> Optional[Tuple[date, float, float]]:
         """Return (as_of, last_close, prev_close) or None; may raise.
 
         ``trade_date`` is the analysis target date (the pipeline's
@@ -439,7 +479,17 @@ class CrossAssetFetcher:
             trade_date = date.today()
 
         ticker = yf.Ticker(symbol)
-        history = ticker.history(period="5d", auto_adjust=False)
+        history_kwargs: Dict[str, Any] = {"period": "5d", "auto_adjust": False}
+        if timeout is not None:
+            history_kwargs["timeout"] = max(0.1, float(timeout))
+        try:
+            history = ticker.history(**history_kwargs)
+        except TypeError:
+            if "timeout" not in history_kwargs:
+                raise
+            # Keep compatibility with minimal unit-test stubs that omit timeout.
+            history_kwargs.pop("timeout", None)
+            history = ticker.history(**history_kwargs)
         if history is None or getattr(history, "empty", True) or "Close" not in history:
             return None
         close = history["Close"].dropna()

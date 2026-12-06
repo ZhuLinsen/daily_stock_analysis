@@ -144,7 +144,8 @@ def compute_risk_appetite(snapshot: Dict[str, Dict[str, CrossAssetItem]]) -> Tup
       calm declining VIX (level < 16 with change_pct < 0) or sharp vol relief
       (change_pct <= -5%) → +1
     - rates (10Y yield): sharp yield surge (change_pct >= +1.5%) → -1;
-      sharp yield drop (change_pct <= -1.5%) without VIX stress → +1
+      sharp yield drop (change_pct <= -1.5%) when VIX is observed and below
+      stress (< 20) → +1 (unobserved VIX cannot corroborate benign rate relief)
 
     ``unknown`` when effective votes < MIN_EFFECTIVE_VOTES or both the
     indices and volatility groups have no ok items.
@@ -205,7 +206,11 @@ def compute_risk_appetite(snapshot: Dict[str, Dict[str, CrossAssetItem]]) -> Tup
         if item.change_pct >= RATES_EXTREME_CHANGE_PCT:
             net += RATES_SURGE_VOTE
             effective += 1
-        elif item.change_pct <= -RATES_EXTREME_CHANGE_PCT and not vix_stressed:
+        elif (
+            item.change_pct <= -RATES_EXTREME_CHANGE_PCT
+            and volatility_has_ok
+            and not vix_stressed
+        ):
             net += RATES_RELIEF_VOTE
             effective += 1
 
@@ -258,19 +263,33 @@ def build_impact_summary(
             index_signals.append((abs(item.change_pct or 0.0), text))
     index_signals.sort(reverse=True)
     signals.extend(text for _weight, text in index_signals[:2])
+    fx_signals: List[Tuple[float, str]] = []
     for key, item in (snapshot.get("fx") or {}).items():
         if item.status == "ok" and item.value is not None:
             text = _format_signal(key, item)
             if text:
-                signals.append(text)
-                break
+                fx_signals.append((abs(item.change_pct or 0.0), text))
+    fx_signals.sort(reverse=True)
+
+    rate_signals: List[Tuple[float, str]] = []
     for key, item in (snapshot.get("rates") or {}).items():
         if item.status == "ok" and item.value is not None:
             text = _format_signal(key, item)
             if text:
-                signals.append(text)
-                break
-    signals_text = "，".join(signals[:3]) if signals else "有效外部数据不足"
+                rate_signals.append((abs(item.change_pct or 0.0), text))
+    rate_signals.sort(reverse=True)
+
+    # Keep decisive rates/FX signals visible even when VIX + two indices already exist.
+    if rate_signals and rate_signals[0][0] >= RATES_EXTREME_CHANGE_PCT:
+        signals.append(rate_signals[0][1])
+        if fx_signals:
+            signals.append(fx_signals[0][1])
+    else:
+        if fx_signals:
+            signals.append(fx_signals[0][1])
+        if rate_signals:
+            signals.append(rate_signals[0][1])
+    signals_text = "，".join(signals[:4]) if signals else "有效外部数据不足"
 
     if risk_appetite == "risk_off":
         return (

@@ -629,3 +629,92 @@ class TestMultiMarketFxAndBenchmarks:
         assert "SOX" in get_configured_symbol_table("kr", "indices")
         assert "SOX" in get_configured_symbol_table("tw", "indices")
         assert "SPX" in get_configured_symbol_table("au", "indices")
+
+
+class TestFxBudgetIsolationAndPerItemTimeout:
+    """OR-COR-aeb09096 / OR-COR-db8fd5c9 — a slow or failing FX ticker must NOT
+    starve primary equity indices under the default 8s snapshot budget, and
+    every yfinance ``Ticker.history`` call must receive a bounded ``timeout``."""
+
+    def test_slow_fx_does_not_starve_us_equity_indices_under_default_budget(self):
+        from src.services.cross_asset_context_service import compute_risk_appetite
+
+        clock = [1000.0]
+        seen_order = []
+
+        def _fake_monotonic() -> float:
+            return clock[0]
+
+        def _slow_dxy_seam(symbol: str, trade_date=None, *, timeout=None):
+            seen_order.append((symbol, timeout))
+            if symbol == "DX-Y.NYB":
+                # Simulate an 8.1s stall returning no data (> 8s default budget)
+                clock[0] += 8.1
+                return None
+            clock[0] += 0.05
+            if symbol == "^VIX":
+                return (FRESH_AS_OF, 17.2, 17.0)  # calm, non-voting
+            if symbol == "^TNX":
+                return (FRESH_AS_OF, 4.20, 4.19)  # mild, non-voting
+            return (FRESH_AS_OF, 102.0, 100.0)  # rising equity index (+2%)
+
+        fetcher = CrossAssetFetcher(timeout_seconds=8.0)
+        with patch("data_provider.cross_asset_fetcher.time.monotonic", side_effect=_fake_monotonic), \
+                patch.object(CrossAssetFetcher, "_fetch_yf_series", new=staticmethod(_slow_dxy_seam)):
+            snapshot = fetcher.fetch_market_snapshot("us", TRADE_DATE)
+
+        # All 3 equity indices ran BEFORE fx and succeeded cleanly
+        assert all(item.status == "ok" for item in snapshot["indices"].values())
+        assert len(snapshot["indices"]) == 3
+        assert snapshot["volatility"]["VIX"].status == "ok"
+        assert snapshot["rates"]["US10Y"].status == "ok"
+        assert snapshot["fx"]["DXY"].status == "not_supported"
+        # Remaining sibling FX after budget exhaustion surfaces explicit timeout
+        assert snapshot["fx"]["EURUSD"].status == "error"
+        assert snapshot["fx"]["EURUSD"].error == "timeout"
+        # Primary equity voting still resolves to risk_on (not unknown!)
+        appetite, net, effective = compute_risk_appetite(snapshot)
+        assert appetite == "risk_on"
+        assert net == 3
+        assert effective == 3
+        # Every invoked call received a bounded per-item timeout <= 8s budget
+        assert all(t is not None and 0 < t <= 2.8 for _sym, t in seen_order)
+
+    def test_real_fetch_yf_series_forwards_bounded_timeout_to_ticker_history(self):
+        import pandas as pd
+
+        recorded_timeouts = []
+        frame = pd.DataFrame(
+            {"Close": [100.0, 101.0]},
+            index=pd.DatetimeIndex(["2026-10-21", "2026-10-22"]),
+        )
+
+        def _history(period=None, auto_adjust=None, timeout=None):
+            recorded_timeouts.append(timeout)
+            return frame
+
+        yf_stub = SimpleNamespace(
+            Ticker=lambda symbol: SimpleNamespace(history=_history)
+        )
+        fetcher = CrossAssetFetcher(timeout_seconds=8.0)
+        with patch.dict(sys.modules, {"yfinance": yf_stub}):
+            snapshot = fetcher.fetch_market_snapshot("us", TRADE_DATE)
+
+        assert recorded_timeouts
+        assert all(t is not None and 0.1 <= t <= 2.8 for t in recorded_timeouts)
+        assert snapshot["indices"]["SPX"].status == "ok"
+
+    def test_timeout_exception_surfaces_timeout_and_preserves_siblings(self):
+        def _seam(symbol: str, trade_date=None, *, timeout=None):
+            if symbol == "^GSPC":
+                raise TimeoutError("read timed out")
+            return (FRESH_AS_OF, 102.0, 100.0)
+
+        fetcher = CrossAssetFetcher(timeout_seconds=8.0)
+        with patch.object(CrossAssetFetcher, "_fetch_yf_series", new=staticmethod(_seam)):
+            snapshot = fetcher.fetch_market_snapshot("us", TRADE_DATE)
+
+        assert snapshot["indices"]["SPX"].status == "error"
+        assert snapshot["indices"]["SPX"].error == "timeout"
+        assert snapshot["indices"]["IXIC"].status == "ok"
+        assert snapshot["indices"]["DJI"].status == "ok"
