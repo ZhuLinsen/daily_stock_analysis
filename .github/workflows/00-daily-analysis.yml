@@ -325,6 +325,8 @@ jobs:
           # TickPlus（A 股 / ETF 首选推荐；日 K、实时指标与名称；未配置则使用其他来源）
           TICKPLUS_API_KEY: ${{ secrets.TICKPLUS_API_KEY }}
           TICKPLUS_PRIORITY: ${{ vars.TICKPLUS_PRIORITY || secrets.TICKPLUS_PRIORITY }}
+          # Finnhub (optional live US quotes; add the secret FINNHUB_API_KEY to enable)
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           # TickFlow（保留独立能力与历史配置；含指数和大盘复盘增强）
           TICKFLOW_API_KEY: ${{ secrets.TICKFLOW_API_KEY }}
           TICKFLOW_PRIORITY: ${{ vars.TICKFLOW_PRIORITY || secrets.TICKFLOW_PRIORITY }}
