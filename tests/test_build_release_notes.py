@@ -144,6 +144,12 @@ def test_first_release_has_no_previous_tag(monkeypatch):
     assert module._previous_tag("v1.0.0") == ""
 
 
+def test_highlights_strips_conventional_prefixes_including_improve() -> None:
+    module = _load_release_notes_module()
+    section = "### 发布亮点\n- feat: 新增行情\n- improve: 优化体验\n- fix: 修复告警\n"
+    assert module._highlights(section) == ["新增行情", "优化体验", "修复告警"]
+
+
 def test_archive_keeps_published_edits_and_moves_only_released_pending_items(monkeypatch, tmp_path):
     module = _load_release_notes_module()
     changelog = tmp_path / "CHANGELOG.md"

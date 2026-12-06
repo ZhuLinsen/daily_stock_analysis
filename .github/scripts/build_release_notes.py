@@ -52,7 +52,7 @@ def _highlights(section: str) -> list[str]:
         if not line.startswith("- "):
             continue
         item = line[2:].strip()
-        item = re.sub(r"^(feat|fix|docs|test|chore|ci|refactor):\s*", "", item, flags=re.I)
+        item = re.sub(r"^(feat|fix|improve|docs|test|chore|ci|refactor):\s*", "", item, flags=re.I)
         bullets.append(item)
         if len(bullets) >= 6:
             break
