@@ -396,6 +396,9 @@ class MainScheduleModeTestCase(unittest.TestCase):
         config = self._make_config(log_level="INFO")
 
         class BusySocket:
+            def setsockopt(self, *args):
+                pass
+
             def bind(self, address):
                 raise OSError("address already in use")
 
@@ -432,6 +435,9 @@ class MainScheduleModeTestCase(unittest.TestCase):
             Server = _FakeUvicornServer
 
         class _UnusedSocket:
+            def setsockopt(self, *args):
+                pass
+
             def bind(self, address):
                 pass
 
@@ -473,6 +479,9 @@ class MainScheduleModeTestCase(unittest.TestCase):
                     raise TypeError("install_signal_handlers is unsupported")
 
         class _UnusedSocket:
+            def setsockopt(self, *args):
+                pass
+
             def bind(self, address):
                 pass
 
@@ -492,6 +501,40 @@ class MainScheduleModeTestCase(unittest.TestCase):
         self.assertIsNotNone(_CompatServer.instance)
         self.assertTrue(callable(_CompatServer.instance.install_signal_handlers))
         self.assertTrue(_CompatServer.instance.started)
+
+    @unittest.skipIf(os.name == "nt", "POSIX TIME_WAIT reuse regression")
+    def test_start_api_server_accepts_recently_closed_port(self) -> None:
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        address = listener.getsockname()
+        client = socket.create_connection(address, timeout=2)
+        accepted, _ = listener.accept()
+        accepted.settimeout(2)
+        accepted.shutdown(socket.SHUT_WR)
+        self.assertEqual(client.recv(1), b"")
+        client.close()
+        accepted.close()
+        listener.close()
+        with socket.socket() as without_reuse:
+            with self.assertRaises(OSError):
+                without_reuse.bind(address)
+
+        class FakeServer:
+            started = True
+
+            def __init__(self, config):
+                pass
+
+            def run(self):
+                pass
+
+        with patch.dict("sys.modules", {
+            "uvicorn": SimpleNamespace(Config=lambda *a, **kw: None, Server=FakeServer),
+            **_api_app_stub_modules(),
+        }):
+            main.start_api_server(address[0], address[1], self._make_config(log_level="INFO"))
 
     def test_schedule_mode_ignores_cli_stock_snapshot(self) -> None:
         args = self._make_args(schedule=True, stocks="600519,000001")
