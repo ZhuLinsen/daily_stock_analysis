@@ -2146,3 +2146,11 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - 仅开放 `ToolSurface` 中声明为 `read_only=True` 的工具，以及 `resolve_stock`、`start_stock_analysis`、`get_analysis_status`、`get_latest_report`。
 - 默认关闭 `get_portfolio_snapshot` 与所有写配置能力；`start_stock_analysis` 默认 `notify=False`，避免外部 Agent 自动触发群推送。
 - `start_stock_analysis` 会消耗模型调用额度并保存本地分析报告；部分行情与检索工具可能更新本地缓存。
+
+### 官方财报补充
+
+`OFFICIAL_FINANCIALS_ENABLED=true` 启用理想汽车官网财报及万科巨潮正式报告正文。默认关闭；启用后成功财报缓存一天，失败冷却30分钟，保留最后一次已验证报告并标明刷新失败。缓存位于数据库同目录的 `official_financials`。保留报告期、会计准则、原币种及原文链接。理想汽车只把可明确定位的单季度指标解析成数值；万科一季报/三季报分别解析单季度、累计和期末余额，年度及中报保留原文表格，不猜测未识别列映射。此功能不提供缺失市值、估值或实时股本；没有这些字段仍显示部分可用。Docker/Actions 仅使用各自数据库目录缓存，不能读取本机缓存；Desktop 需安装包含新依赖的版本。
+
+官方财报解析保留单季度、年初累计及期末余额的独立口径；未核对日期与收盘价的估值不会从实时行情带入收盘分析。基本面卡片列出已取得指标及缺少的估值，缺失项不得用于结论。
+
+A股筹码抓取失败时最多追加一次请求；仍失败则仅恢复相同股票、相同完整交易日的历史分析快照。缓存来源标为降级，日期保留；跨交易日、异常数值、已关闭筹码功能或不支持的市场不复用。

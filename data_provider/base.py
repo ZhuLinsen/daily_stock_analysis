@@ -4020,6 +4020,11 @@ class DataFetcherManager:
         config = get_config()
 
         def _use_yfinance() -> Tuple[Dict[str, Any], Optional[str], int, str]:
+            if getattr(config, "official_financials_enabled", False) is True:
+                from .official_financial_adapter import OfficialFinancialAdapter
+                official = OfficialFinancialAdapter().get_fundamental_bundle(stock_code)
+                if official.get("earnings"):
+                    return official, None, 0, "official_financial_report"
             payload, err, ms = self._run_with_retry(
                 lambda: self._yfinance_fundamental_adapter.get_fundamental_bundle(stock_code),
                 bundle_timeout,
@@ -4261,7 +4266,7 @@ class DataFetcherManager:
         }
         valuation_status = self._infer_block_status(
             valuation_payload,
-            "partial" if quote_payload is not None else "not_supported",
+            "not_supported",
         )
         if valuation_status == "partial" and valuation_err and not self._has_meaningful_payload(valuation_payload):
             valuation_status = "failed"
@@ -4475,8 +4480,9 @@ class DataFetcherManager:
             result_ctx["status"] = "not_supported"
             result_ctx["data_quality"] = "unavailable"
         elif "failed" in status_values or "partial" in status_values:
-            result_ctx["status"] = "partial"
-            result_ctx["data_quality"] = "partial"
+            has_data = any(self._has_meaningful_payload(result_ctx[key].get("data")) for key in active_statuses)
+            result_ctx["status"] = "partial" if has_data else "failed"
+            result_ctx["data_quality"] = "partial" if has_data else "unavailable"
         else:
             result_ctx["status"] = "ok"
             result_ctx["data_quality"] = "ok"
@@ -4531,6 +4537,59 @@ class DataFetcherManager:
         return self._build_market_not_supported(_market_tag(stock_code), reason)
 
     def get_fundamental_context(
+        self, stock_code: str, budget_seconds: Optional[float] = None,
+        *, analysis_target: Optional[AnalysisTarget] = None,
+        realtime_quote: Any = _REALTIME_QUOTE_UNSET,
+    ) -> Dict[str, Any]:
+        from src.config import get_config
+        official = {}
+        if getattr(get_config(), "official_financials_enabled", False) is True:
+            try:
+                from .official_financial_adapter import OfficialFinancialAdapter
+                official = OfficialFinancialAdapter().get_fundamental_bundle(stock_code)
+            except Exception as exc:
+                logger.warning("Official financial evidence failed: %s", type(exc).__name__)
+        context = self._get_fundamental_context(
+            stock_code, budget_seconds, analysis_target=analysis_target, realtime_quote=realtime_quote,
+        )
+        report = (official.get("earnings") or {}).get("financial_report")
+        if isinstance(report, dict) and report:
+            context = dict(context)
+            context["earnings"] = self._build_fundamental_block(
+                "partial", official["earnings"],
+                [{"provider": item, "result": "partial", "duration_ms": 0} for item in official.get("source_chain", [])],
+                official.get("errors", []),
+            )
+            if official.get("growth"):
+                context["growth"] = self._build_fundamental_block(
+                    "partial", official["growth"], context["earnings"]["source_chain"], [],
+                )
+            context["status"] = "partial"
+            context["data_quality"] = "partial"
+            context["provider"] = report.get("source")
+            context["official_report"] = {"source_url": report.get("source_url"), "report_date": report.get("report_date"), "checked_at": official.get("checked_at"), "refresh_failed": bool(official.get("cache_refresh_failed"))}
+            coverage = dict(context.get("coverage") or {})
+            coverage["earnings"] = "partial"
+            if official.get("growth"):
+                coverage["growth"] = "partial"
+            context["coverage"] = coverage
+            numeric_keys = ("revenue", "net_profit_parent", "net_profit", "operating_cash_flow", "vehicle_margin")
+            available = [key for key in numeric_keys if report.get(key) is not None]
+            available += ["year_to_date." + key for key, value in report.get("year_to_date", {}).items()
+                          if isinstance(value, (int, float))]
+            available += ["balance_sheet." + key for key, value in report.get("balance_sheet", {}).items()
+                          if isinstance(value, (int, float))]
+            valuation = (context.get("valuation") or {}).get("data") or {}
+            context["financial_coverage"] = {
+                "report_date": report.get("report_date"), "currency": report.get("currency"),
+                "available": available,
+                "missing_valuation": [key for key in ("pe_ratio", "pb_ratio", "total_mv") if valuation.get(key) is None],
+                "source_url": report.get("source_url"),
+            }
+            context["missing_fields"] = [key for key, value in coverage.items() if value != "ok"]
+        return context
+
+    def _get_fundamental_context(
         self,
         stock_code: str,
         budget_seconds: Optional[float] = None,

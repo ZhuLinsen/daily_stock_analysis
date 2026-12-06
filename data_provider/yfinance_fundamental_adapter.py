@@ -391,5 +391,5 @@ class YfinanceFundamentalAdapter:
             or result.get("earnings")
             or result.get("belong_boards")
         )
-        result["status"] = "partial" if has_content else "not_supported"
+        result["status"] = "partial" if has_content else "failed" if result.get("errors") else "not_supported"
         return result

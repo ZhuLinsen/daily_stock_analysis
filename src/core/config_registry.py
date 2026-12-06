@@ -1318,6 +1318,17 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         ],
         "warning_codes": ["cloud_deployments_may_disable"],
     },
+    "OFFICIAL_FINANCIALS_ENABLED": {
+        "title": "Official Financial Reports",
+        "description": "Opt-in official issuer reports for Li Auto and Vanke. Verified reports are cached; missing valuation fields remain unavailable.",
+        "category": "data_source", "data_type": "boolean", "ui_control": "switch",
+        "is_sensitive": False, "is_required": False, "is_editable": True,
+        "default_value": "false", "options": [], "validation": {}, "display_order": 9,
+        "help_key": "settings.data_source.OFFICIAL_FINANCIALS_ENABLED",
+        "examples": ["OFFICIAL_FINANCIALS_ENABLED=true"],
+        "docs": [{"label": "Official financial reports", "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide_EN.md"}],
+        "warning_codes": [],
+    },
     "NEWS_MAX_AGE_DAYS": {
         "title": "News Max Age (Days)",
         "description": "Maximum age of news in days. Older articles are excluded from analysis context.",

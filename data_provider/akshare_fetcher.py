@@ -35,6 +35,7 @@ from typing import Optional, Dict, Any, List, Tuple
 
 import pandas as pd
 import requests
+import re
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -1523,6 +1524,8 @@ class AkshareFetcher(BaseFetcher):
                 code=stock_code,
                 name=fields[1] if len(fields) > 1 else "",
                 source=RealtimeSource.TENCENT,
+                quote_date=(datetime.strptime(fields[30], "%Y%m%d%H%M%S").date().isoformat()
+                            if len(fields) > 30 and re.fullmatch(r"\d{14}", fields[30]) else None),
                 price=safe_float(fields[3]),
                 change_pct=safe_float(fields[32]),
                 change_amount=safe_float(fields[31]) if len(fields) > 31 else None,
@@ -1859,7 +1862,7 @@ class AkshareFetcher(BaseFetcher):
             quote = UnifiedRealtimeQuote(
                 code=stock_code,
                 name=str(row.get('名称', '')),
-                source=RealtimeSource.AKSHARE_EM,
+                source=RealtimeSource.AKSHARE_SINA,
                 price=safe_float(row.get('最新价')),
                 change_pct=safe_float(row.get('涨跌幅')),
                 change_amount=safe_float(row.get('涨跌额')),

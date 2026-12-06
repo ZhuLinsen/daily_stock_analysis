@@ -491,3 +491,12 @@ describe('ReportSummary analysis context placement', () => {
     expect(screen.queryByText('Robotics')).not.toBeInTheDocument();
   });
 });
+
+it('shows financial coverage without generic retry advice or diagnostic wrapper', () => {
+  render(<AnalysisContextSummary overview={{ ...overview, blocks: [{
+    key: 'fundamentals', label: '基本面', status: 'partial', source: 'cninfo_official_filing', warnings: [],
+    missingReasons: ['financial_coverage:已取得：营业收入；未取得估值：市净率。'],
+  }] }} />);
+  expect(screen.getByText(/已取得：营业收入；未取得估值：市净率。/)).toBeInTheDocument();
+  expect(screen.queryByText(/诊断码:/)).not.toBeInTheDocument();
+});

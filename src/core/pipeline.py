@@ -749,6 +749,20 @@ class StockAnalysisPipeline:
                     f"falling back to historical closing price: {e}"
                 )
 
+            # One dated baseline is shared by fundamentals, trends, Agent and LLM output.
+            from src.services.quote_admission import select_analysis_quote
+            baseline_context = self.db.get_analysis_context(code)
+            realtime_quote, quote_selection = select_analysis_quote(
+                code, realtime_quote, baseline_context, market_phase_context_dict,
+            )
+            if quote_selection:
+                rejected = quote_selection.get("rejected_quote")
+                if rejected:
+                    logger.info("Quote excluded from analysis baseline: %s", rejected)
+                market_phase_context_dict["quote_selection"] = {
+                    key: value for key, value in quote_selection.items() if key != "rejected_quote"
+                }
+
             # 如果还是没有名称，使用代码作为名称
             log_stock_name = stock_name or code
             if not stock_name:
@@ -763,7 +777,14 @@ class StockAnalysisPipeline:
                 logger.debug(f"{log_stock_name}({code}) skipping chip distribution for index target")
             else:
                 try:
-                    chip_data = self.fetcher_manager.get_chip_distribution(code)
+                    if self.config.enable_chip_distribution and market_phase_context_dict.get("market") == "cn":
+                        from src.services.chip_recovery import fetch_chip_with_recovery
+                        chip_data = fetch_chip_with_recovery(
+                            self.fetcher_manager.get_chip_distribution, code,
+                            market_phase_context_dict.get("effective_daily_bar_date"), self.config.database_path,
+                        )
+                    else:
+                        chip_data = self.fetcher_manager.get_chip_distribution(code)
                     if chip_data:
                         logger.info(
                             f"{log_stock_name}({code}) chip distribution: profit_ratio={chip_data.profit_ratio:.1%}, "
@@ -1198,6 +1219,8 @@ class StockAnalysisPipeline:
                 if trend_result is not None:
                     sniper_context = {**enhanced_context, "trend_result": self._safe_to_dict(trend_result)}
                 validate_sniper_price_sanity(result, sniper_context)
+                from src.services.quote_admission import apply_quote_safety_guard
+                apply_quote_safety_guard(result, market_phase_context_dict)
 
             if result:
                 self._append_daily_data_source(result, context, analysis_target)
@@ -1333,6 +1356,8 @@ class StockAnalysisPipeline:
                 'source': quote_source_name,
                 'fetched_at': getattr(realtime_quote, 'fetched_at', None),
                 'provider_timestamp': getattr(realtime_quote, 'provider_timestamp', None),
+                'quote_date': getattr(realtime_quote, 'quote_date', None),
+                'data_quality': getattr(realtime_quote, 'data_quality', None),
                 'is_stale': getattr(realtime_quote, 'is_stale', None),
                 'stale_seconds': getattr(realtime_quote, 'stale_seconds', None),
                 'fallback_from': getattr(realtime_quote, 'fallback_from', None),
@@ -1377,7 +1402,13 @@ class StockAnalysisPipeline:
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
         # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。
-        if realtime_quote and trend_result and trend_result.ma5 > 0:
+        if (
+            realtime_quote and trend_result and trend_result.ma5 > 0
+            and getattr(getattr(realtime_quote, 'source', None), 'value', None) != 'daily_bar'
+            and (not isinstance(market_phase_context, dict) or not market_phase_context.get('phase') or market_phase_context.get('phase') in (
+                'intraday', 'lunch_break', 'closing_auction',
+            ))
+        ):
             price = getattr(realtime_quote, 'price', None)
             if price is not None and price > 0:
                 yesterday_close = None
@@ -1411,11 +1442,9 @@ class StockAnalysisPipeline:
                 source = getattr(realtime_quote, 'source', None)
                 source_name = getattr(source, 'value', source)
                 source_name = str(source_name) if source_name is not None else 'unknown'
-                open_p = getattr(realtime_quote, 'open_price', None) or getattr(
-                    realtime_quote, 'pre_close', None
-                ) or yesterday_close or orig_today.get('open') or price
-                high_p = getattr(realtime_quote, 'high', None) or price
-                low_p = getattr(realtime_quote, 'low', None) or price
+                open_p = getattr(realtime_quote, 'open_price', None)
+                high_p = getattr(realtime_quote, 'high', None)
+                low_p = getattr(realtime_quote, 'low', None)
                 vol = getattr(realtime_quote, 'volume', None)
                 amt = getattr(realtime_quote, 'amount', None)
                 pct = getattr(realtime_quote, 'change_pct', None)
@@ -2140,6 +2169,8 @@ class StockAnalysisPipeline:
                         )
                     )
                 validate_sniper_price_sanity(result, initial_context)
+                from src.services.quote_admission import apply_quote_safety_guard
+                apply_quote_safety_guard(result, market_phase_context)
 
             if result:
                 self._append_daily_data_source(
@@ -3663,6 +3694,7 @@ class StockAnalysisPipeline:
             metadata={
                 "query_id": query_id,
                 "trigger_source": self.query_source,
+                **({"chip_not_supported": True} if market != "cn" else {}),
             },
             portfolio_context=dict(portfolio_context) if isinstance(portfolio_context, dict) else None,
         )
@@ -3713,6 +3745,7 @@ class StockAnalysisPipeline:
             metadata={
                 "query_id": query_id,
                 "trigger_source": self.query_source,
+                **({"chip_not_supported": True} if market != "cn" else {}),
             },
             portfolio_context=dict(portfolio_context) if isinstance(portfolio_context, dict) else None,
         )

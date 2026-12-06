@@ -105,6 +105,7 @@ class RealtimeSource(Enum):
     STOOQ = "stooq"                 # Stooq 美股兜底
     LONGBRIDGE = "longbridge"       # 长桥（美股/港股兜底）
     FUTU = "futu"                   # 富途 OpenD（港股）
+    DAILY_BAR = "daily_bar"         # Latest completed historical session, not a live quote
     FALLBACK = "fallback"           # 降级兜底
 
 
