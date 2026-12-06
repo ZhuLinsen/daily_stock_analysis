@@ -732,6 +732,22 @@ def run_agent_loop(
 
             final_content = response.content if isinstance(response.content, str) else ""
             is_error = response.provider == "error"
+            if (
+                not is_error
+                and final_content
+                and tool_decls
+                and response.reasoning_content is not None
+            ):
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": final_content,
+                        "_trace_provider": response.provider,
+                        "_trace_model": m,
+                        "_trace_final_reasoning": True,
+                        "reasoning_content": response.reasoning_content,
+                    }
+                )
 
             return _finish(RunLoopResult(
                 success=not is_error and bool(final_content),

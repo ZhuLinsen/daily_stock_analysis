@@ -159,6 +159,7 @@ def extract_provider_trace_turns(
     models: set[str] = set()
     contains_reasoning = False
     contains_tool_calls = False
+    contains_final_reasoning = False
     contains_thinking_blocks = False
     contains_provider_specific_fields = False
 
@@ -182,10 +183,32 @@ def extract_provider_trace_turns(
             protocol_messages.append(strip_trace_metadata(raw_msg))
             continue
 
+        if (
+            role == "assistant"
+            and raw_msg.get("_trace_final_reasoning") is True
+            and raw_msg.get("reasoning_content") is not None
+        ):
+            provider = normalize_model_name(raw_msg.get(TRACE_PROVIDER_KEY))
+            model = normalize_model_name(raw_msg.get(TRACE_MODEL_KEY))
+            if model and (provider == "deepseek" or "deepseek" in model):
+                if provider:
+                    providers.add(provider)
+                models.add(model)
+                contains_reasoning = True
+                contains_final_reasoning = True
+                protocol_messages.append(
+                    {
+                        "role": "assistant",
+                        "final_answer_reasoning": True,
+                        "reasoning_content": raw_msg["reasoning_content"],
+                    }
+                )
+            continue
+
         if role == "tool" and protocol_messages:
             protocol_messages.append(strip_trace_metadata(raw_msg))
 
-    if not protocol_messages or not contains_tool_calls:
+    if not protocol_messages or (not contains_tool_calls and not contains_final_reasoning):
         return [], diagnostics
 
     if len(providers) != 1 or len(models) != 1:
@@ -196,8 +219,8 @@ def extract_provider_trace_turns(
 
     provider = next(iter(providers))
     model = next(iter(models))
-    if provider == "deepseek":
-        must_roundtrip = contains_tool_calls and contains_reasoning
+    if provider == "deepseek" or "deepseek" in model:
+        must_roundtrip = contains_reasoning and (contains_tool_calls or contains_final_reasoning)
     elif provider == "anthropic":
         must_roundtrip = contains_tool_calls and contains_thinking_blocks
     else:
