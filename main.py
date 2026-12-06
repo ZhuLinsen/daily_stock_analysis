@@ -111,7 +111,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from dotenv import dotenv_values
 from src.config import setup_env
+from src.core.desktop_runtime import capture_desktop_runtime_auth
 
+capture_desktop_runtime_auth()
 _INITIAL_PROCESS_ENV = dict(os.environ)
 setup_env()
 

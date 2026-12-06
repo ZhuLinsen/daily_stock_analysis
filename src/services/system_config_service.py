@@ -53,6 +53,11 @@ from src.config import (
     route_discovered_llm_model,
     setup_env,
 )
+from src.core.desktop_runtime import (
+    RESERVED_DESKTOP_SECRET_ENV_KEYS,
+    RESERVED_RUNTIME_ENV_KEYS,
+    VALID_ENV_KEY_RE,
+)
 from src.llm.hermes import (
     HERMES_DEFAULT_BASE_URL,
     HERMES_DEFAULT_MODEL,
@@ -590,9 +595,9 @@ class SystemConfigService:
             runtime_config_map,
         )
         registered_keys = set(get_registered_field_keys())
-        all_keys = set(config_map.keys()) | registered_keys
+        all_keys = (set(config_map.keys()) | registered_keys) - RESERVED_DESKTOP_SECRET_ENV_KEYS
         if include_schema:
-            all_keys = self._get_schema_config_keys(config_map, registered_keys)
+            all_keys = self._get_schema_config_keys(config_map, registered_keys) - RESERVED_DESKTOP_SECRET_ENV_KEYS
 
         category_orders = {
             item["category"]: item["display_order"]
@@ -874,16 +879,17 @@ class SystemConfigService:
 
     def export_env(self) -> Dict[str, Any]:
         """Return the raw active `.env` content for backup."""
-        if self._manager.env_path.exists():
-            content = self._manager.env_path.read_text(encoding="utf-8")
-        else:
-            content = ""
+        with self._manager.locked():
+            if self._manager.env_path.exists():
+                content = self._manager.env_path.read_text(encoding="utf-8")
+            else:
+                content = ""
 
-        return {
-            "content": content,
-            "config_version": self._manager.get_config_version(),
-            "updated_at": self._manager.get_updated_at(),
-        }
+            return {
+                "content": content,
+                "config_version": self._manager.get_config_version(),
+                "updated_at": self._manager.get_updated_at(),
+            }
 
     def export_desktop_env(self) -> Dict[str, Any]:
         """Return the raw active `.env` content for desktop backup compatibility."""
@@ -3269,10 +3275,42 @@ class SystemConfigService:
         }
         issues: List[Dict[str, Any]] = []
         updated_map: Dict[str, str] = {}
+        seen_reserved_keys: Set[str] = set()
 
         for item in items:
-            key = item["key"].upper()
+            raw_key = str(item.get("key") or "")
             value = item["value"]
+            if not VALID_ENV_KEY_RE.fullmatch(raw_key):
+                issues.append(
+                    {
+                        "key": raw_key.strip() or raw_key,
+                        "code": "invalid_key",
+                        "message": (
+                            "Configuration key must be a valid environment variable name "
+                            "(letters, digits, and underscores, starting with a letter or underscore)."
+                        ),
+                        "severity": "error",
+                        "expected": "^[A-Za-z_][A-Za-z0-9_]*$",
+                        "actual": raw_key,
+                    }
+                )
+                continue
+            key = raw_key.upper()
+            if key in RESERVED_RUNTIME_ENV_KEYS:
+                if key not in seen_reserved_keys:
+                    seen_reserved_keys.add(key)
+                    issues.append(
+                        {
+                            "key": key,
+                            "code": "reserved_runtime_key",
+                            "message": (
+                                f"{key} is managed by the desktop runtime and cannot be "
+                                "modified via the system configuration API"
+                            ),
+                            "severity": "error",
+                        }
+                    )
+                continue
             field_schema = get_field_definition(key, value)
             is_sensitive = bool(field_schema.get("is_sensitive", False))
 
