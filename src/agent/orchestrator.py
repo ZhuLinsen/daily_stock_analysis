@@ -72,7 +72,7 @@ from src.agent.runtime_facts import (
     build_agent_runtime_facts,
 )
 from src.agent.runner import parse_dashboard_json, sanitize_non_finite_floats
-from src.agent.stock_scope import StockScopeResolution
+from src.agent.stock_scope import StockScopeResolution, sanitize_portfolio_context_for_llm
 from src.agent.stream_events import stream_event
 from src.agent.tools.registry import ToolRegistry
 from src.config import AGENT_MAX_STEPS_DEFAULT, get_config
@@ -1636,11 +1636,14 @@ class AgentOrchestrator:
                 "trend_result",
                 "news_context",
                 "fundamental_context",
-                "portfolio_context",
             ):
                 value = context.get(data_key)
                 if value:
                     ctx.set_data(data_key, dict(value) if isinstance(value, dict) else value)
+
+            sanitized_portfolio = sanitize_portfolio_context_for_llm(context.get("portfolio_context"))
+            if sanitized_portfolio is not None:
+                ctx.set_data("portfolio_context", sanitized_portfolio)
 
         # Try to extract stock code from the query text
         if scope_resolution is not None:
@@ -1800,7 +1803,6 @@ class AgentOrchestrator:
             "news_context",
             "intel_opinion",
             "fundamental_context",
-            "portfolio_context",
         )
         has_meaningful_context = any(
             ctx.get_data(key) is not None for key in meaningful_data_keys
@@ -1830,7 +1832,6 @@ class AgentOrchestrator:
             "news_context",
             "intel_opinion",
             "fundamental_context",
-            "portfolio_context",
         )
         has_meaningful_context = any(ctx.get_data(key) is not None for key in meaningful_data_keys)
         if not payload and not ctx.opinions and not has_meaningful_context:

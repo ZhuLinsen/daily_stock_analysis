@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 import logging
 import math
@@ -27,11 +27,14 @@ from src.services.decision_signal_service import (
     DecisionSignalNotFoundError,
     DecisionSignalService,
 )
+from src.services.stock_code_utils import resolve_daily_stock_identity
+from src.services.stock_daily_window_resolver import resolve_stock_daily_window
 from src.storage import (
     DatabaseManager,
     DecisionSignalFeedbackRecord,
     DecisionSignalOutcomeRecord,
     DecisionSignalRecord,
+    utc_naive_now,
 )
 from src.utils.sanitize import sanitize_decision_signal_text
 
@@ -113,6 +116,9 @@ class DecisionSignalOutcomeService:
         action: Optional[str] = None,
         source_type: Optional[str] = None,
         status: Optional[str] = None,
+        analysis_date_from: Optional[date] = None,
+        analysis_date_to: Optional[date] = None,
+        min_age_days: Optional[int] = None,
         limit: int = 100,
     ) -> Dict[str, Any]:
         signal_id_norm = self._optional_positive_int(signal_id, "signal_id")
@@ -120,6 +126,21 @@ class DecisionSignalOutcomeService:
         action_norm = DecisionSignalService._normalize_optional_action(action)
         source_type_norm = self._normalize_optional_enum(source_type, SOURCE_TYPES, "source_type")
         status_norm = self._normalize_optional_enum(status, SIGNAL_STATUSES, "status")
+        if (
+            analysis_date_from is not None
+            and analysis_date_to is not None
+            and analysis_date_from > analysis_date_to
+        ):
+            raise ValueError("analysis_date_from cannot be after analysis_date_to")
+        if min_age_days is not None and (
+            isinstance(min_age_days, bool) or not isinstance(min_age_days, int) or min_age_days < 0
+        ):
+            raise ValueError("min_age_days must be a non-negative integer")
+        max_created_at = (
+            utc_naive_now() - timedelta(days=int(min_age_days))
+            if min_age_days is not None
+            else None
+        )
         stock_codes_norm = DecisionSignalService._stock_filter_codes(stock_code, market=market_norm)
         horizons_norm = self._normalize_horizons(horizons)
         safe_limit = max(1, min(int(limit), 500))
@@ -136,6 +157,23 @@ class DecisionSignalOutcomeService:
                 source_type=source_type_norm,
                 statuses=statuses,
                 requested_horizons=horizons_norm,
+                max_created_at=max_created_at,
+                analysis_date_from=analysis_date_from,
+                analysis_date_to=analysis_date_to,
+                limit=safe_limit,
+            )
+        elif signal_id_norm is None and (
+            analysis_date_from is not None or analysis_date_to is not None
+        ):
+            signals = self._list_date_scoped_candidate_signals(
+                stock_codes=stock_codes_norm,
+                market=market_norm,
+                action=action_norm,
+                source_type=source_type_norm,
+                statuses=statuses,
+                max_created_at=max_created_at,
+                analysis_date_from=analysis_date_from,
+                analysis_date_to=analysis_date_to,
                 limit=safe_limit,
             )
         else:
@@ -146,6 +184,7 @@ class DecisionSignalOutcomeService:
                 action=action_norm,
                 source_type=source_type_norm,
                 statuses=statuses,
+                max_created_at=max_created_at if signal_id_norm is None else None,
                 limit=safe_limit,
             )
         if signal_id_norm is not None and not signals:
@@ -185,6 +224,66 @@ class DecisionSignalOutcomeService:
             "engine_version": DECISION_SIGNAL_OUTCOME_ENGINE_VERSION,
         }
 
+    def _matches_analysis_date_range(
+        self,
+        signal: DecisionSignalRecord,
+        *,
+        analysis_date_from: Optional[date],
+        analysis_date_to: Optional[date],
+    ) -> bool:
+        if analysis_date_from is None and analysis_date_to is None:
+            return True
+        anchor_date = self._anchor_date(signal)
+        if anchor_date is None:
+            return False
+        if analysis_date_from is not None and anchor_date < analysis_date_from:
+            return False
+        if analysis_date_to is not None and anchor_date > analysis_date_to:
+            return False
+        return True
+
+    def _list_date_scoped_candidate_signals(
+        self,
+        *,
+        stock_codes: Optional[List[str]],
+        market: Optional[str],
+        action: Optional[str],
+        source_type: Optional[str],
+        statuses: Optional[List[str]],
+        max_created_at: Optional[datetime],
+        analysis_date_from: Optional[date],
+        analysis_date_to: Optional[date],
+        limit: int,
+    ) -> List[DecisionSignalRecord]:
+        matched: List[DecisionSignalRecord] = []
+        offset = 0
+        while len(matched) < limit:
+            page = self.repo.list_candidate_signals(
+                stock_codes=stock_codes,
+                market=market,
+                action=action,
+                source_type=source_type,
+                statuses=statuses,
+                max_created_at=max_created_at,
+                offset=offset,
+                limit=BATCH_CANDIDATE_SCAN_PAGE_SIZE,
+            )
+            if not page:
+                break
+            for signal in page:
+                if self._matches_analysis_date_range(
+                    signal,
+                    analysis_date_from=analysis_date_from,
+                    analysis_date_to=analysis_date_to,
+                ):
+                    matched.append(signal)
+                    if len(matched) >= limit:
+                        break
+            offset += len(page)
+            if len(page) < BATCH_CANDIDATE_SCAN_PAGE_SIZE:
+                break
+        return matched[:limit]
+
     def _list_actionable_candidate_signals(
         self,
         *,
@@ -194,6 +293,9 @@ class DecisionSignalOutcomeService:
         source_type: Optional[str],
         statuses: Optional[List[str]],
         requested_horizons: Optional[List[str]],
+        max_created_at: Optional[datetime] = None,
+        analysis_date_from: Optional[date] = None,
+        analysis_date_to: Optional[date] = None,
         limit: int,
     ) -> List[DecisionSignalRecord]:
         selected: List[DecisionSignalRecord] = []
@@ -209,14 +311,30 @@ class DecisionSignalOutcomeService:
                 action=action,
                 source_type=source_type,
                 statuses=statuses,
+                max_created_at=max_created_at,
                 offset=offset,
                 limit=BATCH_CANDIDATE_SCAN_PAGE_SIZE,
             )
             if not page:
                 break
 
+            date_scoped_page = [
+                signal
+                for signal in page
+                if self._matches_analysis_date_range(
+                    signal,
+                    analysis_date_from=analysis_date_from,
+                    analysis_date_to=analysis_date_to,
+                )
+            ]
+            if not date_scoped_page:
+                offset += len(page)
+                if len(page) < BATCH_CANDIDATE_SCAN_PAGE_SIZE:
+                    break
+                continue
+
             outcomes = self.repo.list_outcomes_for_signals(
-                signal_ids=[int(signal.id) for signal in page],
+                signal_ids=[int(signal.id) for signal in date_scoped_page],
                 engine_version=DECISION_SIGNAL_OUTCOME_ENGINE_VERSION,
             )
             outcomes_by_key: Dict[Tuple[int, str], DecisionSignalOutcomeRecord] = {
@@ -224,7 +342,7 @@ class DecisionSignalOutcomeService:
                 for row in outcomes
             }
 
-            for signal in page:
+            for signal in date_scoped_page:
                 actionability, retryable_at = self._candidate_actionability(
                     signal,
                     requested_horizons=requested_horizons,
@@ -562,9 +680,14 @@ class DecisionSignalOutcomeService:
         if anchor_date is None:
             return self._unable_fields(base, reason="missing_anchor_date", direction_expected=direction)
 
-        start_bar = self.stock_repo.get_daily_on_date(code=signal.stock_code, target_date=anchor_date)
-        start_price = getattr(start_bar, "close", None)
-        if start_price is None:
+        code_candidates = self._resolve_signal_daily_code_candidates(signal)
+        window = resolve_stock_daily_window(
+            stock_repo=self.stock_repo,
+            code_candidates=code_candidates,
+            expected_start_date=anchor_date,
+            eval_window_days=eval_days,
+        )
+        if window is None:
             return self._unable_fields(
                 base,
                 reason="missing_anchor_price",
@@ -572,6 +695,9 @@ class DecisionSignalOutcomeService:
                 anchor_date=anchor_date,
                 eval_window_days=eval_days,
             )
+
+        start_bar = window.start_bar
+        start_price = getattr(start_bar, "close", None)
         if not self._is_positive_finite(start_price):
             return self._unable_fields(
                 base,
@@ -582,11 +708,7 @@ class DecisionSignalOutcomeService:
                 start_price=start_price,
             )
 
-        forward_bars = self.stock_repo.get_forward_bars(
-            code=signal.stock_code,
-            analysis_date=anchor_date,
-            eval_window_days=eval_days,
-        )
+        forward_bars = window.forward_bars
         evaluation = BacktestEngine.evaluate_decision_signal(
             direction_expected=direction,
             anchor_date=anchor_date,
@@ -613,6 +735,22 @@ class DecisionSignalOutcomeService:
             "min_low": evaluation.get("min_low"),
             "stock_return_pct": evaluation.get("stock_return_pct"),
         }
+
+    @staticmethod
+    def _resolve_signal_daily_code_candidates(signal: DecisionSignalRecord) -> List[str]:
+        raw_code = str(signal.stock_code or "").strip()
+        if not raw_code:
+            return []
+        identity = resolve_daily_stock_identity(
+            raw_code,
+            market_hint=(signal.market or None),
+        )
+        candidates: List[str] = [raw_code]
+        if identity is not None:
+            for candidate in identity.code_candidates:
+                if candidate and candidate not in candidates:
+                    candidates.append(candidate)
+        return candidates
 
     @staticmethod
     def _direction_for_action(action: Optional[str]) -> Optional[str]:

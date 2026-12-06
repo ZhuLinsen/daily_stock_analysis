@@ -61,7 +61,16 @@ class BacktestService:
         if analysis_date_from and analysis_date_to and analysis_date_from > analysis_date_to:
             raise ValueError("analysis_date_from cannot be after analysis_date_to")
 
-        query_code = self._normalize_code(code)
+        code_identity = (
+            resolve_daily_stock_identity(str(code).strip()) if code else None
+        )
+        if code and code_identity is None:
+            raise ValueError(f"非法股票代码格式: {code}")
+        query_code = code_identity.normalized_code if code_identity is not None else None
+        query_market = code_identity.market if code_identity is not None else None
+        query_code_candidates = (
+            list(code_identity.code_candidates) if code_identity is not None else None
+        )
         diagnostic_code = self._normalize_code_for_display(code)
 
         if eval_window_days is None:
@@ -308,8 +317,13 @@ class BacktestService:
 
         self._run_sidecar_outcome_evaluations(
             code=query_code,
+            code_candidates=query_code_candidates,
+            market=query_market,
             force=force,
             limit=limit_int,
+            min_age_days=int(min_age_days),
+            analysis_date_from=analysis_date_from,
+            analysis_date_to=analysis_date_to,
         )
 
         return {
@@ -327,8 +341,13 @@ class BacktestService:
         self,
         *,
         code: Optional[str],
+        code_candidates: Optional[List[str]] = None,
+        market: Optional[str] = None,
         force: bool,
         limit: int,
+        min_age_days: Optional[int] = None,
+        analysis_date_from: Optional[date] = None,
+        analysis_date_to: Optional[date] = None,
     ) -> None:
         """Best-effort closed-loop evaluation for skill opinions and decision signals."""
         if limit <= 0:
@@ -338,9 +357,23 @@ class BacktestService:
         try:
             from src.services.skill_opinion_outcome_service import SkillOpinionOutcomeService
 
+            skill_kwargs: Dict[str, Any] = {
+                "stock_code": code,
+                "limit": bounded_limit,
+            }
+            if code_candidates:
+                skill_kwargs["stock_codes"] = list(code_candidates)
+            if market:
+                skill_kwargs["market"] = market
+            if min_age_days is not None:
+                skill_kwargs["min_age_days"] = int(min_age_days)
+            if analysis_date_from is not None:
+                skill_kwargs["analysis_date_from"] = analysis_date_from
+            if analysis_date_to is not None:
+                skill_kwargs["analysis_date_to"] = analysis_date_to
+
             skill_stats = SkillOpinionOutcomeService(db_manager=self.db).run_outcomes(
-                stock_code=code,
-                limit=bounded_limit,
+                **skill_kwargs
             )
             if isinstance(skill_stats, dict) and (
                 skill_stats.get("created", 0) or skill_stats.get("updated", 0)
@@ -362,10 +395,21 @@ class BacktestService:
         try:
             from src.services.decision_signal_outcome_service import DecisionSignalOutcomeService
 
+            signal_kwargs: Dict[str, Any] = {
+                "stock_code": code,
+                "market": market,
+                "force": force,
+                "limit": bounded_limit,
+            }
+            if min_age_days is not None:
+                signal_kwargs["min_age_days"] = int(min_age_days)
+            if analysis_date_from is not None:
+                signal_kwargs["analysis_date_from"] = analysis_date_from
+            if analysis_date_to is not None:
+                signal_kwargs["analysis_date_to"] = analysis_date_to
+
             signal_stats = DecisionSignalOutcomeService(db_manager=self.db).run_outcomes(
-                stock_code=code,
-                force=force,
-                limit=bounded_limit,
+                **signal_kwargs
             )
             if isinstance(signal_stats, dict) and signal_stats.get("evaluated", 0):
                 logger.info(

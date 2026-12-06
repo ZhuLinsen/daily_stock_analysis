@@ -30,7 +30,7 @@ import pandas as pd
 from src.config import FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT, get_config, Config
 from src.storage import get_db
 from data_provider import DataFetcherManager
-from data_provider.base import is_bse_code, normalize_stock_code
+from data_provider.base import canonical_stock_code, is_bse_code, normalize_stock_code
 from data_provider.realtime_types import ChipDistribution
 from src.analyzer import (
     GeminiAnalyzer,
@@ -64,10 +64,13 @@ from src.agent.final_explanation import (
     capture_pipeline_action_adjustment,
 )
 from src.agent.news_evidence import (
+    CapturedNewsResponse,
     activate_news_evidence_scope,
     get_current_news_evidence,
     reset_news_evidence_scope,
 )
+from src.agent.stock_scope import sanitize_portfolio_context_for_llm
+from src.services.stock_code_utils import resolve_daily_stock_identity
 from src.services.empty_news import news_evidence_present
 from src.formatters import strip_hidden_markdown_metadata
 from src.phase_decision_guardrail import apply_phase_decision_guardrails
@@ -395,6 +398,7 @@ def _symbol_scope_lookup_values(code: str, market: str) -> List[str]:
     add_case_variants(f"{exchange}.{normalized}")
     add_case_variants(f"{normalized}.{exchange}")
     if exchange == "SH":
+        add_case_variants(f"SS{normalized}")
         add_case_variants(f"SS.{normalized}")
         add_case_variants(f"{normalized}.SS")
     return values
@@ -1820,8 +1824,9 @@ class StockAnalysisPipeline:
                 "report_language": report_language,
                 "fundamental_context": fundamental_context,
             }
-            if isinstance(portfolio_context, dict):
-                initial_context["portfolio_context"] = dict(portfolio_context)
+            sanitized_portfolio_context = sanitize_portfolio_context_for_llm(portfolio_context)
+            if sanitized_portfolio_context is not None:
+                initial_context["portfolio_context"] = sanitized_portfolio_context
             if self.analysis_skills is not None:
                 initial_context["skills"] = self.analysis_skills
             if market_phase_context is not None:
@@ -2153,23 +2158,29 @@ class StockAnalysisPipeline:
 
             resolved_stock_name = result.name if result and result.name else stock_name
 
-            # 保存新闻情报到数据库（Agent 工具结果已捕获时直接复用补齐 query_context/股票名，避免重复网络检索）
+            # 保存新闻情报到数据库（仅复用与当前分析标的匹配的 Agent 捕获响应，避免跨标的污染或重复检索）
             captured_news_responses = (
                 news_evidence.captured_responses if news_evidence is not None else []
             )
-            agent_already_captured_news = bool(
-                captured_news_responses
-                or (news_evidence is not None and news_evidence.total > 0)
-            )
-            if captured_news_responses:
+            matching_news_responses = [
+                captured
+                for captured in captured_news_responses
+                if self._captured_news_matches_subject(
+                    captured,
+                    code=code,
+                    analysis_target=analysis_target,
+                )
+            ]
+            reused_items = 0
+            if matching_news_responses:
                 try:
                     if _is_current_stock_cancelled():
                         return None
                     query_context = self._build_query_context(query_id=query_id)
-                    reused_items = 0
-                    for dim_name, captured_response in captured_news_responses:
+                    for captured in matching_news_responses:
                         if _is_current_stock_cancelled():
                             return None
+                        captured_response = captured.response
                         if (
                             captured_response
                             and getattr(captured_response, "success", False)
@@ -2178,7 +2189,7 @@ class StockAnalysisPipeline:
                             self.db.save_news_intel(
                                 code=code,
                                 name=resolved_stock_name,
-                                dimension=dim_name,
+                                dimension=captured.dimension,
                                 query=getattr(captured_response, "query", "") or "",
                                 response=captured_response,
                                 query_context=query_context,
@@ -2193,8 +2204,7 @@ class StockAnalysisPipeline:
                 except Exception as e:
                     logger.warning(f"[{code}] Agent mode failed to persist captured news intelligence: {e}")
             elif (
-                not agent_already_captured_news
-                and self.search_service is not None
+                self.search_service is not None
                 and self.search_service.is_available
             ):
                 try:
@@ -3931,6 +3941,47 @@ class StockAnalysisPipeline:
         return context
     
     @staticmethod
+    def _captured_news_matches_subject(
+        captured: Any,
+        *,
+        code: str,
+        analysis_target: Optional[AnalysisTarget] = None,
+    ) -> bool:
+        """Verify a captured Agent SearchResponse belongs to the currently analyzed subject."""
+        if not isinstance(captured, CapturedNewsResponse):
+            return False
+        candidate_code = str(captured.stock_code or "").strip() or str(captured.query_code or "").strip()
+        if not candidate_code:
+            return False
+
+        is_index = (
+            analysis_target is not None
+            and analysis_target.asset_type == ParseStatus.INDEX
+        )
+        if is_index:
+            expected_ids = {
+                str(value).strip().upper()
+                for value in (
+                    getattr(analysis_target, "canonical_id", None),
+                    code,
+                )
+                if str(value or "").strip()
+            }
+            return candidate_code.upper() in expected_ids
+
+        target_identity = resolve_daily_stock_identity(code)
+        captured_identity = resolve_daily_stock_identity(candidate_code)
+        if target_identity is not None and captured_identity is not None:
+            return (
+                target_identity.market == captured_identity.market
+                and target_identity.normalized_code == captured_identity.normalized_code
+            )
+
+        target_canonical = canonical_stock_code(normalize_stock_code(code))
+        captured_canonical = canonical_stock_code(normalize_stock_code(candidate_code))
+        return bool(target_canonical) and target_canonical == captured_canonical
+
+    @staticmethod
     def _explicit_cn_exchange_prefix(symbol: str) -> Optional[str]:
         raw = str(symbol or "").strip().upper()
         if len(raw) >= 8 and raw[:2] in {"SH", "SZ", "BJ"} and raw[2:].isdigit():
@@ -3964,7 +4015,13 @@ class StockAnalysisPipeline:
             from src.repositories.portfolio_repo import PortfolioRepository
             from src.services.portfolio_service import PortfolioService
 
-            market = get_market_for_stock(normalize_stock_code(code)) or "cn"
+            normalized_code = normalize_stock_code(code)
+            target_market = (
+                get_market_for_stock(normalized_code)
+                or get_market_for_stock(code)
+                or ""
+            ).strip().lower()
+            market = target_market or "cn"
             repo = PortfolioRepository(db_manager=db)
             service = PortfolioService(repo=repo)
 
@@ -4022,6 +4079,11 @@ class StockAnalysisPipeline:
                     continue
                 for position in account.get("positions") or []:
                     if not isinstance(position, dict):
+                        continue
+                    position_market = (
+                        str(position.get("market") or account.get("market") or "").strip().lower()
+                    )
+                    if target_market and position_market != target_market:
                         continue
                     raw_pos_symbol = str(position.get("symbol") or "")
                     position_symbol = service._normalize_symbol_for_position(raw_pos_symbol)

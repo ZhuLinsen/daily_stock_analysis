@@ -1482,6 +1482,9 @@ class PortfolioService:
         if len(original) >= 8 and original[:2] in {"SH", "SZ", "BJ"} and original[2:].isdigit():
             explicit_exchange = original[:2]
             explicit_code = original[2:]
+        elif len(original) >= 8 and original[:2] == "SS" and original[2:].isdigit():
+            explicit_exchange = "SH"
+            explicit_code = original[2:]
         elif "." in original:
             base, suffix = original.rsplit(".", 1)
             if base.isdigit() and suffix in {"SH", "SS", "SZ", "BJ"}:
@@ -1501,6 +1504,7 @@ class PortfolioService:
                     _add(f"{exchange}{normalized}")
                     _add(f"{normalized}.{'SS' if exchange == 'SH' else exchange}")
                     if exchange == "SH":
+                        _add(f"SS{normalized}")
                         _add(f"{normalized}.SH")
             return values
 
@@ -1509,6 +1513,7 @@ class PortfolioService:
                 _add(f"{explicit_exchange}{explicit_code}")
                 _add(f"{explicit_code}.{'SS' if explicit_exchange == 'SH' else explicit_exchange}")
                 if explicit_exchange == "SH":
+                    _add(f"SS{explicit_code}")
                     _add(f"{explicit_code}.SH")
             elif len(normalized) == 5:
                 _add(f"HK{normalized}")

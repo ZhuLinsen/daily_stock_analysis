@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, desc, func, select
@@ -42,6 +43,7 @@ class DecisionSignalOutcomeRepository:
         action: Optional[str] = None,
         source_type: Optional[str] = None,
         statuses: Optional[List[str]] = None,
+        max_created_at: Optional[datetime] = None,
         offset: int = 0,
         limit: int = 100,
     ) -> List[DecisionSignalRecord]:
@@ -60,6 +62,8 @@ class DecisionSignalOutcomeRepository:
             conditions.append(DecisionSignalRecord.source_type == source_type)
         if statuses:
             conditions.append(DecisionSignalRecord.status.in_(statuses))
+        if max_created_at is not None:
+            conditions.append(DecisionSignalRecord.created_at <= max_created_at)
         where_clause = and_(*conditions) if conditions else True
         with self.db.get_session() as session:
             rows = session.execute(
