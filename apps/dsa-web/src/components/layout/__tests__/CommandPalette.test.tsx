@@ -1,8 +1,21 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
+import type { StockIndexItem } from '../../../types/stockIndex';
 import { CommandPalette } from '../CommandPalette';
+
+let mockStockIndex: StockIndexItem[] = [];
+
+vi.mock('../../../hooks/useStockIndex', () => ({
+  useStockIndex: () => ({
+    index: mockStockIndex,
+    loading: false,
+    error: null,
+    fallback: mockStockIndex.length === 0,
+    loaded: mockStockIndex.length > 0,
+  }),
+}));
 
 const LocationDisplay = () => {
   const location = useLocation();
@@ -40,6 +53,10 @@ const PaletteWithBlockingModalHarness = () => {
 };
 
 describe('CommandPalette', () => {
+  beforeEach(() => {
+    mockStockIndex = [];
+  });
+
   it('opens on Ctrl/Cmd+K, filters commands, jumps to route on Enter, and offers direct ticker shortcut', () => {
     render(<PaletteHarness />);
 
@@ -116,5 +133,158 @@ describe('CommandPalette', () => {
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
 
     expect(screen.getByRole('dialog', { name: 'Blocking modal' })).toBeInTheDocument();
+  });
+
+  it('matches Chinese stock names, aliases, Pinyin abbreviations, and index canonicals with market badges', () => {
+    mockStockIndex = [
+      {
+        canonicalCode: '600519.SH',
+        displayCode: '600519',
+        nameZh: '贵州茅台',
+        pinyinFull: 'guizhoumaotai',
+        pinyinAbbr: 'gzmt',
+        aliases: ['茅台'],
+        market: 'CN',
+        assetType: 'stock',
+        active: true,
+        popularity: 100,
+      },
+      {
+        canonicalCode: '00700.HK',
+        displayCode: '00700',
+        nameZh: '腾讯控股',
+        pinyinFull: 'tengxunkonggu',
+        pinyinAbbr: 'txkg',
+        aliases: ['腾讯'],
+        market: 'HK',
+        assetType: 'stock',
+        active: true,
+        popularity: 98,
+      },
+      {
+        canonicalCode: '300750.SZ',
+        displayCode: '300750',
+        nameZh: '宁德时代',
+        pinyinFull: 'ningdeshidai',
+        pinyinAbbr: 'ndsd',
+        aliases: [],
+        market: 'CN',
+        assetType: 'stock',
+        active: true,
+        popularity: 96,
+      },
+      {
+        canonicalCode: 'sh000300',
+        displayCode: 'sh000300',
+        nameZh: '沪深300',
+        pinyinFull: 'hushen300',
+        pinyinAbbr: 'hs300',
+        aliases: ['sz399300', '000300.SH', '000300.CSI'],
+        market: 'CN',
+        assetType: 'index',
+        active: true,
+        popularity: 100,
+      },
+      {
+        canonicalCode: 'csi930606',
+        displayCode: '930606.CSI',
+        nameZh: '中证钢铁',
+        pinyinFull: 'zhongzhenggangtie',
+        pinyinAbbr: 'zzgt',
+        aliases: [],
+        market: 'CN',
+        assetType: 'index',
+        active: true,
+        popularity: 100,
+      },
+    ];
+
+    render(<PaletteHarness />);
+
+    // Chinese alias search: "茅台" -> 贵州茅台 (600519) with A股 badge
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    let input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '茅台' } });
+    expect(screen.getByText('贵州茅台')).toBeInTheDocument();
+    expect(screen.getByText('600519')).toBeInTheDocument();
+    expect(screen.getByText('A股')).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByTestId('current-route')).toHaveTextContent('/?stock=600519');
+
+    // Pinyin abbreviation search: "txkg" -> 腾讯控股 (00700) with 港股 badge
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'txkg' } });
+    expect(screen.getByText('腾讯控股')).toBeInTheDocument();
+    expect(screen.getByText('港股')).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByTestId('current-route')).toHaveTextContent('/?stock=00700');
+
+    // CN index rows (market: 'CN', assetType: 'index') show 指数 badge and navigate via canonicalCode
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '沪深300' } });
+    expect(screen.getByText('指数')).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByTestId('current-route')).toHaveTextContent('/?stock=sh000300');
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '中证钢铁' } });
+    expect(screen.getByText('指数')).toBeInTheDocument();
+    expect(screen.getByText('930606.CSI')).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByTestId('current-route')).toHaveTextContent('/?stock=csi930606');
+
+    // Unlisted valid ticker still gets raw fallback even when index is loaded
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'BHP.AX' } });
+    expect(screen.getByText('前往首页分析 BHP.AX')).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByTestId('current-route')).toHaveTextContent('/?stock=BHP.AX');
+  });
+
+  it('ranks direct ticker shortcut ahead of partial substring matches so Enter jumps to the typed unlisted code', () => {
+    mockStockIndex = [
+      {
+        canonicalCode: 'EVXXF',
+        displayCode: 'EVXXF',
+        nameZh: 'EUROPEAN ELECTRIC (OTC) METALS',
+        pinyinFull: 'EUROPEAN ELECTRIC (OTC) METALS',
+        pinyinAbbr: 'EUROPEAN ELECTRIC (OTC) METALS',
+        aliases: [],
+        market: 'US',
+        assetType: 'stock',
+        active: true,
+        popularity: 100,
+      },
+      {
+        canonicalCode: 'GVXXF',
+        displayCode: 'GVXXF',
+        nameZh: 'GOVIEX URANIUM (OTC)',
+        pinyinFull: 'GOVIEX URANIUM (OTC)',
+        pinyinAbbr: 'GOVIEX URANIUM (OTC)',
+        aliases: [],
+        market: 'US',
+        assetType: 'stock',
+        active: true,
+        popularity: 100,
+      },
+    ];
+
+    render(<PaletteHarness />);
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'VXX' } });
+
+    expect(screen.getByText('前往首页分析 VXX')).toBeInTheDocument();
+    expect(screen.getByText('EVXXF')).toBeInTheDocument();
+    expect(screen.getByText('GVXXF')).toBeInTheDocument();
+
+    // Pressing Enter without moving selection must jump to VXX, not EVXXF.
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByTestId('current-route')).toHaveTextContent('/?stock=VXX');
   });
 });

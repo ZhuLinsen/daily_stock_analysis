@@ -7,6 +7,7 @@ description: 面向高流动性大盘蓝筹的收益质量候选，强调合理�
 version: "1.0"
 category: income
 tags: [value, quality, income, blue_chip, defensive, snapshot_only]
+analysis_skills: [expectation_repricing, box_oscillation]
 style:
   risk_profile: defensive
   holding_period: watchlist

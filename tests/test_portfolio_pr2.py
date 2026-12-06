@@ -925,6 +925,438 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertEqual(payload["stale_count"], 0)
         self.assertEqual(payload["error_count"], 1)
 
+    def test_fx_refresh_fetches_base_to_cny_for_pure_non_cny_accounts_and_prevents_1_to_1_fallback(self) -> None:
+        kr_account = self.service.create_account(
+            name="KR",
+            broker="Demo",
+            market="kr",
+            base_currency="KRW",
+        )
+        kr_id = kr_account["id"]
+        self.service.record_cash_ledger(
+            account_id=kr_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=1_000_000.0,
+            currency="KRW",
+        )
+        self.service.record_trade(
+            account_id=kr_id,
+            symbol="005930.KS",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=70_000.0,
+            market="kr",
+        )
+        self._save_close("005930.KS", date(2026, 1, 2), 70_000.0)
+        self._save_close("005930.KS", date(2026, 1, 3), 75_000.0)
+
+        cn_account = self.service.create_account(
+            name="CN",
+            broker="Demo",
+            market="cn",
+            base_currency="CNY",
+        )
+        cn_id = cn_account["id"]
+        self.service.record_cash_ledger(
+            account_id=cn_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=5000.0,
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=cn_id,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=500.0,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 2), 500.0)
+        self._save_close("600519", date(2026, 1, 3), 500.0)
+
+        # Duplicate KRW account to verify refresh_fx_rates deduplicates (KRW, CNY) in a single run
+        self.service.create_account(
+            name="KR-2",
+            broker="Demo",
+            market="kr",
+            base_currency="KRW",
+        )
+
+        fetched_pairs: list[tuple[str, str]] = []
+
+        def _fake_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
+            del as_of_date
+            fetched_pairs.append((from_currency, to_currency))
+            if (from_currency, to_currency) == ("KRW", "CNY"):
+                return 0.0052
+            return None
+
+        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_fake_fetch):
+            summary = self.service.refresh_fx_rates(as_of=date(2026, 1, 3))
+
+        self.assertEqual(fetched_pairs, [("KRW", "CNY")])
+        self.assertEqual(summary["pair_count"], 1)
+        self.assertEqual(summary["updated_count"], 1)
+        self.assertEqual(summary["error_count"], 0)
+
+        snapshot = self.service.get_portfolio_snapshot(as_of=date(2026, 1, 3), cost_method="fifo")
+        self.assertFalse(snapshot["fx_stale"])
+        # KR market value = 750,000 KRW * 0.0052 = 3,900 CNY; CN market value = 5,000 CNY -> 8,900 CNY (not 755,000!)
+        self.assertAlmostEqual(snapshot["total_market_value"], 8900.0, places=4)
+
+        risk_report = self.risk_service.get_risk_report(as_of=date(2026, 1, 3), cost_method="fifo")
+        top_by_symbol = {row["symbol"]: row for row in risk_report["concentration"]["top_positions"]}
+        self.assertAlmostEqual(top_by_symbol["005930.KS"]["market_value_base"], 3900.0, places=4)
+        self.assertAlmostEqual(top_by_symbol["600519"]["market_value_base"], 5000.0, places=4)
+        # Historical backfill days (Jan 1-2) before first FX refresh (Jan 3) must use Jan 3 FX rate
+        # instead of 1:1 CNY fallback, avoiding a false ~99% drawdown alert on a profitable KRW account.
+        self.assertEqual(risk_report["drawdown"]["max_drawdown_pct"], 0.0)
+        self.assertFalse(risk_report["drawdown"]["alert"])
+        self.assertTrue(risk_report["drawdown"]["fx_stale"])
+
+    def test_fx_conversion_and_refresh_prefer_fresh_inverse_over_stale_direct_quote(self) -> None:
+        # USD account with CNY cash refreshes both (CNY, USD) and (USD, CNY).
+        usd_account = self.service.create_account(
+            name="USD-Mixed",
+            broker="Demo",
+            market="us",
+            base_currency="USD",
+        )
+        usd_id = usd_account["id"]
+        self.service.record_cash_ledger(
+            account_id=usd_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=1000.0,
+            currency="USD",
+        )
+        self.service.record_cash_ledger(
+            account_id=usd_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=710.0,
+            currency="CNY",
+        )
+
+        # Day 1: seed USD->CNY=6.8 (fresh).
+        self.service.repo.save_fx_rate(
+            from_currency="USD",
+            to_currency="CNY",
+            rate_date=date(2026, 1, 1),
+            rate=6.8,
+            source="yfinance",
+            is_stale=False,
+        )
+
+        # Also test AUD/CNY where alphabetical order fetches (AUD, CNY) BEFORE (CNY, AUD).
+        aud_account = self.service.create_account(
+            name="AUD-Mixed",
+            broker="Demo",
+            market="au",
+            base_currency="AUD",
+        )
+        aud_id = aud_account["id"]
+        self.service.record_cash_ledger(
+            account_id=aud_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=1000.0,
+            currency="AUD",
+        )
+        self.service.record_cash_ledger(
+            account_id=aud_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=480.0,
+            currency="CNY",
+        )
+        self.service.repo.save_fx_rate(
+            from_currency="AUD",
+            to_currency="CNY",
+            rate_date=date(2026, 1, 1),
+            rate=4.5,
+            source="yfinance",
+            is_stale=False,
+        )
+
+        # Day 2: direct USD->CNY and AUD->CNY fail, while inverse CNY->USD (=1/7.1) and CNY->AUD (=1/4.8) succeed.
+        def _day2_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
+            del as_of_date
+            if (from_currency, to_currency) == ("CNY", "USD"):
+                return 1.0 / 7.1
+            if (from_currency, to_currency) == ("CNY", "AUD"):
+                return 1.0 / 4.8
+            return None
+
+        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_day2_fetch):
+            summary = self.service.refresh_fx_rates(as_of=date(2026, 1, 2))
+        self.assertEqual(summary["updated_count"], 2)
+        self.assertEqual(summary["stale_count"], 2)
+
+        # Fresh inverse quotes must win over stale direct quotes for BOTH USD and AUD.
+        usd_val, usd_stale, usd_method = self.service.convert_amount(
+            amount=1000.0,
+            from_currency="USD",
+            to_currency="CNY",
+            as_of_date=date(2026, 1, 2),
+        )
+        self.assertAlmostEqual(usd_val, 7100.0, places=4)
+        self.assertFalse(usd_stale)
+        self.assertEqual(usd_method, "inverse_rate")
+
+        aud_val, aud_stale, aud_method = self.service.convert_amount(
+            amount=1000.0,
+            from_currency="AUD",
+            to_currency="CNY",
+            as_of_date=date(2026, 1, 2),
+        )
+        self.assertAlmostEqual(aud_val, 4800.0, places=4)
+        self.assertFalse(aud_stale)
+        self.assertEqual(aud_method, "inverse_rate")
+
+        # Snapshot aggregation must use the fresh 7.1 rate and remain non-stale.
+        usd_snapshot = self.service.get_portfolio_snapshot(
+            account_id=usd_id,
+            as_of=date(2026, 1, 2),
+            cost_method="fifo",
+        )
+        self.assertFalse(usd_snapshot["fx_stale"])
+        # Total equity = 1000 USD + 710 CNY (100 USD) = 1100 USD -> 7810 CNY.
+        self.assertAlmostEqual(usd_snapshot["total_equity"], 7810.0, places=4)
+
+        # Day 3: if all FX fetches fail, stale fallback carries forward Day 2's fresh 7.1 / 4.8 (not Day 1's 6.8 / 4.5).
+        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", return_value=None):
+            self.service.refresh_fx_rates(as_of=date(2026, 1, 3))
+        usd_day3, usd_day3_stale, _ = self.service.convert_amount(
+            amount=1000.0,
+            from_currency="USD",
+            to_currency="CNY",
+            as_of_date=date(2026, 1, 3),
+        )
+        aud_day3, aud_day3_stale, _ = self.service.convert_amount(
+            amount=1000.0,
+            from_currency="AUD",
+            to_currency="CNY",
+            as_of_date=date(2026, 1, 3),
+        )
+        self.assertAlmostEqual(usd_day3, 7100.0, places=4)
+        self.assertTrue(usd_day3_stale)
+        self.assertAlmostEqual(aud_day3, 4800.0, places=4)
+        self.assertTrue(aud_day3_stale)
+
+    def test_drawdown_backfill_uses_earliest_subsequent_valid_fx_and_avoids_false_alert(self) -> None:
+        from src.services.portfolio_alerts import PortfolioRiskAlert, _evaluate_drawdown
+
+        account = self.service.create_account(
+            name="USD-Drawdown",
+            broker="Demo",
+            market="us",
+            base_currency="USD",
+        )
+        aid = account["id"]
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=100.0,
+            currency="USD",
+        )
+
+        # Day 1: no FX cached yet -> snapshot stores 100 USD.
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 1), cost_method="fifo")
+
+        # Day 2: first cached USD->CNY = 7.0 -> equity is 700 CNY.
+        self.service.repo.save_fx_rate(
+            from_currency="USD",
+            to_currency="CNY",
+            rate_date=date(2026, 1, 2),
+            rate=7.0,
+            source="yfinance",
+            is_stale=False,
+        )
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+
+        # Day 3: refreshed USD->CNY = 7.4 -> equity rises monotonically to 740 CNY.
+        self.service.repo.save_fx_rate(
+            from_currency="USD",
+            to_currency="CNY",
+            rate_date=date(2026, 1, 3),
+            rate=7.4,
+            source="yfinance",
+            is_stale=False,
+        )
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+
+        risk_cfg = SimpleNamespace(
+            portfolio_risk_drawdown_alert_pct=5.0,
+            portfolio_risk_concentration_alert_pct=70.0,
+            portfolio_risk_sector_alert_pct=80.0,
+            portfolio_risk_stop_loss_alert_pct=10.0,
+            portfolio_risk_stop_loss_near_ratio=0.8,
+            portfolio_risk_lookback_days=180,
+        )
+        risk_service = PortfolioRiskService(
+            repo=self.service.repo,
+            portfolio_service=self.service,
+            config=risk_cfg,
+        )
+        report = risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+        # Day 1 backfills with Day 2's 7.0 (not Day 3's 7.4): series = [700, 700, 740] -> 0% drawdown.
+        self.assertEqual(report["drawdown"]["series_points"], 3)
+        self.assertEqual(report["drawdown"]["max_drawdown_pct"], 0.0)
+        self.assertEqual(report["drawdown"]["current_drawdown_pct"], 0.0)
+        self.assertFalse(report["drawdown"]["alert"])
+        self.assertTrue(report["drawdown"]["fx_stale"])
+
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account",
+            target=str(aid),
+            alert_type="portfolio_drawdown",
+            parameters={},
+        )
+        eval_result = _evaluate_drawdown(rule, report)
+        self.assertFalse(eval_result["triggered"])
+        self.assertEqual(eval_result["observed_value"], 0.0)
+
+        # Verify real equity drop on Day 2 (100 -> 80 USD) is still detected accurately (20% drawdown).
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 2),
+            direction="out",
+            amount=20.0,
+            currency="USD",
+        )
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 3),
+            direction="in",
+            amount=20.0,
+            currency="USD",
+        )
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+        real_drop_report = risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+        self.assertAlmostEqual(real_drop_report["drawdown"]["max_drawdown_pct"], 20.0, places=4)
+        self.assertTrue(real_drop_report["drawdown"]["alert"])
+
+    def test_legacy_kr_cny_holding_can_sell_via_api_omitting_currency(self) -> None:
+        create_resp = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "KR-Legacy", "broker": "Demo", "market": "kr", "base_currency": "KRW"},
+        )
+        self.assertEqual(create_resp.status_code, 200)
+        account_id = create_resp.json()["id"]
+
+        # Seed a legacy pre-upgrade buy stored with currency="CNY".
+        self.service.record_trade(
+            account_id=account_id,
+            symbol="005930.KS",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=70000.0,
+            market="kr",
+            currency="CNY",
+        )
+
+        # Selling via API without currency (same payload as Web PortfolioPage form) must succeed with 200, not 409.
+        sell_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "005930.KS",
+                "trade_date": "2026-01-03",
+                "side": "sell",
+                "quantity": 1,
+                "price": 72000.0,
+                "fee": 0,
+                "tax": 0,
+            },
+        )
+        self.assertEqual(sell_resp.status_code, 200)
+
+        trades = self.service.list_trade_events(account_id=account_id)["items"]
+        self.assertEqual(len(trades), 2)
+        self.assertEqual({item["currency"] for item in trades}, {"CNY"})
+
+        # Buying 10 more without currency stays coherent with the legacy CNY position,
+        # so selling 15 combined shares in a single Web-style request succeeds with 200.
+        add_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "005930.KS",
+                "trade_date": "2026-01-04",
+                "side": "buy",
+                "quantity": 10,
+                "price": 71000.0,
+                "fee": 0,
+                "tax": 0,
+            },
+        )
+        self.assertEqual(add_resp.status_code, 200)
+        bulk_sell_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "005930.KS",
+                "trade_date": "2026-01-05",
+                "side": "sell",
+                "quantity": 15,
+                "price": 73000.0,
+                "fee": 0,
+                "tax": 0,
+            },
+        )
+        self.assertEqual(bulk_sell_resp.status_code, 200)
+
+    def test_fx_refresh_includes_foreign_currency_cash_dividend_for_cny_base_account(self) -> None:
+        account = self.service.create_account(
+            name="CNY-KR-Dividend",
+            broker="Demo",
+            market="kr",
+            base_currency="CNY",
+        )
+        aid = account["id"]
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="005930.KS",
+            effective_date=date(2026, 1, 2),
+            action_type="cash_dividend",
+            currency="KRW",
+            cash_dividend_per_share=100.0,
+        )
+
+        fetched_pairs: list[tuple[str, str]] = []
+
+        def _fake_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
+            del as_of_date
+            fetched_pairs.append((from_currency, to_currency))
+            if (from_currency, to_currency) == ("KRW", "CNY"):
+                return 0.0052
+            return None
+
+        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_fake_fetch):
+            summary = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 3))
+
+        self.assertEqual(fetched_pairs, [("KRW", "CNY")])
+        self.assertEqual(summary["pair_count"], 1)
+        self.assertEqual(summary["updated_count"], 1)
+        converted, stale, method = self.service.convert_amount(
+            amount=1000.0,
+            from_currency="KRW",
+            to_currency="CNY",
+            as_of_date=date(2026, 1, 3),
+        )
+        self.assertAlmostEqual(converted, 5.2, places=4)
+        self.assertFalse(stale)
+        self.assertEqual(method, "direct_rate")
+
     def test_import_and_risk_endpoints(self) -> None:
         create_resp = self.client.post(
             "/api/v1/portfolio/accounts",

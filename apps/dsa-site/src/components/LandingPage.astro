@@ -196,16 +196,16 @@ python main.py --serve                      # 启动 Web 工作台（8000 端口
 const docCards = isEn
   ? [
       { tag: 'START', title: 'Quick Start & Runtimes', desc: 'Compare Desktop App, GitHub Actions, Docker, and CLI in one view.', href: localizeDoc('/docs/getting-started/quick-start/') },
-      { tag: 'MARKETS', title: '6-Market Support Matrix', desc: 'Coverage and fallback rules for A-shares, HK, US, JP, KR, TW, and ETFs.', href: localizeDoc('/docs/features/market-support/') },
-      { tag: 'LLM', title: 'LLM Router & Models', desc: 'Configure Gemini, Claude, DeepSeek, OpenAI-compatible gateways, and Ollama.', href: localizeDoc('/docs/configuration/llm-guide/') },
+      { tag: 'MARKETS', title: '7-Market Support Matrix', desc: 'Coverage and fallback rules for A-shares, HK, US, JP, KR, TW, AU (ASX), and ETFs.', href: localizeDoc('/docs/features/market-support/') },
+      { tag: 'LLM', title: 'LLM Router & Models', desc: 'Configure Gemini, Claude, DeepSeek, OpenAI-compatible relays, Azure/Vertex, and Ollama over native HTTPX.', href: localizeDoc('/docs/configuration/llm-guide/') },
       { tag: 'DATA', title: 'Data Sources & TickPlus', desc: 'Priority chains, circuit breakers, TickPlus, Tushare, and Longbridge setup.', href: localizeDoc('/docs/configuration/data-sources/') },
       { tag: 'BOTS', title: 'Notifications & Bots', desc: 'Connect WeChat Work, Feishu, DingTalk, Telegram, Discord, Slack, and Email.', href: localizeDoc('/docs/configuration/bot-commands/') },
       { tag: 'OPENAPI', title: `OpenAPI Explorer (${siteMeta.apiEndpointCount})`, desc: 'Searchable viewer for the curated static OpenAPI 3.1 snapshot (docs/architecture/api_spec.json).', href: localizeDoc('/docs/reference/api/') },
     ]
   : [
       { tag: 'START', title: '选择运行方式（快速开始）', desc: '桌面端、GitHub Actions、Docker 与本地 CLI 四路径对比与 5 分钟上手。', href: '/docs/getting-started/quick-start/' },
-      { tag: 'MARKETS', title: '6 大市场支持边界', desc: '明确 A 股、港股、美股、日股、韩股、台股及 ETF 的字段可用性与降级规则。', href: '/docs/features/market-support/' },
-      { tag: 'LLM', title: 'LLM 大模型路由配置', desc: '接入 Gemini、Claude、DeepSeek、OpenAI 兼容网关、Ollama 本地模型与 LiteLLM。', href: '/docs/configuration/llm-guide/' },
+      { tag: 'MARKETS', title: '7 大市场支持边界', desc: '明确 A 股、港股、美股、日股、韩股、台股、澳股（ASX）及 ETF 的字段可用性与降级规则。', href: '/docs/features/market-support/' },
+      { tag: 'LLM', title: 'LLM 大模型路由配置', desc: '基于内置原生 HTTPX 多协议引擎接入 Gemini、Claude、DeepSeek、OpenAI 兼容中转站与本地 Ollama。', href: '/docs/configuration/llm-guide/' },
       { tag: 'DATA', title: '数据源稳定性与 TickPlus', desc: '多源 Fallback 优先级、短期熔断恢复与 TickPlus / Tushare / Longbridge 指南。', href: '/docs/configuration/data-sources/' },
       { tag: 'BOTS', title: '通知渠道与 Bot 平台', desc: '企业微信、飞书、钉钉、Telegram、Discord、Slack、邮件与 OpenClaw / Grok 集成。', href: '/docs/configuration/notifications/' },
       { tag: 'OPENAPI', title: `OpenAPI 接口浏览器 (${siteMeta.apiEndpointCount})`, desc: '交互式检索主仓静态 OpenAPI 3.1 架构快照（docs/architecture/api_spec.json）中的核心端点与 Schema。', href: '/docs/reference/api/' },
@@ -238,8 +238,8 @@ const initialSample = stageSamples[0];
     <meta
       name="description"
       content={isEn
-        ? 'Open-source LLM stock analysis across A-shares, HK, US, JP, KR, and TW markets with decision dashboards, 20 Agent strategies, backtesting, and multi-channel delivery.'
-        : '基于 AI 大模型的 A股/港股/美股/日股/韩股/台股智能分析系统，提供每日决策仪表盘、大盘复盘、20 种 Agent 策略问股、告警风控与多渠道推送。'}
+        ? 'Open-source LLM stock analysis across A-shares, HK, US, JP, KR, TW, and AU (ASX) markets with decision dashboards, 20 Agent strategies, backtesting, and multi-channel delivery.'
+        : '基于 AI 大模型的 A股/港股/美股/日股/韩股/台股/澳股智能分析系统，提供每日决策仪表盘、大盘复盘、20 种 Agent 策略问股、告警风控与多渠道推送。'}
     />
     <link rel="canonical" href={isEn ? 'https://dsa.zhulinsen.tech/en/' : 'https://dsa.zhulinsen.tech/'} />
     <link rel="alternate" hreflang="zh-CN" href="https://dsa.zhulinsen.tech/" />
@@ -375,7 +375,7 @@ const initialSample = stageSamples[0];
             class="px-3 py-1 rounded-full border font-medium"
             style="border-color: var(--ob-border); background: var(--ob-surface); color: var(--ob-muted);"
           >
-            {isEn ? '6 Markets · A / HK / US / JP / KR / TW' : '6 大市场 · A / H / US / JP / KR / TW'}
+            {isEn ? '7 Markets · A / HK / US / JP / KR / TW / AU' : '7 大市场 · A / H / US / JP / KR / TW / AU'}
           </span>
           <span
             class="px-3 py-1 rounded-full border font-medium"
@@ -647,7 +647,7 @@ const initialSample = stageSamples[0];
             </h2>
           </div>
           <a href={localizeDoc('/docs/features/market-support/')} class="text-xs font-medium no-underline" style="color: var(--ob-accent);">
-            {isEn ? 'Explore market boundaries →' : '查看 6 大市场边界 →'}
+            {isEn ? 'Explore 7-market boundaries →' : '查看 7 大市场边界 →'}
           </a>
         </div>
 
@@ -669,7 +669,10 @@ const initialSample = stageSamples[0];
                 <span class="px-2.5 py-1 rounded-md border" style="border-color: var(--ob-border); background: var(--ob-surface); color: var(--ob-muted);">YFinance</span>
               </div>
               <div class="flex flex-wrap gap-1.5 text-xs mono-num">
-                {['A股', '港股', '美股', '日股 .T', '韩股 .KS', '台股 .TW'].map((m) => (
+                {(isEn
+                  ? ['A-Share', 'HK', 'US', 'JP .T', 'KR .KS', 'TW .TW', 'AU .AX']
+                  : ['A股', '港股', '美股', '日股 .T', '韩股 .KS', '台股 .TW', '澳股 .AX']
+                ).map((m) => (
                   <span class="px-2 py-0.5 rounded" style="background: var(--ob-surface); color: var(--ob-muted);">{m}</span>
                 ))}
               </div>

@@ -8,6 +8,7 @@ import re
 import unicodedata
 from pathlib import Path
 from threading import RLock
+from types import MappingProxyType
 from typing import Dict, Iterable, Optional
 
 from src.data.stock_mapping import is_meaningful_stock_name
@@ -537,9 +538,16 @@ def get_chat_stock_lookup() -> dict:
             for key in _build_lookup_keys(code, str(row[1])):
                 codes.setdefault(key.upper(), set()).add(identity)
                 codes.setdefault(_normalize_index_identity_key(key).upper(), set()).add(identity)
+        ordered_names = {key: tuple(sorted(values)) for key, values in names.items()}
+        first_char_buckets: dict[str, list[tuple[int, str]]] = {}
+        for idx, key in enumerate(ordered_names):
+            first_char_buckets.setdefault(key[0], []).append((idx, key))
         _CHAT_STOCK_LOOKUP_CACHE = {
-            "names": {key: tuple(sorted(values)) for key, values in names.items()},
-            "codes": {key: tuple(sorted(values)) for key, values in codes.items()},
+            "names": MappingProxyType(ordered_names),
+            "names_by_first_char": MappingProxyType(
+                {ch: tuple(items) for ch, items in first_char_buckets.items()}
+            ),
+            "codes": MappingProxyType({key: tuple(sorted(values)) for key, values in codes.items()}),
             "index_rows": index_rows,
         }
         return _CHAT_STOCK_LOOKUP_CACHE

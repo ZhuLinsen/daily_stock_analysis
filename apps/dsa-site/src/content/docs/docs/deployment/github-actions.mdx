@@ -21,9 +21,9 @@ GitHub Actions 是最轻量、零基础设施成本的运行方式。通过仓�
 | --- | --- | --- |
 | `MODELFLARE_KEY` | Modelflare 模型网关 Key，后端自动推导默认地址与模型 | 推荐 |
 | `GEMINI_API_KEY` | Google Gemini API Key | 可选 |
-| `DEEPSEEK_API_KEY` | DeepSeek 官方 API Key（默认使用 `deepseek/deepseek-flash`，旧别名 `deepseek-v4-flash` 仅临时兼容） | 可选 |
+| `DEEPSEEK_API_KEY` | DeepSeek 官方 API Key（首选 `deepseek/deepseek-flash`，旧别名 `deepseek/deepseek-v4-flash` 仅作临时兼容，详见 [DeepSeek 更新日志](https://api-docs.deepseek.com/updates/)；如需显式指定模型可设 `LITELLM_MODEL=deepseek/deepseek-flash` / `LITELLM_MODEL=deepseek/deepseek-v4-pro`，或使用渠道模式 `LLM_CHANNELS=deepseek` + `LLM_DEEPSEEK_MODELS=deepseek-flash,deepseek-v4-pro`） | 可选 |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API Key | 可选 |
-| `OPENAI_API_KEY` | OpenAI / 第三方兼容网关 Key（**必须**同步在 Variables/Secrets 配齐 `OPENAI_BASE_URL` 与 `OPENAI_MODEL` 或 `LITELLM_MODEL`） | 可选 |
+| `OPENAI_API_KEY` | OpenAI / 第三方兼容中转站 Key（**必须**同步在 Variables/Secrets 配齐 `OPENAI_BASE_URL` 与 `OPENAI_MODEL`；自定义中转站 `OPENAI_MODEL` 可直接填非 `openai/` 开头的原始 ID 如 `Qwen/Qwen3-32B` 或 `claude-sonnet-4-6`，若上游 ID 本身以 `openai/` 开头如 `openai/gpt-4o` 则写 `openai/openai/gpt-4o`；显式使用 `LITELLM_MODEL` 时写 `openai/<模型名>`） | 可选 |
 
 **方式 B：x6.ai 等多字段聚合渠道（需渠道变量 + 密钥配套）**
 
@@ -33,14 +33,14 @@ GitHub Actions 是最轻量、零基础设施成本的运行方式。通过仓�
 LLM_CHANNELS=x6ai
 LLM_X6AI_PROTOCOL=openai
 LLM_X6AI_BASE_URL=https://api.x6.ai/v1
-LLM_X6AI_MODELS=openai/anthropic/claude-haiku-5-5-discount
+LLM_X6AI_MODELS=anthropic/claude-haiku-5-5-discount
 ```
 
-模型 ID 请以账号控制台查询与测试连接结果为准，更多自定义网关写法见 [LLM 服务商配置参考](/docs/configuration/llm-providers/) 与 [LLM 大模型配置指南](/docs/configuration/llm-guide/)。
+上方模型 ID 仅为示例，实际可用性请以 [x6.ai 模型 API 文档](https://x6.ai/zh/docs/api/models)、账号控制台模型列表及连接测试结果为准（非 `openai/` 开头的原始 `vendor/model` 可直接填写，既有 `openai/anthropic/...` 写法继续兼容；若控制台模型 ID 本身以 `openai/` 开头如 `openai/gpt-4o`，须写为 `openai/openai/gpt-4o` 以保留上游前缀）。更多自定义网关写法见 [LLM 服务商配置参考](/docs/configuration/llm-providers/)、[原生 HTTPX 传输架构](/docs/configuration/llm-native-transport/) 与 [LLM 大模型配置指南](/docs/configuration/llm-guide/)。
 
 **配置自选股与通知渠道：**
 
-- `STOCK_LIST`：如 `600519,hk00700,AAPL,7203.T`（可放在 Variables 或 Secrets）
+- `STOCK_LIST`：如 `600519,hk00700,AAPL,7203.T,005930.KS,2330.TW,BHP.AX`（可放在 Variables 或 Secrets）
 - 通知渠道（至少配齐一组，注意成对必填）：`WECHAT_WEBHOOK_URL`、`FEISHU_WEBHOOK_URL`、`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`、`DISCORD_WEBHOOK_URL`、`EMAIL_SENDER` + `EMAIL_PASSWORD`
 - 推荐加配新闻搜索：`SERPAPI_API_KEYS` 或 `ANSPIRE_API_KEYS` / `TAVILY_API_KEYS`
 
@@ -51,5 +51,5 @@ LLM_X6AI_MODELS=openai/anthropic/claude-haiku-5-5-discount
 3. 运行完成后检查工作流日志以及你的企业微信 / 飞书 / 邮箱是否收到报告。
 
 :::note[非交易日跳过规则]
-工作流默认按 A / H / US 市场交易日自动过滤休市日；如需在周末或休市日强制跑通测试，可在手动触发 `Run workflow` 时勾选强制运行选项。
+工作流默认按各标的所属市场交易日历（覆盖 A / H / US / JP / KR / TW / AU 七大市场）自动过滤当日休市标的；如需在周末或休市日强制跑通测试，可在手动触发 `Run workflow` 时勾选强制运行选项。
 :::

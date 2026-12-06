@@ -1,6 +1,6 @@
 # 多策略投资建议契约：Baseline 语义、Phase 1 收敛、Phase 2/3/4 边界
 
-本页是 Issue #1964「多策略投资建议」的专题文档，用于记录 2 个及以上策略/技能（skill）观点在系统内的**语义收敛边界**：有效证据集合、无效观点隔离、阵营分组、共识度、跨消费面一致性。Baseline 负责契约边界和现状盘点；Phase 1 只在 Baseline 契约内完成有效证据集合分拣、`strategy_synthesis` 确定性合成、DecisionAgent prompt 收敛、四条 renderer 一致性以及 E2E 反例覆盖；Phase 1.5 在 Phase 1 契约上新增受控协同推理 v0（mediator_v0），只记录冲突议题、策略回应、softened 修正和置信度折减原因；Phase 1.6 新增可注入 LLM mediator v1（llm_mediator_v1），只允许 schema 合法的结构化修订，并在缺失、异常或越界时回退 v0；Phase 1.7 新增可注入 strategy self-review v2（self_review_v2），只允许冲突参与策略按固定 schema 自审，并在任一参与方越界时整轮回退 baseline；Phase 1.8 新增修订投影 v3（revision_projection），只预览采纳 softened 修订后的综合信号、置信度和冲突状态，不覆盖权威 `final_signal`；Phase 1.9 新增可配置多轮协同推理 v4（multi_round_v4），按 `max_rounds` 继续结构化修订并保留 `round_history`，任一轮越界时回到上一轮已验证结果；Phase 2 只在 Phase 1/1.5/1.6/1.7/1.8/1.9 契约下新增 2–4 策略并发调度与阶段调度；Phase 3 只在 Phase 2 之上补前端多语言完整展示；Phase 4 只在同一 `CONTRACT_VERSION = "1.0"` 内补真实 Skill Outcome 权重反馈闭环。Baseline 的所有约束对后续 Phase 均永久生效，Phase N 不得静默降级 Baseline 中已经写死的边界。
+本页是 Issue #1964「多策略投资建议」的专题文档，用于记录 2 个及以上策略/技能（skill）观点在系统内的**语义收敛边界**：有效证据集合、无效观点隔离、阵营分组、共识度、跨消费面一致性。Baseline 负责契约边界和现状盘点；Phase 1 只在 Baseline 契约内完成有效证据集合分拣、`strategy_synthesis` 确定性合成、DecisionAgent prompt 收敛、四条 renderer 一致性以及 E2E 反例覆盖；Phase 1.5 在 Phase 1 契约上新增受控协同推理 v0（mediator_v0），只记录冲突议题、策略回应、softened 修正和置信度折减原因；Phase 1.6 新增可注入 LLM mediator v1（llm_mediator_v1），只允许 schema 合法的结构化修订，并在缺失、异常或越界时回退 v0；Phase 1.7 新增可注入 strategy self-review v2（self_review_v2），只允许冲突参与策略按固定 schema 自审，并在任一参与方越界时整轮回退 baseline；Phase 1.8 新增修订投影 v3（revision_projection），只预览采纳 softened 修订后的综合信号、置信度和冲突状态，不覆盖权威 `final_signal`；Phase 1.9 新增可配置多轮协同推理 v4（multi_round_v4），按 `max_rounds` 继续结构化修订并保留 `round_history`，任一轮越界时回到上一轮已验证结果；Phase 2 只在 Phase 1/1.5/1.6/1.7/1.8/1.9 契约下新增 2–4 策略并发调度与阶段调度；Phase 3 在 Phase 2 之上补前端多语言展示（首个轻量增量「共识摘要条」已随 Issue #2071 落地，完整展示仍不做）；Phase 4 只在同一 `CONTRACT_VERSION = "1.0"` 内补真实 Skill Outcome 权重反馈闭环。Baseline 的所有约束对后续 Phase 均永久生效，Phase N 不得静默降级 Baseline 中已经写死的边界。
 
 ## Skill opinion 样本边界（Issue #1904 P2 PR1）
 
@@ -369,14 +369,34 @@ Phase 2 只在 Phase 1/1.5/1.6/1.7/1.8/1.9 契约下新增 2–4 策略并发调
 - Phase 2 不改变 renderer 展示逻辑；scheduler timeout/error/no-opinion 与 signal 校验失败统一进入 StrategyEngine 的 authoritative Diagnostics，`invalid_opinion_count` / `total_opinion_count` 覆盖这些失败 skill。
 - `ctx.meta["skill_scheduler"]` 仅作为运行时诊断，记录调度模式、并发数、单 skill timeout、调度数量、完成数量和 invalid 数量；不得参与综合评分。
 
-## Phase 3 前端多语言完整展示（本 PR 不做）
+## Phase 3 前端多语言展示
 
-Phase 3 只在 Phase 2 之上补前端（`apps/dsa-web/`、`apps/dsa-desktop/`）对 `strategy_synthesis` 的完整多语言展示：
+Phase 3 分两档推进：**轻量共识摘要条**（已落地，见下节）与**完整多语言展示**（仍不做）。
 
-- Web 报告详情页展示 `final_signal` / `consensus_level` / `supporting_skills` / `opposing_skills` / `conflicts` / `invalid_opinion_count`。
+### 轻量共识摘要条（已落地，Issue #2071）
+
+Web 报告详情页（`apps/dsa-web/`）在概览区下方渲染**一行极简摘要条**：多/空/中性观点分布计数 + 共识度 + 简要分歧提示。按 #2431 评审结论，内部结构（`weighted_score`、原始/调整 confidence、`deliberation`、`revision_projection`、逐策略明细、`final_signal`）**不进入**该展示。
+
+- **Report API 投影字段**：`ReportDetails.strategy_consensus`（Optional）。由 `src/report_language.py::project_consensus_summary` 从持久化 `dashboard.strategy_synthesis` 投影为 `{bull_count, bear_count, neutral_count, total_count, consensus_level, conflict_count, conflict_severity}`。这是 Report API 只读投影字段，**不是** `strategy_synthesis` payload 字段——Baseline payload schema 不变。
+- **valid 计数口径**：输入先过 `normalize_strategy_synthesis_payload` 统一净化；仅统计 `supporting_skills` / `opposing_skills` 中 `invalid_signal != True` 且 signal 可 canonical 化的 item，按 canonical signal score 归桶（>3 多、<3 空、=3 中性），满足 I-7（先 normalize 再评分）。
+- **降级条件**（投影层防御，不重算引擎结果）：
+  1. payload 缺失 / 空 / 零有效观点 → 投影返回 `None`（字段为 `null`，摘要条不渲染，默认部署零变化）；
+  2. 枚举值非字符串或不属于 canonical 集合 → `"unknown"`；
+  3. 过滤后有效计数与 `summary_params.opinion_count` 不一致（违反 §阵营分组「分组总数必须等于 opinion_count」）→ `consensus_level` / `conflict_severity` 置 `"unknown"`，直接观测到的计数保留——引擎聚合值描述的是另一个观点集合，禁止出现「total_count=1 + 共识度：高」类自相矛盾渲染（I-6 精神）；
+  4. 恰好 1 个有效观点而 payload 声称方向性共识（`high`/`medium`/`low`）→ 强制 `"insufficient"`（I-4）；
+  5. `conflict_count` 存在但不可解析（bool / 非有限 float / 非数字串 / list / dict）→ 计数渲染 `0` 且 severity 置 `"unknown"`，禁止「分歧 0 处（高）」式矛盾。
+- **三条入口行为**（REST + MCP 共用 `build_analysis_report_payload`）：
+  - 历史详情 `GET /api/v1/history/{id}`：details 基线行为不变（含 `raw_result`），字段随 details 附带；
+  - 任务状态 DB 回退 `GET /api/v1/analysis/status/{task_id}` 与共享 builder（sync / MCP `get_latest_report`）：当摘要条是 details 的**唯一**触发条件时，details 只含 `strategy_consensus` 一个字段，**不得**借机扩大返回 `raw_result` / `context_snapshot`（基线此处 details 为 `null`）；
+  - 无 synthesis 数据时所有入口行为与基线完全一致（details 不因摘要而新建；已有 details 中字段为 `null`）。
+- **信任边界**：`strategy_synthesis` 的唯一写者是 StrategyEngine（orchestrator 会剥离 LLM 写入的同名字段）；非 agent 路径的 dashboard prompt 模板不含该键。投影按持久化 payload 的结构有效性判定，不做 `AGENT_MODE` 运行时门控——历史记录的引擎产物在任意运行模式下都必须可读；残余风险仅为非 agent LLM 在自由键位幻觉出完整 item 结构的极端情况。
+
+### 完整多语言展示（仍不做）
+
+- Web 报告详情页展示 `final_signal` / `supporting_skills` / `opposing_skills` / `conflicts` / `invalid_opinion_count` 明细。
 - 桌面端复用 Web 展示逻辑。
 - 多语言 label 表复用 `src/report_language.py` 已有的 zh/en/ko 三语；前端只做投影，不重新定义。
-- Phase 3 不改变 Baseline 契约、不新增 payload 字段、不新增 API 端点。
+- 该档位仍不改变 Baseline 契约、不新增 payload 字段、不新增 API 端点。
 
 ## Phase 4 Skill Outcome 权重反馈闭环
 

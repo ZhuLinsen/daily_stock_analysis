@@ -16,12 +16,40 @@ from typing import List, Optional
 from bot.commands.base import BotCommand
 from bot.models import BotMessage, BotResponse
 from src.config import get_config
+from src.services.stock_code_utils import (
+    normalize_code,
+    resolve_index_stock_code_for_analysis,
+)
+from src.services.stock_list_parser import ParseStatus, parse_analysis_target
+from src.services.watchlist_service import validate_watchlist_code
 
 logger = logging.getLogger(__name__)
 
-_RESEARCH_STOCK_CODE_RE = re.compile(
-    r"^\d{6}$|^HK\d{5}$|^[A-Z]{1,5}(?:\.[A-Z]{1,2})?$"
-)
+
+def _resolve_research_stock_code(raw_token: str) -> Optional[str]:
+    """Detect a valid 7-market stock or registered index code in the first ``/research`` argument."""
+    cleaned = (raw_token or "").strip().rstrip(",，").strip()
+    if not cleaned:
+        return None
+
+    target = parse_analysis_target(cleaned)
+    if target.asset_type == ParseStatus.INDEX:
+        return target.canonical_id
+
+    try:
+        validated = validate_watchlist_code(cleaned, allow_watchlist_aliases=False)
+    except ValueError:
+        return None
+
+    upper_target = parse_analysis_target(validated.upper())
+    if upper_target.asset_type == ParseStatus.UNSUPPORTED:
+        return None
+    lowered = cleaned.casefold()
+    if normalize_code(validated) is None or (
+        re.fullmatch(r"(?:sh|sz)\d{6}", lowered) and lowered[2:].startswith("999")
+    ):
+        return None
+    return resolve_index_stock_code_for_analysis(validated)
 
 
 class ResearchCommand(BotCommand):
@@ -69,10 +97,10 @@ class ResearchCommand(BotCommand):
         query_parts = list(args)
         stock_code: Optional[str] = None
 
-        # Try to detect a stock code in the first argument
-        first = query_parts[0].upper().replace("，", ",")
-        if _RESEARCH_STOCK_CODE_RE.match(first):
-            stock_code = first
+        # Try to detect a 7-market stock/index code in the first argument
+        resolved_code = _resolve_research_stock_code(query_parts[0])
+        if resolved_code:
+            stock_code = resolved_code
             query_parts = query_parts[1:]
 
         # Build the research query

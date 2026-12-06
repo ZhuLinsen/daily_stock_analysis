@@ -1432,6 +1432,9 @@ describe('SettingsPage', () => {
 
     const { container } = renderSettingsPage();
 
+    expect(screen.queryByText('Provider Prompt Cache 高级设置')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '全部设置' }));
+
     const promptCacheSummary = screen.getByText('Provider Prompt Cache 高级设置').closest('summary');
     const promptCacheDetails = promptCacheSummary?.closest('details');
     const telemetryField = screen.getByTestId('settings-field-LLM_PROMPT_CACHE_TELEMETRY_ENABLED');
@@ -1518,6 +1521,500 @@ describe('SettingsPage', () => {
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(notifySystemConfigChanged).toHaveBeenCalledTimes(1);
     expect(notifyScreeningConfigChanged).not.toHaveBeenCalled();
+  });
+
+  it('enables top Save Configuration for LLM-only edits and saves STOCK_LIST + LLM channel edits atomically in one click', async () => {
+    editorTestMode.real = true;
+    const baseState = buildSystemConfigState({
+      activeCategory: 'ai_model',
+      hasDirty: false,
+      dirtyCount: 0,
+      getChangedItems: () => [],
+    });
+    save.mockImplementation(async (items: Array<{ key: string; value: string }>) => {
+      const updatedMap = new Map(items.map((item) => [item.key, item.value]));
+      useSystemConfigMock.mockReturnValue({
+        ...baseState,
+        activeCategory: 'base',
+        hasDirty: false,
+        dirtyCount: 0,
+        getChangedItems: () => [],
+        itemsByCategory: {
+          ...baseState.itemsByCategory,
+          ai_model: baseState.itemsByCategory.ai_model.map((item) => {
+            const key = String(item.key ?? '');
+            return updatedMap.has(key) ? { ...item, value: updatedMap.get(key) } : item;
+          }),
+        },
+      });
+      return { success: true };
+    });
+    useSystemConfigMock.mockReturnValue(baseState);
+
+    const page = renderSettingsPage();
+    fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+    fireEvent.change(await screen.findByLabelText('Base URL'), { target: { value: 'https://unified-relay.example/v1' } });
+
+    const topSaveButton = screen.getByRole('button', { name: /保存配置/ });
+    await waitFor(() => expect(topSaveButton).toBeEnabled());
+    expect(topSaveButton).toHaveTextContent('保存配置 (1)');
+
+    // Switch to base category and also edit STOCK_LIST so both drafts are dirty simultaneously.
+    useSystemConfigMock.mockReturnValue({
+      ...baseState,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,AAPL' }],
+    });
+    page.rerenderSettingsPage();
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toHaveTextContent('保存配置 (2)'));
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置 (2)' }));
+
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    const submittedItems = save.mock.calls[0][0] as Array<{ key: string; value: string }>;
+    expect(submittedItems).toEqual(
+      expect.arrayContaining([
+        { key: 'STOCK_LIST', value: '600519,AAPL' },
+        { key: 'LLM_PRIMARY_BASE_URL', value: 'https://unified-relay.example/v1' },
+      ]),
+    );
+    expect(updateSystemConfig).not.toHaveBeenCalled();
+
+    page.rerenderSettingsPage();
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toBeDisabled());
+  });
+
+  it('blocks atomic top save and reveals AI model validation error when a hidden LLM channel draft is invalid', async () => {
+    editorTestMode.real = true;
+    const baseState = buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false, dirtyCount: 0 });
+    useSystemConfigMock.mockReturnValue(baseState);
+
+    const page = renderSettingsPage();
+    fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+    fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: '' } });
+
+    useSystemConfigMock.mockReturnValue({
+      ...baseState,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,BHP.AX' }],
+    });
+    page.rerenderSettingsPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: '保存配置 (2)' }));
+
+    expect(save).not.toHaveBeenCalled();
+    expect(setActiveCategory).toHaveBeenCalledWith('ai_model');
+    useSystemConfigMock.mockReturnValue({ ...baseState, activeCategory: 'ai_model', hasDirty: true, dirtyCount: 1 });
+    page.rerenderSettingsPage();
+    expect(await screen.findByText('渠道名称不能为空，且只能包含字母、数字或下划线。')).toBeInTheDocument();
+  });
+
+  it('preserves the latest edit when both LLMChannelEditor slider and generic LLM_TEMPERATURE edit the same key', async () => {
+    editorTestMode.real = true;
+    save.mockResolvedValue({ success: true });
+    const buildLegacyAiState = (temperatureValue: string, extra?: Parameters<typeof buildSystemConfigState>[0]) => {
+      const base = buildSystemConfigState({
+        activeCategory: 'ai_model',
+        hasDirty: false,
+        dirtyCount: 0,
+        getChangedItems: () => [],
+        ...extra,
+      });
+      return {
+        ...base,
+        itemsByCategory: {
+          ...base.itemsByCategory,
+          ai_model: [
+            {
+              key: 'GEMINI_API_KEY',
+              value: '******',
+              rawValueExists: true,
+              isMasked: true,
+              schema: {
+                key: 'GEMINI_API_KEY',
+                category: 'ai_model',
+                dataType: 'string',
+                uiControl: 'password',
+                isSensitive: true,
+                isRequired: false,
+                isEditable: true,
+                options: [],
+                validation: {},
+                displayOrder: 1,
+              },
+            },
+            {
+              key: 'LLM_TEMPERATURE',
+              value: temperatureValue,
+              rawValueExists: true,
+              isMasked: false,
+              schema: {
+                key: 'LLM_TEMPERATURE',
+                category: 'ai_model',
+                dataType: 'number',
+                uiControl: 'number',
+                isSensitive: false,
+                isRequired: false,
+                isEditable: true,
+                options: [],
+                validation: {},
+                displayOrder: 2,
+              },
+            },
+          ],
+        },
+      };
+    };
+
+    useSystemConfigMock.mockReturnValue(buildLegacyAiState('0.7'));
+    const page = renderSettingsPage();
+
+    // Switch to "all settings" so the generic LLM_TEMPERATURE field is also rendered.
+    fireEvent.click(screen.getByRole('button', { name: '全部设置' }));
+    expect(screen.getByTestId('settings-field-LLM_TEMPERATURE')).toBeInTheDocument();
+
+    // 1. Edit slider first to 0.2.
+    const slider = screen.getByRole('slider') as HTMLInputElement;
+    fireEvent.change(slider, { target: { value: '0.2' } });
+    expect(slider.value).toBe('0.2');
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toHaveTextContent('保存配置 (1)'));
+
+    // 2. Then edit generic LLM_TEMPERATURE field to 0.9: slider must sync to 0.9 and save must persist 0.9.
+    useSystemConfigMock.mockReturnValue(buildLegacyAiState('0.9', {
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'LLM_TEMPERATURE', value: '0.9' }],
+    }));
+    page.rerenderSettingsPage();
+
+    await waitFor(() => expect((screen.getByRole('slider') as HTMLInputElement).value).toBe('0.9'));
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toHaveTextContent('保存配置 (1)'));
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置 (1)' }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save).toHaveBeenLastCalledWith([{ key: 'LLM_TEMPERATURE', value: '0.9' }]);
+
+    // 3. Reverse order: after generic LLM_TEMPERATURE is 0.9, move slider to 0.3 -> save must persist 0.3 with count (1).
+    save.mockClear();
+    fireEvent.change(screen.getByRole('slider'), { target: { value: '0.3' } });
+    await waitFor(() => expect((screen.getByRole('slider') as HTMLInputElement).value).toBe('0.3'));
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toHaveTextContent('保存配置 (1)'));
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置 (1)' }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    const reverseSubmitted = save.mock.calls[0][0] as Array<{ key: string; value: string }>;
+    expect(reverseSubmitted).toEqual(
+      expect.arrayContaining([{ key: 'LLM_TEMPERATURE', value: '0.3' }]),
+    );
+  });
+
+  it('does not overwrite a cleared generic LLM_TEMPERATURE with unchanged fallback temperature when a channel is also edited', async () => {
+    editorTestMode.real = true;
+    save.mockResolvedValue({ success: true });
+    const buildState = (temperatureValue: string, extra?: Parameters<typeof buildSystemConfigState>[0]) => {
+      const base = buildSystemConfigState({
+        activeCategory: 'ai_model',
+        hasDirty: false,
+        dirtyCount: 0,
+        getChangedItems: () => [],
+        ...extra,
+      });
+      return {
+        ...base,
+        itemsByCategory: {
+          ...base.itemsByCategory,
+          ai_model: [
+            {
+              key: 'LLM_TEMPERATURE',
+              value: temperatureValue,
+              rawValueExists: true,
+              isMasked: false,
+              schema: {
+                key: 'LLM_TEMPERATURE',
+                category: 'ai_model',
+                dataType: 'number',
+                uiControl: 'number',
+                isSensitive: false,
+                isRequired: false,
+                isEditable: true,
+                options: [],
+                validation: {},
+                displayOrder: 2,
+              },
+            },
+          ],
+        },
+      };
+    };
+
+    useSystemConfigMock.mockReturnValue(buildState('0.5'));
+    const page = renderSettingsPage();
+    fireEvent.click(screen.getByRole('button', { name: '全部设置' }));
+
+    // Edit slider to 0.2 and also add a new channel so LLMChannelEditor stays dirty.
+    fireEvent.change(screen.getByRole('slider'), { target: { value: '0.2' } });
+    fireEvent.click(screen.getByRole('button', { name: /添加渠道/ }));
+
+    // Now clear generic LLM_TEMPERATURE to '' (empty string).
+    useSystemConfigMock.mockReturnValue(buildState('', {
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'LLM_TEMPERATURE', value: '' }],
+    }));
+    page.rerenderSettingsPage();
+
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    const submitted = save.mock.calls[0][0] as Array<{ key: string; value: string }>;
+    expect(submitted).toEqual(
+      expect.arrayContaining([{ key: 'LLM_TEMPERATURE', value: '' }]),
+    );
+  });
+
+  it('preserves runtime model selections across failed top validation so re-enabling a channel restores them', async () => {
+    editorTestMode.real = true;
+    save.mockResolvedValue({
+      success: false,
+      message: '配置校验未通过',
+      issues: [{ key: 'STOCK_LIST', code: 'invalid_stock_code', message: 'Invalid ticker', severity: 'error' }],
+    });
+
+    const twoChannelAiItems = [
+      { key: 'LLM_CHANNELS', value: 'primary,backup', rawValueExists: true, isMasked: false },
+      { key: 'LLM_PRIMARY_PROTOCOL', value: 'openai', rawValueExists: true, isMasked: false },
+      { key: 'LLM_PRIMARY_BASE_URL', value: 'https://primary.example/v1', rawValueExists: true, isMasked: false },
+      { key: 'LLM_PRIMARY_ENABLED', value: 'true', rawValueExists: true, isMasked: false },
+      { key: 'LLM_PRIMARY_API_KEY', value: 'sk-primary', rawValueExists: true, isMasked: false },
+      { key: 'LLM_PRIMARY_MODELS', value: 'gpt-4o-mini,gpt-4.1-mini', rawValueExists: true, isMasked: false },
+      { key: 'LLM_BACKUP_PROTOCOL', value: 'anthropic', rawValueExists: true, isMasked: false },
+      { key: 'LLM_BACKUP_BASE_URL', value: '', rawValueExists: true, isMasked: false },
+      { key: 'LLM_BACKUP_ENABLED', value: 'true', rawValueExists: true, isMasked: false },
+      { key: 'LLM_BACKUP_API_KEY', value: 'sk-backup', rawValueExists: true, isMasked: false },
+      { key: 'LLM_BACKUP_MODELS', value: 'claude-sonnet-4', rawValueExists: true, isMasked: false },
+      { key: 'LITELLM_MODEL', value: '', rawValueExists: true, isMasked: false },
+      { key: 'LITELLM_FALLBACK_MODELS', value: '', rawValueExists: true, isMasked: false },
+      { key: 'AGENT_LITELLM_MODEL', value: '', rawValueExists: true, isMasked: false },
+      { key: 'VISION_MODEL', value: '', rawValueExists: true, isMasked: false },
+    ];
+    const baseState = buildSystemConfigState({
+      activeCategory: 'ai_model',
+      hasDirty: false,
+      dirtyCount: 0,
+      getChangedItems: () => [],
+    });
+    const stateWithTwoChannels = {
+      ...baseState,
+      itemsByCategory: {
+        ...baseState.itemsByCategory,
+        ai_model: twoChannelAiItems,
+      },
+    };
+    useSystemConfigMock.mockReturnValue(stateWithTwoChannels);
+    const page = renderSettingsPage();
+
+    // Select primary and fallback models from the primary channel.
+    fireEvent.change(screen.getByLabelText('主模型'), { target: { value: 'openai/gpt-4o-mini' } });
+    fireEvent.click(screen.getByLabelText('openai/gpt-4.1-mini'));
+    expect(screen.getByLabelText('主模型')).toHaveValue('openai/gpt-4o-mini');
+    expect((screen.getByLabelText('openai/gpt-4.1-mini') as HTMLInputElement).checked).toBe(true);
+
+    // Disable the primary channel (backup channel remains enabled).
+    const checkboxesBeforeDisable = screen.getAllByRole('checkbox');
+    fireEvent.click(checkboxesBeforeDisable[0]);
+
+    // Switch to base, edit STOCK_LIST, and click top Save (server validation fails).
+    useSystemConfigMock.mockReturnValue({
+      ...stateWithTwoChannels,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: 'INVALID' }],
+    });
+    page.rerenderSettingsPage();
+
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+    // Return to AI model tab and re-enable primary channel: original selections must still be intact.
+    useSystemConfigMock.mockReturnValue({
+      ...stateWithTwoChannels,
+      activeCategory: 'ai_model',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: 'INVALID' }],
+    });
+    page.rerenderSettingsPage();
+
+    fireEvent.click(screen.getAllByRole('checkbox')[0]);
+    await waitFor(() => {
+      expect(screen.getByLabelText('主模型')).toHaveValue('openai/gpt-4o-mini');
+    });
+    expect((screen.getByLabelText('openai/gpt-4.1-mini') as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('blocks duplicate channel names and reveals inline error on top save from another category', async () => {
+    editorTestMode.real = true;
+    const baseState = buildSystemConfigState({
+      activeCategory: 'ai_model',
+      hasDirty: false,
+      dirtyCount: 0,
+      getChangedItems: () => [],
+    });
+    const stateWithTwoChannels = {
+      ...baseState,
+      itemsByCategory: {
+        ...baseState.itemsByCategory,
+        ai_model: [
+          { key: 'LLM_CHANNELS', value: 'primary,backup', rawValueExists: true, isMasked: false },
+          { key: 'LLM_PRIMARY_PROTOCOL', value: 'openai', rawValueExists: true, isMasked: false },
+          { key: 'LLM_PRIMARY_BASE_URL', value: 'https://primary.example/v1', rawValueExists: true, isMasked: false },
+          { key: 'LLM_PRIMARY_ENABLED', value: 'true', rawValueExists: true, isMasked: false },
+          { key: 'LLM_PRIMARY_API_KEY', value: 'sk-primary', rawValueExists: true, isMasked: false },
+          { key: 'LLM_PRIMARY_MODELS', value: 'gpt-4o-mini', rawValueExists: true, isMasked: false },
+          { key: 'LLM_BACKUP_PROTOCOL', value: 'openai', rawValueExists: true, isMasked: false },
+          { key: 'LLM_BACKUP_BASE_URL', value: 'https://backup.example/v1', rawValueExists: true, isMasked: false },
+          { key: 'LLM_BACKUP_ENABLED', value: 'true', rawValueExists: true, isMasked: false },
+          { key: 'LLM_BACKUP_API_KEY', value: 'sk-backup', rawValueExists: true, isMasked: false },
+          { key: 'LLM_BACKUP_MODELS', value: 'gpt-4.1-mini', rawValueExists: true, isMasked: false },
+        ],
+      },
+    };
+    useSystemConfigMock.mockReturnValue(stateWithTwoChannels);
+    const page = renderSettingsPage();
+
+    // Rename backup channel to match primary channel.
+    fireEvent.click(await screen.findByRole('button', { name: /backup/i }));
+    fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: 'primary' } });
+
+    // Switch to base, edit STOCK_LIST, and click top Save.
+    useSystemConfigMock.mockReturnValue({
+      ...stateWithTwoChannels,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,AAPL' }],
+    });
+    page.rerenderSettingsPage();
+
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    expect(save).not.toHaveBeenCalled();
+    expect(setActiveCategory).toHaveBeenCalledWith('ai_model');
+
+    useSystemConfigMock.mockReturnValue({
+      ...stateWithTwoChannels,
+      activeCategory: 'ai_model',
+      hasDirty: true,
+      dirtyCount: 1,
+    });
+    page.rerenderSettingsPage();
+    expect(await screen.findByText('存在重复的渠道名称，请为每条渠道设置唯一名称。')).toBeInTheDocument();
+  });
+
+  it('switches to AI model and displays server-returned LLM_CHANNELS validation errors when top save fails', async () => {
+    editorTestMode.real = true;
+    const serverIssues = [
+      {
+        key: 'LLM_CHANNELS',
+        code: 'mixed_api_surfaces_for_route',
+        message: "LLM route alias 'openai/gpt-4o-mini' is declared with multiple API surfaces: chat_completions, responses",
+        severity: 'error' as const,
+      },
+    ];
+    const baseState = buildSystemConfigState({
+      activeCategory: 'ai_model',
+      hasDirty: false,
+      dirtyCount: 0,
+      getChangedItems: () => [],
+    });
+    save.mockResolvedValue({
+      success: false,
+      message: '配置校验未通过',
+      issues: serverIssues,
+    });
+    useSystemConfigMock.mockReturnValue(baseState);
+    const page = renderSettingsPage();
+
+    // Edit primary channel Base URL (passes local validation).
+    fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+    fireEvent.change(await screen.findByLabelText('Base URL'), {
+      target: { value: 'https://relay.example/v1' },
+    });
+
+    // Switch to base and edit STOCK_LIST, then trigger top Save.
+    useSystemConfigMock.mockReturnValue({
+      ...baseState,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,AAPL' }],
+    });
+    page.rerenderSettingsPage();
+
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(setActiveCategory).toHaveBeenCalledWith('ai_model');
+
+    // Rerender with server validation error state propagated from useSystemConfig.
+    useSystemConfigMock.mockReturnValue({
+      ...baseState,
+      activeCategory: 'ai_model',
+      hasDirty: true,
+      dirtyCount: 1,
+      issueByKey: { LLM_CHANNELS: serverIssues },
+      saveError: {
+        title: '配置校验未通过',
+        message: '请先修正表单错误后再保存。',
+        rawMessage: '配置校验未通过，请先修正表单错误。',
+        category: 'http_error',
+      },
+      retryAction: 'save',
+    });
+    page.rerenderSettingsPage();
+
+    expect(await screen.findByText('服务端渠道配置校验未通过')).toBeInTheDocument();
+    expect(screen.getByText(/LLM_CHANNELS: LLM route alias 'openai\/gpt-4o-mini' is declared with multiple API surfaces/)).toBeInTheDocument();
+  });
+
+  it('surfaces hidden AI channel server validation errors under saveError when active category also has errors', async () => {
+    editorTestMode.real = true;
+    const channelIssue = {
+      key: 'LLM_CHANNELS',
+      code: 'duplicate_channel_name',
+      message: "LLM channel 'primary' is declared more than once",
+      severity: 'error' as const,
+    };
+    const stockIssue = {
+      key: 'STOCK_LIST',
+      code: 'invalid_stock_code',
+      message: 'Invalid ticker',
+      severity: 'error' as const,
+    };
+    const baseState = buildSystemConfigState({
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: 'BAD' }],
+      issueByKey: {
+        STOCK_LIST: [stockIssue],
+        LLM_CHANNELS: [channelIssue],
+      },
+      saveError: {
+        title: '配置校验未通过',
+        message: '请先修正表单错误后再保存。',
+        rawMessage: '配置校验未通过，请先修正表单错误。',
+        category: 'http_error',
+      },
+      retryAction: 'save',
+    });
+    useSystemConfigMock.mockReturnValue(baseState);
+    renderSettingsPage();
+
+    const matches = screen.getAllByText(/LLM_CHANNELS: LLM channel 'primary' is declared more than once/);
+    expect(matches.some((node) => !node.closest('[hidden]'))).toBe(true);
   });
 
   it('runs Screening enable flow from the settings card', async () => {

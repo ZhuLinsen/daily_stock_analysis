@@ -52,7 +52,7 @@ def _highlights(section: str) -> list[str]:
         if not line.startswith("- "):
             continue
         item = line[2:].strip()
-        item = re.sub(r"^(feat|fix|docs|test|chore|ci|refactor):\s*", "", item, flags=re.I)
+        item = re.sub(r"^(feat|fix|improve|docs|test|chore|ci|refactor):\s*", "", item, flags=re.I)
         bullets.append(item)
         if len(bullets) >= 6:
             break
@@ -170,6 +170,15 @@ def _contributors(previous_tag: str, tag: str) -> list[str]:
     return sorted(f"@{login}" for login in logins if not login.endswith("[bot]"))
 
 
+def _changelog_text(tag: str) -> str:
+    if CHANGELOG == ROOT / "docs" / "CHANGELOG.md":
+        try:
+            return _run_git("show", f"{tag}:docs/CHANGELOG.md")
+        except subprocess.CalledProcessError:
+            pass
+    return CHANGELOG.read_text(encoding="utf-8")
+
+
 def build(tag: str) -> str:
     previous_tag = _previous_tag(tag)
     # GitHub applies the categories and exclusions configured in .github/release.yml.
@@ -183,7 +192,7 @@ def build(tag: str) -> str:
     if not notes:
         raise ValueError(f"GitHub returned empty release notes for {tag}")
 
-    section = _section_for(CHANGELOG.read_text(encoding="utf-8"), tag[1:])
+    section = _section_for(_changelog_text(tag), tag[1:])
     highlights = _highlights(section)
     contributors = _contributors(previous_tag, tag)
 

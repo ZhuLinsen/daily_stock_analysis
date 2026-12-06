@@ -15,7 +15,7 @@
 | ntfy | 静态配置 | `NTFY_URL` | `NTFY_TOKEN`, `WEBHOOK_VERIFY_SSL` | `NTFY_URL` 必须包含 topic path，例如 `https://ntfy.sh/my-topic` |
 | Gotify | 静态配置 | `GOTIFY_URL`, `GOTIFY_TOKEN` | `WEBHOOK_VERIFY_SSL` | `GOTIFY_URL` 是 server base URL，不包含 `/message`；token 通过 `X-Gotify-Key` Header 发送 |
 | PushPlus | 静态配置 | `PUSHPLUS_TOKEN` | `PUSHPLUS_TOPIC` | `PUSHPLUS_TOPIC` 仅在 token 存在时生效 |
-| Server酱3 | 静态配置 | `SERVERCHAN3_SENDKEY` | - | 手机 App 推送 |
+| Server酱3 | 静态配置 | `SERVERCHAN3_SENDKEY` | - | 手机 App 推送，支持 Server酱 Max（`scx-`）/ Server酱³（`sctp`）/ Turbo（`SCT`）SendKey 自动路由 |
 | 自定义 Webhook | 静态配置 | `CUSTOM_WEBHOOK_URLS` | `CUSTOM_WEBHOOK_BEARER_TOKEN`, `CUSTOM_WEBHOOK_BODY_TEMPLATE`, `WEBHOOK_VERIFY_SSL` | 支持多个 URL，逗号分隔 |
 | Discord | 静态配置 | `DISCORD_WEBHOOK_URL` 或 `DISCORD_BOT_TOKEN` + `DISCORD_MAIN_CHANNEL_ID` | `DISCORD_INTERACTIONS_PUBLIC_KEY` | Webhook 与 Bot 均可启用发送 |
 | Slack | 静态配置 | `SLACK_WEBHOOK_URL` 或 `SLACK_BOT_TOKEN` + `SLACK_CHANNEL_ID` | - | Bot 优先用于文本与图片同频道发送 |
@@ -43,9 +43,14 @@ Telegram 文本消息遇到 HTTP 429 时，优先按 [Bot API 的 `parameters.re
 
 ## 报告渲染与分片
 
-当前默认推送报告的入口、内容来源和整体版式保持不变。本阶段只收敛通知渲染的技术路线：沉淀渠道能力画像、发送前消息结构和结构感知分片能力，避免后续按渠道扩展时继续在各 sender 中堆叠平行逻辑。
+分析主流程（单股推送、批量日报、大盘复盘与合并推送）在发送时从内存结果实时派生只读 `DashboardReportViewModel` / `MarketReviewViewModel`（`src/services/report_viewmodel.py`，零数据库迁移、不新增环境变量），在保留全量内容的前提下按渠道原生能力渲染；直接调用 `send(markdown)` 或未提供 ViewModel 时继续沿用兼容 Markdown 渲染与分片路径：
 
-默认发送路径沿用既有 Markdown 兼容转换，企业微信、Slack 继续使用原有分片逻辑。飞书 Webhook 和 App Bot 从报告提取卡片标题、信号配色和独立风险警报面板，并按完整 JSON 请求体字节数分页。工作台按钮的配置见[飞书完整指南](full-guide.md#飞书)。渠道能力画像、PreparedMessage、renderer preset 和结构感知分片可用于后续接入渠道专用 renderer。
+- **Email**：使用响应式金融研报卡片 HTML（`templates/email_report.html.j2` + `src/services/email_card_renderer.py`），在手机 375px 与桌面 900px 均以卡片与 2×2 网格呈现全部信息（点位、风险、归因进度条、分组清单、行情/均线、财务/板块、指数与题材），零横向裁切且远低于 Gmail ~102KB 上限；无 ViewModel 时仍走 `markdown_to_html_document`（已补 viewport 与防数字竖排）。
+- **飞书（Webhook / App Bot）**：升级为 Card JSON 2.0（`schema: "2.0"`，需飞书客户端 **≥7.20**），使用语义配色 Header、`text_tag_list` 状态胶囊、中性浅灰 `column_set` 2×2 点位网格（搭配语义 `<text_tag>` 与字体色）及原生 `collapsible_panel` 分层折叠（主屏 3 秒扫读核心决策与止损，详情折叠保留全量，无需公网 Web URL）；若接口明确拒收 2.0 卡片则自动降级回 Card 1.0 发送。工作台按钮的配置见[飞书完整指南](full-guide.md#飞书)。
+- **Telegram**：升级为 `parse_mode="HTML"`，大盘指数使用对齐 `<pre>` 紧凑表，个股采用粗体价格/止损层级与 `<blockquote expandable>` 折叠次要详情，严守 UTF-16 4096 上限并在解析失败时自动降级纯文本。
+- **企业微信（Webhook / AI Bot）**：`WECHAT_MSG_TYPE=markdown` 与 `wecom_aibot` 均接入 ViewModel 语义配色版式（`src/services/wecom_markdown_renderer.py`），原生使用 `<font color="info|warning|comment">` 区分涨跌/警示/次要信息、以 `>` 引用块呈现核心结论与风险警报，并按大盘/个股模块语义分片（严控 4096 UTF-8 字节）；纯 Markdown 经 `format_wechat_markdown()` 消除管道表格裸露，`text` 模式保持既有兼容路径。
+- **PushPlus**：提供 ViewModel 且单封机构研报卡片 HTML `<= 19.5KB` 时直接复用 `render_email_card_html()` 以 `template="html"` 发送，超限或无 ViewModel 自动无缝回退原有 `template="markdown"` 分片路径。
+- **钉钉 / Discord / Slack / Gotify / Pushover / Bark / Server酱³**：钉钉（含自定义 Webhook 钉钉分支）先压平管道表格并按 `json.dumps(..., ensure_ascii=True)` 线缆字节严控 `<= 20,000B` 分片；Discord（含自定义 Webhook Discord 分支）先压平管道表格并按 2000 字符完整分片（不再硬截断 1900 字丢尾）；Slack（含自定义 Webhook Slack 分支）经 `format_slack_mrkdwn()` 转义控制字符并输出清洁 Block Kit；Gotify 压平管道表格避免 Android 端裸露竖线；Pushover 与 Bark 先压平表格再转清爽纯文本；Server酱³ 校验响应 `code`/`errno` 业务错误码并提取紧凑 `short` 摘要。
 
 兼容性排除说明：
 - `send_feishu_file()` 通过 App Bot 上传文件，Webhook 模式回退为发送文件内容文本。
