@@ -241,6 +241,18 @@ def _normalize_key(value: Any) -> str:
 
 def _mask_english_financial_compounds(text: str) -> str:
     text = re.sub(
+        r"(?<![a-z0-9_])"
+        r"(?:not\s+(?:(?:a|an)\s+|to\s+|(?:recommended|advised|suggested)\s+to\s+)?|"
+        r"no\s+(?:need\s+to\s+)?|need\s+not\s+|"
+        r"cannot\s+|can't\s+|cant\s+|"
+        r"do\s+not\s+|don't\s+|dont\s+|"
+        r"never\s+|avoid\s+)"
+        r"(?:strong\s+|aggressive\s+)?buy(?:ing)?\s+"
+        r"(?:on|with|using)\s+(?:margin|leverage)(?![a-z0-9_])",
+        _FINANCIAL_COMPOUND_SENTINEL,
+        text,
+    )
+    text = re.sub(
         r"(?<![a-z0-9_])buy\s*back(?![a-z0-9_])",
         _FINANCIAL_COMPOUND_SENTINEL,
         text,

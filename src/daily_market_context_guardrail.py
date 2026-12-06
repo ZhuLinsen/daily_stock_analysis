@@ -47,7 +47,7 @@ _AGGRESSIVE_BUY_MARKERS_KO = (
 _NEGATION_HINTS_ZH = ("暂不", "不建议", "不应", "不宜", "不能", "无法", "不允许", "禁止", "避免", "不要", "别", "先不")
 _NEGATION_HINTS_EN = ("not", "do not", "don't", "don’t", "no", "never", "avoid", "avoids", "avoided", "avoiding")
 _NEGATION_HINTS_KO = ("권하지 않", "하지 않", "하지 마", "불가", "금지", "피하", "보류", "않", "말")
-_CLAUSE_SEPARATOR_RE = re.compile(r"[，,。；;:：？?!！）（()]|(?:(?<!\d)\.|(?<=\d)\.(?!\d))")
+_CLAUSE_SEPARATOR_RE = re.compile(r"[\r\n，,。；;:：？?!！）（()]|(?:(?<!\d)\.|(?<=\d)\.(?!\d))")
 _ENGLISH_NON_NEGATION_NOT_RE = re.compile(
     r"(?<![a-z0-9_])not(?!\s+(?:only|just|merely|simply)(?![a-z0-9_]))(?![a-z0-9_])"
 )

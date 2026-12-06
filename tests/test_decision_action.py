@@ -436,10 +436,17 @@ def test_display_helpers_preserve_neutral_action_when_guardrail_was_applied() ->
 
 
 def test_normalize_and_build_action_keeps_buy_when_second_sentence_limits_margin() -> None:
-    advice = "Buy on pullbacks. Never buy on margin."
-    assert normalize_decision_action(advice) == "buy"
-    assert build_action_fields(
-        operation_advice=advice,
-        sentiment_score=82,
-        align_with_score=True,
-    ) == {"action": "buy", "action_label": "买入"}
+    for advice in (
+        "Buy on pullbacks. Never buy on margin.",
+        "Buy on pullbacks. Not recommended to buy on margin.",
+        "Buy on pullbacks. Do not buy with leverage.",
+    ):
+        assert normalize_decision_action(advice) == "buy"
+        assert build_action_fields(
+            operation_advice=advice,
+            sentiment_score=82,
+            align_with_score=True,
+        ) == {"action": "buy", "action_label": "买入"}
+
+    assert normalize_decision_action("Not recommended to buy on margin.") is None
+    assert normalize_decision_action("Not recommended to buy.") == "avoid"

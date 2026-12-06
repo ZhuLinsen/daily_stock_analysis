@@ -645,3 +645,100 @@ def test_decision_signal_extractor_ignores_non_finite_calibration_raw_score() ->
         assert payload["action"] == "watch"
         assert payload["score"] == 52
         assert payload["metadata"]["raw_score"] == 52
+
+
+def test_multiline_english_negation_does_not_leak_to_next_buy_line() -> None:
+    high_risk_context = {
+        "region": "us",
+        "trade_date": "2026-06-06",
+        "summary": "Market cooling and elevated risk.",
+        "risk_tags": ["high_risk"],
+    }
+    advice = "No need to hold at $20\nBuy now."
+    result = _result()
+    result.decision_type = "buy"
+    result.operation_advice = advice
+    result.sentiment_score = 82
+    result.confidence_level = "High"
+    result.dashboard = {
+        "sentiment_score": 82,
+        "operation_advice": advice,
+        "decision_type": "buy",
+    }
+    advice_before = result.operation_advice
+
+    adjustments = apply_daily_market_context_guardrail(
+        result,
+        daily_market_context=high_risk_context,
+        report_language="en",
+    )
+    StockAnalysisPipeline._refresh_decision_action_for_final_result(
+        result,
+        report_type="simple",
+        previous_operation_advice=advice_before,
+    )
+
+    assert "daily_market_context_buy_softened" in adjustments
+    assert result.decision_type == "hold"
+    assert result.operation_advice == "Watch"
+    assert result.sentiment_score == 52
+    assert result.action == "watch"
+    signal_payload = build_decision_signal_payload_from_report(
+        result,
+        trace_id="trace-multiline-negation",
+        query_source="cli",
+        report_type="simple",
+        profile_source="auto_default",
+    )
+    assert signal_payload is not None
+    assert signal_payload["action"] == "watch"
+    assert signal_payload["score"] == 52
+
+
+def test_downgrade_reason_preserves_negated_add_hold_across_refresh_and_signal() -> None:
+    high_risk_context = {
+        "region": "us",
+        "trade_date": "2026-06-06",
+        "summary": "Market cooling and elevated risk.",
+        "risk_tags": ["high_risk"],
+    }
+    advice = "Not recommended to add aggressively."
+    result = _result()
+    result.decision_type = "buy"
+    result.operation_advice = advice
+    result.sentiment_score = 82
+    result.confidence_level = "High"
+    result.dashboard = {
+        "sentiment_score": 82,
+        "operation_advice": advice,
+        "decision_type": "buy",
+        "decision_score_calibration": {
+            "downgrade_reason": "Avoid raising concentration",
+        },
+    }
+    populate_decision_action_fields(result, explicit_action=None, align_with_score=False)
+    advice_before = result.operation_advice
+
+    adjustments = apply_daily_market_context_guardrail(
+        result,
+        daily_market_context=high_risk_context,
+        report_language="en",
+    )
+    StockAnalysisPipeline._refresh_decision_action_for_final_result(
+        result,
+        report_type="simple",
+        previous_operation_advice=advice_before,
+    )
+
+    assert adjustments == []
+    assert result.action == "hold"
+    signal_payload = build_decision_signal_payload_from_report(
+        result,
+        trace_id="trace-downgrade-reason-hold",
+        query_source="cli",
+        report_type="simple",
+        profile_source="auto_default",
+    )
+    assert signal_payload is not None
+    assert signal_payload["action"] == "hold"
+    assert signal_payload["score"] == 82
