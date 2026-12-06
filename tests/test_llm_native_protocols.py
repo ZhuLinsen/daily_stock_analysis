@@ -1606,6 +1606,46 @@ def test_deepseek_empty_reasoning_content_preserved_and_injected_for_thinking_to
     )
     assert "reasoning_content" not in ds_flash_disabled["messages"][1]
 
+    # Multi-turn plain-text assistant history (no tool_calls) when request carries tools:
+    # DeepSeek thinking mode requires reasoning_content on ALL assistant turns when tools are supplied.
+    plain_text_history = [
+        {"role": "user", "content": "Analyze 600519"},
+        {"role": "assistant", "content": "600519 looks strong on cash flow."},
+        {"role": "user", "content": "Check valuation too."},
+    ]
+    sample_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_quote",
+                "description": "Get stock quote",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+            },
+        }
+    ]
+    ds_flash_with_tools = build_chat_completions_payload(
+        wire_model="deepseek-flash",
+        messages=plain_text_history,
+        tools=sample_tools,
+    )
+    assert ds_flash_with_tools["messages"][1]["reasoning_content"] == ""
+
+    # Non-tool chat (no tools, no tool_calls) does not inject synthetic reasoning_content on prior turns.
+    ds_flash_no_tools = build_chat_completions_payload(
+        wire_model="deepseek-flash",
+        messages=plain_text_history,
+    )
+    assert "reasoning_content" not in ds_flash_no_tools["messages"][1]
+
+    # Explicit thinking disabled on deepseek-flash with tools suppresses synthetic backfill.
+    ds_flash_tools_disabled = build_chat_completions_payload(
+        wire_model="deepseek-flash",
+        messages=plain_text_history,
+        tools=sample_tools,
+        extra_body={"thinking": {"type": "disabled"}},
+    )
+    assert "reasoning_content" not in ds_flash_tools_disabled["messages"][1]
+
     # Standard non-thinking OpenAI model does NOT get synthetic reasoning_content injected
     gpt4o_body = build_chat_completions_payload(
         wire_model="gpt-4o",
@@ -2199,6 +2239,116 @@ def test_openai_responses_sse_tool_call_id_aliasing_and_done_only_arguments() ->
     assert [tc.id for tc in tcs_alt if tc.id][-1] == "call_alt"
     assert json.loads("".join(tc.function.arguments or "" for tc in tcs_alt if tc.function)) == {"a": 1, "b": 2}
     assert chunks_alt[-1].choices[0].finish_reason == "tool_calls"
+
+    # 8. Interleaved call_id + item_id where item_id-only arguments.done emits full JSON FIRST,
+    # followed by output_item.done linking both IDs while omitting arguments: stale call_id prefix
+    # MUST be discarded instead of appended after the already-emitted complete JSON.
+    sse_done_before_link = (
+        b'data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","name":"get_quote","arguments":""}}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_1","delta":"{\\"code\\":"}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\\"600519\\"}"}\n\n'
+        b'data: {"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{\\"code\\":\\"600519\\"}"}\n\n'
+        b'data: {"type":"response.output_item.done","item":{"id":"fc_1","call_id":"call_1","type":"function_call","name":"get_quote","arguments":""}}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r_dbl","model":"gpt-5","status":"completed","output":[{"id":"fc_1","call_id":"call_1","type":"function_call","name":"get_quote","arguments":"{\\"code\\":\\"600519\\"}"}]}}\n\n'
+    )
+    chunks_dbl = list(iter_openai_stream_chunks(resp_spec, [sse_done_before_link]))
+    tcs_dbl = [tc for ch in chunks_dbl for tc in (ch.choices[0].delta.tool_calls or [])]
+    assert {tc.index for tc in tcs_dbl} == {0}
+    assert [tc.id for tc in tcs_dbl if tc.id][-1] == "call_1"
+    joined_dbl = "".join(tc.function.arguments or "" for tc in tcs_dbl if tc.function)
+    assert joined_dbl == '{"code":"600519"}'
+    assert json.loads(joined_dbl) == {"code": "600519"}
+    assert chunks_dbl[-1].choices[0].finish_reason == "tool_calls"
+
+
+def test_deepseek_flash_multi_turn_plain_text_history_with_tools_backfills_reasoning_content_e2e() -> None:
+    """E2E: Turn 1 returns plain text + reasoning_content; Turn 2 chat replay with tools backfills reasoning_content=''."""
+    seen_bodies: List[Dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        if len(seen_bodies) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-ds-t1",
+                    "model": "deepseek-flash",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "600519 fundamentals are stable.",
+                                "reasoning_content": "checked revenue and cash flow",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 15, "total_tokens": 35},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-ds-t2",
+                "model": "deepseek-flash",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Valuation is around 20x PE.",
+                            "reasoning_content": "checked PE multiple",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52},
+            },
+        )
+
+    transport = create_native_transport(http_transport=httpx.MockTransport(_handler))
+    cfg = Config(
+        litellm_model="deepseek/deepseek-flash",
+        agent_litellm_model="deepseek/deepseek-flash",
+        llm_model_list=[
+            {
+                "model_name": "deepseek/deepseek-flash",
+                "litellm_params": {"model": "deepseek/deepseek-flash", "api_key": "sk-ds-flash"},
+            }
+        ],
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_quote",
+                "description": "Get stock quote",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+            },
+        }
+    ]
+    with use_transport(transport):
+        adapter = LLMToolAdapter(cfg)
+        turn1 = adapter.call_with_tools(messages=[{"role": "user", "content": "Analyze 600519"}], tools=tools)
+        assert turn1.content == "600519 fundamentals are stable."
+        assert turn1.reasoning_content == "checked revenue and cash flow"
+
+        # Chat history persisted by executor/chat_context only stores visible role + content.
+        turn2_history = [
+            {"role": "user", "content": "Analyze 600519"},
+            {"role": "assistant", "content": turn1.content},
+            {"role": "user", "content": "What about valuation?"},
+        ]
+        turn2 = adapter.call_with_tools(messages=turn2_history, tools=tools)
+        assert turn2.content == "Valuation is around 20x PE."
+
+    assert len(seen_bodies) == 2
+    assert seen_bodies[1]["tools"]
+    replayed_asst = [m for m in seen_bodies[1]["messages"] if m.get("role") == "assistant"][0]
+    assert replayed_asst["content"] == "600519 fundamentals are stable."
+    assert replayed_asst["reasoning_content"] == ""
 
 
 def test_multi_protocol_yaml_alias_preserves_anthropic_thinking_and_sanitizes_openai_failover_e2e() -> None:

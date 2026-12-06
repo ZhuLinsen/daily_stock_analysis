@@ -57,7 +57,7 @@ from src.llm.generation_params import (
     resolve_anthropic_max_tokens_for_route,
     resolve_litellm_wire_model,
 )
-from src.llm.native_resolve import resolve_target_wire_protocol, resolve_target_wire_protocols
+from src.llm.native_resolve import resolve_target_wire_protocols
 from src.llm.usage import attach_message_hmacs, extract_usage_payload, normalize_litellm_usage
 from src.llm.provider_cache import (
     build_provider_cache_route_context,
@@ -1315,17 +1315,6 @@ class LLMToolAdapter:
             or []
         )
         return resolved_provider_namespace(target_model, model_list)
-
-    def _target_protocol_for_target(self, target_model: Optional[str]) -> str:
-        if not target_model:
-            return ""
-        resolution = getattr(self, "_route_resolution", None)
-        model_list = (
-            getattr(resolution, "model_list", None)
-            or getattr(getattr(self, "_config", None), "llm_model_list", [])
-            or []
-        )
-        return resolve_target_wire_protocol(target_model, model_list)
 
     def _target_protocols_for_target(self, target_model: Optional[str]) -> set[str]:
         if not target_model:

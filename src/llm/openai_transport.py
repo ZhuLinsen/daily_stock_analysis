@@ -544,11 +544,12 @@ def build_chat_completions_payload(
         body["max_completion_tokens"] = body.pop("max_tokens")
 
     if _requires_assistant_reasoning_content(wire_model, body):
+        has_wire_tools = bool(body.get("tools"))
         for wire_msg in body["messages"]:
             if (
                 isinstance(wire_msg, dict)
                 and wire_msg.get("role") == "assistant"
-                and wire_msg.get("tool_calls")
+                and (has_wire_tools or wire_msg.get("tool_calls"))
                 and wire_msg.get("reasoning_content") is None
             ):
                 wire_msg["reasoning_content"] = ""
@@ -1388,6 +1389,8 @@ def _iter_responses_stream_chunks(
                 "buffered_name": "",
                 "emitted_args": "",
                 "emitted_any": False,
+                "args_finalized": False,
+                "last_emitted_arg_seq": 0,
                 "buffered_chunks": [],
             },
         )
@@ -1547,23 +1550,45 @@ def _iter_responses_stream_chunks(
         else:
             name_to_send = None
 
-        ordered_buffered = _merge_ordered_arg_chunks(
-            absorbed.get("chunks") or [],
-            slot_buffered,
-            extra_chunks or [],
+        absorbed_full = absorbed.get("full_args")
+        explicit_full_supplied = (
+            raw_args not in (None, "")
+            or absorbed_full not in (None, "")
         )
-        if raw_args is None or raw_args == "":
-            absorbed_full = absorbed.get("full_args")
-            if absorbed_full not in (None, ""):
-                full_args = str(absorbed_full)
-            elif ordered_buffered:
+        if raw_args is not None and raw_args != "":
+            if isinstance(raw_args, str):
+                full_args = raw_args
+            else:
+                full_args = json.dumps(raw_args, ensure_ascii=False)
+        elif absorbed_full not in (None, ""):
+            full_args = str(absorbed_full)
+        elif st["args_finalized"]:
+            # Complete arguments were already finalized/emitted by an earlier done frame;
+            # never append stale earlier unlinked fragments absorbed during late ID linkage.
+            full_args = ""
+        else:
+            raw_buffered_chunks: List[tuple[int, str]] = [
+                c
+                for c in (
+                    list(absorbed.get("chunks") or [])
+                    + slot_buffered
+                    + list(extra_chunks or [])
+                )
+                if c[1]
+            ]
+            if st["emitted_args"]:
+                raw_buffered_chunks = [
+                    c for c in raw_buffered_chunks if c[0] > st["last_emitted_arg_seq"]
+                ]
+            ordered_buffered = _merge_ordered_arg_chunks(raw_buffered_chunks)
+            if ordered_buffered:
                 full_args = st["emitted_args"] + ordered_buffered if st["emitted_args"] else ordered_buffered
+                st["last_emitted_arg_seq"] = max(
+                    st["last_emitted_arg_seq"],
+                    max(seq for seq, _ in raw_buffered_chunks),
+                )
             else:
                 full_args = ""
-        elif isinstance(raw_args, str):
-            full_args = raw_args
-        else:
-            full_args = json.dumps(raw_args, ensure_ascii=False)
 
         emitted_args: str = st["emitted_args"]
         if not full_args:
@@ -1578,6 +1603,9 @@ def _iter_responses_stream_chunks(
             st["emitted_args"] = full_args
         else:
             args_to_send = None
+
+        if explicit_full_supplied and full_args:
+            st["args_finalized"] = True
 
         if (
             not st["emitted_any"]
@@ -1916,14 +1944,27 @@ def _iter_responses_stream_chunks(
                 name_delta = str(eff_name)
                 st["name"] = name_delta
 
-            cur_chunks = [(_next_seq(), delta_args)] if delta_args else []
-            slot_buffered = list(st["buffered_chunks"])
-            st["buffered_chunks"].clear()
-            combined_delta_args = _merge_ordered_arg_chunks(
-                absorbed.get("chunks") or [],
-                slot_buffered,
-                cur_chunks,
-            )
+            if st["args_finalized"]:
+                combined_delta_args = ""
+            else:
+                cur_chunks = [(_next_seq(), delta_args)] if delta_args else []
+                slot_buffered = list(st["buffered_chunks"])
+                st["buffered_chunks"].clear()
+                all_delta_chunks = [
+                    c
+                    for c in (list(absorbed.get("chunks") or []) + slot_buffered + cur_chunks)
+                    if c[1]
+                ]
+                if st["emitted_args"]:
+                    all_delta_chunks = [
+                        c for c in all_delta_chunks if c[0] > st["last_emitted_arg_seq"]
+                    ]
+                combined_delta_args = _merge_ordered_arg_chunks(all_delta_chunks)
+                if all_delta_chunks:
+                    st["last_emitted_arg_seq"] = max(
+                        st["last_emitted_arg_seq"],
+                        max(seq for seq, _ in all_delta_chunks),
+                    )
             if combined_delta_args or cid_delta is not None or name_delta is not None:
                 saw_tool_calls = True
                 if combined_delta_args:

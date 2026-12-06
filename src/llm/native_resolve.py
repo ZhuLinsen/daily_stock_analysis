@@ -2740,36 +2740,6 @@ def resolve_target_wire_protocols(
     return {inferred} if inferred else set()
 
 
-def resolve_target_wire_protocol(
-    target_model: Optional[str],
-    model_list: Optional[Iterable[Mapping[str, Any]]] = None,
-) -> str:
-    """Resolve the primary (lowest-priority-number) native wire protocol for ``target_model``."""
-    normalized = str(target_model or "").strip()
-    if not normalized:
-        return ""
-    matched_entries = _matching_deployments_for_target(normalized, model_list)
-    if matched_entries:
-        def _entry_priority(entry: Mapping[str, Any]) -> int:
-            raw_params = entry.get("litellm_params")
-            raw_info = entry.get("model_info")
-            raw_p = None
-            if isinstance(raw_params, Mapping) and raw_params.get("priority") is not None:
-                raw_p = raw_params.get("priority")
-            elif isinstance(raw_info, Mapping) and raw_info.get("priority") is not None:
-                raw_p = raw_info.get("priority")
-            elif entry.get("priority") is not None:
-                raw_p = entry.get("priority")
-            try:
-                return int(raw_p) if raw_p is not None else 0
-            except (TypeError, ValueError):
-                return 0
-
-        primary_entry = min(matched_entries, key=_entry_priority)
-        return _infer_entry_wire_protocol(primary_entry, normalized)
-    return _infer_entry_wire_protocol(None, normalized)
-
-
 def check_deployment_auth_readiness(spec: DeploymentSpec) -> Optional[Tuple[str, str]]:
     """Return ``(reason, detail)`` when a resolved ``DeploymentSpec`` lacks required authentication."""
     if spec.allow_keyless:
