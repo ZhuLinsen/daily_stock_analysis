@@ -205,9 +205,11 @@ def _find_optional_sdk_import_violations(
     *,
     forbidden_roots: frozenset[str] = frozenset({"litellm", "tiktoken", "tiktoken_ext", "orjson", "openai"}),
     top_level_only: bool = False,
+    tree: Optional[ast.Module] = None,
 ) -> List[str]:
     """Inspect a Python module AST for imports/loads of optional LiteLLM stack packages."""
-    tree = ast.parse(source, filename=rel_path)
+    if tree is None:
+        tree = ast.parse(source, filename=rel_path)
     violations: List[str] = []
 
     if top_level_only:
@@ -269,7 +271,13 @@ def _find_optional_sdk_import_violations(
     return violations
 
 
-def _find_litellm_boundary_violations(source: str, rel_path: str) -> List[str]:
+def _find_litellm_boundary_violations(
+    source: str,
+    rel_path: str,
+    *,
+    tree: Optional[ast.Module] = None,
+    include_import_check: bool = True,
+) -> List[str]:
     """Inspect a Python module AST for direct LiteLLM coupling outside src/llm/transport.py."""
     forbidden_litellm_attrs = {
         "completion",
@@ -278,11 +286,17 @@ def _find_litellm_boundary_violations(source: str, rel_path: str) -> List[str]:
         "register_model",
         "token_counter",
     }
-    tree = ast.parse(source, filename=rel_path)
-    violations: List[str] = _find_optional_sdk_import_violations(
-        source,
-        rel_path,
-        forbidden_roots=frozenset({"litellm"}),
+    if tree is None:
+        tree = ast.parse(source, filename=rel_path)
+    violations: List[str] = (
+        _find_optional_sdk_import_violations(
+            source,
+            rel_path,
+            forbidden_roots=frozenset({"litellm"}),
+            tree=tree,
+        )
+        if include_import_check
+        else []
     )
 
     for node in ast.walk(tree):
@@ -330,20 +344,31 @@ def test_repo_wide_ast_guard_forbids_direct_litellm_imports_and_calls() -> None:
         elif root.is_dir():
             py_files.extend(sorted(root.rglob("*.py")))
 
+    forbidden_roots = frozenset({"litellm", "tiktoken", "tiktoken_ext", "orjson", "openai"})
     violations: List[str] = []
     for path in py_files:
         rel = path.relative_to(REPO_ROOT).as_posix()
         source = path.read_text(encoding="utf-8")
 
+        # Parse once per file and reuse the AST across both guards (100% AST coverage, no text pre-filter).
+        tree = ast.parse(source, filename=rel)
         # Zero exemptions: litellm, openai, orjson, tiktoken, tiktoken_ext must NEVER be imported anywhere in runtime code.
         violations.extend(
             _find_optional_sdk_import_violations(
                 source,
                 rel,
-                forbidden_roots=frozenset({"litellm", "tiktoken", "tiktoken_ext", "orjson", "openai"}),
+                forbidden_roots=forbidden_roots,
+                tree=tree,
             )
         )
-        violations.extend(_find_litellm_boundary_violations(source, rel))
+        violations.extend(
+            _find_litellm_boundary_violations(
+                source,
+                rel,
+                tree=tree,
+                include_import_check=False,
+            )
+        )
 
     assert violations == []
 
