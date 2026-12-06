@@ -458,8 +458,16 @@ class NotificationService(
         """Generate the aggregate report content used by merge/save/push paths."""
         normalized_type = self._normalize_report_type(report_type)
         if normalized_type == ReportType.BRIEF:
-            return self.generate_brief_report(results, report_date=report_date)
-        return self.generate_dashboard_report(results, report_date=report_date)
+            content = self.generate_brief_report(results, report_date=report_date)
+        else:
+            content = self.generate_dashboard_report(results, report_date=report_date)
+        self._last_aggregate_vm_inputs = (
+            content,
+            list(results or []),
+            normalized_type,
+            report_date,
+        )
+        return content
 
     def _collect_models_used(self, results: List[AnalysisResult]) -> List[str]:
         if not self._should_show_llm_model():
@@ -577,6 +585,22 @@ class NotificationService(
             if history_by_code is not None
             else self._get_history_compare_context(results).get("history_by_code", {})
         )
+        effective_market_review = market_review
+        if isinstance(effective_market_review, str) and effective_market_review.strip():
+            try:
+                from src.core.market_review import build_market_review_viewmodel_from_context
+
+                effective_market_review = build_market_review_viewmodel_from_context(
+                    report_markdown=effective_market_review,
+                    report_language=report_language,
+                    report_date=report_date,
+                )
+            except Exception as mr_exc:
+                logger.warning(
+                    "Failed to build MarketReviewViewModel from markdown string: %s",
+                    mr_exc,
+                )
+                effective_market_review = None
         return build_dashboard_viewmodel(
             results,
             report_language=report_language,
@@ -587,7 +611,7 @@ class NotificationService(
             market_status_line=self._public_market_status_line(results, report_language),
             fundamentals_fn=self._extract_fundamentals_for_viewmodel,
             empty_news_fn=self._empty_news_disclosure,
-            market_review=market_review,
+            market_review=effective_market_review,
             history_by_code=effective_history,
         )
 
@@ -871,16 +895,40 @@ class NotificationService(
             return None
         return {"chat_id": chat_id}
 
-    def send_to_context(self, content: str) -> bool:
+    def send_to_context(self, content: str, *, viewmodel: Optional[Any] = None) -> bool:
         """
-        向基于消息上下文的渠道发送消息（例如钉钉 Stream 会话）
+        向基于消息上下文的渠道发送消息（例如钉钉/飞书/企微/Telegram 会话）
 
         Args:
             content: Markdown 格式内容
+            viewmodel: 可选结构化报告 ViewModel；缺失时若匹配最近一次聚合报告则自动构建
         """
+        effective_vm = viewmodel
+        if effective_vm is None and self._has_context_channel():
+            cached = getattr(self, "_last_aggregate_vm_inputs", None)
+            if isinstance(cached, tuple) and len(cached) == 4:
+                cached_content, cached_results, cached_type, cached_date = cached
+                if cached_content == content and cached_results:
+                    try:
+                        effective_vm = self.build_report_viewmodel(
+                            cached_results,
+                            report_date=cached_date,
+                            summary_only=bool(
+                                getattr(self, "_report_summary_only", False)
+                                or cached_type == ReportType.BRIEF
+                            ),
+                            markdown_fallback=content,
+                        )
+                    except Exception as vm_exc:
+                        logger.warning(
+                            "Failed to build context report ViewModel; falling back to Markdown: %s",
+                            vm_exc,
+                        )
+        if effective_vm is not None and self._supports_viewmodel_kwarg(self._send_via_source_context):
+            return self._send_via_source_context(content, viewmodel=effective_vm)
         return self._send_via_source_context(content)
 
-    def _send_via_source_context(self, content: str) -> bool:
+    def _send_via_source_context(self, content: str, *, viewmodel: Optional[Any] = None) -> bool:
         """
         使用消息上下文（如钉钉/飞书会话）发送一份报告
 
@@ -905,7 +953,18 @@ class NotificationService(
         if feishu_info:
             try:
                 sanitized_content = strip_hidden_markdown_metadata(content).strip()
-                if self._send_feishu_stream_reply(feishu_info["chat_id"], sanitized_content):
+                if viewmodel is not None and self._supports_viewmodel_kwarg(self._send_feishu_stream_reply):
+                    feishu_ok = self._send_feishu_stream_reply(
+                        feishu_info["chat_id"],
+                        sanitized_content,
+                        viewmodel=viewmodel,
+                    )
+                else:
+                    feishu_ok = self._send_feishu_stream_reply(
+                        feishu_info["chat_id"],
+                        sanitized_content,
+                    )
+                if feishu_ok:
                     logger.info("Report sent via Feishu session (Stream)")
                     success = True
                 else:
@@ -917,7 +976,15 @@ class NotificationService(
         telegram_chat_id = self._extract_telegram_context_chat_id()
         if telegram_chat_id:
             try:
-                if self.send_to_telegram(content, chat_id=telegram_chat_id):
+                if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_to_telegram):
+                    tg_ok = self.send_to_telegram(
+                        content,
+                        chat_id=telegram_chat_id,
+                        viewmodel=viewmodel,
+                    )
+                else:
+                    tg_ok = self.send_to_telegram(content, chat_id=telegram_chat_id)
+                if tg_ok:
                     logger.info("Report sent via Telegram context session")
                     success = True
                 else:
@@ -929,9 +996,18 @@ class NotificationService(
         wecom_context = self._extract_wecom_aibot_context()
         if wecom_context:
             try:
-                if self._send_wecom_aibot_reply(
-                    wecom_context["chat_id"], content
-                ):
+                if viewmodel is not None and self._supports_viewmodel_kwarg(self._send_wecom_aibot_reply):
+                    wecom_ok = self._send_wecom_aibot_reply(
+                        wecom_context["chat_id"],
+                        content,
+                        viewmodel=viewmodel,
+                    )
+                else:
+                    wecom_ok = self._send_wecom_aibot_reply(
+                        wecom_context["chat_id"],
+                        content,
+                    )
+                if wecom_ok:
                     logger.info("Report sent via WeCom AI Bot session")
                     success = True
                 else:
@@ -941,7 +1017,13 @@ class NotificationService(
 
         return success
 
-    def _send_wecom_aibot_reply(self, chat_id: str, content: str) -> bool:
+    def _send_wecom_aibot_reply(
+        self,
+        chat_id: str,
+        content: str,
+        *,
+        viewmodel: Optional[Any] = None,
+    ) -> bool:
         """通过企微智能机器人长连接（aibot_send_msg）发送消息到来源会话。
 
         前置条件（官方协议）：目标用户/会话须先与机器人建过会话；长连接客户端
@@ -965,27 +1047,45 @@ class NotificationService(
                 )
                 return False
 
+            from src.formatters import format_wechat_markdown
+            from src.notification_sender.wecom_aibot_sender import (
+                WECOM_AIBOT_MAX_TEXT_BYTES,
+            )
+
+            vm_chunks: List[str] = []
+            if viewmodel is not None:
+                try:
+                    from src.services.wecom_markdown_renderer import render_wecom_markdown_chunks
+
+                    vm_chunks = render_wecom_markdown_chunks(
+                        viewmodel,
+                        max_bytes=WECOM_AIBOT_MAX_TEXT_BYTES,
+                    )
+                except Exception as vm_exc:
+                    logger.warning(
+                        "WeCom AI Bot semantic markdown render failed, falling back to formatted markdown: %s",
+                        vm_exc,
+                    )
+                    vm_chunks = []
+
+            if vm_chunks:
+                if len(vm_chunks) == 1:
+                    return bool(client.send_to_chat(chat_id, vm_chunks[0]))
+                return self._send_wecom_aibot_reply_chunks_list(client, chat_id, vm_chunks)
+
             sanitized_content = strip_hidden_markdown_metadata(content).strip()
             if not sanitized_content:
                 logger.warning("WeCom AI Bot reply content is empty, skipping")
                 return False
 
-            # OR-COR-1f63b4e7 第三条路径收口：aibot_send_msg markdown body 有
-            # 4096 字节上限，超长 /analyze 报告整条塞单条消息会被服务端拒绝。
-            # 上限取能力表声明值（不在本文件私设魔法数），对齐
-            # runtime_scheduler 中继与 sender 层的函数内延迟 import 先例，
-            # 规避 notification.py ↔ notification_sender 循环导入。
-            from src.notification_sender.wecom_aibot_sender import (
-                WECOM_AIBOT_MAX_TEXT_BYTES,
-            )
-
-            content_bytes = len(sanitized_content.encode("utf-8"))
+            formatted_content = format_wechat_markdown(sanitized_content)
+            content_bytes = len(formatted_content.encode("utf-8"))
             if content_bytes > WECOM_AIBOT_MAX_TEXT_BYTES:
                 return self._send_wecom_aibot_reply_chunked(
-                    client, chat_id, sanitized_content, WECOM_AIBOT_MAX_TEXT_BYTES
+                    client, chat_id, formatted_content, WECOM_AIBOT_MAX_TEXT_BYTES
                 )
 
-            return client.send_to_chat(chat_id, sanitized_content)
+            return client.send_to_chat(chat_id, formatted_content)
         except ImportError as e:
             logger.error(f"Failed to import WeCom AI Bot module: {e}")
             return False
@@ -993,23 +1093,12 @@ class NotificationService(
             logger.error(f"WeCom AI Bot session reply exception: {e}")
             return False
 
-    def _send_wecom_aibot_reply_chunked(
+    def _send_wecom_aibot_reply_chunks_list(
         self,
         client,
         chat_id: str,
-        content: str,
-        max_bytes: int,
+        chunks: List[str],
     ) -> bool:
-        """Chunk an oversized WeCom AI Bot session reply within max_bytes.
-
-        与 sender 层（``WecomAibotSender._send_chunked``）同构的送达语义：
-        按序逐块发送，任一块失败（返回 False）或抛异常即停止后续块、
-        记录已送达进度并返回 False（不虚报成功）。``max_bytes`` 必须由
-        调用方作形参传入——上限常量只在父方法局部导入，助手作用域不可见。
-        """
-        from src.formatters import chunk_content_by_max_bytes
-
-        chunks = chunk_content_by_max_bytes(content, max_bytes, add_page_marker=True)
         total = len(chunks)
         delivered = 0
         for index, chunk in enumerate(chunks, start=1):
@@ -1030,13 +1119,33 @@ class NotificationService(
             delivered += 1
         return True
 
-    def _send_feishu_stream_reply(self, chat_id: str, content: str) -> bool:
+    def _send_wecom_aibot_reply_chunked(
+        self,
+        client,
+        chat_id: str,
+        content: str,
+        max_bytes: int,
+    ) -> bool:
+        """Chunk an oversized WeCom AI Bot session reply within max_bytes."""
+        from src.formatters import chunk_content_by_max_bytes
+
+        chunks = chunk_content_by_max_bytes(content, max_bytes, add_page_marker=True)
+        return self._send_wecom_aibot_reply_chunks_list(client, chat_id, chunks)
+
+    def _send_feishu_stream_reply(
+        self,
+        chat_id: str,
+        content: str,
+        *,
+        viewmodel: Optional[Any] = None,
+    ) -> bool:
         """
         通过飞书 Stream 模式发送消息到指定会话
 
         Args:
             chat_id: 飞书会话 ID
             content: 消息内容
+            viewmodel: 可选结构化报告 ViewModel
 
         Returns:
             是否发送成功
@@ -1059,6 +1168,9 @@ class NotificationService(
 
             # 创建回复客户端
             reply_client = FeishuReplyClient(app_id, app_secret)
+
+            if viewmodel is not None and self._supports_viewmodel_kwarg(reply_client.send_to_chat):
+                return reply_client.send_to_chat(chat_id, content, viewmodel=viewmodel)
 
             # 飞书文本消息有长度限制，需要分批发送
             max_bytes = getattr(config, 'feishu_max_bytes', 20000)
@@ -2425,6 +2537,8 @@ class NotificationService(
         "NZD": "新西兰元",
         "USD": "美元",
         "HKD": "港元",
+        "JPY": "日元",
+        "KRW": "韩元",
         "CNY": "元",
         "RMB": "元",
         "CNH": "元",
@@ -2952,7 +3066,10 @@ class NotificationService(
         Returns:
             Structured dispatch diagnostics.
         """
-        context_success = self.send_to_context(content)
+        if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_to_context):
+            context_success = self.send_to_context(content, viewmodel=viewmodel)
+        else:
+            context_success = self.send_to_context(content)
         if not self.should_broadcast_static_channels():
             if context_success:
                 logger.info("Sent via context session, skipping static notification channels")

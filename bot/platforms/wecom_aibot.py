@@ -434,17 +434,45 @@ class WecomAibotHandler:
         return f"stream_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
 
     def _reply_to_frame(self, frame: dict, text: str) -> bool:
-        """向回调帧回复文本（默认一次性 markdown；可选 stream，finish=True）
+        """向回调帧回复文本（默认一次性 markdown；超 4096 UTF-8 字节自动分块）
+
+        同步命令（如 /ask、/chat、/research、大自选列表）常超过单条 4096 字节上限，
+        在适配器层按声明字节上限安全切分并逐块获取出站配额发送，任一块失败立即停止。
+        """
+        if not frame:
+            logger.warning("[WeCom AI Bot] No callback frame, cannot reply")
+            return False
+
+        from src.formatters import chunk_content_by_max_bytes
+        from src.notification_capabilities import get_channel_profile
+
+        max_bytes = get_channel_profile("wecom_aibot").max_text_bytes or 4096
+        if len(text.encode("utf-8")) <= max_bytes:
+            return self._reply_single_chunk(frame, text)
+
+        chunks = chunk_content_by_max_bytes(text, max_bytes, add_page_marker=True)
+        total = len(chunks)
+        delivered = 0
+        for index, chunk in enumerate(chunks, start=1):
+            if not self._reply_single_chunk(frame, chunk):
+                logger.error(
+                    "[WeCom AI Bot] Reply chunk %d/%d failed after delivering %d chunk(s)",
+                    index,
+                    total,
+                    delivered,
+                )
+                return False
+            delivered += 1
+        return True
+
+    def _reply_single_chunk(self, frame: dict, text: str) -> bool:
+        """发送单块回调帧回复（单块 ≤ max_text_bytes）。
 
         配额获取（`_acquire_outbound_slot`）可用性前置：双窗口检查与事件
         循环可用性在同一临界区内，全部通过才记账（r4：无循环时零记账，
         不虚报已放行）。调度失败或调度后异步发送失败（协程异常 / 回执
         errcode != 0）均按发送标识退还本次扣量（r5）。
         """
-        if not frame:
-            logger.warning("[WeCom AI Bot] No callback frame, cannot reply")
-            return False
-
         outbound_key = self._outbound_key_from_frame(frame)
         token = self._acquire_outbound_slot(outbound_key)
         if token is None:

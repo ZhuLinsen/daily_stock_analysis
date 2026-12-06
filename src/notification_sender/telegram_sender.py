@@ -16,6 +16,7 @@ from src.config import Config
 from src.formatters import (
     _custom_unit_to_index,
     escape_telegram_non_link_markdown_chars,
+    markdown_tables_to_key_value_rows,
     strip_hidden_markdown_metadata,
     utf16_len,
 )
@@ -436,11 +437,15 @@ class TelegramSender:
         将标准 Markdown 转换为 Telegram 支持的格式
 
         Telegram Markdown 限制：
-        - 不支持 # 标题
+        - 不支持 # 标题或管道表格
         - 使用 *bold* 而非 **bold**
         - 使用 _italic_
         """
         result = strip_hidden_markdown_metadata(text)
+
+        # 压平 Markdown 管道表格为键值列表，同时保留 \n---\n 分段边界与代码块原文
+        if re.search(r'(?m)^\s*\|', result):
+            result = markdown_tables_to_key_value_rows(result, bullet="•")
 
         # 移除 # 标题标记（Telegram 不支持）
         result = re.sub(r'^#{1,6}\s+', '', result, flags=re.MULTILINE)

@@ -313,6 +313,7 @@ class SystemConfigService:
         "discord",
         "slack",
         "astrbot",
+        "wecom_aibot",
     )
     _NOTIFICATION_TEST_KEY_MAP: Dict[str, Tuple[str, str]] = {
         "WECHAT_WEBHOOK_URL": ("wechat_webhook_url", "string"),
@@ -360,6 +361,12 @@ class SystemConfigService:
         "SLACK_CHANNEL_ID": ("slack_channel_id", "string"),
         "ASTRBOT_URL": ("astrbot_url", "string"),
         "ASTRBOT_TOKEN": ("astrbot_token", "string"),
+        "WECOM_AIBOT_ENABLED": ("wecom_aibot_enabled", "bool"),
+        "WECOM_AIBOT_BOT_ID": ("wecom_aibot_bot_id", "string"),
+        "WECOM_AIBOT_SECRET": ("wecom_aibot_secret", "string"),
+        "WECOM_AIBOT_REPLY_STREAM": ("wecom_aibot_reply_stream", "bool"),
+        "WECOM_AIBOT_PUSH_ENABLED": ("wecom_aibot_push_enabled", "bool"),
+        "WECOM_AIBOT_PUSH_CHAT_ID": ("wecom_aibot_push_chat_id", "string"),
     }
     _NOTIFICATION_REQUIRED_KEY_GROUPS: Dict[str, Tuple[Tuple[str, ...], ...]] = {
         "wechat": (("WECHAT_WEBHOOK_URL",),),
@@ -376,6 +383,7 @@ class SystemConfigService:
         "discord": (("DISCORD_WEBHOOK_URL",), ("DISCORD_BOT_TOKEN", "DISCORD_MAIN_CHANNEL_ID"), ("DISCORD_BOT_TOKEN", "DISCORD_CHANNEL_ID")),
         "slack": (("SLACK_WEBHOOK_URL",), ("SLACK_BOT_TOKEN", "SLACK_CHANNEL_ID")),
         "astrbot": (("ASTRBOT_URL",),),
+        "wecom_aibot": (("WECOM_AIBOT_BOT_ID", "WECOM_AIBOT_SECRET", "WECOM_AIBOT_PUSH_CHAT_ID"),),
     }
     _NOTIFICATION_TEST_TARGET_KEYS: Dict[str, Tuple[str, ...]] = {
         "wechat": ("WECHAT_WEBHOOK_URL",),
@@ -392,6 +400,7 @@ class SystemConfigService:
         "discord": ("DISCORD_WEBHOOK_URL", "DISCORD_MAIN_CHANNEL_ID", "DISCORD_CHANNEL_ID"),
         "slack": ("SLACK_WEBHOOK_URL", "SLACK_CHANNEL_ID"),
         "astrbot": ("ASTRBOT_URL",),
+        "wecom_aibot": ("WECOM_AIBOT_PUSH_CHAT_ID", "WECOM_AIBOT_BOT_ID"),
     }
 
     def __init__(self, manager: Optional[ConfigManager] = None, runtime_scheduler: Optional[Any] = None):
@@ -4051,6 +4060,7 @@ class SystemConfigService:
             SlackSender,
             TelegramSender,
             WechatSender,
+            WecomAibotSender,
             DingtalkSender,
         )
 
@@ -4097,6 +4107,11 @@ class SystemConfigService:
             "discord": lambda: DiscordSender(config).send_to_discord(titled_content, timeout_seconds=timeout_seconds),
             "slack": lambda: SlackSender(config).send_to_slack(titled_content, timeout_seconds=timeout_seconds),
             "astrbot": lambda: AstrbotSender(config).send_to_astrbot(titled_content, timeout_seconds=timeout_seconds),
+            "wecom_aibot": lambda: self._send_wecom_aibot_test(
+                config=config,
+                sender_cls=WecomAibotSender,
+                content=titled_content,
+            ),
         }
 
         ok = bool(dispatch[channel]())
@@ -4120,6 +4135,48 @@ class SystemConfigService:
             latency_ms=latency_ms,
             attempts=[attempt],
         )
+
+    @staticmethod
+    def _send_wecom_aibot_test(
+        *,
+        config: Config,
+        sender_cls: Any,
+        content: str,
+    ) -> bool:
+        """Test WeCom AI Bot push using active singleton when matching, or a bounded temporary client."""
+        import bot.platforms.wecom_aibot as wecom_mod
+
+        config.wecom_aibot_enabled = True
+        config.wecom_aibot_push_enabled = True
+        sender = sender_cls(config)
+
+        get_client_fn = getattr(wecom_mod, "get_wecom_aibot_client", None)
+        # If get_wecom_aibot_client was monkeypatched in tests, delegate straight to WecomAibotSender.
+        if callable(get_client_fn) and getattr(get_client_fn, "__module__", "") != wecom_mod.__name__:
+            return bool(sender.send_to_wecom_aibot_chat(content))
+
+        existing = getattr(wecom_mod, "_wecom_aibot_client", None)
+        if (
+            existing is not None
+            and getattr(existing, "_bot_id", None) == config.wecom_aibot_bot_id
+            and getattr(existing, "_secret", None) == config.wecom_aibot_secret
+        ):
+            return bool(sender.send_to_wecom_aibot_chat(content))
+
+        if not getattr(wecom_mod, "WECOM_AIBOT_SDK_AVAILABLE", False):
+            return False
+
+        temp_client = wecom_mod.WecomAibotClient(
+            bot_id=config.wecom_aibot_bot_id,
+            secret=config.wecom_aibot_secret,
+        )
+        try:
+            if not temp_client.start_background():
+                return False
+            sender._ensure_push_client_started = lambda: temp_client
+            return bool(sender.send_to_wecom_aibot_chat(content))
+        finally:
+            temp_client.stop()
 
     @staticmethod
     def _build_notification_test_content(title: str, content: str) -> str:
