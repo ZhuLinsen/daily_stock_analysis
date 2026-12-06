@@ -648,7 +648,7 @@ class NotificationService(
         if getattr(config, "pushplus_token", None):
             channels.append(NotificationChannel.PUSHPLUS)
 
-        if getattr(config, "serverchan3_sendkey", None):
+        if (getattr(config, "serverchan3_sendkey", None) or "").strip():
             channels.append(NotificationChannel.SERVERCHAN3)
 
         if getattr(config, "custom_webhook_urls", None):

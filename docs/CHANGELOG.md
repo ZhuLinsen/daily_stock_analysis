@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 - [改进] 优化 Web 工作台搜索、深链选股、策略狙击卡片与设置页默认体验（Fixes #2765）：全局快捷面板（`⌘K` / `Ctrl+K`）接入本地股票索引，支持中文名称、别名、拼音缩写及市场标签检索跳转（索引未就绪时保留代码兜底）；首页 `/?stock=CODE` 深链在预填代码的同时按规范化代码自动选中并加载已保存的最新报告；`report_builder_service.py` 与 `ReportStrategy.tsx` 清洗重复的狙击点位/仓位建议前缀并将价格主值与括号依据分行展示；设置页在无搜索词时默认启用「精简模式（核心项）」，降低首次上手认知负担。
+- [新功能] Server酱推送通道（复用 `SERVERCHAN3_SENDKEY`）新增 **Server酱 Max（`scx-`）** 自动路由与严格格式校验，兼容既有 Server酱³（`sctp`）与 Turbo（`SCT`），并补齐响应 `readkey`/URL 日志与决策信号脱敏及纯空白 SendKey 判定统一。
+
 - [修复] 补齐 Docker 镜像（`docker/Dockerfile`）与 Windows/macOS 桌面端 PyInstaller 打包（`scripts/build-backend.ps1`、`scripts/build-backend-macos.sh`）缺失的 `templates/` Jinja2 报告模板目录及构建后产物校验，在 `email_card_renderer` 与 `report_renderer` 中支持 PyInstaller `_MEIPASS` 冻结路径解析；将飞书 `feishu_sender` 的 `lark_oapi` 改为首次调用 App Bot SDK 时按需加载以消除导入期事件循环/回环套接字副作用与 Python 3.12+ 弃用告警，并修正 `--doctor` 在非本地 CLI 后端且可用模型数为 0 时误报 `ready=True` 的问题。
 - [文档] 明确轻量化 PR 真人核验与 AI 辅助贡献规范：在 `.github/PULL_REQUEST_TEMPLATE.md`、中英文 `docs/CONTRIBUTING*.md` 与 `AGENTS.md` 补充 AI 使用声明、真人逐行核验要求及纯 AI 盲交/商业推广 PR 处置红线，兼顾代码质量与低摩擦贡献体验。
 - [新功能] 新增运行时报告 ViewModel（`src/services/report_viewmodel.py`，零数据库迁移、零新增开关），在保留全量内容的前提下升级多端原生渲染：Email 采用 375px/900px 零横向溢出金融研报卡片 HTML，飞书升级为 Card JSON 2.0（`column_set` 浅灰底色点位网格 + `collapsible_panel` 分层折叠 + `lark_md` 安全转义，失败自动降级 Card 1.0），Telegram 升级为原生 HTML（`<pre>` 对齐指数表 + 粗体层级 + `<blockquote expandable>` + 纯文本降级），企业微信（Webhook & AI Bot）新增语义配色 Markdown（`<font color="info|warning|comment">` + 模块级语义分片 ≤4096B），PushPlus 单封 ≤19.5KB 复用卡片 HTML 发送，覆盖单股、批量、大盘复盘与合并推送。
