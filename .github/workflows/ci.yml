@@ -20,13 +20,13 @@ jobs:
     name: 🔎 Change Detection
     runs-on: ubuntu-latest
     outputs:
-      backend: ${{ steps.backend-filter.outputs.backend_non_web == 'true' || steps.filter.outputs.backend_web_contract == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.backend_contract_assets == 'true') }}
+      backend: ${{ steps.filter.outputs.backend_non_web == 'true' || steps.filter.outputs.backend_web_contract == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.backend_contract_assets == 'true') }}
       backend_docs: ${{ steps.filter.outputs.backend_contract_assets }}
       docker: ${{ steps.filter.outputs.docker }}
-      frontend: ${{ steps.frontend-filter.outputs.frontend_code }}
-      frontend_runtime: ${{ steps.frontend-filter.outputs.frontend_runtime }}
-      desktop: ${{ steps.desktop-filter.outputs.desktop_code }}
-      site: ${{ steps.site-filter.outputs.site_code }}
+      frontend: ${{ steps.filter.outputs.frontend_code }}
+      frontend_runtime: ${{ steps.filter.outputs.frontend_runtime }}
+      desktop: ${{ steps.filter.outputs.desktop_code }}
+      site: ${{ steps.filter.outputs.site_code }}
       futu_packaging: ${{ steps.filter.outputs.futu_packaging }}
       desktop_upgrade: ${{ steps.filter.outputs.desktop_upgrade }}
     steps:
@@ -47,10 +47,18 @@ jobs:
               # packaged deployments may consume them outside the Web app.
               - '{apps/dsa-web/public/**,apps/dsa-web/src/components/settings/llmProviderTemplates.ts,apps/dsa-web/src/locales/settingsHelp.ts}'
               - '!**/*.md'
+            backend_non_web:
+              - '**'
+              - '!apps/dsa-web/**'
+              - '!apps/dsa-site/**'
+              - '!docs/**'
+              - '!tests/fixtures/**'
+              - '!**/*.md'
+              - '!LICENSE'
             docker:
-              # Keep runtime inputs covered for Dockerfile build/import smoke, while skipping
-              # frontend test-only and Markdown-only changes on PRs.
-              - '{*.py,api/**,bot/**,data_provider/**,src/**,strategies/**,apps/dsa-web/**,docker/**,requirements.txt,.dockerignore,.github/workflows/ci.yml}'
+              # Keep runtime and template inputs covered for Dockerfile build/import smoke,
+              # while skipping frontend test-only and Markdown-only changes on PRs.
+              - '{*.py,api/**,bot/**,data_provider/**,src/**,strategies/**,templates/**,apps/dsa-web/**,docker/**,requirements.txt,.dockerignore,.github/workflows/ci.yml}'
               - '!**/*.md'
               - '!apps/dsa-web/src/**/__tests__/**'
               - '!apps/dsa-web/**/*.test.ts'
@@ -62,26 +70,6 @@ jobs:
             futu_packaging:
               - '{requirements.txt,main.py,src/brokers/futu/**,scripts/build-backend.ps1,scripts/build-backend-macos.sh,scripts/build-desktop-macos.sh,scripts/macos-signature-audit.sh,scripts/build-all.ps1,scripts/build-all-macos.sh,scripts/build-desktop.ps1,scripts/install-macos.sh,scripts/smoke-desktop-upgrade.py,apps/dsa-desktop/**,.github/workflows/ci.yml,.github/workflows/release.yml}'
               - '!**/*.md'
-      - name: 🧭 Filter backend-safe frontend paths
-        id: backend-filter
-        uses: dorny/paths-filter@v3
-        with:
-          predicate-quantifier: every
-          filters: |
-            backend_non_web:
-              - '**'
-              - '!apps/dsa-web/**'
-              - '!apps/dsa-site/**'
-              - '!docs/**'
-              - '!tests/fixtures/**'
-              - '!**/*.md'
-              - '!LICENSE'
-      - name: 🧭 Filter frontend code paths
-        id: frontend-filter
-        uses: dorny/paths-filter@v3
-        with:
-          predicate-quantifier: every
-          filters: |
             frontend_code:
               - '{apps/dsa-web/**,scripts/web_auth_smoke.sh}'
               - '!**/*.md'
@@ -92,21 +80,9 @@ jobs:
               - '!apps/dsa-web/**/*.test.ts'
               - '!apps/dsa-web/**/*.test.tsx'
               - '!apps/dsa-web/tests/**'
-      - name: 🧭 Filter desktop code paths
-        id: desktop-filter
-        uses: dorny/paths-filter@v3
-        with:
-          predicate-quantifier: every
-          filters: |
             desktop_code:
               - 'apps/dsa-desktop/**'
               - '!**/*.md'
-      - name: 🧭 Filter docs site paths
-        id: site-filter
-        uses: dorny/paths-filter@v3
-        with:
-          predicate-quantifier: every
-          filters: |
             site_code:
               - '{apps/dsa-site/**,docs/**,strategies/README.md,.github/workflows/ci.yml}'
 
@@ -175,7 +151,7 @@ jobs:
         env:
           PYTEST_SPLITS: '3'
           PYTEST_GROUP: ${{ matrix.shard }}
-          PYTEST_FIRST_SHARD_OVERHEAD: '20'
+          PYTEST_FIRST_SHARD_OVERHEAD: '33'
         run: ./scripts/ci_gate.sh offline-tests
 
   docs-contract-tests:
@@ -212,7 +188,18 @@ jobs:
           done
       - name: ✅ Docs and fixture contract tests
         run: |
-          mapfile -t files < <(grep -lE '\bdocs\b|THIRD_PARTY_NOTICES|\bfixtures\b' tests/test_*.py)
+          set +e
+          matched="$(grep -lE '\bdocs\b|THIRD_PARTY_NOTICES|\bfixtures\b' tests/test_*.py)"
+          grep_rc=$?
+          set -e
+          if [ "$grep_rc" -eq 1 ]; then
+            echo "No docs/fixture contract test files matched; skipping pytest."
+            exit 0
+          elif [ "$grep_rc" -ne 0 ]; then
+            echo "Failed to discover docs/fixture contract tests (grep exit $grep_rc)" >&2
+            exit "$grep_rc"
+          fi
+          mapfile -t files <<< "$matched"
           echo "Running ${#files[@]} docs/fixture contract test files"
           python -m pytest -m "not network" -q "${files[@]}"
 
@@ -267,8 +254,6 @@ jobs:
           load: true
           cache-from: type=gha,scope=stock-analysis-ci-docker
           cache-to: type=gha,mode=max,scope=stock-analysis-ci-docker,ignore-error=true
-      - name: 🐳 Docker smoke
-        run: docker run --rm stock-analysis:test python -c "print('✅ Docker OK')"
       - name: 🔍 Docker smoke imports
         run: |
           docker run --rm stock-analysis:test python -c "

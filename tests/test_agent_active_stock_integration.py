@@ -2284,16 +2284,97 @@ def test_legacy_prepare_deletion_during_compression_cannot_rebind_request(db, ch
     assert db.get_conversation_summary(sid) is None
 
 
-@pytest.fixture
-def bundled_chat_stock_index(tmp_path, monkeypatch):
-    """Use the shipped catalogue, including real cross-stock short aliases."""
+_BUNDLED_INDEX_CACHE_KEYS = (
+    "_STOCK_INDEX_CACHE",
+    "_STOCK_CODE_LOOKUP_CACHE",
+    "_STOCK_CODE_CANDIDATES_CACHE",
+    "_ACTIVE_INDEX_ROWS_CACHE",
+    "_CHAT_INDEX_PAYLOAD_CACHE",
+    "_CHAT_STOCK_LOOKUP_CACHE",
+    "_REMOTE_INDEX_VALIDITY_CACHE",
+)
+
+
+def _freeze_value(value):
+    from types import MappingProxyType
+
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(v) for v in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_value(v) for v in value)
+    return value
+
+
+def _prepare_frozen_snapshot(loader):
+    raw = {k: getattr(loader, k) for k in _BUNDLED_INDEX_CACHE_KEYS}
+    frozen = {}
+    for key, val in raw.items():
+        if key == "_CHAT_STOCK_LOOKUP_CACHE" and isinstance(val, dict):
+            frozen[key] = {
+                sub_k: (sub_v if sub_k == "index_rows" else _freeze_value(sub_v))
+                for sub_k, sub_v in val.items()
+            }
+        elif key == "_ACTIVE_INDEX_ROWS_CACHE" and isinstance(val, list):
+            frozen[key] = val  # 33 rows: deep-copied per test to keep list type
+        else:
+            frozen[key] = _freeze_value(val)
+    return frozen
+
+
+def _instantiate_isolated_snapshot(frozen):
+    import copy
+    from types import MappingProxyType
+
+    out = {}
+    for key, val in frozen.items():
+        if key == "_CHAT_STOCK_LOOKUP_CACHE" and isinstance(val, dict):
+            out[key] = MappingProxyType({
+                sub_k: (copy.deepcopy(sub_v) if sub_k == "index_rows" else sub_v)
+                for sub_k, sub_v in val.items()
+            })
+        elif key == "_ACTIVE_INDEX_ROWS_CACHE" and isinstance(val, list):
+            out[key] = copy.deepcopy(val)
+        else:
+            out[key] = val
+    return out
+
+
+@pytest.fixture(scope="module")
+def _bundled_stock_index_snapshot(tmp_path_factory):
+    """Parse and freeze the shipped 3.2MB stocks.index.json once per module."""
     from pathlib import Path
     from src.data import stock_index_loader
 
     bundled = Path(__file__).resolve().parents[1] / "apps/dsa-web/public/stocks.index.json"
+    absent = tmp_path_factory.mktemp("bundled_index_absent") / "absent.json"
+    orig_candidates = stock_index_loader.get_stock_index_candidate_paths
+    orig_remote = stock_index_loader.get_remote_stock_index_cache_path
     stock_index_loader.clear_stock_index_cache()
+    stock_index_loader.get_stock_index_candidate_paths = lambda: (bundled,)
+    stock_index_loader.get_remote_stock_index_cache_path = lambda: absent
+    try:
+        stock_index_loader.get_chat_stock_lookup()
+        stock_index_loader._load_active_index_rows()
+        snapshot = _prepare_frozen_snapshot(stock_index_loader)
+    finally:
+        stock_index_loader.get_stock_index_candidate_paths = orig_candidates
+        stock_index_loader.get_remote_stock_index_cache_path = orig_remote
+        stock_index_loader.clear_stock_index_cache()
+    return bundled, snapshot
+
+
+@pytest.fixture
+def bundled_chat_stock_index(tmp_path, monkeypatch, _bundled_stock_index_snapshot):
+    """Use the shipped catalogue, including real cross-stock short aliases."""
+    from src.data import stock_index_loader
+
+    bundled, snapshot = _bundled_stock_index_snapshot
     monkeypatch.setattr(stock_index_loader, "get_stock_index_candidate_paths", lambda: (bundled,))
     monkeypatch.setattr(stock_index_loader, "get_remote_stock_index_cache_path", lambda: tmp_path / "absent.json")
+    for key, val in _instantiate_isolated_snapshot(snapshot).items():
+        setattr(stock_index_loader, key, val)
     yield
     stock_index_loader.clear_stock_index_cache()
 
