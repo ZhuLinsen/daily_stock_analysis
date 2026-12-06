@@ -283,10 +283,15 @@ def _first_text(*values: Any) -> Optional[str]:
 
 
 def _score_from_result(value: Any) -> Optional[int]:
-    try:
-        score = int(float(value))
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    score = int(numeric)
     return score if 0 <= score <= 100 else None
 
 

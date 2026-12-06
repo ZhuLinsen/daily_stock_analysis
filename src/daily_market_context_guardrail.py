@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, List
+import math
+import re
+from typing import Any, List, Optional
 
 from src.report_language import (
     localize_confidence_level,
     localize_operation_advice,
     normalize_report_language,
 )
+from src.schemas.decision_action import build_action_fields, normalize_decision_action
+from src.schemas.decision_scale import extract_decision_guardrail_reason
 
 
 _CONSERVATIVE_TAGS = {"high_risk", "market_cooling", "conservative", "low_position_cap"}
@@ -41,9 +45,14 @@ _AGGRESSIVE_BUY_MARKERS_KO = (
     "비중 확대",
 )
 _NEGATION_HINTS_ZH = ("暂不", "不建议", "不应", "不宜", "不能", "无法", "不允许", "禁止", "避免", "不要", "别", "先不")
-_NEGATION_HINTS_EN = (" not ", "do not", "don't", "no ", "never", "avoid")
+_NEGATION_HINTS_EN = ("not", "do not", "don't", "don’t", "no", "never", "avoid", "avoids", "avoided", "avoiding")
 _NEGATION_HINTS_KO = ("권하지 않", "하지 않", "하지 마", "불가", "금지", "피하", "보류", "않", "말")
+_CLAUSE_SEPARATOR_RE = re.compile(r"[，,。；;:：？?!！）（()]|(?:(?<!\d)\.|(?<=\d)\.(?!\d))")
+_ENGLISH_NON_NEGATION_NOT_RE = re.compile(
+    r"(?<![a-z0-9_])not(?!\s+(?:only|just|merely|simply)(?![a-z0-9_]))(?![a-z0-9_])"
+)
 _NEGATION_LOOKBACK = 16
+_NEGATION_LOOKBACK_EN = 24
 _GUARDRAIL_SENTIMENT_SCORE = 52
 
 
@@ -78,7 +87,11 @@ def apply_daily_market_context_guardrail(
     if str(getattr(result, "decision_type", "") or "").lower() == "buy":
         result.decision_type = "hold"
         adjustments.append("daily_market_context_buy_softened")
-    elif _contains_any(str(getattr(result, "operation_advice", "") or ""), _buy_markers(language)):
+    elif _contains_any(
+        str(getattr(result, "operation_advice", "") or ""),
+        _buy_markers(language),
+        language=language,
+    ):
         adjustments.append("daily_market_context_buy_softened")
 
     softened_advice = _softened_operation_advice(language)
@@ -88,9 +101,10 @@ def apply_daily_market_context_guardrail(
         result.confidence_level = localize_confidence_level("medium", language)
         adjustments.append("confidence_capped_daily_market_context")
 
-    result.sentiment_score = _cap_conservative_sentiment_score(
+    capped_score = _cap_conservative_sentiment_score(
         getattr(result, "sentiment_score", 0)
     )
+    result.sentiment_score = capped_score
 
     dashboard = getattr(result, "dashboard", None)
     if not isinstance(dashboard, dict):
@@ -101,6 +115,7 @@ def apply_daily_market_context_guardrail(
         dashboard,
         softened_advice=softened_advice,
         language=language,
+        capped_score=capped_score,
     )
 
     phase_decision = dashboard.get("phase_decision")
@@ -117,12 +132,33 @@ def _sync_softened_dashboard_fields(
     *,
     softened_advice: str,
     language: str,
+    capped_score: int = _GUARDRAIL_SENTIMENT_SCORE,
 ) -> None:
-    dashboard["sentiment_score"] = _cap_conservative_sentiment_score(
-        dashboard.get("sentiment_score", _GUARDRAIL_SENTIMENT_SCORE)
+    dashboard["sentiment_score"] = min(
+        capped_score,
+        _cap_conservative_sentiment_score(dashboard.get("sentiment_score", capped_score)),
     )
     dashboard["operation_advice"] = softened_advice
     dashboard["decision_type"] = "hold"
+
+    score_calibration = dashboard.get("decision_score_calibration")
+    if isinstance(score_calibration, dict):
+        score_calibration["adjusted_score"] = min(
+            capped_score,
+            _cap_conservative_sentiment_score(
+                score_calibration.get("adjusted_score", capped_score)
+            ),
+        )
+        score_calibration["final_action"] = "watch"
+        if not str(score_calibration.get("guardrail_reason") or "").strip():
+            score_calibration["guardrail_reason"] = "daily_market_context_buy_softened"
+
+    stability = dashboard.get("decision_stability")
+    if isinstance(stability, dict) and stability.get("adjusted_score") is not None:
+        stability["adjusted_score"] = min(
+            capped_score,
+            _cap_conservative_sentiment_score(stability.get("adjusted_score", capped_score)),
+        )
 
     core = dashboard.get("core_conclusion")
     if isinstance(core, dict):
@@ -215,18 +251,69 @@ def _is_conservative_context(context: Any) -> bool:
     )
 
 
+def _safe_bounded_score(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    score = int(numeric)
+    return score if 0 <= score <= 100 else None
+
+
+def _resolves_to_bullish_public_action(result: Any, advice: str) -> bool:
+    explicit_action = normalize_decision_action(getattr(result, "action", None))
+    raw_action = explicit_action or normalize_decision_action(advice)
+    if raw_action in {"buy", "add"}:
+        return True
+
+    dashboard = getattr(result, "dashboard", None)
+    effective_score = None
+    if isinstance(dashboard, Mapping):
+        calibration = dashboard.get("decision_score_calibration")
+        if isinstance(calibration, Mapping):
+            effective_score = _safe_bounded_score(calibration.get("adjusted_score"))
+    if effective_score is None:
+        effective_score = _safe_bounded_score(getattr(result, "sentiment_score", None))
+
+    guardrail_reason = extract_decision_guardrail_reason(
+        {
+            "guardrail_reason": getattr(result, "guardrail_reason", None),
+            "downgrade_reason": getattr(result, "downgrade_reason", None),
+            "dashboard": dashboard,
+            "metadata": getattr(result, "metadata", None),
+        }
+    )
+    aligned = build_action_fields(
+        operation_advice=advice,
+        explicit_action=getattr(result, "action", None),
+        sentiment_score=effective_score,
+        guardrail_reason=guardrail_reason,
+        align_with_score=True,
+    )["action"]
+    return aligned in {"buy", "add"}
+
+
 def _has_aggressive_buy_signal(result: Any, *, language: str) -> bool:
     decision_type = str(getattr(result, "decision_type", "") or "").lower()
+    advice = str(getattr(result, "operation_advice", "") or "")
+    markers = _buy_markers(language)
     if decision_type == "buy":
-        advice = str(getattr(result, "operation_advice", "") or "")
-        markers = _buy_markers(language)
         if _contains_any(advice, markers, language=language):
             return True
         if _contains_any(advice, markers, language=language, require_negation=True):
+            if language == "en":
+                return _resolves_to_bullish_public_action(result, advice)
             return False
         return True
-    advice = str(getattr(result, "operation_advice", "") or "")
-    return _contains_any(advice, _buy_markers(language), language=language)
+    if _contains_any(advice, markers, language=language):
+        return True
+    if language == "en" and _contains_any(advice, markers, language=language, require_negation=True):
+        return _resolves_to_bullish_public_action(result, advice)
+    return False
 
 
 def _buy_markers(language: str) -> tuple[str, ...]:
@@ -246,6 +333,7 @@ def _contains_any(
 ) -> bool:
     lowered = text.lower()
     negation_hints = _negation_hints_for(language)
+    lookback = _NEGATION_LOOKBACK_EN if language == "en" else _NEGATION_LOOKBACK
     for marker in markers:
         marker_lower = marker.lower()
         marker_pos = 0
@@ -253,8 +341,14 @@ def _contains_any(
             marker_pos = lowered.find(marker_lower, marker_pos)
             if marker_pos == -1:
                 break
-            context = lowered[max(0, marker_pos - _NEGATION_LOOKBACK):marker_pos]
-            has_negation = _contains_negation_near_marker(context, negation_hints)
+            start = max(0, marker_pos - lookback)
+            if language == "en" and start > 0 and lowered[start - 1].isalnum():
+                while start < marker_pos and lowered[start].isalnum():
+                    start += 1
+            context = lowered[start:marker_pos]
+            has_negation = _contains_negation_near_marker(
+                context, negation_hints, language=language
+            )
             if require_negation:
                 if has_negation:
                     return True
@@ -264,25 +358,43 @@ def _contains_any(
     return False
 
 
-def _contains_negation_near_marker(context: str, negation_hints: tuple[str, ...]) -> bool:
-    separators = ("，", ",", "。", "；", ";", "：", ":", "？", "!", "！", "）", ")", "（", "(")
+def _contains_negation_near_marker(
+    context: str,
+    negation_hints: tuple[str, ...],
+    *,
+    language: str = "zh",
+) -> bool:
     tail = context
-    sep_pos = -1
-    for separator in separators:
-        candidate = context.rfind(separator)
-        if candidate > sep_pos:
-            sep_pos = candidate
-    if sep_pos >= 0:
-        tail = context[sep_pos + 1 :]
+    sep_match = None
+    for match in _CLAUSE_SEPARATOR_RE.finditer(context):
+        sep_match = match
+    if sep_match is not None:
+        tail = context[sep_match.end() :]
+    if language == "en":
+        for raw_hint in negation_hints:
+            hint = raw_hint.strip()
+            if not hint:
+                continue
+            if hint == "not":
+                if _ENGLISH_NON_NEGATION_NOT_RE.search(tail):
+                    return True
+                continue
+            if re.search(rf"(?<![a-z0-9_]){re.escape(hint)}(?![a-z0-9_])", tail):
+                return True
+        return False
     return any(hint in tail for hint in negation_hints)
 
 
 def _cap_conservative_sentiment_score(value: Any) -> int:
-    try:
-        score = int(float(value))
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return _GUARDRAIL_SENTIMENT_SCORE
-    return min(_GUARDRAIL_SENTIMENT_SCORE, max(0, score))
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return _GUARDRAIL_SENTIMENT_SCORE
+    if not math.isfinite(numeric):
+        return _GUARDRAIL_SENTIMENT_SCORE
+    return min(_GUARDRAIL_SENTIMENT_SCORE, max(0, int(numeric)))
 
 def _is_high_confidence(value: Any) -> bool:
     return str(value or "").strip().lower() in {"高", "high", "높음"}

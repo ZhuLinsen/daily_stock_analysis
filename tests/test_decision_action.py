@@ -113,6 +113,8 @@ def test_normalize_decision_action_unknown_or_ambiguous_returns_none(value: str 
         ("cannot buy", "avoid"),
         ("can't buy", "avoid"),
         ("not a buy yet", "avoid"),
+        ("not a strong buy", "avoid"),
+        ("not an aggressive buy", "avoid"),
         ("not to buy", "avoid"),
         ("avoid buying", "avoid"),
         ("avoid buying into weakness", "avoid"),
@@ -431,3 +433,13 @@ def test_display_helpers_preserve_neutral_action_when_guardrail_was_applied() ->
     assert display_action_fields_for_result(result) == {"action": "hold", "action_label": "Hold"}
     assert display_operation_advice_for_result(result) == "Hold"
     assert display_decision_type_for_result(result) == "hold"
+
+
+def test_normalize_and_build_action_keeps_buy_when_second_sentence_limits_margin() -> None:
+    advice = "Buy on pullbacks. Never buy on margin."
+    assert normalize_decision_action(advice) == "buy"
+    assert build_action_fields(
+        operation_advice=advice,
+        sentiment_score=82,
+        align_with_score=True,
+    ) == {"action": "buy", "action_label": "买入"}
