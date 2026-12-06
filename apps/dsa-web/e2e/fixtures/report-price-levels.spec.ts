@@ -56,7 +56,7 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   expect(historyRequests).toBe(0);
   const request = page.waitForRequest('**/api/v1/stocks/EXAMPLE/history?*');
   await toggle.click();
-  expect(Object.fromEntries(new URL((await request).url()).searchParams)).toEqual({ period: 'daily', days: '60' });
+  expect(Object.fromEntries(new URL((await request).url()).searchParams)).toEqual({ period: 'daily', days: '180' });
 
   await expect(page.getByText('No daily K-line history available for price overlay.')).toBeVisible();
   const retry = page.getByRole('button', { name: 'Retry', exact: true });
