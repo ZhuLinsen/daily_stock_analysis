@@ -20,7 +20,10 @@ const PERIOD_LABEL_KEYS: Record<UsagePeriod, UiTextKey> = {
 const CALL_TYPE_LABEL_KEYS: Record<string, UiTextKey> = {
   analysis: 'usage.callType.analysis',
   agent: 'usage.callType.agent',
+  agent_analysis: 'usage.callType.agentAnalysis',
   market_review: 'usage.callType.marketReview',
+  screening: 'usage.callType.screening',
+  vision: 'usage.callType.vision',
 };
 
 function getLocale(language: UiLanguage): string {
