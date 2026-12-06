@@ -403,6 +403,20 @@ export interface AnalysisContextPackOverview {
   metadata: AnalysisContextPackOverviewMetadata;
 }
 
+/** Lightweight multi-strategy consensus strip (issue #2071) */
+export type StrategyConsensusLevel = 'high' | 'medium' | 'low' | 'insufficient' | 'unknown';
+export type StrategyConflictSeverity = 'none' | 'low' | 'medium' | 'high' | 'unknown';
+
+export interface StrategyConsensusSummary {
+  bullCount: number;
+  bearCount: number;
+  neutralCount: number;
+  totalCount: number;
+  consensusLevel: StrategyConsensusLevel;
+  conflictCount: number;
+  conflictSeverity: StrategyConflictSeverity;
+}
+
 /** Details section */
 export interface ReportDetails {
   newsContent?: string;
@@ -416,6 +430,7 @@ export interface ReportDetails {
   sectorRankings?: SectorRankings;
   conceptRankings?: SectorRankings;
   marketStructure?: MarketStructureContext | null;
+  strategyConsensus?: StrategyConsensusSummary | null;
 }
 
 /** Full analysis report */

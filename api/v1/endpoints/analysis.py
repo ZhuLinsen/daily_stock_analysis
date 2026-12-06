@@ -89,6 +89,7 @@ from src.services.task_queue import (
 from src.services.analysis_service import asset_type_from_canonical_code
 from src.services.report_builder_service import (
     build_analysis_report_payload,
+    extract_strategy_consensus,
     load_sync_fundamental_sources,
     stringify_report_strategy_value,
 )
@@ -1340,15 +1341,21 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                 or extracted_boards.get("sector_rankings") is not None
                 or extracted_boards.get("concept_rankings") is not None
             )
-            details = None
-            if (
+            strategy_consensus = extract_strategy_consensus(
+                raw_result,
+                stock_code=str(getattr(record, "code", "") or ""),
+                query_id=str(task_id),
+            )
+            has_baseline_details = (
                 any(extracted_fundamental.values())
                 or has_board_details
                 or market_structure is not None
                 or context_snapshot is not None
                 or analysis_context_pack_overview is not None
                 or news_disclosure is not None
-            ):
+            )
+            details = None
+            if has_baseline_details:
                 details = ReportDetails(
                     news_content=getattr(record, "news_content", None),
                     empty_news_disclosure=news_disclosure,
@@ -1361,7 +1368,13 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     sector_rankings=extracted_boards.get("sector_rankings"),
                     concept_rankings=extracted_boards.get("concept_rankings"),
                     market_structure=market_structure,
+                    strategy_consensus=strategy_consensus,
                 )
+            elif strategy_consensus is not None:
+                # Summary-only details (review B1): the baseline status response
+                # returned details=None here, so the consensus strip must not
+                # widen the payload with raw_result / context_snapshot.
+                details = ReportDetails(strategy_consensus=strategy_consensus)
 
             raw_dict = raw_result if isinstance(raw_result, dict) else {}
             action_fields = build_action_fields(
