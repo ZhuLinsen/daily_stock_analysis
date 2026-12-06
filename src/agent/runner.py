@@ -762,6 +762,216 @@ def run_agent_loop(
 # Internal tool execution
 # ============================================================
 
+_TOOL_SUMMARY_MAX_CHARS = 80
+_SUMMARY_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_SUMMARY_SECRET_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-]+|"
+    r"(?:sk|rk|pk|tvly|ghp|github_pat|xox[baprs])-[A-Za-z0-9_\-]{6,}|"
+    r"(?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+)",
+    re.IGNORECASE,
+)
+_KNOWN_SUMMARY_TOOLS = frozenset({
+    "get_realtime_quote",
+    "get_daily_history",
+    "analyze_trend",
+    "search_stock_news",
+    "search_comprehensive_intel",
+    "get_chip_distribution",
+    "get_stock_info",
+})
+
+
+def _sanitize_tool_summary_text(value: Any, max_chars: int = _TOOL_SUMMARY_MAX_CHARS) -> Optional[str]:
+    """Redact URLs/credentials, collapse whitespace, and cap length at ``max_chars``."""
+    if not isinstance(value, str):
+        return None
+    text = _SUMMARY_URL_RE.sub("[url]", value)
+    text = _SUMMARY_SECRET_RE.sub("[redacted]", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return None
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    return text
+
+
+def _coerce_summary_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _summarize_tool_result(
+    tool_name: str,
+    arguments: Any,
+    result_str: str,
+    *,
+    success: bool,
+    timed_out: bool = False,
+    guarded: bool = False,
+) -> Optional[str]:
+    """Build a short, deterministic, redacted progress summary (<= 80 chars) for ``tool_done``.
+
+    Never raises exceptions and returns ``None`` for unknown/unstructured tools so
+    existing ``stream_event`` payloads keep backward-compatible keys.
+    """
+    try:
+        if tool_name not in _KNOWN_SUMMARY_TOOLS:
+            return None
+
+        arg_code = ""
+        if isinstance(arguments, dict):
+            raw_code = arguments.get("stock_code") or arguments.get("code")
+            if isinstance(raw_code, (str, int)) and not isinstance(raw_code, bool):
+                arg_code = str(raw_code).strip()
+
+        if timed_out:
+            prefix = f"{arg_code} · " if arg_code else ""
+            return _sanitize_tool_summary_text(f"{prefix}timed out")
+        if guarded:
+            return _sanitize_tool_summary_text("scope guard blocked")
+        if not success:
+            prefix = f"{arg_code} · " if arg_code else ""
+            return _sanitize_tool_summary_text(f"{prefix}unavailable")
+
+        if not isinstance(result_str, str) or not result_str.strip():
+            return None
+
+        payload = json.loads(result_str)
+        if not isinstance(payload, dict):
+            return None
+
+        code = str(payload.get("code") or arg_code or "").strip()
+
+        if tool_name == "get_realtime_quote":
+            price = _coerce_summary_float(payload.get("price"))
+            chg = _coerce_summary_float(payload.get("change_pct"))
+            is_stale = bool(payload.get("is_stale") or payload.get("price_stale"))
+            parts: List[str] = []
+            if is_stale:
+                parts.append("[stale]")
+            if code:
+                parts.append(code)
+            if price is not None:
+                parts.append(f"{price:.2f}")
+            if chg is not None:
+                parts.append(f"({chg:+.2f}%)")
+            return _sanitize_tool_summary_text(" ".join(parts))
+
+        if tool_name == "analyze_trend":
+            alignment = str(payload.get("ma_alignment") or payload.get("trend_status") or "").strip()
+            score = _coerce_summary_float(
+                payload.get("signal_score")
+                if payload.get("signal_score") is not None
+                else payload.get("trend_strength")
+            )
+            rsi = _coerce_summary_float(
+                payload.get("rsi_12") if payload.get("rsi_12") is not None else payload.get("rsi_6")
+            )
+            is_stale = bool(payload.get("is_stale"))
+            raw_date = payload.get("data_date")
+            date_text = (
+                str(raw_date).split(" ")[0].split("T")[0][:10].strip()
+                if isinstance(raw_date, str)
+                else ""
+            )
+            segments: List[str] = []
+            if is_stale:
+                segments.append(f"[stale {date_text}]" if date_text else "[stale]")
+            if alignment:
+                segments.append(alignment)
+            if score is not None:
+                segments.append(f"score {int(round(score))}")
+            if rsi is not None:
+                segments.append(f"RSI {rsi:.1f}")
+            return _sanitize_tool_summary_text(" · ".join(segments))
+
+        if tool_name == "get_daily_history":
+            records = payload.get("data")
+            bar_count = payload.get("actual_records")
+            if not isinstance(bar_count, int) or isinstance(bar_count, bool):
+                bar_count = payload.get("total_records")
+            if not isinstance(bar_count, int) or isinstance(bar_count, bool):
+                bar_count = len(records) if isinstance(records, list) else None
+            if bar_count is None:
+                return None
+            date_span = ""
+            if isinstance(records, list) and records:
+                first_rec = records[0] if isinstance(records[0], dict) else {}
+                last_rec = records[-1] if isinstance(records[-1], dict) else {}
+                d_start = str(first_rec.get("date") or "").split(" ")[0].split("T")[0][:10]
+                d_end = str(last_rec.get("date") or "").split(" ")[0].split("T")[0][:10]
+                if d_start and d_end:
+                    date_span = f" ({d_start}~{d_end})" if d_start != d_end else f" ({d_end})"
+            bar_label = "bar" if bar_count == 1 else "bars"
+            is_stale = bool(payload.get("is_stale")) or payload.get("source") == "db_cache_stale"
+            stale_prefix = "[stale] · " if is_stale else ""
+            prefix = f"{code} · " if code else ""
+            return _sanitize_tool_summary_text(f"{stale_prefix}{prefix}{bar_count} {bar_label}{date_span}")
+
+        if tool_name == "search_stock_news":
+            count = payload.get("results_count")
+            if not isinstance(count, int) or isinstance(count, bool):
+                results_list = payload.get("results")
+                count = len(results_list) if isinstance(results_list, list) else None
+            if count is None:
+                return None
+            noun = "article" if count == 1 else "articles"
+            prefix = f"{code} · " if code else ""
+            return _sanitize_tool_summary_text(f"{prefix}{count} {noun}")
+
+        if tool_name == "search_comprehensive_intel":
+            dims = payload.get("dimensions")
+            if not isinstance(dims, dict):
+                return None
+            total_items = 0
+            dim_count = 0
+            for dim_val in dims.values():
+                if isinstance(dim_val, dict):
+                    dim_count += 1
+                    c = dim_val.get("results_count")
+                    if isinstance(c, int) and not isinstance(c, bool):
+                        total_items += c
+            noun = "item" if total_items == 1 else "items"
+            prefix = f"{code} · " if code else ""
+            return _sanitize_tool_summary_text(f"{prefix}{total_items} {noun} ({dim_count} dims)")
+
+        if tool_name == "get_chip_distribution":
+            profit_ratio = _coerce_summary_float(payload.get("profit_ratio"))
+            avg_cost = _coerce_summary_float(payload.get("avg_cost"))
+            segments = []
+            if code:
+                segments.append(code)
+            if profit_ratio is not None:
+                pct = profit_ratio * 100.0 if abs(profit_ratio) <= 1.0 else profit_ratio
+                segments.append(f"profit {pct:.1f}%")
+            if avg_cost is not None:
+                segments.append(f"cost {avg_cost:.2f}")
+            return _sanitize_tool_summary_text(" · ".join(segments))
+
+        if tool_name == "get_stock_info":
+            pe = _coerce_summary_float(payload.get("pe_ratio"))
+            pb = _coerce_summary_float(payload.get("pb_ratio"))
+            segments = []
+            if code:
+                segments.append(code)
+            if pe is not None:
+                segments.append(f"PE {pe:.1f}")
+            if pb is not None:
+                segments.append(f"PB {pb:.2f}")
+            if len(segments) == 1 and isinstance(payload.get("name"), str) and payload["name"].strip():
+                segments.append(payload["name"].strip())
+            return _sanitize_tool_summary_text(" · ".join(segments))
+
+        return None
+    except Exception:
+        return None
+
+
 def _coerce_positive_timeout(value) -> Optional[float]:
     """Coerce a timeout candidate to a positive finite float, else ``None``.
 
@@ -921,8 +1131,21 @@ def _execute_tools(
             dur = round(timeout_s, 2)
             cached = False
         if progress_callback:
+            summary = _summarize_tool_result(
+                tc_item.name,
+                tc_item.arguments,
+                result_str,
+                success=success,
+                timed_out=bool(timed_out),
+                guarded=guard_result is not None,
+            )
             progress_callback(stream_event(
-                "tool_done", step=step, tool=tc_item.name, success=success, duration=dur,
+                "tool_done",
+                step=step,
+                tool=tc_item.name,
+                success=success,
+                duration=dur,
+                summary=summary,
             ))
         log_entry = {
             "step": step, "tool": tc_item.name, "arguments": tc_item.arguments,
