@@ -23,6 +23,7 @@ from src.services.alert_indicators import (
     compute_required_bars,
     evaluate_indicator_alert,
     normalize_indicator_parameters,
+    normalize_ohlcv,
 )
 from src.services.alert_service import AlertService
 from src.services.alert_worker import AlertWorker
@@ -245,6 +246,77 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
         self.assertEqual(result.status, "degraded")
         self.assertEqual(result.message, "insufficient closed bars for edge evaluation")
         self.assertEqual(result.data_timestamp, pd.Timestamp("2026-05-18").to_pydatetime())
+
+    def test_normalize_ohlcv_drops_partial_today_regardless_of_order(self) -> None:
+        pre_close_now = pd.Timestamp("2026-05-19 15:00:00").to_pydatetime()
+        post_close_now = pd.Timestamp("2026-05-19 16:30:00").to_pydatetime()
+        ascending_df = pd.DataFrame({
+            "date": [date(2026, 5, 16), date(2026, 5, 17), date(2026, 5, 18), date(2026, 5, 19)],
+            "close": [10.0, 9.0, 12.0, 8.0],
+        })
+        descending_df = ascending_df.iloc[::-1].reset_index(drop=True)
+
+        for code in (None, "BHP.AX"):
+            with self.subTest(stock_code=code):
+                norm_asc = normalize_ohlcv(ascending_df, required_columns=("close",), stock_code=code, now=pre_close_now)
+                norm_desc = normalize_ohlcv(descending_df, required_columns=("close",), stock_code=code, now=pre_close_now)
+                self.assertEqual(norm_desc["date"].tolist(), norm_asc["date"].tolist())
+                self.assertEqual(norm_desc["close"].tolist(), [10.0, 9.0, 12.0])
+
+                norm_post = normalize_ohlcv(descending_df, required_columns=("close",), stock_code=code, now=post_close_now)
+                self.assertEqual(norm_post["close"].tolist(), [10.0, 9.0, 12.0, 8.0])
+                self.assertEqual(norm_post["date"].iloc[-1].date(), date(2026, 5, 19))
+
+        ma_params = normalize_indicator_parameters("ma_price_cross", {"window": 2, "direction": "above"})
+        eval_desc = evaluate_indicator_alert("ma_price_cross", "BHP.AX", ma_params, descending_df, now=pre_close_now)
+        self.assertEqual(eval_desc.status, "triggered")
+        self.assertEqual(eval_desc.data_timestamp, pd.Timestamp("2026-05-18").to_pydatetime())
+
+    def test_descending_unparseable_tail_and_partial_today_both_dropped(self) -> None:
+        pre_close_now = pd.Timestamp("2026-05-19 15:00:00").to_pydatetime()
+        df = pd.DataFrame({
+            "date": [date(2026, 5, 19), date(2026, 5, 18), date(2026, 5, 17), date(2026, 5, 16), "not-a-date"],
+            "close": [8.0, 12.0, 9.0, 10.0, 99.0],
+        })
+        norm = normalize_ohlcv(df, required_columns=("close",), stock_code="BHP.AX", now=pre_close_now)
+        self.assertEqual(norm["close"].tolist(), [10.0, 9.0, 12.0])
+        self.assertEqual(norm["date"].iloc[-1].date(), date(2026, 5, 18))
+
+    def test_mixed_utc_offset_dst_dates_drop_partial_today_regardless_of_order(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        pre_close_now = pd.Timestamp("2026-04-08 12:00:00").to_pydatetime()
+        ma_params = normalize_indicator_parameters("ma_price_cross", {"window": 2, "direction": "above"})
+        iso_dates = [
+            "2026-04-01T00:00:00+11:00",
+            "2026-04-02T00:00:00+11:00",
+            "2026-04-07T00:00:00+10:00",
+            "2026-04-08T00:00:00+10:00",
+        ]
+        asc_df = pd.DataFrame({"date": iso_dates, "close": [10.0, 9.0, 8.0, 12.0]})
+        desc_df = asc_df.iloc[::-1].reset_index(drop=True)
+
+        for label, df in (("ascending_iso", asc_df), ("descending_iso", desc_df)):
+            with self.subTest(order=label):
+                eval_res = evaluate_indicator_alert("ma_price_cross", "BHP.AX", ma_params, df, now=pre_close_now)
+                self.assertEqual(eval_res.status, "not_triggered")
+                self.assertEqual(eval_res.data_timestamp, pd.Timestamp("2026-04-07").to_pydatetime())
+
+        tz11 = timezone(timedelta(hours=11))
+        tz10 = timezone(timedelta(hours=10))
+        tz_objects = pd.Series(
+            [
+                datetime(2026, 4, 1, tzinfo=tz11),
+                datetime(2026, 4, 2, tzinfo=tz11),
+                datetime(2026, 4, 7, tzinfo=tz10),
+                datetime(2026, 4, 8, tzinfo=tz10),
+            ],
+            dtype=object,
+        )
+        obj_asc_df = pd.DataFrame({"date": tz_objects, "close": [10.0, 9.0, 8.0, 12.0]})
+        eval_obj = evaluate_indicator_alert("ma_price_cross", "BHP.AX", ma_params, obj_asc_df, now=pre_close_now)
+        self.assertEqual(eval_obj.status, "not_triggered")
+        self.assertEqual(eval_obj.data_timestamp, pd.Timestamp("2026-04-07").to_pydatetime())
 
 
 class AlertWorkerTestCase(unittest.TestCase):
