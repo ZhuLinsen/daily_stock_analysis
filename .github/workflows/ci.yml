@@ -56,9 +56,10 @@ jobs:
               - '!**/*.md'
               - '!LICENSE'
             docker:
-              # Keep runtime inputs covered for Dockerfile build/import smoke, while skipping
-              # frontend test-only and Markdown-only changes on PRs.
-              - '{*.py,api/**,bot/**,data_provider/**,src/**,strategies/**,apps/dsa-web/**,docker/**,requirements.txt,.dockerignore,.github/workflows/ci.yml}'
+              # Keep packaging, entrypoint, API, and Web runtime inputs covered on PRs;
+              # backend Python logic PRs already run repo-wide AST import guards in
+              # backend-tests, and main/merge_group always runs full docker-build.
+              - '{main.py,server.py,webui.py,api/**,apps/dsa-web/**,docker/**,requirements.txt,.dockerignore,.github/workflows/ci.yml}'
               - '!**/*.md'
               - '!apps/dsa-web/src/**/__tests__/**'
               - '!apps/dsa-web/**/*.test.ts'

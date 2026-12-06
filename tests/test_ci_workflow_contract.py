@@ -380,8 +380,13 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
     assert outputs(["LICENSE"]) == (False, False, False, False, False, False)
     assert outputs(["apps/dsa-web/README.md"]) == (False, False, False, False, False, False)
     assert outputs(["apps/dsa-desktop/README.md"]) == (False, False, False, False, False, False)
-    assert outputs(["src/config.py"]) == (True, False, True, False, False, False)
-    assert outputs(["src/services/screening/pipeline.py"]) == (True, False, True, False, False, False)
+    assert outputs(["src/config.py"]) == (True, False, False, False, False, False)
+    assert outputs(["src/services/screening/pipeline.py"]) == (True, False, False, False, False, False)
+    assert outputs(["bot/dispatcher.py"]) == (True, False, False, False, False, False)
+    assert outputs(["data_provider/base.py"]) == (True, False, False, False, False, False)
+    assert outputs(["strategies/bull_trend.yaml"]) == (True, False, False, False, False, False)
+    assert outputs(["api/app.py"]) == (True, False, True, False, False, False)
+    assert outputs(["server.py"]) == (True, False, True, False, False, False)
     assert outputs(["main.py"]) == (True, False, True, False, False, False)
     assert _filter_output(["main.py"], filters["main_entrypoint"]) is True
     assert _filter_output(["main.py"], filters["desktop_upgrade"]) is False
@@ -390,6 +395,7 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
     assert _filter_output(["src/brokers/futu/client.py"], filters["futu_packaging"]) is True
     assert outputs(["requirements.txt"]) == (True, False, True, False, False, True)
     assert outputs(["docker/Dockerfile"]) == (True, False, True, False, False, False)
+    assert outputs([".dockerignore"]) == (True, False, True, False, False, False)
 
     docker_step_names = [step.get("name") for step in ci["jobs"]["docker-build"]["steps"]]
     assert "🐳 Docker smoke" not in docker_step_names
