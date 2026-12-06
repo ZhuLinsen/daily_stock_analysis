@@ -11,10 +11,12 @@ from __future__ import annotations
 import contextvars
 import logging
 from datetime import date, datetime, timedelta
-from threading import Lock
-from typing import Any, List, Optional, Tuple
+from threading import Event, Lock
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
+
+from src.core.stock_execution_context import raise_if_stock_cancelled
 
 logger = logging.getLogger(__name__)
 _CACHE_MIN_RECORDS = 30
@@ -49,6 +51,24 @@ def reset_frozen_target_date(token: contextvars.Token) -> None:
 # ---------------------------------------------------------------------------
 _fetcher_singleton = None
 _fetcher_lock = Lock()
+
+
+class _InFlightHistoryFetch:
+    """Single-flight state for an active network daily-history fetch."""
+
+    __slots__ = ("days", "manager", "event", "df", "source", "cancelled")
+
+    def __init__(self, days: int, manager: Any) -> None:
+        self.days = days
+        self.manager = manager
+        self.event = Event()
+        self.df: Optional[pd.DataFrame] = None
+        self.source: str = "none"
+        self.cancelled: bool = False
+
+
+_inflight_lock = Lock()
+_inflight_fetches: Dict[Tuple[str, date, Any], List[_InFlightHistoryFetch]] = {}
 
 
 def _get_fetcher_manager():
@@ -193,28 +213,110 @@ def load_history_df(
         logger.debug("load_history_df(%s): DB read failed: %s", stock_code, e)
 
     # --- 2. Network fallback via singleton DataFetcherManager -------------
+    # Deduplicate concurrent cold-cache fetches (e.g. parallel get_daily_history
+    # + analyze_trend) so the serialized fetcher lock is hit once instead of
+    # queuing a duplicate network round-trip that risks per-tool timeouts.
+    from src.agent.tools.execution import is_tool_cancellation_requested
+
+    _, normalized_code = _history_code_candidates(stock_code, identity)
+    target_scope = (
+        (
+            getattr(analysis_target, "asset_type", None),
+            getattr(analysis_target, "canonical_id", None),
+        )
+        if identity is not None
+        else None
+    )
+    flight_key = (normalized_code, end, target_scope)
+
     fallback_kwargs = {}
     if identity is not None:
         fallback_kwargs["analysis_target"] = analysis_target
-    try:
-        manager = _get_fetcher_manager()
-        df, source = manager.get_daily_data(
+
+    def _run_network_fetch(manager_obj: Any) -> Tuple[Optional[pd.DataFrame], str]:
+        fetched_df, fetched_source = manager_obj.get_daily_data(
             stock_code,
             end_date=end.isoformat(),
             days=days,
             **fallback_kwargs,
         )
+        if fetched_df is not None and not fetched_df.empty and "date" in fetched_df.columns:
+            parsed_dates = pd.to_datetime(fetched_df["date"], errors="coerce").dt.date
+            if bool((parsed_dates.notna() & (parsed_dates > end)).any()):
+                fetched_df = fetched_df[
+                    parsed_dates.isna() | (parsed_dates <= end)
+                ].reset_index(drop=True)
+        return fetched_df, fetched_source
+
+    df: Optional[pd.DataFrame] = None
+    source: str = "none"
+    try:
+        manager = _get_fetcher_manager()
+        for _attempt in range(2):
+            leader = False
+            with _inflight_lock:
+                entries = _inflight_fetches.get(flight_key, [])
+                flight = next(
+                    (
+                        item
+                        for item in entries
+                        if item.manager is manager and item.days >= days
+                    ),
+                    None,
+                )
+                if flight is None:
+                    flight = _InFlightHistoryFetch(days=days, manager=manager)
+                    _inflight_fetches.setdefault(flight_key, []).append(flight)
+                    leader = True
+
+            if leader:
+                try:
+                    fetched_df, fetched_source = _run_network_fetch(manager)
+                    flight.df = fetched_df.copy(deep=True) if fetched_df is not None else None
+                    flight.source = fetched_source
+                    df = fetched_df
+                    source = fetched_source
+                except Exception as e:
+                    logger.warning(
+                        "load_history_df(%s): DataFetcherManager failed: %s",
+                        stock_code,
+                        e,
+                    )
+                    flight.df = None
+                    flight.source = "none"
+                except BaseException:
+                    flight.cancelled = True
+                    raise
+                finally:
+                    with _inflight_lock:
+                        bucket = _inflight_fetches.get(flight_key)
+                        if bucket is not None:
+                            try:
+                                bucket.remove(flight)
+                            except ValueError:
+                                pass
+                            if not bucket:
+                                _inflight_fetches.pop(flight_key, None)
+                    flight.event.set()
+                break
+
+            # Follower: wait cooperatively for the in-flight leader fetch.
+            while not flight.event.wait(timeout=0.05):
+                raise_if_stock_cancelled()
+                if is_tool_cancellation_requested():
+                    break
+            if not flight.event.is_set():
+                break
+            if flight.cancelled:
+                continue
+            df = flight.df.copy(deep=True) if flight.df is not None else None
+            source = flight.source
+            break
+
         if df is not None and not df.empty:
             fetched_latest_date = date.min
             if "date" in df.columns:
                 parsed_dates = pd.to_datetime(df["date"], errors="coerce").dt.date
-                if bool((parsed_dates.notna() & (parsed_dates > end)).any()):
-                    df = df[parsed_dates.isna() | (parsed_dates <= end)].reset_index(drop=True)
-                    parsed_dates = (
-                        pd.to_datetime(df["date"], errors="coerce").dt.date
-                        if not df.empty
-                        else pd.Series([], dtype="object")
-                    )
                 valid_dates = parsed_dates.dropna()
                 if not valid_dates.empty:
                     fetched_latest_date = valid_dates.max()

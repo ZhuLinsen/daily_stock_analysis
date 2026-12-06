@@ -820,6 +820,9 @@ def _summarize_tool_result(
     existing ``stream_event`` payloads keep backward-compatible keys.
     """
     try:
+        if tool_name not in _KNOWN_SUMMARY_TOOLS:
+            return None
+
         arg_code = ""
         if isinstance(arguments, dict):
             raw_code = arguments.get("stock_code") or arguments.get("code")
@@ -832,13 +835,9 @@ def _summarize_tool_result(
         if guarded:
             return _sanitize_tool_summary_text("scope guard blocked")
         if not success:
-            if tool_name in _KNOWN_SUMMARY_TOOLS:
-                prefix = f"{arg_code} · " if arg_code else ""
-                return _sanitize_tool_summary_text(f"{prefix}unavailable")
-            return None
+            prefix = f"{arg_code} · " if arg_code else ""
+            return _sanitize_tool_summary_text(f"{prefix}unavailable")
 
-        if tool_name not in _KNOWN_SUMMARY_TOOLS:
-            return None
         if not isinstance(result_str, str) or not result_str.strip():
             return None
 
@@ -851,7 +850,10 @@ def _summarize_tool_result(
         if tool_name == "get_realtime_quote":
             price = _coerce_summary_float(payload.get("price"))
             chg = _coerce_summary_float(payload.get("change_pct"))
+            is_stale = bool(payload.get("is_stale") or payload.get("price_stale"))
             parts: List[str] = []
+            if is_stale:
+                parts.append("[stale]")
             if code:
                 parts.append(code)
             if price is not None:
@@ -870,7 +872,16 @@ def _summarize_tool_result(
             rsi = _coerce_summary_float(
                 payload.get("rsi_12") if payload.get("rsi_12") is not None else payload.get("rsi_6")
             )
+            is_stale = bool(payload.get("is_stale"))
+            raw_date = payload.get("data_date")
+            date_text = (
+                str(raw_date).split(" ")[0].split("T")[0][:10].strip()
+                if isinstance(raw_date, str)
+                else ""
+            )
             segments: List[str] = []
+            if is_stale:
+                segments.append(f"[stale {date_text}]" if date_text else "[stale]")
             if alignment:
                 segments.append(alignment)
             if score is not None:
@@ -897,8 +908,10 @@ def _summarize_tool_result(
                 if d_start and d_end:
                     date_span = f" ({d_start}~{d_end})" if d_start != d_end else f" ({d_end})"
             bar_label = "bar" if bar_count == 1 else "bars"
+            is_stale = bool(payload.get("is_stale")) or payload.get("source") == "db_cache_stale"
+            stale_prefix = "[stale] · " if is_stale else ""
             prefix = f"{code} · " if code else ""
-            return _sanitize_tool_summary_text(f"{prefix}{bar_count} {bar_label}{date_span}")
+            return _sanitize_tool_summary_text(f"{stale_prefix}{prefix}{bar_count} {bar_label}{date_span}")
 
         if tool_name == "search_stock_news":
             count = payload.get("results_count")

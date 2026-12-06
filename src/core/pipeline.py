@@ -110,7 +110,11 @@ from src.core.stock_execution_context import (
     set_current_stock_cancellation,
 )
 from src.enums import ReportType
-from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
+from src.stock_analyzer import (
+    StockTrendAnalyzer,
+    TrendAnalysisResult,
+    is_trend_result_populated,
+)
 from src.core.trading_calendar import (
     build_market_phase_context,
     get_effective_trading_date,
@@ -1703,8 +1707,11 @@ class StockAnalysisPipeline:
         code: str,
         min_days: int = 240,
         analysis_target: Optional[AnalysisTarget] = None,
-    ) -> None:
-        """Ensure at least *min_days* of K-line history is in DB for agent tools."""
+    ) -> bool:
+        """Ensure at least *min_days* of K-line history is in DB for agent tools.
+
+        Returns ``True`` when fresh history rows were fetched and persisted.
+        """
         from src.services.history_loader import get_frozen_target_date
 
         target = get_frozen_target_date()
@@ -1716,16 +1723,18 @@ class StockAnalysisPipeline:
         bars = self.db.get_data_range(code, start, target)
         if bars and len(bars) >= min(min_days, 200):
             logger.debug("[%s] Agent history: %d bars in DB, sufficient", code, len(bars))
-            return
+            return False
         try:
             if _is_current_stock_cancelled():
-                return
+                return False
             df, source = self.fetcher_manager.get_daily_data(code, days=min_days)
             if not _is_current_stock_cancelled() and df is not None and not df.empty:
                 self.db.save_daily_data(df, code, source)
                 logger.info("[%s] Prefetched %d rows of history for agent (source: %s)", code, len(df), source)
+                return True
         except Exception as e:
             logger.warning("[%s] Agent history prefetch failed: %s", code, e)
+        return False
 
     def _filter_agent_tools_for_index(self, executor: Any) -> Any:
         """Return an executor whose tool registry excludes index-incompatible tools.
@@ -1835,7 +1844,7 @@ class StockAnalysisPipeline:
                 initial_context["realtime_quote"] = self._safe_to_dict(realtime_quote)
             if chip_data:
                 initial_context["chip_distribution"] = self._safe_to_dict(chip_data)
-            if trend_result:
+            if is_trend_result_populated(trend_result):
                 initial_context["trend_result"] = self._safe_to_dict(trend_result)
 
             # Agent path: inject social sentiment as news_context so both
@@ -1874,14 +1883,45 @@ class StockAnalysisPipeline:
 
             # Issue #1066: ensure deep history is in DB before agent tools run
             if analysis_target is None:
-                self._ensure_agent_history(code)
+                history_backfilled = self._ensure_agent_history(code) is True
             else:
-                self._ensure_agent_history(code, analysis_target=analysis_target)
+                history_backfilled = (
+                    self._ensure_agent_history(code, analysis_target=analysis_target)
+                    is True
+                )
+
+            market = "cn" if is_index else get_market_for_stock(normalize_stock_code(code))
+            if history_backfilled and not is_trend_result_populated(trend_result):
+                try:
+                    from src.services.history_loader import get_frozen_target_date
+
+                    frozen = get_frozen_target_date()
+                    end_date = frozen if frozen else get_market_now(market).date()
+                    start_date = end_date - timedelta(days=89)
+                    historical_bars = self.db.get_data_range(code, start_date, end_date)
+                    if historical_bars and len(historical_bars) >= 20:
+                        df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
+                        if self.config.enable_realtime_quote and realtime_quote:
+                            df = self._augment_historical_with_realtime(
+                                df, realtime_quote, code, market=market
+                            )
+                        refreshed_trend = self.trend_analyzer.analyze(df, code)
+                        if is_trend_result_populated(refreshed_trend):
+                            trend_result = refreshed_trend
+                            initial_context["trend_result"] = self._safe_to_dict(
+                                refreshed_trend
+                            )
+                except Exception as e:
+                    logger.warning(
+                        "%s post-backfill trend analysis failed: %s",
+                        code,
+                        e,
+                        exc_info=True,
+                    )
 
             analysis_context = self._load_agent_analysis_context(
                 code, stock_name, analysis_target=analysis_target
             )
-            market = "cn" if is_index else get_market_for_stock(normalize_stock_code(code))
             (
                 analysis_context_pack_summary,
                 analysis_context_pack_overview,

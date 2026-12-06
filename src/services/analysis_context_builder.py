@@ -243,8 +243,10 @@ def _build_daily_bars_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisCon
 def _build_technical_block(
     artifacts: PipelineAnalysisArtifacts,
 ) -> tuple[AnalysisContextBlock, List[str]]:
+    from src.stock_analyzer import is_trend_result_populated
+
     trend = _to_dict(artifacts.trend_result)
-    if not trend:
+    if not trend or not is_trend_result_populated(trend):
         return (
             AnalysisContextBlock(
                 status=ContextFieldStatus.MISSING,

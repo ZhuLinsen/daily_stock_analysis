@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -248,6 +248,133 @@ class HistoryLoaderTestCase(unittest.TestCase):
 
         self.assertIsNone(df)
         self.assertEqual(source, "none")
+
+    # ------------------------------------------------------------------
+    # Single-flight deduplication under concurrent cold-cache tool calls
+    # ------------------------------------------------------------------
+    def test_single_flight_deduplicates_parallel_cold_cache_history_and_trend_tools(self):
+        import json
+        import threading
+        import time
+        from src.agent.llm_adapter import ToolCall
+        from src.agent.runner import _execute_tools
+        from src.agent.tools.analysis_tools import analyze_trend_tool
+        from src.agent.tools.data_tools import get_daily_history_tool
+        from src.agent.tools.registry import ToolRegistry
+
+        target = date(2026, 4, 18)
+        sample_df = pd.DataFrame(
+            [
+                {
+                    "date": (target - timedelta(days=35 - idx)).isoformat(),
+                    "open": 100.0 + idx * 0.5,
+                    "high": 102.0 + idx * 0.5,
+                    "low": 99.0 + idx * 0.5,
+                    "close": 101.0 + idx * 0.5,
+                    "volume": 100000 + idx * 500,
+                }
+                for idx in range(35)
+            ]
+        )
+
+        # Simulate DataFetcherManager's serialized per-fetcher RLock where a
+        # single fetch takes 0.30s and each tool only has a 0.52s timeout:
+        # two serialized fetches (0.60s) would time out the second tool, while
+        # single-flight completes both tools in ~0.30s with 1 upstream call.
+        fetcher_lock = threading.RLock()
+        fetch_calls = []
+
+        class _SerializedFetcherManager:
+            def get_daily_data(self, stock_code, end_date=None, days=60, **kwargs):
+                with fetcher_lock:
+                    fetch_calls.append((stock_code, end_date, days))
+                    time.sleep(0.30)
+                    return sample_df.copy(), "SerializedFetcher"
+
+        fake_manager = _SerializedFetcherManager()
+        cold_db = MagicMock()
+        cold_db.get_data_range.return_value = []
+        cold_db.save_daily_data.return_value = len(sample_df)
+
+        registry = ToolRegistry()
+        registry.register(get_daily_history_tool)
+        registry.register(analyze_trend_tool)
+
+        tool_calls = [
+            ToolCall(id="tc-hist", name="get_daily_history", arguments={"stock_code": "600519", "days": 60}),
+            ToolCall(id="tc-trend", name="analyze_trend", arguments={"stock_code": "600519"}),
+        ]
+        tool_calls_log = []
+
+        with patch("src.storage.get_db", return_value=cold_db), \
+             patch("src.agent.tools.data_tools._get_db", return_value=cold_db), \
+             patch("src.services.history_loader._get_fetcher_manager", return_value=fake_manager):
+            started = time.monotonic()
+            results = _execute_tools(
+                tool_calls,
+                tool_registry=registry,
+                step=1,
+                progress_callback=None,
+                tool_calls_log=tool_calls_log,
+                tool_call_timeout_seconds=0.52,
+            )
+            elapsed = time.monotonic() - started
+
+        self.assertEqual(len(fetch_calls), 1)
+        self.assertLess(elapsed, 0.52)
+        self.assertEqual(len(tool_calls_log), 2)
+        self.assertTrue(all(entry["success"] for entry in tool_calls_log))
+        self.assertFalse(any(entry.get("timeout") for entry in tool_calls_log))
+
+        by_tool = {item["tc"].name: json.loads(item["result_str"]) for item in results}
+        self.assertEqual(by_tool["get_daily_history"]["actual_records"], 35)
+        self.assertEqual(by_tool["analyze_trend"]["code"], "600519")
+        self.assertGreater(by_tool["analyze_trend"]["ma5"], 0)
+        self.assertGreater(by_tool["analyze_trend"]["ma20"], 0)
+
+    def test_single_flight_isolates_returned_dataframes_across_concurrent_callers(self):
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from src.services.history_loader import load_history_df
+
+        target = date(2026, 4, 18)
+        sample_df = pd.DataFrame(
+            [{"date": (target - timedelta(days=idx)).isoformat(), "close": 100.0 + idx} for idx in range(25)]
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        call_count = 0
+
+        class _BlockingManager:
+            def get_daily_data(self, stock_code, end_date=None, days=60, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                entered.set()
+                release.wait(timeout=2.0)
+                return sample_df.copy(), "MockProvider"
+
+        manager = _BlockingManager()
+        cold_db = MagicMock()
+        cold_db.get_data_range.return_value = []
+
+        with patch("src.storage.get_db", return_value=cold_db), \
+             patch("src.services.history_loader._get_fetcher_manager", return_value=manager):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut1 = pool.submit(load_history_df, "600519", 60, target)
+                self.assertTrue(entered.wait(timeout=2.0))
+                fut2 = pool.submit(load_history_df, "600519", 30, target)
+                time.sleep(0.05)
+                release.set()
+                df1, src1 = fut1.result(timeout=2.0)
+                df2, src2 = fut2.result(timeout=2.0)
+
+        self.assertEqual(call_count, 1)
+        self.assertEqual(src1, "MockProvider")
+        self.assertEqual(src2, "MockProvider")
+        self.assertIsNot(df1, df2)
+        df1.attrs["_history_source"] = "mutated"
+        self.assertNotIn("_history_source", df2.attrs)
 
 
 if __name__ == "__main__":

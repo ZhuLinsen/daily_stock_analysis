@@ -393,6 +393,55 @@ def test_summarize_tool_result_formats_common_tools_and_redacts_safely() -> None
     )
     assert trend_summary == "多头排列 · score 82 · RSI 58.2"
 
+    stale_trend_summary = _summarize_tool_result(
+        "analyze_trend",
+        {"stock_code": "600519"},
+        json.dumps({
+            "code": "600519",
+            "ma_alignment": "多头排列",
+            "signal_score": 82,
+            "rsi_12": 58.24,
+            "data_date": "2026-04-01",
+            "is_stale": True,
+            "stale_warning": "Provider fallback unavailable",
+        }),
+        success=True,
+    )
+    assert stale_trend_summary == "[stale 2026-04-01] · 多头排列 · score 82 · RSI 58.2"
+    assert stale_trend_summary != trend_summary
+
+    stale_trend_no_date = _summarize_tool_result(
+        "analyze_trend",
+        {"stock_code": "600519"},
+        json.dumps({
+            "code": "600519",
+            "ma_alignment": "多头排列",
+            "signal_score": 82,
+            "rsi_12": 58.24,
+            "data_date": None,
+            "is_stale": True,
+        }),
+        success=True,
+    )
+    assert stale_trend_no_date == "[stale] · 多头排列 · score 82 · RSI 58.2"
+
+    stale_trend_long = _summarize_tool_result(
+        "analyze_trend",
+        {"stock_code": "600519"},
+        json.dumps({
+            "code": "600519",
+            "ma_alignment": "多头排列 " + ("趋势延续" * 30),
+            "signal_score": 82,
+            "rsi_12": 58.24,
+            "data_date": "2026-04-01",
+            "is_stale": True,
+        }),
+        success=True,
+    )
+    assert stale_trend_long is not None
+    assert stale_trend_long.startswith("[stale 2026-04-01]")
+    assert len(stale_trend_long) <= 80
+
     history_summary = _summarize_tool_result(
         "get_daily_history",
         {"stock_code": "600519", "days": 60},
@@ -404,6 +453,19 @@ def test_summarize_tool_result_formats_common_tools_and_redacts_safely() -> None
         success=True,
     )
     assert history_summary == "600519 · 2 bars (2026-01-05~2026-04-03)"
+
+    stale_history_summary = _summarize_tool_result(
+        "get_daily_history",
+        {"stock_code": "600519", "days": 60},
+        json.dumps({
+            "code": "600519",
+            "source": "db_cache_stale",
+            "actual_records": 2,
+            "data": [{"date": "2026-01-05"}, {"date": "2026-03-28"}],
+        }),
+        success=True,
+    )
+    assert stale_history_summary == "[stale] · 600519 · 2 bars (2026-01-05~2026-03-28)"
 
     news_summary = _summarize_tool_result(
         "search_stock_news",
@@ -434,8 +496,10 @@ def test_summarize_tool_result_formats_common_tools_and_redacts_safely() -> None
     assert _summarize_tool_result("get_realtime_quote", {"stock_code": "AAPL"}, "{}", success=False, timed_out=True) == "AAPL · timed out"
     assert _summarize_tool_result("get_realtime_quote", {"stock_code": "AAPL"}, "{}", success=False, guarded=True) == "scope guard blocked"
     assert _summarize_tool_result("echo", {"message": "hi"}, '{"echo": "hi"}', success=True) is None
+    assert _summarize_tool_result("echo", {"message": "hi"}, "{}", success=False, timed_out=True) is None
+    assert _summarize_tool_result("echo", {"message": "hi"}, "{}", success=False, guarded=True) is None
 
-    # End-to-end run_agent_loop tool_done event includes summary while preserving legacy fields
+    # End-to-end run_agent_loop tool_done event includes summary (and stale marker) while preserving legacy fields
     registry = ToolRegistry()
     registry.register(
         ToolDefinition(
@@ -445,11 +509,30 @@ def test_summarize_tool_result_formats_common_tools_and_redacts_safely() -> None
             handler=lambda stock_code: {"code": stock_code, "price": 195.4, "change_pct": -0.85},
         )
     )
+    registry.register(
+        ToolDefinition(
+            name="analyze_trend",
+            description="Trend",
+            parameters=[ToolParameter(name="stock_code", type="string", description="code")],
+            handler=lambda stock_code: {
+                "code": stock_code,
+                "ma_alignment": "多头排列",
+                "signal_score": 82,
+                "rsi_12": 58.2,
+                "data_date": "2026-04-01",
+                "is_stale": True,
+                "stale_warning": "cached bars only",
+            },
+        )
+    )
     adapter = MagicMock()
     adapter.call_with_tools.side_effect = [
         LLMResponse(
             content="",
-            tool_calls=[ToolCall(id="tc1", name="get_realtime_quote", arguments={"stock_code": "AAPL"})],
+            tool_calls=[
+                ToolCall(id="tc1", name="get_realtime_quote", arguments={"stock_code": "AAPL"}),
+                ToolCall(id="tc2", name="analyze_trend", arguments={"stock_code": "AAPL"}),
+            ],
             usage={},
             provider="openai",
             model="openai/gpt-test",
@@ -465,9 +548,13 @@ def test_summarize_tool_result_formats_common_tools_and_redacts_safely() -> None
         progress_callback=emitted.append,
     )
     assert loop_res.success is True
-    done_evt = next(e for e in emitted if e["type"] == "tool_done")
+    done_by_tool = {e["tool"]: e for e in emitted if e["type"] == "tool_done"}
+    done_evt = done_by_tool["get_realtime_quote"]
     assert done_evt["step"] == 1
     assert done_evt["tool"] == "get_realtime_quote"
     assert done_evt["success"] is True
     assert isinstance(done_evt["duration"], (int, float))
     assert done_evt["summary"] == "AAPL 195.40 (-0.85%)"
+    trend_evt = done_by_tool["analyze_trend"]
+    assert trend_evt["success"] is True
+    assert trend_evt["summary"] == "[stale 2026-04-01] · 多头排列 · score 82 · RSI 58.2"
