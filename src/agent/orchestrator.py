@@ -1629,10 +1629,18 @@ class AgentOrchestrator:
                 ctx.meta["analysis_context_pack_summary"] = analysis_context_pack_summary
 
             # Pre-populate data fields that the caller already has
-            for data_key in ("realtime_quote", "daily_history", "chip_distribution",
-                             "trend_result", "news_context"):
-                if context.get(data_key):
-                    ctx.set_data(data_key, context[data_key])
+            for data_key in (
+                "realtime_quote",
+                "daily_history",
+                "chip_distribution",
+                "trend_result",
+                "news_context",
+                "fundamental_context",
+                "portfolio_context",
+            ):
+                value = context.get(data_key)
+                if value:
+                    ctx.set_data(data_key, dict(value) if isinstance(value, dict) else value)
 
         # Try to extract stock code from the query text
         if scope_resolution is not None:
@@ -1792,6 +1800,7 @@ class AgentOrchestrator:
             "news_context",
             "intel_opinion",
             "fundamental_context",
+            "portfolio_context",
         )
         has_meaningful_context = any(
             ctx.get_data(key) is not None for key in meaningful_data_keys
@@ -1821,6 +1830,7 @@ class AgentOrchestrator:
             "news_context",
             "intel_opinion",
             "fundamental_context",
+            "portfolio_context",
         )
         has_meaningful_context = any(ctx.get_data(key) is not None for key in meaningful_data_keys)
         if not payload and not ctx.opinions and not has_meaningful_context:

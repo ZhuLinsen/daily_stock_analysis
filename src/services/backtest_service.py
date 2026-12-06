@@ -306,6 +306,12 @@ class BacktestService:
             aligned_existing_result_dates=aligned_existing_result_dates,
         )
 
+        self._run_sidecar_outcome_evaluations(
+            code=query_code,
+            force=force,
+            limit=limit_int,
+        )
+
         return {
             "processed": processed,
             "saved": saved,
@@ -316,6 +322,65 @@ class BacktestService:
             "message": diagnostics.get("message"),
             "diagnostics": diagnostics,
         }
+
+    def _run_sidecar_outcome_evaluations(
+        self,
+        *,
+        code: Optional[str],
+        force: bool,
+        limit: int,
+    ) -> None:
+        """Best-effort closed-loop evaluation for skill opinions and decision signals."""
+        if limit <= 0:
+            return
+        bounded_limit = min(max(1, int(limit)), 500)
+
+        try:
+            from src.services.skill_opinion_outcome_service import SkillOpinionOutcomeService
+
+            skill_stats = SkillOpinionOutcomeService(db_manager=self.db).run_outcomes(
+                stock_code=code,
+                limit=bounded_limit,
+            )
+            if isinstance(skill_stats, dict) and (
+                skill_stats.get("created", 0) or skill_stats.get("updated", 0)
+            ):
+                logger.info(
+                    "Skill opinion outcomes evaluated: processed=%s created=%s updated=%s failed=%s",
+                    skill_stats.get("processed_keys"),
+                    skill_stats.get("created"),
+                    skill_stats.get("updated"),
+                    skill_stats.get("failed"),
+                )
+        except Exception as exc:
+            logger.warning(
+                "Skill opinion outcome evaluation skipped during backtest: %s",
+                exc,
+                exc_info=True,
+            )
+
+        try:
+            from src.services.decision_signal_outcome_service import DecisionSignalOutcomeService
+
+            signal_stats = DecisionSignalOutcomeService(db_manager=self.db).run_outcomes(
+                stock_code=code,
+                force=force,
+                limit=bounded_limit,
+            )
+            if isinstance(signal_stats, dict) and signal_stats.get("evaluated", 0):
+                logger.info(
+                    "Decision signal outcomes evaluated: evaluated=%s created=%s updated=%s skipped=%s",
+                    signal_stats.get("evaluated"),
+                    signal_stats.get("created"),
+                    signal_stats.get("updated"),
+                    signal_stats.get("skipped"),
+                )
+        except Exception as exc:
+            logger.warning(
+                "Decision signal outcome evaluation skipped during backtest: %s",
+                exc,
+                exc_info=True,
+            )
 
     def _get_run_candidates(
         self,

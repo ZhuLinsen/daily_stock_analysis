@@ -19,17 +19,18 @@ from __future__ import annotations
 import logging
 import threading
 from contextvars import ContextVar, Token
-from typing import Optional
+from typing import Any, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 
 class NewsEvidenceAccumulator:
-    """线程安全地累计 Agent 本次分析实际消费的新闻条数。"""
+    """线程安全地累计 Agent 本次分析实际消费的新闻条数与搜索结果。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._total = 0
+        self._captured_responses: List[Tuple[str, Any]] = []
 
     def record(self, count: int) -> None:
         """记录一次搜索工具真实返回的条数；零命中也必须记录（记 0）。"""
@@ -42,10 +43,26 @@ class NewsEvidenceAccumulator:
         with self._lock:
             self._total += value
 
+    def record_response(self, dimension: str, response: Any) -> None:
+        """记录一次搜索工具真实返回的 SearchResponse，供分析后落库复用。"""
+        if not response or not getattr(response, "success", False):
+            return
+        results = getattr(response, "results", None)
+        if not results:
+            return
+        dim = str(dimension or "latest_news").strip() or "latest_news"
+        with self._lock:
+            self._captured_responses.append((dim, response))
+
     @property
     def total(self) -> int:
         with self._lock:
             return self._total
+
+    @property
+    def captured_responses(self) -> List[Tuple[str, Any]]:
+        with self._lock:
+            return list(self._captured_responses)
 
     def resolve(self, *, search_available: bool) -> Optional[int]:
         """收敛成 `news_result_count` 的三态语义。
@@ -97,3 +114,11 @@ def record_news_evidence(count: int) -> None:
     if accumulator is None:
         return
     accumulator.record(count)
+
+
+def record_news_response(dimension: str, response: Any) -> None:
+    """记录 Agent 搜索工具拿到的有效 SearchResponse，供分析结束后持久化复用。"""
+    accumulator = _CURRENT_ACCUMULATOR.get()
+    if accumulator is None:
+        return
+    accumulator.record_response(dimension, response)

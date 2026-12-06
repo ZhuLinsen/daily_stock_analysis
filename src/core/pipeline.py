@@ -637,6 +637,8 @@ class StockAnalysisPipeline:
         query_id: str,
         current_time: Optional[datetime] = None,
         analysis_target: Optional[AnalysisTarget] = None,
+        *,
+        portfolio_context: Optional[Dict[str, Any]] = None,
     ) -> Optional[AnalysisResult]:
         """
         分析单只股票（增强版：含量比、换手率、筹码分析、多维度情报）
@@ -663,7 +665,8 @@ class StockAnalysisPipeline:
         try:
             if _is_current_stock_cancelled():
                 return None
-            portfolio_context = getattr(self, "portfolio_context", None)
+            if not isinstance(portfolio_context, dict):
+                portfolio_context = getattr(self, "portfolio_context", None)
             if not isinstance(portfolio_context, dict):
                 portfolio_context = None
             is_index = (
@@ -2150,9 +2153,50 @@ class StockAnalysisPipeline:
 
             resolved_stock_name = result.name if result and result.name else stock_name
 
-            # 保存新闻情报到数据库（Agent 工具结果仅用于 LLM 上下文，未持久化，Fixes #396）
-            # 使用 search_stock_news（与 Agent 工具调用逻辑一致），仅 1 次 API 调用，无额外延迟
-            if self.search_service is not None and self.search_service.is_available:
+            # 保存新闻情报到数据库（Agent 工具结果已捕获时直接复用补齐 query_context/股票名，避免重复网络检索）
+            captured_news_responses = (
+                news_evidence.captured_responses if news_evidence is not None else []
+            )
+            agent_already_captured_news = bool(
+                captured_news_responses
+                or (news_evidence is not None and news_evidence.total > 0)
+            )
+            if captured_news_responses:
+                try:
+                    if _is_current_stock_cancelled():
+                        return None
+                    query_context = self._build_query_context(query_id=query_id)
+                    reused_items = 0
+                    for dim_name, captured_response in captured_news_responses:
+                        if _is_current_stock_cancelled():
+                            return None
+                        if (
+                            captured_response
+                            and getattr(captured_response, "success", False)
+                            and getattr(captured_response, "results", None)
+                        ):
+                            self.db.save_news_intel(
+                                code=code,
+                                name=resolved_stock_name,
+                                dimension=dim_name,
+                                query=getattr(captured_response, "query", "") or "",
+                                response=captured_response,
+                                query_context=query_context,
+                            )
+                            reused_items += len(captured_response.results)
+                    if reused_items:
+                        logger.info(
+                            "[%s] Agent mode: reused %d captured news intelligence items without duplicate search",
+                            code,
+                            reused_items,
+                        )
+                except Exception as e:
+                    logger.warning(f"[{code}] Agent mode failed to persist captured news intelligence: {e}")
+            elif (
+                not agent_already_captured_news
+                and self.search_service is not None
+                and self.search_service.is_available
+            ):
                 try:
                     if _is_current_stock_cancelled():
                         return None
@@ -3886,6 +3930,194 @@ class StockAnalysisPipeline:
 
         return context
     
+    @staticmethod
+    def _explicit_cn_exchange_prefix(symbol: str) -> Optional[str]:
+        raw = str(symbol or "").strip().upper()
+        if len(raw) >= 8 and raw[:2] in {"SH", "SZ", "BJ"} and raw[2:].isdigit():
+            return raw[:2]
+        if len(raw) >= 8 and raw[:2] == "SS" and raw[2:].isdigit():
+            return "SH"
+        if "." in raw:
+            base, suffix = raw.rsplit(".", 1)
+            if base.isdigit() and suffix in {"SH", "SS", "SZ", "BJ"}:
+                return "SH" if suffix == "SS" else suffix
+        return None
+
+    def _resolve_local_portfolio_context(
+        self,
+        code: str,
+        *,
+        current_time: Optional[datetime] = None,
+        analysis_target: Optional[AnalysisTarget] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Auto-hydrate local open portfolio position (> 0) without external network calls."""
+        if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX:
+            return None
+
+        db = getattr(self, "db", None)
+        from src.storage import DatabaseManager
+
+        if not isinstance(db, DatabaseManager):
+            return None
+
+        try:
+            from src.repositories.portfolio_repo import PortfolioRepository
+            from src.services.portfolio_service import PortfolioService
+
+            market = get_market_for_stock(normalize_stock_code(code)) or "cn"
+            repo = PortfolioRepository(db_manager=db)
+            service = PortfolioService(repo=repo)
+
+            lookup_candidates = {
+                str(item).strip().upper()
+                for item in (
+                    *_symbol_scope_lookup_values(code, market),
+                    *service._build_symbol_filter_values(code),
+                )
+                if str(item or "").strip()
+            }
+            if not lookup_candidates:
+                return None
+
+            _rows, trade_count = repo.query_trades(
+                account_id=None,
+                date_from=None,
+                date_to=None,
+                symbols=sorted(lookup_candidates),
+                side=None,
+                page=1,
+                page_size=1,
+            )
+            if trade_count <= 0:
+                return None
+
+            resume_date = self._resolve_resume_target_date(
+                code,
+                current_time=current_time,
+                analysis_target=analysis_target,
+            )
+            reference_date = (
+                current_time.date()
+                if isinstance(current_time, datetime)
+                else date.today()
+            )
+            as_of_date = max(reference_date, resume_date)
+            snapshot = service.get_portfolio_snapshot(
+                as_of=as_of_date,
+                cost_method="fifo",
+                include_realtime=False,
+                read_only=True,
+            )
+
+            normalized_targets = {
+                service._normalize_symbol_for_position(candidate)
+                for candidate in lookup_candidates
+            }
+            normalized_targets.discard("")
+            explicit_code_exchange = self._explicit_cn_exchange_prefix(code)
+
+            matches: List[Tuple[Dict[str, Any], Dict[str, Any], str, float]] = []
+            for account in snapshot.get("accounts") or []:
+                if not isinstance(account, dict):
+                    continue
+                for position in account.get("positions") or []:
+                    if not isinstance(position, dict):
+                        continue
+                    raw_pos_symbol = str(position.get("symbol") or "")
+                    position_symbol = service._normalize_symbol_for_position(raw_pos_symbol)
+                    if position_symbol not in normalized_targets:
+                        continue
+                    explicit_pos_exchange = self._explicit_cn_exchange_prefix(raw_pos_symbol)
+                    if (
+                        explicit_code_exchange is not None
+                        and explicit_pos_exchange is not None
+                        and explicit_code_exchange != explicit_pos_exchange
+                    ):
+                        continue
+                    try:
+                        quantity = float(position.get("quantity") or 0.0)
+                    except (TypeError, ValueError):
+                        quantity = 0.0
+                    if not math.isfinite(quantity) or quantity <= 0:
+                        continue
+                    matches.append((account, position, position_symbol, quantity))
+
+            if not matches:
+                return None
+
+            matches.sort(
+                key=lambda item: (
+                    -item[3],
+                    int(item[0].get("account_id") or 0),
+                )
+            )
+            account, position, position_symbol, qty = matches[0]
+            price_available = bool(position.get("price_available", True))
+            price_source = position.get("price_source")
+            price_provider = position.get("price_provider")
+            price_date = position.get("price_date")
+            price_stale = bool(position.get("price_stale"))
+            unrealized_pnl_base = position.get("unrealized_pnl_base")
+            unrealized_pnl_pct = position.get("unrealized_pnl_pct")
+
+            if not price_available:
+                fallback_symbol = normalize_stock_code(code)
+                close_info = (
+                    repo.get_latest_close_with_date(symbol=fallback_symbol, as_of=as_of_date)
+                    if fallback_symbol
+                    else None
+                )
+                if close_info is not None and close_info[0] > 0:
+                    close_price, close_date = close_info
+                    pos_currency = str(position.get("currency") or account.get("base_currency") or "CNY")
+                    base_currency = str(account.get("base_currency") or pos_currency)
+                    total_cost_val = float(position.get("total_cost") or 0.0)
+                    market_base, _, _ = service.convert_amount(
+                        amount=qty * float(close_price),
+                        from_currency=pos_currency,
+                        to_currency=base_currency,
+                        as_of_date=as_of_date,
+                    )
+                    cost_base, _, _ = service.convert_amount(
+                        amount=total_cost_val,
+                        from_currency=pos_currency,
+                        to_currency=base_currency,
+                        as_of_date=as_of_date,
+                    )
+                    unrealized_pnl_base = round(market_base - cost_base, 8)
+                    unrealized_pnl_pct = (
+                        round((market_base - cost_base) / cost_base * 100.0, 8)
+                        if abs(cost_base) > 1e-8
+                        else None
+                    )
+                    price_source = "history_close"
+                    price_provider = None
+                    price_date = close_date.isoformat() if close_date else None
+                    price_stale = bool(close_date < as_of_date) if close_date else True
+                    price_available = True
+
+            return {
+                "account_id": account.get("account_id"),
+                "account_name": account.get("account_name"),
+                "symbol": position_symbol or service._normalize_symbol_for_position(code),
+                "market": position.get("market"),
+                "currency": position.get("currency"),
+                "quantity": position.get("quantity"),
+                "avg_cost": position.get("avg_cost"),
+                "total_cost": position.get("total_cost"),
+                "unrealized_pnl_base": unrealized_pnl_base,
+                "unrealized_pnl_pct": unrealized_pnl_pct,
+                "price_source": price_source,
+                "price_provider": price_provider,
+                "price_date": price_date,
+                "price_stale": price_stale,
+                "price_available": price_available,
+                "cost_method": snapshot.get("cost_method") or "fifo",
+            }
+        except Exception as exc:
+            logger.debug("[%s] Auto-hydrate local portfolio context skipped: %s", code, exc)
+            return None
+
     def process_single_stock(
         self,
         code: str,
@@ -3971,11 +4203,23 @@ class StockAnalysisPipeline:
                 logger.info(f"[{code}] Skipping AI analysis (dry-run mode)")
                 return None
             
-            analyze_kwargs = {"query_id": effective_query_id}
+            analyze_kwargs: Dict[str, Any] = {"query_id": effective_query_id}
             if current_time is not None:
                 analyze_kwargs["current_time"] = current_time
             if analysis_target is not None:
                 analyze_kwargs["analysis_target"] = analysis_target
+            explicit_portfolio_context = getattr(self, "portfolio_context", None)
+            if not isinstance(explicit_portfolio_context, dict):
+                hydrated_portfolio_context = self._resolve_local_portfolio_context(
+                    code,
+                    current_time=current_time,
+                    analysis_target=analysis_target,
+                )
+                if hydrated_portfolio_context is not None and _supports_explicit_keyword(
+                    self.analyze_stock,
+                    "portfolio_context",
+                ):
+                    analyze_kwargs["portfolio_context"] = hydrated_portfolio_context
             result = self.analyze_stock(code, report_type, **analyze_kwargs)
             if _is_current_stock_cancelled():
                 logger.warning("[%s] Cancelled due to timeout, discarding analysis result", code)

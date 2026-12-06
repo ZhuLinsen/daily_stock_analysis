@@ -9,7 +9,7 @@ Tools:
 
 import logging
 
-from src.agent.news_evidence import record_news_evidence
+from src.agent.news_evidence import record_news_evidence, record_news_response
 from src.agent.tools.execution import get_tool_stock_identity, is_tool_cancellation_requested
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
 from src.core.stock_execution_context import is_current_stock_cancelled
@@ -147,6 +147,7 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
         }
 
     record_news_evidence(len(response.results))
+    record_news_response("latest_news", response)
 
     _persist_news_response(
         stock_code=stock_code,
@@ -236,6 +237,7 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
     for dim_name, response in intel_results.items():
         if response and response.success:
             evidence_count += len(response.results)
+            record_news_response(dim_name, response)
             _persist_news_response(
                 stock_code=stock_code,
                 stock_name=query_name,
