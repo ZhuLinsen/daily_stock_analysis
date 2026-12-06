@@ -1495,3 +1495,352 @@ def test_gemini_hydrogen_uses_thinking_level() -> None:
     )
 
     assert payload["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+
+
+def test_deepseek_empty_reasoning_content_preserved_and_injected_for_thinking_tool_calls() -> None:
+    """DeepSeek explicit reasoning_content='' survives parse/stream and is injected on thinking tool_calls."""
+    from src.llm.openai_transport import parse_chat_completion_stream_chunk
+
+    parsed_empty = parse_chat_completion_response(
+        {
+            "id": "chatcmpl-ds-empty",
+            "model": "deepseek-chat",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "reasoning_content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_ds_1",
+                                "type": "function",
+                                "function": {"name": "get_quote", "arguments": '{"code":"600519"}'},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
+    )
+    assert parsed_empty.choices[0].message is not None
+    assert parsed_empty.choices[0].message.reasoning_content == ""
+
+    parsed_null = parse_chat_completion_response(
+        {
+            "id": "chatcmpl-null",
+            "model": "gpt-4o",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok", "reasoning_content": None},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+    )
+    assert parsed_null.choices[0].message is not None
+    assert parsed_null.choices[0].message.reasoning_content is None
+
+    stream_chunk = parse_chat_completion_stream_chunk(
+        {"id": "c1", "model": "deepseek-chat", "choices": [{"index": 0, "delta": {"reasoning_content": ""}}]}
+    )
+    assert stream_chunk is not None
+    assert stream_chunk.choices[0].delta is not None
+    assert stream_chunk.choices[0].delta.reasoning_content == ""
+
+    # Missing reasoning_content on assistant(tool_calls) is populated with "" for DeepSeek thinking & reasoner
+    history_no_rc = [
+        {"role": "user", "content": "Analyze 600519"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "opaque"},
+                {"type": "redacted_thinking", "data": "enc"},
+                {"type": "text", "text": "Checking quote."},
+            ],
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "get_quote", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"price":1500}'},
+    ]
+    ds_thinking_body = build_chat_completions_payload(
+        wire_model="deepseek-chat",
+        messages=history_no_rc,
+        extra_body={"thinking": {"type": "enabled"}},
+    )
+    assert ds_thinking_body["messages"][1]["reasoning_content"] == ""
+    # Anthropic thinking/redacted_thinking blocks must NEVER leak into openai_chat wire content!
+    assert ds_thinking_body["messages"][1]["content"] == "Checking quote."
+
+    ds_reasoner_body = build_chat_completions_payload(
+        wire_model="deepseek-reasoner",
+        messages=history_no_rc,
+    )
+    assert ds_reasoner_body["messages"][1]["reasoning_content"] == ""
+    assert ds_reasoner_body["messages"][1]["content"] == "Checking quote."
+
+    # Standard non-thinking OpenAI model does NOT get synthetic reasoning_content injected
+    gpt4o_body = build_chat_completions_payload(
+        wire_model="gpt-4o",
+        messages=history_no_rc,
+    )
+    assert "reasoning_content" not in gpt4o_body["messages"][1]
+    assert gpt4o_body["messages"][1]["content"] == "Checking quote."
+
+
+def test_mid_run_cross_model_fallback_e2e_all_protocols_receive_valid_tool_pairs() -> None:
+    """E2E: Step 1 succeeds on Claude, Step 2 fails over across Responses -> Gemini -> DeepSeek with valid tool pairs."""
+    seen_protocols: List[str] = []
+    step_phase = [1]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        body = json.loads(request.content.decode("utf-8"))
+        if step_phase[0] == 1:
+            seen_protocols.append("anthropic_step1")
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_step1",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [
+                        {"type": "thinking", "thinking": "check quote", "signature": "sig_1"},
+                        {"type": "text", "text": "Fetching quote."},
+                        {"type": "tool_use", "id": "call_step1", "name": "get_quote", "input": {"code": "600519"}},
+                    ],
+                    "stop_reason": "tool_use",
+                    "usage": {"input_tokens": 20, "output_tokens": 10},
+                },
+            )
+
+        if "/v1/messages" in url_str:
+            seen_protocols.append("anthropic_step2")
+            return httpx.Response(429, json={"error": {"type": "rate_limit_error", "message": "429"}})
+
+        if "/v1/responses" in url_str:
+            seen_protocols.append("openai_responses")
+            items = body["input"]
+            assert any(it.get("type") == "function_call" and it.get("call_id") == "call_step1" for it in items)
+            assert any(it.get("type") == "function_call_output" and it.get("call_id") == "call_step1" for it in items)
+            assert not any(it.get("type") in {"thinking", "redacted_thinking"} for it in items)
+            return httpx.Response(503, json={"error": {"message": "overloaded"}})
+
+        if "generativelanguage.googleapis.com" in url_str:
+            seen_protocols.append("gemini")
+            all_parts = [p for turn in body["contents"] for p in turn.get("parts", [])]
+            assert any("functionCall" in p and p["functionCall"].get("id") == "call_step1" for p in all_parts)
+            assert any("functionResponse" in p and p["functionResponse"].get("id") == "call_step1" for p in all_parts)
+            assert not any("thoughtSignature" in p for p in all_parts)
+            return httpx.Response(503, json={"error": {"code": 503, "message": "busy"}})
+
+        # DeepSeek Chat fallback (with thinking={"type": "enabled"} from _OPT_IN_THINKING_MODELS)
+        seen_protocols.append("deepseek_chat")
+        wire_asst = [m for m in body["messages"] if m.get("role") == "assistant"][0]
+        assert wire_asst["tool_calls"][0]["id"] == "call_step1"
+        assert wire_asst["reasoning_content"] == ""
+        assert wire_asst["content"] == "Fetching quote."
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-ds-final",
+                "model": "deepseek-chat",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Final cross-model analysis.",
+                            "reasoning_content": "",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 12, "total_tokens": 62},
+            },
+        )
+
+    transport = create_native_transport(http_transport=httpx.MockTransport(_handler))
+    cfg = Config(
+        litellm_model="anthropic/claude-sonnet-4-6",
+        agent_litellm_model="anthropic/claude-sonnet-4-6",
+        litellm_fallback_models=[
+            "openai/responses/gpt-5",
+            "gemini/gemini-2.5-flash",
+            "deepseek/deepseek-chat",
+        ],
+        llm_model_list=[
+            {
+                "model_name": "anthropic/claude-sonnet-4-6",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-6", "api_key": "sk-ant-1"},
+            },
+            {
+                "model_name": "openai/responses/gpt-5",
+                "litellm_params": {"model": "openai/responses/gpt-5", "api_key": "sk-oa-1"},
+            },
+            {
+                "model_name": "gemini/gemini-2.5-flash",
+                "litellm_params": {"model": "gemini/gemini-2.5-flash", "api_key": "AIzaSyTest1234567890123"},
+            },
+            {
+                "model_name": "deepseek/deepseek-chat",
+                "litellm_params": {"model": "deepseek/deepseek-chat", "api_key": "sk-ds-1"},
+            },
+        ],
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_quote",
+                "description": "Get stock quote",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+            },
+        }
+    ]
+    with use_transport(transport):
+        adapter = LLMToolAdapter(cfg)
+        step1 = adapter.call_with_tools(messages=[{"role": "user", "content": "Analyze 600519"}], tools=tools)
+        assert step1.provider == "anthropic"
+        assert len(step1.tool_calls) == 1
+
+        # Exact runner.py message assembly (assistant has _trace_model/_trace_provider, tool is untagged)
+        history = [
+            {"role": "user", "content": "Analyze 600519"},
+            {
+                "role": "assistant",
+                "content": step1.content,
+                "_trace_provider": step1.provider,
+                "_trace_model": step1.model,
+                "provider_blocks": step1.provider_blocks,
+                "reasoning_content": step1.reasoning_content,
+                "tool_calls": [
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                    for tc in step1.tool_calls
+                ],
+            },
+            {"role": "tool", "name": "get_quote", "tool_call_id": "call_step1", "content": '{"price": 1555}'},
+        ]
+        step_phase[0] = 2
+        step2 = adapter.call_with_tools(messages=history, tools=tools)
+        assert step2.content == "Final cross-model analysis."
+        assert step2.reasoning_content == ""
+        for expected_proto in ("anthropic_step1", "anthropic_step2", "openai_responses", "gemini", "deepseek_chat"):
+            assert expected_proto in seen_protocols
+
+
+@pytest.mark.parametrize(
+    ("model", "disabled_expected"),
+    [
+        ("claude-sonnet-5-5-20261001", {"type": "between_tools"}),
+        ("anthropic/claude-sonnet-5-5@20261001", {"type": "between_tools"}),
+        ("claude-sonnet-5.5-20261001", {"type": "between_tools"}),
+        ("claude-opus-5-5-20261001", None),
+        ("us.anthropic.claude-opus-5-5-20261001-v1:0", None),
+    ],
+)
+def test_claude_55_dated_snapshots_use_adaptive_thinking_and_between_tools(
+    model: str,
+    disabled_expected: Any,
+) -> None:
+    enabled_payload = build_anthropic_payload(
+        wire_model=model,
+        messages=[{"role": "user", "content": "Analyze"}],
+        temperature=0.7,
+        top_p=0.95,
+        reasoning_effort="medium",
+        max_tokens=2048,
+    )
+    assert not {"temperature", "top_p", "top_k"} & enabled_payload.keys()
+    assert enabled_payload["thinking"] == {"type": "adaptive"}
+    assert enabled_payload["output_config"] == {"effort": "medium"}
+
+    disabled_payload = build_anthropic_payload(
+        wire_model=model,
+        messages=[{"role": "user", "content": "Analyze"}],
+        temperature=0.7,
+        thinking={"type": "disabled"},
+        max_tokens=2048,
+    )
+    assert "temperature" not in disabled_payload
+    assert disabled_payload.get("thinking") == disabled_expected
+
+
+def test_openai_responses_sse_tool_call_id_aliasing_and_done_only_arguments() -> None:
+    """Responses SSE captures tool args from output_item.done / arguments.done, upgrades call_id, and maps call_id/item_id."""
+    resp_spec = DeploymentSpec(alias="m", wire_model="gpt-5", protocol="openai_responses", provider="openai")
+
+    # 1. output_item.added omits call_id & has empty args, delta uses call_id alias, output_item.done upgrades call_id & suffix
+    sse_alias_and_upgrade = (
+        b'data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_item_1","type":"function_call","name":"get_quote","arguments":""}}\n\n'
+        b'data: {"type":"response.function_call_arguments.delta","call_id":"call_real_1","output_index":0,"delta":"{\\"code\\":"}\n\n'
+        b'data: {"type":"response.function_call_arguments.done","item_id":"fc_item_1","output_index":0,"arguments":"{\\"code\\":\\"600519\\"}"}\n\n'
+        b'data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_item_1","type":"function_call","call_id":"call_real_1","name":"get_quote","arguments":"{\\"code\\":\\"600519\\"}"}}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r1","model":"gpt-5","status":"completed","output":[{"id":"fc_item_1","type":"function_call","call_id":"call_real_1","name":"get_quote","arguments":"{\\"code\\":\\"600519\\"}"}]}}\n\n'
+    )
+    chunks_1 = list(iter_openai_stream_chunks(resp_spec, [sse_alias_and_upgrade]))
+    tcs_1 = [tc for ch in chunks_1 for tc in (ch.choices[0].delta.tool_calls or [])]
+    assert all(tc.index == 0 for tc in tcs_1)
+    final_id_1 = [tc.id for tc in tcs_1 if tc.id][-1]
+    assert final_id_1 == "call_real_1"
+    joined_args_1 = "".join(tc.function.arguments or "" for tc in tcs_1 if tc.function)
+    assert json.loads(joined_args_1) == {"code": "600519"}
+    assert chunks_1[-1].choices[0].finish_reason == "tool_calls"
+
+    # 2. Gateway emits ZERO added/delta events and delivers function_call ONLY in output_item.done
+    sse_done_only = (
+        b'data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_2","type":"function_call","call_id":"call_done_2","name":"get_news","arguments":"{\\"days\\":3}"}}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r2","model":"gpt-5","status":"completed","output":[{"id":"fc_2","type":"function_call","call_id":"call_done_2","name":"get_news","arguments":"{\\"days\\":3}"}]}}\n\n'
+    )
+    chunks_2 = list(iter_openai_stream_chunks(resp_spec, [sse_done_only]))
+    tcs_2 = [tc for ch in chunks_2 for tc in (ch.choices[0].delta.tool_calls or [])]
+    assert len(tcs_2) == 1
+    assert tcs_2[0].id == "call_done_2"
+    assert tcs_2[0].function.name == "get_news"
+    assert json.loads(tcs_2[0].function.arguments) == {"days": 3}
+    assert chunks_2[-1].choices[0].finish_reason == "tool_calls"
+
+
+def test_scalar_timeout_connect_cap_and_pooled_client_keepalive_limits() -> None:
+    """Scalar float timeouts cap connect/pool <= 10s & write <= 30s while keeping full read; pooled clients keep warm sockets 45s."""
+    from src.llm.native_engine import (
+        _POOLED_CLIENT_LIMITS,
+        build_attempt_httpx_timeout,
+        close_pooled_clients,
+        get_pooled_httpx_client,
+    )
+
+    t_120 = build_attempt_httpx_timeout(120.0, 120.0)
+    assert t_120.connect == pytest.approx(10.0)
+    assert t_120.pool == pytest.approx(10.0)
+    assert t_120.write == pytest.approx(30.0)
+    assert t_120.read == pytest.approx(120.0)
+
+    t_600 = build_attempt_httpx_timeout(600.0, None)
+    assert t_600.connect == pytest.approx(10.0)
+    assert t_600.pool == pytest.approx(10.0)
+    assert t_600.write == pytest.approx(30.0)
+    assert t_600.read == pytest.approx(600.0)
+
+    t_short = build_attempt_httpx_timeout(120.0, 3.5)
+    assert t_short.connect == pytest.approx(3.5)
+    assert t_short.pool == pytest.approx(3.5)
+    assert t_short.write == pytest.approx(3.5)
+    assert t_short.read == pytest.approx(3.5)
+
+    assert _POOLED_CLIENT_LIMITS.max_keepalive_connections == 32
+    assert _POOLED_CLIENT_LIMITS.max_connections == 100
+    assert _POOLED_CLIENT_LIMITS.keepalive_expiry == pytest.approx(45.0)
+
+    close_pooled_clients()
+    client = get_pooled_httpx_client(trust_env=False)
+    pool_obj = getattr(client._transport, "_pool", None)
+    assert pool_obj is not None
+    assert getattr(pool_obj, "_max_keepalive_connections", None) == 32
+    assert getattr(pool_obj, "_max_connections", None) == 100
+    assert getattr(pool_obj, "_keepalive_expiry", None) == pytest.approx(45.0)
+

@@ -629,3 +629,118 @@ def test_thinking_extra_body_caps_minimax_reasoning_effort() -> None:
         "provider": {"only": ["minimax"]},
     }
     assert merge_thinking_extra_body({"reasoning_effort": "medium"}, {"reasoning_effort": "low"}) is None
+
+
+def test_convert_messages_mid_run_cross_model_fallback_preserves_neutral_tool_pairs_and_drops_orphans() -> None:
+    """Mid-run failover from model_A to model_B keeps neutral assistant(tool_calls)+tool pairs and drops orphans."""
+    adapter = LLMToolAdapter.__new__(LLMToolAdapter)
+    adapter._config = SimpleNamespace(llm_model_list=[])
+
+    # Step 1 succeeded on anthropic/claude-sonnet-4-6 with opaque thinking blocks, Gemini-style signature,
+    # and two parallel tool calls; runner appended untagged role=="tool" results + one stray orphan tool msg.
+    messages = [
+        {"role": "system", "content": "You are an analyst."},
+        {"role": "user", "content": "Analyze 600519"},
+        {"role": "tool", "tool_call_id": "stray_orphan_before", "content": "must-drop"},
+        {
+            "role": "assistant",
+            "content": "Checking quote and news.",
+            "_trace_provider": "anthropic",
+            "_trace_model": "anthropic/claude-sonnet-4-6",
+            "provider_blocks": [
+                {"type": "thinking", "thinking": "internal plan", "signature": "sig_claude"},
+                {"type": "redacted_thinking", "data": "cipher"},
+                {"type": "text", "text": "Checking quote and news."},
+                {"type": "tool_use", "id": "call_1", "name": "get_quote", "input": {"code": "600519"}},
+            ],
+            "reasoning_content": "internal plan",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "name": "get_quote",
+                    "arguments": {"code": "600519"},
+                    "thought_signature": "sig-gem",
+                    "provider_specific_fields": {
+                        "thought_signature": "sig-gem",
+                        "extra_content": {"google": {"thought_signature": "sig-gem"}},
+                    },
+                },
+                {
+                    "id": "call_unanswered",
+                    "name": "get_news",
+                    "arguments": {"code": "600519"},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"price": 1520.0}'},
+        {"role": "tool", "tool_call_id": "orphan_unmatched", "content": "must-drop-too"},
+    ]
+
+    for fallback_target in (
+        "openai/gpt-4o",
+        "openai/responses/gpt-5",
+        "gemini/gemini-2.5-flash",
+        "deepseek/deepseek-reasoner",
+        "anthropic/claude-haiku-4-5",
+    ):
+        converted = adapter._convert_messages(messages, target_model=fallback_target)
+        assert [m["role"] for m in converted] == ["system", "user", "assistant", "tool"], fallback_target
+        asst = converted[2]
+        assert asst["content"] == "Checking quote and news."
+        assert "provider_blocks" not in asst
+        assert "thinking_blocks" not in asst
+        assert "reasoning_content" not in asst
+        assert len(asst["tool_calls"]) == 1
+        assert asst["tool_calls"][0] == {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_quote", "arguments": '{"code": "600519"}'},
+        }
+        assert converted[3] == {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": '{"price": 1520.0}',
+        }
+
+
+def test_convert_messages_preserves_deepseek_reasoning_within_deepseek_and_strips_relay_thinking_blocks() -> None:
+    """DeepSeek->DeepSeek fallback keeps reasoning_content; OpenAI relay target never receives thinking blocks."""
+    adapter = LLMToolAdapter.__new__(LLMToolAdapter)
+    adapter._config = SimpleNamespace(llm_model_list=[])
+
+    ds_messages = [
+        {"role": "user", "content": "Check 600519"},
+        {
+            "role": "assistant",
+            "content": None,
+            "_trace_provider": "deepseek",
+            "_trace_model": "deepseek/deepseek-chat",
+            "reasoning_content": "",
+            "tool_calls": [{"id": "call_ds", "name": "get_quote", "arguments": {"code": "600519"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_ds", "content": '{"price": 1500}'},
+    ]
+    ds_to_reasoner = adapter._convert_messages(ds_messages, target_model="deepseek/deepseek-reasoner")
+    assert ds_to_reasoner[1]["reasoning_content"] == ""
+    ds_to_openai = adapter._convert_messages(ds_messages, target_model="openai/gpt-4o")
+    assert "reasoning_content" not in ds_to_openai[1]
+
+    # Relay returning Claude-style content_blocks under openai/ model must not replay thinking blocks into content
+    relay_messages = [
+        {"role": "user", "content": "Check"},
+        {
+            "role": "assistant",
+            "content": "Visible text",
+            "_trace_provider": "openai",
+            "_trace_model": "openai/claude-via-relay",
+            "provider_blocks": [
+                {"type": "thinking", "thinking": "secret", "signature": "sig"},
+                {"type": "text", "text": "Visible text"},
+            ],
+            "tool_calls": [{"id": "c1", "name": "get_quote", "arguments": {}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+    ]
+    same_relay = adapter._convert_messages(relay_messages, target_model="openai/claude-via-relay")
+    assert same_relay[1]["content"] == "Visible text"
+

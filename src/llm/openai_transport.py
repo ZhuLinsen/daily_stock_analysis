@@ -247,18 +247,124 @@ def _extract_tool_call_thought_sig_and_psf(
     return sig_str, psf
 
 
+_OPAQUE_CHAT_CONTENT_BLOCK_TYPES = frozenset(
+    {
+        "thinking",
+        "redacted_thinking",
+        "reasoning",
+        "signature",
+        "tool_use",
+        "function_call",
+    }
+)
+
+
+def _sanitize_chat_content(content: Any, *, has_tool_calls: bool = False) -> Any:
+    """Strip Anthropic/Gemini/Responses opaque blocks from ``openai_chat`` ``messages[].content``."""
+    if not isinstance(content, list):
+        return copy.deepcopy(content)
+
+    kept_parts: List[Any] = []
+    dropped_opaque = False
+    for part in content:
+        if isinstance(part, str):
+            kept_parts.append(part)
+            continue
+        if not isinstance(part, Mapping):
+            kept_parts.append(copy.deepcopy(part))
+            continue
+        ptype = str(part.get("type") or "").strip().lower()
+        if (
+            ptype in _OPAQUE_CHAT_CONTENT_BLOCK_TYPES
+            or part.get("thought") is True
+            or "functionCall" in part
+            or (("thoughtSignature" in part or "thought_signature" in part) and "text" not in part and not ptype)
+        ):
+            dropped_opaque = True
+            continue
+        cleaned_part: Dict[str, Any] = {}
+        for pk, pv in part.items():
+            pk_str = str(pk)
+            if (
+                pk_str in _INTERNAL_MESSAGE_KEYS
+                or pk_str in {"thought_signature", "thoughtSignature"}
+                or pk_str.startswith(("_dsa_", "_trace_"))
+            ):
+                dropped_opaque = True
+                continue
+            cleaned_part[pk_str] = copy.deepcopy(pv)
+        kept_parts.append(cleaned_part)
+
+    if not dropped_opaque:
+        return kept_parts
+    if not kept_parts:
+        return None if has_tool_calls else ""
+    if all(
+        isinstance(it, Mapping)
+        and str(it.get("type") or "text").strip().lower() in {"text", "output_text"}
+        and set(it.keys()) <= {"type", "text"}
+        for it in kept_parts
+    ):
+        return "".join(str(it.get("text") or "") for it in kept_parts)
+    return kept_parts
+
+
+def _extract_reasoning_text(raw: Any) -> Optional[str]:
+    """Extract ``reasoning_content`` or ``reasoning`` preserving explicit empty string ``""``."""
+    if not isinstance(raw, Mapping):
+        return None
+    rc = raw.get("reasoning_content")
+    r = raw.get("reasoning")
+    if isinstance(rc, str) and rc:
+        return rc
+    if isinstance(r, str) and r:
+        return r
+    if rc is not None:
+        return str(rc)
+    if r is not None:
+        return str(r)
+    return None
+
+
+def _is_deepseek_auto_thinking_model(wire_model: str) -> bool:
+    """Return True for DeepSeek models whose thinking mode is enabled by default on the wire."""
+    parts = [p for p in re.split(r"[/:\s]+", str(wire_model or "").lower()) if p]
+    return any(
+        p in {"deepseek-reasoner", "deepseek-r1"}
+        or p.startswith(("deepseek-reasoner-", "deepseek-r1-"))
+        for p in parts
+    )
+
+
+def _requires_assistant_reasoning_content(wire_model: str, body: Mapping[str, Any]) -> bool:
+    """Return True when assistant tool-call turns must carry ``reasoning_content`` (DeepSeek contract)."""
+    thinking_cfg = body.get("thinking")
+    if isinstance(thinking_cfg, Mapping):
+        t_type = str(thinking_cfg.get("type") or "").strip().lower()
+        if t_type in {"disabled", "disable", "off", "none"} or thinking_cfg.get("enabled") is False:
+            return False
+        if t_type in {"enabled", "enable", "on", "thinking"} or thinking_cfg.get("enabled") is True:
+            return True
+    elif isinstance(thinking_cfg, bool):
+        return thinking_cfg
+    return _is_deepseek_auto_thinking_model(wire_model)
+
+
 def _sanitize_chat_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Strip internal trace/provider fields from wire Chat messages while keeping ``reasoning_content``."""
     sanitized: List[Dict[str, Any]] = []
     for msg in messages:
         if not isinstance(msg, Mapping):
             continue
+        has_tool_calls = bool(msg.get("tool_calls"))
         cleaned: Dict[str, Any] = {}
         for k, v in msg.items():
             key_str = str(k)
             if key_str in _INTERNAL_MESSAGE_KEYS or key_str.startswith(("_dsa_", "_trace_")):
                 continue
-            if key_str == "tool_calls" and isinstance(v, list):
+            if key_str == "content":
+                cleaned["content"] = _sanitize_chat_content(v, has_tool_calls=has_tool_calls)
+            elif key_str == "tool_calls" and isinstance(v, list):
                 cleaned_tcs: List[Dict[str, Any]] = []
                 for tc in v:
                     if not isinstance(tc, Mapping):
@@ -409,6 +515,16 @@ def build_chat_completions_payload(
     ):
         body["max_completion_tokens"] = body.pop("max_tokens")
 
+    if _requires_assistant_reasoning_content(wire_model, body):
+        for wire_msg in body["messages"]:
+            if (
+                isinstance(wire_msg, dict)
+                and wire_msg.get("role") == "assistant"
+                and wire_msg.get("tool_calls")
+                and wire_msg.get("reasoning_content") is None
+            ):
+                wire_msg["reasoning_content"] = ""
+
     return body
 
 
@@ -451,11 +567,7 @@ def parse_chat_completion_response(
                     )
                 )
 
-        reasoning = (
-            msg_raw.get("reasoning_content") or msg_raw.get("reasoning")
-            if isinstance(msg_raw, Mapping)
-            else None
-        )
+        reasoning = _extract_reasoning_text(msg_raw)
         raw_msg_blocks = msg_raw.get("content_blocks") if isinstance(msg_raw, Mapping) else None
         msg_content_blocks = (
             [dict(b) if isinstance(b, Mapping) else b for b in raw_msg_blocks]
@@ -533,11 +645,7 @@ def parse_chat_completion_stream_chunk(
                         provider_specific_fields=psf,
                     )
                 )
-        reasoning = (
-            raw_delta.get("reasoning_content") or raw_delta.get("reasoning")
-            if isinstance(raw_delta, Mapping)
-            else None
-        )
+        reasoning = _extract_reasoning_text(raw_delta)
         delta = NativeMessage(
             role=str(raw_delta.get("role") or "assistant") if isinstance(raw_delta, Mapping) else "assistant",
             content=raw_delta.get("content") if isinstance(raw_delta, Mapping) else None,
@@ -1115,12 +1223,163 @@ def _iter_responses_stream_chunks(
 ) -> Iterator[NativeStreamChunk]:
     """Stream Responses API SSE frames as Chat Completions-compatible :class:`NativeStreamChunk`."""
     tool_index_by_key: Dict[str, int] = {}
+    tool_state_by_index: Dict[int, Dict[str, Any]] = {}
+    next_tool_index = 0
     emitted_reasoning_ids: set[str] = set()
     pending_reasoning_blocks: Dict[str, Dict[str, Any]] = {}
     saw_tool_calls = False
     saw_terminal = False
     response_id = f"resp-{uuid.uuid4().hex[:12]}"
     model_name = default_model
+
+    def _resolve_tool_index(
+        *,
+        item_id: Any = None,
+        call_id: Any = None,
+        output_index: Any = None,
+    ) -> int:
+        nonlocal next_tool_index
+        lookup_keys: List[str] = []
+        if item_id is not None and str(item_id):
+            lookup_keys.append(f"id:{item_id}")
+            lookup_keys.append(f"call:{item_id}")
+        if call_id is not None and str(call_id):
+            lookup_keys.append(f"call:{call_id}")
+            lookup_keys.append(f"id:{call_id}")
+        if output_index is not None and str(output_index) != "":
+            lookup_keys.append(f"out:{output_index}")
+
+        tc_idx: Optional[int] = None
+        for key in lookup_keys:
+            if key in tool_index_by_key:
+                tc_idx = tool_index_by_key[key]
+                break
+        if tc_idx is None:
+            tc_idx = next_tool_index
+            next_tool_index += 1
+
+        if item_id is not None and str(item_id):
+            tool_index_by_key[f"id:{item_id}"] = tc_idx
+        if call_id is not None and str(call_id):
+            tool_index_by_key[f"call:{call_id}"] = tc_idx
+        if output_index is not None and str(output_index) != "":
+            tool_index_by_key[f"out:{output_index}"] = tc_idx
+        tool_state_by_index.setdefault(
+            tc_idx,
+            {
+                "call_id": None,
+                "has_explicit_call_id": False,
+                "name": "",
+                "emitted_args": "",
+                "emitted_any": False,
+            },
+        )
+        return tc_idx
+
+    def _finalize_function_call(
+        *,
+        item_id: Any = None,
+        call_id: Any = None,
+        output_index: Any = None,
+        name: Any = None,
+        raw_args: Any = None,
+    ) -> Optional[NativeStreamChunk]:
+        nonlocal saw_tool_calls
+        saw_tool_calls = True
+        tc_idx = _resolve_tool_index(
+            item_id=item_id,
+            call_id=call_id,
+            output_index=output_index,
+        )
+        st = tool_state_by_index[tc_idx]
+
+        explicit_cid = str(call_id or "")
+        if explicit_cid and (not st["has_explicit_call_id"] or st["call_id"] != explicit_cid):
+            cid_to_send: Optional[str] = explicit_cid
+            st["call_id"] = explicit_cid
+            st["has_explicit_call_id"] = True
+        elif not st["call_id"]:
+            fallback_cid = str(item_id or f"call_{tc_idx}")
+            cid_to_send = fallback_cid
+            st["call_id"] = fallback_cid
+        else:
+            cid_to_send = None
+
+        fn_name = str(name or "")
+        if fn_name and not st["name"]:
+            name_to_send: Optional[str] = fn_name
+            st["name"] = fn_name
+        else:
+            name_to_send = None
+
+        if raw_args is None:
+            full_args = ""
+        elif isinstance(raw_args, str):
+            full_args = raw_args
+        else:
+            full_args = json.dumps(raw_args, ensure_ascii=False)
+
+        emitted_args: str = st["emitted_args"]
+        if not full_args:
+            args_to_send: Optional[str] = "" if not st["emitted_any"] else None
+        elif not emitted_args:
+            args_to_send = full_args
+            st["emitted_args"] = full_args
+        elif full_args == emitted_args:
+            args_to_send = None
+        elif full_args.startswith(emitted_args):
+            args_to_send = full_args[len(emitted_args):]
+            st["emitted_args"] = full_args
+        else:
+            args_to_send = None
+
+        if (
+            not st["emitted_any"]
+            or cid_to_send is not None
+            or name_to_send is not None
+            or (args_to_send is not None and args_to_send != "")
+        ):
+            st["emitted_any"] = True
+            return NativeStreamChunk(
+                id=response_id,
+                model=model_name,
+                choices=[
+                    NativeChoice(
+                        index=0,
+                        delta=NativeMessage(
+                            tool_calls=[
+                                NativeToolCall(
+                                    id=cid_to_send,
+                                    index=tc_idx,
+                                    function=NativeFunctionCall(
+                                        name=name_to_send,
+                                        arguments=args_to_send,
+                                    ),
+                                )
+                            ]
+                        ),
+                    )
+                ],
+            )
+        return None
+
+    def _collect_unemitted_tool_chunks(resp_mapping: Optional[Mapping[str, Any]]) -> List[NativeStreamChunk]:
+        chunks_out: List[NativeStreamChunk] = []
+        if not isinstance(resp_mapping, Mapping):
+            return chunks_out
+        for out_idx, out_item in enumerate(resp_mapping.get("output") or []):
+            if not isinstance(out_item, Mapping) or out_item.get("type") != "function_call":
+                continue
+            reconciled = _finalize_function_call(
+                item_id=out_item.get("id"),
+                call_id=out_item.get("call_id"),
+                output_index=out_idx,
+                name=out_item.get("name"),
+                raw_args=out_item.get("arguments"),
+            )
+            if reconciled is not None:
+                chunks_out.append(reconciled)
+        return chunks_out
 
     def _build_reasoning_block(item: Mapping[str, Any]) -> Dict[str, Any]:
         block: Dict[str, Any] = {"type": "reasoning"}
@@ -1213,11 +1472,29 @@ def _iter_responses_stream_chunks(
             item = data.get("item")
             if isinstance(item, Mapping) and item.get("type") == "function_call":
                 saw_tool_calls = True
-                item_key = str(item.get("id") or data.get("output_index", len(tool_index_by_key)))
-                tc_index = tool_index_by_key.setdefault(item_key, len(tool_index_by_key))
-                call_id = str(item.get("call_id") or item.get("id") or f"call_{tc_index}")
+                tc_index = _resolve_tool_index(
+                    item_id=item.get("id"),
+                    call_id=item.get("call_id"),
+                    output_index=data.get("output_index"),
+                )
+                st = tool_state_by_index[tc_index]
+                explicit_cid = str(item.get("call_id") or "")
+                call_id = explicit_cid or str(item.get("id") or f"call_{tc_index}")
                 name = str(item.get("name") or "")
-                initial_args = str(item.get("arguments") or "")
+                raw_init_args = item.get("arguments")
+                if raw_init_args is None:
+                    initial_args = ""
+                elif isinstance(raw_init_args, str):
+                    initial_args = raw_init_args
+                else:
+                    initial_args = json.dumps(raw_init_args, ensure_ascii=False)
+                st["call_id"] = call_id
+                st["has_explicit_call_id"] = bool(explicit_cid)
+                if name:
+                    st["name"] = name
+                if initial_args:
+                    st["emitted_args"] += initial_args
+                st["emitted_any"] = True
                 yield NativeStreamChunk(
                     id=response_id,
                     model=model_name,
@@ -1258,12 +1535,43 @@ def _iter_responses_stream_chunks(
                         )
                     else:
                         pending_reasoning_blocks[rkey] = rblock
+            elif isinstance(item, Mapping) and item.get("type") == "function_call":
+                reconciled_chunk = _finalize_function_call(
+                    item_id=item.get("id") or data.get("item_id"),
+                    call_id=item.get("call_id") or data.get("call_id"),
+                    output_index=data.get("output_index"),
+                    name=item.get("name"),
+                    raw_args=item.get("arguments"),
+                )
+                if reconciled_chunk is not None:
+                    yield reconciled_chunk
         elif etype == "response.function_call_arguments.delta":
-            item_key = str(data.get("item_id") or data.get("output_index", 0))
-            tc_index = tool_index_by_key.setdefault(item_key, len(tool_index_by_key))
+            fallback_out_idx = (
+                data.get("output_index", 0)
+                if not data.get("item_id") and not data.get("call_id")
+                else data.get("output_index")
+            )
+            tc_index = _resolve_tool_index(
+                item_id=data.get("item_id"),
+                call_id=data.get("call_id"),
+                output_index=fallback_out_idx,
+            )
+            st = tool_state_by_index[tc_index]
             delta_args = str(data.get("delta") or "")
-            if delta_args:
+            cid_delta: Optional[str] = None
+            if data.get("call_id") and (not st["has_explicit_call_id"] or st["call_id"] != str(data["call_id"])):
+                cid_delta = str(data["call_id"])
+                st["call_id"] = cid_delta
+                st["has_explicit_call_id"] = True
+            name_delta: Optional[str] = None
+            if data.get("name") and not st["name"]:
+                name_delta = str(data["name"])
+                st["name"] = name_delta
+            if delta_args or cid_delta is not None or name_delta is not None:
                 saw_tool_calls = True
+                if delta_args:
+                    st["emitted_args"] += delta_args
+                st["emitted_any"] = True
                 yield NativeStreamChunk(
                     id=response_id,
                     model=model_name,
@@ -1273,16 +1581,37 @@ def _iter_responses_stream_chunks(
                             delta=NativeMessage(
                                 tool_calls=[
                                     NativeToolCall(
+                                        id=cid_delta,
                                         index=tc_index,
-                                        function=NativeFunctionCall(arguments=delta_args),
+                                        function=NativeFunctionCall(
+                                            name=name_delta,
+                                            arguments=delta_args or None,
+                                        ),
                                     )
                                 ]
                             ),
                         )
                     ],
                 )
+        elif etype == "response.function_call_arguments.done":
+            fallback_out_idx = (
+                data.get("output_index", 0)
+                if not data.get("item_id") and not data.get("call_id")
+                else data.get("output_index")
+            )
+            reconciled_chunk = _finalize_function_call(
+                item_id=data.get("item_id"),
+                call_id=data.get("call_id"),
+                output_index=fallback_out_idx,
+                name=data.get("name"),
+                raw_args=data.get("arguments"),
+            )
+            if reconciled_chunk is not None:
+                yield reconciled_chunk
         elif etype == "response.incomplete":
             saw_terminal = True
+            for tc_chunk in _collect_unemitted_tool_chunks(resp_obj):
+                yield tc_chunk
             missing_reasoning = _collect_unemitted_reasoning(resp_obj)
             usage = _normalize_usage((resp_obj or {}).get("usage") or data.get("usage"))
             yield NativeStreamChunk(
@@ -1300,6 +1629,8 @@ def _iter_responses_stream_chunks(
             return
         elif etype == "response.completed":
             saw_terminal = True
+            for tc_chunk in _collect_unemitted_tool_chunks(resp_obj):
+                yield tc_chunk
             missing_reasoning = _collect_unemitted_reasoning(resp_obj)
             usage = _normalize_usage((resp_obj or {}).get("usage") or data.get("usage"))
             resp_status = str((resp_obj or {}).get("status") or "").lower()

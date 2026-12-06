@@ -992,6 +992,147 @@ class LLMToolAdapter:
         """
         return json.dumps(cls._normalize_nonfinite(value), allow_nan=False)
 
+    @staticmethod
+    def _strip_opaque_content_blocks(content: Any, *, empty_as_none: bool = False) -> Any:
+        """Strip provider-opaque thinking/reasoning blocks from list content and join plain text."""
+        if content is None or isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return content
+        text_parts: List[str] = []
+        kept_structured: List[Any] = []
+        had_opaque = False
+        for part in content:
+            if isinstance(part, str):
+                if part:
+                    text_parts.append(part)
+                continue
+            if not isinstance(part, Mapping):
+                continue
+            ptype = str(part.get("type") or ("text" if "text" in part else "")).strip().lower()
+            if (
+                ptype in {"thinking", "redacted_thinking", "reasoning", "signature", "tool_use", "function_call"}
+                or part.get("thought") is True
+                or "functionCall" in part
+                or ("thoughtSignature" in part and "text" not in part)
+            ):
+                had_opaque = True
+                continue
+            if ptype in {"text", "output_text"} and set(part.keys()) <= {"type", "text", "thoughtSignature", "thought_signature"}:
+                txt = str(part.get("text") or "")
+                if txt:
+                    text_parts.append(txt)
+                if "thoughtSignature" in part or "thought_signature" in part:
+                    had_opaque = True
+            else:
+                cleaned_part = {
+                    k: v
+                    for k, v in part.items()
+                    if k not in {"thoughtSignature", "thought_signature"}
+                }
+                kept_structured.append(cleaned_part)
+        if kept_structured:
+            if text_parts:
+                return [{"type": "text", "text": "".join(text_parts)}, *kept_structured]
+            return kept_structured
+        joined = "".join(text_parts)
+        if joined:
+            return joined
+        if had_opaque or empty_as_none:
+            return None if empty_as_none else ""
+        return []
+
+    @classmethod
+    def _select_assistant_wire_content(
+        cls,
+        msg: Mapping[str, Any],
+        *,
+        trace_matches_target: bool,
+        target_model: Optional[str],
+        target_provider: str,
+        has_tool_calls: bool,
+    ) -> Any:
+        """Select protocol-safe assistant content without leaking opaque thinking blocks across models."""
+        raw_content = msg.get("content")
+        if not trace_matches_target:
+            return cls._strip_opaque_content_blocks(raw_content, empty_as_none=has_tool_calls)
+
+        norm_target_provider = str(target_provider or "").strip().lower()
+        raw_pblocks = msg.get("provider_blocks")
+        if isinstance(raw_pblocks, list) and raw_pblocks:
+            if target_model is not None and norm_target_provider != "anthropic":
+                non_claude_blocks = [
+                    blk
+                    for blk in raw_pblocks
+                    if not (
+                        isinstance(blk, Mapping)
+                        and str(blk.get("type") or "").strip().lower()
+                        in {"thinking", "redacted_thinking", "signature"}
+                    )
+                ]
+                has_protocol_blocks = any(
+                    isinstance(blk, Mapping)
+                    and (
+                        str(blk.get("type") or "").strip().lower() in {"reasoning", "function_call"}
+                        or blk.get("thought") is True
+                        or "thoughtSignature" in blk
+                        or "thought_signature" in blk
+                        or "functionCall" in blk
+                    )
+                    for blk in non_claude_blocks
+                )
+                if has_protocol_blocks:
+                    return non_claude_blocks
+                if raw_content is not None and not isinstance(raw_content, list):
+                    return raw_content
+                return cls._strip_opaque_content_blocks(
+                    raw_content if raw_content is not None else non_claude_blocks,
+                    empty_as_none=has_tool_calls,
+                )
+            return raw_pblocks
+
+        if (
+            target_model is not None
+            and norm_target_provider != "anthropic"
+            and isinstance(raw_content, list)
+        ):
+            return cls._strip_opaque_content_blocks(raw_content, empty_as_none=has_tool_calls)
+        return raw_content
+
+    def _format_wire_tool_call(
+        self,
+        tc: Mapping[str, Any],
+        *,
+        include_provider_fields: bool,
+    ) -> Dict[str, Any]:
+        """Serialize one tool call to OpenAI wire shape, optionally stripping opaque signatures."""
+        if "function" in tc and isinstance(tc["function"], Mapping):
+            fn_obj = tc["function"]
+            fn_name = str(fn_obj.get("name") or "")
+            raw_args = fn_obj.get("arguments", {})
+            args_str = raw_args if isinstance(raw_args, str) else self._nan_safe_dumps(raw_args)
+        else:
+            fn_name = str(tc["name"])
+            raw_args = tc.get("arguments", {})
+            args_str = self._nan_safe_dumps(raw_args)
+
+        tc_dict: Dict[str, Any] = {
+            "id": tc.get("id", str(uuid.uuid4())[:8]),
+            "type": "function",
+            "function": {
+                "name": fn_name,
+                "arguments": args_str,
+            },
+        }
+        if include_provider_fields:
+            provider_specific_fields = dict(tc.get("provider_specific_fields") or {})
+            sig = tc.get("thought_signature")
+            if sig is not None:
+                provider_specific_fields.setdefault("thought_signature", sig)
+            if provider_specific_fields:
+                tc_dict["provider_specific_fields"] = provider_specific_fields
+        return tc_dict
+
     def _convert_messages(
         self,
         messages: List[Dict[str, Any]],
@@ -1001,63 +1142,147 @@ class LLMToolAdapter:
         """Convert internal message format to OpenAI-compatible format for litellm."""
         openai_messages: List[Dict[str, Any]] = []
         target_provider = self._trace_provider_for_target(target_model)
-        for msg in messages:
+        norm_target_provider = str(target_provider or "").strip().lower()
+        open_tool_call_ids: Optional[set[str]] = None
+
+        for idx, msg in enumerate(messages):
+            role = msg.get("role")
+            if role != "tool":
+                open_tool_call_ids = None
+
             trace_matches_target = _message_trace_matches_target(
                 msg,
                 target_model,
                 target_provider=target_provider,
             )
-            if not trace_matches_target:
-                continue
-            if msg["role"] == "tool":
+
+            if role == "tool":
+                if not trace_matches_target:
+                    continue
+                tc_id = str(msg.get("tool_call_id") or "")
+                if target_model is not None:
+                    if not open_tool_call_ids or tc_id not in open_tool_call_ids:
+                        continue
                 openai_messages.append({
                     "role": "tool",
-                    "tool_call_id": msg.get("tool_call_id", ""),
-                    "content": msg["content"] if isinstance(msg["content"], str) else self._nan_safe_dumps(msg["content"]),
+                    "tool_call_id": tc_id,
+                    "content": (
+                        msg["content"]
+                        if isinstance(msg["content"], str)
+                        else self._nan_safe_dumps(msg["content"])
+                    ),
                 })
-            elif msg["role"] == "assistant" and msg.get("tool_calls"):
-                openai_tc = []
-                for tc in msg["tool_calls"]:
-                    tc_dict: Dict[str, Any] = {
-                        "id": tc.get("id", str(uuid.uuid4())[:8]),
-                        "type": "function",
-                        "function": {
-                            "name": tc["name"],
-                            "arguments": self._nan_safe_dumps(tc["arguments"]),
-                        },
+                continue
+
+            if role == "assistant" and msg.get("tool_calls"):
+                if trace_matches_target:
+                    openai_tc = [
+                        self._format_wire_tool_call(tc, include_provider_fields=True)
+                        for tc in msg["tool_calls"]
+                        if isinstance(tc, Mapping)
+                    ]
+                    open_tool_call_ids = {
+                        str(tc_item["id"])
+                        for tc_item in openai_tc
+                        if tc_item.get("id")
                     }
-                    provider_specific_fields = dict(tc.get("provider_specific_fields") or {})
-                    sig = tc.get("thought_signature")
-                    if sig is not None:
-                        provider_specific_fields.setdefault("thought_signature", sig)
-                    if provider_specific_fields:
-                        tc_dict["provider_specific_fields"] = provider_specific_fields
-                    openai_tc.append(tc_dict)
-                content = (
-                    msg.get("provider_blocks")
-                    if msg.get("provider_blocks")
-                    else msg.get("content")
+                    content = self._select_assistant_wire_content(
+                        msg,
+                        trace_matches_target=True,
+                        target_model=target_model,
+                        target_provider=target_provider,
+                        has_tool_calls=True,
+                    )
+                    openai_msg: Dict[str, Any] = {
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": openai_tc,
+                    }
+                    if msg.get("reasoning_content") is not None:
+                        openai_msg["reasoning_content"] = msg["reasoning_content"]
+                    openai_messages.append(openai_msg)
+                    continue
+
+                # Mid-run cross-model fallback: if subsequent role=="tool" messages are active
+                # for target_model and reference tool_calls from this assistant turn, preserve
+                # the neutral assistant(content, tool_calls) + tool(tool_call_id, content) pair
+                # while stripping provider-opaque artifacts. Cross-turn trace segments whose
+                # tool messages are also trace-scoped to another model have paired_tool_ids == set()
+                # and continue to be skipped cleanly.
+                paired_tool_ids: set[str] = set()
+                lookahead = idx + 1
+                while lookahead < len(messages) and messages[lookahead].get("role") == "tool":
+                    tool_msg = messages[lookahead]
+                    if _message_trace_matches_target(
+                        tool_msg,
+                        target_model,
+                        target_provider=target_provider,
+                    ):
+                        tid = str(tool_msg.get("tool_call_id") or "")
+                        if tid:
+                            paired_tool_ids.add(tid)
+                    lookahead += 1
+
+                matched_tcs = [
+                    tc
+                    for tc in msg["tool_calls"]
+                    if isinstance(tc, Mapping) and str(tc.get("id") or "") in paired_tool_ids
+                ]
+                if not matched_tcs:
+                    open_tool_call_ids = None
+                    continue
+
+                openai_tc = [
+                    self._format_wire_tool_call(tc, include_provider_fields=False)
+                    for tc in matched_tcs
+                ]
+                open_tool_call_ids = {
+                    str(tc_item["id"])
+                    for tc_item in openai_tc
+                    if tc_item.get("id")
+                }
+                neutral_content = self._select_assistant_wire_content(
+                    msg,
+                    trace_matches_target=False,
+                    target_model=target_model,
+                    target_provider=target_provider,
+                    has_tool_calls=True,
                 )
-                openai_msg: Dict[str, Any] = {
+                neutral_msg: Dict[str, Any] = {
                     "role": "assistant",
-                    "content": content,
+                    "content": neutral_content,
                     "tool_calls": openai_tc,
                 }
-                if msg.get("reasoning_content") is not None:
-                    openai_msg["reasoning_content"] = msg["reasoning_content"]
-                openai_messages.append(openai_msg)
-            else:
-                converted_msg: Dict[str, Any] = {
-                    "role": msg["role"],
-                    "content": (
-                        msg.get("provider_blocks")
-                        if msg["role"] == "assistant" and msg.get("provider_blocks")
-                        else msg["content"]
-                    ),
-                }
-                if msg["role"] == "assistant" and msg.get("reasoning_content") is not None:
-                    converted_msg["reasoning_content"] = msg["reasoning_content"]
-                openai_messages.append(converted_msg)
+                trace_provider = str(msg.get(TRACE_PROVIDER_KEY) or "").strip().lower()
+                if (
+                    msg.get("reasoning_content") is not None
+                    and trace_provider == "deepseek"
+                    and norm_target_provider == "deepseek"
+                ):
+                    neutral_msg["reasoning_content"] = msg["reasoning_content"]
+                openai_messages.append(neutral_msg)
+                continue
+
+            if not trace_matches_target:
+                continue
+
+            converted_msg: Dict[str, Any] = {
+                "role": role,
+                "content": (
+                    self._select_assistant_wire_content(
+                        msg,
+                        trace_matches_target=True,
+                        target_model=target_model,
+                        target_provider=target_provider,
+                        has_tool_calls=False,
+                    )
+                    if role == "assistant"
+                    else msg["content"]
+                ),
+            }
+            if role == "assistant" and msg.get("reasoning_content") is not None:
+                converted_msg["reasoning_content"] = msg["reasoning_content"]
+            openai_messages.append(converted_msg)
         return openai_messages
 
     def _trace_provider_for_target(self, target_model: Optional[str]) -> str:
