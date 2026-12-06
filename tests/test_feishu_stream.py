@@ -595,3 +595,520 @@ def test_send_raw_card_to_chat_resolves_lazy_sdk_symbols(monkeypatch):
     fake_body_builder.receive_id.assert_called_once_with("oc_chat_1")
     fake_body_builder.content.assert_called_once_with('{"schema":"2.0"}')
     fake_body_builder.msg_type.assert_called_once_with("interactive")
+
+
+def test_real_sdk_lazy_import_inside_running_asyncio_loop_uses_worker_loop():
+    """Real lark-oapi: first lazy import & start_background inside asyncio.run() must use a worker-owned loop."""
+    import importlib.util
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    if importlib.util.find_spec("lark_oapi") is None:
+        return
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script = "\n".join([
+        "import asyncio, json, sys, threading",
+        "from unittest import mock",
+        "import requests, websockets",
+        "import bot.platforms as bp",
+        "assert 'lark_oapi' not in sys.modules, 'lark_oapi imported eagerly'",
+        "cfg = mock.Mock(",
+        "    feishu_app_id='cli_test',",
+        "    feishu_app_secret='secret',",
+        "    feishu_domain='feishu',",
+        "    feishu_encrypt_key='',",
+        "    feishu_verification_token='',",
+        ")",
+        "endpoint_payload = json.dumps({",
+        "    'code': 0,",
+        "    'msg': 'ok',",
+        "    'data': {",
+        "        'URL': 'ws://127.0.0.1:9/ws?device_id=dev1&service_id=1',",
+        "        'ClientConfig': {'ReconnectCount': -1, 'ReconnectInterval': 60, 'ReconnectNonce': 0, 'PingInterval': 60},",
+        "    },",
+        "}).encode('utf-8')",
+        "fake_http_resp = mock.Mock(status_code=200, content=endpoint_payload)",
+        "connected = threading.Event()",
+        "closed = threading.Event()",
+        "class FakeWSConn:",
+        "    async def recv(self):",
+        "        connected.set()",
+        "        await asyncio.Future()",
+        "    async def send(self, data):",
+        "        pass",
+        "    async def close(self):",
+        "        closed.set()",
+        "async def fake_ws_connect(url, **kwargs):",
+        "    return FakeWSConn()",
+        "async def app_main():",
+        "    app_loop = asyncio.get_running_loop()",
+        "    with mock.patch('src.config.get_config', return_value=cfg), \\",
+        "         mock.patch.object(requests, 'post', return_value=fake_http_resp), \\",
+        "         mock.patch.object(websockets, 'connect', side_effect=fake_ws_connect):",
+        "        client = bp.FeishuStreamClient('cli_test', 'secret')",
+        "        client.start_background()",
+        "        assert await asyncio.to_thread(connected.wait, 5), 'worker failed to connect'",
+        "        assert client._worker_loop is not None",
+        "        assert client._worker_loop is not app_loop",
+        "        assert client.is_running is True",
+        "        client.stop()",
+        "        await asyncio.to_thread(client._background_thread.join, 5)",
+        "        assert not client._background_thread.is_alive()",
+        "        assert client.is_running is False",
+        "        assert closed.is_set()",
+        "        # Verify clean restart still works inside the same running app loop",
+        "        connected.clear()",
+        "        closed.clear()",
+        "        client.start_background()",
+        "        assert await asyncio.to_thread(connected.wait, 5), 'worker failed to reconnect on restart'",
+        "        client.stop()",
+        "        await asyncio.to_thread(client._background_thread.join, 5)",
+        "        assert not client._background_thread.is_alive()",
+        "        assert closed.is_set()",
+        "asyncio.run(app_main())",
+        "print('WORKER_LOOP_OK')",
+    ])
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "WORKER_LOOP_OK" in proc.stdout
+
+
+def test_real_sdk_stop_cancels_in_progress_reconnect_loop_and_allows_restart(monkeypatch):
+    """Real lark-oapi: stop() must cancel an active unlimited _reconnect() loop promptly so restart succeeds."""
+    import asyncio
+    import importlib.util
+    import json
+    import threading
+    import requests
+    import websockets
+
+    if importlib.util.find_spec("lark_oapi") is None:
+        return
+
+    config = mock.Mock(
+        feishu_app_id="cli_test",
+        feishu_app_secret="secret",
+        feishu_domain="feishu",
+        feishu_encrypt_key="",
+        feishu_verification_token="",
+    )
+    endpoint_payload = json.dumps(
+        {
+            "code": 0,
+            "msg": "ok",
+            "data": {
+                "URL": "ws://127.0.0.1:9/ws?device_id=dev2&service_id=2",
+                "ClientConfig": {
+                    "ReconnectCount": -1,
+                    "ReconnectInterval": 60,
+                    "ReconnectNonce": 0,
+                    "PingInterval": 60,
+                },
+            },
+        }
+    ).encode("utf-8")
+    fake_http_resp = mock.Mock(status_code=200, content=endpoint_payload)
+
+    ws_attempts = 0
+    reconnect_attempt_seen = threading.Event()
+    restarted_connected = threading.Event()
+    restarted_closed = threading.Event()
+    allow_connect = False
+
+    class FakeWSConn:
+        async def recv(self):
+            restarted_connected.set()
+            await asyncio.Future()
+
+        async def send(self, data):
+            pass
+
+        async def close(self):
+            restarted_closed.set()
+
+    async def fake_ws_connect(url, **kwargs):
+        nonlocal ws_attempts
+        ws_attempts += 1
+        if not allow_connect:
+            if ws_attempts >= 2:
+                reconnect_attempt_seen.set()
+            raise OSError("simulated network failure")
+        return FakeWSConn()
+
+    monkeypatch.setattr(feishu_stream, "FEISHU_SDK_AVAILABLE", True)
+    monkeypatch.setattr(feishu_stream, "lark", None)
+    monkeypatch.setattr(feishu_stream, "ws", None)
+
+    with mock.patch("src.config.get_config", return_value=config), \
+            mock.patch.object(requests, "post", return_value=fake_http_resp), \
+            mock.patch.object(websockets, "connect", side_effect=fake_ws_connect):
+        client = FeishuStreamClient("cli_test", "secret")
+        client.start_background()
+        # Attempt 1 fails initial _connect(), entering real SDK _reconnect(); attempt 2 fails inside _try_connect()
+        # and puts real SDK into its 60-second unlimited retry sleep.
+        assert reconnect_attempt_seen.wait(timeout=5)
+        first_thread = client._background_thread
+        assert first_thread is not None and first_thread.is_alive()
+
+        # Stop must cancel the active reconnect task immediately (well under the 60s retry interval).
+        client.stop()
+        first_thread.join(timeout=3)
+        assert not first_thread.is_alive()
+        assert client.is_running is False
+        assert client._worker_loop is None
+
+        # Restart must now succeed cleanly with a fresh worker loop and connect.
+        allow_connect = True
+        client.start_background()
+        assert restarted_connected.wait(timeout=5)
+        assert client.is_running is True
+
+        client.stop()
+        assert client._background_thread is not None
+        client._background_thread.join(timeout=3)
+        assert not client._background_thread.is_alive()
+        assert client.is_running is False
+        assert restarted_closed.is_set()
+
+
+def test_real_sdk_stop_as_websocket_handshake_completes_exits_and_allows_restart(monkeypatch):
+    """Real lark-oapi: stop() as WS handshake completes must not let _select() escape cancellation."""
+    import asyncio
+    import importlib.util
+    import json
+    import threading
+    import requests
+    import websockets
+
+    if importlib.util.find_spec("lark_oapi") is None:
+        return
+
+    config = mock.Mock(
+        feishu_app_id="cli_test",
+        feishu_app_secret="secret",
+        feishu_domain="feishu",
+        feishu_encrypt_key="",
+        feishu_verification_token="",
+    )
+    endpoint_payload = json.dumps(
+        {
+            "code": 0,
+            "msg": "ok",
+            "data": {
+                "URL": "ws://127.0.0.1:9/ws?device_id=dev3&service_id=3",
+                "ClientConfig": {
+                    "ReconnectCount": -1,
+                    "ReconnectInterval": 60,
+                    "ReconnectNonce": 0,
+                    "PingInterval": 60,
+                },
+            },
+        }
+    ).encode("utf-8")
+    fake_http_resp = mock.Mock(status_code=200, content=endpoint_payload)
+
+    first_closed = threading.Event()
+    second_connected = threading.Event()
+    second_closed = threading.Event()
+    attempt = 0
+
+    class FirstWSConn:
+        async def recv(self):
+            await asyncio.Future()
+
+        async def send(self, data):
+            pass
+
+        async def close(self):
+            first_closed.set()
+
+    class SecondWSConn:
+        async def recv(self):
+            second_connected.set()
+            await asyncio.Future()
+
+        async def send(self, data):
+            pass
+
+        async def close(self):
+            second_closed.set()
+
+    client: FeishuStreamClient
+
+    async def fake_ws_connect(url, **kwargs):
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            # Trigger stop() right as the handshake completes, before Client.start() creates _select().
+            client.stop()
+            return FirstWSConn()
+        return SecondWSConn()
+
+    monkeypatch.setattr(feishu_stream, "FEISHU_SDK_AVAILABLE", True)
+    monkeypatch.setattr(feishu_stream, "lark", None)
+    monkeypatch.setattr(feishu_stream, "ws", None)
+
+    with mock.patch("src.config.get_config", return_value=config), \
+            mock.patch.object(requests, "post", return_value=fake_http_resp), \
+            mock.patch.object(websockets, "connect", side_effect=fake_ws_connect):
+        client = FeishuStreamClient("cli_test", "secret")
+        client.start_background()
+        first_thread = client._background_thread
+        assert first_thread is not None
+        first_thread.join(timeout=3)
+        assert not first_thread.is_alive()
+        assert client.is_running is False
+        assert first_closed.is_set()
+
+        # Restart must succeed cleanly because the stopped worker exited.
+        client.start_background()
+        assert second_connected.wait(timeout=5)
+        assert client.is_running is True
+
+        client.stop()
+        assert client._background_thread is not None
+        client._background_thread.join(timeout=3)
+        assert not client._background_thread.is_alive()
+        assert second_closed.is_set()
+
+
+def test_real_sdk_overlapping_second_client_cannot_overwrite_active_sdk_loop(monkeypatch):
+    """Real lark-oapi: a second FeishuStreamClient must not overwrite the active client's SDK loop."""
+    import asyncio
+    import importlib.util
+    import json
+    import threading
+    import pytest
+    import requests
+    import websockets
+
+    if importlib.util.find_spec("lark_oapi") is None:
+        return
+
+    config = mock.Mock(
+        feishu_app_id="cli_test",
+        feishu_app_secret="secret",
+        feishu_domain="feishu",
+        feishu_encrypt_key="",
+        feishu_verification_token="",
+    )
+    endpoint_payload = json.dumps(
+        {
+            "code": 0,
+            "msg": "ok",
+            "data": {
+                "URL": "ws://127.0.0.1:9/ws?device_id=dev4&service_id=4",
+                "ClientConfig": {
+                    "ReconnectCount": -1,
+                    "ReconnectInterval": 60,
+                    "ReconnectNonce": 0,
+                    "PingInterval": 60,
+                },
+            },
+        }
+    ).encode("utf-8")
+    fake_http_resp = mock.Mock(status_code=200, content=endpoint_payload)
+
+    connected_events = [threading.Event(), threading.Event()]
+    connect_idx = 0
+
+    class FakeWSConn:
+        def __init__(self, idx: int):
+            self._idx = idx
+
+        async def recv(self):
+            connected_events[self._idx].set()
+            await asyncio.Future()
+
+        async def send(self, data):
+            pass
+
+        async def close(self):
+            pass
+
+    async def fake_ws_connect(url, **kwargs):
+        nonlocal connect_idx
+        idx = connect_idx
+        connect_idx += 1
+        return FakeWSConn(idx)
+
+    monkeypatch.setattr(feishu_stream, "FEISHU_SDK_AVAILABLE", True)
+    monkeypatch.setattr(feishu_stream, "lark", None)
+    monkeypatch.setattr(feishu_stream, "ws", None)
+
+    with mock.patch("src.config.get_config", return_value=config), \
+            mock.patch.object(requests, "post", return_value=fake_http_resp), \
+            mock.patch.object(websockets, "connect", side_effect=fake_ws_connect):
+        client1 = FeishuStreamClient("cli_test_1", "secret_1")
+        client2 = FeishuStreamClient("cli_test_2", "secret_2")
+
+        client1.start_background()
+        assert connected_events[0].wait(timeout=5)
+        ws_client_mod = feishu_stream._get_real_ws_client_module(feishu_stream._resolve_sdk_symbol("ws"))
+        assert ws_client_mod is not None
+        active_sdk_loop = ws_client_mod.loop
+
+        # Overlapping background start on client2 is refused without replacing ws_client_mod.loop.
+        client2.start_background()
+        assert client2.is_running is False
+        assert client2._background_thread is None
+        assert ws_client_mod.loop is active_sdk_loop
+
+        # Overlapping blocking start on client2 raises RuntimeError without replacing ws_client_mod.loop.
+        with pytest.raises(RuntimeError):
+            client2.start()
+        assert client2.is_running is False
+        assert ws_client_mod.loop is active_sdk_loop
+
+        # Overlapping blocking start on the SAME connected client1 must ALSO fail without replacing its loop.
+        active_worker_loop = client1._worker_loop
+        with pytest.raises(RuntimeError):
+            client1.start()
+        assert client1.is_running is True
+        assert client1._worker_loop is active_worker_loop
+        assert ws_client_mod.loop is active_sdk_loop
+
+        # Stopping client1 releases process-wide ownership so client2 can start cleanly.
+        client1.stop()
+        assert client1._background_thread is not None
+        client1._background_thread.join(timeout=3)
+        assert not client1._background_thread.is_alive()
+
+        client2.start_background()
+        assert connected_events[1].wait(timeout=5)
+        assert client2.is_running is True
+
+        client2.stop()
+        assert client2._background_thread is not None
+        client2._background_thread.join(timeout=3)
+        assert not client2._background_thread.is_alive()
+
+
+def test_real_sdk_repeated_stop_still_closes_websocket_cleanly(monkeypatch):
+    """Real lark-oapi: calling stop() twice must not cancel teardown's _disconnect() socket close."""
+    import asyncio
+    import importlib.util
+    import json
+    import threading
+    import requests
+    import websockets
+
+    if importlib.util.find_spec("lark_oapi") is None:
+        return
+
+    config = mock.Mock(
+        feishu_app_id="cli_test",
+        feishu_app_secret="secret",
+        feishu_domain="feishu",
+        feishu_encrypt_key="",
+        feishu_verification_token="",
+    )
+    endpoint_payload = json.dumps(
+        {
+            "code": 0,
+            "msg": "ok",
+            "data": {
+                "URL": "ws://127.0.0.1:9/ws?device_id=dev5&service_id=5",
+                "ClientConfig": {
+                    "ReconnectCount": -1,
+                    "ReconnectInterval": 60,
+                    "ReconnectNonce": 0,
+                    "PingInterval": 60,
+                },
+            },
+        }
+    ).encode("utf-8")
+    fake_http_resp = mock.Mock(status_code=200, content=endpoint_payload)
+
+    connected = threading.Event()
+    closed = threading.Event()
+    client: FeishuStreamClient
+
+    class SlowCloseWSConn:
+        async def recv(self):
+            connected.set()
+            await asyncio.Future()
+
+        async def send(self, data):
+            pass
+
+        async def close(self):
+            # Trigger a second stop() right while teardown is closing the socket.
+            client.stop()
+            await asyncio.sleep(0)
+            closed.set()
+
+    async def fake_ws_connect(url, **kwargs):
+        return SlowCloseWSConn()
+
+    monkeypatch.setattr(feishu_stream, "FEISHU_SDK_AVAILABLE", True)
+    monkeypatch.setattr(feishu_stream, "lark", None)
+    monkeypatch.setattr(feishu_stream, "ws", None)
+
+    with mock.patch("src.config.get_config", return_value=config), \
+            mock.patch.object(requests, "post", return_value=fake_http_resp), \
+            mock.patch.object(websockets, "connect", side_effect=fake_ws_connect):
+        client = FeishuStreamClient("cli_test", "secret")
+        client.start_background()
+        assert connected.wait(timeout=5)
+        assert client._worker_loop is not None
+
+        # Call stop() twice back-to-back (and a third time inside close())
+        client.stop()
+        client.stop()
+        assert client._background_thread is not None
+        client._background_thread.join(timeout=3)
+
+    assert not client._background_thread.is_alive()
+    assert client.is_running is False
+    assert closed.is_set()
+
+
+def test_real_sdk_blocking_start_restores_caller_event_loop_on_failure(monkeypatch):
+    """Real lark-oapi: blocking start() must restore the caller thread's prior asyncio loop on failure."""
+    import asyncio
+    import importlib.util
+    import json
+    import pytest
+    import requests
+
+    if importlib.util.find_spec("lark_oapi") is None:
+        return
+
+    config = mock.Mock(
+        feishu_app_id="cli_test",
+        feishu_app_secret="secret",
+        feishu_domain="feishu",
+        feishu_encrypt_key="",
+        feishu_verification_token="",
+    )
+    # Non-retryable ClientException response (code=100004003 != OK/SYSTEM_BUSY/INTERNAL_ERROR)
+    client_err_payload = json.dumps({"code": 100004003, "msg": "invalid app"}).encode("utf-8")
+    fake_http_resp = mock.Mock(status_code=200, content=client_err_payload)
+
+    monkeypatch.setattr(feishu_stream, "FEISHU_SDK_AVAILABLE", True)
+    monkeypatch.setattr(feishu_stream, "lark", None)
+    monkeypatch.setattr(feishu_stream, "ws", None)
+
+    caller_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(caller_loop)
+    try:
+        with mock.patch("src.config.get_config", return_value=config), \
+                mock.patch.object(requests, "post", return_value=fake_http_resp):
+            client = FeishuStreamClient("cli_test", "secret")
+            with pytest.raises(Exception):
+                client.start()
+        assert asyncio.get_event_loop() is caller_loop
+        assert client.is_running is False
+    finally:
+        asyncio.set_event_loop(None)
+        caller_loop.close()
