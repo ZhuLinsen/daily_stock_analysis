@@ -11,6 +11,7 @@ vertical digit wrapping.
 from __future__ import annotations
 
 import logging
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -334,7 +335,15 @@ def _prepare_stock(s: Any) -> Dict[str, Any]:
 
 
 def _resolve_templates_dir() -> Path:
-    return Path(__file__).resolve().parent.parent.parent / "templates"
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root:
+        bundled = Path(bundle_root) / "templates"
+        if bundled.is_dir():
+            return bundled
+    repo_templates = Path(__file__).resolve().parent.parent.parent / "templates"
+    if bundle_root and not repo_templates.is_dir():
+        return Path(bundle_root) / "templates"
+    return repo_templates
 
 
 def render_email_card_html(viewmodel: Any) -> Optional[str]:
