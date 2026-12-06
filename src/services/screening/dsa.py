@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import requests
 
 from src.services.screening.models import Pick
+from src.services.screening.normalize import normalize_analysis_skills
 
 logger = logging.getLogger(__name__)
 _DEFAULT_ANALYZE_PATH = "/api/v1/analysis/analyze"
@@ -170,11 +171,7 @@ def call_dsa_analysis(
         "selection_source": "import",
         "notify": notify,
     }
-    normalized_skills = [
-        str(skill).strip()
-        for skill in (analysis_skills or [])
-        if isinstance(skill, str) and str(skill).strip()
-    ]
+    normalized_skills = normalize_analysis_skills(analysis_skills)
     if normalized_skills:
         payload["skills"] = normalized_skills
     if query_id:

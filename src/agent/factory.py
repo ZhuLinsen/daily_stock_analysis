@@ -27,6 +27,7 @@ Usage::
 import copy
 import logging
 import math
+from pathlib import Path
 import threading
 from dataclasses import dataclass
 from typing import List, Optional
@@ -470,7 +471,8 @@ def get_skill_manager(config=None):
         from src.config import get_config
         config = get_config()
 
-    current_custom_dir = getattr(config, "agent_skill_dir", None)
+    raw_custom_dir = getattr(config, "agent_skill_dir", None)
+    current_custom_dir = raw_custom_dir if isinstance(raw_custom_dir, (str, Path)) else None
     if _SKILL_MANAGER_PROTOTYPE is not None and current_custom_dir == _SKILL_MANAGER_CUSTOM_DIR:
         return copy.deepcopy(_SKILL_MANAGER_PROTOTYPE)
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
+from src.services.screening.normalize import normalize_analysis_skills
 from src.services.stock_code_utils import is_code_like
 from src.services.stock_list_parser import ParseStatus, parse_analysis_target, split_stock_list
 from src.services.system_config_service import SystemConfigService
@@ -16,16 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 def _normalize_skill_ids(raw: Any) -> List[str]:
-    if not isinstance(raw, list):
-        return []
-    normalized: List[str] = []
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        cleaned = item.strip()
-        if cleaned and cleaned not in normalized:
-            normalized.append(cleaned)
-    return normalized
+    return normalize_analysis_skills(raw)
 
 
 def _resolve_screening_analysis_skills(
@@ -34,11 +26,9 @@ def _resolve_screening_analysis_skills(
 ) -> List[str]:
     """Resolve configured DSA ``analysis_skills`` for a persisted screening run."""
     if isinstance(result_block, dict):
-        persisted = _normalize_skill_ids(
-            result_block.get("analysis_skills") or result_block.get("analysisSkills")
-        )
-        if persisted:
-            return persisted
+        for key in ("analysis_skills", "analysisSkills"):
+            if key in result_block and isinstance(result_block.get(key), list):
+                return normalize_analysis_skills(result_block.get(key))
 
     strategy_key = str(strategy_name or "").strip()
     if not strategy_key:
@@ -51,7 +41,7 @@ def _resolve_screening_analysis_skills(
         strategies = load_all_strategies(ScreeningRuntimeConfig.from_env().strategies_dir)
         strategy = strategies.get(strategy_key)
         if strategy is not None:
-            return _normalize_skill_ids(strategy.analysis_skills)
+            return normalize_analysis_skills(strategy.analysis_skills)
     except Exception:
         logger.warning(
             "Failed to resolve analysis_skills for screening strategy %r",
@@ -178,6 +168,15 @@ def analyze_screening_candidates(
     safe_n = max(1, min(int(top_n), 10))
     extracted = extract_screening_candidates(run_id, top_n=safe_n, db_manager=db_manager)
     resolved_skills = list(extracted.get("analysis_skills") or [])
+    effective_skills: List[str] = []
+    if resolved_skills:
+        from src.agent.factory import normalize_requested_skill_ids
+
+        effective_skills = [
+            skill_id
+            for skill_id in normalize_requested_skill_ids(None, resolved_skills)
+            if skill_id != "all"
+        ]
     queue = task_queue or get_task_queue()
 
     submitted: List[Dict[str, Any]] = []
@@ -194,7 +193,7 @@ def analyze_screening_candidates(
                 stock_name=name,
                 report_type=report_type,
                 selection_source="import",
-                skills=list(resolved_skills) if resolved_skills else None,
+                skills=list(effective_skills) if effective_skills else None,
                 analysis_target=target if target.asset_type == ParseStatus.INDEX else None,
             )
             submitted.append({
@@ -211,7 +210,7 @@ def analyze_screening_candidates(
         "ok": len(failed) == 0,
         "run_id": extracted["run_id"],
         "strategy": extracted["strategy"],
-        "analysis_skills": resolved_skills,
+        "analysis_skills": effective_skills,
         "submitted": submitted,
         "duplicates": duplicates,
         "failed": failed,

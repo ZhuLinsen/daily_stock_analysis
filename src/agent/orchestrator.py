@@ -1228,16 +1228,28 @@ class AgentOrchestrator:
                 skill_instructions=self._resolve_skill_instructions(ctx),
                 technical_skill_policy=self.technical_skill_policy,
             )
-            router = SkillRouter()
+            router = SkillRouter(skill_manager=self.skill_manager)
             selected = router.select_skills(ctx, max_count=4)
             if not selected:
                 return []
 
             from src.agent.skills.skill_agent import SkillAgent
             agents = []
+            seen_skills: set[str] = set()
             for skill_id in selected:
+                cleaned = str(skill_id or "").strip()
+                if not cleaned or cleaned in seen_skills:
+                    continue
+                seen_skills.add(cleaned)
+                if self.skill_manager is not None and self.skill_manager.get(cleaned) is None:
+                    logger.warning(
+                        "[Orchestrator] Skipping uninstalled specialist skill '%s'",
+                        cleaned,
+                    )
+                    continue
                 agent = self._prepare_agent(SkillAgent(
-                    skill_id=skill_id,
+                    skill_id=cleaned,
+                    skill_manager=self.skill_manager,
                     **common_kwargs,
                 ))
                 agents.append(agent)
