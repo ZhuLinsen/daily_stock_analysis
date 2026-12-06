@@ -1,0 +1,115 @@
+"""Offline contracts for missing daily indicators at the Agent and MCP boundaries."""
+
+import asyncio
+import json
+from datetime import date
+from unittest.mock import Mock
+
+import pandas as pd
+import pytest
+
+from data_provider.longbridge_fetcher import LongbridgeFetcher
+from src.agent.factory import get_tool_registry
+from src.agent.llm_adapter import ToolCall
+from src.agent.tools.data_tools import _handle_get_daily_history
+from src.agent.tools.execution import execute_runner_tool_call
+from src.config import Config
+from src.mcp_server import McpReadOnlySurface, build_mcp_server
+from src.services import history_loader
+from src.storage import DatabaseManager
+
+
+def _reject_constant(token):
+    pytest.fail(f"Non-standard JSON number: {token}")
+
+
+@pytest.fixture(params=["agent", "mcp"])
+def call_tool(request):
+    config = Config()
+    args = {"stock_code": "AAPL", "days": 6}
+    if request.param == "agent":
+        registry = get_tool_registry(config)
+
+        def call(name):
+            _, text, ok, *_ = execute_runner_tool_call(
+                tool_call=ToolCall("test", name, args), tool_registry=registry,
+            )
+            assert ok, text
+            return json.loads(text, parse_constant=_reject_constant)
+    else:
+        types = pytest.importorskip("mcp.types")
+        server, _ = build_mcp_server(McpReadOnlySurface(config))
+
+        def call(name):
+            response = asyncio.run(server.request_handlers[types.CallToolRequest](
+                types.CallToolRequest(params=types.CallToolRequestParams(name=name, arguments=args))
+            )).root
+            assert not response.isError, response.content
+            envelope = json.loads(response.content[0].text, parse_constant=_reject_constant)
+            assert envelope["ok"]
+            result = json.loads(envelope["result_text"], parse_constant=_reject_constant)
+            assert result == envelope["result"]
+            return result
+    return call
+
+
+@pytest.fixture
+def daily_bars(tmp_path, monkeypatch):
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(f"sqlite:///{tmp_path / 'history.db'}")
+    monkeypatch.setattr("src.storage.get_db", lambda: db)
+    token = history_loader.set_frozen_target_date(date(2026, 11, 23))
+    fetcher = LongbridgeFetcher()
+    manager = Mock()
+    monkeypatch.setattr(history_loader, "_get_fetcher_manager", lambda: manager)
+
+    def supply(closes, volumes):
+        raw = pd.DataFrame({
+            "date": pd.bdate_range("2026-11-16", periods=6),
+            "open": closes, "high": closes, "low": closes, "close": closes,
+            "volume": volumes, "turnover": [p * v for p, v in zip(closes, volumes)],
+        })
+        monkeypatch.setattr(fetcher, "_fetch_raw_data", lambda *a, **kw: raw.copy())
+        bars = fetcher.get_daily_data("AAPL", "2026-11-16", "2026-11-23")
+        manager.get_daily_data.return_value = (bars, fetcher.name)
+        return manager.get_daily_data
+
+    try:
+        yield supply
+    finally:
+        history_loader.reset_frozen_target_date(token)
+        DatabaseManager.reset_instance()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_longbridge_history_keeps_first_bar(call_tool, daily_bars, cached):
+    closes = [10, 11, 12, 13, 14, 15]
+    fetch = daily_bars(closes, [10] * 6)
+    if cached:
+        # Prime the real SQLite cache independently of the transport under test.
+        assert not _handle_get_daily_history("AAPL", days=6)["cache_hit"]
+
+    result = call_tool("get_daily_history")
+    assert result["cache_hit"] is cached
+    rows = result["data"]
+    assert [row["close"] for row in rows] == closes
+    assert [row["volume"] for row in rows] == [10] * 6
+    assert rows[0]["pct_chg"] is None
+    assert rows[1]["pct_chg"] == pytest.approx(10)
+    assert rows[-1]["ma5"] == 13
+    fetch.assert_called_once()
+
+
+@pytest.mark.parametrize(("closes", "volumes", "correlation"), [
+    ([10, 11, 12, 13, 14, 15], [0] * 6, None),
+    ([10] * 6, [10, 20, 30, 40, 50, 60], None),
+    ([10, 11, 12, 13, 14, 15], [10, 20, 30, 40, 50, 60], 1.0),
+])
+def test_volume_analysis_keeps_other_metrics(call_tool, daily_bars, closes, volumes, correlation):
+    daily_bars(closes, volumes)
+    result = call_tool("get_volume_analysis")
+    assert result["volume_price_corr"] == correlation
+    assert result["latest_volume"] == volumes[-1]
+    assert result["avg_volume_5d"] == sum(volumes[-5:]) / 5
+    assert result["high_volume_days"] == 0
+    assert result["pattern"]

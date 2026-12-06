@@ -92,6 +92,9 @@ class TestStorage(unittest.TestCase):
                 unique_indexes[index_name] = index_columns
             return unique_indexes
 
+    def test_legacy_infinite_volume_ratio_is_missing_in_daily_dict(self):
+        self.assertIsNone(StockDaily(volume_ratio=float("inf")).to_dict()["volume_ratio"])
+
     def test_singleton_rebinds_when_different_db_url_requested(self) -> None:
         """Regression (issue #2436): requesting a different db_url must rebind
         the singleton to the new URL instead of being silently ignored.

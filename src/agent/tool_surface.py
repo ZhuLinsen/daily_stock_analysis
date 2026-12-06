@@ -16,6 +16,7 @@ from src.agent.tools.execution import (
     bind_tool_execution_context,
     build_tool_audit,
     check_tool_execution,
+    dumps_strict_json,
     redact_external_tool_result,
     redact_diagnostic_value,
     reset_tool_execution_context,
@@ -290,9 +291,8 @@ class ToolSurface:
         arguments: Any = None,
     ) -> Dict[str, Any]:
         duration = time.time() - started_at
-        safe_text = result_text or json.dumps(
+        safe_text = result_text or dumps_strict_json(
             {"error": message, "code": code, "retriable": retriable},
-            ensure_ascii=False,
         )
         result_truncated = False
         if context.max_result_bytes is not None and context.max_result_bytes >= 0:
