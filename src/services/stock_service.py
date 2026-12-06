@@ -10,6 +10,7 @@
 """
 
 import logging
+import math
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List
 
@@ -143,6 +144,8 @@ class StockService:
 
             # 转换为响应格式
             data = []
+            skipped = 0
+            first_skipped = None
             for _, row in df.iterrows():
                 date_val = row.get("date")
                 if hasattr(date_val, "strftime"):
@@ -150,17 +153,33 @@ class StockService:
                 else:
                     date_str = str(date_val)
                 
+                close = float(row.get("close", 0))
+                if ohlc_synthesized:
+                    open_, high, low = 0.0, 0.0, 0.0
+                else:
+                    open_, high, low = (float(row.get(k, 0)) for k in ("open", "high", "low"))
+                if not all(math.isfinite(v) for v in (close, open_, high, low)):
+                    skipped += 1
+                    first_skipped = first_skipped or date_str
+                    continue
+
                 data.append({
                     "date": date_str,
-                    "open": 0.0 if ohlc_synthesized else float(row.get("open", 0)),
-                    "high": 0.0 if ohlc_synthesized else float(row.get("high", 0)),
-                    "low": 0.0 if ohlc_synthesized else float(row.get("low", 0)),
-                    "close": float(row.get("close", 0)),
+                    "open": open_,
+                    "high": high,
+                    "low": low,
+                    "close": close,
                     "volume": float(row.get("volume", 0)) if row.get("volume") else None,
                     "amount": float(row.get("amount", 0)) if row.get("amount") else None,
                     "change_percent": float(row.get("pct_chg", 0)) if row.get("pct_chg") else None,
                 })
-            
+
+            if skipped:
+                logger.warning(
+                    "Skipped %d %s history rows with non-finite OHLC (first: %s)",
+                    skipped, stock_code, first_skipped,
+                )
+
             return {
                 "stock_code": stock_code,
                 "stock_name": stock_name,
