@@ -367,8 +367,8 @@ def test_stop_during_ws_client_construction_does_not_start_ws_or_reopen_running(
     ws_client.start.assert_not_called()
 
 
-def test_stop_and_restart_background_ignores_stale_generation():
-    """Rapid start_background -> stop -> start_background must prevent stale thread from touching new generation."""
+def test_stop_at_pre_start_log_prevents_ws_client_start():
+    """OR-COR-bdc36c5c: stop() during pre-start logging must prevent ws_client.start()."""
     import threading
 
     config = mock.Mock(
@@ -376,60 +376,170 @@ def test_stop_and_restart_background_ignores_stale_generation():
         feishu_app_secret="secret",
         feishu_domain="feishu",
     )
-    gen1_entered = threading.Event()
-    gen1_release = threading.Event()
-    gen2_started = threading.Event()
-    gen2_release = threading.Event()
-    call_count = 0
+    entered_log = threading.Event()
+    allow_resume = threading.Event()
+    ws_client = mock.Mock()
+    real_info = feishu_stream.logger.info
 
-    def fake_create_event_handler():
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            gen1_entered.set()
-            assert gen1_release.wait(timeout=5)
-            return mock.Mock(name="gen1_handler")
-        return mock.Mock(name="gen2_handler")
+    def pausing_info(msg, *args, **kwargs):
+        if "Client started, waiting for messages" in str(msg):
+            entered_log.set()
+            assert allow_resume.wait(timeout=5)
+        return real_info(msg, *args, **kwargs)
 
-    gen2_ws = mock.Mock()
+    with mock.patch.object(feishu_stream, "FEISHU_SDK_AVAILABLE", True), \
+            mock.patch("src.config.get_config", return_value=config), \
+            mock.patch.object(feishu_stream, "ws", create=True) as ws, \
+            mock.patch.object(feishu_stream, "lark", create=True), \
+            mock.patch.object(feishu_stream.logger, "info", side_effect=pausing_info):
+        ws.Client.return_value = ws_client
+        client = FeishuStreamClient()
+        with mock.patch.object(client, "_create_event_handler", return_value=mock.Mock()):
+            client.start_background()
+            assert entered_log.wait(timeout=2)
 
-    def gen2_ws_start():
-        gen2_started.set()
-        assert gen2_release.wait(timeout=5)
+            client.stop()
+            assert client.is_running is False
 
-    gen2_ws.start.side_effect = gen2_ws_start
+            allow_resume.set()
+            assert client._background_thread is not None
+            client._background_thread.join(timeout=2)
+
+    assert not client._background_thread.is_alive()
+    assert client.is_running is False
+    assert client._ws_client is None
+    ws_client.start.assert_not_called()
+
+
+def test_real_ws_client_start_guard_aborts_if_stopped_after_registration():
+    """OR-COR-bdc36c5c: even if stop() races after ws_client registration, guarded _get_conn_url aborts before dialing."""
+    import threading
+
+    config = mock.Mock(
+        feishu_app_id="cli_test",
+        feishu_app_secret="secret",
+        feishu_domain="feishu",
+    )
+    entered_start = threading.Event()
+    allow_connect = threading.Event()
+    conn_url_called = False
+
+    class FakeSDKWSClient:
+        def __init__(self, **kwargs):
+            self._auto_reconnect = kwargs.get("auto_reconnect", True)
+
+        def _get_conn_url(self) -> str:
+            nonlocal conn_url_called
+            conn_url_called = True
+            return "wss://example.invalid/ws"
+
+        def start(self) -> None:
+            entered_start.set()
+            assert allow_connect.wait(timeout=5)
+            # Mirrors lark_oapi.ws.Client.start(): calls _get_conn_url inside _connect()
+            try:
+                self._get_conn_url()
+            except Exception:
+                if self._auto_reconnect:
+                    raise AssertionError("auto_reconnect should be disabled on stop abort")
+                raise
 
     with mock.patch.object(feishu_stream, "FEISHU_SDK_AVAILABLE", True), \
             mock.patch("src.config.get_config", return_value=config), \
             mock.patch.object(feishu_stream, "ws", create=True) as ws, \
             mock.patch.object(feishu_stream, "lark", create=True):
-        ws.Client.return_value = gen2_ws
+        ws.Client.side_effect = lambda **kwargs: FakeSDKWSClient(**kwargs)
         client = FeishuStreamClient()
-        with mock.patch.object(client, "_create_event_handler", side_effect=fake_create_event_handler):
+        with mock.patch.object(client, "_create_event_handler", return_value=mock.Mock()):
             client.start_background()
-            thread1 = client._background_thread
-            assert gen1_entered.wait(timeout=2)
+            assert entered_start.wait(timeout=2)
 
             client.stop()
             assert client.is_running is False
 
-            client.start_background()
-            thread2 = client._background_thread
-            assert gen2_started.wait(timeout=2)
-            assert client.is_running is True
+            allow_connect.set()
+            assert client._background_thread is not None
+            client._background_thread.join(timeout=2)
 
-            # Unblock stale generation 1 thread while generation 2 is active
-            gen1_release.set()
-            assert thread1 is not None
-            thread1.join(timeout=2)
-            assert not thread1.is_alive()
-            assert client.is_running is True
-            assert client._ws_client is gen2_ws
+    assert not client._background_thread.is_alive()
+    assert client.is_running is False
+    assert client._ws_client is None
+    assert conn_url_called is False
+
+
+def test_restart_refused_while_previous_background_thread_alive(monkeypatch):
+    """OR-COR-b8c53e76: stop() + start_background() while old receive thread is alive must not spawn a second thread."""
+    import threading
+    import bot.platforms as bot_platforms
+
+    config = mock.Mock(
+        feishu_app_id="cli_test",
+        feishu_app_secret="secret",
+        feishu_domain="feishu",
+    )
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    release_second = threading.Event()
+
+    ws1 = mock.Mock(name="ws1")
+    ws1._auto_reconnect = True
+
+    def ws1_start():
+        first_started.set()
+        assert release_first.wait(timeout=5)
+
+    ws1.start.side_effect = ws1_start
+
+    ws2 = mock.Mock(name="ws2")
+    ws2._auto_reconnect = True
+
+    def ws2_start():
+        second_started.set()
+        assert release_second.wait(timeout=5)
+
+    ws2.start.side_effect = ws2_start
+
+    with mock.patch.object(feishu_stream, "FEISHU_SDK_AVAILABLE", True), \
+            mock.patch("src.config.get_config", return_value=config), \
+            mock.patch.object(feishu_stream, "ws", create=True) as ws, \
+            mock.patch.object(feishu_stream, "lark", create=True):
+        ws.Client.side_effect = [ws1, ws2]
+        client = FeishuStreamClient()
+        monkeypatch.setattr(feishu_stream, "_stream_client", client)
+
+        with mock.patch.object(client, "_create_event_handler", return_value=mock.Mock()):
+            client.start_background()
+            thread1 = client._background_thread
+            assert first_started.wait(timeout=2)
+            assert thread1 is not None and thread1.is_alive()
+
+            # Stop while SDK receive loop thread is still blocked/alive
+            client.stop()
+            assert client.is_running is False
+            assert ws1._auto_reconnect is False
+            assert thread1.is_alive()
+
+            # Restart attempt while old thread is alive must be refused (no colliding 2nd thread)
+            assert bot_platforms.start_feishu_stream_background() is False
+            assert client._background_thread is thread1
+            assert client.is_running is False
             assert ws.Client.call_count == 1
 
+            # Once old thread exits, restart succeeds cleanly
+            release_first.set()
+            thread1.join(timeout=2)
+            assert not thread1.is_alive()
+
+            assert bot_platforms.start_feishu_stream_background() is True
+            thread2 = client._background_thread
+            assert thread2 is not None and thread2 is not thread1
+            assert second_started.wait(timeout=2)
+            assert client.is_running is True
+            assert ws.Client.call_count == 2
+
             client.stop()
-            gen2_release.set()
-            assert thread2 is not None
+            release_second.set()
             thread2.join(timeout=2)
 
     assert client.is_running is False

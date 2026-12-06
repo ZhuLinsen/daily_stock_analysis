@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- [改进] 启动与对话标的识别性能优化：将 `src/notification_sender/feishu_sender.py` 与 `bot/platforms/feishu_stream.py` 的 `lark-oapi` SDK 改为首次使用飞书 App Bot / Stream 模式时按需懒加载（导入期仅探测可用性，本机干净子进程实测冷启动缩短 4~5.6 秒，并保留既有单测 mock 挂点）；优化 `src/data/stock_index_loader.py` 与 `src/agent/chat_object_decision.py` 标的匹配链路，使用首字倒排桶与 `str.find` 替代每条消息对 31,521 条名称逐一编译 `re.finditer`，保持匹配语义等价并将本机实测单条消息耗时由 ~953 ms 降至 <1 ms。
+- [改进] 飞书 Stream 懒加载与对话标的识别性能优化：将 `bot/platforms/feishu_stream.py` 与 `bot/platforms/__init__.py` 的 `lark-oapi` SDK 改为首次启用飞书 Stream 模式时按需懒加载（消除导入 `bot.platforms` / 企微 AI Bot 时的 ~4~5 秒冷导入阻塞，并补齐依赖缺失 fail-fast、动态 `FEISHU_SDK_AVAILABLE` 同步及启停竞态保护），同时将 `src/notification_sender/feishu_sender.py` 的懒加载重构为私有缓存与冷态 mock 安全挂点；优化 `src/data/stock_index_loader.py` 与 `src/agent/chat_object_decision.py` 标的匹配链路，使用首字倒排桶与 `str.find` 替代每条消息对 31,521 条名称逐一编译 `re.finditer`，保持匹配语义等价并将本机实测单条消息耗时由 ~953 ms 降至 <1 ms。
 - [新功能] Server酱推送通道（复用 `SERVERCHAN3_SENDKEY`）新增 **Server酱 Max（`scx-`）** 自动路由与严格格式校验，兼容既有 Server酱³（`sctp`）与 Turbo（`SCT`），并补齐响应 `readkey`/URL 日志与决策信号脱敏及纯空白 SendKey 判定统一。
 
 - [修复] 补齐 Docker 镜像（`docker/Dockerfile`）与 Windows/macOS 桌面端 PyInstaller 打包（`scripts/build-backend.ps1`、`scripts/build-backend-macos.sh`）缺失的 `templates/` Jinja2 报告模板目录及构建后产物校验，在 `email_card_renderer` 与 `report_renderer` 中支持 PyInstaller `_MEIPASS` 冻结路径解析；将飞书 `feishu_sender` 的 `lark_oapi` 改为首次调用 App Bot SDK 时按需加载以消除导入期事件循环/回环套接字副作用与 Python 3.12+ 弃用告警，并修正 `--doctor` 在非本地 CLI 后端且可用模型数为 0 时误报 `ready=True` 的问题。

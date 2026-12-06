@@ -22,6 +22,7 @@ https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/server-side-sdk/python--sd
 """
 
 import importlib.util
+import inspect
 import json
 import logging
 import sys
@@ -788,6 +789,24 @@ class FeishuStreamClient:
 
         return event_handler
 
+    def _wrap_ws_client_start_guard(self, ws_client: Any, generation: int) -> None:
+        """Guard a real lark_oapi.ws.Client against connecting after stop()."""
+        orig_get_conn_url = getattr(ws_client, "_get_conn_url", None)
+        if not inspect.ismethod(orig_get_conn_url):
+            return
+
+        def _guarded_get_conn_url() -> str:
+            if not self._is_generation_active(generation):
+                ws_client._auto_reconnect = False
+                raise _StartAbortedError()
+            conn_url = orig_get_conn_url()
+            if not self._is_generation_active(generation):
+                ws_client._auto_reconnect = False
+                raise _StartAbortedError()
+            return conn_url
+
+        ws_client._get_conn_url = _guarded_get_conn_url
+
     def start(self) -> None:
         """
         启动 Stream 客户端（阻塞）
@@ -810,6 +829,7 @@ class FeishuStreamClient:
 
         prev_generation = getattr(self._thread_local, "generation", None)
         self._thread_local.generation = generation
+        ws_client: Optional[Any] = None
         try:
             # 创建事件处理器
             event_handler = self._create_event_handler()
@@ -834,12 +854,24 @@ class FeishuStreamClient:
                 log_level=sdk_lark.LogLevel.WARNING,
                 auto_reconnect=True
             )
+            self._wrap_ws_client_start_guard(ws_client, generation)
+
+            if not self._is_generation_active(generation):
+                return
+
+            logger.info("[Feishu Stream] Client started, waiting for messages...")
 
             with self._lifecycle_lock:
                 if not self._is_generation_active_locked(generation):
                     return
                 self._ws_client = ws_client
+
+            # 启动（阻塞）
+            ws_client.start()
         except _StartAbortedError:
+            with self._lifecycle_lock:
+                if ws_client is not None and self._ws_client is ws_client:
+                    self._ws_client = None
             logger.debug("[Feishu Stream] Startup aborted because client was stopped")
             return
         except Exception:
@@ -851,11 +883,6 @@ class FeishuStreamClient:
             raise
         finally:
             self._thread_local.generation = prev_generation
-
-        logger.info("[Feishu Stream] Client started, waiting for messages...")
-
-        # 启动（阻塞）
-        ws_client.start()
 
     def start_background(self) -> None:
         """
@@ -870,8 +897,13 @@ class FeishuStreamClient:
             )
 
         with self._lifecycle_lock:
-            if self._running and self._background_thread and self._background_thread.is_alive():
-                logger.warning("[Feishu Stream] Client is already running")
+            if self._background_thread and self._background_thread.is_alive():
+                if self._running:
+                    logger.warning("[Feishu Stream] Client is already running")
+                else:
+                    logger.warning(
+                        "[Feishu Stream] Previous background thread is still alive; refusing to start a second thread"
+                    )
                 return
 
             self._start_generation += 1
@@ -924,6 +956,9 @@ class FeishuStreamClient:
             self._stop_event.set()
             handler = self._message_handler
             self._message_handler = None
+            ws_client = self._ws_client
+        if ws_client is not None and isinstance(getattr(ws_client, "_auto_reconnect", None), bool):
+            ws_client._auto_reconnect = False
         if handler is not None:
             handler.shutdown(wait=False)
         logger.info("[Feishu Stream] Client stopped")
@@ -967,5 +1002,5 @@ def start_feishu_stream_background() -> bool:
         except ImportError as e:
             logger.warning(f"[Feishu Stream] Failed to start client: {e}")
             return False
-        return True
+        return client.is_running
     return False
