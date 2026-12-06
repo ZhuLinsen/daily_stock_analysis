@@ -16,7 +16,13 @@ from urllib.parse import urlparse
 import requests
 
 from src.config import Config
-from src.formatters import strip_hidden_markdown_metadata
+from src.formatters import (
+    chunk_content_by_max_words,
+    format_slack_mrkdwn,
+    markdown_tables_to_key_value_rows,
+    markdown_to_plain_text,
+    strip_hidden_markdown_metadata,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -255,6 +261,15 @@ class CustomWebhookSender:
                         success_count += 1
                     else:
                         logger.error(f"Custom Webhook {i+1} (DingTalk) send failed")
+                    continue
+
+                # Discord Webhook（无自定义模板时压平表格并按 2000 字符完整分片，不再硬截断 1900 字丢尾）
+                if self._is_discord_webhook(url) and self._build_custom_webhook_template_payload(content) is None:
+                    if self._send_discord_chunked(url, content):
+                        logger.info(f"Custom Webhook {i+1} (Discord) sent successfully")
+                        success_count += 1
+                    else:
+                        logger.error(f"Custom Webhook {i+1} (Discord) send failed")
                     continue
 
                 # 其他 Webhook：单次发送
@@ -602,17 +617,17 @@ class CustomWebhookSender:
                 "msgtype": "markdown",
                 "markdown": {
                     "title": "股票分析报告",
-                    "text": sanitized_content
+                    "text": markdown_tables_to_key_value_rows(sanitized_content, bullet="•")
                 }
             }
         
         # Discord Webhook
         if 'discord.com/api/webhooks' in url_lower or 'discordapp.com/api/webhooks' in url_lower:
-            # Discord 限制 2000 字符
+            formatted_discord = markdown_tables_to_key_value_rows(sanitized_content, bullet="•")
             truncated = (
-                sanitized_content[:1900] + "..."
-                if len(sanitized_content) > 1900
-                else sanitized_content
+                formatted_discord[:1997] + "..."
+                if len(formatted_discord) > 2000
+                else formatted_discord
             )
             return {
                 "content": truncated
@@ -621,15 +636,15 @@ class CustomWebhookSender:
         # Slack Incoming Webhook
         if 'hooks.slack.com' in url_lower:
             return {
-                "text": sanitized_content,
+                "text": format_slack_mrkdwn(sanitized_content),
                 "mrkdwn": True
             }
         
-        # Bark (iOS 推送)，正文由调用方按 APNs payload 字节上限截断
+        # Bark (iOS 推送)，先转清爽纯文本再由调用方按 APNs payload 字节上限截断
         if self._is_bark_webhook(url):
             return {
                 "title": "股票分析报告",
-                "body": sanitized_content,
+                "body": markdown_to_plain_text(sanitized_content),
                 "group": "stock"
             }
         
@@ -724,12 +739,37 @@ class CustomWebhookSender:
             total_hint = max(len(chunks) * 2, int("9" * max(2, len(str(len(chunks))))))
         return []
 
+    def _send_discord_chunked(self, url: str, content: str, max_chars: int = 2000) -> bool:
+        """Flatten tables and split long Discord webhook messages cleanly within 2000 chars."""
+        sanitized = strip_hidden_markdown_metadata(content).strip()
+        if not sanitized:
+            logger.warning("Custom Webhook Discord message content is empty, skipping")
+            return False
+        formatted = markdown_tables_to_key_value_rows(sanitized, bullet="•")
+        chunks = chunk_content_by_max_words(formatted, max_chars)
+        if len(chunks) > 1:
+            chunks = chunk_content_by_max_words(formatted, max_chars, add_page_marker=True)
+        total = len(chunks)
+        ok = 0
+        for idx, chunk in enumerate(chunks):
+            try:
+                if self._post_custom_webhook(url, {"content": chunk}, timeout=30):
+                    ok += 1
+                else:
+                    logger.error("Custom Webhook Discord chunk %d/%d send failed", idx + 1, total)
+            except Exception as exc:
+                logger.error("Custom Webhook Discord chunk %d/%d exception: %s", idx + 1, total, exc)
+            if idx < total - 1:
+                time.sleep(1)
+        return ok == total
+
     def _send_dingtalk_chunked(self, url: str, content: str, max_bytes: int = 20000) -> bool:
         import time as _time
         content = strip_hidden_markdown_metadata(content).strip()
         if not content:
             logger.warning("Custom Webhook DingTalk message content is empty, skipping")
             return False
+        content = markdown_tables_to_key_value_rows(content, bullet="•")
 
         chunks = self._split_dingtalk_chunks(content, max_bytes)
         if not chunks:

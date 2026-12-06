@@ -15,7 +15,7 @@ import inspect
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import uuid
 
 from src.config import get_config
@@ -64,6 +64,7 @@ class MarketReviewRunResult:
 
     report: str
     market_review_payload: Dict[str, Any] = field(default_factory=dict)
+    viewmodel: Optional[Any] = None
 
 
 def _refresh_market_review_history_diagnostics(*, query_id: str) -> None:
@@ -184,6 +185,39 @@ def _resolve_market_review_regions(raw_region: Optional[str]) -> list[str]:
     return normalized.split(",")
 
 
+def _get_market_review_progress_text(language: str, stage: str) -> str:
+    normalized = normalize_report_language(language)
+    if normalized in ("en", "ko"):
+        messages = {
+            "prepare": "Preparing market review data...",
+            "save": "Saving market review report and history...",
+            "notify": "Sending market review notification...",
+        }
+    else:
+        messages = {
+            "prepare": "正在准备大盘复盘数据...",
+            "save": "正在保存大盘复盘报告与历史记录...",
+            "notify": "正在发送大盘复盘推送通知...",
+        }
+    return messages.get(stage, "")
+
+
+def _get_market_review_progress_label(language: str, market: str, zh_label: str) -> str:
+    normalized = normalize_report_language(language)
+    if normalized in ("en", "ko"):
+        labels = {
+            "cn": "A-share",
+            "hk": "HK",
+            "us": "US",
+            "jp": "Japan",
+            "kr": "Korea",
+            "tw": "Taiwan",
+            "au": "ASX",
+        }
+        return labels.get(market, market.upper())
+    return zh_label
+
+
 def run_market_review(
     notifier: NotificationService,
     analyzer: Optional[GeminiAnalyzer] = None,
@@ -197,6 +231,7 @@ def run_market_review(
     save_report_file: bool = True,
     persist_history: bool = True,
     trigger_source: str = "cli",
+    progress_callback: Optional[Callable[[int, str], None]] = None,
 ) -> Optional[str] | Optional[MarketReviewRunResult]:
     """
     执行大盘复盘分析
@@ -219,7 +254,8 @@ def run_market_review(
     """
     runtime_config = config or get_config()
     history_query_id = query_id or f"market_review_{uuid.uuid4().hex}"
-    review_text = _get_market_review_text(getattr(runtime_config, "report_language", "zh"))
+    report_language = getattr(runtime_config, "report_language", "zh")
+    review_text = _get_market_review_text(report_language)
     raw_region = (
         override_region
         if override_region is not None
@@ -234,15 +270,42 @@ def run_market_review(
         persist_region,
     )
 
+    last_progress = 0
+
+    def _emit_progress(progress: int, message: str) -> None:
+        nonlocal last_progress
+        if progress_callback is None:
+            return
+        clamped = max(1, min(99, int(progress)))
+        if clamped < last_progress:
+            clamped = last_progress
+        last_progress = clamped
+        try:
+            progress_callback(clamped, str(message))
+        except Exception as exc:
+            logger.debug(
+                "[MarketReview] component=market_review action=progress_callback "
+                "status=failed query_id=%s error=%s",
+                history_query_id,
+                exc,
+            )
+
+    primary_overview: Optional[Any] = None
+    review_viewmodel: Optional[Any] = None
+
     try:
         if len(run_markets) > 1:
             # 多市场顺序执行，合并报告
             parts = []
             market_light_snapshots: Dict[str, Dict[str, Any]] = {}
             market_review_payloads: Dict[str, Dict[str, Any]] = {}
-            for mkt, title_key, label in _MARKET_REVIEW_MARKETS:
-                if mkt not in run_markets:
-                    continue
+            selected_markets = [
+                (mkt, title_key, label)
+                for mkt, title_key, label in _MARKET_REVIEW_MARKETS
+                if mkt in run_markets
+            ]
+            total_markets = len(selected_markets)
+            for market_idx, (mkt, title_key, label) in enumerate(selected_markets):
                 logger.info(
                     "[MarketReview] component=market_review action=build_report "
                     "trigger_source=%s query_id=%s region=%s label=%s",
@@ -257,7 +320,31 @@ def run_market_review(
                     region=mkt,
                     config=runtime_config,
                 )
-                review_result = mkt_analyzer.run_daily_review_with_snapshot()
+                if progress_callback is not None and total_markets > 0:
+                    slice_start = 15.0 + (73.0 * market_idx) / total_markets
+                    slice_end = 15.0 + (73.0 * (market_idx + 1)) / total_markets
+                    market_prefix = _get_market_review_progress_label(report_language, mkt, label)
+                    _emit_progress(
+                        max(15, min(88, int(round(slice_start)))),
+                        f"[{market_prefix}] {_get_market_review_progress_text(report_language, 'prepare')}",
+                    )
+
+                    def _market_progress(
+                        stage_progress: int,
+                        stage_message: str,
+                        start: float = slice_start,
+                        end: float = slice_end,
+                        prefix: str = market_prefix,
+                    ) -> None:
+                        ratio = max(0, min(100, int(stage_progress))) / 100.0
+                        mapped = max(15, min(88, int(round(start + ratio * (end - start)))))
+                        _emit_progress(mapped, f"[{prefix}] {stage_message}")
+
+                    review_result = mkt_analyzer.run_daily_review_with_snapshot(
+                        progress_callback=_market_progress
+                    )
+                else:
+                    review_result = mkt_analyzer.run_daily_review_with_snapshot()
                 mkt_report = review_result.report
                 _collect_market_light_snapshot(
                     market_light_snapshots,
@@ -295,7 +382,19 @@ def run_market_review(
                 region=run_region,
                 config=runtime_config,
             )
-            review_result = market_analyzer.run_daily_review_with_snapshot()
+            if progress_callback is not None:
+                _emit_progress(15, _get_market_review_progress_text(report_language, "prepare"))
+
+                def _single_market_progress(stage_progress: int, stage_message: str) -> None:
+                    mapped = max(15, min(88, int(stage_progress)))
+                    _emit_progress(mapped, stage_message)
+
+                review_result = market_analyzer.run_daily_review_with_snapshot(
+                    progress_callback=_single_market_progress
+                )
+            else:
+                review_result = market_analyzer.run_daily_review_with_snapshot()
+            primary_overview = getattr(review_result, "overview", None)
             review_report = review_result.report
             market_light_snapshots = {}
             _collect_market_light_snapshot(
@@ -316,7 +415,7 @@ def run_market_review(
                 review_report=review_report,
                 payloads=market_review_payloads,
                 region=persist_region,
-                language=getattr(runtime_config, "report_language", "zh"),
+                language=report_language,
                 root_title=review_text["root_title"],
             )
             markdown_report = _render_market_review_payload_markdown(
@@ -327,6 +426,8 @@ def run_market_review(
                 market_review_payload,
                 review_report=review_report,
             )
+            if save_report_file or persist_history:
+                _emit_progress(92, _get_market_review_progress_text(report_language, "save"))
             if save_report_file:
                 # 保存报告到文件
                 date_str = datetime.now().strftime('%Y%m%d')
@@ -372,6 +473,7 @@ def run_market_review(
                     attempts=0,
                 )
             elif send_notification and notifier.is_available():
+                _emit_progress(96, _get_market_review_progress_text(report_language, "notify"))
                 # 添加标题
                 report_content = _render_market_review_payload_markdown(
                     market_review_payload,
@@ -383,13 +485,26 @@ def run_market_review(
                     "route_type": "report",
                 }
                 try:
-                    supports_payload = (
-                        "structured_payload" in inspect.signature(notifier.send).parameters
-                    )
+                    send_params = inspect.signature(notifier.send).parameters
                 except (TypeError, ValueError):
-                    supports_payload = False
-                if supports_payload:
+                    send_params = {}
+                if "structured_payload" in send_params:
                     send_kwargs["structured_payload"] = market_review_payload
+                if "viewmodel" in send_params and primary_overview is not None:
+                    try:
+                        from src.services.report_viewmodel import build_market_review_viewmodel
+
+                        review_viewmodel = build_market_review_viewmodel(
+                            primary_overview,
+                            report_markdown=report_content,
+                            report_language=getattr(runtime_config, "report_language", "zh"),
+                        )
+                        send_kwargs["viewmodel"] = review_viewmodel
+                    except Exception as vm_exc:
+                        logger.warning(
+                            "[MarketReview] Failed to build market review ViewModel; falling back to Markdown: %s",
+                            vm_exc,
+                        )
                 success = notifier.send(report_content, **send_kwargs)
                 _record_market_review_notification_run(
                     query_id=history_query_id,
@@ -445,9 +560,24 @@ def run_market_review(
                 )
             
             if return_structured:
+                if review_viewmodel is None and primary_overview is not None:
+                    try:
+                        from src.services.report_viewmodel import build_market_review_viewmodel
+
+                        review_viewmodel = build_market_review_viewmodel(
+                            primary_overview,
+                            report_markdown=markdown_report,
+                            report_language=getattr(runtime_config, "report_language", "zh"),
+                        )
+                    except Exception as vm_exc:
+                        logger.warning(
+                            "[MarketReview] Failed to build structured return ViewModel: %s",
+                            vm_exc,
+                        )
                 return MarketReviewRunResult(
                     report=review_report,
                     market_review_payload=market_review_payload,
+                    viewmodel=review_viewmodel,
                 )
             if merge_notification:
                 return merge_markdown_report

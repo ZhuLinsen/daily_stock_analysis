@@ -33,6 +33,10 @@ from src.formatters import (
     strip_hidden_markdown_metadata,
 )
 from src.report_language import SUPPORTED_REPORT_LANGUAGES, get_report_labels
+from src.services.feishu_card_builder import (
+    build_feishu_cards_v2,
+    extract_card_v2_fallback_markdown,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -369,7 +373,69 @@ class FeishuSender:
     # App Bot send helpers
     # ------------------------------------------------------------------
 
-    def _send_via_app_bot(self, content: str) -> bool:
+    def _try_send_v2_via_app_bot(self, client: Any, viewmodel: Any) -> Optional[bool]:
+        """Attempt Card JSON 2.0 delivery via App Bot.
+
+        Returns:
+            ``True`` when all v2 cards (or per-card fallback for later rejected cards) succeeded;
+            ``None`` when card 0 was explicitly rejected before delivery (or build/size failed)
+            so the caller should automatically fall back to Card 1.0;
+            ``False`` when delivery outcome is ambiguous (timeout/network error) or a later card failed.
+        """
+        def _prepare(web_url: str) -> Optional[list[Tuple[Dict[str, Any], str]]]:
+            try:
+                cards = build_feishu_cards_v2(
+                    viewmodel,
+                    web_url=web_url,
+                    max_card_bytes=max(2_000, min(self._feishu_max_bytes, _APP_MAX_REQUEST_BYTES) - 4_000),
+                    ensure_ascii_budget=False,
+                )
+            except Exception as e:
+                logger.warning("Feishu App Bot Card 2.0 build failed, falling back to Card 1.0: %s", e)
+                return None
+            if not cards:
+                return None
+            prepared = [(card, json.dumps(card, ensure_ascii=False)) for card in cards]
+            if any(self._app_card_request_bytes(payload) > _APP_MAX_REQUEST_BYTES for _, payload in prepared):
+                return None
+            return prepared
+
+        prepared_cards = _prepare(self._web_url)
+        if prepared_cards is None and self._web_url:
+            logger.warning("Feishu App Bot Card 2.0 exceeded budget, retrying without workbench button")
+            prepared_cards = _prepare("")
+        if not prepared_cards:
+            logger.warning("Feishu App Bot Card 2.0 unavailable or over size limit, falling back to Card 1.0")
+            return None
+
+        all_ok = True
+        for i, (card_obj, card_json) in enumerate(prepared_cards):
+            self._last_app_send_outcome = None
+            ok = self._app_send_raw(client, "interactive", card_json)
+            if not ok:
+                outcome = getattr(self, "_last_app_send_outcome", None)
+                if outcome == "ambiguous":
+                    logger.error(
+                        "Feishu App Bot Card 2.0 chunk %d/%d had ambiguous network/timeout error; skipping fallback to prevent duplicates",
+                        i + 1, len(prepared_cards),
+                    )
+                    return False
+                if i == 0:
+                    logger.warning("Feishu App Bot Card 2.0 rejected on first card, falling back to Card 1.0")
+                    return None
+                # Card 0 already delivered: fall back ONLY for this rejected card without resending card 0
+                logger.warning(
+                    "Feishu App Bot Card 2.0 chunk %d/%d rejected, falling back to Card 1.0 for remaining card only",
+                    i + 1, len(prepared_cards),
+                )
+                fallback_md = extract_card_v2_fallback_markdown(card_obj)
+                if not fallback_md or not self._send_via_app_bot(fallback_md):
+                    all_ok = False
+            if i < len(prepared_cards) - 1:
+                time.sleep(1)
+        return all_ok
+
+    def _send_via_app_bot(self, content: str, *, viewmodel: Optional[Any] = None) -> bool:
         """Send message through the Feishu App Bot, chunking if necessary."""
         if not self._feishu_chat_id:
             logger.warning("FEISHU_CHAT_ID not configured, skipping App Bot send")
@@ -378,6 +444,11 @@ class FeishuSender:
         client = self._ensure_app_client()
         if client is None:
             return False
+
+        if viewmodel is not None:
+            v2_result = self._try_send_v2_via_app_bot(client, viewmodel)
+            if v2_result is not None:
+                return v2_result
 
         header = self._infer_card_header(content)
         formatted = format_feishu_markdown(content)
@@ -468,6 +539,7 @@ class FeishuSender:
             return False
 
         last_status: Optional[str] = None
+        saw_explicit_rejection = False
 
         for attempt in range(_APP_SEND_RETRIES):
             try:
@@ -487,8 +559,10 @@ class FeishuSender:
 
             if resp.success():
                 logger.info("App Bot message sent successfully (type=%s)", msg_type)
+                self._last_app_send_outcome = "ok"
                 return True
 
+            saw_explicit_rejection = True
             try:
                 log_id = resp.get_log_id()
             except (AttributeError, Exception):
@@ -511,13 +585,20 @@ class FeishuSender:
 
         if last_status:
             logger.error("App Bot send permanently failed: %s", last_status)
+        self._last_app_send_outcome = "rejected" if saw_explicit_rejection else "ambiguous"
         return False
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
-    def send_to_feishu(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
+    def send_to_feishu(
+        self,
+        content: str,
+        *,
+        timeout_seconds: Optional[float] = None,
+        viewmodel: Optional[Any] = None,
+    ) -> bool:
         """
         Push a message to Feishu.
 
@@ -525,6 +606,9 @@ class FeishuSender:
           1. **Webhook** – when ``feishu_webhook_url`` is configured.
           2. **App Bot** – when ``feishu_app_id`` + ``feishu_app_secret``
              + ``feishu_chat_id`` are all configured and webhook is absent.
+
+        When ``viewmodel`` is provided, attempts native Card JSON 2.0 first and
+        automatically falls back to Card 1.0 on build, size, or API rejection.
 
         Returns:
             Whether the send succeeded.
@@ -534,7 +618,13 @@ class FeishuSender:
             return False
         sanitized_content = strip_hidden_markdown_metadata(content).strip()
         if self._feishu_url:
+            if viewmodel is not None:
+                return self._send_via_webhook(
+                    sanitized_content, timeout_seconds=timeout_seconds, viewmodel=viewmodel
+                )
             return self._send_via_webhook(sanitized_content, timeout_seconds=timeout_seconds)
+        if viewmodel is not None:
+            return self._send_via_app_bot(sanitized_content, viewmodel=viewmodel)
         return self._send_via_app_bot(sanitized_content)
 
     def send_feishu_file(self, file_path: str) -> bool:
@@ -695,8 +785,156 @@ class FeishuSender:
     # Webhook path
     # ------------------------------------------------------------------
 
-    def _send_via_webhook(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
+    def _post_webhook_payload_status(
+        self, payload: Dict[str, Any], timeout_seconds: Optional[float]
+    ) -> str:
+        """POST a single JSON payload to the Feishu webhook and return delivery status.
+
+        Returns:
+            ``"ok"`` when Feishu returned HTTP 200 and ``code == 0``;
+            ``"rejected"`` on explicit API rejection (HTTP 4xx or HTTP 200 with ``code != 0``);
+            ``"ambiguous"`` on network/timeout/5xx/non-JSON errors where delivery is uncertain.
+        """
+        try:
+            response = requests.post(
+                self._feishu_url,
+                json=payload,
+                timeout=timeout_seconds or _WEBHOOK_SEND_TIMEOUT_SECONDS,
+                verify=self._webhook_verify_ssl,
+            )
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.RequestException,
+        ) as e:
+            logger.error("Feishu Webhook network request exception: %s", e)
+            return "ambiguous"
+        if response.status_code == 200:
+            try:
+                result = response.json()
+            except (ValueError, AttributeError):
+                logger.error("Feishu Webhook returned non-JSON response: %s", response.text[:200])
+                return "ambiguous"
+            if not isinstance(result, dict):
+                logger.error("Feishu Webhook returned unexpected format: %s", type(result).__name__)
+                return "ambiguous"
+            code = result.get("code") if "code" in result else result.get("StatusCode")
+            if code == 0:
+                logger.info("Feishu Webhook message sent successfully")
+                return "ok"
+            logger.error(
+                "Feishu Webhook returned error [code=%s]: %s",
+                code,
+                result.get("msg") or result.get("StatusMessage", "Unknown error"),
+            )
+            return "rejected"
+        logger.error("Feishu Webhook request failed: HTTP %d", response.status_code)
+        if 400 <= response.status_code < 500:
+            return "rejected"
+        return "ambiguous"
+
+    def _post_webhook_payload(
+        self, payload: Dict[str, Any], timeout_seconds: Optional[float]
+    ) -> bool:
+        """POST a single JSON payload to the Feishu webhook and check API status."""
+        return self._post_webhook_payload_status(payload, timeout_seconds) == "ok"
+
+    def _try_send_v2_via_webhook(
+        self, viewmodel: Any, *, timeout_seconds: Optional[float] = None
+    ) -> Optional[bool]:
+        """Attempt Card JSON 2.0 delivery via Webhook.
+
+        Returns ``True`` if all v2 cards (or per-card fallback for later rejected
+        cards) succeeded, ``None`` if card 0 was explicitly rejected before
+        delivery or build/size failed (caller falls back to full Card 1.0), or
+        ``False`` on ambiguous network/timeout error (avoiding duplicate sends)
+        or unrecovered subsequent card failure.
+        """
+        sample_security_fields = self._build_security_fields()
+        card_budget = max(2_000, min(self._feishu_max_bytes, _WEBHOOK_MAX_REQUEST_BYTES) - 1_500)
+
+        def _prepare(web_url: str) -> Optional[list[Dict[str, Any]]]:
+            try:
+                cards = build_feishu_cards_v2(
+                    viewmodel,
+                    web_url=web_url,
+                    keyword=self._feishu_keyword,
+                    max_card_bytes=card_budget,
+                    ensure_ascii_budget=True,
+                )
+            except Exception as e:
+                logger.warning("Feishu Webhook Card 2.0 build failed, falling back to Card 1.0: %s", e)
+                return None
+            if not cards:
+                return None
+            payloads = [
+                {"msg_type": "interactive", "card": card, **sample_security_fields}
+                for card in cards
+            ]
+            if any(self._webhook_payload_bytes(p) > _WEBHOOK_MAX_REQUEST_BYTES for p in payloads):
+                return None
+            return payloads
+
+        payloads = _prepare(self._web_url)
+        if payloads is None and self._web_url:
+            logger.warning("Feishu Webhook Card 2.0 exceeded budget, retrying without workbench button")
+            payloads = _prepare("")
+        if not payloads:
+            logger.warning("Feishu Webhook Card 2.0 unavailable or over size limit, falling back to Card 1.0")
+            return None
+
+        all_ok = True
+        for i, payload in enumerate(payloads):
+            payload.update(self._build_security_fields())
+            if self._webhook_payload_bytes(payload) > _WEBHOOK_MAX_REQUEST_BYTES:
+                if i == 0:
+                    logger.warning("Feishu Webhook Card 2.0 exceeded wire limit, falling back to Card 1.0")
+                    return None
+                logger.warning(
+                    "Feishu Webhook Card 2.0 chunk %d/%d exceeded wire limit, falling back for remaining card only",
+                    i + 1, len(payloads),
+                )
+                fallback_md = extract_card_v2_fallback_markdown(payload["card"])
+                if not fallback_md or not self._send_via_webhook(fallback_md, timeout_seconds=timeout_seconds):
+                    all_ok = False
+                continue
+
+            status = self._post_webhook_payload_status(payload, timeout_seconds)
+            if status != "ok":
+                if status == "ambiguous":
+                    logger.error(
+                        "Feishu Webhook Card 2.0 chunk %d/%d had ambiguous network/timeout error; skipping fallback to prevent duplicates",
+                        i + 1, len(payloads),
+                    )
+                    return False
+                if i == 0:
+                    logger.warning("Feishu Webhook Card 2.0 rejected on first card, falling back to Card 1.0")
+                    return None
+                # Card 0 already delivered: fall back ONLY for this rejected card, never resending card 0
+                logger.warning(
+                    "Feishu Webhook Card 2.0 chunk %d/%d rejected, falling back to Card 1.0 for remaining card only",
+                    i + 1, len(payloads),
+                )
+                fallback_md = extract_card_v2_fallback_markdown(payload["card"])
+                if not fallback_md or not self._send_via_webhook(fallback_md, timeout_seconds=timeout_seconds):
+                    all_ok = False
+            if i < len(payloads) - 1:
+                time.sleep(1)
+        return all_ok
+
+    def _send_via_webhook(
+        self,
+        content: str,
+        *,
+        timeout_seconds: Optional[float] = None,
+        viewmodel: Optional[Any] = None,
+    ) -> bool:
         """Budget the report using the same JSON encoding as requests.post."""
+        if viewmodel is not None:
+            v2_result = self._try_send_v2_via_webhook(viewmodel, timeout_seconds=timeout_seconds)
+            if v2_result is not None:
+                return v2_result
+
         header = self._infer_card_header(content)
         formatted_content = format_feishu_markdown(content)
         content_budget = self._feishu_max_bytes - len(self._get_keyword_prefix().encode("utf-8"))
@@ -807,48 +1045,16 @@ class FeishuSender:
         """Send a single Feishu webhook message (interactive card, fallback text)."""
         security_fields = self._build_security_fields()
 
-        def _post_payload(payload: Dict[str, Any]) -> bool:
-            try:
-                response = requests.post(
-                    self._feishu_url,
-                    json=payload,
-                    timeout=timeout_seconds or _WEBHOOK_SEND_TIMEOUT_SECONDS,
-                    verify=self._webhook_verify_ssl,
-                )
-            except (requests.exceptions.ConnectionError,
-                     requests.exceptions.Timeout,
-                     requests.exceptions.RequestException) as e:
-                logger.error("Feishu Webhook network request exception: %s", e)
-                return False
-            if response.status_code == 200:
-                try:
-                    result = response.json()
-                except (ValueError, AttributeError):
-                    logger.error("Feishu Webhook returned non-JSON response: %s", response.text[:200])
-                    return False
-                if not isinstance(result, dict):
-                    logger.error("Feishu Webhook returned unexpected format: %s", type(result).__name__)
-                    return False
-                code = result.get("code") if "code" in result else result.get("StatusCode")
-                if code == 0:
-                    logger.info("Feishu Webhook message sent successfully")
-                    return True
-                logger.error(
-                    "Feishu Webhook returned error [code=%s]: %s",
-                    code,
-                    result.get("msg") or result.get("StatusMessage", "Unknown error"),
-                )
-                return False
-            logger.error("Feishu Webhook request failed: HTTP %d", response.status_code)
-            return False
-
         if card_payload is not None:
             card_payload.update(security_fields)
-            if self._webhook_payload_bytes(card_payload) <= _WEBHOOK_MAX_REQUEST_BYTES and _post_payload(card_payload):
+            if (
+                self._webhook_payload_bytes(card_payload) <= _WEBHOOK_MAX_REQUEST_BYTES
+                and self._post_webhook_payload(card_payload, timeout_seconds)
+            ):
                 return True
 
         text_payload = self._build_webhook_text_payload(content, security_fields)
         if self._webhook_payload_bytes(text_payload) > _WEBHOOK_MAX_REQUEST_BYTES:
             logger.error("Feishu Webhook plain-text request body too large, cannot send")
             return False
-        return _post_payload(text_payload)
+        return self._post_webhook_payload(text_payload, timeout_seconds)

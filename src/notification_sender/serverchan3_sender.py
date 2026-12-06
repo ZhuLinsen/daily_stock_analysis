@@ -12,7 +12,7 @@ from typing import Any, Optional
 import requests
 
 from src.config import Config
-from src.formatters import strip_hidden_markdown_metadata
+from src.formatters import markdown_to_plain_text, strip_hidden_markdown_metadata
 from src.utils.sanitize import redact_sensitive_mapping, sanitize_diagnostic_text
 
 
@@ -130,12 +130,18 @@ class Serverchan3Sender:
             return False
 
         try:
+            # 提取紧凑 short 摘要（取首行可读纯文本，限 64 字符）
+            plain_preview = markdown_to_plain_text(sanitized_content)
+            first_line = next((ln.strip() for ln in plain_preview.splitlines() if ln.strip()), "")
+            short_summary = first_line[:64]
             # 构建请求参数
             params = {
                 'title': title,
                 'desp': sanitized_content,
                 'options': {}
             }
+            if short_summary:
+                params['short'] = short_summary
 
             # 发送请求
             headers = {
@@ -145,7 +151,15 @@ class Serverchan3Sender:
 
             if response.status_code == 200:
                 result = response.json()
+                if not isinstance(result, dict):
+                    logger.error("ServerChan returned unexpected JSON format: %s", type(result).__name__)
+                    return False
                 safe_result = self._redact_response_payload(result, sendkey)
+                code = result.get("code")
+                errno = result.get("errno")
+                if (code is not None and code != 0) or (errno is not None and errno != 0):
+                    logger.error("ServerChan API error: %s", safe_result)
+                    return False
                 logger.info(f"ServerChan message sent successfully: {safe_result}")
                 return True
             else:

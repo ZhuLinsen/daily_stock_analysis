@@ -1305,6 +1305,7 @@ def run_full_analysis(
         analysis_delay = getattr(config, 'analysis_delay', 0)
 
         # 2. 运行大盘复盘（如果启用且不是仅个股模式）
+        review_result = None
         market_review_skipped_by_lock = False
         if should_run_market_review:
             schedule_mode = bool(
@@ -1451,7 +1452,39 @@ def run_full_analysis(
             if parts:
                 combined_content = "\n\n---\n\n".join(parts)
                 if pipeline.notifier.is_available():
-                    if pipeline.notifier.send(combined_content, email_send_to_all=True, route_type="report"):
+                    merged_send_kwargs: Dict[str, Any] = {
+                        "email_send_to_all": True,
+                        "route_type": "report",
+                    }
+                    try:
+                        import inspect as _inspect
+
+                        supports_vm = "viewmodel" in _inspect.signature(pipeline.notifier.send).parameters
+                    except (TypeError, ValueError):
+                        supports_vm = False
+                    if supports_vm and results:
+                        market_review_vm = getattr(review_result, "viewmodel", None) if market_report else None
+                        # Only attach a merged ViewModel when market_report is absent or backed by a structured ViewModel;
+                        # otherwise fall back to lossless combined Markdown so market tables/prose are never truncated.
+                        vm_builder = getattr(pipeline.notifier, "build_report_viewmodel", None)
+                        if callable(vm_builder) and (not market_report or market_review_vm is not None):
+                            try:
+                                report_type_val = str(getattr(config, "report_type", "simple") or "simple").lower()
+                                merged_send_kwargs["viewmodel"] = vm_builder(
+                                    results,
+                                    summary_only=bool(
+                                        getattr(pipeline.notifier, "_report_summary_only", False)
+                                        or report_type_val == "brief"
+                                    ),
+                                    markdown_fallback=combined_content,
+                                    market_review=market_review_vm,
+                                )
+                            except Exception as vm_exc:
+                                logger.warning(
+                                    "Failed to build merged report ViewModel; falling back to Markdown: %s",
+                                    vm_exc,
+                                )
+                    if pipeline.notifier.send(combined_content, **merged_send_kwargs):
                         logger.info("Sent merged notification (stocks + market review)")
                     else:
                         logger.warning("Failed to send merged notification")
@@ -1813,8 +1846,9 @@ def _skips_stock_entry(args: argparse.Namespace, config: Config) -> bool:
 
 def _reload_runtime_config() -> Config:
     """Reload config from the latest persisted `.env` values for scheduled runs."""
+    Config.capture_bootstrap_process_env()
     _reload_env_file_values_preserving_overrides()
-    Config.reset_instance()
+    Config.reset_instance(preserve_bootstrap_process_env=True)
     new_config = get_config()
 
     # Drop the module-level ToolRegistry so the next

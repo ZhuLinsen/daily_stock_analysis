@@ -13,12 +13,18 @@ from typing import Optional
 import requests
 
 from src.config import Config
-from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
+from src.formatters import (
+    chunk_content_by_max_bytes,
+    format_slack_mrkdwn,
+    strip_hidden_markdown_metadata,
+)
 
 logger = logging.getLogger(__name__)
 
 # Slack Block Kit 中单个 section block 的 text 字段上限为 3000 字符
 _BLOCK_TEXT_LIMIT = 3000
+# Slack 单条消息 blocks 数量硬上限为 50
+_MAX_BLOCKS_PER_MESSAGE = 50
 # Slack chat.postMessage / Webhook 的 text 字段上限约 40000 字符，保守取 39000
 _TEXT_LIMIT = 39000
 
@@ -64,46 +70,82 @@ class SlackSender:
             logger.warning("Slack message content is empty, skipping notification")
             return False
 
-        # 按字节分块，避免单条消息超限
-        try:
-            chunks = chunk_content_by_max_bytes(sanitized_content, _TEXT_LIMIT, add_page_marker=True)
-        except Exception as e:
-            logger.error(f"Failed to split Slack message: {e}; attempting to send as a single message.")
-            chunks = [sanitized_content]
+        # 先整篇转为 Slack mrkdwn，避免分片切在表格/链接/代码块中间
+        formatted_full = format_slack_mrkdwn(sanitized_content) or sanitized_content
+        if len(sanitized_content.encode("utf-8")) <= _TEXT_LIMIT and len(formatted_full.encode("utf-8")) <= _TEXT_LIMIT:
+            all_blocks = self._build_blocks(formatted_full, already_formatted=True)
+            messages = [
+                (
+                    sanitized_content if idx == 0 else formatted_full,
+                    all_blocks[idx:idx + _MAX_BLOCKS_PER_MESSAGE],
+                )
+                for idx in range(0, max(1, len(all_blocks)), _MAX_BLOCKS_PER_MESSAGE)
+            ]
+        else:
+            try:
+                formatted_chunks = chunk_content_by_max_bytes(formatted_full, _TEXT_LIMIT, add_page_marker=True)
+            except Exception as e:
+                logger.error(f"Failed to split Slack message: {e}; attempting to send as a single message.")
+                formatted_chunks = [formatted_full]
+            messages = []
+            for chunk in formatted_chunks:
+                chunk_blocks = self._build_blocks(chunk, already_formatted=True)
+                for idx in range(0, max(1, len(chunk_blocks)), _MAX_BLOCKS_PER_MESSAGE):
+                    messages.append((chunk, chunk_blocks[idx:idx + _MAX_BLOCKS_PER_MESSAGE]))
 
         # 优先使用 Bot API（与 _send_slack_image 保持一致）
         if self._use_bot:
-            return all(self._send_slack_bot(chunk, timeout_seconds=timeout_seconds) for chunk in chunks)
+            return all(
+                self._send_slack_bot(text_part, blocks=block_batch, timeout_seconds=timeout_seconds)
+                for text_part, block_batch in messages
+            )
 
         # 其次使用 Webhook
         if self._slack_webhook_url:
-            return all(self._send_slack_webhook(chunk, timeout_seconds=timeout_seconds) for chunk in chunks)
+            return all(
+                self._send_slack_webhook(text_part, blocks=block_batch, timeout_seconds=timeout_seconds)
+                for text_part, block_batch in messages
+            )
 
         logger.warning("Slack configuration incomplete, skipping notification")
         return False
 
-    def _build_blocks(self, content: str) -> list:
+    def _build_blocks(self, content: str, *, already_formatted: bool = False) -> list:
         """
-        将内容构建为 Slack Block Kit 格式
+        将内容转换为 Slack mrkdwn 并构建为 Block Kit 格式。
 
-        如果内容超过单个 section block 限制，会自动拆分为多个 block。
+        如果内容超过单个 section block 限制，优先按换行边界拆分为多个 block，
+        并过滤纯空白 block。
         """
+        formatted = content if already_formatted else (format_slack_mrkdwn(content) or content)
         blocks = []
-        # 按 block text 上限拆分
         pos = 0
-        while pos < len(content):
-            segment = content[pos:pos + _BLOCK_TEXT_LIMIT]
-            blocks.append({
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": segment
-                }
-            })
-            pos += _BLOCK_TEXT_LIMIT
+        total_len = len(formatted)
+        while pos < total_len:
+            end = min(pos + _BLOCK_TEXT_LIMIT, total_len)
+            if end < total_len:
+                newline_pos = formatted.rfind("\n", pos, end)
+                if newline_pos > pos:
+                    end = newline_pos + 1
+            segment = formatted[pos:end]
+            if segment.strip():
+                blocks.append({
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": segment
+                    }
+                })
+            pos = end
         return blocks
 
-    def _send_slack_webhook(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
+    def _send_slack_webhook(
+        self,
+        content: str,
+        *,
+        blocks: Optional[list] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> bool:
         """
         使用 Incoming Webhook 发送消息到 Slack
 
@@ -114,9 +156,10 @@ class SlackSender:
             是否发送成功
         """
         try:
+            block_list = blocks if blocks is not None else self._build_blocks(content)
             payload = {
                 "text": content,
-                "blocks": self._build_blocks(content),
+                "blocks": block_list[:_MAX_BLOCKS_PER_MESSAGE],
             }
             response = requests.post(
                 self._slack_webhook_url,
@@ -134,7 +177,13 @@ class SlackSender:
             logger.error(f"Slack Webhook send error: {e}")
             return False
 
-    def _send_slack_bot(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
+    def _send_slack_bot(
+        self,
+        content: str,
+        *,
+        blocks: Optional[list] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> bool:
         """
         使用 Bot API (chat.postMessage) 发送消息到 Slack
 
@@ -149,10 +198,11 @@ class SlackSender:
                 'Authorization': f'Bearer {self._slack_bot_token}',
                 'Content-Type': 'application/json; charset=utf-8',
             }
+            block_list = blocks if blocks is not None else self._build_blocks(content)
             payload = {
                 "channel": self._slack_channel_id,
                 "text": content,
-                "blocks": self._build_blocks(content),
+                "blocks": block_list[:_MAX_BLOCKS_PER_MESSAGE],
             }
             response = requests.post(
                 'https://slack.com/api/chat.postMessage',

@@ -4334,6 +4334,24 @@ class StockAnalysisPipeline:
                 }
                 if _supports_explicit_keyword(self.notifier.send, "structured_payload"):
                     send_kwargs["structured_payload"] = _share_image_payload(result)
+                if _supports_explicit_keyword(self.notifier.send, "viewmodel"):
+                    vm_builder = getattr(self.notifier, "build_report_viewmodel", None)
+                    if callable(vm_builder):
+                        try:
+                            send_kwargs["viewmodel"] = vm_builder(
+                                [result],
+                                summary_only=bool(
+                                    getattr(self.notifier, "_report_summary_only", False)
+                                    or (report_type == ReportType.BRIEF)
+                                ),
+                                markdown_fallback=report_content,
+                            )
+                        except Exception as vm_exc:
+                            logger.warning(
+                                "[%s] Failed to build single-stock report ViewModel; falling back to Markdown: %s",
+                                stock_code,
+                                vm_exc,
+                            )
                 sent = self.notifier.send(report_content, **send_kwargs)
                 notification_run = self._build_notification_run_snapshot(
                     channel="report",
@@ -4628,6 +4646,25 @@ class StockAnalysisPipeline:
                             _get_md2img_hint(),
                         )
 
+                is_compact_report = bool(
+                    getattr(self.notifier, "_report_summary_only", False)
+                    or (report_type == ReportType.BRIEF)
+                )
+                vm_builder = getattr(self.notifier, "build_report_viewmodel", None)
+                batch_viewmodel = None
+                if callable(vm_builder):
+                    try:
+                        batch_viewmodel = vm_builder(
+                            results,
+                            summary_only=is_compact_report,
+                            markdown_fallback=report,
+                        )
+                    except Exception as vm_exc:
+                        logger.warning(
+                            "Failed to build batch report ViewModel; falling back to Markdown: %s",
+                            vm_exc,
+                        )
+
                 # 企业微信：只发精简版（平台限制）
                 wechat_success = False
                 if NotificationChannel.WECHAT in channels:
@@ -4660,6 +4697,14 @@ class StockAnalysisPipeline:
                         )
                         if use_image:
                             return self.notifier._send_wechat_image(wechat_image_bytes)
+                        if (
+                            batch_viewmodel is not None
+                            and _supports_explicit_keyword(self.notifier.send_to_wechat, "viewmodel")
+                        ):
+                            return self.notifier.send_to_wechat(
+                                dashboard_content,
+                                viewmodel=batch_viewmodel,
+                            )
                         return self.notifier.send_to_wechat(dashboard_content)
 
                     wechat_success, wechat_error = _send_channel_safely(
@@ -4687,6 +4732,11 @@ class StockAnalysisPipeline:
                                     filename=f"dashboard_{date_str}.md",
                                 )
                                 return self.notifier.send_feishu_file(filepath)
+                            if (
+                                batch_viewmodel is not None
+                                and _supports_explicit_keyword(self.notifier.send_to_feishu, "viewmodel")
+                            ):
+                                return self.notifier.send_to_feishu(report, viewmodel=batch_viewmodel)
                             return self.notifier.send_to_feishu(report)
 
                         channel_success, channel_error = _send_channel_safely(
@@ -4706,6 +4756,11 @@ class StockAnalysisPipeline:
                             )
                             if use_image:
                                 return self.notifier._send_telegram_photo(image_bytes)
+                            if (
+                                batch_viewmodel is not None
+                                and _supports_explicit_keyword(self.notifier.send_to_telegram, "viewmodel")
+                            ):
+                                return self.notifier.send_to_telegram(report, viewmodel=batch_viewmodel)
                             return self.notifier.send_to_telegram(report)
 
                         channel_success, channel_error = _send_channel_safely(
@@ -4765,6 +4820,27 @@ class StockAnalysisPipeline:
                                         return self.notifier._send_email_with_inline_image(
                                             grp_image_bytes, receivers=receivers
                                         )
+                                    grp_viewmodel = None
+                                    if callable(vm_builder) and _supports_explicit_keyword(
+                                        self.notifier.send_to_email, "viewmodel"
+                                    ):
+                                        try:
+                                            grp_viewmodel = vm_builder(
+                                                group_results,
+                                                summary_only=is_compact_report,
+                                                markdown_fallback=grp_report,
+                                            )
+                                        except Exception as vm_exc:
+                                            logger.warning(
+                                                "Failed to build email-group report ViewModel; falling back to Markdown: %s",
+                                                vm_exc,
+                                            )
+                                    if grp_viewmodel is not None:
+                                        return self.notifier.send_to_email(
+                                            strip_hidden_markdown_metadata(grp_report).strip(),
+                                            receivers=receivers,
+                                            viewmodel=grp_viewmodel,
+                                        )
                                     return self.notifier.send_to_email(
                                         strip_hidden_markdown_metadata(grp_report).strip(),
                                         receivers=receivers,
@@ -4792,6 +4868,14 @@ class StockAnalysisPipeline:
                                 )
                                 if use_image:
                                     return self.notifier._send_email_with_inline_image(image_bytes)
+                                if (
+                                    batch_viewmodel is not None
+                                    and _supports_explicit_keyword(self.notifier.send_to_email, "viewmodel")
+                                ):
+                                    return self.notifier.send_to_email(
+                                        strip_hidden_markdown_metadata(report).strip(),
+                                        viewmodel=batch_viewmodel,
+                                    )
                                 return self.notifier.send_to_email(
                                     strip_hidden_markdown_metadata(report).strip()
                                 )
@@ -4830,7 +4914,12 @@ class StockAnalysisPipeline:
                     elif channel == NotificationChannel.PUSHPLUS:
                         channel_success, channel_error = _send_channel_safely(
                             channel.value,
-                            lambda: self.notifier.send_to_pushplus(report),
+                            lambda: self.notifier.send_to_pushplus(
+                                report,
+                                viewmodel=batch_viewmodel,
+                            ) if batch_viewmodel is not None and _supports_explicit_keyword(
+                                self.notifier.send_to_pushplus, "viewmodel"
+                            ) else self.notifier.send_to_pushplus(report),
                         )
                         non_wechat_success = channel_success or non_wechat_success
                         _record_channel_result(
@@ -4907,7 +4996,12 @@ class StockAnalysisPipeline:
                     elif channel == NotificationChannel.WECOM_AIBOT:
                         channel_success, channel_error = _send_channel_safely(
                             channel.value,
-                            lambda: self.notifier.send_to_wecom_aibot_chat(report),
+                            lambda: self.notifier.send_to_wecom_aibot_chat(
+                                report,
+                                viewmodel=batch_viewmodel,
+                            ) if batch_viewmodel is not None and _supports_explicit_keyword(
+                                self.notifier.send_to_wecom_aibot_chat, "viewmodel"
+                            ) else self.notifier.send_to_wecom_aibot_chat(report),
                         )
                         non_wechat_success = channel_success or non_wechat_success
                         _record_channel_result(

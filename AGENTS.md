@@ -29,6 +29,7 @@
 ### 1.2 贡献质量底线与 Review 反馈收敛
 
 - 贡献质量以解决明确问题、最小化影响面、保持契约一致、覆盖真实风险路径为准，不接受堆叠补丁、broad fallback/静默降级、或 mock 掉真实风险层的测试。
+- **真人核验底线（轻量化不折腾贡献者）**：欢迎 AI 辅助开发，但所有 PR 须由真人逐行读懂 diff 并核验关键行为（详见 `docs/CONTRIBUTING.md`、`docs/CONTRIBUTING_EN.md` 与 `.github/PULL_REQUEST_TEMPLATE.md`）；未经真人审查的纯 AI 自动 PR、无人值守批量扫 Issue PR、第三方商业推广 PR 或缺少真实样本的外部格式大 PR 可直接关闭，且不新增机械化 PR 正文格式阻断检查折腾正常贡献者。
 - 收到 review 反馈后，禁止只在评论行打局部 patch：须逐条列出原问题与根因，排查同一业务语义涉及的全部入口（runtime、API/Web、CLI、docs、workflow、tests），修复完整契约并补回归测试，同时保持 PR 描述与实际 diff 一致。CI 通过不能替代人工语义收敛。
 
 ## 2. AI 协作资产治理

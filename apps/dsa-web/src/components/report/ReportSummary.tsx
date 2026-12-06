@@ -7,6 +7,7 @@ import { ReportDetails } from './ReportDetails';
 import { ReportDiagnostics } from './ReportDiagnostics';
 import { AnalysisContextSummary } from './AnalysisContextSummary';
 import { MarketReviewReportView } from './MarketReviewReportView';
+import { StrategyConsensusStrip } from './StrategyConsensusStrip';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
 
 interface ReportSummaryProps {
@@ -67,6 +68,9 @@ export const ReportSummary: React.FC<ReportSummaryProps> = ({
         isHistory={isHistory}
         watchlist={watchlist}
       />
+
+      {/* 多策略共识摘要条（issue #2071，仅多策略模式有数据时渲染） */}
+      <StrategyConsensusStrip consensus={details?.strategyConsensus} language={reportLanguage} />
 
       {/* 策略点位区 */}
       <ReportStrategy
