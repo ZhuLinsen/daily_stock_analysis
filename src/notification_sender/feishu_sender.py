@@ -9,6 +9,7 @@
 import base64
 import hashlib
 import hmac
+import importlib.util
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ import threading
 import time
 import uuid as uuid_mod
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple, TypeVar
 from urllib.parse import urlsplit
 
 import requests
@@ -41,41 +42,88 @@ from src.services.feishu_card_builder import (
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# lark-oapi SDK availability
+# lark-oapi SDK availability (lazy-loaded on first App Bot SDK call so that
+# module import never triggers lark_oapi/ws/client.py's top-level
+# asyncio.get_event_loop() / Windows loopback socketpair side effect).
 # ---------------------------------------------------------------------------
 
-FEISHU_SDK_AVAILABLE = False
-_lark: Any = None  # type: ignore[assignment]
-FEISHU_DOMAIN = "feishu"
-LARK_DOMAIN = "lark"
-try:
-    import lark_oapi as _lark
-    from lark_oapi.api.im.v1 import (
-        CreateMessageRequest,
-        CreateMessageRequestBody,
-    )
-    from lark_oapi.core.const import FEISHU_DOMAIN as _SDK_FEISHU_DOMAIN
-    from lark_oapi.core.const import LARK_DOMAIN as _SDK_LARK_DOMAIN
+if TYPE_CHECKING:
+    from lark_oapi.api.im.v1 import CreateMessageRequestBody
 
-    FEISHU_DOMAIN = _SDK_FEISHU_DOMAIN
-    LARK_DOMAIN = _SDK_LARK_DOMAIN
-    FEISHU_SDK_AVAILABLE = True
-except ImportError:
-    pass
+_LARK_SPEC_AVAILABLE = importlib.util.find_spec("lark_oapi") is not None
+FEISHU_SDK_AVAILABLE = _LARK_SPEC_AVAILABLE
+FEISHU_FILE_SDK_AVAILABLE = _LARK_SPEC_AVAILABLE
+FEISHU_DOMAIN = "https://open.feishu.cn"
+LARK_DOMAIN = "https://open.larksuite.com"
 
-# File-upload SDK classes (isolated from the core messaging SDK availability
-# so that an older lark-oapi without file support doesn't break App Bot text).
-FEISHU_FILE_SDK_AVAILABLE = False
-_CreateFileRequest: Any = None
-_CreateFileRequestBody: Any = None
-try:
-    from lark_oapi.api.im.v1 import (
-        CreateFileRequest as _CreateFileRequest,
-        CreateFileRequestBody as _CreateFileRequestBody,
-    )
-    FEISHU_FILE_SDK_AVAILABLE = True
-except ImportError:
-    pass
+_lark_sdk_lock = threading.Lock()
+_lark_sdk_loaded = False
+_LAZY_LARK_ATTRS = frozenset({
+    "_lark",
+    "CreateMessageRequest",
+    "CreateMessageRequestBody",
+    "_CreateFileRequest",
+    "_CreateFileRequestBody",
+})
+
+
+def _ensure_lark_sdk() -> bool:
+    """Lazily import ``lark_oapi`` and populate module-level SDK symbols once."""
+    global _lark_sdk_loaded, FEISHU_SDK_AVAILABLE, FEISHU_FILE_SDK_AVAILABLE
+    global FEISHU_DOMAIN, LARK_DOMAIN
+
+    if _lark_sdk_loaded:
+        return FEISHU_SDK_AVAILABLE
+
+    with _lark_sdk_lock:
+        if _lark_sdk_loaded:
+            return FEISHU_SDK_AVAILABLE
+
+        try:
+            import lark_oapi as loaded_lark
+            from lark_oapi.api.im.v1 import (
+                CreateMessageRequest as loaded_msg_req,
+                CreateMessageRequestBody as loaded_msg_body,
+            )
+            from lark_oapi.core.const import FEISHU_DOMAIN as sdk_feishu_domain
+            from lark_oapi.core.const import LARK_DOMAIN as sdk_lark_domain
+        except ImportError:
+            FEISHU_SDK_AVAILABLE = False
+            FEISHU_FILE_SDK_AVAILABLE = False
+            _lark_sdk_loaded = True
+            return False
+
+        module_globals = globals()
+        if module_globals.get("_lark") is None:
+            module_globals["_lark"] = loaded_lark
+        if module_globals.get("CreateMessageRequest") is None:
+            module_globals["CreateMessageRequest"] = loaded_msg_req
+        if module_globals.get("CreateMessageRequestBody") is None:
+            module_globals["CreateMessageRequestBody"] = loaded_msg_body
+        FEISHU_DOMAIN = sdk_feishu_domain
+        LARK_DOMAIN = sdk_lark_domain
+
+        try:
+            from lark_oapi.api.im.v1 import (
+                CreateFileRequest as loaded_file_req,
+                CreateFileRequestBody as loaded_file_body,
+            )
+            if module_globals.get("_CreateFileRequest") is None:
+                module_globals["_CreateFileRequest"] = loaded_file_req
+            if module_globals.get("_CreateFileRequestBody") is None:
+                module_globals["_CreateFileRequestBody"] = loaded_file_body
+        except ImportError:
+            FEISHU_FILE_SDK_AVAILABLE = False
+
+        _lark_sdk_loaded = True
+        return FEISHU_SDK_AVAILABLE
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_LARK_ATTRS:
+        _ensure_lark_sdk()
+        return globals().get(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -354,13 +402,22 @@ class FeishuSender:
                 logger.warning("Feishu App Bot credentials incomplete, missing: %s", ", ".join(missing))
                 self._app_client = None
                 return None
+            lark_mod = globals().get("_lark")
+            if lark_mod is None:
+                if not _ensure_lark_sdk():
+                    logger.warning(
+                        "Feishu App Bot requires lark-oapi; install with: pip install -r requirements.txt"
+                    )
+                    self._app_client = None
+                    return None
+                lark_mod = globals().get("_lark")
             try:
                 self._app_client = (
-                    _lark.Client.builder()
+                    lark_mod.Client.builder()
                     .app_id(self._feishu_app_id)
                     .app_secret(self._feishu_app_secret)
                     .domain(self._feishu_domain)
-                    .log_level(_lark.LogLevel.WARNING)
+                    .log_level(lark_mod.LogLevel.WARNING)
                     .build()
                 )
                 logger.info("Feishu App Bot client initialized (domain=%s)", self._feishu_domain)
@@ -502,8 +559,12 @@ class FeishuSender:
         return self._app_send_raw(client, "text", text_payload)
 
     def _build_app_message_body(self, msg_type: str, content_json: str, send_uuid: str) -> "CreateMessageRequestBody":
+        msg_body_cls = globals().get("CreateMessageRequestBody")
+        if msg_body_cls is None:
+            _ensure_lark_sdk()
+            msg_body_cls = globals().get("CreateMessageRequestBody")
         return (
-            CreateMessageRequestBody.builder()
+            msg_body_cls.builder()
             .receive_id(self._feishu_chat_id)
             .content(content_json)
             .msg_type(msg_type)
@@ -513,8 +574,12 @@ class FeishuSender:
 
     def _app_card_request_bytes(self, card_payload: str) -> int:
         # The SDK escapes the card JSON again as the request body's content string.
+        lark_mod = globals().get("_lark")
+        if lark_mod is None:
+            _ensure_lark_sdk()
+            lark_mod = globals().get("_lark")
         body = self._build_app_message_body("interactive", card_payload, "0" * 36)
-        return len(_lark.JSON.marshal(body).encode("utf-8"))
+        return len(lark_mod.JSON.marshal(body).encode("utf-8"))
 
     def _app_send_raw(self, client: Any, msg_type: str, content_json: str) -> bool:
         """Low-level send via lark-oapi SDK with retry and idempotency UUID.
@@ -527,9 +592,13 @@ class FeishuSender:
             return False
 
         send_uuid = str(uuid_mod.uuid4())
+        msg_req_cls = globals().get("CreateMessageRequest")
+        if msg_req_cls is None:
+            _ensure_lark_sdk()
+            msg_req_cls = globals().get("CreateMessageRequest")
         try:
             req = (
-                CreateMessageRequest.builder()
+                msg_req_cls.builder()
                 .receive_id_type(self._feishu_receive_id_type)
                 .request_body(self._build_app_message_body(msg_type, content_json, send_uuid))
                 .build()
@@ -719,17 +788,27 @@ class FeishuSender:
         }
         file_type = feishu_file_types.get(path.suffix.lower(), "stream")
 
+        file_req_cls = globals().get("_CreateFileRequest")
+        file_body_cls = globals().get("_CreateFileRequestBody")
+        if file_req_cls is None or file_body_cls is None:
+            _ensure_lark_sdk()
+            if not FEISHU_FILE_SDK_AVAILABLE:
+                logger.warning("lark-oapi SDK does not support file upload; upgrade lark-oapi")
+                return False
+            file_req_cls = globals().get("_CreateFileRequest")
+            file_body_cls = globals().get("_CreateFileRequestBody")
+
         try:
             with path.open("rb") as f:
                 body = (
-                    _CreateFileRequestBody.builder()
+                    file_body_cls.builder()
                     .file_type(file_type)
                     .file_name(file_name)
                     .file(f)  # type: ignore[arg-type]
                     .build()
                 )
                 req = (
-                    _CreateFileRequest.builder()
+                    file_req_cls.builder()
                     .request_body(body)
                     .build()
                 )

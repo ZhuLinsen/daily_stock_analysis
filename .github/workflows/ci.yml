@@ -83,10 +83,10 @@ jobs:
           predicate-quantifier: every
           filters: |
             frontend_code:
-              - 'apps/dsa-web/**'
+              - '{apps/dsa-web/**,scripts/web_auth_smoke.sh}'
               - '!**/*.md'
             frontend_runtime:
-              - 'apps/dsa-web/**'
+              - '{apps/dsa-web/**,scripts/web_auth_smoke.sh}'
               - '!**/*.md'
               - '!apps/dsa-web/src/**/__tests__/**'
               - '!apps/dsa-web/**/*.test.ts'
@@ -430,6 +430,26 @@ jobs:
         env:
           DSA_WEB_SMOKE_PASSWORD: ''
         run: npm run test:smoke
+      - uses: actions/setup-python@v6
+        if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v6
+        if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'
+        with:
+          enable-cache: true
+          cache-dependency-glob: requirements.txt
+      - name: Install API smoke dependencies
+        if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'
+        working-directory: .
+        run: uv pip install --system -r requirements.txt
+      - name: Verify authenticated API smoke
+        if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'
+        working-directory: .
+        env:
+          # Prove auth smoke ignores caller-exported VITE_API_URL and stays same-origin.
+          VITE_API_URL: http://127.0.0.1:1
+        run: bash scripts/web_auth_smoke.sh
       - name: 📸 Verify deterministic UI fixtures
         if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'
         run: npx playwright test --config playwright.fixture.config.ts
@@ -438,7 +458,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: web-ui-evidence-${{ github.event.pull_request.head.sha || github.sha }}
-          path: apps/dsa-web/test-results/fixtures/
+          path: apps/dsa-web/test-results/
           if-no-files-found: warn
           retention-days: 7
 
