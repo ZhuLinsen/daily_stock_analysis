@@ -934,3 +934,77 @@ PY
     assert "qa %USERNAME% & 中文" in str(workspace_dir)
     assert "expanded_user_should_not_appear" not in str(workspace_dir)
     assert not workspace_dir.exists()
+
+
+def test_web_auth_smoke_script_rejects_question_mark_temp_path_before_db_write(tmp_path: Path) -> None:
+    """On POSIX, TMPDIR containing '?' must fail fast before any SQLite file is created inside or outside workspace."""
+    if os.name == "nt":
+        pytest.skip("Windows NTFS forbids '?' in directory names")
+
+    bash_bin = _find_posix_bash()
+    if bash_bin is None:
+        pytest.skip("POSIX bash is unavailable on this host")
+
+    question_tmp = tmp_path / "dsa?smoke"
+    question_tmp.mkdir()
+    outside_truncated_target = tmp_path / "dsa"
+    outside_truncated_target.write_bytes(b"preexisting-sentinel-outside-workspace")
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    npm_invoked_marker = tmp_path / "npm_was_called"
+    npm_shim = fake_bin / "npm"
+    npm_shim.write_text(
+        f"#!/bin/sh\necho called > '{npm_invoked_marker}'\nexit 99\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.chmod(npm_shim, 0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+    env["DSA_WEB_SMOKE_PYTHON"] = sys.executable
+    env["TMPDIR"] = str(question_tmp)
+    env["TEMP"] = str(question_tmp)
+    env["TMP"] = str(question_tmp)
+
+    completed = subprocess.run(
+        [bash_bin, "scripts/web_auth_smoke.sh"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+
+    assert completed.returncode != 0
+    assert "unsafe SQLite workspace path" in completed.stderr
+    assert not npm_invoked_marker.exists()
+    assert outside_truncated_target.read_bytes() == b"preexisting-sentinel-outside-workspace"
+    assert list(question_tmp.iterdir()) == []
+
+
+def test_web_auth_smoke_launcher_generator_rejects_sqlalchemy_truncated_db_path(tmp_path: Path) -> None:
+    """The launcher generator in scripts/web_auth_smoke.sh must reject paths SQLAlchemy would truncate."""
+    script_text = (REPO_ROOT / "scripts" / "web_auth_smoke.sh").read_text(encoding="utf-8")
+    start_marker = 'PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$python_bin" -X utf8 - "$workspace" "$isolated_runner" <<\'PY\'\n'
+    end_marker = "\nPY\n)"
+    start = script_text.index(start_marker) + len(start_marker)
+    end = script_text.index(end_marker, start)
+    generator_code = script_text[start:end]
+
+    runner_target = tmp_path / "should_not_be_written.py"
+    for bad_workspace in ("/tmp/dsa?smoke/tmp.ABC123", "/tmp/dsa?mode=ro/tmp.ABC123"):
+        completed = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", generator_code, bad_workspace, str(runner_target)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        assert completed.returncode != 0
+        assert "unsafe SQLite workspace path" in completed.stderr
+        assert not runner_target.exists()

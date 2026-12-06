@@ -44,6 +44,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from sqlalchemy.engine.url import make_url
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -52,6 +53,14 @@ if hasattr(sys.stderr, "reconfigure"):
 
 workspace_dir = os.path.abspath(sys.argv[1])
 runner_path = os.path.abspath(sys.argv[2])
+db_path = os.path.join(workspace_dir, "smoke.db")
+db_abs = str(Path(db_path).absolute())
+parsed_db_url = make_url(f"sqlite:///{db_abs}")
+if "?" in db_abs or parsed_db_url.database != db_abs or bool(parsed_db_url.query):
+    raise SystemExit(
+        "web_auth_smoke.sh refuses unsafe SQLite workspace path "
+        f"(would be truncated by SQLAlchemy URL parsing): {db_abs}"
+    )
 
 allowlist_keys = (
     "PATH",
@@ -93,7 +102,7 @@ clean_env.update(
         "TZ": "Asia/Shanghai",
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
-        "DATABASE_PATH": os.path.join(workspace_dir, "smoke.db"),
+        "DATABASE_PATH": db_abs,
         "ENV_FILE": os.path.join(workspace_dir, ".env"),
         "LOG_DIR": os.path.join(workspace_dir, "logs"),
         "ADMIN_AUTH_ENABLED": "true",
