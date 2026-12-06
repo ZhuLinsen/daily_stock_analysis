@@ -27,8 +27,8 @@ jobs:
       frontend_runtime: ${{ steps.filter.outputs.frontend_runtime }}
       desktop: ${{ steps.filter.outputs.desktop_code }}
       site: ${{ steps.filter.outputs.site_code }}
-      futu_packaging: ${{ steps.filter.outputs.futu_packaging == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.main_entrypoint == 'true') }}
-      desktop_upgrade: ${{ steps.filter.outputs.desktop_upgrade == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.main_entrypoint == 'true') }}
+      futu_packaging: ${{ steps.filter.outputs.futu_packaging }}
+      desktop_upgrade: ${{ steps.filter.outputs.desktop_upgrade }}
     steps:
       - name: 📥 Checkout
         uses: actions/checkout@v5
@@ -56,31 +56,25 @@ jobs:
               - '!**/*.md'
               - '!LICENSE'
             docker:
-              # Keep packaging, entrypoint, API, and Web runtime inputs covered on PRs;
-              # backend Python logic PRs already run repo-wide AST import guards in
-              # backend-tests, and main/merge_group always runs full docker-build.
-              - '{main.py,server.py,webui.py,api/**,apps/dsa-web/**,docker/**,requirements.txt,.dockerignore,.github/workflows/ci.yml}'
+              # Keep runtime and template inputs covered for Dockerfile build/import smoke,
+              # while skipping frontend test-only and Markdown-only changes on PRs.
+              - '{*.py,api/**,bot/**,data_provider/**,src/**,strategies/**,templates/**,apps/dsa-web/**,docker/**,requirements.txt,.dockerignore,.github/workflows/ci.yml}'
               - '!**/*.md'
               - '!apps/dsa-web/src/**/__tests__/**'
               - '!apps/dsa-web/**/*.test.ts'
               - '!apps/dsa-web/**/*.test.tsx'
               - '!apps/dsa-web/tests/**'
               - '!apps/dsa-web/e2e/**'
-            main_entrypoint:
-              # main.py touches many CLI/report flows; run heavy desktop packaging
-              # for main.py on main/merge_group while keeping PR packaging focused
-              # on actual desktop/packaging/Futu changes.
-              - 'main.py'
             desktop_upgrade:
-              - '{apps/dsa-desktop/main.js,apps/dsa-desktop/installer.nsh,apps/dsa-desktop/package*.json,scripts/build-desktop.ps1,scripts/build-desktop-macos.sh,scripts/install-macos.sh,scripts/smoke-desktop-upgrade.py,.github/workflows/ci.yml}'
+              - '{apps/dsa-desktop/main.js,apps/dsa-desktop/installer.nsh,apps/dsa-desktop/package*.json,main.py,scripts/build-desktop.ps1,scripts/build-desktop-macos.sh,scripts/install-macos.sh,scripts/smoke-desktop-upgrade.py,.github/workflows/ci.yml}'
             futu_packaging:
-              - '{requirements.txt,src/brokers/futu/**,scripts/build-backend.ps1,scripts/build-backend-macos.sh,scripts/build-desktop-macos.sh,scripts/macos-signature-audit.sh,scripts/build-all.ps1,scripts/build-all-macos.sh,scripts/build-desktop.ps1,scripts/install-macos.sh,scripts/smoke-desktop-upgrade.py,apps/dsa-desktop/**,.github/workflows/ci.yml,.github/workflows/release.yml}'
+              - '{requirements.txt,main.py,src/brokers/futu/**,scripts/build-backend.ps1,scripts/build-backend-macos.sh,scripts/build-desktop-macos.sh,scripts/macos-signature-audit.sh,scripts/build-all.ps1,scripts/build-all-macos.sh,scripts/build-desktop.ps1,scripts/install-macos.sh,scripts/smoke-desktop-upgrade.py,apps/dsa-desktop/**,.github/workflows/ci.yml,.github/workflows/release.yml}'
               - '!**/*.md'
             frontend_code:
-              - 'apps/dsa-web/**'
+              - '{apps/dsa-web/**,scripts/web_auth_smoke.sh}'
               - '!**/*.md'
             frontend_runtime:
-              - 'apps/dsa-web/**'
+              - '{apps/dsa-web/**,scripts/web_auth_smoke.sh}'
               - '!**/*.md'
               - '!apps/dsa-web/src/**/__tests__/**'
               - '!apps/dsa-web/**/*.test.ts'
@@ -421,6 +415,26 @@ jobs:
         env:
           DSA_WEB_SMOKE_PASSWORD: ''
         run: npm run test:smoke
+      - uses: actions/setup-python@v6
+        if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v6
+        if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'
+        with:
+          enable-cache: true
+          cache-dependency-glob: requirements.txt
+      - name: Install API smoke dependencies
+        if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'
+        working-directory: .
+        run: uv pip install --system -r requirements.txt
+      - name: Verify authenticated API smoke
+        if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'
+        working-directory: .
+        env:
+          # Prove auth smoke ignores caller-exported VITE_API_URL and stays same-origin.
+          VITE_API_URL: http://127.0.0.1:1
+        run: bash scripts/web_auth_smoke.sh
       - name: 📸 Verify deterministic UI fixtures
         if: needs.changes.outputs.frontend_runtime == 'true' || github.event_name != 'pull_request'
         run: npx playwright test --config playwright.fixture.config.ts
@@ -429,7 +443,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: web-ui-evidence-${{ github.event.pull_request.head.sha || github.sha }}
-          path: apps/dsa-web/test-results/fixtures/
+          path: apps/dsa-web/test-results/
           if-no-files-found: warn
           retention-days: 7
 

@@ -92,17 +92,13 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "${{ steps.filter.outputs.site_code }}"
     )
     assert changes_job["outputs"]["futu_packaging"] == (
-        "${{ steps.filter.outputs.futu_packaging == 'true' || "
-        "(github.event_name != 'pull_request' && "
-        "steps.filter.outputs.main_entrypoint == 'true') }}"
+        "${{ steps.filter.outputs.futu_packaging }}"
     )
     assert changes_job["outputs"]["desktop_upgrade"] == (
-        "${{ steps.filter.outputs.desktop_upgrade == 'true' || "
-        "(github.event_name != 'pull_request' && "
-        "steps.filter.outputs.main_entrypoint == 'true') }}"
+        "${{ steps.filter.outputs.desktop_upgrade }}"
     )
     assert filter_step["with"]["predicate-quantifier"] == "every"
-    assert parsed_filters["main_entrypoint"] == ["main.py"]
+    assert "main_entrypoint" not in parsed_filters
     assert len(parsed_filters["site_code"]) == 1
     assert set(_expand_brace_pattern(parsed_filters["site_code"][0])) == {
         "apps/dsa-site/**",
@@ -120,11 +116,11 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "!LICENSE",
     ]
     assert parsed_filters["frontend_code"] == [
-        "apps/dsa-web/**",
+        "{apps/dsa-web/**,scripts/web_auth_smoke.sh}",
         "!**/*.md",
     ]
     assert parsed_filters["frontend_runtime"] == [
-        "apps/dsa-web/**",
+        "{apps/dsa-web/**,scripts/web_auth_smoke.sh}",
         "!**/*.md",
         "!apps/dsa-web/src/**/__tests__/**",
         "!apps/dsa-web/**/*.test.ts",
@@ -214,6 +210,9 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     assert build_step["if"] == expected_runtime_if
     smoke_step = next(s for s in web_gate_job["steps"] if s.get("run") == "npm run test:smoke")
     assert smoke_step["if"] == expected_runtime_if
+    auth_step = next(s for s in web_gate_job["steps"] if s.get("run") == "bash scripts/web_auth_smoke.sh")
+    assert auth_step["if"] == expected_runtime_if
+    assert auth_step["working-directory"] == "."
     fixture_step = next(
         s
         for s in web_gate_job["steps"]
@@ -380,22 +379,25 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
     assert outputs(["LICENSE"]) == (False, False, False, False, False, False)
     assert outputs(["apps/dsa-web/README.md"]) == (False, False, False, False, False, False)
     assert outputs(["apps/dsa-desktop/README.md"]) == (False, False, False, False, False, False)
-    assert outputs(["src/config.py"]) == (True, False, False, False, False, False)
-    assert outputs(["src/services/screening/pipeline.py"]) == (True, False, False, False, False, False)
-    assert outputs(["bot/dispatcher.py"]) == (True, False, False, False, False, False)
-    assert outputs(["data_provider/base.py"]) == (True, False, False, False, False, False)
-    assert outputs(["strategies/bull_trend.yaml"]) == (True, False, False, False, False, False)
+    assert outputs(["src/config.py"]) == (True, False, True, False, False, False)
+    assert outputs(["src/services/screening/pipeline.py"]) == (True, False, True, False, False, False)
+    assert outputs(["bot/dispatcher.py"]) == (True, False, True, False, False, False)
+    assert outputs(["data_provider/base.py"]) == (True, False, True, False, False, False)
+    assert outputs(["strategies/bull_trend.yaml"]) == (True, False, True, False, False, False)
+    assert outputs(["templates/report_markdown.j2"]) == (True, False, True, False, False, False)
+    assert outputs(["templates/email_report.html.j2"]) == (True, False, True, False, False, False)
     assert outputs(["api/app.py"]) == (True, False, True, False, False, False)
     assert outputs(["server.py"]) == (True, False, True, False, False, False)
-    assert outputs(["main.py"]) == (True, False, True, False, False, False)
-    assert _filter_output(["main.py"], filters["main_entrypoint"]) is True
-    assert _filter_output(["main.py"], filters["desktop_upgrade"]) is False
+    assert outputs(["main.py"]) == (True, False, True, False, False, True)
+    assert _filter_output(["main.py"], filters["desktop_upgrade"]) is True
+    assert _filter_output(["main.py"], filters["futu_packaging"]) is True
     assert _filter_output(["apps/dsa-desktop/main.js"], filters["desktop_upgrade"]) is True
     assert _filter_output(["apps/dsa-desktop/main.js"], filters["futu_packaging"]) is True
     assert _filter_output(["src/brokers/futu/client.py"], filters["futu_packaging"]) is True
     assert outputs(["requirements.txt"]) == (True, False, True, False, False, True)
     assert outputs(["docker/Dockerfile"]) == (True, False, True, False, False, False)
     assert outputs([".dockerignore"]) == (True, False, True, False, False, False)
+    assert outputs(["scripts/web_auth_smoke.sh"]) == (True, False, False, True, True, False)
 
     docker_step_names = [step.get("name") for step in ci["jobs"]["docker-build"]["steps"]]
     assert "🐳 Docker smoke" not in docker_step_names
@@ -461,9 +463,13 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
 def test_browser_fixture_and_default_smoke_entrypoints_stay_separate() -> None:
     smoke = _read("apps/dsa-web/playwright.config.ts")
     fixture = _read("apps/dsa-web/playwright.fixture.config.ts")
+    auth_smoke = _read("scripts/web_auth_smoke.sh")
     assert "testIgnore: '**/fixtures/**'" in smoke
+    assert "outputDir: './test-results/smoke'" in smoke
     assert "testDir: './e2e/fixtures'" in fixture
+    assert "outputDir: './test-results/fixtures'" in fixture
     assert "webServer:" in fixture
+    assert "--output=test-results/auth-smoke" in auth_smoke
     steps = _workflow(".github/workflows/ci.yml")["jobs"]["web-gate"]["steps"]
     default = next(step for step in steps if step.get("run") == "npm run test:smoke")
     assert default["env"]["DSA_WEB_SMOKE_PASSWORD"] == ""

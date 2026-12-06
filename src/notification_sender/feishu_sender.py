@@ -9,6 +9,7 @@
 import base64
 import hashlib
 import hmac
+import importlib.util
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ import threading
 import time
 import uuid as uuid_mod
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple, TypeVar
 from urllib.parse import urlsplit
 
 import requests
@@ -33,45 +34,96 @@ from src.formatters import (
     strip_hidden_markdown_metadata,
 )
 from src.report_language import SUPPORTED_REPORT_LANGUAGES, get_report_labels
+from src.services.feishu_card_builder import (
+    build_feishu_cards_v2,
+    extract_card_v2_fallback_markdown,
+)
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# lark-oapi SDK availability
+# lark-oapi SDK availability (lazy-loaded on first App Bot SDK call so that
+# module import never triggers lark_oapi/ws/client.py's top-level
+# asyncio.get_event_loop() / Windows loopback socketpair side effect).
 # ---------------------------------------------------------------------------
 
-FEISHU_SDK_AVAILABLE = False
-_lark: Any = None  # type: ignore[assignment]
-FEISHU_DOMAIN = "feishu"
-LARK_DOMAIN = "lark"
-try:
-    import lark_oapi as _lark
-    from lark_oapi.api.im.v1 import (
-        CreateMessageRequest,
-        CreateMessageRequestBody,
-    )
-    from lark_oapi.core.const import FEISHU_DOMAIN as _SDK_FEISHU_DOMAIN
-    from lark_oapi.core.const import LARK_DOMAIN as _SDK_LARK_DOMAIN
+if TYPE_CHECKING:
+    from lark_oapi.api.im.v1 import CreateMessageRequestBody
 
-    FEISHU_DOMAIN = _SDK_FEISHU_DOMAIN
-    LARK_DOMAIN = _SDK_LARK_DOMAIN
-    FEISHU_SDK_AVAILABLE = True
-except ImportError:
-    pass
+_LARK_SPEC_AVAILABLE = importlib.util.find_spec("lark_oapi") is not None
+FEISHU_SDK_AVAILABLE = _LARK_SPEC_AVAILABLE
+FEISHU_FILE_SDK_AVAILABLE = _LARK_SPEC_AVAILABLE
+FEISHU_DOMAIN = "https://open.feishu.cn"
+LARK_DOMAIN = "https://open.larksuite.com"
 
-# File-upload SDK classes (isolated from the core messaging SDK availability
-# so that an older lark-oapi without file support doesn't break App Bot text).
-FEISHU_FILE_SDK_AVAILABLE = False
-_CreateFileRequest: Any = None
-_CreateFileRequestBody: Any = None
-try:
-    from lark_oapi.api.im.v1 import (
-        CreateFileRequest as _CreateFileRequest,
-        CreateFileRequestBody as _CreateFileRequestBody,
-    )
-    FEISHU_FILE_SDK_AVAILABLE = True
-except ImportError:
-    pass
+_lark_sdk_lock = threading.Lock()
+_lark_sdk_loaded = False
+_LAZY_LARK_ATTRS = frozenset({
+    "_lark",
+    "CreateMessageRequest",
+    "CreateMessageRequestBody",
+    "_CreateFileRequest",
+    "_CreateFileRequestBody",
+})
+
+
+def _ensure_lark_sdk() -> bool:
+    """Lazily import ``lark_oapi`` and populate module-level SDK symbols once."""
+    global _lark_sdk_loaded, FEISHU_SDK_AVAILABLE, FEISHU_FILE_SDK_AVAILABLE
+    global FEISHU_DOMAIN, LARK_DOMAIN
+
+    if _lark_sdk_loaded:
+        return FEISHU_SDK_AVAILABLE
+
+    with _lark_sdk_lock:
+        if _lark_sdk_loaded:
+            return FEISHU_SDK_AVAILABLE
+
+        try:
+            import lark_oapi as loaded_lark
+            from lark_oapi.api.im.v1 import (
+                CreateMessageRequest as loaded_msg_req,
+                CreateMessageRequestBody as loaded_msg_body,
+            )
+            from lark_oapi.core.const import FEISHU_DOMAIN as sdk_feishu_domain
+            from lark_oapi.core.const import LARK_DOMAIN as sdk_lark_domain
+        except ImportError:
+            FEISHU_SDK_AVAILABLE = False
+            FEISHU_FILE_SDK_AVAILABLE = False
+            _lark_sdk_loaded = True
+            return False
+
+        module_globals = globals()
+        if module_globals.get("_lark") is None:
+            module_globals["_lark"] = loaded_lark
+        if module_globals.get("CreateMessageRequest") is None:
+            module_globals["CreateMessageRequest"] = loaded_msg_req
+        if module_globals.get("CreateMessageRequestBody") is None:
+            module_globals["CreateMessageRequestBody"] = loaded_msg_body
+        FEISHU_DOMAIN = sdk_feishu_domain
+        LARK_DOMAIN = sdk_lark_domain
+
+        try:
+            from lark_oapi.api.im.v1 import (
+                CreateFileRequest as loaded_file_req,
+                CreateFileRequestBody as loaded_file_body,
+            )
+            if module_globals.get("_CreateFileRequest") is None:
+                module_globals["_CreateFileRequest"] = loaded_file_req
+            if module_globals.get("_CreateFileRequestBody") is None:
+                module_globals["_CreateFileRequestBody"] = loaded_file_body
+        except ImportError:
+            FEISHU_FILE_SDK_AVAILABLE = False
+
+        _lark_sdk_loaded = True
+        return FEISHU_SDK_AVAILABLE
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_LARK_ATTRS:
+        _ensure_lark_sdk()
+        return globals().get(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -350,13 +402,22 @@ class FeishuSender:
                 logger.warning("Feishu App Bot credentials incomplete, missing: %s", ", ".join(missing))
                 self._app_client = None
                 return None
+            lark_mod = globals().get("_lark")
+            if lark_mod is None:
+                if not _ensure_lark_sdk():
+                    logger.warning(
+                        "Feishu App Bot requires lark-oapi; install with: pip install -r requirements.txt"
+                    )
+                    self._app_client = None
+                    return None
+                lark_mod = globals().get("_lark")
             try:
                 self._app_client = (
-                    _lark.Client.builder()
+                    lark_mod.Client.builder()
                     .app_id(self._feishu_app_id)
                     .app_secret(self._feishu_app_secret)
                     .domain(self._feishu_domain)
-                    .log_level(_lark.LogLevel.WARNING)
+                    .log_level(lark_mod.LogLevel.WARNING)
                     .build()
                 )
                 logger.info("Feishu App Bot client initialized (domain=%s)", self._feishu_domain)
@@ -369,7 +430,69 @@ class FeishuSender:
     # App Bot send helpers
     # ------------------------------------------------------------------
 
-    def _send_via_app_bot(self, content: str) -> bool:
+    def _try_send_v2_via_app_bot(self, client: Any, viewmodel: Any) -> Optional[bool]:
+        """Attempt Card JSON 2.0 delivery via App Bot.
+
+        Returns:
+            ``True`` when all v2 cards (or per-card fallback for later rejected cards) succeeded;
+            ``None`` when card 0 was explicitly rejected before delivery (or build/size failed)
+            so the caller should automatically fall back to Card 1.0;
+            ``False`` when delivery outcome is ambiguous (timeout/network error) or a later card failed.
+        """
+        def _prepare(web_url: str) -> Optional[list[Tuple[Dict[str, Any], str]]]:
+            try:
+                cards = build_feishu_cards_v2(
+                    viewmodel,
+                    web_url=web_url,
+                    max_card_bytes=max(2_000, min(self._feishu_max_bytes, _APP_MAX_REQUEST_BYTES) - 4_000),
+                    ensure_ascii_budget=False,
+                )
+            except Exception as e:
+                logger.warning("Feishu App Bot Card 2.0 build failed, falling back to Card 1.0: %s", e)
+                return None
+            if not cards:
+                return None
+            prepared = [(card, json.dumps(card, ensure_ascii=False)) for card in cards]
+            if any(self._app_card_request_bytes(payload) > _APP_MAX_REQUEST_BYTES for _, payload in prepared):
+                return None
+            return prepared
+
+        prepared_cards = _prepare(self._web_url)
+        if prepared_cards is None and self._web_url:
+            logger.warning("Feishu App Bot Card 2.0 exceeded budget, retrying without workbench button")
+            prepared_cards = _prepare("")
+        if not prepared_cards:
+            logger.warning("Feishu App Bot Card 2.0 unavailable or over size limit, falling back to Card 1.0")
+            return None
+
+        all_ok = True
+        for i, (card_obj, card_json) in enumerate(prepared_cards):
+            self._last_app_send_outcome = None
+            ok = self._app_send_raw(client, "interactive", card_json)
+            if not ok:
+                outcome = getattr(self, "_last_app_send_outcome", None)
+                if outcome == "ambiguous":
+                    logger.error(
+                        "Feishu App Bot Card 2.0 chunk %d/%d had ambiguous network/timeout error; skipping fallback to prevent duplicates",
+                        i + 1, len(prepared_cards),
+                    )
+                    return False
+                if i == 0:
+                    logger.warning("Feishu App Bot Card 2.0 rejected on first card, falling back to Card 1.0")
+                    return None
+                # Card 0 already delivered: fall back ONLY for this rejected card without resending card 0
+                logger.warning(
+                    "Feishu App Bot Card 2.0 chunk %d/%d rejected, falling back to Card 1.0 for remaining card only",
+                    i + 1, len(prepared_cards),
+                )
+                fallback_md = extract_card_v2_fallback_markdown(card_obj)
+                if not fallback_md or not self._send_via_app_bot(fallback_md):
+                    all_ok = False
+            if i < len(prepared_cards) - 1:
+                time.sleep(1)
+        return all_ok
+
+    def _send_via_app_bot(self, content: str, *, viewmodel: Optional[Any] = None) -> bool:
         """Send message through the Feishu App Bot, chunking if necessary."""
         if not self._feishu_chat_id:
             logger.warning("FEISHU_CHAT_ID not configured, skipping App Bot send")
@@ -378,6 +501,11 @@ class FeishuSender:
         client = self._ensure_app_client()
         if client is None:
             return False
+
+        if viewmodel is not None:
+            v2_result = self._try_send_v2_via_app_bot(client, viewmodel)
+            if v2_result is not None:
+                return v2_result
 
         header = self._infer_card_header(content)
         formatted = format_feishu_markdown(content)
@@ -431,8 +559,12 @@ class FeishuSender:
         return self._app_send_raw(client, "text", text_payload)
 
     def _build_app_message_body(self, msg_type: str, content_json: str, send_uuid: str) -> "CreateMessageRequestBody":
+        msg_body_cls = globals().get("CreateMessageRequestBody")
+        if msg_body_cls is None:
+            _ensure_lark_sdk()
+            msg_body_cls = globals().get("CreateMessageRequestBody")
         return (
-            CreateMessageRequestBody.builder()
+            msg_body_cls.builder()
             .receive_id(self._feishu_chat_id)
             .content(content_json)
             .msg_type(msg_type)
@@ -442,8 +574,12 @@ class FeishuSender:
 
     def _app_card_request_bytes(self, card_payload: str) -> int:
         # The SDK escapes the card JSON again as the request body's content string.
+        lark_mod = globals().get("_lark")
+        if lark_mod is None:
+            _ensure_lark_sdk()
+            lark_mod = globals().get("_lark")
         body = self._build_app_message_body("interactive", card_payload, "0" * 36)
-        return len(_lark.JSON.marshal(body).encode("utf-8"))
+        return len(lark_mod.JSON.marshal(body).encode("utf-8"))
 
     def _app_send_raw(self, client: Any, msg_type: str, content_json: str) -> bool:
         """Low-level send via lark-oapi SDK with retry and idempotency UUID.
@@ -456,9 +592,13 @@ class FeishuSender:
             return False
 
         send_uuid = str(uuid_mod.uuid4())
+        msg_req_cls = globals().get("CreateMessageRequest")
+        if msg_req_cls is None:
+            _ensure_lark_sdk()
+            msg_req_cls = globals().get("CreateMessageRequest")
         try:
             req = (
-                CreateMessageRequest.builder()
+                msg_req_cls.builder()
                 .receive_id_type(self._feishu_receive_id_type)
                 .request_body(self._build_app_message_body(msg_type, content_json, send_uuid))
                 .build()
@@ -468,6 +608,7 @@ class FeishuSender:
             return False
 
         last_status: Optional[str] = None
+        saw_explicit_rejection = False
 
         for attempt in range(_APP_SEND_RETRIES):
             try:
@@ -487,8 +628,10 @@ class FeishuSender:
 
             if resp.success():
                 logger.info("App Bot message sent successfully (type=%s)", msg_type)
+                self._last_app_send_outcome = "ok"
                 return True
 
+            saw_explicit_rejection = True
             try:
                 log_id = resp.get_log_id()
             except (AttributeError, Exception):
@@ -511,13 +654,20 @@ class FeishuSender:
 
         if last_status:
             logger.error("App Bot send permanently failed: %s", last_status)
+        self._last_app_send_outcome = "rejected" if saw_explicit_rejection else "ambiguous"
         return False
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
-    def send_to_feishu(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
+    def send_to_feishu(
+        self,
+        content: str,
+        *,
+        timeout_seconds: Optional[float] = None,
+        viewmodel: Optional[Any] = None,
+    ) -> bool:
         """
         Push a message to Feishu.
 
@@ -525,6 +675,9 @@ class FeishuSender:
           1. **Webhook** – when ``feishu_webhook_url`` is configured.
           2. **App Bot** – when ``feishu_app_id`` + ``feishu_app_secret``
              + ``feishu_chat_id`` are all configured and webhook is absent.
+
+        When ``viewmodel`` is provided, attempts native Card JSON 2.0 first and
+        automatically falls back to Card 1.0 on build, size, or API rejection.
 
         Returns:
             Whether the send succeeded.
@@ -534,7 +687,13 @@ class FeishuSender:
             return False
         sanitized_content = strip_hidden_markdown_metadata(content).strip()
         if self._feishu_url:
+            if viewmodel is not None:
+                return self._send_via_webhook(
+                    sanitized_content, timeout_seconds=timeout_seconds, viewmodel=viewmodel
+                )
             return self._send_via_webhook(sanitized_content, timeout_seconds=timeout_seconds)
+        if viewmodel is not None:
+            return self._send_via_app_bot(sanitized_content, viewmodel=viewmodel)
         return self._send_via_app_bot(sanitized_content)
 
     def send_feishu_file(self, file_path: str) -> bool:
@@ -629,17 +788,27 @@ class FeishuSender:
         }
         file_type = feishu_file_types.get(path.suffix.lower(), "stream")
 
+        file_req_cls = globals().get("_CreateFileRequest")
+        file_body_cls = globals().get("_CreateFileRequestBody")
+        if file_req_cls is None or file_body_cls is None:
+            _ensure_lark_sdk()
+            if not FEISHU_FILE_SDK_AVAILABLE:
+                logger.warning("lark-oapi SDK does not support file upload; upgrade lark-oapi")
+                return False
+            file_req_cls = globals().get("_CreateFileRequest")
+            file_body_cls = globals().get("_CreateFileRequestBody")
+
         try:
             with path.open("rb") as f:
                 body = (
-                    _CreateFileRequestBody.builder()
+                    file_body_cls.builder()
                     .file_type(file_type)
                     .file_name(file_name)
                     .file(f)  # type: ignore[arg-type]
                     .build()
                 )
                 req = (
-                    _CreateFileRequest.builder()
+                    file_req_cls.builder()
                     .request_body(body)
                     .build()
                 )
@@ -695,8 +864,156 @@ class FeishuSender:
     # Webhook path
     # ------------------------------------------------------------------
 
-    def _send_via_webhook(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
+    def _post_webhook_payload_status(
+        self, payload: Dict[str, Any], timeout_seconds: Optional[float]
+    ) -> str:
+        """POST a single JSON payload to the Feishu webhook and return delivery status.
+
+        Returns:
+            ``"ok"`` when Feishu returned HTTP 200 and ``code == 0``;
+            ``"rejected"`` on explicit API rejection (HTTP 4xx or HTTP 200 with ``code != 0``);
+            ``"ambiguous"`` on network/timeout/5xx/non-JSON errors where delivery is uncertain.
+        """
+        try:
+            response = requests.post(
+                self._feishu_url,
+                json=payload,
+                timeout=timeout_seconds or _WEBHOOK_SEND_TIMEOUT_SECONDS,
+                verify=self._webhook_verify_ssl,
+            )
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.RequestException,
+        ) as e:
+            logger.error("Feishu Webhook network request exception: %s", e)
+            return "ambiguous"
+        if response.status_code == 200:
+            try:
+                result = response.json()
+            except (ValueError, AttributeError):
+                logger.error("Feishu Webhook returned non-JSON response: %s", response.text[:200])
+                return "ambiguous"
+            if not isinstance(result, dict):
+                logger.error("Feishu Webhook returned unexpected format: %s", type(result).__name__)
+                return "ambiguous"
+            code = result.get("code") if "code" in result else result.get("StatusCode")
+            if code == 0:
+                logger.info("Feishu Webhook message sent successfully")
+                return "ok"
+            logger.error(
+                "Feishu Webhook returned error [code=%s]: %s",
+                code,
+                result.get("msg") or result.get("StatusMessage", "Unknown error"),
+            )
+            return "rejected"
+        logger.error("Feishu Webhook request failed: HTTP %d", response.status_code)
+        if 400 <= response.status_code < 500:
+            return "rejected"
+        return "ambiguous"
+
+    def _post_webhook_payload(
+        self, payload: Dict[str, Any], timeout_seconds: Optional[float]
+    ) -> bool:
+        """POST a single JSON payload to the Feishu webhook and check API status."""
+        return self._post_webhook_payload_status(payload, timeout_seconds) == "ok"
+
+    def _try_send_v2_via_webhook(
+        self, viewmodel: Any, *, timeout_seconds: Optional[float] = None
+    ) -> Optional[bool]:
+        """Attempt Card JSON 2.0 delivery via Webhook.
+
+        Returns ``True`` if all v2 cards (or per-card fallback for later rejected
+        cards) succeeded, ``None`` if card 0 was explicitly rejected before
+        delivery or build/size failed (caller falls back to full Card 1.0), or
+        ``False`` on ambiguous network/timeout error (avoiding duplicate sends)
+        or unrecovered subsequent card failure.
+        """
+        sample_security_fields = self._build_security_fields()
+        card_budget = max(2_000, min(self._feishu_max_bytes, _WEBHOOK_MAX_REQUEST_BYTES) - 1_500)
+
+        def _prepare(web_url: str) -> Optional[list[Dict[str, Any]]]:
+            try:
+                cards = build_feishu_cards_v2(
+                    viewmodel,
+                    web_url=web_url,
+                    keyword=self._feishu_keyword,
+                    max_card_bytes=card_budget,
+                    ensure_ascii_budget=True,
+                )
+            except Exception as e:
+                logger.warning("Feishu Webhook Card 2.0 build failed, falling back to Card 1.0: %s", e)
+                return None
+            if not cards:
+                return None
+            payloads = [
+                {"msg_type": "interactive", "card": card, **sample_security_fields}
+                for card in cards
+            ]
+            if any(self._webhook_payload_bytes(p) > _WEBHOOK_MAX_REQUEST_BYTES for p in payloads):
+                return None
+            return payloads
+
+        payloads = _prepare(self._web_url)
+        if payloads is None and self._web_url:
+            logger.warning("Feishu Webhook Card 2.0 exceeded budget, retrying without workbench button")
+            payloads = _prepare("")
+        if not payloads:
+            logger.warning("Feishu Webhook Card 2.0 unavailable or over size limit, falling back to Card 1.0")
+            return None
+
+        all_ok = True
+        for i, payload in enumerate(payloads):
+            payload.update(self._build_security_fields())
+            if self._webhook_payload_bytes(payload) > _WEBHOOK_MAX_REQUEST_BYTES:
+                if i == 0:
+                    logger.warning("Feishu Webhook Card 2.0 exceeded wire limit, falling back to Card 1.0")
+                    return None
+                logger.warning(
+                    "Feishu Webhook Card 2.0 chunk %d/%d exceeded wire limit, falling back for remaining card only",
+                    i + 1, len(payloads),
+                )
+                fallback_md = extract_card_v2_fallback_markdown(payload["card"])
+                if not fallback_md or not self._send_via_webhook(fallback_md, timeout_seconds=timeout_seconds):
+                    all_ok = False
+                continue
+
+            status = self._post_webhook_payload_status(payload, timeout_seconds)
+            if status != "ok":
+                if status == "ambiguous":
+                    logger.error(
+                        "Feishu Webhook Card 2.0 chunk %d/%d had ambiguous network/timeout error; skipping fallback to prevent duplicates",
+                        i + 1, len(payloads),
+                    )
+                    return False
+                if i == 0:
+                    logger.warning("Feishu Webhook Card 2.0 rejected on first card, falling back to Card 1.0")
+                    return None
+                # Card 0 already delivered: fall back ONLY for this rejected card, never resending card 0
+                logger.warning(
+                    "Feishu Webhook Card 2.0 chunk %d/%d rejected, falling back to Card 1.0 for remaining card only",
+                    i + 1, len(payloads),
+                )
+                fallback_md = extract_card_v2_fallback_markdown(payload["card"])
+                if not fallback_md or not self._send_via_webhook(fallback_md, timeout_seconds=timeout_seconds):
+                    all_ok = False
+            if i < len(payloads) - 1:
+                time.sleep(1)
+        return all_ok
+
+    def _send_via_webhook(
+        self,
+        content: str,
+        *,
+        timeout_seconds: Optional[float] = None,
+        viewmodel: Optional[Any] = None,
+    ) -> bool:
         """Budget the report using the same JSON encoding as requests.post."""
+        if viewmodel is not None:
+            v2_result = self._try_send_v2_via_webhook(viewmodel, timeout_seconds=timeout_seconds)
+            if v2_result is not None:
+                return v2_result
+
         header = self._infer_card_header(content)
         formatted_content = format_feishu_markdown(content)
         content_budget = self._feishu_max_bytes - len(self._get_keyword_prefix().encode("utf-8"))
@@ -807,48 +1124,16 @@ class FeishuSender:
         """Send a single Feishu webhook message (interactive card, fallback text)."""
         security_fields = self._build_security_fields()
 
-        def _post_payload(payload: Dict[str, Any]) -> bool:
-            try:
-                response = requests.post(
-                    self._feishu_url,
-                    json=payload,
-                    timeout=timeout_seconds or _WEBHOOK_SEND_TIMEOUT_SECONDS,
-                    verify=self._webhook_verify_ssl,
-                )
-            except (requests.exceptions.ConnectionError,
-                     requests.exceptions.Timeout,
-                     requests.exceptions.RequestException) as e:
-                logger.error("Feishu Webhook network request exception: %s", e)
-                return False
-            if response.status_code == 200:
-                try:
-                    result = response.json()
-                except (ValueError, AttributeError):
-                    logger.error("Feishu Webhook returned non-JSON response: %s", response.text[:200])
-                    return False
-                if not isinstance(result, dict):
-                    logger.error("Feishu Webhook returned unexpected format: %s", type(result).__name__)
-                    return False
-                code = result.get("code") if "code" in result else result.get("StatusCode")
-                if code == 0:
-                    logger.info("Feishu Webhook message sent successfully")
-                    return True
-                logger.error(
-                    "Feishu Webhook returned error [code=%s]: %s",
-                    code,
-                    result.get("msg") or result.get("StatusMessage", "Unknown error"),
-                )
-                return False
-            logger.error("Feishu Webhook request failed: HTTP %d", response.status_code)
-            return False
-
         if card_payload is not None:
             card_payload.update(security_fields)
-            if self._webhook_payload_bytes(card_payload) <= _WEBHOOK_MAX_REQUEST_BYTES and _post_payload(card_payload):
+            if (
+                self._webhook_payload_bytes(card_payload) <= _WEBHOOK_MAX_REQUEST_BYTES
+                and self._post_webhook_payload(card_payload, timeout_seconds)
+            ):
                 return True
 
         text_payload = self._build_webhook_text_payload(content, security_fields)
         if self._webhook_payload_bytes(text_payload) > _WEBHOOK_MAX_REQUEST_BYTES:
             logger.error("Feishu Webhook plain-text request body too large, cannot send")
             return False
-        return _post_payload(text_payload)
+        return self._post_webhook_payload(text_payload, timeout_seconds)

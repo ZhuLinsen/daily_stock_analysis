@@ -292,6 +292,44 @@ class TestWechatSender(unittest.TestCase):
         self.assertEqual(payload["msgtype"], "markdown")
         self.assertEqual(payload["markdown"]["content"], "## title\nbody")
 
+    def test_gen_wechat_payload_markdown_flattens_pipe_tables(self):
+        cfg = _config(wechat_webhook_url="u", wechat_msg_type="markdown")
+        sender = WechatSender(cfg)
+        md = "| 股票 | 信号 |\n| --- | --- |\n| 600519 | 强势 |"
+        payload = sender._gen_wechat_payload(md)
+        self.assertEqual(payload["msgtype"], "markdown")
+        self.assertIn("• 600519：强势", payload["markdown"]["content"])
+        self.assertNotIn("| --- |", payload["markdown"]["content"])
+
+    @mock.patch("src.notification_sender.wechat_sender.time.sleep")
+    @mock.patch("src.notification_sender.wechat_sender.requests.post")
+    def test_send_wechat_chunked_does_not_reformat_split_fenced_code_and_respects_max_bytes(self, mock_post, _sleep):
+        mock_post.return_value = _response(200, {"errcode": 0})
+        cfg = _config(
+            wechat_webhook_url="https://wechat.example/hook",
+            wechat_msg_type="markdown",
+            wechat_max_bytes=220,
+        )
+        sender = WechatSender(cfg)
+        fenced = (
+            "```markdown\n"
+            "| ColA | ColB |\n"
+            "| --- | --- |\n"
+            + "\n".join(f"| Row{i} | Value{i}_padding_text |" for i in range(10))
+            + "\n```"
+        )
+
+        result = sender.send_to_wechat(fenced)
+
+        self.assertTrue(result)
+        self.assertGreater(mock_post.call_count, 1)
+        sent_chunks = [c.kwargs["json"]["markdown"]["content"] for c in mock_post.call_args_list]
+        for chunk in sent_chunks:
+            self.assertLessEqual(len(chunk.encode("utf-8")), 220)
+            # Fenced code rows must NOT be re-expanded into bullet rows on later chunks.
+            self.assertNotIn("• Row", chunk)
+        self.assertTrue(any("| Row0 | Value0_padding_text |" in c for c in sent_chunks))
+
     def test_gen_wechat_payload_text(self):
         cfg = _config(wechat_webhook_url="u", wechat_msg_type="text")
         sender = WechatSender(cfg)
@@ -403,7 +441,8 @@ class TestFeishuSender(unittest.TestCase):
         rendered = payload["card"]["elements"][0]["text"]["content"]
         self.assertIn("**日报**", rendered)
         self.assertIn("**📊 分析结果摘要**", rendered)
-        self.assertIn("• 股票：600519 | 信号：强势", rendered)
+        self.assertIn("• 600519：强势", rendered)
+        self.assertNotIn("股票：600519", rendered)
         self.assertIn("[详情](https://example.com/report)", rendered)
         self.assertNotIn("| --- |", rendered)
 
@@ -1550,7 +1589,10 @@ class TestCustomWebhookSender(unittest.TestCase):
         payload = sender._build_custom_webhook_payload("https://api.day.app/key", report)
 
         self.assertTrue(payload["body"].endswith("..."))
-        self.assertTrue(report.startswith(payload["body"][:-3]))
+        from src.formatters import markdown_to_plain_text
+        expected_plain = markdown_to_plain_text(report)
+        self.assertTrue(expected_plain.startswith(payload["body"][:-3]))
+        self.assertNotIn("**", payload["body"])
         self.assertLessEqual(sender._bark_encoded_bytes(payload["body"]), 3000)
         self.assertLess(self._apns_payload_bytes(payload), 4096)
 
@@ -2471,6 +2513,63 @@ class TestSlackSender(unittest.TestCase):
         payload = json.loads(mock_post.call_args.kwargs["data"].decode("utf-8"))
         self.assertIn("## 日报", payload["text"])
         self.assertIn("[详情](https://example.com/report)", payload["text"])
+        block_text = payload["blocks"][0]["text"]["text"]
+        self.assertIn("*日报*", block_text)
+        self.assertIn("<https://example.com/report|详情>", block_text)
+        self.assertNotIn("## 日报", block_text)
+
+    @mock.patch("src.notification_sender.slack_sender.requests.post")
+    def test_send_slack_blocks_convert_markdown_tables(self, mock_post):
+        resp = mock.MagicMock()
+        resp.status_code = 200
+        resp.text = "ok"
+        mock_post.return_value = resp
+        cfg = _config(slack_webhook_url="https://hooks.slack.com/services/T/B/xxx")
+        sender = SlackSender(cfg)
+        md = "## 日报\n\n| 股票 | 信号 |\n| --- | --- |\n| 600519 | 强势 |"
+
+        result = sender.send_to_slack(md)
+
+        self.assertTrue(result)
+        payload = json.loads(mock_post.call_args.kwargs["data"].decode("utf-8"))
+        block_text = payload["blocks"][0]["text"]["text"]
+        self.assertIn("*日报*", block_text)
+        self.assertIn("• 600519：强势", block_text)
+        self.assertNotIn("| --- |", block_text)
+
+    def test_build_blocks_filters_whitespace_only_segments(self):
+        cfg = _config(slack_webhook_url="https://hooks.slack.com/services/T/B/xxx")
+        sender = SlackSender(cfg)
+        content = ("A" * 2995) + "\n" + (" " * 20) + "\n" + ("B" * 20)
+        blocks = sender._build_blocks(content, already_formatted=True)
+        self.assertTrue(all(b["text"]["text"].strip() for b in blocks))
+
+    @mock.patch("src.notification_sender.slack_sender.requests.post")
+    def test_send_slack_formats_full_document_before_chunking_and_caps_50_blocks(self, mock_post):
+        resp = mock.MagicMock()
+        resp.status_code = 200
+        resp.text = "ok"
+        mock_post.return_value = resp
+        cfg = _config(slack_webhook_url="https://hooks.slack.com/services/T/B/xxx")
+        sender = SlackSender(cfg)
+        # > 39KB markdown containing a table spanning the 39KB boundary.
+        padding = "X" * 38950
+        table = "\n\n| 股票 | 信号 |\n| --- | --- |\n" + "\n".join(f"| S{i:04d} | 买入 |" for i in range(40))
+        result = sender.send_to_slack(padding + table)
+
+        self.assertTrue(result)
+        self.assertGreaterEqual(mock_post.call_count, 2)
+        all_block_texts = []
+        for call in mock_post.call_args_list:
+            payload = json.loads(call.kwargs["data"].decode("utf-8"))
+            self.assertLessEqual(len(payload["blocks"]), 50)
+            for blk in payload["blocks"]:
+                self.assertTrue(blk["text"]["text"].strip())
+                all_block_texts.append(blk["text"]["text"])
+        combined = "\n".join(all_block_texts)
+        self.assertIn("• S0000：买入", combined)
+        self.assertIn("• S0039：买入", combined)
+        self.assertNotIn("| --- |", combined)
 
     @mock.patch("src.notification_sender.slack_sender.requests.post")
     def test_send_strips_hidden_market_region_metadata_from_text_payload(self, mock_post):
@@ -3052,6 +3151,46 @@ class TestFeishuStructuredCard(unittest.TestCase):
         self.assertEqual(payload["msg_type"], "text")
         self.assertEqual(payload["content"]["text"], f"{keyword}\nReport")
         self.assertLessEqual(len(requests.Request("POST", url, json=payload).prepare().body), 20000)
+
+
+class DingtalkMultiDigitChunkBudgetTests(unittest.TestCase):
+    """Regression for OR-COR-a5f9e1d2: >=100 chunks must stay <= max_bytes on the wire."""
+
+    @mock.patch("src.notification_sender.dingtalk_sender.time.sleep")
+    @mock.patch("src.notification_sender.dingtalk_sender.requests.post")
+    def test_dingtalk_three_digit_chunk_headers_stay_within_wire_budget(self, mock_post, _mock_sleep):
+        from src.notification_sender.dingtalk_sender import DingtalkSender
+
+        mock_post.return_value = _response(200, {"errcode": 0, "errmsg": "ok"})
+        sender = DingtalkSender(_config(dingtalk_webhook_url="https://oapi.dingtalk.com/robot/send?access_token=tok"))
+        # Pick a small max_bytes so >=100 chunks are produced fast while exercising
+        # the exact same pagination budget logic as 20,000B with >2M ASCII bytes.
+        tight_limit = 160
+        content = "A" * 9500
+        with mock.patch("src.notification_sender.dingtalk_sender.DINGTALK_MAX_WIRE_BYTES", tight_limit):
+            ok = sender.send_to_dingtalk(content, title="Report")
+
+        self.assertTrue(ok)
+        total = mock_post.call_count
+        self.assertGreaterEqual(total, 100)
+
+        reconstructed = []
+        for idx, call in enumerate(mock_post.call_args_list):
+            payload = call.kwargs["json"]
+            wire_bytes = len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
+            self.assertLessEqual(
+                wire_bytes,
+                tight_limit,
+                f"chunk {idx + 1}/{total} exceeded wire budget: {wire_bytes} > {tight_limit}",
+            )
+            self.assertTrue(payload["markdown"]["title"].endswith(f"({idx + 1}/{total})"))
+            text = payload["markdown"]["text"]
+            if idx == 0:
+                self.assertTrue(text.startswith("### Report\n\n"))
+                text = text[len("### Report\n\n"):]
+            reconstructed.append(text)
+
+        self.assertEqual("".join(reconstructed), content)
 
 
 if __name__ == "__main__":

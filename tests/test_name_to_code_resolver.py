@@ -848,6 +848,49 @@ class TestWarmupIdempotent:
         )
         assert fake.calls == 1
 
+    @pytest.mark.usefixtures("real_akshare_path")
+    def test_warmup_suppressed_by_env_without_network_or_disk_write(self, monkeypatch):
+        fake = _FakeAkShareFetch()
+        monkeypatch.setattr(ntc, "_fetch_akshare_df", fake.fetch)
+        monkeypatch.setenv(ntc.AKSHARE_WARMUP_SUPPRESS_ENV, "true")
+
+        ntc.warmup_akshare_cache()
+        assert not fake.fetch_started.wait(timeout=0.2)
+        assert fake.calls == 0
+        assert ntc._akshare_inflight is None
+        assert not ntc._AKSHARE_DISK_CACHE_PATH.exists()
+
+    def test_env_cache_path_overrides_default_disk_cache(self, monkeypatch, tmp_path):
+        saved = (
+            ntc._akshare_cache,
+            ntc._akshare_failure_cache,
+            ntc._akshare_merged,
+            ntc._akshare_inflight,
+            ntc._akshare_disk_checked,
+        )
+        custom_cache = tmp_path / "isolated" / "akshare_name_map.json"
+        monkeypatch.setenv(ntc.AKSHARE_NAME_CACHE_PATH_ENV, str(custom_cache))
+        ntc._akshare_cache = None
+        ntc._akshare_failure_cache = None
+        ntc._akshare_merged = None
+        ntc._akshare_inflight = None
+        ntc._akshare_disk_checked = False
+        try:
+            assert ntc._get_akshare_disk_cache_path() == custom_cache
+            ntc._persist_akshare_map({"浦发银行": "600000"})
+            assert custom_cache.is_file()
+
+            # Reset memory state and confirm reload reads custom_cache with zero network
+            ntc._akshare_cache = None
+            ntc._akshare_disk_checked = False
+            never = _FakeAkShareFetch()
+            monkeypatch.setattr(ntc, "_fetch_akshare_df", never.fetch)
+            assert ntc._get_akshare_name_to_code() == {"浦发银行": "600000"}
+            assert never.calls == 0
+        finally:
+            ntc._akshare_cache, ntc._akshare_failure_cache, ntc._akshare_merged = saved[:3]
+            ntc._akshare_inflight, ntc._akshare_disk_checked = saved[3:]
+
 
 # ---------------------------------------------------------------------------
 # 挂起（非失败）场景：子进程超时包装以 TimeoutError 抛出后，必须走

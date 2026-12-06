@@ -80,7 +80,7 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         max_text_bytes=4096,
         supports_image=True,
         supports_link=True,
-        notes="Enterprise WeChat receives the full report by default and relies on safe chunking.",
+        notes="Enterprise WeChat renders semantic-colored Markdown (<font color='info|warning|comment'> + semantic section chunking <=4096B) when a report ViewModel is supplied, with legacy Markdown fallback.",
     ),
     "feishu": ChannelProfile(
         channel="feishu",
@@ -90,7 +90,7 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         supports_card=True,
         supports_file=True,
         supports_link=True,
-        notes="Feishu uses lark_md/card payloads and needs table fallbacks.",
+        notes="Feishu renders Card JSON 2.0 (column_set + collapsible_panel) when a report ViewModel is supplied, with automatic fallback to Card 1.0 / text.",
     ),
     "dingtalk": ChannelProfile(
         channel="dingtalk",
@@ -99,7 +99,7 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         max_text_bytes=20000,
         supports_image=False,
         supports_link=True,
-        notes="DingTalk uses standard markdown payloads with a title.",
+        notes="DingTalk flattens Markdown pipe tables to bullet rows and chunks strictly within 20,000 ASCII JSON wire bytes.",
     ),
     "telegram": ChannelProfile(
         channel="telegram",
@@ -108,7 +108,7 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         max_text_chars=4096,
         supports_image=True,
         supports_link=True,
-        notes="Telegram length limits are measured in UTF-16 code units.",
+        notes="Telegram renders native HTML (with <blockquote expandable>) when a report ViewModel is supplied, respecting UTF-16 4096-unit limits with plain-text fallback.",
     ),
     "email": ChannelProfile(
         channel="email",
@@ -117,7 +117,7 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         supports_image=True,
         supports_file=True,
         supports_link=True,
-        notes="Email remains the high-fidelity full-report carrier.",
+        notes="Email remains the high-fidelity full-report carrier, rendering responsive card HTML from the runtime ViewModel with markdown_to_html_document fallback.",
     ),
     "pushover": ChannelProfile(
         channel="pushover",
@@ -125,6 +125,7 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         default_mode="plain_fallback",
         max_text_chars=1024,
         supports_link=True,
+        notes="Converts Markdown tables to clean key-value rows and strips Markdown markup before 1024-char chunking.",
     ),
     "ntfy": ChannelProfile(
         channel="ntfy",
@@ -137,18 +138,21 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         markdown="markdown",
         default_mode="full_report",
         supports_link=True,
+        notes="Flattens Markdown pipe tables to readable key-value bullet rows for Gotify mobile/desktop clients.",
     ),
     "pushplus": ChannelProfile(
         channel="pushplus",
         markdown="markdown",
         default_mode="full_report",
         supports_link=True,
+        notes="Renders responsive HTML card (template='html') when a ViewModel fits within 19.5KB, seamlessly falling back to chunked template='markdown'.",
     ),
     "serverchan3": ChannelProfile(
         channel="serverchan3",
         markdown="markdown",
         default_mode="full_report",
         supports_link=True,
+        notes="Validates API business error codes (code/errno) and attaches compact plain-text short summary.",
     ),
     "custom": ChannelProfile(
         channel="custom",
@@ -156,7 +160,7 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         default_mode="full_report",
         supports_image=True,
         supports_link=True,
-        notes="Custom webhook payload shape can be configured by templates.",
+        notes="Auto-formats DingTalk/Discord/Slack/Bark endpoints (table flattening, Discord 2000-char chunking, Slack mrkdwn, Bark clean plain text) unless a custom body template is set.",
     ),
     "discord": ChannelProfile(
         channel="discord",
@@ -164,6 +168,7 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         default_mode="full_report",
         max_text_chars=2000,
         supports_link=True,
+        notes="Flattens Markdown pipe tables to bullet rows before 2000-char chunking.",
     ),
     "slack": ChannelProfile(
         channel="slack",
@@ -173,7 +178,7 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         supports_image=True,
         supports_file=True,
         supports_link=True,
-        notes="Slack sections should avoid splitting markdown blocks.",
+        notes="Slack converts Markdown via format_slack_mrkdwn (escaping control chars) and avoids splitting markdown blocks.",
     ),
     "astrbot": ChannelProfile(
         channel="astrbot",
@@ -188,8 +193,8 @@ CHANNEL_PROFILES: Dict[str, ChannelProfile] = {
         max_text_bytes=4096,
         supports_link=True,
         notes=(
-            "Rides the WeCom AI Bot long-connection client (aibot_send_msg "
-            "markdown body); the target session must already exist."
+            "Rides the WeCom AI Bot long-connection client (aibot_send_msg markdown body); "
+            "uses semantic-colored ViewModel chunks when available, else format_wechat_markdown."
         ),
     ),
     "unknown": ChannelProfile(
@@ -206,25 +211,37 @@ CHANNEL_RENDERER_PRESETS: Dict[str, RendererPreset] = {
         channel="wechat",
         text_renderer="wecom_markdown",
         markdown="wechat_markdown",
+        enabled_by_default=True,
         rich_renderer="wecom_card",
         image_renderer="png_poster",
-        notes="Preset only; current runtime keeps the legacy WeCom dashboard text.",
+        notes="Active for ViewModel sends (markdown mode): semantic-colored WeCom Markdown (<font color> + semantic chunking) with legacy Markdown fallback.",
+    ),
+    "email": RendererPreset(
+        channel="email",
+        text_renderer="email_markdown_html",
+        markdown="html",
+        enabled_by_default=True,
+        rich_renderer="email_card_html",
+        image_renderer="png_poster",
+        notes="Active for ViewModel sends: full-report responsive card HTML with markdown_to_html_document fallback.",
     ),
     "feishu": RendererPreset(
         channel="feishu",
         text_renderer="feishu_lark_md",
         markdown="lark_md",
+        enabled_by_default=True,
         rich_renderer="feishu_interactive_card",
         image_renderer="png_poster",
-        notes="Preset only; native card rendering is not enabled by default.",
+        notes="Active for ViewModel sends: Card JSON 2.0 (column_set + collapsible_panel) with automatic Card 1.0 fallback.",
     ),
     "telegram": RendererPreset(
         channel="telegram",
         text_renderer="telegram_markdown_v2",
         markdown="markdown_v2",
+        enabled_by_default=True,
         rich_renderer="telegram_html",
         image_renderer="png_poster",
-        notes="Preset only; future renderer must handle Telegram escaping and UTF-16 length limits.",
+        notes="Active for ViewModel sends: native HTML with <blockquote expandable> and UTF-16 budget + plain-text fallback.",
     ),
     "dingtalk": RendererPreset(
         channel="dingtalk",
