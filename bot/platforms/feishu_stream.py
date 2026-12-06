@@ -25,12 +25,14 @@ import importlib.util
 import inspect
 import json
 import logging
+import os
 import sys
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+from urllib.parse import urlsplit
 import time
 
 if TYPE_CHECKING:
@@ -78,13 +80,15 @@ CreateMessageRequestBody: Any = None
 
 def _load_lark_stream_sdk() -> bool:
     """Lazy-load lark-oapi symbols into private cache on demand."""
-    global FEISHU_SDK_AVAILABLE, FEISHU_DOMAIN, LARK_DOMAIN
+    global FEISHU_SDK_AVAILABLE, FEISHU_DOMAIN, LARK_DOMAIN, _LARK_STREAM_CACHE
 
     if not FEISHU_SDK_AVAILABLE:
         return False
     if _LARK_STREAM_CACHE:
         return True
     with _LARK_SDK_LOCK:
+        if not FEISHU_SDK_AVAILABLE:
+            return False
         if _LARK_STREAM_CACHE:
             return True
         try:
@@ -109,17 +113,15 @@ def _load_lark_stream_sdk() -> bool:
 
         FEISHU_DOMAIN = _sdk_feishu_domain
         LARK_DOMAIN = _sdk_lark_domain
-        _LARK_STREAM_CACHE.update(
-            {
-                "lark": _sdk_lark,
-                "ws": _sdk_ws,
-                "P2ImMessageReceiveV1": _sdk_p2_msg,
-                "ReplyMessageRequest": _sdk_reply_msg_req,
-                "ReplyMessageRequestBody": _sdk_reply_msg_body,
-                "CreateMessageRequest": _sdk_create_msg_req,
-                "CreateMessageRequestBody": _sdk_create_msg_body,
-            }
-        )
+        _LARK_STREAM_CACHE = {
+            "lark": _sdk_lark,
+            "ws": _sdk_ws,
+            "P2ImMessageReceiveV1": _sdk_p2_msg,
+            "ReplyMessageRequest": _sdk_reply_msg_req,
+            "ReplyMessageRequestBody": _sdk_reply_msg_body,
+            "CreateMessageRequest": _sdk_create_msg_req,
+            "CreateMessageRequestBody": _sdk_create_msg_body,
+        }
         return True
 
 
@@ -205,6 +207,170 @@ class FeishuReplyClient:
 
         # 获取配置的最大字节数
         self._max_bytes = getattr(config, 'feishu_max_bytes', 20000)
+        self._web_url = self._resolve_web_url()
+
+    @staticmethod
+    def _resolve_web_url() -> str:
+        raw_url = (
+            os.getenv("FEISHU_CARD_WEB_URL", "").strip()
+            or os.getenv("DSA_WEB_URL", "").strip()
+        )
+        if not raw_url:
+            return ""
+        try:
+            parsed = urlsplit(raw_url)
+            if (
+                parsed.scheme in {"http", "https"}
+                and bool(parsed.hostname)
+                and not any(ch.isspace() for ch in raw_url)
+            ):
+                return raw_url
+        except ValueError:
+            pass
+        return ""
+
+    @staticmethod
+    def _app_card_wire_bytes(card_json: str, chat_id: str) -> int:
+        envelope = {
+            "receive_id": chat_id or "",
+            "msg_type": "interactive",
+            "content": card_json,
+            "uuid": "0" * 36,
+        }
+        return len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
+
+    def _send_raw_card_to_chat(
+        self,
+        card_json: str,
+        *,
+        chat_id: str,
+        receive_id_type: str = "chat_id",
+    ) -> str:
+        """Send one pre-built interactive card JSON via CreateMessage API.
+
+        Returns ``"ok"``, ``"rejected"`` (explicit Feishu API error code),
+        or ``"ambiguous"`` (network/transport exception where delivery is unknown).
+        """
+        try:
+            create_req_cls = _resolve_sdk_symbol("CreateMessageRequest")
+            create_body_cls = _resolve_sdk_symbol("CreateMessageRequestBody")
+            if create_req_cls is None or create_body_cls is None:
+                raise ImportError("lark-oapi SDK 未安装")
+            request = (
+                create_req_cls.builder()
+                .receive_id_type(receive_id_type)
+                .request_body(
+                    create_body_cls.builder()
+                    .receive_id(chat_id)
+                    .content(card_json)
+                    .msg_type("interactive")
+                    .build()
+                )
+                .build()
+            )
+            response = self._client.im.v1.message.create(request)
+            if not response.success():
+                logger.error(
+                    "[Feishu Stream] Failed to send Card 2.0: code=%s, msg=%s, log_id=%s",
+                    response.code,
+                    response.msg,
+                    response.get_log_id(),
+                )
+                return "rejected"
+            return "ok"
+        except Exception as exc:
+            logger.error("[Feishu Stream] Card 2.0 send exception: %s", exc)
+            return "ambiguous"
+
+    def _try_send_v2_cards_to_chat(
+        self,
+        *,
+        chat_id: str,
+        receive_id_type: str,
+        viewmodel: Any,
+    ) -> Optional[bool]:
+        """Attempt Card JSON 2.0 delivery for stream replies, matching FeishuSender semantics."""
+        from src.services.feishu_card_builder import (
+            build_feishu_cards_v2,
+            extract_card_v2_fallback_markdown,
+        )
+
+        app_max_request_bytes = 30_000
+        max_bytes = getattr(self, "_max_bytes", 20000)
+        card_budget = max(2_000, min(max_bytes, app_max_request_bytes) - 4_000)
+
+        def _prepare(web_url: str) -> Optional[list[tuple[dict, str]]]:
+            try:
+                cards = build_feishu_cards_v2(
+                    viewmodel,
+                    web_url=web_url,
+                    max_card_bytes=card_budget,
+                    ensure_ascii_budget=False,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[Feishu Stream] Card 2.0 build failed, falling back to Card 1.0: %s",
+                    exc,
+                )
+                return None
+            if not cards:
+                return None
+            prepared = [(card, json.dumps(card, ensure_ascii=False)) for card in cards]
+            if any(
+                self._app_card_wire_bytes(payload, chat_id) > app_max_request_bytes
+                for _, payload in prepared
+            ):
+                return None
+            return prepared
+
+        configured_web_url = getattr(self, "_web_url", "")
+        prepared_cards = _prepare(configured_web_url)
+        if prepared_cards is None and configured_web_url:
+            logger.warning(
+                "[Feishu Stream] Card 2.0 exceeded budget, retrying without workbench button"
+            )
+            prepared_cards = _prepare("")
+        if not prepared_cards:
+            logger.warning(
+                "[Feishu Stream] Card 2.0 unavailable or over size limit, falling back to Card 1.0"
+            )
+            return None
+
+        all_ok = True
+        for index, (card_obj, card_json) in enumerate(prepared_cards):
+            status = self._send_raw_card_to_chat(
+                card_json,
+                chat_id=chat_id,
+                receive_id_type=receive_id_type,
+            )
+            if status != "ok":
+                if status == "ambiguous":
+                    logger.error(
+                        "[Feishu Stream] Card 2.0 chunk %d/%d had ambiguous error; skipping fallback to prevent duplicates",
+                        index + 1,
+                        len(prepared_cards),
+                    )
+                    return False
+                if index == 0:
+                    logger.warning(
+                        "[Feishu Stream] Card 2.0 rejected on first card, falling back to Card 1.0"
+                    )
+                    return None
+                logger.warning(
+                    "[Feishu Stream] Card 2.0 chunk %d/%d rejected, falling back to Card 1.0 for remaining card only",
+                    index + 1,
+                    len(prepared_cards),
+                )
+                fallback_md = extract_card_v2_fallback_markdown(card_obj)
+                if not fallback_md or not self.send_to_chat(
+                    chat_id=chat_id,
+                    text=fallback_md,
+                    receive_id_type=receive_id_type,
+                ):
+                    all_ok = False
+            if index < len(prepared_cards) - 1:
+                time.sleep(1)
+        return all_ok
 
     def _send_interactive_card(self, content: str, message_id: Optional[str] = None,
                                chat_id: Optional[str] = None,
@@ -333,18 +499,30 @@ class FeishuReplyClient:
         )
 
     def send_to_chat(self, chat_id: str, text: str,
-                     receive_id_type: str = "chat_id") -> bool:
+                     receive_id_type: str = "chat_id",
+                     *,
+                     viewmodel: Optional[Any] = None) -> bool:
         """
-        发送消息到指定会话（支持交互卡片和分段发送）
+        发送消息到指定会话（支持 Card 2.0、交互卡片降级和分段发送）
 
         Args:
             chat_id: 会话 ID
             text: 消息文本
             receive_id_type: 接收者 ID 类型，默认 chat_id
+            viewmodel: 可选结构化报告 ViewModel；提供时优先以 Card JSON 2.0 发送
 
         Returns:
             是否发送成功
         """
+        if viewmodel is not None and getattr(self, "_client", None) is not None:
+            v2_result = self._try_send_v2_cards_to_chat(
+                chat_id=chat_id,
+                receive_id_type=receive_id_type,
+                viewmodel=viewmodel,
+            )
+            if v2_result is not None:
+                return v2_result
+
         # 将文本转换为飞书 Markdown 格式
         formatted_text = format_feishu_markdown(text)
 

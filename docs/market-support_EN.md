@@ -45,7 +45,7 @@ Rollback: Remove `jp`/`kr` market detection, trading calendar registration, YFin
 
 ## Japan / South Korea Market Review v1 (Issue #1815 Phase 2)
 
-`MARKET_REVIEW_REGION` now supports `jp` and `kr` inside multi-market reviews; `both` currently expands in order `cn,hk,us,jp,kr,tw` (including Taiwan below).
+`MARKET_REVIEW_REGION` now supports `jp` and `kr` inside multi-market reviews; `both` currently expands in order `cn,hk,us,jp,kr,tw,au` (including Taiwan and Australia ASX `au` below; see [Australian ASX Market Support](asx_support.md)).
 
 Supported scope:
 
@@ -119,7 +119,7 @@ Rollback: Remove `tw` market detection, trading calendar registration, YFinance 
 - Uses a dedicated Taiwan review profile, strategy, and news queries across Chinese/English reports and Korean prompt instructions. Delayed/partial index failures and missing-data boundary disclosures appear explicitly in reports and share images (preserving all boundary items, including history/portfolio disclosures); when all indices fail, reviews use available news/templates without falling back to A-share substitutes or hallucinating a range-bound call.
 - Excludes market breadth, limit-up/down stats, institutional net-flow summaries, total turnover (renders `N/A`), sector rankings, Market Light scores, and alerts; currency displays as TWD.
 - With trading-day checks enabled, filters via `XTAI / Asia/Taipei` independently of A-share holidays; history, notifications, context, and share images carry the `tw` label.
-- `both` expands to all six markets (`cn,hk,us,jp,kr,tw`), increasing fetch/news/LLM duration; set `cn,hk,us,jp,kr` to keep prior scope. Default stays `cn` without mutating existing configs.
+- `both` expands to all seven markets (`cn,hk,us,jp,kr,tw,au`, including Australia ASX `au`), increasing fetch/news/LLM duration; set `cn,hk,us,jp,kr` for pre-Taiwan scope or `cn,hk,us,jp,kr,tw` for the prior six-market scope. Default stays `cn` without mutating existing configs.
 
 Rollback: Revert the Taiwan market-review commit and remove `tw` from configured regions; requires no DB schema changes and leaves Taiwan stock analysis untouched.
 
@@ -131,9 +131,15 @@ Portfolio accepts JP/KR accounts, trades, and position snapshots while flagging 
 - Market Light snapshots generated and archived by market reviews (`src/schemas/market_light.py`, `src/market_analyzer.py`, `src/core/market_review.py`) and Market Light alerts (`normalize_market_alert_region()`) remain scoped strictly to `cn` / `hk` / `us`; running market reviews for `jp` / `kr` / `tw` does not emit or archive `market_light` snapshots (only direct on-demand snapshot service helper calls via `src/services/market_light_service.py::normalize_market_region()` accept `cn` / `hk` / `us` / `jp` / `kr`).
 - Web alert market dropdown excludes `jp` / `kr` (and `tw`); backend `normalize_market_alert_region()` rejects `jp` / `kr` (and `tw`) with an explicit unsupported error.
 - In Web Settings, `MARKET_REVIEW_REGION` is a free-text comma-separated field (allowing `cn,us,jp`, `cn,hk,us`, etc.); this only governs market reviews and does not change Market Light alert enums.
-- Existing `cn`, `hk`, `us` settings stay untouched (`both` now covers all six markets; set `cn,hk,us` for pre-JP/KR behavior or `cn,hk,us,jp,kr` for 5-market coverage).
+- Existing `cn`, `hk`, `us` settings stay untouched (`both` now covers all seven markets `cn,hk,us,jp,kr,tw,au`; set `cn,hk,us` for pre-JP/KR behavior, `cn,hk,us,jp,kr` for 5-market coverage, or `cn,hk,us,jp,kr,tw` for 6-market coverage).
 - Configuration persistence remains unchanged: updates use atomic upsert (`ConfigManager.apply_updates`), leaving unsubmitted `LITELLM_MODEL`, `LITELLM_FALLBACK_MODELS`, `AGENT_LITELLM_MODEL`, `VISION_MODEL`, `OPENAI_BASE_URL`, etc. intact with no cleanup or migration branches.
 - Compatibility verification references: provider compatibility specs in `llm-providers.md`, native HTTPX transport contract in `llm-native-transport.md`, and tests `tests/test_system_config_service.py::SystemConfigServiceTestCase::test_update_market_review_region_does_not_trigger_runtime_model_cleanup` & `tests/test_config_env_compat.py::test_market_review_region_updates_do_not_change_llm_provider_model_contract`.
 - Web UI evidence summary: targeting Market Light in Alerts exposes only CN/HK/US options, and `MARKET_REVIEW_REGION` in Settings renders a comma-separated text field, covered by `AlertRuleForm.test.tsx`, `SettingsField.test.tsx`, and `system_config_i18n.test.ts`.
 
 Rollback: Revert Portfolio `data_quality`/`limitations` and alert enum bounds, or revert the full `jp/kr` market support extension along with this document.
+
+## Australian ASX (Market `au`)
+
+- ASX tickers require the explicit Yahoo `.AX` suffix (such as `BHP.AX`, `A2M.AX`, `A200.AX`) and resolve to market `au`; bare symbols are never auto-mapped to Australian securities.
+- Single-stock analysis, Portfolio (partial valuation), DecisionSignal market filtering, and Market Review (S&P/ASX 200 `^AXJO` and All Ordinaries `^AORD`) all accept `au`; `MARKET_REVIEW_REGION=au` or subsets like `cn,au` are supported, and `both` covers all seven markets (`cn,hk,us,jp,kr,tw,au`).
+- Market Light alerts, market breadth, capital flows, and sector leaderboards remain disabled (`not_supported`) for `au`. Full data, calendar (`XASX` / `Australia/Sydney`), and boundary details live in [Australian ASX Market Support](asx_support.md).

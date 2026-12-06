@@ -922,6 +922,97 @@ _REDUNDANT_BOARD_RANK_RE = re.compile(r"^(?:排名|rank|순위)$", re.IGNORECASE
 _REDUNDANT_BOARD_COL_RE = re.compile(
     r"(?:题材|板块|行业|概念|sector|concept|theme|테마|업종)", re.IGNORECASE
 )
+_INDEX_CLOSE_COL_RE = re.compile(
+    r"^(?:最新|收盘|收盘点位|当前|点位|last|close|price|종가|현재가)$", re.IGNORECASE
+)
+_INDEX_CHANGE_COL_RE = re.compile(
+    r"^(?:涨跌幅|涨跌|change(?:\s*%)?|pct|등락률)$", re.IGNORECASE
+)
+_INDEX_AMPLITUDE_COL_RE = re.compile(r"^(?:振幅|amplitude|진폭)$", re.IGNORECASE)
+_INDEX_TURNOVER_COL_RE = re.compile(
+    r"^(?:成交额|turnover|거래대금)(?:\s*[\(（].*[\)）])?$", re.IGNORECASE
+)
+_PCT_TOKEN_RE = re.compile(r"([+-]?\d+(?:\.\d+)?%)")
+_PLACEHOLDER_CELL_VALUES = frozenset(
+    {"", "-", "--", "—", "–", "n/a", "na", "none", "null", "暂无"}
+)
+_AMPLITUDE_METRIC_LABELS = frozenset({"振幅", "amplitude", "진폭"})
+_TURNOVER_METRIC_LABELS = frozenset({"成交额", "turnover", "거래대금"})
+
+
+def _norm_market_label(text: str) -> str:
+    return re.sub(r"\s+", " ", _strip_inline_markdown(text or "")).strip().lower()
+
+
+def _is_placeholder_cell(text: str) -> bool:
+    return _strip_inline_markdown(text or "").strip().lower() in _PLACEHOLDER_CELL_VALUES
+
+
+def _extract_pct_token(text: str) -> str:
+    match = _PCT_TOKEN_RE.search(_strip_inline_markdown(text or ""))
+    return match.group(1) if match else ""
+
+
+def _parse_table_data_rows(table_lines: List[str], num_cols: int) -> List[List[str]]:
+    rows: List[List[str]] = []
+    for raw in table_lines[2:]:
+        if _is_markdown_table_separator(raw):
+            continue
+        cells = _parse_markdown_table_row(raw)
+        if not cells:
+            continue
+        if len(cells) < num_cols:
+            cells = cells + [""] * (num_cols - len(cells))
+        rows.append(cells)
+    return rows
+
+
+def _index_coverage_map(structured_indices: Any) -> Dict[str, tuple[bool, bool]]:
+    coverage: Dict[str, tuple[bool, bool]] = {}
+    for idx in structured_indices or ():
+        name = _norm_market_label(
+            idx.get("name", "") if isinstance(idx, dict) else getattr(idx, "name", "")
+        )
+        if not name:
+            continue
+        extras = idx.get("extras", ()) if isinstance(idx, dict) else (getattr(idx, "extras", ()) or ())
+        has_amp = False
+        has_turn = False
+        for metric in extras:
+            label = (
+                metric.get("label", "") if isinstance(metric, dict) else getattr(metric, "label", "")
+            )
+            value = (
+                metric.get("value", "") if isinstance(metric, dict) else getattr(metric, "value", "")
+            )
+            if not str(value or "").strip():
+                continue
+            norm_lbl = str(label or "").strip().lower()
+            if norm_lbl in _AMPLITUDE_METRIC_LABELS:
+                has_amp = True
+            elif norm_lbl in _TURNOVER_METRIC_LABELS:
+                has_turn = True
+        prev_amp, prev_turn = coverage.get(name, (False, False))
+        coverage[name] = (prev_amp or has_amp, prev_turn or has_turn)
+    return coverage
+
+
+def _board_coverage_sets(structured_boards: Any) -> tuple[set[str], set[tuple[str, str]]]:
+    names: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
+    for board in structured_boards or ():
+        name = _norm_market_label(
+            board.get("name", "") if isinstance(board, dict) else getattr(board, "name", "")
+        )
+        if not name:
+            continue
+        names.add(name)
+        pct = _extract_pct_token(
+            board.get("change_pct", "") if isinstance(board, dict) else getattr(board, "change_pct", "")
+        )
+        if pct:
+            pairs.add((name, pct))
+    return names, pairs
 
 
 def _is_redundant_market_table(
@@ -929,6 +1020,8 @@ def _is_redundant_market_table(
     *,
     has_structured_indices: bool,
     has_structured_boards: bool,
+    structured_indices: Optional[Any] = None,
+    structured_boards: Optional[Any] = None,
 ) -> bool:
     if len(table_lines) < 2 or not _is_markdown_table_separator(table_lines[1]):
         return False
@@ -936,11 +1029,78 @@ def _is_redundant_market_table(
     if not headers:
         return False
     first = headers[0]
+
     if has_structured_indices and _REDUNDANT_INDEX_TABLE_RE.match(first):
+        data_rows = _parse_table_data_rows(table_lines, len(headers))
+        if not data_rows:
+            return False
+        amp_cols: List[int] = []
+        turn_cols: List[int] = []
+        extra_cols: List[int] = []
+        for col_idx, header in enumerate(headers[1:], start=1):
+            if _INDEX_CLOSE_COL_RE.match(header) or _INDEX_CHANGE_COL_RE.match(header):
+                continue
+            if _INDEX_AMPLITUDE_COL_RE.match(header):
+                amp_cols.append(col_idx)
+            elif _INDEX_TURNOVER_COL_RE.match(header):
+                turn_cols.append(col_idx)
+            else:
+                extra_cols.append(col_idx)
+
+        # Never drop an index table containing non-empty extra columns (e.g. Open/High/Low).
+        for row in data_rows:
+            if any(not _is_placeholder_cell(row[c]) for c in extra_cols):
+                return False
+
+        if structured_indices is not None:
+            coverage = _index_coverage_map(structured_indices)
+            for row in data_rows:
+                row_name = _norm_market_label(row[0])
+                if not row_name or row_name not in coverage:
+                    return False
+                has_amp, has_turn = coverage[row_name]
+                if not has_amp and any(not _is_placeholder_cell(row[c]) for c in amp_cols):
+                    return False
+                if not has_turn and any(not _is_placeholder_cell(row[c]) for c in turn_cols):
+                    return False
         return True
+
     if has_structured_boards and _REDUNDANT_BOARD_RANK_RE.match(first):
-        if any(_REDUNDANT_BOARD_COL_RE.search(h) for h in headers[1:]):
-            return True
+        board_col_idx = next(
+            (idx for idx, h in enumerate(headers[1:], start=1) if _REDUNDANT_BOARD_COL_RE.search(h)),
+            None,
+        )
+        if board_col_idx is None:
+            return False
+        data_rows = _parse_table_data_rows(table_lines, len(headers))
+        if not data_rows:
+            return False
+        change_cols: List[int] = []
+        extra_cols = []
+        for col_idx, header in enumerate(headers[1:], start=1):
+            if col_idx == board_col_idx:
+                continue
+            if _INDEX_CHANGE_COL_RE.match(header):
+                change_cols.append(col_idx)
+            else:
+                extra_cols.append(col_idx)
+
+        for row in data_rows:
+            if any(not _is_placeholder_cell(row[c]) for c in extra_cols):
+                return False
+
+        if structured_boards is not None:
+            covered_names, covered_pairs = _board_coverage_sets(structured_boards)
+            for row in data_rows:
+                board_name = _norm_market_label(row[board_col_idx])
+                if not board_name or board_name not in covered_names:
+                    return False
+                for chg_idx in change_cols:
+                    pct = _extract_pct_token(row[chg_idx])
+                    if pct and (board_name, pct) not in covered_pairs:
+                        return False
+        return True
+
     return False
 
 
@@ -950,16 +1110,19 @@ def extract_market_review_summary_lines(
     skip_title: str = "",
     has_structured_indices: bool = False,
     has_structured_boards: bool = False,
+    structured_indices: Optional[Any] = None,
+    structured_boards: Optional[Any] = None,
     unwrap_links: bool = True,
     strip_bold: bool = True,
 ) -> List[str]:
     """Extract 100% of market-review commentary and non-redundant tables losslessly.
 
-    Tables already rendered structurally (major indices / top-5 theme rankings)
-    and their immediately preceding empty headings are omitted to avoid
-    duplication; all other tables (e.g. capital flow / liquidity tables) are
-    flattened via ``markdown_tables_to_key_value_rows`` and ALL commentary lines
-    are preserved with zero line-count truncation.
+    Tables already rendered structurally with full field coverage (major indices
+    / top-5 theme rankings) and their immediately preceding empty headings are
+    omitted to avoid duplication; tables containing additional non-empty columns
+    (such as Open/High/Low or foreign-currency turnover) or unrendered boards
+    are preserved and flattened via ``markdown_tables_to_key_value_rows`` with
+    zero line-count truncation.
     """
     raw_lines = [ln.strip() for ln in (markdown_text or "").splitlines()]
     norm_skip = re.sub(r"\s+", "", skip_title or "")
@@ -1001,6 +1164,8 @@ def extract_market_review_summary_lines(
                 tbl,
                 has_structured_indices=has_structured_indices,
                 has_structured_boards=has_structured_boards,
+                structured_indices=structured_indices,
+                structured_boards=structured_boards,
             ):
                 # Drop orphaned heading that only introduced this redundant table
                 pending_heading = None

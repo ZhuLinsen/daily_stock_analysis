@@ -6,12 +6,12 @@ This is an INDEPENDENT reader: it is deliberately NOT registered into
 existing stock fetch routing / circuit-breaker semantics.
 
 Phase-1 provider scope (single provider, maintainer-agreed convergence):
-yfinance only — hk/us/jp/kr/tw indices via the same symbol tables as
-``YfinanceFetcher`` (HK mapping frozen by tests/test_yfinance_hk_indices.py),
-best-effort FTSE A50 for cn, plus the global ``^VIX`` (volatility) and
-``^TNX`` (US 10Y rates). FX / commodities / crypto, the akshare CN index
-batch and the portfolio FX cache channel are DEFERRED to a later PR; their
-contract groups stay empty (never fabricated) in phase 1.
+yfinance only — hk/us/jp/kr/tw/au/cn local + regional/global equity benchmark
+proxies (HK mapping frozen by tests/test_yfinance_hk_indices.py), per-market
+Yahoo FX pairs (matching ``portfolio_service.py`` ``=X`` conventions), plus
+the global ``^VIX`` (volatility) and ``^TNX`` (US 10Y rates). Commodities and
+crypto providers remain DEFERRED to a later PR; their contract groups stay
+empty (never fabricated).
 
 Design rules (issue #1910 hard requirements, unchanged from the reviewed
 implementation):
@@ -25,6 +25,7 @@ implementation):
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import time
@@ -42,15 +43,25 @@ SUPPORTED_MARKETS = frozenset({"cn", "hk", "us", "jp", "kr", "tw", "au"})
 # - volatility(VIX): ``CROSS_ASSET_CONTEXT_STALE_DAYS`` (48h default)
 _INDEX_STALE_THRESHOLD_DAYS = 1
 
-# Fetch priority order: voting-relevant groups first (risk voting uses
-# indices/volatility), so an exhausted budget only drops the lowest-value
-# groups (they surface as error="timeout" in data_quality, never silently).
-_FETCH_ORDER = ("volatility", "rates", "indices")
+# Fetch priority order: core equity indices and volatility first, followed by
+# rates and supplementary FX pairs so a slow or failing FX ticker can never
+# exhaust the snapshot budget before primary equity voting signals are read.
+_FETCH_ORDER = ("indices", "volatility", "rates", "fx")
 
 # --- yfinance symbol tables -------------------------------------------------
 # HK mapping mirrors YfinanceFetcher._get_hk_main_indices (frozen by
 # tests/test_yfinance_hk_indices.py): HSI->^HSI, HSTECH->HSTECH.HK, HSCEI->^HSCE.
+# Markets with a single local headline index (cn/jp/kr/tw) or 2 local indices
+# (au) pair local benchmarks with regional/US risk proxies so every supported
+# market has enough independent cross-asset instruments to clear
+# MIN_EFFECTIVE_VOTES even when VIX/rates are calm.
 _YF_INDEX_SYMBOLS: Dict[str, Dict[str, Tuple[str, str]]] = {
+    "cn": {
+        "CHA50CFD": ("CHA50CFD", "富时中国A50期货"),
+        "HSI": ("^HSI", "恒生指数"),
+        "HSTECH": ("HSTECH.HK", "恒生科技指数"),
+        "SPX": ("^GSPC", "标普500"),
+    },
     "hk": {
         "HSI": ("^HSI", "恒生指数"),
         "HSTECH": ("HSTECH.HK", "恒生科技指数"),
@@ -61,22 +72,81 @@ _YF_INDEX_SYMBOLS: Dict[str, Dict[str, Tuple[str, str]]] = {
         "IXIC": ("^IXIC", "纳斯达克指数"),
         "DJI": ("^DJI", "道琼斯指数"),
     },
-    "jp": {"N225": ("^N225", "日经225")},
-    "kr": {"KS11": ("^KS11", "KOSPI")},
-    "tw": {"TWII": ("^TWII", "台湾加权指数")},
-    "au": {"AXJO": ("^AXJO", "S&P/ASX 200"), "AORD": ("^AORD", "All Ordinaries")},
+    "jp": {
+        "N225": ("^N225", "日经225"),
+        "TOPX": ("^TOPX", "东证指数"),
+        "SPX": ("^GSPC", "标普500"),
+        "IXIC": ("^IXIC", "纳斯达克指数"),
+    },
+    "kr": {
+        "KS11": ("^KS11", "KOSPI"),
+        "KQ11": ("^KQ11", "KOSDAQ"),
+        "SOX": ("^SOX", "费城半导体指数"),
+        "SPX": ("^GSPC", "标普500"),
+    },
+    "tw": {
+        "TWII": ("^TWII", "台湾加权指数"),
+        "TWOII": ("^TWOII", "台湾柜买指数"),
+        "SOX": ("^SOX", "费城半导体指数"),
+        "IXIC": ("^IXIC", "纳斯达克指数"),
+    },
+    "au": {
+        "AXJO": ("^AXJO", "S&P/ASX 200"),
+        "AORD": ("^AORD", "All Ordinaries"),
+        "SPX": ("^GSPC", "标普500"),
+    },
 }
 
-# A-share indices need the akshare CN batch (deferred to a later PR); phase 1
-# keeps the best-effort FTSE A50 via yfinance only (探测失败记 not_supported).
-_CN_YF_BEST_EFFORT_INDICES: Dict[str, Tuple[str, str]] = {
-    "CHA50CFD": ("CHA50CFD", "富时中国A50期货"),
+# Retained alias for CN index table compatibility.
+_CN_YF_BEST_EFFORT_INDICES: Dict[str, Tuple[str, str]] = _YF_INDEX_SYMBOLS["cn"]
+
+# Per-market Yahoo Finance FX pairs (aligned with portfolio_service.py ``=X``
+# FX ticker conventions). Pairs quoted as USD/local rise on USD strength;
+# AUDUSD=X / EURUSD=X are quoted as local/USD and sign-normalized at vote time.
+_YF_FX_SYMBOLS: Dict[str, Dict[str, Tuple[str, str]]] = {
+    "cn": {
+        "USDCNY": ("CNY=X", "美元兑人民币"),
+        "USDCNH": ("USDCNH=X", "美元兑离岸人民币"),
+    },
+    "hk": {
+        "USDHKD": ("HKD=X", "美元兑港元"),
+        "USDCNH": ("USDCNH=X", "美元兑离岸人民币"),
+    },
+    "us": {
+        "DXY": ("DX-Y.NYB", "美元指数"),
+        "EURUSD": ("EURUSD=X", "欧元兑美元"),
+    },
+    "jp": {
+        "USDJPY": ("JPY=X", "美元兑日元"),
+    },
+    "kr": {
+        "USDKRW": ("KRW=X", "美元兑韩元"),
+    },
+    "tw": {
+        "USDTWD": ("TWD=X", "美元兑新台币"),
+    },
+    "au": {
+        "AUDUSD": ("AUDUSD=X", "澳元兑美元"),
+    },
 }
 
 _GLOBAL_SYMBOLS: Dict[str, Dict[str, Tuple[str, str]]] = {
     "volatility": {"VIX": ("^VIX", "VIX恐慌指数")},
     "rates": {"US10Y": ("^TNX", "美债10年期收益率")},  # ^TNX Close is already a percent yield; no scaling
 }
+
+
+def get_configured_symbol_table(market: str, group: str) -> Dict[str, Tuple[str, str]]:
+    """Return the configured ``{key: (yf_symbol, label)}`` map for a market/group."""
+
+    normalized = str(market or "").strip().lower()
+    if normalized not in SUPPORTED_MARKETS:
+        normalized = "cn"
+    if group == "indices":
+        return dict(_YF_INDEX_SYMBOLS.get(normalized, {}))
+    if group == "fx":
+        return dict(_YF_FX_SYMBOLS.get(normalized, {}))
+    return dict(_GLOBAL_SYMBOLS.get(group, {}))
 
 _YF_MAX_SYMBOLS_PER_GROUP = 8
 
@@ -191,7 +261,7 @@ class CrossAssetFetcher:
         """Return {group: {key: CrossAssetItem}} for one market/day.
 
         Never raises; every failure is encoded on the item itself. Deferred
-        groups (fx/commodities/crypto) come back as empty dicts in phase 1.
+        groups (commodities/crypto) come back as empty dicts.
         """
 
         normalized = str(market or "").strip().lower()
@@ -237,6 +307,8 @@ class CrossAssetFetcher:
     ) -> Dict[str, CrossAssetItem]:
         if group == "indices":
             return self._fetch_indices(market, trade_date, deadline)
+        if group == "fx":
+            return self._fetch_fx(market, trade_date, deadline)
         if group in ("volatility", "rates"):
             return self._fetch_symbol_group(market, group, trade_date, deadline)
         return {}
@@ -244,21 +316,26 @@ class CrossAssetFetcher:
     def _fetch_indices(
         self, market: str, trade_date: date, deadline: float
     ) -> Dict[str, CrossAssetItem]:
-        items: Dict[str, CrossAssetItem] = {}
-        if market == "cn":
-            table = _CN_YF_BEST_EFFORT_INDICES
-        else:
-            table = _YF_INDEX_SYMBOLS.get(market, {})
-        items.update(
-            self._fetch_symbol_table(
-                table,
-                trade_date,
-                stale_days=_INDEX_STALE_THRESHOLD_DAYS,
-                source="yfinance",
-                deadline=deadline,
-            )
+        table = get_configured_symbol_table(market, "indices")
+        return self._fetch_symbol_table(
+            table,
+            trade_date,
+            stale_days=_INDEX_STALE_THRESHOLD_DAYS,
+            source="yfinance",
+            deadline=deadline,
         )
-        return items
+
+    def _fetch_fx(
+        self, market: str, trade_date: date, deadline: float
+    ) -> Dict[str, CrossAssetItem]:
+        table = get_configured_symbol_table(market, "fx")
+        return self._fetch_symbol_table(
+            table,
+            trade_date,
+            stale_days=self._stale_days,
+            source="yfinance",
+            deadline=deadline,
+        )
 
     def _fetch_symbol_group(
         self,
@@ -304,6 +381,37 @@ class CrossAssetFetcher:
     # ------------------------------------------------------------------
     # yfinance item plumbing
     # ------------------------------------------------------------------
+    def _per_item_timeout(self, remaining: float) -> float:
+        """Bound each individual Yahoo request to both remaining budget and a per-item cap."""
+        cap = max(1.0, self._timeout_seconds * 0.35)
+        return max(0.1, min(remaining, cap))
+
+    @staticmethod
+    def _is_timeout_error(exc: Exception) -> bool:
+        if isinstance(exc, TimeoutError):
+            return True
+        name = type(exc).__name__.lower()
+        return "timeout" in name or "timed out" in str(exc).lower()
+
+    def _invoke_yf_series(
+        self,
+        symbol: str,
+        trade_date: date,
+        *,
+        timeout: Optional[float] = None,
+    ) -> Optional[Tuple[date, float, float]]:
+        fn = self._fetch_yf_series
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_timeout = "timeout" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = False
+        if accepts_timeout:
+            return fn(symbol, trade_date, timeout=timeout)
+        return fn(symbol, trade_date)
+
     def _safe_yf_item(
         self,
         *,
@@ -315,11 +423,15 @@ class CrossAssetFetcher:
         source: str,
         deadline: float,
     ) -> CrossAssetItem:
-        if self._budget_exceeded(deadline):
+        remaining = self._budget_remaining(deadline)
+        if remaining <= 0:
             return self._timeout_item(name=name, trade_date=trade_date)
+        per_item_timeout = self._per_item_timeout(remaining)
         try:
-            series = self._fetch_yf_series(symbol, trade_date)
+            series = self._invoke_yf_series(symbol, trade_date, timeout=per_item_timeout)
         except Exception as exc:
+            if self._is_timeout_error(exc) or self._budget_exceeded(deadline):
+                return self._timeout_item(name=name, trade_date=trade_date)
             return self._error_item(name=name, error=f"{type(exc).__name__}: {exc}", trade_date=trade_date)
         if series is None:
             return CrossAssetItem(
@@ -343,7 +455,12 @@ class CrossAssetFetcher:
         )
 
     @staticmethod
-    def _fetch_yf_series(symbol: str, trade_date: date) -> Optional[Tuple[date, float, float]]:
+    def _fetch_yf_series(
+        symbol: str,
+        trade_date: date,
+        *,
+        timeout: Optional[float] = None,
+    ) -> Optional[Tuple[date, float, float]]:
         """Return (as_of, last_close, prev_close) or None; may raise.
 
         ``trade_date`` is the analysis target date (the pipeline's
@@ -362,7 +479,17 @@ class CrossAssetFetcher:
             trade_date = date.today()
 
         ticker = yf.Ticker(symbol)
-        history = ticker.history(period="5d", auto_adjust=False)
+        history_kwargs: Dict[str, Any] = {"period": "5d", "auto_adjust": False}
+        if timeout is not None:
+            history_kwargs["timeout"] = max(0.1, float(timeout))
+        try:
+            history = ticker.history(**history_kwargs)
+        except TypeError:
+            if "timeout" not in history_kwargs:
+                raise
+            # Keep compatibility with minimal unit-test stubs that omit timeout.
+            history_kwargs.pop("timeout", None)
+            history = ticker.history(**history_kwargs)
         if history is None or getattr(history, "empty", True) or "Close" not in history:
             return None
         close = history["Close"].dropna()
@@ -430,13 +557,8 @@ class CrossAssetFetcher:
     ) -> Dict[str, CrossAssetItem]:
         """Pre-built timeout items for a group the budget can no longer cover."""
 
-        if group == "indices":
-            if market == "cn":
-                names: Dict[str, str] = {
-                    key: value[1] for key, value in _CN_YF_BEST_EFFORT_INDICES.items()
-                }
-            else:
-                names = {key: value[1] for key, value in _YF_INDEX_SYMBOLS.get(market, {}).items()}
-        else:
-            names = {key: value[1] for key, value in _GLOBAL_SYMBOLS.get(group, {}).items()}
-        return {key: self._timeout_item(name=name, trade_date=trade_date) for key, name in names.items()}
+        table = get_configured_symbol_table(market, group)
+        return {
+            key: self._timeout_item(name=name, trade_date=trade_date)
+            for key, (_symbol, name) in table.items()
+        }

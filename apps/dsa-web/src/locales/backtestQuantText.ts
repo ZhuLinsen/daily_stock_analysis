@@ -8,6 +8,7 @@ export interface BacktestQuantText {
   expandPanel: string;
   cumulativeReturn: string;
   sampleMethod: string;
+  legacySampleMethod: string;
   profitFactor: string;
   expectancyPerTrade: string;
   payoffRatio: string;
@@ -62,7 +63,8 @@ export const BACKTEST_QUANT_TEXT: Record<UiLanguage, BacktestQuantText> = {
     collapsePanel: '收起量化看板',
     expandPanel: '展开量化看板',
     cumulativeReturn: '样本复利收益',
-    sampleMethod: '按信号样本逐笔复利，同日和重叠样本也分别计入。未模拟资金分配，收益和风险指标仅反映样本序列。',
+    sampleMethod: '同分析日多头信号按等权组合计算当日收益后再跨日复利（排除观望空仓稀释）；跨日持有期可能重叠，未模拟完整资金分配。',
+    legacySampleMethod: '按信号样本逐笔复利，同日和重叠样本也分别计入。未模拟资金分配，收益和风险指标仅反映样本序列。',
     profitFactor: '获利因子 (PF)',
     expectancyPerTrade: '单次期望收益',
     payoffRatio: '平均赔率 (盈/亏)',
@@ -137,7 +139,8 @@ export const BACKTEST_QUANT_TEXT: Record<UiLanguage, BacktestQuantText> = {
     collapsePanel: 'Collapse quant panel',
     expandPanel: 'Expand quant panel',
     cumulativeReturn: 'Compounded sample return',
-    sampleMethod: 'Each signal sample compounds separately, including same-day and overlapping samples. Returns and risk metrics describe the sample sequence without a capital allocation model.',
+    sampleMethod: 'Same-day active long signals are equal-weighted into a daily cohort before compounding across dates (excluding cash/wait dilution). Multi-day holding windows may still overlap without a capital allocation model.',
+    legacySampleMethod: 'Each signal sample compounds separately, including same-day and overlapping samples. Returns and risk metrics describe the sample sequence without a capital allocation model.',
     profitFactor: 'Profit Factor',
     expectancyPerTrade: 'Expectancy / Trade',
     payoffRatio: 'Payoff Ratio',

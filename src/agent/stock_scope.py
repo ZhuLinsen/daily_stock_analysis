@@ -3,9 +3,43 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+
+_LOW_SENSITIVITY_HOLDING_STATES = frozenset({"holding", "empty", "unknown"})
+
+
+def sanitize_portfolio_context_for_llm(value: Any) -> Optional[Dict[str, Any]]:
+    """Project raw portfolio_context into a low-sensitivity holding state summary.
+
+    Enforces the AnalysisContextPack privacy boundary so external LLM prompts
+    never receive account IDs, account names, share quantities, costs,
+    currencies, or PnL figures.
+    """
+    if not isinstance(value, dict) or not value:
+        return None
+
+    holding_state = str(value.get("holding_state") or "").strip().lower()
+    if holding_state not in _LOW_SENSITIVITY_HOLDING_STATES:
+        quantity = value.get("quantity")
+        holding_state = "unknown"
+        if quantity not in (None, "") and not isinstance(quantity, bool):
+            try:
+                numeric_qty = float(quantity)
+            except (TypeError, ValueError):
+                numeric_qty = math.nan
+            if math.isfinite(numeric_qty):
+                holding_state = "holding" if abs(numeric_qty) > 0 else "empty"
+
+    summary: Dict[str, Any] = {"holding_state": holding_state}
+    if isinstance(value.get("price_available"), bool):
+        summary["price_available"] = value["price_available"]
+    if isinstance(value.get("price_stale"), bool):
+        summary["price_stale"] = value["price_stale"]
+    return summary
 
 
 SWITCH_CLEANUP_KEYS = {
@@ -20,6 +54,7 @@ SWITCH_CLEANUP_KEYS = {
     "trend_result",
     "news_context",
     "fundamental_context",
+    "portfolio_context",
     "market_structure_context",
     "analysis_context_pack_summary",
     "market_phase_context",

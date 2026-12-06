@@ -83,13 +83,15 @@ _CreateFileRequestBody: Any = None
 
 def _load_lark_core_sdk() -> bool:
     """Import core lark-oapi messaging symbols into private cache on demand."""
-    global FEISHU_SDK_AVAILABLE, FEISHU_DOMAIN, LARK_DOMAIN
+    global FEISHU_SDK_AVAILABLE, FEISHU_DOMAIN, LARK_DOMAIN, _LARK_CORE_CACHE
 
     if not FEISHU_SDK_AVAILABLE:
         return False
     if _LARK_CORE_CACHE:
         return True
     with _LARK_SDK_LOCK:
+        if not FEISHU_SDK_AVAILABLE:
+            return False
         if _LARK_CORE_CACHE:
             return True
         try:
@@ -106,25 +108,25 @@ def _load_lark_core_sdk() -> bool:
 
         FEISHU_DOMAIN = _sdk_feishu_domain
         LARK_DOMAIN = _sdk_lark_domain
-        _LARK_CORE_CACHE.update(
-            {
-                "_lark": _sdk_lark,
-                "CreateMessageRequest": _sdk_create_msg_req,
-                "CreateMessageRequestBody": _sdk_create_msg_body,
-            }
-        )
+        _LARK_CORE_CACHE = {
+            "_lark": _sdk_lark,
+            "CreateMessageRequest": _sdk_create_msg_req,
+            "CreateMessageRequestBody": _sdk_create_msg_body,
+        }
         return True
 
 
 def _load_lark_file_sdk() -> bool:
     """Import lark-oapi file-upload symbols into private cache (isolated from messaging)."""
-    global FEISHU_FILE_SDK_AVAILABLE
+    global FEISHU_FILE_SDK_AVAILABLE, _LARK_FILE_CACHE
 
     if not FEISHU_FILE_SDK_AVAILABLE:
         return False
     if _LARK_FILE_CACHE:
         return True
     with _LARK_SDK_LOCK:
+        if not FEISHU_FILE_SDK_AVAILABLE:
+            return False
         if _LARK_FILE_CACHE:
             return True
         try:
@@ -136,12 +138,10 @@ def _load_lark_file_sdk() -> bool:
             FEISHU_FILE_SDK_AVAILABLE = False
             return False
 
-        _LARK_FILE_CACHE.update(
-            {
-                "_CreateFileRequest": _sdk_create_file_req,
-                "_CreateFileRequestBody": _sdk_create_file_body,
-            }
-        )
+        _LARK_FILE_CACHE = {
+            "_CreateFileRequest": _sdk_create_file_req,
+            "_CreateFileRequestBody": _sdk_create_file_body,
+        }
         return True
 
 

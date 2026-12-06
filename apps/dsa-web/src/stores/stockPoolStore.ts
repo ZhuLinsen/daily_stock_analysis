@@ -232,6 +232,7 @@ export interface StockPoolState {
   refreshMarketReviewHistory: (silent?: boolean) => Promise<void>;
   loadMoreMarketReviewHistory: () => Promise<void>;
   selectHistoryItem: (recordId: number, isUserInitiated?: boolean) => Promise<void>;
+  cancelPendingReportSelection: () => void;
   toggleHistorySelection: (recordId: number) => void;
   toggleSelectAllVisible: () => void;
   deleteSelectedHistory: () => Promise<void>;
@@ -883,6 +884,15 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
       if (isUserInitiated && manualSelectionRequestId === requestId) {
         manualSelectionRequestId = 0;
       }
+    }
+  },
+
+  cancelPendingReportSelection: () => {
+    reportRequestSeq += 1;
+    manualSelectionRequestSeq += 1;
+    manualSelectionRequestId = 0;
+    if (get().isLoadingReport) {
+      set({ isLoadingReport: false });
     }
   },
 

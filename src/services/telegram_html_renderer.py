@@ -257,6 +257,8 @@ def _render_market_review_block(mv: Any, ui: Dict[str, str]) -> str:
             skip_title=title,
             has_structured_indices=bool(indices),
             has_structured_boards=bool(leading or lagging),
+            structured_indices=indices,
+            structured_boards=leading + lagging,
         )
     ]
     if summary_lines:

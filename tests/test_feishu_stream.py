@@ -543,3 +543,55 @@ def test_restart_refused_while_previous_background_thread_alive(monkeypatch):
             thread2.join(timeout=2)
 
     assert client.is_running is False
+
+
+def test_send_raw_card_to_chat_resolves_lazy_sdk_symbols(monkeypatch):
+    """Ensure #2782 Card 2.0 _send_raw_card_to_chat resolves CreateMessageRequest lazily when globals are None."""
+    fake_req = mock.Mock(name="built_request")
+    fake_req_builder = mock.MagicMock()
+    fake_req_builder.receive_id_type.return_value = fake_req_builder
+    fake_req_builder.request_body.return_value = fake_req_builder
+    fake_req_builder.build.return_value = fake_req
+    fake_req_cls = mock.MagicMock()
+    fake_req_cls.builder.return_value = fake_req_builder
+
+    fake_body = mock.Mock(name="built_body")
+    fake_body_builder = mock.MagicMock()
+    fake_body_builder.receive_id.return_value = fake_body_builder
+    fake_body_builder.content.return_value = fake_body_builder
+    fake_body_builder.msg_type.return_value = fake_body_builder
+    fake_body_builder.build.return_value = fake_body
+    fake_body_cls = mock.MagicMock()
+    fake_body_cls.builder.return_value = fake_body_builder
+
+    fake_resp = mock.Mock()
+    fake_resp.success.return_value = True
+
+    reply_client = FeishuReplyClient.__new__(FeishuReplyClient)
+    reply_client._client = mock.MagicMock()
+    reply_client._client.im.v1.message.create.return_value = fake_resp
+
+    # Module globals remain None while private cache holds lazy-loaded SDK symbols
+    monkeypatch.setattr(feishu_stream, "FEISHU_SDK_AVAILABLE", True)
+    monkeypatch.setattr(feishu_stream, "CreateMessageRequest", None)
+    monkeypatch.setattr(feishu_stream, "CreateMessageRequestBody", None)
+    monkeypatch.setattr(
+        feishu_stream,
+        "_LARK_STREAM_CACHE",
+        {
+            "CreateMessageRequest": fake_req_cls,
+            "CreateMessageRequestBody": fake_body_cls,
+        },
+    )
+
+    status = reply_client._send_raw_card_to_chat(
+        '{"schema":"2.0"}',
+        chat_id="oc_chat_1",
+        receive_id_type="chat_id",
+    )
+
+    assert status == "ok"
+    reply_client._client.im.v1.message.create.assert_called_once_with(fake_req)
+    fake_body_builder.receive_id.assert_called_once_with("oc_chat_1")
+    fake_body_builder.content.assert_called_once_with('{"schema":"2.0"}')
+    fake_body_builder.msg_type.assert_called_once_with("interactive")

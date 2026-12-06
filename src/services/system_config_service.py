@@ -53,6 +53,11 @@ from src.config import (
     route_discovered_llm_model,
     setup_env,
 )
+from src.core.desktop_runtime import (
+    RESERVED_DESKTOP_SECRET_ENV_KEYS,
+    RESERVED_RUNTIME_ENV_KEYS,
+    VALID_ENV_KEY_RE,
+)
 from src.llm.hermes import (
     HERMES_DEFAULT_BASE_URL,
     HERMES_DEFAULT_MODEL,
@@ -313,6 +318,7 @@ class SystemConfigService:
         "discord",
         "slack",
         "astrbot",
+        "wecom_aibot",
     )
     _NOTIFICATION_TEST_KEY_MAP: Dict[str, Tuple[str, str]] = {
         "WECHAT_WEBHOOK_URL": ("wechat_webhook_url", "string"),
@@ -360,6 +366,12 @@ class SystemConfigService:
         "SLACK_CHANNEL_ID": ("slack_channel_id", "string"),
         "ASTRBOT_URL": ("astrbot_url", "string"),
         "ASTRBOT_TOKEN": ("astrbot_token", "string"),
+        "WECOM_AIBOT_ENABLED": ("wecom_aibot_enabled", "bool"),
+        "WECOM_AIBOT_BOT_ID": ("wecom_aibot_bot_id", "string"),
+        "WECOM_AIBOT_SECRET": ("wecom_aibot_secret", "string"),
+        "WECOM_AIBOT_REPLY_STREAM": ("wecom_aibot_reply_stream", "bool"),
+        "WECOM_AIBOT_PUSH_ENABLED": ("wecom_aibot_push_enabled", "bool"),
+        "WECOM_AIBOT_PUSH_CHAT_ID": ("wecom_aibot_push_chat_id", "string"),
     }
     _NOTIFICATION_REQUIRED_KEY_GROUPS: Dict[str, Tuple[Tuple[str, ...], ...]] = {
         "wechat": (("WECHAT_WEBHOOK_URL",),),
@@ -376,6 +388,7 @@ class SystemConfigService:
         "discord": (("DISCORD_WEBHOOK_URL",), ("DISCORD_BOT_TOKEN", "DISCORD_MAIN_CHANNEL_ID"), ("DISCORD_BOT_TOKEN", "DISCORD_CHANNEL_ID")),
         "slack": (("SLACK_WEBHOOK_URL",), ("SLACK_BOT_TOKEN", "SLACK_CHANNEL_ID")),
         "astrbot": (("ASTRBOT_URL",),),
+        "wecom_aibot": (("WECOM_AIBOT_BOT_ID", "WECOM_AIBOT_SECRET", "WECOM_AIBOT_PUSH_CHAT_ID"),),
     }
     _NOTIFICATION_TEST_TARGET_KEYS: Dict[str, Tuple[str, ...]] = {
         "wechat": ("WECHAT_WEBHOOK_URL",),
@@ -392,6 +405,7 @@ class SystemConfigService:
         "discord": ("DISCORD_WEBHOOK_URL", "DISCORD_MAIN_CHANNEL_ID", "DISCORD_CHANNEL_ID"),
         "slack": ("SLACK_WEBHOOK_URL", "SLACK_CHANNEL_ID"),
         "astrbot": ("ASTRBOT_URL",),
+        "wecom_aibot": ("WECOM_AIBOT_PUSH_CHAT_ID", "WECOM_AIBOT_BOT_ID"),
     }
 
     def __init__(self, manager: Optional[ConfigManager] = None, runtime_scheduler: Optional[Any] = None):
@@ -590,9 +604,9 @@ class SystemConfigService:
             runtime_config_map,
         )
         registered_keys = set(get_registered_field_keys())
-        all_keys = set(config_map.keys()) | registered_keys
+        all_keys = (set(config_map.keys()) | registered_keys) - RESERVED_DESKTOP_SECRET_ENV_KEYS
         if include_schema:
-            all_keys = self._get_schema_config_keys(config_map, registered_keys)
+            all_keys = self._get_schema_config_keys(config_map, registered_keys) - RESERVED_DESKTOP_SECRET_ENV_KEYS
 
         category_orders = {
             item["category"]: item["display_order"]
@@ -874,16 +888,17 @@ class SystemConfigService:
 
     def export_env(self) -> Dict[str, Any]:
         """Return the raw active `.env` content for backup."""
-        if self._manager.env_path.exists():
-            content = self._manager.env_path.read_text(encoding="utf-8")
-        else:
-            content = ""
+        with self._manager.locked():
+            if self._manager.env_path.exists():
+                content = self._manager.env_path.read_text(encoding="utf-8")
+            else:
+                content = ""
 
-        return {
-            "content": content,
-            "config_version": self._manager.get_config_version(),
-            "updated_at": self._manager.get_updated_at(),
-        }
+            return {
+                "content": content,
+                "config_version": self._manager.get_config_version(),
+                "updated_at": self._manager.get_updated_at(),
+            }
 
     def export_desktop_env(self) -> Dict[str, Any]:
         """Return the raw active `.env` content for desktop backup compatibility."""
@@ -3269,10 +3284,42 @@ class SystemConfigService:
         }
         issues: List[Dict[str, Any]] = []
         updated_map: Dict[str, str] = {}
+        seen_reserved_keys: Set[str] = set()
 
         for item in items:
-            key = item["key"].upper()
+            raw_key = str(item.get("key") or "")
             value = item["value"]
+            if not VALID_ENV_KEY_RE.fullmatch(raw_key):
+                issues.append(
+                    {
+                        "key": raw_key.strip() or raw_key,
+                        "code": "invalid_key",
+                        "message": (
+                            "Configuration key must be a valid environment variable name "
+                            "(letters, digits, and underscores, starting with a letter or underscore)."
+                        ),
+                        "severity": "error",
+                        "expected": "^[A-Za-z_][A-Za-z0-9_]*$",
+                        "actual": raw_key,
+                    }
+                )
+                continue
+            key = raw_key.upper()
+            if key in RESERVED_RUNTIME_ENV_KEYS:
+                if key not in seen_reserved_keys:
+                    seen_reserved_keys.add(key)
+                    issues.append(
+                        {
+                            "key": key,
+                            "code": "reserved_runtime_key",
+                            "message": (
+                                f"{key} is managed by the desktop runtime and cannot be "
+                                "modified via the system configuration API"
+                            ),
+                            "severity": "error",
+                        }
+                    )
+                continue
             field_schema = get_field_definition(key, value)
             is_sensitive = bool(field_schema.get("is_sensitive", False))
 
@@ -4051,6 +4098,7 @@ class SystemConfigService:
             SlackSender,
             TelegramSender,
             WechatSender,
+            WecomAibotSender,
             DingtalkSender,
         )
 
@@ -4081,6 +4129,16 @@ class SystemConfigService:
                 retryable=any(bool(attempt.get("retryable")) for attempt in attempts),
                 latency_ms=latency_ms,
                 attempts=attempts,
+            )
+
+        if channel == "wecom_aibot":
+            return self._dispatch_wecom_aibot_test(
+                config=config,
+                sender_cls=WecomAibotSender,
+                content=titled_content,
+                target=target,
+                timeout_seconds=timeout_seconds,
+                started_at=started_at,
             )
 
         dispatch = {
@@ -4114,6 +4172,109 @@ class SystemConfigService:
         return self._build_notification_test_result(
             success=ok,
             message=f"{channel} 通知测试成功" if ok else f"{channel} 通知测试失败",
+            error_code=None if ok else "send_failed",
+            stage="notification_send",
+            retryable=False,
+            latency_ms=latency_ms,
+            attempts=[attempt],
+        )
+
+    def _dispatch_wecom_aibot_test(
+        self,
+        *,
+        config: Config,
+        sender_cls: Any,
+        content: str,
+        target: str,
+        timeout_seconds: float,
+        started_at: float,
+    ) -> Dict[str, Any]:
+        """Test WeCom AI Bot push strictly via the active in-process singleton.
+
+        WeCom AI Bot allows only one live WebSocket connection per Bot ID across
+        all processes/containers. Opening a temporary client here would kick off
+        an active conversation client running in another process and steal inbound
+        text callbacks before immediately stopping. Therefore this test reuses
+        only the running in-process singleton with matching credentials and
+        enforces the caller's ``timeout_seconds`` budget end-to-end.
+        """
+        import bot.platforms.wecom_aibot as wecom_mod
+        from src.services.runtime_scheduler import is_runtime_scheduler_child_process
+
+        def _fail(message: str, *, error_code: str, stage: str = "connection_check") -> Dict[str, Any]:
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            attempt = {
+                "channel": "wecom_aibot",
+                "success": False,
+                "message": message,
+                "target": target,
+                "error_code": error_code,
+                "stage": stage,
+                "retryable": False,
+                "latency_ms": latency_ms,
+            }
+            return self._build_notification_test_result(
+                success=False,
+                message=message,
+                error_code=error_code,
+                stage=stage,
+                retryable=False,
+                latency_ms=latency_ms,
+                attempts=[attempt],
+            )
+
+        if is_runtime_scheduler_child_process():
+            return _fail(
+                "当前为调度子进程，未持有企微智能机器人长连接；为避免踢掉父进程会话连接，已拒绝在子进程中测试推送。",
+                error_code="connection_not_owned",
+            )
+
+        if not getattr(wecom_mod, "WECOM_AIBOT_SDK_AVAILABLE", False):
+            return _fail(
+                "未安装 wecom-aibot-python-sdk，无法测试企微智能机器人通知。",
+                error_code="sdk_unavailable",
+            )
+
+        existing = wecom_mod.get_running_wecom_aibot_client()
+        if existing is None:
+            return _fail(
+                "当前进程未运行企微智能机器人长连接客户端；同一 Bot ID 仅允许单条长连接，测试通知不会新建临时连接以免挤掉其他进程中的会话连接，请先启用 WECOM_AIBOT_ENABLED 并启动当前服务长连接后重试。",
+                error_code="client_not_running",
+            )
+
+        if (
+            getattr(existing, "_bot_id", None) != config.wecom_aibot_bot_id
+            or getattr(existing, "_secret", None) != config.wecom_aibot_secret
+        ):
+            return _fail(
+                "当前运行中的企微智能机器人长连接凭据与测试提交的 WECOM_AIBOT_BOT_ID / WECOM_AIBOT_SECRET 不一致；为避免同一 Bot ID 建立重复连接挤掉现有会话客户端，请先保存配置并重启当前服务长连接后再测试。",
+                error_code="credential_mismatch",
+            )
+
+        config.wecom_aibot_enabled = True
+        config.wecom_aibot_push_enabled = True
+        sender = sender_cls(config)
+        ok = bool(
+            sender.send_to_wecom_aibot_chat(
+                content,
+                timeout_seconds=timeout_seconds,
+                allow_lazy_start=False,
+            )
+        )
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        attempt = {
+            "channel": "wecom_aibot",
+            "success": ok,
+            "message": "通知测试发送成功" if ok else "通知测试发送失败",
+            "target": target,
+            "error_code": None if ok else "send_failed",
+            "stage": "notification_send",
+            "retryable": False,
+            "latency_ms": latency_ms,
+        }
+        return self._build_notification_test_result(
+            success=ok,
+            message="wecom_aibot 通知测试成功" if ok else "wecom_aibot 通知测试失败",
             error_code=None if ok else "send_failed",
             stage="notification_send",
             retryable=False,

@@ -585,89 +585,72 @@ describe('ChatPage', () => {
     expect(mockClearCompletionBadge).toHaveBeenCalled();
   });
 
-  it('loads and saves the global context compression setting from the chat input area', async () => {
+  it('does not render the global context compression checkbox or reload .env from the chat composer', async () => {
     render(
       <MemoryRouter initialEntries={['/chat']}>
         <ChatPage />
       </MemoryRouter>
     );
 
-    const compressionToggle = await screen.findByRole('checkbox', { name: /上下文压缩/ });
-
-    await waitFor(() => {
-      expect(compressionToggle).not.toBeDisabled();
-    });
-
-    expect(compressionToggle).not.toBeChecked();
-
-    fireEvent.click(compressionToggle);
-
-    await waitFor(() => {
-      expect(mockUpdateSystemConfig).toHaveBeenCalledWith({
-        configVersion: 'cfg-v1',
-        maskToken: 'mask-token',
-        reloadNow: true,
-        items: [
-          {
-            key: 'AGENT_CONTEXT_COMPRESSION_ENABLED',
-            value: 'true',
-          },
-        ],
-      });
-    });
-
-    expect(compressionToggle).toBeChecked();
-    expect(screen.getByText('已启用')).toBeInTheDocument();
+    expect(await screen.findByPlaceholderText(/分析 600519/)).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: /上下文压缩|Context compression/ })).not.toBeInTheDocument();
+    expect(mockGetSystemConfig).not.toHaveBeenCalled();
+    expect(mockUpdateSystemConfig).not.toHaveBeenCalled();
   });
 
-  it('rolls back the context compression switch when saving fails', async () => {
-    mockGetSystemConfig.mockResolvedValue({
-      configVersion: 'cfg-v1',
-      maskToken: 'mask-token',
-      items: [
-        {
-          key: 'AGENT_CONTEXT_COMPRESSION_ENABLED',
-          value: 'true',
-          rawValueExists: true,
-          isMasked: false,
-        },
-      ],
-    });
-    mockUpdateSystemConfig.mockRejectedValue(
-      createParsedApiError({
-        title: '保存失败',
-        message: '配置服务不可用',
-        category: 'unknown',
-      }),
-    );
+  it('renders semantic tool_done step summaries subtly next to tool duration in thinking steps and live stage', async () => {
+    mockStoreState.loading = true;
+    mockStoreState.progressSteps = [
+      {
+        type: 'tool_done',
+        tool: 'get_realtime_quote',
+        display_name: '获取实时行情',
+        duration: 0.3,
+        success: true,
+        summary: '600519 1880.50 (+1.25%)',
+      },
+    ];
+    mockStoreState.messages = [
+      {
+        id: 'assistant-summary-1',
+        role: 'assistant',
+        content: '茅台走势稳健。',
+        thinkingSteps: [
+          {
+            type: 'tool_done',
+            tool: 'get_realtime_quote',
+            display_name: '获取实时行情',
+            duration: 0.3,
+            success: true,
+            summary: '600519 1880.50 (+1.25%)',
+          },
+          {
+            type: 'tool_done',
+            tool: 'analyze_trend',
+            display_name: '技术指标分析',
+            duration: 0.2,
+            success: true,
+          },
+        ],
+      },
+    ];
 
-    render(
+    const { container } = render(
       <MemoryRouter initialEntries={['/chat']}>
         <ChatPage />
       </MemoryRouter>
     );
 
-    const compressionToggle = await screen.findByRole('checkbox', { name: /上下文压缩/ });
+    expect(await screen.findByText(/600519 1880\.50 \(\+1\.25%\)/)).toBeInTheDocument();
 
-    await waitFor(() => {
-      expect(compressionToggle).toBeChecked();
-      expect(compressionToggle).not.toBeDisabled();
-    });
+    const thinkingToggle = container.querySelector('button[class*="mb-2"][class*="w-full"]') as HTMLButtonElement;
+    fireEvent.click(thinkingToggle);
 
-    fireEvent.click(compressionToggle);
-
-    await waitFor(() => {
-      expect(mockUpdateSystemConfig).toHaveBeenCalledWith(expect.objectContaining({
-        items: [
-          {
-            key: 'AGENT_CONTEXT_COMPRESSION_ENABLED',
-            value: 'false',
-          },
-        ],
-      }));
-      expect(compressionToggle).toBeChecked();
-    });
-    expect(screen.getByText('配置服务不可用')).toBeInTheDocument();
+    const progressItems = container.querySelectorAll('.chat-progress-item');
+    expect(progressItems).toHaveLength(2);
+    expect(progressItems[0]).toHaveTextContent('获取实时行情 (0.3s)· 600519 1880.50 (+1.25%)');
+    expect(progressItems[1]).toHaveTextContent('技术指标分析 (0.2s)');
+    expect(progressItems[1]).not.toHaveTextContent('·');
   });
 
   it('does not switch when clicking the current session card', async () => {
@@ -2501,7 +2484,7 @@ const LanguageSwitchControl = () => {
 };
 
 describe('ChatPage English UI localization', () => {
-  it('renders Ask AI header, sidebar, empty state, composer, and context compression in English', async () => {
+  it('renders Ask AI header, sidebar, empty state, and composer in English without context compression clutter', async () => {
     window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
 
     render(
@@ -2522,14 +2505,7 @@ describe('ChatPage English UI localization', () => {
       screen.getByPlaceholderText('e.g. Analyze AAPL / Is Apple a buy now? (Enter to send, Shift+Enter for new line)'),
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Send' })).toBeInTheDocument();
-    expect(screen.getByText('Context compression')).toBeInTheDocument();
-    expect(screen.getByText('Save tokens on long chats')).toBeInTheDocument();
-    expect(screen.getByText('Disabled')).toBeInTheDocument();
-
-    const compressionToggle = await screen.findByRole('checkbox', { name: /Context compression/ });
-    await waitFor(() => expect(compressionToggle).not.toBeDisabled());
-    fireEvent.click(compressionToggle);
-    await waitFor(() => expect(screen.getByText('Enabled')).toBeInTheDocument());
+    expect(screen.queryByRole('checkbox', { name: /Context compression/ })).not.toBeInTheDocument();
   });
 
   it('renders message actions, thinking summary, delete modal, watchlist feedback, and markdown export in English', async () => {
@@ -2626,12 +2602,11 @@ describe('ChatPage English UI localization', () => {
     }
   });
 
-  it('renders empty sidebar and connecting stage in English and keeps context compression error localized across language toggle without refetching', async () => {
+  it('renders empty sidebar and connecting stage in English and localizes across language toggle without systemConfig fetches', async () => {
     window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
     mockStoreState.sessions = [];
     mockStoreState.loading = true;
     mockStoreState.progressSteps = [];
-    mockGetSystemConfig.mockRejectedValue(createParsedApiError({ title: 'Error', message: '', category: 'unknown' }));
 
     render(
       <UiLanguageProvider>
@@ -2644,12 +2619,12 @@ describe('ChatPage English UI localization', () => {
 
     expect(await screen.findByText('No chat history yet')).toBeInTheDocument();
     expect(screen.getByText('Connecting...')).toBeInTheDocument();
-    expect(await screen.findByText('Unable to load context compression setting')).toBeInTheDocument();
-    expect(mockGetSystemConfig).toHaveBeenCalledTimes(1);
+    expect(mockGetSystemConfig).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Switch to ZH' }));
-    expect(await screen.findByText('无法读取上下文压缩配置')).toBeInTheDocument();
-    expect(mockGetSystemConfig).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText('暂无历史对话')).toBeInTheDocument();
+    expect(screen.getByText('正在连接...')).toBeInTheDocument();
+    expect(mockGetSystemConfig).not.toHaveBeenCalled();
   });
 
   it('localizes multi-skill badges with English delimiters, passes language to exports, and updates watchlist/send toast on language switch', async () => {

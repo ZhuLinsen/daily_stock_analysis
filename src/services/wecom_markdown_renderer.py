@@ -326,6 +326,8 @@ def _build_market_review_sections(mv: Any, ui: Dict[str, str], *, footer: str = 
             skip_title=title,
             has_structured_indices=bool(indices),
             has_structured_boards=bool(leading or lagging),
+            structured_indices=indices,
+            structured_boards=leading + lagging,
         )
         if _clean_text(ln)
     ]

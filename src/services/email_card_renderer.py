@@ -257,8 +257,9 @@ def _weight_color(index: int) -> str:
 
 
 def _prepare_market_review(mv: Any) -> Dict[str, Any]:
+    raw_indices = list(getattr(mv, "indices", ()) or ())
     indices = []
-    for idx in getattr(mv, "indices", ()) or ():
+    for idx in raw_indices:
         extras = getattr(idx, "extras", ()) or ()
         extras_line = " · ".join(
             f"{m.label} {m.value}" for m in extras if getattr(m, "value", "")
@@ -288,6 +289,8 @@ def _prepare_market_review(mv: Any) -> Dict[str, Any]:
             skip_title=title,
             has_structured_indices=bool(indices),
             has_structured_boards=bool(leading_boards or lagging_boards),
+            structured_indices=raw_indices,
+            structured_boards=leading_boards + lagging_boards,
         ),
     }
 

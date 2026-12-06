@@ -22,6 +22,7 @@ from src.report_language import (
 from src.schemas.decision_action import build_action_fields
 from src.services.analysis_service import asset_type_from_canonical_code
 from src.services.empty_news import empty_news_disclosure_from_stored
+from src.services.report_renderer import clean_position_value, clean_sniper_value
 from src.utils.data_processing import (
     extract_board_detail_fields,
     extract_fundamental_detail_fields,
@@ -83,9 +84,110 @@ def extract_guardrail_reason(raw_result: Any) -> Optional[str]:
 def stringify_report_strategy_value(value: Any) -> Optional[str]:
     if value is None:
         return None
-    if isinstance(value, str):
+    cleaned = clean_sniper_value(value)
+    return None if cleaned == "N/A" else cleaned
+
+
+def _clean_optional_position_text(value: Any) -> Any:
+    if not isinstance(value, str):
         return value
-    return str(value)
+    cleaned = clean_position_value(value)
+    return None if cleaned == "N/A" else cleaned
+
+
+def _clean_position_advice_block(pos_advice: Any) -> Any:
+    if isinstance(pos_advice, str):
+        return _clean_optional_position_text(pos_advice)
+    if not isinstance(pos_advice, dict):
+        return pos_advice
+    updated: Optional[Dict[str, Any]] = None
+    for key in ("no_position", "has_position", "suggested_position"):
+        if key not in pos_advice or not isinstance(pos_advice.get(key), str):
+            continue
+        cleaned_val = _clean_optional_position_text(pos_advice[key])
+        if cleaned_val != pos_advice[key]:
+            if updated is None:
+                updated = dict(pos_advice)
+            updated[key] = cleaned_val
+    return updated if updated is not None else pos_advice
+
+
+def _clean_sniper_points_block(sniper_points: Any) -> Any:
+    if not isinstance(sniper_points, dict):
+        return sniper_points
+    updated: Optional[Dict[str, Any]] = None
+    for key in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit"):
+        if key not in sniper_points or not isinstance(sniper_points.get(key), str):
+            continue
+        cleaned_val = stringify_report_strategy_value(sniper_points[key])
+        if cleaned_val != sniper_points[key]:
+            if updated is None:
+                updated = dict(sniper_points)
+            updated[key] = cleaned_val
+    return updated if updated is not None else sniper_points
+
+
+def _clean_echoed_report_payload_dict(payload: Any) -> Any:
+    """Strip echoed sniper and position prefixes without mutating caller dicts."""
+    if not isinstance(payload, dict) or not payload:
+        return payload
+
+    root_copy: Optional[Dict[str, Any]] = None
+
+    if "position_advice" in payload:
+        cleaned_pos = _clean_position_advice_block(payload["position_advice"])
+        if cleaned_pos is not payload["position_advice"]:
+            root_copy = dict(payload)
+            root_copy["position_advice"] = cleaned_pos
+
+    if "sniper_points" in payload:
+        cleaned_sniper = _clean_sniper_points_block(payload["sniper_points"])
+        if cleaned_sniper is not payload["sniper_points"]:
+            if root_copy is None:
+                root_copy = dict(payload)
+            root_copy["sniper_points"] = cleaned_sniper
+
+    dashboard = payload.get("dashboard")
+    if isinstance(dashboard, dict):
+        dash_copy: Optional[Dict[str, Any]] = None
+
+        core = dashboard.get("core_conclusion")
+        if isinstance(core, dict) and "position_advice" in core:
+            cleaned_core_pos = _clean_position_advice_block(core["position_advice"])
+            if cleaned_core_pos is not core["position_advice"]:
+                dash_copy = dict(dashboard)
+                core_copy = dict(core)
+                core_copy["position_advice"] = cleaned_core_pos
+                dash_copy["core_conclusion"] = core_copy
+
+        battle = dashboard.get("battle_plan")
+        if isinstance(battle, dict):
+            battle_copy: Optional[Dict[str, Any]] = None
+            if "sniper_points" in battle:
+                cleaned_battle_sniper = _clean_sniper_points_block(battle["sniper_points"])
+                if cleaned_battle_sniper is not battle["sniper_points"]:
+                    battle_copy = dict(battle)
+                    battle_copy["sniper_points"] = cleaned_battle_sniper
+            pos_strategy = battle.get("position_strategy")
+            if isinstance(pos_strategy, dict) and isinstance(pos_strategy.get("suggested_position"), str):
+                cleaned_suggested = _clean_optional_position_text(pos_strategy["suggested_position"])
+                if cleaned_suggested != pos_strategy["suggested_position"]:
+                    if battle_copy is None:
+                        battle_copy = dict(battle)
+                    pos_strategy_copy = dict(pos_strategy)
+                    pos_strategy_copy["suggested_position"] = cleaned_suggested
+                    battle_copy["position_strategy"] = pos_strategy_copy
+            if battle_copy is not None:
+                if dash_copy is None:
+                    dash_copy = dict(dashboard)
+                dash_copy["battle_plan"] = battle_copy
+
+        if dash_copy is not None:
+            if root_copy is None:
+                root_copy = dict(payload)
+            root_copy["dashboard"] = dash_copy
+
+    return root_copy if root_copy is not None else payload
 
 
 def extract_strategy_consensus(
@@ -365,7 +467,7 @@ def build_analysis_report_payload(
         details = {
             "news_content": details_data.get("news_summary") or details_data.get("news_content"),
             "empty_news_disclosure": news_disclosure,
-            "raw_result": raw_result_data,
+            "raw_result": _clean_echoed_report_payload_dict(raw_result_data),
             "context_snapshot": api_context_snapshot,
             "analysis_context_pack_overview": analysis_context_pack_overview,
             "financial_report": extracted_fundamental.get("financial_report"),
@@ -387,7 +489,7 @@ def build_analysis_report_payload(
         "summary": summary,
         "strategy": strategy,
         "details": details,
-        "structured_report": report_data.get("structured_report"),
+        "structured_report": _clean_echoed_report_payload_dict(report_data.get("structured_report")),
     }
 
 

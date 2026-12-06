@@ -440,6 +440,8 @@ def _build_market_review_elements(mv: Any, ui: Dict[str, str]) -> List[Dict[str,
         skip_title=getattr(mv, "title", ""),
         has_structured_indices=bool(indices),
         has_structured_boards=bool(leading or lagging),
+        structured_indices=indices,
+        structured_boards=leading + lagging,
     )
     if summary_lines:
         elems.append(_collapsible_panel(

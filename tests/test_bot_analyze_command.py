@@ -218,13 +218,42 @@ class TestAnalyzeCommandDispatcherGate(unittest.TestCase):
         self.assertEqual(call["code"], "USFD")
         self.assertIsNone(call["analysis_target"])
 
+    def test_seven_market_and_watchlist_stock_shapes_submit_cleanly(self):
+        """7-market & suffixed stock shapes accepted by ``/watchlist add`` must
+        also resolve cleanly in ``/analyze`` without an INDEX target."""
+        cases = (
+            ("/analyze 7203.T", "7203.T"),
+            ("/analyze 005930.KS", "005930.KS"),
+            ("/analyze 035720.KQ", "035720.KQ"),
+            ("/analyze 2330.TW", "2330.TW"),
+            ("/analyze 6505.TWO", "6505.TWO"),
+            ("/analyze BHP.AX", "BHP.AX"),
+            ("/analyze 600519.SH", "600519.SH"),
+            ("/analyze 00700.HK", "00700.HK"),
+            ("/analyze 00700", "00700"),
+            ("/analyze BRK-B", "BRK.B"),
+        )
+        for content, expected_code in cases:
+            with self.subTest(content=content):
+                response, stub = self._dispatch(content)
+                self.assertIn("分析任务已提交", response.text)
+                self.assertEqual(len(stub.calls), 1)
+                self.assertEqual(stub.calls[0]["code"], expected_code)
+                self.assertIsNone(stub.calls[0]["analysis_target"])
+
     def test_legacy_invalid_shapes_return_error_without_submission(self):
-        """Shapes the old validate_args gate rejected must stay rejected —
-        explicit error and no TaskService call."""
-        for code in ("12345", "00700", "600519.SH", "sh999999"):
+        """Invalid numeric lengths, mismatched exchange prefixes, and
+        unregistered index placeholders must return an explicit error and never
+        call TaskService."""
+        for code in ("1234", "SH000858", "sh999999"):
             with self.subTest(code=code):
                 response, stub = self._dispatch(f"/analyze {code}")
                 self.assertIn("无效的标的代码", response.text)
+                self.assertEqual(len(stub.calls), 0)
+        for bad_suffix in ("1234567", "600519.BJ", "123.T"):
+            with self.subTest(code=bad_suffix):
+                response, stub = self._dispatch(f"/analyze {bad_suffix}")
+                self.assertIn("无法分析", response.text)
                 self.assertEqual(len(stub.calls), 0)
 
     def test_unregistered_csi_returns_error_and_does_not_submit(self):
