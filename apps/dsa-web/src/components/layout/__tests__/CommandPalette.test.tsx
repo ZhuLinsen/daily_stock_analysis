@@ -175,15 +175,27 @@ describe('CommandPalette', () => {
       },
       {
         canonicalCode: 'sh000300',
-        displayCode: '000300.SH',
+        displayCode: 'sh000300',
         nameZh: '沪深300',
         pinyinFull: 'hushen300',
         pinyinAbbr: 'hs300',
-        aliases: ['CSI300'],
-        market: 'INDEX',
+        aliases: ['sz399300', '000300.SH', '000300.CSI'],
+        market: 'CN',
         assetType: 'index',
         active: true,
-        popularity: 90,
+        popularity: 100,
+      },
+      {
+        canonicalCode: 'csi930606',
+        displayCode: '930606.CSI',
+        nameZh: '中证钢铁',
+        pinyinFull: 'zhongzhenggangtie',
+        pinyinAbbr: 'zzgt',
+        aliases: [],
+        market: 'CN',
+        assetType: 'index',
+        active: true,
+        popularity: 100,
       },
     ];
 
@@ -208,13 +220,21 @@ describe('CommandPalette', () => {
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(screen.getByTestId('current-route')).toHaveTextContent('/?stock=00700');
 
-    // Index search navigates with canonical index code (sh000300)
+    // CN index rows (market: 'CN', assetType: 'index') show 指数 badge and navigate via canonicalCode
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
     input = screen.getByRole('textbox');
     fireEvent.change(input, { target: { value: '沪深300' } });
     expect(screen.getByText('指数')).toBeInTheDocument();
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(screen.getByTestId('current-route')).toHaveTextContent('/?stock=sh000300');
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '中证钢铁' } });
+    expect(screen.getByText('指数')).toBeInTheDocument();
+    expect(screen.getByText('930606.CSI')).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByTestId('current-route')).toHaveTextContent('/?stock=csi930606');
 
     // Unlisted valid ticker still gets raw fallback even when index is loaded
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
@@ -223,5 +243,48 @@ describe('CommandPalette', () => {
     expect(screen.getByText('前往首页分析 BHP.AX')).toBeInTheDocument();
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(screen.getByTestId('current-route')).toHaveTextContent('/?stock=BHP.AX');
+  });
+
+  it('ranks direct ticker shortcut ahead of partial substring matches so Enter jumps to the typed unlisted code', () => {
+    mockStockIndex = [
+      {
+        canonicalCode: 'EVXXF',
+        displayCode: 'EVXXF',
+        nameZh: 'EUROPEAN ELECTRIC (OTC) METALS',
+        pinyinFull: 'EUROPEAN ELECTRIC (OTC) METALS',
+        pinyinAbbr: 'EUROPEAN ELECTRIC (OTC) METALS',
+        aliases: [],
+        market: 'US',
+        assetType: 'stock',
+        active: true,
+        popularity: 100,
+      },
+      {
+        canonicalCode: 'GVXXF',
+        displayCode: 'GVXXF',
+        nameZh: 'GOVIEX URANIUM (OTC)',
+        pinyinFull: 'GOVIEX URANIUM (OTC)',
+        pinyinAbbr: 'GOVIEX URANIUM (OTC)',
+        aliases: [],
+        market: 'US',
+        assetType: 'stock',
+        active: true,
+        popularity: 100,
+      },
+    ];
+
+    render(<PaletteHarness />);
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'VXX' } });
+
+    expect(screen.getByText('前往首页分析 VXX')).toBeInTheDocument();
+    expect(screen.getByText('EVXXF')).toBeInTheDocument();
+    expect(screen.getByText('GVXXF')).toBeInTheDocument();
+
+    // Pressing Enter without moving selection must jump to VXX, not EVXXF.
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByTestId('current-route')).toHaveTextContent('/?stock=VXX');
   });
 });

@@ -149,27 +149,38 @@ const CommandPaletteDialog: React.FC<{ onClose: () => void }> = ({ onClose }) =>
       ? searchStocks(trimmed, stockIndex, { limit: STOCK_SUGGESTION_LIMIT })
       : [];
 
-    for (const suggestion of matchedStocks) {
-      const targetCode = suggestion.market === 'INDEX' ? suggestion.canonicalCode : suggestion.displayCode;
-      list.push({
+    const toPaletteStockItem = (suggestion: (typeof matchedStocks)[number]): RenderedPaletteItem => {
+      const isIndex = suggestion.assetType === 'index' || suggestion.market === 'INDEX';
+      const targetCode = isIndex ? suggestion.canonicalCode : suggestion.displayCode;
+      return {
         id: `stock-${suggestion.canonicalCode}`,
         title: suggestion.nameZh,
         codeBadge: suggestion.displayCode,
-        market: suggestion.market,
+        market: isIndex ? 'INDEX' : suggestion.market,
         subtitle: t('palette.stockAction', { code: targetCode }),
         to: `/?stock=${encodeURIComponent(targetCode)}`,
         isTicker: true,
-      });
+      };
+    };
+
+    const exactMatches = matchedStocks.filter((suggestion) => suggestion.matchType === 'exact');
+    const partialMatches = matchedStocks.filter((suggestion) => suggestion.matchType !== 'exact');
+
+    for (const suggestion of exactMatches) {
+      list.push(toPaletteStockItem(suggestion));
     }
 
     if (trimmed && TICKER_PATTERN.test(trimmed)) {
       const upper = trimmed.toUpperCase();
       const normalizedInput = normalizeStockCode(trimmed).toUpperCase();
-      const hasExactTickerMatch = matchedStocks.some((suggestion) => (
-        suggestion.canonicalCode.toUpperCase() === upper
-        || suggestion.displayCode.toUpperCase() === upper
-        || (suggestion.market !== 'INDEX' && normalizeStockCode(suggestion.displayCode).toUpperCase() === normalizedInput)
-      ));
+      const hasExactTickerMatch = matchedStocks.some((suggestion) => {
+        const isIndex = suggestion.assetType === 'index' || suggestion.market === 'INDEX';
+        return (
+          suggestion.canonicalCode.toUpperCase() === upper
+          || suggestion.displayCode.toUpperCase() === upper
+          || (!isIndex && normalizeStockCode(suggestion.displayCode).toUpperCase() === normalizedInput)
+        );
+      });
       if (!hasExactTickerMatch) {
         list.push({
           id: `ticker-${upper}`,
@@ -179,6 +190,10 @@ const CommandPaletteDialog: React.FC<{ onClose: () => void }> = ({ onClose }) =>
           isTicker: true,
         });
       }
+    }
+
+    for (const suggestion of partialMatches) {
+      list.push(toPaletteStockItem(suggestion));
     }
 
     return list;

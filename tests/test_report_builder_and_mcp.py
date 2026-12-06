@@ -176,6 +176,75 @@ class ReportBuilderParityTestCase(unittest.TestCase):
             "理想买入点：23.30元（回踩MA5支撑）",
         )
 
+    def test_builder_preserves_native_numeric_sniper_points_in_raw_result_and_structured_report(self) -> None:
+        raw_result = {
+            "operation_advice": "买入",
+            "sentiment_score": 80,
+            "action": "buy",
+            "dashboard": {
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": 23.3,
+                        "secondary_buy": 0,
+                        "stop_loss": "止损位：21.00元",
+                        "take_profit": 28,
+                    }
+                }
+            },
+        }
+        report_data = {
+            "meta": {"query_id": "q-num-1", "stock_code": "600519", "report_language": "zh"},
+            "summary": {"operation_advice": "买入", "sentiment_score": 80},
+            "strategy": {
+                "ideal_buy": 23.3,
+                "secondary_buy": 0,
+                "stop_loss": "止损位：21.00元",
+                "take_profit": 28,
+            },
+            "details": {"raw_result": raw_result},
+            "structured_report": {
+                "sniper_points": {
+                    "ideal_buy": 23.3,
+                    "secondary_buy": 0,
+                    "stop_loss": "止损位：21.00元",
+                }
+            },
+        }
+
+        payload = build_analysis_report_payload(
+            report_data=report_data,
+            query_id="q-num-1",
+            stock_code="600519",
+            stock_name="贵州茅台",
+        )
+
+        # AnalysisReport.strategy uses stringified display fields per ReportStrategy schema.
+        self.assertEqual(
+            payload["strategy"],
+            {
+                "ideal_buy": "23.3",
+                "secondary_buy": "0",
+                "stop_loss": "21.00元",
+                "take_profit": "28",
+            },
+        )
+        # details.raw_result and structured_report must keep native numeric JSON types intact.
+        raw_sniper = payload["details"]["raw_result"]["dashboard"]["battle_plan"]["sniper_points"]
+        self.assertIs(type(raw_sniper["ideal_buy"]), float)
+        self.assertEqual(raw_sniper["ideal_buy"], 23.3)
+        self.assertIs(type(raw_sniper["secondary_buy"]), int)
+        self.assertEqual(raw_sniper["secondary_buy"], 0)
+        self.assertIs(type(raw_sniper["take_profit"]), int)
+        self.assertEqual(raw_sniper["take_profit"], 28)
+        self.assertEqual(raw_sniper["stop_loss"], "21.00元")
+
+        struct_sniper = payload["structured_report"]["sniper_points"]
+        self.assertIs(type(struct_sniper["ideal_buy"]), float)
+        self.assertEqual(struct_sniper["ideal_buy"], 23.3)
+        self.assertIs(type(struct_sniper["secondary_buy"]), int)
+        self.assertEqual(struct_sniper["secondary_buy"], 0)
+        self.assertEqual(struct_sniper["stop_loss"], "21.00元")
+
 
 class McpReadOnlySurfaceTestCase(unittest.TestCase):
     def test_mcp_surface_excludes_portfolio_and_macro_by_default(self) -> None:

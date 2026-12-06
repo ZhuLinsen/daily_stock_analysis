@@ -117,7 +117,7 @@ def _clean_sniper_points_block(sniper_points: Any) -> Any:
         return sniper_points
     updated: Optional[Dict[str, Any]] = None
     for key in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit"):
-        if key not in sniper_points or sniper_points.get(key) is None:
+        if key not in sniper_points or not isinstance(sniper_points.get(key), str):
             continue
         cleaned_val = stringify_report_strategy_value(sniper_points[key])
         if cleaned_val != sniper_points[key]:

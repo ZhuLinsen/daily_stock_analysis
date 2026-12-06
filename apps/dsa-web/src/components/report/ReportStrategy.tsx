@@ -61,8 +61,15 @@ interface StrategyItemProps {
 
 const EMPTY_STRATEGY_TOKENS = new Set(['', '-', '—', 'N/A', 'n/a', 'None', 'null']);
 const ECHOED_SNIPER_LABEL_PREFIX_RE = /^(?:理想买入点|理想买入价|次优买入点|第二买入价|止损位|止损价|目标位|止盈位|止盈价|Ideal\s+Entry|Ideal\s+Buy|Secondary\s+Entry|Secondary\s+Buy|Stop\s*Loss|Take\s*Profit|Target(?:\s+Price)?|이상적\s*매수가?|2차\s*매수가?|손절가?|목표가?|익절가?)\s*[:：]\s*/iu;
-const PURE_PRICE_INNER_RE = /^[¥$₩]?\s*\d+(?:[.,]\d+)*(?:\s*[-~～/]\s*[¥$₩]?\s*\d+(?:[.,]\d+)*)?\s*(?:元|美元|美金|港元|港币|港幣|日元|新台币|新臺幣|円|원|USD|CNY|HKD|TWD|KRW|JPY)?$/iu;
-const DELIMITED_PRICE_NOTE_RE = /^([¥$₩]?\s*\d+(?:\.\d+)?(?:\s*[-~～/]\s*[¥$₩]?\s*\d+(?:\.\d+)?)?\s*(?:元|美元|美金|港元|港币|港幣|日元|新台币|新臺幣|円|원|USD|CNY|HKD|TWD|KRW|JPY)?)\s*(?:[，；;—–]|,\s*(?!\d))\s*(.+)$/iu;
+const PRICE_CURRENCY_PREFIX_RE_SRC = '[¥$₩]?\\s*';
+const PRICE_NUMBER_RE_SRC = '(?:\\d{1,3}(?:[,，]\\d{3})+|\\d+)(?:\\.\\d+)?';
+const PRICE_UNIT_RE_SRC = '(?:元|美元|美金|港元|港币|港幣|日元|新台币|新臺幣|円|원|USD|CNY|HKD|TWD|KRW|JPY)';
+const SINGLE_PRICE_RE_SRC = `${PRICE_CURRENCY_PREFIX_RE_SRC}${PRICE_NUMBER_RE_SRC}(?:\\s*${PRICE_UNIT_RE_SRC})?`;
+const PRICE_RANGE_SEP_RE_SRC = '\\s*[-–—~～/]\\s*';
+const PRICE_EXPR_RE_SRC = `${SINGLE_PRICE_RE_SRC}(?:${PRICE_RANGE_SEP_RE_SRC}${SINGLE_PRICE_RE_SRC})?`;
+const PURE_PRICE_INNER_RE = new RegExp(`^${PRICE_EXPR_RE_SRC}$`, 'iu');
+const LEADING_PRICE_RE = new RegExp(`^(${PRICE_EXPR_RE_SRC})`, 'iu');
+const TRAILING_NOTE_DELIMITER_RE = /^\s*[，,;；—–]\s*(.+)$/u;
 
 function stripEchoedSniperPrefix(raw: string, label: string): string {
   let text = raw.trim();
@@ -118,12 +125,16 @@ function splitStrategyValue(value?: string, label = ''): { primary: string; note
     }
   }
 
-  const delimited = DELIMITED_PRICE_NOTE_RE.exec(cleaned);
-  if (delimited) {
-    const primary = delimited[1].trim();
-    const note = delimited[2].trim();
-    if (primary && note) {
-      return { primary, note };
+  const leadingPrice = LEADING_PRICE_RE.exec(cleaned);
+  if (leadingPrice) {
+    const primary = leadingPrice[1].trim();
+    const rest = cleaned.slice(leadingPrice[0].length);
+    const trailing = TRAILING_NOTE_DELIMITER_RE.exec(rest);
+    if (primary && trailing) {
+      const note = trailing[1].trim();
+      if (note && !PURE_PRICE_INNER_RE.test(note)) {
+        return { primary, note };
+      }
     }
   }
 
