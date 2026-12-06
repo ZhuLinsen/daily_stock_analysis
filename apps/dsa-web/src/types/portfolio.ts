@@ -476,6 +476,8 @@ export interface WeeklyReviewOverviewAccount {
   weeklyReturnPct?: number | null;
   cashEnd?: number | null;
   cashRatioPct?: number | null;
+  mvEnd?: number | null;
+  positionRatioPct?: number | null;
   realizedDeltaWeek?: number | null;
   drawdownFromPeakPct?: number | null;
   dataStartInWeek?: boolean;
@@ -509,6 +511,7 @@ export interface WeeklyReviewAttribution {
 export interface WeeklyReviewRealizedEvent {
   accountId: number;
   symbol: string;
+  name?: string | null;
   tradeDate: string;
   quantity: number;
   realized?: number | null;

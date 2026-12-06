@@ -60,10 +60,15 @@ PLAN_STATUSES = {"pending", "done", "skipped"}
 
 
 def resolve_week(anchor: Optional[date] = None) -> Tuple[date, date]:
-    """把任意日期折算成所在自然周的周一与周五；缺省取上一自然周。"""
+    """把任意日期折算成所在自然周的周一与周五。
+
+    缺省取**最近一个已走完**的周一至周五：周六/周日运行时即本周
+    （本周五刚过，周六凌晨调度生成的就是刚结束的交易周）；周一至周五
+    运行时本周尚未走完，退回上一自然周。
+    """
     base = anchor or date.today()
     monday = base - timedelta(days=base.weekday())
-    if anchor is None:
+    if anchor is None and base.weekday() < 5:
         monday -= timedelta(days=7)
     return monday, monday + timedelta(days=4)
 
@@ -150,7 +155,6 @@ class PortfolioWeeklyReviewService:
         snapshots = self._load_bookend_snapshots(accounts, period_start, period_end)
         week_trades = self._load_trades(accounts, period_start, period_end)
         cash_flows = self._load_external_cash_flows(accounts, period_start, period_end)
-        realized = self._compute_realized(accounts, period_end, period_start)
 
         start_positions = {
             account_id: self._positions_of(snap.get("start"))
@@ -161,6 +165,7 @@ class PortfolioWeeklyReviewService:
             for account_id, snap in snapshots.items()
         }
         names = self._symbol_names(accounts, start_positions, end_positions, week_trades)
+        realized = self._compute_realized(accounts, period_end, period_start, names)
         cb_basic = self._load_cb_basic()
         cb_codes = set(cb_basic)
 
@@ -369,7 +374,7 @@ class PortfolioWeeklyReviewService:
         items: List[Dict[str, Any]] = []
         totals: Dict[str, float] = {
             "equity_start": 0.0, "equity_end": 0.0, "net_flow_in": 0.0,
-            "cash_end": 0.0, "realized_delta_week": 0.0,
+            "cash_end": 0.0, "mv_end": 0.0, "realized_delta_week": 0.0,
         }
         for account_id, snap in sorted(snapshots.items()):
             start_row, end_row = snap["start"], snap["end"]
@@ -388,6 +393,8 @@ class PortfolioWeeklyReviewService:
             cash_ratio = (
                 float(end_row.total_cash or 0.0) / equity_end * 100.0 if equity_end else None
             )
+            mv_end = float(end_row.total_market_value or 0.0)
+            position_ratio = mv_end / equity_end * 100.0 if equity_end else None
             items.append({
                 "account_id": account_id,
                 "account_name": account_names.get(account_id, str(account_id)),
@@ -398,6 +405,8 @@ class PortfolioWeeklyReviewService:
                 "weekly_return_pct": _round_money(return_pct),
                 "cash_end": _round_money(float(end_row.total_cash or 0.0)),
                 "cash_ratio_pct": _round_money(cash_ratio),
+                "mv_end": _round_money(mv_end),
+                "position_ratio_pct": _round_money(position_ratio),
                 "realized_delta_week": _round_money(realized_end - realized_start),
                 "drawdown_from_peak_pct": _round_money(drawdown),
                 "data_start_in_week": start_row is None,
@@ -406,6 +415,7 @@ class PortfolioWeeklyReviewService:
             totals["equity_end"] += equity_end
             totals["net_flow_in"] += net_flow
             totals["cash_end"] += float(end_row.total_cash or 0.0)
+            totals["mv_end"] += mv_end
             totals["realized_delta_week"] += realized_end - realized_start
 
         total_return = totals["equity_end"] - totals["equity_start"] - totals["net_flow_in"]
@@ -430,6 +440,10 @@ class PortfolioWeeklyReviewService:
             "cash_end": _round_money(totals["cash_end"]),
             "cash_ratio_pct": _round_money(
                 totals["cash_end"] / totals["equity_end"] * 100.0 if totals["equity_end"] else None
+            ),
+            "mv_end": _round_money(totals["mv_end"]),
+            "position_ratio_pct": _round_money(
+                totals["mv_end"] / totals["equity_end"] * 100.0 if totals["equity_end"] else None
             ),
             "realized_delta_week": _round_money(totals["realized_delta_week"]),
             "drawdown_from_peak_pct": _round_money(total_drawdown),
@@ -576,6 +590,7 @@ class PortfolioWeeklyReviewService:
         accounts: List[PortfolioAccount],
         period_end: date,
         period_start: date,
+        names: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """全量 FIFO 重放（账户×标的），输出周内已实现明细与统计。
 
@@ -627,6 +642,7 @@ class PortfolioWeeklyReviewService:
                 events.append({
                     "account_id": account_id,
                     "symbol": symbol,
+                    "name": str((names or {}).get(symbol, "") or trade.symbol_name or ""),
                     "trade_date": trade.trade_date,
                     "quantity": quantity,
                     "realized": proceeds_net - matched_cost,
@@ -1263,6 +1279,7 @@ class PortfolioWeeklyReviewService:
             "weekly_return_amount": total["weekly_return_amount"],
             "weekly_return_pct": total["weekly_return_pct"],
             "cash_ratio_pct": total["cash_ratio_pct"],
+            "position_ratio_pct": total["position_ratio_pct"],
             "realized_delta_week": total["realized_delta_week"],
             "top_contributors": [_brief(item) for item in attribution["top_contributors"][:3]],
             "top_draggers": [_brief(item) for item in attribution["top_draggers"][:3]],
@@ -1323,7 +1340,8 @@ class PortfolioWeeklyReviewService:
             f"期末总权益 {_fmt_money(summary.get('total_equity_end'))} 元"
             f"｜周收益 {_fmt_money(summary.get('weekly_return_amount'))}"
             f"（{_fmt_pct(summary.get('weekly_return_pct'))}）",
-            f"现金占比 {_fmt_pct(summary.get('cash_ratio_pct'))}"
+            f"仓位 {_fmt_pct(summary.get('position_ratio_pct'))}"
+            f"｜现金占比 {_fmt_pct(summary.get('cash_ratio_pct'))}"
             f"｜本周已实现 {_fmt_money(summary.get('realized_delta_week'))} 元"
             f"｜成交 {summary.get('trade_count', 0)} 笔",
         ]
@@ -1353,6 +1371,7 @@ class PortfolioWeeklyReviewService:
                 lines.append(
                     f"• {account['account_name']} {_fmt_money(account['weekly_return_amount'])}"
                     f"（{_fmt_pct(account['weekly_return_pct'])}）"
+                    f"｜仓位 {_fmt_pct(account.get('position_ratio_pct'))}"
                 )
         lines.append("")
         lines.append("详情见 Web 持仓页「周复盘」")

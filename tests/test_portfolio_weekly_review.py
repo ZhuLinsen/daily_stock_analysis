@@ -10,10 +10,12 @@ import unittest
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Tuple
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 
 # Keep this test runnable when optional LLM runtime deps are not installed.
 try:
@@ -163,6 +165,15 @@ class WeeklyReviewTestCase(unittest.TestCase):
         self._add_trade(account_b, "000002", "2026-09-10", "buy", 10, 10)
         self._add_trade(account_b, "000002", "2026-09-16", "sell", 10, 12)
 
+        # 给成交行补 symbol_name（录入时记录的名称），供周报名称解析链路使用
+        with self.db.get_session() as session:
+            for symbol, name in (("600519", "贵州茅台"), ("000002", "万科A")):
+                session.execute(
+                    text("UPDATE portfolio_trades SET symbol_name = :name WHERE symbol = :symbol"),
+                    {"name": name, "symbol": symbol},
+                )
+            session.commit()
+
         for day, close in (
             ("2026-09-10", 100.0), ("2026-09-11", 100.0),
             ("2026-09-14", 110.0), ("2026-09-15", 120.0), ("2026-09-16", 130.0),
@@ -213,12 +224,23 @@ class WeeklyReviewTestCase(unittest.TestCase):
     def test_resolve_week_anchor_and_default(self) -> None:
         self.assertEqual(resolve_week(date(2026, 10, 24)), (date(2026, 10, 19), date(2026, 10, 23)))
         self.assertEqual(resolve_week(date(2026, 9, 16)), (date(2026, 9, 14), date(2026, 9, 18)))
-        with patch(
-            "src.services.portfolio_weekly_review_service.date"
-        ) as fake_date:
-            fake_date.today.return_value = date(2026, 10, 24)
-            fake_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
-            self.assertEqual(resolve_week(None), (date(2026, 10, 12), date(2026, 10, 16)))
+
+        def _resolve_with_today(today: date) -> Tuple[date, date]:
+            with patch(
+                "src.services.portfolio_weekly_review_service.date"
+            ) as fake_date:
+                fake_date.today.return_value = today
+                fake_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
+                return resolve_week(None)
+
+        # 周六凌晨调度：生成刚走完的本周一~周五（2026-10-24 为周六）
+        self.assertEqual(_resolve_with_today(date(2026, 10, 24)), (date(2026, 10, 19), date(2026, 10, 23)))
+        # 周日同理
+        self.assertEqual(_resolve_with_today(date(2026, 10, 25)), (date(2026, 10, 19), date(2026, 10, 23)))
+        # 周中手动生成：本周未走完，取上一自然周（2026-10-21 为周三）
+        self.assertEqual(_resolve_with_today(date(2026, 10, 21)), (date(2026, 10, 12), date(2026, 10, 16)))
+        # 周一运行同样取上一周（2026-10-19 为周一）
+        self.assertEqual(_resolve_with_today(date(2026, 10, 19)), (date(2026, 10, 12), date(2026, 10, 16)))
 
     def test_generate_weekly_metrics_and_cash_flow_adjustment(self) -> None:
         account_a, account_b = self._seed_two_accounts_week()
@@ -245,11 +267,21 @@ class WeeklyReviewTestCase(unittest.TestCase):
         self.assertAlmostEqual(accounts["AccountA"]["weekly_return_amount"], 840.0, places=2)
         self.assertAlmostEqual(accounts["AccountB"]["weekly_return_amount"], 20.0, places=2)
 
+        # 仓位 = 期末持仓市值 ÷ 期末权益（A 市值 1540/权益 1340；B 期末无持仓 → 0）
+        self.assertAlmostEqual(accounts["AccountA"]["position_ratio_pct"], 1540.0 / 1340.0 * 100.0, places=2)
+        self.assertAlmostEqual(accounts["AccountB"]["position_ratio_pct"], 0.0, places=2)
+        self.assertAlmostEqual(total["mv_end"], 1540.0, places=2)
+        self.assertAlmostEqual(total["position_ratio_pct"], 1540.0 / 1360.0 * 100.0, places=2)
+        self.assertAlmostEqual(payload["summary"]["position_ratio_pct"], 1540.0 / 1360.0 * 100.0, places=2)
+
         # 已实现：A 卖出 4@150 成本 100 → +200（note=qmt_deal → 自动）；B +20（手动）
         realized = payload["realized"]
         self.assertAlmostEqual(realized["week_realized_total"], 220.0, places=2)
         self.assertAlmostEqual(realized["auto_realized"], 200.0, places=2)
         self.assertAlmostEqual(realized["manual_realized"], 20.0, places=2)
+        events = {item["symbol"]: item for item in realized["week_events"]}
+        self.assertEqual(events["600519"]["name"], "贵州茅台")
+        self.assertEqual(events["000002"]["name"], "万科A")
 
         # 归因：600519 = (1540 − 1000) − 600 + 600 = 540；000002 清仓 = −100 + 120 = 20
         by_symbol = {item["symbol"]: item for item in payload["attribution"]["items"]}

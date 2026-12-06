@@ -636,6 +636,11 @@ const PortfolioPage: React.FC = () => {
   const positionCostTotal = positionRows.reduce((sum, row) => sum + Number(row.totalCost || 0), 0);
   const positionPnlPct = positionCostTotal > 0 ? (positionPnlTotal / positionCostTotal) * 100 : null;
 
+  // 仓位 = 持仓市值 ÷ 总权益；现金占比与仓位互补
+  const totalEquityNum = Number(snapshot?.totalEquity ?? 0);
+  const positionRatioPct = totalEquityNum > 0 ? (Number(snapshot?.totalMarketValue ?? 0) / totalEquityNum) * 100 : null;
+  const cashRatioPct = totalEquityNum > 0 ? (Number(snapshot?.totalCash ?? 0) / totalEquityNum) * 100 : null;
+
   // ---- 持仓展示元数据（行业 / 分类 / 买入逻辑 / 备注，支持人工编辑） ----
   const [editingMetaRow, setEditingMetaRow] = useState<FlatPosition | null>(null);
   const [metaSaving, setMetaSaving] = useState(false);
@@ -1381,10 +1386,12 @@ const PortfolioPage: React.FC = () => {
         <Card variant="gradient" padding="md">
           <p className="text-xs text-secondary">{text.totalMarketValue}</p>
           <p className="mt-1 text-xl font-semibold text-foreground">{formatMoney(snapshot?.totalMarketValue, snapshot?.currency || 'CNY')}</p>
+          <p className="mt-0.5 text-xs font-medium text-secondary">{`${text.positionRatio} ${positionRatioPct === null ? '--' : `${positionRatioPct.toFixed(1)}%`}`}</p>
         </Card>
         <Card variant="gradient" padding="md">
           <p className="text-xs text-secondary">{text.totalCash}</p>
           <p className="mt-1 text-xl font-semibold text-foreground">{formatMoney(snapshot?.totalCash, snapshot?.currency || 'CNY')}</p>
+          <p className="mt-0.5 text-xs font-medium text-secondary">{`${text.cashRatioLabel} ${cashRatioPct === null ? '--' : `${cashRatioPct.toFixed(1)}%`}`}</p>
         </Card>
         <Card variant="gradient" padding="md">
           <p className="text-xs text-secondary">{text.positionPnl}</p>

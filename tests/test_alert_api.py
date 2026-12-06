@@ -656,6 +656,86 @@ class AlertApiTestCase(unittest.TestCase):
         self.assertEqual(self.client.get("/api/v1/alerts/triggers").json()["total"], 0)
         self.assertEqual(self.client.get("/api/v1/alerts/notifications").json()["total"], 0)
 
+    def _seed_fund_nav(self, symbol: str, on_date: date, close: float) -> None:
+        frame = pd.DataFrame(
+            [
+                {
+                    "date": on_date,
+                    "open": float("nan"),
+                    "high": float("nan"),
+                    "low": float("nan"),
+                    "close": close,
+                    "volume": float("nan"),
+                    "amount": float("nan"),
+                    "pct_chg": 0.0,
+                }
+            ]
+        )
+        self.db.save_daily_data(frame, code=symbol, data_source="fund_nav", instrument_type="fund")
+
+    def test_dry_run_price_cross_of_fund_uses_local_nav_without_realtime_quote(self) -> None:
+        """场外基金 price_cross 走本地净值评估，不触发行情源。"""
+        self._seed_fund_nav("100032.OF", date(2026, 11, 20), 0.93)
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=SimpleNamespace(price=999.0)),
+        ) as quote:
+            triggered_rule = self._create_rule(
+                {
+                    "name": "Fund NAV above",
+                    "target": "100032.OF",
+                    "parameters": {"direction": "above", "price": 0.92},
+                }
+            )
+            resp = self.client.post(f"/api/v1/alerts/rules/{triggered_rule['id']}/test")
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        payload = resp.json()
+        self.assertTrue(payload["triggered"])
+        self.assertEqual(payload["observed_value"], 0.93)
+        quote.assert_not_awaited()
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=SimpleNamespace(price=999.0)),
+        ) as quote2:
+            quiet_rule = self._create_rule(
+                {
+                    "name": "Fund NAV below",
+                    "target": "100032.OF",
+                    "parameters": {"direction": "below", "price": 0.90},
+                }
+            )
+            resp2 = self.client.post(f"/api/v1/alerts/rules/{quiet_rule['id']}/test")
+
+        self.assertEqual(resp2.status_code, 200, resp2.text)
+        self.assertFalse(resp2.json()["triggered"])
+        self.assertEqual(resp2.json()["observed_value"], 0.93)
+        quote2.assert_not_awaited()
+
+    def test_dry_run_price_cross_of_fund_without_nav_is_skipped(self) -> None:
+        """库内无净值的场外基金返回 skipped，不报错不触发。"""
+        rule = self._create_rule(
+            {
+                "name": "Fund no NAV",
+                "target": "021583.OF",
+                "parameters": {"direction": "above", "price": 1.20},
+            }
+        )
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=SimpleNamespace(price=999.0)),
+        ) as quote:
+            resp = self.client.post(f"/api/v1/alerts/rules/{rule['id']}/test")
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        payload = resp.json()
+        self.assertFalse(payload["triggered"])
+        self.assertIsNone(payload["observed_value"])
+        self.assertIn("NAV", payload.get("reason") or payload.get("message") or "")
+        quote.assert_not_awaited()
+
     def test_rule_check_interval_roundtrip_and_validation(self) -> None:
         rule = self._create_rule({"check_interval_minutes": 30})
         self.assertEqual(rule["check_interval_minutes"], 30)

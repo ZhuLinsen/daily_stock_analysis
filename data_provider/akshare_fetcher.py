@@ -1533,6 +1533,11 @@ class AkshareFetcher(BaseFetcher):
                 pb_ratio=safe_float(row.get('市净率')),
                 total_mv=safe_float(row.get('总市值')),
                 circ_mv=safe_float(row.get('流通市值')),
+                # 当日最高/最低价：告警 price_cross 的「日内触及」判定依赖（两次巡检之间越线）
+                open_price=safe_float(row.get('今开')),
+                high=safe_float(row.get('最高')),
+                low=safe_float(row.get('最低')),
+                pre_close=safe_float(row.get('昨收')),
                 high_52w=safe_float(row.get('52周最高')),
                 low_52w=safe_float(row.get('52周最低')),
             )
@@ -1669,6 +1674,10 @@ class AkshareFetcher(BaseFetcher):
                 change_amount=safe_float(row.get('涨跌额')),
                 volume=safe_int(row.get('成交量')),
                 amount=safe_float(row.get('成交额')),
+                open_price=safe_float(row.get('今开')),
+                high=safe_float(row.get('最高')),
+                low=safe_float(row.get('最低')),
+                pre_close=safe_float(row.get('昨收')),
             )
             circuit_breaker.record_success(sina_key)
             logger.info(f"[港股实时行情-备用] {stock_code} {quote.name}: 价格={quote.price}, 涨跌={quote.change_pct}%")

@@ -10,6 +10,8 @@ import re
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import select
+
 from src.agent.events import (
     EventMonitor,
     PriceAlert,
@@ -27,6 +29,7 @@ from src.services.alert_indicators import (
     normalize_indicator_parameters,
     threshold_for_indicator,
 )
+from src.services.alert_price_touch import TOUCH_FLAG, evaluate_intraday_touch
 from src.services.portfolio_alerts import (
     DRY_RUN_TARGET_TIMEOUT_SECONDS,
     DRY_RUN_TOTAL_TIMEOUT_SECONDS,
@@ -68,6 +71,7 @@ from src.storage import (
     AlertRuleRecord,
     AlertTriggerRecord,
     DatabaseManager,
+    StockDaily,
 )
 from src.utils.sanitize import sanitize_diagnostic_text
 
@@ -434,6 +438,11 @@ class AlertService:
 
     async def _evaluate_price(self, rule: PriceAlert, monitor: EventMonitor) -> Dict[str, Any]:
         threshold = float(rule.price)
+        # 场外基金（.OF）无实时行情语义：改用本地最新单位净值评估——净值由盘后同步
+        # （每日 20:00 定时任务）写入 stock_daily，规则按日巡检（check_interval=1440）
+        # 时在次日盘中首轮用昨夜净值判定，全程零外部调用，不打行情源熔断器。
+        if str(rule.stock_code or "").upper().endswith(".OF"):
+            return self._evaluate_price_against_fund_nav(rule, threshold)
         try:
             quote = await monitor._get_realtime_quote(rule.stock_code)
         except Exception as exc:
@@ -487,6 +496,34 @@ class AlertService:
                 data_source="realtime_quote",
                 data_timestamp=self._extract_quote_datetime(quote),
             )
+
+        # 两次巡检之间价格冲过线又回落：只看现价会整段漏掉，
+        # 用快照自带的当日最高/最低价兜住（现价已回到线的另一侧，仍按触及报出）
+        touch = evaluate_intraday_touch(
+            direction=rule.direction,
+            threshold=threshold,
+            current_price=current_price,
+            high=_read_quote_float(quote, "high", "high_price"),
+            low=_read_quote_float(quote, "low", "low_price"),
+            provider_timestamp=self._read_quote_field(quote, "provider_timestamp"),
+        )
+        if touch is not None:
+            result = self._triggered(
+                rule,
+                touch.price,
+                f"{rule.stock_code} intraday {touch.side} {touch.price} crossed {rule.direction} {rule.price}: "
+                f"current = {current_price}",
+                threshold=threshold,
+                data_source="realtime_quote",
+                data_timestamp=touch.trigger_data_timestamp,
+            )
+            result[TOUCH_FLAG] = {
+                "side": touch.side,
+                "price": touch.price,
+                "session_date": touch.session_date.isoformat(),
+                "current_price": current_price,
+            }
+            return result
         return self._not_triggered(
             rule,
             current_price,
@@ -494,6 +531,59 @@ class AlertService:
             threshold=threshold,
             data_source="realtime_quote",
             data_timestamp=self._extract_quote_datetime(quote),
+        )
+
+    def _evaluate_price_against_fund_nav(self, rule: PriceAlert, threshold: float) -> Dict[str, Any]:
+        """场外基金 price_cross 的净值评估：读 ``stock_daily`` 最新单位净值判定。
+
+        无净值记录时返回 skipped（不触发、不报错），不阻塞同批其他规则。
+        """
+        symbol = str(rule.stock_code or "").upper()
+        try:
+            with self.db.get_session() as session:
+                row = session.execute(
+                    select(StockDaily.date, StockDaily.close)
+                    .where(StockDaily.code == symbol)
+                    .order_by(StockDaily.date.desc())
+                    .limit(1)
+                ).first()
+        except Exception as exc:
+            return self._evaluation_error(
+                rule, exc, threshold=threshold, data_source="fund_nav_local"
+            )
+        if row is None or row.close is None or float(row.close) <= 0:
+            return self._not_triggered(
+                rule,
+                None,
+                "No local NAV available for OTC fund",
+                record_status="skipped",
+                threshold=threshold,
+                data_source="fund_nav_local",
+            )
+        nav_price = float(row.close)
+        nav_ts: Optional[datetime] = None
+        if isinstance(row.date, date):
+            nav_ts = datetime(row.date.year, row.date.month, row.date.day)
+        triggered = (
+            (rule.direction == "above" and nav_price >= threshold)
+            or (rule.direction == "below" and nav_price <= threshold)
+        )
+        if triggered:
+            return self._triggered(
+                rule,
+                nav_price,
+                f"{symbol} NAV {rule.direction} {rule.price}: latest NAV = {nav_price}",
+                threshold=threshold,
+                data_source="fund_nav_local",
+                data_timestamp=nav_ts,
+            )
+        return self._not_triggered(
+            rule,
+            nav_price,
+            f"{symbol} NAV {nav_price} did not cross {rule.direction} {rule.price}",
+            threshold=threshold,
+            data_source="fund_nav_local",
+            data_timestamp=nav_ts,
         )
 
     async def _evaluate_price_change(self, rule: PriceChangeAlert, monitor: EventMonitor) -> Dict[str, Any]:
@@ -1502,6 +1592,11 @@ class AlertService:
                     return name
         except Exception:
             pass
+
+        # 场外基金无实时行情语义：所有行情源都会拒绝，实时兜底只会空打熔断器
+        # （连续 3 次失败即熔断 300s，殃及同进程内真股票的实时行情兜底）
+        if code.upper().endswith(".OF"):
+            return None
 
         try:
             from data_provider import DataFetcherManager

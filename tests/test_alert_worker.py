@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1036,6 +1036,179 @@ class AlertWorkerTestCase(unittest.TestCase):
         if notifier.send_with_results.call_args:
             alert_text = notifier.send_with_results.call_args.args[0]
             self.assertIn("信号：MACD 死叉（DIF 下穿 DEA），DIF-DEA = -0.0225", alert_text)
+
+    def _sell_above_rule(self, **overrides) -> dict:
+        payload = {
+            "name": "清仓① 新希望 7.10上方（卖1/2）",
+            "target": "000876",
+            "parameters": {"direction": "above", "price": 7.1},
+        }
+        payload.update(overrides)
+        return self._create_rule(**payload)
+
+    def _touch_quote(self, *, price: float = 7.06, high: float = 7.14, low: float = 6.91) -> SimpleNamespace:
+        """当日最高价越过 7.1、但评估时现价已回落到线下方的快照（当日行情时间）。"""
+        quoted_at = datetime.now().replace(hour=10, minute=10, second=0, microsecond=0)
+        return SimpleNamespace(price=price, high=high, low=low, provider_timestamp=quoted_at.isoformat())
+
+    def _cooldown_summary(self, rule: dict):
+        return self.service.repo.get_rule_cooldown_summary(
+            rule_id=rule["id"],
+            target="000876",
+            severity="warning",
+        )
+
+    def test_price_cross_reports_intraday_touch_after_price_fell_back(self) -> None:
+        """两次巡检之间冲过线又回落：现价未越线，但当日最高价已触线，仍要报出。"""
+        rule = self._sell_above_rule()
+        notifier = self._notifier()
+        worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier)
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=self._touch_quote()),
+        ):
+            stats = worker.run_once()
+
+        self.assertEqual(stats["triggered"], 1)
+        self.assertEqual(stats["notified"], 1)
+        triggers = self._triggers(rule_id=rule["id"], status="triggered")
+        self.assertEqual(len(triggers), 1)
+        self.assertEqual(triggers[0]["observed_value"], 7.14)
+        self.assertIn("000876 intraday high 7.14 crossed above 7.1: current = 7.06", triggers[0]["reason"])
+        alert_text = notifier.send_with_results.call_args.args[0]
+        self.assertIn("信号：盘中最高 7.14 触及阈值 7.1（偏离 +0.56%），评估时现价 7.06", alert_text)
+        self.assertNotIn("已站上阈值", alert_text)
+        # 触及时现价已回到线下方，不写冷却：否则随后真正的现价穿越会被压住
+        self.assertIsNone(self._cooldown_summary(rule))
+
+    def test_price_cross_intraday_touch_signal_line_reports_intraday_low(self) -> None:
+        rule = self._sell_above_rule(parameters={"direction": "below", "price": 22.8})
+        notifier = self._notifier()
+        worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier)
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=self._touch_quote(price=23.1, high=23.4, low=22.75)),
+        ):
+            worker.run_once()
+
+        alert_text = notifier.send_with_results.call_args.args[0]
+        self.assertIn("信号：盘中最低 22.75 触及阈值 22.8（偏离 -0.22%），评估时现价 23.1", alert_text)
+
+    def test_price_cross_intraday_touch_notifies_once_then_real_crossing_still_notifies(self) -> None:
+        rule = self._sell_above_rule()
+        notifier = self._notifier()
+        worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier)
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(side_effect=[
+                self._touch_quote(),
+                self._touch_quote(),
+                self._touch_quote(price=7.2, high=7.2),
+            ]),
+        ):
+            touch_cycle = worker.run_once()
+            repeat_cycle = worker.run_once()
+            crossing_cycle = worker.run_once()
+
+        self.assertEqual((touch_cycle["notified"], repeat_cycle["notified"], crossing_cycle["notified"]), (1, 0, 1))
+        self.assertEqual(notifier.send_with_results.call_count, 2)
+        self.assertEqual(len(self._triggers(rule_id=rule["id"], status="triggered")), 2)
+        # 第二条是真正的现价穿越：走原路径（写冷却）
+        self.assertIn("信号：当前价 7.2 已站上阈值 7.1", notifier.send_with_results.call_args.args[0])
+        self.assertIsNotNone(self._cooldown_summary(rule))
+
+    def test_price_cross_intraday_touch_under_cooldown_is_not_replayed_after_cooldown_expires(self) -> None:
+        rule = self._sell_above_rule(cooldown_policy={"cooldown_seconds": 3600})
+        clock = [datetime.combine(date.today(), time(10, 0)).timestamp()]
+        notifier = self._notifier()
+        worker = AlertWorker(
+            config_provider=lambda: self._config(),
+            service=self.service,
+            notifier=notifier,
+            now_provider=lambda: clock[0],
+        )
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(side_effect=[
+                self._touch_quote(price=7.2, high=7.2),  # 10:00 现价越线 → 通知 + 冷却
+                self._touch_quote(),  # 10:10 回落：日内触及被冷却压住
+                self._touch_quote(),
+            ]),
+        ):
+            worker.run_once()
+            worker.run_once()
+            clock[0] += 4201
+            after_cooldown = worker.run_once()
+
+        self.assertEqual(notifier.send_with_results.call_count, 1)
+        self.assertEqual(after_cooldown["notified"], 0)
+        self.assertEqual(len(self._notifications(channel="__cooldown__")), 1)
+
+    def test_price_cross_intraday_touch_is_not_replayed_after_worker_restart(self) -> None:
+        rule = self._sell_above_rule()
+        notifier = self._notifier()
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=self._touch_quote()),
+        ):
+            AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier).run_once()
+            # 进程重启后内存状态丢失：靠当日触发记录认出这次触及已经报过
+            restarted = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier)
+            stats = restarted.run_once()
+
+        self.assertEqual(notifier.send_with_results.call_count, 1)
+        self.assertEqual(stats["notified"], 0)
+        self.assertEqual(len(self._triggers(rule_id=rule["id"], status="triggered")), 1)
+
+    def test_price_cross_intraday_touch_send_failure_is_retried_next_cycle(self) -> None:
+        rule = self._sell_above_rule()
+        notifier = self._notifier(self._dispatch_result(False), self._dispatch_result(True))
+        worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier)
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=self._touch_quote()),
+        ):
+            first = worker.run_once()
+            second = worker.run_once()
+
+        self.assertEqual((first["notified"], second["notified"]), (0, 1))
+        self.assertEqual(notifier.send_with_results.call_count, 2)
+        self.assertEqual(len(self._triggers(rule_id=rule["id"], status="triggered")), 1)
+
+    def test_price_cross_previous_session_extremes_do_not_trigger(self) -> None:
+        """上一交易日定格的快照：最高价属于上一个交易日，不能当作今日触及。"""
+        rule = self._sell_above_rule()
+        notifier = self._notifier()
+        worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier)
+        stale = self._touch_quote()
+        stale.provider_timestamp = (
+            (datetime.now() - timedelta(days=1)).replace(hour=15, minute=0, second=0, microsecond=0).isoformat()
+        )
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=stale),
+        ):
+            stats = worker.run_once()
+
+        self.assertEqual(stats["triggered"], 0)
+        self.assertEqual(self._triggers(), [])
+        notifier.send_with_results.assert_not_called()
+
+    def test_resolve_symbol_name_skips_realtime_fallback_for_otc_funds(self) -> None:
+        """场外基金无实时行情语义：名称解析不走行情兜底，避免空打实时行情熔断器。"""
+        with patch("src.data.stock_index_loader.get_index_stock_name", return_value=None), patch(
+            "data_provider.DataFetcherManager.get_realtime_quote"
+        ) as realtime:
+            self.assertIsNone(AlertService.resolve_symbol_name("100032.OF"))
+
+        realtime.assert_not_called()
 
     def test_notification_title_falls_back_to_code_when_name_unresolved(self) -> None:
         """名称解析失败时通知标题保持仅代码，不阻断发送。"""

@@ -310,7 +310,16 @@ export const WeeklyReviewTab: React.FC = () => {
   const realizedColumns: ColumnsType<WeeklyReviewRealizedEvent> = useMemo(
     () => [
       { title: text.tradeDate, dataIndex: 'tradeDate', key: 'tradeDate', width: 110 },
-      { title: text.symbol, dataIndex: 'symbol', key: 'symbol' },
+      {
+        title: text.symbol,
+        key: 'symbol',
+        render: (_, item) => (
+          <div>
+            <span className="font-medium text-foreground">{item.symbol}</span>
+            {item.name ? <span className="ml-2 text-secondary-text">{item.name}</span> : null}
+          </div>
+        ),
+      },
       { title: text.quantity, dataIndex: 'quantity', key: 'quantity', align: 'right', render: (v) => String(v) },
       {
         title: text.action,
@@ -478,7 +487,7 @@ export const WeeklyReviewTab: React.FC = () => {
           ) : null}
 
           {/* 总览 */}
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
             <StatCard label={text.totalEquityEnd} value={formatMoney(payload.overview.total.equityEnd)} hint={`${payload.period.tradingDays.length} ${text.tradingDays}`} />
             <StatCard
               label={text.weeklyReturn}
@@ -486,6 +495,7 @@ export const WeeklyReviewTab: React.FC = () => {
               hint={<span className={pnlClass(payload.overview.total.weeklyReturnPct)}>{formatPct(payload.overview.total.weeklyReturnPct)}</span>}
               tone={payload.overview.total.weeklyReturnAmount == null ? 'default' : payload.overview.total.weeklyReturnAmount >= 0 ? 'success' : 'danger'}
             />
+            <StatCard label={text.positionRatio} value={formatPct(payload.overview.total.positionRatioPct, 1)} hint={`${text.marketValue} ${formatMoney(payload.overview.total.mvEnd)}`} />
             <StatCard label={text.cashRatio} value={formatPct(payload.overview.total.cashRatioPct, 1)} hint={formatMoney(payload.overview.total.cashEnd)} />
             <StatCard
               label={text.realizedWeek}
@@ -499,7 +509,7 @@ export const WeeklyReviewTab: React.FC = () => {
           <div className="glass-panel px-4 py-4">
             <h3 className="mb-3 text-sm font-semibold text-foreground">{text.overview}</h3>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[720px] text-sm">
+              <table className="w-full min-w-[800px] text-sm">
                 <thead>
                   <tr className="text-left text-xs uppercase tracking-wider text-secondary-text">
                     <th className="py-2 pr-4">{text.account}</th>
@@ -508,6 +518,7 @@ export const WeeklyReviewTab: React.FC = () => {
                     <th className="py-2 pr-4 text-right">{text.netFlowIn}</th>
                     <th className="py-2 pr-4 text-right">{text.weeklyReturnAmount}</th>
                     <th className="py-2 pr-4 text-right">{text.weeklyReturnPct}</th>
+                    <th className="py-2 pr-4 text-right">{text.positionRatio}</th>
                     <th className="py-2 pr-4 text-right">{text.cashRatio}</th>
                     <th className="py-2 pr-4 text-right">{text.drawdown}</th>
                   </tr>
@@ -521,6 +532,7 @@ export const WeeklyReviewTab: React.FC = () => {
                       <td className="py-2 pr-4 text-right text-secondary-text">{formatSignedMoney(account.netFlowIn)}</td>
                       <td className={`py-2 pr-4 text-right ${pnlClass(account.weeklyReturnAmount)}`}>{formatSignedMoney(account.weeklyReturnAmount)}</td>
                       <td className={`py-2 pr-4 text-right ${pnlClass(account.weeklyReturnPct)}`}>{formatPct(account.weeklyReturnPct)}</td>
+                      <td className="py-2 pr-4 text-right text-secondary-text">{formatPct(account.positionRatioPct, 1)}</td>
                       <td className="py-2 pr-4 text-right text-secondary-text">{formatPct(account.cashRatioPct, 1)}</td>
                       <td className={`py-2 pr-4 text-right ${pnlClass(account.drawdownFromPeakPct)}`}>{formatPct(account.drawdownFromPeakPct, 1)}</td>
                     </tr>
@@ -532,6 +544,7 @@ export const WeeklyReviewTab: React.FC = () => {
                     <td className="py-2 pr-4 text-right text-secondary-text">{formatSignedMoney(payload.overview.total.netFlowIn)}</td>
                     <td className={`py-2 pr-4 text-right ${pnlClass(payload.overview.total.weeklyReturnAmount)}`}>{formatSignedMoney(payload.overview.total.weeklyReturnAmount)}</td>
                     <td className={`py-2 pr-4 text-right ${pnlClass(payload.overview.total.weeklyReturnPct)}`}>{formatPct(payload.overview.total.weeklyReturnPct)}</td>
+                    <td className="py-2 pr-4 text-right text-secondary-text">{formatPct(payload.overview.total.positionRatioPct, 1)}</td>
                     <td className="py-2 pr-4 text-right text-secondary-text">{formatPct(payload.overview.total.cashRatioPct, 1)}</td>
                     <td className={`py-2 pr-4 text-right ${pnlClass(payload.overview.total.drawdownFromPeakPct)}`}>{formatPct(payload.overview.total.drawdownFromPeakPct, 1)}</td>
                   </tr>
@@ -606,6 +619,7 @@ export const WeeklyReviewTab: React.FC = () => {
                   payload.structure.crossAccountOverlap.map((item) => (
                     <p key={item.symbol} className="text-sm text-foreground">
                       <span className="font-medium">{item.symbol}</span>
+                      {item.name ? <span className="ml-2 text-secondary-text">{item.name}</span> : null}
                       <span className="ml-2 text-secondary-text">
                         {item.accounts.join(' / ')} · {formatMoney(item.marketValue)}
                       </span>
@@ -619,7 +633,7 @@ export const WeeklyReviewTab: React.FC = () => {
                   <p className="text-sm text-secondary-text">-</p>
                 ) : (
                   <p className="text-sm text-foreground">
-                    {payload.structure.missingBuyLogic.map((item) => item.symbol).join('、')}
+                    {payload.structure.missingBuyLogic.map((item) => (item.name ? `${item.symbol}（${item.name}）` : item.symbol)).join('、')}
                     <span className="ml-2 text-secondary-text">（{payload.structure.missingBuyLogic.length}）</span>
                   </p>
                 )}

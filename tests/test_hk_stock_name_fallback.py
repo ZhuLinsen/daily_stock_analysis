@@ -182,6 +182,35 @@ class TestHKRealtimeFallback(unittest.TestCase):
         ak_mock.stock_hk_spot.assert_called_once()
 
     @patch("data_provider.akshare_fetcher.get_realtime_circuit_breaker")
+    def test_quote_carries_intraday_high_and_low_on_both_paths(self, mock_cb):
+        """主/备两条链路都要带当日最高/最低价：告警 price_cross 的「日内触及」判定依赖。"""
+        mock_cb.return_value = _DummyCircuitBreaker()
+        ak_mock = MagicMock()
+        ak_mock.stock_hk_spot_em.return_value = _make_spot_em_df().assign(
+            今开=365.0,
+            最高=372.0,
+            最低=364.0,
+            昨收=364.5,
+        )
+
+        with patch.dict(sys.modules, {"akshare": ak_mock}):
+            em_quote = self.fetcher._get_hk_realtime_quote("HK00700")
+
+        self.assertAlmostEqual(em_quote.high, 372.0)
+        self.assertAlmostEqual(em_quote.low, 364.0)
+        self.assertAlmostEqual(em_quote.open_price, 365.0)
+        self.assertAlmostEqual(em_quote.pre_close, 364.5)
+
+        akshare_fetcher_module._hk_realtime_cache.update({"data": None, "timestamp": 0})
+        ak_mock.stock_hk_spot_em.side_effect = Exception("接口异常：数据源不可用")
+        ak_mock.stock_hk_spot.return_value = _make_spot_df()
+        with patch.dict(sys.modules, {"akshare": ak_mock}):
+            sina_quote = self.fetcher._get_hk_realtime_quote("HK00700")
+
+        self.assertAlmostEqual(sina_quote.high, 370.0)
+        self.assertAlmostEqual(sina_quote.low, 364.0)
+
+    @patch("data_provider.akshare_fetcher.get_realtime_circuit_breaker")
     def test_parallel_em_failure_reuses_negative_cache_before_fallback(self, mock_cb):
         """并发冷启动失败时应只尝试一次主接口，其余线程复用失败结果后走备用链路。"""
         mock_cb.return_value = _DummyCircuitBreaker()

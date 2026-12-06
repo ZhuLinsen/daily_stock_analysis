@@ -22,6 +22,7 @@ from src.agent.events import (
     validate_event_alert_rule,
 )
 from src.services.alert_indicators import TechnicalIndicatorAlert
+from src.services.alert_price_touch import TOUCH_FLAG
 from data_provider.base import normalize_stock_code
 from data_provider.us_index_mapping import is_us_index_code
 from src.analysis_context_pack_overview import (
@@ -103,6 +104,8 @@ class AlertWorker:
         # 重启后首轮全量评估一次，属预期行为
         self._last_evaluated_at: Dict[str, float] = {}
         self._analysis_visibility_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+        # 日内触及的通知状态（进程内存）：(规则 key, high/low, 交易日) → pending / sent
+        self._touch_notification_states: Dict[Tuple[str, str, str], str] = {}
 
     @staticmethod
     def _default_config_provider():
@@ -199,24 +202,37 @@ class AlertWorker:
                     stats[record_status] += 1
             else:
                 trigger_id = None
+                trigger_write = TriggerWriteResult()
 
-            if record_status == "triggered":
+            # 日内触及当天只通知一次：已通知过的本轮不进通知/冷却流程（照常记评估时刻）
+            touch_claimed = record_status == "triggered" and (
+                runtime_rule.source != "db"
+                or self._claim_intraday_touch(runtime_rule, result, trigger_write)
+            )
+
+            if record_status == "triggered" and touch_claimed:
                 stats["triggered"] += 1
                 if runtime_rule.source == "db":
                     cooldown_decision = self._check_db_cooldown(runtime_rule, trigger_id)
                     if cooldown_decision.suppressed:
                         stats["cooldown_suppressed"] += 1
                         stats["notification_attempts"] += 1
+                        self._mark_touch_notified(runtime_rule, result)
                         continue
                     dispatch = self._send_notification_safely(runtime_rule, result)
                     stats["notification_attempts"] += self._record_notification_attempts_safely(trigger_id, dispatch)
                     if self._dispatch_has_real_channel_success(dispatch):
-                        self._upsert_db_cooldown_safely(runtime_rule, result)
-                        if cooldown_decision.fallback_key:
-                            self._mark_notified(
-                                cooldown_decision.fallback_key,
-                                ttl_seconds=cooldown_decision.fallback_ttl_seconds,
-                            )
+                        if self._touch_state_key(runtime_rule, result) is not None:
+                            # 触及在评估时已回到线的另一侧，不写冷却——否则随后真正的
+                            # 现价穿越会被这次触及压住最多一个冷却期
+                            self._mark_touch_notified(runtime_rule, result)
+                        else:
+                            self._upsert_db_cooldown_safely(runtime_rule, result)
+                            if cooldown_decision.fallback_key:
+                                self._mark_notified(
+                                    cooldown_decision.fallback_key,
+                                    ttl_seconds=cooldown_decision.fallback_ttl_seconds,
+                                )
                         stats["notified"] += 1
                 elif self._should_notify(runtime_rule.key):
                     dispatch = self._send_notification_safely(runtime_rule, result)
@@ -764,6 +780,10 @@ class AlertWorker:
         for key in expired_keys:
             self._trigger_fingerprints.pop(key, None)
             self._trigger_fingerprint_ttls.pop(key, None)
+        # 日内触及的状态只对所属交易日有意义
+        today = datetime.fromtimestamp(now).date().isoformat()
+        for key in [key for key in self._touch_notification_states if key[2] != today]:
+            self._touch_notification_states.pop(key, None)
 
     def _fingerprint_ttl(self, rule_key: str, *, ttl_seconds: Optional[int] = None) -> int:
         if ttl_seconds is not None:
@@ -812,6 +832,8 @@ class AlertWorker:
         - 规则行：创建规则时填写的名称（操作意图的载体，如「减仓① …（减1/4）」）
         - 信号行：按 alert_type 翻译观察值/阈值并给出偏离幅度；
           未识别的类型回落为通用「观察值/阈值」表述
+        - 日内触及（两次巡检之间冲过线又回落，评估时现价并未越线）：信号行改述为
+          「盘中最高/最低 … 触及阈值」并附评估时现价，不套用「当前价已站上/跌破」
         """
         rule = runtime_rule.rule
         lines: List[str] = []
@@ -821,10 +843,26 @@ class AlertWorker:
 
         observed = result.get("observed_value")
         threshold = result.get("threshold")
-        signal = self._human_signal_text(rule, observed, threshold)
+        touch = result.get(TOUCH_FLAG)
+        if isinstance(touch, dict):
+            signal = self._intraday_touch_signal_text(touch, threshold)
+        else:
+            signal = self._human_signal_text(rule, observed, threshold)
         if signal:
             lines.append(f"信号：{signal}")
         return lines
+
+    def _intraday_touch_signal_text(self, touch: Dict[str, Any], threshold: Any) -> Optional[str]:
+        side = str(touch.get("side") or "")
+        if side not in {"high", "low"}:
+            return None
+        label = "盘中最高" if side == "high" else "盘中最低"
+        price = touch.get("price")
+        distance = self._format_distance(price, threshold)
+        distance_text = f"（偏离 {distance}）" if distance else ""
+        current_price = touch.get("current_price")
+        current_text = f"，评估时现价 {current_price}" if current_price is not None else ""
+        return f"{label} {price} 触及阈值 {threshold}{distance_text}{current_text}"
 
     def _human_signal_text(
         self,
@@ -1109,6 +1147,43 @@ class AlertWorker:
                 message=sanitized,
             ),
         )
+
+    def _touch_state_key(self, runtime_rule: RuntimeAlertRule, result: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
+        touch = result.get(TOUCH_FLAG)
+        if not isinstance(touch, dict):
+            return None
+        side = str(touch.get("side") or "")
+        session_date = str(touch.get("session_date") or "")
+        if side not in {"high", "low"} or not session_date:
+            return None
+        return (runtime_rule.key, side, session_date)
+
+    def _claim_intraday_touch(
+        self,
+        runtime_rule: RuntimeAlertRule,
+        result: Dict[str, Any],
+        trigger_write: TriggerWriteResult,
+    ) -> bool:
+        """登记一次「日内触及」的通知名额；当天已通知过则返回 False。
+
+        触及不写 DB 冷却，改用进程内状态保证当天只发一条；并以当日触发记录兜底：
+        进程重启后内存状态丢失，当日已有的触及记录即视为已通知。发送未成功的
+        保持待发，下一轮继续尝试；触发记录没写成功（trigger_id 为空）不能当作已通知。
+        """
+        key = self._touch_state_key(runtime_rule, result)
+        if key is None:
+            return True
+        state = self._touch_notification_states.get(key)
+        if state is None:
+            already_recorded = trigger_write.trigger_id is not None and not trigger_write.created
+            state = "sent" if already_recorded else "pending"
+            self._touch_notification_states[key] = state
+        return state == "pending"
+
+    def _mark_touch_notified(self, runtime_rule: RuntimeAlertRule, result: Dict[str, Any]) -> None:
+        key = self._touch_state_key(runtime_rule, result)
+        if key is not None:
+            self._touch_notification_states[key] = "sent"
 
     def _upsert_db_cooldown_safely(self, runtime_rule: RuntimeAlertRule, result: Dict[str, Any]) -> None:
         cooldown_seconds = self._cooldown_seconds(runtime_rule)
