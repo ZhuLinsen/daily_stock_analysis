@@ -3306,6 +3306,21 @@ class FeishuLarkLazyImportTests(unittest.TestCase):
                 if saved is not None:
                     sys.modules["lark_oapi"] = saved
 
+    def test_app_card_request_bytes_raises_runtime_error_when_sdk_unavailable(self):
+        from src.notification_sender import feishu_sender
+
+        cfg = _config(
+            feishu_app_id="cli_lazy_app",
+            feishu_app_secret="secret_lazy",
+            feishu_chat_id="oc_lazy_chat",
+        )
+        sender = FeishuSender(cfg)
+        with mock.patch.object(feishu_sender, "FEISHU_SDK_AVAILABLE", False), \
+             mock.patch.object(feishu_sender, "_lark", None), \
+             mock.patch.object(feishu_sender, "lark", None):
+            with self.assertRaises(RuntimeError):
+                sender._app_card_request_bytes('{"elements":[]}')
+
 
 if __name__ == "__main__":
     unittest.main()
