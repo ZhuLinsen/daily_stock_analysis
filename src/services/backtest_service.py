@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -716,6 +717,21 @@ class BacktestService:
         )
         if summary is None:
             return None
+        if self._summary_needs_sanitized_recompute(summary):
+            rows = self.repo.list_results(
+                code=None if scope == "overall" else code,
+                eval_window_days=summary.eval_window_days,
+                engine_version=summary.engine_version,
+                **identity_kwargs,
+            )
+            return self._build_dynamic_summary(
+                rows=rows,
+                scope=scope,
+                code=lookup_code,
+                eval_window_days=summary.eval_window_days,
+                engine_version=summary.engine_version,
+                max_rows=None,
+            )
         return self._summary_to_dict(summary)
 
     def get_global_summary(self, *, eval_window_days: Optional[int] = None) -> Optional[Dict[str, Any]]:
@@ -1021,6 +1037,8 @@ class BacktestService:
             guardrail_reason=raw.get("guardrail_reason") or raw.get("downgrade_reason"),
             align_with_score=True,
         )
+        finite = BacktestEngine._finite_optional_float
+        stock_return_pct = finite(row.stock_return_pct)
         return {
             "analysis_history_id": row.analysis_history_id,
             "code": row.code,
@@ -1037,27 +1055,27 @@ class BacktestService:
             "market_phase": market_phase,
             "market_phase_summary": market_phase_summary,
             "position_recommendation": row.position_recommendation,
-            "start_price": row.start_price,
-            "end_close": row.end_close,
-            "max_high": row.max_high,
-            "min_low": row.min_low,
-            "stock_return_pct": row.stock_return_pct,
-            "actual_return_pct": row.stock_return_pct,
-            "actual_movement": BacktestService._actual_movement_from_return(row.stock_return_pct),
+            "start_price": finite(row.start_price),
+            "end_close": finite(row.end_close),
+            "max_high": finite(row.max_high),
+            "min_low": finite(row.min_low),
+            "stock_return_pct": stock_return_pct,
+            "actual_return_pct": stock_return_pct,
+            "actual_movement": BacktestService._actual_movement_from_return(stock_return_pct),
             "direction_expected": row.direction_expected,
             "direction_correct": row.direction_correct,
             "outcome": row.outcome,
-            "stop_loss": row.stop_loss,
-            "take_profit": row.take_profit,
+            "stop_loss": finite(row.stop_loss),
+            "take_profit": finite(row.take_profit),
             "hit_stop_loss": row.hit_stop_loss,
             "hit_take_profit": row.hit_take_profit,
             "first_hit": row.first_hit,
             "first_hit_date": row.first_hit_date.isoformat() if row.first_hit_date else None,
             "first_hit_trading_days": row.first_hit_trading_days,
-            "simulated_entry_price": row.simulated_entry_price,
-            "simulated_exit_price": row.simulated_exit_price,
+            "simulated_entry_price": finite(row.simulated_entry_price),
+            "simulated_exit_price": finite(row.simulated_exit_price),
             "simulated_exit_reason": row.simulated_exit_reason,
-            "simulated_return_pct": row.simulated_return_pct,
+            "simulated_return_pct": finite(row.simulated_return_pct),
         }
 
     @staticmethod
@@ -1113,11 +1131,31 @@ class BacktestService:
         return normalized
 
     @staticmethod
+    def _summary_needs_sanitized_recompute(row: BacktestSummary) -> bool:
+        for attr in (
+            "direction_accuracy_pct",
+            "win_rate_pct",
+            "neutral_rate_pct",
+            "avg_stock_return_pct",
+            "avg_simulated_return_pct",
+            "stop_loss_trigger_rate",
+            "take_profit_trigger_rate",
+            "ambiguous_rate",
+            "avg_days_to_first_hit",
+        ):
+            value = getattr(row, attr, None)
+            if value is not None and BacktestEngine._finite_optional_float(value) is None:
+                return True
+        has_outcomes = ((row.win_count or 0) + (row.loss_count or 0) + (row.neutral_count or 0)) > 0
+        return has_outcomes and row.avg_stock_return_pct is None
+
+    @staticmethod
     def _pct_to_ratio(value: Optional[float], default: float = 0.0) -> float:
         try:
-            return float(value) / 100.0
+            ratio = float(value) / 100.0
         except (TypeError, ValueError):
             return default
+        return ratio if math.isfinite(ratio) else default
 
     @staticmethod
     def _actual_movement_from_return(value: Optional[float]) -> Optional[str]:
@@ -1126,6 +1164,8 @@ class BacktestService:
         try:
             actual_return = float(value)
         except (TypeError, ValueError):
+            return None
+        if not math.isfinite(actual_return):
             return None
         if actual_return > 0:
             return "up"

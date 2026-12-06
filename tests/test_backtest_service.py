@@ -3456,6 +3456,234 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertEqual(legacy_row.start_price, 90.0)
         self.assertEqual(legacy_row.end_close, 100.0)
 
+    def test_missing_end_close_preserves_confirmed_take_profit_exit_in_service(self) -> None:
+        code = "600528"
+        with self.db.get_session() as session:
+            session.add(
+                AnalysisHistory(
+                    query_id="q_missing_end_close_tp",
+                    code=code,
+                    operation_advice="买入",
+                    stop_loss=95.0,
+                    take_profit=110.0,
+                    created_at=datetime(2024, 1, 5, 16, 0),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 5),
+                        phase="postmarket",
+                        market="cn",
+                        effective_date=date(2024, 1, 5),
+                    ),
+                )
+            )
+            session.add_all([
+                StockDaily(code=code, date=date(2024, 1, 5), high=101.0, low=99.0, close=100.0),
+                StockDaily(code=code, date=date(2024, 1, 8), high=112.0, low=99.0, close=108.0),
+                StockDaily(code=code, date=date(2024, 1, 9), high=109.0, low=105.0, close=None),
+            ])
+            session.commit()
+
+        service = BacktestService(self.db)
+        with patch.object(service, "_try_fill_daily_data"):
+            stats = service.run_backtest(code=code, eval_window_days=2, min_age_days=0)
+        self.assertEqual(stats["completed"], 1)
+
+        item = service.get_recent_evaluations(code=code, eval_window_days=2)["items"][0]
+        self.assertEqual(item["eval_status"], "completed")
+        self.assertTrue(item["hit_take_profit"])
+        self.assertEqual(item["first_hit"], "take_profit")
+        self.assertEqual(item["simulated_exit_price"], 110.0)
+        self.assertEqual(item["simulated_return_pct"], 10.0)
+
+        summary = service.get_summary(scope="stock", code=code, eval_window_days=2)
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["completed_count"], 1)
+        self.assertEqual(summary["take_profit_trigger_rate"], 100.0)
+        self.assertEqual(summary["avg_simulated_return_pct"], 10.0)
+        self.assertEqual(summary["quant_metrics"]["sample_count"], 1)
+
+    def test_non_finite_intraday_bounds_exclude_simulated_exit_in_service(self) -> None:
+        import math
+
+        code = "600530"
+        with self.db.get_session() as session:
+            session.add(
+                AnalysisHistory(
+                    query_id="q_inf_high_day1",
+                    code=code,
+                    operation_advice="买入",
+                    stop_loss=95.0,
+                    take_profit=110.0,
+                    created_at=datetime(2024, 1, 5, 16, 0),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 5),
+                        phase="postmarket",
+                        market="cn",
+                        effective_date=date(2024, 1, 5),
+                    ),
+                )
+            )
+            session.add_all([
+                StockDaily(code=code, date=date(2024, 1, 5), high=101.0, low=99.0, close=100.0),
+                StockDaily(code=code, date=date(2024, 1, 8), high=math.inf, low=99.0, close=102.0),
+                StockDaily(code=code, date=date(2024, 1, 9), high=105.0, low=94.0, close=96.0),
+            ])
+            session.commit()
+
+        service = BacktestService(self.db)
+        with patch.object(service, "_try_fill_daily_data"):
+            stats = service.run_backtest(code=code, eval_window_days=2, min_age_days=0)
+        self.assertEqual(stats["completed"], 1)
+
+        item = service.get_recent_evaluations(code=code, eval_window_days=2)["items"][0]
+        self.assertIsNone(item["hit_stop_loss"])
+        self.assertIsNone(item["hit_take_profit"])
+        self.assertEqual(item["first_hit"], "not_applicable")
+        self.assertIsNone(item["simulated_exit_price"])
+        self.assertIsNone(item["simulated_return_pct"])
+
+        summary = service.get_summary(scope="stock", code=code, eval_window_days=2)
+        self.assertIsNotNone(summary)
+        self.assertIsNone(summary["stop_loss_trigger_rate"])
+        self.assertIsNone(summary["take_profit_trigger_rate"])
+        self.assertEqual(summary["quant_metrics"]["sample_count"], 0)
+
+    def test_legacy_non_finite_summary_matches_dynamic_and_force_rerun(self) -> None:
+        import math
+        from src.storage import BacktestSummary
+
+        code = "600529"
+        with self.db.get_session() as session:
+            h1 = AnalysisHistory(
+                query_id="q_legacy_inf_1",
+                code=code,
+                operation_advice="买入",
+                created_at=datetime(2024, 1, 4, 16, 0),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 1, 4),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 1, 4),
+                ),
+            )
+            h2 = AnalysisHistory(
+                query_id="q_legacy_loss_2",
+                code=code,
+                operation_advice="买入",
+                created_at=datetime(2024, 1, 8, 16, 0),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 1, 8),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 1, 8),
+                ),
+            )
+            session.add_all([h1, h2])
+            session.flush()
+            session.add_all([
+                StockDaily(code=code, date=date(2024, 1, 4), high=101.0, low=99.0, close=100.0),
+                StockDaily(code=code, date=date(2024, 1, 5), high=101.0, low=99.0, close=math.inf),
+                StockDaily(code=code, date=date(2024, 1, 8), high=101.0, low=99.0, close=100.0),
+                StockDaily(code=code, date=date(2024, 1, 9), high=95.0, low=89.0, close=90.0),
+                BacktestResult(
+                    analysis_history_id=h1.id,
+                    code=code,
+                    analysis_date=date(2024, 1, 4),
+                    eval_window_days=1,
+                    engine_version="v1.1",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 1, 10, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=math.inf,
+                    stock_return_pct=math.inf,
+                    direction_expected="up",
+                    direction_correct=True,
+                    outcome="win",
+                    simulated_return_pct=math.inf,
+                ),
+                BacktestResult(
+                    analysis_history_id=h2.id,
+                    code=code,
+                    analysis_date=date(2024, 1, 8),
+                    eval_window_days=1,
+                    engine_version="v1.1",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 1, 10, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=90.0,
+                    stock_return_pct=-10.0,
+                    direction_expected="up",
+                    direction_correct=False,
+                    outcome="loss",
+                    simulated_return_pct=-10.0,
+                ),
+                BacktestSummary(
+                    scope="stock",
+                    code=code,
+                    eval_window_days=1,
+                    engine_version="v1.1",
+                    computed_at=datetime(2024, 1, 10, 0, 0),
+                    total_evaluations=2,
+                    completed_count=2,
+                    win_count=1,
+                    loss_count=1,
+                    win_rate_pct=50.0,
+                    avg_stock_return_pct=math.inf,
+                    avg_simulated_return_pct=math.inf,
+                ),
+            ])
+            session.commit()
+
+        service = BacktestService(self.db)
+        unfiltered = service.get_summary(scope="stock", code=code, eval_window_days=1)
+        filtered = service.get_summary(
+            scope="stock",
+            code=code,
+            eval_window_days=1,
+            analysis_date_from=date(2024, 1, 1),
+            analysis_date_to=date(2024, 1, 31),
+        )
+        for summary in (unfiltered, filtered):
+            self.assertIsNotNone(summary)
+            self.assertEqual(summary["completed_count"], 1)
+            self.assertEqual(summary["win_count"], 0)
+            self.assertEqual(summary["loss_count"], 1)
+            self.assertEqual(summary["win_rate_pct"], 0.0)
+            self.assertEqual(summary["avg_stock_return_pct"], -10.0)
+            self.assertEqual(summary["avg_simulated_return_pct"], -10.0)
+
+        recent_items = service.get_recent_evaluations(code=code, eval_window_days=1)["items"]
+        inf_item = next(item for item in recent_items if item["analysis_date"] == "2024-01-04")
+        self.assertIsNone(inf_item["end_close"])
+        self.assertIsNone(inf_item["stock_return_pct"])
+        self.assertIsNone(inf_item["simulated_return_pct"])
+
+        # Simulate SQLite storing NULL for avg_stock_return_pct when +inf + -inf canceled to NaN.
+        with self.db.get_session() as session:
+            row = session.query(BacktestSummary).filter(BacktestSummary.code == code).one()
+            row.avg_stock_return_pct = None
+            row.avg_simulated_return_pct = None
+            session.commit()
+        unfiltered_null_nan = service.get_summary(scope="stock", code=code, eval_window_days=1)
+        self.assertIsNotNone(unfiltered_null_nan)
+        self.assertEqual(unfiltered_null_nan["completed_count"], 1)
+        self.assertEqual(unfiltered_null_nan["win_count"], 0)
+        self.assertEqual(unfiltered_null_nan["loss_count"], 1)
+        self.assertEqual(unfiltered_null_nan["avg_stock_return_pct"], -10.0)
+
+        with patch.object(service, "_try_fill_daily_data"):
+            service.run_backtest(code=code, force=True, eval_window_days=1, min_age_days=0)
+        rerun = service.get_summary(scope="stock", code=code, eval_window_days=1)
+        self.assertEqual(rerun["completed_count"], 1)
+        self.assertEqual(rerun["win_count"], 0)
+        self.assertEqual(rerun["loss_count"], 1)
+        self.assertEqual(rerun["win_rate_pct"], 0.0)
+        self.assertEqual(rerun["avg_stock_return_pct"], -10.0)
+        self.assertEqual(rerun["avg_simulated_return_pct"], -10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

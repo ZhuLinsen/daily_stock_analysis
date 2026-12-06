@@ -176,7 +176,8 @@ class BacktestEngine:
           but have no simulated return or applicable target-hit flags.
         """
 
-        if start_price is None or start_price <= 0:
+        start_price_value = cls._finite_optional_float(start_price)
+        if start_price_value is None or start_price_value <= 0:
             return {
                 "analysis_date": analysis_date,
                 "operation_advice": operation_advice,
@@ -200,9 +201,17 @@ class BacktestEngine:
             }
 
         window_bars = list(forward_bars[:eval_days])
-        end_close = window_bars[-1].close
-        highs = [b.high for b in window_bars if b.high is not None]
-        lows = [b.low for b in window_bars if b.low is not None]
+        raw_end_close = window_bars[-1].close
+        end_close = cls._finite_optional_float(raw_end_close)
+        highs: List[float] = []
+        lows: List[float] = []
+        for bar in window_bars:
+            high = cls._finite_optional_float(bar.high)
+            low = cls._finite_optional_float(bar.low)
+            if high is not None:
+                highs.append(high)
+            if low is not None:
+                lows.append(low)
         max_high = max(highs) if highs else None
         min_low = min(lows) if lows else None
 
@@ -210,10 +219,27 @@ class BacktestEngine:
         if end_close is None:
             stock_return_pct = None
         else:
-            stock_return_pct = (end_close - start_price) / start_price * 100
+            stock_return_pct = cls._finite_optional_float(
+                (end_close - start_price_value) / start_price_value * 100
+            )
 
         direction_expected = cls.infer_direction_expected(operation_advice)
         position = cls.infer_position_recommendation(operation_advice)
+
+        if raw_end_close is not None and (end_close is None or stock_return_pct is None):
+            return {
+                "analysis_date": analysis_date,
+                "eval_window_days": eval_days,
+                "engine_version": config.engine_version,
+                "eval_status": "error",
+                "operation_advice": operation_advice,
+                "position_recommendation": position,
+                "direction_expected": direction_expected,
+                "start_price": start_price_value,
+                "end_close": None,
+                "max_high": max_high,
+                "min_low": min_low,
+            }
 
         outcome, direction_correct = cls._classify_outcome(
             stock_return_pct=stock_return_pct,
@@ -231,21 +257,23 @@ class BacktestEngine:
             simulated_exit_reason,
         ) = cls._evaluate_targets(
             position=position,
-            start_price=start_price,
+            start_price=start_price_value,
             stop_loss=stop_loss,
             take_profit=take_profit,
             window_bars=window_bars,
             end_close=end_close,
         )
 
-        simulated_entry_price = start_price if position == "long" else None
+        simulated_entry_price = start_price_value if position == "long" else None
         simulated_return_pct: Optional[float]
         if position != "long":
             simulated_return_pct = 0.0
         elif simulated_exit_price is None:
             simulated_return_pct = None
         else:
-            simulated_return_pct = (simulated_exit_price - start_price) / start_price * 100
+            simulated_return_pct = cls._finite_optional_float(
+                (simulated_exit_price - start_price_value) / start_price_value * 100
+            )
 
         return {
             "analysis_date": analysis_date,
@@ -254,7 +282,7 @@ class BacktestEngine:
             "eval_status": "completed",
             "operation_advice": operation_advice,
             "position_recommendation": position,
-            "start_price": start_price,
+            "start_price": start_price_value,
             "end_close": end_close,
             "max_high": max_high,
             "min_low": min_low,
@@ -262,8 +290,8 @@ class BacktestEngine:
             "direction_expected": direction_expected,
             "direction_correct": direction_correct,
             "outcome": outcome,
-            "stop_loss": stop_loss,
-            "take_profit": take_profit,
+            "stop_loss": cls._finite_optional_float(stop_loss),
+            "take_profit": cls._finite_optional_float(take_profit),
             "hit_stop_loss": hit_stop_loss,
             "hit_take_profit": hit_take_profit,
             "first_hit": first_hit,
@@ -329,7 +357,9 @@ class BacktestEngine:
         if end_close is None:
             stock_return_pct = None
         else:
-            stock_return_pct = (end_close - start_price_value) / start_price_value * 100
+            stock_return_pct = cls._finite_optional_float(
+                (end_close - start_price_value) / start_price_value * 100
+            )
 
         outcome, direction_correct = cls._classify_signal_outcome(
             stock_return_pct=stock_return_pct,
@@ -380,7 +410,11 @@ class BacktestEngine:
         results_list = list(results)
 
         total = len(results_list)
-        completed = [r for r in results_list if (r.eval_status or "") == "completed"]
+        completed = [
+            r
+            for r in results_list
+            if (r.eval_status or "") == "completed" and not cls._is_corrupted_completed_row(r)
+        ]
         insufficient_count = sum(1 for r in results_list if (r.eval_status or "") == "insufficient_data")
 
         long_count = sum(1 for r in completed if (r.position_recommendation or "") == "long")
@@ -406,7 +440,9 @@ class BacktestEngine:
         stop_applicable = [
             r
             for r in completed
-            if (r.position_recommendation or "") == "long" and r.hit_stop_loss is not None
+            if (r.position_recommendation or "") == "long"
+            and r.hit_stop_loss is not None
+            and not cls._has_non_finite_simulated_return(r)
         ]
         stop_loss_trigger_rate = (
             round(sum(1 for r in stop_applicable if r.hit_stop_loss is True) / len(stop_applicable) * 100, 2)
@@ -417,7 +453,9 @@ class BacktestEngine:
         take_profit_applicable = [
             r
             for r in completed
-            if (r.position_recommendation or "") == "long" and r.hit_take_profit is not None
+            if (r.position_recommendation or "") == "long"
+            and r.hit_take_profit is not None
+            and not cls._has_non_finite_simulated_return(r)
         ]
         take_profit_trigger_rate = (
             round(
@@ -433,6 +471,7 @@ class BacktestEngine:
             for r in completed
             if (r.position_recommendation or "") == "long"
             and (r.hit_stop_loss is not None or r.hit_take_profit is not None)
+            and not cls._has_non_finite_simulated_return(r)
         ]
         ambiguous_rate = (
             round(
@@ -682,11 +721,11 @@ class BacktestEngine:
 
     @staticmethod
     def _finite_optional_float(value: Any) -> Optional[float]:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
         try:
             number = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         return number if math.isfinite(number) else None
 
@@ -707,7 +746,7 @@ class BacktestEngine:
         Optional[date],
         Optional[int],
         Optional[float],
-        str,
+        Optional[str],
     ]:
         if position != "long":
             return (
@@ -723,10 +762,14 @@ class BacktestEngine:
         # Targets were authored at analysis time; a later entry anchor can make
         # the original plan invalid. Keep direction evaluation, but exclude this
         # plan from simulated returns and target-hit denominators.
-        for target, is_stop in ((stop_loss, True), (take_profit, False)):
-            if target is None:
+        stop_loss_value = cls._finite_optional_float(stop_loss)
+        take_profit_value = cls._finite_optional_float(take_profit)
+        for raw_target, value, is_stop in (
+            (stop_loss, stop_loss_value, True),
+            (take_profit, take_profit_value, False),
+        ):
+            if raw_target is None:
                 continue
-            value = cls._finite_optional_float(target)
             if (
                 value is None
                 or value <= 0
@@ -735,7 +778,7 @@ class BacktestEngine:
             ):
                 return (None, None, "not_applicable", None, None, None, "invalid_targets")
 
-        has_any_target = stop_loss is not None or take_profit is not None
+        has_any_target = stop_loss_value is not None or take_profit_value is not None
         if not has_any_target:
             return (
                 None,
@@ -747,8 +790,8 @@ class BacktestEngine:
                 "window_end",
             )
 
-        hit_sl: Optional[bool] = None if stop_loss is None else False
-        hit_tp: Optional[bool] = None if take_profit is None else False
+        hit_sl: Optional[bool] = None if stop_loss_value is None else False
+        hit_tp: Optional[bool] = None if take_profit_value is None else False
         first_hit = "neither"
         first_hit_date: Optional[date] = None
         first_hit_days: Optional[int] = None
@@ -756,10 +799,17 @@ class BacktestEngine:
         exit_reason = "window_end"
 
         for idx, bar in enumerate(window_bars, start=1):
-            low = bar.low
-            high = bar.high
-            stop_hit = stop_loss is not None and low is not None and low <= stop_loss
-            tp_hit = take_profit is not None and high is not None and high >= take_profit
+            raw_low = bar.low
+            raw_high = bar.high
+            low = cls._finite_optional_float(raw_low)
+            high = cls._finite_optional_float(raw_high)
+            low_corrupted = stop_loss_value is not None and raw_low is not None and low is None
+            high_corrupted = take_profit_value is not None and raw_high is not None and high is None
+            if low_corrupted or high_corrupted:
+                return (None, None, "not_applicable", None, None, None, None)
+
+            stop_hit = stop_loss_value is not None and low is not None and low <= stop_loss_value
+            tp_hit = take_profit_value is not None and high is not None and high >= take_profit_value
 
             if stop_hit:
                 hit_sl = True
@@ -774,18 +824,18 @@ class BacktestEngine:
 
             if stop_hit and tp_hit:
                 first_hit = "ambiguous"
-                exit_price = stop_loss
+                exit_price = stop_loss_value
                 exit_reason = "ambiguous_stop_loss"
                 break
 
             if stop_hit:
                 first_hit = "stop_loss"
-                exit_price = stop_loss
+                exit_price = stop_loss_value
                 exit_reason = "stop_loss"
                 break
 
             first_hit = "take_profit"
-            exit_price = take_profit
+            exit_price = take_profit_value
             exit_reason = "take_profit"
             break
 
@@ -799,12 +849,17 @@ class BacktestEngine:
             exit_reason,
         )
 
-    @staticmethod
-    def _average(values: Iterable[Optional[float]]) -> Optional[float]:
-        items = [float(v) for v in values if v is not None]
+    @classmethod
+    def _average(cls, values: Iterable[Optional[float]]) -> Optional[float]:
+        items: List[float] = []
+        for value in values:
+            number = cls._finite_optional_float(value)
+            if number is not None:
+                items.append(number)
         if not items:
             return None
-        return round(sum(items) / len(items), 4)
+        mean = sum(items) / len(items)
+        return round(mean, 4) if math.isfinite(mean) else None
 
     @staticmethod
     def _compute_advice_breakdown(results: List[BacktestResultLike]) -> Dict[str, Any]:
@@ -827,14 +882,38 @@ class BacktestEngine:
             enriched[advice] = {**bucket, "win_rate_pct": win_rate}
         return enriched
 
-    @staticmethod
-    def _compute_diagnostics(results: List[BacktestResultLike]) -> Dict[str, Any]:
+    @classmethod
+    def _is_corrupted_completed_row(cls, row: BacktestResultLike) -> bool:
+        start_price = getattr(row, "start_price", None)
+        if start_price is not None:
+            start_val = cls._finite_optional_float(start_price)
+            if start_val is None or start_val <= 0:
+                return True
+        end_close = getattr(row, "end_close", None)
+        if end_close is not None and cls._finite_optional_float(end_close) is None:
+            return True
+        stock_return_pct = getattr(row, "stock_return_pct", None)
+        if stock_return_pct is not None and cls._finite_optional_float(stock_return_pct) is None:
+            return True
+        return False
+
+    @classmethod
+    def _has_non_finite_simulated_return(cls, row: BacktestResultLike) -> bool:
+        sim_ret = getattr(row, "simulated_return_pct", None)
+        return sim_ret is not None and cls._finite_optional_float(sim_ret) is None
+
+    @classmethod
+    def _compute_diagnostics(cls, results: List[BacktestResultLike]) -> Dict[str, Any]:
         status_counts: Dict[str, int] = {}
         first_hit_counts: Dict[str, int] = {}
         for row in results:
             status = (row.eval_status or "").strip() or "(unknown)"
+            if status == "completed" and cls._is_corrupted_completed_row(row):
+                status = "error"
+                first_hit = "(none)"
+            else:
+                first_hit = (row.first_hit or "").strip() or "(none)"
             status_counts[status] = status_counts.get(status, 0) + 1
-            first_hit = (row.first_hit or "").strip() or "(none)"
             first_hit_counts[first_hit] = first_hit_counts.get(first_hit, 0) + 1
         return {
             "eval_status": status_counts,
