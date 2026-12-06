@@ -466,7 +466,10 @@ class StockAnalysisPipeline:
         self.fetcher_manager = DataFetcherManager()
         # 不再单独创建 akshare_fetcher，统一使用 fetcher_manager 获取增强数据
         self.trend_analyzer = StockTrendAnalyzer()  # 技术分析器
-        self.analyzer = GeminiAnalyzer(config=self.config, skills=self.analysis_skills)
+        self.analyzer = GeminiAnalyzer(
+            config=self.config,
+            skills=self._resolve_effective_request_skills(),
+        )
         self.notifier = NotificationService(source_message=source_message)
         self.market_structure_service = MarketStructureService(fetcher_manager=self.fetcher_manager)
         self.market_hotspot_service: Optional[MarketHotspotService] = None
@@ -785,22 +788,39 @@ class StockAnalysisPipeline:
                 except Exception as e:
                     logger.warning(f"{log_stock_name}({code}) failed to fetch chip distribution: {e}")
 
-            # If agent mode is explicitly enabled, or specific agent skills are configured, use the Agent analysis pipeline.
-            # NOTE: use config.agent_mode (explicit opt-in) instead of
-            # config.is_agent_available() so that users who only configured an
-            # API Key for the traditional analysis path are not silently
-            # switched to Agent mode (which is slower and more expensive).
+            # If agent mode is explicitly enabled, or specific agent skills are configured
+            # AND an Agent-safe tool-calling route is available (not explicitly disabled via
+            # AGENT_MODE=false and not generation-only / Hermes-only), use the Agent pipeline.
+            # Otherwise stay on the standard GeminiAnalyzer path, which also injects the
+            # validated skill prompt instructions without requiring tool-calling support.
             use_agent = getattr(self.config, 'agent_mode', False)
             if not use_agent:
-                if self.analysis_skills:
-                    use_agent = True
-                    logger.info(f"{log_stock_name}({code}) Auto-enabled agent mode due to request skills: {self.analysis_skills}")
+                validated_request_skills = self._resolve_validated_request_skills(include_all=True)
+                if validated_request_skills:
+                    if self._can_auto_enable_agent():
+                        use_agent = True
+                        logger.info(
+                            f"{log_stock_name}({code}) Auto-enabled agent mode due to request skills: {validated_request_skills}"
+                        )
+                    else:
+                        logger.info(
+                            f"{log_stock_name}({code}) Keeping standard generation path for request skills "
+                            f"{validated_request_skills} because Agent mode is unavailable or explicitly disabled"
+                        )
             if not use_agent:
                 # Auto-enable agent mode when specific skills are configured (e.g., scheduled task with strategy)
                 configured_skills = getattr(self.config, 'agent_skills', [])
                 if configured_skills and configured_skills != ['all']:
-                    use_agent = True
-                    logger.info(f"{log_stock_name}({code}) Auto-enabled agent mode due to configured skills: {configured_skills}")
+                    if self._can_auto_enable_agent():
+                        use_agent = True
+                        logger.info(
+                            f"{log_stock_name}({code}) Auto-enabled agent mode due to configured skills: {configured_skills}"
+                        )
+                    else:
+                        logger.info(
+                            f"{log_stock_name}({code}) Keeping standard generation path for configured skills "
+                            f"{configured_skills} because Agent mode is unavailable or explicitly disabled"
+                        )
 
             self._emit_progress(32, f"{stock_name}：正在聚合基本面与趋势数据")
             if _is_current_stock_cancelled():
@@ -1780,6 +1800,63 @@ class StockAnalysisPipeline:
         executor.tool_registry = filtered
         return executor
 
+    def _can_auto_enable_agent(self) -> bool:
+        """Return whether request/config skills may auto-enable Agent mode.
+
+        Deployments that explicitly disabled Agent mode (``AGENT_MODE=false``)
+        or only provide normal text generation without a usable Agent-safe
+        tool-calling route (e.g. Hermes-only, local CLI generation-only, or
+        stale removed-alias ``AGENT_LITELLM_MODEL`` setups) stay on the
+        standard ``GeminiAnalyzer`` path, which still applies the validated
+        skill prompt instructions.
+        """
+        config = self.config
+        is_available_fn = getattr(config, "is_agent_available", None)
+        if callable(is_available_fn) and not is_available_fn():
+            return False
+
+        agent_mode_explicit = getattr(config, "_agent_mode_explicit", False)
+        if agent_mode_explicit is True and not getattr(config, "agent_mode", False):
+            return False
+
+        has_real_route_attrs = isinstance(config, Config) or isinstance(
+            getattr(config, "litellm_model", None), str
+        )
+        if has_real_route_attrs:
+            from src.agent.litellm_route_resolution import can_auto_enable_agent_for_config
+
+            return can_auto_enable_agent_for_config(config)
+        return True
+
+    def _resolve_effective_request_skills(self) -> Optional[List[str]]:
+        """Resolve validated request skills for analyzer and Agent prompt selection.
+
+        - ``None`` stays ``None`` (defer to ``config.agent_skills``).
+        - Explicit ``[]`` stays ``[]`` (explicitly clear to built-in default).
+        - Non-empty lists are validated against installed skills; if every
+          requested skill has been removed/uninstalled, return ``None`` so all
+          analysis entrypoints consistently defer to ``config.agent_skills``
+          (falling back to the built-in default only when ``AGENT_SKILLS`` is
+          unset).
+        """
+        if self.analysis_skills is None:
+            return None
+        if len(self.analysis_skills) == 0:
+            return []
+        validated = self._resolve_validated_request_skills(include_all=True)
+        return validated if validated else None
+
+    def _resolve_validated_request_skills(self, *, include_all: bool = False) -> List[str]:
+        """Return deduplicated, installed skill IDs from ``self.analysis_skills``."""
+        if not self.analysis_skills:
+            return []
+        from src.agent.factory import normalize_requested_skill_ids
+
+        validated = normalize_requested_skill_ids(self.config, self.analysis_skills)
+        if include_all:
+            return validated
+        return [skill_id for skill_id in validated if skill_id != "all"]
+
     def _analyze_with_agent(
         self, 
         code: str, 
@@ -1812,9 +1889,10 @@ class StockAnalysisPipeline:
                 and analysis_target.asset_type == ParseStatus.INDEX
             )
 
+            effective_request_skills = self._resolve_effective_request_skills()
             requested_skills = (
-                self.analysis_skills
-                if self.analysis_skills is not None
+                effective_request_skills
+                if effective_request_skills is not None
                 else (getattr(self.config, 'agent_skills', None) or None)
             )
             # Build executor from shared factory (ToolRegistry and SkillManager prototype are cached)
@@ -1837,7 +1915,9 @@ class StockAnalysisPipeline:
             if sanitized_portfolio_context is not None:
                 initial_context["portfolio_context"] = sanitized_portfolio_context
             if self.analysis_skills is not None:
-                initial_context["skills"] = self.analysis_skills
+                validated_specialist_skills = self._resolve_validated_request_skills(include_all=False)
+                if validated_specialist_skills:
+                    initial_context["skills"] = validated_specialist_skills
             if market_phase_context is not None:
                 initial_context["market_phase_context"] = market_phase_context
             if isinstance(market_structure_context, dict):

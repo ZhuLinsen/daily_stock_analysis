@@ -32,6 +32,7 @@ from src.config import (
     channel_requires_explicit_base_url,
     find_incompatible_llm_channel_models,
     find_llm_channel_surface_conflicts,
+    derive_default_litellm_fallback_models,
     get_explicit_llm_channel_model_provider,
     get_recognized_llm_model_providers,
     get_configured_llm_models,
@@ -3363,8 +3364,9 @@ class SystemConfigService:
     # Keys that decide whether ask-stock is served over LiteLLM at all.
     _AGENT_LLM_ROUTE_KEYS = ("AGENT_BACKEND", "AGENT_GENERATION_BACKEND")
     # Keys that switch regular stock analysis into Agent mode. See
-    # src/core/pipeline.py, which reads config.agent_mode and config.agent_skills.
-    _AGENT_ANALYSIS_KEYS = ("AGENT_MODE", "AGENT_SKILLS")
+    # src/core/pipeline.py, which reads config.agent_mode, config.agent_skills,
+    # and config.agent_generation_backend.
+    _AGENT_ANALYSIS_KEYS = ("AGENT_MODE", "AGENT_SKILLS", "AGENT_GENERATION_BACKEND")
 
     @classmethod
     def _update_activates_agent_path(
@@ -3380,8 +3382,10 @@ class SystemConfigService:
 
         - Ask-stock over LiteLLM, decided by AGENT_BACKEND /
           AGENT_GENERATION_BACKEND.
-        - Regular stock analysis in Agent mode, decided by AGENT_MODE or by
-          AGENT_SKILLS naming something other than "all". That path goes through
+        - Regular stock analysis in Agent mode, decided by AGENT_MODE=true or by
+          AGENT_SKILLS naming something other than "all" when the runtime
+          auto-enable decision (:func:`can_auto_enable_agent_for_config`) would
+          actually switch stock analysis into Agent mode. That path goes through
           build_agent_executor and LLMToolAdapter directly and is not governed by
           AGENT_BACKEND, so it needs its own check.
 
@@ -3399,16 +3403,51 @@ class SystemConfigService:
             return False
         # Mirror the runtime parsing exactly so the gate cannot disagree with
         # what the pipeline will actually do.
-        if "AGENT_MODE" in updated_keys:
-            if str(effective_map.get("AGENT_MODE") or "").strip().lower() == "true":
-                return True
-        if "AGENT_SKILLS" in updated_keys:
-            skills = [
-                part.strip()
-                for part in str(effective_map.get("AGENT_SKILLS") or "").split(",")
-                if part.strip()
-            ]
-            if skills and skills != ["all"]:
+        agent_mode_raw = str(effective_map.get("AGENT_MODE") or "").strip()
+        if "AGENT_MODE" in updated_keys and agent_mode_raw.lower() == "true":
+            return True
+        skills = [
+            part.strip()
+            for part in str(effective_map.get("AGENT_SKILLS") or "").split(",")
+            if part.strip()
+        ]
+        if skills and skills != ["all"]:
+            from src.agent.litellm_route_resolution import can_auto_enable_agent_for_config
+            from src.llm.native_resolve import scoped_env_mapping
+
+            # Bind pending effective_map over os.environ (matching reload
+            # setup_env(override=True)) BEFORE building effective_config so
+            # LITELLM_CONFIG os.environ/VAR references resolve against
+            # pending credentials rather than current process env alone.
+            merged_env = {**os.environ, **effective_map}
+            with scoped_env_mapping(merged_env):
+                effective_config = GenerationBackendStatusService(
+                    effective_map=effective_map
+                ).build_effective_config()
+                # Share runtime fallback derivation with Config._load_from_env()
+                # so both multi-model channels and legacy Gemini fallbacks match.
+                if (
+                    not effective_config.litellm_fallback_models
+                    and not str(effective_map.get("LITELLM_FALLBACK_MODELS") or "").strip()
+                ):
+                    effective_config.litellm_fallback_models = derive_default_litellm_fallback_models(
+                        effective_config.litellm_model,
+                        effective_config.llm_model_list,
+                        blocks_legacy_fallback=effective_config.llm_blocks_legacy_fallback,
+                        gemini_model_fallback=os.getenv(
+                            "GEMINI_MODEL_FALLBACK",
+                            "gemini-3.5-flash-lite",
+                        ),
+                    )
+            effective_config.agent_generation_backend = (
+                effective_map.get("AGENT_GENERATION_BACKEND") or "auto"
+            ).strip().lower()
+            effective_config.agent_litellm_model = (
+                effective_map.get("AGENT_LITELLM_MODEL") or ""
+            ).strip()
+            effective_config.agent_mode = agent_mode_raw.lower() == "true"
+            effective_config._agent_mode_explicit = bool(agent_mode_raw)
+            if can_auto_enable_agent_for_config(effective_config, env=merged_env):
                 return True
         return False
 

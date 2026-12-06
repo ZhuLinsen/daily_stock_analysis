@@ -1074,6 +1074,43 @@ def get_configured_llm_models(model_list: List[Dict[str, Any]]) -> List[str]:
     return models
 
 
+def derive_default_litellm_fallback_models(
+    litellm_model: str,
+    llm_model_list: List[Dict[str, Any]],
+    *,
+    blocks_legacy_fallback: bool = False,
+    gemini_model_fallback: str = "gemini-3.5-flash-lite",
+) -> List[str]:
+    """Derive implicit fallback models when ``LITELLM_FALLBACK_MODELS`` is unset.
+
+    Shared by :meth:`Config._load_from_env` and save-time validation in
+    :class:`src.services.system_config_service.SystemConfigService` so both
+    follow the exact same route-vs-legacy fallback semantics:
+
+    - When non-legacy router routes exist (YAML or ``LLM_CHANNELS``), fall back
+      to the remaining configured routes after *litellm_model*.
+    - Otherwise, when legacy fallback is not blocked and *litellm_model* is a
+      legacy ``gemini/`` model, fall back to *gemini_model_fallback* (prefixed
+      with ``gemini/`` when needed).
+    """
+    primary = (litellm_model or "").strip()
+    route_models = get_configured_llm_models(llm_model_list)
+    if route_models:
+        if not primary:
+            return []
+        seen = {primary}
+        return [
+            model
+            for model in route_models
+            if model not in seen and not seen.add(model)  # type: ignore[func-returns-value]
+        ]
+
+    fallback_raw = (gemini_model_fallback or "").strip()
+    if not blocks_legacy_fallback and primary.startswith("gemini/") and fallback_raw:
+        return [f"gemini/{fallback_raw}" if "/" not in fallback_raw else fallback_raw]
+    return []
+
+
 def resolve_litellm_wire_model(
     model: str,
     model_list: Optional[List[Dict[str, Any]]] = None,
@@ -2059,11 +2096,11 @@ class Config:
             if not litellm_model:
                 litellm_model = route_models[0]
             if not litellm_fallback_models and not litellm_fallback_models_explicit and litellm_model:
-                _seen = {litellm_model}
-                litellm_fallback_models = [
-                    model for model in route_models
-                    if model not in _seen and not _seen.add(model)  # type: ignore[func-returns-value]
-                ]
+                litellm_fallback_models = derive_default_litellm_fallback_models(
+                    litellm_model,
+                    llm_model_list,
+                    blocks_legacy_fallback=llm_blocks_legacy_fallback,
+                )
 
         # Priority 3: Legacy env vars → auto-build model_list (backward compatible).
         # This is skipped when an explicit invalid Hermes channel blocks legacy fallback.
@@ -2093,10 +2130,15 @@ class Config:
 
             if not litellm_fallback_models and not litellm_fallback_models_explicit:
                 # Backward compat: use gemini_model_fallback when primary is gemini
-                _gemini_fallback = os.getenv('GEMINI_MODEL_FALLBACK', 'gemini-3.5-flash-lite').strip()
-                if litellm_model.startswith('gemini/') and _gemini_fallback:
-                    _fb = f'gemini/{_gemini_fallback}' if '/' not in _gemini_fallback else _gemini_fallback
-                    litellm_fallback_models = [_fb]
+                litellm_fallback_models = derive_default_litellm_fallback_models(
+                    litellm_model,
+                    llm_model_list,
+                    blocks_legacy_fallback=llm_blocks_legacy_fallback,
+                    gemini_model_fallback=os.getenv(
+                        'GEMINI_MODEL_FALLBACK',
+                        'gemini-3.5-flash-lite',
+                    ),
+                )
 
         generation_backend = (
             os.getenv('GENERATION_BACKEND', LITELLM_BACKEND_ID).strip().lower()
@@ -2417,8 +2459,8 @@ class Config:
             agent_backend=(os.getenv('AGENT_BACKEND', 'auto') or 'auto').strip().lower(),
             agent_generation_backend=agent_generation_backend,
             agent_litellm_model=agent_litellm_model,
-            agent_mode=os.getenv('AGENT_MODE', 'false').lower() == 'true',
-            _agent_mode_explicit=os.getenv('AGENT_MODE') is not None,
+            agent_mode=(os.getenv('AGENT_MODE') or '').strip().lower() == 'true',
+            _agent_mode_explicit=bool((os.getenv('AGENT_MODE') or '').strip()),
             agent_max_steps=parse_env_int(
                 os.getenv('AGENT_MAX_STEPS'),
                 AGENT_MAX_STEPS_DEFAULT,
