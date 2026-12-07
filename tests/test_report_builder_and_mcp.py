@@ -459,10 +459,23 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
         self.assertTrue(asyncio.run(invoke()))
 
     def test_mcp_resolve_stock_batch_queries_and_validation(self) -> None:
+        import jsonschema
+
         cfg = Config(stock_list=["600519"])
         surface = McpReadOnlySurface(config=cfg)
 
-        empty_single = surface.call_tool("resolve_stock", {})
+        resolve_schema = next(t["inputSchema"] for t in surface.list_tools() if t["name"] == "resolve_stock")
+        jsonschema.validate({"query": "600519"}, resolve_schema)
+        jsonschema.validate({"queries": ["600519"]}, resolve_schema)
+        for bad_schema_payload in ({}, {"query": "600519", "queries": ["600519"]}):
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(bad_schema_payload, resolve_schema)
+
+        missing_both = surface.call_tool("resolve_stock", {})
+        self.assertFalse(missing_both["ok"])
+        self.assertEqual(missing_both["error"], "invalid_arguments")
+
+        empty_single = surface.call_tool("resolve_stock", {"query": ""})
         self.assertFalse(empty_single["ok"])
         self.assertEqual(empty_single["error"], "empty_query")
 
@@ -480,6 +493,7 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
         self.assertEqual(batch["results"][2]["error"], "unresolved_stock")
 
         invalid_cases = [
+            {},
             {"query": "600519", "queries": ["600519"]},
             {"query": None, "queries": ["600519"]},
             {"query": "600519", "queries": None},
@@ -508,6 +522,8 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
                 ("start_stock_analysis", {"stock_code": "600519", "report_type": 123}),
                 ("start_stock_analysis", {"stock_code": "600519", "report_type": None}),
                 ("start_stock_analysis", {"stock_code": "600519", "report_type": ""}),
+                ("start_stock_analysis", {"stock_code": "600519", "report_type": " Detailed "}),
+                ("start_stock_analysis", {"stock_code": "600519", "report_type": "DETAILED"}),
                 ("start_stock_analysis", {"stock_code": 600519}),
                 ("start_stock_analysis", {"stock_code": None}),
                 ("get_analysis_status", {"task_id": 123}),
@@ -720,9 +736,12 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
         async def invoke() -> None:
             # Populate SDK's internal tool cache via tools/list so any accidental
             # SDK-level jsonschema pre-validation would trigger on CallToolRequest.
-            await server.request_handlers[types.ListToolsRequest](types.ListToolsRequest())
+            await server.request_handlers[types.ListToolsRequest](
+                types.ListToolsRequest(method="tools/list")
+            )
 
             for bad_args in (
+                {},
                 {"queries": []},
                 {"queries": [600519]},
                 {"queries": ["600519"] * 21},
@@ -734,6 +753,7 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
             ):
                 response = await server.request_handlers[types.CallToolRequest](
                     types.CallToolRequest(
+                        method="tools/call",
                         params=types.CallToolRequestParams(name="resolve_stock", arguments=bad_args),
                     )
                 )
@@ -742,20 +762,30 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
                 self.assertFalse(payload["ok"], msg=f"bad_args={bad_args}")
                 self.assertEqual(payload["error"], "invalid_arguments", msg=f"bad_args={bad_args}")
 
-            null_report_res = await server.request_handlers[types.CallToolRequest](
-                types.CallToolRequest(
-                    params=types.CallToolRequestParams(
-                        name="start_stock_analysis",
-                        arguments={"stock_code": "600519", "report_type": None},
-                    ),
-                )
-            )
-            self.assertTrue(null_report_res.root.isError)
-            self.assertEqual(json.loads(null_report_res.root.content[0].text)["error"], "invalid_arguments")
+            fake_queue = MagicMock()
+            with patch("src.services.task_queue.get_task_queue", return_value=fake_queue):
+                for bad_report_type in (None, " Detailed ", "DETAILED"):
+                    bad_report_res = await server.request_handlers[types.CallToolRequest](
+                        types.CallToolRequest(
+                            method="tools/call",
+                            params=types.CallToolRequestParams(
+                                name="start_stock_analysis",
+                                arguments={"stock_code": "600519", "report_type": bad_report_type},
+                            ),
+                        )
+                    )
+                    self.assertTrue(bad_report_res.root.isError, msg=f"report_type={bad_report_type!r}")
+                    self.assertEqual(
+                        json.loads(bad_report_res.root.content[0].text)["error"],
+                        "invalid_arguments",
+                        msg=f"report_type={bad_report_type!r}",
+                    )
+                fake_queue.submit_tasks_batch.assert_not_called()
 
             for bad_tool_args in ({}, {"stock_code": 600519}, {"stock_code": None}):
                 tool_res = await server.request_handlers[types.CallToolRequest](
                     types.CallToolRequest(
+                        method="tools/call",
                         params=types.CallToolRequestParams(
                             name="get_realtime_quote",
                             arguments=bad_tool_args,
@@ -771,6 +801,7 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
 
             mixed_response = await server.request_handlers[types.CallToolRequest](
                 types.CallToolRequest(
+                    method="tools/call",
                     params=types.CallToolRequestParams(
                         name="resolve_stock",
                         arguments={"queries": ["600519", "sh000016", "csi999999"]},

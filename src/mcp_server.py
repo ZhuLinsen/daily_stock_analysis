@@ -57,6 +57,10 @@ _ASYNC_TOOL_DESCRIPTORS: List[Dict[str, Any]] = [
                     "description": f"Batch list of stock names or codes to resolve (1 to {_MAX_RESOLVE_BATCH_SIZE} items).",
                 },
             },
+            "oneOf": [
+                {"required": ["query"]},
+                {"required": ["queries"]},
+            ],
         },
     },
     {
@@ -376,7 +380,11 @@ class McpReadOnlySurface:
                     "message": "query must be a string",
                 }
             return resolve_stock_query(args["query"])
-        return resolve_stock_query("")
+        return {
+            "ok": False,
+            "error": "invalid_arguments",
+            "message": "Provide either 'query' or 'queries'",
+        }
 
     def _start_stock_analysis(self, args: Dict[str, Any]) -> Dict[str, Any]:
         if "stock_code" in args and not isinstance(args["stock_code"], str):
@@ -386,15 +394,13 @@ class McpReadOnlySurface:
             return {"ok": False, "error": "invalid_arguments", "message": "stock_code is required"}
         if "report_type" in args:
             raw_report_type = args["report_type"]
-            if not isinstance(raw_report_type, str):
-                return {"ok": False, "error": "invalid_arguments", "message": "report_type must be a string"}
-            report_type = raw_report_type.strip().lower()
-            if report_type not in _ALLOWED_REPORT_TYPES:
+            if not isinstance(raw_report_type, str) or raw_report_type not in _ALLOWED_REPORT_TYPES:
                 return {
                     "ok": False,
                     "error": "invalid_arguments",
                     "message": f"report_type must be one of {sorted(_ALLOWED_REPORT_TYPES)}",
                 }
+            report_type = raw_report_type
         else:
             report_type = "detailed"
         if "force_refresh" in args and not isinstance(args["force_refresh"], bool):
