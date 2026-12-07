@@ -748,7 +748,8 @@ class BacktestEngineTestCase(unittest.TestCase):
         self.assertEqual(res_tp_inf_open_hit["simulated_exit_price"], 110.0)
         self.assertAlmostEqual(res_tp_inf_open_hit["simulated_return_pct"], 10.0)
 
-        # Non-finite open when high < TP stays undecidable rather than falsely triggering TP on +inf
+        # Finite high < TP with non-finite open (+inf) does not falsely trigger TP and exits at window_end;
+        # missing high with non-finite open stays undecidable (not_applicable).
         res_tp_inf_open_miss = BacktestEngine.evaluate_single(
             operation_advice="买入",
             analysis_date=date(2024, 1, 1),
@@ -760,8 +761,60 @@ class BacktestEngineTestCase(unittest.TestCase):
             take_profit=110.0,
             config=cfg,
         )
-        self.assertEqual(res_tp_inf_open_miss["first_hit"], "not_applicable")
-        self.assertIsNone(res_tp_inf_open_miss["simulated_exit_price"])
+        self.assertEqual(res_tp_inf_open_miss["first_hit"], "neither")
+        self.assertEqual(res_tp_inf_open_miss["simulated_exit_price"], 103.0)
+        self.assertAlmostEqual(res_tp_inf_open_miss["simulated_return_pct"], 3.0)
+
+        res_tp_inf_open_missing_high = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=math.inf, high=None, low=99.0, close=103.0),
+            ],
+            stop_loss=None,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_tp_inf_open_missing_high["first_hit"], "not_applicable")
+        self.assertIsNone(res_tp_inf_open_missing_high["simulated_exit_price"])
+
+        # OR-COR-be81a3fd: open >= TP with missing low still resolves to take_profit even if close <= SL
+        res_open_tp_close_sl = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=112.0, high=113.0, low=None, close=92.0),
+            ],
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_open_tp_close_sl["first_hit"], "take_profit")
+        self.assertFalse(res_open_tp_close_sl["hit_stop_loss"])
+        self.assertTrue(res_open_tp_close_sl["hit_take_profit"])
+        self.assertEqual(res_open_tp_close_sl["simulated_exit_price"], 110.0)
+        self.assertAlmostEqual(res_open_tp_close_sl["simulated_return_pct"], 10.0)
+
+        # OR-COR-284e8f35: day1 open=+inf with finite low > SL and high < TP continues to day2 TP hit
+        two_day_cfg = EvaluationConfig(eval_window_days=2, neutral_band_pct=2.0, engine_version="v1.2")
+        res_day1_inf_open_day2_tp = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=math.inf, high=106.0, low=98.0, close=103.0),
+                OhlcBar(date=date(2024, 1, 3), open=103.0, high=112.0, low=98.0, close=108.0),
+            ],
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=two_day_cfg,
+        )
+        self.assertEqual(res_day1_inf_open_day2_tp["first_hit"], "take_profit")
+        self.assertEqual(res_day1_inf_open_day2_tp["first_hit_trading_days"], 2)
+        self.assertEqual(res_day1_inf_open_day2_tp["simulated_exit_price"], 110.0)
+        self.assertAlmostEqual(res_day1_inf_open_day2_tp["simulated_return_pct"], 10.0)
 
         # OR-COR-0385bf0b (case 1): dual SL+TP with open=+inf, finite low > SL, high >= TP -> take_profit
         res_dual_inf_open_tp = BacktestEngine.evaluate_single(
@@ -795,22 +848,24 @@ class BacktestEngineTestCase(unittest.TestCase):
         self.assertEqual(res_dual_missing_high_close_tp["simulated_exit_price"], 110.0)
         self.assertAlmostEqual(res_dual_missing_high_close_tp["simulated_return_pct"], 10.0)
 
-        # OR-COR-a53803a9 (engine): SL-only with open=None (e.g. NaN persisted as NULL) and high < SL
-        # proves a gap-down open occurred whose fill price is unknown under v1.2 -> not_applicable
-        res_null_open_gap_down_sl = BacktestEngine.evaluate_single(
-            operation_advice="买入",
-            analysis_date=date(2024, 1, 1),
-            start_price=100.0,
-            forward_bars=[
-                OhlcBar(date=date(2024, 1, 2), open=None, high=92.0, low=89.0, close=91.0),
-            ],
-            stop_loss=95.0,
-            take_profit=None,
-            config=cfg,
-        )
-        self.assertEqual(res_null_open_gap_down_sl["first_hit"], "not_applicable")
-        self.assertIsNone(res_null_open_gap_down_sl["simulated_exit_price"])
-        self.assertIsNone(res_null_open_gap_down_sl["simulated_return_pct"])
+        # OR-COR-a53803a9 (engine): SL-only with open=None (e.g. NaN persisted as NULL) and low < SL
+        # (even when high > SL) cannot determine gap-open fill price min(stop_loss, open) -> not_applicable
+        for bar in (
+            OhlcBar(date=date(2024, 1, 2), open=None, high=92.0, low=89.0, close=91.0),
+            OhlcBar(date=date(2024, 1, 2), open=None, high=105.0, low=89.0, close=101.0),
+        ):
+            res_null_open_gap_down_sl = BacktestEngine.evaluate_single(
+                operation_advice="买入",
+                analysis_date=date(2024, 1, 1),
+                start_price=100.0,
+                forward_bars=[bar],
+                stop_loss=95.0,
+                take_profit=None,
+                config=cfg,
+            )
+            self.assertEqual(res_null_open_gap_down_sl["first_hit"], "not_applicable")
+            self.assertIsNone(res_null_open_gap_down_sl["simulated_exit_price"])
+            self.assertIsNone(res_null_open_gap_down_sl["simulated_return_pct"])
 
     def test_long_with_missing_end_close_and_no_early_exit_returns_error(self):
         cfg = EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0, engine_version="v1.2")
