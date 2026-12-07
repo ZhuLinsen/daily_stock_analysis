@@ -529,21 +529,26 @@ def get_stock_bar(
         200: {"description": "当日各股最新分析列表"},
         500: {"description": "服务器错误", "model": ErrorResponse},
     },
-    summary="按日期获取各股当日最新分析",
+    summary="按日期获取各股当日最新分析（date 可选，缺省返回全部历史）",
     description=(
         "按北京时间（Asia/Shanghai）的分析生成日期返回每股当日最新一条分析"
         "（代码变体合并为一行，analysis_count 标注当日份数），并标注时效性 is_latest"
-        "（False = 已被更新分析取代）。只读接口，价位字段在按 ID 的报告详情里。"
+        "（False = 已被更新分析取代）。date 可选（issue #2789）：缺省时不按日期"
+        "筛选，返回全部历史分析记录按分析时间倒序的分页结果。只读接口，"
+        "价位字段在按 ID 的报告详情里。"
     ),
 )
 def get_daily_history(
-    date: date_type = Query(..., description="北京时间分析生成日期 (YYYY-MM-DD)，必填"),
+    date: Optional[date_type] = Query(
+        None,
+        description="北京时间分析生成日期 (YYYY-MM-DD)；缺省返回全部历史记录（issue #2789）",
+    ),
     language: Optional[str] = Query("zh", description="情绪标签语言 (zh/en/ko)，默认 zh"),
     page: int = Query(1, ge=1, description="页码（从 1 开始）"),
     limit: int = Query(20, ge=1, le=100, description="每页数量"),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> DailyHistoryListResponse:
-    """按日期获取各股当日最新分析（issue #1661，首页历史区日期回看）。"""
+    """按日期获取各股当日最新分析；date 缺省时返回全部历史（issue #1661/#2789）。"""
     try:
         service = HistoryService(db_manager)
         result = service.get_daily_history(

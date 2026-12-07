@@ -302,7 +302,8 @@ const HomePage: React.FC = () => {
   const [samplePreviewOpen, setSamplePreviewOpen] = useState(false);
   // issue #1661（OR-COR-278fd558）：手机上点行会关闭并卸载历史抽屉，日期必须
   // 寄存在本组件（不随抽屉卸载），重开抽屉才能回到所选日期。
-  const [dailyHistoryDate, setDailyHistoryDate] = useState(() => getTodayInShanghai());
+  // issue #2789：空串 = 默认不按日期筛选（全量历史倒序），日期变为可选过滤器。
+  const [dailyHistoryDate, setDailyHistoryDate] = useState('');
   // 同理：各日期的滚动位置也寄存在这里，重开抽屉才能回到原位置（而非顶部）。
   const dailyHistoryScrollMemory = useRef<Record<string, number>>({});
   const [isSubmittingMarketReview, setIsSubmittingMarketReview] = useState(false);
