@@ -330,6 +330,10 @@ class TaskStatus(BaseModel):
         ge=0,
         le=100
     )
+    message: Optional[str] = Field(
+        None,
+        description="当前阶段/状态说明",
+    )
     result: Optional[AnalysisResultResponse] = Field(
         None, 
         description="分析结果（仅在 completed 时存在）"

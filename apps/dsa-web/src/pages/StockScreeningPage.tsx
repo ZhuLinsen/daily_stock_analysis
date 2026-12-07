@@ -1328,7 +1328,16 @@ const StockScreeningPage: React.FC = () => {
       return;
     }
     const stockName = String(candidate.name || stockCode).trim();
-    const analysisSkills = (selectedStrategy?.analysisSkills || []).filter(Boolean);
+    const rawSkills = Array.isArray(screenMeta?.analysisSkills)
+      ? screenMeta.analysisSkills
+      : (selectedStrategy?.analysisSkills || []);
+    const analysisSkills = Array.from(
+      new Set(
+        rawSkills
+          .map((item) => String(item || '').trim())
+          .filter((item) => Boolean(item) && item.toLowerCase() !== 'all'),
+      ),
+    );
     navigate('/', {
       state: {
         stockCode,
@@ -1338,7 +1347,7 @@ const StockScreeningPage: React.FC = () => {
         ...(analysisSkills.length > 0 ? { skills: analysisSkills } : {}),
       },
     });
-  }, [navigate, selectedStrategy]);
+  }, [navigate, screenMeta, selectedStrategy]);
 
   useEffect(() => {
     selectedHotspotTopicRef.current = selectedHotspotTopic;

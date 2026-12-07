@@ -90,6 +90,7 @@ def run_post_analyzers(
     config: Config,
     max_picks: int | None = None,
     scorecard_profile: dict[str, object] | None = None,
+    analysis_skills: list[str] | None = None,
 ) -> tuple[list[Pick], list[str]]:
     """Run selected post analyzers and re-rank by final_score.
 
@@ -108,7 +109,13 @@ def run_post_analyzers(
     for analyzer in analyzer_names:
         if analyzer == "dsa":
             max_count = max_picks or config.post_analysis_max_picks
-            result, messages = _run_dsa_analyzer(result, run_id=run_id, config=config, max_picks=max_count)
+            result, messages = _run_dsa_analyzer(
+                result,
+                run_id=run_id,
+                config=config,
+                max_picks=max_count,
+                analysis_skills=analysis_skills,
+            )
         elif analyzer == "scorecard":
             result, messages = _run_scorecard_analyzer(
                 result,
@@ -137,6 +144,7 @@ def _run_dsa_analyzer(
     run_id: str,
     config: Config,
     max_picks: int,
+    analysis_skills: list[str] | None = None,
 ) -> tuple[list[Pick], list[str]]:
     if not config.dsa_api_url:
         raise ValueError("post analyzer 'dsa' requested but DSA_API_URL is not configured")
@@ -153,6 +161,7 @@ def _run_dsa_analyzer(
         timeout_sec=config.dsa_timeout_sec,
         force_refresh=config.dsa_force_refresh,
         notify=config.dsa_notify,
+        analysis_skills=analysis_skills,
     )
     analyzed = apply_dsa_overlay(analyzed)
     for pick in analyzed:

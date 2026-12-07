@@ -1,0 +1,151 @@
+# -*- coding: utf-8 -*-
+"""Equivalence, edge-case, and performance tests for chat_object_decision name matching."""
+
+from __future__ import annotations
+
+import re
+import time
+from types import MappingProxyType
+import unicodedata
+
+import pytest
+
+from src.agent.chat_object_decision import (
+    _iter_literal_spans,
+    decide_chat_object,
+    object_mentions,
+)
+from src.data import stock_index_loader
+from src.services.agent_chat_session_service import _stock_lookup
+from src.services.stock_list_parser import IndexRegistry
+
+
+def _reference_literal_mentions_input(text: str, lookup: dict) -> list[tuple[str, tuple[tuple[int, int], ...]]]:
+    """Reference matching using the legacy re.finditer(re.escape(name), folded) loop."""
+    folded = text.casefold()
+    out: list[tuple[str, tuple[tuple[int, int], ...]]] = []
+    for name in lookup["names"]:
+        if not name:
+            continue
+        spans = tuple((m.start(), m.end()) for m in re.finditer(re.escape(name), folded))
+        if spans:
+            out.append((name, spans))
+    return out
+
+
+def test_iter_literal_spans_matches_re_finditer_on_overlapping_and_regex_metachars():
+    cases = [
+        ("aaa", "aa"),
+        ("aaaa", "aa"),
+        ("abababa", "aba"),
+        ("c++ and *st示范 (a.b) [x]", "*st示范"),
+        ("c++ and *st示范 (a.b) [x]", "c++"),
+        ("c++ and *st示范 (a.b) [x]", "(a.b)"),
+        ("c++ and *st示范 (a.b) [x]", "[x]"),
+        ("重复长电科技和长电科技", "长电科技"),
+        ("", "abc"),
+        ("abc", ""),
+    ]
+    for haystack, needle in cases:
+        got = list(_iter_literal_spans(haystack, needle))
+        expected = [(m.start(), m.end()) for m in re.finditer(re.escape(needle), haystack)] if needle else []
+        assert got == expected, f"mismatch for haystack={haystack!r}, needle={needle!r}"
+
+
+def test_bundled_index_lookup_is_readonly_and_exact_equivalent_to_regex_scan():
+    stock_index_loader.clear_stock_index_cache()
+    try:
+        registry, lookup = _stock_lookup()
+        assert isinstance(lookup["names"], MappingProxyType)
+        assert isinstance(lookup["names_by_first_char"], MappingProxyType)
+        assert isinstance(lookup["codes"], MappingProxyType)
+        with pytest.raises(TypeError):
+            lookup["names"]["__mutate__"] = ()  # type: ignore[index]
+
+        sample_messages = [
+            "",
+            "   ",
+            "请深入分析 长电科技(600584.SH)",
+            "长电科技",
+            "分析长电",
+            "分析长电科技(600900.SH)",
+            "分析中芯国际(688981.SH)",
+            "比较长电科技和长江电力",
+            "不要分析贵州茅台，继续分析宁德时代",
+            "请深入分析 平安银行(000001.SZ) 和 招商银行(600036.SH)",
+            "请深入分析 京东方A(000725.SZ)",
+            "AAPL 和 MSFT 哪个好？",
+            "最近大盘行情怎么样？",
+            "ST板块与*ST个股风险提示",
+        ]
+
+        # Compare indexed lookup (MappingProxyType + names_by_first_char) against plain dict lookup without index
+        plain_lookup = {
+            "names": dict(lookup["names"]),
+            "codes": dict(lookup["codes"]),
+            "index_rows": list(lookup["index_rows"]),
+        }
+        for msg in sample_messages:
+            norm = unicodedata.normalize("NFKC", msg)
+            assert object_mentions(norm, registry, lookup) == object_mentions(norm, registry, plain_lookup)
+            assert decide_chat_object(msg, None, registry, lookup) == decide_chat_object(
+                msg, None, registry, plain_lookup
+            )
+
+        # Also verify exact span match against legacy re.finditer on a rich multi-target input
+        rich_msg = "请深入分析 长电科技(600584.SH) 比较长江电力和京东方A(000725.SZ)"
+        norm = unicodedata.normalize("NFKC", rich_msg)
+        ref = _reference_literal_mentions_input(norm, lookup)
+        from src.agent.chat_object_decision import _iter_matching_names
+
+        folded = norm.casefold()
+        got = [
+            (name, tuple(_iter_literal_spans(folded, name)))
+            for name, _rows in _iter_matching_names(lookup, folded)
+        ]
+        assert got == ref
+
+        # Performance sanity: 8 messages on 31,521-name bundled index must stay well under 200ms total
+        t0 = time.perf_counter()
+        for msg in sample_messages[2:10]:
+            decide_chat_object(msg, None, registry, lookup)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert elapsed_ms < 200.0, f"decide_chat_object unexpectedly slow: {elapsed_ms:.1f}ms for 8 msgs"
+    finally:
+        stock_index_loader.clear_stock_index_cache()
+
+
+def test_mutable_dict_lookup_ignores_stale_bucket_and_handles_casefold_expansion():
+    registry = IndexRegistry([])
+    mutable_names = {
+        "straße": (("600519.SH", "Straße", "stock"),),
+        "strasse": (("600519.SH", "Strasse", "stock"),),
+        "*st示范": (("000001.SZ", "*ST示范", "stock"),),
+        "aa": (("300750.SZ", "AA", "stock"),),
+    }
+    lookup = {
+        "names": mutable_names,
+        # Intentionally stale bucket: mutable dict must ignore it and read live names.
+        "names_by_first_char": {"x": ((0, "stale"),)},
+        "codes": {
+            "600519.SH": (("600519.SH", "Straße", "stock"),),
+            "000001.SZ": (("000001.SZ", "*ST示范", "stock"),),
+            "300750.SZ": (("300750.SZ", "AA", "stock"),),
+            "600036.SH": (("600036.SH", "新标的", "stock"),),
+        },
+        "index_rows": [],
+    }
+    # Casefold expansion 'ß' -> 'ss' matches 'strasse' with exact original span
+    mentions = object_mentions("分析 Straße 和 *ST示范", registry, lookup)
+    raws = [m.raw for m in mentions]
+    assert "Straße" in raws
+    assert "*ST示范" in raws
+
+    # Mutate dict in place and confirm live pickup
+    mutable_names["新标的"] = (("600036.SH", "新标的", "stock"),)
+    after = object_mentions("分析 新标的", registry, lookup)
+    assert any(m.raw == "新标的" and m.identity and m.identity.stock_code == "600036" for m in after)
+
+    # Empty / whitespace input degrades cleanly
+    assert object_mentions("", registry, lookup) == ()
+    assert decide_chat_object("   ", None, registry, lookup).kind == "maintain"

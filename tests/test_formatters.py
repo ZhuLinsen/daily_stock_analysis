@@ -17,6 +17,7 @@ from src.formatters import (
     format_telegram_markdown,
     format_wechat_markdown,
     markdown_tables_to_key_value_rows,
+    markdown_to_html_document,
     slice_at_max_bytes,
     TRUNCATION_SUFFIX,
     MIN_MAX_WORDS,
@@ -407,15 +408,39 @@ class TestNotificationMarkdownFormatters(unittest.TestCase):
         self.assertIn("• 600519：买入", result)
         self.assertNotIn("@@DSA_FENCED_CODE_BLOCK_", result)
 
-    def test_feishu_formatter_keeps_legacy_structure_and_converts_table(self):
+    def test_feishu_formatter_compacts_two_column_tables_and_keeps_quotes(self):
         text = "# 日报\n\n> 风险提示\n\n| 股票 | 信号 |\n| --- | --- |\n| 600519 | 强势 |\n\n- 关注量能"
 
         result = format_feishu_markdown(text)
 
         self.assertIn("**日报**", result)
         self.assertIn("💬 风险提示", result)
-        self.assertIn("• 股票：600519 | 信号：强势", result)
+        self.assertIn("• 600519：强势", result)
+        self.assertNotIn("股票：600519", result)
         self.assertIn("• 关注量能", result)
+
+    def test_wide_tables_render_as_compact_micro_cards_for_im(self):
+        indices_md = (
+            "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+            "|------|------|--------|------|------|------|------|-----------|\n"
+            "| 上证指数 | 3000.62 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |\n"
+            "| 深证成指 | 9500.18 | 🔴 +1.68% | 9410.00 | 9540.20 | 9395.50 | 1.54% | 5810.45 |"
+        )
+        snapshot_md = (
+            "| 收盘价 | 昨收 | 开盘 | 最高 | 最低 | 涨跌幅 |\n"
+            "|------|------|------|------|------|------|\n"
+            "| 23.50 | 23.10 | 23.20 | 24.10 | 23.00 | +1.73% |"
+        )
+
+        feishu_indices = format_feishu_markdown(indices_md)
+        self.assertIn("• **上证指数**", feishu_indices)
+        self.assertIn("最新 3000.62 · 涨跌幅 🔴 +1.25%", feishu_indices)
+        self.assertNotIn("| --- |", feishu_indices)
+        self.assertNotIn("指数：上证指数 | 最新：3000.62", feishu_indices)
+
+        feishu_snapshot = format_feishu_markdown(snapshot_md)
+        self.assertIn("• 收盘价 23.50 · 昨收 23.10 · 开盘 23.20 · 最高 24.10", feishu_snapshot)
+        self.assertIn("最低 23.00 · 涨跌幅 +1.73%", feishu_snapshot)
 
     def test_feishu_formatter_preserves_empty_table_cells(self):
         text = (
@@ -507,6 +532,7 @@ class TestNotificationMarkdownFormatters(unittest.TestCase):
         )
 
         for formatter in (
+            format_feishu_markdown,
             format_telegram_markdown,
             format_wechat_markdown,
             format_slack_mrkdwn,
@@ -520,3 +546,90 @@ class TestNotificationMarkdownFormatters(unittest.TestCase):
                 self.assertIn("[详情](https://example.com/raw)", fenced)
                 self.assertIn("600519：强势", result)
                 self.assertNotIn("@@DSA_FENCED_CODE_BLOCK_", result)
+
+
+class TestMarkdownToHtmlDocument(unittest.TestCase):
+    """Tests for mobile-safe Email/HTML rendering in markdown_to_html_document."""
+
+    def test_includes_viewport_card_shell_and_no_flex_or_grid(self):
+        html_doc = markdown_to_html_document("# 🎯 2026-12-05 日报\n\n> 概览：3 只股票\n\n### 📌 核心结论\n\n正文内容")
+
+        self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1.0">', html_doc)
+        self.assertIn('class="dsa-report-card"', html_doc)
+        self.assertIn("border-left:3px solid #2563eb", html_doc)
+        self.assertNotIn("display:flex", html_doc.replace(" ", "").lower())
+        self.assertNotIn("display:grid", html_doc.replace(" ", "").lower())
+
+    def test_wide_financial_table_prevents_vertical_number_wrapping(self):
+        md = (
+            "## 大盘指数\n\n"
+            "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+            "|------|------|--------|------|------|------|------|-----------|\n"
+            "| 上证指数 | 3000.62 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 12,345.67亿 |\n"
+            "| 流动性变化 | 12,345.67亿 | +1,428.35亿 (+13.08%) | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |"
+        )
+        html_doc = markdown_to_html_document(md)
+
+        self.assertIn('class="dsa-table-wrap"', html_doc)
+        self.assertIn("overflow-x:auto", html_doc)
+        self.assertIn('class="dsa-table dsa-table-wide"', html_doc)
+        self.assertIn("width:max-content;min-width:100%", html_doc)
+        self.assertIn('style="white-space:nowrap;word-break:keep-all;text-align:right">3000.62</td>', html_doc)
+        self.assertIn('style="white-space:nowrap;word-break:keep-all;text-align:right">12,345.67亿</td>', html_doc)
+        self.assertIn('style="white-space:nowrap;word-break:keep-all;text-align:right">+1,428.35亿 (+13.08%)</td>', html_doc)
+        self.assertIn("font-variant-numeric:tabular-nums", html_doc)
+
+    def test_narrow_table_keeps_label_nowrap_and_allows_prose_wrapping(self):
+        md = (
+            "| 操作点位 | 价格与依据 |\n"
+            "|---------|------|\n"
+            "| 理想买入点 | 23.30元（回踩MA5获得有效支撑，可分批低吸关注量能配合） |"
+        )
+        html_doc = markdown_to_html_document(md)
+
+        self.assertIn('class="dsa-table dsa-table-narrow"', html_doc)
+        self.assertIn('style="white-space:nowrap;word-break:keep-all">理想买入点</td>', html_doc)
+        self.assertIn('style="white-space:normal;overflow-wrap:break-word;min-width:140px">23.30元（回踩MA5获得有效支撑，可分批低吸关注量能配合）</td>', html_doc)
+
+    def test_unclosed_table_and_nested_table_never_swallow_content(self):
+        unclosed_md = "前文\n\n<table><tr><td>单元格</td></tr>\n\n尾部正文不能丢失"
+        html_unclosed = markdown_to_html_document(unclosed_md)
+        self.assertIn("单元格", html_unclosed)
+        self.assertIn("尾部正文不能丢失", html_unclosed)
+
+        nested_md = "<table><tr><td>外层</td><td><table><tr><td>内层</td></tr></table></td></tr></table>"
+        html_nested = markdown_to_html_document(nested_md)
+        self.assertIn("外层", html_nested)
+        self.assertIn("内层", html_nested)
+
+    def test_wide_table_cellpadding_word_alignment_and_long_cell_max_width(self):
+        long_note = "这是一段超过二十八个字符的宽表说明文字用于验证最大宽度约束是否生效"
+        md = (
+            "| Symbol | Action | Risk | Price | Note |\n"
+            "|--------|--------|------|-------|------|\n"
+            f"| AAPL | Buy | high | 230.50 | {long_note} |\n"
+            "| MSFT | Hold | low | 412.10 | Short |"
+        )
+        html_doc = markdown_to_html_document(md)
+
+        self.assertIn('cellpadding="6" cellspacing="0"', html_doc)
+        # English words "Buy" / "high" must NOT be right-aligned as numbers.
+        self.assertIn('style="white-space:nowrap;word-break:keep-all">Buy</td>', html_doc)
+        self.assertIn('style="white-space:nowrap;word-break:keep-all">high</td>', html_doc)
+        # Numeric column IS right-aligned.
+        self.assertIn('style="white-space:nowrap;word-break:keep-all;text-align:right">230.50</td>', html_doc)
+        # Wide table long prose cell has max-width:260px cap.
+        self.assertIn(f'style="white-space:normal;overflow-wrap:break-word;min-width:140px;max-width:260px">{long_note}</td>', html_doc)
+
+    def test_pipe_line_without_table_separator_is_preserved_verbatim(self):
+        text = "| 独立竖线说明 |\n\n正文"
+        for formatter in (
+            markdown_tables_to_key_value_rows,
+            format_feishu_markdown,
+            format_wechat_markdown,
+            format_slack_mrkdwn,
+        ):
+            with self.subTest(formatter=formatter.__name__):
+                result = formatter(text)
+                self.assertIn("| 独立竖线说明 |", result)
+                self.assertIn("正文", result)

@@ -28,6 +28,7 @@ from src.agent.protocols import (
 )
 from src.agent.runner import RunLoopResult, run_agent_loop
 from src.agent.skills.defaults import extract_skill_id
+from src.agent.stock_scope import sanitize_portfolio_context_for_llm
 from src.agent.tools.registry import ToolRegistry
 from src.market_phase_prompt import format_market_phase_prompt_section
 from src.market_structure_prompt import format_market_structure_prompt_section
@@ -377,10 +378,17 @@ class BaseAgent(ABC):
         parts: List[str] = []
         for key, value in ctx.data.items():
             if value is not None:
+                payload = (
+                    sanitize_portfolio_context_for_llm(value)
+                    if key == "portfolio_context"
+                    else value
+                )
+                if payload is None:
+                    continue
                 try:
-                    serialised = json.dumps(value, ensure_ascii=False, default=str)
+                    serialised = json.dumps(payload, ensure_ascii=False, default=str)
                 except (TypeError, ValueError):
-                    serialised = str(value)
+                    serialised = str(payload)
                 # Cap per-field size to avoid overwhelming the context window
                 if len(serialised) > 8000:
                     serialised = serialised[:8000] + "...(truncated)"

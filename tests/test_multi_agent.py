@@ -1140,7 +1140,7 @@ class TestOrchestratorModes(unittest.TestCase):
         ctx.meta["skills_requested"] = [
             "bull_trend",
             "hot_theme",
-            "fund_flow",
+            "volume_breakout",
             "chan_theory",
         ]
 
@@ -1148,7 +1148,7 @@ class TestOrchestratorModes(unittest.TestCase):
 
         self.assertEqual(
             [agent.skill_id for agent in agents],
-            ["bull_trend", "hot_theme", "fund_flow", "chan_theory"],
+            ["bull_trend", "hot_theme", "volume_breakout", "chan_theory"],
         )
 
     def test_build_context_keeps_market_phase_context_in_meta_not_data(self):

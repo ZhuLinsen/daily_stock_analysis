@@ -15,6 +15,7 @@ from src.config import Config
 from src.formatters import (
     MIN_MAX_WORDS,
     chunk_content_by_max_words,
+    markdown_tables_to_key_value_rows,
     strip_hidden_markdown_metadata,
 )
 
@@ -76,8 +77,9 @@ class DiscordSender:
             logger.warning("Discord message content is empty, skipping notification")
             return False
 
-        # 分割内容，避免单条消息超过 Discord 限制
-        chunks = self._split_discord_content(sanitized_content)
+        # Discord 不支持 Markdown 管道表格，先压平为移动端友好的键值条目再分片
+        formatted_content = markdown_tables_to_key_value_rows(sanitized_content, bullet="•")
+        chunks = self._split_discord_content(formatted_content)
 
         # 优先使用 Webhook（配置简单，权限低）
         if self._discord_config['webhook_url']:
