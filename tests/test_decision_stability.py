@@ -3,6 +3,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from src.analyzer import AnalysisResult, _capital_flow_bias, stabilize_decision_with_structure
 
 
@@ -13,9 +15,10 @@ def _result(
     score: int,
     current_price: float,
     change_pct: float = 0.0,
+    code: str = "002812",
 ) -> AnalysisResult:
     return AnalysisResult(
-        code="002812",
+        code=code,
         name="恩捷股份",
         sentiment_score=score,
         trend_prediction="看多" if decision_type == "buy" else "看空",
@@ -165,6 +168,66 @@ def test_downgrades_buy_when_capital_flow_is_unavailable() -> None:
     assert sell_result.operation_advice == "卖出"
     assert sell_result.dashboard["decision_stability"]["applied"] is False
     assert "未使用资金流校准" in sell_result.dashboard["decision_stability"]["reason"]
+
+
+@pytest.mark.parametrize(
+    ("code", "market", "status"),
+    [
+        ("AAPL", None, "not_supported"),
+        ("BAC-PL", "us", "NOT-SUPPORTED"),
+        ("AAPL.US", "cn", "not_supported"),
+    ],
+)
+def test_preserves_us_buy_when_capital_flow_is_not_supported(
+    code: str, market: str | None, status: str,
+) -> None:
+    result = _result(
+        code=code,
+        decision_type="buy",
+        operation_advice="买入",
+        score=85,
+        current_price=32.0,
+    )
+
+    stabilize_decision_with_structure(
+        result,
+        fundamental_context={"market": market, "capital_flow": {"status": status, "data": {}}},
+    )
+
+    assert result.decision_type == "buy"
+    assert result.operation_advice == "买入"
+    assert result.sentiment_score == 85
+    assert result.confidence_level == "中"
+    assert result.dashboard["sentiment_score"] == 85
+    assert result.dashboard["decision_stability"]["applied"] is False
+    assert result.dashboard["decision_stability"]["capital_flow_status"] == "市场资金流服务暂不支持"
+    assert "reason" not in result.dashboard["decision_stability"]
+    assert "decision_score_calibration" not in result.dashboard
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [("002812", "failed"), ("AAPL", "failed"), ("AAPL", "not available"), ("AAPL", "partial")],
+)
+def test_still_downgrades_buy_when_capital_flow_fails_or_is_missing(code: str, status: str) -> None:
+    result = _result(
+        code=code,
+        decision_type="buy",
+        operation_advice="买入",
+        score=85,
+        current_price=32.0,
+    )
+
+    stabilize_decision_with_structure(
+        result,
+        fundamental_context={"capital_flow": {"status": status, "data": {}}},
+    )
+
+    assert result.decision_type == "hold"
+    assert result.sentiment_score == 59
+    assert result.dashboard["decision_stability"]["applied"] is True
+    assert "暂不支持" not in result.dashboard["decision_stability"]["capital_flow_status"]
+    assert "买入结论缺少资金面确认" in result.dashboard["decision_stability"]["reason"]
 
 
 def test_downgrades_buy_when_capital_flow_values_are_na() -> None:

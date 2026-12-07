@@ -238,7 +238,7 @@ class TrendAnalysisResult:
     
     # 量能分析
     volume_status: VolumeStatus = VolumeStatus.NORMAL
-    volume_ratio_5d: float = 0.0     # 当日成交量/5日均量
+    volume_ratio_5d: Optional[float] = 0.0  # 当日成交量/5日均量
     volume_trend: str = ""           # 量能趋势描述
     
     # 支撑压力
@@ -551,6 +551,11 @@ class StockTrendAnalyzer:
         if len(df) < 5:
             return
         
+        if df.attrs.get("volume_unverified"):
+            result.volume_ratio_5d = None
+            result.volume_trend = "成交量数据无法核实"
+            return
+
         latest = df.iloc[-1]
         vol_5d_avg = df['volume'].iloc[-6:-1].mean()
         
@@ -897,6 +902,8 @@ class StockTrendAnalyzer:
         Returns:
             格式化的分析文本
         """
+        ratio = result.volume_ratio_5d
+        ratio_text = f"{ratio:.2f}" if ratio is not None else "暂无数据"
         lines = [
             f"=== {result.code} 趋势分析 ===",
             f"",
@@ -911,7 +918,7 @@ class StockTrendAnalyzer:
             f"   MA20: {result.ma20:.2f} (乖离 {result.bias_ma20:+.2f}%)",
             f"",
             f"📊 量能分析: {result.volume_status.value}",
-            f"   量比(vs5日): {result.volume_ratio_5d:.2f}",
+            f"   量比(vs5日): {ratio_text}",
             f"   量能趋势: {result.volume_trend}",
             f"",
             f"📈 MACD指标: {result.macd_status.value}",

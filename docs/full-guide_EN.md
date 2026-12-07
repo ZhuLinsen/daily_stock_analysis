@@ -439,6 +439,8 @@ A Flex Web Service token can only download pre-configured Flex reports; it canno
 
 #### Market Review Structured Fields (Issue #1584)
 
+AkShare tries Eastmoney first and falls back to Sina if Eastmoney has no usable prices. If all quote providers fail to return usable A-share market statistics, the report's Data Limits section marks advance/decline counts, limit-up/down counts, and aggregate turnover as unavailable. The recap continues with available index, sector, and news data.
+
 The A-share recap prioritizes themes. It filters out broad categories before ranking concept quotes by price change. If concept quotes are unavailable, it applies the same filter to the Eastmoney board-movers feed used by the Web hotspot page and labels the rankings as a sample. If neither feed provides usable theme moves, the recap shows industry rankings for reference. Each direction shows up to five entries and excludes flat moves. When you view or share a past recap with structured data, its rankings also filter out broad categories and moves in the wrong direction, and show industry rankings when no valid themes remain.
 
 While keeping the existing Markdown report and history records fully compatible, the market review now carries the following optional structured fields (legacy consumers ignore unknown keys; when a field is absent, Web/history/push rendering is byte-identical to the previous behavior):
@@ -450,6 +452,8 @@ While keeping the existing Markdown report and history records fully compatible,
 - `catalysts[]`: news catalysts classified by `direction` (bullish/bearish/neutral; Chinese inputs are normalized), `scope`, `persistence` (one-off / short-term / mid-term), and `digested` (whether the market has priced it in); items without a `title` are dropped, at most 8 kept.
 - `next_day_plan`: next-day watchlist (`watchlist`), position adjustment advice (`position_advice`), and the invalidation trigger (`invalidation`).
 - `cross_market_note` (optional P3): cross-market reference from US/JP/KR sessions; introduces no new external data-source dependency.
+
+When the existing market-statistics providers return no data, the recap can fall back to Tencent quotes without an API key. It checks the Shanghai, Shenzhen, and Beijing equity rosters for completeness and falls back to a complete local copy when the cached roster is truncated. It then fetches same-day quotes and requires at least 98% quote coverage. Advance/decline and limit-up/down counts exclude suspended and delisted stocks, and turnover sums covered Shanghai and Shenzhen equities. The recap displays the source and coverage. With incomplete coverage, Market Light and its alerts retain quote counts and mark data quality as partial.
 
 Implementation: the review prompt asks the LLM to append one ```json structured appendix at the very end of the report; the backend extracts it, strips it from the Markdown, and merges the validated fields into the payload. Parse failures or missing fields degrade per-field to null/omission and never interrupt report generation; text fields drop unpaired UTF-16 surrogate code points so a single stray character cannot fail the history snapshot write; no new environment configuration keys are introduced. The Web market-review view renders these fields optionally (identical to the legacy rendering when absent).
 

@@ -90,8 +90,8 @@ class QuantFactorResult:
     adx_direction: str = "neutral"
 
     # Volume-Price & Money Flow
-    obv: float = 0.0
-    obv_ma20: float = 0.0
+    obv: Optional[float] = 0.0
+    obv_ma20: Optional[float] = 0.0
     obv_trend: str = "flat"
     obv_divergence: str = "none"
     vwap_20: Optional[float] = None
@@ -150,8 +150,8 @@ class QuantFactorResult:
             "minus_di_14": _finite_float(self.minus_di_14, 2),
             "adx_regime": self.adx_regime,
             "adx_direction": self.adx_direction,
-            "obv": _finite_float(self.obv, 2) or 0.0,
-            "obv_ma20": _finite_float(self.obv_ma20, 2) or 0.0,
+            "obv": _finite_float(self.obv, 2),
+            "obv_ma20": _finite_float(self.obv_ma20, 2),
             "obv_trend": self.obv_trend,
             "obv_divergence": self.obv_divergence,
             "vwap_20": _finite_float(self.vwap_20, 4),
@@ -547,8 +547,12 @@ def compute_quant_factors(df: pd.DataFrame, code: str) -> QuantFactorResult:
     obv_ma20_series = pd.Series(obv_series).rolling(20, min_periods=1).mean()
     obv_ma20_val = float(obv_ma20_series.iloc[-1])
 
-    result.obv = obv_val
-    result.obv_ma20 = obv_ma20_val
+    if df.attrs.get("volume_unverified"):
+        result.obv = None
+        result.obv_ma20 = None
+    else:
+        result.obv = obv_val
+        result.obv_ma20 = obv_ma20_val
     if has_volume:
         vol_scale = max(float(np.mean(volume[-20:])), 1.0)
         obv_delta = obv_val - obv_ma20_val

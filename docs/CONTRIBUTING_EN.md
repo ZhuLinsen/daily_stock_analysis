@@ -127,6 +127,10 @@ npm run build
 
 When modifying a Chinese-language core document (e.g., `docs/full-guide.md`), your PR description **must state** whether the corresponding English document has been updated. If not updated, explain why.
 
+### Version releases
+
+The release workflow resolves the version tag to a full commit SHA. The backend gate shards, Docker builds and desktop builds use that commit. Before publication of public image tags, the workflow checks that the current run has unexpired release notes and Windows and macOS artifacts. Re-run the entire release workflow if the artifacts have expired.
+
 ## 📋 Product Direction & Priority Areas for Contribution
 
 The project already has a complete end-to-end workflow and follows a **"do less, better"** principle: prioritize subtraction, simplicity, and core reliability over adding niche features, duplicate config templates, parallel entry points, or low-frequency toggles. **Before developing a substantial new feature, we recommend opening an Issue first to align on necessity and scope; regular bug fixes, UX improvements, and small focused enhancements can be submitted directly as PRs.**

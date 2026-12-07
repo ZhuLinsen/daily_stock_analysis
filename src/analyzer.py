@@ -671,11 +671,8 @@ _STRUCTURAL_RISK_PHRASE_HINTS = (
 )
 
 _CAPITAL_FLOW_UNAVAILABLE_STATUS = {
-    "not_supported",
-    "not supported",
-    "unsupported",
+    "failed",
     "unavailable",
-    "not_available",
     "not available",
     "none",
     "na",
@@ -1518,7 +1515,11 @@ def stabilize_decision_with_structure(
         flow_bias, flow_reason = _capital_flow_bias_with_status(fundamental_context)
         if flow_bias == "unavailable":
             if isinstance(fundamental_context, dict) and "capital_flow" in fundamental_context:
-                if decision_type == "buy" or advice_decision_type == "buy":
+                # Other markets can also use not_supported when a data source is absent.
+                us_flow_unsupported = flow_reason == "not_supported" and (
+                    fundamental_context.get("market") == "us" or detect_market(result.code) == "us"
+                )
+                if not us_flow_unsupported and (decision_type == "buy" or advice_decision_type == "buy"):
                     _downgrade_buy_without_capital_flow(
                         result,
                         language,
@@ -1535,6 +1536,7 @@ def stabilize_decision_with_structure(
                         support=support,
                         resistance=resistance,
                         flow_status=flow_reason,
+                        record_reason=not us_flow_unsupported,
                     )
             return
 
@@ -1754,8 +1756,10 @@ def _capital_flow_bias_with_status(
         return "unavailable", "capital_flow_block_missing"
     status = str(block.get("status") or "").strip().lower()
     normalized_status = status.replace("-", " ").replace("_", " ").strip()
-    if normalized_status in _CAPITAL_FLOW_UNAVAILABLE_STATUS or "not supported" in normalized_status:
-        return "unavailable", status or "not_supported"
+    if normalized_status == "unsupported" or "not supported" in normalized_status:
+        return "unavailable", "not_supported"
+    if normalized_status in _CAPITAL_FLOW_UNAVAILABLE_STATUS:
+        return "unavailable", status
     data = block.get("data") if isinstance(block.get("data"), dict) else block
     stock_flow = data.get("stock_flow") if isinstance(data, dict) else None
     if not isinstance(stock_flow, dict) or not stock_flow:
@@ -1788,7 +1792,7 @@ def _capital_flow_bias_with_status(
 
 def _capital_flow_status_for_stability(reason: str, language: str) -> str:
     normalized = str(reason or "").strip().lower()
-    if "not_supported" in normalized or "unsupported" in normalized or "not available" in normalized:
+    if normalized == "not_supported":
         return "市场资金流服务暂不支持" if language == "zh" else "Capital flow source unsupported"
     if "empty_stock_flow" in normalized or "missing" in normalized:
         return "资金流数据缺失" if language == "zh" else "capital flow data unavailable"
@@ -1803,18 +1807,25 @@ def _set_decision_stability_unavailable(
     support: Optional[float],
     resistance: Optional[float],
     flow_status: str,
+    record_reason: bool = True,
 ) -> None:
     dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
     result.dashboard = dashboard
-    dashboard["decision_stability"] = {
+    stability = {
         "applied": False,
-        "reason": "资金流不可用，未使用资金流校准" if language == "zh" else "Capital flow unavailable; stability calibration not applied",
         "capital_flow_status": _capital_flow_status_for_stability(flow_status, language),
         "current_price": current_price,
         "support": support,
         "resistance": resistance,
         "capital_flow_bias": "unavailable",
     }
+    if record_reason:
+        stability["reason"] = (
+            "资金流不可用，未使用资金流校准"
+            if language == "zh"
+            else "Capital flow unavailable; stability calibration not applied"
+        )
+    dashboard["decision_stability"] = stability
     _sync_stability_dashboard_fields(result)
 
 
