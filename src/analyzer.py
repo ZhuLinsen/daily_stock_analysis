@@ -22,6 +22,7 @@ from typing import Optional, Dict, Any, Iterator, List, Tuple, Callable, Union
 
 from json_repair import repair_json
 
+from data_provider.base import _is_etf_code
 from src.llm.transport import (
     NativeConfigError,
     create_router,
@@ -679,6 +680,14 @@ _CAPITAL_FLOW_UNAVAILABLE_STATUS = {
     "n/a",
     "null",
     "missing",
+}
+
+_UNCOVERED_CAPITAL_FLOW_MARKETS = {
+    "us",
+    "jp",
+    "kr",
+    "tw",
+    "au",
 }
 
 
@@ -1515,11 +1524,13 @@ def stabilize_decision_with_structure(
         flow_bias, flow_reason = _capital_flow_bias_with_status(fundamental_context)
         if flow_bias == "unavailable":
             if isinstance(fundamental_context, dict) and "capital_flow" in fundamental_context:
-                # Other markets can also use not_supported when a data source is absent.
-                us_flow_unsupported = flow_reason == "not_supported" and (
-                    fundamental_context.get("market") == "us" or detect_market(result.code) == "us"
+                # Only markets/assets without any capital-flow provider skip this guard.
+                flow_not_covered = flow_reason == "not_supported" and (
+                    fundamental_context.get("market") in _UNCOVERED_CAPITAL_FLOW_MARKETS
+                    or detect_market(result.code) in _UNCOVERED_CAPITAL_FLOW_MARKETS
+                    or _is_etf_code(result.code or "")
                 )
-                if not us_flow_unsupported and (decision_type == "buy" or advice_decision_type == "buy"):
+                if not flow_not_covered and (decision_type == "buy" or advice_decision_type == "buy"):
                     _downgrade_buy_without_capital_flow(
                         result,
                         language,
@@ -1536,7 +1547,8 @@ def stabilize_decision_with_structure(
                         support=support,
                         resistance=resistance,
                         flow_status=flow_reason,
-                        record_reason=not us_flow_unsupported,
+                        record_reason=not flow_not_covered,
+                        instrument_unsupported=flow_not_covered,
                     )
             return
 
@@ -1790,10 +1802,19 @@ def _capital_flow_bias_with_status(
     return "neutral", "neutral"
 
 
-def _capital_flow_status_for_stability(reason: str, language: str) -> str:
+def _capital_flow_status_for_stability(
+    reason: str,
+    language: str,
+    *,
+    instrument_unsupported: bool = False,
+) -> str:
     normalized = str(reason or "").strip().lower()
     if normalized == "not_supported":
-        return "市场资金流服务暂不支持" if language == "zh" else "Capital flow source unsupported"
+        if instrument_unsupported:
+            return "当前标的暂不支持资金流" if language == "zh" else "Capital flow unsupported for this instrument"
+        return "市场或当前源暂不支持资金流" if language == "zh" else "Capital flow source unsupported"
+    if normalized == "failed":
+        return "资金流取数失败" if language == "zh" else "Capital flow fetch failed"
     if "empty_stock_flow" in normalized or "missing" in normalized:
         return "资金流数据缺失" if language == "zh" else "capital flow data unavailable"
     return "资金流数据不可用" if language == "zh" else "capital flow unavailable"
@@ -1808,12 +1829,17 @@ def _set_decision_stability_unavailable(
     resistance: Optional[float],
     flow_status: str,
     record_reason: bool = True,
+    instrument_unsupported: bool = False,
 ) -> None:
     dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
     result.dashboard = dashboard
     stability = {
         "applied": False,
-        "capital_flow_status": _capital_flow_status_for_stability(flow_status, language),
+        "capital_flow_status": _capital_flow_status_for_stability(
+            flow_status,
+            language,
+            instrument_unsupported=instrument_unsupported,
+        ),
         "current_price": current_price,
         "support": support,
         "resistance": resistance,

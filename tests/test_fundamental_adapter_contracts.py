@@ -119,7 +119,42 @@ def test_capital_flow_without_valid_date_is_unavailable(monkeypatch, dates):
     ))
     result = AkshareFundamentalAdapter().get_capital_flow("000001")
     assert result["stock_flow"] == {}
-    assert result["status"] == "not_supported"
+    assert result["status"] == "partial"
+
+
+@pytest.mark.parametrize("supplemented", [False, True])
+def test_capital_flow_reports_request_errors_and_honors_supplement(monkeypatch, supplemented):
+    from data_provider.base import DataFetcherManager
+    from src.agent.tools.data_tools import _handle_get_capital_flow
+
+    def unavailable(**kwargs):
+        raise ConnectionError("upstream unavailable")
+
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(
+        stock_individual_fund_flow=unavailable,
+        stock_sector_fund_flow_rank=unavailable,
+    ))
+    cfg = SimpleNamespace(fundamental_fetch_timeout_seconds=2.0, fundamental_retry_max=1)
+    monkeypatch.setattr("src.config.get_config", lambda: cfg)
+    fetchers = []
+    if supplemented:
+        fetchers.append(SimpleNamespace(
+            name="SupplementFetcher",
+            priority=0,
+            capital_flow_markets={"cn"},
+            get_capital_flow=lambda code: {"stock_flow": {"main_net_inflow": 20}},
+        ))
+    manager = DataFetcherManager(fetchers=fetchers)
+    monkeypatch.setattr("src.agent.tools.data_tools._get_fetcher_manager", lambda: manager)
+
+    flow = _handle_get_capital_flow("600519")
+
+    assert flow["status"] == ("ok" if supplemented else "failed")
+    assert flow["main_net_inflow"] == (20 if supplemented else None)
+    assert flow["errors"] == [
+        "stock_individual_fund_flow:ConnectionError",
+        "stock_sector_fund_flow_rank:ConnectionError",
+    ]
 
 
 def test_capital_flow_real_akshare_request_uses_shenzhen_security(monkeypatch):

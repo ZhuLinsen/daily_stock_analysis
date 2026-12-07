@@ -4992,8 +4992,7 @@ class DataFetcherManager:
             "capital_flow",
             quarantine_key=("akshare", "capital_flow"),
         )
-        adapter_failed = not isinstance(payload, dict)
-        if adapter_failed:
+        if not isinstance(payload, dict):
             payload = {
                 "status": "failed",
                 "stock_flow": {},
@@ -5012,15 +5011,18 @@ class DataFetcherManager:
         if isinstance(stock_flow, dict):
             has_stock_flow = any(v is not None for v in stock_flow.values())
         has_sector_rankings = bool(sector_rankings.get("top")) or bool(sector_rankings.get("bottom"))
-        if adapter_failed and not has_stock_flow and not has_sector_rankings:
+        adapter_status = str(payload.get("status", "not_supported"))
+        merged_errors = list(payload.get("errors", []))
+        if err and err not in merged_errors:
+            merged_errors.append(err)
+        if adapter_status == "failed" and not has_stock_flow and not has_sector_rankings:
             # 主适配器失败且无补充数据源可用：保持原 failed 语义
             return self._build_fundamental_block(
                 "failed",
                 {},
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": cost_ms}],
-                list(payload.get("errors", [])),
+                merged_errors,
             )
-        adapter_status = str(payload.get("status", "not_supported"))
         if has_stock_flow or has_sector_rankings:
             capital_flow_status = "ok"
         elif adapter_status == "not_supported":
@@ -5040,7 +5042,7 @@ class DataFetcherManager:
                 capital_flow_status,
                 cost_ms,
             ),
-            list(payload.get("errors", [])) + ([err] if err else []),
+            merged_errors,
         )
 
     def get_dragon_tiger_context(self, stock_code: str, budget_seconds: Optional[float] = None) -> Dict[str, Any]:

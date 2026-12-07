@@ -687,7 +687,7 @@ class AkshareFundamentalAdapter:
         Return stock + sector capital flow.
         """
         result: Dict[str, Any] = {
-            "status": "not_supported",
+            "status": "partial",
             "stock_flow": {},
             "sector_rankings": {"top": [], "bottom": []},
             "source_chain": [],
@@ -735,7 +735,8 @@ class AkshareFundamentalAdapter:
                 result["source_chain"].append(f"capital_sector:{sector_source}")
 
         has_content = bool(result["stock_flow"] or result["sector_rankings"]["top"] or result["sector_rankings"]["bottom"])
-        result["status"] = "partial" if has_content else "not_supported"
+        if not has_content and result["errors"]:
+            result["status"] = "failed"
         return result
 
     def get_dragon_tiger_flag(self, stock_code: str, lookback_days: int = 20) -> Dict[str, Any]:
