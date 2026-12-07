@@ -2091,7 +2091,9 @@ class AkshareFetcher(BaseFetcher):
                 elapsed,
             )
             if df is not None and not df.empty:
-                return self._calc_market_stats(df)
+                stats = self._calc_market_stats(df)
+                if stats is not None:
+                    return stats
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot_em action=parse status=empty"
@@ -2134,7 +2136,9 @@ class AkshareFetcher(BaseFetcher):
                 elapsed,
             )
             if df is not None and not df.empty:
-                return self._calc_market_stats(df)
+                stats = self._calc_market_stats(df)
+                if stats is not None:
+                    return stats
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot action=parse status=empty"
@@ -2184,13 +2188,15 @@ class AkshareFetcher(BaseFetcher):
             df[code_col], df[name_col], df[close_col], df[pre_close_col], df[amount_col]
         ):
             
-            # 停牌过滤 efinance 的停牌数据有时候会缺失价格显示为 '-'，em 显示为none
-            if pd.isna(current_price) or pd.isna(pre_close) or current_price in ['-'] or pre_close in ['-'] or amount == 0:
+            # 跳过停牌或价格无效的行情行。
+            current_price = safe_float(current_price)
+            pre_close = safe_float(pre_close)
+            if (
+                current_price is None or not np.isfinite(current_price) or current_price <= 0
+                or pre_close is None or not np.isfinite(pre_close) or pre_close <= 0
+                or safe_float(amount) == 0
+            ):
                 continue
-            
-            # em、efinance 为str 需要转换为float
-            current_price = float(current_price)
-            pre_close = float(pre_close)
             
             # 获取去除前缀的纯数字代码
             pure_code = normalize_stock_code(str(code)) 
@@ -2229,6 +2235,9 @@ class AkshareFetcher(BaseFetcher):
                 else:
                     flat_count += 1
                 
+        if up_count + down_count + flat_count == 0:
+            return None
+
         # 统计数量
         stats = {
             'up_count': up_count,
