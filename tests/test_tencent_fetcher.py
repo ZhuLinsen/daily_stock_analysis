@@ -23,6 +23,7 @@ from data_provider.tencent_fetcher import (
     _lots_to_shares,
     _to_tencent_symbol,
 )
+from src.services import market_sentiment
 
 
 def _market_quote(
@@ -87,6 +88,35 @@ def test_tencent_market_stats_runs_last_and_aggregates_exchange_quotes(monkeypat
         "limit_up_count": 2, "limit_down_count": 1, "total_amount": 3.23,
         "coverage": {"received": 6, "expected": 6, "trade_date": "2026-12-07"},
     }
+
+
+@pytest.mark.parametrize("active_timestamp", ["20261207100000", "20261207150000"])
+def test_tencent_sentiment_uses_closing_quotes_only(monkeypatch, active_timestamp):
+    _set_market_roster(monkeypatch, ("600000.SH", "600001.SH", "000001.SZ", "920001.BJ"))
+    manager = DataFetcherManager(fetchers=[TencentFetcher()])
+    monkeypatch.setattr(manager, "_get_tickflow_fetcher", lambda: None)
+    now = datetime(2026, 12, 7, 16)
+    monkeypatch.setattr(market_sentiment, "get_market_now", lambda _: now)
+    monkeypatch.setattr(market_sentiment, "DataFetcherManager", lambda: manager)
+    rows = [
+        _market_quote("sh600000", price="11", timestamp=active_timestamp),
+        _market_quote("sh600001", status="S", amount="0", timestamp="20261207100000"),
+        _market_quote("sz000001"),
+        _market_quote("bj920001"),
+    ]
+    with patch.object(tencent_fetcher.requests, "get", return_value=_quote_response("\n".join(rows))):
+        assert manager.get_market_stats(purpose="market_review:cn")["up_count"] == 1
+        metrics, trace = market_sentiment._market_breadth(now.date())
+
+    if active_timestamp.endswith("100000"):
+        assert trace["status"] == "source_unavailable"
+        assert all(value is None for value in metrics.values())
+    else:
+        assert trace["status"] == "available"
+        assert trace["coverage"]["closing_quotes_verified"]
+        assert trace["coverage"]["received"] == 4
+        assert metrics["advancing_count"] == 1
+        assert metrics["turnover_yuan"] == 200_000_000
 
 
 @pytest.mark.parametrize("stale_extra_quote", [False, True])

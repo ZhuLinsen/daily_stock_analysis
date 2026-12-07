@@ -111,7 +111,9 @@ def test_breadth_uses_manager_fallback_but_pool_failures_remain_missing(monkeypa
 
 
 def test_tencent_coverage_marks_the_snapshot_partial(monkeypatch):
-    coverage = {"received": 5412, "expected": 5500, "trade_date": TARGET.isoformat()}
+    coverage = {
+        "received": 5412, "expected": 5500, "trade_date": TARGET.isoformat(), "closing_quotes_verified": True,
+    }
     manager = SimpleNamespace(get_market_stats=lambda **_: {
         "provider": "TencentFetcher", "up_count": 4000, "down_count": 1400, "flat_count": 12,
         "total_amount": 15800.0, "coverage": coverage,

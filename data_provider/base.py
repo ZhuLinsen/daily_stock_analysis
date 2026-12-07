@@ -3648,7 +3648,10 @@ class DataFetcherManager:
                 continue
             started_at = time.monotonic()
             try:
-                data = fetcher.get_market_stats(**stats_kwargs)
+                if purpose == "market_sentiment" and fetcher.name == "TencentFetcher":
+                    data = fetcher.get_market_stats(**stats_kwargs, require_close=True)
+                else:
+                    data = fetcher.get_market_stats(**stats_kwargs)
                 elapsed = time.monotonic() - started_at
                 if data:
                     logger.info(

@@ -33,6 +33,7 @@ _QUOTE_BATCH_SIZE = 80
 _QUOTE_WORKERS = 4
 _MARKET_STATS_BUDGET_SECONDS = 25
 _MIN_QUOTE_COVERAGE = 0.98
+_MARKET_CLOSE_TIMESTAMP = "150000"
 _QUOTE_ROW = re.compile(r'v_((?:sh|sz|bj)[0-9]{6})="([^"\r\n]*)";')
 
 
@@ -123,7 +124,9 @@ class TencentFetcher(BaseFetcher):
         normalized = normalized[["date", "open", "high", "low", "close", "volume", "amount", "pct_chg"]]
         return normalized
 
-    def get_market_stats(self, *, allow_cache: bool = True) -> Optional[dict[str, Any]]:
+    def get_market_stats(
+        self, *, allow_cache: bool = True, require_close: bool = False,
+    ) -> Optional[dict[str, Any]]:
         """Aggregate fresh quotes for the mainland session using the local equity roster."""
         # Each call requests new quotes, including callers that disallow cached statistics.
         now = get_market_now("cn")
@@ -141,6 +144,7 @@ class TencentFetcher(BaseFetcher):
         fetch_batch = partial(
             self._fetch_market_stats_batch,
             trade_date=trade_date,
+            require_close=require_close,
             deadline=time.monotonic() + _MARKET_STATS_BUDGET_SECONDS,
         )
         quotes: dict[str, _MarketQuote] = {}
@@ -167,11 +171,16 @@ class TencentFetcher(BaseFetcher):
             "limit_up_count": sum(quote.limit_up for quote in priced),
             "limit_down_count": sum(quote.limit_down for quote in priced),
             "total_amount": amount / 1e8,
-            "coverage": {"received": len(quotes), "expected": len(symbols), "trade_date": now.date().isoformat()},
+            "coverage": {
+                "received": len(quotes),
+                "expected": len(symbols),
+                "trade_date": now.date().isoformat(),
+                **({"closing_quotes_verified": True} if require_close else {}),
+            },
         }
 
     def _fetch_market_stats_batch(
-        self, symbols: tuple[str, ...], *, trade_date: str, deadline: float,
+        self, symbols: tuple[str, ...], *, trade_date: str, require_close: bool, deadline: float,
     ) -> dict[str, _MarketQuote]:
         quotes: dict[str, _MarketQuote] = {}
         pending = set(symbols)
@@ -191,7 +200,7 @@ class TencentFetcher(BaseFetcher):
             for symbol, payload in _QUOTE_ROW.findall(response):
                 if symbol not in pending:
                     continue
-                quote = _parse_market_quote(symbol, payload, trade_date)
+                quote = _parse_market_quote(symbol, payload, trade_date, require_close=require_close)
                 if quote is not None:
                     quotes[symbol] = quote
                     pending.remove(symbol)
@@ -239,7 +248,9 @@ def _quote_number(value: str) -> float | None:
     return number if math.isfinite(number) and number >= 0 else None
 
 
-def _parse_market_quote(symbol: str, payload: str, trade_date: str) -> _MarketQuote | None:
+def _parse_market_quote(
+    symbol: str, payload: str, trade_date: str, *, require_close: bool,
+) -> _MarketQuote | None:
     fields = payload.split("~")
     # Field 30 is YYYYMMDDhhmmss. Field 40 identifies halted or delisted symbols.
     if len(fields) < 49 or fields[2] != symbol[2:]:
@@ -259,6 +270,11 @@ def _parse_market_quote(symbol: str, payload: str, trade_date: str) -> _MarketQu
         if amount_wan is None:
             return None
         amount = amount_wan * 1e4
+    # A confirmed zero-turnover suspension has no closing price to contribute.
+    if status == "S" and amount == 0:
+        return _MarketQuote(None, 0.0)
+    if require_close and timestamp[8:] < _MARKET_CLOSE_TIMESTAMP:
+        return None
     if status == "S":
         return _MarketQuote(None, amount)
 

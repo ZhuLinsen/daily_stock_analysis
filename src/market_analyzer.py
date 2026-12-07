@@ -35,7 +35,7 @@ from src.llm.backend_registry import (
     resolve_generation_fallback_backend_id,
 )
 from src.llm.generation_backend import GenerationError, GenerationResult
-from src.schemas.market_light import MARKET_LIGHT_REGIONS, MarketLightSnapshot
+from src.schemas.market_light import MARKET_LIGHT_REGIONS, MarketLightQuoteCoverage, MarketLightSnapshot
 from src.services.run_diagnostics import record_llm_run, record_llm_run_started
 from src.services.intelligence_service import IntelligenceService
 from data_provider.base import DataFetcherManager
@@ -2043,6 +2043,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             }
             reasons = self._build_market_light_reasons_zh(overview, score)
 
+        coverage = overview.tencent_stats_coverage
+        quote_coverage = MarketLightQuoteCoverage(received=coverage[0], expected=coverage[1]) if coverage else None
         snapshot = MarketLightSnapshot(
             region=self.region,
             trade_date=overview.date,
@@ -2054,8 +2056,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             guidance=guidance_map[status],
             dimensions=scores["dimensions"],
             data_quality=str(scores["data_quality"]),
+            quote_coverage=quote_coverage,
         )
-        return snapshot.model_dump()
+        return snapshot.model_dump(exclude_none=True)
 
     def _build_market_light_reasons_zh(self, overview: MarketOverview, score: int) -> List[str]:
         participation = overview.up_count + overview.down_count
@@ -2300,9 +2303,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "limit": {"score": limit_score, "available": limit_available},
         }
 
+        coverage = overview.tencent_stats_coverage
+        incomplete_coverage = coverage is not None and coverage[0] < coverage[1]
         if not index_available:
             data_quality = "unavailable"
-        elif all(dimension["available"] for dimension in dimensions.values()):
+        elif not incomplete_coverage and all(dimension["available"] for dimension in dimensions.values()):
             data_quality = "ok"
         else:
             data_quality = "partial"

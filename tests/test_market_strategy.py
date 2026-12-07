@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from src.core.market_strategy import get_market_strategy_blueprint
-from src.market_analyzer import MarketAnalyzer, MarketOverview
+from src.market_analyzer import MarketAnalyzer, MarketIndex, MarketOverview
 
 
 class TestMarketStrategyBlueprint(unittest.TestCase):
@@ -47,7 +47,10 @@ class TestMarketAnalyzerStrategyPrompt(unittest.TestCase):
             "limit_up_count": 10, "limit_down_count": 20, "total_amount": 9800.0,
             "coverage": {"received": 2940, "expected": 3000, "trade_date": "2026-12-07"},
         }
-        overview = MarketOverview(date="2026-12-07")
+        overview = MarketOverview(
+            date="2026-12-07",
+            indices=[MarketIndex(code="sh000001", name="SSE", current=3200.0, change_pct=0.4)],
+        )
         analyzer._get_market_statistics(overview)
         disclosure = "Tencent quotes covered 2,940/3,000 stocks"
         self.assertIn(disclosure, analyzer._build_review_prompt(overview, []))
@@ -60,6 +63,9 @@ class TestMarketAnalyzerStrategyPrompt(unittest.TestCase):
             result = analyzer._run_daily_review_parts()
         self.assertIn(disclosure, result.report)
         self.assertEqual(result.structured_payload["breadth"]["up_count"], 1000)
+        self.assertEqual(result.market_light_snapshot["data_quality"], "partial")
+        self.assertEqual(result.market_light_snapshot["quote_coverage"], {"received": 2940, "expected": 3000})
+        self.assertTrue(all(item["available"] for item in result.market_light_snapshot["dimensions"].values()))
 
     def test_us_prompt_contains_strategy_plan_section(self):
         with patch("src.market_analyzer.get_config", return_value=SimpleNamespace(report_language="en")):
