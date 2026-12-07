@@ -632,6 +632,82 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
 
         asyncio.run(verify_legacy())
 
+    def test_mcp_server_builder_legacy_fallback_preserves_is_error_without_server_result(self) -> None:
+        @dataclass
+        class _FakeTextContent:
+            type: str
+            text: str
+
+        @dataclass
+        class _FakeCallToolResult:
+            content: List[Any]
+            isError: bool = False
+
+        @dataclass
+        class _FakeServerResult:
+            root: Any
+
+        class _LegacyDecoratorOnlyServer:
+            def __init__(self, _name: str) -> None:
+                self.request_handlers: Dict[Any, Any] = {}
+                self.call_handler = None
+
+            def list_tools(self):
+                def decorator(fn):
+                    return fn
+
+                return decorator
+
+            def call_tool(self):
+                def decorator(fn):
+                    # Emulates mcp.server.lowlevel.Server.call_tool() try/except wrapper:
+                    # returned content gets isError=False, raised exceptions become isError=True.
+                    async def handler(name: str, arguments: Optional[Dict[str, Any]]):
+                        try:
+                            results = await fn(name, arguments or {})
+                            return _FakeServerResult(_FakeCallToolResult(content=list(results), isError=False))
+                        except Exception as exc:
+                            return _FakeServerResult(
+                                _FakeCallToolResult(
+                                    content=[_FakeTextContent(type="text", text=str(exc))],
+                                    isError=True,
+                                )
+                            )
+
+                    self.call_handler = handler
+                    return fn
+
+                return decorator
+
+        fake_types_without_server_result = SimpleNamespace(
+            Tool=lambda **kw: kw,
+            CallToolResult=_FakeCallToolResult,
+            TextContent=_FakeTextContent,
+        )
+        surface = McpReadOnlySurface(config=Config(stock_list=["600519"]))
+        with patch(
+            "src.mcp_server._import_mcp_sdk",
+            return_value=(_LegacyDecoratorOnlyServer, None, fake_types_without_server_result),
+        ):
+            legacy_server, _ = build_mcp_server(surface)
+
+        async def verify_fallback() -> None:
+            assert legacy_server.call_handler is not None
+            ok_res = await legacy_server.call_handler("resolve_stock", {"queries": ["600519"]})
+            self.assertFalse(ok_res.root.isError)
+            ok_payload = json.loads(ok_res.root.content[0].text)
+            self.assertTrue(ok_payload["ok"])
+            self.assertEqual(ok_payload["resolved_count"], 1)
+
+            for bad_args in ({"queries": []}, {"queries": [600519]}, {"queries": ["600519"] * 21}):
+                err_res = await legacy_server.call_handler("resolve_stock", bad_args)
+                self.assertTrue(err_res.root.isError, msg=f"expected isError=True for {bad_args}")
+                err_payload = json.loads(err_res.root.content[0].text)
+                self.assertFalse(err_payload["ok"])
+                self.assertEqual(err_payload["error"], "invalid_arguments")
+
+        asyncio.run(verify_fallback())
+
     def test_mcp_sdk_tools_call_returns_json_invalid_arguments_for_invalid_batch_payloads(self) -> None:
         try:
             import mcp.types as types

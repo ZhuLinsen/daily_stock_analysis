@@ -535,7 +535,22 @@ def _register_call_tool(server: Any, handler: Any, types: Any) -> None:
 
     async def legacy_content_handler(name: str, arguments: Optional[Dict[str, Any]]) -> Any:
         call_result = await handler(name, arguments)
-        return getattr(call_result, "content", call_result)
+        content = getattr(call_result, "content", call_result)
+        if getattr(call_result, "isError", False):
+            error_text = ""
+            if isinstance(content, list) and content:
+                error_text = str(getattr(content[0], "text", "") or "")
+            if not error_text:
+                error_text = json.dumps(
+                    {
+                        "ok": False,
+                        "error": "tool_execution_error",
+                        "message": "Tool call returned an error result.",
+                    },
+                    ensure_ascii=False,
+                )
+            raise RuntimeError(error_text)
+        return content
 
     call_tool()(legacy_content_handler)
 
