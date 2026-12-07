@@ -33,6 +33,7 @@ jobs:
     outputs:
       release_tag: ${{ steps.release_ref.outputs.release_tag }}
       version: ${{ steps.release_ref.outputs.version }}
+      release_sha: ${{ steps.release_ref.outputs.release_sha }}
       revision: ${{ steps.release_ref.outputs.revision }}
     steps:
       - uses: actions/checkout@v5
@@ -49,11 +50,13 @@ jobs:
             RELEASE_TAG="${INPUT_RELEASE_TAG}"
             [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
             git fetch --tags --force
-            git rev-parse "$RELEASE_TAG" >/dev/null
-            git checkout "$RELEASE_TAG"
+            release_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+            git checkout --detach "$release_sha"
           else
             RELEASE_TAG="${GITHUB_REF_NAME}"
             [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            release_sha="$(git rev-parse HEAD)"
+            test "$release_sha" = "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
           fi
           test -f README.md
           TAG_BODY="$(git tag -l --format='%(contents)' "$RELEASE_TAG")"
@@ -64,7 +67,8 @@ jobs:
           fi
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
-          echo "revision=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+          echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
+          echo "revision=${release_sha:0:12}" >> "$GITHUB_OUTPUT"
 
   pre-release-gate:
     name: Pre-release Gate (${{ matrix.shard }}/3)
@@ -77,7 +81,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ needs.validate-release.outputs.release_tag }}
+          ref: ${{ needs.validate-release.outputs.release_sha }}
 
       - uses: actions/setup-python@v6
         with:
@@ -136,15 +140,19 @@ jobs:
       - name: Generate release notes from merged PRs and labels
         env:
           RELEASE_TAG: ${{ needs.validate-release.outputs.release_tag }}
+          RELEASE_SHA: ${{ needs.validate-release.outputs.release_sha }}
           GH_REPO: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python .github/scripts/build_release_notes.py /tmp/release_body.md
+        run: |
+          set -euo pipefail
+          test "$RELEASE_SHA" = "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          python .github/scripts/build_release_notes.py /tmp/release_body.md
 
       - uses: actions/upload-artifact@v6
         with:
           name: release-notes-${{ needs.validate-release.outputs.release_tag }}
           path: /tmp/release_body.md
-          retention-days: 7
+          retention-days: 30
           if-no-files-found: error
 
   docker-build:
@@ -168,7 +176,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ needs.validate-release.outputs.release_tag }}
+          ref: ${{ needs.validate-release.outputs.release_sha }}
 
       - uses: docker/setup-buildx-action@v3
 
@@ -282,7 +290,25 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+      actions: read
     steps:
+      - name: Verify release artifacts before registry publication
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.validate-release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          artifact_names="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+            --jq '.artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name')"
+          for artifact in release-notes desktop-windows desktop-macos-arm64 desktop-macos-x64; do
+            name="${artifact}-${RELEASE_TAG}"
+            if ! grep -Fxq -- "$name" <<< "$artifact_names"; then
+              echo "::error::Missing or expired release artifact: $name. Re-run all jobs to rebuild release assets."
+              exit 1
+            fi
+          done
+
       - uses: actions/download-artifact@v7
         with:
           pattern: docker-digests-*
@@ -409,7 +435,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ needs.validate-release.outputs.release_tag }}
+          ref: ${{ needs.validate-release.outputs.release_sha }}
           fetch-depth: 0
 
       - name: Export version environment
@@ -499,7 +525,7 @@ jobs:
 
       - uses: actions/upload-artifact@v6
         with:
-          retention-days: 7
+          retention-days: 30
           name: desktop-windows-${{ env.RELEASE_TAG }}
           path: dist/release-assets/*
           if-no-files-found: error
@@ -521,7 +547,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ needs.validate-release.outputs.release_tag }}
+          ref: ${{ needs.validate-release.outputs.release_sha }}
           fetch-depth: 0
 
       - name: Export version environment
@@ -582,7 +608,7 @@ jobs:
 
       - uses: actions/upload-artifact@v6
         with:
-          retention-days: 7
+          retention-days: 30
           name: desktop-macos-${{ matrix.arch }}-${{ env.RELEASE_TAG }}
           path: dist/release-assets/*.dmg
           if-no-files-found: error
@@ -598,7 +624,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ needs.validate-release.outputs.release_tag }}
+          ref: ${{ needs.validate-release.outputs.release_sha }}
 
       - uses: actions/download-artifact@v7
         with:
