@@ -223,6 +223,90 @@ class TestComputeMaStatus(unittest.TestCase):
         self.assertIn("震荡", status)
 
 
+class TestTencentEfinanceVolumeNormalization(unittest.TestCase):
+    def setUp(self) -> None:
+        self.pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        self.pipeline.config = SimpleNamespace()
+        self.pipeline.search_service = None
+        self.trend = TrendAnalysisResult(code="600408", ma5=3.8)
+        self.quote = UnifiedRealtimeQuote(
+            code="600408",
+            source=RealtimeSource.TENCENT,
+            price=3.8,
+            volume=114_302_600,
+            provider_timestamp="2026-12-04T15:00:00+08:00",
+        )
+
+    def test_previous_session_volume_ratio_with_lots_or_shares(self) -> None:
+        for phase_name, day, hour in (
+            ("intraday", 4, 14),
+            ("postmarket", 4, 16),
+            ("non_trading", 5, 12),
+        ):
+            now = datetime(2026, 12, day, hour, tzinfo=ZoneInfo("Asia/Shanghai"))
+            trading_day = phase_name != "non_trading"
+            phase = {
+                "phase": phase_name,
+                "is_trading_day": trading_day,
+                "session_date": now.date().isoformat(),
+            }
+            for source, volume in (
+                ("EfinanceFetcher", 1_368_966),
+                ("TushareFetcher", 136_896_600),
+            ):
+                with self.subTest(phase=phase_name, source=source):
+                    previous_session = {
+                        "date": "2026-12-03",
+                        "data_source": source,
+                        "close": 3.92,
+                        "volume": volume,
+                    }
+                    other_bar = {
+                        "date": "2026-12-02" if trading_day else "2026-12-04",
+                        "data_source": "EfinanceFetcher",
+                        "close": 3.8,
+                        "volume": 1_143_026,
+                    }
+                    latest, previous = (
+                        (previous_session, other_bar) if trading_day else (other_bar, previous_session)
+                    )
+                    if phase_name == "intraday":
+                        self.quote.provider_timestamp = "2026-12-04T13:59:00+08:00"
+                    else:
+                        self.quote.provider_timestamp = "2026-12-04T15:00:00+08:00"
+                    context = {
+                        "code": "600408",
+                        "date": latest["date"],
+                        "today": latest,
+                        "yesterday": previous,
+                    }
+                    with patch("src.core.pipeline.get_market_now", return_value=now):
+                        enhanced = self.pipeline._enhance_context(
+                            context, self.quote, None, self.trend,
+                            fundamental_context={}, market_phase_context=phase,
+                        )
+
+                    self.assertEqual(enhanced["yesterday"], previous_session)
+                    self.assertEqual(enhanced["today"]["volume"], 114_302_600)
+                    self.assertEqual(enhanced["volume_change_ratio"], 0.83)
+
+    def test_realtime_trend_overlay_compares_history_in_shares(self) -> None:
+        frame = _make_historical_df(last_date=date(2026, 12, 3))
+        frame["volume"] = 1_368_966
+        frame["data_source"] = "EfinanceFetcher"
+        # A previous fallback row already contains shares.
+        frame.loc[frame.index[-1], ["volume", "data_source"]] = [136_896_600, "TushareFetcher"]
+        now = datetime(2026, 12, 4, 14, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+        with patch("src.core.pipeline.get_market_now", return_value=now), patch(
+            "src.core.pipeline.is_market_open", return_value=True
+        ):
+            result = self.pipeline._augment_historical_with_realtime(frame, self.quote, "600408")
+
+        self.assertEqual(list(result["volume"].tail(6)), [136_896_600] * 5 + [114_302_600])
+        self.assertEqual(frame.iloc[0]["volume"], 1_368_966)
+
+
 class TestEnhanceContextRealtimeOverride(unittest.TestCase):
     """_enhance_context 使用实时行情和趋势结果覆盖 today 的测试。"""
 

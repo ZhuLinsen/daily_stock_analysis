@@ -31,7 +31,7 @@ from src.config import FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT, get_config, Co
 from src.storage import get_db
 from data_provider import DataFetcherManager
 from data_provider.base import is_bse_code, normalize_stock_code
-from data_provider.realtime_types import ChipDistribution
+from data_provider.realtime_types import ChipDistribution, RealtimeSource
 from src.analyzer import (
     GeminiAnalyzer,
     AnalysisResult,
@@ -130,6 +130,9 @@ from bot.models import BotMessage
 
 
 logger = logging.getLogger(__name__)
+
+# Eastmoney CN daily K-lines are stored as returned by EfinanceFetcher, in lots.
+_EFINANCE_CN_SHARES_PER_LOT = 100
 
 
 class _DaemonThreadStockExecutor:
@@ -1514,14 +1517,19 @@ class StockAnalysisPipeline:
                             )
                     except (TypeError, ValueError):
                         pass
-                if vol is not None and enhanced.get('yesterday'):
-                    yest_vol = enhanced['yesterday'].get('volume') if isinstance(
-                        enhanced['yesterday'], dict
-                    ) else None
+                yesterday = enhanced.get('yesterday')
+                if vol is not None and isinstance(yesterday, dict):
+                    yest_vol = yesterday.get('volume')
                     if yest_vol is not None:
                         try:
                             yv = float(yest_vol)
                             if yv > 0:
+                                if (
+                                    market_code == 'cn'
+                                    and source_name == RealtimeSource.TENCENT.value
+                                    and yesterday.get('data_source') == 'EfinanceFetcher'
+                                ):
+                                    yv *= _EFINANCE_CN_SHARES_PER_LOT
                                 enhanced['volume_change_ratio'] = round(
                                     float(vol) / yv, 2
                                 )
@@ -3509,6 +3517,20 @@ class StockAnalysisPipeline:
         vol = getattr(realtime_quote, 'volume', None) or 0
         amt = getattr(realtime_quote, 'amount', None)
         pct = getattr(realtime_quote, 'change_pct', None)
+
+        source = getattr(realtime_quote, 'source', None)
+        if (
+            market == 'cn'
+            and vol
+            and getattr(source, 'value', source) == RealtimeSource.TENCENT.value
+            and {'data_source', 'volume'}.issubset(df.columns)
+        ):
+            # Align Efinance daily rows with the Tencent share volume before calculating trend indicators.
+            efinance_rows = df['data_source'].eq('EfinanceFetcher')
+            if efinance_rows.any():
+                df = df.assign(volume=df['volume'].where(
+                    ~efinance_rows, df['volume'] * _EFINANCE_CN_SHARES_PER_LOT
+                ))
 
         if last_date >= market_today:
             # 使用实时收盘价更新最后一行；先复制，避免修改调用方传入的 df。
