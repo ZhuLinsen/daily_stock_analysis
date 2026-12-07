@@ -3641,12 +3641,17 @@ class DataFetcherManager:
                     e,
                 )
 
-        for fetcher in self._fetchers:
+        # Tencent needs a full-market fan-out. Always try the existing stats
+        # providers first, even if TENCENT_PRIORITY promotes its daily K-lines.
+        for fetcher in sorted(self._fetchers, key=lambda source: source.name == "TencentFetcher"):
             if fetcher.name == "TickFlowFetcher":
                 continue
             started_at = time.monotonic()
             try:
-                data = fetcher.get_market_stats(**stats_kwargs)
+                if purpose == "market_sentiment" and fetcher.name == "TencentFetcher":
+                    data = fetcher.get_market_stats(**stats_kwargs, require_close=True)
+                else:
+                    data = fetcher.get_market_stats(**stats_kwargs)
                 elapsed = time.monotonic() - started_at
                 if data:
                     logger.info(

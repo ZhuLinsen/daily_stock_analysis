@@ -35,7 +35,7 @@ from src.llm.backend_registry import (
     resolve_generation_fallback_backend_id,
 )
 from src.llm.generation_backend import GenerationError, GenerationResult
-from src.schemas.market_light import MARKET_LIGHT_REGIONS, MarketLightSnapshot
+from src.schemas.market_light import MARKET_LIGHT_REGIONS, MarketLightQuoteCoverage, MarketLightSnapshot
 from src.services.run_diagnostics import record_llm_run, record_llm_run_started
 from src.services.intelligence_service import IntelligenceService
 from data_provider.base import DataFetcherManager
@@ -239,6 +239,8 @@ class MarketOverview:
             self.up_count, self.down_count, self.flat_count,
             self.limit_up_count, self.limit_down_count, self.total_amount,
         ))
+
+    tencent_stats_coverage: tuple[int, int] | None = None
 
 
 @dataclass
@@ -855,6 +857,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 overview.total_amount = stats.get('total_amount', 0.0)
                 overview.market_stats_received = True
 
+                coverage = stats.get("coverage")
+                if coverage:
+                    overview.tencent_stats_coverage = (coverage["received"], coverage["expected"])
                 logger.info(
                     "[Market] %s action=get_market_stats status=success up=%s down=%s flat=%s "
                     "limit_up=%s limit_down=%s amount=%.0f(100M)",
@@ -1186,6 +1191,18 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 self._log_context(),
             )
         return self._with_tw_index_coverage(self._generate_template_review(overview, news), overview)
+
+    def _tencent_stats_coverage_note(self, overview: MarketOverview, language: str) -> str:
+        coverage = overview.tencent_stats_coverage
+        if not coverage:
+            return ""
+        received, expected = coverage
+        count = f"{received:,}/{expected:,}"
+        return {
+            "zh": f"市场统计来自腾讯行情，覆盖本地沪深北股票名单中的 {count} 只；统计值仅反映已覆盖标的。",
+            "en": f"Tencent quotes covered {count} stocks on the local mainland roster. Market statistics reflect covered symbols only.",
+            "ko": f"텐센트 시세는 중국 본토 종목 명단 중 {count}개를 포함합니다. 시장 통계는 해당 종목만 반영합니다.",
+        }[language]
 
     def _tw_index_coverage_lines(self, overview: MarketOverview) -> List[str]:
         """Keep missing Taiwan index coverage explicit even when an LLM omits it."""
@@ -2043,6 +2060,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             }
             reasons = self._build_market_light_reasons_zh(overview, score)
 
+        coverage = overview.tencent_stats_coverage
+        quote_coverage = MarketLightQuoteCoverage(received=coverage[0], expected=coverage[1]) if coverage else None
         snapshot = MarketLightSnapshot(
             region=self.region,
             trade_date=overview.date,
@@ -2054,8 +2073,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             guidance=guidance_map[status],
             dimensions=scores["dimensions"],
             data_quality=str(scores["data_quality"]),
+            quote_coverage=quote_coverage,
         )
-        return snapshot.model_dump()
+        return snapshot.model_dump(exclude_none=True)
 
     def _build_market_light_reasons_zh(self, overview: MarketOverview, score: int) -> List[str]:
         participation = overview.up_count + overview.down_count
@@ -2300,9 +2320,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "limit": {"score": limit_score, "available": limit_available},
         }
 
+        coverage = overview.tencent_stats_coverage
+        incomplete_coverage = coverage is not None and coverage[0] < coverage[1]
         if not index_available:
             data_quality = "unavailable"
-        elif all(dimension["available"] for dimension in dimensions.values()):
+        elif not incomplete_coverage and all(dimension["available"] for dimension in dimensions.values()):
             data_quality = "ok"
         else:
             data_quality = "partial"
@@ -2459,6 +2481,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         stats_block = ""
         sector_block = ""
         data_limits_block = ""
+        source_note = self._tencent_stats_coverage_note(overview, review_language)
         if review_language == "en":
             if has_stats:
                 stats_block = f"""## Market Breadth
@@ -2485,6 +2508,8 @@ Focus on specific themes when available. Use broad industries as context."""
                 data_limit_lines.append(f"- {_MARKET_STATS_UNAVAILABLE['en']}")
             if not self.profile.has_sector_rankings:
                 data_limit_lines.append("- Sector/theme ranking data is not available for this market.")
+            if source_note:
+                data_limit_lines.append(f"- {source_note}")
             if data_limit_lines:
                 data_limits_block = "## Data Limits\n" + "\n".join(data_limit_lines)
         else:
@@ -2511,6 +2536,8 @@ Focus on specific themes when available. Use broad industries as context."""
                 data_limit_lines.append(f"- {_MARKET_STATS_UNAVAILABLE['zh']}")
             if not self.profile.has_sector_rankings:
                 data_limit_lines.append("- 该市场暂无行业板块/概念题材涨跌榜。")
+            if source_note:
+                data_limit_lines.append(f"- {source_note}")
             if data_limit_lines:
                 data_limits_block = "## 数据边界\n" + "\n".join(data_limit_lines)
 
@@ -2867,6 +2894,11 @@ Market conditions can change quickly. The data above is for reference only and d
                 title = _DATA_LIMITS_TITLES[language]
                 report = f"{report.rstrip()}\n\n### {title}\n- {note}\n"
         snapshot = self.build_market_light_snapshot(overview) if self._supports_market_light() else None
+        language = self._get_output_language()
+        source_note = self._tencent_stats_coverage_note(overview, language)
+        if source_note and source_note not in report:
+            heading = {"zh": "数据边界", "en": "Data Limits", "ko": "데이터 한계"}[language]
+            report = f"{report.rstrip()}\n\n### {heading}\n- {source_note}\n"
         structured_payload = self.build_market_review_payload(
             overview,
             news,
