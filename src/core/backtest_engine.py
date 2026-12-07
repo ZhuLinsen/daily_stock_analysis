@@ -860,35 +860,28 @@ class BacktestEngine:
                 and open_price is not None
                 and open_price >= take_profit_value
             )
-            if open_stop_hit:
-                hit_sl = True
-                first_hit_date = bar.date
-                first_hit_days = idx
-                first_hit = "stop_loss"
-                exit_price = open_price
-                exit_reason = "stop_loss"
-                break
-            if open_tp_hit:
-                hit_tp = True
-                first_hit_date = bar.date
-                first_hit_days = idx
-                first_hit = "take_profit"
-                exit_price = take_profit_value
-                exit_reason = "take_profit"
-                break
-
-            stop_hit = (
+            stop_hit = open_stop_hit or (
                 stop_loss_value is not None
                 and (
                     (low is not None and low <= stop_loss_value)
-                    or (close is not None and close <= stop_loss_value)
+                    or (
+                        low is None
+                        and not open_tp_hit
+                        and close is not None
+                        and close <= stop_loss_value
+                    )
                 )
             )
-            tp_hit = (
+            tp_hit = open_tp_hit or (
                 take_profit_value is not None
                 and (
                     (high is not None and high >= take_profit_value)
-                    or (close is not None and close >= take_profit_value)
+                    or (
+                        high is None
+                        and not open_stop_hit
+                        and close is not None
+                        and close >= take_profit_value
+                    )
                 )
             )
             stop_definitely_missed = (
@@ -903,16 +896,18 @@ class BacktestEngine:
             # NaN written via save_daily_data becomes SQLite NULL.
             # 1. If neither target was already resolved at open, any active target that is
             #    neither confirmed hit nor ruled out by a finite bound makes hit ordering undecidable.
-            # 2. If stop-loss triggers under v1.2 without a usable open price, and open is non-finite
-            #    or the bar carries an open field whose low is missing / below stop_loss (meaning a
-            #    gap-down open < stop_loss cannot be ruled out), min(stop_loss, open) is undecidable.
-            if (not stop_hit and not stop_definitely_missed) or (
-                not tp_hit and not tp_definitely_missed
-            ):
-                return (None, None, "not_applicable", None, None, None, None)
+            # 2. If stop-loss triggers under v1.2 without a usable open price, and the bar has a
+            #    non-finite open or carries an open field while low is missing or strictly below
+            #    stop_loss, min(stop_loss, open) is undecidable. When low == stop_loss, open >= low
+            #    guarantees fill price == stop_loss identically for NaN->NULL and non-finite open.
+            if not open_stop_hit and not open_tp_hit:
+                if (not stop_hit and not stop_definitely_missed) or (
+                    not tp_hit and not tp_definitely_missed
+                ):
+                    return (None, None, "not_applicable", None, None, None, None)
 
             if stop_hit and use_gap_open_stop_fill and open_price is None:
-                if bad_open or (has_open_attr and (low is None or low < stop_loss_value)):
+                if (bad_open or has_open_attr) and (low is None or low < stop_loss_value):
                     return (None, None, "not_applicable", None, None, None, None)
 
             if stop_hit:

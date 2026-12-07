@@ -4651,6 +4651,30 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertEqual(rows_2d[0].simulated_exit_price, 110.0)
         self.assertAlmostEqual(rows_2d[0].simulated_return_pct, 10.0)
 
+        # 6. OR-COM-24b74f4f: full 4-price finite bar where open >= TP and low <= SL retains v1.2 ambiguous semantics
+        ambig_row = _seed_and_run(
+            "600507",
+            {"open": 112.0, "high": 114.0, "low": 93.0, "close": 100.0},
+            stop_loss=95.0,
+            take_profit=110.0,
+        )
+        self.assertEqual(ambig_row.first_hit, "ambiguous")
+        self.assertEqual(ambig_row.simulated_exit_reason, "ambiguous_stop_loss")
+        self.assertEqual(ambig_row.simulated_exit_price, 95.0)
+        self.assertAlmostEqual(ambig_row.simulated_return_pct, -5.0)
+
+        # 7. OR-COR-e419d223: exact-touch low == SL with open=+inf or open=NaN->NULL both fill at SL=95.0
+        for exact_code, exact_open in (("600508", float("inf")), ("600509", float("nan"))):
+            exact_row = _seed_and_run(
+                exact_code,
+                {"open": exact_open, "high": 104.0, "low": 95.0, "close": 100.0},
+                stop_loss=95.0,
+                take_profit=None,
+            )
+            self.assertEqual(exact_row.first_hit, "stop_loss")
+            self.assertEqual(exact_row.simulated_exit_price, 95.0)
+            self.assertAlmostEqual(exact_row.simulated_return_pct, -5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

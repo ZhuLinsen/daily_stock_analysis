@@ -867,6 +867,40 @@ class BacktestEngineTestCase(unittest.TestCase):
             self.assertIsNone(res_null_open_gap_down_sl["simulated_exit_price"])
             self.assertIsNone(res_null_open_gap_down_sl["simulated_return_pct"])
 
+        # OR-COM-24b74f4f: full 4-price finite bar where both SL and TP hit retains baseline v1.2 ambiguous semantics
+        res_full_ohlc_ambiguous = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=112.0, high=114.0, low=93.0, close=100.0),
+            ],
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_full_ohlc_ambiguous["first_hit"], "ambiguous")
+        self.assertEqual(res_full_ohlc_ambiguous["simulated_exit_reason"], "ambiguous_stop_loss")
+        self.assertEqual(res_full_ohlc_ambiguous["simulated_exit_price"], 95.0)
+        self.assertAlmostEqual(res_full_ohlc_ambiguous["simulated_return_pct"], -5.0)
+
+        # OR-COR-e419d223: exact-touch low == SL proves open >= SL so NaN->NULL and +inf open both fill at SL
+        for exact_open in (None, math.inf):
+            res_exact_touch_sl = BacktestEngine.evaluate_single(
+                operation_advice="买入",
+                analysis_date=date(2024, 1, 1),
+                start_price=100.0,
+                forward_bars=[
+                    OhlcBar(date=date(2024, 1, 2), open=exact_open, high=104.0, low=95.0, close=100.0),
+                ],
+                stop_loss=95.0,
+                take_profit=None,
+                config=cfg,
+            )
+            self.assertEqual(res_exact_touch_sl["first_hit"], "stop_loss")
+            self.assertEqual(res_exact_touch_sl["simulated_exit_price"], 95.0)
+            self.assertAlmostEqual(res_exact_touch_sl["simulated_return_pct"], -5.0)
+
     def test_long_with_missing_end_close_and_no_early_exit_returns_error(self):
         cfg = EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0, engine_version="v1.2")
 
