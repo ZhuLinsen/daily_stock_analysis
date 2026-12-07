@@ -53,19 +53,33 @@ export interface QuantTelemetrySummary {
 const INDICATOR_PREFIX_RE = /(?:MA|BOLL|RSI|KDJ|MACD|WR|BIAS|T\+)\s*(?:\d+\s*\/\s*)*$/i;
 const NON_PRICE_UNIT_RE = /^(?:%|percent(?:age)?\b|百分之|퍼센트|日|周|週|月|年|天|个交易日|倍|거래일|일|주|개월|년|배|(?:[-‐‑–]\s*)?(?:(?:trading\s+)?(?:days?|sessions?|periods?)|weeks?|months?|years?|times?|x|d)\b)/i;
 const MOVING_AVERAGE_PERIOD_LIST_RE = /\b\d+(?:\.\d+)?(?:(?:\s*[-‐‑–—/,、·，]+\s*(?:(?:and|or|to|&|和|및|와)\s*)?|\s+(?:and|or|to|&|和|및|와)\s*|(?:和|및|와)\s*)\d+(?:\.\d+)?){1,}\s*(?:[-‐‑–—]\s*)?(?:(?:trading\s+)?(?:days?|sessions?|periods?|weeks?|months?|years?|d)|日|周|週|月|年|天|거래일|일|주|개월|년|배|MA|moving\s+averages?)(?![A-Za-z])/giu;
-const CURRENT_PRICE_CONTEXT_RE = /(?:current|latest|last|market)\s+price(?:\s+(?:is|of|at))?\s*[:：]?\s*(?:about|around|approx(?:imately)?|approximately)?\s*(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY)\s*)?$/i;
-const CJK_CURRENT_PRICE_CONTEXT_RE = /(?:当前价(?:格)?|目前价(?:格)?|现价)\s*(?:(?:约|大约)\s*)?(?:(?:是|为|在)\s*)?(?:[:：]\s*)?(?:(?:约|大约)\s*)?(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY)\s*)?$/iu;
-const KOREAN_CURRENT_PRICE_CONTEXT_RE = /(?:현재\s*가격?|시세)\s*(?:는|이|가)?\s*(?:[:：]\s*)?약?\s*(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY)\s*)?$/iu;
+const CURRENCY_PREFIX_SOURCE = '(?:(?:(?:HK|US|NT|AU|A)\\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\\b)\\s*)';
+const CURRENT_PRICE_CONTEXT_RE = new RegExp(
+  `(?:current|latest|last|market)\\s+price(?:\\s+(?:is|of|at))?\\s*[:：]?\\s*(?:about|around|approx(?:imately)?|approximately)?\\s*${CURRENCY_PREFIX_SOURCE}?$`,
+  'i',
+);
+const CJK_CURRENT_PRICE_CONTEXT_RE = new RegExp(
+  `(?:当前价(?:格)?|目前价(?:格)?|现价)\\s*(?:(?:约|大约)\\s*)?(?:(?:是|为|在)\\s*)?(?:[:：]\\s*)?(?:(?:约|大约)\\s*)?${CURRENCY_PREFIX_SOURCE}?$`,
+  'iu',
+);
+const KOREAN_CURRENT_PRICE_CONTEXT_RE = new RegExp(
+  `(?:현재\\s*가격?|시세)\\s*(?:는|이|가)?\\s*(?:[:：]\\s*)?약?\\s*${CURRENCY_PREFIX_SOURCE}?$`,
+  'iu',
+);
 
-const PRICE_UNIT_AFTER_RE = /^\s*(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY|dollars?|euros?)\b|元|美元|美金|港元|港币|港幣|日元|新台币|新臺幣|円|원)/iu;
-const PRICE_UNIT_BEFORE_RE = /(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY)\s*)$/iu;
+const PRICE_UNIT_AFTER_RE = /^\s*(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY|dollars?|euros?)\b|元|美元|美金|港元|港币|港幣|澳元|澳币|日元|新台币|新臺幣|円|원)/iu;
+const PRICE_UNIT_BEFORE_RE = /(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\b)\s*$/iu;
 const RATIO_CONTEXT_RE = /(?:risk\s*[-/]?\s*(?:to\s*[-/]?\s*)?(?:reward|return)|reward\s*(?:[-/]?\s*to\s*[-/]?\s*risk|[-/]\s*risk)|risk\s*reward|ratio|R\s*\/\s*R|风险\s*(?:回报|收益)|回报比|收益比|比率|손익\s*비)/iu;
 
 function isRatioCandidate(segment: string, start: number, end: number): boolean {
-  for (const match of segment.matchAll(/\d+(?:\.\d+)?\s*([:：∶︓﹕꞉/／]|比|to)\s*\d+(?:\.\d+)?/gi)) {
+  for (const match of segment.matchAll(/(?<![A-Za-z.\d])\d+(?:\.\d+)?\s*([:：∶︓﹕꞉/／]|比|to)\s*\d+(?:\.\d+)?/gi)) {
     const matchStart = match.index ?? 0;
     const matchEnd = matchStart + match[0].length;
     if (start < matchStart || end > matchEnd) {
+      continue;
+    }
+
+    if (INDICATOR_PREFIX_RE.test(segment.slice(0, matchStart))) {
       continue;
     }
 
@@ -133,7 +147,7 @@ function isMovingAveragePeriod(segment: string, start: number, end: number): boo
       return false;
     }
     // Keep an explicitly labelled first price in "$48, 20-day ...".
-    if (start === matchStart && /(?:[$¥₩]|(?:buy|entry|price|take\s*profit|stop\s*-?\s*loss|理想买入|次优买入|买入价|买点|价格|止盈|止损)\s*[:：]?\s*)[^\d]*$/iu.test(prefix)) {
+    if (start === matchStart && /(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\b|(?:buy|entry|price|take\s*profit|stop\s*-?\s*loss|理想买入|次优买入|买入价|买点|价格|止盈|止损)\s*[:：]?\s*)[^\d]*$/iu.test(prefix)) {
       return false;
     }
     return true;
@@ -157,7 +171,7 @@ function isIndicatorThresholdCandidate(prefix: string): boolean {
 function isCurrentPriceCandidate(prefix: string): boolean {
   return CURRENT_PRICE_CONTEXT_RE.test(prefix)
     || CJK_CURRENT_PRICE_CONTEXT_RE.test(prefix)
-    || /(?:当前价(?:格)?|目前价(?:格)?|现价)\s*[:：]\s*(?:约|大约)?\s*(?:是|为|在)\s*(?:[$¥₩]|(?:USD|CNY|HKD|TWD|KRW|JPY)\s*)?$/iu.test(prefix)
+    || /(?:当前价(?:格)?|目前价(?:格)?|现价)\s*[:：]\s*(?:约|大约)?\s*(?:是|为|在)\s*(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|(?:AUD|USD|CNY|HKD|TWD|KRW|JPY)\s*)?$/iu.test(prefix)
     || KOREAN_CURRENT_PRICE_CONTEXT_RE.test(prefix);
 }
 
@@ -205,9 +219,9 @@ export function parseStrategyPriceLevel(raw?: string | null): number | null {
   const cleaned = raw.replace(/(?<!\d)\d{1,2}，(?=\d{3}\b)/g, match => match.replace('，', ''))
     .replace(/，/g, '\uE000').normalize('NFKC')
     .replace(/(?<![\d.])\d{1,2},\d{3}(?!,\d{3})\b/g, match => match.replace(',', ''))
-    .replace(/(?<![\d.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?=\s*(?:[$¥₩]|USD|CNY|HKD|TWD|KRW|JPY|元|美元|美金|港元|港币|港幣|日元|新台币|新臺幣|円|원))/giu, match => match.replace(/,/g, ''))
+    .replace(/(?<![\d.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?=\s*(?:(?:HK|US|NT|AU|A)\$|[$¥₩]|AUD|USD|CNY|HKD|TWD|KRW|JPY|元|美元|美金|港元|港币|港幣|澳元|澳币|日元|新台币|新臺幣|円|원))/giu, match => match.replace(/,/g, ''))
     .replace(/\uE000/g, ',').trim();
-  const parenthesizedPrice = /^\(\s*(?:[¥$₩]\s*)?(\d+(?:\.\d+)?)(?:\s*[元円원])?\s*\)$/.exec(cleaned);
+  const parenthesizedPrice = /^\(\s*(?:(?:(?:HK|US|NT|AU|A)\$|[¥$₩]|AUD|USD|CNY|HKD|TWD|KRW|JPY)\s*)?(\d+(?:\.\d+)?)(?:\s*(?:AUD|USD|CNY|HKD|TWD|KRW|JPY|澳元|澳币|港元|港币|港幣|美元|美金|[元円원]))?\s*\)$/iu.exec(cleaned);
   // Report templates put indicator values and supporting conditions in parentheses.
   // Strip indicator annotations, but retain explicit prices in parentheses such as
   // "stop-loss: ($48)" or "止损位：跌破前低（48元）".

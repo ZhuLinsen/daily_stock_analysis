@@ -127,29 +127,106 @@ def test_f1_legacy_get_and_next_accept_keep_actual_provenance(action_chat_api, d
     assert db.read_chat_session_snapshot(sid) == after
 
 
+_STOCK_INDEX_CACHE_KEYS = (
+    "_STOCK_INDEX_CACHE",
+    "_STOCK_CODE_LOOKUP_CACHE",
+    "_STOCK_CODE_CANDIDATES_CACHE",
+    "_ACTIVE_INDEX_ROWS_CACHE",
+    "_CHAT_INDEX_PAYLOAD_CACHE",
+    "_CHAT_STOCK_LOOKUP_CACHE",
+    "_REMOTE_INDEX_VALIDITY_CACHE",
+)
+
+
+def _freeze_value(value):
+    from types import MappingProxyType
+
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(v) for v in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_value(v) for v in value)
+    return value
+
+
+def _prepare_frozen_snapshot(loader):
+    raw = {k: getattr(loader, k) for k in _STOCK_INDEX_CACHE_KEYS}
+    frozen = {}
+    for key, val in raw.items():
+        if key == "_CHAT_STOCK_LOOKUP_CACHE" and isinstance(val, dict):
+            frozen[key] = {
+                sub_k: (sub_v if sub_k == "index_rows" else _freeze_value(sub_v))
+                for sub_k, sub_v in val.items()
+            }
+        elif key == "_ACTIVE_INDEX_ROWS_CACHE" and isinstance(val, list):
+            frozen[key] = val  # 33 rows: deep-copied per test to keep list type
+        else:
+            frozen[key] = _freeze_value(val)
+    return frozen
+
+
+def _instantiate_isolated_snapshot(frozen):
+    import copy
+    from types import MappingProxyType
+
+    out = {}
+    for key, val in frozen.items():
+        if key == "_CHAT_STOCK_LOOKUP_CACHE" and isinstance(val, dict):
+            out[key] = MappingProxyType({
+                sub_k: (copy.deepcopy(sub_v) if sub_k == "index_rows" else sub_v)
+                for sub_k, sub_v in val.items()
+            })
+        elif key == "_ACTIVE_INDEX_ROWS_CACHE" and isinstance(val, list):
+            out[key] = copy.deepcopy(val)
+        else:
+            out[key] = val
+    return out
+
+
+@pytest.fixture(scope="module")
+def _validated_default_stock_index_snapshot():
+    """Load, validate, and freeze the default stock index once per module for read-only F2 cases."""
+    from src.data import stock_index_loader as loader
+    from src.services.stock_index_remote_service import validate_stock_index_payload
+    from src.services.stock_list_parser import default_index_registry
+
+    loader.clear_stock_index_cache()
+    registry = default_index_registry()
+    payload = loader._CHAT_INDEX_PAYLOAD_CACHE
+    validate_stock_index_payload(payload)
+    loader._validate_index_rows_semantics(
+        loader._extract_active_index_rows(payload),
+        loader._extract_active_non_index_rows(payload),
+    )
+    loader.get_chat_stock_lookup()
+    snapshot = _prepare_frozen_snapshot(loader)
+    loader.clear_stock_index_cache()
+    return registry, snapshot
+
+
 @pytest.mark.parametrize("token, only_other_market, runner, marker", [
     ("005930", False, False, 11), ("005930", True, False, None),
     ("005930.KS", False, False, 77), ("600519", False, False, 33),
     ("sh000001", False, False, None), ("300750", False, False, None),
     ("005930", False, True, 11),
 ])
-def test_f2_validated_target_reaches_summary_recent_and_sql(db, monkeypatch, token, only_other_market, runner, marker):
+def test_f2_validated_target_reaches_summary_recent_and_sql(
+    db, monkeypatch, _validated_default_stock_index_snapshot, token, only_other_market, runner, marker,
+):
     from src.agent.factory import get_tool_registry
     from src.agent.tools import execution, backtest_tools
     from src.agent.tool_surface import ToolSurface
     from src.data import stock_index_loader as loader
-    from src.services.stock_index_remote_service import validate_stock_index_payload
-    from src.services.stock_list_parser import default_index_registry, parse_analysis_target
+    from src.services.stock_list_parser import parse_analysis_target
     from src.services.agent_chat_session_service import AgentChatSessionService
     from src.storage import AnalysisHistory, BacktestSummary, BacktestResult
     from src.services.backtest_service import BacktestService
 
     monkeypatch.setattr(backtest_tools, "_backtest_service", BacktestService(db))
-    loader.clear_stock_index_cache()
-    registry = default_index_registry()
-    payload = loader._CHAT_INDEX_PAYLOAD_CACHE
-    validate_stock_index_payload(payload)
-    loader._validate_index_rows_semantics(loader._extract_active_index_rows(payload), loader._extract_active_non_index_rows(payload))
+    registry, snapshot = _validated_default_stock_index_snapshot
+    for key, val in _instantiate_isolated_snapshot(snapshot).items():
+        monkeypatch.setattr(loader, key, val)
     engine = Config.get_instance().backtest_engine_version
     service = AgentChatSessionService(db)
     resolved = service.prepare_session_turn(Config.get_instance(), f"f2-{token}", f"分析{token}", [])

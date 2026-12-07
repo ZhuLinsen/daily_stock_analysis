@@ -236,6 +236,7 @@ export type ScreeningScreenResponse = {
   candidateCount: number;
   runId?: string;
   strategy?: string;
+  analysisSkills?: string[];
   market?: string;
   snapshotCount?: number;
   afterFilterCount?: number;

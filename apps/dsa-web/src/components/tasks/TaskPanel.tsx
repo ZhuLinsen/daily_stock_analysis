@@ -5,6 +5,7 @@ import { Badge, Button, Card, StatusDot, Tooltip } from '../common';
 import { DashboardPanelHeader } from '../dashboard';
 import type { TaskInfo } from '../../types/analysis';
 import { getRequestedPhaseLabel } from '../../utils/marketPhase';
+import { localizeMarketReviewStageMessage } from '../../utils/marketReviewStageMessage';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 
 /**
@@ -33,6 +34,10 @@ const TaskItem: React.FC<TaskItemProps> = ({ task, onOpenRunFlow }) => {
   const statusTone = isCancelRequested ? 'warning' : isProcessing ? 'info' : 'neutral';
   const progress = Math.max(0, Math.min(100, task.progress || 0));
   const traceId = (task.traceId || '').trim();
+  const displayTitle = task.stockCode === 'market_review' && (!task.stockName || task.stockName === '大盘复盘')
+    ? t('home.marketReview')
+    : (task.stockName || task.stockCode);
+  const localizedMessage = localizeMarketReviewStageMessage(task.message, language);
   const requestedPhaseLabel = getRequestedPhaseLabel(task.analysisPhase, language);
   const requestedPhaseVariant = task.analysisPhase === 'auto' ? 'default' : 'info';
 
@@ -53,7 +58,7 @@ const TaskItem: React.FC<TaskItemProps> = ({ task, onOpenRunFlow }) => {
           <div className="min-w-0">
             <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
               <span className="max-w-full truncate text-sm font-medium text-foreground">
-                {task.stockName || task.stockCode}
+                {displayTitle}
               </span>
               <span className="shrink-0 text-xs text-muted-text">
                 {task.stockCode}
@@ -76,7 +81,7 @@ const TaskItem: React.FC<TaskItemProps> = ({ task, onOpenRunFlow }) => {
                     onOpenRunFlow(task);
                   }}
                   aria-label={t('taskPanel.openRunFlowAria', {
-                    stock: task.stockName || task.stockCode,
+                    stock: displayTitle,
                   })}
                 >
                   <Workflow className="h-4 w-4" aria-hidden="true" />
@@ -95,9 +100,9 @@ const TaskItem: React.FC<TaskItemProps> = ({ task, onOpenRunFlow }) => {
         </div>
       </div>
 
-      {task.message ? (
+      {localizedMessage ? (
         <p className="min-w-0 truncate text-xs text-secondary-text">
-          {task.message}
+          {localizedMessage}
         </p>
       ) : null}
 

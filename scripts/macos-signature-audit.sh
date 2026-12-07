@@ -130,7 +130,11 @@ audit_candidate() {
   exit 1
 }
 
-while IFS= read -r -d '' candidate; do
+# Sign/audit strictly inside-out: deepest paths first, and at equal depth sign
+# nested Frameworks/Helpers/Resources before Contents/MacOS/* (signing a bundle's
+# main executable seals the enclosing .app bundle and fails if any sibling
+# framework/helper is still unsigned, as happens with Intel x64 Electron builds).
+while IFS=$'\t' read -r _ _ candidate; do
   if [[ -d "${candidate}" ]]; then
     if is_signable_bundle_dir "${candidate}"; then
       audit_candidate "${candidate}"
@@ -141,7 +145,14 @@ while IFS= read -r -d '' candidate; do
 done < <(
   find "${artifact_root}" -depth \
     \( -type f -o -type d \( -name "*.app" -o -name "*.framework" -o -name "*.xpc" \) \) \
-    -print0
+    -print \
+  | awk '{
+      tmp = $0
+      depth = gsub(/\//, "/", tmp)
+      is_macos = ($0 ~ /\/Contents\/MacOS\//) ? 1 : 0
+      printf "%06d\t%d\t%s\n", 999999 - depth, is_macos, $0
+    }' \
+  | LC_ALL=C sort -t $'\t' -k1,1n -k2,2n -k3,3
 )
 
 echo "macOS signature audit complete: mode=${mode}, checked=${checked_count}, signed=${signed_count}, resigned=${resigned_count}"

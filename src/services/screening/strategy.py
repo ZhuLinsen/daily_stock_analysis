@@ -19,6 +19,7 @@ from src.services.screening.models import (
     StrategyInfo,
     StrategyStyle,
 )
+from src.services.screening.normalize import normalize_analysis_skills
 
 logger = logging.getLogger(__name__)
 _TOP_LEVEL_KEYS = {
@@ -251,7 +252,7 @@ def load_strategy(filepath: Path) -> Strategy:
         version=str(data.get("version", "1")),
         category=data.get("category", "trend"),
         tags=list(data.get("tags", []) or []),
-        analysis_skills=_string_list(data.get("analysis_skills")),
+        analysis_skills=normalize_analysis_skills(data.get("analysis_skills")),
         style=_strategy_style(data, filepath),
         screening=screening,
     )

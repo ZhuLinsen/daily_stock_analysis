@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="{{ html_lang }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>{{ doc_title }}</title>
+<style>
+body{margin:0;padding:12px 8px;background:#f1f5f9;color:#1e293b;font:14px/1.55 -apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Segoe UI',Helvetica,Arial,sans-serif;-webkit-text-size-adjust:100%}
+table{border-collapse:collapse}
+.w{width:100%}
+.fix{width:100%;table-layout:fixed}
+.wrap{max-width:680px;width:100%;margin:0 auto;table-layout:fixed}
+.card{width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:10px;margin-bottom:14px;table-layout:fixed}
+.hero{width:100%;background:#0f172a;border-radius:10px;margin-bottom:14px;table-layout:fixed}
+.pad-main{padding:16px 18px}
+.pad-hero{padding:18px 20px;color:#f8fafc}
+.num{font-variant-numeric:tabular-nums;font-family:-apple-system,BlinkMacSystemFont,'SFMono-Regular',Consolas,'PingFang SC',monospace}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;line-height:1.4;white-space:nowrap}
+.sec{font-size:12px;font-weight:700;letter-spacing:.04em;color:#475569;text-transform:uppercase;padding-bottom:5px;border-bottom:1px solid #e2e8f0;margin:0 0 8px}
+.kpi{width:100%;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px}
+.kl{padding:6px 8px;font-size:12px;color:#64748b;word-break:break-word}
+.kv{padding:6px 8px;font-size:12.5px;font-weight:700;text-align:right;white-space:nowrap}
+.c50l{width:50%;padding:3px 4px 3px 0;vertical-align:top}
+.c50r{width:50%;padding:3px 0 3px 4px;vertical-align:top}
+.box{width:100%;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:12px}
+.bt{font-size:12.5px;line-height:1.55;color:#334155;word-break:break-word}
+.sp{height:4px;font-size:0;line-height:0}
+.tag{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11.5px;background:#f1f5f9;color:#334155;border:1px solid #e2e8f0;margin:0 4px 4px 0}
+@media only screen and (max-width:520px){
+body{padding:8px 4px!important}
+.pad-main{padding:12px!important}
+.pad-hero{padding:15px 14px!important}
+.hero-title{font-size:18px!important}
+.stock-title{font-size:17px!important}
+.sniper-price{font-size:15px!important}
+}
+</style>
+</head>
+<body style="margin:0;padding:12px 8px;background:#f1f5f9;color:#1e293b;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',Arial,sans-serif;font-size:14px;line-height:1.55">
+<table role="presentation" class="wrap" cellpadding="0" cellspacing="0" align="center" style="max-width:680px;width:100%;margin:0 auto;table-layout:fixed">
+<tr><td style="padding:0">
+<table role="presentation" class="hero" cellpadding="0" cellspacing="0" style="width:100%;background:#0f172a;border-radius:10px;margin-bottom:14px;table-layout:fixed">
+<tr><td class="pad-hero" style="padding:18px 20px;color:#f8fafc">
+<div style="font-size:11px;font-weight:700;letter-spacing:.08em;color:#93c5fd;text-transform:uppercase;margin-bottom:4px">DAILY STOCK ANALYSIS · {{ hero_eyebrow }}</div>
+<div class="hero-title" style="font-size:20px;font-weight:700;line-height:1.3;color:#fff;margin-bottom:6px;word-break:break-word">{{ doc_title }}</div>
+{% if hero_subtitle %}
+<div style="font-size:12.5px;color:#cbd5e1;line-height:1.45;margin-bottom:10px;word-break:break-word">{{ hero_subtitle }}</div>
+{% endif %}
+{% if hero_badges %}
+<div style="line-height:1.9">
+{% for b in hero_badges %}
+<span class="pill" style="background:{{ b.bg }};color:{{ b.fg }};margin:0 6px 4px 0">{{ b.text }}</span>
+{% endfor %}
+</div>
+{% endif %}
+</td></tr>
+</table>
+{% if market_review %}
+<table role="presentation" class="card" cellpadding="0" cellspacing="0" style="width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:10px;margin-bottom:14px;table-layout:fixed">
+<tr><td class="pad-main" style="padding:16px 18px">
+{% if stocks %}
+<div style="font-size:16px;font-weight:700;color:#0f172a;padding-bottom:8px;border-bottom:2px solid #2563eb;margin-bottom:12px">{{ market_review.title }}</div>
+{% endif %}
+{% if market_review.breadth %}
+<div class="sec">{{ ui.market_breadth }}</div>
+<table role="presentation" class="fix" cellpadding="0" cellspacing="0" style="margin-bottom:12px">
+{% for pair in market_review.breadth_pairs %}
+<tr>
+{% for item in pair %}
+<td class="{% if loop.first %}c50l{% else %}c50r{% endif %}">
+{% if item %}
+<table role="presentation" class="kpi" cellpadding="0" cellspacing="0">
+<tr><td class="kl">{{ item.label }}</td><td align="right" class="kv num" style="color:{{ tone_fg(item.tone) }}">{{ item.value }}</td></tr>
+</table>
+{% endif %}
+</td>
+{% endfor %}
+</tr>
+{% endfor %}
+</table>
+{% endif %}
+{% if market_review.indices %}
+<div class="sec">{{ ui.major_indices }}</div>
+<table role="presentation" class="fix" cellpadding="0" cellspacing="0" style="margin-bottom:12px;border:1px solid #e2e8f0;border-radius:8px">
+{% for idx in market_review.indices %}
+<tr><td style="padding:9px 11px;{% if not loop.last %}border-bottom:1px solid #e2e8f0;{% endif %}{% if loop.index is even %}background:#f8fafc{% endif %}">
+<table role="presentation" class="fix" cellpadding="0" cellspacing="0">
+<tr>
+<td style="font-size:14px;font-weight:700;color:#0f172a;word-break:break-word">{{ idx.name }}{% if idx.code %} <span class="num" style="font-size:11.5px;font-weight:400;color:#64748b">{{ idx.code }}</span>{% endif %}</td>
+<td align="right" style="white-space:nowrap;text-align:right">
+<span class="num" style="font-size:15px;font-weight:700;color:#0f172a;margin-right:6px">{{ idx.close }}</span>
+{% if idx.change_pct %}<span class="pill num" style="background:{{ tone_bg(idx.tone) }};color:{{ tone_fg(idx.tone) }}">{{ idx.change_pct }}</span>{% endif %}
+</td>
+</tr>
+</table>
+{% if idx.extras_line %}
+<div class="num" style="font-size:12px;color:#64748b;margin-top:4px;word-break:break-word">{{ idx.extras_line }}</div>
+{% endif %}
+</td></tr>
+{% endfor %}
+</table>
+{% endif %}
+{% if market_review.leading_boards or market_review.lagging_boards %}
+<table role="presentation" class="fix" cellpadding="0" cellspacing="0" style="margin-bottom:12px">
+<tr>
+{% if market_review.leading_boards %}
+<td width="{% if market_review.lagging_boards %}50%{% else %}100%{% endif %}" valign="top" style="padding:0 {% if market_review.lagging_boards %}5px{% else %}0{% endif %} 0 0">
+<table role="presentation" class="w" cellpadding="0" cellspacing="0" style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px">
+<tr><td style="padding:7px 9px;font-size:12px;font-weight:700;color:#b91c1c;border-bottom:1px solid #fecaca">{{ ui.leading_prefix }}{{ market_review.board_kind_label }}</td></tr>
+{% for b in market_review.leading_boards %}
+<tr><td style="padding:5px 9px;{% if not loop.last %}border-bottom:1px solid #fee2e2{% endif %}">
+<table role="presentation" class="w" cellpadding="0" cellspacing="0"><tr>
+<td style="font-size:12.5px;color:#1e293b;word-break:break-word">{{ b.name }}</td>
+<td align="right" class="num" style="font-size:12.5px;font-weight:700;color:#dc2626;white-space:nowrap;text-align:right;padding-left:6px">{{ b.change_pct }}</td>
+</tr></table>
+</td></tr>
+{% endfor %}
+</table>
+</td>
+{% endif %}
+{% if market_review.lagging_boards %}
+<td width="{% if market_review.leading_boards %}50%{% else %}100%{% endif %}" valign="top" style="padding:0 0 0 {% if market_review.leading_boards %}5px{% else %}0{% endif %}">
+<table role="presentation" class="w" cellpadding="0" cellspacing="0" style="background:#ecfdf5;border:1px solid #a7f3d0;border-radius:8px">
+<tr><td style="padding:7px 9px;font-size:12px;font-weight:700;color:#047857;border-bottom:1px solid #a7f3d0">{{ ui.lagging_prefix }}{{ market_review.board_kind_label }}</td></tr>
+{% for b in market_review.lagging_boards %}
+<tr><td style="padding:5px 9px;{% if not loop.last %}border-bottom:1px solid #d1fae5{% endif %}">
+<table role="presentation" class="w" cellpadding="0" cellspacing="0"><tr>
+<td style="font-size:12.5px;color:#1e293b;word-break:break-word">{{ b.name }}</td>
+<td align="right" class="num" style="font-size:12.5px;font-weight:700;color:#059669;white-space:nowrap;text-align:right;padding-left:6px">{{ b.change_pct }}</td>
+</tr></table>
+</td></tr>
+{% endfor %}
+</table>
+</td>
+{% endif %}
+</tr>
+</table>
+{% endif %}
+{% if market_review.summary_lines %}
+<div class="sec">{{ ui.market_summary }}</div>
+<div class="bt" style="background:#f8fafc;border-left:3px solid #2563eb;border-radius:0 6px 6px 0;padding:10px 12px;font-size:13px">
+{% for line in market_review.summary_lines %}
+<div{% if not loop.last %} style="margin-bottom:5px"{% endif %}>{{ line }}</div>
+{% endfor %}
+</div>
+{% endif %}
+</td></tr>
+</table>
+{% endif %}
+{% if stocks and (stocks|length > 1 or summary_only) %}
+<table role="presentation" class="card" cellpadding="0" cellspacing="0" style="width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:10px;margin-bottom:14px;table-layout:fixed">
+<tr><td class="pad-main" style="padding:14px 16px">
+<div class="sec">{{ ui.overview_strip }}</div>
+<table role="presentation" class="fix" cellpadding="0" cellspacing="0">
+{% for s in stocks %}
+<tr><td style="padding:7px 2px;{% if not loop.last %}border-bottom:1px solid #f1f5f9{% endif %}">
+<table role="presentation" class="w" cellpadding="0" cellspacing="0">
+<tr>
+<td style="word-break:break-word"><strong style="font-size:14px;color:#0f172a">{{ s.name }}</strong> <span class="num" style="font-size:12px;color:#64748b">{{ s.code }}</span>{% if s.has_urgent_risk %}<span style="font-size:11px;font-weight:700;color:#dc2626;margin-left:4px">⚠</span>{% endif %}</td>
+<td align="right" style="white-space:nowrap;text-align:right">
+<span class="pill" style="background:{{ action_bg(s.tone) }};color:{{ action_fg(s.tone) }};margin-right:4px">{{ s.signal_text }}</span>
+{% if s.sentiment_score is not none %}<strong class="num" style="font-size:12.5px;color:#334155">{{ s.sentiment_score }}</strong><span style="font-size:11px;color:#94a3b8">/100</span>{% endif %}
+</td>
+</tr>
+{% if s.one_sentence %}
+<tr><td colspan="2" style="padding-top:3px;font-size:12px;color:#64748b;line-height:1.45;word-break:break-word">{{ s.one_sentence }}</td></tr>
+{% endif %}
+</table>
+</td></tr>
+{% endfor %}
+</table>
+</td></tr>
+</table>
+{% endif %}
+{% if not summary_only %}
+{% for s in stocks %}
+<table role="presentation" class="card" cellpadding="0" cellspacing="0" style="width:100%;background:#fff;border:1px solid #e2e8f0;border-top:4px solid {{ action_accent(s.tone) }};border-radius:10px;margin-bottom:14px;table-layout:fixed">
+<tr><td class="pad-main" style="padding:16px 18px">
+<table role="presentation" class="w" cellpadding="0" cellspacing="0" style="margin-bottom:10px">
+<tr>
+<td valign="top" style="word-break:break-word">
+<div class="stock-title" style="font-size:18px;font-weight:700;color:#0f172a;line-height:1.25">{{ s.name }} <span class="num" style="font-size:13px;font-weight:600;color:#64748b;background:#f1f5f9;padding:1px 6px;border-radius:4px">{{ s.code }}</span></div>
+{% if s.current_price or s.trend_prediction %}
+<div style="margin-top:5px;line-height:1.5">
+{% if s.current_price %}<span class="num" style="font-size:15px;font-weight:700;color:#0f172a;margin-right:6px">{{ s.current_price }}</span>{% endif %}
+{% if s.change_pct %}<span class="pill num" style="background:{{ tone_bg(s.change_tone) }};color:{{ tone_fg(s.change_tone) }};margin-right:6px">{{ s.change_pct }}</span>{% endif %}
+{% if s.trend_prediction %}<span style="font-size:12.5px;color:#475569">{{ s.trend_prediction }}</span>{% endif %}
+</div>
+{% endif %}
+</td>
+<td align="right" valign="top" style="padding-left:8px;white-space:nowrap;text-align:right">
+<div class="pill" style="padding:3px 10px;font-size:13px;background:{{ action_bg(s.tone) }};color:{{ action_fg(s.tone) }}">{{ s.signal_text }}</div>
+{% if s.sentiment_score is not none %}
+<div class="num" style="margin-top:4px;font-size:12.5px;font-weight:700;color:#334155">{{ ui.score_label }} <span style="font-size:15px;color:{{ action_accent(s.tone) }}">{{ s.sentiment_score }}</span><span style="color:#94a3b8;font-weight:400">/100</span></div>
+{% endif %}
+</td>
+</tr>
+</table>
+{% if s.one_sentence %}
+<table role="presentation" class="w" cellpadding="0" cellspacing="0" style="background:#eff6ff;border-left:3px solid #2563eb;border-radius:0 6px 6px 0;margin-bottom:10px">
+<tr><td style="padding:9px 12px;font-size:13.5px;line-height:1.55;color:#1e293b;word-break:break-word">
+<strong style="color:#1d4ed8">{{ ui.core_conclusion }}：</strong>{{ s.one_sentence }}
+{% if s.time_sensitivity %}<div style="margin-top:4px;font-size:12px;color:#475569">{{ ui.time_sensitivity }}：{{ s.time_sensitivity }}</div>{% endif %}
+</td></tr>
+</table>
+{% endif %}
+{% if s.empty_news_disclosure %}
+<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:6px;padding:7px 10px;font-size:12px;color:#92400e;margin-bottom:10px;word-break:break-word">{{ s.empty_news_disclosure }}</div>
+{% endif %}
+{% if s.risk_alerts %}
+<table role="presentation" class="w" cellpadding="0" cellspacing="0" style="background:#fef2f2;border:1px solid #fecaca;border-left:3px solid #dc2626;border-radius:0 6px 6px 0;margin-bottom:12px">
+<tr><td style="padding:9px 12px">
+<div style="font-size:12.5px;font-weight:700;color:#b91c1c;margin-bottom:4px">⚠ {{ ui.risk_alerts }}</div>
+{% for alert in s.risk_alerts %}
+<div style="font-size:12.5px;line-height:1.5;color:#7f1d1d;{% if not loop.last %}margin-bottom:3px;{% endif %}word-break:break-word">• {{ alert }}</div>
+{% endfor %}
+</td></tr>
+</table>
+{% endif %}
+{% if s.sniper_pairs %}
+<div class="sec">{{ ui.battle_levels }}</div>
+<table role="presentation" class="fix" cellpadding="0" cellspacing="0" style="margin-bottom:12px">
+{% for pair in s.sniper_pairs %}
+<tr>
+{% for lv in pair %}
+<td class="{% if loop.first %}c50l{% else %}c50r{% endif %}">
+{% if lv %}
+<table role="presentation" class="w" cellpadding="0" cellspacing="0" style="background:{{ sniper_bg(lv.tone) }};border:{{ sniper_border(lv.tone) }};border-radius:8px">
+<tr><td style="padding:9px 10px">
+<div style="font-size:11.5px;font-weight:700;color:{{ sniper_fg(lv.tone) }};margin-bottom:3px">{{ lv.label }}</div>
+<div class="sniper-price num" style="font-size:16px;font-weight:700;color:#0f172a;line-height:1.25;margin-bottom:3px;word-break:keep-all">{{ lv.price }}</div>
+{% if lv.note %}<div style="font-size:11.5px;line-height:1.4;color:#475569;word-break:break-word">{{ lv.note }}</div>{% endif %}
+</td></tr>
+</table>
+{% endif %}
+</td>
+{% endfor %}
+</tr>
+{% endfor %}
+</table>
+{% endif %}
+{% if s.position_size or s.entry_plan or s.risk_control or s.position_no or s.position_has %}
+<div class="sec">{{ ui.position_discipline }}</div>
+<table role="presentation" class="box" cellpadding="0" cellspacing="0">
+<tr><td class="bt" style="padding:10px 12px">
+{% if s.position_size %}<div style="margin-bottom:6px"><strong style="color:#0f172a">{{ ui.suggested_position }}：</strong><span class="pill" style="background:#dbeafe;color:#1e40af">{{ s.position_size }}</span></div>{% endif %}
+{% if s.entry_plan %}<div style="margin-bottom:4px"><strong style="color:#0f172a">{{ ui.entry_plan }}：</strong>{{ s.entry_plan }}</div>{% endif %}
+{% if s.risk_control %}<div style="margin-bottom:4px"><strong style="color:#b91c1c">{{ ui.risk_control }}：</strong>{{ s.risk_control }}</div>{% endif %}
+{% if s.position_no %}<div style="margin-bottom:4px"><strong style="color:#0f172a">{{ ui.no_position }}：</strong>{{ s.position_no }}</div>{% endif %}
+{% if s.position_has %}<div><strong style="color:#0f172a">{{ ui.has_position }}：</strong>{{ s.position_has }}</div>{% endif %}
+</td></tr>
+</table>
+{% endif %}
+{% if s.attribution and (s.attribution.weights or s.attribution.bull_signal or s.attribution.bear_signal) %}
+<div class="sec">{{ ui.signal_attribution }}</div>
+<table role="presentation" class="w" cellpadding="0" cellspacing="0" style="margin-bottom:10px">
+{% for w in s.attribution.weights %}
+<tr>
+<td width="102" style="width:102px;padding:4px 8px 4px 0;font-size:12.5px;color:#334155;word-break:break-word">{{ w.label }}</td>
+<td style="padding:4px 8px">
+<table role="presentation" class="w" cellpadding="0" cellspacing="0" style="background:#e2e8f0;border-radius:4px;height:8px">
+<tr>{% if w.pct > 0 %}<td width="{{ w.pct }}%" style="background:{{ weight_color(loop.index0) }};height:8px;border-radius:4px;font-size:0">&nbsp;</td>{% endif %}{% if w.pct < 100 %}<td style="height:8px;font-size:0">&nbsp;</td>{% endif %}</tr>
+</table>
+</td>
+<td width="40" align="right" class="num" style="width:40px;padding:4px 0;font-size:12.5px;font-weight:700;color:#0f172a;text-align:right;white-space:nowrap">{{ w.pct }}%</td>
+</tr>
+{% endfor %}
+</table>
+{% if s.attribution.bull_signal or s.attribution.bear_signal %}
+<table role="presentation" class="w" cellpadding="0" cellspacing="0" style="margin-bottom:12px">
+{% if s.attribution.bull_signal %}
+<tr><td class="bt" style="padding:6px 10px;background:#ecfdf5;border-left:3px solid #059669;border-radius:0 5px 5px 0;color:#065f46"><strong>{{ ui.strongest_bull }}：</strong>{{ s.attribution.bull_signal }}</td></tr>
+<tr><td class="sp">&nbsp;</td></tr>
+{% endif %}
+{% if s.attribution.bear_signal %}
+<tr><td class="bt" style="padding:6px 10px;background:#fef2f2;border-left:3px solid #dc2626;border-radius:0 5px 5px 0;color:#991b1b"><strong>{{ ui.strongest_bear }}：</strong>{{ s.attribution.bear_signal }}</td></tr>
+{% endif %}
+</table>
+{% endif %}
+{% endif %}
+{% if s.checklist and s.checklist.items %}
+<div class="sec">{{ ui.checklist }}{% if s.checklist.summary %} <span style="font-weight:500;color:#64748b;text-transform:none">· {{ s.checklist.summary }}</span>{% endif %}</div>
+<table role="presentation" class="w" cellpadding="0" cellspacing="0" style="margin-bottom:12px">
+{% for item in s.checklist.items %}
+<tr><td style="padding:4px 8px;background:{{ check_bg(item.status) }};border-radius:5px;font-size:12.5px;line-height:1.45;color:{{ check_fg(item.status) }};word-break:break-word"><strong style="margin-right:4px">{{ item.icon }}</strong>{{ item.text }}</td></tr>
+<tr><td class="sp">&nbsp;</td></tr>
+{% endfor %}
+</table>
+{% endif %}
+{% for sec in s.context_sections %}
+<div class="sec">{{ sec.title }}</div>
+<table class="box">
+<tr><td class="bt" style="padding:9px 12px">{% for ln in sec.lines %}<div style="white-space:pre-line{% if not loop.last %};margin-bottom:3px{% endif %}">• {{ ln }}</div>{% endfor %}</td></tr>
+</table>
+{% endfor %}
+{% if s.kpi_pairs or s.kpi_full_rows %}
+<div class="sec">{{ ui.market_and_tech }}</div>
+{% if s.kpi_pairs %}
+<table role="presentation" class="fix" cellpadding="0" cellspacing="0" style="margin-bottom:{% if s.kpi_full_rows %}6px{% else %}12px{% endif %}">
+{% for pair in s.kpi_pairs %}
+<tr>
+{% for m in pair %}
+<td class="{% if loop.first %}c50l{% else %}c50r{% endif %}">
+{% if m %}
+<table role="presentation" class="kpi" cellpadding="0" cellspacing="0">
+<tr><td class="kl">{{ m.label }}</td><td align="right" class="kv num" style="color:{{ tone_fg(m.tone) }}">{{ m.value }}</td></tr>
+</table>
+{% endif %}
+</td>
+{% endfor %}
+</tr>
+{% endfor %}
+</table>
+{% endif %}
+{% if s.kpi_full_rows %}
+<table role="presentation" class="kpi" cellpadding="0" cellspacing="0" style="margin-bottom:12px">
+{% for m in s.kpi_full_rows %}
+<tr><td style="padding:6px 9px;font-size:12px;line-height:1.45;color:#334155;{% if not loop.last %}border-bottom:1px solid #e2e8f0;{% endif %}word-break:break-word"><strong style="color:#64748b;margin-right:6px">{{ m.label }}</strong><span class="num" style="font-weight:600;color:{{ tone_fg(m.tone) }}">{{ m.value }}</span></td></tr>
+{% endfor %}
+</table>
+{% endif %}
+{% endif %}
+{% if s.catalysts or s.news_items %}
+<div class="sec">{{ ui.intel_and_catalysts }}</div>
+{% if s.catalysts %}
+<div class="bt" style="background:#ecfdf5;border:1px solid #a7f3d0;border-radius:6px;padding:8px 10px;margin-bottom:8px;color:#065f46">
+<div style="font-weight:700;margin-bottom:3px">✨ {{ ui.catalysts }}</div>
+{% for cat in s.catalysts %}<div>• {{ cat }}</div>{% endfor %}
+</div>
+{% endif %}
+{% if s.news_items %}
+<div class="bt" style="margin-bottom:10px">
+{% for n in s.news_items %}<div style="margin-bottom:4px"><strong style="color:#0f172a">{{ n.label }}：</strong>{{ n.value }}</div>{% endfor %}
+</div>
+{% endif %}
+{% endif %}
+{% if s.financial_pairs or s.financial_full_rows %}
+<div class="sec">{{ ui.financials }}</div>
+{% if s.financial_pairs %}
+<table role="presentation" class="fix" cellpadding="0" cellspacing="0" style="margin-bottom:{% if s.financial_full_rows %}6px{% else %}10px{% endif %}">
+{% for pair in s.financial_pairs %}
+<tr>
+{% for m in pair %}
+<td class="{% if loop.first %}c50l{% else %}c50r{% endif %}">
+{% if m %}
+<table role="presentation" class="kpi" cellpadding="0" cellspacing="0">
+<tr><td class="kl">{{ m.label }}</td><td align="right" class="kv num" style="color:#0f172a">{{ m.value }}</td></tr>
+</table>
+{% endif %}
+</td>
+{% endfor %}
+</tr>
+{% endfor %}
+</table>
+{% endif %}
+{% if s.financial_full_rows %}
+<table role="presentation" class="kpi" cellpadding="0" cellspacing="0" style="margin-bottom:10px">
+{% for m in s.financial_full_rows %}
+<tr><td style="padding:5px 9px;font-size:12px;line-height:1.45;color:#334155;{% if not loop.last %}border-bottom:1px solid #e2e8f0;{% endif %}word-break:break-word"><strong style="color:#64748b;margin-right:6px">{{ m.label }}</strong><span class="num" style="font-weight:600;color:#0f172a">{{ m.value }}</span></td></tr>
+{% endfor %}
+</table>
+{% endif %}
+{% endif %}
+{% if s.sectors %}
+<div style="margin:6px 0 8px;line-height:1.9"><span style="font-size:11.5px;font-weight:700;color:#64748b;margin-right:6px">{{ ui.related_boards }}:</span>{% for sec in s.sectors %}<span class="tag">{{ sec }}</span>{% endfor %}</div>
+{% endif %}
+{% if s.data_sources %}
+<div style="font-size:11.5px;color:#64748b;padding-top:6px;border-top:1px solid #f1f5f9;word-break:break-word">{{ ui.data_sources }}：{{ s.data_sources }}</div>
+{% endif %}
+</td></tr>
+</table>
+{% endfor %}
+{% endif %}
+<table role="presentation" class="w" cellpadding="0" cellspacing="0">
+<tr><td style="padding:6px 4px 12px;font-size:11.5px;line-height:1.5;color:#64748b;text-align:center">
+{% if footer_meta %}<div>{{ footer_meta }}</div>{% endif %}
+{% if disclaimer %}<div style="margin-top:2px">{{ disclaimer }}</div>{% endif %}
+</td></tr>
+</table>
+</td></tr>
+</table>
+</body>
+</html>

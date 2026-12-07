@@ -144,12 +144,17 @@ describe('SettingsPage search and essential mode', () => {
     });
   });
 
-  it('filters settings across categories via search and supports essential-only mode toggle', () => {
+  it('defaults to essential mode, supports toggling all settings, and filters across categories via search', () => {
     const router = createMemoryRouter([{ path: '/settings', element: <SettingsPage /> }], {
       initialEntries: ['/settings'],
     });
     render(<RouterProvider router={router} />);
 
+    expect(screen.getByRole('button', { name: '精简模式（核心项）' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('field-STOCK_LIST')).toBeInTheDocument();
+    expect(screen.queryByTestId('field-LONGBRIDGE_STATIC_INFO_TTL_SECONDS')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '全部设置' }));
     expect(screen.getByTestId('field-STOCK_LIST')).toBeInTheDocument();
     expect(screen.getByTestId('field-LONGBRIDGE_STATIC_INFO_TTL_SECONDS')).toBeInTheDocument();
 

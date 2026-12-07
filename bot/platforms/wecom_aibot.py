@@ -433,17 +433,75 @@ class WecomAibotHandler:
     def _generate_stream_id() -> str:
         return f"stream_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
 
-    def _reply_to_frame(self, frame: dict, text: str) -> bool:
-        """向回调帧回复文本（默认一次性 markdown；可选 stream，finish=True）
+    _CHUNK_REPLY_ACK_TIMEOUT_SECONDS = 15.0
 
-        配额获取（`_acquire_outbound_slot`）可用性前置：双窗口检查与事件
-        循环可用性在同一临界区内，全部通过才记账（r4：无循环时零记账，
-        不虚报已放行）。调度失败或调度后异步发送失败（协程异常 / 回执
-        errcode != 0）均按发送标识退还本次扣量（r5）。
+    def _reply_to_frame(self, frame: dict, text: str) -> bool:
+        """向回调帧回复文本（默认一次性 markdown；超 4096 UTF-8 字节自动分块）
+
+        同步命令（如 /ask、/chat、/research、大自选列表）常超过单条 4096 字节上限，
+        在适配器层按声明字节上限安全切分并逐块等待服务端回执；任一块被拒绝、
+        超时或调度失败立即停止后续分片并返回 False。
         """
         if not frame:
             logger.warning("[WeCom AI Bot] No callback frame, cannot reply")
             return False
+
+        from src.formatters import chunk_content_by_max_bytes
+        from src.notification_capabilities import get_channel_profile
+
+        max_bytes = get_channel_profile("wecom_aibot").max_text_bytes or 4096
+        if len(text.encode("utf-8")) <= max_bytes:
+            return self._reply_single_chunk(frame, text, await_ack=False)
+
+        chunks = chunk_content_by_max_bytes(text, max_bytes, add_page_marker=True)
+        total = len(chunks)
+        delivered = 0
+        for index, chunk in enumerate(chunks, start=1):
+            if not self._reply_single_chunk(
+                frame,
+                chunk,
+                await_ack=True,
+                ack_timeout=self._CHUNK_REPLY_ACK_TIMEOUT_SECONDS,
+            ):
+                logger.error(
+                    "[WeCom AI Bot] Reply chunk %d/%d failed after delivering %d chunk(s)",
+                    index,
+                    total,
+                    delivered,
+                )
+                return False
+            delivered += 1
+        return True
+
+    def _reply_single_chunk(
+        self,
+        frame: dict,
+        text: str,
+        *,
+        await_ack: bool = False,
+        ack_timeout: float = 15.0,
+    ) -> bool:
+        """发送单块回调帧回复（单块 ≤ max_text_bytes）。
+
+        配额获取（`_acquire_outbound_slot`）可用性前置：双窗口检查与事件
+        循环可用性在同一临界区内，全部通过才记账（r4：无循环时零记账，
+        不虚报已放行）。调度失败或调度后发送失败（服务端明确拒绝 errcode != 0）
+        按发送标识退还本次扣量（r5）。
+
+        当 ``await_ack=True``（多片长回复路径）时同步等待服务端 ACK：
+        仅在确认回执成功后返回 True，服务端拒绝立即退款并中止后续分片，
+        超时/断线等不确定结果按保守记账原则保留配额、挂终态回调并返回 False。
+        """
+        if await_ack and self._loop is not None:
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is self._loop:
+                logger.error(
+                    "[WeCom AI Bot] Cannot synchronously await multi-chunk reply ACK on the SDK event loop thread"
+                )
+                return False
 
         outbound_key = self._outbound_key_from_frame(frame)
         token = self._acquire_outbound_slot(outbound_key)
@@ -477,10 +535,45 @@ class WecomAibotHandler:
             )
             return False
 
-        if hasattr(future, "add_done_callback"):
-            future.add_done_callback(
-                lambda done: self._on_outbound_send_done(done, outbound_key, token)
+        if not await_ack:
+            if hasattr(future, "add_done_callback"):
+                future.add_done_callback(
+                    lambda done: self._on_outbound_send_done(done, outbound_key, token)
+                )
+            return True
+
+        try:
+            ack = future.result(timeout=ack_timeout)
+        except Exception as exc:
+            if _is_server_rejection_error(exc):
+                self._refund_outbound_send(outbound_key, token)
+                logger.warning(
+                    "[WeCom AI Bot] Reply chunk rejected by server (quota refunded): key=%s, error=%s",
+                    outbound_key,
+                    exc,
+                )
+                return False
+            if hasattr(future, "add_done_callback"):
+                future.add_done_callback(
+                    lambda done: self._on_outbound_send_done(done, outbound_key, token)
+                )
+            logger.warning(
+                "[WeCom AI Bot] Reply chunk result uncertain (quota kept): key=%s, error=%s",
+                outbound_key,
+                exc,
             )
+            return False
+
+        errcode = ack.get("errcode") if isinstance(ack, dict) else None
+        if errcode:
+            self._refund_outbound_send(outbound_key, token)
+            logger.warning(
+                "[WeCom AI Bot] Reply chunk rejected (quota refunded): key=%s, errcode=%s, errmsg=%s",
+                outbound_key,
+                errcode,
+                ack.get("errmsg") if isinstance(ack, dict) else None,
+            )
+            return False
         return True
 
     def _on_outbound_send_done(self, done, conversation_key: str, token: str) -> None:
@@ -973,12 +1066,15 @@ class WecomAibotClient:
         """
         conversation_key = chatid or "unknown"
         handler = self._handler
+        total_budget = max(0.0, float(timeout_seconds))
+        deadline = time.monotonic() + total_budget
 
         # 认证就绪前的有界等待（OR-COR-1de3f759）：等待逻辑只此一处、在
-        # 配额临界区之前——等待者感知认证完成（放行）、认证放弃/stop()
-        # （快速失败）与预算耗尽（放弃本次），全程零记账。等待期间被拒绝
-        # 不消耗双窗口额度。
-        if not self.wait_for_auth_ready():
+        # 配额临界区之前——受调用方总预算 timeout_seconds 封顶，等待者感知
+        # 认证完成（放行）、认证放弃/stop()（快速失败）与预算耗尽（放弃本次），
+        # 全程零记账。等待期间被拒绝不消耗双窗口额度。
+        auth_wait_timeout = min(AUTH_READY_WAIT_SECONDS, total_budget)
+        if not self.wait_for_auth_ready(timeout=auth_wait_timeout):
             logger.warning(
                 "[WeCom AI Bot] Authentication not ready, proactive push dropped "
                 "(zero quota accounting): key=%s",
@@ -990,6 +1086,14 @@ class WecomAibotClient:
         # + r5 token 标识 + r8 调度入区：teardown 无法插到「扣量后、调度前」
         # 关 loop——调度失败在区内按 token 退款并关闭协程，零残留零泄漏）
         with handler._outbound_quota_lock:
+            if deadline - time.monotonic() <= 0:
+                logger.warning(
+                    "[WeCom AI Bot] Proactive push timeout budget (%.2fs) exhausted before dispatch "
+                    "(zero quota accounting): key=%s",
+                    total_budget,
+                    conversation_key,
+                )
+                return False
             if not handler._outbound_minute_limiter.would_allow(conversation_key):
                 logger.warning(
                     "[WeCom AI Bot] Conversation push rate limit exceeded (30/min or 1000/hour quota), "
@@ -1045,7 +1149,8 @@ class WecomAibotClient:
                 return False
 
         try:
-            ack = send_future.result(timeout_seconds)
+            ack_timeout = max(0.0, deadline - time.monotonic())
+            ack = send_future.result(ack_timeout)
         except Exception as exc:
             if _is_server_rejection_error(exc):
                 # 服务端明确拒绝（errcode≠0 经 _handle_reply_ack 的
@@ -1113,6 +1218,15 @@ def _reset_wecom_aibot_client() -> None:
     global _wecom_aibot_client
     with _wecom_aibot_client_lock:
         _wecom_aibot_client = None
+
+
+def get_running_wecom_aibot_client() -> Optional[WecomAibotClient]:
+    """Return the active in-process singleton client without creating or starting one."""
+    with _wecom_aibot_client_lock:
+        client = _wecom_aibot_client
+    if client is None or not client.is_running:
+        return None
+    return client
 
 
 def get_wecom_aibot_client() -> Optional[WecomAibotClient]:

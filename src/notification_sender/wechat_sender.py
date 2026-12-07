@@ -11,10 +11,18 @@ import base64
 import hashlib
 import requests
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from src.config import Config
-from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
+from src.formatters import (
+    chunk_content_by_max_bytes,
+    format_wechat_markdown,
+    strip_hidden_markdown_metadata,
+)
+from src.services.wecom_markdown_renderer import (
+    WECOM_MARKDOWN_MAX_BYTES,
+    render_wecom_markdown_chunks,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -37,7 +45,13 @@ class WechatSender:
         self._wechat_msg_type = getattr(config, 'wechat_msg_type', 'markdown')
         self._webhook_verify_ssl = getattr(config, 'webhook_verify_ssl', True)
         
-    def send_to_wechat(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
+    def send_to_wechat(
+        self,
+        content: str,
+        *,
+        timeout_seconds: Optional[float] = None,
+        viewmodel: Optional[Any] = None,
+    ) -> bool:
         """
         推送消息到企业微信机器人
         
@@ -66,6 +80,7 @@ class WechatSender:
         
         Args:
             content: Markdown 格式的消息内容
+            viewmodel: 可选结构化报告 ViewModel；仅在 markdown 模式下优先使用语义配色卡片渲染
             
         Returns:
             是否发送成功
@@ -73,8 +88,33 @@ class WechatSender:
         if not self._wechat_url:
             logger.warning("WeChat Work Webhook not configured, skipping notification")
             return False
-        
-        sanitized_content = strip_hidden_markdown_metadata(content).strip()
+
+        # Markdown 模式且提供 ViewModel 时，优先使用原生语义配色版式并按大盘/个股模块分片
+        if viewmodel is not None and self._wechat_msg_type == 'markdown':
+            try:
+                vm_budget = min(self._wechat_max_bytes, WECOM_MARKDOWN_MAX_BYTES)
+                vm_chunks = render_wecom_markdown_chunks(viewmodel, max_bytes=vm_budget)
+            except Exception as e:
+                logger.warning("WeCom semantic markdown render failed, falling back to legacy markdown: %s", e)
+                vm_chunks = []
+            if vm_chunks:
+                all_ok = True
+                for i, chunk in enumerate(vm_chunks):
+                    try:
+                        if not self._send_wechat_message(
+                            chunk,
+                            timeout_seconds=timeout_seconds,
+                            already_formatted=True,
+                        ):
+                            all_ok = False
+                    except Exception as e:
+                        logger.error(f"Failed to send WeChat Work semantic chunk {i + 1}/{len(vm_chunks)}: {e}")
+                        all_ok = False
+                    if i < len(vm_chunks) - 1:
+                        time.sleep(1)
+                return all_ok
+
+        sanitized_content = strip_hidden_markdown_metadata(content or "").strip()
         if not sanitized_content:
             logger.warning("WeChat Work message content is empty, skipping notification")
             return False
@@ -82,17 +122,23 @@ class WechatSender:
         # 根据消息类型动态限制上限，避免 text 类型超过企业微信 2048 字节限制
         if self._wechat_msg_type == 'text':
             max_bytes = min(self._wechat_max_bytes, 2000)  # 预留一定字节给系统/分页标记
+            prepared_content = sanitized_content
         else:
             max_bytes = self._wechat_max_bytes  # markdown 默认 4000 字节
+            prepared_content = format_wechat_markdown(sanitized_content)
 
-        # 检查字节长度，超长则分批发送
-        content_bytes = len(sanitized_content.encode('utf-8'))
+        # 检查字节长度，超长则分批发送（已格式化，后续不再重复转换）
+        content_bytes = len(prepared_content.encode('utf-8'))
         if content_bytes > max_bytes:
-            logger.info(f"Message exceeds limit ({content_bytes} bytes/{len(content)} chars), sending in chunks")
-            return self._send_wechat_chunked(sanitized_content, max_bytes)
+            logger.info(f"Message exceeds limit ({content_bytes} bytes/{len(prepared_content)} chars), sending in chunks")
+            return self._send_wechat_chunked(prepared_content, max_bytes, already_formatted=True)
         
         try:
-            return self._send_wechat_message(sanitized_content, timeout_seconds=timeout_seconds)
+            return self._send_wechat_message(
+                prepared_content,
+                timeout_seconds=timeout_seconds,
+                already_formatted=True,
+            )
         except Exception as e:
             logger.error(f"Failed to send WeChat Work message: {e}")
             return False
@@ -130,9 +176,15 @@ class WechatSender:
             logger.error("WeChat Work image send error: %s", e)
             return False
     
-    def _send_wechat_message(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
+    def _send_wechat_message(
+        self,
+        content: str,
+        *,
+        timeout_seconds: Optional[float] = None,
+        already_formatted: bool = False,
+    ) -> bool:
         """发送企业微信消息"""
-        payload = self._gen_wechat_payload(content)
+        payload = self._gen_wechat_payload(content, already_formatted=already_formatted)
         
         response = requests.post(
             self._wechat_url,
@@ -153,7 +205,13 @@ class WechatSender:
             logger.error(f"WeChat Work request failed: {response.status_code}")
             return False
         
-    def _send_wechat_chunked(self, content: str, max_bytes: int) -> bool:
+    def _send_wechat_chunked(
+        self,
+        content: str,
+        max_bytes: int,
+        *,
+        already_formatted: bool = False,
+    ) -> bool:
         """
         分批发送长消息到企业微信
         
@@ -162,6 +220,7 @@ class WechatSender:
         Args:
             content: 完整消息内容
             max_bytes: 单条消息最大字节数
+            already_formatted: 内容是否已做过 format_wechat_markdown，避免分片后二次展开代码块
             
         Returns:
             是否全部发送成功
@@ -170,7 +229,7 @@ class WechatSender:
         total_chunks = len(chunks)
         success_count = 0
         for i, chunk in enumerate(chunks):
-            if self._send_wechat_message(chunk):
+            if self._send_wechat_message(chunk, already_formatted=already_formatted):
                 success_count += 1
             else:
                 logger.error(f"WeChat Work chunk {i+1}/{total_chunks} send failed")
@@ -178,9 +237,9 @@ class WechatSender:
                 time.sleep(1)
         return success_count == len(chunks)
 
-    def _gen_wechat_payload(self, content: str) -> dict:
+    def _gen_wechat_payload(self, content: str, *, already_formatted: bool = False) -> dict:
         """生成企业微信消息 payload"""
-        sanitized_content = strip_hidden_markdown_metadata(content).strip()
+        sanitized_content = content if already_formatted else strip_hidden_markdown_metadata(content).strip()
         if self._wechat_msg_type == 'text':
             return {
                 "msgtype": "text",
@@ -189,9 +248,10 @@ class WechatSender:
                 }
             }
         else:
+            formatted_content = sanitized_content if already_formatted else format_wechat_markdown(sanitized_content)
             return {
                 "msgtype": "markdown",
                 "markdown": {
-                    "content": sanitized_content
+                    "content": formatted_content
                 }
             }

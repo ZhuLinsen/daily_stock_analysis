@@ -13,9 +13,12 @@ import requests
 
 from src.config import Config
 from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
+from src.services.email_card_renderer import render_email_card_html
 
 
 logger = logging.getLogger(__name__)
+
+PUSHPLUS_HTML_CARD_MAX_BYTES = 19500
 
 
 class PushplusSender:
@@ -49,6 +52,7 @@ class PushplusSender:
         title: Optional[str] = None,
         *,
         timeout_seconds: Optional[float] = None,
+        viewmodel: Optional[Any] = None,
     ) -> bool:
         """
         推送消息到 PushPlus
@@ -70,6 +74,7 @@ class PushplusSender:
         Args:
             content: 消息内容（Markdown 格式）
             title: 消息标题（可选）
+            viewmodel: 可选结构化报告 ViewModel；单封卡片 HTML <= 19.5KB 时以 template="html" 发送
 
         Returns:
             是否发送成功
@@ -83,7 +88,25 @@ class PushplusSender:
         if title is None:
             date_str = datetime.now().strftime('%Y-%m-%d')
             title = f"📈 股票分析报告 - {date_str}"
-        sanitized_content = strip_hidden_markdown_metadata(content).strip()
+
+        # 提供 ViewModel 且单封机构研报卡片 HTML <= 19.5KB 时，优先走原生 template="html"
+        if viewmodel is not None:
+            try:
+                card_html = render_email_card_html(viewmodel)
+            except Exception as exc:
+                logger.warning("PushPlus HTML card render failed, falling back to markdown: %s", exc)
+                card_html = None
+            html_limit = min(self._pushplus_max_bytes, PUSHPLUS_HTML_CARD_MAX_BYTES)
+            if card_html and len(card_html.encode('utf-8')) <= html_limit:
+                return self._send_pushplus_message(
+                    api_url,
+                    card_html,
+                    title,
+                    timeout_seconds=timeout_seconds,
+                    template="html",
+                )
+
+        sanitized_content = strip_hidden_markdown_metadata(content or "").strip()
         if not sanitized_content:
             logger.warning("PushPlus message content is empty, skipping notification")
             return False
@@ -121,12 +144,13 @@ class PushplusSender:
         title: str,
         *,
         timeout_seconds: Optional[float] = None,
+        template: str = "markdown",
     ) -> bool:
         payload = {
             "token": self._pushplus_token,
             "title": title,
             "content": content,
-            "template": "markdown",
+            "template": template,
         }
 
         if self._pushplus_topic:

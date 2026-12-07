@@ -962,6 +962,218 @@ class MarketReviewLocalizationTestCase(unittest.TestCase):
                 else:
                     os.environ["DATABASE_PATH"] = old_db_path
 
+    def test_market_analyzer_and_run_market_review_emit_monotonic_stage_progress(self) -> None:
+        """Issue #2731: real MarketAnalyzer + run_market_review emit monotonic stage progress and never 100%."""
+        from src.market_analyzer import MarketAnalyzer
+
+        notifier = self._make_notifier()
+        notifier.is_available.return_value = True
+        notifier.send.return_value = True
+        class _StubAnalyzer:
+            def is_available(self) -> bool:
+                return True
+
+            def generate_text(self, *_args, **_kwargs) -> str:
+                return "## 2026-04-20 大盘复盘\n\n### 一、盘面总览\n震荡整理。"
+
+        fake_llm = _StubAnalyzer()
+
+        fake_data_manager = MagicMock()
+        fake_data_manager.get_main_indices.return_value = [
+            {
+                "code": "sh000001",
+                "name": "上证指数",
+                "current": 3300.0,
+                "change": 10.0,
+                "change_pct": 0.3,
+                "open": 3290.0,
+                "high": 3310.0,
+                "low": 3285.0,
+                "prev_close": 3290.0,
+                "volume": 100000.0,
+                "amount": 5e11,
+                "amplitude": 0.76,
+            }
+        ]
+        fake_data_manager.get_market_stats.return_value = {
+            "up_count": 3000,
+            "down_count": 1800,
+            "flat_count": 200,
+            "limit_up_count": 65,
+            "limit_down_count": 8,
+            "total_amount": 12500.0,
+        }
+        fake_data_manager.get_sector_rankings.return_value = (
+            [{"name": "半导体", "change_pct": 3.2}],
+            [{"name": "煤炭", "change_pct": -1.5}],
+        )
+        fake_data_manager.get_concept_rankings.return_value = (
+            [{"name": "光模块", "change_pct": 4.1}],
+            [{"name": "白酒", "change_pct": -1.2}],
+        )
+
+        events: list[tuple[int, str]] = []
+        cfg = SimpleNamespace(
+            report_language="zh",
+            market_review_region="cn",
+            market_review_color_scheme="green_up",
+            get_effective_news_window_days=lambda: 1,
+        )
+
+        with patch("src.market_analyzer.DataFetcherManager", return_value=fake_data_manager), \
+             patch.object(MarketAnalyzer, "_merge_persisted_market_intelligence", side_effect=lambda news: news):
+            report = run_market_review(
+                notifier,
+                analyzer=fake_llm,
+                search_service=None,
+                config=cfg,
+                send_notification=True,
+                save_report_file=True,
+                persist_history=False,
+                progress_callback=lambda p, m: events.append((p, m)),
+            )
+
+        self.assertIsNotNone(report)
+        progresses = [p for p, _ in events]
+        messages = [m for _, m in events]
+        self.assertGreaterEqual(len(events), 7)
+        self.assertEqual(progresses, sorted(progresses))
+        self.assertTrue(all(15 <= p < 100 for p in progresses), progresses)
+        self.assertIn(20, progresses)
+        self.assertIn(30, progresses)
+        self.assertIn(45, progresses)
+        self.assertIn(58, progresses)
+        self.assertIn(70, progresses)
+        self.assertIn(85, progresses)
+        self.assertIn(92, progresses)
+        self.assertIn(96, progresses)
+        self.assertTrue(any("大模型" in msg for msg in messages), messages)
+        self.assertTrue(any("保存" in msg for msg in messages), messages)
+        self.assertTrue(any("推送通知" in msg for msg in messages), messages)
+
+    def test_market_review_progress_callback_en_and_fail_open(self) -> None:
+        """Issue #2731: English stage messages skip CN-only stages on US market and callback errors are fail-open."""
+        from src.market_analyzer import MarketAnalyzer
+
+        notifier = self._make_notifier()
+        notifier.is_available.return_value = False
+        class _StubAnalyzer:
+            def is_available(self) -> bool:
+                return True
+
+            def generate_text(self, *_args, **_kwargs) -> str:
+                return "## 2026-04-20 US Market Recap\n\n### 1. Market Summary\nSteady."
+
+        fake_llm = _StubAnalyzer()
+        fake_data_manager = MagicMock()
+        fake_data_manager.get_main_indices.return_value = []
+
+        cfg = SimpleNamespace(
+            report_language="en",
+            market_review_region="us",
+            market_review_color_scheme="green_up",
+            get_effective_news_window_days=lambda: 1,
+        )
+        en_events: list[tuple[int, str]] = []
+
+        with patch("src.market_analyzer.DataFetcherManager", return_value=fake_data_manager), \
+             patch.object(MarketAnalyzer, "_merge_persisted_market_intelligence", side_effect=lambda news: news):
+            report = run_market_review(
+                notifier,
+                analyzer=fake_llm,
+                search_service=None,
+                config=cfg,
+                send_notification=False,
+                save_report_file=True,
+                persist_history=False,
+                progress_callback=lambda p, m: en_events.append((p, m)),
+            )
+
+        self.assertIsNotNone(report)
+        en_progresses = [p for p, _ in en_events]
+        en_messages = [m for _, m in en_events]
+        self.assertNotIn(30, en_progresses)
+        self.assertNotIn(45, en_progresses)
+        self.assertIn(20, en_progresses)
+        self.assertIn(58, en_progresses)
+        self.assertIn(70, en_progresses)
+        self.assertIn(85, en_progresses)
+        self.assertIn(92, en_progresses)
+        self.assertNotIn(96, en_progresses)
+        self.assertTrue(any("LLM" in msg for msg in en_messages), en_messages)
+
+        # Callback raising exceptions must never abort market review
+        def _boom(_progress: int, _message: str) -> None:
+            raise RuntimeError("progress sink unavailable")
+
+        with patch("src.market_analyzer.DataFetcherManager", return_value=fake_data_manager), \
+             patch.object(MarketAnalyzer, "_merge_persisted_market_intelligence", side_effect=lambda news: news):
+            fail_open_report = run_market_review(
+                notifier,
+                analyzer=fake_llm,
+                search_service=None,
+                config=cfg,
+                send_notification=False,
+                save_report_file=True,
+                persist_history=False,
+                progress_callback=_boom,
+            )
+
+        self.assertIsNotNone(fail_open_report)
+
+    def test_multi_market_review_progress_slices_monotonically_with_market_prefixes(self) -> None:
+        """Issue #2731: multi-market progress slices [15, 88] without going backwards and prefixes market labels."""
+        notifier = self._make_notifier()
+        notifier.is_available.return_value = True
+        notifier.send.return_value = True
+
+        def _make_mock_analyzer(*_args, region="cn", **_kwargs):
+            mock_ma = MagicMock()
+
+            def _run(progress_callback=None):
+                if progress_callback is not None:
+                    progress_callback(20, "正在获取主要指数行情...")
+                    progress_callback(58, "正在检索市场资讯与热点新闻...")
+                    progress_callback(70, "正在调用大模型生成复盘报告（等待模型响应）...")
+                    progress_callback(85, "正在整理结构化复盘报告...")
+                return SimpleNamespace(
+                    report=f"{region} report",
+                    market_light_snapshot=None,
+                    structured_payload={"region": region, "sections": []},
+                )
+
+            mock_ma.run_daily_review_with_snapshot.side_effect = _run
+            return mock_ma
+
+        events: list[tuple[int, str]] = []
+        cfg = SimpleNamespace(report_language="zh", market_review_region="cn,us")
+
+        with patch.object(market_review_module, "MarketAnalyzer", side_effect=_make_mock_analyzer):
+            report = run_market_review(
+                notifier,
+                config=cfg,
+                override_region="cn,us",
+                send_notification=True,
+                save_report_file=True,
+                persist_history=False,
+                progress_callback=lambda p, m: events.append((p, m)),
+            )
+
+        self.assertIsNotNone(report)
+        progresses = [p for p, _ in events]
+        messages = [m for _, m in events]
+        self.assertEqual(progresses, sorted(progresses))
+        self.assertTrue(all(15 <= p < 100 for p in progresses), progresses)
+
+        cn_events = [(p, m) for p, m in events if m.startswith("[A 股] ")]
+        us_events = [(p, m) for p, m in events if m.startswith("[美股] ")]
+        self.assertTrue(cn_events, messages)
+        self.assertTrue(us_events, messages)
+        self.assertLessEqual(max(p for p, _ in cn_events), min(p for p, _ in us_events))
+        self.assertLessEqual(max(p for p, _ in us_events), 88)
+        self.assertIn(92, progresses)
+        self.assertIn(96, progresses)
+
 
 if __name__ == "__main__":
     unittest.main()
