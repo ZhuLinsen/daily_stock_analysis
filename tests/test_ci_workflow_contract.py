@@ -476,6 +476,26 @@ def test_browser_fixture_and_default_smoke_entrypoints_stay_separate() -> None:
     assert any(step.get("run") == "npx playwright test --config playwright.fixture.config.ts" for step in steps)
 
 
+def test_release_artifact_preflight_rejects_missing_platform_before_publication() -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is required for release preflight")
+    step = _workflow(".github/workflows/release.yml")["jobs"]["docker-merge-manifest"]["steps"][0]
+    env = dict(os.environ, GITHUB_REPOSITORY="owner/repo", GITHUB_RUN_ID="123", RELEASE_TAG="v3.36.0")
+    available = [
+        "release-notes-v3.36.0", "desktop-windows-v3.36.0",
+        "desktop-macos-arm64-v3.36.0", "desktop-macos-x64-v3.36.0",
+    ]
+    env["ARTIFACT_NAMES"] = "\n".join(available)
+    run = 'gh() { printf "%s\\n" "$ARTIFACT_NAMES"; }\n' + step["run"]
+    assert subprocess.run([bash, "-c", run], env=env, capture_output=True).returncode == 0
+
+    env["ARTIFACT_NAMES"] = "\n".join(available[:-1])
+    result = subprocess.run([bash, "-c", run], env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "Missing or expired release artifact: desktop-macos-x64-v3.36.0" in result.stdout
+
+
 def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     for legacy in (
         ".github/workflows/create-release.yml",
@@ -489,7 +509,18 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     docker_matrix = jobs["docker-build"]["strategy"]["matrix"]["include"]
     assert {"platform": "linux/amd64", "arch": "amd64", "runner": "ubuntu-24.04"} in docker_matrix
     assert {"platform": "linux/arm64", "arch": "arm64", "runner": "ubuntu-24.04-arm"} in docker_matrix
+    assert set(jobs["pre-release-gate"]["needs"]) == {"validate-release"}
+    assert jobs["pre-release-gate"]["strategy"]["fail-fast"] == "false"
+    assert jobs["pre-release-gate"]["strategy"]["matrix"]["shard"] == ["1", "2", "3"]
+    assert set(jobs["docker-build"]["needs"]) == {
+        "validate-release",
+        "pre-release-gate",
+        "release-notes",
+    }
+    assert set(jobs["desktop-windows"]["needs"]) == {"validate-release"}
+    assert set(jobs["desktop-macos"]["needs"]) == {"validate-release"}
     assert set(jobs["docker-merge-manifest"]["needs"]) == {
+        "validate-release",
         "pre-release-gate",
         "release-notes",
         "docker-build",
@@ -497,16 +528,31 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
         "desktop-macos",
     }
     assert set(jobs["publish-release"]["needs"]) == {
+        "validate-release",
         "pre-release-gate",
         "release-notes",
         "docker-merge-manifest",
         "desktop-windows",
         "desktop-macos",
     }
+    assert "permissions" not in jobs["validate-release"]
     assert "permissions" not in jobs["pre-release-gate"]
-    assert jobs["release-notes"]["needs"] == ["pre-release-gate"]
+    assert jobs["release-notes"]["needs"] == ["validate-release"]
     assert jobs["release-notes"]["permissions"]["contents"] == "write"
-    pre_outputs = jobs["pre-release-gate"]["outputs"]
+    pre_outputs = jobs["validate-release"]["outputs"]
+    assert pre_outputs["release_sha"] == "${{ steps.release_ref.outputs.release_sha }}"
+    for job_name in ("pre-release-gate", "docker-build", "desktop-windows", "desktop-macos", "publish-release"):
+        checkout = next(step for step in jobs[job_name]["steps"] if step.get("uses") == "actions/checkout@v5")
+        assert checkout["with"]["ref"] == "${{ needs.validate-release.outputs.release_sha }}"
+    validate = next(step for step in jobs["validate-release"]["steps"] if step.get("id") == "release_ref")
+    assert 'git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}"' in validate["run"]
+    preflight = jobs["docker-merge-manifest"]
+    assert preflight["permissions"]["actions"] == "read"
+    assert preflight["steps"][0]["name"] == "Verify release artifacts before registry publication"
+    preflight_command = preflight["steps"][0]["run"]
+    assert "select(.expired == false and .size_in_bytes > 0)" in preflight_command
+    for artifact in ("release-notes", "desktop-windows", "desktop-macos-arm64", "desktop-macos-x64"):
+        assert artifact in preflight_command
     assert "ghcr_repo" not in pre_outputs
     assert "dockerhub_repo" not in pre_outputs
     for job_name in ("docker-build", "docker-merge-manifest"):
@@ -525,10 +571,12 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
         assert "tr '[:upper:]' '[:lower:]'" in str(resolve_dockerhub.get("run", ""))
     build_text = yaml.dump(jobs["docker-build"], sort_keys=False, width=4096)
     merge_text = yaml.dump(jobs["docker-merge-manifest"], sort_keys=False, width=4096)
-    assert "needs.pre-release-gate.outputs.ghcr_repo" not in build_text
-    assert "needs.pre-release-gate.outputs.ghcr_repo" not in merge_text
-    assert "needs.pre-release-gate.outputs.dockerhub_repo" not in build_text
-    assert "needs.pre-release-gate.outputs.dockerhub_repo" not in merge_text
+    assert "needs.validate-release.outputs.ghcr_repo" not in build_text
+    assert "needs.validate-release.outputs.ghcr_repo" not in merge_text
+    assert "needs.validate-release.outputs.dockerhub_repo" not in build_text
+    assert "needs.validate-release.outputs.dockerhub_repo" not in merge_text
+    assert "needs.pre-release-gate.outputs." not in build_text
+    assert "needs.pre-release-gate.outputs." not in merge_text
     assert "${{ env.GHCR_REPO }}" in build_text
     assert "${{ env.GHCR_REPO }}" in merge_text
     assert "${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}" not in build_text
