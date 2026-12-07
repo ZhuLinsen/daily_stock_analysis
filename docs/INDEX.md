@@ -27,7 +27,8 @@
 | [FAQ](FAQ.md) | 常见配置、模型、通知、部署和运行问题 |
 | [数据源稳定性与故障处理图示](data-source-stability.md) | TickPlus（A 股 / ETF 首选）、Tushare、TickFlow、AkShare、Efinance、YFinance、Longbridge 等已接入源的使用场景、fallback 链路和推荐配置 |
 | [数据中心](data-center-diagnostics.md) | 只读 Provider 能力、数据集质量、精确市场支持与运行时优先级 |
-| [市场支持与边界](market-support.md) | A股/港股/美股/日股/韩股/台股的可用数据、suffix 规则、降级边界与不承诺项 |
+| [市场支持与边界](market-support.md) | A股/港股/美股/日股/韩股/台股/澳股的可用数据、suffix 规则、降级边界与不承诺项 |
+| [澳大利亚 ASX 市场支持](asx_support.md) | 澳股 `.AX` 显式代码、XASX/悉尼交易日历、Yahoo 行情与双币种财报边界 |
 | [更新日志](CHANGELOG.md) | 版本变化、能力调整和迁移说明 |
 
 ## 配置
@@ -36,6 +37,7 @@
 | --- | --- |
 | [LLM 配置指南](LLM_CONFIG_GUIDE.md) | 大模型渠道、三层配置、Web 设置页和常见模型配置 |
 | [LLM 服务商配置指南](llm-providers.md) | Provider 预设、Actions 映射、错误分类和诊断建议 |
+| [原生 HTTPX 传输说明](llm-native-transport.md) | 内置零 SDK 原生多协议 HTTPX + SSE 传输、协议解析与中转站规则 |
 | [LiteLLM YAML 示例](examples/litellm_config.example.yaml) | LiteLLM 多渠道配置示例 |
 | [Grok Bot Skill 示例](examples/grok_bot/README.md) | 给 Grok Bot 粘贴的最小 Skill，调用现有 REST |
 | [通知能力基线](notifications.md) | 企业微信、飞书、Telegram、Discord、Slack、邮件等通知渠道配置 |

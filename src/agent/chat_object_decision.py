@@ -7,8 +7,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+from types import MappingProxyType
 import unicodedata
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from src.agent.stock_scope import (
     StockIdentity, _has_ascii_token_boundaries, extract_stock_code_spans,
@@ -49,6 +50,45 @@ def validate_chat_identity(token: str, registry: IndexRegistry, lookup: dict) ->
     return identity
 
 
+def _iter_literal_spans(haystack: str, needle: str):
+    """Yield non-overlapping (start, end) spans matching re.finditer(re.escape(needle), haystack)."""
+    if not needle:
+        return
+    start = 0
+    step = len(needle)
+    while True:
+        pos = haystack.find(needle, start)
+        if pos < 0:
+            break
+        end = pos + step
+        yield pos, end
+        start = end
+
+
+def _iter_matching_names(lookup: Mapping[str, Any], folded: str):
+    """Yield (name, rows) pairs present in folded, preserving lookup['names'] order."""
+    names = lookup["names"]
+    if not folded or not names:
+        return
+    buckets = lookup.get("names_by_first_char")
+    if isinstance(names, MappingProxyType) and isinstance(buckets, Mapping):
+        hits: list[tuple[int, str]] = []
+        for ch in dict.fromkeys(folded):
+            for idx, name in buckets.get(ch, ()):
+                if name in folded:
+                    hits.append((idx, name))
+        if len(hits) > 1:
+            hits.sort()
+        for _idx, name in hits:
+            rows = names.get(name)
+            if rows is not None:
+                yield name, rows
+        return
+    for name, rows in names.items():
+        if name and name in folded:
+            yield name, rows
+
+
 def object_mentions(text: str, registry: IndexRegistry, lookup: dict) -> tuple[ObjectMention, ...]:
     """Retain failed/ambiguous evidence at its own location, not a global flag."""
     mentions = []
@@ -65,9 +105,9 @@ def object_mentions(text: str, registry: IndexRegistry, lookup: dict) -> tuple[O
         part = char.casefold()
         folded += part
         positions.extend([offset] * len(part))
-    for name, rows in lookup["names"].items():
-        for occurrence in re.finditer(re.escape(name), folded):
-            start, end = positions[occurrence.start()], positions[occurrence.end() - 1] + 1
+    for name, rows in _iter_matching_names(lookup, folded):
+        for occ_start, occ_end in _iter_literal_spans(folded, name):
+            start, end = positions[occ_start], positions[occ_end - 1] + 1
             if (not _has_ascii_token_boundaries(text, start, end)
                     and not any(code.end == start or code.start == end for code in codes)):
                 continue

@@ -49,6 +49,17 @@ from src.llm.sse import iter_sse_json_events
 
 logger = logging.getLogger(__name__)
 
+_GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+_GEMINI_STRICT_THOUGHT_SIGNATURE_RE = re.compile(
+    r"(?:^|[/.:])gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)"
+)
+
+
+def _requires_gemini_thought_signature(wire_model: str) -> bool:
+    """Return True for Gemini 3+ / 4+ models that enforce thoughtSignature on functionCall turns."""
+    return bool(_GEMINI_STRICT_THOUGHT_SIGNATURE_RE.search(str(wire_model or "").strip().lower()))
+
+
 _GEMINI_ALLOWED_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
     {
         "generationConfig",
@@ -689,6 +700,27 @@ def build_gemini_payload(
                 if converted is not None:
                     user_parts.append(converted)
         _append_gemini_turn(contents, role="user", parts=user_parts)
+
+    # Gemini 3+ / Gemini 4 Hydrogen require a thoughtSignature on the first functionCall
+    # of each model turn. For cross-model replayed tool history whose source signatures
+    # were stripped, attach Google's official bypass sentinel to the first functionCall
+    # part of any model turn lacking a thoughtSignature (never to subsequent parallel
+    # functionCall parts in the same turn).
+    if _requires_gemini_thought_signature(wire_model):
+        for turn in contents:
+            if turn.get("role") != "model":
+                continue
+            parts = turn.get("parts") or []
+            fc_parts = [
+                p
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("functionCall"), Mapping)
+            ]
+            if fc_parts and not any(
+                p.get("thoughtSignature") or p.get("thought_signature")
+                for p in fc_parts
+            ):
+                fc_parts[0]["thoughtSignature"] = _GEMINI_SKIP_THOUGHT_SIGNATURE
 
     body: Dict[str, Any] = {"contents": contents}
     if system_parts:

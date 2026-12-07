@@ -15,7 +15,7 @@ import {
 import { analysisApi } from '../api/analysis';
 import { screeningApi, notifyScreeningConfigChanged, notifySystemConfigChanged } from '../api/screening';
 import { systemConfigApi } from '../api/systemConfig';
-import { ApiErrorAlert, Button, ConfirmDialog, EmptyState } from '../components/common';
+import { ApiErrorAlert, Button, ConfirmDialog, EmptyState, InlineAlert } from '../components/common';
 import {
   AgentBackendStatusPanel,
   AuthSettingsCard,
@@ -23,6 +23,7 @@ import {
   GenerationBackendStatusPanel,
   IntelligentImport,
   LLMChannelEditor,
+  type LLMChannelEditorActions,
   NotificationTestPanel,
   SettingsCategoryNav,
   SettingsAlert,
@@ -816,7 +817,7 @@ const SettingsPage: React.FC = () => {
   const [llmChannelIsSaving, setLlmChannelIsSaving] = useState(false);
   const [llmChannelDraftItems, setLlmChannelDraftItems] = useState<SystemConfigUpdateItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [settingsMode, setSettingsMode] = useState<'all' | 'essential'>('all');
+  const [settingsMode, setSettingsMode] = useState<'all' | 'essential'>('essential');
   const envBackupImportRef = useRef<HTMLInputElement | null>(null);
   const setupStatusRequestIdRef = useRef(0);
   const lastAppliedCategorySearchRef = useRef<string | null>(null);
@@ -986,6 +987,30 @@ const SettingsPage: React.FC = () => {
     && schedulerOverrideFromUi !== schedulerRuntimeEnabled;
   const hasRuntimeSchedulerMismatchInDraft = hasRuntimeSchedulerMismatch
     && !currentChangedItems.some((item) => item.key === 'SCHEDULE_ENABLED');
+  const [llmChannelDirtyCount, setLlmChannelDirtyCount] = useState(0);
+  const llmChannelEditorActionsRef = useRef<LLMChannelEditorActions | null>(null);
+  const handleRegisterLlmChannelActions = useCallback((actions: LLMChannelEditorActions | null) => {
+    llmChannelEditorActionsRef.current = actions;
+  }, []);
+  const isLlmChannelEditorManagedIssueKey = useCallback((rawKey: string) => {
+    const key = rawKey.toUpperCase();
+    if (key === 'LLM_CHANNELS' || LLM_CHANNEL_KEY_RE.test(key)) {
+      return true;
+    }
+    if (!aiModelHasConfiguredYaml && LLM_CHANNEL_EDITOR_RUNTIME_KEYS.has(key)) {
+      return aiModelHasConfiguredChannels || settingsMode === 'essential';
+    }
+    return false;
+  }, [aiModelHasConfiguredChannels, aiModelHasConfiguredYaml, settingsMode]);
+  const llmChannelValidationIssues = useMemo(() => {
+    const issues: ConfigValidationIssue[] = [];
+    for (const [key, list] of Object.entries(issueByKey)) {
+      if (isLlmChannelEditorManagedIssueKey(key)) {
+        issues.push(...list);
+      }
+    }
+    return issues;
+  }, [isLlmChannelEditorManagedIssueKey, issueByKey]);
   const effectiveHasDirty = hasDirty || hasRuntimeSchedulerMismatchInDraft;
   const hasUnsavedEdits = effectiveHasDirty || llmChannelHasDirty;
   const hasPendingSave = isSaving || llmChannelIsSaving || isImportingEnv;
@@ -995,6 +1020,7 @@ const SettingsPage: React.FC = () => {
     setSchedulerOverrideFromUi(null);
     setLlmChannelDraftItems([]);
     setLlmChannelHasDirty(false);
+    setLlmChannelDirtyCount(0);
     setLocalDraftResetToken((current) => current + 1);
   };
   const resetAllDrafts = () => {
@@ -1002,7 +1028,21 @@ const SettingsPage: React.FC = () => {
       clearAllDrafts();
     }
   };
-  const effectiveDirtyCount = dirtyCount + (hasRuntimeSchedulerMismatchInDraft ? 1 : 0);
+  const llmDraftValueByKey = useMemo(
+    () => new Map(llmChannelDraftItems.map((item) => [item.key.toUpperCase(), item.value])),
+    [llmChannelDraftItems],
+  );
+  const overlappingDirtyCount = llmChannelHasDirty
+    ? currentChangedItems.filter((item) => {
+      const key = item.key.toUpperCase();
+      return (LLM_CHANNEL_EDITOR_RUNTIME_KEYS.has(key) || key === 'MODELFLARE_KEY')
+        && llmDraftValueByKey.has(key)
+        && llmDraftValueByKey.get(key) !== item.value;
+    }).length
+    : 0;
+  const effectiveLlmDirtyCount = llmChannelHasDirty ? Math.max(1, llmChannelDirtyCount) : 0;
+  const rawDirtyCount = dirtyCount + (hasRuntimeSchedulerMismatchInDraft ? 1 : 0) + effectiveLlmDirtyCount;
+  const effectiveDirtyCount = rawDirtyCount > 0 ? Math.max(1, rawDirtyCount - overlappingDirtyCount) : 0;
 
   // Guard every draft owner, including editor-local changes that are not yet
   // serializable as valid configuration update items.
@@ -1056,8 +1096,9 @@ const SettingsPage: React.FC = () => {
   const visibleActiveItems = activeCategory === 'ai_model'
     ? activeItems.filter((item) => !isPromptCacheAdvancedSetting(item))
     : activeItems;
-  const effectiveVisibleItems = settingsMode === 'essential'
-    ? visibleActiveItems.filter((item) => ESSENTIAL_SETTING_KEYS.has(item.key))
+  const essentialVisibleItems = visibleActiveItems.filter((item) => ESSENTIAL_SETTING_KEYS.has(item.key));
+  const effectiveVisibleItems = settingsMode === 'essential' && essentialVisibleItems.length > 0
+    ? essentialVisibleItems
     : visibleActiveItems;
   const effectivePromptCacheAdvancedItems = settingsMode === 'essential' ? [] : promptCacheAdvancedItems;
   const hiddenEssentialCount = settingsMode === 'essential'
@@ -1213,8 +1254,30 @@ const SettingsPage: React.FC = () => {
   };
 
   const handleSaveConfig = async () => {
-    if (isImportingEnv) {
+    if (hasPendingSave) {
       return;
+    }
+    let llmItemsToSave: SystemConfigUpdateItem[] = [];
+    let llmChangedKeys = new Set<string>();
+    const hadLlmDirty = llmChannelHasDirty;
+    if (hadLlmDirty) {
+      if (llmChannelEditorActionsRef.current) {
+        const prepared = llmChannelEditorActionsRef.current.prepareSaveItems();
+        if (!prepared.ok) {
+          if (activeCategory !== 'ai_model') {
+            setActiveCategory('ai_model');
+          }
+          if (searchQuery) {
+            setSearchQuery('');
+          }
+          return;
+        }
+        llmItemsToSave = prepared.items;
+        llmChangedKeys = new Set(prepared.changedKeys.map((key) => key.toUpperCase()));
+      } else {
+        llmItemsToSave = llmChannelDraftItems;
+        llmChangedKeys = new Set(llmChannelDraftItems.map((item) => item.key.toUpperCase()));
+      }
     }
     const changedItems = getChangedItems();
     const syncRuntimeSchedulerState =
@@ -1225,12 +1288,50 @@ const SettingsPage: React.FC = () => {
     const schedulerSyncItem: SystemConfigUpdateItem[] = syncRuntimeSchedulerState
       ? [{ key: 'SCHEDULE_ENABLED', value: schedulerOverrideFromUi ? 'true' : 'false' }]
       : [];
-    const changedItemsToSave = [...changedItems, ...schedulerSyncItem];
+    const mergedByKey = new Map<string, SystemConfigUpdateItem>();
+    for (const item of llmItemsToSave) {
+      mergedByKey.set(item.key, item);
+    }
+    for (const item of [...changedItems, ...schedulerSyncItem]) {
+      if (!llmChangedKeys.has(item.key.toUpperCase())) {
+        mergedByKey.set(item.key, item);
+      }
+    }
+    const changedItemsToSave = Array.from(mergedByKey.values());
     const changedScreeningItem = changedItems.find((item) => item.key === 'SCREENING_ENABLED');
     const changedSchedulerSettings = changedItemsToSave.some((item) => SCHEDULER_SETTING_KEYS.has(item.key));
     const result = await save(changedItemsToSave);
     if (!result.success) {
+      const returnedIssues = result.issues ?? [];
+      const hasLlmChannelIssue = returnedIssues.some(
+        (issue) => isLlmChannelEditorManagedIssueKey(issue.key)
+          || (hadLlmDirty && LLM_CHANNEL_EDITOR_RUNTIME_KEYS.has(issue.key.toUpperCase())),
+      );
+      if (hasLlmChannelIssue) {
+        const activeVisibleKeys = new Set(
+          [...effectiveVisibleItems, ...effectivePromptCacheAdvancedItems].map((item) => item.key.toUpperCase()),
+        );
+        const hasVisibleIssueInActiveCategory = !trimmedSearchQuery
+          && returnedIssues.some((issue) => activeVisibleKeys.has(issue.key.toUpperCase()));
+        if (!hasVisibleIssueInActiveCategory) {
+          if (activeCategory !== 'ai_model') {
+            setActiveCategory('ai_model');
+          }
+          if (searchQuery) {
+            setSearchQuery('');
+          }
+        }
+      }
       return;
+    }
+    if (hadLlmDirty || llmItemsToSave.length > 0) {
+      setLlmChannelDraftItems([]);
+      setLlmChannelHasDirty(false);
+      setLlmChannelDirtyCount(0);
+      setLocalDraftResetToken((current) => current + 1);
+    }
+    if (syncRuntimeSchedulerState) {
+      setSchedulerOverrideFromUi(null);
     }
     notifySystemConfigChanged();
     if (changedSchedulerSettings) {
@@ -1431,7 +1532,7 @@ const SettingsPage: React.FC = () => {
               size="sm"
               className="px-2.5"
               onClick={() => void handleSaveConfig()}
-              disabled={!effectiveHasDirty || isSaving || isLoading || isImportingEnv}
+              disabled={!hasUnsavedEdits || hasPendingSave || isLoading}
               isLoading={isSaving}
               loadingText={t('settings.saving')}
             >
@@ -1503,6 +1604,21 @@ const SettingsPage: React.FC = () => {
             error={saveError}
             actionLabel={retryAction === 'save' ? t('settings.saveRetry') : undefined}
             onAction={retryAction === 'save' ? () => void handleSaveConfig() : undefined}
+          />
+        ) : null}
+        {saveError && llmChannelValidationIssues.length > 0 && (activeCategory !== 'ai_model' || Boolean(trimmedSearchQuery)) ? (
+          <InlineAlert
+            className="mt-2 rounded-lg px-3 py-2 text-xs shadow-none"
+            variant="danger"
+            message={(
+              <div className="space-y-1">
+                {llmChannelValidationIssues.map((issue, index) => (
+                  <p key={`${issue.key}-${issue.code}-${index}`}>
+                    {issue.key ? `${issue.key}: ${issue.message}` : issue.message}
+                  </p>
+                ))}
+              </div>
+            )}
           />
         ) : null}
       </div>
@@ -1834,7 +1950,7 @@ const SettingsPage: React.FC = () => {
                 />
               </SettingsSectionCard>
             ) : null}
-            {activeCategory === 'ai_model' || llmChannelHasDirty || llmChannelIsSaving ? (
+            {activeCategory === 'ai_model' || llmChannelHasDirty || llmChannelIsSaving || llmChannelValidationIssues.length > 0 ? (
               <div hidden={Boolean(trimmedSearchQuery) || activeCategory !== 'ai_model'}>
               <SettingsSectionCard
                 title={t('settings.llmAccess')}
@@ -1848,7 +1964,10 @@ const SettingsPage: React.FC = () => {
                 <LLMChannelEditor
                   draftResetToken={localDraftResetToken}
                   onDirtyChange={setLlmChannelHasDirty}
+                  onDirtyCountChange={setLlmChannelDirtyCount}
                   onSavingChange={setLlmChannelIsSaving}
+                  onRegisterActions={handleRegisterLlmChannelActions}
+                  externalValidationIssues={llmChannelValidationIssues}
                   items={itemsByCategory.ai_model || []}
                   configVersion={configVersion}
                   maskToken={maskToken}

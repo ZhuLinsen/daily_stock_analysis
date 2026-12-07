@@ -2549,6 +2549,153 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
                 "poor",
             )
 
+    def test_analyze_with_agent_rejects_insufficient_bars_placeholder_and_refreshes_after_backfill(self):
+        """<20 bars pre-analysis placeholder must not be treated as ready before or without backfill."""
+        from datetime import date, timedelta
+        import pandas as pd
+        from src.agent.executor import AgentExecutor
+        from src.agent.tools.registry import ToolRegistry
+        from src.core.pipeline import StockAnalysisPipeline
+        from src.enums import ReportType
+        from src.stock_analyzer import INSUFFICIENT_DATA_RISK_FACTOR, StockTrendAnalyzer
+
+        target_day = date(2026, 4, 18)
+
+        def _make_bars(count: int):
+            bars = []
+            for idx in range(count):
+                bar_date = target_day - timedelta(days=count - 1 - idx)
+                row = {
+                    "code": "600519",
+                    "date": bar_date.isoformat(),
+                    "open": 1500.0 + idx * 2.0,
+                    "high": 1510.0 + idx * 2.0,
+                    "low": 1495.0 + idx * 2.0,
+                    "close": 1505.0 + idx * 2.0,
+                    "volume": 100000 + idx * 500,
+                }
+                bar = MagicMock()
+                bar.date = bar_date
+                bar.to_dict.return_value = dict(row)
+                bars.append(bar)
+            return bars
+
+        bars_10 = _make_bars(10)
+        bars_30 = _make_bars(30)
+        short_df = pd.DataFrame([b.to_dict() for b in bars_10])
+        placeholder_trend = StockTrendAnalyzer().analyze(short_df, "600519")
+        self.assertIn(INSUFFICIENT_DATA_RISK_FACTOR, placeholder_trend.risk_factors)
+        self.assertEqual(placeholder_trend.ma5, 0.0)
+
+        def _run_case(*, backfill_succeeds: bool):
+            captured = {}
+            with patch('src.core.pipeline.get_config') as mock_config, \
+                 patch('src.core.pipeline.get_db'), \
+                 patch('src.core.pipeline.DataFetcherManager'), \
+                 patch('src.core.pipeline.GeminiAnalyzer'), \
+                 patch('src.core.pipeline.NotificationService'), \
+                 patch('src.core.pipeline.SearchService'), \
+                 patch('src.core.pipeline.fill_price_position_if_needed'), \
+                 patch('src.core.pipeline.stabilize_decision_with_structure'):
+
+                mock_cfg = MagicMock()
+                mock_cfg.max_workers = 2
+                mock_cfg.agent_mode = True
+                mock_cfg.agent_max_steps = 10
+                mock_cfg.agent_skills = []
+                mock_cfg.bocha_api_keys = []
+                mock_cfg.tavily_api_keys = []
+                mock_cfg.anspire_api_keys = []
+                mock_cfg.brave_api_keys = []
+                mock_cfg.serpapi_keys = []
+                mock_cfg.searxng_base_urls = []
+                mock_cfg.searxng_public_instances_enabled = False
+                mock_cfg.news_max_age_days = 7
+                mock_cfg.enable_realtime_quote = False
+                mock_cfg.enable_chip_distribution = False
+                mock_cfg.realtime_source_priority = []
+                mock_cfg.save_context_snapshot = True
+                mock_cfg.report_language = "zh"
+                mock_cfg.report_integrity_enabled = False
+                mock_config.return_value = mock_cfg
+
+                pipeline = StockAnalysisPipeline(config=mock_cfg)
+                pipeline.search_service.is_available = False
+                pipeline.trend_analyzer = StockTrendAnalyzer()
+
+                db_bars = list(bars_10)
+                pipeline.db.get_data_range = MagicMock(side_effect=lambda *a, **kw: list(db_bars))
+                pipeline.db.save_daily_data = MagicMock()
+                pipeline.db.save_analysis_history = MagicMock(return_value=1)
+                pipeline._load_agent_analysis_context = MagicMock(
+                    return_value={"today": bars_10[-1].to_dict(), "yesterday": bars_10[-2].to_dict()}
+                )
+
+                def _fake_ensure(code, min_days=240, analysis_target=None):
+                    if backfill_succeeds:
+                        db_bars[:] = list(bars_30)
+                        return True
+                    return False
+
+                pipeline._ensure_agent_history = MagicMock(side_effect=_fake_ensure)
+                pipeline._agent_result_to_analysis_result = MagicMock(
+                    return_value=SimpleNamespace(
+                        success=True,
+                        code="600519",
+                        name="贵州茅台",
+                        model_used="agent-model",
+                        sentiment_score=70,
+                        operation_advice="持有",
+                        trend_prediction="震荡",
+                        analysis_summary="测试摘要",
+                    )
+                )
+
+                mock_executor = MagicMock()
+
+                def _capture_run(task, context=None):
+                    captured["context"] = dict(context or {})
+                    return SimpleNamespace(
+                        success=True,
+                        provider="agent-provider",
+                        dashboard={"stock_name": "贵州茅台"},
+                    )
+
+                mock_executor.run.side_effect = _capture_run
+
+                with patch('src.agent.factory.build_agent_executor', return_value=mock_executor):
+                    pipeline._analyze_with_agent(
+                        code="600519",
+                        report_type=ReportType.SIMPLE,
+                        query_id="q-trend-backfill",
+                        stock_name="贵州茅台",
+                        realtime_quote=None,
+                        chip_data=None,
+                        trend_result=placeholder_trend,
+                    )
+
+                captured["passed_trend"] = pipeline._agent_result_to_analysis_result.call_args.kwargs["trend_result"]
+            return captured
+
+        # Case 1: backfill did not supply >= 20 bars -> placeholder must NOT be injected
+        no_backfill = _run_case(backfill_succeeds=False)
+        self.assertNotIn("trend_result", no_backfill["context"])
+        self.assertIn("技术: missing", no_backfill["context"]["analysis_context_pack_summary"])
+        real_executor = AgentExecutor(ToolRegistry(), MagicMock())
+        user_msg = real_executor._build_user_message("分析 600519", context=no_backfill["context"])
+        self.assertNotIn("[系统已获取的技术趋势分析]", user_msg)
+        self.assertNotIn(INSUFFICIENT_DATA_RISK_FACTOR, user_msg)
+
+        # Case 2: backfill supplies 30 bars -> placeholder is replaced by real computed trend
+        with_backfill = _run_case(backfill_succeeds=True)
+        self.assertIn("trend_result", with_backfill["context"])
+        refreshed = with_backfill["context"]["trend_result"]
+        self.assertGreater(refreshed["ma5"], 0.0)
+        self.assertGreater(refreshed["ma20"], 0.0)
+        self.assertGreater(refreshed["current_price"], 0.0)
+        self.assertNotIn(INSUFFICIENT_DATA_RISK_FACTOR, refreshed.get("risk_factors", []))
+        self.assertGreater(with_backfill["passed_trend"].ma20, 0.0)
+
 
 # ============================================================
 # Agent construction chain (real objects, mocked LLM)

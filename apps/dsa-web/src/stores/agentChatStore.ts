@@ -20,6 +20,7 @@ export interface ProgressStep {
   stage?: string;
   tool?: string;
   display_name?: string;
+  summary?: string;
   status?: string;
   success?: boolean;
   duration?: number;

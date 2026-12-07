@@ -51,7 +51,63 @@ let activeTaskLocalRevision = 0;
 let manualSelectionRequestSeq = 0;
 let manualSelectionRequestId = 0;
 const dismissedTaskIds = new Set<string>();
+const activeTaskRevisions = new Map<string, number>();
 const pendingCompletedTaskSelectionKeys = new Map<string, CompletedTaskSelectionIntent>();
+
+const TASK_STATUS_RANK: Record<TaskInfo['status'], number> = {
+  pending: 0,
+  processing: 1,
+  cancel_requested: 2,
+  completed: 3,
+  failed: 3,
+  cancelled: 3,
+};
+
+function isTerminalTaskStatus(status: TaskInfo['status']): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
+
+function normalizeTaskProgress(progress: number | undefined): number {
+  return typeof progress === 'number' && Number.isFinite(progress) ? progress : 0;
+}
+
+function mergeTaskUpdate(
+  local: TaskInfo,
+  incoming: TaskInfo,
+  options: { incomingMayBeStale: boolean },
+): TaskInfo {
+  const localTerminal = isTerminalTaskStatus(local.status);
+  const incomingTerminal = isTerminalTaskStatus(incoming.status);
+  if (localTerminal && !incomingTerminal) {
+    return local;
+  }
+  if (!localTerminal && incomingTerminal) {
+    return incoming;
+  }
+  if (localTerminal && incomingTerminal) {
+    return options.incomingMayBeStale ? local : incoming;
+  }
+
+  const localRank = TASK_STATUS_RANK[local.status];
+  const incomingRank = TASK_STATUS_RANK[incoming.status];
+  if (incomingRank < localRank) {
+    return local;
+  }
+  if (incomingRank > localRank) {
+    return incoming;
+  }
+
+  const localProgress = normalizeTaskProgress(local.progress);
+  const incomingProgress = normalizeTaskProgress(incoming.progress);
+  if (incomingProgress < localProgress) {
+    return local;
+  }
+  if (incomingProgress > localProgress) {
+    return incoming;
+  }
+
+  return options.incomingMayBeStale ? local : incoming;
+}
 
 export type InlineErrorResolver = (language: UiLanguage) => string;
 
@@ -176,6 +232,7 @@ export interface StockPoolState {
   refreshMarketReviewHistory: (silent?: boolean) => Promise<void>;
   loadMoreMarketReviewHistory: () => Promise<void>;
   selectHistoryItem: (recordId: number, isUserInitiated?: boolean) => Promise<void>;
+  cancelPendingReportSelection: () => void;
   toggleHistorySelection: (recordId: number) => void;
   toggleSelectAllVisible: () => void;
   deleteSelectedHistory: () => Promise<void>;
@@ -830,6 +887,15 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     }
   },
 
+  cancelPendingReportSelection: () => {
+    reportRequestSeq += 1;
+    manualSelectionRequestSeq += 1;
+    manualSelectionRequestId = 0;
+    if (get().isLoadingReport) {
+      set({ isLoadingReport: false });
+    }
+  },
+
   toggleHistorySelection: (recordId) => {
     const selected = new Set(get().selectedHistoryIds);
     if (selected.has(recordId)) {
@@ -1049,6 +1115,7 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
       return;
     }
     activeTaskLocalRevision += 1;
+    activeTaskRevisions.set(task.taskId, activeTaskLocalRevision);
     set({ activeTasks: [...get().activeTasks, task] });
   },
 
@@ -1056,11 +1123,17 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     if (dismissedTaskIds.has(task.taskId)) {
       return;
     }
-    const nextTasks = [...get().activeTasks];
-    const index = nextTasks.findIndex((item) => item.taskId === task.taskId);
+    const currentTasks = get().activeTasks;
+    const index = currentTasks.findIndex((item) => item.taskId === task.taskId);
     if (index >= 0) {
-      nextTasks[index] = task;
+      const merged = mergeTaskUpdate(currentTasks[index], task, { incomingMayBeStale: false });
+      if (merged === currentTasks[index]) {
+        return;
+      }
+      const nextTasks = [...currentTasks];
+      nextTasks[index] = merged;
       activeTaskLocalRevision += 1;
+      activeTaskRevisions.set(task.taskId, activeTaskLocalRevision);
       set({ activeTasks: nextTasks });
     }
   },
@@ -1100,10 +1173,18 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
       const canPruneLocalTasks = isCompleteSnapshot && activeTaskLocalRevision === localRevisionAtRequest;
 
       const currentTasks = get().activeTasks;
-      const nextTasks = currentTasks
+      const retainedTasks = currentTasks
         .filter((task) => !dismissedTaskIds.has(task.taskId))
-        .filter((task) => !canPruneLocalTasks || remoteTaskIds.has(task.taskId))
-        .map((task) => remoteTaskById.get(task.taskId) ?? task);
+        .filter((task) => !canPruneLocalTasks || remoteTaskIds.has(task.taskId));
+
+      const nextTasks = retainedTasks.map((task) => {
+        const remoteTask = remoteTaskById.get(task.taskId);
+        if (!remoteTask) {
+          return task;
+        }
+        const updatedLocallyAfterRequest = (activeTaskRevisions.get(task.taskId) ?? 0) > localRevisionAtRequest;
+        return mergeTaskUpdate(task, remoteTask, { incomingMayBeStale: updatedLocallyAfterRequest });
+      });
 
       const localTaskIds = new Set(nextTasks.map((task) => task.taskId));
       for (const task of remoteTasks) {
@@ -1116,6 +1197,17 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
         || nextTasks.some((task, index) => task !== currentTasks[index]);
       if (hasActiveTaskChanges) {
         activeTaskLocalRevision += 1;
+        const nextTaskIds = new Set(nextTasks.map((task) => task.taskId));
+        for (const taskId of activeTaskRevisions.keys()) {
+          if (!nextTaskIds.has(taskId)) {
+            activeTaskRevisions.delete(taskId);
+          }
+        }
+        for (const task of nextTasks) {
+          if (!activeTaskRevisions.has(task.taskId)) {
+            activeTaskRevisions.set(task.taskId, activeTaskLocalRevision);
+          }
+        }
         set({ activeTasks: nextTasks });
       }
     } catch {
@@ -1125,6 +1217,7 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
 
   removeTask: (taskId) => {
     dismissedTaskIds.add(taskId);
+    activeTaskRevisions.delete(taskId);
     const currentTasks = get().activeTasks;
     const nextTasks = currentTasks.filter((task) => task.taskId !== taskId);
     if (nextTasks.length !== currentTasks.length) {
@@ -1145,6 +1238,7 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     activeTaskRequestSeq += 1;
     activeTaskLocalRevision += 1;
     dismissedTaskIds.clear();
+    activeTaskRevisions.clear();
     pendingCompletedTaskSelectionKeys.clear();
     set({ ...initialState });
   },
