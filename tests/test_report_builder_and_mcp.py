@@ -753,6 +753,22 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
             self.assertTrue(null_report_res.root.isError)
             self.assertEqual(json.loads(null_report_res.root.content[0].text)["error"], "invalid_arguments")
 
+            for bad_tool_args in ({}, {"stock_code": 600519}, {"stock_code": None}):
+                tool_res = await server.request_handlers[types.CallToolRequest](
+                    types.CallToolRequest(
+                        params=types.CallToolRequestParams(
+                            name="get_realtime_quote",
+                            arguments=bad_tool_args,
+                        ),
+                    )
+                )
+                self.assertTrue(tool_res.root.isError, msg=f"expected isError for {bad_tool_args}")
+                tool_payload = json.loads(tool_res.root.content[0].text)
+                self.assertFalse(tool_payload["ok"])
+                self.assertEqual(tool_payload["error"], "invalid_arguments")
+                self.assertIsInstance(tool_payload.get("message"), str)
+                self.assertTrue(tool_payload["message"])
+
             mixed_response = await server.request_handlers[types.CallToolRequest](
                 types.CallToolRequest(
                     params=types.CallToolRequestParams(

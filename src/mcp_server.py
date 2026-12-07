@@ -334,7 +334,22 @@ class McpReadOnlySurface:
                 redact_result=True,
                 audit_context={"surface": "mcp_stdio"},
             )
-            return self._surface.execute_tool(name, args, context=ctx)
+            result = self._surface.execute_tool(name, args, context=ctx)
+            if (
+                isinstance(result, dict)
+                and result.get("ok") is False
+                and isinstance(result.get("error"), dict)
+                and result["error"].get("code") == "invalid_arguments"
+            ):
+                return {
+                    "ok": False,
+                    "error": "invalid_arguments",
+                    "message": str(
+                        result["error"].get("message") or f"Invalid arguments for tool '{name}'"
+                    ),
+                    "tool_name": name,
+                }
+            return result
         except Exception as exc:
             return {
                 "ok": False,
