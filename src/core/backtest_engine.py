@@ -865,7 +865,12 @@ class BacktestEngine:
             # non-finite bound on an active target (not already resolved by open/high)
             # makes hit ordering or gap-open fill undecidable.
             if (
-                (stop_loss_value is not None and not open_stop_hit and low is None)
+                (
+                    stop_loss_value is not None
+                    and not open_stop_hit
+                    and not open_tp_hit
+                    and low is None
+                )
                 or (
                     take_profit_value is not None
                     and not open_stop_hit
@@ -979,11 +984,7 @@ class BacktestEngine:
         stock_return_pct = getattr(row, "stock_return_pct", None)
         if stock_return_pct is not None and cls._finite_optional_float(stock_return_pct) is None:
             return True
-        missing_close_or_return = (
-            (end_close is not missing and end_close is None)
-            or stock_return_pct is None
-        )
-        if missing_close_or_return:
+        if stock_return_pct is None:
             position = (getattr(row, "position_recommendation", None) or "").strip()
             if position != "long":
                 return True

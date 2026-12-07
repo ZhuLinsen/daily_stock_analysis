@@ -344,10 +344,7 @@ class BacktestRepository:
             BacktestResult.stock_return_pct != BacktestResult.stock_return_pct,
             BacktestResult.simulated_return_pct != BacktestResult.simulated_return_pct,
             and_(
-                or_(
-                    BacktestResult.end_close.is_(None),
-                    BacktestResult.stock_return_pct.is_(None),
-                ),
+                BacktestResult.stock_return_pct.is_(None),
                 or_(
                     BacktestResult.position_recommendation.is_(None),
                     BacktestResult.position_recommendation != "long",

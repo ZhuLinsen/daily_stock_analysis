@@ -711,6 +711,25 @@ class BacktestEngineTestCase(unittest.TestCase):
         self.assertEqual(res_dual_missing_high["simulated_exit_price"], 90.0)
         self.assertAlmostEqual(res_dual_missing_high["simulated_return_pct"], -10.0)
 
+        # OR-COR-3e1bcf72: dual SL+TP with open >= take_profit and missing low still takes profit at TP
+        res_dual_missing_low_open_tp = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=112.0, high=113.0, low=None, close=111.0),
+            ],
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_dual_missing_low_open_tp["eval_status"], "completed")
+        self.assertFalse(res_dual_missing_low_open_tp["hit_stop_loss"])
+        self.assertTrue(res_dual_missing_low_open_tp["hit_take_profit"])
+        self.assertEqual(res_dual_missing_low_open_tp["first_hit"], "take_profit")
+        self.assertEqual(res_dual_missing_low_open_tp["simulated_exit_price"], 110.0)
+        self.assertAlmostEqual(res_dual_missing_low_open_tp["simulated_return_pct"], 10.0)
+
         # OR-COR-a1a4366f: TP-only with non-finite open (+inf) still triggers TP when finite high >= TP
         res_tp_inf_open_hit = BacktestEngine.evaluate_single(
             operation_advice="买入",
