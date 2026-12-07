@@ -5,9 +5,11 @@ import sys
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
-
+from data_provider import DataFetcherManager
 from data_provider.akshare_fetcher import AkshareFetcher
+from src.market_analyzer import MarketAnalyzer, MarketOverview
 
 
 def _market_frame() -> pd.DataFrame:
@@ -97,6 +99,37 @@ def test_market_stats_falls_back_to_sina_after_eastmoney_timeout(
     ]
     assert stats is not None
     assert stats["total_amount"] == 3.0
+
+
+@pytest.mark.parametrize("sina_has_quotes", [True, False])
+def test_invalid_akshare_quotes_continue_fallback(monkeypatch, sina_has_quotes) -> None:
+    eastmoney, sina = object(), object()
+    invalid = _market_frame().assign(最新价=["-", "inf"], 昨收=["-", 10], 成交额=[0, 1])
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(stock_zh_a_spot_em=eastmoney, stock_zh_a_spot=sina))
+    calls = []
+
+    def get_spot(func, **kwargs):
+        calls.append(func)
+        return _market_frame() if func is sina and sina_has_quotes else invalid
+
+    monkeypatch.setattr("data_provider.akshare_fetcher._akshare_call_with_timeout", get_spot)
+    manager = DataFetcherManager(fetchers=[AkshareFetcher(sleep_min=0, sleep_max=0)])
+    monkeypatch.setattr(manager, "_get_tickflow_fetcher", lambda: None)
+    monkeypatch.setattr("src.market_analyzer.DataFetcherManager", lambda: manager)
+    analyzer = MarketAnalyzer(region="cn", config=SimpleNamespace(report_language="en"))
+    overview = MarketOverview(date="2026-12-07")
+
+    analyzer._get_market_statistics(overview)
+
+    assert calls == [eastmoney, sina]
+    prompt = analyzer._build_review_prompt(overview, [])
+    if sina_has_quotes:
+        assert overview.up_count == 1
+        assert "- Advancers: 1 | Decliners: 1 | Flat: 0" in prompt
+    else:
+        assert not overview.has_market_stats
+        assert "- Advancers: 0" not in prompt
+        assert "Quote providers returned no market statistics" in prompt
 
 
 def test_market_stats_returns_none_after_both_calls_timeout(monkeypatch) -> None:
