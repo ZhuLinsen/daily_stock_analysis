@@ -1,5 +1,9 @@
 # Market Support & Boundaries
 
+## US Stock Capital Flow
+
+US stock fundamentals currently lack capital-flow coverage. When capital flow is marked `not_supported`, the report's structured decision diagnostics record this limitation and the capital-flow guard leaves the buy recommendation and score intact. If a capital-flow request fails or returns missing data, the guard still downgrades buy recommendations that lack capital-flow confirmation.
+
 ## Japan / South Korea Stock Suffix-Only MVP (Issue #1718, Refs #1718)
 
 Manual entry of Japan and South Korea stock symbols using Yahoo Finance suffixes flows into single-stock analysis, history persistence, and baseline report rendering. Web autocomplete includes a curated seed index covering major JP/KR names so users can search by suffix code, localized name, or common aliases.
