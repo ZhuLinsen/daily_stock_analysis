@@ -274,9 +274,35 @@ class HistoryDailyApiTestCase(unittest.TestCase):
         ids_two = {item["id"] for item in page_two.json()["items"]}
         self.assertFalse(ids_one & ids_two)
 
-    def test_missing_date_rejected(self) -> None:
+    def test_missing_date_returns_all_history_newest_first(self) -> None:
+        """issue #2789：date 缺省 = 全量历史按分析时间倒序（跨天、排除 MARKET/review）。"""
+        day_start, _day_end = HistoryService.shanghai_day_bounds_local(QUERY_DATE)
+        older_id = self._add_history("600519", day_start + timedelta(minutes=30), name="贵州茅台")
+        next_day = QUERY_DATE + timedelta(days=1)
+        next_day_start, _next_day_end = HistoryService.shanghai_day_bounds_local(next_day)
+        newer_id = self._add_history("000001", next_day_start + timedelta(minutes=10), name="平安银行")
+        # MARKET 与 market_review 与日期视图同口径排除
+        self._add_history("MARKET", next_day_start + timedelta(minutes=20), name="大盘复盘")
+        self._add_history(
+            "600519",
+            next_day_start + timedelta(minutes=25),
+            name="大盘复盘",
+            report_type="market_review",
+        )
+
         response = self.client.get("/api/v1/history/daily")
-        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual([item["id"] for item in payload["items"]], [newer_id, older_id])
+        for item in payload["items"]:
+            self.assertEqual(set(item.keys()), DAILY_CONTRACT_KEYS)
+            self.assertEqual(item["analysis_count"], 1)
+
+        # 分页在全量视图同样生效（按分析时间倒序切页）
+        paged = self.client.get("/api/v1/history/daily", params={"page": 2, "limit": 1})
+        self.assertEqual(paged.status_code, 200)
+        self.assertEqual([item["id"] for item in paged.json()["items"]], [older_id])
 
     def test_language_param_controls_label(self) -> None:
         day_start, _day_end = HistoryService.shanghai_day_bounds_local(QUERY_DATE)

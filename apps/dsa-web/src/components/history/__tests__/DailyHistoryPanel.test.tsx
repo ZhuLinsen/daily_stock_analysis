@@ -58,7 +58,8 @@ beforeEach(() => {
 
 describe('DailyHistoryPanel', () => {
   it('renders lightweight rows with name/code/advice prominent and secondary time/trend', async () => {
-    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    // issue #2789：默认态已改为全量视图；钟点等日期视图语义改用受控日期验证
+    render(<DailyHistoryPanel dateKey="2026-05-18" selectedRecordId={null} onSelectRecord={vi.fn()} />);
 
     expect(await screen.findByTestId('daily-history-row-11')).toBeInTheDocument();
     expect(screen.getByText('贵州茅台')).toBeInTheDocument();
@@ -113,15 +114,15 @@ describe('DailyHistoryPanel', () => {
       return Promise.resolve({ total: 101, page: 2, limit: 100, items: pageTwo });
     });
 
-    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    // issue #2789：翻页语义与日期无关，受控日期下验证
+    render(<DailyHistoryPanel dateKey="2026-05-18" selectedRecordId={null} onSelectRecord={vi.fn()} />);
 
-    // 第 21 只起的报告此前不可达：修复后须自动翻页直到取满 total。
-    // 多页加载完成前有一次首页快照重校验（OR-COR-e9d99614 总数恒定的替换竞态），
+    // 第 21 只起的报告此前不可达：修复后须自动翻页直到取满 total。    // 多页加载完成前有一次首页快照重校验（OR-COR-e9d99614 总数恒定的替换竞态），
     // 静态 mock 下签名一致直接通过：2 页翻页 + 1 次重校验 = 3 次请求。
     expect(await screen.findByTestId('daily-history-row-101')).toBeInTheDocument();
     expect(getDaily).toHaveBeenCalledTimes(3);
     expect(getDaily).toHaveBeenLastCalledWith(
-      expect.any(String),
+      expect.anything(),
       expect.objectContaining({ page: 1, limit: 100 }),
     );
   });
@@ -382,6 +383,53 @@ describe('DailyHistoryPanel', () => {
     getDaily.mockRejectedValue(new Error('boom'));
     fireEvent.change(screen.getByTestId('daily-history-date-input'), { target: { value: '2026-05-20' } });
     expect(await screen.findByTestId('daily-history-load-error')).toBeInTheDocument();
+  });
+
+  it('defaults to all history records without a date filter, newest first (issue #2789)', async () => {
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+
+    // 默认态：不带日期请求全量，且不渲染「清除日期」控件
+    expect(await screen.findByTestId('daily-history-row-11')).toBeInTheDocument();
+    expect(getDaily).toHaveBeenCalledWith(null, expect.anything());
+    expect(screen.queryByTestId('daily-history-date-clear')).not.toBeInTheDocument();
+    // 全量视图跨多天：次级信息展示日期而非仅钟点
+    expect(screen.getAllByText('2026-05-18')).toHaveLength(2);
+  });
+
+  it('filters by the selected date only when a date is chosen (issue #2789)', async () => {
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    await screen.findByTestId('daily-history-row-11');
+
+    fireEvent.change(screen.getByTestId('daily-history-date-input'), { target: { value: '2026-05-18' } });
+    // 选中日期后按该日期过滤（请求携带 date），并出现「清除日期」控件
+    await waitFor(() => expect(getDaily).toHaveBeenCalledWith('2026-05-18', expect.anything()));
+    expect(screen.getByTestId('daily-history-date-clear')).toBeInTheDocument();
+    // 日期视图恢复行内钟点展示
+    expect(await screen.findByText('09:30')).toBeInTheDocument();
+  });
+
+  it('restores the full list after clearing the date (issue #2789)', async () => {
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    await screen.findByTestId('daily-history-row-11');
+
+    fireEvent.change(screen.getByTestId('daily-history-date-input'), { target: { value: '2026-05-18' } });
+    await waitFor(() => expect(getDaily).toHaveBeenCalledWith('2026-05-18', expect.anything()));
+
+    fireEvent.click(screen.getByTestId('daily-history-date-clear'));
+    await waitFor(() => expect(getDaily).toHaveBeenCalledWith(null, expect.anything()));
+    expect(screen.queryByTestId('daily-history-date-clear')).not.toBeInTheDocument();
+  });
+
+  it('distinguishes an empty archive from an empty date filter (issue #2789)', async () => {
+    getDaily.mockResolvedValue(dailyResponse([]));
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+
+    // 全量视图为空 = 确实没有任何历史
+    expect(await screen.findByText('还没有分析记录')).toBeInTheDocument();
+
+    // 选中日期后为空 = 该日期无记录
+    fireEvent.change(screen.getByTestId('daily-history-date-input'), { target: { value: '2026-05-19' } });
+    expect(await screen.findByText('该日期没有分析记录')).toBeInTheDocument();
   });
 
   it('still renders decision advice badge when sentimentScore is null (OR-COR-6ce8b6d4)', async () => {

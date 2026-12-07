@@ -3609,6 +3609,48 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         rows.sort(key=lambda item: (item[0].created_at, item[0].id), reverse=True)
         return rows, global_latest
 
+    def get_daily_history_all_snapshot(
+        self,
+        offset: int = 0,
+        limit: int = 20,
+    ) -> Tuple[List[AnalysisHistory], int, Dict[str, int]]:
+        """Read all eligible history records for the no-date daily panel (issue #2789).
+
+        与 ``get_daily_history_snapshot`` 同一口径（排除 MARKET 与 market_review），
+        但不做按日归组：返回全量记录按分析时间倒序的分页结果 + 总数 + 全局
+        per-code 最新 id（供 is_latest 时效性标注），单次 SQLite 快照。
+        """
+        history = AnalysisHistory.__table__
+        eligible = and_(
+            or_(history.c.report_type.is_(None), history.c.report_type != "market_review"),
+            history.c.code.not_in(("", "MARKET")),
+        )
+        with self.get_session() as session:
+            total = (
+                session.execute(select(func.count()).select_from(history).where(eligible)).scalar()
+                or 0
+            )
+            records = (
+                session.execute(
+                    select(AnalysisHistory)
+                    .where(eligible)
+                    .order_by(history.c.created_at.desc(), history.c.id.desc())
+                    .offset(offset)
+                    .limit(limit)
+                )
+                .scalars()
+                .all()
+            )
+            global_latest: Dict[str, int] = {
+                code: int(max_id)
+                for code, max_id in session.execute(
+                    select(history.c.code, func.max(history.c.id))
+                    .where(eligible)
+                    .group_by(history.c.code)
+                )
+            }
+        return list(records), int(total), global_latest
+
     def get_latest_analysis_by_query_id(
         self,
         query_id: str,

@@ -1,13 +1,12 @@
 import type React from 'react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { History } from 'lucide-react';
+import { History, X } from 'lucide-react';
 import { historyApi } from '../../api/history';
 import { Badge } from '../common';
 import { DashboardStateBlock } from '../dashboard';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import type { DailyHistoryItem } from '../../types/analysis';
 import { getSentimentColor } from '../../types/analysis';
-import { getTodayInShanghai } from '../../utils/format';
 import {
   buildDecisionActionLabelMap,
   getDecisionActionLabel,
@@ -26,6 +25,7 @@ interface DailyHistoryPanelProps {
   /**
    * 受控日期（issue #1661 OR-COR-278fd558）：首页历史抽屉在手机上随行点击关闭
    * 卸载，日期状态必须寄存在不卸载的父级（HomePage），重开抽屉才不回跳今天。
+   * 空串 = 未选日期（issue #2789 默认态：全量历史倒序）。
    * 缺省时退回组件内部状态（独立使用/测试）。
    */
   dateKey?: string;
@@ -79,7 +79,8 @@ const DailyHistoryPanel: React.FC<DailyHistoryPanelProps> = ({
   className = '',
 }) => {
   const { t } = useUiLanguage();
-  const [internalDateKey, setInternalDateKey] = useState(() => getTodayInShanghai());
+  // issue #2789：默认不按日期筛选（空串 = 全量历史倒序），日期变为可选过滤器
+  const [internalDateKey, setInternalDateKey] = useState('');
   const dateKey = controlledDateKey ?? internalDateKey;
   const internalScrollMemory = useRef<Record<string, number>>({});
   const scrollMemory = controlledScrollMemory ?? internalScrollMemory;
@@ -96,16 +97,31 @@ const DailyHistoryPanel: React.FC<DailyHistoryPanelProps> = ({
           <History className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
           {t('historyDaily.dateLabel')}
         </label>
-        <input
-          type="date"
-          data-testid="daily-history-date-input"
-          value={dateKey}
-          onChange={(event) => {
-            if (event.target.value) changeDate(event.target.value);
-          }}
-          aria-label={t('historyDaily.dateLabel')}
-          className="h-8 rounded-lg border border-subtle bg-base/40 px-2 text-xs text-foreground focus:border-primary/50 focus:outline-none"
-        />
+        <div className="flex items-center gap-1">
+          <input
+            type="date"
+            data-testid="daily-history-date-input"
+            value={dateKey}
+            onChange={(event) => {
+              // 空值（浏览器日期控件清除）同样回到全量视图
+              changeDate(event.target.value);
+            }}
+            aria-label={t('historyDaily.dateLabel')}
+            className="h-8 rounded-lg border border-subtle bg-base/40 px-2 text-xs text-foreground focus:border-primary/50 focus:outline-none"
+          />
+          {dateKey ? (
+            <button
+              type="button"
+              data-testid="daily-history-date-clear"
+              onClick={() => changeDate('')}
+              aria-label={t('historyDaily.clearDate')}
+              title={t('historyDaily.clearDate')}
+              className="h-8 shrink-0 cursor-pointer rounded-lg border border-subtle bg-base/40 px-2 text-xs text-muted-text transition-colors hover:text-foreground focus:border-primary/50 focus:outline-none"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
       </div>
       <p className="text-[10px] leading-snug text-muted-text">{t('historyDaily.tzHint')}</p>
       {marketReviewEntry ? (
@@ -160,9 +176,6 @@ const DailyHistoryList: React.FC<{
   const didScrollToSelectedRef = useRef(false);
 
   useEffect(() => {
-    if (!dateKey) {
-      return undefined;
-    }
     const seq = ++requestSeqRef.current;
     const controller = new AbortController();
     let active = true;
@@ -188,7 +201,7 @@ const DailyHistoryList: React.FC<{
           let boundaryMoved = false;
           let page = 1;
           while (true) {
-            const response = await historyApi.getDaily(dateKey, {
+            const response = await historyApi.getDaily(dateKey || null, {
               signal: controller.signal,
               page,
               limit: DAILY_PAGE_SIZE,
@@ -217,7 +230,7 @@ const DailyHistoryList: React.FC<{
             page >= DAILY_MAX_PAGES || collected.length >= (snapshotTotal ?? 0)
           );
           if (complete && page > 1 && attempt < DAILY_MAX_RESYNC_ATTEMPTS && firstPageToken !== null) {
-            const recheck = await historyApi.getDaily(dateKey, {
+            const recheck = await historyApi.getDaily(dateKey || null, {
               signal: controller.signal,
               page: 1,
               limit: DAILY_PAGE_SIZE,
@@ -296,10 +309,17 @@ const DailyHistoryList: React.FC<{
   }
   if (loadFailed || total === 0) {
     const testid = loadFailed ? 'daily-history-load-error' : 'daily-history-empty';
-    const title = loadFailed ? t('historyDaily.loadErrorTitle') : t('historyDaily.emptyTitle');
+    // issue #2789：空态区分「没有任何历史」与「所选日期无记录」
+    const title = loadFailed
+      ? t('historyDaily.loadErrorTitle')
+      : dateKey
+        ? t('historyDaily.emptyTitle')
+        : t('historyDaily.emptyAllTitle');
     const description = loadFailed
       ? t('historyDaily.loadErrorDescription')
-      : t('historyDaily.emptyDescription');
+      : dateKey
+        ? t('historyDaily.emptyDescription')
+        : t('historyDaily.emptyAllDescription');
     return (
       <div data-testid={testid} className={className}>
         <DashboardStateBlock compact title={title} description={description} />
@@ -403,7 +423,8 @@ const DailyHistoryList: React.FC<{
                   次级信息（维护者 spec 1：分析时间、趋势放次级位置）：字段缺失自适应精简。
                 */}
                 {[
-                  item.createdAt ? item.createdAt.slice(11, 16) : '',
+                  // 日期视图展示行内钟点（OR-COR-71b5736f）；全量视图跨多天，改显日期
+                  item.createdAt ? (dateKey ? item.createdAt.slice(11, 16) : item.createdAt.slice(0, 10)) : '',
                   item.trendPrediction || '',
                   item.analysisCount > 1 ? t('historyDaily.dayCount', { count: item.analysisCount }) : '',
                 ]
