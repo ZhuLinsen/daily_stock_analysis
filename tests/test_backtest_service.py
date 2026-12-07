@@ -4384,6 +4384,145 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertEqual(refreshed["completed_count"], total_clean)
         self.assertEqual(refreshed["win_rate_pct"], 100.0)
 
+    def test_legacy_missing_end_close_completed_rows_excluded_before_rerun(self) -> None:
+        code = "600588"
+        with self.db.get_session() as session:
+            h_cash = AnalysisHistory(
+                query_id="q_legacy_null_cash",
+                code=code,
+                name="测试股票",
+                report_type="simple",
+                sentiment_score=50,
+                operation_advice="观望",
+                trend_prediction="震荡",
+                raw_result="{}",
+                created_at=datetime(2024, 1, 4, 20, 0),
+                context_snapshot=_phase_snapshot(date(2024, 1, 4), phase="postmarket", market="cn"),
+            )
+            h_long_bad = AnalysisHistory(
+                query_id="q_legacy_null_long",
+                code=code,
+                name="测试股票",
+                report_type="simple",
+                sentiment_score=80,
+                operation_advice="买入",
+                trend_prediction="看涨",
+                raw_result="{}",
+                created_at=datetime(2024, 1, 5, 20, 0),
+                context_snapshot=_phase_snapshot(date(2024, 1, 5), phase="postmarket", market="cn"),
+            )
+            h_good = AnalysisHistory(
+                query_id="q_legacy_null_good",
+                code=code,
+                name="测试股票",
+                report_type="simple",
+                sentiment_score=85,
+                operation_advice="买入",
+                trend_prediction="看涨",
+                raw_result="{}",
+                created_at=datetime(2024, 1, 8, 20, 0),
+                context_snapshot=_phase_snapshot(date(2024, 1, 8), phase="postmarket", market="cn"),
+            )
+            session.add_all([h_cash, h_long_bad, h_good])
+            session.flush()
+            session.add_all([
+                StockDaily(code=code, date=date(2024, 1, 4), high=101.0, low=99.0, close=100.0),
+                StockDaily(code=code, date=date(2024, 1, 5), high=101.0, low=99.0, close=None),
+                StockDaily(code=code, date=date(2024, 1, 8), high=101.0, low=99.0, close=100.0),
+                StockDaily(code=code, date=date(2024, 1, 9), high=112.0, low=99.0, close=110.0),
+                BacktestResult(
+                    analysis_history_id=h_cash.id,
+                    code=code,
+                    analysis_date=date(2024, 1, 4),
+                    eval_window_days=1,
+                    engine_version="v1.2",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 1, 10, 0, 0),
+                    operation_advice="观望",
+                    position_recommendation="cash",
+                    start_price=100.0,
+                    end_close=None,
+                    stock_return_pct=None,
+                    direction_expected="flat",
+                    direction_correct=False,
+                    outcome="loss",
+                    simulated_return_pct=0.0,
+                ),
+                BacktestResult(
+                    analysis_history_id=h_long_bad.id,
+                    code=code,
+                    analysis_date=date(2024, 1, 5),
+                    eval_window_days=1,
+                    engine_version="v1.2",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 1, 10, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=None,
+                    stock_return_pct=None,
+                    direction_expected="up",
+                    direction_correct=None,
+                    outcome="neutral",
+                    simulated_exit_price=None,
+                    simulated_return_pct=None,
+                ),
+                BacktestResult(
+                    analysis_history_id=h_good.id,
+                    code=code,
+                    analysis_date=date(2024, 1, 8),
+                    eval_window_days=1,
+                    engine_version="v1.2",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 1, 10, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=110.0,
+                    stock_return_pct=10.0,
+                    direction_expected="up",
+                    direction_correct=True,
+                    outcome="win",
+                    simulated_return_pct=10.0,
+                ),
+                BacktestSummary(
+                    scope="stock",
+                    code=code,
+                    eval_window_days=1,
+                    engine_version="v1.2",
+                    computed_at=datetime(2024, 1, 10, 0, 0),
+                    total_evaluations=3,
+                    completed_count=3,
+                    cash_count=1,
+                    long_count=2,
+                    win_count=1,
+                    loss_count=1,
+                    neutral_count=1,
+                    win_rate_pct=50.0,
+                    avg_stock_return_pct=10.0,
+                    avg_simulated_return_pct=5.0,
+                ),
+            ])
+            session.commit()
+
+        service = BacktestService(self.db)
+        unfiltered = service.get_summary(scope="stock", code=code, eval_window_days=1)
+        dated = service.get_summary(
+            scope="stock",
+            code=code,
+            eval_window_days=1,
+            analysis_date_from=date(2024, 1, 1),
+            analysis_date_to=date(2024, 1, 31),
+        )
+        for summary in (unfiltered, dated):
+            self.assertIsNotNone(summary)
+            assert summary is not None
+            self.assertEqual(summary["completed_count"], 1)
+            self.assertEqual(summary["cash_count"], 0)
+            self.assertEqual(summary["long_count"], 1)
+            self.assertEqual(summary["win_rate_pct"], 100.0)
+            self.assertEqual(summary["avg_simulated_return_pct"], 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

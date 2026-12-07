@@ -288,6 +288,23 @@ class BacktestEngine:
                 (simulated_exit_price - start_price_value) / start_price_value * 100
             )
 
+        if (end_close is None or stock_return_pct is None) and (
+            simulated_exit_price is None or simulated_return_pct is None
+        ):
+            return {
+                "analysis_date": analysis_date,
+                "eval_window_days": eval_days,
+                "engine_version": config.engine_version,
+                "eval_status": "error",
+                "operation_advice": operation_advice,
+                "position_recommendation": position,
+                "direction_expected": direction_expected,
+                "start_price": start_price_value,
+                "end_close": None,
+                "max_high": max_high,
+                "min_low": min_low,
+            }
+
         return {
             "analysis_date": analysis_date,
             "eval_window_days": eval_days,
@@ -834,13 +851,34 @@ class BacktestEngine:
                 and open_price is not None
                 and open_price >= take_profit_value
             )
+            high_tp_hit = (
+                take_profit_value is not None
+                and high is not None
+                and high >= take_profit_value
+            )
+            bad_open = (
+                use_gap_open_stop_fill
+                and raw_open is not None
+                and raw_open_parsed is None
+            )
             # NaN written via save_daily_data becomes SQLite NULL, so any missing or
-            # non-finite bound on an active target (not already resolved by open) makes
-            # hit ordering undecidable.
+            # non-finite bound on an active target (not already resolved by open/high)
+            # makes hit ordering or gap-open fill undecidable.
             if (
                 (stop_loss_value is not None and not open_stop_hit and low is None)
-                or (take_profit_value is not None and not open_tp_hit and high is None)
-                or (use_gap_open_stop_fill and raw_open is not None and raw_open_parsed is None)
+                or (
+                    take_profit_value is not None
+                    and not open_stop_hit
+                    and not open_tp_hit
+                    and high is None
+                )
+                or (
+                    bad_open
+                    and (
+                        stop_loss_value is not None
+                        or (take_profit_value is not None and not high_tp_hit)
+                    )
+                )
             ):
                 return (None, None, "not_applicable", None, None, None, None)
 
@@ -929,17 +967,34 @@ class BacktestEngine:
 
     @classmethod
     def _is_corrupted_completed_row(cls, row: BacktestResultLike) -> bool:
+        missing = object()
         start_price = getattr(row, "start_price", None)
         if start_price is not None:
             start_val = cls._finite_optional_float(start_price)
             if start_val is None or start_val <= 0:
                 return True
-        end_close = getattr(row, "end_close", None)
-        if end_close is not None and cls._finite_optional_float(end_close) is None:
+        end_close = getattr(row, "end_close", missing)
+        if end_close is not missing and end_close is not None and cls._finite_optional_float(end_close) is None:
             return True
         stock_return_pct = getattr(row, "stock_return_pct", None)
         if stock_return_pct is not None and cls._finite_optional_float(stock_return_pct) is None:
             return True
+        missing_close_or_return = (
+            (end_close is not missing and end_close is None)
+            or stock_return_pct is None
+        )
+        if missing_close_or_return:
+            position = (getattr(row, "position_recommendation", None) or "").strip()
+            if position != "long":
+                return True
+            sim_exit = getattr(row, "simulated_exit_price", missing)
+            sim_ret = getattr(row, "simulated_return_pct", None)
+            if (sim_exit is not missing and sim_exit is None) or sim_ret is None:
+                return True
+            if cls._finite_optional_float(sim_ret) is None:
+                return True
+            if sim_exit is not missing and cls._finite_optional_float(sim_exit) is None:
+                return True
         return False
 
     @classmethod

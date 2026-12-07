@@ -681,6 +681,97 @@ class BacktestEngineTestCase(unittest.TestCase):
         self.assertEqual(res_bad_open["first_hit"], "not_applicable")
         self.assertIsNone(res_bad_open["simulated_return_pct"])
 
+    def test_gap_open_stop_loss_ignores_missing_high_and_tp_ignores_nonfinite_open_when_high_hits(self):
+        @dataclass
+        class OhlcBar:
+            date: date
+            open: float | None
+            high: float | None
+            low: float | None
+            close: float | None
+
+        cfg = EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0, engine_version="v1.2")
+
+        # OR-COR-67fe42c2: dual SL+TP with open <= stop_loss and missing high still stops out at open
+        res_dual_missing_high = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=90.0, high=None, low=88.0, close=91.0),
+            ],
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_dual_missing_high["eval_status"], "completed")
+        self.assertTrue(res_dual_missing_high["hit_stop_loss"])
+        self.assertFalse(res_dual_missing_high["hit_take_profit"])
+        self.assertEqual(res_dual_missing_high["first_hit"], "stop_loss")
+        self.assertEqual(res_dual_missing_high["simulated_exit_price"], 90.0)
+        self.assertAlmostEqual(res_dual_missing_high["simulated_return_pct"], -10.0)
+
+        # OR-COR-a1a4366f: TP-only with non-finite open (+inf) still triggers TP when finite high >= TP
+        res_tp_inf_open_hit = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=math.inf, high=112.0, low=99.0, close=108.0),
+            ],
+            stop_loss=None,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_tp_inf_open_hit["eval_status"], "completed")
+        self.assertTrue(res_tp_inf_open_hit["hit_take_profit"])
+        self.assertEqual(res_tp_inf_open_hit["first_hit"], "take_profit")
+        self.assertEqual(res_tp_inf_open_hit["simulated_exit_price"], 110.0)
+        self.assertAlmostEqual(res_tp_inf_open_hit["simulated_return_pct"], 10.0)
+
+        # Non-finite open when high < TP stays undecidable rather than falsely triggering TP on +inf
+        res_tp_inf_open_miss = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=math.inf, high=105.0, low=99.0, close=103.0),
+            ],
+            stop_loss=None,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_tp_inf_open_miss["first_hit"], "not_applicable")
+        self.assertIsNone(res_tp_inf_open_miss["simulated_exit_price"])
+
+    def test_long_with_missing_end_close_and_no_early_exit_returns_error(self):
+        cfg = EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0, engine_version="v1.2")
+
+        res_no_targets = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[Bar(date(2024, 1, 2), high=105.0, low=98.0, close=None)],
+            stop_loss=None,
+            take_profit=None,
+            config=cfg,
+        )
+        self.assertEqual(res_no_targets["eval_status"], "error")
+        self.assertIsNone(res_no_targets["end_close"])
+        self.assertEqual(res_no_targets["position_recommendation"], "long")
+
+        res_targets_not_hit = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[Bar(date(2024, 1, 2), high=105.0, low=98.0, close=None)],
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_targets_not_hit["eval_status"], "error")
+        self.assertIsNone(res_targets_not_hit["end_close"])
+
 
 if __name__ == "__main__":
     unittest.main()
