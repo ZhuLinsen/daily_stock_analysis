@@ -66,6 +66,31 @@ class TestStockIndexLoader(unittest.TestCase):
                 self.assertEqual(stock_index_loader.get_index_stock_name("700.HK"), "腾讯控股")
                 self.assertEqual(stock_index_loader.get_index_stock_name("aapl"), "苹果")
 
+    def test_a_share_roster_selects_active_equities_only(self):
+        entries = [
+            ("000001.SZ", "CN", "stock", True),
+            ("000001.SZ", "CN", "stock", True),
+            ("600519.SH", "CN", "stock", True),
+            ("920819.BJ", "BSE", "stock", True),
+            ("600185.SH", "CN", "stock", False),
+            ("510300.SH", "CN", "etf", True),
+            ("sh000001", "CN", "index", True),
+            ("02020.HK", "HK", "stock", True),
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            index_path = Path(temp_dir) / "stocks.index.json"
+            index_path.write_text(
+                json.dumps([
+                    [code, code, "样例", "yangli", "yl", [], market, kind, active, 100]
+                    for code, market, kind, active in entries
+                ]),
+                encoding="utf-8",
+            )
+            with patch.object(stock_index_loader, "get_stock_index_candidate_paths", return_value=(index_path,)):
+                self.assertEqual(stock_index_loader.get_active_a_share_stock_codes(), (
+                    "000001.SZ", "600519.SH", "920819.BJ",
+                ))
+
     def test_default_candidate_paths_prefer_remote_cache(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             remote_cache = Path(temp_dir) / "data" / "cache" / "stocks.index.json"

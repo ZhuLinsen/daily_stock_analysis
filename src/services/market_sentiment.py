@@ -92,13 +92,21 @@ def _market_breadth(trade_date: date) -> tuple[dict, dict]:
     if (isinstance(amount, Real) and not isinstance(amount, bool)
             and 0 < amount <= 1e10 and math.isfinite(amount)):
         metrics["turnover_yuan"] = float(amount) * 1e8
-    return metrics, {
+    coverage = stats.get("coverage")
+    available = all(value is not None for value in metrics.values())
+    trace = {
         "provider": stats.get("provider"),
-        "status": "available" if all(value is not None for value in metrics.values()) else "partial",
+        "status": "available" if available else "partial",
         "requested_at": requested_at.isoformat(),
         "collected_at": collected_at.isoformat(),
         "session_date_verified": False,
     }
+    if coverage:
+        trace["coverage"] = coverage
+        trace["session_date_verified"] = coverage["trade_date"] == trade_date.isoformat()
+        if coverage["received"] < coverage["expected"]:
+            trace["status"] = "partial"
+    return metrics, trace
 
 
 def compute_snapshot(trade_date: date, previous_date: date) -> dict:

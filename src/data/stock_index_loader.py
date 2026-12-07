@@ -504,6 +504,18 @@ def _load_active_index_rows() -> list:
         return _ACTIVE_INDEX_ROWS_CACHE
 
 
+def get_active_a_share_stock_codes() -> tuple[str, ...]:
+    """Read active Shanghai, Shenzhen and Beijing equities from the selected stock index."""
+    with _STOCK_INDEX_CACHE_LOCK:
+        _load_active_index_rows()
+        codes = {
+            str(row[0]).strip().upper()
+            for row in _extract_active_non_index_rows(_CHAT_INDEX_PAYLOAD_CACHE or [])
+            if row[7] == "stock" and str(row[6]).upper() in {"CN", "BSE"}
+        }
+    return tuple(sorted(code for code in codes if re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", code)))
+
+
 def get_chat_stock_lookup() -> dict:
     """Read-only name/code lookup over the existing selected, validated payload.
 

@@ -439,6 +439,8 @@ A Flex Web Service token can only download pre-configured Flex reports; it canno
 
 #### Market Review Structured Fields (Issue #1584)
 
+When the existing market-statistics providers return no data, the recap can fall back to Tencent quotes without an API key. It uses same-day quotes for equities on the local Shanghai, Shenzhen, and Beijing roster and requires at least 98% coverage. The report shows the source and coverage. Advance/decline and limit-up/down counts exclude suspended and delisted stocks, and turnover sums covered Shanghai and Shenzhen equities.
+
 The A-share recap prioritizes themes. It filters out broad categories before ranking concept quotes by price change. If concept quotes are unavailable, it applies the same filter to the Eastmoney board-movers feed used by the Web hotspot page and labels the rankings as a sample. If neither feed provides usable theme moves, the recap shows industry rankings for reference. Each direction shows up to five entries and excludes flat moves. When you view or share a past recap with structured data, its rankings also filter out broad categories and moves in the wrong direction, and show industry rankings when no valid themes remain.
 
 While keeping the existing Markdown report and history records fully compatible, the market review now carries the following optional structured fields (legacy consumers ignore unknown keys; when a field is absent, Web/history/push rendering is byte-identical to the previous behavior):
