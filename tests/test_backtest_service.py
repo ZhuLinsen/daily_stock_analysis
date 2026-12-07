@@ -4523,6 +4523,79 @@ class BacktestServiceTestCase(unittest.TestCase):
             self.assertEqual(summary["win_rate_pct"], 100.0)
             self.assertEqual(summary["avg_simulated_return_pct"], 10.0)
 
+    def test_persisted_daily_nan_open_and_partial_ohlc_edge_cases(self) -> None:
+        service = BacktestService(self.db)
+
+        def _seed_and_run(code: str, bar_row: dict[str, float | None], stop_loss: float | None, take_profit: float | None) -> BacktestResult:
+            self.db.save_daily_data(
+                pd.DataFrame(
+                    [
+                        {"date": date(2024, 1, 5), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0},
+                        {"date": date(2024, 1, 8), "volume": 1000.0, **bar_row},
+                    ]
+                ),
+                code=code,
+            )
+            with self.db.get_session() as session:
+                history = AnalysisHistory(
+                    query_id=f"q_{code}",
+                    code=code,
+                    name="测试股票",
+                    report_type="simple",
+                    sentiment_score=80,
+                    operation_advice="买入",
+                    trend_prediction="看涨",
+                    stop_loss=stop_loss,
+                    take_profit=take_profit,
+                    raw_result="{}",
+                    created_at=datetime(2024, 1, 5, 20, 0),
+                    context_snapshot=_phase_snapshot(date(2024, 1, 5), phase="closing_auction", market="cn"),
+                )
+                session.add(history)
+                session.commit()
+
+            with patch.object(service, "_try_fill_daily_data"):
+                service.run_backtest(code=code, eval_window_days=1, min_age_days=0)
+            rows = BacktestRepository(self.db).list_results(code=code, eval_window_days=1, engine_version="v1.2")
+            self.assertEqual(len(rows), 1)
+            return rows[0]
+
+        # 1. OR-COR-a53803a9: open=NaN -> SQLite NULL, high=92 < SL=95 -> cannot price gap-down SL fill
+        sl_gap_unknown = _seed_and_run(
+            "600501",
+            {"open": float("nan"), "high": 92.0, "low": 89.0, "close": 91.0},
+            stop_loss=95.0,
+            take_profit=None,
+        )
+        self.assertEqual(sl_gap_unknown.eval_status, "completed")
+        self.assertEqual(sl_gap_unknown.first_hit, "not_applicable")
+        self.assertIsNone(sl_gap_unknown.simulated_exit_price)
+        self.assertIsNone(sl_gap_unknown.simulated_return_pct)
+
+        # 2. OR-COR-0385bf0b (case 1): dual SL+TP, open=+inf -> NULL, low=99 > SL, high=112 >= TP
+        tp_inf_open = _seed_and_run(
+            "600502",
+            {"open": float("inf"), "high": 112.0, "low": 99.0, "close": 108.0},
+            stop_loss=95.0,
+            take_profit=110.0,
+        )
+        self.assertEqual(tp_inf_open.eval_status, "completed")
+        self.assertEqual(tp_inf_open.first_hit, "take_profit")
+        self.assertEqual(tp_inf_open.simulated_exit_price, 110.0)
+        self.assertAlmostEqual(tp_inf_open.simulated_return_pct, 10.0)
+
+        # 3. OR-COR-0385bf0b (case 2): dual SL+TP, high=NaN -> NULL, low=99 > SL, close=112 >= TP
+        tp_null_high_close = _seed_and_run(
+            "600503",
+            {"open": 100.0, "high": float("nan"), "low": 99.0, "close": 112.0},
+            stop_loss=95.0,
+            take_profit=110.0,
+        )
+        self.assertEqual(tp_null_high_close.eval_status, "completed")
+        self.assertEqual(tp_null_high_close.first_hit, "take_profit")
+        self.assertEqual(tp_null_high_close.simulated_exit_price, 110.0)
+        self.assertAlmostEqual(tp_null_high_close.simulated_return_pct, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

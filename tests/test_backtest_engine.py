@@ -763,6 +763,55 @@ class BacktestEngineTestCase(unittest.TestCase):
         self.assertEqual(res_tp_inf_open_miss["first_hit"], "not_applicable")
         self.assertIsNone(res_tp_inf_open_miss["simulated_exit_price"])
 
+        # OR-COR-0385bf0b (case 1): dual SL+TP with open=+inf, finite low > SL, high >= TP -> take_profit
+        res_dual_inf_open_tp = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=math.inf, high=112.0, low=99.0, close=108.0),
+            ],
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_dual_inf_open_tp["first_hit"], "take_profit")
+        self.assertEqual(res_dual_inf_open_tp["simulated_exit_price"], 110.0)
+        self.assertAlmostEqual(res_dual_inf_open_tp["simulated_return_pct"], 10.0)
+
+        # OR-COR-0385bf0b (case 2): dual SL+TP with high=None, low > SL, close >= TP -> take_profit
+        res_dual_missing_high_close_tp = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=100.0, high=None, low=99.0, close=112.0),
+            ],
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_dual_missing_high_close_tp["first_hit"], "take_profit")
+        self.assertEqual(res_dual_missing_high_close_tp["simulated_exit_price"], 110.0)
+        self.assertAlmostEqual(res_dual_missing_high_close_tp["simulated_return_pct"], 10.0)
+
+        # OR-COR-a53803a9 (engine): SL-only with open=None (e.g. NaN persisted as NULL) and high < SL
+        # proves a gap-down open occurred whose fill price is unknown under v1.2 -> not_applicable
+        res_null_open_gap_down_sl = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=[
+                OhlcBar(date=date(2024, 1, 2), open=None, high=92.0, low=89.0, close=91.0),
+            ],
+            stop_loss=95.0,
+            take_profit=None,
+            config=cfg,
+        )
+        self.assertEqual(res_null_open_gap_down_sl["first_hit"], "not_applicable")
+        self.assertIsNone(res_null_open_gap_down_sl["simulated_exit_price"])
+        self.assertIsNone(res_null_open_gap_down_sl["simulated_return_pct"])
+
     def test_long_with_missing_end_close_and_no_early_exit_returns_error(self):
         cfg = EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0, engine_version="v1.2")
 
