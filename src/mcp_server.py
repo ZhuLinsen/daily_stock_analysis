@@ -266,6 +266,22 @@ def _build_stock_scope_for_code(stock_code: str) -> Any:
         return None
 
 
+def _validate_mcp_tool_arguments(schema: Optional[Dict[str, Any]], args: Dict[str, Any]) -> Optional[str]:
+    if not isinstance(schema, dict):
+        return None
+    try:
+        import jsonschema
+    except ImportError:
+        return None
+    try:
+        jsonschema.validate(instance=args, schema=schema)
+    except jsonschema.ValidationError as exc:
+        return str(getattr(exc, "message", None) or str(exc) or "Invalid tool arguments")
+    except Exception:
+        return None
+    return None
+
+
 class McpReadOnlySurface:
     """Thin adapter exposing read-only DSA tools and async analysis helpers over MCP."""
 
@@ -318,12 +334,21 @@ class McpReadOnlySurface:
             if name == "get_latest_report":
                 return self._get_latest_report(args)
 
-            allowed_names = {d["name"] for d in self.list_tools()}
-            if name not in allowed_names:
+            allowed_tools = {d["name"]: d for d in self.list_tools()}
+            if name not in allowed_tools:
                 return {
                     "ok": False,
                     "error": "tool_not_allowed",
                     "message": f"Tool '{name}' is not available on the read-only MCP surface.",
+                }
+
+            schema_error = _validate_mcp_tool_arguments(allowed_tools[name].get("inputSchema"), args)
+            if schema_error is not None:
+                return {
+                    "ok": False,
+                    "error": "invalid_arguments",
+                    "message": schema_error,
+                    "tool_name": name,
                 }
 
             stock_scope = None

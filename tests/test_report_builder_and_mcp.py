@@ -816,6 +816,39 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
 
         asyncio.run(invoke())
 
+    def test_mcp_sdk_tools_call_enforces_macro_input_schema_bounds(self) -> None:
+        try:
+            import mcp.types as types
+        except ImportError:
+            self.skipTest("optional mcp SDK is not installed")
+
+        macro_surface = McpReadOnlySurface(config=Config(stock_list=["600519"]), include_macro=True)
+        server, _ = build_mcp_server(macro_surface)
+
+        async def invoke() -> None:
+            list_res = await server.request_handlers[types.ListToolsRequest](
+                types.ListToolsRequest(method="tools/list")
+            )
+            tool_names = {tool.name for tool in list_res.root.tools}
+            self.assertIn("fxmacrodata_risk_sentiment", tool_names)
+
+            bad_res = await server.request_handlers[types.CallToolRequest](
+                types.CallToolRequest(
+                    method="tools/call",
+                    params=types.CallToolRequestParams(
+                        name="fxmacrodata_risk_sentiment",
+                        arguments={"limit": 101},
+                    ),
+                )
+            )
+            self.assertTrue(bad_res.root.isError)
+            payload = json.loads(bad_res.root.content[0].text)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"], "invalid_arguments")
+            self.assertEqual(payload.get("tool_name"), "fxmacrodata_risk_sentiment")
+
+        asyncio.run(invoke())
+
 
 if __name__ == "__main__":
     unittest.main()
