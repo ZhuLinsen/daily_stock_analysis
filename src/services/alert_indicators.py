@@ -489,13 +489,99 @@ def _find_column(df: pd.DataFrame, canonical: str) -> Optional[Any]:
     return None
 
 
+def _strip_tz_timestamp(value: Any) -> Any:
+    if value is None:
+        return pd.NaT
+    try:
+        if pd.isna(value):
+            return pd.NaT
+    except (TypeError, ValueError):
+        pass
+    try:
+        ts = pd.Timestamp(value)
+    except (TypeError, ValueError, OverflowError):
+        return pd.NaT
+    if pd.isna(ts):
+        return pd.NaT
+    if ts.tzinfo is not None:
+        return ts.tz_localize(None)
+    return ts
+
+
+def _parse_scalar_naive_timestamp(value: Any) -> Any:
+    if value is None:
+        return pd.NaT
+    try:
+        if pd.isna(value):
+            return pd.NaT
+    except (TypeError, ValueError):
+        pass
+    try:
+        parsed = pd.to_datetime(value, errors="coerce")
+    except (TypeError, ValueError, OverflowError):
+        return pd.NaT
+    if pd.isna(parsed):
+        return pd.NaT
+    ts = pd.Timestamp(parsed)
+    if ts.tzinfo is not None:
+        return ts.tz_localize(None)
+    return ts
+
+
+def _coerce_naive_datetime_series(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_datetime64_any_dtype(series.dtype):
+        if isinstance(series.dtype, pd.DatetimeTZDtype):
+            return series.dt.tz_localize(None)
+        return series
+    try:
+        parsed = pd.to_datetime(series, errors="coerce")
+    except ValueError:
+        return pd.Series(
+            [_parse_scalar_naive_timestamp(value) for value in series],
+            index=series.index,
+        ).pipe(pd.to_datetime, errors="coerce")
+    if parsed.dtype == object:
+        # Preserve already-parsed elements; only fall back element-wise for
+        # entries that vectorized parsing left as NaT/None on non-missing input.
+        values = [
+            _parse_scalar_naive_timestamp(raw)
+            if (pd.isna(val) and raw is not None and not _is_missing_scalar(raw))
+            else _strip_tz_timestamp(val)
+            for raw, val in zip(series.tolist(), parsed.tolist())
+        ]
+        return pd.to_datetime(pd.Series(values, index=series.index), errors="coerce")
+    if isinstance(parsed.dtype, pd.DatetimeTZDtype):
+        parsed = parsed.dt.tz_localize(None)
+    needs_fallback = parsed.isna() & series.notna()
+    if needs_fallback.any():
+        fallback = pd.to_datetime(
+            pd.Series(
+                [_parse_scalar_naive_timestamp(value) for value in series.loc[needs_fallback]],
+                index=series.index[needs_fallback],
+            ),
+            errors="coerce",
+        )
+        if isinstance(fallback.dtype, pd.DatetimeTZDtype):
+            fallback = fallback.dt.tz_localize(None)
+        parsed = parsed.copy()
+        parsed.loc[needs_fallback] = fallback.astype(parsed.dtype)
+    return parsed
+
+
+def _is_missing_scalar(value: Any) -> bool:
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
 def _date_series(df: pd.DataFrame) -> pd.Series:
     date_column = _find_column(df, "date")
     if date_column is not None:
-        return pd.to_datetime(df[date_column], errors="coerce")
+        return _coerce_naive_datetime_series(df[date_column])
     index = df.index
     if isinstance(index, pd.DatetimeIndex):
-        return pd.Series(index.to_pydatetime(), index=df.index)
+        return _coerce_naive_datetime_series(pd.Series(index.to_pydatetime(), index=df.index))
     return pd.Series([pd.NaT] * len(df), index=df.index)
 
 
@@ -505,6 +591,9 @@ def _drop_partial_today(
     stock_code: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> pd.DataFrame:
+    if df.empty:
+        return df
+
     market = get_market_for_stock(stock_code) if stock_code else None
     if market in _MARKET_CLOSE_TIMES:
         market_now = get_market_now(market, current_time=now)
@@ -518,33 +607,30 @@ def _drop_partial_today(
                 else market_now.date()
             )
         if effective_date < market_now.date():
-            try:
-                parsed_last = pd.to_datetime(df["date"].iloc[-1], errors="coerce")
-            except (KeyError, IndexError, TypeError, ValueError, OverflowError):
-                return df.iloc[:-1].copy()
+            parsed_last = _parse_scalar_naive_timestamp(df["date"].iloc[-1])
             if pd.isna(parsed_last):
                 df = df.iloc[:-1].copy()
                 if df.empty:
                     return df
-        parsed_dates = pd.to_datetime(df["date"], errors="coerce")
-        if isinstance(parsed_dates.dtype, pd.DatetimeTZDtype):
-            parsed_dates = parsed_dates.dt.tz_localize(None)
+        parsed_dates = _coerce_naive_datetime_series(df["date"])
+        if parsed_dates.isna().all():
+            return df
         mask = parsed_dates.isna() | (parsed_dates.dt.date <= effective_date)
         return df.loc[mask].copy()
 
     current = now or datetime.now()
     if current.time() >= time(16, 0):
         return df
-    try:
-        parsed = pd.to_datetime(df["date"].iloc[-1], errors="coerce")
-    except (KeyError, IndexError, TypeError, ValueError, OverflowError):
-        return df.iloc[:-1].copy()
-    if pd.isna(parsed):
-        return df.iloc[:-1].copy()
-    last_date = parsed.date()
-    if last_date == current.date():
-        return df.iloc[:-1].copy()
-    return df
+    parsed_last = _parse_scalar_naive_timestamp(df["date"].iloc[-1])
+    if pd.isna(parsed_last):
+        df = df.iloc[:-1].copy()
+        if df.empty:
+            return df
+    parsed_dates = _coerce_naive_datetime_series(df["date"])
+    if parsed_dates.isna().all():
+        return df
+    mask = parsed_dates.isna() | (parsed_dates.dt.date != current.date())
+    return df.loc[mask].copy()
 
 
 def _latest_timestamp(df: pd.DataFrame) -> Optional[datetime]:
