@@ -901,6 +901,23 @@ class BacktestEngineTestCase(unittest.TestCase):
             self.assertEqual(res_exact_touch_sl["simulated_exit_price"], 95.0)
             self.assertAlmostEqual(res_exact_touch_sl["simulated_return_pct"], -5.0)
 
+        # OR-COR-e419d223 (flat bar): high == low pins open to the single traded price
+        for flat_open in (90.0, None, math.inf):
+            res_flat_bar_sl = BacktestEngine.evaluate_single(
+                operation_advice="买入",
+                analysis_date=date(2024, 1, 1),
+                start_price=100.0,
+                forward_bars=[
+                    OhlcBar(date=date(2024, 1, 2), open=flat_open, high=90.0, low=90.0, close=90.0),
+                ],
+                stop_loss=95.0,
+                take_profit=None,
+                config=cfg,
+            )
+            self.assertEqual(res_flat_bar_sl["first_hit"], "stop_loss")
+            self.assertEqual(res_flat_bar_sl["simulated_exit_price"], 90.0)
+            self.assertAlmostEqual(res_flat_bar_sl["simulated_return_pct"], -10.0)
+
     def test_long_with_missing_end_close_and_no_early_exit_returns_error(self):
         cfg = EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0, engine_version="v1.2")
 

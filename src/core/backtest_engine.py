@@ -849,16 +849,26 @@ class BacktestEngine:
                 and raw_open is not None
                 and raw_open_parsed is None
             )
+            effective_open = open_price
+            if (
+                use_gap_open_stop_fill
+                and effective_open is None
+                and low is not None
+                and high is not None
+                and low == high
+                and low > 0
+            ):
+                effective_open = low
 
             open_stop_hit = (
                 stop_loss_value is not None
-                and open_price is not None
-                and open_price <= stop_loss_value
+                and effective_open is not None
+                and effective_open <= stop_loss_value
             )
             open_tp_hit = (
                 take_profit_value is not None
-                and open_price is not None
-                and open_price >= take_profit_value
+                and effective_open is not None
+                and effective_open >= take_profit_value
             )
             stop_hit = open_stop_hit or (
                 stop_loss_value is not None
@@ -899,14 +909,15 @@ class BacktestEngine:
             # 2. If stop-loss triggers under v1.2 without a usable open price, and the bar has a
             #    non-finite open or carries an open field while low is missing or strictly below
             #    stop_loss, min(stop_loss, open) is undecidable. When low == stop_loss, open >= low
-            #    guarantees fill price == stop_loss identically for NaN->NULL and non-finite open.
+            #    guarantees fill price == stop_loss identically for NaN->NULL and non-finite open;
+            #    when low == high, open is uniquely pinned to that single traded price.
             if not open_stop_hit and not open_tp_hit:
                 if (not stop_hit and not stop_definitely_missed) or (
                     not tp_hit and not tp_definitely_missed
                 ):
                     return (None, None, "not_applicable", None, None, None, None)
 
-            if stop_hit and use_gap_open_stop_fill and open_price is None:
+            if stop_hit and use_gap_open_stop_fill and effective_open is None:
                 if (bad_open or has_open_attr) and (low is None or low < stop_loss_value):
                     return (None, None, "not_applicable", None, None, None, None)
 
@@ -921,8 +932,8 @@ class BacktestEngine:
             first_hit_date = bar.date
             first_hit_days = idx
             stop_fill_price = (
-                min(stop_loss_value, open_price)
-                if use_gap_open_stop_fill and stop_loss_value is not None and open_price is not None
+                min(stop_loss_value, effective_open)
+                if use_gap_open_stop_fill and stop_loss_value is not None and effective_open is not None
                 else stop_loss_value
             )
 

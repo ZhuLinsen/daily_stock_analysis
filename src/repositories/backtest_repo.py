@@ -16,7 +16,7 @@ from sqlalchemy import and_, case, delete, desc, func, or_, select
 from src.core.backtest_engine import OVERALL_SENTINEL_CODE
 from src.services.stock_code_utils import resolve_daily_stock_identity
 
-from src.storage import BacktestResult, BacktestSummary, DatabaseManager, AnalysisHistory
+from src.storage import BacktestResult, BacktestSummary, DatabaseManager, AnalysisHistory, StockDaily
 
 logger = logging.getLogger(__name__)
 
@@ -379,6 +379,20 @@ class BacktestRepository:
                 select(BacktestResult.id).where(and_(*conditions)).limit(1)
             ).scalar_one_or_none()
             return row is not None
+
+    def list_codes_with_incomplete_ohlc(self) -> set[str]:
+        """Return distinct StockDaily codes that have any NULL or non-finite OHLC cell."""
+        with self.db.get_session() as session:
+            conditions = []
+            for col in (StockDaily.open, StockDaily.high, StockDaily.low, StockDaily.close):
+                conditions.append(col.is_(None))
+                conditions.append(col > 1e308)
+                conditions.append(col < -1e308)
+                conditions.append(col != col)
+            rows = session.execute(
+                select(StockDaily.code).distinct().where(or_(*conditions))
+            ).scalars().all()
+            return {str(c) for c in rows if c}
 
     def count_clean_completed_results(
         self,

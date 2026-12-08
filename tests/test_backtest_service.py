@@ -4675,6 +4675,112 @@ class BacktestServiceTestCase(unittest.TestCase):
             self.assertEqual(exact_row.simulated_exit_price, 95.0)
             self.assertAlmostEqual(exact_row.simulated_return_pct, -5.0)
 
+        # 8. OR-COR-e419d223 (flat bar): high == low == close == 90.0 pins open even when open is +inf or NaN->NULL
+        for flat_code, flat_open in (("600510", 90.0), ("600512", float("nan")), ("600513", float("inf"))):
+            flat_row = _seed_and_run(
+                flat_code,
+                {"open": flat_open, "high": 90.0, "low": 90.0, "close": 90.0},
+                stop_loss=95.0,
+                take_profit=None,
+            )
+            self.assertEqual(flat_row.first_hit, "stop_loss")
+            self.assertEqual(flat_row.simulated_exit_price, 90.0)
+            self.assertAlmostEqual(flat_row.simulated_return_pct, -10.0)
+
+    def test_normal_backtest_refreshes_legacy_incomplete_ohlc_results_for_summary_parity(self) -> None:
+        code = "600511"
+        self.db.save_daily_data(
+            pd.DataFrame(
+                [
+                    {"date": date(2024, 1, 5), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0},
+                    {"date": date(2024, 1, 8), "open": 100.0, "high": float("nan"), "low": 99.0, "close": 102.0, "volume": 1000.0},
+                    {"date": date(2024, 1, 9), "open": 102.0, "high": 105.0, "low": 94.0, "close": 96.0, "volume": 1000.0},
+                ]
+            ),
+            code=code,
+        )
+        with self.db.get_session() as session:
+            h_legacy = AnalysisHistory(
+                query_id="q_legacy_ohlc_1",
+                code=code,
+                name="测试股票",
+                report_type="simple",
+                sentiment_score=80,
+                operation_advice="买入",
+                trend_prediction="看涨",
+                stop_loss=95.0,
+                take_profit=110.0,
+                raw_result="{}",
+                created_at=datetime(2024, 1, 5, 20, 0),
+                context_snapshot=_phase_snapshot(date(2024, 1, 5), phase="closing_auction", market="cn"),
+            )
+            h_new = AnalysisHistory(
+                query_id="q_legacy_ohlc_2",
+                code=code,
+                name="测试股票",
+                report_type="simple",
+                sentiment_score=80,
+                operation_advice="买入",
+                trend_prediction="看涨",
+                stop_loss=95.0,
+                take_profit=110.0,
+                raw_result="{}",
+                created_at=datetime(2024, 1, 5, 21, 0),
+                context_snapshot=_phase_snapshot(date(2024, 1, 5), phase="closing_auction", market="cn"),
+            )
+            session.add_all([h_legacy, h_new])
+            session.flush()
+            session.add(
+                BacktestResult(
+                    analysis_history_id=h_legacy.id,
+                    code=code,
+                    analysis_date=date(2024, 1, 5),
+                    eval_window_days=2,
+                    engine_version="v1.2",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 1, 10, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=96.0,
+                    stock_return_pct=-4.0,
+                    direction_expected="up",
+                    direction_correct=False,
+                    outcome="loss",
+                    stop_loss=95.0,
+                    take_profit=110.0,
+                    hit_stop_loss=True,
+                    hit_take_profit=False,
+                    first_hit="stop_loss",
+                    simulated_entry_price=100.0,
+                    simulated_exit_price=95.0,
+                    simulated_exit_reason="stop_loss",
+                    simulated_return_pct=-5.0,
+                )
+            )
+            session.commit()
+
+        service = BacktestService(self.db)
+        with patch.object(service, "_try_fill_daily_data"):
+            service.run_backtest(code=code, eval_window_days=2, min_age_days=0, force=False)
+
+        for scope, lookup in (("stock", code), ("overall", None)):
+            unfiltered = service.get_summary(scope=scope, code=lookup, eval_window_days=2)
+            dated = service.get_summary(
+                scope=scope,
+                code=lookup,
+                eval_window_days=2,
+                analysis_date_from=date(2024, 1, 1),
+                analysis_date_to=date(2024, 1, 31),
+            )
+            for summary in (unfiltered, dated):
+                self.assertIsNotNone(summary)
+                assert summary is not None
+                self.assertEqual(summary["completed_count"], 2)
+                self.assertIsNone(summary["avg_simulated_return_pct"])
+                self.assertIsNone(summary["stop_loss_trigger_rate"])
+                self.assertEqual(summary["quant_metrics"]["sample_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
