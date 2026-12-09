@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import multiprocessing
 import os
 import signal
 import subprocess
@@ -15,6 +17,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
@@ -32,8 +35,33 @@ from src.services.runtime_scheduler import (
     RUNTIME_SCHEDULER_TIMEOUT_ENV,
     RuntimeSchedulerService,
     WORKER_EXIT_GRACE_SECONDS,
+    _initialize_child_worker_logging,
     _run_scheduled_analysis_process,
 )
+
+
+def _run_scheduled_analysis_process_offline_stub(
+    result_queue: Any,
+    env_file_str: str,
+    log_dir_str: str,
+) -> None:
+    """Top-level spawn target wrapping _run_scheduled_analysis_process with an offline runner."""
+    os.environ["ENV_FILE"] = env_file_str
+    os.environ["LOG_DIR"] = log_dir_str
+
+    def _offline_runner(config: Any, args: Any, stock_codes: Any) -> bool:
+        logging.getLogger("src.core.pipeline").info(
+            "Offline scheduled stock analysis executed for %s",
+            ",".join(stock_codes or []),
+        )
+        return True
+
+    with patch("main.run_scheduled_analysis", side_effect=_offline_runner):
+        _run_scheduled_analysis_process(
+            result_queue,
+            ["600519"],
+            {"no_notify": True, "no_market_review": True, "dry_run": True},
+        )
 
 
 class _FakeJob:
@@ -1576,6 +1604,67 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         )
         self.assertIsNone(service.status()["last_error"])
         self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_initialize_child_worker_logging_degrades_to_stdout_on_oserror(self) -> None:
+        root_logger = logging.getLogger()
+        saved_handlers = list(root_logger.handlers)
+        saved_level = root_logger.level
+        try:
+            root_logger.handlers.clear()
+            with patch(
+                "src.logging_config.setup_logging",
+                side_effect=OSError("read-only file system"),
+            ):
+                ok = _initialize_child_worker_logging(
+                    SimpleNamespace(log_dir="/readonly/logs", log_level="INFO", debug=False)
+                )
+            self.assertFalse(ok)
+            self.assertTrue(
+                any(isinstance(h, logging.StreamHandler) for h in root_logger.handlers)
+            )
+        finally:
+            root_logger.handlers.clear()
+            for handler in saved_handlers:
+                root_logger.addHandler(handler)
+            root_logger.setLevel(saved_level)
+
+    def test_spawned_worker_writes_stock_analysis_log_file(self) -> None:
+        """Issue #2803: a real spawn child worker must write INFO progress to stock_analysis_*.log."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            log_dir = tmp_path / "logs"
+            env_file = tmp_path / ".env"
+            env_file.write_text(
+                f"LOG_DIR={log_dir.as_posix()}\nSTOCK_LIST=600519\n",
+                encoding="utf-8",
+            )
+
+            ctx = multiprocessing.get_context("spawn")
+            result_queue = ctx.Queue()
+            proc = ctx.Process(
+                target=_run_scheduled_analysis_process_offline_stub,
+                args=(result_queue, str(env_file), str(log_dir)),
+                name="runtime-scheduled-analysis",
+            )
+            proc.start()
+            try:
+                payload = result_queue.get(timeout=20)
+            finally:
+                proc.join(timeout=10)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=5)
+                result_queue.close()
+                result_queue.join_thread()
+
+            self.assertEqual(proc.exitcode, 0)
+            self.assertTrue(payload["success"], f"Unexpected worker error: {payload}")
+            log_files = list(log_dir.glob("stock_analysis_2*.log"))
+            self.assertTrue(log_files, f"Expected stock_analysis_*.log in {log_dir}")
+            log_text = log_files[0].read_text(encoding="utf-8")
+            self.assertIn("Runtime scheduled analysis worker started", log_text)
+            self.assertIn("Offline scheduled stock analysis executed for 600519", log_text)
+            self.assertIn("Runtime scheduled analysis worker completed", log_text)
 
 
 if __name__ == "__main__":
