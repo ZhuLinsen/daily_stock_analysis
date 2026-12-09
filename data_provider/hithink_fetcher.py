@@ -24,7 +24,7 @@ import requests
 
 from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 
-from .base import STANDARD_COLUMNS, BaseFetcher, DataFetchError, _is_etf_code
+from .base import STANDARD_COLUMNS, BaseFetcher, DataFetchError, UnsupportedTargetError, _is_etf_code
 from .realtime_types import safe_float
 
 logger = logging.getLogger(__name__)
@@ -119,14 +119,14 @@ class HiThinkFetcher(BaseFetcher):
         """
         target = parse_analysis_target(stock_code)
         if target.asset_type != ParseStatus.STOCK:
-            raise DataFetchError("HiThink prices API supports A-share stocks only")
+            raise UnsupportedTargetError("HiThink prices API supports A-share stocks only")
         if target.exchange not in {"SH", "SZ", "BJ"}:
-            raise DataFetchError("HiThink prices API supports SH, SZ, and BJ stocks only")
+            raise UnsupportedTargetError("HiThink prices API supports SH, SZ, and BJ stocks only")
         code = target.normalized_code
         if not re.fullmatch(r"\d{6}", code):
-            raise DataFetchError("HiThink prices API supports 6-digit A-share codes only")
+            raise UnsupportedTargetError("HiThink prices API supports 6-digit A-share codes only")
         if _is_etf_code(code):
-            raise DataFetchError("HiThink prices API does not document ETF coverage")
+            raise UnsupportedTargetError("HiThink prices API does not document ETF coverage")
         return f"{code}.{target.exchange}", code
 
     def _request(self, path: str, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -527,8 +527,15 @@ class HiThinkFetcher(BaseFetcher):
         for column in ("open", "high", "low", "close", "volume", "amount"):
             result[column] = result[column].replace([math.inf, -math.inf], pd.NA)
         result["date"] = pd.to_datetime(result["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        candidate_dates = result["date"].dropna()
         result = result.dropna(subset=["date", "open", "high", "low", "close", "volume"])
         result = result[(result["close"] > 0) & (result["volume"] >= 0)]
+        if not result.empty:
+            first = result["date"].min()
+            last = result["date"].max()
+            kept = set(result["date"].tolist())
+            if any(first < day < last and day not in kept for day in candidate_dates):
+                raise DataFetchError("HiThink daily bars contain an interior gap")
         result = result.sort_values("date").drop_duplicates("date", keep="last")
         previous = result["close"].shift(1)
         result["pct_chg"] = ((result["close"] / previous.where(previous > 0)) - 1) * 100

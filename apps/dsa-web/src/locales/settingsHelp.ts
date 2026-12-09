@@ -310,10 +310,10 @@ const settingsHelpZhCN: SettingsHelpMap = {
   },
   'settings.data_source.HITHINK_FINANCE_API_KEY': {
     title: 'HiThink Finance API Key',
-    summary: '可选。只在现有日线源都失败后，补普通 A 股股票的不复权历史日 K。',
+    summary: '可选。固定优先级 100，补普通 A 股股票的不复权历史日 K。默认排在腾讯之后。',
     usage: '填入 HiThink 的 API Key。未配置时不注册该数据源，分析流程保持原样。',
-    valueNotes: ['没有优先级、复权或批量开关。复权固定为不复权。'],
-    impact: ['只影响普通 A 股股票日 K 的最后兜底。指数、ETF、港股和美股仍走原路由，也不提供实时行情。'],
+    valueNotes: ['没有优先级、复权或批量开关。复权固定为不复权。其他源优先级大于 100 时会排到 HiThink 前面。'],
+    impact: ['只影响普通 A 股股票日 K。指数、ETF、港股和美股仍走原路由，也不提供实时行情。不覆盖库里已有的其他来源日线。'],
     notes: ['不要在 issue、日志或截图中暴露真实 Key。'],
   },
   'settings.data_source.MX_APIKEY': {
@@ -1691,10 +1691,10 @@ const settingsHelpEnUS: SettingsHelpMap = {
   },
   'settings.data_source.HITHINK_FINANCE_API_KEY': {
     title: 'HiThink Finance API Key',
-    summary: 'Optional unadjusted historical daily bars for ordinary A-share stocks, used only after existing daily sources fail.',
+    summary: 'Optional unadjusted A-share daily bars at fixed priority 100. With default priorities it runs after Tencent.',
     usage: 'Paste a HiThink API key. When it is empty, the source is not registered and the analysis flow stays unchanged.',
-    valueNotes: ['There is no priority, adjustment, or batch switch. Adjustment is fixed to none.'],
-    impact: ['Affects only the last fallback for ordinary A-share stock daily bars. Indices, ETFs, HK, and US routes stay unchanged, and there is no realtime quote.'],
+    valueNotes: ['There is no priority, adjustment, or batch switch. Adjustment is fixed to none. A source priority above 100 runs after HiThink.'],
+    impact: ['Affects ordinary A-share stock daily bars only. Indices, ETFs, HK, and US routes stay unchanged, and there is no realtime quote. Existing bars from another source are not overwritten.'],
     notes: ['Do not expose the real key in issues, logs, or screenshots.'],
   },
   'settings.data_source.MX_APIKEY': {

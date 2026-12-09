@@ -3,7 +3,9 @@
 
 import logging
 import os
+import tempfile
 import unittest
+from datetime import date
 from unittest.mock import patch
 
 import pandas as pd
@@ -11,6 +13,8 @@ import pandas as pd
 from data_provider.base import STANDARD_COLUMNS, BaseFetcher, DataFetchError, DataFetcherManager
 from data_provider.hithink_fetcher import HiThinkFetcher
 from src.config import Config, get_config
+from src.services.data_capability_service import DataCapabilityService
+from src.storage import DatabaseManager
 
 
 class _Response:
@@ -62,8 +66,10 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
     def setUp(self):
         self._previous_key = getattr(get_config(), "hithink_finance_api_key", None)
         os.environ.pop("HITHINK_FINANCE_API_KEY", None)
+        DataFetcherManager.reset_daily_source_health()
 
     def tearDown(self):
+        DataFetcherManager.reset_daily_source_health()
         get_config().hithink_finance_api_key = self._previous_key
         Config.reset_instance()
 
@@ -281,6 +287,140 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertEqual(source, "FallbackFetcher")
         self.assertEqual(len(frame), 1)
         self.assertEqual(fallback.calls, 1)
+
+    def test_etf_rejection_does_not_open_the_daily_circuit(self):
+        hithink = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        with patch(
+            "data_provider.hithink_fetcher.requests.get",
+            side_effect=self._capture(calls, [_Response(_payload([
+                _bar("2024-01-02", 10),
+                _bar("2024-01-03", 11),
+                _bar("2024-01-04", 12),
+            ]))]),
+        ):
+            manager = DataFetcherManager(fetchers=[hithink])
+            for code in ("510050", "159915", "512400"):
+                with self.assertRaises(DataFetchError):
+                    manager.get_daily_data(code, start_date="2024-01-02", end_date="2024-01-04")
+            frame, source = manager.get_daily_data(
+                "600519",
+                start_date="2024-01-02",
+                end_date="2024-01-04",
+            )
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(source, "HiThinkFetcher")
+        self.assertEqual(list(frame["close"]), [10.0, 11.0, 12.0])
+
+    def test_interior_zero_close_falls_through_to_the_next_source(self):
+        hithink = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        fallback = _StubFetcher(
+            "FallbackFetcher",
+            101,
+            frame=pd.DataFrame({
+                "date": ["2024-01-02", "2024-01-03", "2024-01-04"],
+                "open": [10.0, 11.0, 12.0],
+                "high": [10.0, 11.0, 12.0],
+                "low": [10.0, 11.0, 12.0],
+                "close": [10.0, 11.0, 12.0],
+                "volume": [100, 100, 100],
+                "amount": [1000, 1100, 1200],
+                "pct_chg": [0.0, 10.0, 9.09],
+            }),
+        )
+        with patch(
+            "data_provider.hithink_fetcher.requests.get",
+            return_value=_Response(_payload([
+                _bar("2024-01-02", 10),
+                _bar("2024-01-03", 0),
+                _bar("2024-01-04", 12),
+            ])),
+        ):
+            frame, source = DataFetcherManager(fetchers=[hithink, fallback]).get_daily_data(
+                "600519",
+                start_date="2024-01-02",
+                end_date="2024-01-04",
+            )
+
+        self.assertEqual(source, "FallbackFetcher")
+        self.assertEqual(list(frame["close"]), [10.0, 11.0, 12.0])
+        self.assertNotAlmostEqual(float(frame["pct_chg"].iloc[-1]), 20.0, places=3)
+
+    def test_hithink_does_not_overwrite_existing_adjusted_bars(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        previous_db = os.environ.get("DATABASE_PATH")
+        os.environ["DATABASE_PATH"] = os.path.join(temp_dir.name, "hithink.db")
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+        try:
+            db = DatabaseManager.get_instance()
+            existing = pd.DataFrame([{
+                "date": date(2024, 1, 2),
+                "open": 100.0,
+                "high": 100.0,
+                "low": 100.0,
+                "close": 100.0,
+                "volume": 1,
+                "amount": 1,
+                "pct_chg": 0.0,
+            }])
+            incoming = pd.DataFrame([{
+                "date": date(2024, 1, 3),
+                "open": 2.0,
+                "high": 2.0,
+                "low": 2.0,
+                "close": 2.0,
+                "volume": 2,
+                "amount": 2,
+                "pct_chg": 0.0,
+            }])
+            db.save_daily_data(existing, "600519", data_source="TencentFetcher")
+            saved = db.save_daily_data(incoming, "600519", data_source="HiThinkFetcher")
+            stored = db.get_latest_data("600519", days=10)
+            self.assertEqual(saved, 0)
+            self.assertEqual(len(stored), 1)
+            self.assertEqual(stored[0].data_source, "TencentFetcher")
+            self.assertEqual(stored[0].close, 100.0)
+
+            first_fill = db.save_daily_data(incoming, "000001", data_source="HiThinkFetcher")
+            updated = incoming.copy()
+            updated["close"] = 3.0
+            second_fill = db.save_daily_data(updated, "000001", data_source="HiThinkFetcher")
+            hithink_rows = db.get_latest_data("000001", days=5)
+            self.assertEqual(first_fill, 1)
+            self.assertEqual(second_fill, 0)
+            self.assertEqual(hithink_rows[0].data_source, "HiThinkFetcher")
+            self.assertEqual(hithink_rows[0].close, 3.0)
+        finally:
+            DatabaseManager.reset_instance()
+            if previous_db is None:
+                os.environ.pop("DATABASE_PATH", None)
+            else:
+                os.environ["DATABASE_PATH"] = previous_db
+            Config.reset_instance()
+            temp_dir.cleanup()
+
+    def test_capability_overview_keeps_hithink_on_cn_daily(self):
+        get_config().hithink_finance_api_key = "unit-test-key"
+        manager = DataFetcherManager(fetchers=[HiThinkFetcher("unit-test-key", retry_backoff=0)])
+        overview = DataCapabilityService(config=get_config(), fetcher_manager=manager).get_overview()
+        providers = {item["name"]: item for item in overview["providers"]}
+        generic = next(item for item in overview["priorities"] if item["scenario"] == "daily.generic")
+        daily = next(item for item in overview["datasets"] if item["dataset"] == "kline.daily")
+
+        self.assertIn("hithink", providers)
+        self.assertTrue(providers["hithink"]["configured"])
+        self.assertEqual(providers["hithink"]["dataset_markets"]["kline.daily"], ["cn"])
+        self.assertIn("hithink", generic["providers"])
+        self.assertNotIn("hithinkfetcher", generic["providers"])
+        self.assertNotIn("unknown_source:hithinkfetcher", generic["warnings"])
+        self.assertEqual(daily["coverage"]["markets"]["cn"]["source"], "hithink")
+        for market in ("hk", "us", "jp", "kr", "tw", "au"):
+            coverage = daily["coverage"]["markets"][market]
+            self.assertNotEqual(coverage["source"], "hithink")
+            self.assertNotIn("hithink", coverage["fallback_from"])
+            self.assertFalse(any("hithink" in warning for warning in coverage["warnings"]))
 
     def test_config_loads_only_the_api_key(self):
         with patch("src.config.setup_env"), patch.object(Config, "_parse_litellm_yaml", return_value=[]):

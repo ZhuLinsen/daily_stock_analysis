@@ -835,7 +835,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "HITHINK_FINANCE_API_KEY": {
         "title": "HiThink Finance API Key",
-        "description": "Optional key for unadjusted historical daily bars of ordinary A-share stocks. HiThink is tried only after existing daily sources fail. Indices, ETFs, HK, and US routes stay unchanged.",
+        "description": "Optional key for unadjusted historical daily bars of ordinary A-share stocks. HiThink uses fixed priority 100 and, with default priorities, runs after Tencent. A source priority above 100 runs after HiThink. Indices, ETFs, HK, and US routes stay unchanged. Existing bars from another source are not overwritten.",
         "category": "data_source",
         "data_type": "string",
         "ui_control": "password",

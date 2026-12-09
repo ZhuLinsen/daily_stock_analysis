@@ -356,6 +356,10 @@ class DataFetchError(Exception):
     pass
 
 
+class UnsupportedTargetError(DataFetchError):
+    """The source does not cover this target. This is not a provider outage."""
+
+
 class RateLimitError(DataFetchError):
     """API 速率限制异常"""
     pass
@@ -931,9 +935,9 @@ class DataFetcherManager:
         visited = set()
         while isinstance(current, BaseException) and id(current) not in visited:
             visited.add(id(current))
-            if isinstance(current, TusharePermissionError):
-                # Endpoint permission is not evidence of a provider outage. Preserve
-                # previous network failures and release any half-open probe reservation.
+            if isinstance(current, (TusharePermissionError, UnsupportedTargetError)):
+                # Permission and unsupported-target errors are not provider outages.
+                # Preserve previous network failures and release any half-open probe.
                 cls._daily_source_health.record_inconclusive(key)
                 return
             current = current.__cause__ or current.__context__
@@ -1917,8 +1921,8 @@ class DataFetcherManager:
           2. PytdxFetcher (Priority 2) - 通达信
           3. BaostockFetcher (Priority 3)
           4. YfinanceFetcher (Priority 4)
-          5. TencentFetcher (Priority 5) - A 股最终兜底
-        - 配置 HITHINK_FINANCE_API_KEY 时，HiThinkFetcher 固定优先级 100，只在内置日线源之后补普通 A 股日 K
+          5. TencentFetcher (Priority 5) - 未配置 HiThink 时，内置 A 股日线源的最后一家
+        - 配置 HITHINK_FINANCE_API_KEY 时，HiThinkFetcher 固定优先级 100，默认排在腾讯之后；其他源优先级大于 100 时排到它前面
         """
         from src.config import get_config
         from .efinance_fetcher import EfinanceFetcher
