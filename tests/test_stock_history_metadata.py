@@ -16,6 +16,7 @@ from data_provider.efinance_fetcher import EfinanceFetcher
 from data_provider.pytdx_fetcher import PytdxFetcher
 from data_provider.tickflow_fetcher import TickFlowFetcher
 from data_provider.tushare_fetcher import TushareFetcher
+from data_provider.yfinance_fetcher import YfinanceFetcher
 from src.services.stock_service import StockService
 
 
@@ -303,3 +304,96 @@ class TestStockHistoryMetadata(unittest.TestCase):
             self.assertEqual(row["high"], 0.0)
             self.assertEqual(row["low"], 0.0)
 
+    def test_derived_pct_chg_marks_bar_after_invalid_close_as_null(self) -> None:
+        """Bar immediately after an invalid/dropped close must report change_percent=null rather than 0.0 or -100.0."""
+        yf_fetcher = YfinanceFetcher()
+        for invalid_close in (float("nan"), float("inf"), 0.0):
+            with self.subTest(invalid_close=invalid_close):
+                yf_raw = pd.DataFrame(
+                    {
+                        "Date": pd.to_datetime(["2026-11-25", "2026-11-26", "2026-11-27"]),
+                        "Open": [100.0, 100.0, 100.0],
+                        "High": [101.0, 101.0, 101.0],
+                        "Low": [99.0, 99.0, 99.0],
+                        "Close": [100.0, invalid_close, 100.0],
+                        "Volume": [1000, 1000, 1200],
+                    }
+                )
+                with patch.object(yf_fetcher, "_fetch_raw_data", return_value=yf_raw):
+                    yf_df = yf_fetcher.get_daily_data(
+                        "AAPL", start_date="2026-11-25", end_date="2026-11-27"
+                    )
+                with patch(
+                    "data_provider.base.DataFetcherManager",
+                    return_value=_StubFetcherManager(yf_df, "YfinanceFetcher"),
+                ):
+                    payload = (
+                        _create_stocks_client()
+                        .get("/api/v1/stocks/AAPL/history?period=daily&days=3")
+                        .json()
+                    )
+                self.assertEqual(
+                    [row["date"] for row in payload["data"]],
+                    ["2026-11-25", "2026-11-27"],
+                )
+                self.assertIsNone(payload["data"][0]["change_percent"])
+                self.assertIsNone(payload["data"][1]["change_percent"])
+
+    def test_alphavantage_missing_volume_reports_null_without_masking_explicit_zero(self) -> None:
+        """AlphaVantage omitted 5. volume must emit null volume/amount while explicit '0' stays 0.0."""
+        from unittest.mock import MagicMock
+
+        av_fetcher = AlphaVantageFetcher()
+        av_fetcher._api_key = "test-key"
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.return_value = None
+        mock_resp.json.return_value = {
+            "Time Series (Daily)": {
+                "2026-11-27": {
+                    "1. open": "102.0",
+                    "2. high": "103.0",
+                    "3. low": "101.0",
+                    "4. close": "102.0",
+                    "5. volume": "2500",
+                },
+                "2026-11-26": {
+                    "1. open": "100.0",
+                    "2. high": "101.0",
+                    "3. low": "99.0",
+                    "4. close": "100.0",
+                },
+                "2026-11-25": {
+                    "1. open": "100.0",
+                    "2. high": "100.0",
+                    "3. low": "100.0",
+                    "4. close": "100.0",
+                    "5. volume": "0",
+                },
+            }
+        }
+        with patch.object(av_fetcher, "random_sleep"), patch(
+            "data_provider.alphavantage_fetcher.requests.get",
+            return_value=mock_resp,
+        ):
+            av_df = av_fetcher.get_daily_data(
+                "AAPL", start_date="2026-11-25", end_date="2026-11-27"
+            )
+        with patch(
+            "data_provider.base.DataFetcherManager",
+            return_value=_StubFetcherManager(av_df, "AlphaVantageFetcher"),
+        ):
+            payload = (
+                _create_stocks_client()
+                .get("/api/v1/stocks/AAPL/history?period=daily&days=3")
+                .json()
+            )
+        rows = payload["data"]
+        self.assertEqual([r["date"] for r in rows], ["2026-11-25", "2026-11-26", "2026-11-27"])
+        self.assertEqual(rows[0]["volume"], 0.0)
+        self.assertEqual(rows[0]["amount"], 0.0)
+        self.assertIsNone(rows[1]["volume"])
+        self.assertIsNone(rows[1]["amount"])
+        self.assertEqual(rows[1]["change_percent"], 0.0)
+        self.assertEqual(rows[2]["volume"], 2500.0)
+        self.assertEqual(rows[2]["amount"], 255000.0)
+        self.assertEqual(rows[2]["change_percent"], 2.0)

@@ -220,22 +220,23 @@ class TickFlowFetcher(BaseFetcher):
 
         # TickFlow daily volume is in lots for A-shares; project standard is shares.
         normalized["volume"] = self._cn_lots_to_shares(raw.get("volume"))
+        normalized = normalized.dropna(subset=["date"]).sort_values("date", ascending=True).reset_index(drop=True)
 
-        from .base import collect_missing_pct_chg_dates
+        from .base import derive_pct_chg_with_missing_dates
 
         pct_chg_missing_dates: frozenset[str] = frozenset()
         if "pct_chg" in raw.columns:
-            normalized["pct_chg"] = pd.to_numeric(raw["pct_chg"], errors="coerce")
+            normalized["pct_chg"] = pd.to_numeric(raw.loc[normalized.index, "pct_chg"], errors="coerce")
         elif "change_pct" in raw.columns:
-            normalized["pct_chg"] = self._ratio_series_to_percent(raw["change_pct"])
+            normalized["pct_chg"] = self._ratio_series_to_percent(raw.loc[normalized.index, "change_pct"])
         else:
-            close = pd.to_numeric(normalized["close"], errors="coerce")
-            raw_pct_chg = close.pct_change() * 100.0
-            pct_chg_missing_dates = collect_missing_pct_chg_dates(normalized.get("date"), raw_pct_chg)
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                normalized.get("date"),
+                normalized["close"],
+            )
             normalized["pct_chg"] = raw_pct_chg.fillna(0.0)
 
-        normalized = normalized.dropna(subset=["date", "close", "volume"])
-        normalized = normalized.sort_values("date", ascending=True).reset_index(drop=True)
+        normalized = normalized.dropna(subset=["close", "volume"]).reset_index(drop=True)
         result = normalized[["code", *STANDARD_COLUMNS]]
         result.attrs["price_adjustment"] = (
             "unadjusted" if self.kline_adjust == "none" else self.kline_adjust

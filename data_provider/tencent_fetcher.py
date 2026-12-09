@@ -116,15 +116,19 @@ class TencentFetcher(BaseFetcher):
 
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
         normalized = df.copy()
+        if "date" in normalized.columns:
+            normalized = normalized.sort_values("date", ascending=True).reset_index(drop=True)
         for column in ("open", "high", "low", "close", "volume", "amount"):
             if column in normalized.columns:
                 normalized[column] = pd.to_numeric(normalized[column], errors="coerce")
-        from .base import collect_missing_pct_chg_dates
+        from .base import derive_pct_chg_with_missing_dates
 
         pct_chg_missing_dates: frozenset[str] = frozenset()
         if "pct_chg" not in normalized.columns:
-            raw_pct_chg = normalized["close"].pct_change() * 100
-            pct_chg_missing_dates = collect_missing_pct_chg_dates(normalized.get("date"), raw_pct_chg)
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                normalized.get("date"),
+                normalized["close"],
+            )
             normalized["pct_chg"] = raw_pct_chg.fillna(0.0)
         normalized = normalized[["date", "open", "high", "low", "close", "volume", "amount", "pct_chg"]]
         if pct_chg_missing_dates:

@@ -329,19 +329,27 @@ class YfinanceFetcher(BaseFetcher):
                         df = df.rename(columns={index_col: 'date'})
                         df['date'] = parsed_dates
 
+        if 'date' in df.columns:
+            df = df.sort_values('date', ascending=True).reset_index(drop=True)
+
         # 计算涨跌幅（因为 yfinance 不直接提供）
-        from .base import collect_missing_pct_chg_dates
+        from .base import derive_pct_chg_with_missing_dates
 
         pct_chg_missing_dates: frozenset[str] = frozenset()
         if 'close' in df.columns:
-            raw_pct_chg = df['close'].pct_change() * 100
-            pct_chg_missing_dates = collect_missing_pct_chg_dates(df.get('date'), raw_pct_chg)
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                df.get('date'),
+                df['close'],
+            )
             df['pct_chg'] = raw_pct_chg.fillna(0).round(2)
 
         # 计算成交额（yfinance 不提供，使用估算值）
         # 成交额 ≈ 成交量 * 平均价格
+        volume_unavailable = 'volume' not in df.columns
+        if volume_unavailable:
+            df['volume'] = 0
         amount_unavailable = False
-        if 'volume' in df.columns and 'close' in df.columns:
+        if not volume_unavailable and 'close' in df.columns:
             df['amount'] = df['volume'] * df['close']
         else:
             df['amount'] = 0
@@ -356,6 +364,8 @@ class YfinanceFetcher(BaseFetcher):
         df = df[existing_cols]
         if pct_chg_missing_dates:
             df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
+        if volume_unavailable:
+            df.attrs['volume_unavailable'] = True
         if amount_unavailable:
             df.attrs['amount_unavailable'] = True
 

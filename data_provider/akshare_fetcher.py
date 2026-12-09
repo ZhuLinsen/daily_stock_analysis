@@ -587,20 +587,16 @@ class AkshareFetcher(BaseFetcher):
             .drop(columns="_index_sort_date")
             .reset_index(drop=True)
         )
-        from .base import collect_missing_pct_chg_dates
+        from .base import derive_pct_chg_with_missing_dates
 
         pct_chg_missing_dates: frozenset[str] = frozenset()
         if "pct_chg" not in result.columns:
-            close = pd.to_numeric(result["close"], errors="coerce")
-            pct_chg = close.pct_change(fill_method=None) * 100
-            pct_chg = pct_chg.replace(
-                [float("inf"), float("-inf")], float("nan")
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                result.get("date"),
+                result["close"],
             )
+            pct_chg = raw_pct_chg.copy()
             if not pct_chg.empty and pd.isna(pct_chg.iloc[0]):
-                pct_chg_missing_dates = collect_missing_pct_chg_dates(
-                    result.iloc[[0]].get("date"),
-                    pct_chg.iloc[[0]],
-                )
                 pct_chg.iloc[0] = 0.0
             result["pct_chg"] = pct_chg
         if "amount" not in result.columns:
@@ -727,8 +723,17 @@ class AkshareFetcher(BaseFetcher):
 
                 # 计算涨跌幅（新浪接口可能不返回）
                 if '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
 
                 return df
             return pd.DataFrame()
@@ -773,8 +778,17 @@ class AkshareFetcher(BaseFetcher):
                 if 'pct_chg' in df.columns:
                     df = df.rename(columns={'pct_chg': '涨跌幅'})
                 elif '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
 
                 return df
             return pd.DataFrame()
@@ -927,14 +941,24 @@ class AkshareFetcher(BaseFetcher):
                 
                 # 计算涨跌幅（美股接口不直接返回）
                 if '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
                 
                 # 估算成交额（美股接口不返回）
                 if '成交量' in df.columns and '收盘' in df.columns:
                     df['成交额'] = df['成交量'] * df['收盘']
                 else:
                     df['成交额'] = 0
+                    df.attrs['amount_unavailable'] = True
                 
                 return df
             else:
@@ -1033,6 +1057,7 @@ class AkshareFetcher(BaseFetcher):
         需要映射到标准列名：
         date, open, high, low, close, volume, amount, pct_chg
         """
+        inherited_attrs = dict(getattr(df, 'attrs', {}))
         df = df.copy()
         
         # 列名映射（Akshare 中文列名 -> 标准英文列名）
@@ -1057,6 +1082,8 @@ class AkshareFetcher(BaseFetcher):
         keep_cols = ['code'] + STANDARD_COLUMNS
         existing_cols = [col for col in keep_cols if col in df.columns]
         df = df[existing_cols]
+        if inherited_attrs:
+            df.attrs.update(inherited_attrs)
         
         return df
 

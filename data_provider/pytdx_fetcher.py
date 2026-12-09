@@ -504,12 +504,14 @@ class PytdxFetcher(BaseFetcher):
                 df[col] = pd.to_numeric(df[col], errors='coerce')
         
         # 计算涨跌幅（pytdx 不返回涨跌幅，需要自己计算）
-        from .base import collect_missing_pct_chg_dates
+        from .base import derive_pct_chg_with_missing_dates
 
         pct_chg_missing_dates: frozenset[str] = frozenset()
         if 'pct_chg' not in df.columns and 'close' in df.columns:
-            raw_pct_chg = df['close'].pct_change() * 100
-            pct_chg_missing_dates = collect_missing_pct_chg_dates(df.get('date'), raw_pct_chg)
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                df.get('date'),
+                df['close'],
+            )
             df['pct_chg'] = raw_pct_chg.fillna(0.0).round(2)
         
         # 添加股票代码列

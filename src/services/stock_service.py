@@ -154,6 +154,8 @@ class StockService:
             ohlc_synthesized = bool(attrs.get("ohlc_synthesized", False))
             volume_unavailable = bool(attrs.get("volume_unavailable", False))
             amount_unavailable = bool(attrs.get("amount_unavailable", False))
+            volume_missing_dates = set(attrs.get("volume_missing_dates") or ())
+            amount_missing_dates = set(attrs.get("amount_missing_dates") or ())
             pct_chg_missing_dates = set(attrs.get("pct_chg_missing_dates") or ())
             raw_adjustment = attrs.get("price_adjustment")
             if isinstance(raw_adjustment, str):
@@ -200,8 +202,16 @@ class StockService:
                     "high": high_val,
                     "low": low_val,
                     "close": close_val,
-                    "volume": None if volume_unavailable else _optional_finite_float(row.get("volume"), non_negative=True),
-                    "amount": None if amount_unavailable else _optional_finite_float(row.get("amount"), non_negative=True),
+                    "volume": (
+                        None
+                        if (volume_unavailable or date_str in volume_missing_dates)
+                        else _optional_finite_float(row.get("volume"), non_negative=True)
+                    ),
+                    "amount": (
+                        None
+                        if (amount_unavailable or date_str in amount_missing_dates)
+                        else _optional_finite_float(row.get("amount"), non_negative=True)
+                    ),
                     "change_percent": (
                         None
                         if date_str in pct_chg_missing_dates
