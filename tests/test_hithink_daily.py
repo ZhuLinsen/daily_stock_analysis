@@ -208,6 +208,29 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertFalse(fetcher.is_available())
 
+    def test_recovered_rate_limit_leaves_the_next_request_available(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        bars = [_bar("2024-01-02", 10), _bar("2024-01-03", 11), _bar("2024-01-04", 12)]
+        responses = [
+            _Response({}, status_code=429),
+            _Response(_payload(bars)),
+            _Response({"code": 4001, "message": "rate limit"}),
+            _Response(_payload([_bar("2024-01-02", 9)])),
+        ]
+        with patch(
+            "data_provider.hithink_fetcher.requests.get",
+            side_effect=self._capture(calls, responses),
+        ):
+            first = fetcher.get_daily_data("600519", start_date="2024-01-02", end_date="2024-01-04")
+            self.assertTrue(fetcher.is_available("daily_data"))
+            second = fetcher._fetch_raw_data("000001", "2024-01-02", "2024-01-02")
+
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(list(first["close"]), [10.0, 11.0, 12.0])
+        self.assertEqual(float(second["close_price"].iloc[0]), 9.0)
+        self.assertTrue(fetcher.is_available())
+
     def test_manager_uses_hithink_only_after_an_earlier_failure(self):
         failing = _StubFetcher("FailingFetcher", 0, error=DataFetchError("upstream failed"))
         hithink = HiThinkFetcher("unit-test-key", retry_backoff=0)

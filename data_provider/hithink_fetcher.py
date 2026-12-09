@@ -156,10 +156,10 @@ class HiThinkFetcher(BaseFetcher):
             if response.status_code != 200:
                 if response.status_code == 429:
                     last_error = HiThinkRequestError("HiThink rate limit", code=429, rate_limited=True)
-                    self._remember_error(str(last_error), cooldown=True)
                     if attempt < 2:
                         self._sleep_before_retry(attempt)
                         continue
+                    self._remember_error(str(last_error), cooldown=True)
                     raise last_error
                 last_error = HiThinkRequestError(f"HiThink HTTP {response.status_code}")
                 if response.status_code >= 500:
@@ -193,15 +193,16 @@ class HiThinkFetcher(BaseFetcher):
             error = self._error_from_code(code)
             if error.code == _RATE_LIMIT_CODE:
                 last_error = error
-                self._remember_error(str(error), cooldown=True)
                 if attempt < 2:
                     self._sleep_before_retry(attempt)
                     continue
+                self._remember_error(str(error), cooldown=True)
+                raise error
             if error.code in _SERVER_CODES and attempt < 2:
                 last_error = error
                 self._sleep_before_retry(attempt)
                 continue
-            if error.code in _AUTH_CODES or error.code == _RATE_LIMIT_CODE:
+            if error.code in _AUTH_CODES:
                 self._remember_error(str(error), cooldown=True)
             elif error.permission:
                 self._remember_error(str(error), daily_only=True)
