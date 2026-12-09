@@ -130,6 +130,19 @@ const ChatPage: React.FC = () => {
   const shouldStickToBottomRef = useRef(true);
   const hasConversationContentRef = useRef(false);
   const pendingScrollBehaviorRef = useRef<ScrollBehavior>('auto');
+  const contentSnapshotRef = useRef<{
+    sessionId: string | null;
+    messageCount: number;
+    lastMessageId: string | null;
+    lastContentLength: number;
+    progressCount: number;
+  }>({
+    sessionId: null,
+    messageCount: 0,
+    lastMessageId: null,
+    lastContentLength: 0,
+    progressCount: 0,
+  });
   const agentStatusRequestIdRef = useRef(0);
 
   // Get localized text matching active UI language
@@ -261,6 +274,10 @@ const ChatPage: React.FC = () => {
   const activeStockCode = activeStockContext?.stock_code ?? null;
   const hasConversationContent = messages.length > 0 || progressSteps.length > 0 || loading;
   hasConversationContentRef.current = hasConversationContent;
+  const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+  const lastMessageId = lastMessage?.id ?? null;
+  const lastContentLength = lastMessage?.content.length ?? 0;
+  const progressCount = progressSteps.length;
 
   const syncScrollState = useCallback(() => {
     const viewport = messagesViewportRef.current;
@@ -307,6 +324,28 @@ const ChatPage: React.FC = () => {
   }, [syncScrollState, sessionId]);
 
   useEffect(() => {
+    const prevSnapshot = contentSnapshotRef.current;
+    const isSameSession = prevSnapshot.sessionId === sessionId;
+    const didContentAdvance =
+      isSameSession &&
+      (messages.length > prevSnapshot.messageCount ||
+        (messages.length === prevSnapshot.messageCount &&
+          messages.length > 0 &&
+          (lastMessageId !== prevSnapshot.lastMessageId ||
+            lastContentLength > prevSnapshot.lastContentLength)) ||
+        progressCount > prevSnapshot.progressCount);
+    contentSnapshotRef.current = {
+      sessionId,
+      messageCount: messages.length,
+      lastMessageId,
+      lastContentLength,
+      progressCount,
+    };
+
+    if (!isSameSession) {
+      setHasNewMessagesBelow(false);
+    }
+
     if (!hasConversationContent) {
       setShowJumpToBottom(false);
       setHasNewMessagesBelow(false);
@@ -316,7 +355,9 @@ const ChatPage: React.FC = () => {
     const shouldAutoScroll = shouldStickToBottomRef.current;
     if (!shouldAutoScroll) {
       setShowJumpToBottom(true);
-      setHasNewMessagesBelow(true);
+      if (didContentAdvance) {
+        setHasNewMessagesBelow(true);
+      }
       return;
     }
 
@@ -326,7 +367,17 @@ const ChatPage: React.FC = () => {
     });
 
     return () => window.cancelAnimationFrame(frame);
-  }, [hasConversationContent, messages, progressSteps, loading, sessionId, scrollToBottom]);
+  }, [
+    hasConversationContent,
+    messages,
+    progressSteps,
+    loading,
+    sessionId,
+    scrollToBottom,
+    lastMessageId,
+    lastContentLength,
+    progressCount,
+  ]);
 
   useEffect(() => {
     if (!loading) {
@@ -1147,13 +1198,17 @@ const ChatPage: React.FC = () => {
 
         <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden border border-white/6 bg-card/78 glass-card">
           {/* Messages */}
-          <ScrollArea
-            className="relative z-10 flex-1"
-            viewportRef={messagesViewportRef}
-            onScroll={handleMessagesScroll}
-            viewportClassName="space-y-6 p-4 md:p-6"
-            testId="chat-message-scroll"
+          <div
+            className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+            data-testid="chat-message-region"
           >
+            <ScrollArea
+              className="relative z-10 flex-1"
+              viewportRef={messagesViewportRef}
+              onScroll={handleMessagesScroll}
+              viewportClassName="space-y-6 p-4 md:p-6"
+              testId="chat-message-scroll"
+            >
             {messages.length === 0 && !loading ? (
               <div className="flex h-full items-center justify-center">
                 <EmptyState
@@ -1316,39 +1371,46 @@ const ChatPage: React.FC = () => {
             )}
 
             <div ref={messagesEndRef} />
-          </ScrollArea>
+            </ScrollArea>
 
-          {showJumpToBottom && (
-            <div className="pointer-events-none absolute bottom-[5.75rem] right-4 z-20 md:bottom-24 md:right-6">
-              <button
-                type="button"
-                className="pointer-events-auto chat-copy-btn shadow-soft-card"
-                onClick={() => {
-                  requestScrollToBottom('smooth');
-                  scrollToBottom('smooth');
-                }}
-                aria-label={t('chat.jumpLatestAria')}
+            {showJumpToBottom && (
+              <div
+                className="pointer-events-none absolute bottom-3 right-4 z-30 md:bottom-4 md:right-6"
+                data-testid="chat-jump-bottom-anchor"
               >
-                <svg
-                  className="h-3.5 w-3.5"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
+                <button
+                  type="button"
+                  className="pointer-events-auto chat-copy-btn shadow-soft-card"
+                  onClick={() => {
+                    requestScrollToBottom('smooth');
+                    scrollToBottom('smooth');
+                  }}
+                  aria-label={t(hasNewMessagesBelow ? 'chat.jumpLatestAria' : 'chat.jumpToBottom')}
                 >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M19 14l-7 7m0 0l-7-7m7 7V3"
-                  />
-                </svg>
-                {t(hasNewMessagesBelow ? 'chat.jumpLatest' : 'chat.jumpToBottom')}
-              </button>
-            </div>
-          )}
+                  <svg
+                    className="h-3.5 w-3.5"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M19 14l-7 7m0 0l-7-7m7 7V3"
+                    />
+                  </svg>
+                  {t(hasNewMessagesBelow ? 'chat.jumpLatest' : 'chat.jumpToBottom')}
+                </button>
+              </div>
+            )}
+          </div>
 
           {/* Input area */}
-          <div className="border-t border-white/6 bg-card/88 p-4 md:p-6 relative z-20">
+          <div
+            className="border-t border-white/6 bg-card/88 p-4 md:p-6 relative z-20"
+            data-testid="chat-input-region"
+          >
             <div className="space-y-3">
               {chatError ? <ApiErrorAlert error={chatError.code === 'backend_removed'
                 ? { ...chatError, title: t('settings.agentBackendRemovedLabel'), message: t('settings.agentBackendRemoved') }
