@@ -330,16 +330,22 @@ class YfinanceFetcher(BaseFetcher):
                         df['date'] = parsed_dates
 
         # 计算涨跌幅（因为 yfinance 不直接提供）
+        from .base import collect_missing_pct_chg_dates
+
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if 'close' in df.columns:
-            df['pct_chg'] = df['close'].pct_change() * 100
-            df['pct_chg'] = df['pct_chg'].fillna(0).round(2)
+            raw_pct_chg = df['close'].pct_change() * 100
+            pct_chg_missing_dates = collect_missing_pct_chg_dates(df.get('date'), raw_pct_chg)
+            df['pct_chg'] = raw_pct_chg.fillna(0).round(2)
 
         # 计算成交额（yfinance 不提供，使用估算值）
         # 成交额 ≈ 成交量 * 平均价格
+        amount_unavailable = False
         if 'volume' in df.columns and 'close' in df.columns:
             df['amount'] = df['volume'] * df['close']
         else:
             df['amount'] = 0
+            amount_unavailable = True
 
         # 添加股票代码列
         df['code'] = stock_code
@@ -348,6 +354,10 @@ class YfinanceFetcher(BaseFetcher):
         keep_cols = ['code'] + STANDARD_COLUMNS
         existing_cols = [col for col in keep_cols if col in df.columns]
         df = df[existing_cols]
+        if pct_chg_missing_dates:
+            df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
+        if amount_unavailable:
+            df.attrs['amount_unavailable'] = True
 
         return df
 

@@ -366,6 +366,22 @@ class DataSourceUnavailableError(DataFetchError):
     pass
 
 
+def collect_missing_pct_chg_dates(
+    dates: Any,
+    raw_pct_chg: pd.Series,
+) -> frozenset[str]:
+    """Return ISO date strings where derived ``pct_chg`` lacked a valid prior close."""
+    if dates is None or raw_pct_chg is None or len(raw_pct_chg) == 0:
+        return frozenset()
+    numeric_pct = pd.to_numeric(raw_pct_chg, errors="coerce")
+    missing_mask = numeric_pct.isna() | numeric_pct.isin([float("inf"), float("-inf")])
+    if not bool(missing_mask.any()):
+        return frozenset()
+    date_series = pd.Series(dates, index=numeric_pct.index)
+    parsed_dates = pd.to_datetime(date_series.loc[missing_mask], errors="coerce")
+    return frozenset(parsed_dates.dt.strftime("%Y-%m-%d").dropna().tolist())
+
+
 class BaseFetcher(ABC):
     """
     数据源抽象基类

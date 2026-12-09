@@ -119,9 +119,16 @@ class TencentFetcher(BaseFetcher):
         for column in ("open", "high", "low", "close", "volume", "amount"):
             if column in normalized.columns:
                 normalized[column] = pd.to_numeric(normalized[column], errors="coerce")
+        from .base import collect_missing_pct_chg_dates
+
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if "pct_chg" not in normalized.columns:
-            normalized["pct_chg"] = normalized["close"].pct_change().fillna(0.0) * 100
+            raw_pct_chg = normalized["close"].pct_change() * 100
+            pct_chg_missing_dates = collect_missing_pct_chg_dates(normalized.get("date"), raw_pct_chg)
+            normalized["pct_chg"] = raw_pct_chg.fillna(0.0)
         normalized = normalized[["date", "open", "high", "low", "close", "volume", "amount", "pct_chg"]]
+        if pct_chg_missing_dates:
+            normalized.attrs["pct_chg_missing_dates"] = pct_chg_missing_dates
         return normalized
 
     def get_market_stats(

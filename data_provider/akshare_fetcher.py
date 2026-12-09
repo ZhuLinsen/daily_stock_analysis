@@ -587,6 +587,9 @@ class AkshareFetcher(BaseFetcher):
             .drop(columns="_index_sort_date")
             .reset_index(drop=True)
         )
+        from .base import collect_missing_pct_chg_dates
+
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if "pct_chg" not in result.columns:
             close = pd.to_numeric(result["close"], errors="coerce")
             pct_chg = close.pct_change(fill_method=None) * 100
@@ -594,10 +597,16 @@ class AkshareFetcher(BaseFetcher):
                 [float("inf"), float("-inf")], float("nan")
             )
             if not pct_chg.empty and pd.isna(pct_chg.iloc[0]):
+                pct_chg_missing_dates = collect_missing_pct_chg_dates(
+                    result.iloc[[0]].get("date"),
+                    pct_chg.iloc[[0]],
+                )
                 pct_chg.iloc[0] = 0.0
             result["pct_chg"] = pct_chg
         if "amount" not in result.columns:
             result["amount"] = pd.NA
+        if pct_chg_missing_dates:
+            result.attrs["pct_chg_missing_dates"] = pct_chg_missing_dates
         return result
     
     def _fetch_stock_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
