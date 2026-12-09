@@ -149,7 +149,8 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
             _Response(_payload([_bar("2024-01-02", 10), _bar("2024-01-03", 11), _bar("2024-01-04", 12)])),
         ]
         with patch("data_provider.hithink_fetcher.requests.get", side_effect=self._capture(calls, responses)):
-            fetcher._fetch_raw_data("600519", "2024-01-02", "2024-01-04")
+            with self.assertRaises(DataFetchError):
+                fetcher._fetch_raw_data("600519", "2024-01-02", "2024-01-04")
             fetcher._fetch_raw_data("600519", "2024-01-02", "2024-01-04")
 
         self.assertEqual(len(calls), 2)
@@ -163,7 +164,8 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         ]
         with patch("data_provider.hithink_fetcher.requests.get", side_effect=self._capture(calls, responses)):
             fetcher._fetch_raw_data("600519", "2024-01-02", "2024-01-04")
-            fetcher._fetch_raw_data("600519", "2024-01-02", "2024-01-05")
+            with self.assertRaises(DataFetchError):
+                fetcher._fetch_raw_data("600519", "2024-01-02", "2024-01-05")
 
         stored = fetcher._daily_cache[("600519.SH", "none")]
         january_second = stored[stored["date"] == "2024-01-02"]
@@ -346,6 +348,55 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertEqual(source, "FallbackFetcher")
         self.assertEqual(list(frame["close"]), [10.0, 11.0, 12.0])
         self.assertNotAlmostEqual(float(frame["pct_chg"].iloc[-1]), 20.0, places=3)
+
+    def test_omitted_trading_day_falls_through_to_the_next_source(self):
+        hithink = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        fallback = _StubFetcher(
+            "FallbackFetcher",
+            101,
+            frame=pd.DataFrame({
+                "date": ["2024-01-02", "2024-01-03", "2024-01-04"],
+                "open": [10.0, 11.0, 12.0],
+                "high": [10.0, 11.0, 12.0],
+                "low": [10.0, 11.0, 12.0],
+                "close": [10.0, 11.0, 12.0],
+                "volume": [100, 100, 100],
+                "amount": [1000, 1100, 1200],
+                "pct_chg": [0.0, 10.0, 9.09],
+            }),
+        )
+        sessions = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
+        with patch("src.core.trading_calendar.get_trading_dates", return_value=sessions), patch(
+            "data_provider.hithink_fetcher.requests.get",
+            return_value=_Response(_payload([
+                _bar("2024-01-02", 10),
+                _bar("2024-01-04", 12),
+            ])),
+        ):
+            frame, source = DataFetcherManager(fetchers=[hithink, fallback]).get_daily_data(
+                "600519",
+                start_date="2024-01-02",
+                end_date="2024-01-04",
+            )
+
+        self.assertEqual(source, "FallbackFetcher")
+        self.assertEqual(list(frame["close"]), [10.0, 11.0, 12.0])
+        self.assertAlmostEqual(float(frame["pct_chg"].iloc[-1]), 9.09, places=2)
+
+    def test_statutory_closure_is_not_a_missing_trading_day(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        sessions = pd.to_datetime(["2024-01-02", "2024-01-04"])
+        with patch("src.core.trading_calendar.get_trading_dates", return_value=sessions), patch(
+            "data_provider.hithink_fetcher.requests.get",
+            return_value=_Response(_payload([
+                _bar("2024-01-02", 10),
+                _bar("2024-01-04", 12),
+            ])),
+        ):
+            frame = fetcher.get_daily_data("600519", start_date="2024-01-02", end_date="2024-01-04")
+
+        self.assertEqual(list(frame["close"]), [10.0, 12.0])
+        self.assertAlmostEqual(float(frame["pct_chg"].iloc[-1]), 20.0, places=3)
 
     def test_hithink_does_not_overwrite_existing_adjusted_bars(self):
         temp_dir = tempfile.TemporaryDirectory()

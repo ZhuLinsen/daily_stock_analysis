@@ -426,6 +426,36 @@ class HiThinkFetcher(BaseFetcher):
             end,
         )
 
+    @staticmethod
+    def _cn_sessions(start_date: str, end_date: str) -> Optional[List[str]]:
+        """CN session labels, or None when the trading calendar is unavailable."""
+        from datetime import date as date_cls
+
+        from src.core.trading_calendar import get_trading_dates
+
+        sessions = get_trading_dates(
+            "cn",
+            date_cls.fromisoformat(start_date),
+            date_cls.fromisoformat(end_date),
+        )
+        if sessions is None:
+            return None
+        return [pd.Timestamp(session).strftime("%Y-%m-%d") for session in sessions]
+
+    def _omits_trading_day(self, dates: List[str], start_date: str, end_date: str) -> bool:
+        """True when a CN session inside the request is absent from the response.
+
+        A statutory closure is not a gap. Without a calendar, a weekday that is
+        not a Friday-to-Monday weekend is treated as missing.
+        """
+        if not dates or end_date < start_date:
+            return False
+        sessions = self._cn_sessions(start_date, end_date)
+        if sessions is None:
+            return not self._covers_requested_window(dates, start_date, end_date)
+        returned = set(dates)
+        return any(session not in returned for session in sessions)
+
     def _store_daily(self, thscode: str, start_date: str, end_date: str, frame: pd.DataFrame) -> bool:
         incoming = self._usable_daily_frame(frame)
         dates = self._usable_daily_dates(incoming)
@@ -507,7 +537,11 @@ class HiThinkFetcher(BaseFetcher):
             window = self._fetch_historical_window(thscode, window_start, window_end)
             frames.append(window)
             self._store_daily(thscode, window_start, window_end, window)
-        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        dates = self._usable_daily_dates(frame)
+        if self._omits_trading_day(dates, start_date, end_date):
+            raise DataFetchError("HiThink daily bars omit a trading day in the requested window")
+        return frame
 
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
         _thscode, code = self._thscode(stock_code)
