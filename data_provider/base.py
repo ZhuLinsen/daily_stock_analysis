@@ -669,6 +669,8 @@ class DataFetcherManager:
         "TushareFetcher": {"cn", "hk"},
         "TickPlusFetcher": {"cn"},
         "TickFlowFetcher": {"cn"},
+        # 只补普通 A 股日 K；未配置 Key 时不会进入数据源列表
+        "HiThinkFetcher": {"cn"},
         # 妙想为垂直补充数据源（资金流/筹码分布），不提供日线行情
         "MiaoxiangFetcher": set(),
         "PytdxFetcher": {"cn"},
@@ -1916,6 +1918,7 @@ class DataFetcherManager:
           3. BaostockFetcher (Priority 3)
           4. YfinanceFetcher (Priority 4)
           5. TencentFetcher (Priority 5) - A 股最终兜底
+        - 配置 HITHINK_FINANCE_API_KEY 时，HiThinkFetcher 固定优先级 100，只在内置日线源之后补普通 A 股日 K
         """
         from src.config import get_config
         from .efinance_fetcher import EfinanceFetcher
@@ -2003,6 +2006,13 @@ class DataFetcherManager:
         self._ensure_concurrency_guards()
         with self._fetchers_lock:
             tickplus_key = (getattr(config, "tickplus_api_key", None) or "").strip()
+            hithink_key = (getattr(config, "hithink_finance_api_key", None) or "").strip()
+            hithink_fetchers = []
+            if hithink_key:
+                from .hithink_fetcher import HiThinkFetcher
+                hithink_fetchers.append(HiThinkFetcher(hithink_key))
+            else:
+                logger.debug("[data source init] skip unconfigured HiThinkFetcher")
             self._fetchers = [
                 *([TickPlusFetcher(tickplus_key, getattr(config, "tickplus_priority", 0))] if tickplus_key else []),
                 efinance,
@@ -2012,6 +2022,7 @@ class DataFetcherManager:
                 yfinance,
                 tencent,
                 *optional_fetchers,
+                *hithink_fetchers,
             ]
 
             # 按优先级排序（Tushare 如果配置了 Token 且初始化成功，优先级为 0）
