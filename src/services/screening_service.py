@@ -3900,7 +3900,13 @@ def _build_dsa_analysis_summary(
 
     coverage = fundamentals.get("coverage") if isinstance(fundamentals, dict) else {}
     if isinstance(coverage, dict) and coverage:
-        available_blocks = [key for key, value in coverage.items() if str(value).lower() in {"available", "partial"}]
+        from src.services.screening.dsa_provider import is_fundamental_block_covered
+
+        available_blocks = [
+            key
+            for key, value in coverage.items()
+            if is_fundamental_block_covered(fundamentals, str(key), value)
+        ]
         if available_blocks:
             parts.append(f"DSA基本面覆盖：{', '.join(available_blocks[:4])}")
 
