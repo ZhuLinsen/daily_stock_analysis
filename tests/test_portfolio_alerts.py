@@ -316,6 +316,153 @@ class PortfolioAlertsTestCase(unittest.TestCase):
         self.assertEqual(aggregated["evaluated_count"], 0)
         self.assertEqual(aggregated["failed_count"], 0)
 
+    def test_missing_price_does_not_trigger_stop_loss_alert_via_risk_service(self) -> None:
+        from src.services.portfolio_risk_service import PortfolioRiskService
+
+        snapshot = {
+            "as_of": "2026-05-20",
+            "currency": "CNY",
+            "total_market_value": 0.0,
+            "accounts": [
+                {
+                    "account_id": 1,
+                    "positions": [
+                        {
+                            "symbol": "600519",
+                            "avg_cost": 1500.0,
+                            "last_price": 0.0,
+                            "price_available": False,
+                            "price_stale": True,
+                            "price_source": "missing",
+                        }
+                    ],
+                }
+            ],
+        }
+        thresholds = {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        stop_loss = PortfolioRiskService._build_stop_loss(snapshot, thresholds)
+        report = {
+            "as_of": "2026-05-20",
+            "account_id": 1,
+            "currency": "CNY",
+            "thresholds": thresholds,
+            "stop_loss": stop_loss,
+            "drawdown": {"fx_stale": False},
+        }
+        for mode in ("near", "breach"):
+            stop_alert = evaluate_portfolio_risk_alert(
+                _risk_rule("portfolio_stop_loss", parameters={"mode": mode}),
+                risk_service=FakeRiskService(report),
+            )
+            self.assertFalse(stop_alert["triggered"])
+            self.assertEqual(stop_alert["record_status"], "degraded")
+            self.assertIsNone(stop_alert["observed_value"])
+            diagnostics = json.loads(stop_alert["diagnostics"])
+            self.assertFalse(diagnostics["data_available"])
+            self.assertTrue(diagnostics["price_stale"])
+            self.assertEqual(diagnostics["evaluated_count"], 0)
+            self.assertEqual(diagnostics["unavailable_count"], 1)
+            self.assertEqual(diagnostics["top_affected_symbols"], ["600519"])
+
+        stale_alert = evaluate_portfolio_risk_alert(
+            _risk_rule("portfolio_price_stale"),
+            portfolio_service=FakePortfolioService(snapshot=snapshot),
+        )
+        self.assertTrue(stale_alert["triggered"])
+
+        from src.services.alert_service import AlertService
+        from src.services.alert_worker import WRITABLE_TRIGGER_STATUSES
+
+        payload = _risk_rule("portfolio_stop_loss", parameters={"mode": "breach"})
+        from src.services.portfolio_alerts import make_portfolio_risk_payload
+
+        runtime_payload = make_portfolio_risk_payload(
+            parent_key="db:7",
+            data={"target_scope": "portfolio_account", "target": "1", "alert_type": "portfolio_stop_loss", "parameters": {"mode": "breach"}, "id": 7},
+        )
+        degraded_res = evaluate_portfolio_risk_alert(payload, risk_service=FakeRiskService(report))
+        dry_run = AlertService._dry_run_response_for_single(runtime_payload, degraded_res, target_scope="portfolio_account")
+        self.assertEqual(dry_run["degraded_count"], 1)
+        self.assertIsNone(dry_run["observed_value"])
+        self.assertIn(degraded_res["record_status"], WRITABLE_TRIGGER_STATUSES)
+
+    def test_prerounded_zero_avg_cost_with_positive_total_cost_and_account_dry_run(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from src.services.alert_service import AlertService
+        from src.services.portfolio_risk_service import PortfolioRiskService
+
+        snapshot = {
+            "as_of": "2026-05-20",
+            "currency": "CNY",
+            "total_market_value": 0.0,
+            "accounts": [
+                {
+                    "account_id": 1,
+                    "positions": [
+                        {
+                            "symbol": "600519",
+                            "quantity": 100.0,
+                            "avg_cost": 0.0,
+                            "total_cost": 0.0000001,
+                            "last_price": 0.0,
+                            "price_available": False,
+                            "price_stale": True,
+                            "price_source": "missing",
+                        }
+                    ],
+                }
+            ],
+        }
+        thresholds = {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        stop_loss = PortfolioRiskService._build_stop_loss(snapshot, thresholds)
+        self.assertEqual(stop_loss["evaluated_count"], 0)
+        self.assertEqual(stop_loss["unavailable_count"], 1)
+        self.assertEqual(stop_loss["unavailable_symbols"], ["600519"])
+
+        report = {
+            "as_of": "2026-05-20",
+            "account_id": 1,
+            "currency": "CNY",
+            "thresholds": thresholds,
+            "stop_loss": stop_loss,
+            "drawdown": {"fx_stale": False},
+        }
+        from src.services.portfolio_alerts import make_portfolio_risk_payload
+
+        fake_row = SimpleNamespace(
+            id=11,
+            name="Tiny cost stop loss",
+            target_scope="portfolio_account",
+            target="1",
+            alert_type="portfolio_stop_loss",
+            parameters_json=json.dumps({"mode": "near"}),
+            enabled=True,
+            cooldown_minutes=60,
+        )
+        runtime_payload = make_portfolio_risk_payload(
+            parent_key="db:11",
+            data={
+                "id": 11,
+                "name": "Tiny cost stop loss",
+                "target_scope": "portfolio_account",
+                "target": "1",
+                "alert_type": "portfolio_stop_loss",
+                "parameters": {"mode": "near"},
+            },
+        )
+        service = AlertService(db_manager=SimpleNamespace())
+        service.repo = SimpleNamespace(get_rule=lambda rule_id: fake_row if rule_id == 11 else None)
+        with (
+            patch.object(service, "build_runtime_payloads", return_value=[runtime_payload]),
+            patch("src.services.portfolio_alerts.PortfolioRiskService", return_value=FakeRiskService(report)),
+        ):
+            dry_run = service.test_rule(11)
+
+        self.assertEqual(dry_run["degraded_count"], 1)
+        self.assertIsNone(dry_run["observed_value"])
+        self.assertFalse(dry_run["triggered"])
+
 
 if __name__ == "__main__":
     unittest.main()

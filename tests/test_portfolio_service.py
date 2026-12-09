@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import tempfile
@@ -12,7 +13,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 from sqlalchemy.exc import OperationalError
@@ -1724,6 +1725,351 @@ class PortfolioServiceTestCase(unittest.TestCase):
                 with self.assertRaises(PortfolioBusyError):
                     with repo.portfolio_write_session():
                         pass
+
+    def test_delete_buy_trade_before_sell_rejects_and_rolls_back(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        sell = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 5),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 5), 110.0)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="fifo")
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_trade_event(buy["id"])
+
+        trades = self.service.list_trade_events(account_id=aid, page=1, page_size=20)
+        self.assertEqual(trades["total"], 2)
+        snap = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="fifo")
+        self.assertEqual(snap["accounts"][0]["realized_pnl"], 100.0)
+
+        # Deleting the sell first releases the buy safely.
+        self.assertTrue(self.service.delete_trade_event(sell["id"]))
+        self.assertTrue(self.service.delete_trade_event(buy["id"]))
+
+    def test_split_adjustment_timeline_guards_reverse_insert_and_forward_delete(self) -> None:
+        account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="USD")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="AAPL",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=200,
+            market="us",
+            currency="USD",
+        )
+        fwd_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="AAPL",
+            effective_date=date(2026, 1, 5),
+            action_type="split_adjustment",
+            market="us",
+            currency="USD",
+            split_ratio=2.0,
+        )
+        dividend = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="AAPL",
+            effective_date=date(2026, 1, 6),
+            action_type="cash_dividend",
+            market="us",
+            currency="USD",
+            cash_dividend_per_share=0.5,
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="AAPL",
+            trade_date=date(2026, 1, 10),
+            side="sell",
+            quantity=15,
+            price=110,
+            market="us",
+            currency="USD",
+        )
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_corporate_action_event(fwd_split["id"])
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_corporate_action(
+                account_id=aid,
+                symbol="AAPL",
+                effective_date=date(2026, 1, 7),
+                action_type="split_adjustment",
+                market="us",
+                currency="USD",
+                split_ratio=0.5,
+            )
+
+        # Cash dividends do not affect shares and can be deleted cleanly.
+        self.assertTrue(self.service.delete_corporate_action_event(dividend["id"]))
+        actions = self.service.list_corporate_action_events(account_id=aid, page=1, page_size=20)
+        self.assertEqual([item["id"] for item in actions["items"]], [fwd_split["id"]])
+        snap = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 10), cost_method="fifo")
+        self.assertEqual(snap["accounts"][0]["positions"][0]["quantity"], 5.0)
+
+    def test_unrelated_earlier_oversell_does_not_block_later_buy_or_split_delete(self) -> None:
+        account = self.service.create_account(name="Legacy", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        # Seed a pre-existing historical oversell on Jan 5 (e.g. from legacy deletion).
+        self.service.repo.add_trade(
+            account_id=aid,
+            trade_uid="LEGACY-SELL-0105",
+            symbol="600519",
+            market="cn",
+            currency="CNY",
+            trade_date=date(2026, 1, 5),
+            side="sell",
+            quantity=10,
+            price=100,
+            fee=0,
+            tax=0,
+        )
+        later_buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 10),
+            side="buy",
+            quantity=10,
+            price=105,
+            market="cn",
+            currency="CNY",
+            trade_uid="REUSE-UID-1",
+        )
+        later_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 12),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=2.0,
+        )
+
+        # Deleting unrelated later buy & forward split must succeed and free trade_uid.
+        self.assertTrue(self.service.delete_corporate_action_event(later_split["id"]))
+        self.assertTrue(self.service.delete_trade_event(later_buy["id"]))
+        reentered = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=95,
+            market="cn",
+            currency="CNY",
+            trade_uid="REUSE-UID-1",
+        )
+        self.assertGreater(reentered["id"], 0)
+
+        # Deleting a later buy that DOES support an even later sell must still fail.
+        buy_10 = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 10),
+            side="buy",
+            quantity=10,
+            price=105,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 15),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        with self.assertRaises(PortfolioOversellError) as ctx:
+            self.service.delete_trade_event(buy_10["id"])
+        self.assertEqual(ctx.exception.trade_date, date(2026, 1, 15))
+
+    def test_near_one_reverse_split_ratio_triggers_timeline_validation(self) -> None:
+        aid = self.service.create_account(name="Precision", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=100,
+            price=10,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 10),
+            side="sell",
+            quantity=100,
+            price=11,
+            market="cn",
+            currency="CNY",
+        )
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_corporate_action(
+                account_id=aid,
+                symbol="600519",
+                effective_date=date(2026, 1, 5),
+                action_type="split_adjustment",
+                market="cn",
+                currency="CNY",
+                split_ratio=0.99999999,
+            )
+
+    def test_empty_position_split_edits_allow_unaffected_legacy_oversell(self) -> None:
+        aid = self.service.create_account(name="EmptySplitLegacy", broker="Demo", market="cn", base_currency="CNY")["id"]
+        empty_forward_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 1),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=2.0,
+        )
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 3),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        # Simulate pre-existing legacy oversell by deleting buy directly in repo.
+        with self.service.repo.portfolio_write_session() as session:
+            self.service.repo.delete_trade_in_session(session=session, trade_id=buy["id"])
+
+        # Editing splits on an empty Jan 1 position does not introduce or worsen oversell.
+        self.assertTrue(self.service.delete_corporate_action_event(empty_forward_split["id"]))
+        reverse_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 1),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=0.5,
+        )
+        self.assertGreater(reverse_split["id"], 0)
+
+        # Adding a second non-empty buy + split whose removal worsens Jan 3 still rejects.
+        aid2 = self.service.create_account(name="NonEmptySplit", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid2,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=5,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        active_split = self.service.record_corporate_action(
+            account_id=aid2,
+            symbol="600519",
+            effective_date=date(2026, 1, 2),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=2.0,
+        )
+        self.service.record_trade(
+            account_id=aid2,
+            symbol="600519",
+            trade_date=date(2026, 1, 3),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_corporate_action_event(active_split["id"])
+
+    def test_tiny_avg_cost_missing_price_counts_as_unavailable_in_risk_report(self) -> None:
+        from src.services.portfolio_risk_service import PortfolioRiskService
+        from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
+
+        aid = self.service.create_account(name="TinyCost", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=100,
+            price=0.000000001,
+            market="cn",
+            currency="CNY",
+        )
+        risk_service = PortfolioRiskService(portfolio_service=self.service)
+        with patch.object(
+            self.service,
+            "_resolve_position_price",
+            return_value=MagicMock(
+                last_price=0.0,
+                source="missing",
+                provider=None,
+                price_date=None,
+                is_stale=True,
+                is_available=False,
+            ),
+        ):
+            report = risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 3))
+
+        stop_loss = report["stop_loss"]
+        self.assertEqual(stop_loss["evaluated_count"], 0)
+        self.assertEqual(stop_loss["unavailable_count"], 1)
+        self.assertEqual(stop_loss["unavailable_symbols"], ["600519"])
+
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account",
+            target=str(aid),
+            alert_type="portfolio_stop_loss",
+            parameters={"mode": "near"},
+            metadata={"persisted_rule_id": 9, "effective_target": f"account:{aid}"},
+        )
+        alert_res = evaluate_portfolio_risk_alert(
+            rule,
+            risk_service=type("_RS", (), {"get_risk_report": staticmethod(lambda **_kw: report)})(),
+        )
+        self.assertEqual(alert_res["record_status"], "degraded")
+        self.assertIsNone(alert_res["observed_value"])
+        self.assertFalse(json.loads(alert_res["diagnostics"])["data_available"])
 
     def test_default_currency_for_all_supported_markets(self) -> None:
         expected = {

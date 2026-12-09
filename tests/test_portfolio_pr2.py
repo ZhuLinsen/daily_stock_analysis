@@ -1513,5 +1513,142 @@ class PortfolioRiskBoardCacheTestCase(unittest.TestCase):
         self.assertEqual(manager.get_belong_boards.call_count, 1)
 
 
+class StopLossMissingPriceTestCase(unittest.TestCase):
+    """Verify unavailable position quotes do not trigger 100% stop-loss alerts."""
+
+    def setUp(self) -> None:
+        _reset_auth_globals()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        data_dir = Path(self.temp_dir.name)
+        self.env_path = data_dir / ".env"
+        self.db_path = data_dir / "stop_loss_missing_price.db"
+        self.env_path.write_text(
+            "\n".join(
+                [
+                    "STOCK_LIST=600519",
+                    "GEMINI_API_KEY=test",
+                    "ADMIN_AUTH_ENABLED=false",
+                    "PORTFOLIO_RISK_STOP_LOSS_ALERT_PCT=10.0",
+                    "PORTFOLIO_RISK_STOP_LOSS_NEAR_RATIO=0.8",
+                    f"DATABASE_PATH={self.db_path}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.environ["ENV_FILE"] = str(self.env_path)
+        os.environ["DATABASE_PATH"] = str(self.db_path)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+        self.db = DatabaseManager.get_instance()
+        self.service = PortfolioService()
+        self.risk_service = PortfolioRiskService(
+            portfolio_service=self.service,
+            config=Config(
+                stock_list=["600519"],
+                portfolio_risk_stop_loss_alert_pct=10.0,
+                portfolio_risk_stop_loss_near_ratio=0.8,
+            ),
+        )
+
+    def tearDown(self) -> None:
+        DatabaseManager.reset_instance()
+        Config.reset_instance()
+        os.environ.pop("ENV_FILE", None)
+        os.environ.pop("DATABASE_PATH", None)
+        self.temp_dir.cleanup()
+
+    def test_missing_quote_position_is_skipped_in_stop_loss_report(self) -> None:
+        aid = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=100.0,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="000001",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=100.0,
+            market="cn",
+            currency="CNY",
+        )
+        # Provide a real close only for 000001; leave 600519 with no quote or close.
+        df = pd.DataFrame(
+            [{"date": date(2026, 1, 2), "open": 70.0, "high": 70.0, "low": 70.0, "close": 70.0, "volume": 1.0, "amount": 70.0, "pct_chg": 0.0}]
+        )
+        self.db.save_daily_data(df, code="000001", data_source="test")
+
+        with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+            with patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)):
+                report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+
+        stop_loss = report["stop_loss"]
+        self.assertTrue(stop_loss["near_alert"])
+        self.assertEqual(stop_loss["triggered_count"], 1)
+        self.assertEqual(stop_loss["evaluated_count"], 1)
+        self.assertEqual(stop_loss["unavailable_count"], 1)
+        self.assertEqual(stop_loss["unavailable_symbols"], ["600519"])
+        self.assertEqual([item["symbol"] for item in stop_loss["items"]], ["000001"])
+
+    def test_tiny_positive_price_rounded_to_zero_still_triggers_stop_loss(self) -> None:
+        aid = self.service.create_account(name="Micro", broker="Demo", market="us", base_currency="USD")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="AAPL",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=100.0,
+            market="us",
+            currency="USD",
+        )
+        df = pd.DataFrame(
+            [{"date": date(2026, 1, 2), "open": 1e-9, "high": 1e-9, "low": 1e-9, "close": 1e-9, "volume": 1.0, "amount": 1e-9, "pct_chg": 0.0}]
+        )
+        self.db.save_daily_data(df, code="AAPL", data_source="test")
+
+        with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+            report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+
+        stop_loss = report["stop_loss"]
+        self.assertTrue(stop_loss["near_alert"])
+        self.assertEqual(stop_loss["triggered_count"], 1)
+        self.assertEqual(stop_loss["evaluated_count"], 1)
+        self.assertEqual(stop_loss["unavailable_count"], 0)
+        self.assertEqual([item["symbol"] for item in stop_loss["items"]], ["AAPL"])
+
+    def test_all_missing_quotes_reports_zero_evaluated_and_unavailable_symbols(self) -> None:
+        aid = self.service.create_account(name="NoQuotes", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=100.0,
+            market="cn",
+            currency="CNY",
+        )
+        with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+            with patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)):
+                report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+
+        stop_loss = report["stop_loss"]
+        self.assertFalse(stop_loss["near_alert"])
+        self.assertEqual(stop_loss["triggered_count"], 0)
+        self.assertEqual(stop_loss["evaluated_count"], 0)
+        self.assertEqual(stop_loss["unavailable_count"], 1)
+        self.assertEqual(stop_loss["unavailable_symbols"], ["600519"])
+        self.assertEqual(stop_loss["items"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
