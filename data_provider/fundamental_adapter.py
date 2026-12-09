@@ -8,6 +8,7 @@ endpoint candidates. It should never raise to caller; partial data is allowed.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
@@ -474,6 +475,16 @@ def _financial_abstract_row(df: pd.DataFrame) -> Optional[pd.Series]:
     return pd.Series(values)
 
 
+def _is_akshare_empty_payload_error(func_name: str, exc: BaseException) -> bool:
+    """Return True when AkShare raises an empty-DataFrame ValueError on a 200-OK empty payload."""
+    if func_name not in {"stock_individual_fund_flow", "stock_sector_fund_flow_rank"}:
+        return False
+    if isinstance(exc, json.JSONDecodeError) or not isinstance(exc, ValueError):
+        return False
+    message = str(exc)
+    return "Expected axis has 0 elements" in message or "No objects to concatenate" in message
+
+
 class AkshareFundamentalAdapter:
     """AkShare adapter for fundamentals, capital flow and dragon-tiger signals."""
 
@@ -506,6 +517,8 @@ class AkshareFundamentalAdapter:
                     if validator is None or validator(df):
                         return df, func_name, errors
             except Exception as exc:
+                if _is_akshare_empty_payload_error(func_name, exc):
+                    continue
                 errors.append(f"{func_name}:{type(exc).__name__}")
                 continue
         return None, None, errors

@@ -186,7 +186,7 @@ def test_downgrades_buy_when_capital_flow_is_unavailable() -> None:
         ("BHP.AX", "au", "not_supported"),
     ],
 )
-def test_preserves_us_buy_when_capital_flow_is_not_supported(
+def test_preserves_buy_when_capital_flow_is_structurally_not_supported(
     code: str, market: str | None, status: str,
 ) -> None:
     result = _result(
