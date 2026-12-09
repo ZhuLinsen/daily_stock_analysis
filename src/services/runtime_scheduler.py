@@ -172,14 +172,18 @@ def _send_wecom_report_content(client: Any, chat_id: str, content: str) -> bool:
     return delivered == total_chunks
 
 
+SCHEDULED_WORKER_LOG_PREFIX = "stock_analysis_worker"
+
+
 def _initialize_child_worker_logging(config: Any) -> bool:
     """Configure file + stdout logging inside a spawned scheduler worker process.
 
     ``multiprocessing`` ``spawn`` starts a fresh Python interpreter that does
-    not inherit handlers configured by ``server.py`` or ``main.py``. Without
-    explicit initialization here, scheduled worker progress (per-stock fetch,
-    search, and LLM stages) is dropped completely from ``stock_analysis_*.log``
-    and container stdout. Fails open to stdout on read-only log directories.
+    not inherit handlers configured by ``server.py`` or ``main.py``. Using a
+    dedicated ``stock_analysis_worker`` prefix avoids cross-process
+    ``RotatingFileHandler`` rename races with ``main.py --serve-only`` while
+    still matching ``logs/stock_analysis_*.log`` globs. Fails open to stdout on
+    read-only or unwritable log directories.
     """
     from src.logging_config import setup_logging
 
@@ -202,7 +206,7 @@ def _initialize_child_worker_logging(config: Any) -> bool:
 
     try:
         setup_logging(
-            log_prefix="stock_analysis",
+            log_prefix=SCHEDULED_WORKER_LOG_PREFIX,
             log_dir=log_dir,
             console_level=console_level,
             debug=debug,
@@ -210,15 +214,32 @@ def _initialize_child_worker_logging(config: Any) -> bool:
         return True
     except OSError as exc:
         root_logger = logging.getLogger()
+        for handler in list(root_logger.handlers):
+            if isinstance(handler, logging.FileHandler):
+                root_logger.removeHandler(handler)
+                try:
+                    handler.close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
         root_logger.setLevel(console_level)
-        if not any(isinstance(h, logging.StreamHandler) for h in root_logger.handlers):
+        stream_handlers = [
+            h
+            for h in root_logger.handlers
+            if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+        ]
+        if not stream_handlers:
             fallback_handler = logging.StreamHandler(sys.stdout)
             fallback_handler.setLevel(console_level)
             fallback_handler.setFormatter(
                 logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s")
             )
             root_logger.addHandler(fallback_handler)
-        logger.warning(
+        else:
+            for handler in stream_handlers:
+                handler.setLevel(console_level)
+        degradation_level = max(logging.WARNING, console_level)
+        logger.log(
+            degradation_level,
             "File logging initialization failed in scheduler worker, degraded to stdout; "
             "log directory %r is not writable: %s",
             log_dir,

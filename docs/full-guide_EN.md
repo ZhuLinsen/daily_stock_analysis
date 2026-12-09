@@ -1452,8 +1452,8 @@ python main.py --debug
 ```
 
 Log file locations:
-- Regular logs: `logs/stock_analysis_YYYYMMDD.log`
-- Debug logs: `logs/stock_analysis_debug_YYYYMMDD.log`
+- Regular logs: `logs/stock_analysis_YYYYMMDD.log` (the built-in Web / API / Docker scheduled worker writes to `logs/stock_analysis_worker_YYYYMMDD.log`, so both match `logs/stock_analysis_*.log`)
+- Debug logs: `logs/stock_analysis_debug_YYYYMMDD.log` (the scheduled worker writes to `logs/stock_analysis_worker_debug_YYYYMMDD.log`)
 
 Debug logs retain the application's own DEBUG messages (`LOG_LEVEL=DEBUG`) over the built-in native HTTPX + SSE transport without third-party SDK token-level log noise.
 
