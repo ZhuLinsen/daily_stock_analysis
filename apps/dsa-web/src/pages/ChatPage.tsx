@@ -104,6 +104,7 @@ const ChatPage: React.FC = () => {
   } | null>(null);
   const [copyStatusByMessage, setCopyStatusByMessage] = useState<Record<string, 'copied' | 'failed'>>({});
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const [hasNewMessagesBelow, setHasNewMessagesBelow] = useState(false);
   const [watchlistCodes, setWatchlistCodes] = useState<string[]>([]);
   const [isWatchlistActioning, setIsWatchlistActioning] = useState(false);
   const [watchlistMessage, setWatchlistMessage] = useState<{
@@ -127,6 +128,7 @@ const ChatPage: React.FC = () => {
   const followUpHydrationTokenRef = useRef(0);
   const followUpContextRef = useRef<ChatFollowUpContext | null>(null);
   const shouldStickToBottomRef = useRef(true);
+  const hasConversationContentRef = useRef(false);
   const pendingScrollBehaviorRef = useRef<ScrollBehavior>('auto');
   const agentStatusRequestIdRef = useRef(0);
 
@@ -257,6 +259,8 @@ const ChatPage: React.FC = () => {
   const selectedSkillIds = sessionSelectedSkillIds ?? defaultSkillIds;
 
   const activeStockCode = activeStockContext?.stock_code ?? null;
+  const hasConversationContent = messages.length > 0 || progressSteps.length > 0 || loading;
+  hasConversationContentRef.current = hasConversationContent;
 
   const syncScrollState = useCallback(() => {
     const viewport = messagesViewportRef.current;
@@ -267,17 +271,23 @@ const ChatPage: React.FC = () => {
       scrollHeight: viewport.scrollHeight,
     });
     shouldStickToBottomRef.current = nearBottom;
-    setShowJumpToBottom((prev) => (nearBottom ? false : prev));
+    if (nearBottom) {
+      setShowJumpToBottom(false);
+      setHasNewMessagesBelow(false);
+    } else if (hasConversationContentRef.current) {
+      setShowJumpToBottom(true);
+    }
   }, []);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
-    messagesEndRef.current?.scrollIntoView({ behavior });
+    messagesEndRef.current?.scrollIntoView({ behavior, block: 'nearest' });
   }, []);
 
   const requestScrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
     shouldStickToBottomRef.current = true;
     pendingScrollBehaviorRef.current = behavior;
     setShowJumpToBottom(false);
+    setHasNewMessagesBelow(false);
   }, []);
 
   const handleMessagesScroll = useCallback(() => {
@@ -291,16 +301,22 @@ const ChatPage: React.FC = () => {
   }, [sessionId]);
 
   useEffect(() => {
-    syncScrollState();
+    if (!shouldStickToBottomRef.current) {
+      syncScrollState();
+    }
   }, [syncScrollState, sessionId]);
 
   useEffect(() => {
+    if (!hasConversationContent) {
+      setShowJumpToBottom(false);
+      setHasNewMessagesBelow(false);
+      return;
+    }
     const behavior = pendingScrollBehaviorRef.current;
     const shouldAutoScroll = shouldStickToBottomRef.current;
     if (!shouldAutoScroll) {
-      if (messages.length > 0 || progressSteps.length > 0 || loading) {
-        setShowJumpToBottom(true);
-      }
+      setShowJumpToBottom(true);
+      setHasNewMessagesBelow(true);
       return;
     }
 
@@ -310,7 +326,7 @@ const ChatPage: React.FC = () => {
     });
 
     return () => window.cancelAnimationFrame(frame);
-  }, [messages, progressSteps, loading, sessionId, scrollToBottom]);
+  }, [hasConversationContent, messages, progressSteps, loading, sessionId, scrollToBottom]);
 
   useEffect(() => {
     if (!loading) {
@@ -938,7 +954,7 @@ const ChatPage: React.FC = () => {
   return (
     <div
       data-testid="chat-workspace"
-      className="flex h-[calc(100vh-5rem)] w-full min-w-0 gap-4 overflow-hidden sm:h-[calc(100vh-5.5rem)] lg:h-[calc(100vh-2rem)]"
+      className="flex h-[calc(100vh-5rem)] w-full min-w-0 gap-4 overflow-hidden sm:h-[calc(100vh-5.5rem)] lg:h-[calc(100vh-4.5rem)]"
     >
       {/* Desktop sidebar */}
       <div className="hidden h-full w-64 flex-shrink-0 flex-col overflow-hidden rounded-[1.25rem] border border-white/8 bg-card/82 shadow-soft-card md:flex">
@@ -1326,7 +1342,7 @@ const ChatPage: React.FC = () => {
                     d="M19 14l-7 7m0 0l-7-7m7 7V3"
                   />
                 </svg>
-                {t('chat.jumpLatest')}
+                {t(hasNewMessagesBelow ? 'chat.jumpLatest' : 'chat.jumpToBottom')}
               </button>
             </div>
           )}
