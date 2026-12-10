@@ -14,6 +14,8 @@
 | Agent executor message context | `AgentExecutor._build_user_message()` 注入首轮用户消息的上下文，适用于 `AGENT_ARCH=single` 路径，目前包含股票代码、报告类型、输出语言、`realtime_quote`、`chip_distribution`、`news_context`。 | 单 Agent 首轮 LLM 消息 | 记录当前首轮可见字段；P0 不补 runtime 注入。 |
 | Agent orchestrator `AgentContext` | `AgentOrchestrator._build_context()` 写入多 Agent 共享上下文，适用于 `AGENT_ARCH=multi` 路径，可预注入 `realtime_quote`、`daily_history`、`chip_distribution`、`trend_result`、`news_context`。 | Technical / Intel / Risk / Decision 多 Agent 链路 | 记录为 orchestrator 内部共享数据面；不预注入 `fundamental_context`，`trend_result` 是否存在取决于 caller 是否传入。 |
 
+普通分析用腾讯实时行情覆盖当日数据时，`enhanced_context.volume_change_ratio` 比较实时累计成交量与上一交易日全天成交量。计算昨量比前会核对腾讯报价所属交易日。计算昨量比和盘中趋势量能指标时，管线将来源标记为 `EfinanceFetcher` 的 A 股日线成交量从手换为股。兼容历史 AkShare 东方财富和新浪记录时，用成交额与日内价格区间确认单位。无法确认的成交量不参与实时昨量比或盘中量能因子。行情提供商返回的量比单独记录在 `realtime.volume_ratio`。
+
 ## P0 范围与非目标
 
 P0 的目标是让后续 P1/P2/P3 可以基于真实仓库边界设计 `AnalysisContextPack`，而不是提前改造运行时。
@@ -124,13 +126,13 @@ P3 当时不持久化完整 pack，不新增 API/Web/Bot/Desktop 字段，不改
 
 **契约（cross-asset-v1）：**`src/schemas/cross_asset_context.py` 定义 `CrossAssetContext`（pydantic v2）：`schema_version="cross-asset-v1"`、`market`（cn/hk/us/jp/kr/tw/au）、`trade_date`、`risk_appetite`（`risk_on|neutral|risk_off|unknown`）、六资产组 `indices/fx/rates/commodities/crypto/volatility`、`sector_links`、`impact_summary`、`risk_tags`、`data_quality`。每个资产项强制携带 `source/as_of/stale/error` 质量四元组，缺失/失败数据不得静默伪装成有效数据。`to_safe_dict()` 是唯一允许进入 prompt/快照的形态（白名单低敏：仅 value/change_pct + 四元组 + data_quality，不含 name 与原始 payload）。
 
-**一期范围（单 provider）：**数据读取器 `data_provider/cross_asset_fetcher.py` 仅走 yfinance——hk=`^HSI`/`HSTECH.HK`/`^HSCE`、us=`^GSPC`/`^IXIC`/`^DJI`、jp/kr/tw 各一指数、cn=富时A50（`CHA50CFD`，尽力而为，探测失败记 `not_supported`），全市场共享 `^VIX`（volatility）与美债10Y `^TNX`（rates，Yahoo Close 即百分数口径，不再缩放）。读取器独立于 `DataFetcherManager` 路由链，不污染既有熔断语义。`src/services/cross_asset_context_service.py` 按 (market, trade_date) 进程内缓存，`risk_appetite` 由确定性投票规则生成（有效票 <3 → unknown，净票 ≤-2 → risk_off，≥+2 → risk_on；阈值常量固化于单测），无 LLM 参与。**后续 PR 路线**：akshare A股指数批量、FX（组合 FX 缓存复用）、商品、加密资产 provider；sector_links（“这只股票为什么要看这些外部资产”含行业联动）；risk-off 置信度校准 guardrail；Agent/chat 链注入与切换清理；API meta 透传与 DecisionSignal 键位；Web 展示。
+**一期范围（单 provider）：**数据读取器 `data_provider/cross_asset_fetcher.py` 仅走 yfinance——为全部 7 个市场（`cn/hk/us/jp/kr/tw/au`）配置不少于 3 个本地+区域/全球股指基准代理（如 hk=`^HSI`/`HSTECH.HK`/`^HSCE`、us=`^GSPC`/`^IXIC`/`^DJI`、cn=`CHA50CFD`（尽力而为）+`^HSI`/`HSTECH.HK`/`^GSPC`、kr/tw 含费城半导体 `^SOX` 等）与对应 Yahoo 外汇货币对（`CNY=X`/`USDCNH=X`/`HKD=X`/`DX-Y.NYB`/`EURUSD=X`/`JPY=X`/`KRW=X`/`TWD=X`/`AUDUSD=X`），全市场共享 `^VIX`（volatility）与美债10Y `^TNX`（rates，Yahoo Close 即百分数口径，不再缩放）。抓数顺序固定为 `indices → volatility → rates → fx`，单次 `Ticker.history` 传入受剩余预算与单项上限双重约束的 `timeout`，确保单个慢速/缺数外汇代码不会耗尽默认 8s 预算而饿死股指投票。读取器独立于 `DataFetcherManager` 路由链，不污染既有熔断语义。`src/services/cross_asset_context_service.py` 按 (market, trade_date) 进程内缓存，`risk_appetite` 由确定性投票规则生成（有效票 <3 → unknown，净票 ≤-2 → risk_off，≥+2 → risk_on；`AUDUSD`/`EURUSD` 等反向报价按美元强弱归一化；VIX 低波回落/急跌可投 +1；美债 10Y 收益率急升 ≥+1.5% 投 -1，急跌 ≤-1.5% 仅在**观测到 VIX 且处于非压力区 `<20`** 时投 +1，VIX 缺失或 ≥20 时不计 risk-on 票；摘要最多保留 4 项以防 VIX 与两条股指挤掉决定性外汇/利率信号；阈值常量固化于单测），无 LLM 参与。**后续 PR 路线**：akshare A股指数批量、组合 FX 缓存复用、商品、加密资产 provider；sector_links（“这只股票为什么要看这些外部资产”含行业联动）；risk-off 置信度校准 guardrail；Agent/chat 链注入与切换清理；API meta 透传与 DecisionSignal 键位；Web 展示。
 
 **注入链路（一期=普通分析路径，与 daily_market_context 同构）：**`StockAnalysisPipeline` 在普通路径写 `enhanced_context` 的 `cross_asset_context`（safe dict）与 `cross_asset_context_summary`（渲染后 prompt 段落，仅当非空）；analyzer prompt 在大盘摘要段后拼接 `## 外围环境与跨资产`（en/ko 为 `## Cross-Asset Context`）。渲染器 `src/cross_asset_context_prompt.py` 对 UNTRUSTED 块内全部动态文本做哨兵转义，客户端可透传任意 dict 经 `resolve_stock_scope` 进入 chat context，因此渲染函数对任意输入安全：`value/change_pct` 非数值（含 bool、401 位大整数、inf/nan）跳过该项不抛错（溢出守卫），`risk_appetite/market/trade_date` 先白名单/日期校验再进前导行，控制字符折叠防伪造行结构，块内无有效内容整段返回空，限行预算只裁块体、END 哨兵恒存。开关门控只在 pipeline 写键侧——渲染侧必须对任意输入安全（chat 透传不经过开关）。
 
 **四级降级语义（全部 fail-open）：**1) 开关关 → 不抓数不注入；2) service 异常/超时 → `risk_appetite="unknown"` 最小上下文，渲染降级文案；3) 单组资产失败 → 该组 `data_quality.error` + `limitations` 登记，其余组照常；4) 单 ticker 失败 → 该项 `status="not_supported"`，不阻塞同组其他项。
 
-**限制：**risk_off 判定基于收盘/延迟数据（以 `as_of`/`stale` 显式标注）；免费源 A50 为尽力而为；一期单 provider 下 `cn`/`jp`/`kr`/`tw` 最多产出 2 票（单指数 + VIX），按 3 票阈值 `risk_appetite` 保持 `unknown`；`yfinance` 固定拉取近 5 日窗口，早于窗口的历史目标日期会降级为无数据；`CROSS_ASSET_CONTEXT_TIMEOUT_SECONDS` 是条目/组之间的协作式软上限（单次 yfinance 请求无硬超时），`timeout`/`stale` 调整在缓存未命中时生效；一期不含 risk-off 后验置信度校准（prompt 内约束行先行）、不含 Agent 链注入与 Web/API 展示。回滚方式为关闭 `CROSS_ASSET_CONTEXT_ENABLED`（全链路短路）或撤销本节相关提交。
+**限制：**risk_off 判定基于收盘/延迟数据（以 `as_of`/`stale` 显式标注）；免费源 A50 为尽力而为；`yfinance` 固定拉取近 5 日窗口，早于窗口的历史目标日期会降级为无数据；`CROSS_ASSET_CONTEXT_TIMEOUT_SECONDS` 控制整体预算与单次 yfinance `history(timeout=...)` 上限，`timeout`/`stale` 调整在缓存未命中时生效；一期不含 risk-off 后验置信度校准（prompt 内约束行先行）、不含 Agent 链注入与 Web/API 展示。回滚方式为关闭 `CROSS_ASSET_CONTEXT_ENABLED`（全链路短路）或撤销本节相关提交。
 
 ## P4 历史记录、任务状态与 Web 可见性
 

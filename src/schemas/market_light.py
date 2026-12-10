@@ -29,6 +29,13 @@ class MarketLightDimensions(BaseModel):
     limit: MarketLightDimension
 
 
+class MarketLightQuoteCoverage(BaseModel):
+    """Equity quotes accepted from the local market roster."""
+
+    received: int = Field(ge=0)
+    expected: int = Field(gt=0)
+
+
 class MarketLightSnapshot(BaseModel):
     """Structured Market Light snapshot persisted and consumed by alerts."""
 
@@ -42,3 +49,4 @@ class MarketLightSnapshot(BaseModel):
     guidance: str
     dimensions: MarketLightDimensions
     data_quality: MarketLightDataQuality
+    quote_coverage: MarketLightQuoteCoverage | None = None

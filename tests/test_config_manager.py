@@ -211,6 +211,96 @@ class ConfigManagerTestCase(unittest.TestCase):
             self.env_path.read_text(encoding="utf-8"),
         )
 
+    def test_apply_updates_rewrites_bare_key_line_to_explicit_empty_assignment(self) -> None:
+        self.env_path.write_text(
+            "STOCK_LIST=600519\nSERVERCHAN3_SENDKEY\n",
+            encoding="utf-8",
+        )
+
+        self.assertNotIn("SERVERCHAN3_SENDKEY", self.manager.read_config_map())
+        self.assertIn("SERVERCHAN3_SENDKEY", self.manager.read_bare_keys())
+
+        updated_keys, skipped, _ = self.manager.apply_updates(
+            updates=[("SERVERCHAN3_SENDKEY", "")],
+            sensitive_keys={"SERVERCHAN3_SENDKEY"},
+            mask_token="******",
+        )
+
+        self.assertEqual(updated_keys, ["SERVERCHAN3_SENDKEY"])
+        self.assertEqual(skipped, [])
+        self.assertEqual(
+            self.env_path.read_text(encoding="utf-8"),
+            "STOCK_LIST=600519\nSERVERCHAN3_SENDKEY=\n",
+        )
+        self.assertEqual(self.manager.read_config_map()["SERVERCHAN3_SENDKEY"], "")
+        self.assertNotIn("SERVERCHAN3_SENDKEY", self.manager.read_bare_keys())
+
+    def test_apply_updates_rewrites_trailing_bare_key_after_earlier_assignment(self) -> None:
+        self.env_path.write_text(
+            "SERVERCHAN3_SENDKEY=old_key\nSERVERCHAN3_SENDKEY\n",
+            encoding="utf-8",
+        )
+
+        updated_keys, _, _ = self.manager.apply_updates(
+            updates=[("SERVERCHAN3_SENDKEY", "")],
+            sensitive_keys={"SERVERCHAN3_SENDKEY"},
+            mask_token="******",
+        )
+
+        self.assertEqual(updated_keys, ["SERVERCHAN3_SENDKEY"])
+        self.assertEqual(
+            self.env_path.read_text(encoding="utf-8"),
+            "SERVERCHAN3_SENDKEY=old_key\nSERVERCHAN3_SENDKEY=\n",
+        )
+        self.assertEqual(self.manager.read_config_map()["SERVERCHAN3_SENDKEY"], "")
+
+    def test_read_config_map_never_interpolates_desktop_session_token(self) -> None:
+        secret_token = "deadbeef" * 8
+        self.env_path.write_text(
+            "\n".join(
+                [
+                    "API_PORT=8000",
+                    "WEBUI_PORT=${API_PORT}",
+                    "STOCK_LIST=${DSA_DESKTOP_SESSION_TOKEN}",
+                    "LOG_LEVEL=$DSA_DESKTOP_SESSION_TOKEN",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"DSA_DESKTOP_SESSION_TOKEN": secret_token}, clear=False):
+            config_map = self.manager.read_config_map()
+
+        self.assertEqual(config_map["WEBUI_PORT"], "8000")
+        self.assertNotIn(secret_token, config_map["STOCK_LIST"])
+        self.assertNotIn(secret_token, config_map["LOG_LEVEL"])
+
+    def test_apply_updates_rejects_invalid_env_keys_and_strips_cr_from_values(self) -> None:
+        self.env_path.write_text("STOCK_LIST=600519\n", encoding="utf-8")
+
+        for bad_key in (
+            "'DSA_DESKTOP_SESSION_TOKEN'",
+            '"DSA_DESKTOP_SESSION_TOKEN"',
+            "export DSA_DESKTOP_SESSION_TOKEN",
+            " DSA_DESKTOP_SESSION_TOKEN ",
+            "STOCK_LIST\nDSA_DESKTOP_SESSION_TOKEN",
+            "BAD-KEY",
+        ):
+            with self.assertRaises(ValueError):
+                self.manager.apply_updates(
+                    updates=[(bad_key, "tampered")],
+                    sensitive_keys=set(),
+                    mask_token="******",
+                )
+
+        self.manager.apply_updates(
+            updates=[("STOCK_LIST", "600519\rDSA_DESKTOP_SESSION_TOKEN=forged")],
+            sensitive_keys=set(),
+            mask_token="******",
+        )
+        lines = self.env_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines, ["STOCK_LIST=600519DSA_DESKTOP_SESSION_TOKEN=forged"])
+
 
 if __name__ == "__main__":
     unittest.main()

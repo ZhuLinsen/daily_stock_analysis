@@ -110,6 +110,26 @@ def test_breadth_uses_manager_fallback_but_pool_failures_remain_missing(monkeypa
     assert not checked["completeness"]["previous_closed_date_verified"]
 
 
+def test_tencent_coverage_marks_the_snapshot_partial(monkeypatch):
+    coverage = {
+        "received": 5412, "expected": 5500, "trade_date": TARGET.isoformat(), "closing_quotes_verified": True,
+    }
+    manager = SimpleNamespace(get_market_stats=lambda **_: {
+        "provider": "TencentFetcher", "up_count": 4000, "down_count": 1400, "flat_count": 12,
+        "total_amount": 15800.0, "coverage": coverage,
+    })
+    monkeypatch.setattr(sentiment, "get_market_now", lambda _: datetime(2026, 11, 13, 18))
+    monkeypatch.setattr(sentiment, "DataFetcherManager", lambda: manager)
+    monkeypatch.setattr(sentiment, "fetch_limit_pool", _pools)
+    snapshot = sentiment.compute_snapshot(TARGET, PREVIOUS)
+    trace = snapshot["provider_trace"]["market_stats"]
+    assert snapshot["quality_status"] == "partial"
+    assert trace["status"] == "partial"
+    assert trace["session_date_verified"]
+    assert trace["coverage"] == coverage
+    assert snapshot["metrics"]["advancing_count"] == 4000
+
+
 @pytest.mark.parametrize("refresh_succeeds", [True, False])
 def test_close_snapshot_bypasses_real_efinance_intraday_cache(api, monkeypatch, refresh_succeeds):
     now = datetime(2026, 11, 13, 15, 1, tzinfo=ZoneInfo("Asia/Shanghai"))

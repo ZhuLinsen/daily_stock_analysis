@@ -34,6 +34,7 @@ New clients may additionally read:
 - `minimum`
 - `reason`
 - `meta`
+- `summary`
 
 Unknown event types should be ignored or displayed with a generic fallback.
 `done` and `error` keep their existing completion semantics.
@@ -47,7 +48,7 @@ Unknown event types should be ignored or displayed with a generic fallback.
 | `stage_done` | single-agent loop, multi-agent orchestrator | An agent or pipeline stage has completed. | `stage`, `status`, `duration` |
 | `thinking` | single-agent loop | The agent is deciding the next action. | `step`, `message` |
 | `tool_start` | single-agent loop | A tool call has started. | `step`, `tool`, `display_name` |
-| `tool_done` | single-agent loop | A tool call has completed or failed. | `step`, `tool`, `success`, `duration`, `display_name` |
+| `tool_done` | single-agent loop | A tool call has completed or failed. | `step`, `tool`, `success`, `duration`, `display_name`, optional `summary` |
 | `generating` | single-agent loop | The final response is being generated. | `step`, `message` |
 | `pipeline_timeout` | multi-agent orchestrator | The orchestrator stopped because the stage or pipeline budget expired. | `stage`, `elapsed`, `timeout` |
 | `pipeline_budget_skipped` | multi-agent orchestrator | The orchestrator stopped before starting the next stage because the remaining budget was too low for useful work. | `stage`, `elapsed`, `timeout`, `remaining`, `minimum`, `reason`, `message` |
@@ -68,6 +69,22 @@ does not add retries, change cache eligibility, or abort the agent loop; a tool
 failure can be followed by a successful final `done` response. Trajectory failure
 and retry metrics consume the corrected log status. The external ToolSurface
 envelope's `ok` field retains its separate execution-envelope semantics.
+
+### Optional `tool_done.summary`
+
+For built-in read-only analysis/data tools (`get_realtime_quote`,
+`get_daily_history`, `analyze_trend`, `search_stock_news`,
+`search_comprehensive_intel`, `get_chip_distribution`, `get_stock_info`),
+`tool_done` may include an optional `summary` string:
+
+- Deterministically capped at `<= 80` characters with URLs and credential-like
+  tokens redacted before emission.
+- Preserves stale fallback visibility at the front of the summary so truncation
+  cannot hide staleness (e.g. `[stale YYYY-MM-DD] · ...` for `analyze_trend`,
+  `[stale] · ...` for `db_cache_stale` history or stale quotes).
+- Omitted (`None` dropped by `stream_event`) for unlisted tools across all
+  outcomes (success, error, timeout, scope guard) and whenever a tool payload is
+  empty or unparseable, keeping the event strictly backward-compatible.
 
 ## Registered Names And Embedded Mentions
 

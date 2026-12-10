@@ -19,6 +19,8 @@
 | `price_change_percent` | `direction`: `up` / `down` | `change_pct` | 实时涨跌幅达到指定百分比 |
 | `volume_spike` | - | `multiplier` | 最新成交量超过近 20 日均量的指定倍数 |
 
+`volume_spike` 的均量取最新一根日线之前的 20 根日线（不含最新一根）；历史日线只有 1-19 根时使用可用样本，只有最新一根时视为无可用均量（Alert 规则记为 `degraded`，`EventMonitor` 不触发）。后台 worker（含 legacy `AGENT_EVENT_ALERT_RULES_JSON` 规则）、规则试运行与直接调用 `EventMonitor.check_all` 共用同一计算口径。
+
 `sentiment_shift`、`risk_flag`、`custom` 等类型只作为未来扩展占位；当前运行时不接受这些类型作为可执行规则。
 
 ## Legacy 配置兼容
@@ -247,7 +249,7 @@ P5 支持的 `alert_type` 与 `parameters`：
 - 首版统一使用日线 close，不做分钟线。
 - 边缘触发只比较最近两根已收盘日线；非边缘但当前 level 已满足阈值时仍返回 `not_triggered`，避免规则创建首日把历史状态误报为新触发。
 - 边缘触发包含前一根刚好等于阈值或零轴的情况：`above` / `bullish_cross` 使用 `prev <= threshold < current`，`below` / `bearish_cross` 使用 `prev >= threshold > current`。
-- partial bar 只使用服务器本地时区启发式：当前本地时间早于 16:00 时，最后一行日期等于本地今天或日期不可判定都会保守丢弃；不区分 A 股、港股、美股市场时区或交易日历。Issue #1386 P0 的市场阶段基线暂不接入技术指标规则，告警 partial bar 精确判定留到后续阶段。
+- partial bar 过滤按已映射市场与未映射回退两条分支处理，均在整列可解析日期上过滤（行序无关仅适用于可解析日期；缺少可解析日期的 `NaT`/不可解析行仍按既定物理尾行兜底并被保留或丢弃）：已映射市场（`cn`/`hk`/`us`/`jp`/`kr`/`tw`）使用对应市场时区与交易日历（启用 `exchange_calendars` 时取 `get_effective_trading_date`，否则按收盘时间回退）过滤晚于 `effective_date` 的行（收盘前遇到不可解析尾行亦丢弃）；未映射市场（如未传 `stock_code`）回退到服务器本地时间 `< 16:00`，遇到不可解析尾行时丢弃并按整列日期过滤等于本地今日的行；对混合日期格式列，仅对向量化解析失败的非空元素回退逐项解析，不改写已成功解析的日期。
 - `src/services/alert_indicators.py` 自行归一化 OHLCV 并计算 MA、RSI、MACD、KDJ、CCI，不依赖 fetcher 预计算的 MA5/MA10/MA20。
 - RSI 使用共享的 `src/utils/rsi.py`（`wilder_rsi`，基于 `fin-primitives`，与 TA-Lib 一致）：`avg_gain` / `avg_loss` 先以前 `period` 个涨跌幅的简单均值起算，之后按 Wilder's SMMA 递推（`alpha=1/period`，即 `avg = (avg * (period - 1) + 当前值) / period`），不使用 rolling SMA。告警穿越判断使用 `fill_warmup=False`，预热期为 NaN，不参与穿越判断。
 - MACD 使用 `EMA(fast_period) - EMA(slow_period)` 得到 DIF，DEA 为 DIF 的 `EMA(signal_period)`；金叉/死叉比较 DIF-DEA 相对 0 的边缘穿越。
@@ -270,7 +272,7 @@ P5 不做：
 - 不支持 MACD 柱体放大/收缩。
 - 不支持 KDJ 超买/超卖区规则。
 - 不支持 MA 与 MA 双均线交叉。
-- 不支持分钟线、市场日历精确判定或多市场时区精确 partial bar。
+- 不支持分钟线（未映射市场仍使用服务器本地 16:00 回退过滤）。
 - 不支持 legacy `AGENT_EVENT_ALERT_RULES_JSON` 技术指标规则。
 - 不引入 DSL、规则引擎、新数据库表或分析报告 pipeline 内的技术指标规则引擎。
 

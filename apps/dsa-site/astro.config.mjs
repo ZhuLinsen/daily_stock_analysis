@@ -107,9 +107,14 @@ export default defineConfig({
           translations: { en: 'Core Features' },
           items: [
             {
-              label: '6 大市场支持边界',
-              translations: { en: 'Market Support Matrix' },
+              label: '7 大市场支持边界',
+              translations: { en: '7-Market Support Matrix' },
               slug: 'docs/features/market-support',
+            },
+            {
+              label: '澳大利亚 ASX 支持',
+              translations: { en: 'Australia ASX Support' },
+              slug: 'docs/features/asx-support',
             },
             {
               label: '决策信号与建议池',
@@ -166,6 +171,11 @@ export default defineConfig({
               label: 'LLM 服务商预设',
               translations: { en: 'LLM Providers' },
               slug: 'docs/configuration/llm-providers',
+            },
+            {
+              label: '原生 HTTPX 传输架构',
+              translations: { en: 'Native HTTPX Transport' },
+              slug: 'docs/configuration/llm-native-transport',
             },
             {
               label: '数据源稳定性与降级',
@@ -268,6 +278,16 @@ export default defineConfig({
               label: '分析上下文包契约',
               translations: { en: 'Analysis Context Pack' },
               slug: 'docs/reference/context-pack',
+            },
+            {
+              label: '个股研究与结构化产物',
+              translations: { en: 'Stock Profile & ResearchArtifact' },
+              slug: 'docs/reference/stock-profile-and-artifact',
+            },
+            {
+              label: '因子与多策略合成契约',
+              translations: { en: 'Factor & Multi-Strategy Contracts' },
+              slug: 'docs/reference/factor-and-strategy-contracts',
             },
             {
               label: '完整配置与部署大全',

@@ -9,14 +9,15 @@ DSA is designed to run out of the box with free market data providers (`AkShare`
 
 | Variable | Description | Example |
 | --- | --- | --- |
-| `STOCK_LIST` | Comma-separated symbols across A-share, HK, US, JP, KR, TW | `600519,hk00700,AAPL,NVDA` |
+| `STOCK_LIST` | Comma-separated symbols across A-share, HK, US, JP, KR, TW, AU (ASX) | `600519,hk00700,AAPL,7203.T,005930.KS,2330.TW,BHP.AX` |
 | **One AI API Key** | Gemini, Anthropic, OpenAI-compatible, DeepSeek, or local Ollama | `GEMINI_API_KEY=...` or `OPENAI_API_KEY=...` |
 
-:::tip[DeepSeek & OpenAI-Compatible Gateways]
-- **Official DeepSeek API**: set `DEEPSEEK_API_KEY=...` (defaults to `deepseek/deepseek-flash`; legacy alias `deepseek/deepseek-v4-flash` remains supported for compatibility), or configure DeepSeek's current model IDs explicitly via channel routing (`deepseek-flash` / `deepseek-v4-pro`) or `LITELLM_MODEL=deepseek/deepseek-flash` / `LITELLM_MODEL=deepseek/deepseek-v4-pro` (the `deepseek/` prefix is required on explicit `LITELLM_MODEL` so DSA attaches `DEEPSEEK_API_KEY` and LiteLLM routes to DeepSeek instead of OpenAI).
-- **OpenAI-Compatible Gateways**: configure `OPENAI_API_KEY`, `OPENAI_BASE_URL` (usually ending with `/v1`), and `LITELLM_MODEL=openai/<model-name>` (or `OPENAI_MODEL`). If the gateway model ID already contains a slash `/` (such as `Qwen/Qwen3-32B` on SiliconFlow or `anthropic/claude-sonnet-4-5` on OpenRouter), you **must** include the `openai/` prefix explicitly (`LITELLM_MODEL=openai/Qwen/Qwen3-32B` or `OPENAI_MODEL=openai/Qwen/Qwen3-32B`), because values with `/` keep their first segment as the LiteLLM provider rather than matching `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
+:::tip[Native Multi-Protocol Transport & Relay Model IDs]
+DSA runs on a built-in **native 4-protocol HTTPX + SSE transport** (`openai_chat`, `openai_responses`, `anthropic`, `gemini`, plus native Azure / Cohere / Vertex AI) with **zero `litellm` SDK dependency**. Existing `LITELLM_MODEL`, `LITELLM_FALLBACK_MODELS`, and `LITELLM_CONFIG` YAML entries targeting supported protocols continue working without migration (direct `bedrock/*`, `sagemaker/*`, and other retired proprietary SDK providers fail closed with `unsupported_provider_requires_gateway` and must route through an OpenAI-compatible gateway—see [Native HTTPX Transport](/en/docs/configuration/llm-native-transport/)):
+- **Official DeepSeek API**: set `DEEPSEEK_API_KEY=...` to use `deepseek/deepseek-flash` by default (prefer `deepseek-flash`; legacy alias `deepseek/deepseek-v4-flash` is retained temporarily for compatibility—see the [DeepSeek API changelog](https://api-docs.deepseek.com/updates/)). To switch to Pro or configure multiple models, use channel mode (`LLM_CHANNELS=deepseek`, `LLM_DEEPSEEK_API_KEY=...`, and `LLM_DEEPSEEK_MODELS=deepseek-flash,deepseek-v4-pro`) or set `LITELLM_MODEL=deepseek/deepseek-flash` / `LITELLM_MODEL=deepseek/deepseek-v4-pro` explicitly.
+- **OpenAI-Compatible Relays & Gateways**: set `OPENAI_BASE_URL` (usually ending with `/v1`), `OPENAI_API_KEY`, and `OPENAI_MODEL` using the raw upstream model ID directly — **no `openai/` prefix required**, even when the ID contains `/` (for example `OPENAI_MODEL=Qwen/Qwen3-32B` on SiliconFlow or `OPENAI_MODEL=anthropic/claude-sonnet-4-5` on OpenRouter; only IDs that literally start with `openai/` such as `openai/gpt-4o` need `openai/openai/gpt-4o`, and legacy `LITELLM_MODEL=openai/Qwen/Qwen3-32B` configs remain supported).
 
-See the [LLM Configuration Guide](/en/docs/configuration/llm-guide/) and [LLM Providers Reference](/en/docs/configuration/llm-providers/) for multi-model routing details.
+See the [LLM Configuration Guide](/en/docs/configuration/llm-guide/), [Native HTTPX Transport](/en/docs/configuration/llm-native-transport/), and [LLM Providers Reference](/en/docs/configuration/llm-providers/) for multi-model routing details.
 :::
 
 ## 2. Recommended Enhancements

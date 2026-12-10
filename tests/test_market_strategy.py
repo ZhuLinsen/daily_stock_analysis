@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from src.core.market_strategy import get_market_strategy_blueprint
-from src.market_analyzer import MarketAnalyzer, MarketOverview
+from src.market_analyzer import MarketAnalyzer, MarketIndex, MarketOverview
 
 
 class TestMarketStrategyBlueprint(unittest.TestCase):
@@ -38,6 +38,34 @@ class TestMarketAnalyzerStrategyPrompt(unittest.TestCase):
 
         self.assertIn("明日交易计划", prompt)
         self.assertIn("A股市场三段式复盘策略", prompt)
+
+    def test_tencent_quote_coverage_reaches_prompt_and_report(self):
+        analyzer = MarketAnalyzer(region="cn", config=SimpleNamespace(report_language="en"))
+        analyzer.data_manager = MagicMock()
+        analyzer.data_manager.get_market_stats.return_value = {
+            "up_count": 1000, "down_count": 1900, "flat_count": 40,
+            "limit_up_count": 10, "limit_down_count": 20, "total_amount": 9800.0,
+            "coverage": {"received": 2940, "expected": 3000, "trade_date": "2026-12-07"},
+        }
+        overview = MarketOverview(
+            date="2026-12-07",
+            indices=[MarketIndex(code="sh000001", name="SSE", current=3200.0, change_pct=0.4)],
+        )
+        analyzer._get_market_statistics(overview)
+        disclosure = "Tencent quotes covered 2,940/3,000 stocks"
+        self.assertIn(disclosure, analyzer._build_review_prompt(overview, []))
+        with (
+            patch.object(analyzer, "get_market_overview", return_value=overview),
+            patch.object(analyzer, "search_market_news", return_value=[]),
+            patch.object(analyzer, "_merge_persisted_market_intelligence", return_value=[]),
+            patch.object(analyzer, "generate_market_review", return_value="## Market Recap"),
+        ):
+            result = analyzer._run_daily_review_parts()
+        self.assertIn(disclosure, result.report)
+        self.assertEqual(result.structured_payload["breadth"]["up_count"], 1000)
+        self.assertEqual(result.market_light_snapshot["data_quality"], "partial")
+        self.assertEqual(result.market_light_snapshot["quote_coverage"], {"received": 2940, "expected": 3000})
+        self.assertTrue(all(item["available"] for item in result.market_light_snapshot["dimensions"].values()))
 
     def test_us_prompt_contains_strategy_plan_section(self):
         with patch("src.market_analyzer.get_config", return_value=SimpleNamespace(report_language="en")):
@@ -176,6 +204,62 @@ class TestMarketAnalyzerStrategyPrompt(unittest.TestCase):
 
                 self.assertIn(f"你是一位专业的{chinese_market}分析师", prompt)
                 self.assertNotIn("A/H/美股市场分析师", prompt)
+
+    def test_missing_market_stats_are_disclosed_without_supplying_zero_counts(self):
+        cases = [
+            ("zh", "行情源未返回本次市场统计", "- 上涨: 0 家", "结合成交额和涨跌家数看"),
+            ("en", "Quote providers returned no market statistics", "- Advancers: 0", "- **Breadth**:"),
+        ]
+        for language, disclosure, zero_counts, stats_conclusion in cases:
+            with self.subTest(language=language), patch(
+                "src.market_analyzer.get_config",
+                return_value=SimpleNamespace(report_language=language),
+            ):
+                analyzer = MarketAnalyzer(region="cn")
+                analyzer.data_manager = MagicMock()
+                analyzer.data_manager.get_market_stats.return_value = {}
+                overview = MarketOverview(date="2026-02-24")
+                analyzer._get_market_statistics(overview)
+
+                prompt = analyzer._build_review_prompt(overview, [])
+                self.assertIn(disclosure, prompt)
+                self.assertNotIn(zero_counts, prompt)
+
+                template = analyzer._generate_template_review(overview, [])
+                self.assertNotIn(stats_conclusion, template)
+                llm_report = (
+                    '## Recap\n\n```json\n'
+                    '{"summary":{"core_conclusion":"Index recap"}}\n```'
+                )
+                for report in (template, llm_report):
+                    with (
+                        patch.object(analyzer, "get_market_overview", return_value=overview),
+                        patch.object(analyzer, "search_market_news", return_value=[]),
+                        patch.object(analyzer, "_merge_persisted_market_intelligence", return_value=[]),
+                        patch.object(analyzer, "generate_market_review", return_value=report),
+                    ):
+                        result = analyzer._run_daily_review_parts()
+
+                    self.assertIn(disclosure, result.report)
+                    self.assertNotIn("breadth", result.structured_payload)
+                    self.assertNotIn("```", result.report)
+                    if report == llm_report:
+                        self.assertEqual(result.structured_payload["summary"]["core_conclusion"], "Index recap")
+
+    def test_market_stats_keep_actual_zero_counts(self):
+        with patch("src.market_analyzer.get_config", return_value=SimpleNamespace(report_language="en")):
+            analyzer = MarketAnalyzer(region="cn")
+            analyzer.data_manager = MagicMock()
+        analyzer.data_manager.get_market_stats.return_value = {
+            "up_count": 0, "down_count": 0, "flat_count": 0,
+            "limit_up_count": 0, "limit_down_count": 0, "total_amount": 0.0,
+        }
+        overview = MarketOverview(date="2026-02-24")
+        analyzer._get_market_statistics(overview)
+
+        prompt = analyzer._build_review_prompt(overview, [])
+        self.assertIn("- Advancers: 0 | Decliners: 0 | Flat: 0", prompt)
+        self.assertNotIn("Quote providers returned no market statistics", prompt)
 
     def test_market_stats_passes_market_review_purpose(self):
         analyzer = MarketAnalyzer.__new__(MarketAnalyzer)

@@ -486,28 +486,32 @@ class PortfolioApiTestCase(unittest.TestCase):
         self._save_close("600519", date(2026, 1, 1), 100.0)
         self._save_close("600519", date(2026, 1, 2), 70.0)
 
-        before_archive = self.client.get(
-            "/api/v1/portfolio/risk",
-            params={"as_of": "2026-01-02", "cost_method": "fifo"},
-        )
-        self.assertEqual(before_archive.status_code, 200, before_archive.text)
-        before_payload = before_archive.json()
-        self.assertGreaterEqual(before_payload["drawdown"]["series_points"], 2)
-        self.assertGreater(before_payload["drawdown"]["max_drawdown_pct"], 10.0)
-        self.assertTrue(before_payload["drawdown"]["alert"])
+        with patch(
+            "src.services.portfolio_risk_service.PortfolioRiskService._fetch_belong_boards",
+            return_value=[],
+        ):
+            before_archive = self.client.get(
+                "/api/v1/portfolio/risk",
+                params={"as_of": "2026-01-02", "cost_method": "fifo"},
+            )
+            self.assertEqual(before_archive.status_code, 200, before_archive.text)
+            before_payload = before_archive.json()
+            self.assertGreaterEqual(before_payload["drawdown"]["series_points"], 2)
+            self.assertGreater(before_payload["drawdown"]["max_drawdown_pct"], 10.0)
+            self.assertTrue(before_payload["drawdown"]["alert"])
 
-        delete_resp = self.client.delete(f"/api/v1/portfolio/accounts/{account_id}")
-        self.assertEqual(delete_resp.status_code, 200)
+            delete_resp = self.client.delete(f"/api/v1/portfolio/accounts/{account_id}")
+            self.assertEqual(delete_resp.status_code, 200)
 
-        after_archive = self.client.get(
-            "/api/v1/portfolio/risk",
-            params={"as_of": "2026-01-02", "cost_method": "fifo"},
-        )
-        self.assertEqual(after_archive.status_code, 200, after_archive.text)
-        after_payload = after_archive.json()
-        self.assertAlmostEqual(after_payload["concentration"]["total_market_value"], 0.0, places=6)
-        self.assertEqual(after_payload["drawdown"]["series_points"], 0)
-        self.assertAlmostEqual(after_payload["drawdown"]["max_drawdown_pct"], 0.0, places=6)
+            after_archive = self.client.get(
+                "/api/v1/portfolio/risk",
+                params={"as_of": "2026-01-02", "cost_method": "fifo"},
+            )
+            self.assertEqual(after_archive.status_code, 200, after_archive.text)
+            after_payload = after_archive.json()
+            self.assertAlmostEqual(after_payload["concentration"]["total_market_value"], 0.0, places=6)
+            self.assertEqual(after_payload["drawdown"]["series_points"], 0)
+            self.assertAlmostEqual(after_payload["drawdown"]["max_drawdown_pct"], 0.0, places=6)
         self.assertAlmostEqual(after_payload["drawdown"]["current_drawdown_pct"], 0.0, places=6)
         self.assertFalse(after_payload["drawdown"]["alert"])
 
@@ -614,7 +618,11 @@ class PortfolioApiTestCase(unittest.TestCase):
         self._create_position(name="Main", quantity=10)
         self._create_position(name="Second", quantity=20)
 
-        resp = self.client.post("/api/v1/portfolio/positions/600519/analysis", json={})
+        with patch(
+            "src.services.portfolio_service.PortfolioService._fetch_realtime_position_price",
+            return_value=(None, None),
+        ):
+            resp = self.client.post("/api/v1/portfolio/positions/600519/analysis", json={})
 
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(resp.json()["error"], "ambiguous_position_account")
@@ -719,6 +727,178 @@ class PortfolioApiTestCase(unittest.TestCase):
         detail = sell_resp.json()
         self.assertEqual(detail.get("error"), "portfolio_oversell")
         self.assertIn("Oversell detected", detail.get("message", ""))
+
+    def test_backdated_sell_reports_future_conflict_without_persisting(self) -> None:
+        account = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Main", "broker": "Demo", "market": "cn", "base_currency": "CNY"},
+        )
+        self.assertEqual(account.status_code, 200, account.text)
+        account_id = account.json()["id"]
+        trade_url = "/api/v1/portfolio/trades"
+        trade = {"account_id": account_id, "symbol": "600519", "price": 100}
+        for day, side in [("2026-01-02", "buy"), ("2026-01-10", "sell")]:
+            response = self.client.post(trade_url, json={**trade, "trade_date": day, "side": side, "quantity": 10})
+            self.assertEqual(response.status_code, 200, response.text)
+
+        response = self.client.post(
+            trade_url, json={**trade, "trade_date": "2026-01-05", "side": "sell", "quantity": 5},
+        )
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["error"], "portfolio_oversell")
+        self.assertIn("2026-01-10", response.json()["message"])
+
+        events = self.client.get(trade_url, params={"account_id": account_id})
+        self.assertEqual(events.status_code, 200, events.text)
+        self.assertEqual({row["trade_date"] for row in events.json()["items"]}, {"2026-01-02", "2026-01-10"})
+
+    def test_legacy_unnormalizable_symbol_does_not_block_valid_sell_api(self) -> None:
+        account = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "US", "broker": "Demo", "market": "us", "base_currency": "USD"},
+        )
+        self.assertEqual(account.status_code, 200, account.text)
+        account_id = account.json()["id"]
+        trade_url = "/api/v1/portfolio/trades"
+
+        for payload in [
+            {"account_id": account_id, "symbol": "AAPL", "trade_date": "2026-01-02", "side": "buy", "quantity": 10, "price": 150, "market": "us", "currency": "USD"},
+            {"account_id": account_id, "symbol": "INVALID.AX", "trade_date": "2026-01-10", "side": "buy", "quantity": 5, "price": 10, "market": "us", "currency": "USD"},
+            {"account_id": account_id, "symbol": "INVALID.AX", "trade_date": "2026-01-10", "side": "buy", "quantity": 5, "price": 10, "market": "au", "currency": "AUD"},
+        ]:
+            resp = self.client.post(trade_url, json=payload)
+            self.assertEqual(resp.status_code, 200, resp.text)
+
+        sell_resp = self.client.post(
+            trade_url,
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "trade_date": "2026-01-05",
+                "side": "sell",
+                "quantity": 5,
+                "price": 160,
+                "market": "us",
+                "currency": "USD",
+            },
+        )
+        self.assertEqual(sell_resp.status_code, 200, sell_resp.text)
+
+        invalid_sell_resp = self.client.post(
+            trade_url,
+            json={
+                "account_id": account_id,
+                "symbol": "INVALID.AX",
+                "trade_date": "2026-01-11",
+                "side": "sell",
+                "quantity": 2,
+                "price": 11,
+                "market": "us",
+                "currency": "USD",
+            },
+        )
+        self.assertEqual(invalid_sell_resp.status_code, 400, invalid_sell_resp.text)
+        self.assertEqual(invalid_sell_resp.json()["error"], "validation_error")
+
+        events_resp = self.client.get(trade_url, params={"account_id": account_id})
+        self.assertEqual(events_resp.status_code, 200, events_resp.text)
+        invalid_sells = [
+            row
+            for row in events_resp.json()["items"]
+            if row["symbol"] == "INVALID.AX" and row["side"] == "sell"
+        ]
+        self.assertEqual(invalid_sells, [])
+
+        snap_resp = self.client.get(
+            "/api/v1/portfolio/snapshot",
+            params={"account_id": account_id, "as_of": "2026-01-10", "cost_method": "fifo", "include_realtime": "false"},
+        )
+        self.assertEqual(snap_resp.status_code, 200, snap_resp.text)
+
+        invalid_analysis_resp = self.client.post(
+            "/api/v1/portfolio/positions/INVALID.AX/analysis",
+            json={"account_id": account_id},
+        )
+        self.assertEqual(invalid_analysis_resp.status_code, 400, invalid_analysis_resp.text)
+        self.assertEqual(invalid_analysis_resp.json()["error"], "validation_error")
+
+        def fake_realtime_price(symbol: str):
+            if symbol == "AAPL":
+                return (180.0, "demo_rt")
+            return (None, None)
+
+        with patch(
+            "src.services.portfolio_service.PortfolioService._fetch_realtime_position_price",
+            side_effect=fake_realtime_price,
+        ) as mock_rt, patch("api.v1.endpoints.portfolio.get_task_queue") as mock_get_queue:
+            fake_task = MagicMock(
+                task_id="task-aapl-1",
+                trace_id="trace-aapl-1",
+                stock_code="AAPL",
+                analysis_phase="auto",
+            )
+            mock_get_queue.return_value.submit_tasks_batch.return_value = ([fake_task], [])
+            valid_analysis_resp = self.client.post(
+                "/api/v1/portfolio/positions/AAPL/analysis",
+                json={"account_id": account_id},
+            )
+        self.assertEqual(valid_analysis_resp.status_code, 202, valid_analysis_resp.text)
+        self.assertTrue(mock_rt.called)
+        ctx = mock_get_queue.return_value.submit_tasks_batch.call_args.kwargs["portfolio_context"]
+        self.assertEqual(ctx["symbol"], "AAPL")
+        self.assertEqual(ctx["price_source"], "realtime_quote")
+        self.assertEqual(ctx["price_provider"], "demo_rt")
+        self.assertTrue(ctx["price_available"])
+        self.assertFalse(ctx["price_stale"])
+        self.assertAlmostEqual(ctx["unrealized_pnl_pct"], 20.0, places=6)
+
+    def test_backdated_sell_fifo_eps_split_conflict_returns_409_and_keeps_snapshot_healthy(self) -> None:
+        account = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "US", "broker": "Demo", "market": "us", "base_currency": "USD"},
+        )
+        self.assertEqual(account.status_code, 200, account.text)
+        account_id = account.json()["id"]
+        trade_url = "/api/v1/portfolio/trades"
+        trade = {"account_id": account_id, "symbol": "AAPL", "market": "us", "currency": "USD", "price": 100}
+
+        for day, side, qty in [("2026-01-02", "buy", 2.0), ("2026-01-03", "buy", 10.0)]:
+            resp = self.client.post(trade_url, json={**trade, "trade_date": day, "side": side, "quantity": qty})
+            self.assertEqual(resp.status_code, 200, resp.text)
+
+        split_resp = self.client.post(
+            "/api/v1/portfolio/corporate-actions",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "market": "us",
+                "currency": "USD",
+                "effective_date": "2026-01-08",
+                "action_type": "split_adjustment",
+                "split_ratio": 10.0,
+            },
+        )
+        self.assertEqual(split_resp.status_code, 200, split_resp.text)
+
+        later_sell = self.client.post(
+            trade_url,
+            json={**trade, "trade_date": "2026-01-10", "side": "sell", "quantity": 100.00000008},
+        )
+        self.assertEqual(later_sell.status_code, 200, later_sell.text)
+
+        backfill_resp = self.client.post(
+            trade_url,
+            json={**trade, "trade_date": "2026-01-05", "side": "sell", "quantity": 1.99999999},
+        )
+        self.assertEqual(backfill_resp.status_code, 409, backfill_resp.text)
+        self.assertEqual(backfill_resp.json()["error"], "portfolio_oversell")
+        self.assertIn("2026-01-10", backfill_resp.json()["message"])
+
+        snap_resp = self.client.get(
+            "/api/v1/portfolio/snapshot",
+            params={"account_id": account_id, "as_of": "2026-01-10", "cost_method": "fifo", "include_realtime": "false"},
+        )
+        self.assertEqual(snap_resp.status_code, 200, snap_resp.text)
 
     def test_duplicate_full_close_sell_still_returns_conflict(self) -> None:
         create_resp = self.client.post(

@@ -72,7 +72,7 @@ from src.agent.runtime_facts import (
     build_agent_runtime_facts,
 )
 from src.agent.runner import parse_dashboard_json, sanitize_non_finite_floats
-from src.agent.stock_scope import StockScopeResolution
+from src.agent.stock_scope import StockScopeResolution, sanitize_portfolio_context_for_llm
 from src.agent.stream_events import stream_event
 from src.agent.tools.registry import ToolRegistry
 from src.config import AGENT_MAX_STEPS_DEFAULT, get_config
@@ -1228,16 +1228,28 @@ class AgentOrchestrator:
                 skill_instructions=self._resolve_skill_instructions(ctx),
                 technical_skill_policy=self.technical_skill_policy,
             )
-            router = SkillRouter()
+            router = SkillRouter(skill_manager=self.skill_manager)
             selected = router.select_skills(ctx, max_count=4)
             if not selected:
                 return []
 
             from src.agent.skills.skill_agent import SkillAgent
             agents = []
+            seen_skills: set[str] = set()
             for skill_id in selected:
+                cleaned = str(skill_id or "").strip()
+                if not cleaned or cleaned in seen_skills:
+                    continue
+                seen_skills.add(cleaned)
+                if self.skill_manager is not None and self.skill_manager.get(cleaned) is None:
+                    logger.warning(
+                        "[Orchestrator] Skipping uninstalled specialist skill '%s'",
+                        cleaned,
+                    )
+                    continue
                 agent = self._prepare_agent(SkillAgent(
-                    skill_id=skill_id,
+                    skill_id=cleaned,
+                    skill_manager=self.skill_manager,
                     **common_kwargs,
                 ))
                 agents.append(agent)
@@ -1629,10 +1641,21 @@ class AgentOrchestrator:
                 ctx.meta["analysis_context_pack_summary"] = analysis_context_pack_summary
 
             # Pre-populate data fields that the caller already has
-            for data_key in ("realtime_quote", "daily_history", "chip_distribution",
-                             "trend_result", "news_context"):
-                if context.get(data_key):
-                    ctx.set_data(data_key, context[data_key])
+            for data_key in (
+                "realtime_quote",
+                "daily_history",
+                "chip_distribution",
+                "trend_result",
+                "news_context",
+                "fundamental_context",
+            ):
+                value = context.get(data_key)
+                if value:
+                    ctx.set_data(data_key, dict(value) if isinstance(value, dict) else value)
+
+            sanitized_portfolio = sanitize_portfolio_context_for_llm(context.get("portfolio_context"))
+            if sanitized_portfolio is not None:
+                ctx.set_data("portfolio_context", sanitized_portfolio)
 
         # Try to extract stock code from the query text
         if scope_resolution is not None:

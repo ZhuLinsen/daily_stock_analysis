@@ -125,6 +125,52 @@ describe('TokenUsagePage', () => {
     expect(screen.queryByText('Token 用量监控')).not.toBeInTheDocument();
   });
 
+  it('renders localized labels for screening, vision, and agent_analysis call types in zh and en', async () => {
+    get.mockResolvedValue({
+      data: makeDashboardResponse({
+        by_call_type: [
+          { call_type: 'screening', calls: 2, prompt_tokens: 50, completion_tokens: 30, total_tokens: 80 },
+          { call_type: 'vision', calls: 1, prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 },
+          { call_type: 'agent_analysis', calls: 1, prompt_tokens: 60, completion_tokens: 90, total_tokens: 150 },
+        ],
+        recent_calls: [
+          {
+            id: 11,
+            called_at: '2026-06-11T10:00:00',
+            call_type: 'screening',
+            model: 'openai/gpt-test',
+            stock_code: '',
+            prompt_tokens: 50,
+            completion_tokens: 30,
+            total_tokens: 80,
+          },
+          {
+            id: 12,
+            called_at: '2026-06-11T10:05:00',
+            call_type: 'vision',
+            model: 'openai/gpt-test',
+            stock_code: '',
+            prompt_tokens: 40,
+            completion_tokens: 10,
+            total_tokens: 50,
+          },
+        ],
+      }),
+    });
+
+    const { unmount } = renderPage();
+    expect(await screen.findAllByText('智能选股')).toHaveLength(2);
+    expect(screen.getAllByText('图片识别')).toHaveLength(2);
+    expect(screen.getByText('Agent 分析')).toBeInTheDocument();
+    unmount();
+
+    window.localStorage.setItem('dsa.uiLanguage', 'en');
+    renderPage();
+    expect(await screen.findAllByText('Stock screening')).toHaveLength(2);
+    expect(screen.getAllByText('Vision extraction')).toHaveLength(2);
+    expect(screen.getByText('Agent analysis')).toBeInTheDocument();
+  });
+
   it('keeps the newest period data when dashboard requests resolve out of order', async () => {
     const monthRequest = createDeferred<{ data: typeof dashboardResponse }>();
     const todayRequest = createDeferred<{ data: typeof dashboardResponse }>();

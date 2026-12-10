@@ -628,10 +628,16 @@ describe('useSystemConfig', () => {
       new SystemConfigValidationError('股票代码格式无效', validationIssues, validationParsedError),
     );
 
+    let saveResult: Awaited<ReturnType<typeof result.current.save>> | undefined;
     await act(async () => {
-      await result.current.save();
+      saveResult = await result.current.save();
     });
 
+    expect(saveResult).toEqual({
+      success: false,
+      message: '保存失败',
+      issues: validationIssues,
+    });
     expect(result.current.issueByKey.STOCK_LIST).toEqual(validationIssues);
     expect(result.current.saveError).toEqual(validationParsedError);
     expect(result.current.toast).toEqual({

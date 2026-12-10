@@ -98,6 +98,7 @@ class MarketLightAlertsTestCase(unittest.TestCase):
             limit_available=False,
         )
         current = _snapshot(trade_date="2026-03-07", score=55, data_quality="partial", breadth_available=False)
+        current["quote_coverage"] = {"received": 5412, "expected": 5500}
 
         with patch("src.services.market_light_alerts.load_previous_snapshot", return_value=previous):
             result = evaluate_market_light_alert(
@@ -113,6 +114,7 @@ class MarketLightAlertsTestCase(unittest.TestCase):
         self.assertEqual(diagnostics["prev_score"], 75)
         self.assertEqual(diagnostics["prev_trade_date"], "2026-03-06")
         self.assertEqual(diagnostics["missing_dimensions"], ["breadth", "limit"])
+        self.assertEqual(diagnostics["quote_coverage"], {"received": 5412, "expected": 5500})
 
     def test_score_drop_without_previous_snapshot_is_skipped(self) -> None:
         with patch("src.services.market_light_alerts.load_previous_snapshot", return_value=None):

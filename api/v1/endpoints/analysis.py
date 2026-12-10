@@ -89,6 +89,7 @@ from src.services.task_queue import (
 from src.services.analysis_service import asset_type_from_canonical_code
 from src.services.report_builder_service import (
     build_analysis_report_payload,
+    extract_strategy_consensus,
     load_sync_fundamental_sources,
     stringify_report_strategy_value,
 )
@@ -192,6 +193,19 @@ def _run_market_review_background(
         }
         if query_id:
             review_kwargs["query_id"] = query_id
+
+            def _on_progress(progress: int, message: str) -> None:
+                try:
+                    get_task_queue().update_task_progress(query_id, progress, message)
+                except Exception as exc:
+                    logger.debug(
+                        "[MarketReview] component=market_review action=update_task_progress "
+                        "status=failed task_id=%s error=%s",
+                        query_id,
+                        exc,
+                    )
+
+            review_kwargs["progress_callback"] = _on_progress
         logger.info(
             "[MarketReview] component=market_review action=background_start "
             "trigger_source=api task_id=%s region=%s",
@@ -1213,11 +1227,15 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                         task.task_id,
                     )
 
+        raw_message = getattr(task, "message", None)
+        task_message = raw_message if isinstance(raw_message, str) else None
+
         return TaskStatus(
             task_id=task.task_id,
             trace_id=_get_task_trace_id(task),
             status=task.status.value,
             progress=task.progress,
+            message=task_message,
             result=result,
             market_review_report=market_review_report,
             market_review_payload=market_review_payload,
@@ -1323,15 +1341,21 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                 or extracted_boards.get("sector_rankings") is not None
                 or extracted_boards.get("concept_rankings") is not None
             )
-            details = None
-            if (
+            strategy_consensus = extract_strategy_consensus(
+                raw_result,
+                stock_code=str(getattr(record, "code", "") or ""),
+                query_id=str(task_id),
+            )
+            has_baseline_details = (
                 any(extracted_fundamental.values())
                 or has_board_details
                 or market_structure is not None
                 or context_snapshot is not None
                 or analysis_context_pack_overview is not None
                 or news_disclosure is not None
-            ):
+            )
+            details = None
+            if has_baseline_details:
                 details = ReportDetails(
                     news_content=getattr(record, "news_content", None),
                     empty_news_disclosure=news_disclosure,
@@ -1344,7 +1368,13 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     sector_rankings=extracted_boards.get("sector_rankings"),
                     concept_rankings=extracted_boards.get("concept_rankings"),
                     market_structure=market_structure,
+                    strategy_consensus=strategy_consensus,
                 )
+            elif strategy_consensus is not None:
+                # Summary-only details (review B1): the baseline status response
+                # returned details=None here, so the consensus strip must not
+                # widen the payload with raw_result / context_snapshot.
+                details = ReportDetails(strategy_consensus=strategy_consensus)
 
             raw_dict = raw_result if isinstance(raw_result, dict) else {}
             action_fields = build_action_fields(

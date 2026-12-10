@@ -64,6 +64,8 @@ export interface LlmChannelEditorLocale {
   defaultFailureSummary: string;
   capabilitySummary: (passed: number, failed: number, skipped: number) => string;
   validationEmptyChannelName: string;
+  validationDuplicateChannelName: string;
+  serverValidationIssuesTitle: string;
   validationMixedHermesRoute: string;
   validationNonCanonicalRouteAlias: string;
   validationInvalidPrimaryModel: string;
@@ -246,6 +248,8 @@ export const LLM_CHANNEL_EDITOR_TEXT: Record<UiLanguage, LlmChannelEditorLocale>
     defaultFailureSummary: '测试失败',
     capabilitySummary: (passed, failed, skipped) => `能力检测完成：${passed} 通过 / ${failed} 失败 / ${skipped} 跳过`,
     validationEmptyChannelName: '渠道名称不能为空，且只能包含字母、数字或下划线。',
+    validationDuplicateChannelName: '存在重复的渠道名称，请为每条渠道设置唯一名称。',
+    serverValidationIssuesTitle: '服务端渠道配置校验未通过',
     validationMixedHermesRoute: 'Mixed Hermes/non-Hermes route 暂不支持作为主生成或备选模型，请选择纯 Hermes 或纯非 Hermes route。',
     validationNonCanonicalRouteAlias: '当前运行时模型使用非规范 route alias，请从下拉框重新选择规范模型。',
     validationInvalidPrimaryModel: '当前主模型不在已启用渠道的模型列表中，请重新选择。',
@@ -430,6 +434,8 @@ export const LLM_CHANNEL_EDITOR_TEXT: Record<UiLanguage, LlmChannelEditorLocale>
     defaultFailureSummary: 'Test failed',
     capabilitySummary: (passed, failed, skipped) => `Capability checks complete: ${passed} passed / ${failed} failed / ${skipped} skipped`,
     validationEmptyChannelName: 'Channel name cannot be empty and may only contain lowercase letters, numbers, or underscores.',
+    validationDuplicateChannelName: 'Duplicate channel names detected; each channel must have a unique name.',
+    serverValidationIssuesTitle: 'Server channel validation failed',
     validationMixedHermesRoute: 'Mixed Hermes/non-Hermes routes are not supported as primary or fallback models; select a pure Hermes or non-Hermes route.',
     validationNonCanonicalRouteAlias: 'A runtime model uses a non-canonical route alias; reselect a canonical model from the dropdown.',
     validationInvalidPrimaryModel: 'The primary model is not in any enabled channel model list; please reselect.',

@@ -18,10 +18,19 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlparse
-from dotenv import load_dotenv, dotenv_values
+from dotenv import load_dotenv as _dotenv_load_dotenv, dotenv_values
 from dataclasses import dataclass, field
 
 from src.core.config_manager import unescape_compose_sensitive_env_value
+from src.core.desktop_runtime import (
+    RESERVED_DESKTOP_SECRET_ENV_KEYS,
+    RESERVED_RUNTIME_ENV_KEYS,
+    capture_desktop_runtime_auth,
+    reset_desktop_runtime_auth,
+    resolve_dotenv_variables,
+)
+
+load_dotenv = _dotenv_load_dotenv
 from src.report_language import (
     is_supported_report_language_value,
     normalize_report_language,
@@ -1065,6 +1074,43 @@ def get_configured_llm_models(model_list: List[Dict[str, Any]]) -> List[str]:
     return models
 
 
+def derive_default_litellm_fallback_models(
+    litellm_model: str,
+    llm_model_list: List[Dict[str, Any]],
+    *,
+    blocks_legacy_fallback: bool = False,
+    gemini_model_fallback: str = "gemini-3.5-flash-lite",
+) -> List[str]:
+    """Derive implicit fallback models when ``LITELLM_FALLBACK_MODELS`` is unset.
+
+    Shared by :meth:`Config._load_from_env` and save-time validation in
+    :class:`src.services.system_config_service.SystemConfigService` so both
+    follow the exact same route-vs-legacy fallback semantics:
+
+    - When non-legacy router routes exist (YAML or ``LLM_CHANNELS``), fall back
+      to the remaining configured routes after *litellm_model*.
+    - Otherwise, when legacy fallback is not blocked and *litellm_model* is a
+      legacy ``gemini/`` model, fall back to *gemini_model_fallback* (prefixed
+      with ``gemini/`` when needed).
+    """
+    primary = (litellm_model or "").strip()
+    route_models = get_configured_llm_models(llm_model_list)
+    if route_models:
+        if not primary:
+            return []
+        seen = {primary}
+        return [
+            model
+            for model in route_models
+            if model not in seen and not seen.add(model)  # type: ignore[func-returns-value]
+        ]
+
+    fallback_raw = (gemini_model_fallback or "").strip()
+    if not blocks_legacy_fallback and primary.startswith("gemini/") and fallback_raw:
+        return [f"gemini/{fallback_raw}" if "/" not in fallback_raw else fallback_raw]
+    return []
+
+
 def resolve_litellm_wire_model(
     model: str,
     model_list: Optional[List[Dict[str, Any]]] = None,
@@ -1243,6 +1289,7 @@ def setup_env(override: bool = False):
                   Default is False to preserve behavior on initial load where
                   system environment variables take precedence.
     """
+    capture_desktop_runtime_auth()
     Config._capture_bootstrap_runtime_env_overrides()
     from src.utils.mini_racer_guard import ensure_mini_racer_thread_safety
 
@@ -1257,12 +1304,31 @@ def setup_env(override: bool = False):
     preexisting_compose_sensitive_keys = {
         key for key in compose_sensitive_keys if key in os.environ
     }
-    load_dotenv(dotenv_path=env_path, override=override)
-    try:
-        raw_env_values = dotenv_values(env_path, interpolate=False)
-    except Exception as exc:  # pragma: no cover - defensive branch
-        logger.warning("Failed to read raw .env values from %s: %s", env_path, exc)
-        return
+    if load_dotenv is not _dotenv_load_dotenv:
+        load_dotenv(dotenv_path=env_path, override=override)
+        try:
+            raw_env_values = dotenv_values(env_path, interpolate=False)
+        except Exception as exc:  # pragma: no cover - defensive branch
+            logger.warning("Failed to read raw .env values from %s: %s", env_path, exc)
+            return
+    else:
+        try:
+            raw_env_values = dotenv_values(env_path, interpolate=False) if env_path.exists() else {}
+        except Exception as exc:  # pragma: no cover - defensive branch
+            logger.warning("Failed to read raw .env values from %s: %s", env_path, exc)
+            return
+        resolved_env_values = resolve_dotenv_variables(
+            raw_env_values,
+            override=override,
+            excluded_env_keys=RESERVED_DESKTOP_SECRET_ENV_KEYS,
+            excluded_file_keys=RESERVED_RUNTIME_ENV_KEYS,
+        )
+        for env_key, env_value in resolved_env_values.items():
+            if env_value is None:
+                continue
+            if env_key in os.environ and not override:
+                continue
+            os.environ[env_key] = env_value
 
     key = "CUSTOM_WEBHOOK_BODY_TEMPLATE"
     if key in raw_env_values and (
@@ -1564,8 +1630,8 @@ class Config:
     pushplus_token: Optional[str] = None  # PushPlus Token
     pushplus_topic: Optional[str] = None  # PushPlus 群组编码（一对多推送）
 
-    # Server酱3 推送配置
-    serverchan3_sendkey: Optional[str] = None  # Server酱3 SendKey
+    # Server酱 推送配置（兼容 Max / Server酱³ / Turbo）
+    serverchan3_sendkey: Optional[str] = None  # Server酱 SendKey（支持 scx- / sctp / SCT 前缀）
 
     # 分析间隔时间（秒）- 用于避免API限流
     analysis_delay: float = 0.0  # 个股分析与大盘分析之间的延迟
@@ -1606,7 +1672,7 @@ class Config:
     backtest_enabled: bool = True
     backtest_eval_window_days: int = 10
     backtest_min_age_days: int = 14
-    backtest_engine_version: str = "v1.1"
+    backtest_engine_version: str = "v1.2"
     backtest_neutral_band_pct: float = 2.0
 
     # === ETF 轮动配置（仅 --etf-rotation 使用）===
@@ -1749,6 +1815,10 @@ class Config:
     wecom_aibot_bot_id: Optional[str] = None        # 智能机器人 Bot ID
     wecom_aibot_secret: Optional[str] = None        # 长连接专用 Secret
     wecom_aibot_reply_stream: bool = False          # 是否用 stream 流式回复（默认关）
+    # 企微智能机器人主动推送（Issue #755 Phase 2，默认关）：分析报告经通知
+    # 体系推送到指定会话；需长连接已启用且凭据齐备
+    wecom_aibot_push_enabled: bool = False          # 是否启用主动推送渠道（默认关）
+    wecom_aibot_push_chat_id: Optional[str] = None  # 推送目标会话 chatid（单聊=用户 userid，群聊=群 ID）
     
     # Telegram 机器人 - 已有 telegram_bot_token, telegram_chat_id
     telegram_webhook_secret: Optional[str] = None   # Webhook 密钥
@@ -1780,6 +1850,8 @@ class Config:
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
     _BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
+    _BOOTSTRAP_PROCESS_ENV_CAPTURED = False
+    _BOOTSTRAP_PROCESS_ENV_VALUES = {}
 
     def __post_init__(self) -> None:
         _log = logging.getLogger(__name__)
@@ -2024,11 +2096,11 @@ class Config:
             if not litellm_model:
                 litellm_model = route_models[0]
             if not litellm_fallback_models and not litellm_fallback_models_explicit and litellm_model:
-                _seen = {litellm_model}
-                litellm_fallback_models = [
-                    model for model in route_models
-                    if model not in _seen and not _seen.add(model)  # type: ignore[func-returns-value]
-                ]
+                litellm_fallback_models = derive_default_litellm_fallback_models(
+                    litellm_model,
+                    llm_model_list,
+                    blocks_legacy_fallback=llm_blocks_legacy_fallback,
+                )
 
         # Priority 3: Legacy env vars → auto-build model_list (backward compatible).
         # This is skipped when an explicit invalid Hermes channel blocks legacy fallback.
@@ -2058,10 +2130,15 @@ class Config:
 
             if not litellm_fallback_models and not litellm_fallback_models_explicit:
                 # Backward compat: use gemini_model_fallback when primary is gemini
-                _gemini_fallback = os.getenv('GEMINI_MODEL_FALLBACK', 'gemini-3.5-flash-lite').strip()
-                if litellm_model.startswith('gemini/') and _gemini_fallback:
-                    _fb = f'gemini/{_gemini_fallback}' if '/' not in _gemini_fallback else _gemini_fallback
-                    litellm_fallback_models = [_fb]
+                litellm_fallback_models = derive_default_litellm_fallback_models(
+                    litellm_model,
+                    llm_model_list,
+                    blocks_legacy_fallback=llm_blocks_legacy_fallback,
+                    gemini_model_fallback=os.getenv(
+                        'GEMINI_MODEL_FALLBACK',
+                        'gemini-3.5-flash-lite',
+                    ),
+                )
 
         generation_backend = (
             os.getenv('GENERATION_BACKEND', LITELLM_BACKEND_ID).strip().lower()
@@ -2382,8 +2459,8 @@ class Config:
             agent_backend=(os.getenv('AGENT_BACKEND', 'auto') or 'auto').strip().lower(),
             agent_generation_backend=agent_generation_backend,
             agent_litellm_model=agent_litellm_model,
-            agent_mode=os.getenv('AGENT_MODE', 'false').lower() == 'true',
-            _agent_mode_explicit=os.getenv('AGENT_MODE') is not None,
+            agent_mode=(os.getenv('AGENT_MODE') or '').strip().lower() == 'true',
+            _agent_mode_explicit=bool((os.getenv('AGENT_MODE') or '').strip()),
             agent_max_steps=parse_env_int(
                 os.getenv('AGENT_MAX_STEPS'),
                 AGENT_MAX_STEPS_DEFAULT,
@@ -2619,7 +2696,7 @@ class Config:
             backtest_enabled=os.getenv('BACKTEST_ENABLED', 'true').lower() == 'true',
             backtest_eval_window_days=parse_env_int(os.getenv('BACKTEST_EVAL_WINDOW_DAYS'), 10, field_name='BACKTEST_EVAL_WINDOW_DAYS', minimum=1),
             backtest_min_age_days=parse_env_int(os.getenv('BACKTEST_MIN_AGE_DAYS'), 14, field_name='BACKTEST_MIN_AGE_DAYS', minimum=1),
-            backtest_engine_version=os.getenv('BACKTEST_ENGINE_VERSION', 'v1.1'),
+            backtest_engine_version=os.getenv('BACKTEST_ENGINE_VERSION', 'v1.2'),
             backtest_neutral_band_pct=parse_env_float(
                 os.getenv('BACKTEST_NEUTRAL_BAND_PCT'),
                 2.0,
@@ -2734,6 +2811,9 @@ class Config:
             wecom_aibot_bot_id=os.getenv('WECOM_AIBOT_BOT_ID'),
             wecom_aibot_secret=os.getenv('WECOM_AIBOT_SECRET'),
             wecom_aibot_reply_stream=os.getenv('WECOM_AIBOT_REPLY_STREAM', 'false').lower() == 'true',
+            # 企微智能机器人主动推送（Phase 2，默认关）
+            wecom_aibot_push_enabled=os.getenv('WECOM_AIBOT_PUSH_ENABLED', 'false').lower() == 'true',
+            wecom_aibot_push_chat_id=os.getenv('WECOM_AIBOT_PUSH_CHAT_ID'),
             # Telegram
             telegram_webhook_secret=os.getenv('TELEGRAM_WEBHOOK_SECRET'),
             # Discord 机器人扩展配置
@@ -3410,6 +3490,32 @@ class Config:
         return default
 
     @classmethod
+    def capture_bootstrap_process_env(cls) -> None:
+        """Snapshot process-level environment variables before dotenv mutates os.environ."""
+        if cls._BOOTSTRAP_PROCESS_ENV_CAPTURED:
+            return
+        cls._BOOTSTRAP_PROCESS_ENV_VALUES = {
+            str(key).upper(): "" if value is None else str(value)
+            for key, value in os.environ.items()
+            if str(key).upper() not in RESERVED_DESKTOP_SECRET_ENV_KEYS
+        }
+        cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = True
+
+    @classmethod
+    def get_bootstrap_process_env_value(cls, key: str) -> Optional[str]:
+        """Return the bootstrap process env value for key if captured before dotenv loaded."""
+        if not cls._BOOTSTRAP_PROCESS_ENV_CAPTURED:
+            return None
+        return cls._BOOTSTRAP_PROCESS_ENV_VALUES.get(str(key).upper())
+
+    @classmethod
+    def has_captured_bootstrap_runtime_env_override(cls, key: str) -> bool:
+        """Return whether key has an already-captured bootstrap override without mutating state."""
+        if not cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED:
+            return False
+        return str(key).upper() in cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES
+
+    @classmethod
     def _capture_bootstrap_runtime_env_overrides(cls) -> None:
         """Remember process-provided runtime env overrides before dotenv mutates os.environ.
 
@@ -3426,6 +3532,7 @@ class Config:
         do **not** flag the key, so that a later ``.env`` update by WebUI can
         take effect on config reload without requiring a container restart.
         """
+        cls.capture_bootstrap_process_env()
         if cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED:
             return
 
@@ -3631,12 +3738,16 @@ class Config:
         return resolve_llm_transport_mode(os.getenv("LLM_TRANSPORT_MODE"))
 
     @classmethod
-    def reset_instance(cls) -> None:
-        """重置单例（主要用于测试）"""
+    def reset_instance(cls, *, preserve_bootstrap_process_env: bool = False) -> None:
+        """重置单例（主要用于测试；运行期热重载可保留进程启动期环境变量快照）"""
         cls._instance = None
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
         cls._BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
+        if not preserve_bootstrap_process_env:
+            cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = False
+            cls._BOOTSTRAP_PROCESS_ENV_VALUES = {}
+            reset_desktop_runtime_auth()
         from src.llm.transport import reset_transport_cache
 
         reset_transport_cache()
@@ -4137,7 +4248,7 @@ class Config:
                 and _has_gotify_base_url(self.gotify_url)
             )
             or self.pushplus_token
-            or self.serverchan3_sendkey
+            or (self.serverchan3_sendkey or "").strip()
             or self.custom_webhook_urls
             or self.astrbot_url
             or (self.discord_bot_token and self.discord_main_channel_id)

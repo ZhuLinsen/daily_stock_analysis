@@ -2,8 +2,11 @@
 """Integration tests for system configuration API endpoints."""
 
 import asyncio
+import hashlib
+import hmac
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,8 +16,10 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 
 
+from api.app import create_app
 from api.middlewares.auth import add_auth_middleware
 from api.middlewares.error_handler import add_error_handlers
+from api.v1.endpoints import auth as auth_endpoints
 from api.v1.endpoints import system_config
 from api.v1.schemas.system_config import (
     AgentBackendStatusPreviewRequest,
@@ -25,10 +30,20 @@ from api.v1.schemas.system_config import (
     TestLLMChannelRequest,
     TestNotificationChannelRequest,
     UpdateSystemConfigRequest,
+    ValidateSystemConfigRequest,
 )
 import src.auth as auth
-from src.config import Config
+from src.config import Config, setup_env
 from src.core.config_manager import ConfigManager
+from src.core.config_registry import get_registered_field_keys
+from src.core.desktop_runtime import (
+    DESKTOP_HEALTH_CHALLENGE_HEADER,
+    DESKTOP_HEALTH_PROOF_HEADER,
+    DESKTOP_HEALTH_PROOF_PREFIX,
+    capture_desktop_runtime_auth,
+    get_desktop_runtime_state,
+    reset_desktop_runtime_auth,
+)
 from src.services.system_config_service import SystemConfigService
 
 
@@ -42,6 +57,10 @@ class SystemConfigApiTestCase(unittest.TestCase):
         auth._password_hash_stored = None
         auth._rate_limit = {}
 
+        self._env_guard = patch.dict(os.environ, {}, clear=False)
+        self._env_guard.start()
+        for key in get_registered_field_keys():
+            os.environ.pop(key, None)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.env_path = Path(self.temp_dir.name) / ".env"
         self.env_path.write_text(
@@ -57,8 +76,6 @@ class SystemConfigApiTestCase(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
-        self._orig_dsa_desktop_mode = os.environ.get("DSA_DESKTOP_MODE")
-        self._orig_database_path = os.environ.get("DATABASE_PATH")
         os.environ["ENV_FILE"] = str(self.env_path)
         os.environ["DATABASE_PATH"] = str(Path(self.temp_dir.name) / "system_config_api_test.db")
         Config.reset_instance()
@@ -71,21 +88,17 @@ class SystemConfigApiTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         Config.reset_instance()
         self._verify_session_patch.stop()
-        os.environ.pop("ENV_FILE", None)
-        if self._orig_dsa_desktop_mode is None:
-            os.environ.pop("DSA_DESKTOP_MODE", None)
-        else:
-            os.environ["DSA_DESKTOP_MODE"] = self._orig_dsa_desktop_mode
-        if self._orig_database_path is None:
-            os.environ.pop("DATABASE_PATH", None)
-        else:
-            os.environ["DATABASE_PATH"] = self._orig_database_path
+        self._env_guard.stop()
         self.temp_dir.cleanup()
 
     @staticmethod
-    def _build_request(cookies: dict[str, str] | None = None) -> SimpleNamespace:
+    def _build_request(
+        cookies: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> SimpleNamespace:
         return SimpleNamespace(
-            cookies=cookies if cookies is not None else {system_config.COOKIE_NAME: "valid-session-token"}
+            cookies=cookies if cookies is not None else {system_config.COOKIE_NAME: "valid-session-token"},
+            headers=headers if headers is not None else {},
         )
 
     def _rewrite_env(self, *lines: str) -> None:
@@ -1001,6 +1014,520 @@ class SystemConfigApiTestCase(unittest.TestCase):
             )
             self.assertEqual(resp_env.status_code, 422)
             self.assertNotIn("os.environ/OPENAI_API_KEY", resp_env.text)
+
+    def test_get_config_api_masks_runtime_overridden_sensitive_key_without_plaintext_leak(self) -> None:
+        """OR-COR-c32353e3 / OR-COR-a705cca1: GET /api/v1/system/config must never
+        return plaintext for a runtime-overridden sensitive key such as SERVERCHAN3_SENDKEY.
+        """
+        self.env_path.write_text(
+            "STOCK_LIST=600519\nLOG_LEVEL=INFO\nSERVERCHAN3_SENDKEY=\n",
+            encoding="utf-8",
+        )
+        self.manager = ConfigManager(env_path=self.env_path)
+        self.service = SystemConfigService(manager=self.manager)
+
+        with patch.dict(
+            os.environ,
+            {
+                "ENV_FILE": str(self.env_path),
+                "SERVERCHAN3_SENDKEY": "sctp123t_secret_leak_check",
+            },
+            clear=False,
+        ):
+            Config.reset_instance()
+            Config.get_instance()
+
+            app = FastAPI()
+            app.include_router(system_config.router, prefix="/api/v1/system")
+            app.dependency_overrides[system_config.get_system_config_service] = lambda: self.service
+
+            async def fetch_config() -> httpx.Response:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    return await client.get("/api/v1/system/config")
+
+            resp = asyncio.run(fetch_config())
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotIn("sctp123t_secret_leak_check", resp.text)
+            data = resp.json()
+            item_map = {item["key"]: item for item in data["items"]}
+            self.assertEqual(item_map["SERVERCHAN3_SENDKEY"]["value"], data["mask_token"])
+            self.assertTrue(item_map["SERVERCHAN3_SENDKEY"]["is_masked"])
+            self.assertFalse(item_map["SERVERCHAN3_SENDKEY"]["raw_value_exists"])
+
+    @patch.object(SystemConfigService, "_reload_runtime_singletons")
+    def test_auth_toggle_preserves_bootstrap_process_env_snapshot_for_recreate_warning(
+        self,
+        _mock_reload_runtime_singletons,
+    ) -> None:
+        """OR-COR-cec6e313: toggling admin auth must preserve the process bootstrap env
+        snapshot so clearing a container-injected key afterwards still warns --force-recreate.
+        """
+        from api.v1.endpoints.auth import _apply_auth_enabled
+
+        self.env_path.write_text(
+            "STOCK_LIST=600519\nLOG_LEVEL=INFO\nSERVERCHAN3_SENDKEY=\nADMIN_AUTH_ENABLED=false\n",
+            encoding="utf-8",
+        )
+        self.manager = ConfigManager(env_path=self.env_path)
+        self.service = SystemConfigService(manager=self.manager)
+
+        with patch.dict(
+            os.environ,
+            {
+                "ENV_FILE": str(self.env_path),
+                "SERVERCHAN3_SENDKEY": "sctp123t_old_sendkey",
+            },
+            clear=True,
+        ):
+            Config.reset_instance()
+            self.assertEqual(Config.get_instance().serverchan3_sendkey, "sctp123t_old_sendkey")
+
+            # 1. Save an unrelated key (setup_env(override=True) empties os.environ SERVERCHAN3_SENDKEY).
+            unrelated = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "LOG_LEVEL", "value": "DEBUG"}],
+                reload_now=True,
+            )
+            self.assertTrue(unrelated["success"])
+            self.assertEqual(os.environ.get("SERVERCHAN3_SENDKEY"), "")
+
+            # 2. Toggle admin auth (must NOT wipe/re-capture bootstrap snapshot from post-reload env).
+            with patch("api.v1.endpoints.auth.get_system_config_service", return_value=self.service):
+                self.assertTrue(_apply_auth_enabled(True, request=self._build_request()))
+
+            # 3. Enter a new SendKey, save, then clear it -> recreate warning must STILL fire.
+            updated = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "SERVERCHAN3_SENDKEY", "value": "sctp999_new_sendkey"}],
+                reload_now=True,
+            )
+            self.assertTrue(updated["success"])
+
+            cleared = self.service.update(
+                config_version=self.manager.get_config_version(),
+                items=[{"key": "SERVERCHAN3_SENDKEY", "value": ""}],
+                reload_now=True,
+            )
+            self.assertTrue(cleared["success"])
+            env_warnings = [w for w in cleared["warnings"] if "SERVERCHAN3_SENDKEY" in w]
+            self.assertEqual(len(env_warnings), 1, cleared["warnings"])
+            self.assertIn("docker compose up -d --force-recreate", env_warnings[0])
+
+    def test_config_env_endpoints_require_desktop_session_token_in_desktop_mode(self) -> None:
+        self._rewrite_env(
+            "STOCK_LIST=600519,000001",
+            "GEMINI_API_KEY=secret-key-value",
+            "SCHEDULE_TIME=18:00",
+            "LOG_LEVEL=INFO",
+            "ADMIN_AUTH_ENABLED=false",
+        )
+        desktop_token = "a1b2c3d4" * 8
+        current = system_config.get_system_config(include_schema=False, service=self.service).model_dump()
+
+        # 1. DSA_DESKTOP_MODE=true without DSA_DESKTOP_SESSION_TOKEN must deny export & import (403).
+        reset_desktop_runtime_auth()
+        with patch.dict(
+            os.environ,
+            {"DSA_DESKTOP_MODE": "true", "DSA_DESKTOP_SESSION_TOKEN": ""},
+            clear=False,
+        ):
+            with self.assertRaises(HTTPException) as missing_env_export:
+                system_config.export_system_config(
+                    request=SimpleNamespace(cookies={}),
+                    service=self.service,
+                )
+            self.assertEqual(missing_env_export.exception.status_code, 403)
+            self.assertEqual(missing_env_export.exception.detail["error"], "env_backup_access_denied")
+
+            with self.assertRaises(HTTPException) as missing_env_import:
+                system_config.import_system_config(
+                    request_obj=SimpleNamespace(cookies={}),
+                    request=ImportSystemConfigRequest(
+                        config_version=current["config_version"],
+                        content="STOCK_LIST=300750\n",
+                        reload_now=False,
+                    ),
+                    service=self.service,
+                )
+            self.assertEqual(missing_env_import.exception.status_code, 403)
+
+        # 2. DSA_DESKTOP_MODE=true with configured token still rejects unauthenticated,
+        #    header-only, or mismatched callers.
+        reset_desktop_runtime_auth()
+        with patch.dict(
+            os.environ,
+            {"DSA_DESKTOP_MODE": "true", "DSA_DESKTOP_SESSION_TOKEN": desktop_token},
+            clear=False,
+        ):
+            for bad_request in (
+                self._build_request(cookies={}, headers={}),
+                self._build_request(cookies={"dsa_desktop_session": "wrong-token"}, headers={}),
+                self._build_request(cookies={}, headers={"X-DSA-Desktop-Token": desktop_token}),
+                self._build_request(cookies={"dsa_desktop_session": "中文-unicode-token"}, headers={}),
+            ):
+                with self.assertRaises(HTTPException) as bad_export:
+                    system_config.export_system_config(request=bad_request, service=self.service)
+                self.assertEqual(bad_export.exception.status_code, 403)
+                self.assertEqual(bad_export.exception.detail["error"], "env_backup_access_denied")
+
+            # 3. Matching dsa_desktop_session cookie allows export & import.
+            cookie_request = self._build_request(
+                cookies={"dsa_desktop_session": desktop_token},
+                headers={},
+            )
+            exported_via_cookie = system_config.export_system_config(
+                request=cookie_request,
+                service=self.service,
+            ).model_dump()
+            self.assertIn("GEMINI_API_KEY=secret-key-value", exported_via_cookie["content"])
+
+            imported_via_cookie = system_config.import_system_config(
+                request_obj=cookie_request,
+                request=ImportSystemConfigRequest(
+                    config_version=current["config_version"],
+                    content="STOCK_LIST=300750\n",
+                    reload_now=False,
+                ),
+                service=self.service,
+            ).model_dump()
+            self.assertTrue(imported_via_cookie["success"])
+            self.assertEqual(self.manager.read_config_map()["STOCK_LIST"], "300750")
+
+            # 4. Over full ASGI HTTP stack, only dsa_desktop_session cookie is accepted
+            #    (header-only callers are rejected).
+            async def probe_asgi() -> tuple[httpx.Response, httpx.Response, httpx.Response]:
+                transport = httpx.ASGITransport(app=self._build_client_app())
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
+                    unauth = await client.get("/api/v1/system/config/export")
+                    header_only = await client.get(
+                        "/api/v1/system/config/export",
+                        headers={"X-DSA-Desktop-Token": desktop_token},
+                    )
+                    authed = await client.get(
+                        "/api/v1/system/config/export",
+                        headers={"Cookie": f"dsa_desktop_session={desktop_token}"},
+                    )
+                    return unauth, header_only, authed
+
+            unauth_resp, header_only_resp, authed_resp = asyncio.run(probe_asgi())
+            self.assertEqual(unauth_resp.status_code, 403)
+            self.assertEqual(unauth_resp.json()["error"], "env_backup_access_denied")
+            self.assertEqual(header_only_resp.status_code, 403)
+            self.assertEqual(header_only_resp.json()["error"], "env_backup_access_denied")
+            self.assertEqual(authed_resp.status_code, 200)
+            self.assertIn("GEMINI_API_KEY=secret-key-value", authed_resp.json()["content"])
+
+    def test_config_env_endpoints_allow_valid_admin_session_in_desktop_mode_without_desktop_token(self) -> None:
+        reset_desktop_runtime_auth()
+        with patch.dict(
+            os.environ,
+            {"DSA_DESKTOP_MODE": "true", "DSA_DESKTOP_SESSION_TOKEN": ""},
+            clear=False,
+        ):
+            exported = system_config.export_system_config(
+                request=self._build_request(),
+                service=self.service,
+            ).model_dump()
+            self.assertIn("STOCK_LIST=600519,000001", exported["content"])
+
+    def test_normal_config_read_cannot_leak_desktop_session_token_via_dotenv_interpolation(self) -> None:
+        desktop_token = "9a8b7c6d" * 8
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "LOG_LEVEL=INFO",
+            "ADMIN_AUTH_ENABLED=false",
+        )
+        reset_desktop_runtime_auth()
+        with patch.dict(
+            os.environ,
+            {"DSA_DESKTOP_MODE": "true", "DSA_DESKTOP_SESSION_TOKEN": desktop_token},
+            clear=False,
+        ):
+            # Case A: Even BEFORE bootstrap capture scrubs os.environ, saving a non-sensitive
+            # field referencing ${DSA_DESKTOP_SESSION_TOKEN} without reload must never leak it.
+            current = system_config.get_system_config(include_schema=False, service=self.service).model_dump()
+            updated = system_config.update_system_config(
+                request=UpdateSystemConfigRequest(
+                    config_version=current["config_version"],
+                    items=[
+                        {"key": "CUSTOM_WEBHOOK_URL", "value": "https://example.com/${DSA_DESKTOP_SESSION_TOKEN}"},
+                        {"key": "REPORT_SUMMARY_ONLY", "value": "false"},
+                    ],
+                    reload_now=False,
+                ),
+                service=self.service,
+            ).model_dump()
+            self.assertTrue(updated["success"])
+
+            read_before_capture = system_config.get_system_config(include_schema=True, service=self.service).model_dump()
+            serialized_before = str(read_before_capture)
+            self.assertNotIn(desktop_token, serialized_before)
+
+            # Case B: After startup capture (setup_env), token is scrubbed from os.environ
+            # and reloading still never interpolates or leaks the token.
+            setup_env(override=False)
+            self.assertNotIn("DSA_DESKTOP_SESSION_TOKEN", os.environ)
+            self.assertEqual(get_desktop_runtime_state().session_token, desktop_token)
+
+            with patch.object(SystemConfigService, "_reload_runtime_singletons"):
+                refreshed = system_config.get_system_config(include_schema=False, service=self.service).model_dump()
+                reloaded = system_config.update_system_config(
+                    request=UpdateSystemConfigRequest(
+                        config_version=refreshed["config_version"],
+                        items=[{"key": "LOG_LEVEL", "value": "DEBUG"}],
+                        reload_now=True,
+                    ),
+                    service=self.service,
+                ).model_dump()
+            self.assertTrue(reloaded["success"])
+            read_after_reload = system_config.get_system_config(include_schema=True, service=self.service).model_dump()
+            self.assertNotIn(desktop_token, str(read_after_reload))
+            self.assertNotIn(desktop_token, os.environ.get("CUSTOM_WEBHOOK_URL", ""))
+
+    def test_update_validate_and_import_reject_reserved_and_dotenv_escaped_keys(self) -> None:
+        desktop_token = "f0e1d2c3" * 8
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "LOG_LEVEL=INFO",
+            "ADMIN_AUTH_ENABLED=false",
+        )
+        reset_desktop_runtime_auth()
+        with patch.dict(
+            os.environ,
+            {"DSA_DESKTOP_MODE": "true", "DSA_DESKTOP_SESSION_TOKEN": desktop_token},
+            clear=False,
+        ):
+            capture_desktop_runtime_auth()
+            current = system_config.get_system_config(include_schema=False, service=self.service).model_dump()
+            initial_env_text = self.env_path.read_text(encoding="utf-8")
+
+            # Direct reserved keys (case-insensitive) -> reserved_runtime_key
+            for reserved_key in ("DSA_DESKTOP_MODE", "dsa_desktop_session_token"):
+                validation = system_config.validate_system_config(
+                    request=ValidateSystemConfigRequest(
+                        items=[{"key": reserved_key, "value": "tampered"}],
+                    ),
+                    service=self.service,
+                ).model_dump()
+                self.assertFalse(validation["valid"])
+                self.assertTrue(
+                    any(issue["code"] == "reserved_runtime_key" for issue in validation["issues"]),
+                    validation["issues"],
+                )
+
+                with self.assertRaises(HTTPException) as update_ctx:
+                    system_config.update_system_config(
+                        request=UpdateSystemConfigRequest(
+                            config_version=current["config_version"],
+                            items=[{"key": reserved_key, "value": "tampered"}],
+                            reload_now=True,
+                        ),
+                        service=self.service,
+                    )
+                self.assertEqual(update_ctx.exception.status_code, 400)
+                self.assertEqual(update_ctx.exception.detail["error"], "validation_failed")
+
+            # Dotenv-quoted, export-prefixed, whitespace-padded, and newline-injected keys -> invalid_key
+            for crafted_key in (
+                "'DSA_DESKTOP_SESSION_TOKEN'",
+                '"DSA_DESKTOP_SESSION_TOKEN"',
+                "export DSA_DESKTOP_SESSION_TOKEN",
+                " DSA_DESKTOP_SESSION_TOKEN ",
+                "STOCK_LIST=600519\nDSA_DESKTOP_SESSION_TOKEN",
+            ):
+                validation = system_config.validate_system_config(
+                    request=ValidateSystemConfigRequest(
+                        items=[{"key": crafted_key, "value": "forged"}],
+                    ),
+                    service=self.service,
+                ).model_dump()
+                self.assertFalse(validation["valid"])
+                self.assertTrue(
+                    any(issue["code"] == "invalid_key" for issue in validation["issues"]),
+                    validation["issues"],
+                )
+
+                with self.assertRaises(HTTPException) as crafted_ctx:
+                    system_config.update_system_config(
+                        request=UpdateSystemConfigRequest(
+                            config_version=current["config_version"],
+                            items=[{"key": crafted_key, "value": "forged"}],
+                            reload_now=False,
+                        ),
+                        service=self.service,
+                    )
+                self.assertEqual(crafted_ctx.exception.status_code, 400)
+                self.assertEqual(crafted_ctx.exception.detail["error"], "validation_failed")
+
+            # Import endpoint must also reject plain, single-quoted, and export-prefixed reserved keys.
+            cookie_req = self._build_request(cookies={"dsa_desktop_session": desktop_token}, headers={})
+            for malicious_import in (
+                "STOCK_LIST=300750\nDSA_DESKTOP_SESSION_TOKEN=forged\n",
+                "STOCK_LIST=300750\n'DSA_DESKTOP_SESSION_TOKEN'=forged\n",
+                "STOCK_LIST=300750\nexport DSA_DESKTOP_MODE=false\n",
+            ):
+                with self.assertRaises(HTTPException) as import_ctx:
+                    system_config.import_system_config(
+                        request_obj=cookie_req,
+                        request=ImportSystemConfigRequest(
+                            config_version=current["config_version"],
+                            content=malicious_import,
+                            reload_now=True,
+                        ),
+                        service=self.service,
+                    )
+                self.assertEqual(import_ctx.exception.status_code, 400)
+                self.assertEqual(import_ctx.exception.detail["error"], "validation_failed")
+
+            self.assertEqual(self.env_path.read_text(encoding="utf-8"), initial_env_text)
+
+    def test_reloads_and_auth_settings_cannot_clobber_immutable_desktop_auth_state(self) -> None:
+        desktop_token = "13579bdf" * 8
+        self._rewrite_env(
+            "STOCK_LIST=600519",
+            "DSA_DESKTOP_MODE=false",
+            "DSA_DESKTOP_SESSION_TOKEN=forged-from-dotenv",
+            "LOG_LEVEL=INFO",
+            "ADMIN_AUTH_ENABLED=true",
+        )
+        reset_desktop_runtime_auth()
+        with patch.dict(
+            os.environ,
+            {"DSA_DESKTOP_MODE": "true", "DSA_DESKTOP_SESSION_TOKEN": desktop_token},
+            clear=False,
+        ):
+            # Simulate process startup capturing desktop auth before any .env reload.
+            setup_env(override=False)
+            self.assertNotIn("DSA_DESKTOP_SESSION_TOKEN", os.environ)
+            self.assertEqual(os.environ.get("DSA_DESKTOP_MODE"), "true")
+
+            # 1. Toggling auth settings off calls setup_env(override=True) independently;
+            #    stray .env desktop keys must not overwrite runtime desktop auth state.
+            applied = auth_endpoints._apply_auth_enabled(False)
+            self.assertTrue(applied)
+            self.assertNotIn("DSA_DESKTOP_SESSION_TOKEN", os.environ)
+            self.assertEqual(os.environ.get("DSA_DESKTOP_MODE"), "true")
+            self.assertTrue(get_desktop_runtime_state().desktop_mode)
+            self.assertEqual(get_desktop_runtime_state().session_token, desktop_token)
+
+            valid_cookie_req = self._build_request(cookies={"dsa_desktop_session": desktop_token}, headers={})
+            forged_cookie_req = self._build_request(cookies={"dsa_desktop_session": "forged-from-dotenv"}, headers={})
+            exported = system_config.export_system_config(request=valid_cookie_req, service=self.service).model_dump()
+            self.assertIn("STOCK_LIST=600519", exported["content"])
+            with self.assertRaises(HTTPException) as forged_ctx:
+                system_config.export_system_config(request=forged_cookie_req, service=self.service)
+            self.assertEqual(forged_ctx.exception.status_code, 403)
+
+            # 2. Concurrent full config reloads must not cause transient 403s or accept forged tokens.
+            errors: list[Exception] = []
+            reload_entered = threading.Event()
+            allow_reload_continue = threading.Event()
+            original_setup_env = setup_env
+
+            def paused_setup_env(override: bool = False) -> None:
+                original_setup_env(override=override)
+                reload_entered.set()
+                allow_reload_continue.wait(timeout=5)
+
+            def reload_worker() -> None:
+                try:
+                    refreshed = system_config.get_system_config(
+                        include_schema=False,
+                        service=self.service,
+                    ).model_dump()
+                    system_config.update_system_config(
+                        request=UpdateSystemConfigRequest(
+                            config_version=refreshed["config_version"],
+                            items=[{"key": "LOG_LEVEL", "value": "DEBUG"}],
+                            reload_now=True,
+                        ),
+                        service=self.service,
+                    )
+                except Exception as exc:  # pragma: no cover - surfaced via assertion below
+                    errors.append(exc)
+                    reload_entered.set()
+
+            with (
+                patch.object(SystemConfigService, "_reload_runtime_singletons"),
+                patch("src.services.system_config_service.setup_env", side_effect=paused_setup_env),
+            ):
+                worker = threading.Thread(target=reload_worker)
+                worker.start()
+                self.assertTrue(reload_entered.wait(timeout=5))
+                try:
+                    # Mid-reload, BEFORE update_system_config has returned, auth must already be
+                    # unaffected by stray .env desktop keys.
+                    system_config._allow_env_backup_access(valid_cookie_req)
+                    with self.assertRaises(system_config.EnvBackupAccessDenied) as mid_forged:
+                        system_config._allow_env_backup_access(forged_cookie_req)
+                    self.assertEqual(mid_forged.exception.status_code, 403)
+                    self.assertNotIn("DSA_DESKTOP_SESSION_TOKEN", os.environ)
+                    self.assertEqual(os.environ.get("DSA_DESKTOP_MODE"), "true")
+                finally:
+                    allow_reload_continue.set()
+                    worker.join(timeout=10)
+
+            self.assertEqual(errors, [])
+            self.assertNotIn("DSA_DESKTOP_SESSION_TOKEN", os.environ)
+            self.assertEqual(get_desktop_runtime_state().session_token, desktop_token)
+
+    def test_health_endpoint_returns_hmac_identity_proof_only_in_desktop_mode(self) -> None:
+        desktop_token = "2468ace0" * 8
+        challenge = "0123456789abcdef0123456789abcdef"
+        expected_proof = hmac.new(
+            desktop_token.encode("utf-8"),
+            f"{DESKTOP_HEALTH_PROOF_PREFIX}{challenge}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+        # Desktop mode: create_app() captures & scrubs token and /api/health returns valid HMAC proof.
+        reset_desktop_runtime_auth()
+        with patch.dict(
+            os.environ,
+            {"DSA_DESKTOP_MODE": "true", "DSA_DESKTOP_SESSION_TOKEN": desktop_token},
+            clear=False,
+        ):
+            desktop_app = create_app(static_dir=Path(self.temp_dir.name) / "nonexistent-static")
+            self.assertNotIn("DSA_DESKTOP_SESSION_TOKEN", os.environ)
+
+            async def probe_desktop_health() -> tuple[httpx.Response, httpx.Response]:
+                transport = httpx.ASGITransport(app=desktop_app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
+                    plain = await client.get("/api/health")
+                    challenged = await client.get(
+                        "/api/health",
+                        headers={DESKTOP_HEALTH_CHALLENGE_HEADER: challenge},
+                    )
+                    return plain, challenged
+
+            plain_resp, challenged_resp = asyncio.run(probe_desktop_health())
+            self.assertEqual(plain_resp.status_code, 200)
+            self.assertNotIn(DESKTOP_HEALTH_PROOF_HEADER, plain_resp.headers)
+            self.assertEqual(challenged_resp.status_code, 200)
+            self.assertEqual(challenged_resp.headers.get(DESKTOP_HEALTH_PROOF_HEADER), expected_proof)
+            self.assertEqual(challenged_resp.headers.get("cache-control"), "no-store")
+
+        # Non-desktop mode: /api/health never emits desktop proof header.
+        reset_desktop_runtime_auth()
+        with patch.dict(
+            os.environ,
+            {"DSA_DESKTOP_MODE": "false", "DSA_DESKTOP_SESSION_TOKEN": desktop_token},
+            clear=False,
+        ):
+            non_desktop_app = create_app(static_dir=Path(self.temp_dir.name) / "nonexistent-static")
+
+            async def probe_non_desktop_health() -> httpx.Response:
+                transport = httpx.ASGITransport(app=non_desktop_app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
+                    return await client.get(
+                        "/api/health",
+                        headers={DESKTOP_HEALTH_CHALLENGE_HEADER: challenge},
+                    )
+
+            non_desktop_resp = asyncio.run(probe_non_desktop_health())
+            self.assertEqual(non_desktop_resp.status_code, 200)
+            self.assertNotIn(DESKTOP_HEALTH_PROOF_HEADER, non_desktop_resp.headers)
 
 
 if __name__ == "__main__":

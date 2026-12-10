@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import unittest
+import json
 import sys
 import os
 import shutil
@@ -25,6 +26,24 @@ from src.storage import (
 from src.services import stock_list_parser as stock_list_parser_module
 
 class TestStorage(unittest.TestCase):
+    def test_safe_json_dumps_preserves_payload_with_non_finite_values(self) -> None:
+        payload = {
+            "行情": {"ratio": float("nan"), "change": 0.0},
+            "history": (float("inf"), {"change": float("-inf")}, 1.25),
+            "literal": "NaN",
+            "day": date(2026, 12, 1),
+        }
+
+        self.assertEqual(
+            json.loads(DatabaseManager._safe_json_dumps(payload)),
+            {
+                "行情": {"ratio": None, "change": 0.0},
+                "history": [None, {"change": None}, 1.25],
+                "literal": "NaN",
+                "day": "2026-12-01",
+            },
+        )
+
 
     @staticmethod
     def _list_sqlite_indexes(db_path: str, table_name: str) -> dict[str, list[str]]:

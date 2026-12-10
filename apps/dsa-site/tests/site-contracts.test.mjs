@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { SYNC_SPECS, prepareDocs } from '../scripts/prepare-docs.mjs';
+import { SOURCE_ROUTE_MAP, SYNC_SPECS, prepareDocs } from '../scripts/prepare-docs.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SITE_ROOT = path.resolve(__dirname, '..');
@@ -214,12 +214,27 @@ test('landing page and docs honor review regression guards', () => {
 
   const envConfig = fs.readFileSync(path.join(SITE_ROOT, 'src', 'content', 'docs', 'docs', 'getting-started', 'env-config.mdx'), 'utf8');
   assert.equal(envConfig.includes('deepseek-chat'), false);
+  assert.equal(envConfig.includes('BHP.AX'), true);
+  assert.equal(envConfig.includes('OPENAI_MODEL=Qwen/Qwen3-32B'), true);
+  assert.equal(envConfig.includes('LLM_CHANNELS=deepseek'), true);
+  assert.equal(envConfig.includes('LLM_DEEPSEEK_MODELS=deepseek-flash,deepseek-v4-pro'), true);
+  assert.equal(envConfig.includes('unsupported_provider_requires_gateway'), true);
+  assert.equal(envConfig.includes('openai/openai/gpt-4o'), true);
 
   const enEnvConfig = fs.readFileSync(path.join(SITE_ROOT, 'src', 'content', 'docs', 'en', 'docs', 'getting-started', 'env-config.mdx'), 'utf8');
   assert.equal(enEnvConfig.includes('deepseek-chat'), false);
-  assert.equal(enEnvConfig.includes('openai/Qwen/Qwen3-32B'), true);
+  assert.equal(enEnvConfig.includes('BHP.AX'), true);
+  assert.equal(enEnvConfig.includes('OPENAI_MODEL=Qwen/Qwen3-32B'), true);
+  assert.equal(enEnvConfig.includes('LITELLM_MODEL=openai/Qwen/Qwen3-32B'), true);
   assert.equal(enEnvConfig.includes('LITELLM_MODEL=deepseek/deepseek-flash'), true);
   assert.equal(enEnvConfig.includes('LITELLM_MODEL=deepseek/deepseek-v4-pro'), true);
+  assert.equal(enEnvConfig.includes('LLM_CHANNELS=deepseek'), true);
+  assert.equal(enEnvConfig.includes('LLM_DEEPSEEK_MODELS=deepseek-flash,deepseek-v4-pro'), true);
+  assert.equal(enEnvConfig.includes('unsupported_provider_requires_gateway'), true);
+  assert.equal(enEnvConfig.includes('openai/openai/gpt-4o'), true);
+  assert.doesNotMatch(enEnvConfig, /100% backward-compatible/i);
+  assert.doesNotMatch(enEnvConfig, /LiteLLM routes to/i);
+  assert.doesNotMatch(enEnvConfig, /must\*\* include the `openai\/` prefix/i);
 
   const webuiDoc = fs.readFileSync(path.join(SITE_ROOT, 'src', 'content', 'docs', 'docs', 'features', 'webui-and-agent.mdx'), 'utf8');
   assert.equal(webuiDoc.includes('/decision-signals'), true);
@@ -235,16 +250,38 @@ test('landing page and docs honor review regression guards', () => {
   assert.equal(actionsDoc.includes('LLM_CHANNELS=x6ai'), true);
   assert.equal(actionsDoc.includes('LLM_X6AI_BASE_URL=https://api.x6.ai/v1'), true);
   assert.equal(actionsDoc.includes('LLM_X6AI_MODELS='), true);
+  assert.equal(actionsDoc.includes('openai/openai/gpt-4o'), true);
+  assert.equal(actionsDoc.includes('BHP.AX'), true);
   assert.doesNotMatch(actionsDoc, /\|\s*`LLM_X6AI_API_KEY`\s*\|/);
 
   const enActionsDoc = fs.readFileSync(path.join(SITE_ROOT, 'src', 'content', 'docs', 'en', 'docs', 'deployment', 'github-actions.mdx'), 'utf8');
   assert.equal(enActionsDoc.includes('LLM_CHANNELS=x6ai'), true);
   assert.equal(enActionsDoc.includes('LLM_X6AI_BASE_URL=https://api.x6.ai/v1'), true);
   assert.equal(enActionsDoc.includes('LLM_X6AI_MODELS='), true);
-  assert.equal(enActionsDoc.includes('openai/Qwen/Qwen3-32B'), true);
+  assert.equal(enActionsDoc.includes('openai/openai/gpt-4o'), true);
+  assert.equal(enActionsDoc.includes('OPENAI_MODEL=Qwen/Qwen3-32B'), true);
+  assert.equal(enActionsDoc.includes('LITELLM_MODEL=openai/Qwen/Qwen3-32B'), true);
   assert.equal(enActionsDoc.includes('LITELLM_MODEL=deepseek/deepseek-flash'), true);
   assert.equal(enActionsDoc.includes('LITELLM_MODEL=deepseek/deepseek-v4-pro'), true);
+  assert.equal(enActionsDoc.includes('7 supported markets'), true);
   assert.doesNotMatch(enActionsDoc, /\|\s*`LLM_X6AI_API_KEY`\s*\|/);
+
+  assert.equal(landing.includes('7 Markets'), true);
+  assert.equal(landing.includes('7 大市场'), true);
+  assert.doesNotMatch(landing, /6 Markets|6-Market|6 大市场/);
+
+  for (const docPath of [
+    'docs/llm-native-transport.md',
+    'docs/asx_support.md',
+    'docs/factor-contract.md',
+    'docs/multi-strategy-contract.md',
+    'docs/stock-profile-api.md',
+    'docs/research-artifact.md',
+  ]) {
+    const mapped = SOURCE_ROUTE_MAP[docPath];
+    assert.ok(mapped, `Expected SOURCE_ROUTE_MAP entry for ${docPath}`);
+    assert.equal(validLocalDocRoutes.has(mapped), true, `Mapped route ${mapped} for ${docPath} is not a synced local route`);
+  }
 });
 
 test('landing page AlphaSift Daily Picks link meets WCAG AA text contrast in light and dark themes', () => {

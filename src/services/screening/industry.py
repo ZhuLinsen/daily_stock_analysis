@@ -6,13 +6,13 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 
+from src.services.screening.config import get_screening_env_value
 from src.services.screening.normalize import (
     normalize_code as _normalize_code,
     safe_float as _safe_float,
@@ -439,12 +439,12 @@ def _resolve_akshare_board_cache_dir(cache_dir: str | Path | None | object) -> P
 
 def _default_akshare_board_cache_dir() -> Path:
     explicit = (
-        os.getenv("SCREENING_INDUSTRY_PROVIDER_CACHE_DIR", "").strip()
-        or os.getenv("INDUSTRY_PROVIDER_CACHE_DIR", "").strip()
+        get_screening_env_value("SCREENING_INDUSTRY_PROVIDER_CACHE_DIR").strip()
+        or get_screening_env_value("INDUSTRY_PROVIDER_CACHE_DIR").strip()
     )
     if explicit:
         return Path(explicit)
-    data_dir = Path(os.getenv("SCREENING_DATA_DIR", str(_PROJECT_ROOT / "data")))
+    data_dir = Path(get_screening_env_value("SCREENING_DATA_DIR", str(_PROJECT_ROOT / "data")))
     return data_dir / "industry_provider_cache"
 
 
@@ -458,8 +458,8 @@ def _resolve_cache_ttl_seconds(
     if cache_ttl_hours is not None:
         return float(cache_ttl_hours) * 3600
     raw_hours = (
-        os.getenv("SCREENING_INDUSTRY_PROVIDER_CACHE_TTL_HOURS", "").strip()
-        or os.getenv("INDUSTRY_PROVIDER_CACHE_TTL_HOURS", "").strip()
+        get_screening_env_value("SCREENING_INDUSTRY_PROVIDER_CACHE_TTL_HOURS").strip()
+        or get_screening_env_value("INDUSTRY_PROVIDER_CACHE_TTL_HOURS").strip()
         or "24"
     )
     return max(0.0, float(raw_hours)) * 3600

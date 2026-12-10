@@ -96,8 +96,9 @@ class AgentBackendStatusService:
         ).strip().lower()
         config.agent_litellm_model = (self._effective_map.get("AGENT_LITELLM_MODEL") or "").strip()
         config.agent_arch = (self._effective_map.get("AGENT_ARCH") or "single").strip().lower()
-        config.agent_mode = parse_env_bool(self._effective_map.get("AGENT_MODE"), default=False)
-        config._agent_mode_explicit = "AGENT_MODE" in self._effective_map
+        agent_mode_raw = str(self._effective_map.get("AGENT_MODE") or "").strip()
+        config.agent_mode = parse_env_bool(agent_mode_raw, default=False)
+        config._agent_mode_explicit = bool(agent_mode_raw)
         config.agent_orchestrator_timeout_s = parse_env_int(
             self._effective_map.get("AGENT_ORCHESTRATOR_TIMEOUT_S"),
             600,
