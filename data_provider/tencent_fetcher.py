@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
-"""Tencent direct daily K-line fetcher for A-share fallback routing."""
+"""Tencent direct daily K-lines and market breadth for A-share fallback routing."""
 
 from __future__ import annotations
 
 import logging
+import math
 import os
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from functools import partial
+from typing import Any, NamedTuple, Optional
 
 import pandas as pd
 import requests
@@ -16,15 +21,31 @@ try:
 except ImportError:  # pragma: no cover - dependency is present in supported installs
     xcals = None
 
+from src.core.trading_calendar import get_market_now
+from src.data.stock_index_loader import get_active_a_share_stock_codes
+
 from .base import BaseFetcher, DataFetchError, STANDARD_COLUMNS, normalize_stock_code, is_bse_code
 
 logger = logging.getLogger(__name__)
 
 _MAX_KLINE_BARS = 800
+_QUOTE_BATCH_SIZE = 80
+_QUOTE_WORKERS = 4
+_MARKET_STATS_BUDGET_SECONDS = 25
+_MIN_QUOTE_COVERAGE = 0.98
+_MARKET_CLOSE_TIMESTAMP = "150000"
+_QUOTE_ROW = re.compile(r'v_((?:sh|sz|bj)[0-9]{6})="([^"\r\n]*)";')
+
+
+class _MarketQuote(NamedTuple):
+    change: int | None
+    amount_yuan: float
+    limit_up: bool = False
+    limit_down: bool = False
 
 
 class TencentFetcher(BaseFetcher):
-    """Fetch qfq daily K-line data from Tencent's direct quote endpoint."""
+    """Fetch daily K-lines and broad-market quote aggregates from Tencent."""
 
     name = "TencentFetcher"
     # This direct endpoint is the last-resort A-share daily fallback. Keeping
@@ -103,19 +124,104 @@ class TencentFetcher(BaseFetcher):
         normalized = normalized[["date", "open", "high", "low", "close", "volume", "amount", "pct_chg"]]
         return normalized
 
+    def get_market_stats(
+        self, *, allow_cache: bool = True, require_close: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """Aggregate fresh quotes for the mainland session using the local equity roster."""
+        # Each call requests new quotes, including callers that disallow cached statistics.
+        now = get_market_now("cn")
+        if now.weekday() >= 5:
+            return None
+        trade_date = now.strftime("%Y%m%d")
+        symbols = tuple(_to_tencent_symbol(code) for code in get_active_a_share_stock_codes())
+        if {symbol[:2] for symbol in symbols} != {"sh", "sz", "bj"}:
+            logger.info("Tencent market stats skipped: mainland equity roster is unavailable")
+            return None
+
+        batch_count = math.ceil(len(symbols) / _QUOTE_BATCH_SIZE)
+        # Spread each exchange across batches so a lost batch does not erase a board.
+        batches = (symbols[offset::batch_count] for offset in range(batch_count))
+        fetch_batch = partial(
+            self._fetch_market_stats_batch,
+            trade_date=trade_date,
+            require_close=require_close,
+            deadline=time.monotonic() + _MARKET_STATS_BUDGET_SECONDS,
+        )
+        quotes: dict[str, _MarketQuote] = {}
+        with ThreadPoolExecutor(max_workers=_QUOTE_WORKERS) as pool:
+            for batch in pool.map(fetch_batch, batches):
+                quotes.update(batch)
+
+        priced = [quote for quote in quotes.values() if quote.change is not None]
+        if len(quotes) < len(symbols) * _MIN_QUOTE_COVERAGE or not priced:
+            logger.info(
+                "Tencent market stats skipped: received=%s expected=%s priced=%s session=%s",
+                len(quotes), len(symbols), len(priced), trade_date,
+            )
+            return None
+
+        # The existing turnover field represents the Shanghai and Shenzhen markets.
+        amount = math.fsum(quote.amount_yuan for symbol, quote in quotes.items() if not symbol.startswith("bj"))
+        if amount <= 0:
+            return None
+        return {
+            "up_count": sum(quote.change == 1 for quote in priced),
+            "down_count": sum(quote.change == -1 for quote in priced),
+            "flat_count": sum(quote.change == 0 for quote in priced),
+            "limit_up_count": sum(quote.limit_up for quote in priced),
+            "limit_down_count": sum(quote.limit_down for quote in priced),
+            "total_amount": amount / 1e8,
+            "coverage": {
+                "received": len(quotes),
+                "expected": len(symbols),
+                "trade_date": now.date().isoformat(),
+                **({"closing_quotes_verified": True} if require_close else {}),
+            },
+        }
+
+    def _fetch_market_stats_batch(
+        self, symbols: tuple[str, ...], *, trade_date: str, require_close: bool, deadline: float,
+    ) -> dict[str, _MarketQuote]:
+        quotes: dict[str, _MarketQuote] = {}
+        pending = set(symbols)
+        for _ in range(2):
+            remaining = deadline - time.monotonic()
+            if not pending or remaining <= 0:
+                break
+            try:
+                response = self._request_quotes(
+                    tuple(sorted(pending)),
+                    timeout=(min(3, remaining / 2), min(5, remaining / 2)),
+                )
+            except requests.RequestException as exc:
+                logger.debug("Tencent market quote batch failed: %s", type(exc).__name__)
+                continue
+
+            for symbol, payload in _QUOTE_ROW.findall(response):
+                if symbol not in pending:
+                    continue
+                quote = _parse_market_quote(symbol, payload, trade_date, require_close=require_close)
+                if quote is not None:
+                    quotes[symbol] = quote
+                    pending.remove(symbol)
+        return quotes
+
+    def _request_quotes(self, symbols: tuple[str, ...], *, timeout: float | tuple[float, float]) -> str:
+        response = requests.get(
+            f"{self._QUOTE_ENDPOINT}={','.join(symbols)}",
+            headers={"Referer": "https://finance.qq.com", "User-Agent": "Mozilla/5.0"},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        response.encoding = "gbk"
+        return response.text
+
     def get_stock_name(self, stock_code: str) -> Optional[str]:
         symbol = _to_tencent_symbol(stock_code)
         if not symbol:
             return None
         try:
-            response = requests.get(
-                f"{self._QUOTE_ENDPOINT}={symbol}",
-                headers={"Referer": "https://finance.qq.com", "User-Agent": "Mozilla/5.0"},
-                timeout=self._HTTP_TIMEOUT_SECONDS,
-            )
-            response.raise_for_status()
-            response.encoding = "gbk"
-            content = response.text.strip()
+            content = self._request_quotes((symbol,), timeout=self._HTTP_TIMEOUT_SECONDS).strip()
             data_start = content.find('"')
             data_end = content.rfind('"')
             if data_start == -1 or data_end <= data_start:
@@ -132,6 +238,58 @@ class TencentFetcher(BaseFetcher):
                 exc_info=True,
             )
             return None
+
+
+def _quote_number(value: str) -> float | None:
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _parse_market_quote(
+    symbol: str, payload: str, trade_date: str, *, require_close: bool,
+) -> _MarketQuote | None:
+    fields = payload.split("~")
+    # Field 30 is YYYYMMDDhhmmss. Field 40 identifies halted or delisted symbols.
+    if len(fields) < 49 or fields[2] != symbol[2:]:
+        return None
+    timestamp = fields[30]
+    if len(timestamp) != 14 or not timestamp.isascii() or not timestamp.isdigit() or timestamp[:8] != trade_date:
+        return None
+    status = fields[40].strip()
+    if status == "D":
+        return _MarketQuote(None, 0.0)
+
+    # Field 35 carries price/volume/turnover in yuan, while field 37 uses 10,000 yuan.
+    traded = fields[35].split("/")
+    amount = _quote_number(traded[2]) if len(traded) == 3 else None
+    if amount is None:
+        amount_wan = _quote_number(fields[37])
+        if amount_wan is None:
+            return None
+        amount = amount_wan * 1e4
+    # A confirmed zero-turnover suspension has no closing price to contribute.
+    if status == "S" and amount == 0:
+        return _MarketQuote(None, 0.0)
+    if require_close and timestamp[8:] < _MARKET_CLOSE_TIMESTAMP:
+        return None
+    if status == "S":
+        return _MarketQuote(None, amount)
+
+    price = _quote_number(fields[3])
+    previous = _quote_number(fields[4])
+    if not price or not previous:
+        return None
+    change = (price > previous) - (price < previous)
+    # Use the quote's published limits, including risk-warning and listing-day rules.
+    return _MarketQuote(
+        change,
+        amount,
+        limit_up=change > 0 and price == _quote_number(fields[47]),
+        limit_down=change < 0 and price == _quote_number(fields[48]),
+    )
 
 
 def _to_tencent_symbol(stock_code: str) -> str:

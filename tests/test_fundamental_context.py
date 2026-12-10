@@ -16,6 +16,7 @@ import numpy as np
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from data_provider.base import DataFetcherManager
+from src.analyzer import AnalysisResult, stabilize_decision_with_structure
 
 
 class _DummyFetcher:
@@ -278,6 +279,21 @@ class TestFundamentalContext(unittest.TestCase):
         self.assertEqual(ctx["coverage"].get("capital_flow"), "not_supported")
         self.assertEqual(ctx["coverage"].get("dragon_tiger"), "not_supported")
         self.assertEqual(ctx["coverage"].get("boards"), "not_supported")
+
+        result = AnalysisResult(
+            code="159915.SZ",
+            name="创业板ETF",
+            sentiment_score=85,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+        )
+        stabilize_decision_with_structure(result, fundamental_context=ctx)
+        self.assertEqual(result.decision_type, "buy")
+        self.assertEqual(result.operation_advice, "买入")
+        self.assertEqual(result.sentiment_score, 85)
+        self.assertFalse(result.dashboard["decision_stability"]["applied"])
+        self.assertNotIn("reason", result.dashboard["decision_stability"])
 
     def test_sector_rankings_use_ordered_fallback(self) -> None:
         akshare = _DummyFetcher("AkshareFetcher", priority=5, rankings=None)

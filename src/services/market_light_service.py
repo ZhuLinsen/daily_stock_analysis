@@ -93,7 +93,7 @@ def load_previous_snapshot(
             elif trade_date < best_trade_date:
                 continue
             try:
-                candidate = MarketLightSnapshot.model_validate(snapshot).model_dump()
+                candidate = MarketLightSnapshot.model_validate(snapshot).model_dump(exclude_none=True)
             except Exception as exc:
                 logger.warning(
                     "invalid persisted market light snapshot: row_id=%s region=%s trade_date=%s error=%s",

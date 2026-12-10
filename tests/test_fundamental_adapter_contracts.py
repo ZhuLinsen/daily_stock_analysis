@@ -119,7 +119,42 @@ def test_capital_flow_without_valid_date_is_unavailable(monkeypatch, dates):
     ))
     result = AkshareFundamentalAdapter().get_capital_flow("000001")
     assert result["stock_flow"] == {}
-    assert result["status"] == "not_supported"
+    assert result["status"] == "partial"
+
+
+@pytest.mark.parametrize("supplemented", [False, True])
+def test_capital_flow_reports_request_errors_and_honors_supplement(monkeypatch, supplemented):
+    from data_provider.base import DataFetcherManager
+    from src.agent.tools.data_tools import _handle_get_capital_flow
+
+    def unavailable(**kwargs):
+        raise ConnectionError("upstream unavailable")
+
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(
+        stock_individual_fund_flow=unavailable,
+        stock_sector_fund_flow_rank=unavailable,
+    ))
+    cfg = SimpleNamespace(fundamental_fetch_timeout_seconds=2.0, fundamental_retry_max=1)
+    monkeypatch.setattr("src.config.get_config", lambda: cfg)
+    fetchers = []
+    if supplemented:
+        fetchers.append(SimpleNamespace(
+            name="SupplementFetcher",
+            priority=0,
+            capital_flow_markets={"cn"},
+            get_capital_flow=lambda code: {"stock_flow": {"main_net_inflow": 20}},
+        ))
+    manager = DataFetcherManager(fetchers=fetchers)
+    monkeypatch.setattr("src.agent.tools.data_tools._get_fetcher_manager", lambda: manager)
+
+    flow = _handle_get_capital_flow("600519")
+
+    assert flow["status"] == ("ok" if supplemented else "failed")
+    assert flow["main_net_inflow"] == (20 if supplemented else None)
+    assert flow["errors"] == [
+        "stock_individual_fund_flow:ConnectionError",
+        "stock_sector_fund_flow_rank:ConnectionError",
+    ]
 
 
 def test_capital_flow_real_akshare_request_uses_shenzhen_security(monkeypatch):
@@ -198,6 +233,107 @@ def test_capital_flow_real_akshare_missing_sector_amounts_reach_manager_and_agen
     assert tool_result["errors"] == []
     assert [value for kind, value in calls if kind == "stock"] == ["1.600519", "1.600519"]
     assert any(kind == "sector" for kind, _ in calls)
+
+
+@pytest.mark.parametrize(
+    ("stock_klines", "sector_total", "sector_diff"),
+    [
+        (
+            [],
+            1,
+            [
+                {
+                    "f2": 100, "f3": 1, "f12": "BK0001",
+                    "f14": "行业A", "f62": "-", "f66": "-", "f69": "-",
+                    "f72": "-", "f75": "-", "f78": "-", "f81": "-",
+                    "f84": "-", "f87": "-", "f124": 0, "f184": "-",
+                    "f204": "股票A", "f205": "600519", "f206": 1,
+                }
+            ],
+        ),
+        (
+            ["2026-09-30,-,-,-,-,-,-,-,-,-,-,-,-,-,-"],
+            0,
+            [],
+        ),
+    ],
+)
+def test_capital_flow_real_akshare_empty_payloads_report_partial_and_do_not_claim_screening_coverage(
+    monkeypatch, stock_klines, sector_total, sector_diff
+):
+    import requests
+
+    from data_provider.base import DataFetcherManager
+    from src.agent.tools.data_tools import _handle_get_capital_flow
+    from src.analyzer import AnalysisResult, stabilize_decision_with_structure
+    from src.services.screening.dsa_provider import _build_dsa_summary
+    from src.services.screening.models import Pick
+    from src.services.screening.ranker import _format_dsa_context_for_prompt
+    from src.services.screening_service import _build_dsa_analysis_summary, _compact_fundamental_context
+
+    def get(url, params, **kwargs):
+        if "secid" in params:
+            return SimpleNamespace(json=lambda: {"data": {"klines": stock_klines}})
+        return SimpleNamespace(json=lambda: {"data": {"total": sector_total, "diff": sector_diff}})
+
+    monkeypatch.setattr(requests, "get", get)
+    cfg = SimpleNamespace(
+        enable_fundamental_pipeline=True,
+        fundamental_cache_ttl_seconds=0,
+        fundamental_stage_timeout_seconds=5.0,
+        fundamental_fetch_timeout_seconds=2.0,
+        fundamental_retry_max=1,
+    )
+    monkeypatch.setattr("src.config.get_config", lambda: cfg)
+    manager = DataFetcherManager(fetchers=[])
+    monkeypatch.setattr(manager, "get_realtime_quote", lambda code, **kw: None)
+    monkeypatch.setattr(manager, "_call_fundamental_bundle", lambda code, **kw: {"status": "not_supported"})
+    monkeypatch.setattr(manager, "get_dragon_tiger_context", lambda code, **kw: {
+        "status": "not_supported", "data": {}, "source_chain": [], "errors": [],
+    })
+    monkeypatch.setattr(manager, "get_board_context", lambda code, **kw: {
+        "status": "not_supported", "data": {}, "source_chain": [], "errors": [],
+    })
+    monkeypatch.setattr("src.agent.tools.data_tools._get_fetcher_manager", lambda: manager)
+
+    flow_ctx = manager.get_capital_flow_context("600519")
+    assert flow_ctx["status"] == "partial"
+    assert flow_ctx["errors"] == []
+
+    tool_result = _handle_get_capital_flow("600519")
+    assert tool_result["status"] == "partial"
+    assert tool_result["errors"] == []
+
+    full_ctx = manager.get_fundamental_context("600519")
+    result = AnalysisResult(
+        code="600519",
+        name="贵州茅台",
+        sentiment_score=85,
+        trend_prediction="看多",
+        operation_advice="买入",
+        decision_type="buy",
+    )
+    stabilize_decision_with_structure(result, fundamental_context=full_ctx)
+    assert result.decision_type == "hold"
+    assert result.dashboard["decision_stability"]["capital_flow_status"] == "资金流数据缺失"
+
+    compact_fund = _compact_fundamental_context(full_ctx)
+    assert compact_fund["coverage"]["capital_flow"] == "partial"
+    summary_service = _build_dsa_analysis_summary({"code": "600519"}, {}, compact_fund, {}, {})
+    assert "capital_flow" not in summary_service
+
+    pick = Pick(
+        rank=1,
+        code="600519",
+        name="贵州茅台",
+        final_score=80.0,
+        screen_score=80.0,
+        dsa_context={"fundamentals": compact_fund},
+    )
+    summary_provider = _build_dsa_summary(pick, pick.dsa_context, [])
+    prompt_ctx = _format_dsa_context_for_prompt(pick)
+    assert "capital_flow" not in summary_provider
+    assert "capital_flow" not in prompt_ctx
 
 
 @pytest.mark.parametrize("now, expected", [

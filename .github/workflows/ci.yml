@@ -68,7 +68,7 @@ jobs:
             desktop_upgrade:
               - '{apps/dsa-desktop/main.js,apps/dsa-desktop/installer.nsh,apps/dsa-desktop/package*.json,main.py,scripts/build-desktop.ps1,scripts/build-desktop-macos.sh,scripts/install-macos.sh,scripts/smoke-desktop-upgrade.py,.github/workflows/ci.yml}'
             futu_packaging:
-              - '{requirements.txt,main.py,src/brokers/futu/**,scripts/build-backend.ps1,scripts/build-backend-macos.sh,scripts/build-desktop-macos.sh,scripts/macos-signature-audit.sh,scripts/build-all.ps1,scripts/build-all-macos.sh,scripts/build-desktop.ps1,scripts/install-macos.sh,scripts/smoke-desktop-upgrade.py,apps/dsa-desktop/**,.github/workflows/ci.yml,.github/workflows/release.yml}'
+              - '{requirements.txt,main.py,src/brokers/futu/**,scripts/build-backend.ps1,scripts/build-backend-macos.sh,scripts/build-desktop-macos.sh,scripts/macos-signature-audit.sh,scripts/build-all.ps1,scripts/build-all-macos.sh,scripts/build-desktop.ps1,scripts/install-macos.sh,scripts/smoke-desktop-upgrade.py,apps/dsa-desktop/**,.github/workflows/ci.yml}'
               - '!**/*.md'
             frontend_code:
               - '{apps/dsa-web/**,scripts/web_auth_smoke.sh}'
