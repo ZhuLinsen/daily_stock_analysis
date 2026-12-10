@@ -278,7 +278,10 @@ class Config:
     llm_min_coverage: float = 0.60
     llm_context_max_chars: int = 4000
     llm_timeout_sec: float = 60.0
-    llm_max_tokens: int = 2048
+    # 大候选池走精简 schema（ranked 每项只保留 code/llm_score/confidence/reason/
+    # risk/risk_flags），30 个候选的响应从 6-7k 降到约 2-3k 输出 token。4096 在
+    # 所有支持模型的输出上限内（Claude 8192、gpt-4o-mini 16384），因此不需要按模型裁剪。
+    llm_max_tokens: int = 4096
 
     # Snapshot data source priority
     snapshot_source_priority: list[str] = field(
@@ -468,7 +471,7 @@ class Config:
             llm_min_coverage=floating("LLM_MIN_COVERAGE", 0.60),
             llm_context_max_chars=max(500, integer("LLM_CONTEXT_MAX_CHARS", 4000)),
             llm_timeout_sec=max(1.0, floating("LLM_TIMEOUT_SEC", 60.0)),
-            llm_max_tokens=max(1, integer("LLM_MAX_TOKENS", 2048)),
+            llm_max_tokens=max(1, integer("LLM_MAX_TOKENS", 4096)),
             snapshot_source_priority=_resolve_snapshot_source_priority(env),
             fallback_snapshot_path=fallback_snapshot_path,
             snapshot_cache_ttl_seconds=max(
