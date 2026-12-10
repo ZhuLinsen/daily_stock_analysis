@@ -17,7 +17,12 @@ from src.services.screening.dsa_provider import apply_dsa_provider_context
 from src.services.screening import pipeline as screening_pipeline
 from src.services.screening import post_analysis as screening_post_analysis
 from src.services.screening.filter import apply_hard_filters
-from src.services.screening.config import Config as ScreeningRuntimeConfig
+from src.services.screening.config import (
+    DEFAULT_RANKING_MAX_TOKENS,
+    DEFAULT_RANKING_TIMEOUT_SEC,
+    DEFAULT_RANKING_TOTAL_BUDGET_SEC,
+    Config as ScreeningRuntimeConfig,
+)
 from src.services.screening.models import HardFilterConfig, Pick, ScreeningConfig, Strategy
 from src.services.screening.scorer import compute_screen_scores
 from src.services.screening import snapshot as screening_snapshot
@@ -156,6 +161,24 @@ def test_screening_config_reads_snapshot_cache_ttl() -> None:
         config = ScreeningRuntimeConfig.from_env()
 
     assert config.snapshot_cache_ttl_seconds == 120.0
+
+
+def test_screening_ranking_defaults_fit_a_full_ranking_json() -> None:
+    # 30 个候选取值的完整排名 JSON 约需 6-7k 输出 token，推理型模型还要额外消耗
+    # reasoning token；默认值过小会把响应截断成非法 JSON，整轮 LLM 重排降级。
+    with patch.dict(os.environ, {}, clear=False):
+        for key in ("LLM_MAX_TOKENS", "LLM_MAX_RETRIES", "LLM_TIMEOUT_SEC", "LLM_RERANK_TOTAL_BUDGET_SEC"):
+            os.environ.pop(key, None)
+        config = ScreeningRuntimeConfig.from_env()
+
+    assert config.llm_max_tokens == DEFAULT_RANKING_MAX_TOKENS
+    assert config.llm_max_tokens >= 16384
+    assert config.llm_max_retries >= 2
+    assert config.llm_timeout_sec == DEFAULT_RANKING_TIMEOUT_SEC
+    assert config.llm_timeout_sec >= 120
+    # 同步选股客户端只等 180 秒，整轮重排的总预算必须留出余量。
+    assert config.llm_total_budget_sec == DEFAULT_RANKING_TOTAL_BUDGET_SEC
+    assert 0 < config.llm_total_budget_sec <= 170
 
 
 def test_pipeline_passes_daily_history_cache_settings_to_enrichment(monkeypatch) -> None:

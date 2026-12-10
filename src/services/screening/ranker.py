@@ -6,6 +6,7 @@
 import copy
 import json
 import logging
+import time
 from dataclasses import dataclass
 
 from src.agent.provider_trace import resolved_model_provider_identity
@@ -48,6 +49,11 @@ def _normalize_code(value: object) -> str:
 
 logger = logging.getLogger(__name__)
 _DEFAULT_RANKING_PROMPT_MAX_CHARS = 24_000
+# 一次重排要跑多模型 × 多次重试，每次单独计时会让总耗时无上界；同步选股接口的
+# 客户端只等 180 秒，所以整轮重排共用一个总预算。
+_DEFAULT_RANKING_TOTAL_BUDGET_SEC = 150.0
+# 剩余预算低于这个值时不值得再发一次请求，直接降级。
+_MIN_ATTEMPT_BUDGET_SEC = 5.0
 _PROMPT_TRIM_MARKER = "[prompt_trimmed]"
 _RANKING_RETRY_INSTRUCTIONS = (
     "\n\n上一次输出没有满足结构化覆盖率要求。"
@@ -110,6 +116,7 @@ def rank_candidates(
     channels: list[dict[str, object]] | None = None,
     config_path: str = "",
     timeout_sec: float = 60.0,
+    total_budget_sec: float | None = _DEFAULT_RANKING_TOTAL_BUDGET_SEC,
     max_prompt_chars: int | None = _DEFAULT_RANKING_PROMPT_MAX_CHARS,
     max_tokens: int | None = 2048,
 ) -> list[Pick]:
@@ -134,6 +141,7 @@ def rank_candidates(
         channels=channels,
         config_path=config_path,
         timeout_sec=timeout_sec,
+        total_budget_sec=total_budget_sec,
         max_prompt_chars=max_prompt_chars,
         max_tokens=max_tokens,
     ).picks
@@ -218,6 +226,7 @@ def rank_candidates_with_metadata(
     channels: list[dict[str, object]] | None = None,
     config_path: str = "",
     timeout_sec: float = 60.0,
+    total_budget_sec: float | None = _DEFAULT_RANKING_TOTAL_BUDGET_SEC,
     max_prompt_chars: int | None = _DEFAULT_RANKING_PROMPT_MAX_CHARS,
     degradation: list[str] | None = None,
     max_tokens: int | None = 2048,
@@ -245,6 +254,12 @@ def rank_candidates_with_metadata(
     last_coverage = 0.0
     failure_reason = "no_model_configured"
 
+    deadline = (
+        time.monotonic() + float(total_budget_sec)
+        if total_budget_sec is not None and float(total_budget_sec) > 0
+        else None
+    )
+
     for candidate_model in model_chain:
         attempted_models.append(candidate_model)
         cand_api_key, cand_base_url, _cand_key_prov, _cand_key_orig = _resolve_candidate_credentials(
@@ -255,6 +270,14 @@ def rank_candidates_with_metadata(
         )
         model_errors: list[str] = []
         for attempt in range(max_retries + 1):
+            attempt_timeout = timeout_sec
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < _MIN_ATTEMPT_BUDGET_SEC:
+                    failure_reason = "timeout_budget_exhausted"
+                    model_errors.append(f"budget_exhausted:{remaining:.1f}s")
+                    break
+                attempt_timeout = min(float(timeout_sec), remaining)
             attempt_prompt = prompt
             if attempt:
                 attempt_prompt += _RANKING_RETRY_INSTRUCTIONS
@@ -273,7 +296,7 @@ def rank_candidates_with_metadata(
                     silent=silent,
                     channels=channels or [],
                     config_path=config_path,
-                    timeout_sec=timeout_sec,
+                    timeout_sec=attempt_timeout,
                     max_tokens=max_tokens,
                     _primary_model=llm_model,
                 )

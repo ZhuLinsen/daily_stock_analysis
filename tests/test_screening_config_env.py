@@ -24,6 +24,7 @@ from src.services.screening import snapshot as screening_snapshot
 from src.services.screening import snapshot_us as screening_snapshot_us
 from src.services.screening import source_guard as screening_source_guard
 from src.services.screening.config import (
+    DEFAULT_RANKING_MAX_TOKENS,
     Config as ScreeningPipelineConfig,
     get_screening_env_value,
     screening_runtime_env,
@@ -547,8 +548,8 @@ class ScreeningConfigIntEnvTestCase(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.llm_max_tokens, 2048)
-        self.assertEqual(config.llm_max_retries, 1)
+        self.assertEqual(config.llm_max_tokens, DEFAULT_RANKING_MAX_TOKENS)
+        self.assertEqual(config.llm_max_retries, 2)
         self.assertEqual(config.daily_lookback_days, 120)
         self.assertEqual(config.dsa_timeout_sec, 120.0)
         self.assertEqual(config.post_analyzer_timeout_sec, 120.0)
@@ -557,7 +558,7 @@ class ScreeningConfigIntEnvTestCase(unittest.TestCase):
         with self.assertLogs("src.config", level="WARNING") as logs:
             config = self._from_env({"LLM_MAX_TOKENS": "4k"})
 
-        self.assertEqual(config.llm_max_tokens, 2048)
+        self.assertEqual(config.llm_max_tokens, DEFAULT_RANKING_MAX_TOKENS)
         self.assertIn("LLM_MAX_TOKENS", "\n".join(logs.output))
 
     def test_valid_int_env_and_minimum_clamp_unchanged(self) -> None:

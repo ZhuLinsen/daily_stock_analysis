@@ -527,6 +527,38 @@ def test_rank_candidates_with_metadata_does_not_mutate_candidates_when_coverage_
     assert candidates[0].llm_sector == ""
 
 
+def test_rank_candidates_with_metadata_shares_one_total_budget_across_attempts() -> None:
+    candidates = [
+        Pick(rank=1, code="600519", name="贵州茅台", final_score=90.0, screen_score=90.0),
+        Pick(rank=2, code="000001", name="平安银行", final_score=80.0, screen_score=80.0),
+    ]
+    timeouts: list[float] = []
+    clock = {"now": 0.0}
+
+    def call_llm(_prompt, _api_key, _model, _base_url, **kwargs):
+        timeouts.append(round(kwargs["timeout_sec"], 1))
+        clock["now"] += 80.0  # 每次尝试都烧掉 80 秒
+        return "I cannot provide structured output."
+
+    with patch("src.services.screening.ranker.time.monotonic", side_effect=lambda: clock["now"]):
+        with patch("src.services.screening.ranker._call_llm", side_effect=call_llm):
+            result = rank_candidates_with_metadata(
+                candidates,
+                "test hints",
+                "test-key",
+                "deepseek/deepseek-chat",
+                timeout_sec=120.0,
+                total_budget_sec=150.0,
+                min_coverage=1.0,
+                max_retries=2,
+            )
+
+    # 第 1 次拿到完整的 120 秒；第 2 次只剩 150-80=70 秒；第 3 次预算已耗尽
+    assert timeouts == [120.0, 70.0]
+    assert result.ranked is False
+    assert result.failure_reason == "timeout_budget_exhausted"
+
+
 def test_rank_candidates_with_metadata_tries_fallback_after_invalid_json() -> None:
     candidates = [
         Pick(rank=1, code="600519", name="贵州茅台", final_score=90.0, screen_score=90.0),

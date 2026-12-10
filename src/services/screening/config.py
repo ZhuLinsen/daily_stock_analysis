@@ -31,6 +31,15 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_POST_ANALYZERS = ["scorecard"]
 DEFAULT_LLM_MODEL = "gemini/gemini-4-hydrogen"
+# 30 个候选取值的完整排名 JSON 约需 6-7k 输出 token，推理型模型还会额外消耗
+# 2-8k reasoning token；上限过小会把 JSON 截断成非法响应，整轮 LLM 重排降级为纯因子排序。
+# 超出模型自身上限的预算由 src/llm 的参数恢复层自动收敛，这里只给一个够用的上界。
+DEFAULT_RANKING_MAX_TOKENS = 24576
+# 推理型模型单次要 40-80 秒才能输出完整排名 JSON，超时路径不重试，因此要给足单次预算。
+DEFAULT_RANKING_TIMEOUT_SEC = 120.0
+# 多模型 × 多次重试会串联出无上界的总耗时，而同步选股接口的 Web 客户端只等 180 秒
+# （apps/dsa-web/src/api/screening.ts），整轮重排共用这个总预算。
+DEFAULT_RANKING_TOTAL_BUDGET_SEC = 150.0
 DEFAULT_SNAPSHOT_SOURCE_PRIORITY = ["sina", "efinance", "akshare_em", "em_datacenter"]
 TUSHARE_FIRST_SOURCE_PRIORITY = ["tushare", "sina", "efinance", "akshare_em", "em_datacenter"]
 _ENV_FILE_LOCK = threading.RLock()
@@ -274,11 +283,12 @@ class Config:
     llm_rank_weight: float = 0.40
     llm_candidate_multiplier: int = 6
     llm_max_candidates: int = 30
-    llm_max_retries: int = 1
+    llm_max_retries: int = 2
     llm_min_coverage: float = 0.60
     llm_context_max_chars: int = 4000
-    llm_timeout_sec: float = 60.0
-    llm_max_tokens: int = 2048
+    llm_timeout_sec: float = DEFAULT_RANKING_TIMEOUT_SEC
+    llm_total_budget_sec: float = DEFAULT_RANKING_TOTAL_BUDGET_SEC
+    llm_max_tokens: int = DEFAULT_RANKING_MAX_TOKENS
 
     # Snapshot data source priority
     snapshot_source_priority: list[str] = field(
@@ -464,11 +474,15 @@ class Config:
             llm_rank_weight=floating("LLM_RANK_WEIGHT", 0.40),
             llm_candidate_multiplier=max(1, integer("LLM_CANDIDATE_MULTIPLIER", 6)),
             llm_max_candidates=max(1, integer("LLM_MAX_CANDIDATES", 30)),
-            llm_max_retries=max(0, integer("LLM_MAX_RETRIES", 1)),
+            llm_max_retries=max(0, integer("LLM_MAX_RETRIES", 2)),
             llm_min_coverage=floating("LLM_MIN_COVERAGE", 0.60),
             llm_context_max_chars=max(500, integer("LLM_CONTEXT_MAX_CHARS", 4000)),
-            llm_timeout_sec=max(1.0, floating("LLM_TIMEOUT_SEC", 60.0)),
-            llm_max_tokens=max(1, integer("LLM_MAX_TOKENS", 2048)),
+            llm_timeout_sec=max(1.0, floating("LLM_TIMEOUT_SEC", DEFAULT_RANKING_TIMEOUT_SEC)),
+            llm_total_budget_sec=max(
+                0.0,
+                floating("LLM_RERANK_TOTAL_BUDGET_SEC", DEFAULT_RANKING_TOTAL_BUDGET_SEC),
+            ),
+            llm_max_tokens=max(1, integer("LLM_MAX_TOKENS", DEFAULT_RANKING_MAX_TOKENS)),
             snapshot_source_priority=_resolve_snapshot_source_priority(env),
             fallback_snapshot_path=fallback_snapshot_path,
             snapshot_cache_ttl_seconds=max(
