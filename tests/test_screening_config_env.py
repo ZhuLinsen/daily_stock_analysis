@@ -547,7 +547,7 @@ class ScreeningConfigIntEnvTestCase(unittest.TestCase):
             }
         )
 
-        self.assertEqual(config.llm_max_tokens, 2048)
+        self.assertEqual(config.llm_max_tokens, 4096)
         self.assertEqual(config.llm_max_retries, 1)
         self.assertEqual(config.daily_lookback_days, 120)
         self.assertEqual(config.dsa_timeout_sec, 120.0)
@@ -557,7 +557,7 @@ class ScreeningConfigIntEnvTestCase(unittest.TestCase):
         with self.assertLogs("src.config", level="WARNING") as logs:
             config = self._from_env({"LLM_MAX_TOKENS": "4k"})
 
-        self.assertEqual(config.llm_max_tokens, 2048)
+        self.assertEqual(config.llm_max_tokens, 4096)
         self.assertIn("LLM_MAX_TOKENS", "\n".join(logs.output))
 
     def test_valid_int_env_and_minimum_clamp_unchanged(self) -> None:

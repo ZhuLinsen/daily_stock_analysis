@@ -14,7 +14,12 @@ import pytest
 from src.llm.generation_params import clear_litellm_generation_param_recovery_cache
 from src.llm.transport import use_transport
 from src.services.screening.models import Pick
-from src.services.screening.ranker import _RANKING_SYSTEM_INSTRUCTIONS, _call_llm, rank_candidates_with_metadata
+from src.services.screening.ranker import (
+    _RANKING_SYSTEM_INSTRUCTIONS,
+    _build_ranking_prompt,
+    _call_llm,
+    rank_candidates_with_metadata,
+)
 
 
 class _FakeRankerTransport:
@@ -525,6 +530,33 @@ def test_rank_candidates_with_metadata_does_not_mutate_candidates_when_coverage_
     assert candidates[0].llm_score is None
     assert candidates[0].risk_summary == ""
     assert candidates[0].llm_sector == ""
+
+
+def _candidates(count: int) -> list[Pick]:
+    return [
+        Pick(rank=i + 1, code=f"60{i:04d}", name=f"股票{i}", final_score=90.0 - i, screen_score=90.0 - i)
+        for i in range(count)
+    ]
+
+
+def test_large_candidate_pool_asks_for_compact_ranking_schema() -> None:
+    degradation: list[str] = []
+    prompt = _build_ranking_prompt(_candidates(30), "hints", degradation=degradation)
+
+    # 富字段（thesis/catalysts/watch_items…）在 30 个候选时会占 6-7k 输出 token，
+    # 超过默认输出预算；候选一多只要求排序必需的字段。
+    assert '"thesis"' not in prompt
+    assert '"llm_score"' in prompt
+    assert '"reason"' in prompt
+    assert any("schema compacted" in item for item in degradation)
+
+
+def test_small_candidate_pool_keeps_full_ranking_schema() -> None:
+    degradation: list[str] = []
+    prompt = _build_ranking_prompt(_candidates(8), "hints", degradation=degradation)
+
+    assert '"thesis"' in prompt
+    assert not any("schema compacted" in item for item in degradation)
 
 
 def test_rank_candidates_with_metadata_tries_fallback_after_invalid_json() -> None:
