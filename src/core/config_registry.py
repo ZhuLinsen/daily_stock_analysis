@@ -86,6 +86,9 @@ WEB_SETTINGS_HIDDEN_FROM_UI = {
     # CLI-only schedule-mode behavior (python main.py --schedule); the WebUI
     # runtime scheduler does not consult the startup dedup gate.
     "SCHEDULE_STARTUP_DEDUP",
+    # Backend-only opt-in for the A-share sentiment LLM narrative layer
+    # (issue #1939): manual API trigger, default off, no Web settings surface.
+    "MARKET_SENTIMENT_NARRATIVE_ENABLED",
 }
 
 _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
