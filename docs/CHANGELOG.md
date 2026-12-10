@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 选股 LLM 重排在 30 个候选时要返回 6-7k 输出 token 的富字段 JSON，超过默认输出上限（2048），响应被截断成非法 JSON 后整轮降级为纯因子排序（`momentum_quality` 等策略退化成清一色银行股）。候选池超过 12 只时改为只要求排序必需字段（`code`/`llm_score`/`confidence`/`reason`/`risk`/`risk_flags`），响应降到约 2-3k 输出 token；默认上限同步提升到 4096，仍在所有支持模型的输出上限之内。推理型模型需自行上调 `LLM_MAX_TOKENS`。
+
 - [改进] 发布门禁和各平台构建固定使用已验证的标签提交，公开镜像发布前检查发布说明和桌面附件。
 
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->

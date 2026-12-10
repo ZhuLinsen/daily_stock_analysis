@@ -48,6 +48,10 @@ def _normalize_code(value: object) -> str:
 
 logger = logging.getLogger(__name__)
 _DEFAULT_RANKING_PROMPT_MAX_CHARS = 24_000
+# 每个候选的富字段（thesis/catalysts/tags/watch_items/invalidators/style_fit…）在 30 个
+# 候选时要占 6-7k 输出 token。候选一多就只要求排序必需的字段，输出降到约 1/3，
+# 这样默认输出预算就够用，不必为了推理型模型把单次预算抬到很高。
+_COMPACT_SCHEMA_MIN_CANDIDATES = 12
 _PROMPT_TRIM_MARKER = "[prompt_trimmed]"
 _RANKING_RETRY_INSTRUCTIONS = (
     "\n\n上一次输出没有满足结构化覆盖率要求。"
@@ -350,8 +354,11 @@ def _build_ranking_prompt(
         max_chars = max(int(max_chars) - len(_RANKING_SYSTEM_INSTRUCTIONS), 0)
     hints_text = hints.strip() or "无额外排序提示。"
     context_text = context.strip() or "无额外上下文。只能基于候选池结构化数据和策略偏好判断。"
+    compact = len(candidates) > _COMPACT_SCHEMA_MIN_CANDIDATES
+    if compact and degradation is not None:
+        degradation.append(f"LLM ranking schema compacted: candidates={len(candidates)}")
     candidates_text = "\n".join(_format_candidate_for_prompt(p) for p in candidates)
-    prompt = _render_ranking_prompt(hints_text, context_text, candidates_text)
+    prompt = _render_ranking_prompt(hints_text, context_text, candidates_text, compact=compact)
     if max_chars is None or len(prompt) <= max_chars:
         return prompt
     return _build_bounded_ranking_prompt(
@@ -363,7 +370,37 @@ def _build_ranking_prompt(
     )
 
 
-def _render_ranking_prompt(hints: str, context: str, candidates_text: str) -> str:
+_RANKING_FULL_FIELDS = """      "code": "股票代码",
+      "llm_score": 0-100,
+      "confidence": 0-1,
+      "sector": "行业/主题短标签，优先参考候选的 industry/concepts，并尽量统一，如 券商、银行、医药、AI算力",
+      "theme": "主要交易逻辑或主题",
+      "thesis": "该候选入选的核心投资假设",
+      "reason": "一句话排序理由",
+      "risk": "一句话主要风险",
+      "catalysts": ["潜在催化1", "潜在催化2"],
+      "risk_flags": ["风险标签1"],
+      "tags": ["价值", "趋势", "防守", "事件", "流动性"],
+      "style_fit": "与策略风格的匹配度说明",
+      "watch_items": ["后续应跟踪的数据或事件"],
+      "invalidators": ["会推翻该候选逻辑的观察点"]"""
+
+_RANKING_COMPACT_FIELDS = """      "code": "股票代码",
+      "llm_score": 0-100,
+      "confidence": 0-1,
+      "reason": "一句话排序理由",
+      "risk": "一句话主要风险",
+      "risk_flags": ["风险标签1"]"""
+
+
+def _render_ranking_prompt(
+    hints: str,
+    context: str,
+    candidates_text: str,
+    *,
+    compact: bool = False,
+) -> str:
+    fields = _RANKING_COMPACT_FIELDS if compact else _RANKING_FULL_FIELDS
     return f"""你是一个专业的股票研究员，任务是在“已经由代码硬筛过”的候选池内做相对排序。
 你不能推荐候选池外股票，不能修改硬筛条件，不能给目标价或承诺收益。你的价值在于：
 1. 结合策略偏好，对候选之间做跨股票比较；
@@ -392,22 +429,9 @@ def _render_ranking_prompt(hints: str, context: str, candidates_text: str) -> st
   "selection_logic": "说明本次排序最主要的2-3个判断维度",
   "portfolio_risk": "说明最终名单可能存在的集中风险或共同风险",
   "ranked": [
-    {{
-      "code": "股票代码",
-      "llm_score": 0-100,
-      "confidence": 0-1,
-      "sector": "行业/主题短标签，优先参考候选的 industry/concepts，并尽量统一，如 券商、银行、医药、AI算力",
-      "theme": "主要交易逻辑或主题",
-      "thesis": "该候选入选的核心投资假设",
-      "reason": "一句话排序理由",
-      "risk": "一句话主要风险",
-      "catalysts": ["潜在催化1", "潜在催化2"],
-      "risk_flags": ["风险标签1"],
-      "tags": ["价值", "趋势", "防守", "事件", "流动性"],
-      "style_fit": "与策略风格的匹配度说明",
-      "watch_items": ["后续应跟踪的数据或事件"],
-      "invalidators": ["会推翻该候选逻辑的观察点"]
-    }}
+    {{{{
+{fields}
+    }}}}
   ]
 }}
 """
@@ -421,12 +445,14 @@ def _build_bounded_ranking_prompt(
     max_chars: int,
     degradation: list[str] | None,
 ) -> str:
+    compact = len(candidates) > _COMPACT_SCHEMA_MIN_CANDIDATES
     trimmed: list[str] = []
     identity_text = "\n".join(_format_candidate_for_prompt(p, detail="identity") for p in candidates)
     base_min = _render_ranking_prompt(
         _truncate_prompt_text(hints, 900, "hints", trimmed),
         "",
         identity_text,
+        compact=compact,
     )
     context_budget = max(int(max_chars) - len(base_min) - 80, 0)
     context_text = _truncate_prompt_text(context, context_budget, "context", trimmed)
@@ -435,6 +461,7 @@ def _build_bounded_ranking_prompt(
         _truncate_prompt_text(hints, 900, "hints", trimmed),
         context_text,
         "",
+        compact=compact,
     )
     candidate_budget = max(int(max_chars) - len(prompt_without_candidates), 0)
     candidates_text = _fit_candidate_prompt_lines(candidates, candidate_budget, trimmed)
@@ -442,6 +469,7 @@ def _build_bounded_ranking_prompt(
         _truncate_prompt_text(hints, 900, "hints", trimmed),
         context_text,
         candidates_text,
+        compact=compact,
     )
 
     if len(prompt) > max_chars:
@@ -456,6 +484,7 @@ def _build_bounded_ranking_prompt(
             _truncate_prompt_text(hints, 600, "hints", trimmed),
             context_text,
             "",
+            compact=compact,
         )
         candidate_budget = max(int(max_chars) - len(prompt_without_candidates), 0)
         candidates_text = _fit_candidate_prompt_lines(candidates, candidate_budget, trimmed)
@@ -463,6 +492,7 @@ def _build_bounded_ranking_prompt(
             _truncate_prompt_text(hints, 600, "hints", trimmed),
             context_text,
             candidates_text,
+            compact=compact,
         )
 
     if len(prompt) > max_chars:
