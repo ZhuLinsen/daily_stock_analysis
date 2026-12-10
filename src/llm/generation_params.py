@@ -39,10 +39,28 @@ class GenerationParamRecovery:
     omit_params: Tuple[str, ...] = ()
     set_params: Mapping[str, Any] = field(default_factory=dict)
     rename_params: Mapping[str, str] = field(default_factory=dict)
+    # Upper bounds, applied only when the caller already asks for more. Unlike
+    # set_params these never introduce or override a caller's own budget.
+    cap_params: Mapping[str, int] = field(default_factory=dict)
     reason: str = ""
 
 
 _GENERATION_PARAM_RECOVERY_CACHE: Dict[str, GenerationParamRecovery] = {}
+
+# The same output budget travels under three wire names depending on protocol;
+# a learned ceiling must apply to whichever one the caller (or a deployment
+# default) actually uses.
+_OUTPUT_TOKEN_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+
+
+def cap_output_tokens(value: Any, cap: Any) -> Any:
+    """Return ``value`` clamped to ``cap`` when it is a larger token budget."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return value
+    if not isinstance(cap, (int, float)) or isinstance(cap, bool) or cap <= 0:
+        return value
+    return min(value, int(cap)) if value > cap else value
+
 
 _LITELLM_ENDPOINT_PARAM_KEYS = (
     "api_base",
@@ -403,6 +421,18 @@ def apply_litellm_param_recovery(
         updated.pop(param, None)
     for param, value in recovery.set_params.items():
         updated[param] = value
+    token_caps = {key: cap for key, cap in recovery.cap_params.items() if key in _OUTPUT_TOKEN_KEYS}
+    if token_caps:
+        cap = min(token_caps.values())
+        applied = False
+        for key in _OUTPUT_TOKEN_KEYS:
+            if key in updated:
+                updated[key] = cap_output_tokens(updated[key], cap)
+                applied = True
+        if not applied:
+            # The budget may come from deployment defaults merged later, so pass
+            # the bound down and let the protocol adapter clamp after merging.
+            updated["_dsa_cap_output_tokens"] = cap
     if recovery.omit_params or "_dsa_omit_params" in updated:
         omit_params = _merge_omit_params(
             updated.get("_dsa_omit_params"),
@@ -415,7 +445,11 @@ def apply_litellm_param_recovery(
             updated.pop("_dsa_omit_params", None)
     # P1-10 / P1-8: Ensure recovery mutates adapter-injected OpenAI wire params too
     # (including when max_tokens/max_completion_tokens came from deployment YAML defaults).
-    if recovery.reason == "max_completion_tokens_use_max_tokens":
+    # Keep the forced wire name based on the mapping itself, not on the reason
+    # string: a merged recovery carries several fixes but only one reason.
+    if recovery.reason == "max_completion_tokens_use_max_tokens" or (
+        recovery.rename_params.get("max_completion_tokens") == "max_tokens"
+    ):
         updated["_dsa_force_max_tokens"] = True
     elif recovery.reason == "stream_options_unsupported":
         if updated.get("stream") or "stream_options" in call_kwargs:
@@ -455,7 +489,31 @@ def remember_litellm_generation_param_recovery(
     )
     if key is None:
         return
-    _GENERATION_PARAM_RECOVERY_CACHE[key] = recovery
+    _GENERATION_PARAM_RECOVERY_CACHE[key] = _merge_recoveries(
+        _GENERATION_PARAM_RECOVERY_CACHE.get(key),
+        recovery,
+    )
+
+
+def _merge_recoveries(
+    existing: Optional[GenerationParamRecovery],
+    new: GenerationParamRecovery,
+) -> GenerationParamRecovery:
+    """Combine learned repairs so a new one never drops an earlier fix.
+
+    A model can need several independent repairs (parameter name, output
+    ceiling). Overwriting the slot lost the name fix and made a previously
+    passing capability probe fail again.
+    """
+    if existing is None:
+        return new
+    return GenerationParamRecovery(
+        omit_params=tuple(sorted({*existing.omit_params, *new.omit_params})),
+        set_params={**existing.set_params, **new.set_params},
+        rename_params={**existing.rename_params, **new.rename_params},
+        cap_params={**existing.cap_params, **new.cap_params},
+        reason=new.reason or existing.reason,
+    )
 
 
 def clear_litellm_generation_param_recovery_cache() -> None:

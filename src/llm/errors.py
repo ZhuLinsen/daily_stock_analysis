@@ -29,6 +29,23 @@ _UNSUPPORTED_PARAM_MARKERS = (
 )
 
 _TEMPERATURE_VALUE_PATTERN = r"-?\d+(?:\.\d+)?"
+# Providers reject an over-large output budget and name the model's own ceiling
+# in the message. Learning that number once beats shipping a model table.
+_MAX_TOKENS_CEILING_PATTERNS = (
+    # OpenAI: "Expected a value <= 16384, but got 24576 instead."
+    re.compile(r"expected\s+a\s+value\s*<=?\s*(?P<value>\d{1,9})", re.IGNORECASE),
+    # DeepSeek: "... This model supports at most 16384 completion tokens"
+    re.compile(r"supports?\s+at\s+most\s*(?P<value>\d{1,9})", re.IGNORECASE),
+    re.compile(r"at\s+most\s*(?P<value>\d{1,9})\s*(?:completion\s+|output\s+)?tokens", re.IGNORECASE),
+    # Anthropic: "max_tokens: 24576 > 8192, which is the maximum ..."
+    re.compile(r">\s*(?P<value>\d{2,7})\s*,?\s*which\s+is\s+the\s+maximum", re.IGNORECASE),
+    # Explicit ceiling forms.
+    re.compile(r"max_(?:completion_)?tokens\s*(?:must\s+be\s*)?<=\s*(?P<value>\d{1,9})", re.IGNORECASE),
+    re.compile(
+        r"maximum\s+(?:allowed\s+)?(?:number\s+of\s+)?(?:completion\s+|output\s+)?tokens?\s*(?:is|:)?\s*(?P<value>\d{1,9})",
+        re.IGNORECASE,
+    ),
+)
 _ALLOWED_TEMPERATURE_PATTERNS = (
     re.compile(
         rf"\bonly\s+(?:the\s+)?(?:default\s+)?(?:temperature\s+)?(?:value\s+)?[\(`'\"]*(?P<value>{_TEMPERATURE_VALUE_PATTERN})(?!\w)"
@@ -109,6 +126,21 @@ def classify_litellm_generation_param_error(
                 reason="temperature_unsupported",
             )
 
+    if any(key in text for key in ("max_tokens", "max_completion_tokens", "max_output_tokens")):
+        rejected_token_param = next(
+            key
+            for key in ("max_completion_tokens", "max_output_tokens", "max_tokens")
+            if key in text
+        )
+        ceiling = _parse_token_ceiling(text)
+        if ceiling is not None:
+            # Learn the model's own ceiling as an upper bound, not an assignment:
+            # a later caller asking for 2048 (or nothing) keeps its own budget.
+            return GenerationParamRecovery(
+                cap_params={rejected_token_param: ceiling},
+                reason="max_tokens_above_model_cap",
+            )
+
     if "max_tokens" in text and "max_completion_tokens" in text:
         if (
             "use 'max_completion_tokens'" in text
@@ -167,6 +199,21 @@ def classify_litellm_generation_param_error(
                 omit_params=(param,),
                 reason=f"{param}_unsupported",
             )
+    return None
+
+
+def _parse_token_ceiling(text: str) -> Optional[int]:
+    """Return the model's own output ceiling named in a rejection message."""
+    for pattern in _MAX_TOKENS_CEILING_PATTERNS:
+        match = pattern.search(text)
+        if match is None:
+            continue
+        try:
+            value = int(match.group("value"))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
     return None
 
 

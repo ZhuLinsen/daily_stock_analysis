@@ -50,6 +50,183 @@ def test_temperature_default_only_error_without_named_value_omits_temperature() 
     assert recovery.omit_params == ("temperature",)
 
 
+import pytest
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (
+            "Invalid 'max_tokens': integer above maximum value. "
+            "Expected a value <= 16384, but got 24576 instead.",
+            16384,
+        ),
+        (
+            "max_tokens is too large: 24576. This model supports at most 16384 completion tokens",
+            16384,
+        ),
+        (
+            "max_tokens: 24576 > 8192, which is the maximum allowed number of output tokens",
+            8192,
+        ),
+        ("max_tokens must be <= 8192", 8192),
+    ],
+)
+def test_over_large_max_tokens_learns_model_ceiling(message: str, expected: int) -> None:
+    recovery = classify_litellm_generation_param_error(RuntimeError(message))
+
+    assert recovery is not None
+    assert recovery.cap_params == {"max_tokens": expected}
+    assert recovery.set_params == {}
+    assert recovery.reason == "max_tokens_above_model_cap"
+
+
+def test_unrelated_max_token_messages_are_not_recovered() -> None:
+    # 上下文长度错误与「参数本身不被支持」都不是输出预算过大，不能误判。
+    assert (
+        classify_litellm_generation_param_error(
+            RuntimeError("This model's maximum context length is 128000 tokens")
+        )
+        is None
+    )
+    unsupported = classify_litellm_generation_param_error(
+        RuntimeError("max_tokens is unsupported for this model")
+    )
+    assert unsupported is not None
+    assert unsupported.reason != "max_tokens_above_model_cap"
+
+
+def test_over_large_max_tokens_retries_with_ceiling_and_caches_it() -> None:
+    clear_litellm_generation_param_recovery_cache()
+    calls = []
+
+    def _call(kwargs):
+        calls.append(dict(kwargs))
+        if len(calls) == 1:
+            raise RuntimeError(
+                "max_tokens is too large: 24576. This model supports at most 16384 completion tokens"
+            )
+        return "ok"
+
+    result = call_litellm_with_param_recovery(
+        _call,
+        model="openai/gpt-4o-mini",
+        call_kwargs={
+            "model": "openai/gpt-4o-mini",
+            "messages": [],
+            "max_tokens": 24576,
+        },
+    )
+
+    assert result == "ok"
+    assert calls[0]["max_tokens"] == 24576
+    assert calls[1]["max_tokens"] == 16384
+    # 学到的上限按「裁剪」缓存：超上限的预算被压到上限，其余保持调用方的值。
+    def apply(max_tokens=None):
+        kwargs = {"model": "openai/gpt-4o-mini", "messages": []}
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        return apply_litellm_generation_params(kwargs, "openai/gpt-4o-mini", None)
+
+    assert apply(24576)["max_tokens"] == 16384
+    assert apply(2048)["max_tokens"] == 2048
+    assert "max_tokens" not in apply()
+
+
+def test_learned_output_cap_clamps_every_wire_alias() -> None:
+    # 同一个预算在三种协议下用不同字段名出现，学到的上限必须能作用在其中任一个上。
+    from src.llm.generation_params import GenerationParamRecovery, apply_litellm_param_recovery
+
+    recovery = GenerationParamRecovery(cap_params={"max_completion_tokens": 16384}, reason="cap")
+
+    for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+        updated = apply_litellm_param_recovery({key: 24576}, recovery)
+        assert updated[key] == 16384
+
+    # 调用方没设置预算时不下发新值，而是把上限交给协议适配器在合并部署默认值后裁剪
+    unbudgeted = apply_litellm_param_recovery({}, recovery)
+    assert "max_tokens" not in unbudgeted
+    assert unbudgeted["_dsa_cap_output_tokens"] == 16384
+
+
+def test_learned_output_cap_keeps_forced_wire_name_after_merge() -> None:
+    # 上限修复与参数名修复并存时，仍必须保留强制使用 max_tokens 的指令，
+    # 否则原生适配器会把预算映射回端点已经拒绝过的字段名。
+    clear_litellm_generation_param_recovery_cache()
+    calls = []
+
+    def _call(kwargs):
+        calls.append(dict(kwargs))
+        if len(calls) == 1:
+            raise RuntimeError(
+                "max_completion_tokens is not supported, use 'max_tokens' instead"
+            )
+        if len(calls) == 3:
+            raise RuntimeError(
+                "max_tokens is too large: 24576. This model supports at most 16384 completion tokens"
+            )
+        return "ok"
+
+    call_litellm_with_param_recovery(
+        _call,
+        model="openai/relay-gpt5",
+        call_kwargs={"model": "openai/relay-gpt5", "messages": [], "max_completion_tokens": 64},
+    )
+    call_litellm_with_param_recovery(
+        _call,
+        model="openai/relay-gpt5",
+        call_kwargs={"model": "openai/relay-gpt5", "messages": [], "max_tokens": 24576},
+    )
+    future = apply_litellm_generation_params(
+        {"model": "openai/relay-gpt5", "messages": [], "max_tokens": 24576},
+        "openai/relay-gpt5",
+        None,
+    )
+
+    assert future.get("_dsa_force_max_tokens") is True
+    assert future.get("max_tokens") == 16384
+
+
+def test_learned_output_cap_keeps_earlier_param_name_recovery() -> None:
+    clear_litellm_generation_param_recovery_cache()
+    calls = []
+
+    def _call(kwargs):
+        calls.append(dict(kwargs))
+        if len(calls) == 1:
+            raise RuntimeError("Unsupported parameter: temperature is not supported")
+        return "ok"
+
+    call_litellm_with_param_recovery(
+        _call,
+        model="openai/relay-gpt5",
+        call_kwargs={"model": "openai/relay-gpt5", "messages": [], "temperature": 0.7},
+    )
+
+    def _call_cap(kwargs):
+        calls.append(dict(kwargs))
+        if len(calls) == 3:
+            raise RuntimeError(
+                "max_tokens is too large: 24576. This model supports at most 16384 completion tokens"
+            )
+        return "ok"
+
+    call_litellm_with_param_recovery(
+        _call_cap,
+        model="openai/relay-gpt5",
+        call_kwargs={"model": "openai/relay-gpt5", "messages": [], "max_tokens": 24576},
+    )
+    future = apply_litellm_generation_params(
+        {"model": "openai/relay-gpt5", "messages": [], "max_tokens": 24576},
+        "openai/relay-gpt5",
+        0.7,
+    )
+
+    # 上限修复不能覆盖更早学到的参数名修复
+    assert "temperature" not in future
+    assert future["max_tokens"] == 16384
+
+
 def test_unsupported_temperature_error_retries_once_and_caches_recovery() -> None:
     clear_litellm_generation_param_recovery_cache()
     calls = []

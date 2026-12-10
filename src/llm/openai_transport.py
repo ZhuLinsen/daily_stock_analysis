@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optio
 from urllib.parse import urlsplit
 import uuid
 
+from src.llm.generation_params import cap_output_tokens
 from src.llm.native_resolve import (
     is_official_openai_url,
     resolve_env_reference,
@@ -701,6 +702,15 @@ def build_chat_completions_payload(
             raw_b = resolve_env_reference(body[bool_key]) if isinstance(body[bool_key], str) else body[bool_key]
             body[bool_key] = parse_strict_bool(raw_b, field_name=bool_key, provider="openai")
 
+    # A learned output ceiling must also bound a budget that came from
+    # deployment defaults, so clamp after every merge and before the alias
+    # normalization below rewrites the wire name.
+    output_cap = kwargs.get("_dsa_cap_output_tokens")
+    if isinstance(output_cap, int) and output_cap > 0:
+        for budget_key in ("max_tokens", "max_completion_tokens"):
+            if budget_key in body:
+                body[budget_key] = cap_output_tokens(body[budget_key], output_cap)
+
     # P1-8: Normalize max_tokens vs max_completion_tokens AFTER all merges so BOTH are never sent.
     if "max_tokens" in body and "max_completion_tokens" in body:
         if caller_has_max_tokens and not caller_has_max_completion:
@@ -1313,7 +1323,7 @@ def build_responses_api_payload(
         or dep_defaults.get("max_tokens")
     )
     if max_out is not None:
-        body["max_output_tokens"] = max_out
+        body["max_output_tokens"] = cap_output_tokens(max_out, kwargs.get("_dsa_cap_output_tokens"))
 
     if _pick_param("reasoning_effort") is not None:
         body["reasoning"] = {"effort": _pick_param("reasoning_effort")}

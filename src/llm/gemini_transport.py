@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optio
 from urllib.parse import parse_qsl, urlsplit
 import uuid
 
+from src.llm.generation_params import cap_output_tokens
 from src.llm.native_resolve import resolve_env_reference, resolve_gemini_endpoint_url
 from src.llm.native_types import (
     DeploymentSpec,
@@ -740,7 +741,7 @@ def build_gemini_payload(
         or kwargs.get("max_tokens")
     )
     if max_out is not None:
-        gen_cfg["maxOutputTokens"] = int(max_out)
+        gen_cfg["maxOutputTokens"] = int(cap_output_tokens(max_out, kwargs.get("_dsa_cap_output_tokens")))
 
     stop_val = kwargs.get("stop")
     if isinstance(stop_val, str) and stop_val:

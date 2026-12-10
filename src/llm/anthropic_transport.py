@@ -16,6 +16,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional
 import uuid
 
+from src.llm.generation_params import cap_output_tokens
 from src.llm.native_resolve import resolve_anthropic_endpoint_url, resolve_env_reference
 from src.llm.native_types import (
     DeploymentSpec,
@@ -465,9 +466,12 @@ def build_anthropic_payload(
         turns.insert(0, {"role": "user", "content": [{"type": "text", "text": "Continue."}]})
 
     max_tokens = int(
-        kwargs.get("max_tokens")
-        or kwargs.get("max_completion_tokens")
-        or kwargs.get("max_output_tokens")
+        cap_output_tokens(
+            kwargs.get("max_tokens")
+            or kwargs.get("max_completion_tokens")
+            or kwargs.get("max_output_tokens"),
+            kwargs.get("_dsa_cap_output_tokens"),
+        )
         or 4096
     )
 
