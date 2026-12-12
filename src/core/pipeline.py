@@ -2114,6 +2114,7 @@ class StockAnalysisPipeline:
 
             # 三态计数取自 Agent 实际消费的搜索工具结果：渠道不可用为 None（未执行
             # 检索），渠道可用则从 0 起步、拿到多少算多少。
+            news_search_limitation = None
             if result is not None and news_evidence is not None:
                 result.news_result_count = news_evidence.resolve(
                     search_available=bool(
@@ -2129,6 +2130,10 @@ class StockAnalysisPipeline:
                     social_evidence_context,
                     persisted_intelligence_context,
                 )
+                if result.news_result_count == 0 and not result.news_evidence_present:
+                    news_search_limitation = news_evidence.empty_search_limitation(
+                        getattr(agent_result, "tool_calls_log", None) or []
+                    )
             record_llm_run(
                 success=bool(result and getattr(result, "success", True)),
                 model=getattr(result, "model_used", None) if result else getattr(agent_result, "model", None),
@@ -2219,6 +2224,7 @@ class StockAnalysisPipeline:
                     result,
                     market_phase_summary=market_phase_summary,
                     analysis_context_pack_overview=analysis_context_pack_overview,
+                    news_search_limitations=[news_search_limitation] if news_search_limitation else [],
                     report_language=getattr(result, "report_language", None)
                     or getattr(self.config, "report_language", "zh"),
                 )
