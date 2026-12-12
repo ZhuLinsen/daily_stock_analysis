@@ -1640,7 +1640,7 @@ FastAPI provides RESTful API service for configuration management and triggering
 - **Strategy selection** - The Home page supports explicitly selecting analysis strategy skills; when `skills` is omitted, analysis uses the server default strategy so legacy clients keep existing behavior
 - **Session-level Skill selection** - Ask Stock sessions persist their current Skill selection; refresh and session switching restore each session independently, while new sessions keep the server default
 - **Sending a chat to notification channels** - Ask Stock confirms delivery when at least one channel succeeds. If a notification rule skips the send, the page shows the reason. If every channel fails, check the server logs before retrying. If no channel is configured, add one in Settings.
-- **Jump to bottom in long chats** - Scrolling up inside an Ask Stock session displays a floating `Back to bottom` button inside the message viewport above the input area (switching to `New messages` only when new reply or progress content arrives while scrolled away).
+- **Jump to bottom in long chats** - Scrolling up inside an Ask Stock session displays a floating `Back to bottom` button inside the message viewport above the input area (switching to `New messages` only when new reply or progress content arrives while scrolled away). On narrow screens, use the download icon to export the session or the adjacent **Send** button to send a notification.
 - **Today-state refresh safety** - Today and watchlist status loading uses history lookups with explicit timezone-aware date filtering and full pagination; a successful refresh from a newer stock-bar request is required to clear an unknown state, so stale in-flight responses cannot override completion refresh results
 - **First-run Setup Hint** - The Home page reads the read-only setup status and points users to Settings when required items such as the primary LLM channel or watchlist are missing
 - **Real-time Progress** - Analysis task status updates in real-time, supports parallel tasks; the regular stock-analysis path now prefers LiteLLM streaming during the LLM stage and pushes finer-grained `message/progress` updates through task SSE
@@ -1930,7 +1930,8 @@ External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can con
    Pass `--include-macro` if you also want optional `fxmacrodata_*` tools exposed.
 
 Default safety boundaries:
-- Exposes only `ToolSurface` tools marked `read_only=True`, plus `resolve_stock`, `start_stock_analysis`, `get_analysis_status`, and `get_latest_report`.
+- Exposes only `ToolSurface` tools marked `read_only=True`, plus `resolve_stock` (single `query` or batch `queries`, up to 20 items), `start_stock_analysis`, `get_analysis_status`, and `get_latest_report`.
+- For batch `resolve_stock` calls (e.g. `{"queries": ["600519", "sh000016", "csi999999"]}`), responses include `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}` even when some entries fail to resolve: top-level `ok` means the batch completed, while per-item status is indicated by each item's `ok` field in `results`.
 - Keeps `get_portfolio_snapshot` and all config-write tools disabled; `start_stock_analysis` defaults to `notify=False` so automated clients do not trigger chat broadcasts.
 - `start_stock_analysis` consumes model-call quota and saves a local report; some quote and search tools may update local caches.
 

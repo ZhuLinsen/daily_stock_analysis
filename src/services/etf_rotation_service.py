@@ -152,6 +152,79 @@ def _close_series(code: str, df: Optional[pd.DataFrame], end_day: date) -> pd.Se
     return kept
 
 
+# One session can legitimately move at most the exchange limit. 20% covers
+# 双创 ETF (10% covers the rest), so compounding this per missed session is the
+# most a forward-adjusted series can move without an unadjusted price.
+MAX_LEGIT_SESSION_MOVE = 0.20
+# Exchanges round limit prices to 0.001 CNY, so a legal limit-up on a low-priced
+# fund can exceed the theoretical percentage by a fraction of a point: 1.003 x
+# 1.20 = 1.2036 rounds to 1.204, i.e. +20.04%. Without headroom for that
+# rounding a healthy series reads as unadjusted.
+LIMIT_ROUNDING_TOLERANCE = 0.005
+
+
+def _reject_unadjusted_jumps(code: str, aligned: pd.Series) -> None:
+    """Refuse a session-aligned series that only raw prices can explain.
+
+    Neighbouring quotes are compared after allowing for the sessions that were
+    missing between them: a legit two-session run of +20% each is +44%, not a
+    data error. Comparing only adjacent rows would misjudge that as a split,
+    while comparing across a gap without scaling would miss a real one.
+
+    Rises and falls compound differently (limits cap the rise at +20% but the
+    fall at -20% of the previous close), so a three-session gap allows +72.8%
+    up but only -48.8% down. Using the upward figure for both would let a 50%
+    haircut through.
+    """
+    valid = aligned.dropna()
+    if len(valid) < 2:
+        return
+    positions = aligned.index.get_indexer(valid.index)
+    offenders: list[tuple[pd.Timestamp, float]] = []
+    prev_pos = int(positions[0])
+    prev_value = float(valid.iloc[0])
+    for pos, value in zip(positions[1:], valid.iloc[1:]):
+        pos = int(pos)
+        missed_sessions = max(pos - prev_pos, 1)
+        allowed_up = (1.0 + MAX_LEGIT_SESSION_MOVE) ** missed_sessions - 1.0
+        allowed_down = 1.0 - (1.0 - MAX_LEGIT_SESSION_MOVE) ** missed_sessions
+        move = float(value) / prev_value - 1.0
+        if move > allowed_up + LIMIT_ROUNDING_TOLERANCE or move < -(
+            allowed_down + LIMIT_ROUNDING_TOLERANCE
+        ):
+            offenders.append((aligned.index[pos], move))
+        prev_pos, prev_value = pos, float(value)
+    if not offenders:
+        return
+    listed = "、".join(f"{d:%Y-%m-%d}{v * 100:+.0f}%" for d, v in offenders[:MAX_LISTED_JUMPS])
+    raise ValueError(f"非前复权数据（疑似拆分或复权缺失）: {listed}")
+
+
+def _source_validator(code: str, end_day: date):
+    def validate(df: pd.DataFrame) -> None:
+        closes = _close_series(code, df, end_day)
+        _jump_check_series(code, closes, end_day)
+
+    return validate
+
+
+def _jump_check_series(code: str, closes: pd.Series, end_day: date) -> None:
+    """Reject a single source's series when only raw prices explain its moves.
+
+    The calendar decides which rows are sessions, so an unavailable calendar
+    means there is nothing to judge against: skip instead of guessing on raw
+    rows, otherwise non-session dirty rows read as jumps and a calendar outage
+    gets reported as unadjusted prices. The frame-level check raises the
+    calendar error once the full history is built.
+    """
+    from src.core.trading_calendar import get_trading_dates
+
+    sessions = get_trading_dates(CALENDAR_MARKET, closes.index[0].date(), end_day)
+    if sessions is None:
+        return
+    _reject_unadjusted_jumps(code, closes.reindex(sessions))
+
+
 def load_closes(
     fetcher_manager,
     codes: Sequence[str],
@@ -199,11 +272,15 @@ def load_closes(
                 if adjusted_manager is None:
                     raise ValueError("no forward-adjusted ETF data source available")
             manager = adjusted_manager or fetcher_manager
-            df, source = manager.get_daily_data(
-                code,
-                start_date=start_day.isoformat(),
-                end_date=end_day.isoformat(),
-            )
+            fetch_kwargs = {
+                "start_date": start_day.isoformat(),
+                "end_date": end_day.isoformat(),
+            }
+            if isinstance(manager, DataFetcherManager):
+                # Let the manager move on to the next source instead of failing
+                # the whole code when the first source returns raw prices.
+                fetch_kwargs["daily_validator"] = _source_validator(code, end_day)
+            df, source = manager.get_daily_data(code, **fetch_kwargs)
             close_series = _close_series(code, df, end_day)
             if adjusted_manager is None and df.attrs.get("price_adjustment") != "forward":
                 raise ValueError("daily source does not confirm forward-adjusted prices")
@@ -225,7 +302,32 @@ def load_closes(
         # Keep sessions even when every source omits the date; otherwise missing
         # execution days become delayed trades and missing Fridays shift signals.
         frame = frame.reindex(sessions)
+        frame = _drop_unadjusted_jump_columns(frame, end_day=end_day, failed=failed, sources=sources)
     return LoadedPrices(closes=frame, requested_start=start_day, failed=failed, sources=sources)
+
+
+def _drop_unadjusted_jump_columns(
+    frame: pd.DataFrame,
+    *,
+    end_day: date,
+    failed: Dict[str, str],
+    sources: Dict[str, str],
+) -> pd.DataFrame:
+    """Drop codes whose aligned series only makes sense as raw prices.
+
+    ``frame`` is already reindexed to real sessions, so the calendar's own rows
+    are the comparison basis and non-session dirty rows are gone. Gap length
+    still matters here: the check scales its limit by the missed sessions.
+    """
+    for code in list(frame.columns):
+        try:
+            _reject_unadjusted_jumps(code, frame[code])
+        except ValueError as exc:
+            failed[code] = str(exc)
+            sources.pop(code, None)
+            frame = frame.drop(columns=[code])
+            logger.warning("[ETFRotation] %s dropped: %s", code, failed[code])
+    return frame
 
 
 def data_quality_warnings(loaded: LoadedPrices) -> List[str]:
@@ -253,11 +355,6 @@ def data_quality_warnings(loaded: LoadedPrices) -> List[str]:
                 f"{code} 历史起点为 {series.index[0]:%Y-%m-%d}（请求 {loaded.requested_start:%Y-%m-%d}），"
                 "可能是上市较晚，或回退数据源只返回了部分历史，回测区间会相应缩短"
             )
-        moves = series.pct_change(fill_method=None)
-        jumps = moves[moves.abs() > SUSPICIOUS_DAILY_MOVE]
-        if not jumps.empty:
-            listed = "、".join(f"{d:%Y-%m-%d} {v * 100:+.0f}%" for d, v in jumps.head(MAX_LISTED_JUMPS).items())
-            warnings.append(f"{code} 存在异常单日涨跌（{listed}），疑似拆分或复权缺失，回测结果可能失真")
     distinct = sorted(set(loaded.sources.values()))
     if len(distinct) > 1:
         detail = "、".join(f"{code}:{src}" for code, src in loaded.sources.items())

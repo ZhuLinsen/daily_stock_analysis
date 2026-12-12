@@ -2038,6 +2038,7 @@ class DataFetcherManager:
         days: int = 30,
         *,
         analysis_target: Optional[AnalysisTarget] = None,
+        daily_validator: Optional[Callable[[pd.DataFrame], None]] = None,
     ) -> Tuple[pd.DataFrame, str]:
         """
         获取日线数据（自动切换数据源）
@@ -2054,6 +2055,8 @@ class DataFetcherManager:
             start_date: 开始日期
             end_date: 结束日期
             days: 获取天数
+            daily_validator: 可选校验回调。拿到非空结果后调用，抛异常视为该数据源
+                不适合本次消费者，继续尝试下一个源（不计入数据源健康度）。
             
         Returns:
             Tuple[DataFrame, str]: (数据, 成功的数据源名称)
@@ -2258,6 +2261,39 @@ class DataFetcherManager:
                 )
                 
                 if df is not None and not df.empty:
+                    if daily_validator is not None:
+                        try:
+                            daily_validator(df)
+                        except Exception as exc:
+                            # A consumer-specific rejection is not a provider
+                            # outage: the provider answered fine, this consumer
+                            # just cannot use the payload. Settle the run and the
+                            # source health as a success, otherwise a rejected
+                            # half-open probe stays half-open and later callers
+                            # skip a source that is actually serving data.
+                            _, error_reason = summarize_exception(exc)
+                            duration_ms = int((time.time() - attempt_start) * 1000)
+                            record_provider_run(
+                                data_type="daily_data",
+                                provider=fetcher.name,
+                                operation="get_daily_data",
+                                success=True,
+                                latency_ms=duration_ms,
+                                fallback_to=fallback_to,
+                                record_count=len(df),
+                            )
+                            self._record_daily_source_success(fetcher, market)
+                            logger.warning(
+                                f"[data source rejected {attempt}/{total_fetchers}] [{fetcher.name}] "
+                                f"{stock_code}: {error_reason}"
+                            )
+                            errors.append(f"[{fetcher.name}] (rejected) {error_reason}")
+                            if attempt < total_fetchers:
+                                next_fetcher = fetchers[attempt]
+                                logger.info(
+                                    f"[data source switch] {stock_code}: [{fetcher.name}] -> [{next_fetcher.name}]"
+                                )
+                            continue
                     duration_ms = int((time.time() - attempt_start) * 1000)
                     record_provider_run(
                         data_type="daily_data",
@@ -4992,8 +5028,7 @@ class DataFetcherManager:
             "capital_flow",
             quarantine_key=("akshare", "capital_flow"),
         )
-        adapter_failed = not isinstance(payload, dict)
-        if adapter_failed:
+        if not isinstance(payload, dict):
             payload = {
                 "status": "failed",
                 "stock_flow": {},
@@ -5012,15 +5047,18 @@ class DataFetcherManager:
         if isinstance(stock_flow, dict):
             has_stock_flow = any(v is not None for v in stock_flow.values())
         has_sector_rankings = bool(sector_rankings.get("top")) or bool(sector_rankings.get("bottom"))
-        if adapter_failed and not has_stock_flow and not has_sector_rankings:
+        adapter_status = str(payload.get("status", "not_supported"))
+        merged_errors = list(payload.get("errors", []))
+        if err and err not in merged_errors:
+            merged_errors.append(err)
+        if adapter_status == "failed" and not has_stock_flow and not has_sector_rankings:
             # 主适配器失败且无补充数据源可用：保持原 failed 语义
             return self._build_fundamental_block(
                 "failed",
                 {},
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": cost_ms}],
-                list(payload.get("errors", [])),
+                merged_errors,
             )
-        adapter_status = str(payload.get("status", "not_supported"))
         if has_stock_flow or has_sector_rankings:
             capital_flow_status = "ok"
         elif adapter_status == "not_supported":
@@ -5040,7 +5078,7 @@ class DataFetcherManager:
                 capital_flow_status,
                 cost_ms,
             ),
-            list(payload.get("errors", [])) + ([err] if err else []),
+            merged_errors,
         )
 
     def get_dragon_tiger_context(self, stock_code: str, budget_seconds: Optional[float] = None) -> Dict[str, Any]:
