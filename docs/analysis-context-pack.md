@@ -171,6 +171,10 @@ P5 在不升级 `PACK_VERSION`、不新增 fetcher、不新增配置项、不做
 
 `limitations` 优先列出核心块 `quote` / `daily_bars` / `technical` 的 `stale`、`fallback`、`missing`、`fetch_failed`、`partial`、`estimated`；其次列出辅助块 `news` / `fundamentals` / `chip` 的 `fetch_failed`、`fallback`、`stale`。辅助块单纯缺失不进入限制列表，避免把新闻缺失、未配置搜索或不支持能力解释成利好/利空。
 
+行情同时过期且来自备用源时，`quote` 仍以 `stale` 计分一次，`limitations` 同时保留 `quote: stale` 和 `quote: fallback`。实际返回行情的提供商可在 `details.analysis_context_pack_overview.blocks` 的 `quote.source` 查看。
+
+Agent 执行后的新闻检索结果写入报告已有的 `dashboard.phase_decision.data_limitations`，不回写首轮输入评分。没有可用新闻证据时，工具超时记为 `news: timeout`，检索失败（含部分维度失败且其余零命中）记为 `news: fetch_failed`，只有实际检索成功且零命中才记为 `news: empty`。渠道未配置、未调用检索、参数校验失败或已有其他新闻证据时，移除模型自行填写的这三类标签。单一检索维度仍以服务最终返回结果为准，前一个供应商失败后备用供应商成功返回零条，按零命中处理。五条限制的预算优先保留检索结果和输入质量限制。离线样例见 `tests/fixtures/agent_data_quality.json`。
+
 Prompt 数据限制只在 `format_analysis_context_pack_prompt_section()` 内渲染，紧跟 pack summary，因此普通分析、single Agent 和 multi-agent 复用同一消费路径。中文输出 `数据限制`，英文输出 `Data Limitations`；只有真实 score 存在时才输出评分行。若 `quote`、`daily_bars` 或 `technical` 为 degraded 状态，Prompt 明确要求最终 JSON 的 `confidence_level` 不得为 `高` / `High`。Prompt 继续只使用 status/source/warnings/missing_reason/低敏评分，不输出 raw payload、新闻正文、趋势原始值、secret、token 或 webhook。
 
 #1386 P2-full 在 P5 score/limitations 之后、confidence/safety 之前追加最小的 `phase × degraded data` 交叉约束：当 `AnalysisContextPack.phase` 来自合法 `MarketPhaseContext`，且 `quote`、`daily_bars` 或 `technical` 存在 degraded 状态时，Prompt 只补充当前阶段下数据质量如何限制盘中判断、开盘计划或保守分析；它不替代 P5 的 confidence/safety 规则，也不复述 `market_phase_context` 的 phase-only 文案。`pack.phase` 缺失、非 dict 或包含非法 phase 时 fail-open，仅保留 P5 通用数据限制。

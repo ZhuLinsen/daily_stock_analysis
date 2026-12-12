@@ -119,6 +119,7 @@ def apply_phase_decision_guardrails(
     market_phase_summary: Optional[Dict[str, Any]],
     analysis_context_pack_overview: Optional[Dict[str, Any]],
     report_language: str = "zh",
+    news_search_limitations: Optional[List[str]] = None,
 ) -> List[str]:
     """Apply phase/data-quality guardrails to an AnalysisResult in place."""
 
@@ -145,10 +146,18 @@ def apply_phase_decision_guardrails(
     if phase_summary:
         phase_decision["phase_context"] = _phase_context_from_summary(phase_summary)
 
+    # Reserve space for observed limitations before applying the five-item budget.
+    model_limitations = _list_strings(phase_decision.get("data_limitations"))
+    # An empty list means the Agent has no observed search limitation. None is the non-Agent path.
+    if news_search_limitations is not None:
+        model_limitations = [
+            item for item in model_limitations if item not in {"news: empty", "news: fetch_failed", "news: timeout"}
+        ]
     merged_limitations = _merge_limitations(
-        _list_strings(phase_decision.get("data_limitations")),
-        _phase_warning_limitations(phase_summary, language=language),
+        news_search_limitations or [],
         _overview_limitations(overview),
+        model_limitations,
+        _phase_warning_limitations(phase_summary, language=language),
     )
     phase_decision["data_limitations"] = merged_limitations
 
