@@ -10,7 +10,9 @@ following notice applies to the files identified below.
 - Referenced revision: `9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf`
 - License: Apache License 2.0
 - Included and modified files: `src/services/screening/**/*.py` and
-  `src/services/screening/strategies/*.yaml`
+  `src/services/screening/strategies/*.yaml` (excluding DSA-original files
+  without an AlphaSift derivation header, such as `factor_mapping.py` and
+  `strategies/us_liquid_momentum.yaml`)
 - License copy: `src/services/screening/LICENSE`
 
 The included code has been modified and integrated into

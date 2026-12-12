@@ -30,7 +30,10 @@ SCREENING_ROOT = REPO_ROOT / "src" / "services" / "screening"
 # Original code written for this repo, not derived from AlphaSift: the
 # bundled-engine derivation notice does not apply to these files. Keep
 # this list explicit — anything not listed here is still checked.
-ORIGINAL_SCREENING_FILES = frozenset({"factor_mapping.py"})
+ORIGINAL_SCREENING_FILES = frozenset({
+    "factor_mapping.py",
+    "strategies/us_liquid_momentum.yaml",
+})
 
 
 def test_screening_modelflare_channel_uses_shared_default_endpoint() -> None:
@@ -97,7 +100,7 @@ def test_bundled_engine_keeps_source_and_license_notices() -> None:
             not in original_path.read_text(encoding="utf-8")
         )
     for path in derived_files:
-        if path.name in ORIGINAL_SCREENING_FILES:
+        if path.relative_to(SCREENING_ROOT).as_posix() in ORIGINAL_SCREENING_FILES:
             continue
         source = path.read_text(encoding="utf-8")
         assert f"Derived from AlphaSift revision {REFERENCE_REVISION}." in source
@@ -116,6 +119,7 @@ def test_bundled_strategies_are_loaded_from_the_internal_package() -> None:
         "oversold_reversal",
         "quality_value",
         "shrink_pullback",
+        "us_liquid_momentum",
         "volume_breakout",
     }
     assert strategies["dual_low"].screening.factor_weights["value"] < 0.40

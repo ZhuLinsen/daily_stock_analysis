@@ -224,6 +224,7 @@ class ScreenResult:
     ranking_mode: str = "factor"
     degradation: list[str] = field(default_factory=list)
     snapshot_source: str = ""
+    snapshot_meta: dict[str, Any] = field(default_factory=dict)
     source_errors: list[str] = field(default_factory=list)
     deep_analysis_requested: bool = False
     post_analyzers: list[str] = field(default_factory=list)

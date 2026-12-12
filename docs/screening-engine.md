@@ -45,7 +45,7 @@ SCREENING_EASTMONEY_JITTER_SEC=0.3
 
 | 路径 | 方法 | 行为 |
 | --- | --- | --- |
-| `/api/v1/screening/status` | GET | 返回开关、引擎状态、契约版本、参考项目和数据源健康信息 |
+| `/api/v1/screening/status` | GET | 返回开关、引擎状态、契约版本、可用市场列表 `supported_markets`、参考项目和数据源健康信息 |
 | `/api/v1/screening/strategies` | GET | 返回可用选股策略及有效归一化权重 `factor_weights`、实际生效硬过滤 `active_filters`、`requires_daily_features` 与 `style` 元数据 |
 | `/api/v1/screening/hotspots` | GET | 读取缓存或显式刷新热点题材 |
 | `/api/v1/screening/hotspots/{topic}` | GET | 返回题材路线、成分股与核心股；`include_search=true` 时按需搜索近期消息 |
@@ -134,7 +134,7 @@ Web 会在浏览器本地生成一个不含用户信息的匿名种子，并随�
 
 | 数据 | 位置 | 有效期/行为 |
 | --- | --- | --- |
-| 全市场快照 | `data/screening/snapshot.last_good.json` | 默认 5 分钟内直接复用且不标记 fallback；过期后请求实时源，实时源全部失败时仍可按最大陈旧时间约束回退并标记 stale/fallback |
+| 全市场快照 | `data/screening/snapshot.last_good.json`（A 股）/ `data/screening/snapshot.last_good.us.json`（美股） | 默认 5 分钟内直接复用且不标记 fallback；过期后请求实时源，实时源全部失败时仍可按最大陈旧时间约束回退并标记 stale/fallback；美股缓存额外按市场、股票池哈希与目标已完成交易日校验，不跨市场、不跨交易日复用 |
 | 个股日 K | `data/screening/daily_history/` | 按代码、来源和回看窗口分键，默认 TTL 24 小时，并核验最新已收盘交易日及缓存获取时段；刷新失败时可使用旧数据并标记 stale |
 | 行业/概念映射 | `data/screening/industry_provider_cache/` | 默认 TTL 24 小时，并保存板块热度历史用于趋势计算 |
 | 热点列表与历史 | `data/screening/hotspots.json`、`hotspot.history.jsonl` | 显式刷新写入；实时失败时回退最近可用快照 |
@@ -158,6 +158,13 @@ Web 会在浏览器本地生成一个不含用户信息的匿名种子，并随�
 - 日历不可用、市场无法识别或日历范围不足时，保留 TTL 判断；显式陈旧标记仍有效。日期覆盖只能检查历史是否滞后，无法证明供应商同日 K 线已完成结算；无供应商获取时间的同日数据保留这一边界。
 
 选股运行历史目前用于复现名单与诊断；已有 `BacktestService` 的候选来自单股分析历史，并未直接评估 `screening_runs`。直接按选股运行进行 T+N 评估仍需接入现有回测链路，保存策略元数据本身不代表已完成收益验证。
+
+## 美股选股说明
+
+- **内置策略**：`us_liquid_momentum`（美股流动性动量，`market_scope: [us]`），仅依赖已完成美股交易日的量价数据（`price_min: 5.0`、`amount_min: 25,000,000` USD 估算成交额、`change_pct: -5% ~ +12%`、`volume_ratio_min: 0.5`，权重 `momentum 0.50 / liquidity 0.30 / stability 0.20`），不强制依赖易触发限流的逐股估值接口。API 省略 `strategy` 且 `market="us"` 时默认解析为 `us_liquid_momentum`（A 股仍默认 `dual_low`），不兼容的 `market/strategy` 组合会在任务入队前同步返回 `422`。
+- **股票池来源**：`auto` 模式下优先读取 `SCREENING_US_TICKERS`（严格校验有效美股代码，类别股规范为 `BRK.B`，保留 `BAC-PL`，错误信息仅报无效数量与位置而不回显原始配置值），未配置时使用内置 49 只高流动性美股样本池（非全市场扫描）；Wikipedia S&P 500 抓取仅保留显式 `sp500` 调用，不在默认链路自动触发。
+- **数据源、权限与限流**：使用请求隔离的 `yfinance` `Ticker.history`（每批最多 25 只，不共享进程全局 `yf.download` 状态）读取最近已完成美股交易日未复权收盘价与成交量，并核验上一交易日收盘与有效交易日历（避免缺 bar 拼出跨日涨跌幅）；无需额外 Yahoo API Key，仅供个人投研参考。开启 `DAILY_ENRICH_ENABLED=true` 时，美股日线特征亦强制截断至快照 `as_of` 已收盘交易日。遇到 HTTP 429 或超时时立即停止后续任务、记录源降级，不覆盖健康的 `snapshot.last_good.us.json` 缓存，并在存在更高覆盖率同日缓存时优先回退。`snapshot.last_good.us.json` 为可随时重建的本地一次性快照缓存（不纳入桌面端跨版本迁移清单），仅在市场、股票池哈希和目标交易日（或日历降级窗口）校验通过时复用。
+- **市场隔离与展示**：美股运行自动跳过 A 股 ST 过滤（避免误杀 `COST` 等代码）、A 股行业/概念源、A 股热点面板与默认国内板块集中度惩罚；短名单候选复用现有 DSA 实时行情与基本面适配器补全公司名称与板块/行业。Web 与桌面端选股页按后端能力展示可选市场、自动联动策略列表、隐藏 A 股热点区，并按美元展示现价、估算成交额、样本覆盖与数据日期（`snapshot_meta`）。
 
 ## 两类策略的边界
 

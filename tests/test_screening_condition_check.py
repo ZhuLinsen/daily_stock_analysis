@@ -166,7 +166,7 @@ def test_nonfinite_json_input_is_missing_not_a_serialization_failure(client, lit
 @pytest.mark.parametrize("payload,error", [
     ({"strategy": "../../etc/passwd"}, "screening_invalid_strategy"),
     ({"strategy": "unknown"}, "screening_invalid_strategy"),
-    ({"market": "us"}, "screening_invalid_market"),
+    ({"market": "us", "strategy": "dual_low"}, "screening_invalid_market"),
     ({"market": "crypto"}, "validation_error"),
 ])
 def test_strategy_and_market_are_checked_before_evaluation(client, payload, error):
@@ -222,7 +222,10 @@ def test_custom_catalog_strategy_with_no_conditions_passes(client, tmp_path, mon
 
 def test_market_mismatch_does_not_evaluate_snapshot(client):
     with patch.object(screening, "check_hard_filters", side_effect=AssertionError("wrong market")):
-        response = client.post("/api/v1/screening/screen/check", json={"market": "us", "snapshot": SNAPSHOT})
+        response = client.post(
+            "/api/v1/screening/screen/check",
+            json={"market": "us", "strategy": "dual_low", "snapshot": SNAPSHOT},
+        )
     assert response.status_code == 422
     assert response.json()["error"] == "screening_invalid_market"
 

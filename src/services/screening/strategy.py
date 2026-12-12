@@ -299,7 +299,7 @@ def _strategy_dir_signature(strategies_dir: Path) -> tuple[tuple[str, int, int, 
 def list_strategies(strategies_dir: Path | None = None) -> list[StrategyInfo]:
     """List available screening strategies."""
     from src.services.screening.config import Config
-    from src.services.screening.filter import requires_daily_features
+    from src.services.screening.filter import filters_for_market, requires_daily_features
     from src.services.screening.scorer import normalized_factor_weights
 
     if strategies_dir is None:
@@ -309,7 +309,13 @@ def list_strategies(strategies_dir: Path | None = None) -> list[StrategyInfo]:
     infos: list[StrategyInfo] = []
     for s in strategies.values():
         try:
-            daily_required = requires_daily_features(s.screening.hard_filters)
+            scopes = {str(m).strip().lower() for m in (s.screening.market_scope or []) if str(m).strip()}
+            effective_filters = (
+                filters_for_market(s.screening.hard_filters, "us")
+                if scopes == {"us"}
+                else s.screening.hard_filters
+            )
+            daily_required = requires_daily_features(effective_filters)
             infos.append(StrategyInfo(
                 name=s.name,
                 display_name=s.display_name,
@@ -321,9 +327,9 @@ def list_strategies(strategies_dir: Path | None = None) -> list[StrategyInfo]:
                 market_scope=s.screening.market_scope,
                 requires_daily_features=daily_required,
                 data_requirements=_strategy_data_requirements(s, daily_required=daily_required),
-                required_snapshot_fields=_required_snapshot_fields(s.screening.hard_filters),
-                required_daily_fields=_required_daily_fields(s.screening.hard_filters),
-                active_filters=_active_hard_filters(s.screening.hard_filters),
+                required_snapshot_fields=_required_snapshot_fields(effective_filters),
+                required_daily_fields=_required_daily_fields(effective_filters),
+                active_filters=_active_hard_filters(effective_filters),
                 factor_weights=normalized_factor_weights(s.screening),
                 profile_keys=_strategy_profile_keys(s.screening),
                 style=_style_to_dict(s.style),

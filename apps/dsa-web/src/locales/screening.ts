@@ -2,6 +2,7 @@ import { formatUiText, type UiLanguage, type UiTextParams } from '../i18n/uiText
 
 const zh = {
   marketA: "A 股",
+  marketUS: "美股",
   framework: "综合",
   income: "收益",
   momentum: "动量",
@@ -250,11 +251,20 @@ const zh = {
   taskProcessing: "选股任务执行中",
   alphaSiftLabel: "AlphaSift 今日榜单",
   alphaSiftTooltip: "AlphaSift：多市场每日自动选股与公开 T+N 纸面跟踪",
-  alphaSiftAria: "AlphaSift 今日榜单：访问多市场每日选股与公开 T+N 纸面跟踪（新窗口打开）"
+  alphaSiftAria: "AlphaSift 今日榜单：访问多市场每日选股与公开 T+N 纸面跟踪（新窗口打开）",
+  usDataNotice: "美股选股使用 Yahoo Finance 已完成交易日行情，默认覆盖内置美股样本池（可通过 SCREENING_US_TICKERS 自定义）。无需额外 Yahoo API Key，可能受频率限制或延迟影响；实时源异常时将尝试同交易日缓存回退。",
+  usEstimatedAmount: "估算成交额（美元）",
+  usSnapshotSummary: "样本来源：{source} · 覆盖 {received}/{requested} · 数据日期 {asOf}",
+  usUniverseDefault: "内置美股样本池",
+  usUniverseEnv: "自定义美股股票池",
+  usUniverseSp500: "S&P 500",
+  usCacheNotice: "使用缓存快照（{hours} 小时前）",
+  incompatibleStrategyHint: "当前策略不支持所选市场，请切换适配策略或输入自定义策略 ID。",
 };
 
 const en: Record<keyof typeof zh, string> = {
   marketA: "A-shares",
+  marketUS: "US stocks",
   framework: "Combined",
   income: "Income",
   momentum: "Momentum",
@@ -503,7 +513,15 @@ const en: Record<keyof typeof zh, string> = {
   taskProcessing: "Screening is in progress",
   alphaSiftLabel: "AlphaSift Daily Picks",
   alphaSiftTooltip: "AlphaSift: multi-market daily screening & public T+N paper track record",
-  alphaSiftAria: "AlphaSift Daily Picks: open multi-market daily stock screener (opens in a new tab)"
+  alphaSiftAria: "AlphaSift Daily Picks: open multi-market daily stock screener (opens in a new tab)",
+  usDataNotice: "US screening uses Yahoo Finance completed-session daily bars over the built-in US sample pool (customizable via SCREENING_US_TICKERS). No separate Yahoo API key is required; requests may be delayed or rate-limited and fall back to same-session cache when available.",
+  usEstimatedAmount: "Estimated amount (USD)",
+  usSnapshotSummary: "Source: {source} · Coverage {received}/{requested} · As of {asOf}",
+  usUniverseDefault: "Built-in US sample",
+  usUniverseEnv: "Custom US universe",
+  usUniverseSp500: "S&P 500",
+  usCacheNotice: "Cached snapshot ({hours}h old)",
+  incompatibleStrategyHint: "This strategy does not support the selected market. Choose a compatible strategy or enter a custom strategy ID.",
 };
 
 export type ScreeningTextKey = keyof typeof zh;

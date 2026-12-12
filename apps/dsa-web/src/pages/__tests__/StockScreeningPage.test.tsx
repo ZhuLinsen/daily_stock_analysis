@@ -2524,4 +2524,252 @@ describe('StockScreeningPage', () => {
       },
     });
   });
+
+  it('switches to US market, filters strategies, hides CN hotspots, submits market=us, and renders USD metrics', async () => {
+    getScreeningStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      supportedMarkets: ['cn', 'us'],
+    });
+    getStrategies.mockResolvedValueOnce({
+      enabled: true,
+      strategies: [
+        { id: 'dual_low', name: '双低选股', description: 'cn desc', category: 'value', marketScope: ['cn'] },
+        { id: 'us_liquid_momentum', name: '美股流动性动量', description: 'us desc', category: 'momentum', marketScope: ['us'], analysisSkills: ['bull_trend'] },
+      ],
+      strategyCount: 2,
+    });
+    startScreenTask.mockResolvedValueOnce({
+      taskId: 'us-task-1',
+      traceId: 'us-task-1',
+      status: 'pending',
+      message: '选股任务已提交',
+      strategy: 'us_liquid_momentum',
+      market: 'us',
+      maxResults: 3,
+    });
+    getScreenTask.mockResolvedValueOnce({
+      taskId: 'us-task-1',
+      traceId: 'us-task-1',
+      status: 'completed',
+      progress: 100,
+      message: '任务执行完成',
+      result: {
+        enabled: true,
+        runId: 'us-run-101',
+        market: 'us',
+        strategy: 'us_liquid_momentum',
+        analysisSkills: ['bull_trend'],
+        snapshotCount: 47,
+        snapshotSource: 'yfinance',
+        snapshotMeta: {
+          market: 'us',
+          provider: 'yfinance',
+          asOf: '2026-12-10',
+          currency: 'USD',
+          universeSource: 'default',
+          requestedCount: 49,
+          receivedCount: 47,
+          cacheUsed: false,
+          stale: false,
+        },
+        afterFilterCount: 12,
+        candidateCount: 1,
+        candidates: [
+          {
+            rank: 1,
+            code: 'AAPL',
+            name: 'Apple Inc.',
+            industry: 'Consumer Electronics',
+            price: 210.5,
+            changePct: 1.85,
+            amount: 150_000_000,
+            score: 82.4,
+            reason: '高流动性稳步走强',
+            riskLevel: 'low',
+            factorScores: { momentum: 85, liquidity: 90, stability: 72 },
+            raw: {},
+          },
+        ],
+      },
+    });
+
+    render(<StockScreeningPage />);
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+
+    const marketSelect = screen.getByLabelText('市场') as HTMLSelectElement;
+    expect(Array.from(marketSelect.options).map((opt) => opt.value)).toEqual(['cn', 'us']);
+    expect(screen.getByText('热点题材')).toBeInTheDocument();
+
+    fireEvent.change(marketSelect, { target: { value: 'us' } });
+    expect(screen.queryByText('热点题材')).not.toBeInTheDocument();
+    expect(screen.getByText(/Yahoo Finance/)).toBeInTheDocument();
+
+    const strategySelect = screen.getByLabelText('策略') as HTMLSelectElement;
+    expect(Array.from(strategySelect.options).map((opt) => opt.value)).toEqual([
+      'us_liquid_momentum',
+      '__custom_strategy__',
+    ]);
+    expect(strategySelect.value).toBe('us_liquid_momentum');
+
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+    await waitFor(() =>
+      expect(startScreenTask).toHaveBeenCalledWith({
+        market: 'us',
+        strategy: 'us_liquid_momentum',
+        maxResults: 3,
+      }),
+    );
+
+    expect(await screen.findByText('Apple Inc.')).toBeInTheDocument();
+    expect(screen.getByText('210.50 USD')).toBeInTheDocument();
+    expect(screen.getByText(/覆盖 47\/49/)).toBeInTheDocument();
+    expect(screen.getByText(/2026-12-10/)).toBeInTheDocument();
+
+    const expandButton = screen.queryByRole('button', { name: '展开查看' });
+    if (expandButton) fireEvent.click(expandButton);
+    expect(screen.getByText('估算成交额（美元）')).toBeInTheDocument();
+    expect(screen.getByText('1.50 亿美元')).toBeInTheDocument();
+
+    // Switching back to CN restores dual_low and shows CN hotspots section again.
+    fireEvent.change(marketSelect, { target: { value: 'cn' } });
+    expect(screen.getByText('热点题材')).toBeInTheDocument();
+    expect(strategySelect.value).toBe('dual_low');
+  });
+
+  it('replays a historical US screening run cleanly with USD formatting and preserved strategy', async () => {
+    getScreeningStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      supportedMarkets: ['cn', 'us'],
+    });
+    getStrategies.mockResolvedValueOnce({
+      enabled: true,
+      strategies: [
+        { id: 'dual_low', name: '双低选股', description: 'cn desc', category: 'value', marketScope: ['cn'] },
+        { id: 'us_liquid_momentum', name: '美股流动性动量', description: 'us desc', category: 'momentum', marketScope: ['us'] },
+      ],
+      strategyCount: 2,
+    });
+    getHistory.mockResolvedValueOnce({
+      enabled: true,
+      runCount: 1,
+      runs: [
+        {
+          runId: 'hist-us-1',
+          strategy: 'us_liquid_momentum',
+          market: 'us',
+          candidateCount: 1,
+          createdAt: '2026-12-10T22:00:00Z',
+        },
+      ],
+    });
+    getRun.mockResolvedValueOnce({
+      enabled: true,
+      runId: 'hist-us-1',
+      strategy: 'us_liquid_momentum',
+      market: 'us',
+      result: {
+        enabled: true,
+        runId: 'hist-us-1',
+        market: 'us',
+        strategy: 'us_liquid_momentum',
+        candidateCount: 1,
+        candidates: [
+          { rank: 1, code: 'COST', name: 'Costco Wholesale', price: 855.25, changePct: -1.2, amount: 180_000_000, score: 78, reason: '稳健消费', raw: {} },
+        ],
+      },
+    });
+
+    render(<StockScreeningPage />);
+    const historyBtn = await screen.findByRole('button', { name: /美股流动性动量/ });
+    fireEvent.click(historyBtn);
+
+    expect(await screen.findByText('Costco Wholesale')).toBeInTheDocument();
+    expect(screen.getByText('855.25 USD')).toBeInTheDocument();
+    expect((screen.getByLabelText('市场') as HTMLSelectElement).value).toBe('us');
+    expect((screen.getByLabelText('策略') as HTMLSelectElement).value).toBe('us_liquid_momentum');
+  });
+
+  it('ignores a delayed US submission response after the user selects a CN history run', async () => {
+    getScreeningStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      supportedMarkets: ['cn', 'us'],
+    });
+    getStrategies.mockResolvedValueOnce({
+      enabled: true,
+      strategies: [
+        { id: 'dual_low', name: '双低选股', description: 'cn desc', category: 'value', marketScope: ['cn'] },
+        { id: 'us_liquid_momentum', name: '美股流动性动量', description: 'us desc', category: 'momentum', marketScope: ['us'] },
+      ],
+      strategyCount: 2,
+    });
+    getHistory.mockResolvedValueOnce({
+      enabled: true,
+      runCount: 1,
+      runs: [
+        {
+          runId: 'hist-cn-1',
+          strategy: 'dual_low',
+          market: 'cn',
+          candidateCount: 1,
+          createdAt: '2026-12-10T10:00:00Z',
+        },
+      ],
+    });
+    getRun.mockResolvedValueOnce({
+      enabled: true,
+      runId: 'hist-cn-1',
+      strategy: 'dual_low',
+      market: 'cn',
+      result: {
+        enabled: true,
+        runId: 'hist-cn-1',
+        market: 'cn',
+        strategy: 'dual_low',
+        candidateCount: 1,
+        candidates: [
+          { rank: 1, code: '600519', name: '贵州茅台', price: 1500, changePct: 1.5, amount: 5_000_000_000, score: 85, reason: '稳健龙头', raw: {} },
+        ],
+      },
+    });
+    const delayedUsStart = createDeferred<{
+      taskId: string;
+      traceId: string;
+      status: string;
+      message: string;
+      strategy: string;
+      market: string;
+      maxResults: number;
+    }>();
+    startScreenTask.mockReturnValueOnce(delayedUsStart.promise);
+
+    render(<StockScreeningPage />);
+    const marketSelect = (await screen.findByLabelText('市场')) as HTMLSelectElement;
+    fireEvent.change(marketSelect, { target: { value: 'us' } });
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+
+    // Before delayed US start resolves, user clicks a CN history run.
+    fireEvent.click(await screen.findByRole('button', { name: /双低选股/ }));
+    expect(await screen.findByText('贵州茅台')).toBeInTheDocument();
+    expect(marketSelect.value).toBe('cn');
+
+    // Now the delayed US acceptance arrives; it must NOT hijack polling or replace CN history.
+    await act(async () => {
+      delayedUsStart.resolve({
+        taskId: 'late-us-task',
+        traceId: 'late-us-trace',
+        status: 'pending',
+        message: '已提交',
+        strategy: 'us_liquid_momentum',
+        market: 'us',
+        maxResults: 3,
+      });
+    });
+
+    expect(getScreenTask).not.toHaveBeenCalledWith('late-us-task');
+    expect(screen.getByText('贵州茅台')).toBeInTheDocument();
+    expect(marketSelect.value).toBe('cn');
+  });
 });
