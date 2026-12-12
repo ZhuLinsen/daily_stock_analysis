@@ -3761,6 +3761,24 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         batch_dates = list(records_by_date.keys())
 
         def _write(session: Session) -> int:
+            if data_source == "HiThinkFetcher":
+                mixed_adjustment = session.execute(
+                    select(StockDaily.date).where(
+                        and_(
+                            StockDaily.code == code,
+                            or_(
+                                StockDaily.data_source.is_(None),
+                                StockDaily.data_source != "HiThinkFetcher",
+                            ),
+                        )
+                    ).limit(1)
+                ).first()
+                if mixed_adjustment is not None:
+                    logger.info(
+                        "skip HiThink daily overwrite for %s: existing bars use another source",
+                        code,
+                    )
+                    return 0
             if self._is_sqlite_engine:
                 # SQLite has a per-statement bind-parameter limit (commonly 999).
                 # Each record has ~17 columns, so chunk upserts to stay within bounds.
