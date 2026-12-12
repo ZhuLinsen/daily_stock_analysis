@@ -1643,8 +1643,12 @@ python main.py --debug
 ```
 
 日志文件位置：
-- 常规日志：`logs/stock_analysis_YYYYMMDD.log`
-- 调试日志：`logs/stock_analysis_debug_YYYYMMDD.log`
+- 常规日志：`logs/stock_analysis_YYYYMMDD.log`（Web / API / Docker 内置定时 worker 独立写入 `logs/stock_analysis_worker_<id>_YYYYMMDD.log`，均匹配 `logs/stock_analysis_*.log`）
+- 调试日志：`logs/stock_analysis_debug_YYYYMMDD.log`（内置定时 worker 对应 `logs/stock_analysis_worker_<id>_debug_YYYYMMDD.log`）
+
+首次调度时才会创建 worker 文件。每个调度器实例使用独立标识，重启服务后请重新匹配文件名。文件初始化失败时，父进程会记录提示，子进程在有可用控制台时继续输出。
+
+定位定时任务卡点时，在同一份 worker 日志中按股票代码查找 `stage`。批量预取使用 `[batch]`。行情准备、实时行情、新闻、模型和 Agent 等步骤先记录 `event=start`，退出时记录 `event=end elapsed_ms=…`。若任务超时，检查超时前仍未结束的步骤。结束只代表调用已退出，是否成功请结合后续分析结果判断。
 
 调试日志默认保留项目自身 DEBUG 信息（可通过 `LOG_LEVEL=DEBUG` 开启），底层采用原生 HTTPX + SSE 传输层，避免第三方 SDK 产生按 token 的冗余噪音日志。
 

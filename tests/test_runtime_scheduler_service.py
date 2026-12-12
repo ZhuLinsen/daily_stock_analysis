@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import io
 import json
+import logging
+import multiprocessing
 import os
 import signal
 import subprocess
@@ -15,6 +18,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
@@ -32,8 +36,49 @@ from src.services.runtime_scheduler import (
     RUNTIME_SCHEDULER_TIMEOUT_ENV,
     RuntimeSchedulerService,
     WORKER_EXIT_GRACE_SECONDS,
+    _initialize_child_worker_logging,
     _run_scheduled_analysis_process,
 )
+
+
+def _run_scheduled_analysis_process_offline_stub(
+    result_queue: Any,
+    env_file_str: str,
+    log_dir_str: str,
+    rotate_small: bool = False,
+    no_console: bool = False,
+) -> None:
+    """Top-level spawn target wrapping _run_scheduled_analysis_process with an offline runner."""
+    os.environ["ENV_FILE"] = env_file_str
+    os.environ["LOG_DIR"] = log_dir_str
+    if no_console:
+        sys.stdout = sys.stderr = None
+
+    def _offline_runner(config: Any, args: Any, stock_codes: Any) -> bool:
+        if rotate_small:
+            for handler in logging.getLogger().handlers:
+                if hasattr(handler, "maxBytes"):
+                    handler.maxBytes = 512
+            from src.core.pipeline import StockAnalysisPipeline
+
+            pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+            pipeline.fetcher_manager = MagicMock()
+            pipeline._prefetch_batch_data(stock_codes, dry_run=False)
+        pipeline_logger = logging.getLogger("src.core.pipeline")
+        for idx in range(3 if rotate_small else 1):
+            pipeline_logger.info(
+                "Offline scheduled stock analysis executed for %s (step=%d)",
+                ",".join(stock_codes or []),
+                idx,
+            )
+        return True
+
+    with patch("main.run_scheduled_analysis", side_effect=_offline_runner):
+        _run_scheduled_analysis_process(
+            result_queue,
+            ["600519"],
+            {"no_notify": True, "no_market_review": True, "dry_run": True},
+        )
 
 
 class _FakeJob:
@@ -1576,6 +1621,282 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         )
         self.assertIsNone(service.status()["last_error"])
         self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_worker_logs_use_stable_independent_rotation_paths(self) -> None:
+        first = RuntimeSchedulerService()
+        second = RuntimeSchedulerService()
+        with patch("src.logging_config.setup_logging") as setup, patch("logging.getLogger") as root:
+            root.return_value.handlers = []
+            for owner in (first, second, first):
+                self.assertTrue(_initialize_child_worker_logging(SimpleNamespace(), owner._worker_log_id))
+        prefixes = [call.kwargs["log_prefix"] for call in setup.call_args_list]
+        self.assertEqual(prefixes[0], prefixes[2])
+        self.assertNotEqual(prefixes[0], prefixes[1])
+
+    def test_parent_logs_worker_file_failure_without_consuming_result(self) -> None:
+        service = RuntimeSchedulerService(config_provider=lambda: SimpleNamespace())
+        context = MagicMock()
+        context.Process.return_value.is_alive.return_value = False
+        context.Queue.return_value.get.side_effect = [
+            {"event": "worker_log_unavailable"}, {"success": True},
+        ]
+        with patch("src.services.runtime_scheduler.multiprocessing.get_context", return_value=context), \
+                self.assertLogs("src.services.runtime_scheduler", level="WARNING") as captured:
+            service._run_analysis_with_watchdog()
+        overrides = context.Process.call_args.kwargs["args"][2]
+        self.assertEqual(overrides["_worker_log_id"], service._worker_log_id)
+        self.assertIn(service._worker_log_id, captured.output[0])
+        self.assertIn("LOG_DIR", captured.output[0])
+        self.assertIsNotNone(service.status()["last_success_at"])
+        self.assertIsNone(service.status()["last_error"])
+
+    def test_windowed_spawn_reports_logging_failure_to_parent_before_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            blocked = Path(tmp_dir) / "file"
+            blocked.write_text("not a directory", encoding="utf-8")
+            env = Path(tmp_dir) / ".env"
+            env.write_text(f"LOG_DIR={blocked.as_posix()}\nSTOCK_LIST=600519\n", encoding="utf-8")
+            ctx = multiprocessing.get_context("spawn")
+            queue = ctx.Queue()
+            process = ctx.Process(
+                target=_run_scheduled_analysis_process_offline_stub,
+                args=(queue, str(env), str(blocked), False, True),
+            )
+            process.start()
+            try:
+                self.assertEqual(queue.get(timeout=20), {"event": "worker_log_unavailable"})
+                self.assertTrue(queue.get(timeout=20)["success"])
+            finally:
+                process.join(timeout=10)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=5)
+                queue.close()
+                queue.join_thread()
+            self.assertEqual(process.exitcode, 0)
+
+    def test_initialize_child_worker_logging_degrades_to_stdout_on_oserror(self) -> None:
+        root_logger = logging.getLogger()
+        saved_handlers = list(root_logger.handlers)
+        saved_level = root_logger.level
+        try:
+            for level_name in ("INFO", "ERROR", "CRITICAL"):
+                for fail_stage in ("mkdir", "file_open"):
+                    with self.subTest(level=level_name, fail_stage=fail_stage):
+                        root_logger.handlers.clear()
+                        captured_stdout = io.StringIO()
+                        if fail_stage == "mkdir":
+                            patcher = patch(
+                                "src.logging_config.Path.mkdir",
+                                side_effect=PermissionError("read-only directory"),
+                            )
+                        else:
+                            patcher = patch(
+                                "src.logging_config.RotatingFileHandler",
+                                side_effect=PermissionError("cannot open log file"),
+                            )
+                        with patch("sys.stdout", captured_stdout), patcher:
+                            ok = _initialize_child_worker_logging(
+                                SimpleNamespace(
+                                    log_dir="/readonly/logs",
+                                    log_level=level_name,
+                                    debug=False,
+                                ),
+                                "fallback",
+                            )
+                        self.assertFalse(ok)
+                        self.assertFalse(
+                            any(isinstance(h, logging.FileHandler) for h in root_logger.handlers)
+                        )
+                        self.assertTrue(
+                            any(
+                                isinstance(h, logging.StreamHandler)
+                                and not isinstance(h, logging.FileHandler)
+                                for h in root_logger.handlers
+                            )
+                        )
+                        self.assertIn(
+                            "File logging initialization failed in scheduler worker, degraded to stdout",
+                            captured_stdout.getvalue(),
+                        )
+        finally:
+            for handler in list(root_logger.handlers):
+                if handler not in saved_handlers:
+                    try:
+                        handler.close()
+                    except Exception:
+                        pass
+            root_logger.handlers.clear()
+            for handler in saved_handlers:
+                root_logger.addHandler(handler)
+            root_logger.setLevel(saved_level)
+
+    def test_spawned_worker_writes_stock_analysis_log_file(self) -> None:
+        """Issue #2803: parent serve-only and real spawn worker rotate disjoint log files safely."""
+        from src.logging_config import setup_logging
+
+        root_logger = logging.getLogger()
+        saved_handlers = list(root_logger.handlers)
+        saved_level = root_logger.level
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            try:
+                tmp_path = Path(tmp_dir)
+                log_dir = tmp_path / "logs"
+                env_file = tmp_path / ".env"
+                env_file.write_text(
+                    f"LOG_DIR={log_dir.as_posix()}\nSTOCK_LIST=600519\n",
+                    encoding="utf-8",
+                )
+
+                setup_logging(log_prefix="stock_analysis", log_dir=str(log_dir))
+                for handler in root_logger.handlers:
+                    if hasattr(handler, "maxBytes"):
+                        handler.maxBytes = 256
+                parent_logger = logging.getLogger("src.parent.serve")
+                parent_logger.info("Parent serve-only log record before rotation")
+
+                ctx = multiprocessing.get_context("spawn")
+                result_queue = ctx.Queue()
+                proc = ctx.Process(
+                    target=_run_scheduled_analysis_process_offline_stub,
+                    args=(result_queue, str(env_file), str(log_dir), True),
+                    name="runtime-scheduled-analysis",
+                )
+                proc.start()
+                for idx in range(3):
+                    parent_logger.info("Parent serve-only concurrent rotation record %d", idx)
+                try:
+                    payload = result_queue.get(timeout=20)
+                finally:
+                    proc.join(timeout=10)
+                    if proc.is_alive():
+                        proc.terminate()
+                        proc.join(timeout=5)
+                    result_queue.close()
+                    result_queue.join_thread()
+
+                parent_logger.info("Parent serve-only log record after rotation")
+                for handler in list(root_logger.handlers):
+                    handler.flush()
+                    if isinstance(handler, logging.FileHandler):
+                        root_logger.removeHandler(handler)
+                        handler.close()
+
+                self.assertEqual(proc.exitcode, 0)
+                self.assertTrue(payload["success"], f"Unexpected worker error: {payload}")
+
+                parent_files = [
+                    p
+                    for p in log_dir.glob("stock_analysis_2*.log*")
+                    if "stock_analysis_worker_" not in p.name and "_debug_" not in p.name
+                ]
+                worker_files = [
+                    p
+                    for p in log_dir.glob("stock_analysis_worker_*_2*.log*")
+                    if "_debug_" not in p.name
+                ]
+                self.assertTrue(parent_files, f"Expected parent stock_analysis_*.log in {log_dir}")
+                self.assertTrue(
+                    worker_files,
+                    f"Expected isolated stock_analysis_worker_*.log in {log_dir}",
+                )
+                parent_combined = "\n".join(
+                    p.read_text(encoding="utf-8") for p in sorted(parent_files)
+                )
+                worker_combined = "\n".join(
+                    p.read_text(encoding="utf-8") for p in sorted(worker_files)
+                )
+                self.assertIn("Parent serve-only log record before rotation", parent_combined)
+                self.assertIn("Parent serve-only log record after rotation", parent_combined)
+                self.assertGreaterEqual(len(worker_files), 2, "worker log should rotate")
+                self.assertIn("Runtime scheduled analysis worker started", worker_combined)
+                self.assertIn("[batch] stage=prefetch_names event=start", worker_combined)
+                self.assertRegex(worker_combined, r"stage=prefetch_names event=end elapsed_ms=\d+")
+                self.assertNotIn("stage=prefetch_names", parent_combined)
+                self.assertIn(
+                    "Offline scheduled stock analysis executed for 600519 (step=0)",
+                    worker_combined,
+                )
+                self.assertIn(
+                    "Offline scheduled stock analysis executed for 600519 (step=2)",
+                    worker_combined,
+                )
+                self.assertIn("Runtime scheduled analysis worker completed", worker_combined)
+            finally:
+                for handler in list(root_logger.handlers):
+                    if handler not in saved_handlers:
+                        try:
+                            handler.close()
+                        except Exception:
+                            pass
+                root_logger.handlers.clear()
+                for handler in saved_handlers:
+                    root_logger.addHandler(handler)
+                root_logger.setLevel(saved_level)
+
+    def test_spawned_worker_emits_degradation_notice_on_unwritable_log_dir_with_error_level(
+        self,
+    ) -> None:
+        """Real spawn worker with unwritable LOG_DIR and LOG_LEVEL=ERROR prints degradation notice and succeeds."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            blocked_log_target = tmp_path / "unwritable_log_file_blocking_mkdir"
+            blocked_log_target.write_text("not a directory", encoding="utf-8")
+            env_file = tmp_path / ".env"
+            env_file.write_text(
+                f"LOG_DIR={blocked_log_target.as_posix()}\n"
+                "LOG_LEVEL=ERROR\n"
+                "DEBUG=false\n"
+                "STOCK_LIST=600519\n",
+                encoding="utf-8",
+            )
+            driver_code = (
+                "import json, multiprocessing, sys\n"
+                "from tests.test_runtime_scheduler_service import "
+                "_run_scheduled_analysis_process_offline_stub\n"
+                "if __name__ == '__main__':\n"
+                "    ctx = multiprocessing.get_context('spawn')\n"
+                "    q = ctx.Queue()\n"
+                "    p = ctx.Process(\n"
+                "        target=_run_scheduled_analysis_process_offline_stub,\n"
+                "        args=(q, sys.argv[1], sys.argv[2]),\n"
+                "        name='runtime-scheduled-analysis',\n"
+                "    )\n"
+                "    p.start()\n"
+                "    event = q.get(timeout=20)\n"
+                "    assert event == {'event': 'worker_log_unavailable'}\n"
+                "    payload = q.get(timeout=20)\n"
+                "    p.join(timeout=10)\n"
+                "    print('WORKER_RESULT_JSON=' + json.dumps({"
+                "'exitcode': p.exitcode, 'success': payload.get('success'), 'error': payload.get('error')"
+                "}))\n"
+            )
+            completed = subprocess.run(
+                [sys.executable, "-c", driver_code, str(env_file), str(blocked_log_target)],
+                cwd=str(Path(__file__).resolve().parents[1]),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(
+                completed.returncode,
+                0,
+                f"Driver failed: stdout={completed.stdout}\nstderr={completed.stderr}",
+            )
+            self.assertIn(
+                "File logging initialization failed in scheduler worker, degraded to stdout",
+                completed.stdout,
+            )
+            marker_lines = [
+                line
+                for line in completed.stdout.splitlines()
+                if line.startswith("WORKER_RESULT_JSON=")
+            ]
+            self.assertEqual(len(marker_lines), 1, f"Missing marker in stdout: {completed.stdout}")
+            worker_summary = json.loads(marker_lines[0].split("=", 1)[1])
+            self.assertEqual(worker_summary["exitcode"], 0)
+            self.assertTrue(worker_summary["success"], f"Worker reported error: {worker_summary}")
 
 
 if __name__ == "__main__":

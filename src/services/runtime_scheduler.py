@@ -6,8 +6,10 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import secrets
 import signal
 import subprocess
+import sys
 import threading
 import _thread
 import time
@@ -171,6 +173,86 @@ def _send_wecom_report_content(client: Any, chat_id: str, content: str) -> bool:
     return delivered == total_chunks
 
 
+SCHEDULED_WORKER_LOG_PREFIX = "stock_analysis_worker"
+
+
+def _worker_console() -> Any:
+    # PyInstaller --noconsole may set both streams to None.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None and stream.writable():
+                return stream
+        except (AttributeError, OSError, ValueError):
+            continue
+    return None
+
+
+def _initialize_child_worker_logging(config: Any, log_id: str) -> bool:
+    """Isolate rotation per scheduler instance, reusing its files across runs."""
+    from src.logging_config import setup_logging
+
+    raw_log_dir = getattr(config, "log_dir", None)
+    log_dir = (
+        str(raw_log_dir)
+        if isinstance(raw_log_dir, (str, os.PathLike)) and str(raw_log_dir).strip()
+        else "./logs"
+    )
+    raw_level = str(getattr(config, "log_level", "") or "").strip().upper()
+    debug = bool(getattr(config, "debug", False)) or raw_level == "DEBUG"
+    console_level = logging.DEBUG if debug else {
+        "WARNING": logging.WARNING, "ERROR": logging.ERROR, "CRITICAL": logging.CRITICAL,
+    }.get(raw_level, logging.INFO)
+    root = logging.getLogger()
+    stream = _worker_console()
+    try:
+        setup_logging(
+            log_prefix=f"{SCHEDULED_WORKER_LOG_PREFIX}_{log_id}",
+            log_dir=log_dir,
+            console_level=console_level,
+            debug=debug,
+        )
+    except OSError as exc:
+        # setup_logging may have installed some handlers before opening the
+        # debug log failed. A spawned worker owns its logging configuration.
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+        root.setLevel(console_level)
+        if stream is None:
+            root.addHandler(logging.NullHandler())
+            return False
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"))
+        root.addHandler(handler)
+        logger.log(
+            max(logging.WARNING, console_level),
+            "File logging initialization failed in scheduler worker, degraded to %s: %s",
+            "stdout" if stream is sys.stdout else "stderr", exc,
+        )
+        return False
+
+    # The shared setup always adds a console handler, even in a windowed app.
+    for handler in list(root.handlers):
+        if isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler):
+            if stream is None:
+                root.removeHandler(handler)
+            elif handler.stream is not stream:
+                handler.stream = stream
+    return True
+
+
+def _flush_logging_handlers() -> None:
+    """Flush all configured logging handlers before a spawned worker exits."""
+    for handler in list(logging.getLogger().handlers):
+        flush = getattr(handler, "flush", None)
+        if callable(flush):
+            try:
+                flush()
+            except Exception:  # noqa: BLE001 - best-effort exit flush
+                pass
+
+
 def _run_scheduled_analysis_process(
     result_queue: Any,
     stock_codes: Optional[List[str]],
@@ -190,11 +272,14 @@ def _run_scheduled_analysis_process(
     schedule_args_overrides = dict(schedule_args_overrides)
     scheduled_for = schedule_args_overrides.pop("_scheduled_for", None)
     service = RuntimeSchedulerService(schedule_args_overrides=schedule_args_overrides)
+    service._worker_log_id = schedule_args_overrides.get("_worker_log_id", service._worker_log_id)
+    service._worker_result_queue = result_queue
     success = service._run_analysis_locked(
         stock_codes,
         scheduled_for=datetime.fromisoformat(scheduled_for) if scheduled_for else None,
     )
     try:
+        _flush_logging_handlers()
         result_queue.put({
             "success": success, "error": service._last_error,
             "skipped": service._last_skip_reason,
@@ -410,6 +495,10 @@ class RuntimeSchedulerService:
         self._last_error: Optional[str] = None
         self._last_skipped_at: Optional[str] = None
         self._last_skip_reason: Optional[str] = None
+        # One instance may run many sequential workers. Distinct services,
+        # including containers with the same PID, must never rotate one file.
+        self._worker_log_id = secrets.token_hex(6)
+        self._worker_result_queue: Optional[Any] = None
         self._analysis_process_target = _run_scheduled_analysis_process
         self._analysis_process: Optional[Any] = None
         self._analysis_process_lock = threading.Lock()
@@ -450,8 +539,23 @@ class RuntimeSchedulerService:
     ) -> bool:
         from src.services.scheduled_analysis_claim import ScheduledAnalysisSkipped
 
+        worker_started = time.monotonic()
+        is_spawn_child = (
+            is_runtime_scheduler_child_process()
+            and multiprocessing.current_process().name != "MainProcess"
+        )
         try:
             config = self._reload_config()
+            if is_spawn_child:
+                if not _initialize_child_worker_logging(config, self._worker_log_id):
+                    if self._worker_result_queue is not None:
+                        # Send before analysis so a hung worker cannot hide the warning.
+                        self._worker_result_queue.put({"event": "worker_log_unavailable"})
+                logger.info(
+                    "Runtime scheduled analysis worker started (pid=%s, scheduled_for=%s)",
+                    os.getpid(),
+                    scheduled_for.isoformat() if scheduled_for is not None else "immediate",
+                )
             runner = self._task_runner
             if runner is None:
                 from main import run_scheduled_analysis
@@ -465,6 +569,12 @@ class RuntimeSchedulerService:
                 raise RuntimeError("runtime scheduled analysis reported failure")
             self._last_success_at = datetime.now().isoformat()
             self._last_error = None
+            if is_spawn_child:
+                logger.info(
+                    "Runtime scheduled analysis worker completed (pid=%s, elapsed=%.2fs)",
+                    os.getpid(),
+                    time.monotonic() - worker_started,
+                )
             return True
         except ScheduledAnalysisSkipped:
             self._last_skipped_at = datetime.now().isoformat()
@@ -624,6 +734,7 @@ class RuntimeSchedulerService:
             context = multiprocessing.get_context("spawn")
             result_queue = context.Queue()
             overrides = dict(self._schedule_args_overrides)
+            overrides["_worker_log_id"] = self._worker_log_id
             if scheduled_for is not None:
                 overrides["_scheduled_for"] = scheduled_for.isoformat()
             process = context.Process(
@@ -648,6 +759,13 @@ class RuntimeSchedulerService:
                     break
                 try:
                     result = result_queue.get(timeout=min(0.2, remaining))
+                    if result and result.get("event") == "worker_log_unavailable":
+                        logger.warning(
+                            "Scheduled worker %s could not initialize file logging. "
+                            "Check LOG_DIR permissions. Analysis is continuing.",
+                            self._worker_log_id,
+                        )
+                        result = None
                 except Empty:
                     if not process.is_alive():
                         deadline = min(deadline, time.monotonic() + 2)
