@@ -672,7 +672,14 @@ class SerpAPISearchProvider(BaseSearchProvider):
             
             search = GoogleSearch(params)
             response = search.get_dict()
-            if response.get("error") or (response.get("search_metadata") or {}).get("status") == "Error":
+            # A successful search with no matches may also carry an error message.
+            # https://serpapi.com/api-status-and-error-codes
+            status = (response.get("search_metadata") or {}).get("status")
+            if (
+                not response
+                or status not in (None, "Success")
+                or (status is None and response.get("error"))
+            ):
                 return SearchResponse(
                     query=query, results=[], provider=self.name, success=False,
                     error_message="SerpAPI search failed",
@@ -2122,9 +2129,12 @@ class SearXNGSearchProvider(BaseSearchProvider):
                     error_message="响应格式无效",
                 )
 
-            raw = data.get("results", [])
-            if not isinstance(raw, list):
-                raw = []
+            raw = data.get("results")
+            if data.get("error") or not isinstance(raw, list):
+                return SearchResponse(
+                    query=query, results=[], provider=self.name, success=False,
+                    error_message="SearXNG 未返回有效的结果列表",
+                )
 
             results = []
             for item in raw:
@@ -2156,6 +2166,13 @@ class SearXNGSearchProvider(BaseSearchProvider):
                 if len(results) >= max_results:
                     break
 
+            # Keep usable hits from responsive engines. With none, partial failure
+            # is inconclusive, so let search() try the next configured instance.
+            if not results and (raw or data.get("unresponsive_engines")):
+                return SearchResponse(
+                    query=query, results=[], provider=self.name, success=False,
+                    error_message="SearXNG 检索不完整，无法确认是否有匹配结果",
+                )
             return SearchResponse(query=query, results=results, provider=self.name, success=True)
 
         except requests.exceptions.Timeout:
