@@ -424,9 +424,10 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
         server, _ = build_mcp_server(surface)
 
         async def invoke() -> bool:
-            await server.request_handlers[types.ListToolsRequest](types.ListToolsRequest())
+            await server.request_handlers[types.ListToolsRequest](types.ListToolsRequest(method="tools/list"))
             response = await server.request_handlers[types.CallToolRequest](
                 types.CallToolRequest(
+                    method="tools/call",
                     params=types.CallToolRequestParams(name="missing", arguments={}),
                 )
             )
@@ -451,6 +452,7 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
         async def invoke() -> bool:
             response = await server.request_handlers[types.CallToolRequest](
                 types.CallToolRequest(
+                    method="tools/call",
                     params=types.CallToolRequestParams(name="get_realtime_quote", arguments={}),
                 )
             )
