@@ -366,6 +366,14 @@ class YfinanceFetcher(BaseFetcher):
             df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
         if volume_unavailable:
             df.attrs['volume_unavailable'] = True
+        elif 'date' in df.columns:
+            # yfinance fills missing volume with zero. The SDK no longer tells us
+            # which zeros were measured, so neither volume nor turnover is known.
+            uncertain = pd.to_numeric(df['volume'], errors='coerce').fillna(0).eq(0)
+            if uncertain.any():
+                missing = frozenset(pd.to_datetime(df.loc[uncertain, 'date']).dt.strftime('%Y-%m-%d'))
+                df.attrs['volume_missing_dates'] = missing
+                df.attrs['amount_missing_dates'] = missing
         if amount_unavailable:
             df.attrs['amount_unavailable'] = True
 

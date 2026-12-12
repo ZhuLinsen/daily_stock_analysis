@@ -186,6 +186,44 @@ class TestStockHistoryMetadata(unittest.TestCase):
         tf_fwd = TickFlowFetcher(api_key="test-key", kline_adjust="forward")._normalize_data(tf_raw, "600519")
         self.assertEqual(tf_fwd.attrs.get("price_adjustment"), "forward")
 
+    def test_yfinance_sdk_zero_does_not_prove_zero_volume(self) -> None:
+        # The SDK replaces both an explicit zero and a missing volume with 0.
+        raw = pd.DataFrame({
+            "Date": pd.date_range("2026-11-23", periods=3),
+            "Open": 100, "High": 101, "Low": 99, "Close": 100,
+            "Volume": pd.Series([0, None, 123]).fillna(0).astype("int64"),
+        })
+        fetcher = YfinanceFetcher()
+        with patch.object(fetcher, "_fetch_raw_data", return_value=raw):
+            bars = fetcher.get_daily_data("AAPL", "2026-11-23", "2026-11-25")
+        with patch("data_provider.base.DataFetcherManager", return_value=_StubFetcherManager(bars, fetcher.name)):
+            rows = _create_stocks_client().get("/api/v1/stocks/AAPL/history?days=3").json()["data"]
+        self.assertEqual([r["volume"] for r in rows], [None, None, 123])
+        self.assertEqual([r["amount"] for r in rows], [None, None, 12300])
+        self.assertEqual([r["change_percent"] for r in rows], [None, 0, 0])
+
+    def test_futu_missing_return_survives_cache_round_trip(self) -> None:
+        from data_provider.futu_fetcher import FutuFetcher
+        from src.storage import DatabaseManager
+
+        DatabaseManager.reset_instance()
+        self.addCleanup(DatabaseManager.reset_instance)
+        db = DatabaseManager("sqlite:///:memory:")
+        raw = pd.DataFrame({
+            "date": ["2026-11-23", "2026-11-24", "2026-11-25"],
+            "open": 100, "high": 103, "low": 99, "close": [100, 100, 102],
+            "volume": 10, "amount": 1000,
+        })
+        fetcher = FutuFetcher()
+        with patch.object(fetcher, "_fetch_raw_data", return_value=raw):
+            bars = fetcher.get_daily_data("600519", "2026-11-23", "2026-11-25")
+        db.save_daily_data(bars, "600519", fetcher.name)
+        saved = sorted(db.get_latest_data("600519", days=3), key=lambda row: row.date)
+        self.assertEqual(len(saved), 3)
+        self.assertIsNone(saved[0].pct_chg)
+        self.assertEqual(saved[1].pct_chg, 0.0)
+        self.assertAlmostEqual(saved[2].pct_chg, 2.0)
+
     def test_history_preserves_genuine_zero_and_drops_non_finite_optional_metrics(self) -> None:
         """Issue #2717: preserve real 0.0 values while turning NaN/Inf and synthesized placeholders into null."""
         from data_provider.yfinance_fetcher import YfinanceFetcher

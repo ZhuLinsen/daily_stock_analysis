@@ -528,7 +528,7 @@ class FutuFetcher(BaseFetcher):
                 out.get("date"),
                 out["close"],
             )
-            out["pct_chg"] = raw_pct_chg.fillna(0.0)
+            out["pct_chg"] = raw_pct_chg
         for col in STANDARD_COLUMNS:
             if col not in out.columns:
                 out[col] = None
