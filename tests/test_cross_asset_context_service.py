@@ -17,7 +17,21 @@ from unittest.mock import patch
 
 import pytest
 
-from src.schemas.cross_asset_context import CROSS_ASSET_GROUPS, CrossAssetItem
+from data_provider.cross_asset_fetcher import CrossAssetFetcher
+from src.schemas.cross_asset_context import (
+    CROSS_ASSET_GROUPS,
+    CrossAssetChangeWindow,
+    CrossAssetItem,
+)
+
+
+@pytest.fixture(autouse=True)
+def _stub_commodity_history_offline(monkeypatch):
+    monkeypatch.setattr(
+        CrossAssetFetcher,
+        "_fetch_yf_commodity_history",
+        staticmethod(lambda symbol, *, start, end, timeout=None: None),
+    )
 from src.services.cross_asset_context_service import (
     MIN_EFFECTIVE_VOTES,
     CrossAssetContextService,
@@ -646,3 +660,312 @@ class TestOpenReviewCrossAssetRegressions:
         assert ctx.risk_appetite == "risk_off"
         assert "VIX" in ctx.impact_summary
         assert "US10Y" in ctx.impact_summary or "4.55" in ctx.impact_summary
+
+
+class TestIssue2823ServiceHardening:
+    def test_commodities_never_affect_risk_appetite_votes_summary_or_tags(self):
+        base_snapshot = {
+            "indices": {
+                "SPX": _item(value=5800.0, change_pct=0.5),
+                "IXIC": _item(value=18500.0, change_pct=0.8),
+            },
+            "fx": {"DXY": _item(value=104.0, change_pct=-0.4)},
+            "rates": {"US10Y": _item(value=4.20, change_pct=0.1)},
+            "commodities": {},
+            "crypto": {},
+            "volatility": {"VIX": _item(value=15.0, change_pct=-1.0)},
+        }
+        extreme_commodities = {
+            "COPPER": CrossAssetItem(
+                status="ok",
+                value=6.4,
+                change_pct=-50.0,
+                change_5d_pct=-60.0,
+                source="yfinance",
+                as_of="2026-10-22",
+                window_1d=CrossAssetChangeWindow(start="2026-10-21", end="2026-10-22", state="comparable"),
+                window_5d=CrossAssetChangeWindow(start="2026-10-15", end="2026-10-22", state="comparable"),
+            ),
+            "CRUDE_OIL": CrossAssetItem(
+                status="ok",
+                value=95.0,
+                change_pct=50.0,
+                change_5d_pct=80.0,
+                source="yfinance",
+                as_of="2026-10-22",
+                window_1d=CrossAssetChangeWindow(start="2026-10-21", end="2026-10-22", state="comparable"),
+                window_5d=CrossAssetChangeWindow(start="2026-10-15", end="2026-10-22", state="comparable"),
+            ),
+        }
+        with_comm = {**base_snapshot, "commodities": extreme_commodities}
+
+        assert compute_risk_appetite(base_snapshot) == compute_risk_appetite(with_comm)
+        ctx_base = build_cross_asset_context(market="us", trade_date=TRADE_DATE, snapshot=base_snapshot)
+        ctx_comm = build_cross_asset_context(market="us", trade_date=TRADE_DATE, snapshot=with_comm)
+        assert ctx_base.risk_appetite == ctx_comm.risk_appetite
+        assert ctx_base.impact_summary == ctx_comm.impact_summary
+        assert ctx_base.risk_tags == ctx_comm.risk_tags
+
+    def test_switch_toggle_both_directions_never_pollutes_cache(self):
+        from datetime import datetime, timezone
+
+        calls = []
+
+        class _StubFetcher:
+            def fetch_market_snapshot(self, market, trade_date, *, cutoff_at=None):
+                calls.append((market, trade_date, cutoff_at))
+                return {
+                    "indices": {"SPX": _item(value=5800.0, change_pct=1.0), "IXIC": _item(value=18500.0, change_pct=1.0), "DJI": _item(value=43000.0, change_pct=1.0)},
+                    "fx": {},
+                    "rates": {},
+                    "commodities": {},
+                    "crypto": {},
+                    "volatility": {"VIX": _item(value=14.0, change_pct=-2.0)},
+                }
+
+        cfg_on = SimpleNamespace(cross_asset_context_enabled=True, cross_asset_context_timeout_seconds=8, cross_asset_context_stale_days=2)
+        cfg_off = SimpleNamespace(cross_asset_context_enabled=False, cross_asset_context_timeout_seconds=8, cross_asset_context_stale_days=2)
+        cutoff = datetime(2026, 10, 22, 22, 0, tzinfo=timezone.utc)
+
+        # Direction 1: enabled -> disabled must NOT return cached enabled data.
+        svc1 = CrossAssetContextService(fetcher=_StubFetcher())
+        enabled_ctx = svc1.get_context("us", TRADE_DATE, config=cfg_on, cutoff_at=cutoff)
+        disabled_ctx = svc1.get_context("us", TRADE_DATE, config=cfg_off, cutoff_at=cutoff)
+        assert enabled_ctx.risk_appetite == "risk_on"
+        assert disabled_ctx.risk_appetite == "unknown"
+        assert any("disabled" in lim for lim in disabled_ctx.data_quality.limitations)
+
+        # Direction 2: disabled -> enabled must NOT return cached disabled context.
+        svc2 = CrossAssetContextService(fetcher=_StubFetcher())
+        off_first = svc2.get_context("us", TRADE_DATE, config=cfg_off, cutoff_at=cutoff)
+        on_second = svc2.get_context("us", TRADE_DATE, config=cfg_on, cutoff_at=cutoff)
+        assert off_first.risk_appetite == "unknown"
+        assert on_second.risk_appetite == "risk_on"
+        assert len(calls) == 2
+
+    def test_cross_cutoff_cache_isolation_and_concurrent_inflight_dedup(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import datetime, timezone
+
+        fetch_events = []
+        gate = threading.Event()
+        started = threading.Event()
+
+        class _CutoffFetcher:
+            def fetch_market_snapshot(self, market, trade_date, *, cutoff_at=None):
+                fetch_events.append(cutoff_at)
+                if cutoff_at == datetime(2026, 10, 22, 22, 0, tzinfo=timezone.utc):
+                    started.set()
+                    gate.wait(timeout=5.0)
+                    price = 6.40
+                    as_of_ts = datetime(2026, 10, 22, 21, 0, tzinfo=timezone.utc)
+                else:
+                    price = 6.58
+                    as_of_ts = datetime(2026, 10, 21, 21, 0, tzinfo=timezone.utc)
+                return {
+                    "indices": {},
+                    "fx": {},
+                    "rates": {},
+                    "commodities": {
+                        "COPPER": CrossAssetItem(
+                            status="ok",
+                            value=price,
+                            source="yfinance",
+                            as_of=as_of_ts.date().isoformat(),
+                            as_of_timestamp=as_of_ts,
+                        )
+                    },
+                    "crypto": {},
+                    "volatility": {},
+                }
+
+        cfg = SimpleNamespace(cross_asset_context_enabled=True, cross_asset_context_timeout_seconds=8, cross_asset_context_stale_days=2)
+        svc = CrossAssetContextService(fetcher=_CutoffFetcher(), config=cfg)
+        late_cutoff = datetime(2026, 10, 22, 22, 0, tzinfo=timezone.utc)
+        early_cutoff = datetime(2026, 10, 22, 7, 30, tzinfo=timezone.utc)
+
+        # Concurrent identical frozen cutoff deduplicates to ONE fetch.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(svc.get_context, "cn", TRADE_DATE, cutoff_at=late_cutoff) for _ in range(4)]
+            assert started.wait(timeout=5.0)
+            gate.set()
+            results = [f.result(timeout=5.0) for f in futs]
+
+        assert len(fetch_events) == 1
+        assert all(r.commodities["COPPER"].value == pytest.approx(6.40) for r in results)
+
+        # Earlier cutoff on the SAME day must NEVER read the later cached snapshot!
+        early_ctx = svc.get_context("cn", TRADE_DATE, cutoff_at=early_cutoff)
+        assert early_ctx.commodities["COPPER"].value == pytest.approx(6.58)
+        assert early_ctx.commodities["COPPER"].as_of == "2026-10-21"
+        assert len(fetch_events) == 2
+
+        # Naive cutoff degrades fail-open without fetching.
+        naive_ctx = svc.get_context("cn", TRADE_DATE, cutoff_at=datetime(2026, 10, 22, 15, 30))
+        assert naive_ctx.risk_appetite == "unknown"
+        assert any("naive_cutoff_at_rejected" in lim for lim in naive_ctx.data_quality.limitations)
+        assert len(fetch_events) == 2
+
+    def test_commodity_non_finite_5d_sanitization_and_quality_limitations(self):
+        snapshot = {
+            "indices": {},
+            "fx": {},
+            "rates": {},
+            "commodities": {
+                "COPPER": CrossAssetItem(
+                    status="ok",
+                    value=6.40,
+                    change_pct=-2.74,
+                    change_5d_pct=float("inf"),
+                    source="yfinance",
+                    as_of="2026-10-22",
+                    window_1d=CrossAssetChangeWindow(start="2026-10-21", end="2026-10-22", state="comparable"),
+                    window_5d=CrossAssetChangeWindow(start="2026-10-15", end="2026-10-22", state="comparable"),
+                ),
+                "GOLD": CrossAssetItem(
+                    status="ok",
+                    value=2650.0,
+                    series_type="continuous",
+                    is_proxy=True,
+                    source="yfinance",
+                    as_of="2026-10-22",
+                    window_1d=CrossAssetChangeWindow(end="2026-10-22", state="continuous_roll_unknown"),
+                    window_5d=CrossAssetChangeWindow(end="2026-10-22", state="continuous_roll_unknown"),
+                ),
+            },
+            "crypto": {},
+            "volatility": {},
+        }
+        ctx = build_cross_asset_context(market="cn", trade_date=TRADE_DATE, snapshot=snapshot)
+        cu = ctx.commodities["COPPER"]
+        assert cu.status == "ok"
+        assert cu.value == pytest.approx(6.40)
+        assert cu.change_pct == pytest.approx(-2.74)
+        assert cu.change_5d_pct is None
+        assert cu.window_5d.state == "non_finite_value"
+        assert ctx.data_quality.commodities.ok_count == 2
+        assert "commodities:COPPER:5d:non_finite_value" in ctx.data_quality.limitations
+        assert "commodities:GOLD:continuous_roll_unknown" in ctx.data_quality.limitations
+
+    def test_fresh_future_timestamp_rejected_before_caching_and_contradictory_metadata_suppressed(self):
+        from datetime import datetime, timedelta, timezone
+
+        cutoff = datetime(2026, 10, 22, 7, 30, tzinfo=timezone.utc)
+
+        class _LeakyFetcher:
+            def fetch_market_snapshot(self, market, trade_date, *, cutoff_at=None):
+                return {
+                    "indices": {},
+                    "fx": {},
+                    "rates": {},
+                    "commodities": {
+                        "COPPER": CrossAssetItem(
+                            status="ok",
+                            symbol="HGZ26.CMX",
+                            value=6.99,
+                            change_pct=5.0,
+                            source="yfinance",
+                            as_of="2026-10-22",
+                            as_of_timestamp=datetime(2026, 10, 22, 21, 0, tzinfo=timezone.utc),  # AFTER cutoff!
+                        ),
+                        "GOLD": CrossAssetItem(
+                            status="ok",
+                            symbol="GC=F",
+                            series_type="contract",
+                            value=2650.0,
+                            change_pct=50.0,
+                            change_5d_pct=80.0,
+                            source="yfinance",
+                            as_of="2026-10-21",
+                            as_of_timestamp=datetime(2026, 10, 21, 21, 0, tzinfo=timezone.utc),
+                            limitations=["missing_latest_session"],
+                            window_1d=CrossAssetChangeWindow(
+                                start="2026-10-20",
+                                end="2026-10-21",
+                                state="comparable",
+                                rollover_detected=True,  # contradictory!
+                            ),
+                            window_5d=CrossAssetChangeWindow(
+                                start="2026-10-14",
+                                end="2026-10-21",
+                                state="comparable",
+                                start_contract_month="2026-10",
+                                end_contract_month="2026-12",  # mismatched months!
+                            ),
+                        ),
+                    },
+                    "crypto": {},
+                    "volatility": {},
+                }
+
+        cfg = SimpleNamespace(cross_asset_context_enabled=True, cross_asset_context_timeout_seconds=8, cross_asset_context_stale_days=2)
+        svc = CrossAssetContextService(fetcher=_LeakyFetcher(), config=cfg)
+        ctx = svc.get_context("cn", TRADE_DATE, cutoff_at=cutoff)
+
+        # Future Copper rejected before caching; healthy Gold sibling preserved but contradictory returns cleared!
+        assert ctx.commodities["COPPER"].status == "error"
+        assert ctx.commodities["COPPER"].error == "future_timestamp_rejected"
+        assert ctx.commodities["COPPER"].value is None
+        assert ctx.commodities["GOLD"].status == "ok"
+        assert ctx.commodities["GOLD"].value == pytest.approx(2650.0)
+        assert ctx.commodities["GOLD"].change_pct is None
+        assert ctx.commodities["GOLD"].change_5d_pct is None
+        assert "commodities:GOLD:missing_latest_session" in ctx.data_quality.limitations
+
+        # Direct build_cross_asset_context rejects naive cutoff_at.
+        with pytest.raises(ValueError, match="timezone"):
+            build_cross_asset_context(
+                market="cn",
+                trade_date=TRADE_DATE,
+                snapshot={"indices": {}, "fx": {}, "rates": {}, "commodities": {}, "crypto": {}, "volatility": {}},
+                cutoff_at=datetime(2026, 10, 22, 15, 30),
+            )
+
+        # Out-of-range cutoff degrades fail-open without OverflowError.
+        extreme = datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=1)))
+        extreme_ctx = svc.get_context("cn", TRADE_DATE, cutoff_at=extreme)
+        assert extreme_ctx.risk_appetite == "unknown"
+
+    def test_api_task_queue_batch_shares_one_frozen_reference_time(self):
+        from concurrent.futures import Future
+        from src.services.task_queue import AnalysisTaskQueue
+
+        class _CapturingExecutor:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def submit(self, fn, *args, **kwargs):
+                self.calls.append((fn, args, kwargs))
+                fut = Future()
+                fut.set_result(None)
+                return fut
+
+        queue = AnalysisTaskQueue.__new__(AnalysisTaskQueue)
+        queue._initialized = False
+        queue.__init__(max_workers=2)
+        executor = _CapturingExecutor()
+        queue._executor = executor
+
+        accepted, duplicates = queue.submit_tasks_batch(["600519", "000858"], notify=False)
+        assert len(accepted) == 2
+        assert duplicates == []
+        assert len(executor.calls) == 2
+
+        ref_0 = accepted[0].reference_time
+        ref_1 = accepted[1].reference_time
+        assert ref_0 is ref_1
+        assert ref_0 is not None
+        assert ref_0.tzinfo is not None
+        assert "reference_time" not in accepted[0].to_dict()
+
+        seen_refs = []
+        service_stub = SimpleNamespace(
+            analyze_stock=lambda **kwargs: (seen_refs.append(kwargs.get("reference_time")), {"stock_name": "Test"})[1],
+            last_error=None,
+        )
+        with patch("src.services.analysis_service.AnalysisService", return_value=service_stub):
+            for fn, args, kwargs in executor.calls:
+                fn(*args, **kwargs)
+
+        assert seen_refs == [ref_0, ref_0]

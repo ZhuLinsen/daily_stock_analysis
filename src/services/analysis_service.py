@@ -13,6 +13,7 @@
 import logging
 import copy
 import uuid
+from datetime import datetime
 from typing import Optional, Dict, Any, Callable, List
 
 from src.repositories.analysis_repo import AnalysisRepository
@@ -89,6 +90,7 @@ class AnalysisService:
         portfolio_context: Optional[Dict[str, Any]] = None,
         report_language: Optional[str] = None,
         analysis_target: Optional[Any] = None,
+        reference_time: Optional[datetime] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         执行股票分析
@@ -152,14 +154,17 @@ class AnalysisService:
             rt = ReportType.from_str(report_type)
             
             # 执行分析
-            result = pipeline.process_single_stock(
-                code=stock_code,
-                skip_analysis=False,
-                single_stock_notify=send_notification,
-                report_type=rt,
-                force_refresh=force_refresh,
-                analysis_target=analysis_target,
-            )
+            process_kwargs: Dict[str, Any] = {
+                "code": stock_code,
+                "skip_analysis": False,
+                "single_stock_notify": send_notification,
+                "report_type": rt,
+                "force_refresh": force_refresh,
+                "analysis_target": analysis_target,
+            }
+            if reference_time is not None:
+                process_kwargs["current_time"] = reference_time
+            result = pipeline.process_single_stock(**process_kwargs)
             
             if result is None:
                 logger.warning(f"Stock analysis for {stock_code} returned empty result")
