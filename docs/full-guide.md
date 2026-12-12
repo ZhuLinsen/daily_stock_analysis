@@ -1643,8 +1643,12 @@ python main.py --debug
 ```
 
 日志文件位置：
-- 常规日志：`logs/stock_analysis_YYYYMMDD.log`（Web / API / Docker 内置定时 worker 独立写入 `logs/stock_analysis_worker_YYYYMMDD.log`，均匹配 `logs/stock_analysis_*.log`）
-- 调试日志：`logs/stock_analysis_debug_YYYYMMDD.log`（内置定时 worker 对应 `logs/stock_analysis_worker_debug_YYYYMMDD.log`）
+- 常规日志：`logs/stock_analysis_YYYYMMDD.log`（Web / API / Docker 内置定时 worker 独立写入 `logs/stock_analysis_worker_<id>_YYYYMMDD.log`，均匹配 `logs/stock_analysis_*.log`）
+- 调试日志：`logs/stock_analysis_debug_YYYYMMDD.log`（内置定时 worker 对应 `logs/stock_analysis_worker_<id>_debug_YYYYMMDD.log`）
+
+首次调度时才会创建 worker 文件。每个调度器实例使用独立标识，重启服务后请重新匹配文件名。文件初始化失败时，父进程会记录提示，子进程在有可用控制台时继续输出。
+
+定位定时任务卡点时，在同一份 worker 日志中按股票代码查找 `stage`。批量预取使用 `[batch]`。行情准备、实时行情、新闻、模型和 Agent 等步骤先记录 `event=start`，退出时记录 `event=end elapsed_ms=…`。若任务超时，检查超时前仍未结束的步骤。结束只代表调用已退出，是否成功请结合后续分析结果判断。
 
 调试日志默认保留项目自身 DEBUG 信息（可通过 `LOG_LEVEL=DEBUG` 开启），底层采用原生 HTTPX + SSE 传输层，避免第三方 SDK 产生按 token 的冗余噪音日志。
 
@@ -2148,6 +2152,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
    如需额外暴露宏观工具（`fxmacrodata_*`），可追加 `--include-macro`。
 
 默认安全边界：
-- 仅开放 `ToolSurface` 中声明为 `read_only=True` 的工具，以及 `resolve_stock`、`start_stock_analysis`、`get_analysis_status`、`get_latest_report`。
+- 仅开放 `ToolSurface` 中声明为 `read_only=True` 的工具，以及 `resolve_stock`（支持单个 `query` 或批量 `queries`，最多 20 条）、`start_stock_analysis`、`get_analysis_status`、`get_latest_report`。
+- 批量调用 `resolve_stock` 时（如 `{"queries": ["600519", "sh000016", "csi999999"]}`），即使包含未识别项也会返回 `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}`：顶层 `ok` 仅表示批次处理完成，单项是否成功以 `results` 中各元素的 `ok` 为准。
 - 默认关闭 `get_portfolio_snapshot` 与所有写配置能力；`start_stock_analysis` 默认 `notify=False`，避免外部 Agent 自动触发群推送。
 - `start_stock_analysis` 会消耗模型调用额度并保存本地分析报告；部分行情与检索工具可能更新本地缓存。

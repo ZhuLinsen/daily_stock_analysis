@@ -46,16 +46,24 @@ def _run_scheduled_analysis_process_offline_stub(
     env_file_str: str,
     log_dir_str: str,
     rotate_small: bool = False,
+    no_console: bool = False,
 ) -> None:
     """Top-level spawn target wrapping _run_scheduled_analysis_process with an offline runner."""
     os.environ["ENV_FILE"] = env_file_str
     os.environ["LOG_DIR"] = log_dir_str
+    if no_console:
+        sys.stdout = sys.stderr = None
 
     def _offline_runner(config: Any, args: Any, stock_codes: Any) -> bool:
         if rotate_small:
             for handler in logging.getLogger().handlers:
                 if hasattr(handler, "maxBytes"):
-                    handler.maxBytes = 256
+                    handler.maxBytes = 512
+            from src.core.pipeline import StockAnalysisPipeline
+
+            pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+            pipeline.fetcher_manager = MagicMock()
+            pipeline._prefetch_batch_data(stock_codes, dry_run=False)
         pipeline_logger = logging.getLogger("src.core.pipeline")
         for idx in range(3 if rotate_small else 1):
             pipeline_logger.info(
@@ -1614,6 +1622,59 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         self.assertIsNone(service.status()["last_error"])
         self.assertIsNotNone(service.status()["last_success_at"])
 
+    def test_worker_logs_use_stable_independent_rotation_paths(self) -> None:
+        first = RuntimeSchedulerService()
+        second = RuntimeSchedulerService()
+        with patch("src.logging_config.setup_logging") as setup, patch("logging.getLogger") as root:
+            root.return_value.handlers = []
+            for owner in (first, second, first):
+                self.assertTrue(_initialize_child_worker_logging(SimpleNamespace(), owner._worker_log_id))
+        prefixes = [call.kwargs["log_prefix"] for call in setup.call_args_list]
+        self.assertEqual(prefixes[0], prefixes[2])
+        self.assertNotEqual(prefixes[0], prefixes[1])
+
+    def test_parent_logs_worker_file_failure_without_consuming_result(self) -> None:
+        service = RuntimeSchedulerService(config_provider=lambda: SimpleNamespace())
+        context = MagicMock()
+        context.Process.return_value.is_alive.return_value = False
+        context.Queue.return_value.get.side_effect = [
+            {"event": "worker_log_unavailable"}, {"success": True},
+        ]
+        with patch("src.services.runtime_scheduler.multiprocessing.get_context", return_value=context), \
+                self.assertLogs("src.services.runtime_scheduler", level="WARNING") as captured:
+            service._run_analysis_with_watchdog()
+        overrides = context.Process.call_args.kwargs["args"][2]
+        self.assertEqual(overrides["_worker_log_id"], service._worker_log_id)
+        self.assertIn(service._worker_log_id, captured.output[0])
+        self.assertIn("LOG_DIR", captured.output[0])
+        self.assertIsNotNone(service.status()["last_success_at"])
+        self.assertIsNone(service.status()["last_error"])
+
+    def test_windowed_spawn_reports_logging_failure_to_parent_before_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            blocked = Path(tmp_dir) / "file"
+            blocked.write_text("not a directory", encoding="utf-8")
+            env = Path(tmp_dir) / ".env"
+            env.write_text(f"LOG_DIR={blocked.as_posix()}\nSTOCK_LIST=600519\n", encoding="utf-8")
+            ctx = multiprocessing.get_context("spawn")
+            queue = ctx.Queue()
+            process = ctx.Process(
+                target=_run_scheduled_analysis_process_offline_stub,
+                args=(queue, str(env), str(blocked), False, True),
+            )
+            process.start()
+            try:
+                self.assertEqual(queue.get(timeout=20), {"event": "worker_log_unavailable"})
+                self.assertTrue(queue.get(timeout=20)["success"])
+            finally:
+                process.join(timeout=10)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=5)
+                queue.close()
+                queue.join_thread()
+            self.assertEqual(process.exitcode, 0)
+
     def test_initialize_child_worker_logging_degrades_to_stdout_on_oserror(self) -> None:
         root_logger = logging.getLogger()
         saved_handlers = list(root_logger.handlers)
@@ -1640,7 +1701,8 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                                     log_dir="/readonly/logs",
                                     log_level=level_name,
                                     debug=False,
-                                )
+                                ),
+                                "fallback",
                             )
                         self.assertFalse(ok)
                         self.assertFalse(
@@ -1730,7 +1792,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 ]
                 worker_files = [
                     p
-                    for p in log_dir.glob("stock_analysis_worker_2*.log*")
+                    for p in log_dir.glob("stock_analysis_worker_*_2*.log*")
                     if "_debug_" not in p.name
                 ]
                 self.assertTrue(parent_files, f"Expected parent stock_analysis_*.log in {log_dir}")
@@ -1746,7 +1808,11 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 )
                 self.assertIn("Parent serve-only log record before rotation", parent_combined)
                 self.assertIn("Parent serve-only log record after rotation", parent_combined)
+                self.assertGreaterEqual(len(worker_files), 2, "worker log should rotate")
                 self.assertIn("Runtime scheduled analysis worker started", worker_combined)
+                self.assertIn("[batch] stage=prefetch_names event=start", worker_combined)
+                self.assertRegex(worker_combined, r"stage=prefetch_names event=end elapsed_ms=\d+")
+                self.assertNotIn("stage=prefetch_names", parent_combined)
                 self.assertIn(
                     "Offline scheduled stock analysis executed for 600519 (step=0)",
                     worker_combined,
@@ -1797,6 +1863,8 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 "        name='runtime-scheduled-analysis',\n"
                 "    )\n"
                 "    p.start()\n"
+                "    event = q.get(timeout=20)\n"
+                "    assert event == {'event': 'worker_log_unavailable'}\n"
                 "    payload = q.get(timeout=20)\n"
                 "    p.join(timeout=10)\n"
                 "    print('WORKER_RESULT_JSON=' + json.dumps({"

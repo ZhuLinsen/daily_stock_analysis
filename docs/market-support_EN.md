@@ -1,8 +1,12 @@
 # Market Support & Boundaries
 
-## US Stock Capital Flow
+## A-share Stock and ETF Capital Flow
 
-US stock fundamentals currently lack capital-flow coverage. When capital flow is marked `not_supported`, the report's structured decision diagnostics record this limitation and the capital-flow guard leaves the buy recommendation and score intact. If a capital-flow request fails or returns missing data, the guard still downgrades buy recommendations that lack capital-flow confirmation.
+A-share ETFs currently lack capital-flow coverage. When the status is `not_supported`, decision diagnostics record that the instrument is unsupported and the capital-flow guard leaves the buy recommendation and score intact. For ordinary A-shares, if neither stock nor sector flow is available, an error from the primary source is marked `failed` and an empty result is marked `partial`. When the fundamental pipeline is disabled or no capital-flow provider is configured for a market that can support it (such as HK without Futu OpenD), diagnostics record `Capital flow source unsupported` and buy recommendations are still cautiously downgraded.
+
+## US and Uncovered Offshore Markets (US / JP / KR / TW / AU)
+
+Stock fundamentals in US, Japan, South Korea, Taiwan, and Australia currently lack a capital-flow provider. When capital flow is marked `not_supported`, the report's structured decision diagnostics record this limitation and the capital-flow guard leaves the buy recommendation and score intact. If a capital-flow request fails or returns missing data, the guard still downgrades buy recommendations that lack capital-flow confirmation.
 
 ## Japan / South Korea Stock Suffix-Only MVP (Issue #1718, Refs #1718)
 

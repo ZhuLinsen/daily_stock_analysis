@@ -106,6 +106,47 @@ def _make_pipeline(*, agent_mode: bool = False, save_context_snapshot: bool = Tr
 
 
 class PipelineMarketPhaseContextTestCase(unittest.TestCase):
+    def test_prefetch_logging_is_limited_to_scheduled_workers(self):
+        from src.services.runtime_scheduler import RUNTIME_SCHEDULER_CHILD_ENV
+
+        pipeline = _make_pipeline()
+        with patch.dict(os.environ, {RUNTIME_SCHEDULER_CHILD_ENV: ""}), \
+                self.assertNoLogs("src.core.pipeline", level="INFO"):
+            pipeline._prefetch_batch_data(["600519"], dry_run=False)
+        pipeline.fetcher_manager.prefetch_stock_names.assert_called_once_with(["600519"], use_bulk=False)
+
+    def test_scheduler_stage_log_brackets_network_calls_without_logging_payloads(self):
+        from src.services.runtime_scheduler import RUNTIME_SCHEDULER_CHILD_ENV
+
+        pipeline = _make_pipeline()
+        pipeline.config.enable_realtime_quote = True
+        pipeline.search_service.is_available = True
+        pipeline.search_service.search_comprehensive_intel.return_value = {}
+        pipeline.fetcher_manager.get_chip_distribution.side_effect = TimeoutError("fixture")
+        phase_context = SimpleNamespace(to_dict=MagicMock(return_value=_phase_payload()))
+        before_response = []
+
+        def analyze(*args, **kwargs):
+            before_response.extend(logs.output)
+            return _analysis_result()
+
+        pipeline.analyzer.analyze.side_effect = analyze
+        with patch.dict(os.environ, {RUNTIME_SCHEDULER_CHILD_ENV: "1"}), \
+                patch("src.core.pipeline.build_market_phase_context", return_value=phase_context), \
+                self.assertLogs("src.core.pipeline", level="INFO") as logs:
+            result = pipeline.analyze_stock("600519", ReportType.SIMPLE, "q-runtime")
+
+        self.assertIsNotNone(result)
+        self.assertIn("[600519] stage=llm event=start", before_response[-1])
+        self.assertNotIn("stage=llm event=end", "\n".join(before_response))
+        for stage in ("realtime", "chips", "fundamentals", "news", "llm"):
+            lines = [line for line in logs.output if f"[600519] stage={stage} " in line]
+            self.assertEqual(len(lines), 2, lines)
+            self.assertIn("event=start", lines[0])
+            self.assertRegex(lines[1], r"event=end elapsed_ms=\d+")
+            self.assertNotIn("fixture", "".join(lines))
+            self.assertNotIn("贵州茅台", "".join(lines))
+
     def test_jp_kr_analysis_context_uses_daily_fetcher_when_db_context_missing(self):
         pipeline = _make_pipeline()
         pipeline.db.get_analysis_context.side_effect = [None, None]

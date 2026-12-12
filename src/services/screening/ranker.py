@@ -599,10 +599,12 @@ def _format_dsa_context_for_prompt(p: Pick) -> str:
     fundamentals = context.get("fundamentals") if isinstance(context.get("fundamentals"), dict) else {}
     coverage = fundamentals.get("coverage") if isinstance(fundamentals.get("coverage"), dict) else {}
     if coverage:
+        from src.services.screening.dsa_provider import is_fundamental_block_covered
+
         available = [
             str(key)
             for key, value in coverage.items()
-            if str(value).lower() in {"available", "partial"}
+            if is_fundamental_block_covered(fundamentals, str(key), value)
         ]
         if available:
             parts.append(f"fundamental_coverage={','.join(available[:5])}")

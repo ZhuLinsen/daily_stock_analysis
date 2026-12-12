@@ -162,11 +162,13 @@ def test_downgrades_buy_when_capital_flow_is_unavailable() -> None:
     assert buy_result.confidence_level == "低"
     assert buy_result.sentiment_score <= 59
     assert buy_result.dashboard["decision_stability"]["applied"] is True
+    assert buy_result.dashboard["decision_stability"]["capital_flow_status"] == "市场或当前源暂不支持资金流"
     assert "买入结论缺少资金面确认" in buy_result.dashboard["decision_stability"]["reason"]
     assert buy_result.dashboard["core_conclusion"]["signal_type"] == "🟡持有观望"
     assert sell_result.decision_type == "sell"
     assert sell_result.operation_advice == "卖出"
     assert sell_result.dashboard["decision_stability"]["applied"] is False
+    assert sell_result.dashboard["decision_stability"]["capital_flow_status"] == "市场或当前源暂不支持资金流"
     assert "未使用资金流校准" in sell_result.dashboard["decision_stability"]["reason"]
 
 
@@ -176,9 +178,15 @@ def test_downgrades_buy_when_capital_flow_is_unavailable() -> None:
         ("AAPL", None, "not_supported"),
         ("BAC-PL", "us", "NOT-SUPPORTED"),
         ("AAPL.US", "cn", "not_supported"),
+        ("510300", "cn", "not_supported"),
+        ("159915.SZ", "cn", "NOT_SUPPORTED"),
+        ("7203.T", "jp", "not_supported"),
+        ("005930.KS", "kr", "not_supported"),
+        ("2330.TW", "tw", "not_supported"),
+        ("BHP.AX", "au", "not_supported"),
     ],
 )
-def test_preserves_us_buy_when_capital_flow_is_not_supported(
+def test_preserves_buy_when_capital_flow_is_structurally_not_supported(
     code: str, market: str | None, status: str,
 ) -> None:
     result = _result(
@@ -200,14 +208,20 @@ def test_preserves_us_buy_when_capital_flow_is_not_supported(
     assert result.confidence_level == "中"
     assert result.dashboard["sentiment_score"] == 85
     assert result.dashboard["decision_stability"]["applied"] is False
-    assert result.dashboard["decision_stability"]["capital_flow_status"] == "市场资金流服务暂不支持"
+    assert result.dashboard["decision_stability"]["capital_flow_status"] == "当前标的暂不支持资金流"
     assert "reason" not in result.dashboard["decision_stability"]
     assert "decision_score_calibration" not in result.dashboard
 
 
 @pytest.mark.parametrize(
     ("code", "status"),
-    [("002812", "failed"), ("AAPL", "failed"), ("AAPL", "not available"), ("AAPL", "partial")],
+    [
+        ("002812", "failed"),
+        ("510300", "failed"),
+        ("AAPL", "failed"),
+        ("AAPL", "not available"),
+        ("AAPL", "partial"),
+    ],
 )
 def test_still_downgrades_buy_when_capital_flow_fails_or_is_missing(code: str, status: str) -> None:
     result = _result(
@@ -226,6 +240,8 @@ def test_still_downgrades_buy_when_capital_flow_fails_or_is_missing(code: str, s
     assert result.decision_type == "hold"
     assert result.sentiment_score == 59
     assert result.dashboard["decision_stability"]["applied"] is True
+    if status == "failed":
+        assert result.dashboard["decision_stability"]["capital_flow_status"] == "资金流取数失败"
     assert "暂不支持" not in result.dashboard["decision_stability"]["capital_flow_status"]
     assert "买入结论缺少资金面确认" in result.dashboard["decision_stability"]["reason"]
 
@@ -299,7 +315,28 @@ def test_downgrades_buy_when_capital_flow_status_is_unavailable_case_insensitive
     assert buy_result.decision_type == "hold"
     assert buy_result.operation_advice == "持有观察"
     assert buy_result.dashboard["decision_stability"]["applied"] is True
-    assert "暂不支持" in str(buy_result.dashboard["decision_stability"]["capital_flow_status"])
+    assert buy_result.dashboard["decision_stability"]["capital_flow_status"] == "市场或当前源暂不支持资金流"
+
+
+def test_downgrades_hk_buy_without_futu_capital_flow_source() -> None:
+    result = _result(
+        code="HK00700",
+        decision_type="buy",
+        operation_advice="买入",
+        score=82,
+        current_price=380.0,
+    )
+
+    stabilize_decision_with_structure(
+        result,
+        fundamental_context={"market": "hk", "capital_flow": {"status": "not_supported", "data": {}}},
+    )
+
+    assert result.decision_type == "hold"
+    assert result.operation_advice == "持有观察"
+    assert result.sentiment_score == 59
+    assert result.dashboard["decision_stability"]["applied"] is True
+    assert result.dashboard["decision_stability"]["capital_flow_status"] == "市场或当前源暂不支持资金流"
 
 
 def test_skips_downgrade_when_only_generic_risk_warning_and_sell_near_support() -> None:

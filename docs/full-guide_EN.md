@@ -1452,8 +1452,12 @@ python main.py --debug
 ```
 
 Log file locations:
-- Regular logs: `logs/stock_analysis_YYYYMMDD.log` (the built-in Web / API / Docker scheduled worker writes to `logs/stock_analysis_worker_YYYYMMDD.log`, so both match `logs/stock_analysis_*.log`)
-- Debug logs: `logs/stock_analysis_debug_YYYYMMDD.log` (the scheduled worker writes to `logs/stock_analysis_worker_debug_YYYYMMDD.log`)
+- Regular logs: `logs/stock_analysis_YYYYMMDD.log` (the built-in Web / API / Docker scheduled worker writes to `logs/stock_analysis_worker_<id>_YYYYMMDD.log`, so both match `logs/stock_analysis_*.log`)
+- Debug logs: `logs/stock_analysis_debug_YYYYMMDD.log` (the scheduled worker writes to `logs/stock_analysis_worker_<id>_debug_YYYYMMDD.log`)
+
+Worker logs appear on the first scheduled run. Each scheduler instance has its own ID. Refresh the file glob after a service restart. If file logging fails, the parent logs a warning and the worker uses an available console stream.
+
+For stalled runs, filter a worker log by stock code or `[batch]` for prefetch. Calls such as history, realtime quotes, news, LLM and Agent execution log `stage` and `event=start` before they run and `event=end elapsed_ms=…` when they exit. Check which calls were still open at timeout. An end record includes failed calls, so check the subsequent analysis result for success.
 
 Debug logs retain the application's own DEBUG messages (`LOG_LEVEL=DEBUG`) over the built-in native HTTPX + SSE transport without third-party SDK token-level log noise.
 
@@ -1929,7 +1933,8 @@ External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can con
    Pass `--include-macro` if you also want optional `fxmacrodata_*` tools exposed.
 
 Default safety boundaries:
-- Exposes only `ToolSurface` tools marked `read_only=True`, plus `resolve_stock`, `start_stock_analysis`, `get_analysis_status`, and `get_latest_report`.
+- Exposes only `ToolSurface` tools marked `read_only=True`, plus `resolve_stock` (single `query` or batch `queries`, up to 20 items), `start_stock_analysis`, `get_analysis_status`, and `get_latest_report`.
+- For batch `resolve_stock` calls (e.g. `{"queries": ["600519", "sh000016", "csi999999"]}`), responses include `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}` even when some entries fail to resolve: top-level `ok` means the batch completed, while per-item status is indicated by each item's `ok` field in `results`.
 - Keeps `get_portfolio_snapshot` and all config-write tools disabled; `start_stock_analysis` defaults to `notify=False` so automated clients do not trigger chat broadcasts.
 - `start_stock_analysis` consumes model-call quota and saves a local report; some quote and search tools may update local caches.
 
