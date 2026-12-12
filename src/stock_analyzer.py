@@ -19,8 +19,9 @@
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
+from datetime import date
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 from enum import Enum
 
 import pandas as pd
@@ -72,6 +73,7 @@ _TREND_ALL_SCHEMA_FIELDS = frozenset(
         "buy_signal",
         "macd_status",
         "rsi_status",
+        "candlestick_patterns",
         *_TREND_DEFAULT_NUMERIC_FIELDS,
         *_TREND_NONEMPTY_TEXT_OR_COLLECTION_FIELDS,
         *_TREND_BOOL_FLAG_FIELDS,
@@ -267,6 +269,7 @@ class TrendAnalysisResult:
     signal_reasons: List[str] = field(default_factory=list)
     risk_factors: List[str] = field(default_factory=list)
     quant_factors: Optional[Dict[str, Any]] = None
+    candlestick_patterns: List[Dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -304,6 +307,12 @@ class TrendAnalysisResult:
         }
         if self.quant_factors is not None:
             payload['quant_factors'] = self.quant_factors
+        if self.candlestick_patterns:
+            from src.services.candlestick_evidence import normalize_candlestick_patterns
+
+            normalized_cp = normalize_candlestick_patterns(self.candlestick_patterns)
+            if normalized_cp:
+                payload['candlestick_patterns'] = normalized_cp
         return payload
 
 
@@ -341,7 +350,15 @@ class StockTrendAnalyzer:
         """初始化分析器"""
         pass
     
-    def analyze(self, df: pd.DataFrame, code: str) -> TrendAnalysisResult:
+    def analyze(
+        self,
+        df: pd.DataFrame,
+        code: str,
+        *,
+        pattern_bars: Optional[pd.DataFrame] = None,
+        closed_through: Optional[date] = None,
+        expected_sessions: Optional[Sequence[date]] = None,
+    ) -> TrendAnalysisResult:
         """
         分析股票趋势
         
@@ -408,7 +425,62 @@ class StockTrendAnalyzer:
         except Exception as e:
             logger.warning(f"{code} quant factor computation failed: {e}")
 
+        # 9. 补充近期已确认 K 线形态证据（严格独立于既有评分/信号）
+        try:
+            result.candlestick_patterns = self._detect_confirmed_patterns(
+                df,
+                pattern_bars=pattern_bars,
+                closed_through=closed_through,
+                expected_sessions=expected_sessions,
+            )
+        except Exception as e:
+            logger.warning(f"{code} candlestick pattern detection failed: {e}")
+            result.candlestick_patterns = []
+
         return result
+
+    @staticmethod
+    def _detect_confirmed_patterns(
+        df: pd.DataFrame,
+        *,
+        pattern_bars: Optional[pd.DataFrame] = None,
+        closed_through: Optional[date] = None,
+        expected_sessions: Optional[Sequence[date]] = None,
+    ) -> List[Dict[str, str]]:
+        """Detect compact confirmed candlestick patterns without altering trend scoring.
+
+        - When ``pattern_bars`` is explicitly supplied (live pipeline path), requires
+          a verified ``closed_through`` date; unknown cutoff or empty bars fail closed.
+        - Direct ``analyze(df, code)`` calls omit ``pattern_bars`` and remain 100%
+          deterministic against the caller's DataFrame without consulting wall clocks.
+        """
+        from src.core.candlestick_patterns import (
+            detect_candlestick_patterns,
+            select_report_patterns,
+        )
+
+        if pattern_bars is not None:
+            if closed_through is None or pattern_bars.empty:
+                return []
+            # When live pipeline explicitly supplies expected_sessions=[] (or fails to resolve),
+            # fail closed only if caller explicitly requested session-grid enforcement.
+            if expected_sessions is not None and len(expected_sessions) == 0:
+                return []
+            source_df = pattern_bars
+            require_exact = True
+        else:
+            source_df = df
+            require_exact = closed_through is not None
+
+        hits = detect_candlestick_patterns(
+            source_df,
+            days=60,
+            closed_through=closed_through,
+            expected_sessions=expected_sessions,
+            require_exact_closed_through=require_exact,
+            min_bars=20,
+        )
+        return select_report_patterns(hits)
     
     def _calculate_mas(self, df: pd.DataFrame) -> pd.DataFrame:
         """计算均线"""

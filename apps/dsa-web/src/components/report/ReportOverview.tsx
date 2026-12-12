@@ -7,7 +7,11 @@ import type {
 import { Badge, Button, Card, ScoreGauge } from '../common';
 import { formatDateTime } from '../../utils/format';
 import { getMarketPhaseSummaryLabel, getPartialBarLabel } from '../../utils/marketPhase';
-import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
+import {
+  formatCandlestickEvidenceLine,
+  getReportText,
+  normalizeReportLanguage,
+} from '../../utils/reportLanguage';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import { ShareImageButton } from './ShareImageButton';
 
@@ -171,6 +175,10 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
   const { t } = useUiLanguage();
   const reportLanguage = normalizeReportLanguage(meta.reportLanguage);
   const text = getReportText(reportLanguage);
+  const candlestickEvidenceLine = formatCandlestickEvidenceLine(
+    details?.candlestickPatterns,
+    reportLanguage,
+  );
   const marketPhaseLabel = getMarketPhaseSummaryLabel(meta.marketPhaseSummary, reportLanguage);
   const partialBarLabel = meta.marketPhaseSummary?.isPartialBar === true
     ? getPartialBarLabel(reportLanguage)
@@ -304,6 +312,13 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
               <p className="mt-2 max-w-[62ch] whitespace-pre-wrap text-left text-[15px] leading-7 text-foreground">
                 {summary.analysisSummary || text.noAnalysisSummary}
               </p>
+              {candlestickEvidenceLine ? (
+                <p className="mt-2 text-left text-sm leading-6 text-muted-text">
+                  <span className="font-medium text-foreground">{text.candlestickPatterns}</span>
+                  {' · '}
+                  {candlestickEvidenceLine}
+                </p>
+              ) : null}
               {details?.emptyNewsDisclosure ? (
                 <p
                   role="note"

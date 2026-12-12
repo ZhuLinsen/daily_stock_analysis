@@ -117,6 +117,7 @@ _POSTER_LABELS = {
         "量比": "Volume Ratio", "换手率": "Turnover", "换手": "Turnover", "理想买入": "Ideal Entry",
         "确认买入": "Confirmed Entry", "止损": "Stop Loss", "目标": "Target", "均线": "MA Alignment",
         "量能": "Volume", "趋势分": "Trend Score", "MA5乖离": "MA5 Bias", "支撑": "Support", "压力": "Resistance",
+        "K线形态": "Candlestick Patterns",
         "行动窗口": "Action Window", "下次检查": "Next Check", "上涨": "Advancers", "下跌": "Decliners",
         "涨停": "Limit-up", "跌停": "Limit-down", "成交额": "Turnover", "赚钱效应": "Breadth Score",
         "指数强度": "Index Strength", "涨停结构": "Limit Structure",
@@ -126,6 +127,7 @@ _POSTER_LABELS = {
         "量比": "거래량 비율", "换手率": "회전율", "换手": "회전율", "理想买入": "이상적 진입",
         "确认买入": "확인 진입", "止损": "손절", "目标": "목표", "均线": "이동평균",
         "量能": "거래량", "趋势分": "추세 점수", "MA5乖离": "MA5 이격", "支撑": "지지", "压力": "저항",
+        "K线形态": "캔들 패턴",
         "行动窗口": "행동 구간", "下次检查": "다음 점검", "上涨": "상승", "下跌": "하락",
         "涨停": "상한가", "跌停": "하한가", "成交额": "거래대금", "赚钱效应": "시장 폭 점수",
         "指数强度": "지수 강도", "涨停结构": "상한가 구조",
@@ -1207,6 +1209,15 @@ def _stock_data_from_payload(
     resistance = _number_text(price.get("resistance_level"))
     trend_score = _number_text(trend.get("trend_score"), suffix="/100")
     bias_ma5 = _signed_percent(price.get("bias_ma5"))
+    from src.services.candlestick_evidence import (
+        extract_candlestick_patterns,
+        format_candlestick_evidence,
+    )
+
+    candlestick_evidence = format_candlestick_evidence(
+        extract_candlestick_patterns(payload),
+        poster.language,
+    )
     payload_technical = [
         item for item in (
             ("均线", ma_summary, "positive" if "多头" in ma_summary else "negative" if "空头" in ma_summary else "neutral"),
@@ -1214,6 +1225,7 @@ def _stock_data_from_payload(
             ("MA5乖离", bias_ma5, "positive" if not bias_ma5.startswith("-") else "negative"),
             ("支撑", support, "positive"),
             ("压力", resistance, "negative"),
+            ("K线形态", candlestick_evidence, "neutral"),
         ) if item[1]
     ]
     existing_technical = poster.technical

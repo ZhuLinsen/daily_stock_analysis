@@ -1345,6 +1345,7 @@ class HistoryService:
         """
         try:
             from src.analyzer import AnalysisResult
+            from src.services.candlestick_evidence import extract_candlestick_patterns
             # Extract dashboard data if available
             dashboard = raw_result.get("dashboard", {})
             context_snapshot = parse_json_field(getattr(record, "context_snapshot", None))
@@ -1352,6 +1353,7 @@ class HistoryService:
                 raw_result,
                 context_snapshot,
             )
+            candlestick_patterns = extract_candlestick_patterns(raw_result, context_snapshot)
 
             # Build AnalysisResult with available data
             result = AnalysisResult(
@@ -1396,6 +1398,7 @@ class HistoryService:
                 current_price=raw_result.get("current_price"),
                 change_pct=raw_result.get("change_pct"),
                 model_used=raw_result.get("model_used"),
+                candlestick_patterns=candlestick_patterns,
             )
             guardrail_reason = extract_decision_guardrail_reason(raw_result)
             if guardrail_reason:
@@ -1531,6 +1534,19 @@ class HistoryService:
 
         # ========== 行情快照 ==========
         self._append_market_snapshot_to_report(report_lines, result, labels)
+
+        # ========== 近期已确认 K 线形态 ==========
+        from src.services.candlestick_evidence import format_candlestick_evidence
+
+        candlestick_text = format_candlestick_evidence(
+            getattr(result, "candlestick_patterns", None),
+            report_language,
+        )
+        if candlestick_text:
+            report_lines.extend([
+                f"**{labels['candlestick_patterns_label']}**: {candlestick_text}",
+                "",
+            ])
 
         # ========== 数据透视 ==========
         data_persp = dashboard.get('data_perspective') if isinstance(dashboard, dict) else None
