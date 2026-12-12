@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from data_provider.base import DataFetcherManager
 from src.config import Config, DEFAULT_ETF_ROTATION_POOL
 from src.core.etf_rotation import (
     CASH,
@@ -627,9 +628,197 @@ def test_missing_safe_asset_falls_back_to_cash_with_warning():
     assert "防守资产 SAFE 不可用" in report.markdown
 
 
-def test_data_quality_warnings_flag_truncation_jumps_and_mixed_sources():
+def test_load_closes_rejects_series_with_split_like_jump():
+    closes = _regime_closes(30)
+    closes.loc[closes.index[15], "A"] *= 0.2  # unadjusted split in the source
+    loaded = load_closes(_FakeFetcher(closes), ["A", "B"], years=1, end=closes.index[-1].date())
+
+    assert "A" not in loaded.closes.columns
+    assert "非前复权数据" in loaded.failed["A"]
+    assert any("A 数据获取失败" in note for note in data_quality_warnings(loaded))
+
+
+def test_load_closes_ignores_non_session_rows_when_checking_jumps():
+    # 缓存/数据源可能带上非交易日的脏行，交易日历会丢弃它们；
+    # 剔除判断必须发生在对齐之后，否则正常标的会被误删。
+    closes = _regime_closes(30)
+    saturday = pd.Timestamp("2020-01-04")
+    closes.loc[saturday, "A"] = closes["A"].iloc[0] * 0.2
+
+    loaded = load_closes(_FakeFetcher(closes), ["A", "B"], years=1, end=closes.index[-1].date())
+
+    assert "A" in loaded.closes.columns
+    assert "A" not in loaded.failed
+
+
+def test_load_closes_rejects_split_like_jump_across_missing_session():
+    # 缺报价日之后以腰斩价格恢复：回测会按最后报价估值并在恢复日计入完整跌幅，
+    # 所以缺口两侧必须比较，不能因为中间那根是 NaN 就漏过去。
+    # 缺口跨 2 个交易日时允许 ±44%，-50% 仍超限，因此仍应被拒绝。
+    # 序列止于恢复当日，否则后一根的正常反弹会掩盖这里要验证的漏检路径。
+    closes = _regime_closes(17)
+    closes.loc[closes.index[15], "A"] = np.nan
+    closes.loc[closes.index[16], "A"] *= 0.5
+
+    loaded = load_closes(_FakeFetcher(closes), ["A", "B"], years=1, end=closes.index[-1].date())
+
+    assert "A" not in loaded.closes.columns
+    assert "非前复权数据" in loaded.failed["A"]
+
+
+def test_load_closes_keeps_legit_two_session_rally_across_a_missing_quote():
+    # 缺一根报价时，两个合法涨停日会合成 +44%；这不是未复权数据。
+    # 159915 在 2024-09-27/09-30/10-08 的收盘价即为此类（各日约 +20%）。
+    closes = _regime_closes(30)
+    base = float(closes["A"].iloc[14])
+    tail = closes.index[16:]
+    closes.loc[closes.index[15], "A"] = np.nan
+    # 只在缺口处抬高两次累计涨幅，之后整体平移，避免造出新的跳空
+    closes.loc[tail, "A"] *= (base * 1.4398) / float(closes.loc[tail[0], "A"])
+
+    loaded = load_closes(_FakeFetcher(closes), ["A", "B"], years=1, end=closes.index[-1].date())
+
+    assert "A" in loaded.closes.columns
+    assert "A" not in loaded.failed
+
+
+def test_load_closes_reports_calendar_outage_instead_of_unadjusted_prices(monkeypatch):
+    # 日历不可用时没有可比对的交易日，不能把非交易日脏行判成未复权价格；
+    # 应保持基线的日历错误，而不是把两个来源都标成取数失败。
+    closes = _regime_closes(30)
+    closes.loc[pd.Timestamp("2020-01-04"), "A"] = closes["A"].iloc[0] * 0.2
+
+    import src.core.trading_calendar as trading_calendar
+
+    monkeypatch.setattr(trading_calendar, "get_trading_dates", lambda *a, **k: None)
+
+    with pytest.raises(ValueError, match="trading calendar unavailable"):
+        load_closes(_FakeFetcher(closes), ["A", "B"], years=1, end=closes.index[-1].date())
+
+
+def test_load_closes_keeps_legal_limit_up_with_tick_rounding():
+    # 深交所涨跌停价按 0.001 元取整：1.003 x 1.20 = 1.2036 取整为 1.204，
+    # 对应 +20.04%，略高于理论 20%。这种合法涨停不能被判成未复权。
+    closes = _regime_closes(30)
+    closes["A"] *= 1.003 / float(closes["A"].iloc[10])
+    shift = 1.204 / float(closes["A"].iloc[11])
+    closes.loc[closes.index[11]:, "A"] *= shift
+    closes.loc[closes.index[11], "A"] = 1.003  # 前一日收盘
+    closes.loc[closes.index[12], "A"] = 1.204  # 1.003 x 1.20 取整后的合法涨停价（+20.04%）
+    tail = closes.index[13:]
+    closes.loc[tail, "A"] *= 1.204 / float(closes.loc[closes.index[12], "A"])
+
+    loaded = load_closes(_FakeFetcher(closes), ["A", "B"], years=1, end=closes.index[-1].date())
+
+    assert "A" in loaded.closes.columns
+    assert "A" not in loaded.failed
+
+
+def test_load_closes_rejects_split_like_drop_across_three_sessions():
+    # 跨三个交易日时上涨上限是 +72.8%，但下跌上限只有 -48.8%：
+    # 用同一个复利上限会放过 -50% 的腰斩恢复价。
+    # 序列止于恢复当日，否则后一根的正常反弹会被当成另一个跳空，
+    # 掩盖这里要验证的「下跌上限」路径。
+    closes = _regime_closes(14)
+    closes["A"] *= 103.8 / float(closes["A"].iloc[10])
+    closes.loc[closes.index[11], "A"] = np.nan
+    closes.loc[closes.index[12], "A"] = np.nan
+    closes.loc[closes.index[13], "A"] = 51.9
+
+    loaded = load_closes(_FakeFetcher(closes), ["A", "B"], years=1, end=closes.index[-1].date())
+
+    assert "A" not in loaded.closes.columns
+    assert "非前复权数据" in loaded.failed["A"]
+
+
+def test_rejected_probe_settles_source_health_for_later_callers(monkeypatch):
+    # 半开探测被 ETF 消费者拒绝，不代表数据源故障；若不算成功结算，
+    # 探测名额被占满，后续不传校验器的普通取数会跳过已恢复的来源。
+    from data_provider.base import DataFetcherManager
+    from data_provider.realtime_types import CircuitBreaker
+
+    closes = _regime_closes(30)
+    closes = closes.rename(columns={"A": "510300", "B": "511010"})
+    raw = closes.copy()
+    raw.loc[raw.index[15]:, :] *= 0.2  # 未复权（仅 ETF 会触发剔除）
+
+    class _Base:
+        _data: pd.DataFrame
+
+        def get_stock_name(self, stock_code, allow_realtime=True):
+            return stock_code
+
+        def get_daily_data(self, stock_code, start_date=None, end_date=None, days=30, **kwargs):
+            series = self._data[stock_code] if stock_code in self._data.columns else self._data["511010"]
+            frame = pd.DataFrame({"date": self._data.index, "close": series.values})
+            frame.attrs["price_adjustment"] = "forward"
+            return frame
+
+    class _RawFetcher(_Base):
+        name = "AkshareFetcher"
+        priority = 1
+        _data = raw
+
+    class _CleanFetcher(_Base):
+        name = "BaostockFetcher"
+        priority = 2
+        _data = closes
+
+    clock = {"now": 1_000.0}
+    import data_provider.realtime_types as realtime_types
+
+    monkeypatch.setattr(realtime_types.time, "time", lambda: clock["now"])
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_seconds=300.0)
+    monkeypatch.setattr(DataFetcherManager, "_daily_source_health", breaker)
+    manager = DataFetcherManager(fetchers=[_RawFetcher(), _CleanFetcher()])
+    breaker.record_failure("daily_data:cn:AkshareFetcher", "network down")
+    clock["now"] += 301.0  # 冷却结束，下一次请求占用唯一的半开探测名额
+
+    loaded = load_closes(manager, ["510300"], years=1, end=closes.index[-1].date())
+    assert loaded.sources["510300"] == "BaostockFetcher"
+
+    # 探测已被结算为成功：后续普通取数仍可使用已恢复的来源
+    _, source = manager.get_daily_data("600519")
+    assert source == "AkshareFetcher"
+
+
+def test_load_closes_falls_through_to_next_source_when_first_returns_raw_prices():
+    # 首个数据源返回未复权价格时不应直接判定该标的不可用，仍可换到后续前复权源。
+    closes = _regime_closes(30)[["A", "B"]].rename(columns={"A": "510300", "B": "511010"})
+    raw_frames = closes.copy()
+    raw_frames.loc[raw_frames.index[15]:, :] *= 0.2
+
+    class _Base:
+        _data: pd.DataFrame
+
+        def get_stock_name(self, stock_code, allow_realtime=True):
+            return stock_code
+
+        def get_daily_data(self, stock_code, start_date=None, end_date=None, days=30, **kwargs):
+            frame = pd.DataFrame({"date": self._data.index, "close": self._data[stock_code].values})
+            frame.attrs["price_adjustment"] = "forward"
+            return frame
+
+    class _RawFetcher(_Base):
+        name = "AkshareFetcher"
+        priority = 1
+        _data = raw_frames
+
+    class _CleanFetcher(_Base):
+        name = "BaostockFetcher"
+        priority = 2
+        _data = closes
+
+    manager = DataFetcherManager(fetchers=[_RawFetcher(), _CleanFetcher()])
+    loaded = load_closes(manager, ["510300", "511010"], years=1, end=closes.index[-1].date())
+
+    assert loaded.failed == {}
+    assert loaded.sources["510300"] == "BaostockFetcher"
+    assert "510300" in loaded.closes.columns
+
+
+def test_data_quality_warnings_flag_truncation_and_mixed_sources():
     closes = _regime_closes()
-    closes.loc[closes.index[100], "A"] *= 0.5  # unadjusted split-like drop
     closes.loc[closes.index[:200], "B"] = np.nan  # history starts late
     loaded = LoadedPrices(
         closes=closes,
@@ -640,7 +829,6 @@ def test_data_quality_warnings_flag_truncation_jumps_and_mixed_sources():
     text = "\n".join(data_quality_warnings(loaded))
 
     assert "C 数据获取失败" in text
-    assert "A 存在异常单日涨跌" in text
     assert "B 历史起点" in text
     assert "多个数据源" in text
 
