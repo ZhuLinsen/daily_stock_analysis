@@ -7,6 +7,7 @@ Tools:
 """
 
 from datetime import date
+from decimal import Decimal, DecimalException
 import logging
 import math
 from typing import Optional
@@ -375,7 +376,6 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
     h = df["high"].values
     l = df["low"].values   # noqa: E741
     c = df["close"].values
-    v = df["volume"].values if "volume" in df.columns else None
 
     patterns_detected = []
     n = len(c)
@@ -395,6 +395,22 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
 
     def is_bearish(i):
         return c[i] < o[i]
+
+    def has_breakout_volume():
+        """Require a complete five-day baseline and a valid volume for the breakout day."""
+        if "volume" not in df:
+            return False
+        try:
+            if df.attrs.get("volume_unverified"):
+                return False
+            # Decimal strings reject boolean flags and preserve equality at the 1.5x boundary.
+            volumes = [Decimal(str(value)) for value in df["volume"].tail(6)]
+            if not all(v.is_finite() and v >= 0 for v in volumes):
+                return False
+            avg_5d = sum(volumes[:-1]) / 5
+            return avg_5d > 0 and volumes[-1] > avg_5d * Decimal("1.5")
+        except (DecimalException, TypeError, ValueError):
+            return False
 
     avg_body = sum(body(i) for i in range(n)) / n if n > 0 else 1
 
@@ -513,7 +529,7 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
     # Upward breakout: closes above 20d high (excluding last day itself)
     if n >= 21:
         high_20d = max(h[n - 21:n - 1])
-        if c[-1] > high_20d and (v is None or v[-1] > sum(v[n - 6:n - 1]) / 5 * 1.5):
+        if c[-1] > high_20d and has_breakout_volume():
             patterns_detected.append({
                 "pattern": "放量突破20日高点", "type": "bullish_breakout",
                 "day_offset": 0, "strength": "强", "desc": "收盘突破近20日最高，量能配合"

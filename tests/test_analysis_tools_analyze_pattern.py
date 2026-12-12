@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Offline tests for how analyze_pattern names long-shadow candles."""
+"""Offline tests for long-shadow candles and volume-confirmed breakouts in analyze_pattern."""
 
 import json
 
@@ -38,6 +38,7 @@ def _serve_history(monkeypatch, rows):
     df["date"] = pd.date_range("2026-01-05", periods=len(df), freq="B").date
     df["volume"] = 1_000_000.0
     monkeypatch.setattr(history_loader, "load_history_df", lambda stock_code, days=60, target_date=None: (df, "x"))
+    return df
 
 
 def _patterns(monkeypatch, rows, days=60):
@@ -215,3 +216,66 @@ def test_the_read_only_mcp_surface_returns_each_long_shadow_type(monkeypatch, st
     for result in (response["result"], json.loads(response["result_text"])):  # the client gets both
         named = [(p["pattern"], p["type"]) for p in result["patterns"] if p["pattern"] in LONG_SHADOW_NAMES]
         assert named == [(name, type_)]
+
+
+@pytest.mark.parametrize("volumes", [
+    pytest.param(None, id="missing-column"),
+    pytest.param([False, 100, 100, 100, 100, 140], id="boolean-history"),
+    pytest.param([0.1] * 5 + [True], id="boolean-today"),
+    pytest.param([100] * 5 + [float("inf")], id="infinite-today"),
+    pytest.param([100] * 5 + [float("nan")], id="nan-today"),
+    pytest.param([100] * 5 + [pd.NA], id="missing-today"),
+    pytest.param([float("-inf")] + [100] * 4 + [200], id="infinite-history"),
+    pytest.param([float("nan")] + [100] * 4 + [200], id="incomplete-history"),
+    pytest.param(["bad"] + [100] * 4 + [200], id="malformed-history"),
+    pytest.param([-100] + [100] * 4 + [200], id="negative-history"),
+    pytest.param([0] * 5 + [1], id="zero-baseline"),
+])
+def test_invalid_volume_omits_only_the_breakout(monkeypatch, volumes):
+    df = _serve_history(monkeypatch, _candles([10.0] * 20 + [11.0]))
+    if volumes is None:
+        del df["volume"]
+    else:
+        df["volume"] = [100] * 15 + volumes
+
+    result = analysis_tools._handle_analyze_pattern("600519")
+    names = {p["pattern"] for p in result["patterns"]}
+    assert "放量突破20日高点" not in names
+    assert "放量突破20日高点" not in result["summary"]
+    assert "大阳线" in names
+
+
+@pytest.mark.parametrize("unverified", [True, pd.NA])
+def test_unverified_volume_cannot_confirm_a_breakout(monkeypatch, unverified):
+    df = _serve_history(monkeypatch, _candles([10.0] * 20 + [11.0]))
+    df["volume"] = [100] * 20 + [200]
+    df.attrs["volume_unverified"] = unverified
+    result = analysis_tools._handle_analyze_pattern("600519")
+    assert "放量突破20日高点" not in result["summary"]
+
+
+@pytest.mark.parametrize("today, expected", [(149, False), (150, False), (151, True)])
+def test_breakout_volume_threshold_is_strict(monkeypatch, today, expected):
+    df = _serve_history(monkeypatch, _candles([10.0] * 20 + [11.0]))
+    # The previous five days average 100. Older missing volumes are outside the comparison.
+    df["volume"] = [float("nan")] * 15 + [0, 80, 120, 130, 170, today]
+    result = analysis_tools._handle_analyze_pattern("600519")
+    breakouts = [p for p in result["patterns"] if p["type"] == "bullish_breakout"]
+    assert [p["pattern"] for p in breakouts] == (["放量突破20日高点"] if expected else [])
+
+
+def test_high_volume_cannot_confirm_a_close_equal_to_the_previous_high(monkeypatch):
+    rows = _candles([10.0] * 20 + [11.0])
+    rows[0][1] = 11.0  # The oldest high still belongs to the 20-day window.
+    df = _serve_history(monkeypatch, rows)
+    df["volume"] = [100] * 20 + [200]
+    result = analysis_tools._handle_analyze_pattern("600519")
+    assert "放量突破20日高点" not in result["summary"]
+
+
+@pytest.mark.parametrize("today, expected", [(15000.12, False), (15000.13, True)])
+def test_decimal_volume_threshold_preserves_equality(monkeypatch, today, expected):
+    df = _serve_history(monkeypatch, _candles([10.0] * 20 + [11.0]))
+    df["volume"] = [10000.08] * 20 + [today]
+    result = analysis_tools._handle_analyze_pattern("600519")
+    assert ("放量突破20日高点" in result["summary"]) is expected

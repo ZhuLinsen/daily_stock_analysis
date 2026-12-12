@@ -1934,6 +1934,8 @@ Default safety boundaries:
 - Keeps `get_portfolio_snapshot` and all config-write tools disabled; `start_stock_analysis` defaults to `notify=False` so automated clients do not trigger chat broadcasts.
 - `start_stock_analysis` consumes model-call quota and saves a local report; some quote and search tools may update local caches.
 
+The Agent and read-only MCP tool `analyze_pattern` reports a volume-confirmed breakout only when the close exceeds the previous 20 trading days' high and volume strictly exceeds 1.5 times the previous five trading days' average. All six volumes must be present, finite and nonnegative, with a positive five-day average. Missing, invalid or unverified volume leaves other patterns available.
+
 ---
 
 For more questions, please [submit an Issue](https://github.com/ZhuLinsen/daily_stock_analysis/issues)

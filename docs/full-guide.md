@@ -2152,3 +2152,5 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - 批量调用 `resolve_stock` 时（如 `{"queries": ["600519", "sh000016", "csi999999"]}`），即使包含未识别项也会返回 `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}`：顶层 `ok` 仅表示批次处理完成，单项是否成功以 `results` 中各元素的 `ok` 为准。
 - 默认关闭 `get_portfolio_snapshot` 与所有写配置能力；`start_stock_analysis` 默认 `notify=False`，避免外部 Agent 自动触发群推送。
 - `start_stock_analysis` 会消耗模型调用额度并保存本地分析报告；部分行情与检索工具可能更新本地缓存。
+
+Agent 和只读 MCP 工具 `analyze_pattern` 仅在收盘价高于此前 20 个交易日的最高价，且当日成交量严格大于此前 5 个交易日均量的 1.5 倍时，才返回“放量突破20日高点”。这 6 天的成交量须完整、有限且非负，前 5 日均量须大于零。成交量缺失、无效或标记为无法核实时，仍会识别其他形态。
