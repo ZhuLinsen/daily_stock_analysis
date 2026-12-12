@@ -52,7 +52,7 @@ function dailyResponse(items: unknown[]): DailyHistoryListResponse {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  getDaily.mockReset();
   getDaily.mockResolvedValue(dailyResponse([latestOfStockA, supersededOfStockB]));
 });
 
@@ -519,6 +519,36 @@ describe('DailyHistoryPanel', () => {
     expect(screen.getByText('已显示 200 / 5100 条')).toBeInTheDocument();
     expect(screen.getAllByTestId(/^daily-history-row-/)).toHaveLength(200);
     expect(getDaily.mock.calls.map(([, options]) => options.page)).toEqual([1, 2, 1]);
+  });
+
+  it('replaces the visible report when SQLite reuses a deleted id during paging', async () => {
+    const before = { ...latestOfStockA, id: 2 };
+    const after = { ...before, name: '平安银行', code: '000001' };
+    const page = (item: typeof before) => ({ ...dailyResponse([item]), total: 2 });
+    const more = page({ ...before, id: 1 });
+    getDaily.mockResolvedValueOnce(page(before)).mockResolvedValueOnce(more)
+      .mockResolvedValueOnce(page(after)).mockResolvedValueOnce(page(after))
+      .mockResolvedValueOnce(more).mockResolvedValueOnce(page(after));
+    render(<DailyHistoryPanel onSelectRecord={vi.fn()} />);
+    fireEvent.click(await screen.findByTestId('daily-history-load-more'));
+    await screen.findByTestId('daily-history-row-1');
+    expect(screen.getByTestId('daily-history-row-2')).toHaveTextContent('平安银行');
+  });
+
+  it('keeps the last visible archive on resync timeout and retries the same range', async () => {
+    const first = { ...dailyResponse([latestOfStockA]), total: 2 };
+    const next = { ...dailyResponse([supersededOfStockB]), total: 2 };
+    getDaily.mockResolvedValueOnce(first).mockResolvedValueOnce(next)
+      .mockResolvedValueOnce({ ...first, total: 3 }).mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce(first).mockResolvedValueOnce(next).mockResolvedValueOnce(first);
+    render(<DailyHistoryPanel onSelectRecord={vi.fn()} />);
+    fireEvent.click(await screen.findByTestId('daily-history-load-more'));
+    await screen.findByTestId('daily-history-retry');
+    expect(screen.queryByTestId('daily-history-row-11')).toBeInTheDocument();
+    expect(screen.queryByTestId('daily-history-row-12')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('daily-history-retry'));
+    await screen.findByTestId('daily-history-row-12');
+    expect(getDaily.mock.calls.map(([, options]) => options.page)).toEqual([1, 2, 1, 1, 1, 2, 1]);
   });
 
   it('keeps fetched records when the snapshot recheck times out and retry only re-checks (OR-COR-368b42cb)', async () => {

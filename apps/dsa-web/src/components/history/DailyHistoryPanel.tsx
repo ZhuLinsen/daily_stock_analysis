@@ -55,13 +55,8 @@ const DAILY_MAX_PAGES = 50;
  */
 const DAILY_MAX_RESYNC_ATTEMPTS = 2;
 
-/**
- * 第 1 页快照令牌（OR-COR-e9d99614 总数恒定的替换竞态）：按序拼接的记录 ID 串。
- * 翻页期间「删一条 + 新增一条」不改变 total，只有首页内容（ID 序列）能证明
- * 各页是否取自同一快照。
- */
-const dailyFirstPageToken = (items: DailyHistoryItem[]): string =>
-  items.map((item) => item.id).join(',');
+// SQLite 删除最大 ID 后可能复用它。复查完整的轻量行，连同股票、时间和建议一起比较。
+const dailyFirstPageToken = (items: DailyHistoryItem[]): string => JSON.stringify(items);
 
 /**
  * 断点续拉进度（OR-COR-368b42cb）：分页/复查中途失败时保留已取记录与失败位置，
@@ -73,6 +68,8 @@ interface DailyHistoryLoadProgress {
   firstPageToken: string | null;
   nextPage: number;
   stage: 'pages' | 'recheck';
+  // 重取超时后仍需恢复到用户原先请求的页。
+  resyncThrough?: number;
 }
 
 // 与日期键互斥，抽屉卸载后可恢复已加载的历史范围和滚动位置。
@@ -195,6 +192,7 @@ const DailyHistoryList: React.FC<{
   const total = items.length;
   const partialError = loadFailed && total > 0;
   const truncated = total < knownTotal && !partialError;
+  const hasVisibleRows = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const progressRef = useRef<DailyHistoryLoadProgress | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -210,9 +208,10 @@ const DailyHistoryList: React.FC<{
     const fetchPage = (page: number) =>
       historyApi.getDaily(dateKey || null, { signal, page, limit: DAILY_PAGE_SIZE });
     let progress = progressRef.current ?? newHistoryProgress();
-    const pageLimit = Math.max(progress.nextPage, dateKey
+    const pageLimit = Math.max(progress.nextPage, progress.resyncThrough ?? 1, dateKey
       ? DAILY_MAX_PAGES
       : scrollMemory.current[ARCHIVE_PAGE_KEY] ?? 1);
+    let publish = true;
     try {
       for (let attempt = 0; attempt < DAILY_MAX_RESYNC_ATTEMPTS; attempt += 1) {
         const { collectedById } = progress;
@@ -250,24 +249,32 @@ const DailyHistoryList: React.FC<{
         if (!moved) {
           if (!dateKey) scrollMemory.current[ARCHIVE_PAGE_KEY] = progress.nextPage;
           progressRef.current = collectedById.size < (progress.snapshotTotal ?? 0)
-            ? { ...progress, nextPage: progress.nextPage + 1, stage: 'pages' }
+            ? { ...progress, resyncThrough: undefined, nextPage: progress.nextPage + 1, stage: 'pages' }
             : null;
           return;
         }
-        if (attempt + 1 < DAILY_MAX_RESYNC_ATTEMPTS) progress = newHistoryProgress();
+        if (attempt + 1 < DAILY_MAX_RESYNC_ATTEMPTS) {
+          progress = { ...newHistoryProgress(), resyncThrough: pageLimit };
+        }
       }
       // 连续写入时停止自动重取，显示已去重记录，允许用户重新同步。
-      progressRef.current = null;
+      progressRef.current = { ...newHistoryProgress(), resyncThrough: pageLimit };
+      publish = !hasVisibleRows.current;
       setLoadFailed(true);
     } catch {
       if (signal.aborted) return;
       // 保留失败步骤，复查超时只重试复查，分页超时从失败页继续。
       progressRef.current = progress;
+      // 重取是一份新快照，完整校验前保留上次已展示的记录及计数。
+      publish = !progress.resyncThrough || !hasVisibleRows.current;
       setLoadFailed(true);
     } finally {
       if (!signal.aborted) {
-        setItems(Array.from(progress.collectedById.values()));
-        setKnownTotal(progress.snapshotTotal ?? 0);
+        if (publish) {
+          hasVisibleRows.current = progress.collectedById.size > 0;
+          setItems(Array.from(progress.collectedById.values()));
+          setKnownTotal(progress.snapshotTotal ?? 0);
+        }
         setIsLoading(false);
         setIsLoadingMore(false);
       }
