@@ -114,7 +114,7 @@ describe('DailyHistoryPanel', () => {
       return Promise.resolve({ total: 101, page: 2, limit: 100, items: pageTwo });
     });
 
-    // issue #2789：翻页语义与日期无关，受控日期下验证
+    // issue #2789：按日期筛选时保留自动取满当日的语义
     render(<DailyHistoryPanel dateKey="2026-05-18" selectedRecordId={null} onSelectRecord={vi.fn()} />);
 
     // 第 21 只起的报告此前不可达：修复后须自动翻页直到取满 total。    // 多页加载完成前有一次首页快照重校验（OR-COR-e9d99614 总数恒定的替换竞态），
@@ -260,7 +260,7 @@ describe('DailyHistoryPanel', () => {
       return requestedPages.length === 2 ? secondRequestGate.then(respond) : Promise.resolve(respond());
     });
 
-    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    render(<DailyHistoryPanel dateKey="2026-05-18" selectedRecordId={null} onSelectRecord={vi.fn()} />);
     await waitFor(() => expect(requestedPages).toEqual([1, 2]));
     newReports = [{ ...latestOfStockA, id: 102, code: '000002', name: '当日新报告' }];
     releaseSecondRequest();
@@ -293,7 +293,7 @@ describe('DailyHistoryPanel', () => {
       return Promise.resolve({ total: 102, page: 2, limit: 100, items: [pageOne[99]] });
     });
 
-    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    render(<DailyHistoryPanel dateKey="2026-05-18" selectedRecordId={null} onSelectRecord={vi.fn()} />);
 
     await waitFor(() => expect(screen.getByTestId('daily-history-list')).toBeInTheDocument());
     const rowIds = screen.getAllByTestId(/^daily-history-row-/).map((row) => row.getAttribute('data-testid'));
@@ -331,7 +331,7 @@ describe('DailyHistoryPanel', () => {
       return page === 2 ? page2Gate.then(respond) : Promise.resolve(respond());
     });
 
-    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    render(<DailyHistoryPanel dateKey="2026-05-18" selectedRecordId={null} onSelectRecord={vi.fn()} />);
     await waitFor(() => expect(requestedPages).toEqual([1, 2]));
 
     // 第 1 页已取回、第 2 页尚未返回：删除一只仍在第 1 页里的股票 + 新增一只
@@ -393,7 +393,7 @@ describe('DailyHistoryPanel', () => {
     expect(getDaily).toHaveBeenCalledWith(null, expect.anything());
     expect(screen.queryByTestId('daily-history-date-clear')).not.toBeInTheDocument();
     // 全量视图跨多天：次级信息展示日期而非仅钟点
-    expect(screen.getAllByText('2026-05-18')).toHaveLength(2);
+    expect(screen.getAllByText(/^2026-05-18 \d{2}:\d{2}$/)).toHaveLength(2);
   });
 
   it('filters by the selected date only when a date is chosen (issue #2789)', async () => {
@@ -487,8 +487,8 @@ describe('DailyHistoryPanel', () => {
     expect(emptyAdviceRow.textContent).not.toContain('null');
   });
 
-  it('makes the page cap perceptible with a load-more entry instead of silently truncating (OR-COR-c5b18a4e)', async () => {
-    // 51 页 × 100 条：默认 50 页防御上限（5000 条）必然截断
+  it('requests only the first archive page until the user loads more (#2789)', async () => {
+    // 51 页 × 100 条，首屏也只应请求一次
     const totalRows = 51 * 100;
     const allRows = Array.from({ length: totalRows }, (_, index) => ({
       ...latestOfStockA,
@@ -509,25 +509,17 @@ describe('DailyHistoryPanel', () => {
 
     render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
 
-    // 首屏只装载前 50 页（5000 条），第 5001 条起被上限截断——截断必须可感知：
-    // 展示真实 total 的提示 + 「加载更多」入口，不得静默丢弃
-    expect(await screen.findByTestId('daily-history-row-101')).toBeInTheDocument();
-    expect(screen.getByTestId('daily-history-truncated')).toBeInTheDocument();
-    expect(screen.getByText('共 5100 条，仅显示最新 5000 条')).toBeInTheDocument();
-    expect(screen.getByTestId('daily-history-load-more')).toBeInTheDocument();
-    // 计数不得冒充真实总数：不得出现把截断行数当总数的「5000只」
-    expect(screen.queryByText('5000只')).not.toBeInTheDocument();
-    // 恰好装载 50 页，无额外复查（截断态在「加载更多」完成时统一复查）
-    expect(getDaily).toHaveBeenCalledTimes(50);
+    expect(await screen.findByTestId('daily-history-row-5001')).toBeInTheDocument();
+    expect(screen.getByText('已显示 100 / 5100 条')).toBeInTheDocument();
+    expect(screen.queryByTestId('daily-history-row-5000')).not.toBeInTheDocument();
+    expect(getDaily).toHaveBeenCalledTimes(1);
 
-    // 继续加载入口：补拉剩余页并复查快照，最终全部 5100 条可达
     fireEvent.click(screen.getByTestId('daily-history-load-more'));
-    expect(await screen.findByTestId('daily-history-row-1')).toBeInTheDocument();
-    expect(screen.queryByTestId('daily-history-truncated')).not.toBeInTheDocument();
-    expect(screen.getByText('5100只')).toBeInTheDocument();
-    // 50 页（首屏）+ 1 页（补拉）+ 1 次（完成后首页复查）
-    expect(getDaily).toHaveBeenCalledTimes(52);
-  }, 60000);
+    expect(await screen.findByTestId('daily-history-row-4901')).toBeInTheDocument();
+    expect(screen.getByText('已显示 200 / 5100 条')).toBeInTheDocument();
+    expect(screen.getAllByTestId(/^daily-history-row-/)).toHaveLength(200);
+    expect(getDaily.mock.calls.map(([, options]) => options.page)).toEqual([1, 2, 1]);
+  });
 
   it('keeps fetched records when the snapshot recheck times out and retry only re-checks (OR-COR-368b42cb)', async () => {
     const pageOne = Array.from({ length: 100 }, (_, index) => ({
@@ -547,12 +539,13 @@ describe('DailyHistoryPanel', () => {
     });
 
     render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    fireEvent.click(await screen.findByTestId('daily-history-load-more'));
 
     // 复查失败不得清空已成功获取的记录：第 1 页 100 条 + 第 2 页 1 条全部保留
     expect(await screen.findByTestId('daily-history-partial-error')).toBeInTheDocument();
     expect(screen.getAllByTestId(/^daily-history-row-/)).toHaveLength(101);
     expect(screen.getByTestId('daily-history-row-1')).toBeInTheDocument();
-    expect(screen.getByText('101只')).toBeInTheDocument();
+    expect(screen.getByText('101条')).toBeInTheDocument();
 
     // 重试只补拉失败的复查请求，不整批重来
     fireEvent.click(screen.getByTestId('daily-history-retry'));
@@ -585,6 +578,7 @@ describe('DailyHistoryPanel', () => {
     });
 
     render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    fireEvent.click(await screen.findByTestId('daily-history-load-more'));
 
     // 第 2 页失败不得清空第 1 页已取到的 100 条
     expect(await screen.findByTestId('daily-history-partial-error')).toBeInTheDocument();

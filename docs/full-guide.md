@@ -1859,6 +1859,7 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 | `/api/v1/screening/screen/tasks` | POST | 后台提交选股任务（需先开启 `SCREENING_ENABLED`） |
 | `/api/v1/screening/screen/tasks/{task_id}` | GET | 查询选股任务状态与完成结果 |
 | `/api/v1/history` | GET | 查询分析历史 |
+| `/api/v1/history/daily` | GET | 首页「历史」默认按分析时间倒序逐份显示个股报告，滚动到底可加载更多。省略 `date` 时，`total` 为报告数，`analysis_count` 为 1。选择北京时间的日期后按股票归组，每股显示当日最新报告及份数，清除日期恢复全部。两种视图的 `is_latest` 都按同股所有代码写法跨页判断。 |
 | `/api/v1/history/{record_id}/share-image` | GET | 生成浏览器版历史报告 PNG 分享图，需要可用的 `MD2IMG_ENGINE` |
 | `/api/v1/history/{record_id}/share-image-html` | GET | 生成供 Electron 桌面端内置 Chromium 截图的受限分享图 HTML |
 | `/api/v1/history/{record_id}/diagnostics` | GET | 查询历史报告运行诊断摘要与脱敏复制文本 |

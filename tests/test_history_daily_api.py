@@ -274,6 +274,18 @@ class HistoryDailyApiTestCase(unittest.TestCase):
         ids_two = {item["id"] for item in page_two.json()["items"]}
         self.assertFalse(ids_one & ids_two)
 
+    def test_global_latest_includes_aliases_on_other_pages(self) -> None:
+        start, _ = HistoryService.shanghai_day_bounds_local(QUERY_DATE)
+        old = self._add_history("002460", start + timedelta(hours=1))
+        latest = self._add_history("002460.SZ", start + timedelta(hours=2))
+        self._add_history("002460", start + timedelta(hours=3), report_type="market_review")
+        for page, expected in [(1, [(latest, True)]), (2, [(old, False)]), (3, [])]:
+            response = self.client.get("/api/v1/history/daily", params={"page": page, "limit": 1})
+            self.assertEqual(response.status_code, 200)
+            payload = response.json()
+            self.assertEqual(payload["total"], 2)
+            self.assertEqual([(r["id"], r["is_latest"]) for r in payload["items"]], expected)
+
     def test_missing_date_returns_all_history_newest_first(self) -> None:
         """issue #2789：date 缺省 = 全量历史按分析时间倒序（跨天、排除 MARKET/review）。"""
         day_start, _day_end = HistoryService.shanghai_day_bounds_local(QUERY_DATE)

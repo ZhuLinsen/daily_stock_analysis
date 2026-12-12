@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { History, X } from 'lucide-react';
 import { historyApi } from '../../api/history';
 import { Badge } from '../common';
@@ -46,7 +46,7 @@ interface DailyHistoryPanelProps {
 
 /** 单页条数：面板自动翻页取满 total（OR-COR-899887df），仅超长日才发后续请求 */
 const DAILY_PAGE_SIZE = 100;
-/** 防御上限：超过该页数视为异常响应，停止翻页避免死循环 */
+/** 单日视图自动翻页上限，超出后由用户继续加载 */
 const DAILY_MAX_PAGES = 50;
 /**
  * 自动翻页重取上限（OR-COR-e9d99614）：后端每次请求重新排序并按偏移量切页，翻页
@@ -72,15 +72,24 @@ interface DailyHistoryLoadProgress {
   snapshotTotal: number | null;
   firstPageToken: string | null;
   nextPage: number;
-  attempts: number;
   stage: 'pages' | 'recheck';
 }
+
+// 与日期键互斥，抽屉卸载后可恢复已加载的历史范围和滚动位置。
+const ARCHIVE_PAGE_KEY = 'archive-pages';
+const newHistoryProgress = (): DailyHistoryLoadProgress => ({
+  collectedById: new Map(),
+  snapshotTotal: null,
+  firstPageToken: null,
+  nextPage: 1,
+  stage: 'pages',
+});
 
 /**
  * 首页历史区「日期回看」面板（issue #1661，G1a 方案一）。
  * 日期口径 = 北京时间（Asia/Shanghai）的分析生成日期；同股同日多份取最新一份
  * （analysis_count 标注份数，逐份下钻留待下期）；列表按日期 key 重挂载 +
- * 请求序号/AbortController 守卫竞态；只读，无删除/写操作入口。
+ * AbortController 守卫竞态；只读，无删除/写操作入口。
  */
 const DailyHistoryPanel: React.FC<DailyHistoryPanelProps> = ({
   selectedRecordId = null,
@@ -178,249 +187,104 @@ const DailyHistoryList: React.FC<{
   className?: string;
 }> = ({ dateKey, selectedRecordId = null, onSelectRecord, scrollMemory, className = '' }) => {
   const { t } = useUiLanguage();
-  // 初始态即重置态（配合按日期 key 重挂载）
   const [items, setItems] = useState<DailyHistoryItem[]>([]);
-  const [total, setTotal] = useState(0);
   const [knownTotal, setKnownTotal] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
-  // OR-COR-368b42cb：已有记录后中途失败不清空列表，改为部分错误横幅 + 断点续拉
-  const [partialError, setPartialError] = useState(false);
-  // OR-COR-c5b18a4e：触达页上限时展示「共 N 条，仅显示最新 M 条」+ 加载更多入口
-  const [truncated, setTruncated] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
-  const requestSeqRef = useRef(0);
+  const total = items.length;
+  const partialError = loadFailed && total > 0;
+  const truncated = total < knownTotal && !partialError;
   const abortRef = useRef<AbortController | null>(null);
   const progressRef = useRef<DailyHistoryLoadProgress | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const didRestoreScrollRef = useRef(false);
   const didScrollToSelectedRef = useRef(false);
 
-  // 可续拉的装载状态机（OR-COR-368b42cb）：分页或快照复查中途失败时保留已取记录并
-  // 记录断点，重试只补失败的那一步；触达页上限（OR-COR-c5b18a4e）转为可感知截断态。
-  const runLoad = async (
-    progress: DailyHistoryLoadProgress,
-    seq: number,
-    signal: AbortSignal,
-  ) => {
-    let { collectedById, snapshotTotal, firstPageToken, nextPage, attempts, stage } = progress;
-    const isStale = () => seq !== requestSeqRef.current;
+  // 全量视图首次只加载一页，恢复抽屉时才取回已浏览的页。选定日期沿用当日自动翻页。
+  const load = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const { signal } = controller;
+    const fetchPage = (page: number) =>
+      historyApi.getDaily(dateKey || null, { signal, page, limit: DAILY_PAGE_SIZE });
+    let progress = progressRef.current ?? newHistoryProgress();
+    const pageLimit = Math.max(progress.nextPage, dateKey
+      ? DAILY_MAX_PAGES
+      : scrollMemory.current[ARCHIVE_PAGE_KEY] ?? 1);
     try {
-      let boundaryMoved = false;
-      if (stage === 'pages') {
-        // 自动翻页取满当日全集（OR-COR-899887df/adc0d89a）：面板展示 total 只股票，
-        // 就必须提供 total 个报告入口，不能停留在默认第一页
-        while (true) {
-          const response = await historyApi.getDaily(dateKey || null, {
-            signal,
-            page: nextPage,
-            limit: DAILY_PAGE_SIZE,
-          });
-          if (isStale()) return;
-          if (snapshotTotal === null) {
-            snapshotTotal = response.total;
-            firstPageToken = dailyFirstPageToken(response.items);
-          } else if (response.total !== snapshotTotal) {
-            boundaryMoved = true;
+      for (let attempt = 0; attempt < DAILY_MAX_RESYNC_ATTEMPTS; attempt += 1) {
+        const { collectedById } = progress;
+        let moved = false;
+        while (progress.stage === 'pages') {
+          const page = await fetchPage(progress.nextPage);
+          if (signal.aborted) return;
+          if (progress.snapshotTotal === null) {
+            progress.snapshotTotal = page.total;
+            progress.firstPageToken = dailyFirstPageToken(page.items);
+          } else if (page.total !== progress.snapshotTotal) {
+            moved = true;
             break;
           }
-          // 按记录去重：页边界移动时后一页会重复前一页末尾的行
-          for (const item of response.items) {
-            if (!collectedById.has(item.id)) {
-              collectedById.set(item.id, item);
-            }
-          }
-          if (
-            response.items.length === 0 ||
-            collectedById.size >= (snapshotTotal ?? 0) ||
-            nextPage >= DAILY_MAX_PAGES
-          ) {
+          const previousSize = collectedById.size;
+          for (const item of page.items) collectedById.set(item.id, item);
+          if (collectedById.size !== previousSize + page.items.length ||
+              (page.items.length === 0 && collectedById.size < page.total)) {
+            moved = true;
             break;
           }
-          nextPage += 1;
+          if (collectedById.size >= page.total || progress.nextPage >= pageLimit) {
+            progress.stage = 'recheck';
+            break;
+          }
+          progress.nextPage += 1;
         }
-      }
-
-      const collected = Array.from(collectedById.values());
-      // 截断态（OR-COR-c5b18a4e）：页上限先于总数到达——不得静默丢弃，展示真实
-      // total 提示 + 「加载更多」。此刻不做首页复查（首屏请求数保持页上限），
-      // 继续加载完成时统一复查快照。
-      if (
-        stage === 'pages' &&
-        !boundaryMoved &&
-        collected.length < (snapshotTotal ?? 0) &&
-        nextPage >= DAILY_MAX_PAGES
-      ) {
-        setItems(collected);
-        setTotal(collected.length);
-        setKnownTotal(snapshotTotal ?? collected.length);
-        setTruncated(true);
-        setPartialError(false);
-        setLoadFailed(false);
-        setIsLoading(false);
-        setIsLoadingMore(false);
-        progressRef.current = {
-          collectedById,
-          snapshotTotal,
-          firstPageToken,
-          nextPage: nextPage + 1,
-          attempts,
-          stage: 'pages',
-        };
-        return;
-      }
-
-      let complete = !boundaryMoved && collected.length >= (snapshotTotal ?? 0);
-      // 多页完成前的首页快照复查（OR-COR-e9d99614）：翻页期间「删一条 + 新增一条」
-      // 不改变 total，只有首页 ID 序列能证明各页取自同一快照；内容漂移即从第 1 页
-      // 有界重取，而不是把偏移过的页直接拼上去。
-      if (complete && nextPage > 1 && attempts < DAILY_MAX_RESYNC_ATTEMPTS && firstPageToken !== null) {
-        stage = 'recheck';
-        progressRef.current = {
-          collectedById,
-          snapshotTotal,
-          firstPageToken,
-          nextPage,
-          attempts,
-          stage,
-        };
-        const recheck = await historyApi.getDaily(dateKey || null, {
-          signal,
-          page: 1,
-          limit: DAILY_PAGE_SIZE,
-        });
-        if (isStale()) return;
-        if (recheck.total !== snapshotTotal || dailyFirstPageToken(recheck.items) !== firstPageToken) {
-          complete = false;
+        // 翻页期间可能删一份又新增一份，单看 total 无法发现首页已移动。
+        if (!moved && progress.nextPage > 1) {
+          const check = await fetchPage(1);
+          if (signal.aborted) return;
+          moved = check.total !== progress.snapshotTotal ||
+            dailyFirstPageToken(check.items) !== progress.firstPageToken;
         }
-      }
-      if (!complete) {
-        attempts += 1;
-        if (attempts < DAILY_MAX_RESYNC_ATTEMPTS) {
-          await runLoad(
-            {
-              collectedById: new Map(),
-              snapshotTotal: null,
-              firstPageToken: null,
-              nextPage: 1,
-              attempts,
-              stage: 'pages',
-            },
-            seq,
-            signal,
-          );
+        if (!moved) {
+          if (!dateKey) scrollMemory.current[ARCHIVE_PAGE_KEY] = progress.nextPage;
+          progressRef.current = collectedById.size < (progress.snapshotTotal ?? 0)
+            ? { ...progress, nextPage: progress.nextPage + 1, stage: 'pages' }
+            : null;
           return;
         }
+        if (attempt + 1 < DAILY_MAX_RESYNC_ATTEMPTS) progress = newHistoryProgress();
       }
-      setItems(collected);
-      // 计数标签与实际展示的行数一致（去重后不足 total 时不虚报）
-      setTotal(collected.length);
-      setKnownTotal(snapshotTotal ?? collected.length);
-      setTruncated(false);
-      setPartialError(false);
-      setLoadFailed(false);
-      setIsLoading(false);
-      setIsLoadingMore(false);
+      // 连续写入时停止自动重取，显示已去重记录，允许用户重新同步。
       progressRef.current = null;
+      setLoadFailed(true);
     } catch {
-      if (isStale()) return;
-      const partial = Array.from(collectedById.values());
-      setIsLoadingMore(false);
-      if (partial.length > 0) {
-        // 已有记录不清空（OR-COR-368b42cb）：保留已取行 + 部分错误横幅 + 断点
-        setItems(partial);
-        setTotal(partial.length);
-        setKnownTotal(snapshotTotal ?? partial.length);
-        setPartialError(true);
+      if (signal.aborted) return;
+      // 保留失败步骤，复查超时只重试复查，分页超时从失败页继续。
+      progressRef.current = progress;
+      setLoadFailed(true);
+    } finally {
+      if (!signal.aborted) {
+        setItems(Array.from(progress.collectedById.values()));
+        setKnownTotal(progress.snapshotTotal ?? 0);
         setIsLoading(false);
-        progressRef.current = {
-          collectedById,
-          snapshotTotal,
-          firstPageToken,
-          nextPage,
-          attempts,
-          stage,
-        };
-      } else {
-        setItems([]);
-        setTotal(0);
-        setKnownTotal(0);
-        setLoadFailed(true);
-        setPartialError(false);
-        setIsLoading(false);
-        progressRef.current = {
-          collectedById: new Map(),
-          snapshotTotal: null,
-          firstPageToken: null,
-          nextPage: 1,
-          attempts: 0,
-          stage: 'pages',
-        };
+        setIsLoadingMore(false);
       }
     }
-  };
+  }, [dateKey, scrollMemory]);
 
   useEffect(() => {
-    const seq = ++requestSeqRef.current;
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const fresh: DailyHistoryLoadProgress = {
-      collectedById: new Map(),
-      snapshotTotal: null,
-      firstPageToken: null,
-      nextPage: 1,
-      attempts: 0,
-      stage: 'pages',
-    };
-    progressRef.current = fresh;
-    void runLoad(fresh, seq, controller.signal);
-    return () => {
-      // 卸载/换日期重挂载：作废本序号并中止在飞请求
-      requestSeqRef.current += 1;
-      controller.abort();
-    };
-    // runLoad 依赖 dateKey 与稳定 setter，随 dateKey 重挂载重新装载即可
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dateKey]);
+    void load();
+    return () => abortRef.current?.abort();
+  }, [load]);
 
-  // 重试（OR-COR-368b42cb）：首请求失败从零重来；已有记录则从断点续拉——
-  // 复查失败只重发复查，页失败从失败页续拉，不整批重来。
   const handleRetry = () => {
-    const seq = ++requestSeqRef.current;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setPartialError(false);
-    setLoadFailed(false);
-    const progress = progressRef.current;
-    if (!progress || progress.collectedById.size === 0) {
-      setIsLoading(true);
-      const fresh: DailyHistoryLoadProgress = {
-        collectedById: new Map(),
-        snapshotTotal: null,
-        firstPageToken: null,
-        nextPage: 1,
-        attempts: 0,
-        stage: 'pages',
-      };
-      progressRef.current = fresh;
-      void runLoad(fresh, seq, controller.signal);
-      return;
-    }
-    void runLoad(progress, seq, controller.signal);
-  };
-
-  // 加载更多（OR-COR-c5b18a4e）：从页上限处续拉剩余页，完成后统一复查快照。
-  const handleLoadMore = () => {
     if (isLoadingMore) return;
-    const progress = progressRef.current;
-    if (!progress) return;
-    const seq = ++requestSeqRef.current;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setIsLoadingMore(true);
-    void runLoad({ ...progress, stage: 'pages' }, seq, controller.signal);
+    setLoadFailed(false);
+    if (total === 0) setIsLoading(true);
+    else setIsLoadingMore(true);
+    void load();
   };
 
   // 重开抽屉/换日期重挂载后，回到该日期上次滚动到的位置（OR-COR-278fd558）。手机上
@@ -466,7 +330,7 @@ const DailyHistoryList: React.FC<{
   if (isLoading) {
     return <DashboardStateBlock loading compact title={t('common.loading')} className={className} />;
   }
-  if (loadFailed) {
+  if (loadFailed && total === 0) {
     return (
       <div data-testid="daily-history-load-error" className={className}>
         <DashboardStateBlock
@@ -509,40 +373,11 @@ const DailyHistoryList: React.FC<{
         scrollMemory.current[dateKey] = event.currentTarget.scrollTop;
       }}
     >
-      {/* 截断（OR-COR-c5b18a4e）：展示真实 total + 已显示行数 + 继续加载入口，
-          不得把已收集数伪装成总数；全量加载完成后回到常规计数标签。 */}
-      {truncated ? (
-        <div className="flex items-center justify-between gap-2">
-          <p data-testid="daily-history-truncated" className="text-[11px] text-muted-text">
-            {t('historyDaily.truncatedHint', { total: knownTotal, shown: total })}
-          </p>
-          <button
-            type="button"
-            data-testid="daily-history-load-more"
-            onClick={handleLoadMore}
-            disabled={isLoadingMore}
-            className="shrink-0 cursor-pointer rounded-lg border border-subtle bg-base/40 px-2 py-1 text-[11px] text-foreground transition-colors hover:border-primary/50 focus:border-primary/50 focus:outline-none disabled:cursor-wait disabled:opacity-60"
-          >
-            {t('historyDaily.loadMore')}
-          </button>
-        </div>
-      ) : (
-        <p className="text-[11px] text-muted-text">{t('common.itemsCount', { count: total })}</p>
-      )}
-      {/* 部分失败（OR-COR-368b42cb）：已取记录保留展示，重试只补失败步骤 */}
-      {partialError ? (
-        <div data-testid="daily-history-partial-error" className="flex items-center justify-between gap-2">
-          <p className="text-[11px] text-warning">{t('historyDaily.partialErrorHint')}</p>
-          <button
-            type="button"
-            data-testid="daily-history-retry"
-            onClick={handleRetry}
-            className="shrink-0 cursor-pointer rounded-lg border border-subtle bg-base/40 px-2 py-1 text-[11px] text-foreground transition-colors hover:border-primary/50 focus:border-primary/50 focus:outline-none"
-          >
-            {t('historyDaily.retry')}
-          </button>
-        </div>
-      ) : null}
+      <p className="text-[11px] text-muted-text" data-testid={truncated ? 'daily-history-truncated' : undefined}>
+        {truncated
+          ? t('historyDaily.truncatedHint', { total: knownTotal, shown: total })
+          : t(dateKey ? 'common.itemsCount' : 'historyDaily.reportCount', { count: total })}
+      </p>
       {items.map((item) => {
         const stockName = item.name || item.code;
         const score =
@@ -629,8 +464,8 @@ const DailyHistoryList: React.FC<{
                   次级信息（维护者 spec 1：分析时间、趋势放次级位置）：字段缺失自适应精简。
                 */}
                 {[
-                  // 日期视图展示行内钟点（OR-COR-71b5736f）；全量视图跨多天，改显日期
-                  item.createdAt ? (dateKey ? item.createdAt.slice(11, 16) : item.createdAt.slice(0, 10)) : '',
+                  // 全量视图保留时分，区分同一只股票同一天的多份报告
+                  item.createdAt ? (dateKey ? item.createdAt.slice(11, 16) : item.createdAt.slice(0, 16).replace('T', ' ')) : '',
                   item.trendPrediction || '',
                   item.analysisCount > 1 ? t('historyDaily.dayCount', { count: item.analysisCount }) : '',
                 ]
@@ -645,6 +480,33 @@ const DailyHistoryList: React.FC<{
           </button>
         );
       })}
+      {/* 部分失败（OR-COR-368b42cb）：已取记录保留展示，重试只补失败步骤 */}
+      {partialError ? (
+        <div data-testid="daily-history-partial-error" className="flex items-center justify-between gap-2">
+          <p className="text-[11px] text-warning">{t('historyDaily.partialErrorHint')}</p>
+          <button
+            type="button"
+            data-testid="daily-history-retry"
+            onClick={handleRetry}
+            className="shrink-0 cursor-pointer rounded-lg border border-subtle bg-base/40 px-2 py-1 text-[11px] text-foreground transition-colors hover:border-primary/50 focus:border-primary/50 focus:outline-none"
+          >
+            {t('historyDaily.retry')}
+          </button>
+        </div>
+      ) : null}
+      {truncated ? (
+        <div className="flex justify-center py-1">
+          <button
+            type="button"
+            data-testid="daily-history-load-more"
+            onClick={handleRetry}
+            disabled={isLoadingMore}
+            className="shrink-0 cursor-pointer rounded-lg border border-subtle bg-base/40 px-2 py-1 text-[11px] text-foreground transition-colors hover:border-primary/50 focus:border-primary/50 focus:outline-none disabled:cursor-wait disabled:opacity-60"
+          >
+            {t('historyDaily.loadMore')}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 };

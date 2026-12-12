@@ -529,7 +529,7 @@ def get_stock_bar(
         200: {"description": "当日各股最新分析列表"},
         500: {"description": "服务器错误", "model": ErrorResponse},
     },
-    summary="按日期获取各股当日最新分析（date 可选，缺省返回全部历史）",
+    summary="分页查询全部个股历史或指定日期的每股最新分析",
     description=(
         "按北京时间（Asia/Shanghai）的分析生成日期返回每股当日最新一条分析"
         "（代码变体合并为一行，analysis_count 标注当日份数），并标注时效性 is_latest"
