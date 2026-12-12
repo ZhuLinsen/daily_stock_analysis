@@ -47,6 +47,8 @@ Telegram messages encountering HTTP 429 prefer [Bot API `parameters.retry_after`
 
 Notification entry points, content sources, and overall layout remain backward-compatible while unifying channel capabilities, `PreparedMessage`, renderer presets, and structure-aware chunking.
 
+Email cards and the Markdown fallback support light and dark modes. If the mail client strips the stylesheet, report text inherits the client’s default color. Clients that force color inversion may display different colors. PushPlus keeps the dark-mode media query and uses system fonts without duplicate email-specific styles to conserve space within the 19,500-byte HTML limit.
+
 WeChat Work and Slack preserve their existing Markdown conversion and chunking paths. Feishu Webhook and App Bot extract card titles, sentiment colors, and dedicated risk-alert panels, paginating by serialized JSON byte size; see the [Full Guide](full-guide_EN.md) for card button details. `send_feishu_file()` uploads files via App Bot and falls back to inline text in Webhook mode.
 
 Compatibility scope note:

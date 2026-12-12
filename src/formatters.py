@@ -200,12 +200,12 @@ class _EmailHtmlEnhancer(HTMLParser):
     """
 
     _TAG_INLINE_STYLES: Dict[str, str] = {
-        "h1": "font-size:20px;color:#0f172a;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px",
-        "h2": "font-size:17px;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px",
-        "h3": "font-size:15px;color:#1e293b;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px",
-        "blockquote": "margin:10px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb;color:#334155",
+        "h1": "font-size:20px;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px",
+        "h2": "font-size:17px;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px",
+        "h3": "font-size:15px;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px",
+        "blockquote": "margin:10px 0;padding:8px 12px;border-left:3px solid #2563eb",
         "hr": "border:none;border-top:1px solid #e2e8f0;margin:16px 0",
-        "pre": "margin:10px 0;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;overflow-x:auto",
+        "pre": "margin:10px 0;padding:10px 12px;border:1px solid #e2e8f0;overflow-x:auto",
     }
 
     def __init__(self) -> None:
@@ -403,6 +403,23 @@ def _enhance_email_html(raw_html: str) -> str:
     return parser.get_html()
 
 
+def email_dark_mode_css(rules: Dict[str, str], *, include_outlook: bool = True) -> str:
+    """Apply the same palette to dark-mode media queries and Outlook's message wrapper."""
+    media = []
+    outlook = []
+    for selectors, style in rules.items():
+        media.append(f"{selectors}{{{style}}}")
+        if not include_outlook:
+            continue
+        scoped = ",".join(
+            f"[{attr}] {selector}"
+            for attr in ("data-ogsc", "data-ogsb")
+            for selector in selectors.split(",")
+        )
+        outlook.append(f"{scoped}{{{style}}}")
+    return "@media (prefers-color-scheme: dark){" + "".join(media) + "}" + "".join(outlook)
+
+
 def markdown_to_html_document(markdown_text: str) -> str:
     """
     Convert Markdown to a complete HTML document (for email, AstrBot, etc.).
@@ -426,22 +443,22 @@ def markdown_to_html_document(markdown_text: str) -> str:
 
     css_style = (
         f"body{{margin:0;padding:16px 10px;background:#f1f5f9;color:#1e293b;font-family:{_EMAIL_FONT_STACK};font-size:14px;line-height:1.6;-webkit-text-size-adjust:100%}}"
-        ".dsa-report-card{max-width:740px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box}"
-        "h1{font-size:20px;line-height:1.35;font-weight:700;color:#0f172a;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px}"
-        "h2{font-size:17px;line-height:1.4;font-weight:700;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px}"
-        "h3{font-size:15px;line-height:1.4;font-weight:600;color:#1e293b;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px}"
-        "h4{font-size:14px;font-weight:600;color:#334155;margin:12px 0 6px}"
+        ".dsa-report-card{max-width:740px;margin:0 auto;background:#fff;color:#1e293b;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box}"
+        "h1{font-size:20px;line-height:1.35;font-weight:700;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px}"
+        "h2{font-size:17px;line-height:1.4;font-weight:700;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px}"
+        "h3{font-size:15px;line-height:1.4;font-weight:600;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px}"
+        "h4{font-size:14px;font-weight:600;margin:12px 0 6px}"
         "p{margin:0 0 10px;line-height:1.65}ul,ol{margin:4px 0 10px;padding-left:20px}li{margin:3px 0;line-height:1.6}"
-        "strong{color:#0f172a;font-weight:600}a{color:#2563eb;text-decoration:none}"
-        "blockquote{margin:10px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb;border-radius:0 6px 6px 0;color:#334155;font-size:13.5px}"
-        f"code{{padding:2px 5px;font-size:88%;background:#f1f5f9;color:#0f172a;border-radius:4px;font-family:{_EMAIL_MONO_STACK}}}"
+        "strong{font-weight:600}a{color:#1d4ed8;text-decoration:none}"
+        "blockquote{margin:10px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb;border-radius:0 6px 6px 0;font-size:13.5px}"
+        f"code{{padding:2px 5px;font-size:88%;background:#f1f5f9;border-radius:4px;font-family:{_EMAIL_MONO_STACK}}}"
         f"pre{{margin:10px 0;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;overflow-x:auto;font-family:{_EMAIL_MONO_STACK};font-size:12.5px;line-height:1.45}}"
         "pre code{padding:0;background:none}hr{border:none;border-top:1px solid #e2e8f0;margin:16px 0}"
         ".dsa-table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin:12px 0;border:1px solid #e2e8f0;border-radius:8px;background:#fff}"
         ".dsa-table{border-collapse:collapse;table-layout:auto;font-size:13px;line-height:1.45;margin:0}"
         ".dsa-table-wide{width:max-content;min-width:100%}.dsa-table-narrow{width:100%}"
-        ".dsa-table th{background:#f8fafc;color:#334155;font-weight:600;padding:7px 10px;border-bottom:1px solid #cbd5e1;text-align:left;white-space:nowrap;word-break:keep-all;overflow-wrap:normal}"
-        ".dsa-table td{padding:7px 10px;border-bottom:1px solid #e2e8f0;color:#1e293b;text-align:left;font-variant-numeric:tabular-nums}"
+        ".dsa-table th{background:#f8fafc;font-weight:600;padding:7px 10px;border-bottom:1px solid #cbd5e1;text-align:left;white-space:nowrap;word-break:keep-all;overflow-wrap:normal}"
+        ".dsa-table td{padding:7px 10px;border-bottom:1px solid #e2e8f0;text-align:left;font-variant-numeric:tabular-nums}"
         ".dsa-table tbody tr:nth-child(even) td{background:#f8fafc}.dsa-table tr:hover td{background:#f1f5f9}"
         "@media only screen and (max-width:600px){"
         "body{padding:8px 6px!important;font-size:14px!important}"
@@ -450,15 +467,25 @@ def markdown_to_html_document(markdown_text: str) -> str:
         ".dsa-table{font-size:12px!important}.dsa-table th,.dsa-table td{padding:6px 8px!important}}"
     )
 
+    css_style += email_dark_mode_css({
+        "body": "background:#0f172a;color:#f1f5f9",
+        ".dsa-report-card,.dsa-table-wrap": "background:#1e293b;color:#f1f5f9;border-color:#475569",
+        "blockquote,pre,code,.dsa-table th,.dsa-table tbody tr:nth-child(even) td,.dsa-table tr:hover td":
+            "background:#334155;color:#f1f5f9",
+        "a": "color:#93c5fd",
+    })
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style>{css_style}</style>
 </head>
-<body style="margin:0;padding:16px 10px;background-color:#f1f5f9;color:#1e293b;font-family:{_EMAIL_FONT_STACK};font-size:14px;line-height:1.6;-webkit-text-size-adjust:100%;">
-<div class="dsa-report-card" style="max-width:740px;margin:0 auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box;">
+<body style="margin:0;padding:16px 10px;font-family:{_EMAIL_FONT_STACK};font-size:14px;line-height:1.6;-webkit-text-size-adjust:100%;">
+<div class="dsa-report-card" style="max-width:740px;margin:0 auto;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box;">
 {html_content}
 </div>
 </body>

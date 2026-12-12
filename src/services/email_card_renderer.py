@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from src.formatters import extract_market_review_summary_lines
+from src.formatters import email_dark_mode_css, extract_market_review_summary_lines
 
 logger = logging.getLogger(__name__)
 
@@ -161,22 +161,30 @@ def _split_short_and_long_metrics(items: Sequence[Any], *, max_short_len: int = 
     return short_items, long_items
 
 
-def _tone_fg(tone: str) -> str:
+def _tone_class(tone: str) -> str:
+    """Map only known view-model values to the template's foreground and tint classes."""
     return {
-        "up": "#dc2626",
-        "down": "#059669",
-        "warn": "#d97706",
-        "flat": "#475569",
-    }.get((tone or "").lower(), "#0f172a")
+        "up": "red", "sell": "red", "alert": "red", "stop": "red", "fail": "red",
+        "down": "green", "buy": "green", "pass": "green",
+        "warn": "amber", "hold": "amber", "target": "amber",
+        "secondary": "blue",
+    }.get((tone or "").lower(), "muted")
 
 
-def _tone_bg(tone: str) -> str:
-    return {
-        "up": "#fee2e2",
-        "down": "#d1fae5",
-        "warn": "#fef3c7",
-        "flat": "#f1f5f9",
-    }.get((tone or "").lower(), "#f1f5f9")
+_DARK_MODE_RULES = {
+    "body,.wrap": "background:#0f172a;color:#f1f5f9",
+    ".card": "background:#1e293b;color:#f1f5f9",
+    ".kpi,.box,.soft,.tag,.tint": "background:#334155",
+    ".muted,.kl,.sec": "color:#cbd5e1",
+    ".red": "color:#fecaca",
+    ".green": "color:#a7f3d0",
+    ".blue": "color:#bfdbfe",
+    ".amber": "color:#fde68a",
+    ".tint.red": "background:#581c28",
+    ".tint.green": "background:#064e3b",
+    ".tint.blue": "background:#1e3a5f",
+    ".tint.amber": "background:#623712",
+}
 
 
 def _action_accent(tone: str) -> str:
@@ -188,42 +196,6 @@ def _action_accent(tone: str) -> str:
     }.get((tone or "").lower(), "#2563eb")
 
 
-def _action_bg(tone: str) -> str:
-    return {
-        "buy": "#d1fae5",
-        "sell": "#fee2e2",
-        "alert": "#fee2e2",
-        "hold": "#fef3c7",
-    }.get((tone or "").lower(), "#e0f2fe")
-
-
-def _action_fg(tone: str) -> str:
-    return {
-        "buy": "#065f46",
-        "sell": "#991b1b",
-        "alert": "#991b1b",
-        "hold": "#92400e",
-    }.get((tone or "").lower(), "#075985")
-
-
-def _sniper_bg(tone: str) -> str:
-    return {
-        "buy": "#ecfdf5",
-        "secondary": "#eff6ff",
-        "stop": "#fef2f2",
-        "target": "#fffbeb",
-    }.get((tone or "").lower(), "#f8fafc")
-
-
-def _sniper_fg(tone: str) -> str:
-    return {
-        "buy": "#047857",
-        "secondary": "#1d4ed8",
-        "stop": "#dc2626",
-        "target": "#b45309",
-    }.get((tone or "").lower(), "#334155")
-
-
 def _sniper_border(tone: str) -> str:
     if (tone or "").lower() == "stop":
         return "2px solid #dc2626"
@@ -232,24 +204,6 @@ def _sniper_border(tone: str) -> str:
         "secondary": "1px solid #bfdbfe",
         "target": "1px solid #fde68a",
     }.get((tone or "").lower(), "1px solid #e2e8f0")
-
-
-def _check_bg(status: str) -> str:
-    return {
-        "fail": "#fef2f2",
-        "warn": "#fffbeb",
-        "missing": "#f8fafc",
-        "pass": "#ecfdf5",
-    }.get((status or "").lower(), "#f8fafc")
-
-
-def _check_fg(status: str) -> str:
-    return {
-        "fail": "#991b1b",
-        "warn": "#92400e",
-        "missing": "#475569",
-        "pass": "#065f46",
-    }.get((status or "").lower(), "#334155")
 
 
 def _weight_color(index: int) -> str:
@@ -349,11 +303,12 @@ def _resolve_templates_dir() -> Path:
     return repo_templates
 
 
-def render_email_card_html(viewmodel: Any) -> Optional[str]:
+def render_email_card_html(viewmodel: Any, *, webview: bool = False) -> Optional[str]:
     """Render a ``DashboardReportViewModel`` or ``MarketReviewViewModel`` to rich card HTML.
 
     Returns ``None`` if Jinja2 or the template is unavailable so callers can
-    seamlessly fall back to ``markdown_to_html_document``.
+    seamlessly fall back to ``markdown_to_html_document``. Web views use compact
+    system font stacks and omit email-only styles to preserve the delivery budget.
     """
     if viewmodel is None:
         return None
@@ -418,16 +373,11 @@ def render_email_card_html(viewmodel: Any) -> Optional[str]:
         "footer_meta": " · ".join(footer_parts),
         "disclaimer": str(getattr(viewmodel, "disclaimer", "") or ""),
         "ui": ui,
-        "tone_fg": _tone_fg,
-        "tone_bg": _tone_bg,
+        "webview": webview,
+        "dark_mode_css": email_dark_mode_css(_DARK_MODE_RULES, include_outlook=not webview),
+        "tone_class": _tone_class,
         "action_accent": _action_accent,
-        "action_bg": _action_bg,
-        "action_fg": _action_fg,
-        "sniper_bg": _sniper_bg,
-        "sniper_fg": _sniper_fg,
         "sniper_border": _sniper_border,
-        "check_bg": _check_bg,
-        "check_fg": _check_fg,
         "weight_color": _weight_color,
     }
 

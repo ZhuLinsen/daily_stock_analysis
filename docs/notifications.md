@@ -46,6 +46,7 @@ Telegram 文本消息遇到 HTTP 429 时，优先按 [Bot API 的 `parameters.re
 分析主流程（单股推送、批量日报、大盘复盘与合并推送）在发送时从内存结果实时派生只读 `DashboardReportViewModel` / `MarketReviewViewModel`（`src/services/report_viewmodel.py`，零数据库迁移、不新增环境变量），在保留全量内容的前提下按渠道原生能力渲染；直接调用 `send(markdown)` 或未提供 ViewModel 时继续沿用兼容 Markdown 渲染与分片路径：
 
 - **Email**：使用响应式金融研报卡片 HTML（`templates/email_report.html.j2` + `src/services/email_card_renderer.py`），在手机 375px 与桌面 900px 均以卡片与 2×2 网格呈现全部信息（点位、风险、归因进度条、分组清单、行情/均线、财务/板块、指数与题材），零横向裁切且远低于 Gmail ~102KB 上限；无 ViewModel 时仍走 `markdown_to_html_document`（已补 viewport 与防数字竖排）。
+  - 邮件卡片与 Markdown 回退页面均支持亮色和暗色。客户端移除样式表时，正文跟随客户端默认文字颜色。部分邮箱会自行反色，实际配色可能不同。PushPlus 复用卡片时保留暗色媒体查询，使用系统字体并省去邮件专用的重复样式，单封 HTML 上限仍为 19,500 字节。
 - **飞书（Webhook / App Bot）**：升级为 Card JSON 2.0（`schema: "2.0"`，需飞书客户端 **≥7.20**），使用语义配色 Header、`text_tag_list` 状态胶囊、中性浅灰 `column_set` 2×2 点位网格（搭配语义 `<text_tag>` 与字体色）及原生 `collapsible_panel` 分层折叠（主屏 3 秒扫读核心决策与止损，详情折叠保留全量，无需公网 Web URL）；若接口明确拒收 2.0 卡片则自动降级回 Card 1.0 发送。工作台按钮的配置见[飞书完整指南](full-guide.md#飞书)。
 - **Telegram**：升级为 `parse_mode="HTML"`，大盘指数使用对齐 `<pre>` 紧凑表，个股采用粗体价格/止损层级与 `<blockquote expandable>` 折叠次要详情，严守 UTF-16 4096 上限并在解析失败时自动降级纯文本。
 - **企业微信（Webhook / AI Bot）**：`WECHAT_MSG_TYPE=markdown` 与 `wecom_aibot` 均接入 ViewModel 语义配色版式（`src/services/wecom_markdown_renderer.py`），原生使用 `<font color="info|warning|comment">` 区分涨跌/警示/次要信息、以 `>` 引用块呈现核心结论与风险警报，并按大盘/个股模块语义分片（严控 4096 UTF-8 字节）；纯 Markdown 经 `format_wechat_markdown()` 消除管道表格裸露，`text` 模式保持既有兼容路径。
