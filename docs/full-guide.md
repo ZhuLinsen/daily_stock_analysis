@@ -96,7 +96,7 @@ daily_stock_analysis/
 | `EMAIL_RECEIVERS` | 收件人邮箱（多个用逗号分隔，留空则发给自己） | 可选 |
 | `EMAIL_SENDER_NAME` | 发件人显示名称（默认：daily_stock_analysis股票分析助手） | 可选 |
 | `PUSHPLUS_TOKEN` | PushPlus Token（[获取地址](https://www.pushplus.plus)，国内推送服务） | 可选 |
-| `SERVERCHAN3_SENDKEY` | Server酱³ Sendkey（[获取地址](https://sc3.ft07.com/)，手机APP推送服务） | 可选 |
+| `SERVERCHAN3_SENDKEY` | Server酱 SendKey（兼容 Max `scx-` / Server酱³ `sctp` / Turbo `SCT`，[Max 文档](https://doc.max.ft07.com/) / [SC3 获取地址](https://sc3.ft07.com/)） | 可选 |
 | `ASTRBOT_URL` | AstrBot Webhook URL | 可选 |
 | `ASTRBOT_TOKEN` | AstrBot Bearer Token（可选） | 可选 |
 | `NTFY_URL` | ntfy 完整 topic endpoint，必须包含 topic path，例如 `https://ntfy.sh/my-topic` | 可选 |
@@ -345,7 +345,7 @@ daily_stock_analysis/
 | `GOTIFY_URL` | Gotify server base URL，不包含 `/message` | 可选 |
 | `GOTIFY_TOKEN` | Gotify application token，通过 `X-Gotify-Key` Header 发送 | 可选 |
 | `PUSHPLUS_TOKEN` | PushPlus Token（国内推送服务） | 可选 |
-| `SERVERCHAN3_SENDKEY` | Server酱³ Sendkey | 可选 |
+| `SERVERCHAN3_SENDKEY` | Server酱 SendKey（兼容 Max `scx-` / Server酱³ `sctp` / Turbo `SCT`） | 可选 |
 | `ASTRBOT_URL` | AstrBot Webhook URL | 可选 |
 | `ASTRBOT_TOKEN` | AstrBot Bearer Token（可选） | 可选 |
 | `NOTIFICATION_REPORT_CHANNELS` | report 路由渠道，逗号分隔；允许值：wechat,feishu,telegram,email,pushover,ntfy,gotify,pushplus,serverchan3,custom,discord,slack,astrbot | 可选 |
@@ -496,12 +496,13 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 > - TickFlow 官方 quickstart 提供了 `quotes.get(universes=["CN_Equity_A"])` 用法，但不同 API Key 不一定拥有对应权限；批量日 K、深度和财务等能力也按权限 fail-open。
 > - TickFlow 实际返回的 `change_pct` / `amplitude` 为比例值；系统已在接入层统一转换为百分比值，确保与现有数据源字段语义一致。
 > - A 股大盘复盘报告采用盘后工作台式结构：固定包含盘面信号、指数明细、板块 Top 表、近三日市场线索、明日交易计划和风险提示；盘面信号以 `66/100（偏暖，可进攻）` 这类纯文本分数表达，避免色块进度条在不同终端显示不一致；近三日市场线索只列标题、来源和链接，不再展示搜索摘要片段；若部分数据源缺失，则保留可用区块并在对应位置降级展示。
+> - A 股复盘的「板块主线」优先展示题材的实际涨跌幅。概念行情先筛掉宽泛分类，再按涨跌幅取榜。概念行情不可用时，使用与 Web 热点页同源的东方财富板块异动样本，沿用相同的筛选规则并明确标注样本口径。两路都取不到有效数据时，展示行业参考。领涨、领跌各最多五项，平盘不计入。查看或分享带结构化数据的历史复盘时，榜单也会筛掉宽泛分类及方向不符的概念，无有效题材时展示行业参考。
 > - 字段契约：
 >   - `fundamental_context.belong_boards` = 个股关联板块列表；A 股从 AkShare 板块名单写入，美股/港股从 yfinance `info.sector` / `info.industry` 写入，无数据时为 `[]`；
 >   - `fundamental_context.boards.data` = `sector_rankings`（板块涨跌榜，结构 `{top, bottom}`，HK/US 当前不提供）；
 >   - `fundamental_context.concept_boards.data` = `concept_rankings`（概念/题材涨跌榜，结构 `{top, bottom}`，当前仅 A 股提供；不可用时 fail-open 为空或缺失）；
 >   - `fundamental_context.earnings.data.financial_report` = 财报摘要（报告期、营收、归母净利润、经营现金流、ROE，及 `currency` 来源 `info.financialCurrency`，HK ADR 常见为 CNY）；
->   - `fundamental_context.earnings.data.dividend` = 分红指标（仅现金分红税前口径，含 `events`、`ttm_cash_dividend_per_share`、`ttm_dividend_yield_pct`、`currency`）。`currency` 独立读取自 `info.currency`，与 `financial_report.currency` 可能不同（HK ADR 财报 CNY、分红 HKD）；TTM yield 默认按 `ttm_cash / latest_price * 100`（同币种）即时重算，仅在 TTM cash 或 latest price 缺失时回退到 yfinance `trailingAnnualDividendYield` 或 `dividendYield`；
+>   - `fundamental_context.earnings.data.dividend` = 分红指标（仅现金分红税前口径，含 `events`、`upcoming_events`、`next_ex_dividend_date`、`days_until_ex_dividend`、`next_cash_dividend_per_share`、`ttm_cash_dividend_per_share`、`ttm_dividend_yield_pct`、`currency`）。A 股分红以 `Asia/Shanghai` 市场自然日切分历史与未来事件（并纳入基本面缓存 key，跨零点自动失效）：`event_date <= 市场日` 计入历史 `events` 与 TTM 统计，`event_date > 市场日` 独立保留至 `upcoming_events` 并输出 `days_until_ex_dividend` 倒计时（零前视污染 TTM）；AkShare 适配依次兼容东方财富 `stock_fhps_detail_em`、新浪 `stock_history_dividend_detail`、巨潮 `stock_dividend_cninfo` 真实字段并在解析为空时自动回退。`currency` 独立读取自 `info.currency`，与 `financial_report.currency` 可能不同（HK ADR 财报 CNY、分红 HKD）；TTM yield 默认按 `ttm_cash / latest_price * 100`（同币种）即时重算，仅在 TTM cash 或 latest price 缺失时回退到 yfinance `trailingAnnualDividendYield` 或 `dividendYield`；
 >   - `get_stock_info.belong_boards` = 个股所属板块列表；
 >   - `get_stock_info.boards` 为兼容别名，值与 `belong_boards` 相同（未来仅在大版本考虑移除）；
 >   - `get_stock_info.sector_rankings` 与 `fundamental_context.boards.data` 保持一致。
@@ -515,6 +516,8 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 
 #### 大盘复盘结构化字段（Issue #1584）
 
+AkShare 优先使用东财行情，缺少有效价格时继续尝试新浪。若所有行情源均未返回可用的 A 股大盘统计，报告会在「数据边界」标注涨跌家数、涨跌停家数和两市成交额缺失。复盘继续使用已取得的指数、板块和新闻数据。
+
 大盘复盘在保持既有 Markdown 报告与历史记录兼容的前提下，新增以下可选结构化字段（旧消费者忽略未知字段；payload 缺字段时 Web/历史/推送渲染与旧版完全一致）：
 
 - `summary`：市场温度（0-100；LLM 未给出时回落到市场亮灯分）、市场状态（弱势调整/震荡分化/强势扩散/指数强但个股弱等）、建议仓位（如 0-3 成）、核心结论一句话（点明普涨/普跌/权重护盘/成长杀跌/风险偏好回落等结构）。
@@ -524,6 +527,8 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 - `catalysts[]`：消息催化按 `direction`（bullish/bearish/neutral，中英文输入自动归一化）、`scope`（影响范围）、`persistence`（一次性/短期/中期）、`digested`（是否已被市场消化）归类；缺 `title` 的条目丢弃，最多保留 8 条。
 - `next_day_plan`：明日观察清单（`watchlist`）、仓位调整建议（`position_advice`）与触发失效条件（`invalidation`）。
 - `cross_market_note`（可选 P3）：其他市场（美/日/韩）对明日走势的综合参考文本；不引入任何外部数据源新依赖。
+
+现有大盘统计源均未返回结果时，复盘可使用免密钥的腾讯行情兜底。腾讯先按沪深北各交易所核查股票名单是否完整，明显残缺的缓存会回退到完整的本地名单。然后按选中名单批量取当日行情，行情覆盖率至少达到 98% 才采用结果。涨跌与涨跌停家数统计沪深北有效个股并排除停牌和退市标的，成交额为沪深两市已覆盖个股的合计。报告会注明来源和覆盖数量。部分覆盖时，市场亮灯和相关告警会保留覆盖数量并标记数据质量为部分可用。
 
 实现方式：复盘 Prompt 要求 LLM 在报告末尾输出一个 ```json 结构化附录；后端提取并从 Markdown 中剥离后并入 payload，解析失败或字段缺失时逐字段降级为 null/省略，文本字段剔除未配对的 UTF-16 代理码点（避免历史快照写库失败），绝不中断复盘生成，也不新增任何环境配置键。Web「大盘复盘」视图对上述字段可选渲染（无字段时与旧版零差异）。
 
@@ -879,7 +884,9 @@ python -m src.brokers.ibkr.sync
 | Trades | `Asset Class`、`Symbol`、`Listing Exchange`、`Currency`、`Quantity`、`Trade Price`、`Trade Date`、`Date/Time`、`Trade ID`、`Open/Close Indicator`、`Account ID` |
 | CashTransactions | `Type`、`Account ID`、`Currency`、`Amount`、`Transaction ID`、`Date/Time`（或 `Report Date`） |
 
-上述字段缺失或为空都会直接报错，避免把配置错误的查询当成「没有成交/没有现金流水」。日期格式支持 `yyyymmdd` 与 `yyyy-MM-dd`，含 `;HHMMSS` 时间后缀也可。`Date/Time`（`dateTime`，或仅映射时间的 `tradeTime`）为**必填**：同一交易日的成交按成交时刻排序入账，不会退化为按 `tradeID` 排序（`tradeID` 不是时间序列，先卖后买会被判为超卖并阻断该标的）。该顺序只在**单次同步内**成立：账本重放按 `(trade_date, id)` 排序，因此若某标的在待导入日期上已有账本成交，两者无法按时刻正确交错，同步会显式报错拒绝写入，而不是猜测顺序；请先清理这些同日记录或单独导入该日期。该检查与整批写入共享同一个写事务，并发的 API/手工写入无法插入到两者之间。该字段缺失即报错，时间值无法解析则按单行跳过。Flex 的 `Date/Time Separator`、`Date Format`、`Time Format` 均可自由配置：`20260102;093000`、`20260102,09:30:00`、`20260102 093000`、`20260102093000` 均可识别，排序只使用时刻部分；完全不含时刻的值会按单行跳过而不是猜测。`Description` 为可选字段。同步是幂等的：成交按 IBKR `tradeID` 去重，存取款按现金流水的 `source_uid`（IBKR `transactionID`）去重，且 `(account_id, source_uid)` 上有部分唯一索引，并发同步也不会重复入账。导入范围仅限股票成交（按 `buySell` 方向）与 Deposits/Withdrawals；货币兑换（FX）、分红、预扣税、费用、公司行为（拆合股）以及不支持交易所（如 BM / SBF / LSE / IBIS）的持仓会记录日志后跳过。本地账本为多头模型，无法表示空头：标记为平仓（IBKR `openCloseIndicator=C`）的买入成交（即空头平仓）与标记为开仓（`=O`）的卖出成交（即空头开仓）会逐笔跳过，避免把空头误记成多头；同一标的后续带正确标记的开多仍会正常导入。只有卖出因可卖数量不足而失败时才会阻断该标的的本轮后续成交。跳过数量在同步摘要的 `trades_skipped_unbalanced` 中给出。现金流水与部分唯一索引由启动时的自动迁移补齐，历史数据不受影响。同步结果会以 JSON 输出导入 / 去重 / 跳过 / 错误计数。
+上述字段缺失或为空都会直接报错，避免把配置错误的查询当成「没有成交/没有现金流水」。日期格式支持 `yyyymmdd` 与 `yyyy-MM-dd`，含 `;HHMMSS` 时间后缀也可。`Date/Time`（`dateTime`，或仅映射时间的 `tradeTime`）为**必填**：同一标的在同一交易日的成交按成交时刻排序入账，不会退化为按 `tradeID` 排序（`tradeID` 不是时间序列，先卖后买会被判为超卖并阻断该标的）。该顺序只在**单次同步内**成立：账本重放按 `(trade_date, id)` 排序，因此若某标的在待导入日期上已有账本成交，两者无法按时刻正确交错，同步会显式报错拒绝写入，而不是猜测顺序；请先清理这些同日记录或单独导入该日期。该检查与整批写入共享同一个写事务，并发的 API/手工写入无法插入到两者之间。该字段缺失即报错，时间值无法解析则按单行跳过。Flex 的 `Date/Time Separator`、`Date Format`、`Time Format` 均可自由配置：`20260102;093000`、`20260102,09:30:00`、`20260102 093000`、`20260102093000` 均可识别，排序只使用时刻部分；完全不含时刻的值会按单行跳过而不是猜测。`Description` 为可选字段。同步是幂等的：成交按 IBKR `tradeID` 去重，存取款按现金流水的 `source_uid`（IBKR `transactionID`）去重，且 `(account_id, source_uid)` 上有部分唯一索引，并发同步也不会重复入账。导入范围仅限股票成交（按 `buySell` 方向）与 Deposits/Withdrawals；货币兑换（FX）、分红、预扣税、费用、公司行为（拆合股）以及不支持交易所（如 BM / SBF / LSE / IBIS）的持仓会记录日志后跳过。本地账本为多头模型，无法表示空头：标记为平仓（IBKR `openCloseIndicator=C`）的买入成交（即空头平仓）与标记为开仓（`=O`）的卖出成交（即空头开仓）会逐笔跳过，避免把空头误记成多头；同一标的后续带正确标记的开多仍会正常导入。
+
+空头相关记录在同日冲突检查前排除。同日冲突与补录回滚均按完整账本持仓键（归一化代码、市场与币种）隔离：同一市场和币种下的等价代码（如 `700.HK` 和 `HK00700`）按同一持仓处理，不同市场或币种的独立持仓互不冲突。卖出因当日可卖数量不足而失败时，跳过该持仓本轮后续成交。若整组补录会导致账本中已有的后续卖单超卖（同时满足 FIFO 与均价重放校验），则仅回滚本轮该持仓的已暂存成交，其他持仓和现金流水继续处理。跳过和回滚的成交数量计入 `trades_skipped_unbalanced`。现金流水与部分唯一索引由启动时的自动迁移补齐，历史数据不受影响。同步结果以 JSON 输出。只要有成交或现金流水处理错误，命令就返回退出码 `1`，即使部分记录已成功提交。`errors_count` 是实际错误总数，`errors` 保留前 20 条。预览和仅含重复或预期跳过项的成功同步返回 `0`。
 
 ### Futu 真实持仓作为分析列表
 
@@ -1252,9 +1259,21 @@ WECOM_AIBOT_ENABLED=false          # 默认关；开启前先完成下面两项
 WECOM_AIBOT_BOT_ID=                # 企业微信后台智能机器人的 Bot ID
 WECOM_AIBOT_SECRET=                # 长连接专用 Secret（与群机器人 Token/EncodingAESKey 是不同凭据）
 WECOM_AIBOT_REPLY_STREAM=false     # 可选：用 stream 流式回复（默认一次性 markdown 回复）
+WECOM_AIBOT_PUSH_ENABLED=false     # 可选：主动推送渠道（默认关，见下）
+WECOM_AIBOT_PUSH_CHAT_ID=          # 主动推送目标会话 chatid（单聊=用户 userid，群聊=群 ID）
 ```
 
 依赖 `wecom-aibot-python-sdk>=1.0.2`（`pip install -r requirements.txt` 已包含；缺失时模块可正常导入、功能自动关闭并提示安装命令）。限制：单机器人仅一条有效长连接（系统已内置互斥与重连风暴防护）；单会话回复上限 30 条/分钟；非超管创建的机器人收到的用户 `userid` 为密文（官方协议限制）。
+
+**主动推送渠道（可选，默认关）：**除对话回复外，还可让分析报告（个股/日报等）经通知体系主动推送到指定企微会话。需 `WECOM_AIBOT_ENABLED=true` 且凭据齐备，再设置 `WECOM_AIBOT_PUSH_CHAT_ID` 并开启 `WECOM_AIBOT_PUSH_ENABLED`。该渠道与对话来源会话互斥：`/analyze` 等命令的回复始终只走来源会话（旁路语义），不会因开启推送而重复收到；在纯 CLI/定时模式下没有后台长连接时，首次推送会自动拉起后台客户端。超长报告（超过单条 4096 字节上限，如完整日报）自动按块分批发送。官方前置条件：目标用户须先给机器人发过消息（会话已存在），否则服务端拒绝推送。
+
+**对话内自选股管理（`/watchlist`）：**
+
+- `/watchlist` 或 `/watchlist list`——查看当前自选列表（公开，无需管理员）；
+- `/watchlist add <代码>`——加入自选；`/watchlist remove <代码>`——移出自选。两者仅限 `BOT_ADMIN_USERS` 配置的管理员（逗号分隔的用户 ID，企微为消息 userid）；`BOT_ADMIN_USERS` 未配置时命令会拒绝并提示配置方法；
+- 代码与 Web API 自选股入口走同一校验（支持 `600519`、`AAPL`、`HK00700`、`930955.CSI` 等形态），且每次只接受一个代码参数；修改结果与 Web 设置页实时互通（同一配置项 `STOCK_LIST`）。
+
+> 误改自选列表的恢复方式：在 Web 设置页（或 `/watchlist add/remove`）重新调整即可——写入走乐观并发校验，失败时列表保持原样并如实报错，不会部分写入。
 
 ### 飞书
 
@@ -1720,7 +1739,7 @@ P5 在 Web `/decision-signals` 页面筛选区下方展示当前 outcome engine 
 
 ## 回测功能
 
-量化看板按信号样本的顺序逐笔复利，同日或持有期重叠的样本也分别计入。例如同日两份信号各涨 10%，样本复利收益为 21%。净值、回撤和夏普等指标都基于这个样本序列，计算中没有模拟组合的资金分配和并发持仓。
+量化看板仅将活跃多头（`long`）交易纳入单笔期望、盈亏比、连胜/连败与夏普/索提诺统计（排除 `cash`/观望的 0% 收益样本稀释）；同一 `analysis_date` 的并发多头信号按等权组合计算当日收益后再跨日复利（例如同日两份多头信号各涨 10%，当日等权组合收益为 10% 而非 21%）。净值、回撤和夏普等指标基于该按分析日聚合的样本序列，跨日持有期可能存在重叠，计算中不模拟完整组合的动态资金分配与保证金约束。若多头持仓在某根日线跳空低开跌穿止损位（`open < stop_loss`），模拟退出价按 `min(stop_loss, open)` 成交。
 
 回测模块自动对历史 AI 分析记录进行事后验证，评估分析建议的准确性。
 
@@ -1750,12 +1769,12 @@ P5 在 Web `/decision-signals` 页面筛选区下方展示当前 outcome engine 
 | `BACKTEST_ENABLED` | `true` | 是否在每日分析后自动运行回测 |
 | `BACKTEST_EVAL_WINDOW_DAYS` | `10` | 评估窗口（交易日数） |
 | `BACKTEST_MIN_AGE_DAYS` | `14` | 仅回测 N 天前的记录，避免数据不完整 |
-| `BACKTEST_ENGINE_VERSION` | `v1.1` | 引擎版本号，升级逻辑时用于区分结果 |
+| `BACKTEST_ENGINE_VERSION` | `v1.2` | 引擎版本号，升级逻辑时用于区分结果 |
 | `BACKTEST_NEUTRAL_BAND_PCT` | `2.0` | 中性区间阈值（%），±2% 内视为震荡 |
 
 ### 盘中回测口径
 
-默认 `BACKTEST_ENGINE_VERSION=v1.1` 时，`intraday`、`lunch_break`、`closing_auction` 分析以交易日 T 的收盘价为评估入场锚点，从下一交易日起取前向 K 线，不计入已发生的 T-1 → T 涨跌；盘前 `premarket` 仍以 T-1 收盘为锚点。这是日线评估口径，不代表按盘中分析价成交。显式设置 `BACKTEST_ENGINE_VERSION=v1` 可回退到旧的盘中 T-1 起点，结果按引擎版本隔离，默认查询不会混入 v1 结果。
+默认 `BACKTEST_ENGINE_VERSION=v1.2` 时，延续 `v1.1` 的盘中入场锚点口径（`intraday`、`lunch_break`、`closing_auction` 分析以交易日 T 的收盘价为评估入场锚点，从下一交易日起取前向 K 线，不计入已发生的 T-1 → T 涨跌；盘前 `premarket` 仍以 T-1 收盘为锚点），并启用跳空低开止损按开盘价成交（`min(stop_loss, open)`）、活跃 `long` 指标口径与同 `analysis_date` 等权组合复利。结果与缓存汇总按引擎版本隔离，默认查询不会混入旧版 `v1.1` 或 `v1` 结果；显式设置 `BACKTEST_ENGINE_VERSION=v1` 仍可回退到旧的盘中 T-1 起点。若 `.env` 曾显式固定 `BACKTEST_ENGINE_VERSION=v1.1`，升级后建议更新为 `v1.2`（或移除覆盖项）并重新运行回测，以按新口径独立产出并缓存结果。
 
 多头方案的止损必须低于评估入场价，止盈必须高于评估入场价；任一已提供的目标无效时，保留原始点位及方向评估，`simulated_exit_reason=invalid_targets`，模拟退出价、模拟收益和两个命中标志均为空，不计入模拟收益均值或止盈止损触发率。该校验也适用于显式 v1；v1 回退只恢复旧的起点口径。修复前已保存的结果不会自动重算，可通过回测 API 的 `force=true` 重新评估。
 
@@ -1795,7 +1814,8 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 
 ### 功能特性
 
-- 📝 **配置管理** - 查看/修改自选股列表
+- 📝 **配置管理** - 查看/修改自选股列表；系统设置页在无搜索词时默认以「精简模式（核心项）」展示高频核心配置，可随时通过页面顶部的模式开关切换为「全部设置」或直接跨分类搜索全部参数
+- ⌨️ **全局快捷面板与深链选股** - 任意页面按 `⌘K` / `Ctrl+K` 可检索页面命令及本地股票索引（支持代码、中文名称、别名、拼音缩写及指数规范码，未收录的合法代码保留直达入口并优先响应回车）；进入 `/?stock=CODE` 深链时，首页在预填代码的同时按资产类型与规范化代码自动选中并加载已保存的最新报告（列表范围外会按代码补查历史），用户手动输入、点击报告或触发大盘复盘后立即让位于人工操作
 - 🗂️ **首页三视图** - 首页提供「历史 / 自选 / 今日」工作区，默认进入历史视图；移动端抽屉内三个列表均由各自的内层视口承接纵向触摸滚动，外层卡片不会截断手势，桌面端仍保留卡片边界裁剪；自选股行可用鼠标或键盘打开已确认的最新分析详情，提示始终跟随当前的查找中、查找失败或确认无详情状态；任何 stock-bar 请求及完成任务后的数据刷新都会在开始时进入待确认状态，重新确认或状态未知期间不会开放旧 stock-bar 或 fallback 报告；自选页刷新会同时重试列表和详情状态，逐股票详情补查使用固定并发上限，并在刷新或页面状态切换时取消已失效批次；支持批量提交全部或仅提交“今日未分析”股票
 - 📌 **任务面板折叠** - 首页任务面板可折叠/展开，折叠后保留 pending/processing 摘要并把更多侧栏空间让给自选股列表；折叠状态在当前页面会话内保持
 - 🧭 **界面语言切换** - 登录态与退出态均支持界面语言快速切换（`zh` / `en`），独立于 `REPORT_LANGUAGE`，用于静态 UI 文案与导航骨架 选股页面的控件、任务状态、历史记录和金额单位也会随界面语言切换。公司名称、自定义策略和数据源返回的分析文字保留原文。首页策略选择器与问股页策略选择区会将内置策略的名称和说明显示为英文；同 ID 策略的名称与说明分别仅在仍与内置原文一致时翻译，否则保留接口返回的原文。问股页快捷提问会作为消息原文发送，暂不随界面语言翻译。
@@ -1881,7 +1901,7 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 > 说明：`POST /api/v1/analysis/market-review` 的任务状态与历史持久化都会包含 `market_review_payload`：其中 `region` 是本次实际执行的 canonical 市场字符串，另含 `market_scope`、`color_scheme`、`sections`、`sectors`、`concepts`、`news`、`market_light`、`indices` 等结构化字段；多市场结果按区域保存在 `markets`。Web 端 Markdown 渲染、历史详情和分享图片会复用该结构化字段；若结构化字段为空或仅有部分字段则按字段回退到原始 Markdown。
 > 说明：运行流快照接口返回 `lanes/nodes/edges/events/summary` 统一契约。active task 缺少 diagnostics 时返回 skeleton flow；若任务 SSE 已收到真实 `flow_event`，快照会包含最近增量事件。completed history 优先使用 `context_snapshot.diagnostics` 与 `analysis_context_pack_overview` 构建完整拓扑。`cancel_requested/cancelled` 是合法状态，不会映射为 failed。
 > 说明：`market_review_payload` 中的 `breadth` 仅在行情宽度数据真实可用时下发；当美股/港股或接口暂不可用时不下发该字段。前端显示层需按“字段缺失”降级为“暂无数据”而不是展示 0。
-> 说明：该端点若返回 `task_id`，WebUI 会轮询 `GET /api/v1/analysis/status/{task_id}` 展示状态。状态为 `completed` 时给出完成提示（报告已生成并按配置推送），状态为 `failed` 时在前端错误区域显示 `error` 原因。
+> 说明：该端点若返回 `task_id`，WebUI 会轮询 `GET /api/v1/analysis/status/{task_id}` 展示状态。运行中响应会随数据采集、资讯检索、等待大模型生成、报告落库与推送等阶段单调推进 `progress` 百分比，并在 `TaskStatus.message` 中返回当前阶段说明（Web/桌面端会按当前界面语言本地化已知阶段文案，不随 `REPORT_LANGUAGE` 混语）。状态为 `completed` 时给出完成提示（报告已生成并按配置推送），状态为 `failed` 时在前端错误区域显示 `error` 原因。
 > 说明：`GET /api/v1/history/{record_id}/diagnostics` 支持历史记录主键 ID 或 `query_id`，返回 `normal/degraded/failed/unknown` 摘要、关键链路组件和可复制的脱敏 `copy_text`；旧报告缺少诊断快照时返回 `unknown`，不影响报告读取。
 > 说明：`GET /api/v1/history` 的列表摘要可按 `stock_code` 分页查询同一股票历史，并返回趋势判断、分析摘要、模型名与分析时价格/涨跌幅等可选字段；旧记录缺少快照字段时返回空值。`created_at` 与 `/api/v1/history/stocks` 的 `last_analysis_time` 使用带服务器时区偏移的 ISO 8601 时间戳；日期筛选仍按服务器本地日期解释。Web 报告页的“历史趋势”抽屉复用该接口加载同股历史。
 > Web 首页和历史趋势的近 30 天、近 90 天筛选，均从上海当天的日期向前推算日历天数。
@@ -2007,7 +2027,7 @@ A: 修改 `STOCK_LIST` 环境变量，多个代码推荐用英文逗号分隔。
 
 通过自选接口移除最后一个代码时，保存的 `STOCK_LIST=,` 表示显式空列表，各 API worker 都会读取到空列表。手动设置 `STOCK_LIST=` 会回退到当前进程的环境变量。
 
-自选增删及仅保存 `STOCK_LIST` 时，只热更新股票列表，保留其他运行时配置和容器环境覆盖。部分配置保存不会被已有的无关 LLM 渠道或模型选择错误阻断；修改模型、渠道、路由文件或相关凭据时仍会检查整个模型依赖关系。凡本次保存会启用 Agent 路径的也同样检查：把 `AGENT_BACKEND` / `AGENT_GENERATION_BACKEND` 切到 LiteLLM（含 `auto`）、设 `AGENT_MODE=true`、或配置非 `all` 的 `AGENT_SKILLS`——后两者走普通分析的 Agent 分支，自带 `LLMToolAdapter`，不受 `AGENT_BACKEND` 决定。仅关闭 `AGENT_MODE`、将 `AGENT_SKILLS` 设为 `all` 或空值、以及无关键保存不受 LLM 配置影响。已有的退役 `codex_app_server` 配置可保留，不阻断无关保存；显式保存或导入该退役值仍会被拒绝。已有模型错误需要另行修正，保存自选成功不代表模型配置有效。
+自选增删及仅保存 `STOCK_LIST` 时，只热更新股票列表，保留其他运行时配置和容器环境覆盖。部分配置保存不会被已有的无关 LLM 渠道或模型选择错误阻断；修改模型、渠道、路由文件或相关凭据时仍会检查整个模型依赖关系。凡本次保存会启用 Agent 路径的也同样检查：把 `AGENT_BACKEND` / `AGENT_GENERATION_BACKEND` 切到 LiteLLM（含 `auto`）、设 `AGENT_MODE=true`、或在当前配置可由技能自动启用 Agent（未显式设置 `AGENT_MODE=false`、且存在可用的 Agent 安全 LiteLLM 工具路由）时配置非 `all` 的 `AGENT_SKILLS`——后两者走普通分析的 Agent 分支，自带 `LLMToolAdapter`，不受 `AGENT_BACKEND` 决定。显式设置 `AGENT_MODE=false` 或无可用 Agent 安全路由时，配置 `AGENT_SKILLS` 仅定制普通生成链路提示词，不启用 Agent，因此与仅关闭 `AGENT_MODE`、将 `AGENT_SKILLS` 设为 `all` 或空值以及无关键保存一样不受未使用 Agent 模型配置影响（显式修改 `AGENT_LITELLM_MODEL` 本身仍会校验）。已有的退役 `codex_app_server` 配置可保留，不阻断无关保存；显式保存或导入该退役值仍会被拒绝。已有模型错误需要另行修正，保存自选成功不代表模型配置有效。
 
 ### Q: GitHub Actions 没有执行？
 A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是 UTC 时间）。
@@ -2034,7 +2054,7 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 | --- | --- | --- | --- |
 | `price_cross` | `above` / `below` | `price` | 当前价上破或下破指定价格 |
 | `price_change_percent` | `up` / `down` | `change_pct` | 涨跌幅达到指定百分比 |
-| `volume_spike` | - | `multiplier` | 最新成交量超过近 20 日均量的指定倍数 |
+| `volume_spike` | - | `multiplier` | 最新成交量超过近 20 日均量（最新一根之前的 20 根日线，不含最新一根）的指定倍数 |
 | `ma_price_cross` | `above` / `below` | `window` | 日线 close 相对 MA(window) 边缘上穿或下穿 |
 | `rsi_threshold` | `above` / `below` | `period`、`threshold` | RSI 边缘上穿或下穿阈值 |
 | `macd_cross` | `bullish_cross` / `bearish_cross` | `fast_period`、`slow_period`、`signal_period` | DIF/DEA 边缘金叉或死叉 |
@@ -2057,7 +2077,7 @@ AGENT_EVENT_ALERT_RULES_JSON=[{"stock_code":"600519","alert_type":"price_cross",
 
 worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_triggers` 作为评估历史；正常未触发不写历史。DB 持久化规则的 `triggered` 历史按 `rule_id + target + data_source + data_timestamp` 对同一数据点做 best-effort 去重，重复命中会复用最早一条触发记录，`data_timestamp` 缺失时不去重。真实触发后会把每个通知渠道的 attempt 写入 `alert_notifications`，并为 Alert API 创建的持久化规则写入 `alert_cooldowns` 业务冷却状态；若读取持久化冷却失败，worker 会临时使用进程内 fingerprint 防止 DB 异常期间重复推送。legacy `AGENT_EVENT_ALERT_RULES_JSON` 规则继续使用进程内 fingerprint 抑制，不写持久化冷却；通知基础设施的 `notification_noise.py` 降噪仍独立生效。Web 规则列表使用后端返回的 `cooldown_active` 判断冷却状态，避免浏览器本地时区解析影响展示。
 
-技术指标规则只使用日线 close 的边缘触发，partial bar 处理是服务器本地时区 + 16:00 的启发式，不做市场日历精确判定。`watchlist` 每轮刷新 `STOCK_LIST` 后展开，`portfolio_holdings` 从持仓快照的非零持仓按 symbol 去重展开，`portfolio_account` 复用持仓风险服务做账户级聚合评估。`market` 规则的 target 仅支持 `cn|hk|us|jp|kr`，使用结构化 `MarketLightSnapshot`；`trade_date` 来自当次 market overview，`data_quality=unavailable` 会跳过触发，非交易日会被交易日 gate 跳过，`market_light_score_drop` 只比较跨交易日 score。WebUI 的“告警”页面可以管理持久化规则、执行一次性 dry-run 测试，并查看触发历史、通知尝试结果和只读冷却状态；批量规则的列表冷却状态是父规则摘要，子目标冷却以触发历史为准。详细边界见 [实时告警中心](alerts.md)。
+技术指标规则只使用日线 close 的边缘触发；partial bar 过滤对已映射市场（`cn`/`hk`/`us`/`jp`/`kr`/`tw`）按市场时区与交易日历有效交易日整列过滤，未映射市场（如澳股 `.AX` 或未传代码）回退到服务器本地时间 `< 16:00` 按整列过滤，均不依赖日线升/降序。`watchlist` 每轮刷新 `STOCK_LIST` 后展开，`portfolio_holdings` 从持仓快照的非零持仓按 symbol 去重展开，`portfolio_account` 复用持仓风险服务做账户级聚合评估。`market` 规则的 target 仅支持 `cn|hk|us|jp|kr`，使用结构化 `MarketLightSnapshot`；`trade_date` 来自当次 market overview，`data_quality=unavailable` 会跳过触发，非交易日会被交易日 gate 跳过，`market_light_score_drop` 只比较跨交易日 score。WebUI 的“告警”页面可以管理持久化规则、执行一次性 dry-run 测试，并查看触发历史、通知尝试结果和只读冷却状态；批量规则的列表冷却状态是父规则摘要，子目标冷却以触发历史为准。详细边界见 [实时告警中心](alerts.md)。
 
 ## 持仓管理说明
 
@@ -2094,7 +2114,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - 导入流程会先把 CSV 解析成标准化记录，再逐条提交到持仓账本；遇到忙碌行会计入 `failed_count`，不会因为单行冲突让整批请求整体失败。
 - 删除账户使用软删除语义：默认账户列表、快照、风险、录入入口和事件列表不再显示该账户，但交易、现金流水和公司行动不会被物理清理；如需纠正单条流水，需在账户归档前使用事件列表里的删除修正入口。
 - 交易去重优先使用账户内唯一的 `trade_uid`，缺失时回退到基于日期、代码、方向、数量、价格、费用、税费、币种的确定性哈希。
-- 卖出会先校验可用数量，超卖返回 `409 portfolio_oversell`；并发写入冲突时可能返回 `409 portfolio_busy`。
+- 手工录入和 CSV 提交卖单时，会在同一事务内校验交易日及后续持仓。若补录导致已有卖单超卖，回滚本次写入。手工 API 返回 `409 portfolio_oversell`，错误信息包含实际超卖的日期。CSV 将该行计入 `failed_count`。并发写入冲突仍可能返回 `409 portfolio_busy`。
 - 持仓快照的 `positions[]` 会返回 `price_source`、`price_date`、`price_stale`、`price_available` 等价格元信息；当天快照默认会先尝试实时行情，实时价不可用或非正值时再回退到 `as_of` 当天或之前最近的历史收盘价；传入 `include_realtime=false` 时会跳过实时行情并直接使用本地历史收盘价回退路径，Web 持仓页用该模式优先渲染持仓列表，避免外部实时行情源变慢时阻塞首屏。历史 `as_of` 快照不会拉取实时价，也不会再把成本价静默当作现价；缺价持仓会标记 `price_available=false` 并从市值与未实现盈亏汇总中排除。
 - 汇率刷新会先尝试在线源；若在线获取失败，则回退到最近一次缓存并标记 `is_stale=true`，避免快照和风险页整体不可用。
 - 当 `PORTFOLIO_FX_UPDATE_ENABLED=false` 时，手动刷新接口会明确返回“在线刷新已禁用”，页面不会误导为“当前没有可刷新的汇率对”。
@@ -2128,6 +2148,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
    如需额外暴露宏观工具（`fxmacrodata_*`），可追加 `--include-macro`。
 
 默认安全边界：
-- 仅开放 `ToolSurface` 中声明为 `read_only=True` 的工具，以及 `resolve_stock`、`start_stock_analysis`、`get_analysis_status`、`get_latest_report`。
+- 仅开放 `ToolSurface` 中声明为 `read_only=True` 的工具，以及 `resolve_stock`（支持单个 `query` 或批量 `queries`，最多 20 条）、`start_stock_analysis`、`get_analysis_status`、`get_latest_report`。
+- 批量调用 `resolve_stock` 时（如 `{"queries": ["600519", "sh000016", "csi999999"]}`），即使包含未识别项也会返回 `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}`：顶层 `ok` 仅表示批次处理完成，单项是否成功以 `results` 中各元素的 `ok` 为准。
 - 默认关闭 `get_portfolio_snapshot` 与所有写配置能力；`start_stock_analysis` 默认 `notify=False`，避免外部 Agent 自动触发群推送。
 - `start_stock_analysis` 会消耗模型调用额度并保存本地分析报告；部分行情与检索工具可能更新本地缓存。

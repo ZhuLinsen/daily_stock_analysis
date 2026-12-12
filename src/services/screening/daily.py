@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import threading
 import time
@@ -25,6 +25,7 @@ from data_provider.baostock_fetcher import (
     check_baostock_pagination_complete,
 )
 from src.core.stock_execution_context import raise_if_stock_cancelled
+from src.services.screening.config import get_screening_env_value
 from src.services.screening.source_guard import (
     SourceCallTimeout,
     call_with_timeout,
@@ -152,7 +153,11 @@ def enrich_daily_features(
     else:
         worker_limit = min(_normalize_max_workers(max_workers), len(fetch_requests))
         with ThreadPoolExecutor(max_workers=worker_limit) as executor:
-            fetched_rows = list(executor.map(fetch_one, fetch_requests))
+            futures = [
+                executor.submit(contextvars.copy_context().run, fetch_one, request)
+                for request in fetch_requests
+            ]
+            fetched_rows = [future.result() for future in futures]
 
     for idx, features, error, metadata in fetched_rows:
         for flag in str(metadata.get("daily_quality_flags") or "").split(";"):
@@ -402,8 +407,8 @@ def _daily_call_timeout_seconds() -> float | None:
 
 def _current_tushare_scope() -> tuple[str, str] | None:
     http_url = (
-        os.getenv("TUSHARE_API_URL", "").strip()
-        or os.getenv("TUSHARE_HTTP_URL", "").strip()
+        get_screening_env_value("TUSHARE_API_URL").strip()
+        or get_screening_env_value("TUSHARE_HTTP_URL").strip()
         or _DEFAULT_TUSHARE_HTTP_URL
     )
     return _build_tushare_token_scope(_tushare_token(), http_url)
@@ -846,7 +851,7 @@ def _fetch_daily_tushare(code: str, *, lookback_days: int) -> pd.DataFrame:
 
     start_date = (datetime.now() - timedelta(days=max(lookback_days * 2, 90))).strftime("%Y%m%d")
     end_date = datetime.now().strftime("%Y%m%d")
-    adj = _normalize_tushare_adj(os.getenv("TUSHARE_DAILY_ADJ", "qfq"))
+    adj = _normalize_tushare_adj(get_screening_env_value("TUSHARE_DAILY_ADJ", "qfq"))
     ts_code = _to_tushare_code(code)
     df = pro.daily(
         ts_code=ts_code,
@@ -872,8 +877,8 @@ def _fetch_daily_tushare(code: str, *, lookback_days: int) -> pd.DataFrame:
 
 def _tushare_token() -> str:
     return (
-        os.getenv("TUSHARE_TOKEN", "").strip()
-        or os.getenv("TUSHARE_API_TOKEN", "").strip()
+        get_screening_env_value("TUSHARE_TOKEN").strip()
+        or get_screening_env_value("TUSHARE_API_TOKEN").strip()
     )
 
 
@@ -888,8 +893,8 @@ def _configure_tushare_client(pro: object, *, token: str) -> None:
         pass
 
     http_url = (
-        os.getenv("TUSHARE_API_URL", "").strip()
-        or os.getenv("TUSHARE_HTTP_URL", "").strip()
+        get_screening_env_value("TUSHARE_API_URL").strip()
+        or get_screening_env_value("TUSHARE_HTTP_URL").strip()
         or _DEFAULT_TUSHARE_HTTP_URL
     )
     try:

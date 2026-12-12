@@ -16,7 +16,14 @@ from typing import Callable, Dict, Iterable, Iterator, List, Literal, Optional, 
 
 from dotenv import dotenv_values
 
+from src.core.desktop_runtime import (
+    RESERVED_DESKTOP_SECRET_ENV_KEYS,
+    VALID_ENV_KEY_RE,
+    resolve_dotenv_variables,
+)
+
 _ASSIGNMENT_PATTERN = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+_BARE_KEY_PATTERN = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:#.*)?$")
 _FALLBACK_REWRITE_ERRNOS = {errno.EBUSY, errno.EXDEV}
 _COMPOSE_ESCAPED_ENV_VALUE_KEYS = frozenset({"CUSTOM_WEBHOOK_BODY_TEMPLATE"})
 _APPLICATION_TEMPLATE_PLACEHOLDER_PATTERN = re.compile(
@@ -69,7 +76,7 @@ def unescape_compose_sensitive_env_value(key: str, value: str) -> str:
 class ConfigLineEntry:
     """Structured representation of a single `.env` line."""
 
-    kind: Literal["assignment", "comment", "blank", "raw"]
+    kind: Literal["assignment", "bare_key", "comment", "blank", "raw"]
     raw_line: str
     key: Optional[str] = None
     value: str = ""
@@ -90,6 +97,14 @@ class ConfigLineEntry:
                 raw_line=raw_line,
                 key=matched.group(1),
                 value=matched.group(2),
+            )
+
+        bare_matched = _BARE_KEY_PATTERN.match(raw_line)
+        if bare_matched:
+            return cls(
+                kind="bare_key",
+                raw_line=raw_line,
+                key=bare_matched.group(1),
             )
 
         return cls(kind="raw", raw_line=raw_line)
@@ -162,21 +177,25 @@ class ConfigManager:
 
         raw_values = dotenv_values(self._env_path, interpolate=False)
         if normalize_values:
-            values = dotenv_values(self._env_path)
+            values = resolve_dotenv_variables(
+                raw_values,
+                override=True,
+                excluded_env_keys=RESERVED_DESKTOP_SECRET_ENV_KEYS,
+            )
             for raw_key, raw_value in raw_values.items():
                 if (
                     raw_key is not None
                     and str(raw_key).upper() in _COMPOSE_ESCAPED_ENV_VALUE_KEYS
                 ):
-                    values[raw_key] = raw_value
+                    values[str(raw_key)] = raw_value
         else:
             values = raw_values
         config_map: Dict[str, str] = {}
         for key, value in values.items():
-            if key is None:
+            if key is None or value is None:
                 continue
             normalized_key = str(key)
-            normalized_value = "" if value is None else str(value)
+            normalized_value = str(value)
             if normalize_values:
                 normalized_value = unescape_compose_sensitive_env_value(
                     normalized_key,
@@ -184,6 +203,17 @@ class ConfigManager:
                 )
             config_map[normalized_key] = normalized_value
         return config_map
+
+    def read_bare_keys(self) -> Set[str]:
+        """Return uppercase keys defined in `.env` without an explicit `=` assignment."""
+        if not self._env_path.exists():
+            return set()
+        raw_values = dotenv_values(self._env_path, interpolate=False)
+        return {
+            str(key).upper()
+            for key, value in raw_values.items()
+            if key is not None and value is None
+        }
 
     def get_config_version(self) -> str:
         """Return deterministic version string based on file state."""
@@ -222,6 +252,8 @@ class ConfigManager:
             skipped_masked: List[str] = []
 
             for key, value in updates:
+                if not isinstance(key, str) or not VALID_ENV_KEY_RE.fullmatch(key):
+                    raise ValueError(f"Invalid environment variable key: {key!r}")
                 key_upper = key.upper()
                 current_value = current_values.get(key_upper)
 
@@ -233,7 +265,7 @@ class ConfigManager:
                 stored_value = stored_values.get(key_upper)
                 canonical_stored_value = escape_compose_sensitive_env_value(
                     key_upper,
-                    value.replace("\n", ""),
+                    value.replace("\r", "").replace("\n", ""),
                 )
                 if current_value == value and (
                     key_upper not in _COMPOSE_ESCAPED_ENV_VALUE_KEYS
@@ -254,7 +286,9 @@ class ConfigManager:
         key_to_index = self._find_last_key_indexes(entries)
 
         for key, value in updates.items():
-            line_value = value.replace("\n", "")
+            if not isinstance(key, str) or not VALID_ENV_KEY_RE.fullmatch(key):
+                raise ValueError(f"Invalid environment variable key: {key!r}")
+            line_value = value.replace("\r", "").replace("\n", "")
             line_value = escape_compose_sensitive_env_value(key, line_value)
             if key in key_to_index:
                 entries[key_to_index[key]] = ConfigLineEntry.assignment(key, line_value)
@@ -305,7 +339,7 @@ class ConfigManager:
     def _find_last_key_indexes(entries: List[ConfigLineEntry]) -> Dict[str, int]:
         key_to_index: Dict[str, int] = {}
         for index, entry in enumerate(entries):
-            if entry.kind != "assignment" or entry.key is None:
+            if entry.kind not in ("assignment", "bare_key") or entry.key is None:
                 continue
             key_to_index[entry.key.upper()] = index
 

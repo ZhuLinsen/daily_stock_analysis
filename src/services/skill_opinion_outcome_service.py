@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import logging
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from src.core.skill_opinion_outcome_evaluator import (
     SUPPORTED_SKILL_OUTCOME_HORIZONS,
@@ -53,6 +53,11 @@ class SkillOpinionOutcomeService:
         analysis_history_id: Optional[int] = None,
         skill_id: Optional[str] = None,
         stock_code: Optional[str] = None,
+        stock_codes: Optional[Sequence[str]] = None,
+        market: Optional[str] = None,
+        analysis_date_from: Optional[date] = None,
+        analysis_date_to: Optional[date] = None,
+        min_age_days: Optional[int] = None,
         horizons: Optional[Sequence[str]] = None,
         limit: int = 100,
     ) -> Dict[str, Any]:
@@ -65,8 +70,52 @@ class SkillOpinionOutcomeService:
         )
         skill_id_norm = self._optional_text(skill_id, "skill_id")
         stock_code_norm = self._optional_text(stock_code, "stock_code")
+        stock_codes_norm = self._optional_text_list(stock_codes, "stock_codes")
+        market_norm = self._optional_text(market, "market")
+        if market_norm is not None:
+            market_norm = market_norm.lower()
+        min_age_days_norm = self._optional_non_negative_int(min_age_days, "min_age_days")
+        if (
+            analysis_date_from is not None
+            and analysis_date_to is not None
+            and analysis_date_from > analysis_date_to
+        ):
+            raise ValueError("analysis_date_from cannot be after analysis_date_to")
         horizons_norm = self._normalize_horizons(horizons)
         limit_norm = self._bounded_positive_int(limit, "limit", maximum=500)
+
+        max_history_created_at = (
+            datetime.now() - timedelta(days=min_age_days_norm)
+            if min_age_days_norm is not None
+            else None
+        )
+        candidate_filter: Optional[Callable[[SkillOpinionOutcomeCandidate], bool]] = None
+        if (
+            analysis_date_from is not None
+            or analysis_date_to is not None
+            or market_norm is not None
+        ):
+            def _matches_scope(candidate: SkillOpinionOutcomeCandidate) -> bool:
+                analysis_date = self._resolve_analysis_date(candidate.history)
+                if analysis_date_from is not None or analysis_date_to is not None:
+                    if analysis_date is None:
+                        return False
+                    if analysis_date_from is not None and analysis_date < analysis_date_from:
+                        return False
+                    if analysis_date_to is not None and analysis_date > analysis_date_to:
+                        return False
+                if market_norm is not None:
+                    resolution = resolve_stock_daily_start(
+                        stock_code=candidate.sample.stock_code,
+                        context_snapshot=candidate.history.context_snapshot,
+                        analysis_date=analysis_date,
+                        engine_version=SKILL_OPINION_OUTCOME_ENGINE_VERSION,
+                    )
+                    if resolution.identity is None or resolution.identity.market != market_norm:
+                        return False
+                return True
+
+            candidate_filter = _matches_scope
 
         candidates = self.repo.list_candidate_keys(
             horizons=horizons_norm,
@@ -76,6 +125,9 @@ class SkillOpinionOutcomeService:
             analysis_history_id=history_id_norm,
             skill_id=skill_id_norm,
             stock_code=stock_code_norm,
+            stock_codes=stock_codes_norm,
+            max_history_created_at=max_history_created_at,
+            candidate_filter=candidate_filter,
         )
 
         items: List[Dict[str, Any]] = []
@@ -261,6 +313,34 @@ class SkillOpinionOutcomeService:
         if not text:
             raise ValueError(f"{field_name} must not be blank")
         return text
+
+    @staticmethod
+    def _optional_text_list(
+        values: Optional[Sequence[Any]],
+        field_name: str,
+    ) -> Optional[List[str]]:
+        if values is None:
+            return None
+        if isinstance(values, (str, bytes)):
+            raise ValueError(f"{field_name} must be a sequence of non-blank strings")
+        normalized: List[str] = []
+        for item in values:
+            text = str(item or "").strip()
+            if not text:
+                raise ValueError(f"{field_name} must not contain blank values")
+            if text not in normalized:
+                normalized.append(text)
+        if not normalized:
+            raise ValueError(f"{field_name} must not be empty")
+        return normalized
+
+    @staticmethod
+    def _optional_non_negative_int(value: Any, field_name: str) -> Optional[int]:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"{field_name} must be a non-negative integer")
+        return int(value)
 
     @staticmethod
     def _serialize_outcome(

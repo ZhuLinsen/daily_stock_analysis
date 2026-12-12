@@ -11,6 +11,7 @@ available, but screening should continue when one provider is slow or broken.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Callable
 
 from src.services.screening.models import Pick
@@ -174,6 +175,34 @@ def _news_results(news_payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _has_meaningful_block_data(payload: Any) -> bool:
+    if payload is None or payload == "":
+        return False
+    if isinstance(payload, float) and math.isnan(payload):
+        return False
+    if isinstance(payload, dict):
+        return any(_has_meaningful_block_data(val) for val in payload.values())
+    if isinstance(payload, (list, tuple, set)):
+        return any(_has_meaningful_block_data(val) for val in payload)
+    return True
+
+
+def is_fundamental_block_covered(
+    fundamentals: Any,
+    block_key: str,
+    status_value: Any,
+) -> bool:
+    """Return whether a fundamental block has usable coverage for screening summaries/prompts."""
+    normalized = str(status_value or "").strip().lower()
+    if normalized not in {"available", "partial"}:
+        return False
+    if isinstance(fundamentals, dict) and isinstance(fundamentals.get(block_key), dict):
+        block_payload = fundamentals[block_key]
+        if "data" in block_payload:
+            return _has_meaningful_block_data(block_payload.get("data"))
+    return True
+
+
 def _build_dsa_summary(pick: Pick, context: dict[str, Any], news: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     quote = context.get("quote") if isinstance(context.get("quote"), dict) else {}
@@ -191,7 +220,7 @@ def _build_dsa_summary(pick: Pick, context: dict[str, Any], news: list[dict[str,
         available = [
             str(key)
             for key, value in coverage.items()
-            if str(value).lower() in {"available", "partial"}
+            if is_fundamental_block_covered(fundamentals, str(key), value)
         ]
         if available:
             parts.append(f"DSA基本面覆盖: {', '.join(available[:4])}")

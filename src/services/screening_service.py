@@ -30,20 +30,28 @@ from urllib.parse import urlparse
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from data_provider.board_rankings import is_broad_hotspot_board
 from src.config import Config, get_configured_llm_models, normalize_llm_channel_api_surface
 from src.services.screening import REFERENCE_PROJECT, REFERENCE_REVISION, __version__ as SCREENING_VERSION
 from src.services.screening import hotspot as screening_hotspot
-from src.services.screening.config import Config as ScreeningPipelineConfig
+from src.services.screening.config import (
+    Config as ScreeningPipelineConfig,
+    get_screening_env,
+    resolve_screening_env,
+    screening_runtime_env,
+)
 from src.services.screening.pipeline import screen as run_screening_pipeline
 from src.services.screening.source_guard import parse_source_timeout_seconds
 from src.services.screening.strategy import list_strategies as load_screening_strategies
 from src.storage import DatabaseManager
+from src.utils.data_processing import (
+    normalize_non_finite_json_values as _remove_non_finite_json_values,
+)
 
 logger = logging.getLogger(__name__)
 
 SCREENING_MANAGED_LITELLM_PROVIDERS = frozenset({"gemini", "vertex_ai", "anthropic", "openai", "deepseek"})
 SCREENING_CONTRACT_VERSION = "1"
-_SCREENING_RUNTIME_ENV_LOCK = threading.RLock()
 DSA_ENRICHMENT_MAX_CANDIDATES = 3
 DSA_PRE_RANK_CONTEXT_MAX_CANDIDATES = 3
 DSA_SCREENING_LLM_CANDIDATE_MULTIPLIER = 2
@@ -104,21 +112,21 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _resolve_screening_data_dir() -> Path:
-    configured = _env_text(os.getenv("SCREENING_DATA_DIR"))
+def _resolve_screening_data_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    configured = _env_text(get_screening_env(env).get("SCREENING_DATA_DIR"))
     if configured:
         return Path(configured)
     return DSA_SCREENING_DATA_DIR
 
 
 def _screening_hotspot_cache_path() -> Path:
-    if _env_text(os.getenv("SCREENING_DATA_DIR")):
+    if _env_text(get_screening_env().get("SCREENING_DATA_DIR")):
         return _resolve_screening_data_dir() / "hotspots.json"
     return DSA_SCREENING_HOTSPOT_CACHE_PATH
 
 
 def _screening_hotspot_history_path() -> Path:
-    if _env_text(os.getenv("SCREENING_DATA_DIR")):
+    if _env_text(get_screening_env().get("SCREENING_DATA_DIR")):
         return _resolve_screening_data_dir() / "hotspot.history.jsonl"
     return DSA_SCREENING_HOTSPOT_HISTORY_PATH
 
@@ -368,7 +376,6 @@ def _build_hotspot_event_routes_from_search(topic: str) -> _HotspotSearchAugment
 
     if not bool(getattr(response, "success", False)):
         return _HotspotSearchAugmentation(routes=[], status="unavailable")
-    today = datetime.now().date().isoformat()
     routes: List[Dict[str, Any]] = []
     for result in list(getattr(response, "results", []) or []):
         title = _env_text(getattr(result, "title", ""))
@@ -387,13 +394,20 @@ def _build_hotspot_event_routes_from_search(topic: str) -> _HotspotSearchAugment
         )
         if not description:
             continue
-        date = _extract_date_text(published) or _extract_date_text(description) or today
+        # Never fabricate a date for news without one. When neither the
+        # provider date nor the description carries a parseable date, keep
+        # the date fields empty and mark the route as date-unknown so the
+        # UI/API can display "日期未知" instead of pretending the event
+        # happened today.
+        date = _extract_date_text(published) or _extract_date_text(description)
+        date_unknown = not date
         routes.append({
             "title": _truncate_text(title, 48) or "消息催化",
             "description": description,
             "source": source,
             "date": date,
             "published_at": published or date,
+            "date_unknown": date_unknown,
             "url": url,
             "search_result": True,
         })
@@ -1259,6 +1273,10 @@ class ScreeningService:
             strategy,
             effective_weights=raw_data.get("effective_factor_weights"),
         )
+        strategy_analysis_skills = _strategy_analysis_skills(
+            raw_data.get("strategy") or strategy,
+            raw_data=raw_data,
+        )
         candidates = _normalize_candidates(
             raw_data,
             factor_weights=strategy_factor_weights,
@@ -1286,6 +1304,7 @@ class ScreeningService:
             "strategy": raw_data.get("strategy") or strategy,
             "strategy_version": raw_data.get("strategy_version") or "",
             "strategy_category": raw_data.get("strategy_category") or "",
+            "analysis_skills": strategy_analysis_skills,
             "effective_factor_weights": _valid_nonnegative_factor_weights(raw_data.get("effective_factor_weights")),
             "market": raw_data.get("market") or market,
             "snapshot_count": raw_data.get("snapshot_count"),
@@ -1544,19 +1563,20 @@ def _get_screening_status_snapshot() -> Tuple[Dict[str, Any], bool, Optional[Dic
 
 def _get_screening_source_health_snapshot() -> Dict[str, Any]:
     health: Dict[str, Any] = {}
-    for module_name, key, function_name in (
-        ("src.services.screening.snapshot", "snapshot", "snapshot_source_health_snapshot"),
-        ("src.services.screening.daily", "daily", "daily_source_health_snapshot"),
-    ):
-        try:
-            module = importlib.import_module(module_name)
-            snapshot_func = getattr(module, function_name, None)
-            if callable(snapshot_func):
-                snapshot = _remove_non_finite_json_values(_to_plain(snapshot_func()))
-                if snapshot:
-                    health[key] = snapshot
-        except Exception as exc:
-            logger.debug("Screening %s source health snapshot unavailable: %s", key, exc)
+    with screening_runtime_env(resolve_screening_env()):
+        for module_name, key, function_name in (
+            ("src.services.screening.snapshot", "snapshot", "snapshot_source_health_snapshot"),
+            ("src.services.screening.daily", "daily", "daily_source_health_snapshot"),
+        ):
+            try:
+                module = importlib.import_module(module_name)
+                snapshot_func = getattr(module, function_name, None)
+                if callable(snapshot_func):
+                    snapshot = _remove_non_finite_json_values(_to_plain(snapshot_func()))
+                    if snapshot:
+                        health[key] = snapshot
+            except Exception as exc:
+                logger.debug("Screening %s source health snapshot unavailable: %s", key, exc)
     return health
 
 
@@ -1788,11 +1808,10 @@ def _call_screening_screen(
     progress_callback: Callable[[int, str], None] | None = None,
     candidate_context_cache: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Any:
-    # Environment bridging is process-global, so keep it brief: materialize an
-    # immutable pipeline config while holding the lock, then release it before
-    # any network or LLM work. Hotspot refreshes can then run alongside screening.
-    with _screening_runtime_env(config, max_results=max_results):
-        pipeline_config = ScreeningPipelineConfig.from_env()
+    pipeline_config = ScreeningPipelineConfig.from_env(
+        overrides=_build_screening_runtime_env(config, max_results=max_results),
+    )
+    with screening_runtime_env(pipeline_config.runtime_env):
         pipeline_context = _build_screening_context(
             config,
             max_results=max_results,
@@ -1800,40 +1819,19 @@ def _call_screening_screen(
             candidate_context_cache=candidate_context_cache,
         )
 
-    daily_history_fetcher = _build_screening_dsa_daily_history_fetcher()
-    with _screening_litellm_headers(config):
-        return run_screening_pipeline(
-            strategy,
-            market=market,
-            max_output=max_results,
-            use_llm=True,
-            selection_seed=selection_seed,
-            context=pipeline_context,
-            config=pipeline_config,
-            progress_callback=progress_callback,
-            daily_history_fetcher=daily_history_fetcher,
-        )
-
-
-@contextmanager
-def _screening_runtime_env(config: Config, *, max_results: Optional[int] = None) -> Iterator[None]:
-    updates = _build_screening_runtime_env(config, max_results=max_results)
-    if not updates:
-        yield
-        return
-
-    sentinel = object()
-    with _SCREENING_RUNTIME_ENV_LOCK:
-        previous = {key: os.environ.get(key, sentinel) for key in updates}
-        os.environ.update(updates)
-        try:
-            yield
-        finally:
-            for key, value in previous.items():
-                if value is sentinel:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value  # type: ignore[assignment]
+        daily_history_fetcher = _build_screening_dsa_daily_history_fetcher()
+        with _screening_litellm_headers(config):
+            return run_screening_pipeline(
+                strategy,
+                market=market,
+                max_output=max_results,
+                use_llm=True,
+                selection_seed=selection_seed,
+                context=pipeline_context,
+                config=pipeline_config,
+                progress_callback=progress_callback,
+                daily_history_fetcher=daily_history_fetcher,
+            )
 
 
 def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]:
@@ -1947,19 +1945,28 @@ def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]
     return fetch_daily_history_with_dsa
 
 
-def _resolve_screening_snapshot_source_priority(config: Config) -> str:
-    token = _env_text(getattr(config, "tushare_token", None) or os.getenv("TUSHARE_TOKEN"))
+def _resolve_screening_snapshot_source_priority(
+    config: Config,
+    *,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> str:
+    resolved_env = base_env if base_env is not None else resolve_screening_env()
+    token = _env_text(
+        getattr(config, "tushare_token", None)
+        or resolved_env.get("TUSHARE_TOKEN")
+        or resolved_env.get("TUSHARE_API_TOKEN")
+    )
     if token:
         return DSA_SCREENING_SNAPSHOT_SOURCE_PRIORITY_WITH_TUSHARE
     return DSA_SCREENING_SNAPSHOT_SOURCE_PRIORITY
 
 
 def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] = None) -> Dict[str, str]:
-    # Bridge runtime only: only inject resolved DSA values for this request/process scope.
-    # User .env/config is never rewritten here; unset channels/models are not silently migrated.
+    # Resolve DSA overrides for the request-local configuration snapshot.
     # 与 LiteLLM provider/model、openai-compatible `api_base` 与 headers 注入语义保持一致，
     # 参见 https://docs.litellm.ai/docs/providers 与
     # https://docs.litellm.ai/docs/proxy/configs#the-model_list-key
+    base_env = resolve_screening_env()
     env: Dict[str, str] = {}
 
     def put(key: str, value: Any) -> None:
@@ -1968,7 +1975,7 @@ def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] =
             env[key] = text
 
     def put_default(key: str, value: Any) -> None:
-        if os.getenv(key) not in (None, ""):
+        if base_env.get(key) not in (None, ""):
             return
         put(key, value)
 
@@ -2027,8 +2034,8 @@ def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] =
     put_default("LLM_CANDIDATE_CONTEXT_PROVIDERS", DSA_SCREENING_CANDIDATE_CONTEXT_PROVIDERS)
     put_default("LLM_CANDIDATE_MULTIPLIER", str(DSA_SCREENING_LLM_CANDIDATE_MULTIPLIER))
     put_default("LLM_MAX_CANDIDATES", str(_resolve_dsa_llm_max_candidates(max_results)))
-    put_default("SNAPSHOT_SOURCE_PRIORITY", _resolve_screening_snapshot_source_priority(config))
-    screening_data_dir = _resolve_screening_data_dir()
+    put_default("SNAPSHOT_SOURCE_PRIORITY", _resolve_screening_snapshot_source_priority(config, base_env=base_env))
+    screening_data_dir = _resolve_screening_data_dir(base_env)
     put_default("SCREENING_DATA_DIR", str(screening_data_dir))
     put_default("SCREENING_FALLBACK_SNAPSHOT_PATH", str(screening_data_dir / "snapshot.last_good.json"))
     put_default("SCREENING_DAILY_HISTORY_CACHE_DIR", str(screening_data_dir / "daily_history"))
@@ -2042,7 +2049,7 @@ def _resolve_hotspot_provider(provider: str) -> Tuple[str, Any]:
         return requested, DsaEastMoneyHotspotProvider()
     if requested:
         return requested, requested
-    configured = (os.getenv("INDUSTRY_PROVIDER") or "").strip()
+    configured = (get_screening_env().get("INDUSTRY_PROVIDER") or "").strip()
     if configured.lower() == "akshare":
         return configured, DsaEastMoneyHotspotProvider()
     if configured:
@@ -2068,46 +2075,6 @@ class DsaEastMoneyHotspotProvider:
         "fid": "f12",
         "fields": "f2,f3,f4,f12,f13,f14,f104,f105,f128,f136,f140,f141,f207",
     }
-    _BROAD_BOARD_KEYWORDS = (
-        "融资融券",
-        "深股通",
-        "沪股通",
-        "创业板",
-        "昨日",
-        "机构重仓",
-        "富时罗素",
-        "MSCI",
-        "标普",
-        "上证",
-        "深证",
-        "中证",
-        "HS300",
-        "证金",
-        "QFII",
-        "基金",
-        "转融券",
-        "预增",
-        "预盈",
-        "亏损",
-        "低价",
-        "小盘股",
-        "中盘股",
-        "百元股",
-        "破发",
-        "破增发",
-        "趋势股",
-        "广东板块",
-        "江苏板块",
-        "浙江板块",
-        "上海板块",
-        "深圳特区",
-        "央国企",
-        "国企改革",
-        "专精特新",
-        "其他",
-        "Ⅱ",
-        "Ⅲ",
-    )
     _CHANGE_EVENT_LABELS = {
         4: "快速拉升",
         8: "快速回落",
@@ -2479,7 +2446,7 @@ class DsaEastMoneyHotspotProvider:
         rows = []
         for index, row in df.iterrows():
             topic = _env_text(row.get("板块名称"))
-            if not topic or self._is_broad_board(topic):
+            if not topic or is_broad_hotspot_board(topic):
                 continue
             change_pct = _safe_float(row.get("涨跌幅"))
             event_count = int(_safe_float(row.get("板块异动总次数")) or 0)
@@ -2531,9 +2498,6 @@ class DsaEastMoneyHotspotProvider:
         except Exception as exc:
             logger.warning("Screening hotspot board-change fetch failed; falling back to ranking/board names: %s", exc)
             return pd.DataFrame()
-
-    def _is_broad_board(self, name: str) -> bool:
-        return any(keyword in name for keyword in self._BROAD_BOARD_KEYWORDS)
 
     def _fetch_rankings(self, source: str) -> Any:
         import pandas as pd
@@ -3936,7 +3900,13 @@ def _build_dsa_analysis_summary(
 
     coverage = fundamentals.get("coverage") if isinstance(fundamentals, dict) else {}
     if isinstance(coverage, dict) and coverage:
-        available_blocks = [key for key, value in coverage.items() if str(value).lower() in {"available", "partial"}]
+        from src.services.screening.dsa_provider import is_fundamental_block_covered
+
+        available_blocks = [
+            key
+            for key, value in coverage.items()
+            if is_fundamental_block_covered(fundamentals, str(key), value)
+        ]
         if available_blocks:
             parts.append(f"DSA基本面覆盖：{', '.join(available_blocks[:4])}")
 
@@ -4111,6 +4081,38 @@ def _strategy_factor_weights(
                 strategy.get("factor_weights") or strategy.get("factorWeights")
             )
     return {}
+
+
+def _strategy_analysis_skills(
+    strategy_name: str,
+    *,
+    raw_data: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    from src.services.screening.normalize import normalize_analysis_skills
+
+    if isinstance(raw_data, dict):
+        for key in ("analysis_skills", "analysisSkills"):
+            if key in raw_data and isinstance(raw_data.get(key), list):
+                return normalize_analysis_skills(raw_data.get(key))
+
+    strategies = _to_plain(load_screening_strategies())
+    if not isinstance(strategies, list):
+        return []
+    for strategy in strategies:
+        if not isinstance(strategy, dict):
+            continue
+        name = str(
+            strategy.get("id")
+            or strategy.get("strategy")
+            or strategy.get("strategy_id")
+            or strategy.get("name")
+            or ""
+        )
+        if name == strategy_name:
+            return normalize_analysis_skills(
+                strategy.get("analysis_skills") or strategy.get("analysisSkills")
+            )
+    return []
 
 
 def _valid_positive_factor_weights(value: Any) -> Dict[str, float]:
@@ -4517,16 +4519,4 @@ def _to_plain(value: Any) -> Any:
         return value.dict()
     if isinstance(value, list):
         return [_to_plain(item) for item in value]
-    return value
-
-
-def _remove_non_finite_json_values(value: Any) -> Any:
-    if isinstance(value, list):
-        return [_remove_non_finite_json_values(item) for item in value]
-    if isinstance(value, tuple):
-        return [_remove_non_finite_json_values(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _remove_non_finite_json_values(item) for key, item in value.items()}
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
     return value

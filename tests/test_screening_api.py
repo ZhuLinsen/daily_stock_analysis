@@ -1475,6 +1475,50 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         self.assertEqual(result.routes[0]["title"], "有效消息")
         self.assertEqual(result.routes[0]["url"], "https://example.com/valid-news")
 
+    def test_hotspot_search_never_fabricates_today_for_undated_news(self) -> None:
+        """OR-COR-86bc29a1: undated news must not be labeled as today's event.
+
+        When neither the provider date nor the description carries a parseable
+        date, the route keeps date/published_at empty and marks date_unknown
+        so the UI can display "日期未知" instead of pretending the event
+        happened today.
+        """
+        search_service = MagicMock(is_available=True)
+        search_service.search_topic_news_bounded.return_value = SimpleNamespace(
+            success=True,
+            provider="SearXNG",
+            results=[
+                SimpleNamespace(
+                    title="无日期消息",
+                    snippet="这条新闻没有可解析的发布日期。",
+                    url="https://example.com/undated-news",
+                    source="ExampleNews",
+                    published_date="",
+                ),
+                SimpleNamespace(
+                    title="有日期消息",
+                    snippet="这条新闻有明确日期。",
+                    url="https://example.com/dated-news",
+                    source="ExampleNews",
+                    published_date="2026-08-01",
+                ),
+            ],
+        )
+
+        with patch("src.services.screening_service._get_dsa_search_service", return_value=search_service):
+            result = screening_service._build_hotspot_event_routes_from_search("钼")
+
+        self.assertEqual(result.status, "available")
+        self.assertEqual(len(result.routes), 2)
+        undated, dated = result.routes[0], result.routes[1]
+        # Undated route: date fields empty, date_unknown=True
+        self.assertEqual(undated["date"], "")
+        self.assertEqual(undated["published_at"], "")
+        self.assertTrue(undated["date_unknown"])
+        # Dated route: normal date, date_unknown=False
+        self.assertEqual(dated["date"], "2026-08-01")
+        self.assertFalse(dated["date_unknown"])
+
     def test_hotspot_search_does_not_pollute_or_refresh_shared_detail_cache(self) -> None:
         config = Config(screening_enabled=True, bocha_api_keys=["test-key"])
         provider = screening_service.DsaEastMoneyHotspotProvider()
@@ -3007,6 +3051,13 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
             captured["context"] = kwargs.get("context")
             return {"candidates": []}
 
+        from_env = ScreeningPipelineConfig.from_env
+
+        def observe_environment(**kwargs):
+            self.assertEqual(screening_service.os.environ["OPENAI_API_KEY"], "outer-openai-key")
+            self.assertEqual(screening_service.os.environ["OPENAI_BASE_URL"], "https://outer-openai.example/v1")
+            return from_env(**kwargs)
+
         fake_module = _make_screening_core(screen=MagicMock(side_effect=screen_impl))
 
         with (
@@ -3018,6 +3069,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
                 },
                 clear=False,
             ),
+            patch.object(ScreeningPipelineConfig, "from_env", side_effect=observe_environment),
             _patch_screening_core(fake_module),
         ):
             payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)

@@ -21,7 +21,7 @@
   </a>
 </p>
 
-**基於 AI 大模型的 A股/港股/美股/日股/韓股/台股自選股智能分析系統**
+**基於 AI 大模型的 A股/港股/美股/日股/韓股/台股/澳股自選股智能分析系統**
 
 每日自動分析自選股 -> 生成決策儀表盤 -> 推送到 Telegram / Discord / Slack / 郵件 / 企業微信 / 飛書。
 
@@ -55,7 +55,7 @@
 | 能力 | 覆蓋內容 |
 |------|------|
 | AI 決策報告 | 核心結論、評分、趨勢、買賣點位、風險警報、催化因素、操作檢查清單 |
-| 多市場數據聚合 | 覆蓋 A股、港股、美股、日股、韓股、台股和 ETF，支援行情、K 線、技術指標、新聞、公告、基本面與報告輔助數據；不同市場的數據源和能力邊界見 [市場支持邊界](./market-support.md) |
+| 多市場數據聚合 | 覆蓋 A股、港股、美股、日股、韓股、台股、澳股（ASX）和 ETF，支援行情、K 線、技術指標、新聞、公告、基本面與報告輔助數據；不同市場的數據源和能力邊界見 [市場支持邊界](./market-support.md) |
 | Web / 桌面工作台 | 手動分析、任務進度、歷史報告、完整 Markdown、回測、持倉、配置管理、淺色 / 深色主題 |
 | Agent 策略問股 | 多輪追問，支援均線、纏論、波浪、趨勢、量化因子、熱點、事件、成長、預期等 20 種內建策略，覆蓋 Web/Bot/API |
 | 智能匯入與補全 | 圖片、CSV/Excel、剪貼簿匯入；股票代碼/名稱/拼音/別名補全 |
@@ -68,7 +68,7 @@
 | 類型 | 支援 |
 |------|------|
 | AI 模型 | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis)、[x6.ai](https://console.x6pro.io/register?code=zJ2qSdns)、Gemini、OpenAI 兼容、DeepSeek、通義千問、Claude、Ollama 本地模型等 |
-| 行情數據 | AkShare、Tushare、Pytdx、Baostock、YFinance、Longbridge |
+| 行情數據 | [TickPlus（推薦）](http://www.tickplus.org/register?reg=5433cf922395)、AkShare、Tushare、Pytdx、Baostock、YFinance、Longbridge |
 | 新聞搜尋 | [SerpAPI](https://serpapi.com/github-daily-stock-analysis)、Tavily、Bocha、Brave、MiniMax、SearXNG |
 | 社交輿情 | Stock Sentiment API（Reddit / X / Polymarket，僅美股，可選） |
 
@@ -94,14 +94,14 @@
 
 | Secret 名稱 | 說明 | 必填 |
 |-------------|------|:----:|
-| `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) API Key，低成本接入全球熱門大模型 | **推薦** |
-| `LLM_X6AI_API_KEY` | [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) API Key，低成本接入 Claude、GPT 等 100+ 模型 | **推薦** |
+| `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) API Key，單密鑰直連全球熱門大模型 | **推薦** |
 | `GEMINI_API_KEY` | Google Gemini API Key | 可選 |
+| `DEEPSEEK_API_KEY` | DeepSeek 官方 API Key | 可選 |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API Key | 可選 |
-| `OPENAI_API_KEY` | OpenAI 兼容 API Key（支援 DeepSeek、通義千問等） | 可選 |
-| `OPENAI_BASE_URL` / `OPENAI_MODEL` | 使用 OpenAI 兼容服務時填寫 | 可選 |
+| `OPENAI_API_KEY` | OpenAI 兼容中轉站 / 官方 API Key | 可選 |
+| `OPENAI_BASE_URL` / `OPENAI_MODEL` | 使用 OpenAI 兼容中轉站時填寫（支援原始模型 ID；若上游 ID 本身以 `openai/` 開頭如 `openai/gpt-4o`，需寫為 `openai/openai/gpt-4o`） | 可選 |
 
-> Ollama 更適合本地 / Docker 部署，GitHub Actions 推薦使用雲端 API。
+> **使用 [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns)（推薦，低成本接入 Claude、GPT 等 100+ 模型）**：x6.ai 採用渠道模式，除在 **Secrets** 新增 `LLM_X6AI_API_KEY` 外，須同步在 **Variables** 配置 `LLM_CHANNELS=x6ai`、`LLM_X6AI_PROTOCOL=openai`、`LLM_X6AI_BASE_URL=https://api.x6.ai/v1` 與 `LLM_X6AI_MODELS=<控制台模型ID>`（僅填 `LLM_X6AI_API_KEY` 不會生效；若控制台模型 ID 本身以 `openai/` 開頭如 `openai/gpt-4o`，需寫為 `openai/openai/gpt-4o` 以保留上游前綴，可用模型以 [x6.ai 模型 API 文件](https://x6.ai/zh/docs/api/models) 與帳號連線測試為準）。Ollama 更適合本地 / Docker 部署，GitHub Actions 推薦使用雲端 API。
 
 **通知渠道配置（至少配置一個）**
 
@@ -120,7 +120,7 @@
 
 | Secret 名稱 | 說明 | 必填 |
 |-------------|------|:----:|
-| `STOCK_LIST` | 自選股代碼，如 `600519,hk00700,AAPL,7203.T,005930.KS,2330.TW`；已登記指數顯式代碼（如 `sh000016`、`930606.CSI`）經一次性 `--stocks` 或 GitHub Actions 入口支持，規則見 [指數自選股配置](./full-guide.md#指数自选股配置) | ✅ |
+| `STOCK_LIST` | 自選股代碼，如 `600519,hk00700,AAPL,7203.T,005930.KS,2330.TW,BHP.AX`；已登記指數顯式代碼（如 `sh000016`、`930606.CSI`）經一次性 `--stocks` 或 GitHub Actions 入口支持，規則見 [指數自選股配置](./full-guide.md#指数自选股配置) | ✅ |
 
 **新聞源配置（推薦）**
 
@@ -144,6 +144,7 @@
 
 | Secret 名稱 | 適用市場 | 說明 |
 |-------------|:--------:|------|
+| `TICKPLUS_API_KEY` | A 股 / ETF | [TickPlus（推薦）](http://www.tickplus.org/register?reg=5433cf922395)，日 K、即時行情與名稱查詢 |
 | `TUSHARE_TOKEN` | A 股 | 提升歷史行情穩定性 |
 | `LONGBRIDGE_OAUTH_CLIENT_ID` + `LONGBRIDGE_OAUTH_TOKEN_CACHE_B64` | 港股/美股 | 補齊量比、換手率、PE 等欄位 |
 
@@ -184,7 +185,7 @@ python main.py
 ```bash
 python main.py --debug
 python main.py --dry-run
-python main.py --stocks 600519,hk00700,AAPL,2330.TW
+python main.py --stocks 600519,hk00700,AAPL,2330.TW,BHP.AX
 python main.py --market-review
 python main.py --schedule
 python main.py --serve-only

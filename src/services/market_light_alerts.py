@@ -286,6 +286,8 @@ def _evaluate_score_drop(
         "prev_score": previous.score,
         "drop": drop,
     }
+    if previous.quote_coverage is not None:
+        diagnostics["prev_quote_coverage"] = previous.quote_coverage.model_dump()
     if partial_comparison:
         diagnostics["partial_comparison"] = True
         diagnostics["missing_dimensions"] = sorted(
@@ -342,11 +344,14 @@ def _threshold(rule: MarketLightAlert) -> Optional[float]:
 
 
 def _base_diagnostics(snapshot: MarketLightSnapshot) -> Dict[str, Any]:
-    return {
+    diagnostics = {
         "region": snapshot.region,
         "trade_date": snapshot.trade_date,
         "data_quality": snapshot.data_quality,
     }
+    if snapshot.quote_coverage is not None:
+        diagnostics["quote_coverage"] = snapshot.quote_coverage.model_dump()
+    return diagnostics
 
 
 def _missing_dimensions(snapshot: MarketLightSnapshot) -> list[str]:

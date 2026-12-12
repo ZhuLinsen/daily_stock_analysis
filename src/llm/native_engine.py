@@ -84,6 +84,11 @@ class _PooledClientEntry:
 
 _POOLED_CLIENTS_LOCK = threading.Lock()
 _POOLED_CLIENTS: Dict[Tuple[bool, str, str, str, str, str, str, str, str, str, str], _PooledClientEntry] = {}
+_POOLED_CLIENT_LIMITS = httpx.Limits(
+    max_keepalive_connections=32,
+    max_connections=100,
+    keepalive_expiry=45.0,
+)
 
 
 def _current_proxy_env_key() -> Tuple[str, str, str, str, str, str, str, str, str, str]:
@@ -113,6 +118,7 @@ def _acquire_pooled_client_entry(*, trust_env: bool = True) -> _PooledClientEntr
                 client=httpx.Client(
                     trust_env=trust_env,
                     follow_redirects=False,
+                    limits=_POOLED_CLIENT_LIMITS,
                 )
             )
             _POOLED_CLIENTS[cache_key] = entry
@@ -148,6 +154,7 @@ def get_pooled_httpx_client(*, trust_env: bool = True) -> httpx.Client:
                 client=httpx.Client(
                     trust_env=trust_env,
                     follow_redirects=False,
+                    limits=_POOLED_CLIENT_LIMITS,
                 )
             )
             _POOLED_CLIENTS[cache_key] = entry
@@ -238,8 +245,22 @@ def build_attempt_httpx_timeout(raw_timeout: Any, remaining_seconds: Optional[fl
             return httpx.Timeout(connect=connect_t, read=read_t, write=read_t, pool=connect_t)
         except (TypeError, ValueError):
             pass
-    effective = remaining_seconds if remaining_seconds is not None else 120.0
-    return httpx.Timeout(max(0.001, float(effective)))
+    scalar = normalize_timeout_seconds(raw_timeout, default_seconds=120.0)
+    if remaining_seconds is not None and scalar is not None:
+        raw_effective = min(float(scalar), float(remaining_seconds))
+    elif remaining_seconds is not None:
+        raw_effective = float(remaining_seconds)
+    elif scalar is not None:
+        raw_effective = float(scalar)
+    else:
+        raw_effective = 120.0
+    effective = max(0.001, raw_effective)
+    return httpx.Timeout(
+        connect=min(10.0, effective),
+        read=effective,
+        write=min(30.0, effective),
+        pool=min(10.0, effective),
+    )
 
 
 def _compute_call_deadline(

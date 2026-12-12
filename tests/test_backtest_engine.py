@@ -463,6 +463,51 @@ class BacktestEngineTestCase(unittest.TestCase):
             "flat",
         )
 
+    def test_gap_down_below_stop_loss_fills_at_open_price(self):
+        @dataclass
+        class OhlcBar:
+            date: date
+            open: float
+            high: float
+            low: float
+            close: float
+
+        cfg = EvaluationConfig(eval_window_days=2, neutral_band_pct=2.0)
+        gap_bars = [
+            OhlcBar(date=date(2024, 1, 2), open=88.0, high=91.0, low=87.0, close=89.0),
+            OhlcBar(date=date(2024, 1, 3), open=89.0, high=92.0, low=88.0, close=90.0),
+        ]
+        res = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=gap_bars,
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertTrue(res["hit_stop_loss"])
+        self.assertEqual(res["first_hit"], "stop_loss")
+        self.assertEqual(res["simulated_exit_price"], 88.0)
+        self.assertAlmostEqual(res["simulated_return_pct"], -12.0)
+
+        # Normal intraday breakdown from open >= stop_loss still fills at stop_loss
+        intraday_bars = [
+            OhlcBar(date=date(2024, 1, 2), open=97.5, high=98.0, low=93.0, close=94.0),
+            OhlcBar(date=date(2024, 1, 3), open=94.0, high=95.0, low=92.0, close=93.0),
+        ]
+        res_intraday = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=intraday_bars,
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_intraday["simulated_exit_price"], 95.0)
+        self.assertAlmostEqual(res_intraday["simulated_return_pct"], -5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

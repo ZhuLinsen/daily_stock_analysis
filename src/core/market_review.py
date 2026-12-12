@@ -15,12 +15,17 @@ import inspect
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 import uuid
 
 from src.config import get_config
+from data_provider.board_rankings import (
+    BOARD_MOVERS_SAMPLE_SOURCE,
+    filter_concept_rankings,
+    strip_invalid_saved_ranking_tables,
+)
 from src.notification import NotificationService
-from src.market_analyzer import MarketAnalyzer
+from src.market_analyzer import MarketAnalyzer, MarketIndex, MarketOverview
 from src.report_language import normalize_report_language
 from src.search_service import SearchService
 from src.analyzer import AnalysisResult, GeminiAnalyzer
@@ -59,6 +64,237 @@ class MarketReviewRunResult:
 
     report: str
     market_review_payload: Dict[str, Any] = field(default_factory=dict)
+    viewmodel: Optional[Any] = None
+
+
+_ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return default if num != num else num
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def coerce_market_overview_from_payload(
+    payload: Optional[Mapping[str, Any]],
+    *,
+    region_hint: str = "",
+) -> Optional[MarketOverview]:
+    """Reconstruct a ``MarketOverview`` from a persisted or runtime ``market_review_payload``."""
+    if not isinstance(payload, Mapping) or not payload:
+        return None
+
+    markets_map = payload.get("markets")
+    if isinstance(markets_map, Mapping) and markets_map:
+        return _build_multi_market_overview({}, payloads=markets_map)
+
+    region = str(payload.get("region") or region_hint or "").strip().lower()
+    raw_indices = payload.get("indices")
+    indices: List[MarketIndex] = []
+    if isinstance(raw_indices, (list, tuple)):
+        for row in raw_indices:
+            if not isinstance(row, Mapping):
+                continue
+            code = str(row.get("code") or "").strip()
+            name = str(row.get("name") or "").strip()
+            if not (code or name):
+                continue
+            indices.append(
+                MarketIndex(
+                    code=code,
+                    name=name,
+                    current=_safe_float(row.get("current")),
+                    change=_safe_float(row.get("change")),
+                    change_pct=_safe_float(row.get("change_pct")),
+                    open=_safe_float(row.get("open")),
+                    high=_safe_float(row.get("high")),
+                    low=_safe_float(row.get("low")),
+                    volume=_safe_float(row.get("volume")),
+                    amount=_safe_float(row.get("amount")) if region in ("", "cn") else 0.0,
+                    amplitude=_safe_float(row.get("amplitude")),
+                )
+            )
+
+    breadth = payload.get("breadth") if isinstance(payload.get("breadth"), Mapping) else {}
+    sectors = payload.get("sectors") if isinstance(payload.get("sectors"), Mapping) else {}
+    concepts = payload.get("concepts") if isinstance(payload.get("concepts"), Mapping) else {}
+    top_sectors = [dict(r) for r in (sectors.get("top") or []) if isinstance(r, Mapping)]
+    bottom_sectors = [dict(r) for r in (sectors.get("bottom") or []) if isinstance(r, Mapping)]
+    top_concepts = [dict(r) for r in (concepts.get("top") or []) if isinstance(r, Mapping)]
+    bottom_concepts = [dict(r) for r in (concepts.get("bottom") or []) if isinstance(r, Mapping)]
+    date_text = str(payload.get("date") or payload.get("trade_date") or "").strip()
+
+    has_structured_stats = bool(
+        indices
+        or top_sectors
+        or bottom_sectors
+        or top_concepts
+        or bottom_concepts
+        or any(
+            breadth.get(k)
+            for k in (
+                "up_count",
+                "down_count",
+                "flat_count",
+                "limit_up_count",
+                "limit_down_count",
+                "total_amount",
+            )
+        )
+    )
+    if not has_structured_stats and not date_text:
+        return None
+
+    is_cn = region in ("", "cn")
+    return MarketOverview(
+        date=date_text or datetime.now().strftime("%Y-%m-%d"),
+        indices=indices,
+        up_count=_safe_int(breadth.get("up_count")) if is_cn else 0,
+        down_count=_safe_int(breadth.get("down_count")) if is_cn else 0,
+        flat_count=_safe_int(breadth.get("flat_count")) if is_cn else 0,
+        limit_up_count=_safe_int(breadth.get("limit_up_count")) if is_cn else 0,
+        limit_down_count=_safe_int(breadth.get("limit_down_count")) if is_cn else 0,
+        total_amount=_safe_float(breadth.get("total_amount")) if is_cn else 0.0,
+        top_sectors=top_sectors,
+        bottom_sectors=bottom_sectors,
+        top_concepts=top_concepts,
+        bottom_concepts=bottom_concepts,
+    )
+
+
+def _clone_index_for_market(index: Any, market: str) -> MarketIndex:
+    return MarketIndex(
+        code=str(getattr(index, "code", "") or ""),
+        name=str(getattr(index, "name", "") or ""),
+        current=_safe_float(getattr(index, "current", 0.0)),
+        change=_safe_float(getattr(index, "change", 0.0)),
+        change_pct=_safe_float(getattr(index, "change_pct", 0.0)),
+        open=_safe_float(getattr(index, "open", 0.0)),
+        high=_safe_float(getattr(index, "high", 0.0)),
+        low=_safe_float(getattr(index, "low", 0.0)),
+        prev_close=_safe_float(getattr(index, "prev_close", 0.0)),
+        volume=_safe_float(getattr(index, "volume", 0.0)),
+        # Index turnover unit in MarketReviewViewModel is CNY 亿元; avoid mislabeling foreign turnover.
+        amount=_safe_float(getattr(index, "amount", 0.0)) if market == "cn" else 0.0,
+        amplitude=_safe_float(getattr(index, "amplitude", 0.0)),
+    )
+
+
+def _build_multi_market_overview(
+    overviews_by_market: Mapping[str, Any],
+    *,
+    payloads: Optional[Mapping[str, Any]] = None,
+) -> Optional[MarketOverview]:
+    """Aggregate indices and CN market breadth/boards across multiple regions."""
+    ordered_markets: List[str] = []
+    for mkt in _MARKET_REVIEW_REGION_ORDER:
+        if mkt in overviews_by_market or (isinstance(payloads, Mapping) and mkt in payloads):
+            ordered_markets.append(mkt)
+    for mkt in list(overviews_by_market.keys()) + (list(payloads.keys()) if isinstance(payloads, Mapping) else []):
+        if mkt not in ordered_markets:
+            ordered_markets.append(mkt)
+
+    resolved: Dict[str, MarketOverview] = {}
+    for mkt in ordered_markets:
+        ov = overviews_by_market.get(mkt)
+        if ov is None and isinstance(payloads, Mapping):
+            mkt_payload = payloads.get(mkt)
+            if isinstance(mkt_payload, Mapping):
+                ov = coerce_market_overview_from_payload(mkt_payload, region_hint=mkt)
+        if ov is not None:
+            resolved[mkt] = ov
+
+    if not resolved:
+        return None
+
+    combined_indices: List[MarketIndex] = []
+    seen_index_keys: set[tuple[str, str]] = set()
+    date_text = ""
+    for mkt in ordered_markets:
+        ov = resolved.get(mkt)
+        if ov is None:
+            continue
+        if not date_text and getattr(ov, "date", ""):
+            date_text = str(ov.date).strip()
+        raw_indices = getattr(ov, "indices", None)
+        if isinstance(raw_indices, (list, tuple)):
+            for idx in raw_indices:
+                cloned = _clone_index_for_market(idx, mkt)
+                dedup_key = (mkt, cloned.code or cloned.name)
+                if dedup_key not in seen_index_keys and (cloned.code or cloned.name):
+                    seen_index_keys.add(dedup_key)
+                    combined_indices.append(cloned)
+
+    cn_ov = resolved.get("cn")
+    board_source = cn_ov
+    if board_source is None:
+        for mkt in ordered_markets:
+            cand = resolved.get(mkt)
+            if cand is not None and (
+                getattr(cand, "top_concepts", None)
+                or getattr(cand, "bottom_concepts", None)
+                or getattr(cand, "top_sectors", None)
+                or getattr(cand, "bottom_sectors", None)
+            ):
+                board_source = cand
+                break
+
+    return MarketOverview(
+        date=date_text or datetime.now().strftime("%Y-%m-%d"),
+        indices=combined_indices,
+        up_count=_safe_int(getattr(cn_ov, "up_count", 0)) if cn_ov is not None else 0,
+        down_count=_safe_int(getattr(cn_ov, "down_count", 0)) if cn_ov is not None else 0,
+        flat_count=_safe_int(getattr(cn_ov, "flat_count", 0)) if cn_ov is not None else 0,
+        limit_up_count=_safe_int(getattr(cn_ov, "limit_up_count", 0)) if cn_ov is not None else 0,
+        limit_down_count=_safe_int(getattr(cn_ov, "limit_down_count", 0)) if cn_ov is not None else 0,
+        total_amount=_safe_float(getattr(cn_ov, "total_amount", 0.0)) if cn_ov is not None else 0.0,
+        top_sectors=list(getattr(board_source, "top_sectors", None) or []) if board_source is not None else [],
+        bottom_sectors=list(getattr(board_source, "bottom_sectors", None) or []) if board_source is not None else [],
+        top_concepts=list(getattr(board_source, "top_concepts", None) or []) if board_source is not None else [],
+        bottom_concepts=list(getattr(board_source, "bottom_concepts", None) or []) if board_source is not None else [],
+    )
+
+
+def build_market_review_viewmodel_from_context(
+    *,
+    overview: Any = None,
+    payload: Optional[Mapping[str, Any]] = None,
+    report_markdown: str = "",
+    report_language: Optional[str] = "zh",
+    report_date: Optional[str] = None,
+) -> Optional[Any]:
+    """Build a ``MarketReviewViewModel`` from live overview, cached payload, or summary Markdown."""
+    from src.services.report_viewmodel import build_market_review_viewmodel
+
+    effective_overview = overview
+    if effective_overview is None and isinstance(payload, Mapping) and payload:
+        effective_overview = coerce_market_overview_from_payload(payload)
+
+    clean_markdown = str(report_markdown or "").strip()
+    if effective_overview is None:
+        if not clean_markdown:
+            return None
+        inferred_date = str(report_date or "").strip()
+        if not inferred_date:
+            match = _ISO_DATE_RE.search(clean_markdown)
+            inferred_date = match.group(1) if match else datetime.now().strftime("%Y-%m-%d")
+        effective_overview = MarketOverview(date=inferred_date)
+
+    return build_market_review_viewmodel(
+        effective_overview,
+        report_markdown=report_markdown or "",
+        report_language=report_language,
+    )
 
 
 def _refresh_market_review_history_diagnostics(*, query_id: str) -> None:
@@ -179,6 +415,39 @@ def _resolve_market_review_regions(raw_region: Optional[str]) -> list[str]:
     return normalized.split(",")
 
 
+def _get_market_review_progress_text(language: str, stage: str) -> str:
+    normalized = normalize_report_language(language)
+    if normalized in ("en", "ko"):
+        messages = {
+            "prepare": "Preparing market review data...",
+            "save": "Saving market review report and history...",
+            "notify": "Sending market review notification...",
+        }
+    else:
+        messages = {
+            "prepare": "正在准备大盘复盘数据...",
+            "save": "正在保存大盘复盘报告与历史记录...",
+            "notify": "正在发送大盘复盘推送通知...",
+        }
+    return messages.get(stage, "")
+
+
+def _get_market_review_progress_label(language: str, market: str, zh_label: str) -> str:
+    normalized = normalize_report_language(language)
+    if normalized in ("en", "ko"):
+        labels = {
+            "cn": "A-share",
+            "hk": "HK",
+            "us": "US",
+            "jp": "Japan",
+            "kr": "Korea",
+            "tw": "Taiwan",
+            "au": "ASX",
+        }
+        return labels.get(market, market.upper())
+    return zh_label
+
+
 def run_market_review(
     notifier: NotificationService,
     analyzer: Optional[GeminiAnalyzer] = None,
@@ -192,6 +461,7 @@ def run_market_review(
     save_report_file: bool = True,
     persist_history: bool = True,
     trigger_source: str = "cli",
+    progress_callback: Optional[Callable[[int, str], None]] = None,
 ) -> Optional[str] | Optional[MarketReviewRunResult]:
     """
     执行大盘复盘分析
@@ -214,7 +484,8 @@ def run_market_review(
     """
     runtime_config = config or get_config()
     history_query_id = query_id or f"market_review_{uuid.uuid4().hex}"
-    review_text = _get_market_review_text(getattr(runtime_config, "report_language", "zh"))
+    report_language = getattr(runtime_config, "report_language", "zh")
+    review_text = _get_market_review_text(report_language)
     raw_region = (
         override_region
         if override_region is not None
@@ -229,15 +500,43 @@ def run_market_review(
         persist_region,
     )
 
+    last_progress = 0
+
+    def _emit_progress(progress: int, message: str) -> None:
+        nonlocal last_progress
+        if progress_callback is None:
+            return
+        clamped = max(1, min(99, int(progress)))
+        if clamped < last_progress:
+            clamped = last_progress
+        last_progress = clamped
+        try:
+            progress_callback(clamped, str(message))
+        except Exception as exc:
+            logger.debug(
+                "[MarketReview] component=market_review action=progress_callback "
+                "status=failed query_id=%s error=%s",
+                history_query_id,
+                exc,
+            )
+
+    primary_overview: Optional[Any] = None
+    review_viewmodel: Optional[Any] = None
+
     try:
         if len(run_markets) > 1:
             # 多市场顺序执行，合并报告
             parts = []
             market_light_snapshots: Dict[str, Dict[str, Any]] = {}
             market_review_payloads: Dict[str, Dict[str, Any]] = {}
-            for mkt, title_key, label in _MARKET_REVIEW_MARKETS:
-                if mkt not in run_markets:
-                    continue
+            market_overviews: Dict[str, Any] = {}
+            selected_markets = [
+                (mkt, title_key, label)
+                for mkt, title_key, label in _MARKET_REVIEW_MARKETS
+                if mkt in run_markets
+            ]
+            total_markets = len(selected_markets)
+            for market_idx, (mkt, title_key, label) in enumerate(selected_markets):
                 logger.info(
                     "[MarketReview] component=market_review action=build_report "
                     "trigger_source=%s query_id=%s region=%s label=%s",
@@ -252,7 +551,34 @@ def run_market_review(
                     region=mkt,
                     config=runtime_config,
                 )
-                review_result = mkt_analyzer.run_daily_review_with_snapshot()
+                if progress_callback is not None and total_markets > 0:
+                    slice_start = 15.0 + (73.0 * market_idx) / total_markets
+                    slice_end = 15.0 + (73.0 * (market_idx + 1)) / total_markets
+                    market_prefix = _get_market_review_progress_label(report_language, mkt, label)
+                    _emit_progress(
+                        max(15, min(88, int(round(slice_start)))),
+                        f"[{market_prefix}] {_get_market_review_progress_text(report_language, 'prepare')}",
+                    )
+
+                    def _market_progress(
+                        stage_progress: int,
+                        stage_message: str,
+                        start: float = slice_start,
+                        end: float = slice_end,
+                        prefix: str = market_prefix,
+                    ) -> None:
+                        ratio = max(0, min(100, int(stage_progress))) / 100.0
+                        mapped = max(15, min(88, int(round(start + ratio * (end - start)))))
+                        _emit_progress(mapped, f"[{prefix}] {stage_message}")
+
+                    review_result = mkt_analyzer.run_daily_review_with_snapshot(
+                        progress_callback=_market_progress
+                    )
+                else:
+                    review_result = mkt_analyzer.run_daily_review_with_snapshot()
+                mkt_overview = getattr(review_result, "overview", None)
+                if mkt_overview is not None:
+                    market_overviews[mkt] = mkt_overview
                 mkt_report = review_result.report
                 _collect_market_light_snapshot(
                     market_light_snapshots,
@@ -268,6 +594,10 @@ def run_market_review(
                     parts.append(f"{review_text[title_key]}\n\n{mkt_report}")
             if parts:
                 review_report = f"\n\n---\n\n{review_text['separator']}\n\n".join(parts)
+                primary_overview = _build_multi_market_overview(
+                    market_overviews,
+                    payloads=market_review_payloads,
+                )
             else:
                 review_report = None
         else:
@@ -290,7 +620,19 @@ def run_market_review(
                 region=run_region,
                 config=runtime_config,
             )
-            review_result = market_analyzer.run_daily_review_with_snapshot()
+            if progress_callback is not None:
+                _emit_progress(15, _get_market_review_progress_text(report_language, "prepare"))
+
+                def _single_market_progress(stage_progress: int, stage_message: str) -> None:
+                    mapped = max(15, min(88, int(stage_progress)))
+                    _emit_progress(mapped, stage_message)
+
+                review_result = market_analyzer.run_daily_review_with_snapshot(
+                    progress_callback=_single_market_progress
+                )
+            else:
+                review_result = market_analyzer.run_daily_review_with_snapshot()
+            primary_overview = getattr(review_result, "overview", None)
             review_report = review_result.report
             market_light_snapshots = {}
             _collect_market_light_snapshot(
@@ -311,7 +653,7 @@ def run_market_review(
                 review_report=review_report,
                 payloads=market_review_payloads,
                 region=persist_region,
-                language=getattr(runtime_config, "report_language", "zh"),
+                language=report_language,
                 root_title=review_text["root_title"],
             )
             markdown_report = _render_market_review_payload_markdown(
@@ -322,6 +664,8 @@ def run_market_review(
                 market_review_payload,
                 review_report=review_report,
             )
+            if save_report_file or persist_history:
+                _emit_progress(92, _get_market_review_progress_text(report_language, "save"))
             if save_report_file:
                 # 保存报告到文件
                 date_str = datetime.now().strftime('%Y%m%d')
@@ -352,6 +696,20 @@ def run_market_review(
             
             # 推送通知（合并模式下跳过，由 main 层统一发送）
             if merge_notification and send_notification:
+                try:
+                    review_viewmodel = build_market_review_viewmodel_from_context(
+                        overview=primary_overview,
+                        payload=market_review_payload,
+                        report_markdown=merge_markdown_report,
+                        report_language=getattr(runtime_config, "report_language", "zh"),
+                    )
+                    if notifier is not None and review_viewmodel is not None:
+                        setattr(notifier, "_last_market_review_viewmodel", review_viewmodel)
+                except Exception as vm_exc:
+                    logger.warning(
+                        "[MarketReview] Failed to build merged market review ViewModel: %s",
+                        vm_exc,
+                    )
                 logger.info(
                     "[MarketReview] component=market_review action=skip_standalone_notification "
                     "trigger_source=%s query_id=%s region=%s",
@@ -367,6 +725,7 @@ def run_market_review(
                     attempts=0,
                 )
             elif send_notification and notifier.is_available():
+                _emit_progress(96, _get_market_review_progress_text(report_language, "notify"))
                 # 添加标题
                 report_content = _render_market_review_payload_markdown(
                     market_review_payload,
@@ -378,13 +737,26 @@ def run_market_review(
                     "route_type": "report",
                 }
                 try:
-                    supports_payload = (
-                        "structured_payload" in inspect.signature(notifier.send).parameters
-                    )
+                    send_params = inspect.signature(notifier.send).parameters
                 except (TypeError, ValueError):
-                    supports_payload = False
-                if supports_payload:
+                    send_params = {}
+                if "structured_payload" in send_params:
                     send_kwargs["structured_payload"] = market_review_payload
+                if "viewmodel" in send_params:
+                    try:
+                        review_viewmodel = build_market_review_viewmodel_from_context(
+                            overview=primary_overview,
+                            payload=market_review_payload,
+                            report_markdown=report_content,
+                            report_language=getattr(runtime_config, "report_language", "zh"),
+                        )
+                        if review_viewmodel is not None:
+                            send_kwargs["viewmodel"] = review_viewmodel
+                    except Exception as vm_exc:
+                        logger.warning(
+                            "[MarketReview] Failed to build market review ViewModel; falling back to Markdown: %s",
+                            vm_exc,
+                        )
                 success = notifier.send(report_content, **send_kwargs)
                 _record_market_review_notification_run(
                     query_id=history_query_id,
@@ -440,9 +812,23 @@ def run_market_review(
                 )
             
             if return_structured:
+                if review_viewmodel is None:
+                    try:
+                        review_viewmodel = build_market_review_viewmodel_from_context(
+                            overview=primary_overview,
+                            payload=market_review_payload,
+                            report_markdown=markdown_report,
+                            report_language=getattr(runtime_config, "report_language", "zh"),
+                        )
+                    except Exception as vm_exc:
+                        logger.warning(
+                            "[MarketReview] Failed to build structured return ViewModel: %s",
+                            vm_exc,
+                        )
                 return MarketReviewRunResult(
                     report=review_report,
                     market_review_payload=market_review_payload,
+                    viewmodel=review_viewmodel,
                 )
             if merge_notification:
                 return merge_markdown_report
@@ -611,17 +997,16 @@ def _append_missing_sector_payload_block(
     payload: Dict[str, Any],
     *,
     title_prefix: str = "",
-    existing_markdown: Optional[Any] = None,
     segment_title_prefix: str = "",
 ) -> str:
-    markdown_to_check = markdown if existing_markdown is None else existing_markdown
+    markdown = strip_invalid_saved_ranking_tables(markdown, payload.get("concepts"))
     check_title_prefix = segment_title_prefix or title_prefix
     # OR-COR-e7c6a2d1：行业与概念分别判定缺失、分别补齐，避免全局判定连坐。
     has_industry = _markdown_has_sector_table(
-        markdown_to_check, title_prefix=check_title_prefix, part="industry"
+        markdown, title_prefix=check_title_prefix, part="industry"
     )
     has_concept = _markdown_has_sector_table(
-        markdown_to_check, title_prefix=check_title_prefix, part="concept"
+        markdown, title_prefix=check_title_prefix, part="concept"
     )
     sector_block = _render_sector_payload_markdown_block(
         payload,
@@ -647,6 +1032,12 @@ def _append_missing_sector_payload_block_to_market_segment(
 ) -> str:
     base = markdown.strip()
     check_title_prefix = segment_title_prefix or title_prefix
+    segment_span = _find_market_markdown_segment_span(base, check_title_prefix)
+    if segment_span is not None:
+        start, end = segment_span
+        segment = strip_invalid_saved_ranking_tables(base[start:end], payload.get("concepts"))
+        base = f"{base[:start]}{segment}{base[end:]}"
+        segment_span = start, start + len(segment)
     # OR-COR-e7c6a2d1：行业与概念分别判定缺失、分别补齐。
     has_industry = _markdown_has_sector_table(base, title_prefix=check_title_prefix, part="industry")
     has_concept = _markdown_has_sector_table(base, title_prefix=check_title_prefix, part="concept")
@@ -659,13 +1050,11 @@ def _append_missing_sector_payload_block_to_market_segment(
     if not sector_block:
         return base
 
-    segment_span = _find_market_markdown_segment_span(base, check_title_prefix)
     if segment_span is None:
         return _append_missing_sector_payload_block(
             base,
             payload,
             title_prefix=title_prefix,
-            existing_markdown=base,
             segment_title_prefix=check_title_prefix,
         )
 
@@ -761,16 +1150,22 @@ _INDUSTRY_SECTOR_MARKERS = (
 # OR-COR-9bf864ce：两条生成路径（正文 _build_sector_block 与兜底 _render_sector_payload_block）
 # 的概念标题与表头。
 _CONCEPT_SECTOR_MARKERS = (
+    "#### 领涨题材",
+    "#### 领跌题材",
     "#### 概念板块领涨",
     "#### 概念板块领跌",
     "#### 领涨概念",
     "#### 领跌概念",
+    "#### Leading Themes",
+    "#### Lagging Themes",
     "#### Leading Concept Themes",
     "#### Lagging Concept Themes",
     "#### Leading Concepts",
     "#### Lagging Concepts",
+    "| 排名 | 题材 |",
     "| 排名 | 概念板块 |",
     "| 排名 | 概念 |",
+    "| Rank | Theme |",
     "| Rank | Concept |",
 )
 
@@ -796,17 +1191,13 @@ def _render_sector_payload_block(
     include_concept: bool = True,
 ) -> str:
     sectors = payload.get("sectors")
-    concepts = payload.get("concepts")
     if not isinstance(sectors, dict):
         sectors = {}
-    if not isinstance(concepts, dict):
-        concepts = {}
     top = sectors.get("top") if isinstance(sectors.get("top"), list) else []
     bottom = sectors.get("bottom") if isinstance(sectors.get("bottom"), list) else []
-    concept_top = concepts.get("top") if isinstance(concepts.get("top"), list) else []
-    concept_bottom = concepts.get("bottom") if isinstance(concepts.get("bottom"), list) else []
-    # OR-COR-e7c6a2d1：行业与概念按缺失情况分别补齐，只渲染缺失的部分。
-    if not include_industry:
+    concept_top, concept_bottom = filter_concept_rankings(payload.get("concepts"))
+    has_concepts = bool(concept_top or concept_bottom)
+    if not include_industry or has_concepts:
         top, bottom = [], []
     if not include_concept:
         concept_top, concept_bottom = [], []
@@ -815,6 +1206,14 @@ def _render_sector_payload_block(
 
     language = normalize_report_language(payload.get("language"))
     lines = []
+    if any(
+        row.get("source") == BOARD_MOVERS_SAMPLE_SOURCE
+        for row in concept_top + concept_bottom
+    ):
+        lines.append(
+            "Source: Eastmoney board-movers sample, ranked by price change."
+            if language == "en" else "口径：东方财富板块异动样本，按涨跌幅排序。"
+        )
 
     def append_ranking_table(
         rows: List[Dict[str, Any]],
@@ -827,7 +1226,8 @@ def _render_sector_payload_block(
         if lines:
             lines.append("")
         if language == "en":
-            lines.extend([f"#### {heading_en}", "| Rank | Sector | Change |", "|------|--------|--------|"])
+            label = "Theme" if name_label == "题材" else "Sector"
+            lines.extend([f"#### {heading_en}", f"| Rank | {label} | Change |", "|------|--------|--------|"])
         else:
             lines.extend([f"#### {heading_zh}", f"| 排名 | {name_label} | 涨跌幅 |", "|------|------|--------|"])
         for rank, item in enumerate(rows[:5], 1):
@@ -836,13 +1236,12 @@ def _render_sector_payload_block(
             name = str(item.get("name") or "-").strip() or "-"
             lines.append(f"| {rank} | {name} | {_format_sector_change_pct(item)} |")
 
-    # Issue #1584: 补建块同时渲染行业板块与概念排行，概念不再丢失。
     if include_industry:
         append_ranking_table(top, "领涨板块 Top 5", "Leading Sectors", "板块")
         append_ranking_table(bottom, "领跌板块 Top 5", "Lagging Sectors", "板块")
     if include_concept:
-        append_ranking_table(concept_top, "领涨概念 Top 5", "Leading Concepts", "概念")
-        append_ranking_table(concept_bottom, "领跌概念 Top 5", "Lagging Concepts", "概念")
+        append_ranking_table(concept_top, "领涨题材 Top 5", "Leading Themes", "题材")
+        append_ranking_table(concept_bottom, "领跌题材 Top 5", "Lagging Themes", "题材")
     return "\n".join(lines).strip()
 
 

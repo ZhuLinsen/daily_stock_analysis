@@ -7,7 +7,7 @@ Best suited for developers, debugging models and data sources locally, or runnin
 
 ## Environment Setup
 
-Requires **Python 3.10+** (Python 3.11 or 3.12 recommended). Launching the WebUI (`--serve` / `--serve-only`) from a source checkout also requires **Node.js `>=20.19.0 <27`** and **npm `>=10`** (unless prebuilt `static/` assets are already present):
+Requires **Python 3.10+** (Python 3.11 or 3.12 recommended). Launching the WebUI (`--serve` / `--serve-only`) from a source checkout also requires **Node.js `^20.19.0 || ^22.12.0 || >=24.0.0 <27`** and **npm `>=10`** (unless prebuilt `static/` assets are already present):
 
 ```bash
 git clone https://github.com/ZhuLinsen/daily_stock_analysis.git
@@ -36,7 +36,7 @@ python main.py --doctor
 python main.py
 
 # 3. Analyze specific tickers only (add --no-market-review because MARKET_REVIEW_ENABLED defaults to true)
-python main.py --stocks 600519,hk00700,AAPL,2330.TW --no-market-review
+python main.py --stocks 600519,hk00700,AAPL,2330.TW,BHP.AX --no-market-review
 
 # 4. Run full analysis + market review with verbose debug logs (suppresses outgoing notifications only)
 python main.py --debug --no-notify
@@ -57,7 +57,7 @@ python main.py --serve-only
 Note: `--dry-run` only skips LLM calls and notifications inside the stock pipeline. Because `MARKET_REVIEW_ENABLED` defaults to `true`, pass `--no-market-review` (and `--no-notify` to suppress outgoing pushes) whenever you only want to analyze specific tickers or verify data fetching and logs without invoking market-review LLM generation or notifications.
 
 :::note[WebUI Frontend Build Prerequisite]
-When running `python main.py --serve` or `--serve-only` from a source checkout, DSA auto-builds `apps/dsa-web` into `static/` on first launch if **Node.js `>=20.19.0 <27`** and **npm `>=10`** are available (or reuses prebuilt `static/` assets). Without either, the FastAPI backend starts normally, but opening `/` serves a `Frontend Not Built` page.
+When running `python main.py --serve` or `--serve-only` from a source checkout, DSA auto-builds `apps/dsa-web` into `static/` on first launch if **Node.js `^20.19.0 || ^22.12.0 || >=24.0.0 <27`** and **npm `>=10`** are available (or reuses prebuilt `static/` assets). Without either, the FastAPI backend starts normally, but opening `/` serves a `Frontend Not Built` page.
 :::
 
 ## Optional MCP Stdio Server
