@@ -1070,6 +1070,42 @@ def test_pushplus_preserves_near_limit_card_without_outlook_styles(body):
     assert "data-ogsc" not in card and "data-ogsb" not in card
 
 
+@pytest.mark.parametrize("with_body", [True, False])
+def test_pushplus_preserves_text_heavy_market_review_near_limit(with_body):
+    from src.notification_sender.pushplus_sender import PUSHPLUS_HTML_CARD_MAX_BYTES
+    from src.services.report_viewmodel import build_market_review_viewmodel
+
+    sample = _sample_market_review()
+    indices = [
+        SimpleNamespace(
+            name=index.name, code=index.code, current=float(index.close.replace(",", "")),
+            change_pct=float(index.change_pct[:-1]), amplitude=float(index.extras[0].value[:-1]),
+            amount=6240e8,
+        )
+        for index in sample.indices
+    ]
+    observation = "市场延续分化，成交和风险偏好尚未同步回升。留意午后板块轮动及收盘前流动性变化。"
+    markdown = sample.summary_markdown + "\n### 盘中走势与风险\n" + "\n".join(
+        f"{i}. 观察提示{observation}" for i in range(1, 74)
+    )
+    vm = build_market_review_viewmodel(
+        SimpleNamespace(date=sample.report_date, indices=indices), report_markdown=markdown,
+    )
+    sender = PushplusSender(SimpleNamespace(pushplus_token="tok", pushplus_topic=None, pushplus_max_bytes=20000))
+    with patch("src.notification_sender.pushplus_sender.requests.post") as post:
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"code": 200}
+        assert sender.send_to_pushplus(markdown if with_body else "", viewmodel=vm)
+    post.assert_called_once()
+    payload = post.call_args.kwargs["json"]
+    assert payload["template"] == "html"
+    html = payload["content"]
+    assert len(html.encode("utf-8")) <= PUSHPLUS_HTML_CARD_MAX_BYTES
+    assert html.count(observation) == 73
+    assert all(index.name in html for index in indices)
+    assert "prefers-color-scheme: dark" in html
+
+
 def test_pushplus_uses_card_html_under_19_5kb_and_falls_back_when_oversized():
     cfg = SimpleNamespace(pushplus_token="tok", pushplus_topic=None, pushplus_max_bytes=20000)
     sender = PushplusSender(cfg)

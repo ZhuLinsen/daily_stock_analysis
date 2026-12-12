@@ -303,11 +303,12 @@ def _resolve_templates_dir() -> Path:
     return repo_templates
 
 
-def render_email_card_html(viewmodel: Any, *, include_outlook: bool = True) -> Optional[str]:
+def render_email_card_html(viewmodel: Any, *, webview: bool = False) -> Optional[str]:
     """Render a ``DashboardReportViewModel`` or ``MarketReviewViewModel`` to rich card HTML.
 
     Returns ``None`` if Jinja2 or the template is unavailable so callers can
-    seamlessly fall back to ``markdown_to_html_document``.
+    seamlessly fall back to ``markdown_to_html_document``. Web views use compact
+    system font stacks and omit email-only styles to preserve the delivery budget.
     """
     if viewmodel is None:
         return None
@@ -372,7 +373,8 @@ def render_email_card_html(viewmodel: Any, *, include_outlook: bool = True) -> O
         "footer_meta": " · ".join(footer_parts),
         "disclaimer": str(getattr(viewmodel, "disclaimer", "") or ""),
         "ui": ui,
-        "dark_mode_css": email_dark_mode_css(_DARK_MODE_RULES, include_outlook=include_outlook),
+        "webview": webview,
+        "dark_mode_css": email_dark_mode_css(_DARK_MODE_RULES, include_outlook=not webview),
         "tone_class": _tone_class,
         "action_accent": _action_accent,
         "sniper_border": _sniper_border,

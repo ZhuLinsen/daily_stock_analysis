@@ -3,18 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="color-scheme" content="light dark">
+{% if not webview %}
 <meta name="supported-color-schemes" content="light dark">
+{% endif %}
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>{{ doc_title }}</title>
 <style>
-body{margin:0;padding:12px 8px;background:#f1f5f9;color:#1e293b;font:14px/1.55 -apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Segoe UI',Helvetica,Arial,sans-serif;-webkit-text-size-adjust:100%}
+body{margin:0;padding:12px 8px;background:#f1f5f9;color:#1e293b;font:14px/1.55 {% if webview %}system-ui,sans-serif{% else %}-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Segoe UI',Helvetica,Arial,sans-serif{% endif %};-webkit-text-size-adjust:100%}
 table{border-collapse:collapse}
 .w{width:100%}
 .fix{width:100%;table-layout:fixed}
 .card{background:#fff;color:#1e293b}
+{% if not webview %}
 .hero{background:#0f172a}
 .pad-main{padding:16px 18px}
-.num{font-variant-numeric:tabular-nums;font-family:-apple-system,BlinkMacSystemFont,'SFMono-Regular',Consolas,'PingFang SC',monospace}
+{% endif %}
+.num{font-variant-numeric:tabular-nums;font-family:{% if not webview %}-apple-system,BlinkMacSystemFont,'SFMono-Regular',Consolas,'PingFang SC',{% endif %}monospace}
 .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;line-height:1.4;white-space:nowrap}
 .sec{font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;padding-bottom:5px;border-bottom:1px solid #e2e8f0;margin:0 0 8px}
 .kpi{width:100%;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px}
@@ -41,7 +45,7 @@ body{padding:8px 4px!important}
 }
 </style>
 </head>
-<body style="margin:0;padding:12px 8px;font-size:14px;line-height:1.55">
+<body{% if not webview %} style="margin:0;padding:12px 8px;font-size:14px;line-height:1.55"{% endif %}>
 <table role="presentation" class="wrap" cellpadding="0" cellspacing="0" align="center" style="max-width:680px;width:100%;margin:0 auto;table-layout:fixed">
 <tr><td style="padding:0">
 <table role="presentation" class="hero" cellpadding="0" cellspacing="0" style="width:100%;border-radius:10px;margin-bottom:14px;table-layout:fixed">
