@@ -304,6 +304,27 @@ def test_email_card_html_combined_report_structure_and_size():
     assert "光模块业绩超预期" in html_doc
 
 
+def test_email_card_dark_mode_and_single_stock_pushplus_budget():
+    from src.notification_sender.pushplus_sender import PUSHPLUS_HTML_CARD_MAX_BYTES
+
+    vm = _sample_dashboard(include_market=False, stocks=(_sample_stock(),))
+    html_doc = render_email_card_html(vm)
+    assert html_doc is not None
+    assert len(html_doc.encode("utf-8")) <= PUSHPLUS_HTML_CARD_MAX_BYTES
+    assert "作战点位" in html_doc
+    assert '<meta name="color-scheme" content="light dark">' in html_doc
+    assert '<meta name="supported-color-schemes" content="light dark">' in html_doc
+    dark = html_doc.split("@media (prefers-color-scheme: dark){", 1)[1].split("}}", 1)[0]
+    assert ".card{background:#1e293b;color:#f1f5f9" in dark
+    assert ".red{color:#fecaca" in dark and ".green{color:#a7f3d0" in dark
+    assert "[data-ogsc] .card" in html_doc and "[data-ogsb] .card" in html_doc
+    # Without the stylesheet, the entire report below the hero must inherit client colors.
+    content = html_doc.split('class="card"', 1)[1]
+    assert 'class="w tint red"' in content
+    assert 'class="w tint green"' in content
+    assert not re.search(r'style="[^"]*\bcolor:', content)
+
+
 def test_email_card_html_escapes_untrusted_text():
     evil_stock = _sample_stock(name='<script>alert("xss")</script>')
     vm = _sample_dashboard(include_market=False, stocks=(evil_stock,))

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 邮件报告卡片和 Markdown 回退页面适配暗色模式，减少手机邮箱深色背景下文字难以辨认的问题（#2812）。
 - [改进] 发布门禁和各平台构建固定使用已验证的标签提交，公开镜像发布前检查发布说明和桌面附件。
 
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->

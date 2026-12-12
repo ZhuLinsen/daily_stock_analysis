@@ -560,6 +560,19 @@ class TestMarkdownToHtmlDocument(unittest.TestCase):
         self.assertNotIn("display:flex", html_doc.replace(" ", "").lower())
         self.assertNotIn("display:grid", html_doc.replace(" ", "").lower())
 
+    def test_dark_mode_and_stripped_styles_keep_fallback_text_readable(self):
+        doc = markdown_to_html_document("# 标题\n\n> **重点**\n\n|名称|价格|\n|---|---|\n|样本|12.34|")
+        self.assertIn('<meta name="color-scheme" content="light dark">', doc)
+        self.assertIn('<meta name="supported-color-schemes" content="light dark">', doc)
+        self.assertIn("@media (prefers-color-scheme: dark)", doc)
+        self.assertIn(".dsa-report-card,.dsa-table-wrap{background:#1e293b;color:#f1f5f9", doc)
+        self.assertIn("[data-ogsc] .dsa-table th", doc)
+        self.assertIn("[data-ogsb] blockquote", doc)
+        body = doc.split("</head>", 1)[1]
+        self.assertIn("<blockquote", body)
+        self.assertIn("12.34", body)
+        self.assertNotRegex(body, r'style="[^"]*(?:background|color):')
+
     def test_wide_financial_table_prevents_vertical_number_wrapping(self):
         md = (
             "## 大盘指数\n\n"
