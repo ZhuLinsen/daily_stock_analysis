@@ -41,6 +41,10 @@ daily_stock_analysis/
 
 ## GitHub Actions Configuration
 
+Use the `DSA_ENV_FILE` Actions secret for multiline dotenv settings. Nonempty individual settings take priority. A runner-provided `STOCK_LIST` also takes priority over the file. The workflow applies its defaults last. Use `${NAME}` to reference an earlier setting. Webhook body placeholders are preserved for the notification sender. You can supply both `LITELLM_CONFIG` and quoted multiline `LITELLM_CONFIG_YAML` in that secret. Keep credentials out of Variables.
+
+If both ports are set, Docker Compose uses the legacy `API_PORT` for the server, published port and health check. Running `python server.py` reads bind settings from the process environment only and still defaults to all interfaces. Running `python webui.py` prefers process settings over the file and defaults to loopback. Desktop settings retain the bind address.
+
 ### 1. Fork this Repository
 
 Click the `Fork` button in the upper right corner.
@@ -402,7 +406,7 @@ A Flex Web Service token can only download pre-configured Flex reports; it canno
 | `ENABLE_REALTIME_TECHNICAL_INDICATORS` | Intraday real-time technicals: Calculate MA5/MA10/MA20 and bull trends using real-time prices when enabled (Issue #234); uses yesterday's close if disabled. | `true` | Optional |
 | `ENABLE_CHIP_DISTRIBUTION` | Enable chip distribution analysis (this API is unstable, recommended to disable for cloud deployment). GitHub Actions users must set `ENABLE_CHIP_DISTRIBUTION=true` in Repository Variables to enable; disabled by default in workflows. | `true` | Optional |
 | `ENABLE_EASTMONEY_PATCH` | Eastmoney API patch: Recommended to set to `true` when Eastmoney APIs fail frequently (e.g., RemoteDisconnected, connection closed). Injects NID tokens and random User-Agents to reduce rate limiting probability. | `false` | Optional |
-| `REALTIME_SOURCE_PRIORITY` | Realtime quote priority (comma-separated). Actions leaves this empty when the Variable is unset, letting runtime select TickPlus / Tushare / free sources from configured keys. Explicit overrides are preserved; add `tickflow` explicitly to use TickFlow realtime quotes | See .env.example | Optional |
+| `REALTIME_SOURCE_PRIORITY` | Comma-separated realtime quote priority. Actions uses the first nonempty value from the individual Variable, the individual Secret, then `DSA_ENV_FILE`. If none is set, the runtime selects TickPlus, Tushare or free sources based on available keys. Include `tickflow` explicitly to use TickFlow realtime quotes. | See [configuration reference](env-reference.md) | Optional |
 | `ENABLE_FUNDAMENTAL_PIPELINE` | Master switch for fundamental aggregation; when disabled, returns `not_supported` block only, without altering the original analysis pipeline. | `true` | Optional |
 | `FUNDAMENTAL_STAGE_TIMEOUT_SECONDS` | Total latency budget for the fundamental stage (seconds) | `8.0` | Optional |
 | `FUNDAMENTAL_FETCH_TIMEOUT_SECONDS` | Timeout for a single capability source call; market-structure industry/concept rankings share this budget | `8.0` | Optional |

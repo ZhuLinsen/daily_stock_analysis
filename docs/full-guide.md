@@ -41,6 +41,10 @@ daily_stock_analysis/
 
 ## GitHub Actions 详细配置
 
+可将多行配置保存在 Actions 的 `DSA_ENV_FILE` Secret 中。单独设置的非空变量或 Secret 优先，`STOCK_LIST` 还会优先使用运行器注入的值。其余键从文件读取，最后应用工作流原有默认值。可用 `${NAME}` 引用上方已定义的配置，Webhook 正文模板中的占位符保留给通知程序处理。路由文件路径 `LITELLM_CONFIG` 和带引号的多行 `LITELLM_CONFIG_YAML` 可以一起配置。请勿将密钥放进 Variables。
+
+Docker Compose 兼容旧配置。若同时设置 `API_PORT` 与 `WEBUI_PORT`，服务、端口映射与健康检查统一采用 `API_PORT`。直接运行 `python server.py` 仅从进程读取监听参数，缺省仍监听所有网卡。运行 `python webui.py` 时进程参数先于配置文件，默认仅监听本机。桌面端保留监听地址设置。
+
 ### 1. Fork 本仓库
 
 点击右上角 `Fork` 按钮
@@ -469,7 +473,7 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 | `ENABLE_REALTIME_TECHNICAL_INDICATORS` | 盘中实时技术面：启用时用实时价计算 MA5/MA10/MA20 与多头排列（Issue #234）；关闭则用昨日收盘 | `true` | 可选 |
 | `ENABLE_CHIP_DISTRIBUTION` | 启用筹码分布分析（该接口不稳定，云端部署建议关闭）。GitHub Actions 用户需在 Repository Variables 中设置 `ENABLE_CHIP_DISTRIBUTION=true` 方可启用；workflow 默认关闭。 | `true` | 可选 |
 | `ENABLE_EASTMONEY_PATCH` | 东财接口补丁：东财接口频繁失败（如 RemoteDisconnected、连接被关闭）时建议设为 `true`，注入 NID 令牌与随机 User-Agent 以降低被限流概率 | `false` | 可选 |
-| `REALTIME_SOURCE_PRIORITY` | 实时行情源优先级，逗号分隔；Actions 未设置此 Variable 时保留空值，由运行时按已配置的 Key 自动选择 TickPlus / Tushare / 免费源；显式配置保持用户顺序。需要显式加入 `tickflow` 才会使用 TickFlow 实时行情。 | 见 `.env.example` | 可选 |
+| `REALTIME_SOURCE_PRIORITY` | 实时行情源优先级，逗号分隔。Actions 依次取非空的单项 Variable、单项 Secret 和 `DSA_ENV_FILE` 中的值。均未配置时由运行时按已配置的 Key 自动选择 TickPlus / Tushare / 免费源。需要显式加入 `tickflow` 才会使用 TickFlow 实时行情。 | 见 [配置参考](env-reference.md) | 可选 |
 | `ENABLE_FUNDAMENTAL_PIPELINE` | 基本面聚合总开关；关闭时仅返回 `not_supported` 块，不改变原分析链路 | `true` | 可选 |
 | `FUNDAMENTAL_STAGE_TIMEOUT_SECONDS` | 基本面阶段总时延预算（秒） | `8.0` | 可选 |
 | `FUNDAMENTAL_FETCH_TIMEOUT_SECONDS` | 单能力源调用超时（秒）；市场结构行业/概念排行也复用该预算 | `8.0` | 可选 |

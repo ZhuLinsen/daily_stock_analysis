@@ -66,7 +66,7 @@ jobs:
           # AI 配置
           # ==========================================
           GENERATION_BACKEND: ${{ vars.GENERATION_BACKEND || secrets.GENERATION_BACKEND }}
-          GENERATION_FALLBACK_BACKEND: ${{ vars.GENERATION_FALLBACK_BACKEND || secrets.GENERATION_FALLBACK_BACKEND || 'litellm' }}
+          GENERATION_FALLBACK_BACKEND: ${{ vars.GENERATION_FALLBACK_BACKEND || secrets.GENERATION_FALLBACK_BACKEND }}
           GENERATION_BACKEND_TIMEOUT_SECONDS: ${{ vars.GENERATION_BACKEND_TIMEOUT_SECONDS || secrets.GENERATION_BACKEND_TIMEOUT_SECONDS }}
           GENERATION_BACKEND_MAX_OUTPUT_BYTES: ${{ vars.GENERATION_BACKEND_MAX_OUTPUT_BYTES || secrets.GENERATION_BACKEND_MAX_OUTPUT_BYTES }}
           GENERATION_BACKEND_MAX_CONCURRENCY: ${{ vars.GENERATION_BACKEND_MAX_CONCURRENCY || secrets.GENERATION_BACKEND_MAX_CONCURRENCY }}
@@ -119,8 +119,8 @@ jobs:
           # Gemini AI（主选）
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || secrets.GEMINI_MODEL || 'gemini-4-hydrogen' }}
-          GEMINI_MODEL_FALLBACK: ${{ vars.GEMINI_MODEL_FALLBACK || secrets.GEMINI_MODEL_FALLBACK || 'gemini-3.5-flash-lite' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || secrets.GEMINI_MODEL }}
+          GEMINI_MODEL_FALLBACK: ${{ vars.GEMINI_MODEL_FALLBACK || secrets.GEMINI_MODEL_FALLBACK }}
           GEMINI_REQUEST_DELAY: '3.0'
           
           # AIHubMix（优先于 OPENAI_API_KEY，自动适配 base_url，推荐国内用户）
@@ -139,7 +139,7 @@ jobs:
           # Anthropic / Claude
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ANTHROPIC_API_KEYS: ${{ secrets.ANTHROPIC_API_KEYS }}
-          ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL || secrets.ANTHROPIC_MODEL || 'claude-sonnet-5-5' }}
+          ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL || secrets.ANTHROPIC_MODEL }}
 
           # 原生云厂商直连（Azure OpenAI / Foundry、Cohere、Vertex AI Express/ADC、Hugging Face）
           AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
@@ -372,7 +372,7 @@ jobs:
           
           # 方式一：企业微信 Webhook
           WECHAT_WEBHOOK_URL: ${{ secrets.WECHAT_WEBHOOK_URL }}
-          WECHAT_MSG_TYPE: ${{ vars.WECHAT_MSG_TYPE || secrets.WECHAT_MSG_TYPE || 'markdown' }}
+          WECHAT_MSG_TYPE: ${{ vars.WECHAT_MSG_TYPE || secrets.WECHAT_MSG_TYPE }}
           
           # 方式二：飞书 Webhook
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
@@ -390,7 +390,7 @@ jobs:
           EMAIL_SENDER: ${{ vars.EMAIL_SENDER || secrets.EMAIL_SENDER }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           EMAIL_RECEIVERS: ${{ vars.EMAIL_RECEIVERS || secrets.EMAIL_RECEIVERS }}
-          EMAIL_SENDER_NAME: ${{ vars.EMAIL_SENDER_NAME || secrets.EMAIL_SENDER_NAME || 'daily_stock_analysis股票分析助手' }}
+          EMAIL_SENDER_NAME: ${{ vars.EMAIL_SENDER_NAME || secrets.EMAIL_SENDER_NAME }}
           
           # 方式五：Pushover
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
@@ -412,7 +412,7 @@ jobs:
           CUSTOM_WEBHOOK_URLS: ${{ secrets.CUSTOM_WEBHOOK_URLS }}
           CUSTOM_WEBHOOK_BEARER_TOKEN: ${{ secrets.CUSTOM_WEBHOOK_BEARER_TOKEN }}
           CUSTOM_WEBHOOK_BODY_TEMPLATE: ${{ vars.CUSTOM_WEBHOOK_BODY_TEMPLATE || secrets.CUSTOM_WEBHOOK_BODY_TEMPLATE }}
-          WEBHOOK_VERIFY_SSL: ${{ vars.WEBHOOK_VERIFY_SSL || secrets.WEBHOOK_VERIFY_SSL || 'true' }}
+          WEBHOOK_VERIFY_SSL: ${{ vars.WEBHOOK_VERIFY_SSL || secrets.WEBHOOK_VERIFY_SSL }}
           
           # 方式八：Discord
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
@@ -444,46 +444,111 @@ jobs:
           NOTIFICATION_REPORT_CHANNELS: ${{ vars.NOTIFICATION_REPORT_CHANNELS || secrets.NOTIFICATION_REPORT_CHANNELS }}
           NOTIFICATION_ALERT_CHANNELS: ${{ vars.NOTIFICATION_ALERT_CHANNELS || secrets.NOTIFICATION_ALERT_CHANNELS }}
           NOTIFICATION_SYSTEM_ERROR_CHANNELS: ${{ vars.NOTIFICATION_SYSTEM_ERROR_CHANNELS || secrets.NOTIFICATION_SYSTEM_ERROR_CHANNELS }}
-          NOTIFICATION_DEDUP_TTL_SECONDS: ${{ vars.NOTIFICATION_DEDUP_TTL_SECONDS || secrets.NOTIFICATION_DEDUP_TTL_SECONDS || '0' }}
-          NOTIFICATION_COOLDOWN_SECONDS: ${{ vars.NOTIFICATION_COOLDOWN_SECONDS || secrets.NOTIFICATION_COOLDOWN_SECONDS || '0' }}
+          NOTIFICATION_DEDUP_TTL_SECONDS: ${{ vars.NOTIFICATION_DEDUP_TTL_SECONDS || secrets.NOTIFICATION_DEDUP_TTL_SECONDS }}
+          NOTIFICATION_COOLDOWN_SECONDS: ${{ vars.NOTIFICATION_COOLDOWN_SECONDS || secrets.NOTIFICATION_COOLDOWN_SECONDS }}
           NOTIFICATION_QUIET_HOURS: ${{ vars.NOTIFICATION_QUIET_HOURS || secrets.NOTIFICATION_QUIET_HOURS }}
           NOTIFICATION_TIMEZONE: ${{ vars.NOTIFICATION_TIMEZONE || secrets.NOTIFICATION_TIMEZONE }}
           NOTIFICATION_MIN_SEVERITY: ${{ vars.NOTIFICATION_MIN_SEVERITY || secrets.NOTIFICATION_MIN_SEVERITY }}
-          NOTIFICATION_DAILY_DIGEST_ENABLED: ${{ vars.NOTIFICATION_DAILY_DIGEST_ENABLED || secrets.NOTIFICATION_DAILY_DIGEST_ENABLED || 'false' }}
+          NOTIFICATION_DAILY_DIGEST_ENABLED: ${{ vars.NOTIFICATION_DAILY_DIGEST_ENABLED || secrets.NOTIFICATION_DAILY_DIGEST_ENABLED }}
 
           # ==========================================
           # 自选股配置
           # ==========================================
           # 避免直接写入 STOCK_LIST，保留同名 Environment variables 的 runner 环境值。
           STOCK_LIST_CONFIG: ${{ vars.STOCK_LIST || secrets.STOCK_LIST }}
-          MARKET_REVIEW_REGION: ${{ vars.MARKET_REVIEW_REGION || secrets.MARKET_REVIEW_REGION || 'cn' }}
-          MARKET_REVIEW_COLOR_SCHEME: ${{ vars.MARKET_REVIEW_COLOR_SCHEME || secrets.MARKET_REVIEW_COLOR_SCHEME || 'green_up' }}
+          MARKET_REVIEW_REGION: ${{ vars.MARKET_REVIEW_REGION || secrets.MARKET_REVIEW_REGION }}
+          MARKET_REVIEW_COLOR_SCHEME: ${{ vars.MARKET_REVIEW_COLOR_SCHEME || secrets.MARKET_REVIEW_COLOR_SCHEME }}
           
           # ==========================================
           # 运行配置 ⬅️ 新增！
           # ==========================================
-          REPORT_TYPE: ${{ vars.REPORT_TYPE || secrets.REPORT_TYPE || 'simple' }}
+          REPORT_TYPE: ${{ vars.REPORT_TYPE || secrets.REPORT_TYPE }}
           REPORT_LANGUAGE: ${{ vars.REPORT_LANGUAGE || secrets.REPORT_LANGUAGE || '' }}
-          REPORT_SHOW_LLM_MODEL: ${{ vars.REPORT_SHOW_LLM_MODEL || secrets.REPORT_SHOW_LLM_MODEL || 'true' }}
-          SINGLE_STOCK_NOTIFY: ${{ vars.SINGLE_STOCK_NOTIFY || secrets.SINGLE_STOCK_NOTIFY || 'false' }}
-          MARKET_REVIEW_ENABLED: ${{ vars.MARKET_REVIEW_ENABLED || secrets.MARKET_REVIEW_ENABLED || 'true' }}
-          ANALYSIS_DELAY: ${{ vars.ANALYSIS_DELAY || secrets.ANALYSIS_DELAY || '0' }}
-          TRADING_DAY_CHECK_ENABLED: ${{ vars.TRADING_DAY_CHECK_ENABLED || secrets.TRADING_DAY_CHECK_ENABLED || 'true' }}
+          REPORT_SHOW_LLM_MODEL: ${{ vars.REPORT_SHOW_LLM_MODEL || secrets.REPORT_SHOW_LLM_MODEL }}
+          SINGLE_STOCK_NOTIFY: ${{ vars.SINGLE_STOCK_NOTIFY || secrets.SINGLE_STOCK_NOTIFY }}
+          MARKET_REVIEW_ENABLED: ${{ vars.MARKET_REVIEW_ENABLED || secrets.MARKET_REVIEW_ENABLED }}
+          ANALYSIS_DELAY: ${{ vars.ANALYSIS_DELAY || secrets.ANALYSIS_DELAY }}
+          TRADING_DAY_CHECK_ENABLED: ${{ vars.TRADING_DAY_CHECK_ENABLED || secrets.TRADING_DAY_CHECK_ENABLED }}
           
           # ==========================================
           # 系统配置
           # ==========================================
-          LOG_LEVEL: INFO
-          MAX_WORKERS: ${{ vars.MAX_WORKERS || secrets.MAX_WORKERS || '1' }}
+          LOG_LEVEL: ${{ vars.LOG_LEVEL || secrets.LOG_LEVEL }}
+          MAX_WORKERS: ${{ vars.MAX_WORKERS || secrets.MAX_WORKERS }}
           PER_STOCK_TIMEOUT_SECONDS: ${{ vars.PER_STOCK_TIMEOUT_SECONDS || secrets.PER_STOCK_TIMEOUT_SECONDS }}
           # 筹码分布：默认 false（云端接口不稳定）；需启用时在 Settings → Variables 添加 ENABLE_CHIP_DISTRIBUTION=true
-          ENABLE_CHIP_DISTRIBUTION: ${{ vars.ENABLE_CHIP_DISTRIBUTION || secrets.ENABLE_CHIP_DISTRIBUTION || 'false' }}
+          ENABLE_CHIP_DISTRIBUTION: ${{ vars.ENABLE_CHIP_DISTRIBUTION || secrets.ENABLE_CHIP_DISTRIBUTION }}
           # 实时行情数据源优先级（未设置时由运行时按已配置的 Key 自动选择）
           # 可选值: tickplus, tencent, akshare_sina, efinance, akshare_em, tickflow, tushare
           # 推荐 TickPlus；未显式配置顺序时，TICKPLUS_API_KEY 自动启用 tickplus 优先。
-          REALTIME_SOURCE_PRIORITY: ${{ vars.REALTIME_SOURCE_PRIORITY }}
+          REALTIME_SOURCE_PRIORITY: ${{ vars.REALTIME_SOURCE_PRIORITY || secrets.REALTIME_SOURCE_PRIORITY }}
+          # 推荐的统一进阶配置入口：将任意多行 .env 内容放入单一 Secret/Variable（兼容并补充下方单项配置，
+          # 显式设置的单项 Secret/Variable 优先，未设置或自定义渠道/进阶参数自动从 DSA_ENV_FILE 生效）
+          DSA_ENV_FILE: ${{ secrets.DSA_ENV_FILE || vars.DSA_ENV_FILE }}
           
         run: |
+          # 单项 Secrets/Variables > runner 自选股 > DSA_ENV_FILE > 原工作流默认值。
+          # 用 dotenv 解析引号和多行 YAML，绝不把文件内容作为 shell 指令执行。
+          if [ -n "${DSA_ENV_FILE:-}" ]; then
+            umask 077
+            printf '%s\n' "$DSA_ENV_FILE" > .env
+            unset DSA_ENV_FILE
+            pairs="$(mktemp)"
+            trap 'rm -f -- "$pairs"' EXIT
+            python - <<'PY' > "$pairs"
+          import os
+          import re
+          import sys
+          from dotenv import dotenv_values
+          from src.core.config_manager import unescape_compose_sensitive_env_value
+          from src.core.desktop_runtime import RESERVED_RUNTIME_ENV_KEYS, resolve_dotenv_variables
+
+          raw = dotenv_values(".env", interpolate=False)
+          # 未配置的 Actions 映射是空串，不能盖掉文件中更早定义的引用值。
+          mapped = set(os.environ) | {"STOCK_LIST"}
+          for key in mapped:
+              if os.environ.get(key) == "":
+                  del os.environ[key]
+          values = resolve_dotenv_variables(raw, excluded_file_keys=RESERVED_RUNTIME_ENV_KEYS)
+          template = "CUSTOM_WEBHOOK_BODY_TEMPLATE"
+          if raw.get(template):
+              values[template] = unescape_compose_sensitive_env_value(template, raw[template])
+          for key, value in values.items():
+              # 只补全 Actions 显式映射的空值和 STOCK_LIST。额外的渠道由应用读取 .env。
+              if key not in mapped:
+                  continue
+              if not value or os.environ.get(key) or not re.fullmatch(r"[A-Z_][A-Z_0-9]*", key):
+                  continue
+              sys.stdout.buffer.write(f"{key}\0{value}\0".encode())
+          PY
+            while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+              export "$key=$value"
+            done < "$pairs"
+          fi
+
+          # 必须在解析文件之后应用默认值，避免抢占显式配置。
+          export GENERATION_FALLBACK_BACKEND="${GENERATION_FALLBACK_BACKEND:-litellm}"
+          export GEMINI_MODEL="${GEMINI_MODEL:-gemini-4-hydrogen}"
+          export GEMINI_MODEL_FALLBACK="${GEMINI_MODEL_FALLBACK:-gemini-3.5-flash-lite}"
+          export ANTHROPIC_MODEL="${ANTHROPIC_MODEL:-claude-sonnet-5-5}"
+          export WECHAT_MSG_TYPE="${WECHAT_MSG_TYPE:-markdown}"
+          export EMAIL_SENDER_NAME="${EMAIL_SENDER_NAME:-daily_stock_analysis股票分析助手}"
+          export WEBHOOK_VERIFY_SSL="${WEBHOOK_VERIFY_SSL:-true}"
+          export NOTIFICATION_DEDUP_TTL_SECONDS="${NOTIFICATION_DEDUP_TTL_SECONDS:-0}"
+          export NOTIFICATION_COOLDOWN_SECONDS="${NOTIFICATION_COOLDOWN_SECONDS:-0}"
+          export NOTIFICATION_DAILY_DIGEST_ENABLED="${NOTIFICATION_DAILY_DIGEST_ENABLED:-false}"
+          export MARKET_REVIEW_REGION="${MARKET_REVIEW_REGION:-cn}"
+          export MARKET_REVIEW_COLOR_SCHEME="${MARKET_REVIEW_COLOR_SCHEME:-green_up}"
+          export REPORT_TYPE="${REPORT_TYPE:-simple}"
+          export REPORT_SHOW_LLM_MODEL="${REPORT_SHOW_LLM_MODEL:-true}"
+          export SINGLE_STOCK_NOTIFY="${SINGLE_STOCK_NOTIFY:-false}"
+          export MARKET_REVIEW_ENABLED="${MARKET_REVIEW_ENABLED:-true}"
+          export ANALYSIS_DELAY="${ANALYSIS_DELAY:-0}"
+          export TRADING_DAY_CHECK_ENABLED="${TRADING_DAY_CHECK_ENABLED:-true}"
+          export LOG_LEVEL="${LOG_LEVEL:-INFO}"
+          export MAX_WORKERS="${MAX_WORKERS:-1}"
+          export ENABLE_CHIP_DISTRIBUTION="${ENABLE_CHIP_DISTRIBUTION:-false}"
+
           # 解析自选股配置：
           # 1. Repository/Environment secrets 或 Repository variables（STOCK_LIST_CONFIG）
           # 2. 同名 Environment variables 注入的 runner 环境变量（STOCK_LIST）
@@ -500,7 +565,7 @@ jobs:
             # 确保目录存在
             mkdir -p "$(dirname "$LITELLM_CONFIG")"
             # 写入配置文件（覆盖已有文件）
-            echo "$LITELLM_CONFIG_YAML" > "$LITELLM_CONFIG"
+            printf '%s\n' "$LITELLM_CONFIG_YAML" > "$LITELLM_CONFIG"
             echo "✅ LITELLM 配置文件已写入: $LITELLM_CONFIG"
           fi
 
