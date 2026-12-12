@@ -100,6 +100,10 @@ The change does not add response fields, SSE event types or report formatting.
 
 ## Acceptance And Session State
 
+Stored messages with the same timestamp are ordered by message ID. When the
+Agent loads recent history, it takes the newest IDs first within a tie and
+then presents the selected messages in chronological order.
+
 The endpoint checks the existing access and backend capability boundaries first.
 It prepares analysis context outside the acceptance write transaction, then
 commits the user message, explicit Skill selection and main discussion object
