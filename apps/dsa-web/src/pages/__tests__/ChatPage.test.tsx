@@ -1878,10 +1878,93 @@ describe('ChatPage', () => {
 
     const jumpButton = await screen.findByRole('button', { name: '查看最新消息' });
     expect(jumpButton).toBeInTheDocument();
+    expect(jumpButton).toHaveTextContent('有新消息');
 
     fireEvent.click(jumpButton);
 
     expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalled();
+  });
+
+  it('shows jump-to-bottom anchored inside the message region above the input area and reserves desktop top clearance', async () => {
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: '请分析 600519' },
+      { id: 'assistant-1', role: 'assistant', content: '长篇问股报告内容', skillName: '趋势分析' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    const workspace = await screen.findByTestId('chat-workspace');
+    expect(workspace.className).toContain('lg:h-[calc(100vh-4.5rem)]');
+    expect(workspace.className).not.toContain('lg:h-[calc(100vh-2rem)]');
+
+    const viewport = await screen.findByTestId('chat-message-scroll');
+    Object.defineProperty(viewport, 'scrollTop', { configurable: true, writable: true, value: 0 });
+    Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 400 });
+    Object.defineProperty(viewport, 'scrollHeight', { configurable: true, value: 1200 });
+
+    fireEvent.scroll(viewport);
+
+    const jumpButton = await screen.findByRole('button', { name: '回到底部' });
+    expect(jumpButton).toBeInTheDocument();
+    expect(jumpButton).toHaveTextContent('回到底部');
+
+    const messageRegion = screen.getByTestId('chat-message-region');
+    const inputRegion = screen.getByTestId('chat-input-region');
+    const jumpAnchor = screen.getByTestId('chat-jump-bottom-anchor');
+    expect(messageRegion.contains(jumpAnchor)).toBe(true);
+    expect(inputRegion.contains(jumpAnchor)).toBe(false);
+    expect(
+      messageRegion.compareDocumentPosition(inputRegion) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    fireEvent.click(jumpButton);
+    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalledWith({
+      behavior: 'smooth',
+      block: 'nearest',
+    });
+    expect(screen.queryByRole('button', { name: '回到底部' })).not.toBeInTheDocument();
+  });
+
+  it('keeps static jump-to-bottom label when a stream times out without appending an assistant reply', async () => {
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: '请分析 600519' },
+      { id: 'assistant-1', role: 'assistant', content: '既有历史回复', skillName: '趋势分析' },
+    ];
+    mockStoreState.loading = true;
+    mockStoreState.progressSteps = [{ type: 'thinking', step: 1, message: '正在检索行情' }];
+
+    const { rerender } = render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    const viewport = await screen.findByTestId('chat-message-scroll');
+    Object.defineProperty(viewport, 'scrollTop', { configurable: true, writable: true, value: 0 });
+    Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 400 });
+    Object.defineProperty(viewport, 'scrollHeight', { configurable: true, value: 1200 });
+    fireEvent.scroll(viewport);
+
+    expect(await screen.findByRole('button', { name: '回到底部' })).toHaveTextContent('回到底部');
+
+    // Stream terminates with timeout: loading & progressSteps clear, no assistant reply appended
+    mockStoreState.loading = false;
+    mockStoreState.progressSteps = [];
+    mockStoreState.terminalStatus = 'timeout';
+
+    rerender(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    const jumpButton = await screen.findByRole('button', { name: '回到底部' });
+    expect(jumpButton).toHaveTextContent('回到底部');
+    expect(screen.queryByRole('button', { name: '查看最新消息' })).not.toBeInTheDocument();
   });
 });
 
