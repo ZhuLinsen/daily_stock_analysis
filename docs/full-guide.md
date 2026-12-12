@@ -2148,6 +2148,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
    如需额外暴露宏观工具（`fxmacrodata_*`），可追加 `--include-macro`。
 
 默认安全边界：
-- 仅开放 `ToolSurface` 中声明为 `read_only=True` 的工具，以及 `resolve_stock`、`start_stock_analysis`、`get_analysis_status`、`get_latest_report`。
+- 仅开放 `ToolSurface` 中声明为 `read_only=True` 的工具，以及 `resolve_stock`（支持单个 `query` 或批量 `queries`，最多 20 条）、`start_stock_analysis`、`get_analysis_status`、`get_latest_report`。
+- 批量调用 `resolve_stock` 时（如 `{"queries": ["600519", "sh000016", "csi999999"]}`），即使包含未识别项也会返回 `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}`：顶层 `ok` 仅表示批次处理完成，单项是否成功以 `results` 中各元素的 `ok` 为准。
 - 默认关闭 `get_portfolio_snapshot` 与所有写配置能力；`start_stock_analysis` 默认 `notify=False`，避免外部 Agent 自动触发群推送。
 - `start_stock_analysis` 会消耗模型调用额度并保存本地分析报告；部分行情与检索工具可能更新本地缓存。

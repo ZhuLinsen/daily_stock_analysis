@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] 只读 MCP 工具 `resolve_stock` 新增可选批量参数 `queries`（支持最多 20 条代码/名称混合解析并返回逐项结果与汇总计数，保持单条 `query` 契约完全兼容）；同时在 `build_mcp_server` 中按需关闭 MCP SDK 前置参数校验并补齐应用层类型检查，统一所有 `tools/call` 无效参数均返回结构化 JSON `{"ok": false, "error": "invalid_arguments"}` 与 `isError=true`，并同步更新中英文指南批量示例与真实 MCP SDK 回归测试。
 - [修复] ETF 轮动的未复权判定改为涨跌分别按交易所上限复利计算，并留出涨跌停价按 0.001 元取整的余量：此前用上涨上限统一判断跌幅会放过缺口后的腰斩，严格按 20% 判断又会把按报价单位取整的合法涨停误剔除。
 - [修复] ETF 轮动拒绝某个数据源的行情时，把该数据源记为成功并结算半开探测：否则探测名额被占满，后续不传校验器的普通取数会跳过已恢复的来源。
 - [修复] ETF 轮动的未复权数据源不再直接判死整个标的：剔除校验通过新增的 `DataFetcherManager.get_daily_data(daily_validator=...)` 回调放进数据源 fallback 循环，首个源返回未复权价格时继续尝试后续前复权源；消费者自定义的拒绝不计入数据源健康度，其他调用方不传该参数时行为不变。
