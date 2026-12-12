@@ -118,6 +118,7 @@ from src.schemas.decision_action import build_action_fields, normalize_decision_
 from src.schemas.decision_scale import (
     CANONICAL_DECISION_SCALE_PROMPT_EN,
     CANONICAL_DECISION_SCALE_PROMPT_ZH,
+    extract_decision_guardrail_reason,
     score_band_metadata,
 )
 from src.schemas.report_schema import AnalysisReportSchema
@@ -2402,7 +2403,15 @@ def populate_decision_action_fields(
         report_type=report_type,
         report_language=getattr(result, "report_language", "zh"),
         sentiment_score=getattr(result, "sentiment_score", None),
-        guardrail_reason=getattr(result, "guardrail_reason", None),
+        guardrail_reason=extract_decision_guardrail_reason(
+            {
+                "guardrail_reason": getattr(result, "guardrail_reason", None),
+                "downgrade_reason": getattr(result, "downgrade_reason", None),
+                "decision_score_guardrail_reason": getattr(result, "decision_score_guardrail_reason", None),
+                "dashboard": getattr(result, "dashboard", None),
+                "metadata": getattr(result, "metadata", None),
+            }
+        ),
         align_with_score=align_with_score,
     )
     result.action = fields["action"]
