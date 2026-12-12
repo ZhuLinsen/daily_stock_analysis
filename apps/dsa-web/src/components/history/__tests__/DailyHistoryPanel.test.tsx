@@ -535,6 +535,30 @@ describe('DailyHistoryPanel', () => {
     expect(screen.getByTestId('daily-history-row-2')).toHaveTextContent('平安银行');
   });
 
+  it('blocks a reused id through a resync timeout until a verified snapshot is available', async () => {
+    const onSelect = vi.fn();
+    const before = { ...dailyResponse([latestOfStockA]), total: 2 };
+    const after = { ...dailyResponse([{ ...latestOfStockA, code: '000001', name: '平安银行' }]), total: 2 };
+    const more = { ...dailyResponse([supersededOfStockB]), total: 2 };
+    getDaily.mockResolvedValueOnce(before).mockResolvedValueOnce(more)
+      .mockResolvedValueOnce(after).mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce(after).mockResolvedValueOnce(more).mockResolvedValueOnce(after);
+    render(<DailyHistoryPanel onSelectRecord={onSelect} />);
+    fireEvent.click(await screen.findByTestId('daily-history-load-more'));
+    const retry = await screen.findByTestId('daily-history-retry');
+    const stale = screen.getByTestId('daily-history-row-11');
+    expect(stale).toBeDisabled();
+    fireEvent.click(stale);
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.click(retry);
+    expect(stale).toBeDisabled();
+    await screen.findByText('平安银行');
+    const current = screen.getByTestId('daily-history-row-11');
+    expect(current).toBeEnabled();
+    fireEvent.click(current);
+    expect(onSelect).toHaveBeenCalledWith(11);
+  });
+
   it('keeps the last visible archive on resync timeout and retries the same range', async () => {
     const first = { ...dailyResponse([latestOfStockA]), total: 2 };
     const next = { ...dailyResponse([supersededOfStockB]), total: 2 };

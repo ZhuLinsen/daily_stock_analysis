@@ -1676,7 +1676,7 @@ For this feature, the product behavior is:
 | `/api/v1/screening/screen/tasks` | POST | Submit a screening task (`SCREENING_ENABLED` must be enabled first); an optional anonymous `variant_seed` samples a bounded near-score combination per run while preserving materially superior candidates, filters, risk controls, and scores |
 | `/api/v1/screening/screen/tasks/{task_id}` | GET | Query screening task status and completed result |
 | `/api/v1/history` | GET | Query analysis history |
-| `/api/v1/history/daily` | GET | History lists individual stock reports newest first. Use Load more at the bottom. Without `date`, `total` counts reports and `analysis_count` is 1. Pick a Beijing date to see the latest report and count per stock for that day. Clear the date to restore all reports. Both views determine `is_latest` across pages and symbol aliases. |
+| `/api/v1/history/daily` | GET | History lists individual stock reports newest first. Use Load more at the bottom. Without `date`, `total` counts reports and `analysis_count` is 1. Pick a Beijing date to see the latest report and count per stock for that day. Clear the date to restore all reports. If history changes during pagination, old rows stay disabled until the refresh succeeds. Retry a failed refresh from the list. Both views determine `is_latest` across pages and symbol aliases. |
 | `/api/v1/history/{record_id}/share-image` | GET | Generate a historical-report PNG for browsers; requires an available `MD2IMG_ENGINE` |
 | `/api/v1/history/{record_id}/share-image-html` | GET | Generate restricted poster HTML for capture by the Electron desktop Chromium runtime |
 | `/api/v1/history/{record_id}/diagnostics` | GET | Query a historical report run diagnostic summary and sanitized copy text |

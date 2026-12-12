@@ -188,6 +188,7 @@ const DailyHistoryList: React.FC<{
   const [knownTotal, setKnownTotal] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [snapshotStale, setSnapshotStale] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const total = items.length;
   const partialError = loadFailed && total > 0;
@@ -247,12 +248,15 @@ const DailyHistoryList: React.FC<{
             dailyFirstPageToken(check.items) !== progress.firstPageToken;
         }
         if (!moved) {
+          setSnapshotStale(false);
           if (!dateKey) scrollMemory.current[ARCHIVE_PAGE_KEY] = progress.nextPage;
           progressRef.current = collectedById.size < (progress.snapshotTotal ?? 0)
             ? { ...progress, resyncThrough: undefined, nextPage: progress.nextPage + 1, stage: 'pages' }
             : null;
           return;
         }
+        // 旧 ID 可能已指向其他股票，保留可见行，但仅在新快照通过校验后恢复下钻。
+        setSnapshotStale(true);
         if (attempt + 1 < DAILY_MAX_RESYNC_ATTEMPTS) {
           progress = { ...newHistoryProgress(), resyncThrough: pageLimit };
         }
@@ -385,6 +389,9 @@ const DailyHistoryList: React.FC<{
           ? t('historyDaily.truncatedHint', { total: knownTotal, shown: total })
           : t(dateKey ? 'common.itemsCount' : 'historyDaily.reportCount', { count: total })}
       </p>
+      {snapshotStale ? (
+        <p role="status" className="text-[11px] text-warning">{t('historyDaily.stale')}</p>
+      ) : null}
       {items.map((item) => {
         const stockName = item.name || item.code;
         const score =
@@ -420,9 +427,10 @@ const DailyHistoryList: React.FC<{
             key={`${item.code}-${item.id}`}
             type="button"
             data-testid={`daily-history-row-${item.id}`}
+            disabled={snapshotStale}
             aria-pressed={isSelected}
             aria-label={t('history.itemAria', { name: stockName, code: item.code })}
-            className={`home-subpanel flex min-w-0 w-full cursor-pointer items-center px-3 py-2 text-left transition-colors ${
+            className={`home-subpanel flex min-w-0 w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 items-center px-3 py-2 text-left transition-colors ${
               // 选中态用非分层专用类：Tailwind 分层工具类会被 .home-subpanel 的
               // 同属性非分层规则覆盖（OR-COR-3a68c9f3）
               isSelected ? 'home-subpanel-selected' : ''

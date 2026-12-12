@@ -26,7 +26,10 @@ test('home starts with all reports, filters by date and clears back to all histo
     }
     return route.fulfill({ json: { skills: [], ready: true, checks: [], items: [], tasks: [], total: 0, page: 1 } });
   });
+  // Wait for the lazily loaded homepage to issue the first history request.
+  const firstHistory = page.waitForResponse('**/api/v1/history/daily?*');
   await page.goto('/');
+  await firstHistory;
   const panel = page.getByTestId('daily-history-panel').filter({ visible: true });
   const rows = panel.getByTestId(/^daily-history-row-/);
   const date = panel.getByTestId('daily-history-date-input');
