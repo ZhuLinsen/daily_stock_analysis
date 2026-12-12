@@ -1951,6 +1951,17 @@ describe('ChatPage', () => {
 
     expect(await screen.findByRole('button', { name: '回到底部' })).toHaveTextContent('回到底部');
 
+    // Progress can arrive while reading earlier messages, then disappear on timeout.
+    mockStoreState.progressSteps = [
+      ...mockStoreState.progressSteps,
+      { type: 'thinking', step: 2, message: '正在汇总' },
+    ];
+    rerender(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
     // Stream terminates with timeout: loading & progressSteps clear, no assistant reply appended
     mockStoreState.loading = false;
     mockStoreState.progressSteps = [];

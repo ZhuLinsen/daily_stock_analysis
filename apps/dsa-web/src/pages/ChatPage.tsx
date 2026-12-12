@@ -104,7 +104,8 @@ const ChatPage: React.FC = () => {
   } | null>(null);
   const [copyStatusByMessage, setCopyStatusByMessage] = useState<Record<string, 'copied' | 'failed'>>({});
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
-  const [hasNewMessagesBelow, setHasNewMessagesBelow] = useState(false);
+  const [hasNewReplyBelow, setHasNewReplyBelow] = useState(false);
+  const [hasNewProgressBelow, setHasNewProgressBelow] = useState(false);
   const [watchlistCodes, setWatchlistCodes] = useState<string[]>([]);
   const [isWatchlistActioning, setIsWatchlistActioning] = useState(false);
   const [watchlistMessage, setWatchlistMessage] = useState<{
@@ -278,6 +279,7 @@ const ChatPage: React.FC = () => {
   const lastMessageId = lastMessage?.id ?? null;
   const lastContentLength = lastMessage?.content.length ?? 0;
   const progressCount = progressSteps.length;
+  const hasNewMessagesBelow = hasNewReplyBelow || (hasNewProgressBelow && progressCount > 0);
 
   const syncScrollState = useCallback(() => {
     const viewport = messagesViewportRef.current;
@@ -290,7 +292,8 @@ const ChatPage: React.FC = () => {
     shouldStickToBottomRef.current = nearBottom;
     if (nearBottom) {
       setShowJumpToBottom(false);
-      setHasNewMessagesBelow(false);
+      setHasNewReplyBelow(false);
+      setHasNewProgressBelow(false);
     } else if (hasConversationContentRef.current) {
       setShowJumpToBottom(true);
     }
@@ -304,7 +307,8 @@ const ChatPage: React.FC = () => {
     shouldStickToBottomRef.current = true;
     pendingScrollBehaviorRef.current = behavior;
     setShowJumpToBottom(false);
-    setHasNewMessagesBelow(false);
+    setHasNewReplyBelow(false);
+    setHasNewProgressBelow(false);
   }, []);
 
   const handleMessagesScroll = useCallback(() => {
@@ -332,8 +336,7 @@ const ChatPage: React.FC = () => {
         (messages.length === prevSnapshot.messageCount &&
           messages.length > 0 &&
           (lastMessageId !== prevSnapshot.lastMessageId ||
-            lastContentLength > prevSnapshot.lastContentLength)) ||
-        progressCount > prevSnapshot.progressCount);
+            lastContentLength > prevSnapshot.lastContentLength)));
     contentSnapshotRef.current = {
       sessionId,
       messageCount: messages.length,
@@ -343,12 +346,14 @@ const ChatPage: React.FC = () => {
     };
 
     if (!isSameSession) {
-      setHasNewMessagesBelow(false);
+      setHasNewReplyBelow(false);
+      setHasNewProgressBelow(false);
     }
 
     if (!hasConversationContent) {
       setShowJumpToBottom(false);
-      setHasNewMessagesBelow(false);
+      setHasNewReplyBelow(false);
+      setHasNewProgressBelow(false);
       return;
     }
     const behavior = pendingScrollBehaviorRef.current;
@@ -356,7 +361,13 @@ const ChatPage: React.FC = () => {
     if (!shouldAutoScroll) {
       setShowJumpToBottom(true);
       if (didContentAdvance) {
-        setHasNewMessagesBelow(true);
+        setHasNewReplyBelow(true);
+      }
+      // Ephemeral progress can disappear on timeout without a new reply.
+      if (isSameSession && progressCount > prevSnapshot.progressCount) {
+        setHasNewProgressBelow(true);
+      } else if (progressCount === 0) {
+        setHasNewProgressBelow(false);
       }
       return;
     }
