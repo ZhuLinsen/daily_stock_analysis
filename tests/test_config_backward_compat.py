@@ -137,7 +137,10 @@ def test_actions_env_file_precedes_defaults_without_executing_dotenv(tmp_path):
     script = setup + """
 python - <<'PY'
 import json, os
-keys = ("STOCK_LIST", "MAX_WORKERS", "REPORT_TYPE", "LOG_LEVEL", "GEMINI_MODEL", "CUSTOM_WEBHOOK_BODY_TEMPLATE")
+keys = (
+    "STOCK_LIST", "MAX_WORKERS", "REPORT_TYPE", "LOG_LEVEL", "GEMINI_MODEL",
+    "CUSTOM_WEBHOOK_BODY_TEMPLATE", "REALTIME_SOURCE_PRIORITY", "NOTIFICATION_COOLDOWN_SECONDS",
+)
 print(json.dumps([os.environ.get(k, "") for k in keys]))
 PY
 """
@@ -145,6 +148,7 @@ PY
         'STOCK_LIST=AAPL\nMAX_WORKERS=4\nREPORT_TYPE=full\nLOG_LEVEL=DEBUG\n'
         'GEMINI_MODEL="sample model"\nLITELLM_CONFIG=conf/routes.yaml\n'
         'LITELLM_CONFIG_YAML=\'model_list:\n  - model_name: example\'\n'
+        'REALTIME_SOURCE_PRIORITY=tushare,tencent\nNOTIFICATION_COOLDOWN_SECONDS=45\n'
         'OPENAI_API_KEY=$(touch unexpected)\n'
     )
     env = {**os.environ, **dict.fromkeys(step["env"], ""), "PYTHONUTF8": "1"}
@@ -159,8 +163,12 @@ PY
         assert not (tmp_path / "unexpected").exists()
         return json.loads(completed.stdout.splitlines()[-1])
 
-    assert resolve()[:4] == ["600519", "1", "simple", "INFO"]
-    assert resolve(DSA_ENV_FILE=file_config)[:5] == ["AAPL", "4", "full", "DEBUG", "sample model"]
+    defaults = resolve()
+    assert defaults[:4] == ["600519", "1", "simple", "INFO"]
+    assert defaults[6:] == ["", "0"]
+    from_file = resolve(DSA_ENV_FILE=file_config)
+    assert from_file[:5] == ["AAPL", "4", "full", "DEBUG", "sample model"]
+    assert from_file[6:] == ["tushare,tencent", "45"]
     assert yaml.safe_load((tmp_path / "conf/routes.yaml").read_text(encoding="utf-8")) == {
         "model_list": [{"model_name": "example"}],
     }
@@ -168,13 +176,16 @@ PY
         'REPORT_TYPE=full\nGEMINI_MODEL=${REPORT_TYPE}-sample\n'
         'CUSTOM_WEBHOOK_BODY_TEMPLATE={"content":$${content_json}}\n'
     )
-    assert resolve(DSA_ENV_FILE=references)[4:] == ["full-sample", '{"content":${content_json}}']
+    assert resolve(DSA_ENV_FILE=references)[4:6] == ["full-sample", '{"content":${content_json}}']
     assert resolve(DSA_ENV_FILE=references, REPORT_TYPE="simple")[4] == "simple-sample"
     assert resolve(DSA_ENV_FILE=file_config, STOCK_LIST="MSFT")[0] == "MSFT"
-    assert resolve(
+    explicit = resolve(
         DSA_ENV_FILE=file_config, STOCK_LIST="MSFT", STOCK_LIST_CONFIG="TSLA",
         MAX_WORKERS="2", LOG_LEVEL="ERROR",
-    )[:4] == ["TSLA", "2", "full", "ERROR"]
+        REALTIME_SOURCE_PRIORITY="tencent", NOTIFICATION_COOLDOWN_SECONDS="0",
+    )
+    assert explicit[:4] == ["TSLA", "2", "full", "ERROR"]
+    assert explicit[6:] == ["tencent", "0"]
 
 
 def test_cli_debug_overrides_configured_console_level():
