@@ -2039,6 +2039,7 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 ## Agent 工具数据缓存与持久化
 
 - `get_daily_history` 会先尝试复用本地 `stock_daily` 日线缓存；缓存新鲜且至少覆盖首页默认的 30 条记录时，不再重复请求外部数据源。
+- `get_daily_history` 的 `volume_ratio` 在前期均量非正、无法计算时为 `null`（首根日线仍为 `1.0`）。旧缓存中已有的有限量比保留原值。首次读取与命中缓存时，缺失的日涨跌幅（例如长桥首根日线的 `pct_chg`）均返回 `null`。价格或成交量恒定时，`get_volume_analysis` 的量价相关系数返回 `null`，其余指标照常返回。
 - 当 Agent 请求的天数多于本地缓存记录数时，工具会返回实际可用记录，并通过 `partial_cache=true`、`requested_days`、`actual_records` 标明这是部分缓存命中。
 - 缓存缺失或过期时，工具仍会按原逻辑从数据源获取日线数据；获取成功后会 best-effort 写回 `stock_daily`，保存失败不会阻断 Agent 回复。
 - `search_stock_news` 与 `search_comprehensive_intel` 成功返回后会 best-effort 写入 `news_intel`，复用现有 URL / fallback key 去重逻辑。
