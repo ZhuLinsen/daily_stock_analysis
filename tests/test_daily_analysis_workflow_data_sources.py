@@ -13,6 +13,13 @@ from src.config import Config
 WORKFLOW = Path(__file__).resolve().parents[1] / '.github/workflows/00-daily-analysis.yml'
 
 
+def test_finnhub_key_only_uses_a_secret_in_the_analysis_step():
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))
+    step = next(s for s in workflow['jobs']['analyze']['steps'] if s.get('name') == '执行股票分析')
+    assert step['env']['FINNHUB_API_KEY'] == '${{ secrets.FINNHUB_API_KEY }}'
+    assert WORKFLOW.read_text(encoding='utf-8').count('FINNHUB_API_KEY') == 2
+
+
 def _apply_actions_env(monkeypatch, *, tickplus='', tushare='', explicit=''):
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))
     step = next(s for s in workflow['jobs']['analyze']['steps'] if s.get('name') == '执行股票分析')

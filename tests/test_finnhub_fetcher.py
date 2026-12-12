@@ -74,6 +74,37 @@ class TestFinnhubFetcherFetchRaw(unittest.TestCase):
         self.fetcher._api_key = "test_key"
 
     @patch('data_provider.finnhub_fetcher.requests.get')
+    def test_credentials_stay_out_of_requests_urls_and_errors(self, mock_get):
+        import traceback
+        import requests
+        from data_provider.base import DataFetchError
+
+        self.fetcher._api_key = 'fixture-only-not-a-secret'
+        failure = requests.HTTPError('remote error ' + self.fetcher._api_key)
+        failure.response = _make_mock_response({}, 429)
+        mock_get.side_effect = failure
+        with patch.object(self.fetcher, 'random_sleep'), self.assertLogs(
+            'data_provider.finnhub_fetcher', level='DEBUG'
+        ) as logs:
+            try:
+                self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
+            except DataFetchError as exc:
+                trace = ''.join(traceback.format_exception(exc))
+            else:
+                self.fail('Expected daily fetch failure')
+            self.assertIsNone(self.fetcher.get_realtime_quote('AAPL'))
+            self.assertIsNone(self.fetcher.get_stock_name('AAPL'))
+
+        self.assertNotIn(self.fetcher._api_key, trace + ''.join(logs.output))
+        self.assertIn('429', trace)
+        self.assertEqual(len(mock_get.call_args_list), 3)
+        for call in mock_get.call_args_list:
+            self.assertNotIn(self.fetcher._api_key, call.args[0])
+            self.assertNotIn('token', call.kwargs['params'])
+            self.assertEqual(call.kwargs['headers']['X-Finnhub-Token'], self.fetcher._api_key)
+            self.assertFalse(call.kwargs['allow_redirects'])
+
+    @patch('data_provider.finnhub_fetcher.requests.get')
     def test_fetch_raw_success(self, mock_get):
         mock_get.return_value = _make_mock_response({
             'c': [150.0],
