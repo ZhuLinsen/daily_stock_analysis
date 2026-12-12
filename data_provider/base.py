@@ -622,10 +622,10 @@ class BaseFetcher(ABC):
         # 量比：当日成交量 / 5日平均成交量
         # 注意：此处的 volume_ratio 是“日线成交量 / 前5日均量(shift 1)”的相对倍数，
         # 与部分交易软件口径的“分时量比（同一时刻对比）”不同，含义更接近“放量倍数”。
-        # 该行为目前保留（按需求不改逻辑）。
-        avg_volume_5 = df['volume'].rolling(window=5, min_periods=1).mean()
-        df['volume_ratio'] = df['volume'] / avg_volume_5.shift(1)
-        df['volume_ratio'] = df['volume_ratio'].fillna(1.0)
+        prior_avg = df['volume'].rolling(window=5, min_periods=1).mean().shift(1)
+        ratio = df['volume'] / prior_avg.where(prior_avg > 0)
+        # 首根日线沿用 1.0；已知均量非正时无法计算，保留缺失值。
+        df['volume_ratio'] = ratio.where(prior_avg.notna(), 1.0)
         
         # 保留2位小数
         for col in ['ma5', 'ma10', 'ma20', 'volume_ratio']:

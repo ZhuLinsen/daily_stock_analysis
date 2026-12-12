@@ -1863,6 +1863,7 @@ The ledger validates a manual or CSV sale against holdings on the trade date and
 ## Agent Tool Data Cache And Persistence
 
 - `get_daily_history` first tries to reuse local `stock_daily` daily-bar cache; when the cache is fresh and contains at least the dashboard default of 30 records, it avoids another external data-source request.
+- `get_daily_history` returns `volume_ratio: null` when the prior average volume is nonpositive and the ratio cannot be calculated (the first daily bar remains `1.0`). Previously cached finite ratios retain their stored values. Missing daily changes such as the first Longbridge bar’s `pct_chg` return `null` on both fetch and cache reads. If price or volume is constant, `get_volume_analysis` returns `null` for the correlation and includes the other metrics.
 - If Agent asks for more days than the local cache contains, the tool returns the available records and marks the response with `partial_cache=true`, `requested_days`, and `actual_records`.
 - When the cache is missing or stale, the tool keeps the original data-source fetch path; successful fetches are written back to `stock_daily` on a best-effort basis, and write failures do not block the Agent response.
 - `search_stock_news` and `search_comprehensive_intel` persist successful results to `news_intel` on a best-effort basis, reusing the existing URL / fallback-key deduplication logic.

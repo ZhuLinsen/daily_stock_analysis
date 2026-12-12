@@ -6,13 +6,19 @@ from __future__ import annotations
 import builtins
 import io
 import asyncio
+import json
 import unittest
 from contextlib import redirect_stderr
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from src.config import Config
-from src.mcp_server import McpReadOnlySurface, build_mcp_server, main as mcp_main
+from src.mcp_server import (
+    McpReadOnlySurface,
+    build_mcp_server,
+    main as mcp_main,
+    serialize_mcp_tool_result,
+)
 from src.services.report_builder_service import build_analysis_report_payload
 
 
@@ -454,6 +460,15 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
             return bool(response.root.isError)
 
         self.assertTrue(asyncio.run(invoke()))
+
+    def test_mcp_tool_result_serialization_rejects_nonfinite_numbers(self) -> None:
+        text = serialize_mcp_tool_result({"volume_ratio": None, "first_bar": 1.0})
+        self.assertEqual(json.loads(text), {"volume_ratio": None, "first_bar": 1.0})
+        self.assertNotIn("NaN", text)
+        json.dumps(json.loads(text), allow_nan=False)
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                serialize_mcp_tool_result({"volume_ratio": value})
 
 
 if __name__ == "__main__":

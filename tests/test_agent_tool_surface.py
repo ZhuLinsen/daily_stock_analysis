@@ -11,7 +11,14 @@ from unittest.mock import patch
 
 from src.agent.stock_scope import StockScope
 from src.agent.tool_surface import ToolSurface
-from src.agent.tools.execution import ToolAccessContext, check_tool_execution
+import pytest
+
+from src.agent.tools.execution import (
+    ToolAccessContext,
+    check_tool_execution,
+    redact_external_tool_result,
+    serialize_tool_result,
+)
 from src.agent.tools.registry import ToolDefinition, ToolParameter, ToolPolicy, ToolRegistry
 
 
@@ -1028,3 +1035,55 @@ def test_redacted_tool_result_hides_secrets_and_local_paths() -> None:
     assert "/Users/alice" not in result["result_text"]
     assert "[REDACTED]" in result["result_text"]
     assert "safe" in result["result_text"]
+
+
+def _ratio_tool(name: str, payload: dict) -> ToolRegistry:
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name=name,
+            description="Return a volume ratio payload.",
+            parameters=[],
+            handler=lambda: payload,
+            category="data",
+            policy=ToolPolicy.declared(read_only=True, side_effects=[], permissions=["test:read"]),
+        )
+    )
+    return registry
+
+
+def test_tool_surface_serializes_missing_volume_ratio_as_null() -> None:
+    result = ToolSurface(_ratio_tool("missing_ratio", {"volume_ratio": None})).execute_tool(
+        "missing_ratio",
+        {},
+    )
+
+    assert result["ok"] is True
+    assert json.loads(result["result_text"]) == {"volume_ratio": None}
+    json.dumps(json.loads(result["result_text"]), allow_nan=False)
+
+
+def test_tool_surface_rejects_nonfinite_tool_results() -> None:
+    result = ToolSurface(_ratio_tool("bad_ratio", {"volume_ratio": float("nan")})).execute_tool(
+        "bad_ratio",
+        {},
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == "serialization_error"
+    parsed = json.loads(result["result_text"])
+    assert parsed["code"] == "serialization_error"
+    assert "NaN" not in result["result_text"]
+    json.dumps(parsed, allow_nan=False)
+
+
+def test_serialize_tool_result_rejects_nonfinite_numbers() -> None:
+    assert json.loads(serialize_tool_result({"volume_ratio": None})) == {"volume_ratio": None}
+    assert json.loads(serialize_tool_result({"volume_ratio": 1.0})) == {"volume_ratio": 1.0}
+    for value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            serialize_tool_result({"volume_ratio": value})
+        with pytest.raises(ValueError):
+            redact_external_tool_result({"volume_ratio": value})
+        with pytest.raises(ValueError):
+            redact_external_tool_result('{"volume_ratio": NaN}')
