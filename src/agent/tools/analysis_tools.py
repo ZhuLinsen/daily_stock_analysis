@@ -360,7 +360,7 @@ get_volume_analysis_tool = ToolDefinition(
 
 def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
     """Detect common candlestick and chart patterns in recent price history."""
-    from src.services.history_loader import load_history_df
+    from src.services.history_loader import agent_volume_unverified, load_history_df
 
     df, source = load_history_df(stock_code, days=max(days, 120))
 
@@ -401,7 +401,7 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
         if "volume" not in df:
             return False
         try:
-            if df.attrs.get("volume_unverified"):
+            if df.attrs.get("volume_unverified") or agent_volume_unverified(stock_code):
                 return False
             # Decimal strings reject boolean flags and preserve equality at the 1.5x boundary.
             volumes = [Decimal(str(value)) for value in df["volume"].tail(6)]

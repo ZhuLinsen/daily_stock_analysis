@@ -9,11 +9,12 @@ Fixes #1066 – eliminates 45+ redundant HTTP requests per stock in Agent mode.
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
+from contextlib import contextmanager
 import contextvars
 import logging
 from datetime import date, datetime, timedelta
 from threading import Event, Lock
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import pandas as pd
 
@@ -109,6 +110,36 @@ def _history_code_candidates(stock_code: str, stock_identity=None) -> Tuple[List
         if candidate and candidate not in candidates:
             candidates.append(candidate)
     return candidates, normalized_code
+
+
+# Agent tools reload bars independently of the realtime trend overlay. Keep this
+# signal out of cached frames, which may be shared by concurrent analyses.
+_unverified_volume_code: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "_unverified_volume_code", default=None,
+)
+
+
+@contextmanager
+def agent_volume_scope(stock_code: str, *, unverified: bool) -> Iterator[None]:
+    """Limit an overlay's volume warning to the current Agent execution."""
+    token = _unverified_volume_code.set(stock_code if unverified else None)
+    try:
+        yield
+    finally:
+        _unverified_volume_code.reset(token)
+
+
+def agent_volume_unverified(stock_code: str) -> bool:
+    """Compare history identities so aliases match without mixing stocks and indices."""
+    code = _unverified_volume_code.get()
+    if code is None:
+        return False
+    if code == stock_code:
+        return True
+    from src.agent.tools.execution import get_tool_stock_identity
+
+    _, current = _history_code_candidates(stock_code, get_tool_stock_identity(stock_code))
+    return current == _history_code_candidates(code)[1]
 
 
 def _coerce_bar_date(value: Any) -> date:
