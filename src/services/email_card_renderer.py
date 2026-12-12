@@ -171,7 +171,7 @@ def _tone_class(tone: str) -> str:
     }.get((tone or "").lower(), "muted")
 
 
-_DARK_MODE_CSS = email_dark_mode_css({
+_DARK_MODE_RULES = {
     "body,.wrap": "background:#0f172a;color:#f1f5f9",
     ".card": "background:#1e293b;color:#f1f5f9",
     ".kpi,.box,.soft,.tag,.tint": "background:#334155",
@@ -184,7 +184,7 @@ _DARK_MODE_CSS = email_dark_mode_css({
     ".tint.green": "background:#064e3b",
     ".tint.blue": "background:#1e3a5f",
     ".tint.amber": "background:#623712",
-})
+}
 
 
 def _action_accent(tone: str) -> str:
@@ -303,7 +303,7 @@ def _resolve_templates_dir() -> Path:
     return repo_templates
 
 
-def render_email_card_html(viewmodel: Any) -> Optional[str]:
+def render_email_card_html(viewmodel: Any, *, include_outlook: bool = True) -> Optional[str]:
     """Render a ``DashboardReportViewModel`` or ``MarketReviewViewModel`` to rich card HTML.
 
     Returns ``None`` if Jinja2 or the template is unavailable so callers can
@@ -372,7 +372,7 @@ def render_email_card_html(viewmodel: Any) -> Optional[str]:
         "footer_meta": " · ".join(footer_parts),
         "disclaimer": str(getattr(viewmodel, "disclaimer", "") or ""),
         "ui": ui,
-        "dark_mode_css": _DARK_MODE_CSS,
+        "dark_mode_css": email_dark_mode_css(_DARK_MODE_RULES, include_outlook=include_outlook),
         "tone_class": _tone_class,
         "action_accent": _action_accent,
         "sniper_border": _sniper_border,

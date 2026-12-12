@@ -403,12 +403,14 @@ def _enhance_email_html(raw_html: str) -> str:
     return parser.get_html()
 
 
-def email_dark_mode_css(rules: Dict[str, str]) -> str:
+def email_dark_mode_css(rules: Dict[str, str], *, include_outlook: bool = True) -> str:
     """Apply the same palette to dark-mode media queries and Outlook's message wrapper."""
     media = []
     outlook = []
     for selectors, style in rules.items():
         media.append(f"{selectors}{{{style}}}")
+        if not include_outlook:
+            continue
         scoped = ",".join(
             f"[{attr}] {selector}"
             for attr in ("data-ogsc", "data-ogsb")

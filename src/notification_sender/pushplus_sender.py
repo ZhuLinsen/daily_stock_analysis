@@ -92,7 +92,8 @@ class PushplusSender:
         # 提供 ViewModel 且单封机构研报卡片 HTML <= 19.5KB 时，优先走原生 template="html"
         if viewmodel is not None:
             try:
-                card_html = render_email_card_html(viewmodel)
+                # PushPlus uses a web view. Keep dark media rules but save the Outlook-only CSS bytes.
+                card_html = render_email_card_html(viewmodel, include_outlook=False)
             except Exception as exc:
                 logger.warning("PushPlus HTML card render failed, falling back to markdown: %s", exc)
                 card_html = None

@@ -1044,6 +1044,32 @@ def test_discord_flattens_tables_and_custom_webhook_chunks_without_tail_loss():
     assert "尾部风险提示绝不丢弃！" in cw_posted[-1]
 
 
+@pytest.mark.parametrize("body", ["# fallback md", ""])
+def test_pushplus_preserves_near_limit_card_without_outlook_styles(body):
+    from src.notification_sender.pushplus_sender import PUSHPLUS_HTML_CARD_MAX_BYTES
+
+    # Extra 630 UTF-8 bytes: this card fit before dark mode, but Outlook selectors tipped it over.
+    stock = _sample_stock()
+    levels = tuple(
+        replace(level, note=level.note + "补" * 210) if level.tone == "stop" else level
+        for level in stock.sniper_levels
+    )
+    vm = _sample_dashboard(include_market=False, stocks=(replace(stock, sniper_levels=levels),))
+    sender = PushplusSender(SimpleNamespace(pushplus_token="tok", pushplus_topic=None, pushplus_max_bytes=20000))
+    with patch("src.notification_sender.pushplus_sender.requests.post") as post:
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"code": 200}
+        assert sender.send_to_pushplus(body, viewmodel=vm) is True
+    post.assert_called_once()
+    payload = post.call_args.kwargs["json"]
+    assert payload["template"] == "html"
+    card = payload["content"]
+    assert len(card.encode("utf-8")) <= PUSHPLUS_HTML_CARD_MAX_BYTES
+    assert "补" * 210 in card and "22.40元" in card
+    assert "prefers-color-scheme: dark" in card
+    assert "data-ogsc" not in card and "data-ogsb" not in card
+
+
 def test_pushplus_uses_card_html_under_19_5kb_and_falls_back_when_oversized():
     cfg = SimpleNamespace(pushplus_token="tok", pushplus_topic=None, pushplus_max_bytes=20000)
     sender = PushplusSender(cfg)
