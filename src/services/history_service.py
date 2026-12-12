@@ -509,12 +509,16 @@ class HistoryService:
 
     def get_daily_history(
         self,
-        query_date: date,
+        query_date: Optional[date],
         language: str = "zh",
         page: int = 1,
         limit: int = 20,
     ) -> Dict[str, Any]:
         """按北京时间分析生成日期获取每股当日最新分析（issue #1661）。
+
+        query_date 缺省时（issue #2789）返回全部历史记录按分析时间倒序的分页
+        结果（不做按日归组，每条记录一行，analysis_count=1），供首页历史区
+        「默认全量」视图使用；is_latest 仍按全局 per-code 最新 id 标注。
 
         存储层单次快照（``get_daily_history_snapshot``）按上海时区边界取当日
         per-raw-code 最新全集 + 当日份数 + 全局 per-code 最新 id → 按
@@ -525,37 +529,46 @@ class HistoryService:
         page = max(int(page or 1), 1)
         limit = max(int(limit or 20), 1)
 
-        day_start, day_end = self.shanghai_day_bounds_local(query_date)
-        records, global_latest_by_raw_code = self.db.get_daily_history_snapshot(
-            day_start=day_start, day_end=day_end,
-        )
+        if query_date is None:
+            # issue #2789：无日期 = 全量视图，存储层直接按分析时间倒序切页
+            records, total, global_latest_by_raw_code = self.db.get_daily_history_all_snapshot(
+                offset=(page - 1) * limit, limit=limit,
+            )
+            page_entries: List[Dict[str, Any]] = [
+                {"record": record, "day_count": 1} for record in records
+            ]
+        else:
+            day_start, day_end = self.shanghai_day_bounds_local(query_date)
+            records, global_latest_by_raw_code = self.db.get_daily_history_snapshot(
+                day_start=day_start, day_end=day_end,
+            )
 
-        # 规范化合并：同一 group key 只保留 id 最大的一条，当日份数求和
-        merged: Dict[str, Any] = {}
-        for record, day_count in records:
-            raw_code = str(getattr(record, "code", "") or "")
-            display_code = self._display_stock_code(raw_code)
-            group_key = self._daily_group_key(raw_code, display_code)
-            current = merged.get(group_key)
-            if current is None:
-                merged[group_key] = {"record": record, "day_count": day_count}
-            else:
-                current["day_count"] += day_count
-                if int(getattr(record, "id", 0) or 0) > int(getattr(current["record"], "id", 0) or 0):
-                    current["record"] = record
+            # 规范化合并：同一 group key 只保留 id 最大的一条，当日份数求和
+            merged: Dict[str, Any] = {}
+            for record, day_count in records:
+                raw_code = str(getattr(record, "code", "") or "")
+                display_code = self._display_stock_code(raw_code)
+                group_key = self._daily_group_key(raw_code, display_code)
+                current = merged.get(group_key)
+                if current is None:
+                    merged[group_key] = {"record": record, "day_count": day_count}
+                else:
+                    current["day_count"] += day_count
+                    if int(getattr(record, "id", 0) or 0) > int(getattr(current["record"], "id", 0) or 0):
+                        current["record"] = record
 
-        ordered = sorted(
-            merged.values(),
-            key=lambda entry: (
-                getattr(entry["record"], "created_at", None) or datetime.min,
-                int(getattr(entry["record"], "id", 0) or 0),
-            ),
-            reverse=True,
-        )
+            ordered = sorted(
+                merged.values(),
+                key=lambda entry: (
+                    getattr(entry["record"], "created_at", None) or datetime.min,
+                    int(getattr(entry["record"], "id", 0) or 0),
+                ),
+                reverse=True,
+            )
 
-        total = len(ordered)
-        start = (page - 1) * limit
-        page_entries = ordered[start:start + limit]
+            total = len(ordered)
+            start = (page - 1) * limit
+            page_entries = ordered[start:start + limit]
 
         # is_latest：与当日列表同一次读取快照的全局聚合（OR-COR-afa444c6），
         # 按规范化 code 归组取全局最大 id

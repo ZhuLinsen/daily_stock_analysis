@@ -3609,6 +3609,62 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         rows.sort(key=lambda item: (item[0].created_at, item[0].id), reverse=True)
         return rows, global_latest
 
+    def get_daily_history_all_snapshot(
+        self,
+        offset: int = 0,
+        limit: int = 20,
+    ) -> Tuple[List[AnalysisHistory], int, Dict[str, int]]:
+        """Read all eligible history records for the no-date daily panel (issue #2789).
+
+        与 ``get_daily_history_snapshot`` 同一口径（排除 MARKET 与 market_review），
+        但不做按日归组：返回全量记录按分析时间倒序的分页结果 + 总数 + 全局
+        per-code 最新 id（供 is_latest 时效性标注）。
+
+        快照一致性（OR-COR-55cf9873）：总数、分页记录与 per-code 最新 id 必须来自
+        **同一条语句**——仓库默认 SQLite 连接模式不自动开读事务，三条独立 SELECT
+        之间并发提交的写入会撕出「total 是旧快照、记录/最新 id 是新快照」的不一致
+        页。这里用窗口函数（``count(*) OVER ()`` + ``max(id) OVER (PARTITION BY
+        code)``）把三者压进同一语句：并发写入要么整体落在语句前、要么整体落在语句
+        后。窗口函数在 SQLite 3.25+ 可用（本项目最低版本远高于此）。
+
+        per-code 最新 id 只覆盖本页出现的 raw code（窗口按 code 分区即全表口径，
+        页内行取到的就是该 code 的真实全局最大值）；跨 code 写法的 group 级合并
+        由服务层按页内变体归并（分页视图下页外变体不可见，属既定粒度）。
+        """
+        history = AnalysisHistory.__table__
+        eligible = and_(
+            or_(history.c.report_type.is_(None), history.c.report_type != "market_review"),
+            history.c.code.not_in(("", "MARKET")),
+        )
+        with self.get_session() as session:
+            rows = session.execute(
+                select(
+                    AnalysisHistory,
+                    func.count().over().label("total_count"),
+                    func.max(history.c.id).over(partition_by=history.c.code).label("code_max_id"),
+                )
+                .where(eligible)
+                .order_by(history.c.created_at.desc(), history.c.id.desc())
+                .offset(offset)
+                .limit(limit)
+            ).all()
+            if rows:
+                records = [row[0] for row in rows]
+                total = int(rows[0][1] or 0)
+                global_latest: Dict[str, int] = {
+                    str(record.code): int(row[2]) for record, row in zip(records, rows)
+                }
+            else:
+                # 空页（偏移越界）：无行可承载窗口计数，退回单条 COUNT——
+                # 此时没有可撕裂的页内记录，只有总数需要给出。
+                records = []
+                total = int(
+                    session.execute(select(func.count()).select_from(history).where(eligible)).scalar()
+                    or 0
+                )
+                global_latest = {}
+        return list(records), total, global_latest
+
     def get_latest_analysis_by_query_id(
         self,
         query_id: str,

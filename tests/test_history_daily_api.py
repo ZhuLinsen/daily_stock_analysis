@@ -274,9 +274,35 @@ class HistoryDailyApiTestCase(unittest.TestCase):
         ids_two = {item["id"] for item in page_two.json()["items"]}
         self.assertFalse(ids_one & ids_two)
 
-    def test_missing_date_rejected(self) -> None:
+    def test_missing_date_returns_all_history_newest_first(self) -> None:
+        """issue #2789：date 缺省 = 全量历史按分析时间倒序（跨天、排除 MARKET/review）。"""
+        day_start, _day_end = HistoryService.shanghai_day_bounds_local(QUERY_DATE)
+        older_id = self._add_history("600519", day_start + timedelta(minutes=30), name="贵州茅台")
+        next_day = QUERY_DATE + timedelta(days=1)
+        next_day_start, _next_day_end = HistoryService.shanghai_day_bounds_local(next_day)
+        newer_id = self._add_history("000001", next_day_start + timedelta(minutes=10), name="平安银行")
+        # MARKET 与 market_review 与日期视图同口径排除
+        self._add_history("MARKET", next_day_start + timedelta(minutes=20), name="大盘复盘")
+        self._add_history(
+            "600519",
+            next_day_start + timedelta(minutes=25),
+            name="大盘复盘",
+            report_type="market_review",
+        )
+
         response = self.client.get("/api/v1/history/daily")
-        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual([item["id"] for item in payload["items"]], [newer_id, older_id])
+        for item in payload["items"]:
+            self.assertEqual(set(item.keys()), DAILY_CONTRACT_KEYS)
+            self.assertEqual(item["analysis_count"], 1)
+
+        # 分页在全量视图同样生效（按分析时间倒序切页）
+        paged = self.client.get("/api/v1/history/daily", params={"page": 2, "limit": 1})
+        self.assertEqual(paged.status_code, 200)
+        self.assertEqual([item["id"] for item in paged.json()["items"]], [older_id])
 
     def test_language_param_controls_label(self) -> None:
         day_start, _day_end = HistoryService.shanghai_day_bounds_local(QUERY_DATE)
@@ -636,6 +662,72 @@ class HistoryDailyApiTestCase(unittest.TestCase):
         self.assertEqual(requery["items"][0]["id"], sz_rep)
         self.assertEqual(requery["items"][0]["analysis_count"], 2)
         self.assertTrue(requery["items"][0]["is_latest"])
+
+    def test_all_snapshot_stays_consistent_when_concurrent_write_lands_after_total(self) -> None:
+        """OR-COR-55cf9873：无日期全量快照（issue #2789）的三条独立 SELECT——总数、
+        记录页、全局 per-code 最新 id——在仓库默认 SQLite 连接模式下不共享读事务
+        （SELECT 不自动开读事务），第一条总数查询读完后并发提交一条新报告，会读出
+        撕裂纹：total 是旧快照、records/global_latest 是新快照（total=1 但返回两条
+        记录、且列表外的新报告参与 is_latest 判定）。修复后三条查询合并为单条窗口
+        函数语句，并发写入要么整体落在语句前、要么整体落在语句后，不得撕裂。
+        """
+        day_start, _day_end = HistoryService.shanghai_day_bounds_local(QUERY_DATE)
+        self._add_history("600519", day_start + timedelta(hours=1), name="贵州茅台")
+        self._add_history("000002", day_start + timedelta(hours=2), name="万科")
+
+        original_session_local = self.db._SessionLocal
+        inserted: list = []
+
+        def interleaved_session():
+            session = original_session_local()
+            if inserted:
+                return session
+            original_execute = session.execute
+
+            def execute(statement, *args, **kwargs):
+                result = original_execute(statement, *args, **kwargs)
+                if not inserted:
+                    inserted.append(True)
+                    # 模拟并发提交：总数查询（旧实现第一条 SELECT）读完后新报告落库
+                    concurrent = AnalysisHistory(
+                        code="000003",
+                        name="并发新报告",
+                        report_type="detailed",
+                        sentiment_score=80,
+                        operation_advice="观望",
+                        trend_prediction="看多",
+                        query_id="test-q-concurrent-all-snapshot",
+                        created_at=day_start + timedelta(hours=3),
+                    )
+                    with original_session_local() as writer:
+                        writer.add(concurrent)
+                        writer.commit()
+                return result
+
+            session.execute = execute
+            return session
+
+        with patch.object(self.db, "_SessionLocal", side_effect=interleaved_session):
+            records, total, global_latest = self.db.get_daily_history_all_snapshot(limit=20)
+            payload = HistoryService(self.db).get_daily_history(None)
+
+        self.assertEqual(len(inserted), 1)
+        # 快照一致性：页容量足够容纳全部记录时，total 与记录行数必须同源
+        self.assertEqual(total, len(records))
+        self.assertEqual(total, 2)
+        record_ids = [int(record.id or 0) for record in records]
+        self.assertEqual(len(set(record_ids)), len(record_ids))
+        # 并发插入的报告整体落在快照之后：不混进本次记录，也不参与本次 is_latest
+        self.assertNotIn("000003", global_latest)
+        by_code: dict = {}
+        for record in records:
+            by_code.setdefault(str(record.code), []).append(int(record.id or 0))
+        for code, ids in by_code.items():
+            self.assertEqual(global_latest.get(code), max(ids))
+        # 服务层同一快照：total 与 items 行数同源，单码记录全部判「最新」
+        self.assertEqual(payload["total"], len(payload["items"]))
+        for item in payload["items"]:
+            self.assertTrue(item["is_latest"], item)
 
     def test_us_class_share_spellings_merge_into_one_group(self) -> None:
         """OR-COR-e330eb05：同日 BRK-B 与 BRK.B 是同一只伯克希尔的两种写法，必须
