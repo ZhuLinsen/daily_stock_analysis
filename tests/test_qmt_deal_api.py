@@ -101,7 +101,8 @@ def test_report_deals_creates_account_and_position(db_manager: DatabaseManager, 
     assert trade.trade_uid == "qmt_deal:testS:1000123"
 
     snapshot = _snapshot(db_manager, body["account_id"])
-    assert snapshot["total_cash"] == pytest.approx(0.0)
+    # 结算流水不参与回放现金：买入 10@120.4 → 现金 -1204
+    assert snapshot["total_cash"] == pytest.approx(-1204.0)
     position = next(p for p in snapshot["positions"] if p["symbol"] == "113002")
     assert position["quantity"] == pytest.approx(10.0)
     assert position["avg_cost"] == pytest.approx(120.4)
@@ -120,7 +121,7 @@ def test_repost_same_batch_is_idempotent(db_manager: DatabaseManager) -> None:
 
     trades = PortfolioRepository(db_manager).list_trades(first["account_id"], as_of=date(2026, 9, 12))
     assert len(trades) == 1
-    assert _snapshot(db_manager, first["account_id"])["total_cash"] == pytest.approx(0.0)
+    assert _snapshot(db_manager, first["account_id"])["total_cash"] == pytest.approx(-1204.0)
 
 
 def test_sell_after_buy_records_realized_pnl(db_manager: DatabaseManager) -> None:
@@ -134,7 +135,8 @@ def test_sell_after_buy_records_realized_pnl(db_manager: DatabaseManager) -> Non
     snapshot = _snapshot(db_manager, result["account_id"])
     # 已实现盈亏 = (110*10-2) - 100*10 = 98
     assert snapshot["realized_pnl"] == pytest.approx(98.0)
-    assert snapshot["total_cash"] == pytest.approx(0.0)
+    # 现金 = 买入 -1000 + 卖出净额 1098 = 98
+    assert snapshot["total_cash"] == pytest.approx(98.0)
     quantities = [p["quantity"] for p in snapshot["positions"]]
     assert all(abs(q) < 1e-9 for q in quantities)
 

@@ -37,6 +37,9 @@ PARTIAL_VALUATION_MARKETS = {"jp", "kr", "tw"}
 VALID_COST_METHODS = {"fifo", "avg"}
 VALID_SIDES = {"buy", "sell"}
 VALID_CASH_DIRECTIONS = {"in", "out"}
+# QMT 成交同步会为每笔成交额外写入一条等额反向的结算流水（note 前缀 qmt_deal_cash）。
+# 成交行本身已经体现现金变动，回放时必须跳过这些流水，否则成交的现金影响会被抵消。
+TRADE_SETTLEMENT_CASH_NOTE_PREFIX = "qmt_deal_cash"
 VALID_POSITION_CATEGORIES = {"stock", "etf", "fund", "convertible_bond"}
 VALID_BUY_LOGICS = {"dividend", "index_tracking", "automated", "undefined", "value"}
 VALID_CORPORATE_ACTIONS = {"cash_dividend", "split_adjustment"}
@@ -1015,6 +1018,9 @@ class PortfolioService:
 
         events = []
         for row in cash_ledger:
+            # 跳过成交结算流水：其现金影响已由对应成交行承担，重复计入会与成交行相互抵消
+            if str(getattr(row, "note", "") or "").startswith(TRADE_SETTLEMENT_CASH_NOTE_PREFIX):
+                continue
             events.append(("cash", row.event_date, row.id, row))
         for row in trades:
             events.append(("trade", row.trade_date, row.id, row))

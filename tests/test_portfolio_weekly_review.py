@@ -148,13 +148,13 @@ class WeeklyReviewTestCase(unittest.TestCase):
         账户 A（零现金起步）：
           09-10 买 600519 10股@100；09-11 快照（收盘 100）→ equity 0
           09-15 买 5股@120；09-17 卖 4股@150（note=qmt_deal → 自动策略）
-          09-18 收盘 140 → 期末持仓 11 股，现金 -1000-600+600+500+300
+          09-18 收盘 140 → 期末持仓 11 股，现金 -1000-600+600+500 = -500
         账户 B：
           09-10 买 000002 10股@10；09-16 全部卖出@12 → 周内清仓，已实现 +20
-        现金流：09-15 外部转入 500；09-16 qmt_deal_cash 结算流水 300（不计外部流，
-        但会计入回放现金余额 → equity_end 含这 300）
-        期望：A 周收益 840（= equity_end 1340 − equity_start 0 − 500）
-              总周收益 860；A 已实现 +200（自动）；B 已实现 +20（手动）
+        现金流：09-15 外部转入 500；09-16 qmt_deal_cash 结算流水 300（既不计外部流，
+        也不计入回放现金余额——成交行已体现现金变动）
+        期望：A 周收益 540（= equity_end 1040 − equity_start 0 − 500）
+              总周收益 560；A 已实现 +200（自动）；B 已实现 +20（手动）
               600519 归因 540（= 1540 − 1000 − 600 + 600，与现金流水无关）
         """
         account_a = self._create_account("AccountA")
@@ -262,17 +262,17 @@ class WeeklyReviewTestCase(unittest.TestCase):
         # 总览：周收益 = 期末权益 − 期初权益 − 外部净流入（qmt_deal_cash 不计）
         total = payload["overview"]["total"]
         self.assertAlmostEqual(total["net_flow_in"], 500.0, places=2)
-        self.assertAlmostEqual(total["weekly_return_amount"], 860.0, places=2)
+        self.assertAlmostEqual(total["weekly_return_amount"], 560.0, places=2)
         accounts = {item["account_name"]: item for item in payload["overview"]["accounts"]}
-        self.assertAlmostEqual(accounts["AccountA"]["weekly_return_amount"], 840.0, places=2)
+        self.assertAlmostEqual(accounts["AccountA"]["weekly_return_amount"], 540.0, places=2)
         self.assertAlmostEqual(accounts["AccountB"]["weekly_return_amount"], 20.0, places=2)
 
-        # 仓位 = 期末持仓市值 ÷ 期末权益（A 市值 1540/权益 1340；B 期末无持仓 → 0）
-        self.assertAlmostEqual(accounts["AccountA"]["position_ratio_pct"], 1540.0 / 1340.0 * 100.0, places=2)
+        # 仓位 = 期末持仓市值 ÷ 期末权益（A 市值 1540/权益 1040；B 期末无持仓 → 0）
+        self.assertAlmostEqual(accounts["AccountA"]["position_ratio_pct"], 1540.0 / 1040.0 * 100.0, places=2)
         self.assertAlmostEqual(accounts["AccountB"]["position_ratio_pct"], 0.0, places=2)
         self.assertAlmostEqual(total["mv_end"], 1540.0, places=2)
-        self.assertAlmostEqual(total["position_ratio_pct"], 1540.0 / 1360.0 * 100.0, places=2)
-        self.assertAlmostEqual(payload["summary"]["position_ratio_pct"], 1540.0 / 1360.0 * 100.0, places=2)
+        self.assertAlmostEqual(total["position_ratio_pct"], 1540.0 / 1060.0 * 100.0, places=2)
+        self.assertAlmostEqual(payload["summary"]["position_ratio_pct"], 1540.0 / 1060.0 * 100.0, places=2)
 
         # 已实现：A 卖出 4@150 成本 100 → +200（note=qmt_deal → 自动）；B +20（手动）
         realized = payload["realized"]
@@ -305,7 +305,7 @@ class WeeklyReviewTestCase(unittest.TestCase):
         listing = self.client.get("/api/v1/portfolio/weekly-reviews").json()
         self.assertEqual(listing["total"], 1)
         self.assertAlmostEqual(
-            listing["items"][0]["summary"]["weekly_return_amount"], 860.0, places=2
+            listing["items"][0]["summary"]["weekly_return_amount"], 560.0, places=2
         )
         self.assertEqual(detail["status"], "completed")
         self.assertFalse(detail["feishu_sent"])
