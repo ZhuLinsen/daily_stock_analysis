@@ -517,11 +517,22 @@ class FutuFetcher(BaseFetcher):
             return pd.DataFrame(columns=STANDARD_COLUMNS)
         out = df.copy()
         out["date"] = pd.to_datetime(out["date"]).dt.strftime("%Y-%m-%d")
+        out = out.sort_values("date", ascending=True).reset_index(drop=True)
         rename = {"open": "open", "high": "high", "low": "low", "close": "close", "volume": "volume"}
         out = out.rename(columns=rename)
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if "pct_chg" not in out.columns:
-            out["pct_chg"] = out["close"].pct_change() * 100
+            from .base import derive_pct_chg_with_missing_dates
+
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                out.get("date"),
+                out["close"],
+            )
+            out["pct_chg"] = raw_pct_chg.fillna(0.0)
         for col in STANDARD_COLUMNS:
             if col not in out.columns:
                 out[col] = None
-        return out[STANDARD_COLUMNS]
+        result = out[STANDARD_COLUMNS]
+        if pct_chg_missing_dates:
+            result.attrs["pct_chg_missing_dates"] = pct_chg_missing_dates
+        return result

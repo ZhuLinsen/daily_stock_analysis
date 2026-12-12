@@ -366,6 +366,52 @@ class DataSourceUnavailableError(DataFetchError):
     pass
 
 
+def collect_missing_pct_chg_dates(
+    dates: Any,
+    raw_pct_chg: pd.Series,
+    closes: Any = None,
+) -> frozenset[str]:
+    """Return ISO date strings where derived ``pct_chg`` lacked a valid prior close."""
+    if dates is None or raw_pct_chg is None or len(raw_pct_chg) == 0:
+        return frozenset()
+    numeric_pct = pd.to_numeric(raw_pct_chg, errors="coerce")
+    missing_mask = numeric_pct.isna() | numeric_pct.isin([float("inf"), float("-inf")])
+    if closes is not None:
+        numeric_close = pd.to_numeric(
+            pd.Series(closes, index=numeric_pct.index),
+            errors="coerce",
+        )
+        valid_close = (
+            numeric_close.notna()
+            & ~numeric_close.isin([float("inf"), float("-inf")])
+            & (numeric_close > 0)
+        )
+        prev_valid_close = valid_close.shift(1, fill_value=False)
+        missing_mask = missing_mask | ~valid_close | ~prev_valid_close
+    if not bool(missing_mask.any()):
+        return frozenset()
+    date_series = pd.Series(dates, index=numeric_pct.index)
+    parsed_dates = pd.to_datetime(date_series.loc[missing_mask], errors="coerce")
+    return frozenset(parsed_dates.dt.strftime("%Y-%m-%d").dropna().tolist())
+
+
+def derive_pct_chg_with_missing_dates(
+    dates: Any,
+    closes: Any,
+) -> Tuple[pd.Series, frozenset[str]]:
+    """Derive ``pct_chg`` (%) from chronological closes without forward-filling invalid bars."""
+    close_series = pd.to_numeric(pd.Series(closes), errors="coerce")
+    valid_close = (
+        close_series.notna()
+        & ~close_series.isin([float("inf"), float("-inf")])
+        & (close_series > 0)
+    )
+    sanitized_close = close_series.where(valid_close)
+    raw_pct_chg = sanitized_close.pct_change(fill_method=None) * 100.0
+    missing_dates = collect_missing_pct_chg_dates(dates, raw_pct_chg, closes=close_series)
+    return raw_pct_chg, missing_dates
+
+
 class BaseFetcher(ABC):
     """
     数据源抽象基类

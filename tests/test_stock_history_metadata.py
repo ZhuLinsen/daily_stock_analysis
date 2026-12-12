@@ -16,6 +16,7 @@ from data_provider.efinance_fetcher import EfinanceFetcher
 from data_provider.pytdx_fetcher import PytdxFetcher
 from data_provider.tickflow_fetcher import TickFlowFetcher
 from data_provider.tushare_fetcher import TushareFetcher
+from data_provider.yfinance_fetcher import YfinanceFetcher
 from src.services.stock_service import StockService
 
 
@@ -184,3 +185,231 @@ class TestStockHistoryMetadata(unittest.TestCase):
         self.assertEqual(tf_unadj.attrs.get("price_adjustment"), "unadjusted")
         tf_fwd = TickFlowFetcher(api_key="test-key", kline_adjust="forward")._normalize_data(tf_raw, "600519")
         self.assertEqual(tf_fwd.attrs.get("price_adjustment"), "forward")
+
+    def test_history_preserves_genuine_zero_and_drops_non_finite_optional_metrics(self) -> None:
+        """Issue #2717: preserve real 0.0 values while turning NaN/Inf and synthesized placeholders into null."""
+        from data_provider.yfinance_fetcher import YfinanceFetcher
+
+        df = pd.DataFrame(
+            {
+                "date": ["2026-11-26", "2026-11-27", "2026-11-30"],
+                "open": [100.0, 100.0, 100.0],
+                "high": [101.0, 100.0, 102.0],
+                "low": [99.0, 100.0, 98.0],
+                "close": [100.0, 100.0, 101.0],
+                "volume": [0.0, float("nan"), 1500.0],
+                "amount": [0.0, float("inf"), 151500.0],
+                "pct_chg": [0.0, float("nan"), 1.0],
+            }
+        )
+        with patch("data_provider.base.DataFetcherManager", return_value=_StubFetcherManager(df, "StubFetcher")):
+            resp = _create_stocks_client().get("/api/v1/stocks/600519/history?period=daily&days=3")
+
+        self.assertEqual(resp.status_code, 200)
+        rows = resp.json()["data"]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["volume"], 0.0)
+        self.assertEqual(rows[0]["amount"], 0.0)
+        self.assertEqual(rows[0]["change_percent"], 0.0)
+        self.assertIsNone(rows[1]["volume"])
+        self.assertIsNone(rows[1]["amount"])
+        self.assertIsNone(rows[1]["change_percent"])
+
+        # Efinance raw payload without turnover column must not expose fake amount=0.0
+        ef_raw = pd.DataFrame(
+            {
+                "日期": ["2026-11-27", "2026-11-30"],
+                "开盘": [100.0, 100.0],
+                "最高": [101.0, 101.0],
+                "最低": [99.0, 99.0],
+                "收盘": [100.0, 100.0],
+                "成交量": [1000, 1200],
+                "涨跌幅": [0.5, 0.0],
+            }
+        )
+        ef_fetcher = EfinanceFetcher()
+        with patch.object(ef_fetcher, "_fetch_raw_data", return_value=ef_raw):
+            ef_df = ef_fetcher.get_daily_data("600519", start_date="2026-11-27", end_date="2026-11-30")
+        with patch("data_provider.base.DataFetcherManager", return_value=_StubFetcherManager(ef_df, "EfinanceFetcher")):
+            ef_payload = _create_stocks_client().get("/api/v1/stocks/600519/history?period=daily&days=2").json()
+        self.assertIsNone(ef_payload["data"][0]["amount"])
+        self.assertEqual(ef_payload["data"][1]["change_percent"], 0.0)
+
+        # Yfinance derived pct_chg: baseline-less first bar -> null, subsequent flat bar -> 0.0
+        yf_raw = pd.DataFrame(
+            {
+                "Date": pd.to_datetime(["2026-11-26", "2026-11-27", "2026-11-30"]),
+                "Open": [100.0, 100.0, 102.0],
+                "High": [101.0, 100.5, 103.0],
+                "Low": [99.0, 99.5, 101.0],
+                "Close": [100.0, 100.0, 102.0],
+                "Volume": [1000, 1000, 1500],
+            }
+        )
+        yf_fetcher = YfinanceFetcher()
+        with patch.object(yf_fetcher, "_fetch_raw_data", return_value=yf_raw):
+            yf_df = yf_fetcher.get_daily_data("AAPL", start_date="2026-11-26", end_date="2026-11-30")
+        with patch("data_provider.base.DataFetcherManager", return_value=_StubFetcherManager(yf_df, "YfinanceFetcher")):
+            yf_payload = _create_stocks_client().get("/api/v1/stocks/AAPL/history?period=daily&days=3").json()
+        self.assertIsNone(yf_payload["data"][0]["change_percent"])
+        self.assertEqual(yf_payload["data"][1]["change_percent"], 0.0)
+        self.assertEqual(yf_payload["data"][2]["change_percent"], 2.0)
+
+    def test_history_partial_missing_ohlc_emits_zero_sentinel_and_preserves_valid_close(self) -> None:
+        """Issue #2719: keep valid-close bars with 0.0 sentinel for missing open/high/low and drop invalid closes."""
+        df = pd.DataFrame(
+            {
+                "date": ["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30"],
+                "open": [99.0, 100.0, 100.0, float("nan")],
+                "high": [101.0, 102.0, 103.0, float("nan")],
+                "low": [98.0, 99.0, 99.0, 99.5],
+                "close": [100.0, float("inf"), 0.0, 100.5],
+                "volume": [1000.0, 900.0, 800.0, 1100.0],
+                "amount": [100000.0, 90000.0, 80000.0, 110550.0],
+                "pct_chg": [1.0, 0.0, 0.0, 0.5],
+            }
+        )
+        with patch("data_provider.base.DataFetcherManager", return_value=_StubFetcherManager(df, "StubFetcher")):
+            resp = _create_stocks_client().get("/api/v1/stocks/600519/history?period=daily&days=4")
+
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.json()
+        self.assertIs(payload["ohlc_synthesized"], False)
+        self.assertEqual([row["date"] for row in payload["data"]], ["2026-11-25", "2026-11-30"])
+        self.assertEqual(payload["data"][0]["open"], 99.0)
+        self.assertEqual(payload["data"][1]["close"], 100.5)
+        self.assertEqual(payload["data"][1]["open"], 0.0)
+        self.assertEqual(payload["data"][1]["high"], 0.0)
+        self.assertEqual(payload["data"][1]["low"], 99.5)
+
+    def test_history_all_missing_intraday_ohlc_flags_ohlc_synthesized(self) -> None:
+        df = pd.DataFrame(
+            {
+                "date": ["2026-11-27", "2026-11-30"],
+                "open": [float("nan"), float("nan")],
+                "high": [float("nan"), float("inf")],
+                "low": [float("nan"), -1.0],
+                "close": [100.0, 100.5],
+                "volume": [1000.0, 1100.0],
+                "pct_chg": [0.0, 0.5],
+            }
+        )
+        with patch("data_provider.base.DataFetcherManager", return_value=_StubFetcherManager(df, "StubFetcher")):
+            payload = _create_stocks_client().get("/api/v1/stocks/600519/history?period=daily&days=2").json()
+
+        self.assertIs(payload["ohlc_synthesized"], True)
+        self.assertEqual(len(payload["data"]), 2)
+        for row in payload["data"]:
+            self.assertEqual(row["open"], 0.0)
+            self.assertEqual(row["high"], 0.0)
+            self.assertEqual(row["low"], 0.0)
+
+    def test_longbridge_preserves_missing_returns_when_metadata_is_lost(self) -> None:
+        from data_provider.longbridge_fetcher import LongbridgeFetcher
+
+        closes = [0.0, 11.0, 11.0]
+        raw = pd.DataFrame({
+            "date": pd.date_range("2026-11-23", periods=3),
+            "open": closes, "high": closes, "low": closes, "close": closes,
+            "volume": [10] * 3, "turnover": [price * 10 for price in closes],
+        })
+        fetcher = LongbridgeFetcher()
+        with patch.object(fetcher, "_fetch_raw_data", return_value=raw):
+            bars = fetcher.get_daily_data("AAPL", start_date="2026-11-23", end_date="2026-11-25")
+        self.assertTrue(pd.isna(bars.iloc[0]["pct_chg"]))
+        self.assertTrue(pd.isna(bars.iloc[1]["pct_chg"]))
+        self.assertEqual(bars.iloc[2]["pct_chg"], 0.0)
+
+    def test_derived_pct_chg_marks_bar_after_invalid_close_as_null(self) -> None:
+        """Bar immediately after an invalid/dropped close must report change_percent=null rather than 0.0 or -100.0."""
+        yf_fetcher = YfinanceFetcher()
+        for invalid_close in (float("nan"), float("inf"), 0.0):
+            with self.subTest(invalid_close=invalid_close):
+                yf_raw = pd.DataFrame(
+                    {
+                        "Date": pd.to_datetime(["2026-11-25", "2026-11-26", "2026-11-27"]),
+                        "Open": [100.0, 100.0, 100.0],
+                        "High": [101.0, 101.0, 101.0],
+                        "Low": [99.0, 99.0, 99.0],
+                        "Close": [100.0, invalid_close, 100.0],
+                        "Volume": [1000, 1000, 1200],
+                    }
+                )
+                with patch.object(yf_fetcher, "_fetch_raw_data", return_value=yf_raw):
+                    yf_df = yf_fetcher.get_daily_data(
+                        "AAPL", start_date="2026-11-25", end_date="2026-11-27"
+                    )
+                with patch(
+                    "data_provider.base.DataFetcherManager",
+                    return_value=_StubFetcherManager(yf_df, "YfinanceFetcher"),
+                ):
+                    payload = (
+                        _create_stocks_client()
+                        .get("/api/v1/stocks/AAPL/history?period=daily&days=3")
+                        .json()
+                    )
+                self.assertEqual(
+                    [row["date"] for row in payload["data"]],
+                    ["2026-11-25", "2026-11-27"],
+                )
+                self.assertIsNone(payload["data"][0]["change_percent"])
+                self.assertIsNone(payload["data"][1]["change_percent"])
+
+    def test_alphavantage_missing_volume_reports_null_without_masking_explicit_zero(self) -> None:
+        """AlphaVantage omitted 5. volume must emit null volume/amount while explicit '0' stays 0.0."""
+        from unittest.mock import MagicMock
+
+        av_fetcher = AlphaVantageFetcher()
+        av_fetcher._api_key = "test-key"
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.return_value = None
+        mock_resp.json.return_value = {
+            "Time Series (Daily)": {
+                "2026-11-27": {
+                    "1. open": "102.0",
+                    "2. high": "103.0",
+                    "3. low": "101.0",
+                    "4. close": "102.0",
+                    "5. volume": "2500",
+                },
+                "2026-11-26": {
+                    "1. open": "100.0",
+                    "2. high": "101.0",
+                    "3. low": "99.0",
+                    "4. close": "100.0",
+                },
+                "2026-11-25": {
+                    "1. open": "100.0",
+                    "2. high": "100.0",
+                    "3. low": "100.0",
+                    "4. close": "100.0",
+                    "5. volume": "0",
+                },
+            }
+        }
+        with patch.object(av_fetcher, "random_sleep"), patch(
+            "data_provider.alphavantage_fetcher.requests.get",
+            return_value=mock_resp,
+        ):
+            av_df = av_fetcher.get_daily_data(
+                "AAPL", start_date="2026-11-25", end_date="2026-11-27"
+            )
+        with patch(
+            "data_provider.base.DataFetcherManager",
+            return_value=_StubFetcherManager(av_df, "AlphaVantageFetcher"),
+        ):
+            payload = (
+                _create_stocks_client()
+                .get("/api/v1/stocks/AAPL/history?period=daily&days=3")
+                .json()
+            )
+        rows = payload["data"]
+        self.assertEqual([r["date"] for r in rows], ["2026-11-25", "2026-11-26", "2026-11-27"])
+        self.assertEqual(rows[0]["volume"], 0.0)
+        self.assertEqual(rows[0]["amount"], 0.0)
+        self.assertIsNone(rows[1]["volume"])
+        self.assertIsNone(rows[1]["amount"])
+        self.assertEqual(rows[1]["change_percent"], 0.0)
+        self.assertEqual(rows[2]["volume"], 2500.0)
+        self.assertEqual(rows[2]["amount"], 255000.0)
+        self.assertEqual(rows[2]["change_percent"], 2.0)
