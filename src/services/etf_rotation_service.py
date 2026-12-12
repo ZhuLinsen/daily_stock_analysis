@@ -44,8 +44,7 @@ RECENT_TRADES_LIMIT = 10
 CASH_LABEL = "现金"
 # History starting this long after the requested start is flagged as truncated.
 TRUNCATED_HISTORY_TOLERANCE_DAYS = 30
-# ETF daily limits are 10%/20%; larger moves are almost always split/adjustment artifacts.
-SUSPICIOUS_DAILY_MOVE = 0.25
+JUMP_REASON = "非前复权数据（疑似拆分或复权缺失）"
 MAX_LISTED_JUMPS = 3
 # Shorter backtests make annualised figures meaningless; only the signal is shown.
 MIN_BACKTEST_YEARS = 1.0
@@ -197,7 +196,7 @@ def _reject_unadjusted_jumps(code: str, aligned: pd.Series) -> None:
     if not offenders:
         return
     listed = "、".join(f"{d:%Y-%m-%d}{v * 100:+.0f}%" for d, v in offenders[:MAX_LISTED_JUMPS])
-    raise ValueError(f"非前复权数据（疑似拆分或复权缺失）: {listed}")
+    raise ValueError(f"{JUMP_REASON}: {listed}")
 
 
 def _source_validator(code: str, end_day: date):
@@ -330,10 +329,19 @@ def _drop_unadjusted_jump_columns(
     return frame
 
 
+def _failure_summary(reason: str) -> str:
+    """Keep the first jump date and move ahead of provider diagnostics."""
+    _, marker, details = reason.partition(JUMP_REASON)
+    if marker:
+        # DataFetcherManager joins the individual source errors with newlines.
+        reason = marker + details.partition("\n")[0]
+    return reason[:60]
+
+
 def data_quality_warnings(loaded: LoadedPrices) -> List[str]:
     """Surface data issues that silently distort a backtest."""
     warnings: List[str] = [
-        f"{code} 数据获取失败，已从本次计算中剔除（{reason[:60]}）"
+        f"{code} 数据获取失败，已从本次计算中剔除（{_failure_summary(reason)}）"
         for code, reason in loaded.failed.items()
     ]
     limit = pd.Timestamp(loaded.requested_start) + pd.Timedelta(days=TRUNCATED_HISTORY_TOLERANCE_DAYS)
