@@ -6,7 +6,7 @@
 
 Docker Compose 同时设置两个端口时以旧版 `API_PORT` 为准。直接启动 `server.py` 仅使用进程中的 `WEBUI_HOST` 和 `WEBUI_PORT` 或旧版 `API_HOST` 和 `API_PORT`，缺省仍为全网卡监听。启动 `webui.py` 时进程设置优先于配置文件，默认只监听本机。桌面端保留监听地址设置。
 
-`dotenv
+```dotenv
 # ===================================
 # A股自选股智能分析系统 - 环境变量配置模板
 # 复制此文件为 .env 并填入真实配置
@@ -1155,4 +1155,4 @@ ADMIN_AUTH_ENABLED=false
 
 # Optional FXMacroData authorization; public USD data works without a key.
 FXMACRODATA_API_KEY=
-`
+```
