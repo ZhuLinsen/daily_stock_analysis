@@ -1633,6 +1633,39 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         self.assertEqual(prefixes[0], prefixes[2])
         self.assertNotEqual(prefixes[0], prefixes[1])
 
+    def test_worker_masks_query_keys_and_reports_disk_full_only_once(self) -> None:
+        root = logging.getLogger()
+        previous_handlers = list(root.handlers)
+        previous_level = root.level
+        queue = MagicMock()
+        output = io.StringIO()
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir, patch("sys.stdout", output):
+                try:
+                    cfg = SimpleNamespace(log_dir=tmp_dir, debug=True)
+                    self.assertTrue(_initialize_child_worker_logging(cfg, "offline", queue))
+                    try:
+                        raise OSError("failed /quote?symbol=AAPL&token=fixture-only-key")
+                    except OSError:
+                        root.exception("request failed: %s", "https://example.invalid/?api_key=fixture-only-key")
+                    files = list(Path(tmp_dir).glob("*.log"))
+                    self.assertEqual(len(files), 2)
+                    for text in [output.getvalue(), *(p.read_text(encoding="utf-8") for p in files)]:
+                        self.assertIn("symbol=AAPL", text)
+                        self.assertNotIn("fixture-only-key", text)
+                    with patch("logging.handlers.RotatingFileHandler.shouldRollover", side_effect=OSError("disk full")):
+                        root.warning("first failure")
+                        root.warning("still running")
+                    self.assertIn("still running", output.getvalue())
+                    queue.put_nowait.assert_called_once_with({"event": "worker_log_unavailable"})
+                finally:
+                    for handler in list(root.handlers):
+                        if handler not in previous_handlers:
+                            handler.close()
+        finally:
+            root.handlers[:] = previous_handlers
+            root.setLevel(previous_level)
+
     def test_parent_logs_worker_file_failure_without_consuming_result(self) -> None:
         service = RuntimeSchedulerService(config_provider=lambda: SimpleNamespace())
         context = MagicMock()

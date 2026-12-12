@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
+import re
 import os
 import secrets
 import signal
@@ -187,9 +188,47 @@ def _worker_console() -> Any:
     return None
 
 
-def _initialize_child_worker_logging(config: Any, log_id: str) -> bool:
+_WORKER_QUERY_SECRET = re.compile(
+    r"([?&](?:token|api_?key|access_token|key)=)[^&#\s]+", re.IGNORECASE,
+)
+
+
+class _WorkerFormatter(logging.Formatter):
+    """Filter formatted text, including exception tracebacks, without mutating shared records."""
+
+    def __init__(self, original: Optional[logging.Formatter]):
+        super().__init__()
+        self.original = original or logging.Formatter()
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _WORKER_QUERY_SECRET.sub(r"\1***", self.original.format(record))
+
+
+def _initialize_child_worker_logging(config: Any, log_id: str, result_queue: Any = None) -> bool:
     """Isolate rotation per scheduler instance, reusing its files across runs."""
     from src.logging_config import setup_logging
+
+    reported = False
+    report_lock = threading.Lock()
+
+    def report_error(_record: logging.LogRecord) -> None:
+        # Both rotation and stream errors reach handleError. Do not log recursively
+        # or write the unformatted record (which may include credentials) to stderr.
+        nonlocal reported
+        if result_queue is None:
+            return
+        with report_lock:
+            if not reported:
+                try:
+                    result_queue.put_nowait({"event": "worker_log_unavailable"})
+                    reported = True
+                except (OSError, ValueError):
+                    pass  # Worker teardown may already have closed the queue.
+
+    def configure_handler(handler: logging.Handler) -> None:
+        handler.setFormatter(_WorkerFormatter(handler.formatter))
+        if isinstance(handler, logging.FileHandler):
+            handler.handleError = report_error
 
     raw_log_dir = getattr(config, "log_dir", None)
     log_dir = (
@@ -210,6 +249,7 @@ def _initialize_child_worker_logging(config: Any, log_id: str) -> bool:
             log_dir=log_dir,
             console_level=console_level,
             debug=debug,
+            configure_handler=configure_handler,
         )
     except OSError as exc:
         # setup_logging may have installed some handlers before opening the
@@ -224,6 +264,7 @@ def _initialize_child_worker_logging(config: Any, log_id: str) -> bool:
             return False
         handler = logging.StreamHandler(stream)
         handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"))
+        configure_handler(handler)
         root.addHandler(handler)
         logger.log(
             max(logging.WARNING, console_level),
@@ -281,7 +322,8 @@ def _run_scheduled_analysis_process(
     try:
         _flush_logging_handlers()
         result_queue.put({
-            "success": success, "error": service._last_error,
+            "success": success,
+            "error": _WORKER_QUERY_SECRET.sub(r"\1***", service._last_error) if service._last_error else None,
             "skipped": service._last_skip_reason,
             # OR-COR-a35bdd10：子进程内被推迟的企微推送，交父进程代发。
             "pending_wecom_reports": _drain_pending_wecom_reports(),
@@ -547,7 +589,7 @@ class RuntimeSchedulerService:
         try:
             config = self._reload_config()
             if is_spawn_child:
-                if not _initialize_child_worker_logging(config, self._worker_log_id):
+                if not _initialize_child_worker_logging(config, self._worker_log_id, self._worker_result_queue):
                     if self._worker_result_queue is not None:
                         # Send before analysis so a hung worker cannot hide the warning.
                         self._worker_result_queue.put({"event": "worker_log_unavailable"})
@@ -761,8 +803,8 @@ class RuntimeSchedulerService:
                     result = result_queue.get(timeout=min(0.2, remaining))
                     if result and result.get("event") == "worker_log_unavailable":
                         logger.warning(
-                            "Scheduled worker %s could not initialize file logging. "
-                            "Check LOG_DIR permissions. Analysis is continuing.",
+                            "Scheduled worker %s could not open or write log files. "
+                            "Check LOG_DIR permissions and free disk space. Analysis is continuing.",
                             self._worker_log_id,
                         )
                         result = None
