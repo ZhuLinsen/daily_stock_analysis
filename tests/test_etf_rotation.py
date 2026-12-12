@@ -782,7 +782,8 @@ def test_rejected_probe_settles_source_health_for_later_callers(monkeypatch):
     assert source == "AkshareFetcher"
 
 
-def test_load_closes_falls_through_to_next_source_when_first_returns_raw_prices():
+@pytest.mark.parametrize("all_rejected", [False, True])
+def test_load_closes_falls_through_to_next_source_when_first_returns_raw_prices(all_rejected):
     # 首个数据源返回未复权价格时不应直接判定该标的不可用，仍可换到后续前复权源。
     closes = _regime_closes(30)[["A", "B"]].rename(columns={"A": "510300", "B": "511010"})
     raw_frames = closes.copy()
@@ -810,8 +811,18 @@ def test_load_closes_falls_through_to_next_source_when_first_returns_raw_prices(
         _data = closes
 
     manager = DataFetcherManager(fetchers=[_RawFetcher(), _CleanFetcher()])
+    if all_rejected:
+        # A second rejection adds provider prefixes before the jump diagnostic.
+        closes["510300"] = raw_frames["510300"]
     loaded = load_closes(manager, ["510300", "511010"], years=1, end=closes.index[-1].date())
 
+    if all_rejected:
+        assert list(loaded.closes) == ["511010"]
+        move = raw_frames["510300"].pct_change().iloc[15]
+        detail = f"{raw_frames.index[15]:%Y-%m-%d}{move * 100:+.0f}%"
+        assert detail in loaded.failed["510300"]
+        assert any(detail in note for note in data_quality_warnings(loaded))
+        return
     assert loaded.failed == {}
     assert loaded.sources["510300"] == "BaostockFetcher"
     assert "510300" in loaded.closes.columns
