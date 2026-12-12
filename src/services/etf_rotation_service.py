@@ -335,6 +335,10 @@ def _failure_summary(reason: str) -> str:
     if marker:
         # DataFetcherManager joins the individual source errors with newlines.
         reason = marker + details.partition("\n")[0]
+        # Keep date and percentage together when the next jump exceeds the budget.
+        if len(reason) > 60:
+            end = reason.rfind("%", 0, 60)
+            return reason[:end + 1] if end >= 0 else marker
     return reason[:60]
 
 

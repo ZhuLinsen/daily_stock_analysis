@@ -888,3 +888,16 @@ def test_quant_config_parsers_and_env_loading(monkeypatch):
     fallback_cfg = Config._load_from_env()
     assert fallback_cfg.etf_rotation_scoring_mode == "return"
     assert fallback_cfg.etf_rotation_weighting == "equal"
+
+
+def test_jump_summary_never_splits_a_date_from_its_move():
+    from src.services.etf_rotation_service import _failure_summary, _reject_unadjusted_jumps
+
+    prices = pd.Series([10, 5, 10, 5], index=pd.date_range("2026-11-23", periods=4))
+    with pytest.raises(ValueError) as error:
+        _reject_unadjusted_jumps("510300", prices)
+    summary = _failure_summary(f"provider: {error.value}\nother: error")
+    assert "2026-11-24-50%" in summary
+    assert summary.endswith("%")
+    assert len(summary) <= 60
+    assert "other" not in summary
