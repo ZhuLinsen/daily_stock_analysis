@@ -80,6 +80,7 @@ def test_desktop_mode_hides_electron_overridden_keys(tmp_path: Path) -> None:
     desktop_keys = {item["key"] for item in desktop_payload["items"]}
     assert desktop_keys.isdisjoint(DESKTOP_SETTINGS_HIDDEN_FROM_UI)
     assert "STOCK_LIST" in desktop_keys
+    assert "WEBUI_HOST" in desktop_keys
 
     with patch.dict(os.environ, {"DSA_DESKTOP_MODE": "false"}, clear=False):
         web_payload = service.get_config(include_schema=True)
@@ -88,13 +89,19 @@ def test_desktop_mode_hides_electron_overridden_keys(tmp_path: Path) -> None:
 
 
 def test_docker_port_backward_compatibility() -> None:
-    """Docker Compose and Dockerfile honor WEBUI_PORT while falling back to legacy API_PORT."""
+    """Legacy API_PORT beats WEBUI_PORT in existing templates."""
     compose_text = (ROOT_DIR / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     dockerfile_text = (ROOT_DIR / "docker" / "Dockerfile").read_text(encoding="utf-8")
 
-    assert "${WEBUI_PORT:-${API_PORT:-8000}}" in compose_text
+    assert "${API_PORT:-${WEBUI_PORT:-8000}}" in compose_text
+    server = yaml.safe_load(compose_text)["services"]["server"]
+    port = "${API_PORT:-${WEBUI_PORT:-8000}}"
+    assert server["command"][-1] == port
+    assert server["ports"] == [f"{port}:{port}"]
+    assert f"localhost:{port}/api/health" in server["healthcheck"]["test"][1]
+    assert "exit(0)" not in server["healthcheck"]["test"][1]
     assert "ENV WEBUI_PORT=8000" in dockerfile_text
-    assert "${WEBUI_PORT:-${API_PORT:-8000}}" in dockerfile_text
+    assert "${API_PORT:-${WEBUI_PORT:-8000}}" in dockerfile_text
 
 
 def test_daily_analysis_workflow_supports_dsa_env_file() -> None:
@@ -107,3 +114,103 @@ def test_daily_analysis_workflow_supports_dsa_env_file() -> None:
     assert env["DSA_ENV_FILE"] == "${{ secrets.DSA_ENV_FILE || vars.DSA_ENV_FILE }}"
     assert "vars.LOG_LEVEL" in env["LOG_LEVEL"]
     assert "DSA_ENV_FILE" in analyze_step["run"]
+
+
+def test_actions_env_file_precedes_defaults_without_executing_dotenv(tmp_path):
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    bash = shutil.which("bash")
+    if os.name == "nt":
+        git = shutil.which("git")
+        git_bash = Path(git).resolve().parents[1] / "bin" / "bash.exe" if git else None
+        bash = str(git_bash) if git_bash and git_bash.is_file() else None
+    if not bash:
+        pytest.skip("Bash is required to exercise the Actions step")
+    workflow = yaml.safe_load((ROOT_DIR / ".github/workflows/00-daily-analysis.yml").read_text(encoding="utf-8"))
+    step = next(s for s in workflow["jobs"]["analyze"]["steps"] if s["name"] == "执行股票分析")
+    setup = step["run"].split("# 判断运行模式", 1)[0]
+    assert "python main.py" not in setup
+    script = setup + """
+python - <<'PY'
+import json, os
+keys = ("STOCK_LIST", "MAX_WORKERS", "REPORT_TYPE", "LOG_LEVEL", "GEMINI_MODEL", "CUSTOM_WEBHOOK_BODY_TEMPLATE")
+print(json.dumps([os.environ.get(k, "") for k in keys]))
+PY
+"""
+    file_config = (
+        'STOCK_LIST=AAPL\nMAX_WORKERS=4\nREPORT_TYPE=full\nLOG_LEVEL=DEBUG\n'
+        'GEMINI_MODEL="sample model"\nLITELLM_CONFIG=conf/routes.yaml\n'
+        'LITELLM_CONFIG_YAML=\'model_list:\n  - model_name: example\'\n'
+        'OPENAI_API_KEY=$(touch unexpected)\n'
+    )
+    env = {**os.environ, **dict.fromkeys(step["env"], ""), "PYTHONUTF8": "1"}
+    env["PYTHONPATH"] = str(ROOT_DIR)
+    env.pop("STOCK_LIST", None)
+
+    def resolve(**overrides):
+        completed = subprocess.run(
+            [bash, "-e", "-c", script], check=True, cwd=tmp_path, env={**env, **overrides},
+            capture_output=True, encoding="utf-8", timeout=20,
+        )
+        assert not (tmp_path / "unexpected").exists()
+        return json.loads(completed.stdout.splitlines()[-1])
+
+    assert resolve()[:4] == ["600519", "1", "simple", "INFO"]
+    assert resolve(DSA_ENV_FILE=file_config)[:5] == ["AAPL", "4", "full", "DEBUG", "sample model"]
+    assert yaml.safe_load((tmp_path / "conf/routes.yaml").read_text(encoding="utf-8")) == {
+        "model_list": [{"model_name": "example"}],
+    }
+    references = (
+        'REPORT_TYPE=full\nGEMINI_MODEL=${REPORT_TYPE}-sample\n'
+        'CUSTOM_WEBHOOK_BODY_TEMPLATE={"content":$${content_json}}\n'
+    )
+    assert resolve(DSA_ENV_FILE=references)[4:] == ["full-sample", '{"content":${content_json}}']
+    assert resolve(DSA_ENV_FILE=references, REPORT_TYPE="simple")[4] == "simple-sample"
+    assert resolve(DSA_ENV_FILE=file_config, STOCK_LIST="MSFT")[0] == "MSFT"
+    assert resolve(
+        DSA_ENV_FILE=file_config, STOCK_LIST="MSFT", STOCK_LIST_CONFIG="TSLA",
+        MAX_WORKERS="2", LOG_LEVEL="ERROR",
+    )[:4] == ["TSLA", "2", "full", "ERROR"]
+
+
+def test_cli_debug_overrides_configured_console_level():
+    import logging
+
+    from main import _setup_runtime_logging
+
+    with patch("main.setup_logging") as setup:
+        for debug, level, expected in (
+            (False, "warning", logging.WARNING), (True, "ERROR", logging.DEBUG),
+            (False, "bad", logging.INFO),
+        ):
+            assert _setup_runtime_logging("logs", debug=debug, log_level=level)
+            assert setup.call_args.kwargs["console_level"] == expected
+
+
+def test_entrypoints_keep_process_aliases_ahead_of_template_defaults():
+    import runpy
+    import sys
+    from types import SimpleNamespace
+
+    import webui
+
+    def load_template():
+        os.environ.update(WEBUI_HOST="127.0.0.1", WEBUI_PORT="8000")
+
+    with patch.dict(os.environ, {"API_HOST": "localhost", "API_PORT": "9321"}, clear=True), \
+            patch("src.config.setup_env", side_effect=load_template), \
+            patch("src.config.get_config", return_value=SimpleNamespace(log_level="INFO")), \
+            patch("src.logging_config.setup_logging"), patch("uvicorn.run") as serve:
+        webui.main()
+        assert serve.call_args.kwargs["host"] == "localhost"
+        assert serve.call_args.kwargs["port"] == 9321
+        for key in ("WEBUI_HOST", "WEBUI_PORT"):
+            os.environ.pop(key)
+        with patch.dict(sys.modules, {"api.app": SimpleNamespace(app=object())}):
+            runpy.run_path(str(ROOT_DIR / "server.py"), run_name="__main__")
+        assert serve.call_args.kwargs["host"] == "localhost"
+        assert serve.call_args.kwargs["port"] == 9321

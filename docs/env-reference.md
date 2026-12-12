@@ -1,8 +1,10 @@
 # 环境变量完整参考（Full Environment Reference）
 
-> **快速上手请优先使用根目录的 [.env.example](../.env.example)**（仅保留 5 步最小必需配置，约 94 行）。  
-> 本文件汇总全部进阶配置、所有 LLM 渠道示例、多通知渠道、数据源与运维参数；未配置的项均会使用代码内置的合理默认值。  
-> **向后兼容说明**：老用户的 .env、GitHub Actions Secrets 和 Docker 配置无需改动即可继续运行；推荐在 GitHub Actions 中使用 DSA_ENV_FILE 统一管理进阶配置。
+> **快速上手请优先使用根目录的 [.env.example](../.env.example)**（仅保留 5 步最小必需配置，约 94 行）。
+> 本文件汇总全部进阶配置、所有 LLM 渠道示例、多通知渠道、数据源与运维参数；未配置的项均会使用代码内置的合理默认值。
+> **向后兼容说明**：老用户的 .env、GitHub Actions Secrets 和 Docker 配置无需改动即可继续运行；GitHub Actions 可用 `DSA_ENV_FILE` Secret 保存多行配置。非空单项设置优先，自选股还会优先使用 runner 已注入的 `STOCK_LIST`。最后才应用工作流默认值。含密钥时请勿使用 Variables。
+
+Docker Compose 同时设置两个端口时以旧版 `API_PORT` 为准。直接启动 `server.py` 仅使用进程中的 `WEBUI_HOST` 和 `WEBUI_PORT` 或旧版 `API_HOST` 和 `API_PORT`，缺省仍为全网卡监听。启动 `webui.py` 时进程设置优先于配置文件，默认只监听本机。桌面端保留监听地址设置。
 
 `dotenv
 # ===================================
@@ -740,11 +742,11 @@ DINGTALK_SECRET=
 #
 # 【方式八】Discord 配置
 # 支持两种方式：Webhook（推荐，配置简单）和 Bot API（权限高）
-# 
+#
 # 方式1：Discord Webhook（推荐，无需 Bot 账号）
 # 在 Discord 频道设置 -> 集成 -> Webhook -> 新建 Webhook -> 复制 URL
 # DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/your_webhook_id/your_webhook_token
-# 
+#
 # 方式2：Discord Bot API（需要 Bot 账号和频道 ID）
 # 1. 创建 Bot：https://discord.com/developers/applications -> 新建应用 -> Bot -> 创建 Bot
 # 2. 获取 Bot Token：Bot 页面 -> 重置 Token
@@ -756,7 +758,7 @@ DINGTALK_SECRET=
 # 如果你要接收 Discord Interaction / Webhook 回调，必须配置公钥用于验签
 # 获取方式：Discord Developer Portal -> General Information -> Public Key
 # DISCORD_INTERACTIONS_PUBLIC_KEY=
-# 
+#
 # 【方式九】Slack 配置
 # 支持两种方式：Bot API（推荐）和 Incoming Webhook
 # 同时配置时优先使用 Bot API，确保文本与图片发送到同一频道。

@@ -376,7 +376,6 @@ def _build_hotspot_event_routes_from_search(topic: str) -> _HotspotSearchAugment
 
     if not bool(getattr(response, "success", False)):
         return _HotspotSearchAugmentation(routes=[], status="unavailable")
-    today = datetime.now().date().isoformat()
     routes: List[Dict[str, Any]] = []
     for result in list(getattr(response, "results", []) or []):
         title = _env_text(getattr(result, "title", ""))
@@ -395,13 +394,20 @@ def _build_hotspot_event_routes_from_search(topic: str) -> _HotspotSearchAugment
         )
         if not description:
             continue
-        date = _extract_date_text(published) or _extract_date_text(description) or today
+        # Never fabricate a date for news without one. When neither the
+        # provider date nor the description carries a parseable date, keep
+        # the date fields empty and mark the route as date-unknown so the
+        # UI/API can display "日期未知" instead of pretending the event
+        # happened today.
+        date = _extract_date_text(published) or _extract_date_text(description)
+        date_unknown = not date
         routes.append({
             "title": _truncate_text(title, 48) or "消息催化",
             "description": description,
             "source": source,
             "date": date,
             "published_at": published or date,
+            "date_unknown": date_unknown,
             "url": url,
             "search_result": True,
         })
@@ -3894,7 +3900,13 @@ def _build_dsa_analysis_summary(
 
     coverage = fundamentals.get("coverage") if isinstance(fundamentals, dict) else {}
     if isinstance(coverage, dict) and coverage:
-        available_blocks = [key for key, value in coverage.items() if str(value).lower() in {"available", "partial"}]
+        from src.services.screening.dsa_provider import is_fundamental_block_covered
+
+        available_blocks = [
+            key
+            for key, value in coverage.items()
+            if is_fundamental_block_covered(fundamentals, str(key), value)
+        ]
         if available_blocks:
             parts.append(f"DSA基本面覆盖：{', '.join(available_blocks[:4])}")
 

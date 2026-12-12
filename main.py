@@ -308,10 +308,12 @@ def _setup_bootstrap_logging(debug: bool = False) -> None:
         root.addHandler(handler)
 
 
-def _setup_runtime_logging(log_dir: str, debug: bool = False) -> bool:
+def _setup_runtime_logging(log_dir: str, debug: bool = False, log_level: str = "INFO") -> bool:
     """Switch to configured logging, falling back to console on file I/O errors."""
     try:
-        setup_logging(log_prefix="stock_analysis", debug=debug, log_dir=log_dir)
+        level = logging.getLevelName(str(log_level).strip().upper())
+        console_level = logging.DEBUG if debug else (level if isinstance(level, int) else logging.INFO)
+        setup_logging(log_prefix="stock_analysis", debug=debug, log_dir=log_dir, console_level=console_level)
         return True
     except OSError as exc:
         logger.warning(
@@ -2145,6 +2147,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         _setup_runtime_logging(
             config.log_dir,
             debug=bool(args.debug or getattr(config, "debug", False)),
+            log_level=getattr(config, "log_level", "INFO"),
         )
     except Exception as exc:
         logger.exception("Failed to switch to configured log directory: %s", exc)

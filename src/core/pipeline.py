@@ -31,7 +31,7 @@ from src.config import FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT, get_config, Co
 from src.storage import get_db
 from data_provider import DataFetcherManager
 from data_provider.base import is_bse_code, normalize_stock_code
-from data_provider.realtime_types import ChipDistribution
+from data_provider.realtime_types import ChipDistribution, RealtimeSource, safe_float
 from src.analyzer import (
     GeminiAnalyzer,
     AnalysisResult,
@@ -130,6 +130,41 @@ from bot.models import BotMessage
 
 
 logger = logging.getLogger(__name__)
+
+_CN_SHARES_PER_LOT = 100
+_CN_DAILY_SHARE_SOURCES = frozenset({"TushareFetcher", "TencentFetcher", "YfinanceFetcher"})
+
+
+def _cn_daily_volume_in_shares(bar: dict[str, Any]) -> float | None:
+    """Resolve persisted daily volume units for a Tencent quote overlay."""
+    volume = safe_float(bar.get("volume"))
+    if volume is None or not math.isfinite(volume) or volume < 0:
+        return None
+    if volume == 0:
+        return 0.0
+    source = bar.get("data_source") or bar.get("dataSource")
+    if source == "EfinanceFetcher":
+        return volume * _CN_SHARES_PER_LOT
+    if source in _CN_DAILY_SHARE_SOURCES:
+        return volume
+
+    # AkShare stores Eastmoney and Sina bars under the same source name.
+    # Accept only the unit that makes turnover per share consistent with the bar.
+    amount, low, high = (safe_float(bar.get(field)) for field in ("amount", "low", "high"))
+    if (
+        amount is None or not math.isfinite(amount) or amount <= 0
+        or low is None or not math.isfinite(low) or low <= 0
+        or high is None or not math.isfinite(high) or high < low
+    ):
+        return None
+    price_per_raw_unit = amount / volume
+    min_price, max_price = low * 0.99, high * 1.01
+    fits_shares = min_price <= price_per_raw_unit <= max_price
+    lot_price = price_per_raw_unit / _CN_SHARES_PER_LOT
+    fits_lots = min_price <= lot_price <= max_price
+    if fits_shares == fits_lots:
+        return None
+    return volume if fits_shares else volume * _CN_SHARES_PER_LOT
 
 
 class _DaemonThreadStockExecutor:
@@ -1427,16 +1462,12 @@ class StockAnalysisPipeline:
                 )
                 session_date = str(phase_ctx.get('session_date') or market_today)[:10]
                 orig_today_date = str(orig_today.get('date') or '')[:10] if isinstance(orig_today, dict) else ''
-                if (
-                    session_started
-                    and orig_today_date
-                    and orig_today_date < session_date
-                    and self._is_realtime_quote_for_session(
-                        realtime_quote,
-                        session_date=session_date,
-                        market_tz=market_now.tzinfo,
-                    )
-                ):
+                quote_for_session = self._is_realtime_quote_for_session(
+                    realtime_quote,
+                    session_date=session_date if session_started else orig_today_date,
+                    market_tz=market_now.tzinfo,
+                )
+                if session_started and orig_today_date and orig_today_date < session_date and quote_for_session:
                     enhanced['yesterday'] = dict(orig_today)
                     yesterday_close = orig_today.get('close')
                 source = getattr(realtime_quote, 'source', None)
@@ -1514,19 +1545,24 @@ class StockAnalysisPipeline:
                             )
                     except (TypeError, ValueError):
                         pass
-                if vol is not None and enhanced.get('yesterday'):
-                    yest_vol = enhanced['yesterday'].get('volume') if isinstance(
-                        enhanced['yesterday'], dict
-                    ) else None
-                    if yest_vol is not None:
-                        try:
-                            yv = float(yest_vol)
-                            if yv > 0:
-                                enhanced['volume_change_ratio'] = round(
-                                    float(vol) / yv, 2
-                                )
-                        except (TypeError, ValueError):
-                            pass
+                yesterday = enhanced.get('yesterday')
+                tencent_cn = market_code == 'cn' and source_name == RealtimeSource.TENCENT.value
+                if tencent_cn:
+                    enhanced.pop('volume_change_ratio', None)
+                if vol is not None and isinstance(yesterday, dict):
+                    if tencent_cn:
+                        quote_session = session_date if session_started else orig_today_date
+                        yesterday_date = str(yesterday.get('date') or '')[:10]
+                        yv = (
+                            _cn_daily_volume_in_shares(yesterday)
+                            if quote_for_session and yesterday_date and yesterday_date < quote_session
+                            else None
+                        )
+                    else:
+                        yv = safe_float(yesterday.get('volume'))
+                    latest_volume = safe_float(vol)
+                    if yv and yv > 0 and latest_volume is not None:
+                        enhanced['volume_change_ratio'] = round(latest_volume / yv, 2)
 
         # ETF/index flag for analyzer prompt (Fixes #274)
         if get_market_for_stock(context.get('code', '')) == 'au':
@@ -3491,7 +3527,8 @@ class StockAnalysisPipeline:
             return df
         if market is None:
             market = get_market_for_stock(code)
-        market_today = get_market_now(market).date()
+        market_now = get_market_now(market)
+        market_today = market_now.date()
         if market and not is_market_open(market, market_today):
             return df
 
@@ -3509,6 +3546,29 @@ class StockAnalysisPipeline:
         vol = getattr(realtime_quote, 'volume', None) or 0
         amt = getattr(realtime_quote, 'amount', None)
         pct = getattr(realtime_quote, 'change_pct', None)
+
+        source = getattr(realtime_quote, 'source', None)
+        volume_unverified = False
+        if (
+            market == 'cn'
+            and vol
+            and getattr(source, 'value', source) == RealtimeSource.TENCENT.value
+            and {'data_source', 'volume'}.issubset(df.columns)
+        ):
+            # Today's bar will be replaced by the quote. Only normalize the retained history.
+            retained = df.iloc[:-1] if last_date >= market_today else df
+            shares = [_cn_daily_volume_in_shares(bar) for bar in retained.to_dict('records')]
+            volume_unverified = any(volume is None for volume in shares) or not self._is_realtime_quote_for_session(
+                realtime_quote, session_date=market_today.isoformat(), market_tz=market_now.tzinfo,
+            )
+            if volume_unverified:
+                # Preserve price indicators but withhold volume-weighted results for unverified data.
+                df = df.assign(volume=0.0)
+                vol = 0
+            else:
+                if last_date >= market_today:
+                    shares.append(vol)
+                df = df.assign(volume=shares)
 
         if last_date >= market_today:
             # 使用实时收盘价更新最后一行；先复制，避免修改调用方传入的 df。
@@ -3542,6 +3602,8 @@ class StockAnalysisPipeline:
             }
             new_df = pd.DataFrame([new_row])
             df = pd.concat([df, new_df], ignore_index=True)
+        if volume_unverified:
+            df.attrs["volume_unverified"] = True
         return df
 
     def _build_context_snapshot(

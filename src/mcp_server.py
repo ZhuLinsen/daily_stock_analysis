@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -31,20 +32,35 @@ from src.config import Config, get_config
 _EXCLUDED_MCP_TOOL_NAMES = frozenset({"get_portfolio_snapshot"})
 _EXCLUDED_MCP_PREFIXES = ("fxmacrodata_",)
 _ALLOWED_REPORT_TYPES = frozenset({"simple", "detailed", "full", "brief"})
+_MAX_RESOLVE_BATCH_SIZE = 20
 
 _ASYNC_TOOL_DESCRIPTORS: List[Dict[str, Any]] = [
     {
         "name": "resolve_stock",
-        "description": "Resolve a Chinese/English stock name, ticker, or registered index into canonical code and asset type.",
+        "description": (
+            "Resolve one or more Chinese/English stock names, tickers, or registered indices "
+            "into canonical code and asset type. Provide either 'query' or 'queries' "
+            f"(up to {_MAX_RESOLVE_BATCH_SIZE} items)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Stock name or code (e.g. '贵州茅台', '600519', 'AAPL', 'hk00700', 'sh000016').",
-                }
+                    "description": "Single stock name or code (e.g. '贵州茅台', '600519', 'AAPL', 'hk00700', 'sh000016').",
+                },
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": _MAX_RESOLVE_BATCH_SIZE,
+                    "description": f"Batch list of stock names or codes to resolve (1 to {_MAX_RESOLVE_BATCH_SIZE} items).",
+                },
             },
-            "required": ["query"],
+            "oneOf": [
+                {"required": ["query"]},
+                {"required": ["queries"]},
+            ],
         },
     },
     {
@@ -188,6 +204,38 @@ def resolve_stock_query(query: str) -> Dict[str, Any]:
     }
 
 
+def resolve_stock_queries(queries: Any) -> Dict[str, Any]:
+    """Resolve a batch of stock/index queries while keeping per-item resolution semantics."""
+    if not isinstance(queries, list) or len(queries) == 0:
+        return {
+            "ok": False,
+            "error": "invalid_arguments",
+            "message": "queries must be a non-empty list of strings",
+        }
+    if len(queries) > _MAX_RESOLVE_BATCH_SIZE:
+        return {
+            "ok": False,
+            "error": "invalid_arguments",
+            "message": f"queries accepts at most {_MAX_RESOLVE_BATCH_SIZE} items",
+        }
+    if not all(isinstance(item, str) for item in queries):
+        return {
+            "ok": False,
+            "error": "invalid_arguments",
+            "message": "each item in queries must be a string",
+        }
+
+    results = [resolve_stock_query(item) for item in queries]
+    resolved_count = sum(1 for item in results if item.get("ok"))
+    return {
+        "ok": True,
+        "results": results,
+        "total": len(results),
+        "resolved_count": resolved_count,
+        "unresolved_count": len(results) - resolved_count,
+    }
+
+
 def _resolve_analysis_target(query: str, resolved: Optional[Dict[str, Any]] = None) -> Any:
     """Return the parser target used to preserve index identity in the queue."""
     from src.services.stock_list_parser import parse_analysis_target
@@ -216,6 +264,22 @@ def _build_stock_scope_for_code(stock_code: str) -> Any:
         )
     except Exception:
         return None
+
+
+def _validate_mcp_tool_arguments(schema: Optional[Dict[str, Any]], args: Dict[str, Any]) -> Optional[str]:
+    if not isinstance(schema, dict):
+        return None
+    try:
+        import jsonschema
+    except ImportError:
+        return None
+    try:
+        jsonschema.validate(instance=args, schema=schema)
+    except jsonschema.ValidationError as exc:
+        return str(getattr(exc, "message", None) or str(exc) or "Invalid tool arguments")
+    except Exception:
+        return None
+    return None
 
 
 class McpReadOnlySurface:
@@ -253,10 +317,16 @@ class McpReadOnlySurface:
         return descriptors
 
     def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if arguments is not None and not isinstance(arguments, dict):
+            return {
+                "ok": False,
+                "error": "invalid_arguments",
+                "message": "arguments must be an object",
+            }
         args = dict(arguments or {})
         try:
             if name == "resolve_stock":
-                return resolve_stock_query(str(args.get("query") or ""))
+                return self._resolve_stock(args)
             if name == "start_stock_analysis":
                 return self._start_stock_analysis(args)
             if name == "get_analysis_status":
@@ -264,12 +334,21 @@ class McpReadOnlySurface:
             if name == "get_latest_report":
                 return self._get_latest_report(args)
 
-            allowed_names = {d["name"] for d in self.list_tools()}
-            if name not in allowed_names:
+            allowed_tools = {d["name"]: d for d in self.list_tools()}
+            if name not in allowed_tools:
                 return {
                     "ok": False,
                     "error": "tool_not_allowed",
                     "message": f"Tool '{name}' is not available on the read-only MCP surface.",
+                }
+
+            schema_error = _validate_mcp_tool_arguments(allowed_tools[name].get("inputSchema"), args)
+            if schema_error is not None:
+                return {
+                    "ok": False,
+                    "error": "invalid_arguments",
+                    "message": schema_error,
+                    "tool_name": name,
                 }
 
             stock_scope = None
@@ -284,7 +363,22 @@ class McpReadOnlySurface:
                 redact_result=True,
                 audit_context={"surface": "mcp_stdio"},
             )
-            return self._surface.execute_tool(name, args, context=ctx)
+            result = self._surface.execute_tool(name, args, context=ctx)
+            if (
+                isinstance(result, dict)
+                and result.get("ok") is False
+                and isinstance(result.get("error"), dict)
+                and result["error"].get("code") == "invalid_arguments"
+            ):
+                return {
+                    "ok": False,
+                    "error": "invalid_arguments",
+                    "message": str(
+                        result["error"].get("message") or f"Invalid arguments for tool '{name}'"
+                    ),
+                    "tool_name": name,
+                }
+            return result
         except Exception as exc:
             return {
                 "ok": False,
@@ -292,21 +386,50 @@ class McpReadOnlySurface:
                 "message": str(redact_diagnostic_value(str(exc))),
             }
 
+    def _resolve_stock(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        has_query = "query" in args
+        has_queries = "queries" in args
+        if has_query and has_queries:
+            return {
+                "ok": False,
+                "error": "invalid_arguments",
+                "message": "Provide either 'query' or 'queries', not both",
+            }
+        if has_queries:
+            return resolve_stock_queries(args["queries"])
+        if has_query:
+            if not isinstance(args["query"], str):
+                return {
+                    "ok": False,
+                    "error": "invalid_arguments",
+                    "message": "query must be a string",
+                }
+            return resolve_stock_query(args["query"])
+        return {
+            "ok": False,
+            "error": "invalid_arguments",
+            "message": "Provide either 'query' or 'queries'",
+        }
+
     def _start_stock_analysis(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if "stock_code" in args and not isinstance(args["stock_code"], str):
+            return {"ok": False, "error": "invalid_arguments", "message": "stock_code must be a string"}
         raw_code = str(args.get("stock_code") or "").strip()
         if not raw_code:
             return {"ok": False, "error": "invalid_arguments", "message": "stock_code is required"}
-        raw_report_type = args.get("report_type")
-        if raw_report_type is None or str(raw_report_type).strip() == "":
-            report_type = "detailed"
-        else:
-            report_type = str(raw_report_type).strip().lower()
-            if report_type not in _ALLOWED_REPORT_TYPES:
+        if "report_type" in args:
+            raw_report_type = args["report_type"]
+            if not isinstance(raw_report_type, str) or raw_report_type not in _ALLOWED_REPORT_TYPES:
                 return {
                     "ok": False,
                     "error": "invalid_arguments",
                     "message": f"report_type must be one of {sorted(_ALLOWED_REPORT_TYPES)}",
                 }
+            report_type = raw_report_type
+        else:
+            report_type = "detailed"
+        if "force_refresh" in args and not isinstance(args["force_refresh"], bool):
+            return {"ok": False, "error": "invalid_arguments", "message": "force_refresh must be a boolean"}
         force_refresh = bool(args.get("force_refresh", False))
         resolved = resolve_stock_query(raw_code)
         target_code = resolved["stock_code"] if resolved.get("ok") else raw_code
@@ -351,6 +474,8 @@ class McpReadOnlySurface:
         }
 
     def _get_analysis_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if "task_id" in args and not isinstance(args["task_id"], str):
+            return {"ok": False, "error": "invalid_arguments", "message": "task_id must be a string"}
         task_id = str(args.get("task_id") or "").strip()
         if not task_id:
             return {"ok": False, "error": "invalid_arguments", "message": "task_id is required"}
@@ -366,6 +491,8 @@ class McpReadOnlySurface:
         return {"ok": True, "task": redacted}
 
     def _get_latest_report(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if "stock_code" in args and not isinstance(args["stock_code"], str):
+            return {"ok": False, "error": "invalid_arguments", "message": "stock_code must be a string"}
         raw_code = str(args.get("stock_code") or "").strip()
         if not raw_code:
             return {"ok": False, "error": "invalid_arguments", "message": "stock_code is required"}
@@ -407,6 +534,73 @@ def _import_mcp_sdk() -> Tuple[Any, Any, Any]:
     return Server, stdio_server, types
 
 
+def _register_call_tool(server: Any, handler: Any, types: Any) -> None:
+    """Register tools/call without SDK pre-validation while preserving CallToolResult."""
+    call_tool = server.call_tool
+    try:
+        params = inspect.signature(call_tool).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "validate_input" in params:
+        call_tool(validate_input=False)(handler)
+        return
+
+    # Legacy MCP SDKs (e.g. mcp==1.0.0) wrap the @server.call_tool() return value
+    # inside CallToolResult(content=list(results), isError=False), which breaks when
+    # returning a CallToolResult directly and discards isError. Bind directly to
+    # request_handlers[CallToolRequest] when supported by the Server instance.
+    request_handlers = getattr(server, "request_handlers", None)
+    call_tool_request = getattr(types, "CallToolRequest", None)
+    server_result_cls = getattr(types, "ServerResult", None)
+    if isinstance(request_handlers, dict) and call_tool_request is not None and server_result_cls is not None:
+        async def legacy_call_tool_handler(req: Any) -> Any:
+            try:
+                req_params = getattr(req, "params", None)
+                tool_name = getattr(req_params, "name", "")
+                arguments = getattr(req_params, "arguments", None)
+                call_result = await handler(tool_name, {} if arguments is None else arguments)
+                return server_result_cls(call_result)
+            except Exception as exc:
+                payload = json.dumps(
+                    {
+                        "ok": False,
+                        "error": "tool_execution_error",
+                        "message": str(redact_diagnostic_value(str(exc))),
+                    },
+                    ensure_ascii=False,
+                )
+                return server_result_cls(
+                    types.CallToolResult(
+                        content=[types.TextContent(type="text", text=payload)],
+                        isError=True,
+                    )
+                )
+
+        request_handlers[call_tool_request] = legacy_call_tool_handler
+        return
+
+    async def legacy_content_handler(name: str, arguments: Optional[Dict[str, Any]]) -> Any:
+        call_result = await handler(name, arguments)
+        content = getattr(call_result, "content", call_result)
+        if getattr(call_result, "isError", False):
+            error_text = ""
+            if isinstance(content, list) and content:
+                error_text = str(getattr(content[0], "text", "") or "")
+            if not error_text:
+                error_text = json.dumps(
+                    {
+                        "ok": False,
+                        "error": "tool_execution_error",
+                        "message": "Tool call returned an error result.",
+                    },
+                    ensure_ascii=False,
+                )
+            raise RuntimeError(error_text)
+        return content
+
+    call_tool()(legacy_content_handler)
+
+
 def build_mcp_server(surface: McpReadOnlySurface) -> Tuple[Any, Any]:
     """Build a low-level MCP Server bound to ``surface``."""
     Server, _, types = _import_mcp_sdk()
@@ -423,7 +617,6 @@ def build_mcp_server(surface: McpReadOnlySurface) -> Tuple[Any, Any]:
             for desc in surface.list_tools()
         ]
 
-    @server.call_tool()
     async def handle_call_tool(name: str, arguments: Optional[Dict[str, Any]]) -> Any:
         result = await asyncio.to_thread(surface.call_tool, name, arguments)
         return types.CallToolResult(
@@ -435,6 +628,8 @@ def build_mcp_server(surface: McpReadOnlySurface) -> Tuple[Any, Any]:
             ],
             isError=_mcp_tool_result_is_error(result),
         )
+
+    _register_call_tool(server, handle_call_tool, types)
 
     return server, types
 

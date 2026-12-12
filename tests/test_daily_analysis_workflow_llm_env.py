@@ -149,7 +149,10 @@ def test_daily_analysis_generation_fallback_defaults_to_litellm() -> None:
 
     assert expression == (
         "${{ vars.GENERATION_FALLBACK_BACKEND || "
-        "secrets.GENERATION_FALLBACK_BACKEND || 'litellm' }}"
+        "secrets.GENERATION_FALLBACK_BACKEND }}"
+    )
+    assert 'export GENERATION_FALLBACK_BACKEND="${GENERATION_FALLBACK_BACKEND:-litellm}"' in (
+        WORKFLOW_PATH.read_text(encoding="utf-8")
     )
 
 

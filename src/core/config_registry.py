@@ -90,7 +90,6 @@ WEB_SETTINGS_HIDDEN_FROM_UI = {
 
 DESKTOP_SETTINGS_HIDDEN_FROM_UI = {
     # Electron Desktop hard-overrides these runtime/server knobs in apps/dsa-desktop/main.js.
-    "WEBUI_HOST",
     "WEBUI_PORT",
     "WEBUI_ENABLED",
     "WEBUI_AUTO_BUILD",
