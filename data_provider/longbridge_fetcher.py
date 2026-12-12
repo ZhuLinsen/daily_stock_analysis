@@ -959,7 +959,9 @@ class LongbridgeFetcher(BaseFetcher):
                 df.get("date"),
                 df["close"],
             )
-            df["pct_chg"] = raw_pct_chg.fillna(0.0)
+            # Keep missing returns missing for SQLite and Agent consumers, which
+            # cannot reconstruct DataFrame.attrs from the cached daily rows.
+            df["pct_chg"] = raw_pct_chg
 
         for col in STANDARD_COLUMNS:
             if col not in df.columns:

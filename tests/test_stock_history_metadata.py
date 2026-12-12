@@ -304,6 +304,22 @@ class TestStockHistoryMetadata(unittest.TestCase):
             self.assertEqual(row["high"], 0.0)
             self.assertEqual(row["low"], 0.0)
 
+    def test_longbridge_preserves_missing_returns_when_metadata_is_lost(self) -> None:
+        from data_provider.longbridge_fetcher import LongbridgeFetcher
+
+        closes = [0.0, 11.0, 11.0]
+        raw = pd.DataFrame({
+            "date": pd.date_range("2026-11-23", periods=3),
+            "open": closes, "high": closes, "low": closes, "close": closes,
+            "volume": [10] * 3, "turnover": [price * 10 for price in closes],
+        })
+        fetcher = LongbridgeFetcher()
+        with patch.object(fetcher, "_fetch_raw_data", return_value=raw):
+            bars = fetcher.get_daily_data("AAPL", start_date="2026-11-23", end_date="2026-11-25")
+        self.assertTrue(pd.isna(bars.iloc[0]["pct_chg"]))
+        self.assertTrue(pd.isna(bars.iloc[1]["pct_chg"]))
+        self.assertEqual(bars.iloc[2]["pct_chg"], 0.0)
+
     def test_derived_pct_chg_marks_bar_after_invalid_close_as_null(self) -> None:
         """Bar immediately after an invalid/dropped close must report change_percent=null rather than 0.0 or -100.0."""
         yf_fetcher = YfinanceFetcher()
