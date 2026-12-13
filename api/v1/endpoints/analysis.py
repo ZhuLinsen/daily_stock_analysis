@@ -1167,6 +1167,28 @@ def _build_task_analysis_result(task: Any) -> AnalysisResultResponse:
                 raw_meta_code,
                 {"market_phase_summary": meta.get("market_phase_summary")},
             )
+        details_obj = report_data.get("details")
+        if isinstance(details_obj, dict):
+            from src.services.candlestick_evidence import (
+                normalize_candlestick_patterns,
+                sanitize_candlestick_payload,
+            )
+
+            sanitized_details = dict(details_obj)
+            if "candlestick_patterns" in sanitized_details:
+                normalized_cp = normalize_candlestick_patterns(
+                    sanitized_details.get("candlestick_patterns")
+                )
+                sanitized_details["candlestick_patterns"] = normalized_cp or None
+            if "raw_result" in sanitized_details:
+                sanitized_details["raw_result"] = sanitize_candlestick_payload(
+                    sanitized_details.get("raw_result")
+                )
+            if "context_snapshot" in sanitized_details:
+                sanitized_details["context_snapshot"] = sanitize_candlestick_payload(
+                    sanitized_details.get("context_snapshot")
+                )
+            report_data = dict(report_data, details=sanitized_details)
         payload["report"] = _ensure_report_action_fields(report_data)
 
     return AnalysisResultResponse.model_validate(payload)
@@ -1354,13 +1376,22 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                 or analysis_context_pack_overview is not None
                 or news_disclosure is not None
             )
+            from src.services.candlestick_evidence import (
+                extract_candlestick_patterns,
+                sanitize_candlestick_payload,
+            )
+
+            candlestick_patterns = extract_candlestick_patterns(
+                raw_result,
+                context_snapshot,
+            )
             details = None
             if has_baseline_details:
                 details = ReportDetails(
                     news_content=getattr(record, "news_content", None),
                     empty_news_disclosure=news_disclosure,
-                    raw_result=raw_result,
-                    context_snapshot=api_context_snapshot,
+                    raw_result=sanitize_candlestick_payload(raw_result),
+                    context_snapshot=sanitize_candlestick_payload(api_context_snapshot),
                     analysis_context_pack_overview=analysis_context_pack_overview,
                     financial_report=extracted_fundamental.get("financial_report"),
                     dividend_metrics=extracted_fundamental.get("dividend_metrics"),
@@ -1369,12 +1400,16 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     concept_rankings=extracted_boards.get("concept_rankings"),
                     market_structure=market_structure,
                     strategy_consensus=strategy_consensus,
+                    candlestick_patterns=candlestick_patterns or None,
                 )
-            elif strategy_consensus is not None:
+            elif strategy_consensus is not None or candlestick_patterns:
                 # Summary-only details (review B1): the baseline status response
-                # returned details=None here, so the consensus strip must not
+                # returned details=None here, so compact projections must not
                 # widen the payload with raw_result / context_snapshot.
-                details = ReportDetails(strategy_consensus=strategy_consensus)
+                details = ReportDetails(
+                    strategy_consensus=strategy_consensus,
+                    candlestick_patterns=candlestick_patterns or None,
+                )
 
             raw_dict = raw_result if isinstance(raw_result, dict) else {}
             action_fields = build_action_fields(

@@ -285,6 +285,34 @@ class StrategyConsensusSummary(BaseModel):
     )
 
 
+class CandlestickPatternEvidence(BaseModel):
+    """Canonical confirmed candlestick pattern evidence (Issue #2783)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    pattern_id: str = Field(..., description="Allowlisted canonical pattern identifier")
+    direction: Literal["bullish", "bearish"] = Field(..., description="Pattern directional bias")
+    strength: Literal["medium", "strong"] = Field(..., description="Pattern confirmation strength")
+    confirmed_date: str = Field(..., description="Exchange trading date of confirmation (YYYY-MM-DD)")
+
+    @model_validator(mode="after")
+    def validate_catalog_and_date(self) -> "CandlestickPatternEvidence":
+        from src.core.candlestick_patterns import (
+            PATTERN_CATALOG,
+            REPORT_PATTERN_ID_SET,
+            parse_strict_iso_date,
+        )
+
+        if self.pattern_id not in REPORT_PATTERN_ID_SET:
+            raise ValueError(f"Unsupported candlestick pattern_id: {self.pattern_id!r}")
+        spec = PATTERN_CATALOG[self.pattern_id]
+        if self.direction != spec.direction or self.strength != spec.strength:
+            raise ValueError("Candlestick pattern direction/strength does not match catalog")
+        if parse_strict_iso_date(self.confirmed_date) is None:
+            raise ValueError(f"Invalid strict ISO confirmed_date: {self.confirmed_date!r}")
+        return self
+
+
 class ReportDetails(BaseModel):
     """报告详情区"""
 
@@ -309,6 +337,11 @@ class ReportDetails(BaseModel):
     sector_rankings: Optional[Any] = Field(None, description="板块涨跌榜（结构 {top, bottom}）")
     concept_rankings: Optional[Any] = Field(None, description="概念板块涨跌榜（结构 {top, bottom}）")
     market_structure: Optional[Any] = Field(None, description="市场结构上下文（题材层 + 个股位置层）")
+    candlestick_patterns: Optional[List[CandlestickPatternEvidence]] = Field(
+        default=None,
+        max_length=2,
+        description="近期已确认的确定性 K 线形态证据（最多 2 条）",
+    )
 
     @model_validator(mode="after")
     def populate_context_derived_details(self) -> "ReportDetails":

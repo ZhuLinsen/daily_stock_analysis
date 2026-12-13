@@ -87,7 +87,38 @@ def _history_share_image_payload(result: Mapping[str, Any]) -> Optional[Mapping[
                 return market_payload
 
     raw_result = result.get("raw_result")
-    return raw_result if isinstance(raw_result, Mapping) else None
+    if not isinstance(raw_result, Mapping):
+        return None
+    from src.services.candlestick_evidence import (
+        extract_candlestick_patterns,
+        sanitize_candlestick_payload,
+    )
+
+    patterns = extract_candlestick_patterns(raw_result, result.get("context_snapshot"))
+    existing_raw_patterns = raw_result.get("candlestick_patterns")
+    dashboard = raw_result.get("dashboard")
+    has_untrusted_dashboard_patterns = isinstance(dashboard, Mapping) and (
+        "candlestick_patterns" in dashboard
+        or (
+            isinstance(dashboard.get("data_perspective"), Mapping)
+            and "candlestick_patterns" in dashboard.get("data_perspective")
+        )
+    )
+    needs_rewrite = (
+        has_untrusted_dashboard_patterns
+        or ("candlestick_patterns" in raw_result and existing_raw_patterns != patterns)
+        or (bool(patterns) and existing_raw_patterns != patterns)
+    )
+    if not needs_rewrite:
+        return raw_result
+
+    cleaned_payload = sanitize_candlestick_payload(raw_result)
+    if isinstance(cleaned_payload, dict):
+        if patterns:
+            cleaned_payload["candlestick_patterns"] = patterns
+        else:
+            cleaned_payload.pop("candlestick_patterns", None)
+    return cleaned_payload
 
 
 def _history_share_image_input(
@@ -711,11 +742,20 @@ def get_history_detail(
             result.get("raw_result"),
         )
 
+        from src.services.candlestick_evidence import (
+            extract_candlestick_patterns,
+            sanitize_candlestick_payload,
+        )
+
+        candlestick_patterns = extract_candlestick_patterns(
+            raw_result,
+            result.get("context_snapshot"),
+        )
         details = ReportDetails(
             news_content=result.get("news_content"),
             empty_news_disclosure=result.get("empty_news_disclosure"),
-            raw_result=result.get("raw_result"),
-            context_snapshot=api_context_snapshot,
+            raw_result=sanitize_candlestick_payload(result.get("raw_result")),
+            context_snapshot=sanitize_candlestick_payload(api_context_snapshot),
             analysis_context_pack_overview=analysis_context_pack_overview,
             financial_report=extracted_fundamental.get("financial_report"),
             dividend_metrics=extracted_fundamental.get("dividend_metrics"),
@@ -728,6 +768,7 @@ def get_history_detail(
                 stock_code=str(result.get("storage_stock_code") or result.get("stock_code") or ""),
                 query_id=str(result.get("query_id") or ""),
             ),
+            candlestick_patterns=candlestick_patterns or None,
         )
         
         return AnalysisReport(

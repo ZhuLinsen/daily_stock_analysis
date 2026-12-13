@@ -232,6 +232,7 @@ def _looks_like_raw_result_payload(candidate: Any) -> bool:
         or "trend_prediction" in candidate
         or "sentiment_score" in candidate
         or "market_structure_context" in candidate
+        or "candlestick_patterns" in candidate
         or "model_used" in candidate
         or "dashboard" in candidate
         or "action" in candidate
@@ -441,7 +442,11 @@ def build_analysis_report_payload(
         or extracted_boards.get("concept_rankings") is not None
     )
     has_baseline_details = (
-        bool(details_data)
+        any(
+            k not in {"strategy_consensus", "candlestick_patterns"}
+            and v not in (None, [], {})
+            for k, v in details_data.items()
+        )
         or any(extracted_fundamental.values())
         or has_board_details
         or market_structure is not None
@@ -449,6 +454,18 @@ def build_analysis_report_payload(
         or analysis_context_pack_overview is not None
         or news_disclosure is not None
     )
+    from src.services.candlestick_evidence import (
+        extract_candlestick_patterns,
+        sanitize_candlestick_payload,
+    )
+
+    candlestick_patterns = extract_candlestick_patterns(
+        raw_result_data,
+        context_snapshot,
+        fallback_raw_result=fallback_raw_result_payload,
+        fallback_details=details_data,
+    )
+
     if has_baseline_details:
         concept_rankings = extracted_boards.get("concept_rankings")
         if concept_rankings is None and api_context_snapshot is not None:
@@ -467,8 +484,8 @@ def build_analysis_report_payload(
         details = {
             "news_content": details_data.get("news_summary") or details_data.get("news_content"),
             "empty_news_disclosure": news_disclosure,
-            "raw_result": _clean_echoed_report_payload_dict(raw_result_data),
-            "context_snapshot": api_context_snapshot,
+            "raw_result": sanitize_candlestick_payload(_clean_echoed_report_payload_dict(raw_result_data)),
+            "context_snapshot": sanitize_candlestick_payload(api_context_snapshot),
             "analysis_context_pack_overview": analysis_context_pack_overview,
             "financial_report": extracted_fundamental.get("financial_report"),
             "dividend_metrics": extracted_fundamental.get("dividend_metrics"),
@@ -477,12 +494,18 @@ def build_analysis_report_payload(
             "concept_rankings": concept_rankings,
             "market_structure": market_structure,
             "strategy_consensus": strategy_consensus,
+            "candlestick_patterns": candlestick_patterns or None,
         }
-    elif strategy_consensus is not None:
+    elif strategy_consensus is not None or candlestick_patterns:
         # Summary-only details (review B1): the baseline returned details=None
-        # here, so the consensus strip must never widen the payload — expose
-        # only the compact projection, never raw_result / context_snapshot.
-        details = {"strategy_consensus": strategy_consensus}
+        # here, so compact projections must never widen the payload with
+        # raw_result / context_snapshot.
+        compact_details: Dict[str, Any] = {}
+        if strategy_consensus is not None:
+            compact_details["strategy_consensus"] = strategy_consensus
+        if candlestick_patterns:
+            compact_details["candlestick_patterns"] = candlestick_patterns
+        details = compact_details
 
     return {
         "meta": meta,
