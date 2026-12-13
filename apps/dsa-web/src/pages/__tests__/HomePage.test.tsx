@@ -353,8 +353,8 @@ describe('HomePage', () => {
     expect(await screen.findByText('开始分析')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '开始分析', level: 3 })).toBeInTheDocument();
     expect(screen.getByText('输入股票代码进行分析，或从左侧选择历史报告查看。')).toBeInTheDocument();
-    // issue #1661：历史区空态来自日期回看面板（该日期无记录引导）
-    expect(screen.getByText('该日期没有分析记录')).toBeInTheDocument();
+    // issue #1661/#2789：历史区空态来自日期回看面板；默认不按日期筛选 → 全量空态
+    expect(screen.getByText('还没有分析记录')).toBeInTheDocument();
   });
 
   it('opens the run-flow drawer from an active task in TaskPanel', async () => {

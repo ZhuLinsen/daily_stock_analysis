@@ -3612,6 +3612,58 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         rows.sort(key=lambda item: (item[0].created_at, item[0].id), reverse=True)
         return rows, global_latest
 
+    def get_daily_history_all_snapshot(
+        self,
+        offset: int = 0,
+        limit: int = 20,
+    ) -> Tuple[List[AnalysisHistory], int, Dict[str, int]]:
+        """Read one page plus the latest ID for every raw code in one statement.
+
+        The service normalizes aliases such as 002460 and 002460.SZ. A code
+        absent from this page may own the newest report for an alias on it.
+        Keep the per-code aggregate narrow and load full reports only for page IDs.
+        """
+        history = AnalysisHistory.__table__
+        eligible = and_(
+            or_(history.c.report_type.is_(None), history.c.report_type != "market_review"),
+            history.c.code.not_in(("", "MARKET")),
+        )
+        stats = (
+            select(
+                history.c.code, func.max(history.c.id).label("last_id"),
+                func.count().label("code_count"),
+            )
+            .where(eligible)
+            .group_by(history.c.code)
+            .cte("history_by_code")
+        )
+        page = (
+            select(history.c.id, history.c.code)
+            .where(eligible)
+            .order_by(history.c.created_at.desc(), history.c.id.desc())
+            .offset(offset)
+            .limit(limit)
+            .cte("history_page")
+        )
+        snapshot = (
+            select(AnalysisHistory, stats.c.code, stats.c.last_id, stats.c.code_count)
+            .select_from(stats.outerjoin(page, stats.c.code == page.c.code)
+                         .outerjoin(history, history.c.id == page.c.id))
+        )
+        records: List[AnalysisHistory] = []
+        global_latest: Dict[str, int] = {}
+        total = 0
+        with self.get_session() as session:
+            for record, code, last_id, count in session.execute(snapshot):
+                if code not in global_latest:
+                    global_latest[code] = last_id
+                    total += count
+                if record is not None:
+                    records.append(record)
+        # Only the page needs ordering. Avoid sorting the global alias map and report payloads in SQLite.
+        records.sort(key=lambda record: (record.created_at or datetime.min, record.id), reverse=True)
+        return records, total, global_latest
+
     def get_latest_analysis_by_query_id(
         self,
         query_id: str,
