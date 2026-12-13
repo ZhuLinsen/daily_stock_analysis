@@ -151,6 +151,8 @@ def _build_quote_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextB
     if _has_explicit_quote_stale_marker(artifacts, quote):
         status = ContextFieldStatus.STALE
         warnings.append("quote_stale")
+        if is_fallback:
+            warnings.append(_REALTIME_FALLBACK_WARNING)
     elif is_fallback:
         status = ContextFieldStatus.FALLBACK
         if fallback_from is None:
@@ -573,6 +575,13 @@ def _quality_limitations(blocks: Dict[str, AnalysisContextBlock]) -> List[str]:
         status = _quality_block_status(blocks, key)
         if status in _CORE_LIMITATION_STATUSES:
             limitations.append(f"{key}: {status.value}")
+        # Staleness takes precedence for scoring, but does not erase provenance.
+        if (
+            key == "quote"
+            and status == ContextFieldStatus.STALE
+            and _REALTIME_FALLBACK_WARNING in blocks[key].warnings
+        ):
+            limitations.append("quote: fallback")
 
     for key in ("news", "fundamentals", "chip"):
         status = _quality_block_status(blocks, key)

@@ -42,6 +42,18 @@ def _result() -> AnalysisResult:
     )
 
 
+def test_full_limitation_budget_keeps_search_evidence_and_market_reason() -> None:
+    result = _result()
+    phase = result.dashboard["phase_decision"]
+    phase["data_limitations"] = ["news: timeout", "quote: stale", "a", "b", "c"]
+    apply_daily_market_context_guardrail(
+        result, daily_market_context={"risk_tags": ["high_risk"]}, report_language="zh",
+    )
+    assert result.decision_type == "hold"
+    assert phase["data_limitations"] == ["news: timeout", "quote: stale", "a", "b", "c"]
+    assert "大盘环境" in phase["confidence_reason"]
+
+
 def test_conservative_market_context_softens_aggressive_buy() -> None:
     result = _result()
 
