@@ -932,6 +932,7 @@ class StockAnalysisPipeline:
 
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
+            volume_unverified = False
             try:
                 from src.core.trading_calendar import (
                     get_exchange_sessions_in_range,
@@ -975,6 +976,7 @@ class StockAnalysisPipeline:
                         df = self._augment_historical_with_realtime(
                             df, realtime_quote, code, market=market
                         )
+                    volume_unverified = bool(df.attrs.get("volume_unverified"))
                     trend_result = self.trend_analyzer.analyze(
                         df,
                         code,
@@ -1001,6 +1003,7 @@ class StockAnalysisPipeline:
                     chip_data,
                     fundamental_context,
                     trend_result,
+                    volume_unverified=volume_unverified,
                     market_phase_context=market_phase_context_dict,
                     market_phase_summary=market_phase_summary,
                     daily_market_context=daily_market_context,
@@ -1948,6 +1951,7 @@ class StockAnalysisPipeline:
         fundamental_context: Optional[Dict[str, Any]] = None,
         trend_result: Optional[TrendAnalysisResult] = None,
         *,
+        volume_unverified: bool = False,
         market_phase_context: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
         daily_market_context: Optional[DailyMarketContext] = None,
@@ -1960,6 +1964,7 @@ class StockAnalysisPipeline:
         """
         try:
             from src.agent.factory import build_agent_executor
+            from src.services.history_loader import agent_volume_scope
             if _is_current_stock_cancelled():
                 return None
             report_language = normalize_report_language(getattr(self.config, "report_language", "zh"))
@@ -2101,6 +2106,7 @@ class StockAnalysisPipeline:
                                 df = self._augment_historical_with_realtime(
                                     df, realtime_quote, code, market=market
                                 )
+                            volume_unverified = volume_unverified or bool(df.attrs.get("volume_unverified"))
                             refreshed_trend = self.trend_analyzer.analyze(
                                 df,
                                 code,
@@ -2175,7 +2181,8 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "agent_litellm_model", None),
                     call_type="agent_analysis",
                 )
-                agent_result = executor.run(message, context=initial_context)
+                with agent_volume_scope(code, unverified=volume_unverified):
+                    agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
                     success=False,
@@ -2205,6 +2212,7 @@ class StockAnalysisPipeline:
 
             # 三态计数取自 Agent 实际消费的搜索工具结果：渠道不可用为 None（未执行
             # 检索），渠道可用则从 0 起步、拿到多少算多少。
+            news_search_limitation = None
             if result is not None and news_evidence is not None:
                 result.news_result_count = news_evidence.resolve(
                     search_available=bool(
@@ -2220,6 +2228,10 @@ class StockAnalysisPipeline:
                     social_evidence_context,
                     persisted_intelligence_context,
                 )
+                if result.news_result_count == 0 and not result.news_evidence_present:
+                    news_search_limitation = news_evidence.empty_search_limitation(
+                        getattr(agent_result, "tool_calls_log", None) or []
+                    )
             record_llm_run(
                 success=bool(result and getattr(result, "success", True)),
                 model=getattr(result, "model_used", None) if result else getattr(agent_result, "model", None),
@@ -2310,6 +2322,7 @@ class StockAnalysisPipeline:
                     result,
                     market_phase_summary=market_phase_summary,
                     analysis_context_pack_overview=analysis_context_pack_overview,
+                    news_search_limitations=[news_search_limitation] if news_search_limitation else [],
                     report_language=getattr(result, "report_language", None)
                     or getattr(self.config, "report_language", "zh"),
                 )

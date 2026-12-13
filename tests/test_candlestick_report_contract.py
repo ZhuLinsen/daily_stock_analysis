@@ -192,6 +192,9 @@ class TestAllReportSurfacesAndEmptyOmission:
             assert expected_name in poster_html and "2026-06-12" in poster_html
             poster_empty = build_share_image_html(dash_empty, structured_payload=empty_res.to_dict())
             assert expected_name not in poster_empty
+            assert poster_html.count('class="pattern-row"') == 2
+            assert 'class="pattern-panel"' not in poster_empty
+            assert expected_name not in poster_html.split('class="pattern-panel"')[0].split('technical-grid">')[-1]
 
     def test_missing_dashboard_still_surfaces_deterministic_evidence(self) -> None:
         res_no_dash = _make_result(patterns=[SAMPLE_PATTERNS[0]], report_language="en", with_dashboard=False)

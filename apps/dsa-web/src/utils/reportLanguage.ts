@@ -403,12 +403,12 @@ const isStrictIsoCalendarDate = (value: unknown): value is string => {
   );
 };
 
-export const formatCandlestickEvidenceLine = (
+export const getCandlestickRows = (
   patterns: readonly CandlestickPatternEvidence[] | null | undefined,
   language?: string | null,
-): string => {
+) => {
   if (!Array.isArray(patterns) || patterns.length === 0) {
-    return '';
+    return [];
   }
   const lang = normalizeReportLanguage(language);
   const byId = new Map<CandlestickPatternId, CandlestickPatternEvidence>();
@@ -444,7 +444,7 @@ export const formatCandlestickEvidenceLine = (
   }
 
   if (byId.size === 0) {
-    return '';
+    return [];
   }
 
   const strengthRank = (s: 'medium' | 'strong') => (s === 'strong' ? 3 : 2);
@@ -464,12 +464,9 @@ export const formatCandlestickEvidenceLine = (
       return a.patternId.localeCompare(b.patternId);
     })
     .slice(0, 2);
-  return validItems
-    .map((item) => {
-      const spec = CANDLESTICK_CATALOG[item.patternId];
-      const name = spec.names[lang];
-      const dirLabel = CANDLESTICK_DIRECTION_LABELS[lang][item.direction];
-      return `${name} · ${item.confirmedDate} · ${dirLabel}`;
-    })
-    .join(' / ');
+  return validItems.map((item) => ({
+    ...item,
+    name: CANDLESTICK_CATALOG[item.patternId].names[lang],
+    label: CANDLESTICK_DIRECTION_LABELS[lang][item.direction],
+  }));
 };

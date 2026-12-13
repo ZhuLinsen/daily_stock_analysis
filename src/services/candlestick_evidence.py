@@ -169,19 +169,25 @@ def format_candlestick_evidence(
     Returns ``""`` when empty or invalid. All displayed text comes exclusively
     from the static pattern catalog.
     """
-    normalized = normalize_candlestick_patterns(patterns)
-    if not normalized:
-        return ""
+    rows = candlestick_display_rows(patterns, report_language)
+    return " / ".join(f"{name} · {day} · {label}" for name, day, label, _ in rows)
 
+
+def candlestick_display_rows(
+    patterns: Any,
+    report_language: Optional[str] = None,
+) -> list[tuple[str, str, str, str]]:
+    """Return localized display fields and the validated direction for each row."""
+    normalized = normalize_candlestick_patterns(patterns)
     lang = normalize_report_language(report_language)
     dir_map = _DIRECTION_LABELS.get(lang, _DIRECTION_LABELS["zh"])
-    parts: List[str] = []
+    rows = []
     for item in normalized:
         spec = PATTERN_CATALOG[item["pattern_id"]]
         name = spec.names.get(lang, spec.names["zh"])
         direction_label = dir_map.get(spec.direction, spec.direction)
-        parts.append(f"{name} · {item['confirmed_date']} · {direction_label}")
-    return " / ".join(parts)
+        rows.append((name, item["confirmed_date"], direction_label, spec.direction))
+    return rows
 
 
 def format_candlestick_prompt_section(

@@ -1194,6 +1194,8 @@ Issue #1742 在个股分析报告的 `dashboard.signal_attribution` 中新增信
 
 #### 近期已确认 K 线形态证据（Issue #2783）
 
+网页「核心洞察」和分享图「技术参考」将每个形态单独列为一行，依次显示形态名称、确认日期与方向。没有符合条件的形态时隐藏整个区域。
+
 个股分析链路（普通分析与 Agent 分析）复用统一的纯确定性 K 线形态引擎 `src/core/candlestick_patterns.py`（同时服务 Agent / MCP `analyze_pattern` 工具与个股报告投影），在不改变既有 `signal_score`、`buy_signal` 或决策护栏权重的前提下，补充最近 2 个已完成交易日内确认的辅助形态证据：
 
 - **支持范围**：引擎共覆盖 14 种形态（其中 11 种进入个股报告候选：`morning_star`、`evening_star`、`bullish_engulfing`、`bearish_engulfing`、`three_white_soldiers`、`three_black_crows`、`hammer`、`hanging_man`、`inverted_hammer`、`shooting_star`、`double_bottom`；`doji`、`large_bullish`、`large_bearish` 与 20 日放量突破/箱体震荡保留在 Agent 扫描结果中，不进入个股报告轻展示）。
@@ -2161,3 +2163,5 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - 批量调用 `resolve_stock` 时（如 `{"queries": ["600519", "sh000016", "csi999999"]}`），即使包含未识别项也会返回 `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}`：顶层 `ok` 仅表示批次处理完成，单项是否成功以 `results` 中各元素的 `ok` 为准。
 - 默认关闭 `get_portfolio_snapshot` 与所有写配置能力；`start_stock_analysis` 默认 `notify=False`，避免外部 Agent 自动触发群推送。
 - `start_stock_analysis` 会消耗模型调用额度并保存本地分析报告；部分行情与检索工具可能更新本地缓存。
+
+Agent 和只读 MCP 工具 `analyze_pattern` 仅在收盘价高于此前 20 个交易日的最高价，且当日成交量严格大于此前 5 个交易日均量的 1.5 倍时，才返回“放量突破20日高点”。这 6 天的成交量须完整、有限且非负，前 5 日均量须大于零。成交量缺失、无效或标记为无法核实时，仍会识别其他形态。同一次 Agent 分析若在叠加实时行情时发现成交量无法核实，该股票重新读取日线后仍不确认放量。独立的只读 MCP 调用仅检查本次读取的日线及其标记。

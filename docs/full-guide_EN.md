@@ -1067,6 +1067,8 @@ Normalization functions are explicitly called in `_parse_response()` and `parse_
 
 ### Recently Confirmed Candlestick Patterns (Issue #2783)
 
+The Web overview and shared image show a separate row for each pattern with its name, confirmation date and direction. Empty sections are hidden.
+
 Both ordinary and Agent stock analysis paths share one pure deterministic candlestick pattern engine (`src/core/candlestick_patterns.py`, also backing the Agent/MCP `analyze_pattern` tool) to surface recently confirmed patterns as supplementary technical evidence without modifying `signal_score`, `buy_signal`, or decision guardrails:
 
 - **Supported patterns**: The engine detects 14 patterns, of which 11 are eligible for compact report projection (`morning_star`, `evening_star`, `bullish_engulfing`, `bearish_engulfing`, `three_white_soldiers`, `three_black_crows`, `hammer`, `hanging_man`, `inverted_hammer`, `shooting_star`, `double_bottom`). Noisy/redundant `doji`, `large_bullish`, `large_bearish`, 20-day volume breakouts, and consolidation boxes remain available to Agent scans without cluttering stock reports.
@@ -1942,6 +1944,8 @@ Default safety boundaries:
 - For batch `resolve_stock` calls (e.g. `{"queries": ["600519", "sh000016", "csi999999"]}`), responses include `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}` even when some entries fail to resolve: top-level `ok` means the batch completed, while per-item status is indicated by each item's `ok` field in `results`.
 - Keeps `get_portfolio_snapshot` and all config-write tools disabled; `start_stock_analysis` defaults to `notify=False` so automated clients do not trigger chat broadcasts.
 - `start_stock_analysis` consumes model-call quota and saves a local report; some quote and search tools may update local caches.
+
+The Agent and read-only MCP tool `analyze_pattern` reports a volume-confirmed breakout only when the close exceeds the previous 20 trading days' high and volume strictly exceeds 1.5 times the previous five trading days' average. All six volumes must be present, finite and nonnegative, with a positive five-day average. Missing, invalid or unverified volume leaves other patterns available. An Agent run that cannot verify volume during a realtime overlay withholds the breakout for that stock even after reloading daily bars. A standalone read-only MCP call checks only the bars and flags it loads.
 
 ---
 

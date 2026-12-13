@@ -223,6 +223,7 @@ class StockPoster:
     snapshot: list[tuple[str, str, str]] = field(default_factory=list)
     sniper: list[tuple[str, str, str]] = field(default_factory=list)
     technical: list[tuple[str, str, str]] = field(default_factory=list)
+    patterns: list[tuple[str, str, str, str]] = field(default_factory=list)
     catalysts: list[str] = field(default_factory=list)
     risks: list[str] = field(default_factory=list)
     watch_items: list[tuple[str, str, str]] = field(default_factory=list)
@@ -1211,10 +1212,10 @@ def _stock_data_from_payload(
     bias_ma5 = _signed_percent(price.get("bias_ma5"))
     from src.services.candlestick_evidence import (
         extract_candlestick_patterns,
-        format_candlestick_evidence,
+        candlestick_display_rows,
     )
 
-    candlestick_evidence = format_candlestick_evidence(
+    poster.patterns = candlestick_display_rows(
         extract_candlestick_patterns(payload),
         poster.language,
     )
@@ -1225,7 +1226,6 @@ def _stock_data_from_payload(
             ("MA5乖离", bias_ma5, "positive" if not bias_ma5.startswith("-") else "negative"),
             ("支撑", support, "positive"),
             ("压力", resistance, "negative"),
-            ("K线形态", candlestick_evidence, "neutral"),
         ) if item[1]
     ]
     existing_technical = poster.technical
@@ -1851,7 +1851,21 @@ def _stock_body(data: StockPoster, fallback_html: str) -> str:
     conclusion = _section_html(_poster_text(language, "core"), "◎", f'<div class="conclusion">{_escape(data.conclusion)}</div>') if data.conclusion else ""
     snapshot = _section_html(_poster_text(language, "snapshot"), "▥", f'<div class="metric-grid snapshot-grid">{_metric_cards(data.snapshot, language=language)}</div>') if data.snapshot else ""
     sniper = _section_html(_poster_text(language, "execution"), "◎", f'<div class="metric-grid sniper-grid sniper-table">{_metric_cards(data.sniper, "sniper", language=language)}</div>') if data.sniper else ""
-    technical = _section_html(_poster_text(language, "technical"), "⌁", f'<div class="metric-grid technical-grid">{_metric_cards(data.technical, language=language)}</div>') if data.technical else ""
+    technical = ""
+    if data.technical:
+        technical = f'<div class="metric-grid technical-grid">{_metric_cards(data.technical, language=language)}</div>'
+    if data.patterns:
+        from src.report_language import get_report_labels
+
+        title = get_report_labels(language)["candlestick_patterns_label"]
+        rows = "".join(
+            f'<div class="pattern-row"><b>{_escape(name)}</b><span>{_escape(day)}</span>'
+            f'<strong class="{_escape(direction)}">{_escape(label)}</strong></div>'
+            for name, day, label, direction in data.patterns
+        )
+        technical += f'<div class="pattern-panel"><div>{_escape(title)}</div>{rows}</div>'
+    if technical:
+        technical = _section_html(_poster_text(language, "technical"), "⌁", technical)
     watch = _section_html(
         _poster_text(language, "next_watch"),
         "✓",
@@ -2169,6 +2183,14 @@ def build_share_image_html(
     .signal-row {{ display:table; width:100%; margin:0 0 26px; border-spacing:14px 0; table-layout:fixed; }} .signal-row>div {{ display:table-cell; height:88px; padding:14px 20px; border:1px solid #cad8ec; border-radius:16px; vertical-align:middle; background:rgba(255,255,255,.92); }} .signal-row .action-chip {{ width:24%; color:#fff; text-align:center; font-size:38px; font-weight:850; background:#1974ed; box-shadow:0 10px 24px rgba(25,116,237,.22); }} .signal-row .action-chip.positive{{background:linear-gradient(135deg,#118a55,#19b66f)}} .signal-row .action-chip.negative{{background:linear-gradient(135deg,#e63b45,#ff5a52)}} .signal-score span,.signal-trend span{{margin-right:14px;font-weight:750}} .signal-score strong{{color:#0da15d;font-size:41px}} .signal-score.warning strong{{color:#f59e0b}} .signal-score.negative strong{{color:#ed343d}} .signal-score small{{color:#53627b;font-size:20px}} .signal-trend strong{{color:#1768e8;font-size:30px}} .signal-trend>small{{display:block;margin-top:3px;color:#64748b;font-size:15px}} .signal-trend.positive strong{{color:#0a9c58}} .signal-trend.negative strong{{color:#ed343d}}
     .poster-section {{ margin:0 10px 25px; }} .poster-section h2 {{ margin:0 0 12px; font-size:29px; line-height:1.3; }} .poster-section h2 b {{ display:inline-block; width:34px; color:#176ff2; font-family:Arial,sans-serif; }}
     .conclusion {{ padding:16px 24px; border:1.5px solid #72a8ff; border-radius:14px; color:#13294e; background:linear-gradient(90deg,#f9fcff,#eff6ff); font-size:25px; font-weight:600; }}
+    .pattern-panel {{ margin:15px 12px 0; padding:16px 24px 8px; background:#f4f8ff; border-radius:16px; color:#536987; font-size:20px; font-weight:600; }}
+    .pattern-row {{ display:table; width:100%; padding:12px 0; }}
+    .pattern-row + .pattern-row {{ border-top:1px solid #dae4f1; }}
+    .pattern-row b,.pattern-row span,.pattern-row strong {{ display:table-cell; vertical-align:middle; }}
+    .pattern-row b {{ color:#10254b; font-size:25px; }}
+    .pattern-row span {{ text-align:right; white-space:nowrap; padding:0 24px; font-variant-numeric:tabular-nums; }}
+    .pattern-row strong {{ width:120px; text-align:center; white-space:nowrap; padding:5px 10px; border-radius:12px; background:#fce6e8; color:#b42732; }}
+    .pattern-row .bullish {{ background:#d9f4e9; color:#09754d; }}
     .metric-grid {{ display:table; width:100%; border-spacing:12px 0; table-layout:fixed; }} .metric {{ display:table-cell; height:112px; padding:14px 12px; border:1px solid #d0dced; border-radius:16px; text-align:center; vertical-align:middle; background:rgba(255,255,255,.92); }} .metric span {{ display:block; margin-bottom:5px; color:#233653; font-weight:700; }} .metric strong {{ display:block; color:#10254b; font-size:31px; line-height:1.25; overflow-wrap:break-word; word-break:normal; }} .metric.primary strong{{color:#1768e8}} .metric.up strong,.metric.positive strong,.metric.buy strong,.metric.green strong{{color:#0a9c58}} .metric.down strong,.metric.negative strong,.metric.stop strong,.metric.red strong{{color:#ed343d}} .metric.hot strong{{color:#ff4a36}} .metric.secondary strong{{color:#1768e8}} .metric.target strong{{color:#ff8a00}} .sniper-grid .metric{{height:112px}} .sniper-grid .metric strong{{font-size:29px}} .technical-grid .metric strong{{font-size:26px}}
     .watch-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px}} .watch-card{{min-height:78px;padding:12px 16px;border:1px solid #d2deef;border-left:4px solid #1768e8;border-radius:13px;background:linear-gradient(145deg,#f7faff,#fff)}} .watch-card.warning{{border-left-color:#f59e0b}} .watch-card.secondary{{border-left-color:#6d5dfc}} .watch-card span{{display:block;color:#52647f;font-size:16px;font-weight:750}} .watch-card p{{margin:4px 0 0;color:#152a4d;font-size:18px;font-weight:650;line-height:1.35}} .two-column {{ display:table; width:100%; border-spacing:12px 0; table-layout:fixed; }} .insight {{ display:table-cell; width:50%; padding:15px 20px; border:1px solid #d5e1f0; border-radius:15px; background:#fff; vertical-align:top; }} .insight.positive{{background:linear-gradient(145deg,#f1fff7,#fff)}} .insight.negative{{background:linear-gradient(145deg,#fff4f4,#fff)}} .insight h3{{margin:0 0 6px;color:#0a9c58;font-size:23px}} .insight.negative h3{{color:#ed343d}} .insight ul{{font-size:19px}} ul{{margin:4px 0;padding-left:25px}} li{{margin:5px 0}}
     .position-box {{ overflow:hidden; border:1px solid #d5e1f0; border-radius:15px; background:#fff; }} .position-row {{ display:table; width:100%; padding:10px 18px; border-bottom:1px solid #e5ecf5; }} .position-row:last-child{{border:0}} .position-row .pill,.position-row p{{display:table-cell;vertical-align:middle}} .position-row .pill{{width:92px;padding:5px 10px;border-radius:8px;color:#fff;text-align:center;font-size:18px;font-weight:750;background:#357dea}} .position-row .pill.warning{{background:#f2a20c}} .position-row .pill.positive{{background:#13a365}} .position-row .pill.negative{{background:#eb3e47}} .position-row p{{margin:0;padding-left:16px}}
