@@ -2535,7 +2535,7 @@ describe('StockScreeningPage', () => {
       enabled: true,
       strategies: [
         { id: 'dual_low', name: '双低选股', description: 'cn desc', category: 'value', marketScope: ['cn'] },
-        { id: 'us_liquid_momentum', name: '美股流动性动量', description: 'us desc', category: 'momentum', marketScope: ['us'], analysisSkills: ['bull_trend'] },
+        { id: 'us_momentum_quality', name: '美股动量质量', description: 'us desc', category: 'momentum', marketScope: ['us'], analysisSkills: ['bull_trend'] },
       ],
       strategyCount: 2,
     });
@@ -2544,7 +2544,7 @@ describe('StockScreeningPage', () => {
       traceId: 'us-task-1',
       status: 'pending',
       message: '选股任务已提交',
-      strategy: 'us_liquid_momentum',
+      strategy: 'us_momentum_quality',
       market: 'us',
       maxResults: 3,
     });
@@ -2558,7 +2558,7 @@ describe('StockScreeningPage', () => {
         enabled: true,
         runId: 'us-run-101',
         market: 'us',
-        strategy: 'us_liquid_momentum',
+        strategy: 'us_momentum_quality',
         analysisSkills: ['bull_trend'],
         snapshotCount: 47,
         snapshotSource: 'yfinance',
@@ -2567,7 +2567,7 @@ describe('StockScreeningPage', () => {
           provider: 'yfinance',
           asOf: '2026-12-10',
           currency: 'USD',
-          universeSource: 'default',
+          universeSource: 'yahoo_sectors',
           requestedCount: 49,
           receivedCount: 47,
           cacheUsed: false,
@@ -2607,23 +2607,23 @@ describe('StockScreeningPage', () => {
 
     const strategySelect = screen.getByLabelText('策略') as HTMLSelectElement;
     expect(Array.from(strategySelect.options).map((opt) => opt.value)).toEqual([
-      'us_liquid_momentum',
+      'us_momentum_quality',
       '__custom_strategy__',
     ]);
-    expect(strategySelect.value).toBe('us_liquid_momentum');
+    expect(strategySelect.value).toBe('us_momentum_quality');
 
     fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
     await waitFor(() =>
       expect(startScreenTask).toHaveBeenCalledWith({
         market: 'us',
-        strategy: 'us_liquid_momentum',
+        strategy: 'us_momentum_quality',
         maxResults: 3,
       }),
     );
 
     expect(await screen.findByText('Apple Inc.')).toBeInTheDocument();
     expect(screen.getByText('210.50 USD')).toBeInTheDocument();
-    expect(screen.getByText(/覆盖 47\/49/)).toBeInTheDocument();
+    expect(screen.getByText(/覆盖 47\/49/)).toBeVisible();
     expect(screen.getByText(/2026-12-10/)).toBeInTheDocument();
 
     const expandButton = screen.queryByRole('button', { name: '展开查看' });

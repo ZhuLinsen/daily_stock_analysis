@@ -103,7 +103,12 @@ def test_bundled_engine_keeps_source_and_license_notices() -> None:
         if path.relative_to(SCREENING_ROOT).as_posix() in ORIGINAL_SCREENING_FILES:
             continue
         source = path.read_text(encoding="utf-8")
-        assert f"Derived from AlphaSift revision {REFERENCE_REVISION}." in source
+        revision = (
+            "21814f836af34237818c58c559a002e29dec640d"
+            if path.name == "us_momentum_quality.yaml" else REFERENCE_REVISION
+        )
+        assert f"Derived from AlphaSift revision {revision}." in source
+        assert revision in notice
 
 
 def test_bundled_strategies_are_loaded_from_the_internal_package() -> None:
@@ -120,6 +125,7 @@ def test_bundled_strategies_are_loaded_from_the_internal_package() -> None:
         "quality_value",
         "shrink_pullback",
         "us_liquid_momentum",
+        "us_momentum_quality",
         "volume_breakout",
     }
     assert strategies["dual_low"].screening.factor_weights["value"] < 0.40

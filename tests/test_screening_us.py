@@ -976,17 +976,17 @@ def test_us_daily_enrichment_truncates_unfinished_intraday_bar_and_preserves_na_
 
 
 def test_screening_api_market_defaults_validation_and_diagnostic_redaction() -> None:
-    # Omitting strategy resolves market-aware default (CN -> dual_low, US -> us_liquid_momentum).
+    # Omitting strategy resolves market-aware default (CN -> dual_low, US -> us_momentum_quality).
     us_req = screening_endpoint.ScreeningScreenRequest(market="us")
     cn_req = screening_endpoint.ScreeningScreenRequest(market="cn")
-    assert us_req.strategy == "us_liquid_momentum"
+    assert us_req.strategy == "us_momentum_quality"
     assert cn_req.strategy == "dual_low"
 
     us_check = screening_endpoint.ScreeningCheckRequest(
         market="us",
         snapshot={"code": "COST", "name": "Costco", "price": 850.0, "amount": 1e8, "change_pct": 1.0, "volume_ratio": 1.2},
     )
-    assert us_check.strategy == "us_liquid_momentum"
+    assert us_check.strategy == "us_momentum_quality"
 
     # Incompatible market/strategy fails synchronously with 422 before hitting the task queue.
     cfg = Config(screening_enabled=True)
@@ -1013,3 +1013,104 @@ def test_screening_api_market_defaults_validation_and_diagnostic_redaction() -> 
     assert "FAKE_SECRET_123" not in str(health["last_error"])
     assert "api.example.com" not in str(health["last_error"])
     assert "[REDACTED]" in str(health["last_error"])
+
+
+def _sector_quote(symbol: str, **updates) -> dict:
+    return {
+        "symbol": symbol, "quoteType": "EQUITY", "currency": "USD",
+        "regularMarketTime": datetime(2026, 12, 11, 21, tzinfo=timezone.utc).timestamp(),
+        "regularMarketPrice": 100.0, "regularMarketVolume": 1_000_000,
+        "regularMarketChangePercent": 2.0, "marketCap": 3_000_000_000,
+        "averageDailyVolume10Day": 800_000, "priceToBook": 2.4, "trailingPE": 16,
+        **updates,
+    }
+
+
+@pytest.mark.parametrize("update", [
+    {"currency": "CAD"}, {"quoteType": "ETF"}, {"marketState": "REGULAR"},
+    {"regularMarketTime": 0}, {"regularMarketTime": 1796900000},
+    {"marketCap": float("inf")}, {"regularMarketPrice": True}, {"regularMarketVolume": -1},
+])
+def test_sector_scan_rejects_invalid_or_unfinished_quotes(update):
+    quote = _sector_quote("AAPL", **update)
+    assert screening_snapshot_us._sector_quote_row(quote, "Technology", date(2026, 12, 11)) is None
+
+
+def test_sector_scan_pages_and_isolates_completed_session_cache(tmp_path):
+    snapshot = screening_snapshot_us
+    day = date(2026, 12, 11)
+    responses = [
+        {"total": 3, "quotes": [_sector_quote("AAPL"), _sector_quote("NVDA")]},
+        {"total": 1, "quotes": [_sector_quote("XOM")]},
+        {"total": 3, "quotes": [_sector_quote("MSFT")]},
+    ]
+    options = dict(
+        market="us", us_sector_scan=True, fallback_snapshot_path=tmp_path / "pool.json",
+        required_columns=["total_mv", "industry"], fallback_max_age_hours=1,
+    )
+    with (
+        patch.object(snapshot, "resolve_us_completed_session", return_value=(day, False)) as session,
+        patch.object(snapshot, "resolve_us_universe", return_value=(["COST"], "default")),
+        patch.object(snapshot, "_US_SECTORS", ("Technology", "Energy")),
+        patch.object(snapshot, "_US_PAGE_SIZE", 2),
+        patch.dict(screening_snapshot._SOURCE_HEALTH, {}, clear=True),
+        patch("yfinance.screen", side_effect=responses) as screener,
+    ):
+        live = screening_snapshot.fetch_snapshot_with_fallback([], **options)
+        assert [call.kwargs["offset"] for call in screener.call_args_list] == [0, 0, 2]
+        assert list(live.industry) == ["Technology", "Technology", "Energy", "Technology"]
+        assert live.attrs["snapshot_meta"]["requested_count"] == 4
+        assert live.iloc[0].volume_ratio == 1.25
+        assert live.iloc[0].pe_ratio == 16 and live.iloc[0].pb_ratio == 2.4
+        assert (tmp_path / "pool.us.sectors.json").is_file()
+        assert not (tmp_path / "pool.us.json").exists()
+        screener.side_effect = TimeoutError("timeout")
+        cached = screening_snapshot.fetch_snapshot_with_fallback([], **options)
+        assert cached.attrs["snapshot_meta"]["stale"]
+        session.return_value = (date(2026, 12, 14), False)
+        with pytest.raises(RuntimeError):
+            screening_snapshot.fetch_snapshot_with_fallback([], **options)
+
+
+def test_quality_filters_and_hard_cap_without_llm():
+    day = date(2026, 12, 11)
+    rows = [
+        screening_snapshot_us._sector_quote_row(
+            _sector_quote(code, marketCap=cap), sector, day,
+        )
+        for code, sector, cap in [
+            ("NVDA", "Technology", 3e9), ("MSFT", "Technology", 3e9),
+            ("AAPL", "Technology", 3e9), ("XOM", "Energy", 3e9), ("CVX", "Energy", 1.5e9),
+        ]
+    ]
+    with patch.object(screening_pipeline, "fetch_snapshot_with_fallback", return_value=pd.DataFrame(rows)):
+        result = screening_pipeline.screen(
+            "us_momentum_quality", market="us", use_llm=False, daily_enrich=False,
+            post_analyzers=[], config=ScreeningRuntimeConfig(portfolio_diversity_enabled=False),
+        )
+    assert result.after_filter_count == 4
+    assert len(result.effective_factor_weights) == 6
+    assert len(result.picks) == 3
+    assert sum(p.industry == "Technology" for p in result.picks) == 2
+    assert all(p.total_mv >= 2e9 for p in result.picks)
+
+
+def test_quality_custom_pool_respects_tickers_and_reports_effective_strategy():
+    frame = pd.DataFrame([{
+        "code": "COST", "name": "Costco", "price": 400, "change_pct": 2,
+        "volume_ratio": 1.2, "amount": 1e8, "total_mv": None, "industry": "",
+    }])
+    with (
+        patch.object(screening_snapshot_us, "resolve_us_universe", return_value=(["COST"], "env")),
+        patch.object(screening_snapshot_us, "fetch_us_sector_snapshot") as sector,
+        patch.object(screening_snapshot_us, "fetch_us_snapshot", return_value=frame) as history,
+        patch.object(screening_snapshot_us, "resolve_us_completed_session", return_value=(date(2026, 12, 11), False)),
+    ):
+        result = screening_pipeline.screen(
+            "us_momentum_quality", market="us", use_llm=False, daily_enrich=False,
+            post_analyzers=[], config=ScreeningRuntimeConfig(fallback_snapshot_path=None),
+        )
+    sector.assert_not_called()
+    assert history.call_args.args[0] == ["COST"]
+    assert result.snapshot_meta["strategy_fallback"] == result.strategy == "us_liquid_momentum"
+    assert [p.code for p in result.picks] == ["COST"]

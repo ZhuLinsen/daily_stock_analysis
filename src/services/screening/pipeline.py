@@ -184,6 +184,30 @@ def _screen_with_config(
         available = ", ".join(strategies.keys()) or "(none)"
         raise ValueError(f"Strategy '{strategy}' not found. Available: {available}")
 
+    snapshot_options = dict(
+        fallback_snapshot_path=config.fallback_snapshot_path,
+        fallback_max_age_hours=config.snapshot_fallback_max_age_hours,
+        cache_ttl_seconds=config.snapshot_cache_ttl_seconds,
+        market=market,
+    )
+    snapshot_df = None
+    switched_strategy = False
+    if market == "us" and strategy == "us_momentum_quality":
+        _emit_progress(progress_callback, 20, "正在扫描美股行业行情")
+        try:
+            snapshot_df = fetch_snapshot_with_fallback(
+                config.snapshot_source_priority,
+                required_columns=["total_mv", "industry", "price", "amount", "change_pct"],
+                us_sector_scan=True,
+                **snapshot_options,
+            )
+        except RuntimeError as exc:
+            if "us_liquid_momentum" not in strategies:
+                raise
+            # History-only pools lack market caps. Switch filters, scoring and result labels together.
+            strategy = "us_liquid_momentum"
+            switched_strategy = True
+            degradation.append(f"US sector scan switched to us_liquid_momentum: {sanitize_diagnostic_text(exc)}")
     strat = strategies[strategy]
     effective_analysis_skills = normalize_analysis_skills(strat.analysis_skills)
     screening = strat.screening
@@ -217,14 +241,12 @@ def _screen_with_config(
         25,
         "正在读取美股样本快照" if market == "us" else "正在读取全市场快照",
     )
-    snapshot_df = fetch_snapshot_with_fallback(
-        config.snapshot_source_priority,
-        required_columns=_required_snapshot_columns(snapshot_filters),
-        fallback_snapshot_path=config.fallback_snapshot_path,
-        fallback_max_age_hours=config.snapshot_fallback_max_age_hours,
-        cache_ttl_seconds=config.snapshot_cache_ttl_seconds,
-        market=market,
-    )
+    if snapshot_df is None:
+        snapshot_df = fetch_snapshot_with_fallback(
+            config.snapshot_source_priority,
+            required_columns=_required_snapshot_columns(snapshot_filters),
+            **snapshot_options,
+        )
     effective_industry_map_files = (
         list(industry_map_files)
         if industry_map_files is not None
@@ -257,6 +279,8 @@ def _screen_with_config(
         if isinstance(snapshot_df.attrs.get("snapshot_meta"), dict)
         else {}
     )
+    if switched_strategy:
+        snapshot_meta["strategy_fallback"] = strategy
     source_errors = [
         sanitize_diagnostic_text(item)
         for item in snapshot_df.attrs.get("source_errors", [])
@@ -572,7 +596,7 @@ def _screen_with_config(
     # 9. LLM-driven portfolio overlay. This runs before trimming so an
     # over-crowded sector can make room for a comparable candidate elsewhere.
     portfolio_concentration_notes: list[str] = []
-    if effective_portfolio_diversity_enabled:
+    if effective_portfolio_diversity_enabled and screening.portfolio_profile.get("mode") != "hard_cap":
         picks, portfolio_concentration_notes = apply_portfolio_overlay(
             picks,
             max_same_sector=config.portfolio_max_same_llm_sector,
@@ -618,6 +642,13 @@ def _screen_with_config(
             analysis_skills=list(effective_analysis_skills),
         )
         degradation.extend(post_degradation)
+
+    if screening.portfolio_profile.get("mode") == "hard_cap":
+        # Apply after post-analysis re-ranking and before rotation, even without an LLM.
+        picks, portfolio_concentration_notes = apply_portfolio_overlay(
+            picks, profile=screening.portfolio_profile,
+        )
+        effective_portfolio_diversity_enabled = True
 
     # Apply selection variant after post-analyzers to ensure rotation respects
     # final_score adjustments made by L3 analyzers (e.g. scorecard/dsa).

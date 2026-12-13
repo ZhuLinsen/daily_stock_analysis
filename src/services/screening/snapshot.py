@@ -76,10 +76,12 @@ def fetch_snapshot_with_fallback(
     fallback_max_age_hours: float | None = None,
     cache_ttl_seconds: float = 0.0,
     market: str = "cn",
+    us_sector_scan: bool = False,
 ) -> pd.DataFrame:
     """Try live sources, optionally falling back to the last-good snapshot."""
     if market == "us":
         return _fetch_us_snapshot_with_fallback(
+            sector_scan=us_sector_scan,
             required_columns=required_columns,
             fallback_snapshot_path=fallback_snapshot_path,
             fallback_max_age_hours=fallback_max_age_hours,
@@ -164,6 +166,7 @@ def _market_snapshot_cache_path(
 def _fetch_us_snapshot_with_fallback(
     required_columns: list[str] | None = None,
     *,
+    sector_scan: bool = False,
     fallback_snapshot_path: str | Path | None = None,
     fallback_max_age_hours: float | None = None,
     cache_ttl_seconds: float = 0.0,
@@ -171,6 +174,8 @@ def _fetch_us_snapshot_with_fallback(
     """Fetch US equity snapshot via yfinance with isolated cache and fallback."""
     from src.services.screening.snapshot_us import (
         _US_CALENDAR_FALLBACK_MAX_AGE_DAYS,
+        _US_SECTOR_SCOPE,
+        fetch_us_sector_snapshot,
         fetch_us_snapshot,
         resolve_us_completed_session,
         resolve_us_universe,
@@ -179,12 +184,17 @@ def _fetch_us_snapshot_with_fallback(
 
     required = required_columns or []
     tickers, universe_source = resolve_us_universe("auto")
-    universe_sig = us_universe_hash(tickers)
+    if sector_scan and universe_source == "env":
+        raise RuntimeError("Custom US universe selected")
+    universe_sig = _US_SECTOR_SCOPE if sector_scan else us_universe_hash(tickers)
     expected_as_of, calendar_fallback = resolve_us_completed_session()
     expected_as_of_str = expected_as_of.isoformat()
     recent_as_of_window = _US_CALENDAR_FALLBACK_MAX_AGE_DAYS if calendar_fallback else None
-    cache_path = _market_snapshot_cache_path(fallback_snapshot_path, "us")
-    us_sources = ["yfinance"]
+    if sector_scan and calendar_fallback:
+        raise RuntimeError("Cannot confirm completed US session for sector scan")
+    cache_path = _market_snapshot_cache_path(fallback_snapshot_path, "us.sectors" if sector_scan else "us")
+    source = "yahoo_screener" if sector_scan else "yfinance"
+    us_sources = [source]
 
     if cache_ttl_seconds > 0:
         cached = _read_last_good_snapshot(
@@ -203,14 +213,13 @@ def _fetch_us_snapshot_with_fallback(
             return cached
 
     errors: list[str] = []
-    source = "yfinance"
     disabled_reason = _source_disabled_reason(source)
     if disabled_reason:
         errors.append(f"{source}: {disabled_reason}")
     else:
         try:
             df = _call_snapshot_wrapper(
-                lambda: fetch_us_snapshot(
+                lambda: fetch_us_sector_snapshot(expected_as_of) if sector_scan else fetch_us_snapshot(
                     tickers,
                     universe_source=universe_source,
                     expected_as_of=expected_as_of,

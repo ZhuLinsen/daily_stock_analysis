@@ -49,6 +49,7 @@ _SCREENING_KEYS = {
 }
 _HARD_FILTER_KEYS = set(HardFilterConfig.__dataclass_fields__.keys())
 _SCORING_PROFILE_KEYS = {
+    "factor_rank_blend",
     "momentum_base",
     "momentum_intraday_slope",
     "momentum_chase_start_pct",
@@ -142,7 +143,7 @@ _RISK_PROFILE_KEYS = {
     "fallback_daily_errors_points",
     "fetch_failed_daily_points",
 }
-_PORTFOLIO_PROFILE_KEYS = {"max_same_bucket", "concentration_penalty", "buckets"}
+_PORTFOLIO_PROFILE_KEYS = {"mode", "max_same_bucket", "concentration_penalty", "buckets"}
 _SCORECARD_PROFILE_KEYS = {
     "value_quality_value_min",
     "value_quality_stability_min",
@@ -243,6 +244,8 @@ def load_strategy(filepath: Path) -> Strategy:
 
     from src.services.screening.scorer import normalized_factor_weights
 
+    if screening.portfolio_profile.get("mode", "penalty") not in ("penalty", "hard_cap"):
+        raise ValueError(f"Unknown portfolio mode in {filepath.name}")
     normalized_factor_weights(screening)
 
     return Strategy(

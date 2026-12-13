@@ -68,7 +68,7 @@ import { Tooltip } from '../components/common/Tooltip';
 const MARKET_ORDER = ['cn', 'us'] as const;
 const DEFAULT_MARKET_STRATEGIES: Record<string, string> = {
   cn: 'dual_low',
-  us: 'us_liquid_momentum',
+  us: 'us_momentum_quality',
 };
 
 const getStrategyMarkets = (item: ScreeningStrategy): string[] => {
@@ -2263,12 +2263,35 @@ const StockScreeningPage: React.FC = () => {
                 <p className="mt-1 text-xs text-secondary-text">
                   {loading
                     ? `${taskMessage || copy.executing} · ${taskProgress}%`
-                    : `${displayedStrategy} · ${formatHistoryMarketLabel(language, activeResultMarket)}`}
+                    : `${screenMeta?.snapshotMeta?.strategyFallback ? copy.usLiquidStrategy : displayedStrategy} · ${formatHistoryMarketLabel(language, activeResultMarket)}`}
                 </p>
               </div>
             </div>
           </div>
 
+          {!loading && screenMeta?.snapshotMeta?.asOf ? (
+            <div className="mt-3 rounded-lg bg-primary/5 px-3 py-2 text-sm font-medium tabular-nums text-foreground">
+              {screeningText(language, 'usSnapshotSummary', {
+                source:
+                  screenMeta.snapshotMeta.universeSource === 'yahoo_sectors'
+                    ? copy.usSectorPool
+                    : screenMeta.snapshotMeta.universeSource === 'env'
+                      ? copy.usUniverseEnv
+                      : screenMeta.snapshotMeta.universeSource === 'sp500'
+                        ? copy.usUniverseSp500
+                        : copy.usUniverseDefault,
+                received: screenMeta.snapshotMeta.receivedCount ?? screenMeta.snapshotCount ?? '-',
+                requested: screenMeta.snapshotMeta.requestedCount ?? '-',
+                asOf: screenMeta.snapshotMeta.asOf,
+              })}
+              {screenMeta.snapshotMeta.stale && screenMeta.snapshotMeta.staleAgeHours != null
+                ? ` · ${screeningText(language, 'usCacheNotice', { hours: formatNumber(screenMeta.snapshotMeta.staleAgeHours, 1) })}`
+                : ''}
+              {screenMeta.snapshotMeta.strategyFallback ? (
+                <p className="mt-1 text-xs text-secondary-text">{copy.usStrategyFallback}</p>
+              ) : null}
+            </div>
+          ) : null}
           <details className="mt-3 border-t border-border/70 pt-3 text-xs text-secondary-text">
             <summary className="w-fit cursor-pointer font-medium text-secondary-text">{copy.runDetails}</summary>
             <div className="mt-2 grid gap-1">
@@ -2277,24 +2300,6 @@ const StockScreeningPage: React.FC = () => {
               <span>
                 {copy.snapshot} {screenMeta?.snapshotCount ?? '-'} {copy.filteredLabel} {screenMeta?.afterFilterCount ?? '-'} {copy.candidatesLabel} {screenMeta?.candidateCount ?? candidates.length}
               </span>
-              {screenMeta?.snapshotMeta?.asOf ? (
-                <span>
-                  {screeningText(language, 'usSnapshotSummary', {
-                    source:
-                      screenMeta.snapshotMeta.universeSource === 'env'
-                        ? copy.usUniverseEnv
-                        : screenMeta.snapshotMeta.universeSource === 'sp500'
-                          ? copy.usUniverseSp500
-                          : copy.usUniverseDefault,
-                    received: screenMeta.snapshotMeta.receivedCount ?? screenMeta.snapshotCount ?? '-',
-                    requested: screenMeta.snapshotMeta.requestedCount ?? '-',
-                    asOf: screenMeta.snapshotMeta.asOf,
-                  })}
-                  {screenMeta.snapshotMeta.stale && screenMeta.snapshotMeta.staleAgeHours != null
-                    ? ` · ${screeningText(language, 'usCacheNotice', { hours: formatNumber(screenMeta.snapshotMeta.staleAgeHours, 1) })}`
-                    : ''}
-                </span>
-              ) : null}
               <span>
                 {copy.rankingLabel}{screenMeta?.llmRanked ? copy.reranking : screenMeta ? copy.deterministicFactors : '-'}
                 {screenMeta?.llmModelUsed ? ` · ${screenMeta.llmModelUsed}` : ''}
@@ -2414,7 +2419,7 @@ const StockScreeningPage: React.FC = () => {
                         <td className="px-4 py-3 font-mono font-semibold text-foreground">{item.code}</td>
                         <td className="px-4 py-3 font-semibold text-foreground">{item.name || '-'}</td>
                         <td className="px-4 py-3 text-secondary-text">{item.industry || '-'}</td>
-                        <td className="px-4 py-3 text-secondary-text">{formatPrice(language, item.price, activeResultMarket)}</td>
+                        <td className="whitespace-nowrap px-4 py-3 text-secondary-text">{formatPrice(language, item.price, activeResultMarket)}</td>
                         <td className="px-4 py-3 text-secondary-text">{formatNumber(item.changePct)}%</td>
                         <td className="px-4 py-3 font-bold text-cyan">
                           <div>{formatScore(item.score)}</div>

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 # Derived from AlphaSift revision 9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf.
+# US screening additions adapted from AlphaSift revision 21814f836af34237818c58c559a002e29dec640d.
 # Licensed under Apache-2.0 and modified for daily_stock_analysis.
 """US equity snapshot via yfinance.
 
@@ -25,6 +26,7 @@ import math
 import threading
 import time
 from typing import Iterable, Sequence
+from zoneinfo import ZoneInfo
 import warnings
 
 import pandas as pd
@@ -280,6 +282,113 @@ def _finite_number(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return num if math.isfinite(num) else None
+
+
+_US_SECTORS = (
+    "Basic Materials",
+    "Communication Services",
+    "Consumer Cyclical",
+    "Consumer Defensive",
+    "Energy",
+    "Financial Services",
+    "Healthcare",
+    "Industrials",
+    "Real Estate",
+    "Technology",
+    "Utilities",
+)
+_US_PAGE_SIZE = 250
+_US_SECTOR_SCOPE = hashlib.sha256(("us-sector-v1:" + ",".join(_US_SECTORS)).encode()).hexdigest()[:16]
+
+
+def _sector_quote_row(quote: dict, sector: str, as_of: date) -> dict | None:
+    """Only regular-session equity quotes from the requested completed New York day."""
+    code = _canonicalize_us_ticker(quote.get("symbol"))
+    stamp = _finite_number(quote.get("regularMarketTime"))
+    if not code or not stamp or quote.get("quoteType") != "EQUITY" or quote.get("currency") != "USD":
+        return None
+    try:
+        day = datetime.fromtimestamp(stamp, ZoneInfo("America/New_York")).date()
+    except (ValueError, OverflowError, OSError):
+        return None
+    if day != as_of or quote.get("marketState") == "REGULAR":
+        return None
+    price = _finite_number(quote.get("regularMarketPrice"))
+    volume = _finite_number(quote.get("regularMarketVolume"))
+    change = _finite_number(quote.get("regularMarketChangePercent"))
+    cap = _finite_number(quote.get("marketCap"))
+    if not price or price <= 0 or not volume or volume <= 0 or not cap or cap < 1e9 or change is None:
+        return None
+    amount = _finite_number(price * volume)
+    if not amount:
+        return None
+    average = _finite_number(quote.get("averageDailyVolume10Day"))
+    if not average or average <= 0:
+        average = _finite_number(quote.get("averageDailyVolume3Month"))
+    pb = _finite_number(quote.get("priceToBook"))
+    return {
+        "code": code, "name": str(quote.get("shortName") or quote.get("longName") or code),
+        "industry": sector, "price": price, "change_pct": change, "amount": amount,
+        "total_mv": cap, "circ_mv": None,
+        "pe_ratio": _finite_number(quote.get("trailingPE")),
+        "pb_ratio": pb if pb and pb >= 0.05 else None,
+        "volume_ratio": _finite_number(volume / average) if average and average > 0 else None,
+        "turnover_rate": _finite_number(100 * amount / cap),
+    }
+
+
+def fetch_us_sector_snapshot(as_of: date) -> pd.DataFrame:
+    """Page sectors in rounds to avoid giving the first sector the entire time budget."""
+    import yfinance as yf
+
+    cancel = get_current_source_call_cancel_event()
+    deadline = get_current_source_call_deadline()
+    rows: dict[str, dict] = {}
+    totals: dict[str, int] = {}
+    pending = list(_US_SECTORS)
+    offset = 0
+    while pending and offset < 1000:
+        next_page = []
+        for sector in pending:
+            if (cancel and cancel.is_set()) or (deadline and time.monotonic() >= deadline):
+                raise TimeoutError("US sector scan timed out")
+            query = yf.EquityQuery("and", [
+                yf.EquityQuery("eq", ["region", "us"]),
+                yf.EquityQuery("eq", ["sector", sector]),
+                yf.EquityQuery("gt", ["intradaymarketcap", 1_000_000_000]),
+                yf.EquityQuery("is-in", ["exchange", "NMS", "NYQ", "NGM", "NCM", "ASE"]),
+            ])
+            page = yf.screen(query, offset=offset, size=_US_PAGE_SIZE, sortField="intradaymarketcap", sortAsc=False)
+            quotes = page.get("quotes") or []
+            if not quotes:
+                raise RuntimeError(f"Empty US sector response: {sector}")
+            totals.setdefault(sector, max(len(quotes), int(page.get("total") or len(quotes))))
+            valid = 0
+            for quote in quotes:
+                row = _sector_quote_row(quote, sector, as_of) if isinstance(quote, dict) else None
+                if row:
+                    rows.setdefault(row["code"], row)
+                    valid += 1
+            if not valid:
+                raise RuntimeError(f"No completed-session quotes for {sector}")
+            if offset + len(quotes) < totals[sector]:
+                if len(quotes) < _US_PAGE_SIZE:
+                    raise RuntimeError(f"Incomplete US sector page: {sector}")
+                next_page.append(sector)
+        pending = next_page
+        offset += _US_PAGE_SIZE
+    if pending:
+        raise RuntimeError("US sector pagination limit reached")
+    requested = sum(totals.values())
+    if len(rows) < requested * _US_MIN_CACHEABLE_COVERAGE_RATIO:
+        raise RuntimeError("Insufficient completed-session US sector coverage")
+    df = pd.DataFrame(rows.values())
+    df.attrs["snapshot_meta"] = {
+        "market": "us", "currency": "USD", "as_of": as_of.isoformat(),
+        "provider": "yahoo_screener", "universe_source": "yahoo_sectors",
+        "universe_hash": _US_SECTOR_SCOPE, "requested_count": requested, "received_count": len(rows),
+    }
+    return df
 
 
 def _resolve_valid_us_sessions(

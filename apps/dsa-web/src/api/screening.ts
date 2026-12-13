@@ -237,6 +237,7 @@ export type ScreeningSnapshotMeta = {
   asOf?: string;
   currency?: string;
   universeSource?: string;
+  strategyFallback?: string;
   universeHash?: string;
   requestedCount?: number;
   receivedCount?: number;

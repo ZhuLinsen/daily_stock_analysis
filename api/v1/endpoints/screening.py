@@ -27,7 +27,7 @@ router = APIRouter()
 
 _DEFAULT_STRATEGY_BY_MARKET: Dict[str, str] = {
     "cn": "dual_low",
-    "us": "us_liquid_momentum",
+    "us": "us_momentum_quality",
 }
 
 

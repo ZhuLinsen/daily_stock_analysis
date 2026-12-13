@@ -1673,7 +1673,7 @@ For this feature, the product behavior is:
 | `/api/v1/analysis/tasks` | GET | Query task list |
 | `/api/v1/analysis/tasks/stream` | GET (SSE) | Subscribe to realtime task updates |
 | `/api/v1/analysis/status/{task_id}` | GET | Query task status |
-| `/api/v1/screening/screen/tasks` | POST | Submit a screening task (`SCREENING_ENABLED` must be enabled first; supports `market="cn"` and `market="us"` with built-in `us_liquid_momentum` strategy over the bundled US sample pool or `SCREENING_US_TICKERS`, see `docs/screening-engine.md`); an optional anonymous `variant_seed` samples a bounded near-score combination per run while preserving materially superior candidates, filters, risk controls, and scores |
+| `/api/v1/screening/screen/tasks` | POST | Submit a screening task (`SCREENING_ENABLED` must be enabled first; supports `market="cn"` and `market="us"` with `us_momentum_quality` scanning 11 US sectors by default, capped at two picks per sector. A custom `SCREENING_US_TICKERS` pool or unavailable same-session sector data switches to `us_liquid_momentum` without sector or market-cap limits. The fallback uses the custom pool or 49 bundled stocks and is disclosed in `snapshot_meta.strategy_fallback`, see `docs/screening-engine.md`); an optional anonymous `variant_seed` samples a bounded near-score combination per run while preserving materially superior candidates, filters, risk controls, and scores |
 | `/api/v1/screening/screen/tasks/{task_id}` | GET | Query screening task status and completed result |
 | `/api/v1/history` | GET | Query analysis history |
 | `/api/v1/history/{record_id}/share-image` | GET | Generate a historical-report PNG for browsers; requires an available `MD2IMG_ENGINE` |
