@@ -247,6 +247,7 @@ export type ScreeningSnapshotMeta = {
 };
 
 export type ScreeningScreenResponse = {
+  effectiveFactorWeights?: Record<string, number>;
   enabled: boolean;
   candidates: ScreeningCandidate[];
   candidateCount: number;

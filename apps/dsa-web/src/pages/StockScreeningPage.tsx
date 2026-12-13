@@ -58,6 +58,7 @@ import {
   getCandidateExplicitFactorScore,
   getCandidateFactorValue,
   getFactorLabel,
+  normalizeFactorKey,
   lookupOwnString,
   type CandidateRiskFilter,
   type CandidateSortKey,
@@ -358,14 +359,41 @@ const getSignal = (language: UiLanguage, item: ScreeningCandidate) => {
   return typeof rawSignal === 'string' && rawSignal.trim() ? rawSignal : SCREENING_TEXT[language].watch;
 };
 
-const getFactorEntries = (item: ScreeningCandidate) =>
+const sectorNames: Record<string, string> = {
+  Industrials: '工业', Technology: '科技', Healthcare: '医疗健康', Energy: '能源',
+  Utilities: '公用事业', 'Financial Services': '金融服务', 'Basic Materials': '基础材料',
+  'Consumer Cyclical': '可选消费', 'Consumer Defensive': '必需消费',
+  'Real Estate': '房地产', 'Communication Services': '通信服务',
+};
+
+const industryName = (industry: string | undefined | null, market: string, language: UiLanguage) =>
+  (industry && market === 'us' && language === 'zh' && lookupOwnString(sectorNames, industry)) || industry || '-';
+
+const evidenceNames: Record<string, string> = {
+  screening: '选股引擎', realtime_quote: '实时行情', llm: '模型', legacy_result: '历史记录',
+  observed: '已观测', inferred: '推测', unknown: '未知', ok: '完整', partial: '部分可用',
+};
+const evidenceLabel = (language: UiLanguage, key = 'unknown') =>
+  (language === 'zh' && lookupOwnString(evidenceNames, key)) || key;
+
+const factorText = (language: UiLanguage, text: string) =>
+  /^(主要因子|核心因子)：/.test(text)
+    ? text.replace(/[a-zA-Z_]+(?= \d)/g, (key) => getFactorLabel(language, key))
+    : text;
+
+const getFactorEntries = (item: ScreeningCandidate, activeFactors?: ReadonlySet<string>) =>
   Object.entries(item.factorScores || {})
-    .filter(([, value]) => typeof value === 'number')
+    .filter(([key, value]) => typeof value === 'number' && (!activeFactors || activeFactors.has(normalizeFactorKey(key))))
     .sort((a, b) => Number(b[1]) - Number(a[1]))
     .slice(0, 6);
 
 const getSelectionExplanations = (language: UiLanguage, item: ScreeningCandidate): ScreeningExplanationItem[] => {
-  if (item.whySelected?.length) return item.whySelected;
+  if (item.whySelected?.length) {
+    const evidence = item.whySelected;
+    return evidence.filter((row) => !(row.code === 'selection_reason' && row.text.startsWith('主要因子：')
+      && evidence.some((other) => other.code === 'top_factors' && other.source === row.source
+        && other.quality === row.quality && other.text === row.text.replace(/^主要因子：/, '核心因子：'))));
+  }
   // Legacy runs lack provenance. Retain every stored summary as unknown rather
   // than re-scoring historical factors or asserting it was observed.
   const summaries = Array.from(new Set(
@@ -388,9 +416,9 @@ const ExplanationItems = ({ items, emptyText }: { items?: ScreeningExplanationIt
     <ul className="mt-2 space-y-2">
       {items.map((item, index) => (
         <li key={`${item.code}-${item.source}-${index}`} className="rounded-lg border border-border/50 bg-background/30 p-2">
-          <p className="text-sm leading-6 text-foreground">{item.text}</p>
+          <p className="text-sm leading-6 text-foreground">{factorText(language, item.text)}</p>
           <p className="mt-1 text-xs text-secondary-text">
-            {SCREENING_TEXT[language].sourceLabel}{item.source || 'unknown'} {SCREENING_TEXT[language].qualityLabel}{item.quality || 'unknown'}
+            {SCREENING_TEXT[language].sourceLabel}{evidenceLabel(language, item.source || 'unknown')} {SCREENING_TEXT[language].qualityLabel}{evidenceLabel(language, item.quality || 'unknown')}
           </p>
         </li>
       ))}
@@ -1099,6 +1127,12 @@ const StockScreeningPage: React.FC = () => {
     () => hotspots.find((item) => item.topic === selectedHotspotTopic),
     [hotspots, selectedHotspotTopic],
   );
+  // Only use the weights saved with this run. Older runs may not have recorded them.
+  const activeFactors = useMemo(() => {
+    const keys = Object.entries(screenMeta?.effectiveFactorWeights || {})
+      .filter(([, weight]) => weight > 0).map(([key]) => normalizeFactorKey(key));
+    return keys.length ? new Set(keys) : undefined;
+  }, [screenMeta]);
   const factorRanking = Boolean(screenMeta && (screenMeta.rankingMode === 'factor' || screenMeta.llmRanked === false));
   const llmFailed = Boolean(factorRanking && screenMeta?.llmFailureReason);
   const alertMessages = llmFailed
@@ -1133,7 +1167,7 @@ const StockScreeningPage: React.FC = () => {
         return false;
       }
       if (q) {
-        const hay = `${item.code} ${item.name} ${item.industry || ''}`.toLowerCase();
+        const hay = `${item.code} ${item.name} ${item.industry || ''} ${industryName(item.industry, activeResultMarket, language)}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1176,7 +1210,7 @@ const StockScreeningPage: React.FC = () => {
       }
     });
     return copyList;
-  }, [candidates, candidateQuery, candidateRiskFilter, candidateSortKey]);
+  }, [candidates, candidateQuery, candidateRiskFilter, candidateSortKey, activeResultMarket, language]);
 
   const comparedCandidates = useMemo(
     () => comparedCodes.map((code) => candidates.find((c) => c.code === code)).filter((c): c is ScreeningCandidate => Boolean(c)),
@@ -2361,6 +2395,7 @@ const StockScreeningPage: React.FC = () => {
             canExport={filteredSortedCandidates.length > 0}
           />
           <CandidateComparisonMatrix
+            activeFactors={activeFactors}
             candidates={comparedCandidates}
             language={language}
             onRemove={(code) => setComparedCodes((prev) => prev.filter((item) => item !== code))}
@@ -2384,7 +2419,7 @@ const StockScreeningPage: React.FC = () => {
           ) : (
           <div className="overflow-x-auto rounded-xl border border-border">
             <table className="w-full min-w-[860px] border-collapse text-sm">
-              <thead className="bg-surface text-left text-xs text-secondary-text">
+              <thead className="whitespace-nowrap bg-surface text-left text-xs text-secondary-text">
                 <tr>
                   <th className="w-14 px-4 py-3 font-semibold">#</th>
                   <th className="px-4 py-3 font-semibold">{copy.code}</th>
@@ -2403,7 +2438,13 @@ const StockScreeningPage: React.FC = () => {
                   const expanded = expandedCode === item.code;
                   const isCompared = comparedCodes.includes(item.code);
                   const explicitFactorScore = getCandidateExplicitFactorScore(item);
-                  const factors = getFactorEntries(item);
+                  const factors = getFactorEntries(item, activeFactors);
+                  const timing = (item.whyNow || []).filter((row) => row.code !== 'awaiting_evidence' && row.text?.trim());
+                  const developments = timing.filter((row) => row.quality !== 'inferred' && row.source !== 'llm');
+                  const outlook = timing.filter((row) => row.quality === 'inferred' || row.source === 'llm');
+                  const summary = getCandidateReason(language, item);
+                  const showSummary = summary !== copy.noSummary && !item.whySelected?.some((row) => row.text === summary)
+                    && summary !== item.llmThesis && Boolean(item.whySelected?.length);
                   const selectionExplanations = getSelectionExplanations(language, item);
                   const selectionQuality = item.whySelected?.length
                     ? item.explanationQuality?.whySelected || 'unknown'
@@ -2418,7 +2459,7 @@ const StockScreeningPage: React.FC = () => {
                         <td className="px-4 py-3 text-secondary-text">{item.rank}</td>
                         <td className="px-4 py-3 font-mono font-semibold text-foreground">{item.code}</td>
                         <td className="px-4 py-3 font-semibold text-foreground">{item.name || '-'}</td>
-                        <td className="px-4 py-3 text-secondary-text">{item.industry || '-'}</td>
+                        <td className="px-4 py-3 text-secondary-text">{industryName(item.industry, activeResultMarket, language)}</td>
                         <td className="whitespace-nowrap px-4 py-3 text-secondary-text">{formatPrice(language, item.price, activeResultMarket)}</td>
                         <td className="px-4 py-3 text-secondary-text">{formatNumber(item.changePct)}%</td>
                         <td className="px-4 py-3 font-bold text-cyan">
@@ -2429,7 +2470,7 @@ const StockScreeningPage: React.FC = () => {
                             </div>
                           ) : null}
                         </td>
-                        <td className="px-4 py-3 text-secondary-text">{factorRanking ? copy.factorRanking : formatScore(item.llmScore)}</td>
+                        <td className="whitespace-nowrap px-4 py-3 text-secondary-text">{factorRanking ? copy.factorRanking : formatScore(item.llmScore)}</td>
                         <td className="px-4 py-3">
                           <span className={`rounded-lg px-2.5 py-1 text-xs font-semibold ${getRiskClassName(item.riskLevel)}`}>
                             {getRiskLabel(language, item.riskLevel)}
@@ -2464,26 +2505,32 @@ const StockScreeningPage: React.FC = () => {
                           <td colSpan={10} className="px-4 py-4">
                             <div className="grid gap-4 lg:grid-cols-[1.1fr_1fr]">
                               <div className="space-y-3">
-                                <div className="grid gap-3 md:grid-cols-2">
+                                <div className={timing.length ? "grid gap-3 md:grid-cols-2" : "grid gap-3"}>
                                   <div className="rounded-xl border border-cyan/25 bg-cyan/5 px-3 py-2.5">
                                     <p className="text-xs font-semibold text-cyan">{copy.whySelected}</p>
                                     <ExplanationItems items={selectionExplanations} emptyText={copy.noSelectionEvidence} />
                                     {selectionExplanations.length > 0 ? (
-                                      <p className="mt-2 text-xs text-secondary-text">{copy.overallQuality}{selectionQuality}</p>
+                                      <p className="mt-2 text-xs text-secondary-text">{copy.overallQuality}{evidenceLabel(language, selectionQuality)}</p>
                                     ) : null}
                                   </div>
-                                  <div className="rounded-xl border border-orange-400/25 bg-orange-500/5 px-3 py-2.5">
-                                    <p className="text-xs font-semibold text-orange-500">{copy.whyNow}</p>
-                                    <ExplanationItems items={item.whyNow} emptyText={copy.noTimingEvidence} />
-                                    {item.whyNow?.length ? (
-                                      <p className="mt-2 text-xs text-secondary-text">{copy.overallQuality}{item.explanationQuality?.whyNow || 'unknown'}</p>
-                                    ) : null}
+                                  {timing.length > 0 && (
+                                    <div className="space-y-3 rounded-xl border border-border bg-surface px-3 py-2.5">
+                                      {[{ title: copy.whyNow, rows: developments }, { title: copy.outlook, rows: outlook }]
+                                        .map(({ title, rows }) => rows.length > 0 && (
+                                          <div key={title}>
+                                            <p className="text-xs font-semibold text-foreground">{title}</p>
+                                            <ExplanationItems items={rows} emptyText={copy.noTimingEvidence} />
+                                          </div>
+                                        ))}
+                                    </div>
+                                  )}
+                                </div>
+                                {showSummary && (
+                                  <div>
+                                    <p className="text-xs font-semibold text-secondary-text">{copy.summary}</p>
+                                    <p className="mt-1 text-sm leading-6 text-foreground">{factorText(language, summary)}</p>
                                   </div>
-                                </div>
-                                <div>
-                                  <p className="text-xs font-semibold text-secondary-text">{copy.summary}</p>
-                                  <p className="mt-1 text-sm leading-6 text-foreground">{getCandidateReason(language, item)}</p>
-                                </div>
+                                )}
                                 <div>
                                   <p className="text-xs font-semibold text-secondary-text">{copy.signal}</p>
                                   <p className="mt-1 text-sm text-foreground">{getSignal(language, item)}</p>
@@ -2566,15 +2613,15 @@ const StockScreeningPage: React.FC = () => {
                                     <p className="mt-1 text-sm text-foreground">{item.llmWatchItems.join(language === 'en' ? ', ' : '，')}</p>
                                   </div>
                                 ) : null}
-                                {item.llmCatalysts?.length ? (
+                                {item.llmCatalysts?.length && !outlook.some((row) => row.code === 'llm_catalyst') ? (
                                   <div>
                                     <p className="text-xs font-semibold text-secondary-text">{copy.catalysts}</p>
                                     <p className="mt-1 text-sm text-foreground">{item.llmCatalysts.join(language === 'en' ? ', ' : '，')}</p>
                                   </div>
                                 ) : null}
-                                <div>
-                                  <p className="text-xs font-semibold text-secondary-text">{copy.relatedNews}</p>
-                                  {dsaNews.length > 0 ? (
+                                {dsaNews.length > 0 && (
+                                  <div>
+                                    <p className="text-xs font-semibold text-secondary-text">{copy.relatedNews}</p>
                                     <ul className="mt-1 space-y-1 text-sm text-foreground">
                                       {dsaNews.slice(0, 3).map((newsItem, newsIndex) => (
                                         <li key={`${item.code}-dsa-news-${newsIndex}`}>
@@ -2582,13 +2629,11 @@ const StockScreeningPage: React.FC = () => {
                                         </li>
                                       ))}
                                     </ul>
-                                  ) : (
-                                    <p className="mt-1 text-sm text-secondary-text">{copy.none}</p>
-                                  )}
-                                </div>
-                                <div>
-                                  <p className="text-xs font-semibold text-secondary-text">{copy.events}</p>
-                                  {dsaEvents.length > 0 ? (
+                                  </div>
+                                )}
+                                {dsaEvents.length > 0 && (
+                                  <div>
+                                    <p className="text-xs font-semibold text-secondary-text">{copy.events}</p>
                                     <ul className="mt-1 space-y-1 text-sm text-foreground">
                                       {dsaEvents.slice(0, 3).map((eventItem, eventIndex) => (
                                         <li key={`${item.code}-dsa-event-${eventIndex}`}>
@@ -2596,10 +2641,8 @@ const StockScreeningPage: React.FC = () => {
                                         </li>
                                       ))}
                                     </ul>
-                                  ) : (
-                                    <p className="mt-1 text-sm text-secondary-text">{copy.none}</p>
-                                  )}
-                                </div>
+                                  </div>
+                                )}
                                 {dsaWarnings.length > 0 ? (
                                   <div>
                                     <p className="text-xs font-semibold text-secondary-text">{copy.enrichmentNotices}</p>
