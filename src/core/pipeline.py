@@ -932,6 +932,7 @@ class StockAnalysisPipeline:
 
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
+            volume_unverified = False
             try:
                 from src.services.history_loader import get_frozen_target_date
                 _mkt = get_market_for_stock(normalize_stock_code(code))
@@ -946,6 +947,7 @@ class StockAnalysisPipeline:
                         df = self._augment_historical_with_realtime(
                             df, realtime_quote, code, market=market
                         )
+                    volume_unverified = bool(df.attrs.get("volume_unverified"))
                     trend_result = self.trend_analyzer.analyze(df, code)
                     logger.info(
                         f"{log_stock_name}({code}) trend analysis: {trend_result.trend_status.name}, "
@@ -966,6 +968,7 @@ class StockAnalysisPipeline:
                     chip_data,
                     fundamental_context,
                     trend_result,
+                    volume_unverified=volume_unverified,
                     market_phase_context=market_phase_context_dict,
                     market_phase_summary=market_phase_summary,
                     daily_market_context=daily_market_context,
@@ -1904,6 +1907,7 @@ class StockAnalysisPipeline:
         fundamental_context: Optional[Dict[str, Any]] = None,
         trend_result: Optional[TrendAnalysisResult] = None,
         *,
+        volume_unverified: bool = False,
         market_phase_context: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
         daily_market_context: Optional[DailyMarketContext] = None,
@@ -1916,6 +1920,7 @@ class StockAnalysisPipeline:
         """
         try:
             from src.agent.factory import build_agent_executor
+            from src.services.history_loader import agent_volume_scope
             if _is_current_stock_cancelled():
                 return None
             report_language = normalize_report_language(getattr(self.config, "report_language", "zh"))
@@ -2029,6 +2034,7 @@ class StockAnalysisPipeline:
                             df = self._augment_historical_with_realtime(
                                 df, realtime_quote, code, market=market
                             )
+                        volume_unverified = volume_unverified or bool(df.attrs.get("volume_unverified"))
                         refreshed_trend = self.trend_analyzer.analyze(df, code)
                         if is_trend_result_populated(refreshed_trend):
                             trend_result = refreshed_trend
@@ -2086,7 +2092,8 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "agent_litellm_model", None),
                     call_type="agent_analysis",
                 )
-                agent_result = executor.run(message, context=initial_context)
+                with agent_volume_scope(code, unverified=volume_unverified):
+                    agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
                     success=False,
