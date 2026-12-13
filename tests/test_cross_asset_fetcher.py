@@ -1384,3 +1384,209 @@ class TestCommoditiesIssue2823:
         assert gw_snap["commodities"]["COPPER"].status == "ok"
         assert gw_snap["commodities"]["COPPER"].as_of == "2026-10-06"
         assert gw_snap["commodities"]["COPPER"].value == pytest.approx(6.25)
+
+    def test_nymex_national_day_of_mourning_bar_preserved_and_unscheduled_weekday_guard(self):
+        import pandas as pd
+        from data_provider.cross_asset_fetcher import _extract_commodity_bars
+
+        pytest.importorskip("exchange_calendars")
+        # Real exchange_calendars: 2025-01-09 NYSE closed for National Day of Mourning,
+        # while NYMEX WTI (CLH25.NYM) settled normally on Jan 8, 9, and 10.
+        cl_df = pd.DataFrame(
+            {"Close": [73.0, 74.0, 76.0]},
+            index=pd.DatetimeIndex(["2025-01-08", "2025-01-09", "2025-01-10"]),
+        )
+        fetcher = CrossAssetFetcher(timeout_seconds=8.0)
+
+        with _patch_yf({}), patch.object(
+            CrossAssetFetcher,
+            "_fetch_yf_commodity_history",
+            new=staticmethod(lambda sym, *, start, end, timeout=None: cl_df if sym == "CLH25.NYM" else None),
+        ):
+            snap_jan9 = fetcher.fetch_market_snapshot(
+                "us",
+                date(2025, 1, 9),
+                cutoff_at=datetime(2025, 1, 9, 23, 0, tzinfo=timezone.utc),
+            )
+            snap_jan10 = fetcher.fetch_market_snapshot(
+                "us",
+                date(2025, 1, 10),
+                cutoff_at=datetime(2025, 1, 10, 23, 0, tzinfo=timezone.utc),
+            )
+
+        wti_9 = snap_jan9["commodities"]["CRUDE_OIL"]
+        assert wti_9.status == "ok"
+        assert wti_9.as_of == "2025-01-09"
+        assert wti_9.value == pytest.approx(74.0)
+        assert wti_9.window_1d is not None and wti_9.window_1d.state == "comparable"
+        assert wti_9.window_1d.start == "2025-01-08"
+        assert wti_9.window_1d.end == "2025-01-09"
+        assert wti_9.change_pct == pytest.approx((74.0 - 73.0) / 73.0 * 100.0, abs=0.01)
+
+        wti_10 = snap_jan10["commodities"]["CRUDE_OIL"]
+        assert wti_10.status == "ok"
+        assert wti_10.as_of == "2025-01-10"
+        assert wti_10.value == pytest.approx(76.0)
+        assert wti_10.window_1d is not None and wti_10.window_1d.state == "comparable"
+        # Must measure Jan 9 -> Jan 10 (+2.70%), NOT silently drop Jan 9 and claim Jan 8 -> Jan 10!
+        assert wti_10.window_1d.start == "2025-01-09"
+        assert wti_10.window_1d.end == "2025-01-10"
+        assert wti_10.change_pct == pytest.approx((76.0 - 74.0) / 74.0 * 100.0, abs=0.01)
+
+        # Defense-in-depth: if an unknown future calendar omits a real completed weekday bar
+        # between two scheduled sessions, never silently drop it and fabricate a 1d jump.
+        wti_spec = [s for s in get_commodity_specs() if s.key == "CRUDE_OIL"][0]
+        omitted_sessions = _cme_sessions([date(2026, 10, 20), date(2026, 10, 22)])
+        mismatch_df = pd.DataFrame(
+            {"Close": [70.0, 72.0, 75.0]},
+            index=pd.DatetimeIndex(["2026-10-20", "2026-10-21", "2026-10-22"]),
+        )
+        bars, lims = _extract_commodity_bars(
+            mismatch_df,
+            sessions_by_date={s.trade_date: s for s in omitted_sessions},
+            exchange="NYMEX",
+            cutoff_at_utc=self.POST_CLOSE_CUTOFF,
+            default_contract_month="2027-01",
+            expected_root="CL",
+        )
+        assert date(2026, 10, 21) in bars
+        assert "calendar_session_mismatch" in lims
+        item_mm = evaluate_commodity_bars(
+            wti_spec,
+            symbol="CLF27.NYM",
+            series_type="contract",
+            contract_month="2027-01",
+            is_proxy=False,
+            proxy_reason=None,
+            source="yfinance",
+            trade_date=date(2026, 10, 22),
+            cutoff_at_utc=self.POST_CLOSE_CUTOFF,
+            stale_days=2,
+            visible_sessions=omitted_sessions,
+            calendar_known=True,
+            bars_by_date=bars,
+            extra_limitations=lims,
+        )
+        assert item_mm.window_1d is not None
+        assert item_mm.window_1d.state == "calendar_unknown"
+        assert item_mm.change_pct is None
+
+    def test_cross_market_global_semaphore_contention_waits_within_budget(self):
+        import pandas as pd
+        import threading
+
+        # Market A (cn) holds all 4 global commodity slots for 0.25s while Market B (us)
+        # enters concurrently with an 8s budget. Market B must wait cleanly for slots rather
+        # than timing out after 50ms.
+        df = pd.DataFrame(
+            {"Close": [6.56, 6.57, 6.58, 6.60, 6.58, 6.40]},
+            index=pd.DatetimeIndex([d.isoformat() for d in self.COPPER_DATES]),
+        )
+        cal = SimpleNamespace(
+            sessions_in_range=lambda start, end: [
+                SimpleNamespace(date=lambda d=d: d) for d in self.COPPER_DATES if start <= d <= end
+            ]
+        )
+        four_occupied = threading.Barrier(4, timeout=2.0)
+        release_first = threading.Event()
+        first_wave_count = {"n": 0}
+        lock = threading.Lock()
+
+        def _slow_first_wave(symbol, *, start, end, timeout=None):
+            with lock:
+                idx = first_wave_count["n"]
+                first_wave_count["n"] += 1
+            if idx < 4:
+                four_occupied.wait()
+                release_first.wait(timeout=1.0)
+            return df
+
+        results = {}
+
+        def _run_market(mkt: str):
+            f = CrossAssetFetcher(timeout_seconds=8.0)
+            results[mkt] = f.fetch_market_snapshot(mkt, TRADE_DATE, cutoff_at=self.POST_CLOSE_CUTOFF)
+
+        with _patch_yf({}), \
+                patch("data_provider.commodity_sessions._get_exchange_calendar", return_value=cal), \
+                patch.object(CrossAssetFetcher, "_fetch_yf_commodity_history", new=staticmethod(_slow_first_wave)):
+            t_cn = threading.Thread(target=_run_market, args=("cn",))
+            t_cn.start()
+            # Give cn a brief moment to occupy all 4 slots, then launch us and release cn after 0.25s.
+            threading.Timer(0.25, release_first.set).start()
+            t_us = threading.Thread(target=_run_market, args=("us",))
+            t_us.start()
+            t_cn.join(timeout=5.0)
+            t_us.join(timeout=5.0)
+
+        for mkt in ("cn", "us"):
+            assert mkt in results
+            for key in ("COPPER", "GOLD", "SILVER", "CRUDE_OIL"):
+                assert results[mkt]["commodities"][key].status == "ok"
+                assert results[mkt]["commodities"][key].error is None
+
+    def test_real_yfinance_403_wrapped_in_yfpricesmissingerror_never_falls_back(self):
+        import yfinance as yf
+        from yfinance.exceptions import YFPricesMissingError
+
+        requested_symbols = []
+        cal = SimpleNamespace(
+            sessions_in_range=lambda start, end: [
+                SimpleNamespace(date=lambda d=d: d) for d in self.COPPER_DATES if start <= d <= end
+            ]
+        )
+
+        # (1) Real yfinance PriceHistory parsing a Yahoo 403 Forbidden payload wraps it in
+        #     YFPricesMissingError('... (Yahoo error = "Forbidden")'). Verify directly against
+        #     real yfinance.Ticker.history (plus status_code=403 wrapper)!
+        forbidden_payload = {
+            "chart": {
+                "result": None,
+                "error": {"code": "Unauthorized", "description": "Forbidden"},
+            }
+        }
+        fake_resp = SimpleNamespace(
+            status_code=403,
+            text='{"chart":{"result":null,"error":{"code":"Unauthorized","description":"Forbidden"}}}',
+            json=lambda: forbidden_payload,
+        )
+        ticker = yf.Ticker("HGZ26.CMX")
+        with patch.object(ticker._data, "get", return_value=fake_resp), \
+                patch.object(ticker._data, "cache_get", return_value=fake_resp):
+            with pytest.raises(YFPricesMissingError) as exc_info:
+                ticker.history(start="2026-10-01", end="2026-10-23", interval="1d", raise_errors=True)
+        real_exc = exc_info.value
+
+        # Also verify the status_code=403 YFPricesMissingError shape produced by yfinance 1.1.0.
+        status_403_exc = YFPricesMissingError("GCZ26.CMX", " (1d 2026-10-01 -> 2026-10-23)(Yahoo status_code = 403)")
+
+        def _raise_real_403(symbol, *, start, end, timeout=None):
+            requested_symbols.append(symbol)
+            if symbol == "HGZ26.CMX":
+                raise real_exc
+            if symbol == "GCZ26.CMX":
+                raise status_403_exc
+            if symbol in {"HG=F", "GC=F"}:
+                raise AssertionError(f"Permission-denied YFPricesMissingError must NEVER trigger {symbol} fallback")
+            return None
+
+        fetcher = CrossAssetFetcher(timeout_seconds=8.0)
+        with _patch_yf({}), \
+                patch("data_provider.commodity_sessions._get_exchange_calendar", return_value=cal), \
+                patch.object(CrossAssetFetcher, "_fetch_yf_commodity_history", new=staticmethod(_raise_real_403)):
+            snap = fetcher.fetch_market_snapshot("cn", TRADE_DATE, cutoff_at=self.POST_CLOSE_CUTOFF)
+
+        copper = snap["commodities"]["COPPER"]
+        assert copper.status == "error"
+        assert copper.error == "permission_denied"
+        assert copper.symbol == "HGZ26.CMX"
+        assert copper.series_type == "contract"
+        assert copper.is_proxy is False
+        assert "HG=F" not in requested_symbols
+
+        gold = snap["commodities"]["GOLD"]
+        assert gold.status == "error"
+        assert gold.error == "permission_denied"
+        assert gold.symbol == "GCZ26.CMX"
+        assert gold.is_proxy is False
+        assert "GC=F" not in requested_symbols

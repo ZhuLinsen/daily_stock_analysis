@@ -4,11 +4,15 @@
 Design rules:
 - Lazily loads ``exchange_calendars`` ONLY when invoked so disabled deployments
   incur zero calendar initialization overhead.
-- Uses ``XNYS`` holiday membership for COMEX/NYMEX settlement trade dates so US
-  market holidays without COMEX/NYMEX settlement (e.g., Thanksgiving, MLK Day,
-  Memorial Day, Labor Day) are excluded automatically, while applying COMEX/NYMEX
-  regular close (16:00 America/Chicago, DST-aware) and shortened early-close
-  sessions (12:45 America/Chicago on Black Friday / Christmas Eve).
+- Uses ``XNYS`` regular federal holiday membership for COMEX/NYMEX settlement
+  trade dates (excluding US federal holidays without CME daily settlement such
+  as Thanksgiving, MLK Day, Memorial Day, Labor Day) while restoring NYSE-only
+  ad-hoc equity closures (e.g., National Days of Mourning such as 2018-12-05
+  and 2025-01-09, verified open against ``us_futures``) where COMEX/NYMEX
+  metals and energy futures traded normal full sessions and published official
+  daily settlements, and applying COMEX/NYMEX regular close (16:00
+  America/Chicago, DST-aware) and shortened early-close sessions (12:45
+  America/Chicago on Black Friday / Christmas Eve).
 - Enforces a conservative post-close publication buffer for daily Yahoo bars
   (default 30 minutes, internal policy) so unfinished or unsettled bars cannot
   leak across an analysis cutoff timestamp.
@@ -125,6 +129,38 @@ def session_close_utc(
     return datetime.combine(trade_date, close_local, tzinfo=tz).astimezone(timezone.utc)
 
 
+def _extract_calendar_adhoc_holiday_dates(
+    cal: object,
+    *,
+    start_date: date,
+    end_date: date,
+) -> set[date]:
+    """Return weekday dates closed ad-hoc on ``cal`` within ``[start_date, end_date]``."""
+    raw_adhoc = getattr(cal, "adhoc_holidays", None)
+    if raw_adhoc is None:
+        return set()
+    dates: set[date] = set()
+    try:
+        for ts in raw_adhoc:
+            d = ts.date() if hasattr(ts, "date") else ts
+            if isinstance(d, date) and start_date <= d <= end_date and d.weekday() < 5:
+                dates.add(d)
+    except Exception:  # noqa: BLE001 - stub calendars may omit adhoc_holidays
+        return set()
+    return dates
+
+
+def _is_us_futures_session(
+    candidate: date,
+    *,
+    us_futures_cal: object | None,
+) -> bool:
+    if us_futures_cal is None:
+        return True
+    try:
+        return bool(us_futures_cal.is_session(candidate.isoformat()))
+    except Exception:  # noqa: BLE001 - out-of-range fallback
+        return True
 def _extract_calendar_early_close_dates(cal: object) -> set[date]:
     raw_early = getattr(cal, "early_closes", None)
     if raw_early is None:
@@ -194,11 +230,33 @@ def resolve_exchange_sessions(
     calendar_early_dates = _extract_calendar_early_close_dates(cal)
     default_early_time = _EXCHANGE_EARLY_CLOSE.get(normalized)
     early_map = early_closes or {}
-    sessions: list[CommoditySession] = []
+    session_dates_set: set[date] = set()
     for ts in raw_sessions:
         session_date = ts.date() if hasattr(ts, "date") else ts
-        if not isinstance(session_date, date):
-            continue
+        if isinstance(session_date, date):
+            session_dates_set.add(session_date)
+
+    # Restore NYSE-only ad-hoc equity closures (e.g., National Days of Mourning
+    # like 2018-12-05 and 2025-01-09) where COMEX/NYMEX metals & energy traded
+    # full settlement sessions while NYSE closed.
+    if normalized in {"COMEX", "NYMEX"}:
+        adhoc_dates = _extract_calendar_adhoc_holiday_dates(
+            cal,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        if adhoc_dates:
+            us_futures_cal = (
+                _get_exchange_calendar("us_futures")
+                if calendar_loader is None
+                else None
+            )
+            for adhoc_date in adhoc_dates:
+                if _is_us_futures_session(adhoc_date, us_futures_cal=us_futures_cal):
+                    session_dates_set.add(adhoc_date)
+
+    sessions: list[CommoditySession] = []
+    for session_date in sorted(session_dates_set):
         close_override = early_map.get(session_date)
         if close_override is None and default_early_time is not None and session_date in calendar_early_dates:
             close_override = default_early_time
@@ -214,7 +272,6 @@ def resolve_exchange_sessions(
                 eligible_at=close_utc + publication_buffer,
             )
         )
-    sessions.sort(key=lambda item: item.trade_date)
     return tuple(sessions), True
 
 

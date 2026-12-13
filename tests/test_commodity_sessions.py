@@ -229,6 +229,27 @@ class TestRealExchangeCalendarAndCrossMarketHolidays:
         assert sessions[1].close_at == datetime(2026, 11, 27, 18, 45, tzinfo=timezone.utc)
         assert sessions[1].eligible_at == datetime(2026, 11, 27, 19, 15, tzinfo=timezone.utc)
 
+    @pytest.mark.parametrize("exchange", ["COMEX", "NYMEX"])
+    def test_real_calendar_includes_settlement_on_nyse_national_day_of_mourning(self, exchange: str) -> None:
+        pytest.importorskip("exchange_calendars")
+        # 2025-01-09: NYSE closed for President Carter National Day of Mourning, while
+        # COMEX/NYMEX metals & energy traded full regular sessions and published settlements.
+        sessions, known = resolve_exchange_sessions(
+            exchange,
+            start_date=date(2025, 1, 8),
+            end_date=date(2025, 1, 10),
+        )
+        assert known is True
+        assert sessions is not None
+        assert [s.trade_date for s in sessions] == [
+            date(2025, 1, 8),
+            date(2025, 1, 9),
+            date(2025, 1, 10),
+        ]
+        # 16:00 America/Chicago (CST, UTC-6) == 22:00 UTC.
+        assert sessions[1].close_at == datetime(2025, 1, 9, 22, 0, tzinfo=timezone.utc)
+        assert sessions[1].eligible_at == datetime(2025, 1, 9, 22, 30, tzinfo=timezone.utc)
+
     def test_visible_sessions_decoupled_from_domestic_equity_holiday(self) -> None:
         # During Chinese Golden Week (2026-10-07 15:30 CST == 07:30 UTC), A-share trade_date is 2026-09-30,
         # yet COMEX traded Oct 1..6 and completed Oct 6 at 21:00 UTC!

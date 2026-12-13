@@ -685,6 +685,7 @@ class StockAnalysisPipeline:
         analysis_target: Optional[AnalysisTarget] = None,
         *,
         portfolio_context: Optional[Dict[str, Any]] = None,
+        cross_asset_cutoff_at: Optional[datetime] = None,
     ) -> Optional[AnalysisResult]:
         """
         分析单只股票（增强版：含量比、换手率、筹码分析、多维度情报）
@@ -1106,7 +1107,8 @@ class StockAnalysisPipeline:
                     market,
                     target_date=daily_market_target_date,
                     stock_code=code,
-                    cutoff_at=self._extract_cross_asset_cutoff(
+                    cutoff_at=cross_asset_cutoff_at
+                    or self._extract_cross_asset_cutoff(
                         market_phase_context,
                         market_phase_context_dict,
                     ),
@@ -4454,6 +4456,8 @@ class StockAnalysisPipeline:
         current_time: Optional[datetime] = None,
         force_refresh: bool = False,
         analysis_target: Optional[AnalysisTarget] = None,
+        *,
+        cross_asset_cutoff_at: Optional[datetime] = None,
     ) -> Optional[AnalysisResult]:
         """
         处理单只股票的完整流程
@@ -4534,6 +4538,11 @@ class StockAnalysisPipeline:
                 analyze_kwargs["current_time"] = current_time
             if analysis_target is not None:
                 analyze_kwargs["analysis_target"] = analysis_target
+            if cross_asset_cutoff_at is not None and _supports_explicit_keyword(
+                self.analyze_stock,
+                "cross_asset_cutoff_at",
+            ):
+                analyze_kwargs["cross_asset_cutoff_at"] = cross_asset_cutoff_at
             explicit_portfolio_context = getattr(self, "portfolio_context", None)
             if not isinstance(explicit_portfolio_context, dict):
                 hydrated_portfolio_context = self._resolve_local_portfolio_context(

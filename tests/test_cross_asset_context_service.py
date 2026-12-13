@@ -10,10 +10,10 @@ with an empty link list while the contract field itself stays in place.
 from __future__ import annotations
 
 import os
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Dict
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -952,16 +952,22 @@ class TestIssue2823ServiceHardening:
         assert duplicates == []
         assert len(executor.calls) == 2
 
-        ref_0 = accepted[0].reference_time
-        ref_1 = accepted[1].reference_time
+        ref_0 = accepted[0].cross_asset_reference_time
+        ref_1 = accepted[1].cross_asset_reference_time
         assert ref_0 is ref_1
         assert ref_0 is not None
         assert ref_0.tzinfo is not None
+        assert "cross_asset_reference_time" not in accepted[0].to_dict()
         assert "reference_time" not in accepted[0].to_dict()
 
         seen_refs = []
+        seen_current = []
         service_stub = SimpleNamespace(
-            analyze_stock=lambda **kwargs: (seen_refs.append(kwargs.get("reference_time")), {"stock_name": "Test"})[1],
+            analyze_stock=lambda **kwargs: (
+                seen_refs.append(kwargs.get("cross_asset_reference_time")),
+                seen_current.append(kwargs.get("current_time")),
+                {"stock_name": "Test"},
+            )[2],
             last_error=None,
         )
         with patch("src.services.analysis_service.AnalysisService", return_value=service_stub):
@@ -969,3 +975,186 @@ class TestIssue2823ServiceHardening:
                 fn(*args, **kwargs)
 
         assert seen_refs == [ref_0, ref_0]
+        assert seen_current == [None, None]
+
+    @pytest.mark.parametrize("cross_asset_enabled", [False, True])
+    def test_queue_delay_across_cn_close_preserves_execution_time_stock_analysis(
+        self,
+        cross_asset_enabled: bool,
+    ):
+        """OR-COR-4162131f: Submitting at 14:55 CST and executing at 15:05 CST must keep
+        stock analysis (market phase, effective daily bar, resume target date) anchored
+        to execution time (15:05 post-close -> 2026-10-22), even when cross_asset_reference_time
+        is frozen to submission time (14:55).
+        """
+        from src.core.pipeline import StockAnalysisPipeline
+        from src.core.trading_calendar import build_market_phase_context, get_effective_trading_date
+        from src.services.analysis_service import AnalysisService
+
+        submit_cst = datetime(2026, 10, 22, 14, 55, tzinfo=timezone(timedelta(hours=8)))
+        exec_cst = datetime(2026, 10, 22, 15, 5, tzinfo=timezone(timedelta(hours=8)))
+
+        captured: dict = {}
+
+        # Construct a real StockAnalysisPipeline instance exercising real process_single_stock
+        # and real _resolve_resume_target_date at the 15:05 CST execution clock.
+        cfg = SimpleNamespace(
+            cross_asset_context_enabled=cross_asset_enabled,
+            report_language="zh",
+            save_context_snapshot=False,
+        )
+        pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipeline.config = cfg
+        pipeline.query_id = "q-1"
+        pipeline.trace_id = "t-1"
+        pipeline.query_source = "api"
+        pipeline.analysis_phase = "auto"
+        pipeline.portfolio_context = None
+        pipeline.progress_callback = None
+        pipeline.db = MagicMock()
+
+        def _fake_fetch_and_save(code, *, force_refresh=False, current_time=None, analysis_target=None):
+            captured["fetch_current_time"] = current_time
+            captured["resume_target_date"] = pipeline._resolve_resume_target_date(
+                code, current_time=current_time, analysis_target=analysis_target
+            )
+            return True, None
+
+        def _fake_analyze_stock(
+            code,
+            report_type,
+            query_id="",
+            current_time=None,
+            analysis_target=None,
+            *,
+            portfolio_context=None,
+            cross_asset_cutoff_at=None,
+        ):
+            captured["analyze_current_time"] = current_time
+            captured["analyze_cross_asset_cutoff_at"] = cross_asset_cutoff_at
+            phase_ctx = build_market_phase_context(
+                market="cn",
+                current_time=current_time,
+                trigger_source="api",
+                analysis_phase="auto",
+            )
+            eff_date = get_effective_trading_date("cn", current_time=current_time)
+            from src.analyzer import AnalysisResult
+
+            phase_dict = phase_ctx.to_dict()
+            captured["phase_effective_date"] = phase_ctx.effective_daily_bar_date
+            captured["phase_name"] = phase_dict.get("phase")
+            captured["is_partial_bar"] = phase_dict.get("is_partial_bar")
+            captured["effective_trading_date"] = eff_date.isoformat()
+            if cross_asset_enabled:
+                captured["cross_asset_effective_cutoff"] = (
+                    cross_asset_cutoff_at
+                    or pipeline._extract_cross_asset_cutoff(phase_ctx, phase_dict)
+                )
+            return AnalysisResult(
+                code=code,
+                name="贵州茅台",
+                sentiment_score=70,
+                trend_prediction="震荡",
+                operation_advice="持有",
+                analysis_summary="ok",
+                success=True,
+            )
+
+        pipeline.fetch_and_save_stock_data = _fake_fetch_and_save
+        pipeline._resolve_local_portfolio_context = lambda *a, **kw: None
+        pipeline.analyze_stock = _fake_analyze_stock
+
+        svc = AnalysisService.__new__(AnalysisService)
+        svc.config = cfg
+        svc.last_error = None
+        svc.repo = MagicMock()
+
+        with patch("src.core.pipeline.StockAnalysisPipeline", return_value=pipeline), \
+                patch("src.core.trading_calendar.get_market_now", return_value=exec_cst):
+            svc.analyze_stock(
+                stock_code="600519",
+                report_type="simple",
+                send_notification=False,
+                cross_asset_reference_time=submit_cst.astimezone(timezone.utc),
+            )
+
+        assert captured["fetch_current_time"] is None
+        assert captured["analyze_current_time"] is None
+        assert captured["analyze_cross_asset_cutoff_at"] == submit_cst.astimezone(timezone.utc)
+        # Stock analysis ran at 15:05 CST (postmarket) -> uses today's completed bar 2026-10-22!
+        assert captured["resume_target_date"] == date(2026, 10, 22)
+        assert captured["phase_effective_date"] == date(2026, 10, 22)
+        assert captured["phase_name"] == "postmarket"
+        assert captured["is_partial_bar"] is False
+        assert captured["effective_trading_date"] == "2026-10-22"
+        if cross_asset_enabled:
+            assert captured["cross_asset_effective_cutoff"] == submit_cst.astimezone(timezone.utc)
+
+    def test_transient_commodity_timeout_not_cached_allowing_batch_recovery(self):
+        calls = {"n": 0}
+        cutoff = datetime(2026, 10, 22, 22, 0, tzinfo=timezone.utc)
+
+        class _FlakyCommodityFetcher:
+            def fetch_market_snapshot(self, market, trade_date, *, cutoff_at=None):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return {
+                        "indices": {},
+                        "fx": {},
+                        "rates": {},
+                        "volatility": {},
+                        "crypto": {},
+                        "commodities": {
+                            "COPPER": CrossAssetItem(
+                                status="error",
+                                error="timeout",
+                                source="yfinance",
+                                symbol="HGZ26.CMX",
+                                exchange="COMEX",
+                                series_type="contract",
+                                contract_month="2026-12",
+                            )
+                        },
+                    }
+                return {
+                    "indices": {},
+                    "fx": {},
+                    "rates": {},
+                    "volatility": {},
+                    "crypto": {},
+                    "commodities": {
+                        "COPPER": CrossAssetItem(
+                            status="ok",
+                            value=6.40,
+                            change_pct=-2.74,
+                            as_of="2026-10-22",
+                            as_of_timestamp=datetime(2026, 10, 22, 21, 0, tzinfo=timezone.utc),
+                            source="yfinance",
+                            symbol="HGZ26.CMX",
+                            exchange="COMEX",
+                            series_type="contract",
+                            contract_month="2026-12",
+                        )
+                    },
+                }
+
+        cfg = SimpleNamespace(
+            cross_asset_context_enabled=True,
+            cross_asset_context_timeout_seconds=8.0,
+            cross_asset_context_stale_days=2,
+        )
+        svc = CrossAssetContextService(fetcher=_FlakyCommodityFetcher(), config=cfg)
+        first = svc.get_context("us", TRADE_DATE, cutoff_at=cutoff, config=cfg)
+        assert first.commodities["COPPER"].error == "timeout"
+
+        # Second stock in the same batch MUST NOT inherit the transient commodity timeout cache!
+        second = svc.get_context("us", TRADE_DATE, cutoff_at=cutoff, config=cfg)
+        assert second.commodities["COPPER"].status == "ok"
+        assert second.commodities["COPPER"].value == pytest.approx(6.40)
+        assert calls["n"] == 2
+
+        # Third stock hits the recovered cached snapshot cleanly.
+        third = svc.get_context("us", TRADE_DATE, cutoff_at=cutoff, config=cfg)
+        assert third.commodities["COPPER"].status == "ok"
+        assert calls["n"] == 2

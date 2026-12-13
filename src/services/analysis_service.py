@@ -90,7 +90,7 @@ class AnalysisService:
         portfolio_context: Optional[Dict[str, Any]] = None,
         report_language: Optional[str] = None,
         analysis_target: Optional[Any] = None,
-        reference_time: Optional[datetime] = None,
+        cross_asset_reference_time: Optional[datetime] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         执行股票分析
@@ -162,8 +162,8 @@ class AnalysisService:
                 "force_refresh": force_refresh,
                 "analysis_target": analysis_target,
             }
-            if reference_time is not None:
-                process_kwargs["current_time"] = reference_time
+            if cross_asset_reference_time is not None:
+                process_kwargs["cross_asset_cutoff_at"] = cross_asset_reference_time
             result = pipeline.process_single_stock(**process_kwargs)
             
             if result is None:

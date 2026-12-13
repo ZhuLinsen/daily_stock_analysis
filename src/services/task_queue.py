@@ -136,8 +136,9 @@ class TaskInfo:
     # parser 来源的可选资产类型（``index``/``stock``/``None``）；SSE 与任务列表
     # 从这里透传，不得在消费端重新猜测。
     asset_type: Optional[str] = None
-    # Internal batch-frozen UTC reference timestamp for cross-asset cache reuse.
-    reference_time: Optional[datetime] = None
+    # Internal batch-frozen UTC cutoff strictly scoped to cross-asset cache reuse
+    # (never overrides stock analysis execution-time current_time).
+    cross_asset_reference_time: Optional[datetime] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert task info into an API-friendly dictionary."""
@@ -193,7 +194,7 @@ class TaskInfo:
             dedupe_key=self.dedupe_key,
             analysis_target=self.analysis_target,
             asset_type=self.asset_type,
-            reference_time=self.reference_time,
+            cross_asset_reference_time=self.cross_asset_reference_time,
         )
 
 
@@ -492,7 +493,7 @@ class AnalysisTaskQueue:
                 if normalized:
                     canonical_codes.append(normalized)
 
-        batch_reference_time = datetime.now(timezone.utc)
+        batch_cross_asset_reference_time = datetime.now(timezone.utc)
 
         with self._data_lock:
             for idx, stock_code in enumerate(canonical_codes):
@@ -523,7 +524,7 @@ class AnalysisTaskQueue:
                     dedupe_key=dedupe_key,
                     analysis_target=analysis_target,
                     asset_type=asset_type_from_analysis_target(analysis_target),
-                    reference_time=batch_reference_time,
+                    cross_asset_reference_time=batch_cross_asset_reference_time,
                 )
                 self._tasks[task_id] = task_info
                 self._analyzing_stocks[dedupe_key] = task_id
@@ -794,7 +795,7 @@ class AnalysisTaskQueue:
             analysis_phase = task.analysis_phase
             query_source = task.query_source or "api"
             portfolio_context = dict(task.portfolio_context) if isinstance(task.portfolio_context, dict) else None
-            reference_time = task.reference_time
+            cross_asset_reference_time = task.cross_asset_reference_time
             task.status = TaskStatus.PROCESSING
             task.started_at = datetime.now()
             task.message = "正在分析中..."
@@ -837,8 +838,8 @@ class AnalysisTaskQueue:
                 "report_language": report_language,
                 "analysis_target": analysis_target,
             }
-            if reference_time is not None:
-                analyze_kwargs["reference_time"] = reference_time
+            if cross_asset_reference_time is not None:
+                analyze_kwargs["cross_asset_reference_time"] = cross_asset_reference_time
             result = service.analyze_stock(**analyze_kwargs)
             reset_run_diagnostic_context(diag_token)
             diag_token = None

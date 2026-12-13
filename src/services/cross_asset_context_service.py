@@ -631,6 +631,26 @@ def _invoke_fetch_market_snapshot(
     return fn(market, trade_date)
 
 
+def _should_cache_context(context: CrossAssetContext) -> bool:
+    """Avoid caching snapshots degraded only by transient commodity timeouts/rate-limits.
+
+    When a core voting group (indices/volatility/rates/fx) already timed out and
+    exhausted the snapshot budget (e.g., FX stalled), keep caching the snapshot so
+    subsequent stocks do not repeatedly stall on the same slow core ticker.
+    """
+    core_timed_out = any(
+        item.status == "error" and item.error == "timeout"
+        for group in (context.indices, context.volatility, context.rates, context.fx)
+        for item in (group or {}).values()
+    )
+    if core_timed_out:
+        return True
+    for item in (context.commodities or {}).values():
+        if item.status == "error" and item.error in {"timeout", "rate_limited"}:
+            return False
+    return True
+
+
 class CrossAssetContextService:
     """Assemble one CrossAssetContext per (market, trade_date, cutoff); fail-open."""
 
@@ -765,8 +785,9 @@ class CrossAssetContextService:
                     snapshot=snapshot,
                     cutoff_at=cutoff_utc,
                 )
-                with self._lock:
-                    self._cache_set_locked(cache_key, context)
+                if _should_cache_context(context):
+                    with self._lock:
+                        self._cache_set_locked(cache_key, context)
                 own_future.set_result(context)
                 return context
             except Exception as exc:

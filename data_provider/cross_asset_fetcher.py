@@ -34,6 +34,7 @@ import math
 import re
 import threading
 import time
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import date, datetime, time as dt_time, timedelta, timezone
@@ -45,6 +46,7 @@ from data_provider.commodity_sessions import (
     CommoditySession,
     exchange_timezone,
     resolve_visible_sessions,
+    session_close_utc,
 )
 from src.schemas.cross_asset_context import (
     CROSS_ASSET_GROUPS,
@@ -83,7 +85,27 @@ _COMMODITY_EXECUTOR: Optional[ThreadPoolExecutor] = None
 _COMMODITY_INFLIGHT_SLOTS = threading.BoundedSemaphore(_COMMODITY_EXECUTOR_MAX_WORKERS)
 
 _RATE_LIMIT_MARKERS = ("429", "too many requests", "rate limit", "ratelimit")
-_PERMISSION_MARKERS = ("401", "403", "unauthorized", "forbidden", "permission", "entitlement")
+_PERMISSION_MARKERS = (
+    "401",
+    "403",
+    "unauthorized",
+    "forbidden",
+    "permission",
+    "entitlement",
+    "access denied",
+)
+_SERVER_ERROR_MARKERS = (
+    "status_code = 500",
+    "status_code = 502",
+    "status_code = 503",
+    "http error 500",
+    "http error 502",
+    "http error 503",
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+)
+_TIMEOUT_STATUS_MARKERS = ("status_code = 504", "http error 504", "gateway timeout")
 _MISSING_DATA_CLASS_NAMES = frozenset(
     {"yftickermissingerror", "yfpricesmissingerror", "yftzmissingerror"}
 )
@@ -498,16 +520,59 @@ def _supports_kwarg(fn: Any, kwarg: str) -> bool:
     )
 
 
+def _collect_exception_diagnostics(exc: BaseException) -> Tuple[str, set[int]]:
+    """Collect lower-cased message text and HTTP status codes across an exception chain."""
+    parts: List[str] = []
+    status_codes: set[int] = set()
+    visited: set[int] = set()
+    current: Optional[BaseException] = exc
+    depth = 0
+    while current is not None and id(current) not in visited and depth < 5:
+        visited.add(id(current))
+        parts.append(f"{type(current).__name__}: {current}".lower())
+        for candidate in (
+            getattr(current, "status_code", None),
+            getattr(getattr(current, "response", None), "status_code", None),
+        ):
+            if isinstance(candidate, int) and not isinstance(candidate, bool):
+                status_codes.add(candidate)
+        current = current.__cause__ or current.__context__
+        depth += 1
+    return " | ".join(parts), status_codes
+
+
 def _is_missing_data_error(exc: BaseException) -> bool:
-    """Detect confirmed yfinance missing-ticker / missing-price errors (not timeout/429/403)."""
+    """Detect confirmed yfinance missing-ticker / missing-price errors (never timeout/429/401/403/5xx).
+
+    yfinance>=1.1 wraps HTTP 401/403/429/5xx chart responses inside
+    ``YFPricesMissingError(..., '(Yahoo status_code = 403)')``, so non-missing
+    failure classes MUST be excluded BEFORE matching exception class names.
+    """
+    msg, status_codes = _collect_exception_diagnostics(exc)
+    if (
+        CrossAssetFetcher._is_timeout_error(exc)
+        or "timeout" in msg
+        or "timed out" in msg
+        or 504 in status_codes
+        or any(m in msg for m in _TIMEOUT_STATUS_MARKERS)
+    ):
+        return False
+    if 429 in status_codes or any(m in msg for m in _RATE_LIMIT_MARKERS):
+        return False
+    if (
+        401 in status_codes
+        or 403 in status_codes
+        or any(m in msg for m in _PERMISSION_MARKERS)
+    ):
+        return False
+    if (
+        any(code in status_codes for code in (500, 502, 503))
+        or any(m in msg for m in _SERVER_ERROR_MARKERS)
+    ):
+        return False
     cls_name = type(exc).__name__.lower()
     if cls_name in _MISSING_DATA_CLASS_NAMES:
         return True
-    msg = f"{cls_name}: {exc}".lower()
-    if any(m in msg for m in _RATE_LIMIT_MARKERS) or any(m in msg for m in _PERMISSION_MARKERS):
-        return False
-    if "timeout" in msg or "timed out" in msg:
-        return False
     return any(marker in msg for marker in _MISSING_DATA_MARKERS)
 
 
@@ -575,9 +640,27 @@ def _extract_commodity_bars(
 
         if sessions_by_date is not None:
             session = sessions_by_date.get(bar_date)
-            if session is None or session.eligible_at > cutoff_at_utc:
-                continue
-            completed_at = session.close_at
+            if session is not None:
+                if session.eligible_at > cutoff_at_utc:
+                    continue
+                completed_at = session.close_at
+            else:
+                # Defense-in-depth: never silently drop a completed weekday bar from
+                # an exchange-calendar divergence and fabricate a multi-session jump
+                # as a 1d return. Retain it only after regular close+buffer passes
+                # cutoff_at_utc, and flag calendar_session_mismatch so spanning
+                # windows degrade explicitly to calendar_unknown.
+                if bar_date.weekday() >= 5:
+                    continue
+                try:
+                    fallback_close = session_close_utc(exchange, bar_date)
+                except Exception:
+                    continue
+                if fallback_close + DEFAULT_PUBLICATION_BUFFER > cutoff_at_utc:
+                    continue
+                completed_at = published_at or fallback_close
+                if "calendar_session_mismatch" not in limitations:
+                    limitations.append("calendar_session_mismatch")
         else:
             # Calendar unavailable: require verified published_at <= cutoff_at_utc.
             if published_at is None:
@@ -863,6 +946,20 @@ def evaluate_commodity_bars(
                 CrossAssetChangeWindow(
                     end=latest_iso,
                     state="insufficient_history",
+                    end_contract_month=latest_bar.contract_month,
+                ),
+                None,
+            )
+
+        required_set = set(required_dates)
+        if any(
+            expected_start_date < bar_d < latest_date and bar_d not in required_set
+            for bar_d in ordered_bar_dates
+        ):
+            return (
+                CrossAssetChangeWindow(
+                    end=latest_iso,
+                    state="calendar_unknown",
                     end_contract_month=latest_bar.contract_month,
                 ),
                 None,
@@ -1189,12 +1286,19 @@ class CrossAssetFetcher:
         start_date: date,
         end_date: date,
         deadline: float,
+        *,
+        slot_timeout: float = 0.05,
+        min_request_budget: float = _COMMODITY_MIN_REQUEST_BUDGET_SECONDS,
     ) -> Optional[Future[Tuple[Any, Optional[BaseException]]]]:
         """Submit one commodity fetch only when a bounded worker slot is free within deadline."""
         rem = self._budget_remaining(deadline)
-        if rem < _COMMODITY_MIN_REQUEST_BUDGET_SECONDS:
+        if rem < min_request_budget:
             return None
-        acquired = _COMMODITY_INFLIGHT_SLOTS.acquire(timeout=min(0.05, max(0.0, rem - 0.05)))
+        wait_cap = max(0.0, min(slot_timeout, rem - min_request_budget))
+        if wait_cap <= 0.0:
+            acquired = _COMMODITY_INFLIGHT_SLOTS.acquire(blocking=False)
+        else:
+            acquired = _COMMODITY_INFLIGHT_SLOTS.acquire(timeout=wait_cap)
         if not acquired:
             return None
 
@@ -1223,8 +1327,10 @@ class CrossAssetFetcher:
     ) -> Dict[str, CrossAssetItem]:
         """Fetch Copper, Gold, Silver, WTI strictly within remaining snapshot budget.
 
-        Uses one unified deadline-aware loop so an empty dated contract schedules
-        its continuous fallback immediately without waiting for slow siblings.
+        Uses one unified deadline-aware loop with a submission queue so cross-market
+        contention on the global 4-slot semaphore waits cleanly up to the remaining
+        snapshot budget instead of prematurely timing out after 50ms, and an empty
+        dated contract schedules its continuous fallback immediately.
         """
         # Budget check FIRST — exhausted budgets pay zero exchange-calendar load cost!
         if self._budget_remaining(deadline) < _COMMODITY_MIN_REQUEST_BUDGET_SECONDS:
@@ -1272,36 +1378,60 @@ class CrossAssetFetcher:
         results: Dict[str, CrossAssetItem] = {}
         # future -> (key, phase: "primary" | "fallback")
         inflight: Dict[Future[Tuple[Any, Optional[BaseException]]], Tuple[str, str]] = {}
+        pending: set[Future[Tuple[Any, Optional[BaseException]]]] = set()
+        # Queue of (key, phase, symbol, start_date, end_date) awaiting a global slot.
+        pending_to_submit: deque[Tuple[str, str, str, date, date]] = deque(
+            (key, "primary", dated_symbol, ref_date - timedelta(days=30), exchange_cutoff_date)
+            for key, (_spec, dated_symbol, _cm, ref_date, exchange_cutoff_date, _sess, _known) in planned.items()
+        )
 
-        # Schedule primary dated contracts.
-        for key, (spec, dated_symbol, contract_month, ref_date, exchange_cutoff_date, _sess, _known) in planned.items():
-            fut = self._submit_commodity_fetch(
-                executor,
-                dated_symbol,
-                ref_date - timedelta(days=30),
-                exchange_cutoff_date,
-                deadline,
-            )
-            if fut is None:
-                results[key] = self._commodity_timeout_item(
-                    spec,
-                    symbol=dated_symbol,
-                    series_type="contract",
-                    contract_month=contract_month,
-                    is_proxy=False,
+        # Unified deadline-aware submission + completion loop.
+        while pending or pending_to_submit:
+            # Drain as many queued fetches as free slots and remaining budget allow.
+            budget_exhausted_for_queue = False
+            while pending_to_submit:
+                key, phase, symbol, start_d, end_d = pending_to_submit[0]
+                min_req = (
+                    _COMMODITY_MIN_FALLBACK_BUDGET_SECONDS
+                    if phase == "fallback"
+                    else _COMMODITY_MIN_REQUEST_BUDGET_SECONDS
                 )
-            else:
-                inflight[fut] = (key, "primary")
+                rem = self._budget_remaining(deadline)
+                if rem < min_req:
+                    budget_exhausted_for_queue = True
+                    break
+                # When nothing is inflight locally, wait up to 50ms per poll on the
+                # global semaphore (wakes immediately on release) across the full budget.
+                slot_wait = 0.0 if pending else min(0.05, max(0.0, rem - min_req))
+                fut = self._submit_commodity_fetch(
+                    executor,
+                    symbol,
+                    start_d,
+                    end_d,
+                    deadline,
+                    slot_timeout=slot_wait,
+                    min_request_budget=min_req,
+                )
+                if fut is None:
+                    break
+                pending_to_submit.popleft()
+                inflight[fut] = (key, phase)
+                pending.add(fut)
 
-        # Unified deadline-aware completion loop: schedules fallback immediately on missing primary.
-        pending = set(inflight.keys())
-        while pending:
+            if not pending:
+                if budget_exhausted_for_queue or self._budget_remaining(deadline) < _COMMODITY_MIN_REQUEST_BUDGET_SECONDS:
+                    break
+                continue
+
             rem = self._budget_remaining(deadline)
             if rem <= 0:
                 break
-            done, pending = wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+            wait_timeout = min(rem, 0.05) if (pending_to_submit and not budget_exhausted_for_queue) else rem
+            done, pending = wait(pending, timeout=wait_timeout, return_when=FIRST_COMPLETED)
             if not done:
-                break
+                if self._budget_remaining(deadline) <= 0:
+                    break
+                continue
             for fut in done:
                 key, phase = inflight.pop(fut)
                 spec, dated_symbol, contract_month, ref_date, exchange_cutoff_date, sessions, calendar_known = planned[key]
@@ -1327,10 +1457,8 @@ class CrossAssetFetcher:
                                 contract_month=contract_month,
                                 ref_date=ref_date,
                                 exchange_cutoff_date=exchange_cutoff_date,
-                                executor=executor,
                                 deadline=deadline,
-                                inflight=inflight,
-                                pending=pending,
+                                pending_to_submit=pending_to_submit,
                                 results=results,
                             )
                         else:
@@ -1397,10 +1525,8 @@ class CrossAssetFetcher:
                                 contract_month=contract_month,
                                 ref_date=ref_date,
                                 exchange_cutoff_date=exchange_cutoff_date,
-                                executor=executor,
                                 deadline=deadline,
-                                inflight=inflight,
-                                pending=pending,
+                                pending_to_submit=pending_to_submit,
                                 results=results,
                             )
                         else:
@@ -1462,6 +1588,29 @@ class CrossAssetFetcher:
                 proxy_reason="dated_contract_unavailable" if is_fb else None,
             )
 
+        # Any queued item unsubmitted when budget ran out.
+        while pending_to_submit:
+            key, phase, _symbol, _start_d, _end_d = pending_to_submit.popleft()
+            if key in results:
+                continue
+            spec, dated_symbol, contract_month, _ref, _ex_d, _sess, _known = planned[key]
+            if phase == "fallback":
+                results[key] = self._commodity_no_data_item(
+                    spec,
+                    symbol=dated_symbol,
+                    series_type="contract",
+                    contract_month=contract_month,
+                    is_proxy=False,
+                )
+            else:
+                results[key] = self._commodity_timeout_item(
+                    spec,
+                    symbol=dated_symbol,
+                    series_type="contract",
+                    contract_month=contract_month,
+                    is_proxy=False,
+                )
+
         ordered: Dict[str, CrossAssetItem] = {}
         for spec in _COMMODITY_SPECS:
             if spec.key in results:
@@ -1477,25 +1626,22 @@ class CrossAssetFetcher:
         contract_month: str,
         ref_date: date,
         exchange_cutoff_date: date,
-        executor: ThreadPoolExecutor,
         deadline: float,
-        inflight: Dict[Future[Tuple[Any, Optional[BaseException]]], Tuple[str, str]],
-        pending: set[Future[Tuple[Any, Optional[BaseException]]]],
+        pending_to_submit: deque[Tuple[str, str, str, date, date]],
         results: Dict[str, CrossAssetItem],
     ) -> None:
         rem = self._budget_remaining(deadline)
         if rem >= _COMMODITY_MIN_FALLBACK_BUDGET_SECONDS:
-            fb_fut = self._submit_commodity_fetch(
-                executor,
-                spec.continuous_symbol,
-                ref_date - timedelta(days=30),
-                exchange_cutoff_date,
-                deadline,
+            pending_to_submit.append(
+                (
+                    key,
+                    "fallback",
+                    spec.continuous_symbol,
+                    ref_date - timedelta(days=30),
+                    exchange_cutoff_date,
+                )
             )
-            if fb_fut is not None:
-                inflight[fb_fut] = (key, "fallback")
-                pending.add(fb_fut)
-                return
+            return
         # Unattempted fallback stays attributed to the dated contract (never claims continuous proxy).
         results[key] = self._commodity_no_data_item(
             spec,
@@ -1560,12 +1706,17 @@ class CrossAssetFetcher:
         symbol: str = "",
     ) -> str:
         """Map provider exceptions to controlled error codes; log details separately."""
-        if self._is_timeout_error(exc) or self._budget_exceeded(deadline):
+        msg, status_codes = _collect_exception_diagnostics(exc)
+        if (
+            self._is_timeout_error(exc)
+            or self._budget_exceeded(deadline)
+            or 504 in status_codes
+            or any(m in msg for m in _TIMEOUT_STATUS_MARKERS)
+        ):
             return "timeout"
-        msg = f"{type(exc).__name__}: {exc}".lower()
-        if any(marker in msg for marker in _RATE_LIMIT_MARKERS):
+        if 429 in status_codes or any(marker in msg for marker in _RATE_LIMIT_MARKERS):
             return "rate_limited"
-        if any(marker in msg for marker in _PERMISSION_MARKERS):
+        if 401 in status_codes or 403 in status_codes or any(marker in msg for marker in _PERMISSION_MARKERS):
             return "permission_denied"
         logger.warning(
             "[CrossAssetFetcher] commodity %s provider error: %s",
