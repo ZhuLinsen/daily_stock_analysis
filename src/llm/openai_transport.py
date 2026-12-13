@@ -403,6 +403,55 @@ _GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 _GEMINI_STRICT_THOUGHT_SIGNATURE_RE = re.compile(
     r"(?:^|[/.:])gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)"
 )
+_MINIMAX_M4_RE = re.compile(r"^minimax-m4(?:(?::|-)(?:free|discount))?$")
+_GLM_ALWAYS_THINKING_RE = re.compile(
+    r"(?:^|[/:.])glm-(?:5\.[3-9]|5\.\d{2,}|[6-9](?:\.\d+)?)(?:$|[-.:@])"
+)
+_DISABLING_THINKING_TYPES = frozenset({"disabled", "disable", "off", "none"})
+_DISABLING_EFFORT_VALUES = frozenset({"none", "off", "disabled", "disable", "minimal"})
+
+
+def _is_minimax_m4_model(wire_model: str) -> bool:
+    """Return True for MiniMax M4 models (enforced adaptive thinking and complete Responses replay)."""
+    leaf = str(wire_model or "").strip().lower().split("/")[-1]
+    return bool(_MINIMAX_M4_RE.match(leaf))
+
+
+def _is_glm_always_thinking_model(wire_model: str) -> bool:
+    """Return True for Zhipu GLM-5.3+ / GLM-5.4+ models that enforce thinking and ``low|high|max`` effort."""
+    return bool(_GLM_ALWAYS_THINKING_RE.search(str(wire_model or "").strip().lower()))
+
+
+def _normalize_minimax_m4_effort(value: Any) -> Any:
+    if value is None:
+        return None
+    norm = str(value).strip().lower()
+    if norm in _DISABLING_EFFORT_VALUES:
+        return "low"
+    return value
+
+
+def _normalize_glm_always_thinking_effort(value: Any) -> Any:
+    if value is None:
+        return None
+    norm = str(value).strip().lower()
+    if norm in _DISABLING_EFFORT_VALUES:
+        return "low"
+    if norm == "medium":
+        return "high"
+    if norm == "xhigh":
+        return "max"
+    return value
+
+
+def _thinking_config_disables_thinking(thinking_cfg: Any) -> bool:
+    if thinking_cfg is False:
+        return True
+    if isinstance(thinking_cfg, Mapping):
+        t_type = str(thinking_cfg.get("type") or "").strip().lower()
+        if t_type in _DISABLING_THINKING_TYPES or thinking_cfg.get("enabled") is False:
+            return True
+    return False
 
 
 def _is_non_reasoning_content_model(wire_model: str) -> bool:
@@ -447,7 +496,7 @@ def _allows_assistant_reasoning_content(
         t_type = str(thinking_cfg.get("type") or "").strip().lower()
         if t_type in {"disabled", "disable", "off", "none"} or thinking_cfg.get("enabled") is False:
             return False
-        if t_type in {"enabled", "enable", "on", "thinking"} or thinking_cfg.get("enabled") is True:
+        if t_type in {"enabled", "enable", "on", "thinking", "adaptive"} or thinking_cfg.get("enabled") is True:
             return True
     elif isinstance(thinking_cfg, bool):
         return thinking_cfg
@@ -722,6 +771,34 @@ def build_chat_completions_payload(
         and _uses_max_completion_tokens(wire_model)
     ):
         body["max_completion_tokens"] = body.pop("max_tokens")
+
+    # Normalize always-on thinking and effort constraints for MiniMax M4 and GLM-5.3+/5.4+
+    # BEFORE reasoning_content eligibility checks so legacy disabled configs never trigger HTTP 400.
+    if _is_minimax_m4_model(wire_model):
+        raw_thinking = body.get("thinking")
+        if _thinking_config_disables_thinking(raw_thinking) or (
+            isinstance(raw_thinking, Mapping)
+            and str(raw_thinking.get("type") or "").strip().lower() == "enabled"
+        ):
+            body["thinking"] = {"type": "adaptive"}
+        if "reasoning_effort" in body and body["reasoning_effort"] is not None:
+            body["reasoning_effort"] = _normalize_minimax_m4_effort(body["reasoning_effort"])
+        if isinstance(body.get("reasoning"), Mapping) and body["reasoning"].get("effort") is not None:
+            normalized_reasoning = copy.deepcopy(dict(body["reasoning"]))
+            normalized_reasoning["effort"] = _normalize_minimax_m4_effort(normalized_reasoning["effort"])
+            body["reasoning"] = normalized_reasoning
+    elif _is_glm_always_thinking_model(wire_model):
+        raw_thinking = body.get("thinking")
+        if _thinking_config_disables_thinking(raw_thinking):
+            if isinstance(raw_thinking, Mapping):
+                normalized_thinking = copy.deepcopy(dict(raw_thinking))
+                normalized_thinking.pop("enabled", None)
+                normalized_thinking["type"] = "enabled"
+                body["thinking"] = normalized_thinking
+            else:
+                body["thinking"] = {"type": "enabled"}
+        if "reasoning_effort" in body and body["reasoning_effort"] is not None:
+            body["reasoning_effort"] = _normalize_glm_always_thinking_effort(body["reasoning_effort"])
 
     if not _allows_assistant_reasoning_content(
         wire_model,
@@ -1047,7 +1124,30 @@ def _convert_response_format_for_responses(response_format: Any) -> Optional[Dic
     return None
 
 
-def _extract_responses_reasoning_items(msg: Mapping[str, Any]) -> List[Dict[str, Any]]:
+def _responses_reasoning_item(
+    block: Mapping[str, Any],
+    model: str,
+    *,
+    require_summary: bool = False,
+) -> Dict[str, Any]:
+    """Carry the wire fields needed to replay a stateless Responses reasoning item."""
+    item: Dict[str, Any] = {"type": "reasoning"}
+    if block.get("id"):
+        item["id"] = block["id"]
+    if isinstance(block.get("summary"), list):
+        item["summary"] = copy.deepcopy(block["summary"])
+    elif require_summary:
+        item["summary"] = []
+    if block.get("encrypted_content") is not None:
+        item["encrypted_content"] = block["encrypted_content"]
+    if _is_minimax_m4_model(model):
+        for key in ("content", "status"):
+            if key in block:
+                item[key] = copy.deepcopy(block[key])
+    return item
+
+
+def _extract_responses_reasoning_items(msg: Mapping[str, Any], model: str = "") -> List[Dict[str, Any]]:
     """Collect encrypted reasoning items from ``provider_blocks`` or list ``content`` for stateless replay."""
     items: List[Dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -1063,16 +1163,7 @@ def _extract_responses_reasoning_items(msg: Mapping[str, Any]) -> List[Dict[str,
                 continue
             if item_id:
                 seen_ids.add(item_id)
-            replayed: Dict[str, Any] = {"type": "reasoning"}
-            if item_id:
-                replayed["id"] = item_id
-            if isinstance(blk.get("summary"), list):
-                replayed["summary"] = copy.deepcopy(blk["summary"])
-            else:
-                replayed["summary"] = []
-            if blk.get("encrypted_content") is not None:
-                replayed["encrypted_content"] = blk["encrypted_content"]
-            items.append(replayed)
+            items.append(_responses_reasoning_item(blk, model, require_summary=True))
 
     _collect(msg.get("provider_blocks"))
     _collect(msg.get("content"))
@@ -1154,16 +1245,7 @@ def build_responses_api_payload(
                     btype = str(blk.get("type") or "")
                     if btype == "reasoning":
                         _flush_pending_text()
-                        r_item: Dict[str, Any] = {"type": "reasoning"}
-                        if blk.get("id"):
-                            r_item["id"] = blk["id"]
-                        if blk.get("summary") is not None:
-                            r_item["summary"] = copy.deepcopy(blk["summary"])
-                        else:
-                            r_item["summary"] = []
-                        if blk.get("encrypted_content") is not None:
-                            r_item["encrypted_content"] = blk["encrypted_content"]
-                        input_items.append(r_item)
+                        input_items.append(_responses_reasoning_item(blk, wire_model, require_summary=True))
                     elif btype == "function_call":
                         _flush_pending_text()
                         cid = str(blk.get("call_id") or blk.get("id") or f"call_{uuid.uuid4().hex[:8]}")
@@ -1191,7 +1273,7 @@ def build_responses_api_payload(
                         }
                     )
             else:
-                for reasoning_item in _extract_responses_reasoning_items(msg):
+                for reasoning_item in _extract_responses_reasoning_items(msg, wire_model):
                     input_items.append(reasoning_item)
                 converted_content = (
                     _convert_content_parts_for_responses(raw_content, role="assistant")
@@ -1337,6 +1419,47 @@ def build_responses_api_payload(
         if value is not None and key not in {"store", "parallel_tool_calls"} and not str(key).startswith("_dsa_"):
             body[key] = value
 
+    # Normalize always-on thinking and effort constraints for MiniMax M4 and GLM-5.3+/5.4+ on Responses API.
+    if _is_minimax_m4_model(wire_model):
+        extra_effort = body.pop("reasoning_effort", None)
+        if extra_effort is not None:
+            existing_r = body.get("reasoning")
+            if isinstance(existing_r, Mapping):
+                merged_r = copy.deepcopy(dict(existing_r))
+                merged_r.setdefault("effort", extra_effort)
+                body["reasoning"] = merged_r
+            else:
+                body["reasoning"] = {"effort": extra_effort}
+        if isinstance(body.get("reasoning"), Mapping) and body["reasoning"].get("effort") is not None:
+            normalized_r = copy.deepcopy(dict(body["reasoning"]))
+            normalized_r["effort"] = _normalize_minimax_m4_effort(normalized_r["effort"])
+            body["reasoning"] = normalized_r
+        if _thinking_config_disables_thinking(body.get("thinking")):
+            body.pop("thinking", None)
+    elif _is_glm_always_thinking_model(wire_model):
+        extra_effort = body.pop("reasoning_effort", None)
+        if extra_effort is not None:
+            existing_r = body.get("reasoning")
+            if isinstance(existing_r, Mapping):
+                merged_r = copy.deepcopy(dict(existing_r))
+                merged_r.setdefault("effort", extra_effort)
+                body["reasoning"] = merged_r
+            else:
+                body["reasoning"] = {"effort": extra_effort}
+        if isinstance(body.get("reasoning"), Mapping) and body["reasoning"].get("effort") is not None:
+            normalized_r = copy.deepcopy(dict(body["reasoning"]))
+            normalized_r["effort"] = _normalize_glm_always_thinking_effort(normalized_r["effort"])
+            body["reasoning"] = normalized_r
+        if _thinking_config_disables_thinking(body.get("thinking")):
+            raw_thinking = body.get("thinking")
+            if isinstance(raw_thinking, Mapping):
+                normalized_thinking = copy.deepcopy(dict(raw_thinking))
+                normalized_thinking.pop("enabled", None)
+                normalized_thinking["type"] = "enabled"
+                body["thinking"] = normalized_thinking
+            else:
+                body["thinking"] = {"type": "enabled"}
+
     # When store=False, request encrypted reasoning content for stateless replay.
     if store_value is False:
         existing_include = body.get("include")
@@ -1415,16 +1538,14 @@ def parse_responses_api_response(
                 )
             )
         elif itype == "reasoning":
-            reasoning_block: Dict[str, Any] = {"type": "reasoning"}
-            if item.get("id"):
-                reasoning_block["id"] = item["id"]
+            reasoning_block = _responses_reasoning_item(
+                item,
+                default_model or str(payload.get("model") or ""),
+            )
             if isinstance(item.get("summary"), list):
-                reasoning_block["summary"] = copy.deepcopy(item["summary"])
                 for summary_item in item["summary"]:
                     if isinstance(summary_item, Mapping) and summary_item.get("text"):
                         reasoning_parts.append(str(summary_item["text"]))
-            if item.get("encrypted_content") is not None:
-                reasoning_block["encrypted_content"] = item["encrypted_content"]
             provider_blocks.append(reasoning_block)
 
     if not text_parts and isinstance(payload.get("output_text"), str) and payload.get("output_text"):
@@ -1910,16 +2031,6 @@ def _iter_responses_stream_chunks(
                     chunks_out.append(reconciled)
         return chunks_out
 
-    def _build_reasoning_block(item: Mapping[str, Any]) -> Dict[str, Any]:
-        block: Dict[str, Any] = {"type": "reasoning"}
-        if item.get("id"):
-            block["id"] = item["id"]
-        if isinstance(item.get("summary"), list):
-            block["summary"] = copy.deepcopy(item["summary"])
-        if item.get("encrypted_content") is not None:
-            block["encrypted_content"] = item["encrypted_content"]
-        return block
-
     def _collect_unemitted_reasoning(resp_mapping: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         # F7: Emit canonical reasoning items in wire order without duplicating IDs whose
         # ciphertext arrived on response.completed instead of response.output_item.done.
@@ -1933,7 +2044,7 @@ def _iter_responses_stream_chunks(
                     continue
                 emitted_reasoning_ids.add(rkey)
                 prior = pending_reasoning_blocks.pop(rkey, None)
-                block = _build_reasoning_block(out_item)
+                block = _responses_reasoning_item(out_item, default_model or model_name)
                 if prior and block.get("encrypted_content") is None and prior.get("encrypted_content") is not None:
                     block["encrypted_content"] = prior["encrypted_content"]
                 missing.append(block)
@@ -2057,7 +2168,7 @@ def _iter_responses_stream_chunks(
                     item.get("id")
                     or f"idx:{data.get('output_index', len(emitted_reasoning_ids) + len(pending_reasoning_blocks))}"
                 )
-                rblock = _build_reasoning_block(item)
+                rblock = _responses_reasoning_item(item, default_model or model_name)
                 has_cipher = item.get("encrypted_content") is not None
                 if rkey not in emitted_reasoning_ids:
                     if has_cipher and not pending_reasoning_blocks:

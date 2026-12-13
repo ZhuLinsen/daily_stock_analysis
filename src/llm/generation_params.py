@@ -187,22 +187,41 @@ def _matches_model_family(model: str, family: str) -> bool:
 
 
 _ANTHROPIC_TIER_VERSION_PATTERN = re.compile(
-    r"(?:^|\.)claude-(?:opus|sonnet|haiku|fable)-(?P<major>\d+)(?:$|[.\-@])"
+    r"(?:^|\.)claude-(?P<tier>opus|sonnet|haiku|fable|mythos)-(?P<major>\d+)(?:$|[.\-@])"
 )
 _ANTHROPIC_VERSION_TIER_PATTERN = re.compile(
-    r"(?:^|\.)claude-(?P<major>\d+)(?:[.\-]\d+)*-(?:opus|sonnet|haiku|fable)(?:$|[.\-@])"
+    r"(?:^|\.)claude-(?P<major>\d+)(?:[.\-]\d+)*-(?P<tier>opus|sonnet|haiku|fable|mythos)(?:$|[.\-@])"
 )
 
 
-def _is_anthropic_temperature_deprecated_part(part: str) -> bool:
-    """Return whether a model token belongs to an Anthropic Claude 5+ model."""
+def _anthropic_claude_5_plus_tier_for_part(part: str) -> Optional[str]:
+    """Return the Claude tier name if ``part`` belongs to an Anthropic Claude 5+ model."""
     for pattern in (_ANTHROPIC_TIER_VERSION_PATTERN, _ANTHROPIC_VERSION_TIER_PATTERN):
         match = pattern.search(part)
         if match is not None:
             major = int(match.group("major"))
             if 5 <= major < 100:
-                return True
-    return False
+                return str(match.group("tier")).lower()
+    return None
+
+
+def anthropic_claude_5_plus_tier(model: str) -> Optional[str]:
+    """Return the Claude tier (``sonnet``, ``opus``, ``haiku``, ``fable``, ``mythos``) for Claude 5+ models."""
+    for part in _model_parts(model):
+        tier = _anthropic_claude_5_plus_tier_for_part(part)
+        if tier is not None:
+            return tier
+    return None
+
+
+def is_anthropic_claude_5_plus(model: str) -> bool:
+    """Return whether ``model`` belongs to an Anthropic Claude 5+ model family."""
+    return anthropic_claude_5_plus_tier(model) is not None
+
+
+def _is_anthropic_temperature_deprecated_part(part: str) -> bool:
+    """Return whether a model token belongs to an Anthropic Claude 5+ model."""
+    return _anthropic_claude_5_plus_tier_for_part(part) is not None
 
 
 def _should_omit_litellm_temperature(model: str) -> bool:

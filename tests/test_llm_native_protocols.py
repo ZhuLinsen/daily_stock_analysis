@@ -1482,7 +1482,18 @@ def test_round3_f7_f8_responses_sse_dedup_gemini_leading_text_and_jsonpath_escap
         _parse_json_path_tokens("$['\ud800']")
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-opus-5-5"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+        "claude-mythos-5-2",
+        "claude-sonnet-5-5-20260928",
+        "claude-fable-5-2@20261109",
+    ],
+)
 def test_claude_55_omits_sampling_and_uses_adaptive_thinking(model: str) -> None:
     payload = build_anthropic_payload(
         wire_model=model,
@@ -1500,14 +1511,399 @@ def test_claude_55_omits_sampling_and_uses_adaptive_thinking(model: str) -> None
     assert payload["max_tokens"] == 2048
 
 
-def test_gemini_hydrogen_uses_thinking_level() -> None:
-    payload = build_gemini_payload(
-        wire_model="gemini-4-hydrogen",
-        messages=[{"role": "user", "content": "Summarize this report"}],
-        reasoning_effort="low",
+@pytest.mark.parametrize(
+    ("model", "effort", "expected_thinking"),
+    [
+        ("claude-haiku-5-5", "low", {"type": "disabled"}),
+        ("claude-haiku-5-5", "max", {"type": "adaptive"}),
+        ("claude-sonnet-5-5", "high", {"type": "between_tools"}),
+        ("claude-sonnet-5-5", "xhigh", {"type": "adaptive"}),
+        ("claude-opus-5-5", "low", None),
+        ("claude-fable-5-2", "high", None),
+        ("claude-fable-5-2-20261109", "max", None),
+    ],
+)
+def test_claude_5_plus_normalizes_disabled_thinking_per_tier_and_effort(
+    model: str,
+    effort: str,
+    expected_thinking: dict | None,
+) -> None:
+    payload = build_anthropic_payload(
+        wire_model=model,
+        messages=[{"role": "user", "content": "Analyze 600519"}],
+        reasoning_effort=effort,
+        deployment_extra_body={"thinking": {"type": "disabled"}},
     )
+    assert payload.get("thinking") == expected_thinking
+    assert payload["output_config"] == {"effort": effort}
 
-    assert payload["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+
+def test_claude_5_extra_output_config_max_overrides_disabled_thinking_precedence() -> None:
+    payload = build_anthropic_payload(
+        wire_model="claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "Analyze 600519"}],
+        reasoning_effort="low",
+        extra_body={"output_config": {"effort": "max"}, "thinking": {"type": "disabled"}},
+    )
+    assert payload["output_config"] == {"effort": "max"}
+    assert payload["thinking"] == {"type": "adaptive"}
+
+
+def test_claude_5_plus_converts_legacy_enabled_budget_to_adaptive() -> None:
+    payload = build_anthropic_payload(
+        wire_model="claude-fable-5-2",
+        messages=[{"role": "user", "content": "Deep analysis"}],
+        max_tokens=2048,
+        deployment_extra_body={"thinking": {"type": "enabled", "budget_tokens": 4096}},
+        reasoning_effort="xhigh",
+    )
+    assert payload["thinking"] == {"type": "adaptive"}
+    assert payload["output_config"] == {"effort": "xhigh"}
+    assert payload["max_tokens"] == 2048
+
+
+@pytest.mark.parametrize("effort", [None, "low", "medium", "high", "xhigh", "max"])
+def test_minimax_m4_messages_uses_native_effort(effort: str | None) -> None:
+    payload = build_anthropic_payload(
+        wire_model="MiniMax-M4",
+        messages=[{"role": "user", "content": "17 + 26?"}],
+        reasoning_effort=effort,
+        max_tokens=2048,
+        temperature=0.7,
+    )
+    assert payload.get("output_config") == ({"effort": effort} if effort else None)
+    assert "thinking" not in payload
+    assert "reasoning_effort" not in payload
+    assert payload["max_tokens"] == 2048
+    assert payload["temperature"] == 0.7
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"thinking": {"type": "disabled"}},
+        {"extra_body": {"thinking": {"type": "disabled"}}},
+        {"deployment_extra_body": {"thinking": {"type": "disabled"}}},
+        {"deployment_extra_body": {"thinking": {"type": "enabled", "budget_tokens": 2048}}},
+    ],
+)
+def test_minimax_m4_messages_respects_always_on_thinking(options: dict) -> None:
+    payload = build_anthropic_payload(
+        wire_model="MiniMax-M4",
+        messages=[{"role": "user", "content": "17 + 26?"}],
+        reasoning_effort="none",
+        **options,
+    )
+    assert payload["thinking"] == {"type": "adaptive"}
+    assert payload["output_config"] == {"effort": "low"}
+
+
+def test_minimax_m4_chat_and_responses_normalize_legacy_m3_disabled_reasoning() -> None:
+    """Reusing a legacy MiniMax M3 deployment on M4 never emits disabled thinking or effort='none'."""
+    chat_entry = resolve_deployment(
+        {
+            "model_name": "minimax-m4-chat",
+            "litellm_params": {
+                "model": "openai/MiniMax-M4",
+                "api_base": "https://api.minimax.io/v1",
+                "api_key": "test-only",
+                "reasoning_effort": "none",
+                "extra_body": {"thinking": {"type": "disabled"}},
+            },
+        }
+    )
+    _, _, chat_payload, _ = prepare_openai_request(
+        chat_entry,
+        messages=[
+            {"role": "user", "content": "Analyze 600519"},
+            {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "step-1",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "quote", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "1500"},
+        ],
+        stream=False,
+        kwargs={},
+    )
+    assert chat_payload["thinking"] == {"type": "adaptive"}
+    assert chat_payload["reasoning_effort"] == "low"
+    assert chat_payload["messages"][1]["reasoning_content"] == "step-1"
+
+    # Adaptive thinking does not inject synthetic empty reasoning_content into migrated turns.
+    migrated_chat = build_chat_completions_payload(
+        wire_model="MiniMax-M4",
+        messages=[
+            {"role": "user", "content": "Analyze 600519"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "quote", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "1500"},
+        ],
+        deployment_extra_body={"thinking": {"type": "disabled"}},
+    )
+    assert migrated_chat["thinking"] == {"type": "adaptive"}
+    assert "reasoning_content" not in migrated_chat["messages"][1]
+
+    resp_entry = resolve_deployment(
+        {
+            "model_name": "minimax-m4-resp",
+            "model_info": {"dsa_api_surface": "responses"},
+            "litellm_params": {
+                "model": "openai/MiniMax-M4",
+                "api_base": "https://api.minimax.io/v1",
+                "api_key": "test-only",
+                "reasoning_effort": "none",
+                "extra_body": {"thinking": {"type": "disabled"}},
+            },
+        }
+    )
+    _, _, resp_payload, _ = prepare_openai_request(
+        resp_entry,
+        messages=[{"role": "user", "content": "Analyze 600519"}],
+        stream=False,
+        kwargs={},
+    )
+    assert resp_payload["reasoning"] == {"effort": "low"}
+    assert "thinking" not in resp_payload
+
+    resp_extra_none = build_responses_api_payload(
+        wire_model="MiniMax-M4",
+        messages=[{"role": "user", "content": "Analyze 600519"}],
+        extra_body={"reasoning": {"effort": "none"}},
+    )
+    assert resp_extra_none["reasoning"] == {"effort": "low"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_minimax_m4_responses_replays_complete_reasoning_item(stream: bool) -> None:
+    reasoning = {
+        "id": "rs_1",
+        "type": "reasoning",
+        "status": "completed",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": "synthetic fixture"}],
+        "encrypted_content": "opaque-fixture",
+    }
+    model = "MiniMax-M4"
+    returned = {"id": "resp_1", "model": model, "status": "completed", "output": [reasoning]}
+    if stream:
+        entry = resolve_deployment(
+            model,
+            wire_protocol="openai_responses",
+            api_base="https://example.com/v1",
+            api_key="test-only",
+        )
+        events = [
+            {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
+            {"type": "response.completed", "response": returned},
+        ]
+        chunks = iter_openai_stream_chunks(entry, [f"data: {json.dumps(e)}\n\n".encode() for e in events])
+        blocks = [block for chunk in chunks for block in (chunk.choices[0].delta.provider_blocks or [])]
+    else:
+        reply = parse_responses_api_response(returned, default_model=model)
+        blocks = reply.choices[0].message.provider_blocks
+    assert blocks == [reasoning]
+    next_input = build_responses_api_payload(
+        wire_model=model,
+        messages=[
+            {
+                "role": "assistant",
+                "content": blocks,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "lookup_color", "arguments": '{"slot":23}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "cobalt"},
+        ],
+    )["input"]
+    assert next_input[0] == reasoning
+    assert next_input[1]["call_id"] == next_input[2]["call_id"] == "call_1"
+
+
+def test_minimax_m4_responses_non_stream_preserves_interleaved_reasoning_and_calls() -> None:
+    r1 = {
+        "id": "rs_1",
+        "type": "reasoning",
+        "status": "completed",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": "step 1"}],
+        "encrypted_content": "enc_1",
+    }
+    fc1 = {"type": "function_call", "call_id": "call_1", "name": "get_quote", "arguments": '{"code":"600519"}'}
+    r2 = {
+        "id": "rs_2",
+        "type": "reasoning",
+        "status": "completed",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": "step 2"}],
+        "encrypted_content": "enc_2",
+    }
+    fc2 = {"type": "function_call", "call_id": "call_2", "name": "get_news", "arguments": '{"code":"600519"}'}
+    reply = parse_responses_api_response(
+        {"id": "resp_interleaved", "model": "MiniMax-M4", "status": "completed", "output": [r1, fc1, r2, fc2]},
+        default_model="MiniMax-M4",
+    )
+    replayed = build_responses_api_payload(
+        wire_model="MiniMax-M4",
+        messages=[
+            {
+                "role": "assistant",
+                "provider_blocks": reply.choices[0].message.provider_blocks,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "get_quote", "arguments": '{"code":"600519"}'}},
+                    {"id": "call_2", "type": "function", "function": {"name": "get_news", "arguments": '{"code":"600519"}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok1"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "ok2"},
+        ],
+    )["input"]
+    assert [item["type"] for item in replayed[:4]] == ["reasoning", "function_call", "reasoning", "function_call"]
+    assert replayed[0] == r1
+    assert replayed[2] == r2
+
+
+def test_glm_53_54_enforces_thinking_and_clamps_reasoning_effort() -> None:
+    chat_payload = build_chat_completions_payload(
+        wire_model="glm-5.4",
+        messages=[{"role": "user", "content": "Analyze 600519"}],
+        reasoning_effort="medium",
+        deployment_extra_body={"thinking": {"type": "disabled", "clear_thinking": False}},
+        provider="openai",
+        endpoint_url="https://open.bigmodel.cn/api/paas/v4/chat/completions",
+    )
+    assert chat_payload["thinking"] == {"type": "enabled", "clear_thinking": False}
+    assert chat_payload["reasoning_effort"] == "high"
+
+    for effort_in, effort_out in (
+        ("none", "low"),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "max"),
+        ("max", "max"),
+    ):
+        body = build_chat_completions_payload(
+            wire_model="glm-5.3-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            reasoning_effort=effort_in,
+        )
+        assert body["reasoning_effort"] == effort_out
+
+    resp_payload = build_responses_api_payload(
+        wire_model="glm-5.4",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort="xhigh",
+        deployment_extra_body={"thinking": {"type": "disabled"}},
+    )
+    assert resp_payload["reasoning"] == {"effort": "max"}
+    assert resp_payload["thinking"] == {"type": "enabled"}
+
+    anth_payload = build_anthropic_payload(
+        wire_model="glm-5.4",
+        messages=[{"role": "user", "content": "hi"}],
+        deployment_extra_body={"thinking": {"type": "disabled"}},
+    )
+    assert "thinking" not in anth_payload
+
+    # Legacy GLM-5 / GLM-4.7 deployments still allow disabling thinking.
+    legacy_glm = build_chat_completions_payload(
+        wire_model="glm-4.7",
+        messages=[{"role": "user", "content": "hi"}],
+        deployment_extra_body={"thinking": {"type": "disabled"}},
+    )
+    assert legacy_glm["thinking"] == {"type": "disabled"}
+
+
+def test_gpt_63_astra_chat_and_responses_params() -> None:
+    chat_payload = build_chat_completions_payload(
+        wire_model="gpt-6.3-astra",
+        messages=[
+            {"role": "user", "content": "Analyze AAPL"},
+            {"role": "assistant", "content": "Thinking", "reasoning_content": "strip-me"},
+        ],
+        max_tokens=4096,
+        reasoning_effort="xhigh",
+        endpoint_url="https://api.openai.com/v1/chat/completions",
+    )
+    assert chat_payload["max_completion_tokens"] == 4096
+    assert "max_tokens" not in chat_payload
+    assert chat_payload["reasoning_effort"] == "xhigh"
+    assert "reasoning_content" not in chat_payload["messages"][1]
+
+    resp_payload = build_responses_api_payload(
+        wire_model="gpt-6.3-astra",
+        messages=[{"role": "user", "content": "Analyze AAPL"}],
+        max_tokens=4096,
+        reasoning_effort="max",
+    )
+    assert resp_payload["max_output_tokens"] == 4096
+    assert resp_payload["reasoning"] == {"effort": "max"}
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "expected_level"),
+    [
+        ("gemini-4-hydrogen", "low", "LOW"),
+        ("gemini-4-hydrogen", "max", "XHIGH"),
+        ("gemini-4-neon", "xhigh", "XHIGH"),
+        ("models/gemini-4-neon", "none", "LOW"),
+        ("gemini-4-carbon", "medium", "MEDIUM"),
+        ("gemini-4-carbon", "xhigh", "HIGH"),
+        ("gemini-4-carbon-001", "max", "HIGH"),
+        ("gemini-3.6-flash", "none", "MINIMAL"),
+        ("gemini-3.5-flash-lite", "high", "HIGH"),
+        ("gemini-3-pro", "none", "LOW"),
+    ],
+)
+def test_gemini_3_and_4_use_thinking_level_with_model_caps(
+    model: str,
+    effort: str,
+    expected_level: str,
+) -> None:
+    payload = build_gemini_payload(
+        wire_model=model,
+        messages=[{"role": "user", "content": "Summarize this report"}],
+        reasoning_effort=effort,
+    )
+    assert payload["generationConfig"]["thinkingConfig"] == {"thinkingLevel": expected_level}
+
+
+def test_gemini_4_migrates_legacy_thinking_budget_and_clamps_carbon_xhigh() -> None:
+    migrated = build_gemini_payload(
+        wire_model="gemini-4-neon",
+        messages=[{"role": "user", "content": "Analyze"}],
+        deployment_extra_body={
+            "generationConfig": {"thinkingConfig": {"thinkingBudget": 4096, "includeThoughts": True}}
+        },
+    )
+    assert migrated["generationConfig"]["thinkingConfig"] == {
+        "thinkingLevel": "MEDIUM",
+        "includeThoughts": True,
+    }
+
+    dynamic = build_gemini_payload(
+        wire_model="gemini-4-hydrogen",
+        messages=[{"role": "user", "content": "Analyze"}],
+        thinking_config={"thinkingBudget": -1},
+    )
+    assert "thinkingConfig" not in dynamic.get("generationConfig", {})
+
+    clamped_carbon = build_gemini_payload(
+        wire_model="gemini-4-carbon",
+        messages=[{"role": "user", "content": "Analyze"}],
+        thinking_config={"thinkingLevel": "XHIGH"},
+    )
+    assert clamped_carbon["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "HIGH"}
 
 
 def test_deepseek_empty_reasoning_content_preserved_and_injected_for_thinking_tool_calls() -> None:

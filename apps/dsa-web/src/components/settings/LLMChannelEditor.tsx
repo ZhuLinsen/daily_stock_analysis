@@ -24,6 +24,8 @@ import {
   getProviderTemplateOfficialSources,
   getProviderTemplateRegistration,
   isKnownProviderTemplate,
+  matchesProviderDefaultBaseUrl,
+  matchesProviderDefaultModels,
 } from './llmProviderTemplates';
 import { LLM_CHANNEL_EDITOR_TEXT, type LlmChannelEditorLocale } from './llmChannelEditorText';
 import { SettingsHelpButton } from './SettingsHelpButton';
@@ -2093,12 +2095,12 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         const newPreset = getProviderTemplate(value);
         if (newPreset) {
           const oldPreset = getProviderTemplate(channel.name);
-          if (!updated.baseUrl || updated.baseUrl === (oldPreset?.baseUrl ?? '')) {
+          if (matchesProviderDefaultBaseUrl(updated.baseUrl, oldPreset)) {
             updated.baseUrl = newPreset.baseUrl;
           }
           updated.protocol = newPreset.protocol;
           updated.apiSurface = 'chat_completions';
-          if (!updated.models || updated.models === (oldPreset?.placeholderModels ?? '')) {
+          if (matchesProviderDefaultModels(updated.models, oldPreset)) {
             updated.models = newPreset.placeholderModels;
           }
         }
