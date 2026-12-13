@@ -15,6 +15,7 @@ from src.schemas.decision_action import build_action_fields, normalize_decision_
 from src.schemas.decision_scale import (
     CANONICAL_DECISION_SCALE_VERSION,
     action_for_score,
+    extract_decision_guardrail_reason,
     score_action_conflicts_without_guardrail,
     score_band_metadata,
 )
@@ -283,10 +284,15 @@ def _first_text(*values: Any) -> Optional[str]:
 
 
 def _score_from_result(value: Any) -> Optional[int]:
-    try:
-        score = int(float(value))
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    score = int(numeric)
     return score if 0 <= score <= 100 else None
 
 
@@ -331,11 +337,14 @@ def _extract_guardrail_reason(
     score: Optional[int],
     raw_action: Optional[str],
 ) -> Optional[str]:
-    score_calibration = _as_mapping(dashboard.get("decision_score_calibration"))
-    reason = _first_text(
-        score_calibration.get("guardrail_reason"),
-        _as_mapping(dashboard.get("decision_stability")).get("reason"),
-        getattr(result, "guardrail_reason", None),
+    reason = extract_decision_guardrail_reason(
+        {
+            "guardrail_reason": getattr(result, "guardrail_reason", None),
+            "downgrade_reason": getattr(result, "downgrade_reason", None),
+            "decision_score_guardrail_reason": getattr(result, "decision_score_guardrail_reason", None),
+            "dashboard": dashboard,
+            "metadata": getattr(result, "metadata", None),
+        }
     )
     if reason:
         return reason

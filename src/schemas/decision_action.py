@@ -227,8 +227,8 @@ _NEGATED_ACTION_PHRASES: Dict[DecisionAction, tuple[str, ...]] = {
 
 _GUARD_ACTIONS: tuple[DecisionAction, ...] = ("avoid", "alert")
 _ENGLISH_NEGATED_ACTION_TERMS: Dict[DecisionAction, tuple[str, ...]] = {
-    "avoid": ("buy",),
-    "hold": ("add", "accumulate", "sell", "reduce", "trim"),
+    "avoid": ("strong buy", "aggressive buy", "buy"),
+    "hold": ("strong sell", "add", "accumulate", "sell", "reduce", "trim"),
 }
 _ENGLISH_AVOIDED_HOLD_ACTION_TERMS = ("adding", "accumulating", "selling", "reducing", "trimming")
 _ENGLISH_DEFERRED_ACTION_TERMS = ("buy", "add", "accumulate", "sell", "reduce", "trim")
@@ -240,6 +240,18 @@ def _normalize_key(value: Any) -> str:
 
 
 def _mask_english_financial_compounds(text: str) -> str:
+    text = re.sub(
+        r"(?<![a-z0-9_])"
+        r"(?:not\s+(?:(?:a|an)\s+|to\s+|(?:recommended|advised|suggested)\s+to\s+)?|"
+        r"no\s+(?:need\s+to\s+)?|need\s+not\s+|"
+        r"cannot\s+|can't\s+|cant\s+|"
+        r"do\s+not\s+|don't\s+|dont\s+|"
+        r"never\s+|avoid\s+)"
+        r"(?:strong\s+|aggressive\s+)?buy(?:ing)?\s+"
+        r"(?:on|with|using)\s+(?:margin|leverage)(?![a-z0-9_])",
+        _FINANCIAL_COMPOUND_SENTINEL,
+        text,
+    )
     text = re.sub(
         r"(?<![a-z0-9_])buy\s*back(?![a-z0-9_])",
         _FINANCIAL_COMPOUND_SENTINEL,
@@ -264,7 +276,7 @@ def _word_or_substring_match(text: str, phrase: str) -> bool:
 def _english_negated_action_matches(text: str) -> set[DecisionAction]:
     matches: set[DecisionAction] = set()
     negation_prefix = (
-        r"(?:not\s+(?:a\s+|an\s+|to\s+)?|"
+        r"(?:not\s+(?:(?:a|an)\s+|to\s+|(?:recommended|advised|suggested)\s+to\s+)?|"
         r"no\s+(?:need\s+to\s+)?|"
         r"need\s+not\s+|"
         r"cannot\s+|can't\s+|cant\s+|"
