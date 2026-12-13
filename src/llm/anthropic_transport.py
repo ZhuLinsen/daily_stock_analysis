@@ -17,7 +17,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional
 import uuid
 
-from src.llm.generation_params import anthropic_claude_5_plus_tier
+from src.llm.generation_params import anthropic_claude_5_plus_version
 from src.llm.native_resolve import resolve_anthropic_endpoint_url, resolve_env_reference
 from src.llm.native_types import (
     DeploymentSpec,
@@ -498,8 +498,8 @@ def build_anthropic_payload(
     if isinstance(kwargs.get("extra_body"), Mapping):
         merged_extra.update(kwargs["extra_body"])
 
-    claude_5_tier = anthropic_claude_5_plus_tier(wire_model)
-    is_claude_5_plus = claude_5_tier is not None
+    claude_5_version = anthropic_claude_5_plus_version(wire_model)
+    is_claude_5_plus = claude_5_version is not None
     is_minimax_m4 = _is_minimax_m4_model(wire_model)
     is_glm_always_thinking = _is_glm_always_thinking_model(wire_model)
 
@@ -518,7 +518,14 @@ def build_anthropic_payload(
         merged_extra,
         use_effort_budget=not (is_claude_5_plus or is_minimax_m4),
     )
-    if is_claude_5_plus:
+    if is_claude_5_plus and claude_5_version is not None:
+        claude_5_tier, claude_5_major, claude_5_minor = claude_5_version
+        version_tuple = (claude_5_major, claude_5_minor or 0)
+        is_sonnet_55 = claude_5_tier == "sonnet" and version_tuple == (5, 5)
+        forbids_disabled_thinking = (
+            (claude_5_tier == "opus" and version_tuple >= (5, 5))
+            or claude_5_tier in {"fable", "mythos"}
+        )
         if thinking_cfg is None and effort in _ADAPTIVE_EFFORT_LEVELS:
             thinking_cfg = {"type": "adaptive"}
         elif isinstance(thinking_cfg, Mapping):
@@ -526,26 +533,27 @@ def build_anthropic_payload(
             if ttype == "enabled":
                 thinking_cfg = {"type": "adaptive"}
             elif ttype in _DISABLING_THINKING_TYPES:
-                if claude_5_tier == "haiku":
-                    thinking_cfg = (
-                        {"type": "adaptive"}
-                        if effective_effort in {"xhigh", "max"}
-                        else {"type": "disabled"}
-                    )
-                elif claude_5_tier == "sonnet":
+                if is_sonnet_55:
                     thinking_cfg = (
                         {"type": "adaptive"}
                         if effective_effort in {"xhigh", "max"}
                         else {"type": "between_tools"}
                     )
-                else:
-                    # Opus 5+, Fable 5+, and Mythos 5+ enforce adaptive thinking and reject disabled.
+                elif forbids_disabled_thinking:
+                    # Opus 5.5+, Fable 5+, and Mythos 5+ enforce adaptive thinking and reject disabled.
                     thinking_cfg = None
-            elif ttype == "between_tools":
-                if effective_effort in {"xhigh", "max"} or claude_5_tier in {"opus", "fable", "mythos"}:
-                    thinking_cfg = {"type": "adaptive"}
                 else:
+                    # Sonnet 5, Opus 5, and Haiku 5/5.5 support disabled at effort <= high (rejected at xhigh/max).
+                    thinking_cfg = (
+                        {"type": "adaptive"}
+                        if effective_effort in {"xhigh", "max"}
+                        else {"type": "disabled"}
+                    )
+            elif ttype == "between_tools":
+                if is_sonnet_55 and effective_effort not in {"xhigh", "max"}:
                     thinking_cfg = {"type": "between_tools"}
+                else:
+                    thinking_cfg = {"type": "adaptive"}
     elif is_minimax_m4 and isinstance(thinking_cfg, Mapping):
         ttype = str(thinking_cfg.get("type") or "").strip().lower()
         if ttype == "enabled" or ttype in _DISABLING_THINKING_TYPES:

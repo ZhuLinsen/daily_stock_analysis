@@ -2210,6 +2210,36 @@ describe('LLMChannelEditor', () => {
     },
   );
 
+  it.each([false, true])(
+    'preserves custom channel base URL and models that coincidentally match another preset when renaming (charByChar=%s)',
+    (charByChar) => {
+      render(
+        <LLMChannelEditor
+          items={[
+            { key: 'LLM_CHANNELS', value: 'mini_team' },
+            { key: 'LLM_MINI_TEAM_MODELS', value: 'MiniMax-M3.1-Flash,MiniMax-M3' },
+            { key: 'LLM_MINI_TEAM_BASE_URL', value: 'https://api.minimax.io/v1' },
+            { key: 'LLM_MINI_TEAM_PROTOCOL', value: 'openai' },
+          ]}
+          configVersion="v1"
+          maskToken="******"
+          onSaved={() => {}}
+        />,
+      );
+      fireEvent.click(screen.getByRole('button', { name: /mini_team/i }));
+      const nameInput = screen.getByLabelText('渠道名称');
+      if (charByChar) {
+        for (const partial of ['d', 'de', 'dee', 'deep', 'deeps', 'deepse', 'deepsee', 'deepseek']) {
+          fireEvent.change(nameInput, { target: { value: partial } });
+        }
+      } else {
+        fireEvent.change(nameInput, { target: { value: 'deepseek' } });
+      }
+      expect(screen.getByLabelText('Base URL')).toHaveValue('https://api.minimax.io/v1');
+      expect(screen.getByLabelText('模型（逗号分隔）')).toHaveValue('MiniMax-M3.1-Flash,MiniMax-M3');
+    },
+  );
+
   it('keeps saved legacy and custom models while filtering MiniMax discovery recommendations', async () => {
     discoverLLMChannelModels.mockResolvedValue({
       success: true,

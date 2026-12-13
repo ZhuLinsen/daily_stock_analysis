@@ -305,12 +305,7 @@ export function matchesProviderDefaultBaseUrl(
   if (!baseUrl) {
     return true;
   }
-  if (template && baseUrl === template.baseUrl) {
-    return true;
-  }
-  return LLM_PROVIDER_TEMPLATES.some(
-    (item) => item.channelId !== 'custom' && Boolean(item.baseUrl) && item.baseUrl === baseUrl,
-  );
+  return Boolean(template && baseUrl === template.baseUrl);
 }
 
 export function matchesProviderDefaultModels(
@@ -320,20 +315,9 @@ export function matchesProviderDefaultModels(
   if (!models) {
     return true;
   }
-  if (
+  return Boolean(
     template
-    && (models === template.placeholderModels || template.previousPlaceholderModels?.includes(models))
-  ) {
-    return true;
-  }
-  return LLM_PROVIDER_TEMPLATES.some(
-    (item) => (
-      item.channelId !== 'custom'
-      && (
-        (Boolean(item.placeholderModels) && item.placeholderModels === models)
-        || Boolean(item.previousPlaceholderModels?.includes(models))
-      )
-    ),
+    && (models === template.placeholderModels || template.previousPlaceholderModels?.includes(models)),
   );
 }
 

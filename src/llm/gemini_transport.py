@@ -62,6 +62,11 @@ _GEMINI_4_CARBON_RE = re.compile(
 _GEMINI_3_RE = re.compile(
     r"(?:^|[/.:])gemini-3(?:[.\-]|$)"
 )
+# Only Gemini 3 / 3.0–3.6 Flash models accept thinkingLevel=MINIMAL; Gemini 3.8 Flash
+# and Gemini 3 Pro tiers only accept LOW/MEDIUM/HIGH.
+_GEMINI_3_MINIMAL_FLASH_RE = re.compile(
+    r"(?:^|[/.:])gemini-3(?:\.[0-6])?-flash(?:[.\-]|$)"
+)
 
 
 def _requires_gemini_thought_signature(wire_model: str) -> bool:
@@ -82,6 +87,11 @@ def _is_gemini_4_carbon(wire_model: str) -> bool:
 def _is_gemini_3(wire_model: str) -> bool:
     """Return True for Gemini 3.x models that use ``thinkingLevel``."""
     return bool(_GEMINI_3_RE.search(str(wire_model or "").strip().lower()))
+
+
+def _supports_gemini_3_minimal_thinking(wire_model: str) -> bool:
+    """Return True for Gemini 3.0–3.6 Flash models that support ``thinkingLevel=MINIMAL``."""
+    return bool(_GEMINI_3_MINIMAL_FLASH_RE.search(str(wire_model or "").strip().lower()))
 
 
 def _thinking_level_from_legacy_budget(raw_budget: Any) -> Optional[str]:
@@ -831,7 +841,7 @@ def build_gemini_payload(
                 if level in {"low", "medium", "high", "xhigh"}:
                     gen_cfg["thinkingConfig"] = {"thinkingLevel": level.upper()}
         elif _is_gemini_3(wire_model):
-            floor = "minimal" if "flash" in str(wire_model or "").lower() else "low"
+            floor = "minimal" if _supports_gemini_3_minimal_thinking(wire_model) else "low"
             level = {
                 "none": floor,
                 "off": floor,

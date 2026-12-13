@@ -1514,6 +1514,12 @@ def test_claude_55_omits_sampling_and_uses_adaptive_thinking(model: str) -> None
 @pytest.mark.parametrize(
     ("model", "effort", "expected_thinking"),
     [
+        ("claude-sonnet-5", "low", {"type": "disabled"}),
+        ("claude-sonnet-5-20260501", "high", {"type": "disabled"}),
+        ("claude-sonnet-5", "max", {"type": "adaptive"}),
+        ("claude-opus-5", "low", {"type": "disabled"}),
+        ("claude-opus-5", "high", {"type": "disabled"}),
+        ("claude-opus-5", "xhigh", {"type": "adaptive"}),
         ("claude-haiku-5-5", "low", {"type": "disabled"}),
         ("claude-haiku-5-5", "max", {"type": "adaptive"}),
         ("claude-sonnet-5-5", "high", {"type": "between_tools"}),
@@ -1683,13 +1689,19 @@ def test_minimax_m4_chat_and_responses_normalize_legacy_m3_disabled_reasoning() 
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_minimax_m4_responses_replays_complete_reasoning_item(stream: bool) -> None:
+def test_minimax_m4_responses_parses_reasoning_text_and_replays_documented_input_fields(stream: bool) -> None:
     reasoning = {
         "id": "rs_1",
         "type": "reasoning",
         "status": "completed",
         "summary": [],
         "content": [{"type": "reasoning_text", "text": "synthetic fixture"}],
+        "encrypted_content": "opaque-fixture",
+    }
+    expected_replayed = {
+        "id": "rs_1",
+        "type": "reasoning",
+        "summary": [],
         "encrypted_content": "opaque-fixture",
     }
     model = "MiniMax-M4"
@@ -1710,7 +1722,8 @@ def test_minimax_m4_responses_replays_complete_reasoning_item(stream: bool) -> N
     else:
         reply = parse_responses_api_response(returned, default_model=model)
         blocks = reply.choices[0].message.provider_blocks
-    assert blocks == [reasoning]
+        assert reply.choices[0].message.reasoning_content == "synthetic fixture"
+    assert blocks == [expected_replayed]
     next_input = build_responses_api_payload(
         wire_model=model,
         messages=[
@@ -1724,7 +1737,9 @@ def test_minimax_m4_responses_replays_complete_reasoning_item(stream: bool) -> N
             {"role": "tool", "tool_call_id": "call_1", "content": "cobalt"},
         ],
     )["input"]
-    assert next_input[0] == reasoning
+    assert next_input[0] == expected_replayed
+    assert "content" not in next_input[0]
+    assert "status" not in next_input[0]
     assert next_input[1]["call_id"] == next_input[2]["call_id"] == "call_1"
 
 
@@ -1751,6 +1766,7 @@ def test_minimax_m4_responses_non_stream_preserves_interleaved_reasoning_and_cal
         {"id": "resp_interleaved", "model": "MiniMax-M4", "status": "completed", "output": [r1, fc1, r2, fc2]},
         default_model="MiniMax-M4",
     )
+    assert reply.choices[0].message.reasoning_content == "step 1\nstep 2"
     replayed = build_responses_api_payload(
         wire_model="MiniMax-M4",
         messages=[
@@ -1767,8 +1783,8 @@ def test_minimax_m4_responses_non_stream_preserves_interleaved_reasoning_and_cal
         ],
     )["input"]
     assert [item["type"] for item in replayed[:4]] == ["reasoning", "function_call", "reasoning", "function_call"]
-    assert replayed[0] == r1
-    assert replayed[2] == r2
+    assert replayed[0] == {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "enc_1"}
+    assert replayed[2] == {"id": "rs_2", "type": "reasoning", "summary": [], "encrypted_content": "enc_2"}
 
 
 def test_glm_53_54_enforces_thinking_and_clamps_reasoning_effort() -> None:
@@ -1799,14 +1815,28 @@ def test_glm_53_54_enforces_thinking_and_clamps_reasoning_effort() -> None:
         )
         assert body["reasoning_effort"] == effort_out
 
-    resp_payload = build_responses_api_payload(
-        wire_model="glm-5.4",
-        messages=[{"role": "user", "content": "hi"}],
-        reasoning_effort="xhigh",
-        deployment_extra_body={"thinking": {"type": "disabled"}},
-    )
-    assert resp_payload["reasoning"] == {"effort": "max"}
-    assert resp_payload["thinking"] == {"type": "enabled"}
+    # BigModel Responses API natively accepts reasoning.effort=none/minimal to skip thinking;
+    # preserve Responses payloads verbatim.
+    for resp_effort in ("none", "minimal", "high"):
+        resp_entry = resolve_deployment(
+            {
+                "model_name": "glm-resp",
+                "model_info": {"dsa_api_surface": "responses"},
+                "litellm_params": {
+                    "model": "openai/glm-5.4",
+                    "api_base": "https://open.bigmodel.cn/api/v1",
+                    "api_key": "test-only",
+                    "extra_body": {"reasoning": {"effort": resp_effort}},
+                },
+            }
+        )
+        _, _, resp_payload, _ = prepare_openai_request(
+            resp_entry,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=False,
+            kwargs={},
+        )
+        assert resp_payload["reasoning"] == {"effort": resp_effort}
 
     anth_payload = build_anthropic_payload(
         wire_model="glm-5.4",
@@ -1861,7 +1891,11 @@ def test_gpt_63_astra_chat_and_responses_params() -> None:
         ("gemini-4-carbon", "xhigh", "HIGH"),
         ("gemini-4-carbon-001", "max", "HIGH"),
         ("gemini-3.6-flash", "none", "MINIMAL"),
+        ("gemini-3.5-flash-lite", "minimal", "MINIMAL"),
         ("gemini-3.5-flash-lite", "high", "HIGH"),
+        ("gemini-3.8-flash", "minimal", "LOW"),
+        ("gemini-3.8-flash", "none", "LOW"),
+        ("gemini-3.8-flash", "high", "HIGH"),
         ("gemini-3-pro", "none", "LOW"),
     ],
 )
