@@ -1,0 +1,60 @@
+# Derived from AlphaSift revision 21814f836af34237818c58c559a002e29dec640d.
+# Licensed under Apache-2.0 and modified for daily_stock_analysis.
+# US sector snapshots use completed sessions only. Missing valuation data is optional.
+name: us_momentum_quality
+display_name: 美股动量质量
+description: 市值至少 20 亿美元，估算成交额至少 2,000 万美元。综合六项因子评分，每个行业最多入选两只。
+version: "1.1"
+category: momentum
+analysis_skills: [bull_trend]
+tags: [momentum, quality, trend, us, llm_friendly]
+style:
+  risk_profile: balanced
+  holding_period: swing
+  execution_style: trend_quality
+  market_regime: [risk_on, trend, rotation]
+  capital_profile: high_liquidity
+  ui_badge: 美股趋势
+
+screening:
+  enabled: true
+  market_scope: [us]
+  hard_filters:
+    exclude_st: false
+    amount_min: 20000000
+    market_cap_min: 2000000000
+    change_pct_min: -6.0
+    change_pct_max: 10.0
+    price_min: 5
+  tech_weight: 0.55
+  factor_weights:
+    momentum: 0.34
+    value: 0.08
+    liquidity: 0.20
+    activity: 0.18
+    stability: 0.16
+    reversal: 0.04
+  scoring_profile:
+    factor_rank_blend: 1.0
+    momentum_chase_start_pct: 6.0
+    momentum_chase_penalty_slope: 12.0
+    activity_ideal_volume_ratio: 1.8
+    activity_ideal_turnover_rate: 1.5
+    stability_hot_change_pct: 8.0
+  risk_profile:
+    chase_change_pct: 9.0
+    abnormal_volume_ratio: 5.0
+    high_turnover_rate: 8.0
+    low_llm_confidence: 0.50
+  portfolio_profile:
+    mode: hard_cap
+    max_same_bucket: 2
+    concentration_penalty: 3.0
+  ranking_hints: |
+    Prefer:
+    1. Candidates with a confirmed trend that have not yet chased into an
+       extended/overbought move.
+    2. Liquidity and activity that support the trend without looking like a
+       one-day volume spike.
+    3. Avoid over-concentration in a single obvious mega-cap theme.
+  max_output: 5

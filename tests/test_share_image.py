@@ -237,6 +237,7 @@ def test_stock_share_image_prefers_structured_json_and_compacts_trade_points():
     assert "置信度 中" in html
     assert 'class="metric red"><span>涨跌</span><strong>+2.29%</strong>' in html
     assert "等待企稳" in html
+    assert "261%~298%" in html
     assert "确认买入" in html
     assert "确认买入</span><strong>55.13" in html
     assert "47.47" in html

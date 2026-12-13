@@ -284,6 +284,13 @@ class AnalysisService:
             raw_result_payload = result.to_dict()
             if isinstance(raw_result_payload, dict):
                 report["details"]["raw_result"] = raw_result_payload
+        from src.services.candlestick_evidence import normalize_candlestick_patterns
+
+        normalized_patterns = normalize_candlestick_patterns(
+            getattr(result, "candlestick_patterns", None)
+        )
+        if normalized_patterns:
+            report["details"]["candlestick_patterns"] = normalized_patterns
 
         return {
             "query_id": query_id,

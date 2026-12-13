@@ -346,7 +346,9 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
     if source != "db_cache":
         _, normalized_code = _history_code_candidates(stock_code)
         try:
-            saved_count = _get_db().save_daily_data(df, normalized_code, source)
+            from src.services.history_loader import closed_agent_bars
+            closed = closed_agent_bars(stock_code, df)
+            saved_count = 0 if closed.empty else _get_db().save_daily_data(closed, normalized_code, source)
             logger.info(
                 "Agent daily history persisted for %s (source=%s, new_records=%s)",
                 normalized_code,

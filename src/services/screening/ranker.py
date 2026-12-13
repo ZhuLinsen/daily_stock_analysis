@@ -396,7 +396,7 @@ def _render_ranking_prompt(hints: str, context: str, candidates_text: str) -> st
       "code": "股票代码",
       "llm_score": 0-100,
       "confidence": 0-1,
-      "sector": "行业/主题短标签，优先参考候选的 industry/concepts，并尽量统一，如 券商、银行、医药、AI算力",
+      "sector": "行业/主题短标签，优先参考候选的 industry/concepts，并保持同一轮内命名一致；缺失时可留空或按业务客观归类",
       "theme": "主要交易逻辑或主题",
       "thesis": "该候选入选的核心投资假设",
       "reason": "一句话排序理由",
@@ -965,11 +965,15 @@ def _parse_ranking_response_detail(response: str, candidates: list[Pick]) -> Ran
         logger.warning("LLM ranking JSON has no ranked list")
         return RankingParseResult(candidates, 0.0, errors)
 
+    from src.services.screening.normalize import canonical_ticker_match_key
+
     # Parse into detached picks so partial/low-coverage results never mutate the
     # caller's candidate list before coverage validation passes.
     working_candidates = [copy.deepcopy(pick) for pick in candidates]
     code_to_pick = {
-        _normalize_code(p.code): p for p in working_candidates if _normalize_code(p.code)
+        canonical_ticker_match_key(p.code): p
+        for p in working_candidates
+        if canonical_ticker_match_key(p.code)
     }
 
     ranked = []
@@ -979,13 +983,17 @@ def _parse_ranking_response_detail(response: str, candidates: list[Pick]) -> Ran
         if not isinstance(item, dict):
             errors.append("non_object_item")
             continue
-        code = _normalize_code(item.get("code", ""))
-        if code in seen_codes:
-            errors.append(f"duplicate_code:{code}")
+        raw_code = _normalize_code(item.get("code", ""))
+        match_key = canonical_ticker_match_key(raw_code)
+        if not match_key:
+            errors.append("missing_code")
             continue
-        seen_codes.add(code)
-        if code in code_to_pick:
-            pick = code_to_pick.pop(code)
+        if match_key in seen_codes:
+            errors.append(f"duplicate_code:{raw_code or match_key}")
+            continue
+        seen_codes.add(match_key)
+        if match_key in code_to_pick:
+            pick = code_to_pick.pop(match_key)
             pick.ranking_reason = _safe_str(item.get("reason"), max_len=180)
             pick.risk_summary = _safe_str(item.get("risk"), max_len=180)
             pick.llm_score = _bounded_float(item.get("llm_score"), low=0, high=100)
@@ -1010,8 +1018,8 @@ def _parse_ranking_response_detail(response: str, candidates: list[Pick]) -> Ran
                 pick.llm_tags = _dedupe([*pick.llm_tags, f"style_fit:{pick.llm_style_fit}"])
             ranked.append(pick)
             matched += 1
-        elif code:
-            errors.append(f"unknown_code:{code}")
+        elif raw_code or match_key:
+            errors.append(f"unknown_code:{raw_code or match_key}")
 
     # Append any candidates not mentioned by LLM
     ranked.extend(code_to_pick.values())

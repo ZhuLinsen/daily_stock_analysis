@@ -121,3 +121,18 @@ def test_volume_analysis_keeps_other_metrics(call_tool, daily_bars, closes, volu
     assert result["avg_volume_5d"] == sum(volumes[-5:]) / 5
     assert result["high_volume_days"] == 0
     assert result["pattern"]
+
+
+@pytest.mark.parametrize(("prior", "current", "expected"), [
+    (0, 20, None), (-1, 20, None), (0, 0, None), (10, 20, 2.0), (10, 0, 0.0),
+])
+def test_trend_volume_ratio_distinguishes_unavailable_from_zero(prior, current, expected):
+    from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
+
+    result = TrendAnalysisResult(code="600519")
+    frame = pd.DataFrame({"volume": [prior] * 5 + [current], "close": [11] * 5 + [10]})
+    StockTrendAnalyzer()._analyze_volume(frame, result)
+    assert result.volume_ratio_5d == expected
+    if expected is None:
+        assert "缩量" not in result.volume_trend
+        assert "暂无数据" in result.volume_trend

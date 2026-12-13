@@ -182,7 +182,8 @@ def _append_softening_limitation(phase_decision: dict[str, Any], *, language: st
         limitation = "대시장 환경이 보수적/고위험이라 공격적 매수 권고를 완화했습니다."
     else:
         limitation = "大盘环境偏谨慎/高风险，已软化激进买入建议。"
-    if limitation not in limitations:
+    # The phase guardrail reserves five slots. The reason below also records market risk.
+    if limitation not in limitations and len(limitations) < 5:
         limitations.append(limitation)
     phase_decision["data_limitations"] = limitations
     reason = str(phase_decision.get("confidence_reason") or "").strip()

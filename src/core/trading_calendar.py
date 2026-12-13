@@ -253,6 +253,14 @@ def get_market_now(
     return current_time.astimezone(tz)
 
 
+def _daily_session_end(market: Optional[str], close: datetime) -> datetime:
+    # XHKG publishes the continuous-trading end. Hong Kong's random closing
+    # auction ends up to ten minutes later, including on half days.
+    if market == "hk":
+        return close + timedelta(minutes=_CLOSING_AUCTION_WINDOW_MINUTES["hk"])
+    return close
+
+
 def get_effective_trading_date(
     market: Optional[str], current_time: Optional[datetime] = None
 ) -> date:
@@ -301,13 +309,29 @@ def get_effective_trading_date(
             )
             close_local = max(close_local, auction_floor)
 
-        if market_now >= close_local:
+        if market_now >= _daily_session_end(market, close_local):
             return session.date()
 
         return cal.previous_session(session).date()
     except Exception as e:
         logger.warning("trading_calendar.get_effective_trading_date fail-open: %s", e)
         return fallback_date
+
+
+def was_cached_before_close(code: str, bar_date: date, updated_at: Optional[datetime]) -> bool:
+    """Detect legacy daily rows written before the exchange closed (DB uses local datetime.now)."""
+    if not isinstance(updated_at, datetime) or not isinstance(bar_date, date):
+        return False
+    # Multi-day backfills are already safely beyond the latest possible UTC offset.
+    if (updated_at.date() - bar_date).days > 2:
+        return False
+    market = get_market_for_stock(code)
+    if not market:
+        return False
+    local = get_market_now(market, current_time=updated_at.astimezone())
+    if local.date() != bar_date:
+        return local.date() < bar_date
+    return get_effective_trading_date(market, current_time=local) < bar_date
 
 
 def resolve_historical_daily_bar_date(
@@ -443,6 +467,7 @@ def infer_market_phase(
         if session_open is None or session_close is None:
             return MarketPhase.UNKNOWN
 
+        session_close = _daily_session_end(market, session_close)
         if market_now < session_open:
             return MarketPhase.PREMARKET
         if market_now >= session_close:
@@ -518,9 +543,10 @@ def _session_open_close_for_today(
         return None, None
 
     session = cal.date_to_session(local_date, direction="previous")
+    close = _as_market_datetime(cal.session_close(session), tz_name)
     return (
         _as_market_datetime(cal.session_open(session), tz_name),
-        _as_market_datetime(cal.session_close(session), tz_name),
+        _daily_session_end(market, close) if close else None,
     )
 
 
@@ -658,6 +684,203 @@ def build_market_phase_context(
         analysis_intent=requested_phase,
         warnings=warnings,
     )
+
+
+def get_exchange_sessions_in_range(
+    market: Optional[str],
+    start_date: date,
+    end_date: date,
+) -> Optional[List[date]]:
+    """Return ascending exchange session dates in ``[start_date, end_date]``, or ``None`` if unavailable."""
+    if market not in MARKET_EXCHANGE or not _XCALS_AVAILABLE or start_date > end_date:
+        return None
+    try:
+        cal = xcals.get_calendar(MARKET_EXCHANGE[market])
+        sessions = cal.sessions_in_range(start_date, end_date)
+        return [s.date() for s in sessions]
+    except Exception as e:
+        logger.warning("trading_calendar.get_exchange_sessions_in_range fail-closed: %s", e)
+        return None
+
+
+def _coerce_calendar_date(value: Any) -> Optional[date]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return None
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) == 10:
+            try:
+                parsed = date.fromisoformat(text)
+                return parsed if parsed.isoformat() == text else None
+            except ValueError:
+                return None
+    return None
+
+
+def _coerce_market_local_datetime(value: Any, tz_name: str) -> Optional[datetime]:
+    if value is None or isinstance(value, bool):
+        return None
+    tz = ZoneInfo(tz_name)
+    if isinstance(value, datetime):
+        return value.astimezone(tz) if value.tzinfo is not None else value.replace(tzinfo=tz)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return dt.astimezone(tz) if dt.tzinfo is not None else dt.replace(tzinfo=tz)
+    return None
+
+
+def resolve_pattern_closed_through(
+    phase_context: Any,
+    frozen_target: Optional[date] = None,
+) -> Optional[date]:
+    """Resolve the verified completed daily-bar cutoff for confirmed candlestick evidence.
+
+    Uses only the supplied ``MarketPhaseContext`` (or its ``to_dict()`` mapping) and its
+    recorded ``market_local_time`` — never samples a live clock. Fails closed (returns ``None``)
+    when the exchange calendar is unavailable, warnings indicate calendar errors, or dates/phases
+    are inconsistent.
+    """
+    if phase_context is None or not _XCALS_AVAILABLE:
+        return None
+
+    if isinstance(phase_context, MarketPhaseContext):
+        ctx_map: Dict[str, Any] = phase_context.to_dict()
+        raw_local_time: Any = phase_context.market_local_time
+    elif isinstance(phase_context, dict):
+        ctx_map = phase_context
+        raw_local_time = ctx_map.get("market_local_time")
+    else:
+        return None
+
+    market = ctx_map.get("market")
+    if not isinstance(market, str) or market not in MARKET_EXCHANGE or market not in MARKET_TIMEZONE:
+        return None
+
+    raw_warnings = ctx_map.get("warnings")
+    if raw_warnings is None:
+        warnings_set: Set[str] = set()
+    elif isinstance(raw_warnings, (list, tuple, set)):
+        if not all(isinstance(item, str) for item in raw_warnings):
+            return None
+        warnings_set = set(raw_warnings)
+    else:
+        return None
+    if warnings_set & {"unknown_market", "calendar_unavailable", "calendar_error"}:
+        return None
+
+    is_partial_bar = ctx_map.get("is_partial_bar")
+    if is_partial_bar is not None and not isinstance(is_partial_bar, bool):
+        return None
+
+    raw_phase = ctx_map.get("phase")
+    phase_str = raw_phase.value if isinstance(raw_phase, MarketPhase) else str(raw_phase or "").strip().lower()
+    if phase_str not in {
+        "premarket",
+        "intraday",
+        "lunch_break",
+        "closing_auction",
+        "postmarket",
+        "non_trading",
+    }:
+        return None
+
+    session_date = _coerce_calendar_date(ctx_map.get("session_date"))
+    effective_date = _coerce_calendar_date(ctx_map.get("effective_daily_bar_date"))
+    if session_date is None or effective_date is None or effective_date > session_date:
+        return None
+
+    tz_name = MARKET_TIMEZONE[market]
+    market_local_time = _coerce_market_local_datetime(raw_local_time, tz_name)
+    if market_local_time is None or market_local_time.date() != session_date:
+        return None
+
+    actual_phase = infer_market_phase(market, current_time=market_local_time)
+    if actual_phase == MarketPhase.UNKNOWN:
+        return None
+
+    cal_effective = get_effective_trading_date(market, current_time=market_local_time)
+    if effective_date != cal_effective:
+        return None
+
+    try:
+        cal = xcals.get_calendar(MARKET_EXCHANGE[market])
+        is_session_today = bool(cal.is_session(session_date))
+        if is_session_today:
+            today_session = cal.date_to_session(session_date, direction="previous")
+            prev_session = cal.previous_session(today_session).date()
+        else:
+            prev_session = cal.date_to_session(session_date, direction="previous").date()
+    except Exception as e:
+        logger.warning("trading_calendar.resolve_pattern_closed_through fail-closed: %s", e)
+        return None
+
+    # Verify phase_str is compatible with actual trading-day status: a corrupt
+    # "non_trading" phase on an actual trading day must fail closed.
+    if phase_str == "non_trading" and is_session_today:
+        return None
+
+    # Actual session state establishes the ceiling: an explicit postmarket override
+    # can NEVER authorize an actually open/premarket session.
+    if actual_phase in {
+        MarketPhase.PREMARKET,
+        MarketPhase.INTRADAY,
+        MarketPhase.LUNCH_BREAK,
+        MarketPhase.CLOSING_AUCTION,
+        MarketPhase.NON_TRADING,
+    }:
+        cutoff: Optional[date] = prev_session
+    elif actual_phase == MarketPhase.POSTMARKET:
+        if market == "au" and (
+            "au_daily_bar_finality_unverified" in warnings_set
+            or is_partial_bar is None
+            or is_partial_bar is True
+            or effective_date < session_date
+        ):
+            cutoff = prev_session
+        else:
+            cutoff = min(session_date, effective_date) if is_session_today else prev_session
+    else:
+        return None
+
+    if cutoff is None:
+        return None
+
+    # Explicit premarket/intraday override or partial-bar flag caps cutoff strictly before session_date.
+    if (
+        phase_str in {"premarket", "intraday", "lunch_break", "closing_auction"}
+        or is_partial_bar is True
+    ):
+        if cutoff >= session_date:
+            cutoff = prev_session
+
+    # Apply optional frozen historical replay target as an upper bound (snapped to an exchange session).
+    if frozen_target is not None:
+        frozen_date = _coerce_calendar_date(frozen_target)
+        if frozen_date is None:
+            return None
+        try:
+            frozen_session = (
+                frozen_date
+                if bool(cal.is_session(frozen_date))
+                else cal.date_to_session(frozen_date, direction="previous").date()
+            )
+        except Exception as e:
+            logger.warning("trading_calendar.resolve_pattern_closed_through frozen target fail-closed: %s", e)
+            return None
+        if frozen_session < cutoff:
+            cutoff = frozen_session
+
+    return cutoff
 
 
 def get_open_markets_today() -> Set[str]:

@@ -782,7 +782,8 @@ def test_rejected_probe_settles_source_health_for_later_callers(monkeypatch):
     assert source == "AkshareFetcher"
 
 
-def test_load_closes_falls_through_to_next_source_when_first_returns_raw_prices():
+@pytest.mark.parametrize("all_rejected", [False, True])
+def test_load_closes_falls_through_to_next_source_when_first_returns_raw_prices(all_rejected):
     # 首个数据源返回未复权价格时不应直接判定该标的不可用，仍可换到后续前复权源。
     closes = _regime_closes(30)[["A", "B"]].rename(columns={"A": "510300", "B": "511010"})
     raw_frames = closes.copy()
@@ -810,8 +811,18 @@ def test_load_closes_falls_through_to_next_source_when_first_returns_raw_prices(
         _data = closes
 
     manager = DataFetcherManager(fetchers=[_RawFetcher(), _CleanFetcher()])
+    if all_rejected:
+        # A second rejection adds provider prefixes before the jump diagnostic.
+        closes["510300"] = raw_frames["510300"]
     loaded = load_closes(manager, ["510300", "511010"], years=1, end=closes.index[-1].date())
 
+    if all_rejected:
+        assert list(loaded.closes) == ["511010"]
+        move = raw_frames["510300"].pct_change().iloc[15]
+        detail = f"{raw_frames.index[15]:%Y-%m-%d}{move * 100:+.0f}%"
+        assert detail in loaded.failed["510300"]
+        assert any(detail in note for note in data_quality_warnings(loaded))
+        return
     assert loaded.failed == {}
     assert loaded.sources["510300"] == "BaostockFetcher"
     assert "510300" in loaded.closes.columns
@@ -877,3 +888,16 @@ def test_quant_config_parsers_and_env_loading(monkeypatch):
     fallback_cfg = Config._load_from_env()
     assert fallback_cfg.etf_rotation_scoring_mode == "return"
     assert fallback_cfg.etf_rotation_weighting == "equal"
+
+
+def test_jump_summary_never_splits_a_date_from_its_move():
+    from src.services.etf_rotation_service import _failure_summary, _reject_unadjusted_jumps
+
+    prices = pd.Series([10, 5, 10, 5], index=pd.date_range("2026-11-23", periods=4))
+    with pytest.raises(ValueError) as error:
+        _reject_unadjusted_jumps("510300", prices)
+    summary = _failure_summary(f"provider: {error.value}\nother: error")
+    assert "2026-11-24-50%" in summary
+    assert summary.endswith("%")
+    assert len(summary) <= 60
+    assert "other" not in summary
