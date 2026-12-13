@@ -945,7 +945,8 @@ class StockAnalysisPipeline:
                 start_date = end_date - timedelta(days=89)  # ~60 trading days for MA60
                 historical_bars = self.db.get_data_range(code, start_date, end_date)
                 if historical_bars:
-                    historical_df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
+                    from src.services.history_loader import cached_daily_frame
+                    historical_df = cached_daily_frame(historical_bars)
                     closed_through = None
                     expected_sessions = None
                     try:
@@ -2077,7 +2078,8 @@ class StockAnalysisPipeline:
                     start_date = end_date - timedelta(days=89)
                     historical_bars = self.db.get_data_range(code, start_date, end_date)
                     if historical_bars and len(historical_bars) >= 20:
-                        historical_df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
+                        from src.services.history_loader import cached_daily_frame
+                        historical_df = cached_daily_frame(historical_bars)
                         closed_through = None
                         expected_sessions = None
                         try:

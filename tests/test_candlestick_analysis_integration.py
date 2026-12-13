@@ -170,6 +170,70 @@ class TestDirectAnalyzerDeterminismAndScoringIsolation:
 
 
 class TestCalendarClosedThroughPolicy:
+    @pytest.mark.parametrize("day,hour", [(date(2026, 6, 12), 16), (date(2026, 12, 24), 12)])
+    def test_hk_random_auction_including_half_days(self, day, hour):
+        pytest.importorskip("exchange_calendars")
+        start = datetime(day.year, day.month, day.day, hour, tzinfo=ZoneInfo("Asia/Hong_Kong"))
+        for minute in (0, 5, 9):
+            now = start + timedelta(minutes=minute)
+            ctx = build_market_phase_context(market="hk", current_time=now)
+            assert ctx.is_partial_bar and ctx.minutes_to_close == 10 - minute
+            assert resolve_pattern_closed_through(ctx) == day - timedelta(days=1)
+            forced = build_market_phase_context(market="hk", current_time=now, analysis_phase="postmarket")
+            assert resolve_pattern_closed_through(forced) == day - timedelta(days=1)
+        final = build_market_phase_context(market="hk", current_time=start + timedelta(minutes=10))
+        assert resolve_pattern_closed_through(final) == day
+
+    def test_agent_intraday_scan_and_cache_do_not_promote_incomplete_bars(self, monkeypatch):
+        pytest.importorskip("exchange_calendars")
+        from src.agent.tools import analysis_tools, data_tools
+        from src.services import history_loader
+
+        close = datetime(2026, 6, 12, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
+        df = _build_bullish_engulfing_history()
+        df["date"] = pd.bdate_range(end=close.date(), periods=len(df)).date
+        db = MagicMock()
+        monkeypatch.setattr(data_tools, "_get_db", lambda: db)
+        monkeypatch.setattr(history_loader, "load_history_df", lambda *a, **kw: (df, "network"))
+        monkeypatch.setattr(history_loader, "get_frozen_target_date", lambda: None)
+
+        def scan(now):
+            ctx = build_market_phase_context(market="cn", current_time=now)
+            with patch("src.core.trading_calendar.build_market_phase_context", return_value=ctx):
+                data_tools._handle_get_daily_history("600519", days=60)
+                result = analysis_tools._handle_analyze_pattern("600519")
+                saved = db.save_daily_data.call_args.args[0]
+                assert result["period_days"] == len(saved)
+                return saved.iloc[-1]["date"], result["current_price"]
+
+        assert scan(close - timedelta(minutes=1)) == (date(2026, 6, 11), df.iloc[-2]["close"])
+        assert scan(close) == (close.date(), df.iloc[-1]["close"])
+        df["is_partial_bar"] = df["date"] == close.date()
+        assert scan(close) == (date(2026, 6, 11), df.iloc[-2]["close"])
+
+    def test_legacy_intraday_cache_is_not_a_final_close(self, tmp_path):
+        pytest.importorskip("exchange_calendars")
+        from src.services.history_loader import cached_daily_frame
+        from src.storage import DatabaseManager, StockDaily
+
+        db = DatabaseManager(f"sqlite:///{tmp_path / 'early.db'}")
+        day = date(2026, 6, 12)
+        df = pd.DataFrame([dict(date=day, open=11, high=12, low=9, close=10)])
+        assert db.save_daily_data(df.assign(is_partial_bar=True), "600519", "fetcher") == 0
+        assert db.save_daily_data(df, "600519", "fetcher") == 1
+        early = datetime(2026, 6, 12, 14, tzinfo=ZoneInfo("Asia/Shanghai"))
+        with db.get_session() as session:
+            session.query(StockDaily).one().updated_at = early.astimezone().replace(tzinfo=None)
+            session.commit()
+        assert not db.has_today_data("600519", day)
+        assert cached_daily_frame(db.get_data_range("600519", day, day)).iloc[0]["is_partial_bar"]
+        db.save_daily_data(df, "600519", "fetcher")
+        with db.get_session() as session:
+            final = early + timedelta(hours=2)
+            session.query(StockDaily).one().updated_at = final.astimezone().replace(tzinfo=None)
+            session.commit()
+        assert db.has_today_data("600519", day)
+
     def test_cn_intraday_postmarket_weekend_overrides_and_au_finality(self) -> None:
         pytest.importorskip("exchange_calendars")
         sh_tz = ZoneInfo("Asia/Shanghai")

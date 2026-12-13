@@ -302,30 +302,40 @@ body{padding:8px 4px!important}
 <tr><td class="bt" style="padding:9px 12px">{% for ln in sec.lines %}<div style="white-space:pre-line{% if not loop.last %};margin-bottom:3px{% endif %}">• {{ ln }}</div>{% endfor %}</td></tr>
 </table>
 {% endfor %}
-{% if s.kpi_pairs or s.kpi_full_rows %}
+{% if s.kpi_pairs or s.kpi_full_rows or s.patterns %}
 <div class="sec">{{ ui.market_and_tech }}</div>
 {% if s.kpi_pairs %}
-<table role="presentation" class="fix" cellpadding="0" cellspacing="0" style="margin-bottom:{% if s.kpi_full_rows %}6px{% else %}12px{% endif %}">
+<table role="presentation" class="fix" cellpadding="0" cellspacing="0" style="margin-bottom:{% if s.kpi_full_rows or s.patterns %}6px{% else %}12px{% endif %}">
 {% for pair in s.kpi_pairs %}
 <tr>
 {% for m in pair %}
-<td class="{% if loop.first %}c50l{% else %}c50r{% endif %}">
 {% if m %}
+<td {% if not pair[1] %}colspan="2" style="padding:3px 0"{% else %}class="{% if loop.first %}c50l{% else %}c50r{% endif %}"{% endif %}>
 <table role="presentation" class="kpi" cellpadding="0" cellspacing="0">
 <tr><td class="kl">{{ m.label }}</td><td align="right" class="kv num {{ tone_class(m.tone) }}">{{ m.value }}</td></tr>
 </table>
-{% endif %}
 </td>
+{% endif %}
 {% endfor %}
 </tr>
 {% endfor %}
 </table>
 {% endif %}
-{% if s.kpi_full_rows %}
+{% if s.kpi_full_rows or s.patterns %}
 <table role="presentation" class="kpi" cellpadding="0" cellspacing="0" style="margin-bottom:12px">
 {% for m in s.kpi_full_rows %}
-<tr><td style="padding:6px 9px;font-size:12px;line-height:1.45;{% if not loop.last %}border-bottom:1px solid #e2e8f0;{% endif %}word-break:break-word"><strong class="muted" style="margin-right:6px">{{ m.label }}</strong><span class="num {{ tone_class(m.tone) }}" style="font-weight:600">{{ m.value }}</span></td></tr>
+<tr><td colspan="4" style="padding:7px 9px;font-size:12px;line-height:1.45;{% if not loop.last or s.patterns %}border-bottom:1px solid #e2e8f0;{% endif %}word-break:break-word"><strong class="muted" style="margin-right:6px">{{ m.label }}</strong><span class="num {{ tone_class(m.tone) }}" style="font-weight:600">{{ m.value }}</span></td></tr>
 {% endfor %}
+{% if s.patterns %}
+{% for name, day, label, direction in s.patterns.pattern_rows %}
+<tr>
+{% if loop.first %}<td rowspan="{{ loop.length }}" class="kl" style="width:28%;font-weight:700;word-break:keep-all">{{ s.patterns.label }}</td>{% endif %}
+<td class="bt" style="padding:6px 2px;font-weight:600">{{ name }}</td>
+<td class="muted num" style="padding:6px 4px;font-size:12px;white-space:nowrap;text-align:right">{{ day }}</td>
+<td align="right" style="padding:6px 9px 6px 4px;width:1%"><span class="pill tint {{ tone_class('buy' if direction == 'bullish' else 'sell') }}">{{ label }}</span></td>
+</tr>
+{% endfor %}
+{% endif %}
 </table>
 {% endif %}
 {% endif %}

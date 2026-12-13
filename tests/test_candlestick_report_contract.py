@@ -196,6 +196,26 @@ class TestAllReportSurfacesAndEmptyOmission:
             assert 'class="pattern-panel"' not in poster_empty
             assert expected_name not in poster_html.split('class="pattern-panel"')[0].split('technical-grid">')[-1]
 
+    def test_structured_card_renders_each_confirmed_pattern_once(self) -> None:
+        from src.services.email_card_renderer import render_email_card_html
+        from tests.test_structured_cards import _sample_dashboard
+
+        for lang, label, name in (
+            ("zh", "近期 K 线形态", "早晨之星"),
+            ("en", "Recent candlestick patterns", "Morning Star"),
+            ("ko", "최근 캔들 패턴", "샛별형"),
+        ):
+            for data in (SAMPLE_PATTERNS, []):
+                stock = build_stock_viewmodel(_make_result(patterns=data, report_language=lang), report_language=lang)
+                dashboard = _sample_dashboard(include_market=False, stocks=(stock,), lang=lang)
+                for webview in (False, True):
+                    html = render_email_card_html(dashboard, webview=webview)
+                    assert html.count(label) == html.count(name) == int(bool(data))
+                    if data:
+                        assert html.index(name) < html.index("2026-06-12", html.index(name))
+                        assert "2026-06-11" in html
+                        assert "morning_star" not in html
+
     def test_missing_dashboard_still_surfaces_deterministic_evidence(self) -> None:
         res_no_dash = _make_result(patterns=[SAMPLE_PATTERNS[0]], report_language="en", with_dashboard=False)
         vm = build_stock_viewmodel(res_no_dash, report_language="en")

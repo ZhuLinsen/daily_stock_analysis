@@ -2617,8 +2617,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 )
             ).scalar_one_or_none()
             
-            return result is not None
-    
+            if result is None:
+                return False
+            from src.core.trading_calendar import was_cached_before_close
+            return not was_cached_before_close(code, target_date, result.updated_at)
+
     def get_latest_data(
         self, 
         code: str, 
@@ -3732,7 +3735,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         now = datetime.now()
         records_by_date: Dict[date, Dict[str, Any]] = {}
+        from src.core.candlestick_patterns import _is_explicitly_unclosed_row
         for row in df.to_dict(orient='records'):
+            if _is_explicitly_unclosed_row(row, df.columns):
+                continue
             row_date = self._normalize_daily_date(row.get('date'))
             records_by_date[row_date] = {
                 'code': code,

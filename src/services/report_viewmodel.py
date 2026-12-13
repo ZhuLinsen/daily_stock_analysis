@@ -66,6 +66,8 @@ class MetricVM:
     label: str
     value: str
     tone: str = "neutral"  # up | down | warn | neutral
+    # Structured cells for rich layouts. Plain-text channels still consume value.
+    pattern_rows: Tuple[Tuple[str, str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -347,7 +349,7 @@ def _build_technicals(
     lang: str,
     candlestick_patterns: Any = None,
 ) -> Tuple[MetricVM, ...]:
-    from src.services.candlestick_evidence import format_candlestick_evidence
+    from src.services.candlestick_evidence import candlestick_display_rows, format_candlestick_evidence
 
     trend = _mapping(data_persp.get("trend_status"))
     price = _mapping(data_persp.get("price_position"))
@@ -379,7 +381,11 @@ def _build_technicals(
         _metric(labels.get("support_level_label", "支撑位"), _format_number(price.get("support_level"))),
         _metric(labels.get("resistance_level_label", "压力位"), _format_number(price.get("resistance_level"))),
         _metric(labels.get("chip_label", "筹码"), chip_value),
-        _metric(labels.get("candlestick_patterns_label", "近期 K 线形态"), candlestick_text),
+        MetricVM(
+            label=labels.get("candlestick_patterns_label", "近期 K 线形态"),
+            value=candlestick_text,
+            pattern_rows=tuple(candlestick_display_rows(candlestick_patterns, lang)),
+        ) if candlestick_text else None,
     ))
 
 

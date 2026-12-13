@@ -253,6 +253,14 @@ def get_market_now(
     return current_time.astimezone(tz)
 
 
+def _daily_session_end(market: Optional[str], close: datetime) -> datetime:
+    # XHKG publishes the continuous-trading end. Hong Kong's random closing
+    # auction ends up to ten minutes later, including on half days.
+    if market == "hk":
+        return close + timedelta(minutes=_CLOSING_AUCTION_WINDOW_MINUTES["hk"])
+    return close
+
+
 def get_effective_trading_date(
     market: Optional[str], current_time: Optional[datetime] = None
 ) -> date:
@@ -301,13 +309,29 @@ def get_effective_trading_date(
             )
             close_local = max(close_local, auction_floor)
 
-        if market_now >= close_local:
+        if market_now >= _daily_session_end(market, close_local):
             return session.date()
 
         return cal.previous_session(session).date()
     except Exception as e:
         logger.warning("trading_calendar.get_effective_trading_date fail-open: %s", e)
         return fallback_date
+
+
+def was_cached_before_close(code: str, bar_date: date, updated_at: Optional[datetime]) -> bool:
+    """Detect legacy daily rows written before the exchange closed (DB uses local datetime.now)."""
+    if not isinstance(updated_at, datetime) or not isinstance(bar_date, date):
+        return False
+    # Multi-day backfills are already safely beyond the latest possible UTC offset.
+    if (updated_at.date() - bar_date).days > 2:
+        return False
+    market = get_market_for_stock(code)
+    if not market:
+        return False
+    local = get_market_now(market, current_time=updated_at.astimezone())
+    if local.date() != bar_date:
+        return local.date() < bar_date
+    return get_effective_trading_date(market, current_time=local) < bar_date
 
 
 def resolve_historical_daily_bar_date(
@@ -443,6 +467,7 @@ def infer_market_phase(
         if session_open is None or session_close is None:
             return MarketPhase.UNKNOWN
 
+        session_close = _daily_session_end(market, session_close)
         if market_now < session_open:
             return MarketPhase.PREMARKET
         if market_now >= session_close:
@@ -518,9 +543,10 @@ def _session_open_close_for_today(
         return None, None
 
     session = cal.date_to_session(local_date, direction="previous")
+    close = _as_market_datetime(cal.session_close(session), tz_name)
     return (
         _as_market_datetime(cal.session_open(session), tz_name),
-        _as_market_datetime(cal.session_close(session), tz_name),
+        _daily_session_end(market, close) if close else None,
     )
 
 
@@ -822,7 +848,7 @@ def resolve_pattern_closed_through(
         ):
             cutoff = prev_session
         else:
-            cutoff = session_date if is_session_today else prev_session
+            cutoff = min(session_date, effective_date) if is_session_today else prev_session
     else:
         return None
 

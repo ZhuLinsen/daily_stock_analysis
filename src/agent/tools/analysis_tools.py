@@ -367,6 +367,8 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
     if df is None or df.empty:
         return {"error": f"No historical data for {stock_code}"}
 
+    from src.services.history_loader import closed_agent_bars
+    df = closed_agent_bars(stock_code, df)
     history = df  # full loaded history: pre-trend before a candle may precede the scan window
     df = df.tail(days).copy().reset_index(drop=True)
     if len(df) < 10:

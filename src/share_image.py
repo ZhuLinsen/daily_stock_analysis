@@ -303,7 +303,8 @@ def _plain(value: object) -> str:
     text = re.sub(r"!\[([^]]*)\]\([^)]+\)", r"\1", text)
     text = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", text)
     text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"[*_`~]", "", text)
+    # Preserve numeric ranges such as 261%~298% while stripping Markdown strike markers.
+    text = re.sub(r"[*_`]|~{2,}", "", text)
     text = re.sub(r"^[^\w\u4e00-\u9fff+\-]+", "", text)
     return re.sub(r"\s+", " ", text).strip()
 

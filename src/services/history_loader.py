@@ -173,6 +173,49 @@ def _bar_date(bar: Any) -> date:
     return date.min
 
 
+def closed_agent_bars(stock_code: str, df: pd.DataFrame) -> pd.DataFrame:
+    """Verify the exchange cutoff even when a provider ignores the requested end date."""
+    from data_provider.base import normalize_stock_code
+    from src.core.candlestick_patterns import _coerce_bar_date as parse_date, _is_explicitly_unclosed_row
+    from src.core.trading_calendar import (
+        build_market_phase_context, get_market_for_stock, resolve_pattern_closed_through,
+    )
+
+    market = get_market_for_stock(normalize_stock_code(stock_code))
+    if not market and stock_code.strip().lower().startswith(("sh", "sz", "csi")):
+        market = "cn"
+    if not market or "date" not in df.columns:
+        return df.iloc[:0]
+    cutoff = resolve_pattern_closed_through(
+        build_market_phase_context(market=market), frozen_target=get_frozen_target_date(),
+    )
+    if cutoff is None:
+        return df.iloc[:0]
+    keep = [
+        (day := parse_date(row.get("date"))) is not None
+        and day <= cutoff and not _is_explicitly_unclosed_row(row, df.columns)
+        for row in df.to_dict(orient="records")
+    ]
+    return df if all(keep) else df.loc[keep]
+
+
+def cached_daily_frame(bars: list) -> pd.DataFrame:
+    """Preserve gaps in legacy history instead of treating early writes as final closes."""
+    from src.core.trading_calendar import was_cached_before_close
+
+    rows = []
+    for bar in bars:
+        row = bar.to_dict()
+        if isinstance(row.get("code"), str) and was_cached_before_close(
+            row["code"], row.get("date"), getattr(bar, "updated_at", None)
+        ):
+            row = {**row, "is_partial_bar": True}
+        rows.append(row)
+    if any("is_partial_bar" in row for row in rows):
+        rows = [{"is_partial_bar": False, **row} for row in rows]
+    return pd.DataFrame(rows)
+
+
 def _select_best_bars(db, stock_code: str, start: date, end: date, stock_identity=None) -> Tuple[Optional[str], list]:
     candidates, normalized_code = _history_code_candidates(stock_code, stock_identity)
     best_code = None
@@ -234,7 +277,7 @@ def load_history_df(
         required_records = max(min(days, min_threshold), 1)
         latest_date = max((_bar_date(bar) for bar in bars), default=date.min)
         if bars:
-            db_df = pd.DataFrame([b.to_dict() for b in bars])
+            db_df = cached_daily_frame(bars)
             db_latest_date = latest_date
         if bars and latest_date >= end and len(bars) >= required_records:
             logger.debug(

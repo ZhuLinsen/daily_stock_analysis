@@ -1067,7 +1067,7 @@ Normalization functions are explicitly called in `_parse_response()` and `parse_
 
 ### Recently Confirmed Candlestick Patterns (Issue #2783)
 
-The Web overview and shared image show a separate row for each pattern with its name, confirmation date and direction. Empty sections are hidden.
+The Web overview, structured email card technicals and shared image show a separate row for each pattern with its name, confirmation date and direction. Empty sections are hidden. Standalone Agent/MCP scans and daily history cache writes respect the exchange cutoff, including the end of Hong Kong’s closing auction (16:10 or 12:10 on half days, local time). Legacy intraday cache rows must be refreshed before confirmation.
 
 Both ordinary and Agent stock analysis paths share one pure deterministic candlestick pattern engine (`src/core/candlestick_patterns.py`, also backing the Agent/MCP `analyze_pattern` tool) to surface recently confirmed patterns as supplementary technical evidence without modifying `signal_score`, `buy_signal`, or decision guardrails:
 
