@@ -1859,6 +1859,11 @@ A: Check if Actions is enabled, and if cron expression is correct (note it's UTC
 
 The ledger validates a manual or CSV sale against holdings on the trade date and all later sales in the same transaction. A backdated sale that would invalidate an existing later sale is rolled back. The manual API returns `409 portfolio_oversell` and includes the date of the affected sale. CSV counts the rejected row in `failed_count`.
 
+### Portfolio view preference persistence on `/portfolio`
+
+- The selected account view (single account or all accounts) and cost basis method (`fifo` / `avg`) are persisted in browser `localStorage` and restored automatically when returning from other routes or reloading the page.
+- When restoring a specific account ID, `/portfolio` validates it against active accounts before fetching snapshot, risk, and ledger events; if that account was archived or deleted, the selection falls back to the first remaining active account (or all accounts when none remain) and updates storage. Corrupted or unavailable storage falls back cleanly to the default view.
+
 ### Portfolio account archive on `/portfolio`
 
 - The `/portfolio` account toolbar can delete a selected single account through the existing `DELETE /api/v1/portfolio/accounts/{account_id}` endpoint.

@@ -53,6 +53,15 @@ import type {
 import { areStockCodesEquivalent, normalizeStockCode } from '../utils/stockCode';
 import { parseDecisionSignalDate } from '../utils/decisionSignalTime';
 import { buildDecisionActionLabelMap, getDecisionActionLabel } from '../utils/decisionAction';
+import {
+  normalizeStoredPortfolioAccount,
+  normalizeStoredPortfolioCostMethod,
+  readStoredPortfolioAccount,
+  readStoredPortfolioCostMethod,
+  writeStoredPortfolioAccount,
+  writeStoredPortfolioCostMethod,
+} from '../utils/portfolioPreferences';
+import type { PortfolioAccountSelection } from '../utils/portfolioPreferences';
 
 const PIE_COLORS = ['#00d4ff', '#00ff88', '#ffaa00', '#ff7a45', '#7f8cff', '#ff4466'];
 const UNCLASSIFIED_SECTOR = 'UNCLASSIFIED';
@@ -72,7 +81,7 @@ function getPnlToneClass(value: number | null | undefined): string {
   return value > 0 ? 'text-price-up' : 'text-price-down';
 }
 
-type AccountOption = 'all' | number;
+type AccountOption = PortfolioAccountSelection;
 type EventType = 'trade' | 'cash' | 'corporate';
 
 type FlatPosition = PortfolioPositionItem & {
@@ -661,7 +670,9 @@ const PortfolioPage: React.FC = () => {
   }, [text.documentTitle]);
 
   const [accounts, setAccounts] = useState<PortfolioAccountItem[]>([]);
-  const [selectedAccount, setSelectedAccount] = useState<AccountOption>('all');
+  const [selectedAccount, setSelectedAccount] = useState<AccountOption>(() => readStoredPortfolioAccount());
+  const [accountSelectionReady, setAccountSelectionReady] = useState<boolean>(() => selectedAccount === 'all');
+  const [accountsLoading, setAccountsLoading] = useState<boolean>(() => selectedAccount !== 'all');
   const [showCreateAccount, setShowCreateAccount] = useState(false);
   const [accountCreating, setAccountCreating] = useState(false);
   const [accountCreateError, setAccountCreateError] = useState<string | null>(null);
@@ -672,7 +683,9 @@ const PortfolioPage: React.FC = () => {
     market: 'cn' as PortfolioAccountMarket,
     baseCurrency: 'CNY',
   });
-  const [costMethod, setCostMethod] = useState<PortfolioCostMethod>('fifo');
+  const [costMethod, setCostMethod] = useState<PortfolioCostMethod>(() => readStoredPortfolioCostMethod());
+  const persistedAccountBaselineRef = useRef<AccountOption>(selectedAccount);
+  const persistedCostMethodBaselineRef = useRef<PortfolioCostMethod>(costMethod);
   const [snapshot, setSnapshot] = useState<PortfolioSnapshotResponse | null>(null);
   const [risk, setRisk] = useState<PortfolioRiskResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -875,6 +888,8 @@ const PortfolioPage: React.FC = () => {
         if (prev !== 'all' && !items.some((item) => item.id === prev)) return items[0].id;
         return prev;
       });
+      setAccountSelectionReady(true);
+      setAccountsLoading(false);
       if (items.length === 0) setShowCreateAccount(true);
     } catch (err) {
       if (
@@ -885,6 +900,7 @@ const PortfolioPage: React.FC = () => {
         return;
       }
       accountsCommittedSeqRef.current = requestId;
+      setAccountsLoading(false);
       setError(getParsedApiError(err));
     }
   }, []);
@@ -1092,17 +1108,32 @@ const PortfolioPage: React.FC = () => {
   }, [eventsPageScopeKey]);
 
   useEffect(() => {
+    if (!accountSelectionReady) return;
+    if (selectedAccount === persistedAccountBaselineRef.current) return;
+    persistedAccountBaselineRef.current = selectedAccount;
+    writeStoredPortfolioAccount(selectedAccount);
+  }, [accountSelectionReady, selectedAccount]);
+
+  useEffect(() => {
+    if (costMethod === persistedCostMethodBaselineRef.current) return;
+    persistedCostMethodBaselineRef.current = costMethod;
+    writeStoredPortfolioCostMethod(costMethod);
+  }, [costMethod]);
+
+  useEffect(() => {
     void loadAccounts();
     void loadBrokers();
   }, [loadAccounts, loadBrokers]);
 
   useEffect(() => {
+    if (!accountSelectionReady) return;
     void loadSnapshotAndRisk();
-  }, [loadSnapshotAndRisk]);
+  }, [accountSelectionReady, loadSnapshotAndRisk]);
 
   useEffect(() => {
+    if (!accountSelectionReady) return;
     void loadEvents();
-  }, [loadEvents]);
+  }, [accountSelectionReady, loadEvents]);
 
   useEffect(() => {
     refreshContextRef.current = {
@@ -1666,6 +1697,8 @@ const PortfolioPage: React.FC = () => {
       accountsCommittedSeqRef.current = accountsRequestRef.current;
       setAccounts((prev) => (prev.some((item) => item.id === created.id) ? prev : [...prev, created]));
       setSelectedAccount(created.id);
+      setAccountSelectionReady(true);
+      setAccountsLoading(false);
       setShowCreateAccount(false);
       setWriteWarning(null);
       setAccountForm({
@@ -1848,7 +1881,7 @@ const PortfolioPage: React.FC = () => {
                 <p className="text-xs text-secondary mb-1">{text.accountView}</p>
                 <select
                   value={String(selectedAccount)}
-                  onChange={(e) => setSelectedAccount(e.target.value === 'all' ? 'all' : Number(e.target.value))}
+                  onChange={(e) => setSelectedAccount(normalizeStoredPortfolioAccount(e.target.value))}
                   className={PORTFOLIO_SELECT_CLASS}
                 >
                   <option value="all">{text.allAccounts}</option>
@@ -1863,7 +1896,7 @@ const PortfolioPage: React.FC = () => {
                 <p className="text-xs text-secondary mb-1">{text.costMethod}</p>
                 <select
                   value={costMethod}
-                  onChange={(e) => setCostMethod(e.target.value as PortfolioCostMethod)}
+                  onChange={(e) => setCostMethod(normalizeStoredPortfolioCostMethod(e.target.value))}
                   className={PORTFOLIO_SELECT_CLASS}
                 >
                   <option value="fifo">{text.fifo}</option>
@@ -2130,7 +2163,7 @@ const PortfolioPage: React.FC = () => {
           ) : null}
           {snapshot === null ? (
             <EmptyState
-              title={isLoading ? text.refreshing : riskDashboardText.snapshotUnavailable}
+              title={isLoading || (!accountSelectionReady && accountsLoading) ? text.refreshing : riskDashboardText.snapshotUnavailable}
               description={riskDashboardText.snapshotUnavailableDescription}
               className="border-none bg-transparent px-4 py-8 shadow-none"
             />
@@ -2455,8 +2488,13 @@ const PortfolioPage: React.FC = () => {
                 <option value="cash">资金流水</option>
                 <option value="corporate">公司行为</option>
               </select>
-              <button type="button" className="btn-secondary text-sm" onClick={() => void loadEvents()} disabled={eventLoading}>
-                {eventLoading ? '加载中...' : '刷新流水'}
+              <button
+                type="button"
+                className="btn-secondary text-sm"
+                onClick={() => void loadEvents()}
+                disabled={eventLoading || !accountSelectionReady}
+              >
+                {eventLoading || (!accountSelectionReady && accountsLoading) ? '加载中...' : '刷新流水'}
               </button>
             </div>
             <div className="grid grid-cols-2 gap-2">
