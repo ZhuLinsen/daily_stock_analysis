@@ -241,6 +241,21 @@ class BaseAgent(ABC):
             # Restrict tools if the agent declares a subset
             registry = self._filtered_registry()
 
+            from src.agent.tool_semantics import ToolFailureFact, normalize_task_type
+
+            task_type = normalize_task_type(
+                ctx.meta.get("task_type"),
+                agent_name=self.agent_name,
+            )
+            upstream_failures = (
+                tuple(
+                    item
+                    for item in (ctx.meta.get("tool_failures") or ())
+                    if type(item) is ToolFailureFact
+                )
+                if self.agent_name in {"decision", "risk"}
+                else ()
+            )
             loop_result: RunLoopResult = run_agent_loop(
                 messages=messages,
                 tool_registry=registry,
@@ -250,6 +265,8 @@ class BaseAgent(ABC):
                 max_wall_clock_seconds=timeout_seconds,
                 stock_scope=ctx.meta.get("stock_scope"),
                 emit_stage_events=False,
+                task_type=task_type,
+                upstream_tool_failures=upstream_failures,
             )
 
             result.tokens_used = loop_result.total_tokens
@@ -260,6 +277,13 @@ class BaseAgent(ABC):
             result.meta["raw_text"] = loop_result.content
             result.meta["models_used"] = loop_result.models_used
             result.meta["tool_calls_log"] = loop_result.tool_calls_log
+            stage_tool_failures = tuple(
+                item
+                for item in (getattr(loop_result, "tool_failures", ()) or ())
+                if type(item) is ToolFailureFact
+            )
+            if stage_tool_failures:
+                result.meta["tool_failures"] = stage_tool_failures
             failure_reason = getattr(loop_result, "failure_reason", None)
             result.failure_reason = failure_reason
 
