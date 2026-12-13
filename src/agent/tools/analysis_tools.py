@@ -9,6 +9,7 @@ Tools:
 from datetime import date
 from decimal import Decimal, DecimalException
 import logging
+import math
 from typing import Optional
 
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
@@ -244,7 +245,6 @@ calculate_ma_tool = ToolDefinition(
 def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     """Analyse volume-price patterns over recent trading days."""
     from src.services.history_loader import load_history_df
-    import pandas as pd
 
     df, source = load_history_df(stock_code, days=max(days + 20, 60))
 
@@ -271,9 +271,12 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
 
     # Volume-price correlation (last N days)
     try:
-        import numpy as np
-        vp_corr = float(pd.Series(volume.values, dtype=float).corr(pd.Series(close.values, dtype=float)))
-        vp_corr = round(vp_corr, 3)
+        pairs = df[["volume", "close"]].astype(float).replace([math.inf, -math.inf], float("nan")).dropna()
+        vp_corr = None
+        # Floating-point centering can give a constant decimal series nonzero variance.
+        if pairs["volume"].nunique() > 1 and pairs["close"].nunique() > 1:
+            corr = float(pairs["volume"].corr(pairs["close"]))
+            vp_corr = round(corr, 3) if math.isfinite(corr) else None
     except Exception:
         vp_corr = None
 

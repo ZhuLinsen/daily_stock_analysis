@@ -631,8 +631,13 @@ class StockTrendAnalyzer:
         latest = df.iloc[-1]
         vol_5d_avg = df['volume'].iloc[-6:-1].mean()
         
-        if vol_5d_avg > 0:
-            result.volume_ratio_5d = float(latest['volume']) / vol_5d_avg
+        # An undefined ratio must not fall through as a zero-volume pullback.
+        ratio = float(latest['volume']) / float(vol_5d_avg) if vol_5d_avg > 0 and math.isfinite(vol_5d_avg) else None
+        if ratio is None or not math.isfinite(ratio):
+            result.volume_ratio_5d = None
+            result.volume_trend = "量比暂无数据"
+            return
+        result.volume_ratio_5d = ratio
         
         # 判断价格变化
         prev_close = df.iloc[-2]['close']

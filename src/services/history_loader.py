@@ -12,6 +12,7 @@ from concurrent.futures import CancelledError
 from contextlib import contextmanager
 import contextvars
 import logging
+import math
 from datetime import date, datetime, timedelta
 from threading import Event, Lock
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -29,6 +30,33 @@ _CACHE_MIN_RECORDS = 30
 
 class HistoryIdentityError(ValueError):
     """A strict tool identity cannot be preserved by the history read path."""
+
+
+def finite_volume_ratio(value: Any) -> Optional[float]:
+    """Keep genuine zero ratios and represent unavailable ratios as null."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _restore_unavailable_volume_ratios(frame: pd.DataFrame) -> None:
+    """Keep missing volume ratios as None after rebuilding bars into a frame.
+
+    SQLite stores an unavailable ratio as NULL and the first bar as 1.0.
+    Building one DataFrame from that mix promotes the column to float64 and
+    turns NULL into NaN. Writing None back into the float column does the
+    same, so the column becomes object dtype only when a ratio is missing.
+    """
+    if frame is None or frame.empty or "volume_ratio" not in frame.columns:
+        return
+    restored = [finite_volume_ratio(value) for value in frame["volume_ratio"].tolist()]
+    if any(value is None for value in restored):
+        frame["volume_ratio"] = pd.Series(restored, index=frame.index, dtype=object)
+
 
 # ---------------------------------------------------------------------------
 # Frozen target date (ContextVar) – set once per stock in pipeline, read by
@@ -213,7 +241,9 @@ def cached_daily_frame(bars: list) -> pd.DataFrame:
         rows.append(row)
     if any("is_partial_bar" in row for row in rows):
         rows = [{"is_partial_bar": False, **row} for row in rows]
-    return pd.DataFrame(rows)
+    frame = pd.DataFrame(rows)
+    _restore_unavailable_volume_ratios(frame)
+    return frame
 
 
 def _select_best_bars(db, stock_code: str, start: date, end: date, stock_identity=None) -> Tuple[Optional[str], list]:

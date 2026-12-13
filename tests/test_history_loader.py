@@ -15,6 +15,19 @@ class HistoryLoaderTestCase(unittest.TestCase):
     # ------------------------------------------------------------------
     # ContextVar lifecycle
     # ------------------------------------------------------------------
+    def test_ratio_normalization_preserves_partial_bar_flags(self):
+        from src.services.history_loader import cached_daily_frame
+
+        bars = []
+        for ratio in (1.0, 0.0, None, float("inf")):
+            bar = MagicMock()
+            bar.to_dict.return_value = {"code": "600519", "date": date(2026, 6, 12), "volume_ratio": ratio}
+            bars.append(bar)
+        with patch("src.core.trading_calendar.was_cached_before_close", side_effect=[False, False, False, True]):
+            frame = cached_daily_frame(bars)
+        self.assertEqual(frame["volume_ratio"].tolist(), [1.0, 0.0, None, None])
+        self.assertEqual(frame["is_partial_bar"].tolist(), [False, False, False, True])
+
     def test_frozen_target_date_lifecycle(self):
         from src.services.history_loader import (
             get_frozen_target_date,
@@ -248,6 +261,33 @@ class HistoryLoaderTestCase(unittest.TestCase):
 
         self.assertIsNone(df)
         self.assertEqual(source, "none")
+
+    @patch("src.storage.get_db")
+    def test_cache_rebuild_preserves_missing_volume_ratio_as_none(self, mock_get_db):
+        from src.services.history_loader import load_history_df
+
+        target = date(2026, 11, 23)
+        ratios = [1.0, None, None, None, None, None]
+        bars = []
+        for ratio in ratios:
+            bar = MagicMock()
+            bar.date = target
+            bar.to_dict.return_value = {
+                "date": target.isoformat(),
+                "close": 10.0,
+                "volume": 0.0,
+                "volume_ratio": ratio,
+            }
+            bars.append(bar)
+        mock_db = MagicMock()
+        mock_db.get_data_range.return_value = bars
+        mock_get_db.return_value = mock_db
+
+        df, source = load_history_df("600001", days=6, target_date=target)
+
+        self.assertEqual(source, "db_cache")
+        self.assertEqual(df["volume_ratio"].tolist(), ratios)
+        self.assertTrue(all(value is None or value == 1.0 for value in df["volume_ratio"].tolist()))
 
     # ------------------------------------------------------------------
     # Single-flight deduplication under concurrent cold-cache tool calls
