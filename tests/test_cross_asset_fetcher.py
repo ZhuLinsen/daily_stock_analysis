@@ -1549,10 +1549,14 @@ class TestCommoditiesIssue2823:
             status_code=403,
             text='{"chart":{"result":null,"error":{"code":"Unauthorized","description":"Forbidden"}}}',
             json=lambda: forbidden_payload,
+            raise_for_status=lambda: None,
         )
         ticker = yf.Ticker("HGZ26.CMX")
+        ph = ticker._lazy_load_price_history()
+        ph.tz = "America/New_York"
         with patch.object(ticker._data, "get", return_value=fake_resp), \
-                patch.object(ticker._data, "cache_get", return_value=fake_resp):
+                patch.object(ticker._data, "cache_get", return_value=fake_resp), \
+                patch.object(ticker, "_get_ticker_tz", return_value="America/New_York"):
             with pytest.raises(YFPricesMissingError) as exc_info:
                 ticker.history(start="2026-10-01", end="2026-10-23", interval="1d", raise_errors=True)
         real_exc = exc_info.value
