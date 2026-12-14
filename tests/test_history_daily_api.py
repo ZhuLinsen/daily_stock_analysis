@@ -32,6 +32,7 @@ except ModuleNotFoundError:
     sys.modules["litellm"] = MagicMock()
 
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 
 from api.app import create_app
 from src.config import Config
@@ -114,6 +115,48 @@ class HistoryDailyApiTestCase(unittest.TestCase):
             session.commit()
             session.refresh(record)
             return int(record.id or 0)
+
+    def test_latest_batch_matches_single_lookup_across_aliases_and_missing_codes(self) -> None:
+        at = datetime(2023, 1, 1)
+        index_id = self._add_history("SH000016", at)
+        stock_id = self._add_history("000016", at + timedelta(days=1))
+        latest = self._add_history("002460.SZ", at + timedelta(days=3))
+        self._add_history("002460", at)  # Backfill has a higher id but is older.
+        codes = ["000016", "AAPL", "sh000016", "002460", "000016.SH", "000016"]
+        response = self.client.post("/api/v1/history/latest", json={"stock_codes": codes})
+        self.assertEqual(response.status_code, 200, response.text)
+        items = response.json()
+        self.assertEqual([item and item["id"] for item in items],
+                         [stock_id, None, index_id, latest, index_id, stock_id])
+        for code, item in zip(codes, items):
+            lookup = self.client.get("/api/v1/history", params={"stock_code": code, "limit": 1})
+            self.assertEqual(lookup.status_code, 200)
+            self.assertEqual(lookup.json()["items"], [item] if item else [])
+
+    def test_latest_batch_bounds_and_one_history_query_per_page(self) -> None:
+        codes = [str(600000 + i) for i in range(100)]
+        at = datetime(2024, 1, 1)
+        self._add_history(codes[0], at)
+        newest = self._add_history(codes[0], at)
+        statements = []
+
+        def observe(_conn, _cursor, statement, *_args):
+            if "analysis_history" in statement.lower():
+                statements.append(statement)
+
+        event.listen(self.db._engine, "before_cursor_execute", observe)
+        try:
+            response = self.client.post("/api/v1/history/latest", json={"stock_codes": codes})
+        finally:
+            event.remove(self.db._engine, "before_cursor_execute", observe)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(response.json()), 100)
+        self.assertEqual(response.json()[0]["id"], newest)
+        self.assertEqual(len(statements), 1)
+        for invalid in [[], codes + ["AAPL"], [" "], [None]]:
+            self.assertEqual(self.client.post(
+                "/api/v1/history/latest", json={"stock_codes": invalid},
+            ).status_code, 422)
 
     def _get_daily(self, **params):
         query = {"date": QUERY_DATE_TEXT}

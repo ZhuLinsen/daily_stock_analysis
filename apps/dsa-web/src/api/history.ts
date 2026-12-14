@@ -26,6 +26,18 @@ export interface GetHistoryListOptions {
 }
 
 export const historyApi = {
+  /** One slot per requested code. A failed request is distinct from a missing report. */
+  async getLatestBatch(stockCodes: string[], options: GetHistoryListOptions = {}): Promise<(HistoryItem | null)[]> {
+    const response = await apiClient.post('/api/v1/history/latest', { stock_codes: stockCodes }, {
+      signal: options.signal,
+    });
+    if (!Array.isArray(response.data) || response.data.length !== stockCodes.length) {
+      throw new Error('Incomplete watchlist history response');
+    }
+    return toCamelCase<(HistoryItem | null)[]>(response.data);
+  },
+
+
   /**
    * 获取历史分析列表
    * @param params 筛选和分页参数
