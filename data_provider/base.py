@@ -326,12 +326,12 @@ def is_kc_cy_stock(code: str) -> bool:
     """
     Check if the stock is a STAR Market (科创板) or ChiNext (创业板) stock based on its code.
 
-    - STAR Market: Codes starting with 688
-    - ChiNext: Codes starting with 300
+    - STAR Market: Codes starting with 688, and 689 for STAR Market CDRs
+    - ChiNext: Codes starting with 30 (300, 301)
     Both have a ±20% limit.
     """
     c = (code or "").strip().split(".")[0]
-    return c.startswith("688") or c.startswith("30")
+    return c.startswith(("688", "689", "30"))
 
 
 def canonical_stock_code(code: str) -> str:
