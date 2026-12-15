@@ -50,8 +50,9 @@ logger = logging.getLogger(__name__)
 _DEFAULT_RANKING_PROMPT_MAX_CHARS = 24_000
 # 每个候选的富字段（thesis/tags/watch_items/invalidators/style_fit…）在 12 个候选时
 # 就会超过默认 2048 输出上限。候选一多就只要求排序和评分下游必需的字段（含组合集中度
-# 用的 sector/theme 与 scorecard 用的 catalysts），这样默认预算就够用，不必抬高全局上限。
-_COMPACT_SCHEMA_MIN_CANDIDATES = 6
+# 用的 sector/theme 与 scorecard 用的 catalysts）。阈值 3 覆盖 Web 默认路径（请求 3 只、
+# 扩池后 6 只）和 API 默认路径（最多 12 只），默认预算就够用，不必抬高全局上限。
+_COMPACT_SCHEMA_MIN_CANDIDATES = 3
 _PROMPT_TRIM_MARKER = "[prompt_trimmed]"
 _RANKING_RETRY_INSTRUCTIONS = (
     "\n\n上一次输出没有满足结构化覆盖率要求。"

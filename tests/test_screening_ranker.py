@@ -556,20 +556,21 @@ def test_large_candidate_pool_asks_for_compact_ranking_schema() -> None:
 
 def test_small_candidate_pool_keeps_full_ranking_schema() -> None:
     degradation: list[str] = []
-    prompt = _build_ranking_prompt(_candidates(5), "hints", degradation=degradation)
+    prompt = _build_ranking_prompt(_candidates(3), "hints", degradation=degradation)
 
     assert '"thesis"' in prompt
     assert not any("schema compacted" in item for item in degradation)
 
 
-def test_service_default_pool_of_twelve_uses_compact_schema() -> None:
-    # 服务层默认最多送 12 只候选进 LLM 重排，精简阈值必须覆盖这个默认路径。
-    degradation: list[str] = []
-    prompt = _build_ranking_prompt(_candidates(12), "hints", degradation=degradation)
+def test_default_service_pools_use_compact_schema() -> None:
+    # Web 默认请求 3 只、扩池后 6 只；API 默认最多 12 只。两条默认路径都要走精简 schema。
+    for count in (6, 12):
+        degradation: list[str] = []
+        prompt = _build_ranking_prompt(_candidates(count), "hints", degradation=degradation)
 
-    assert '"thesis"' not in prompt
-    assert all(f'"{field}"' in prompt for field in ("sector", "theme", "catalysts"))
-    assert any("schema compacted" in item for item in degradation)
+        assert '"thesis"' not in prompt
+        assert all(f'"{field}"' in prompt for field in ("sector", "theme", "catalysts"))
+        assert any("schema compacted" in item for item in degradation)
 
 
 def test_compact_schema_response_feeds_theme_and_catalysts_downstream() -> None:
