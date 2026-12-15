@@ -48,10 +48,10 @@ def _normalize_code(value: object) -> str:
 
 logger = logging.getLogger(__name__)
 _DEFAULT_RANKING_PROMPT_MAX_CHARS = 24_000
-# 每个候选的富字段（thesis/catalysts/tags/watch_items/invalidators/style_fit…）在 30 个
-# 候选时要占 6-7k 输出 token。候选一多就只要求排序必需的字段，输出降到约 1/3，
-# 这样默认输出预算就够用，不必为了推理型模型把单次预算抬到很高。
-_COMPACT_SCHEMA_MIN_CANDIDATES = 12
+# 每个候选的富字段（thesis/tags/watch_items/invalidators/style_fit…）在 12 个候选时
+# 就会超过默认 2048 输出上限。候选一多就只要求排序和评分下游必需的字段（含组合集中度
+# 用的 sector/theme 与 scorecard 用的 catalysts），这样默认预算就够用，不必抬高全局上限。
+_COMPACT_SCHEMA_MIN_CANDIDATES = 6
 _PROMPT_TRIM_MARKER = "[prompt_trimmed]"
 _RANKING_RETRY_INSTRUCTIONS = (
     "\n\n上一次输出没有满足结构化覆盖率要求。"
@@ -388,8 +388,11 @@ _RANKING_FULL_FIELDS = """      "code": "股票代码",
 _RANKING_COMPACT_FIELDS = """      "code": "股票代码",
       "llm_score": 0-100,
       "confidence": 0-1,
+      "sector": "行业/主题短标签，优先参考候选的 industry/concepts，并保持同一轮内命名一致；缺失时可留空或按业务客观归类",
+      "theme": "主要交易逻辑或主题",
       "reason": "一句话排序理由",
       "risk": "一句话主要风险",
+      "catalysts": ["潜在催化1", "潜在催化2"],
       "risk_flags": ["风险标签1"]"""
 
 
