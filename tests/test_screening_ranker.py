@@ -562,6 +562,53 @@ def test_small_candidate_pool_keeps_full_ranking_schema() -> None:
     assert not any("schema compacted" in item for item in degradation)
 
 
+def test_service_default_pool_of_twelve_uses_compact_schema() -> None:
+    # 服务层默认最多送 12 只候选进 LLM 重排，精简阈值必须覆盖这个默认路径。
+    degradation: list[str] = []
+    prompt = _build_ranking_prompt(_candidates(12), "hints", degradation=degradation)
+
+    assert '"thesis"' not in prompt
+    assert all(f'"{field}"' in prompt for field in ("sector", "theme", "catalysts"))
+    assert any("schema compacted" in item for item in degradation)
+
+
+def test_compact_schema_response_feeds_theme_and_catalysts_downstream() -> None:
+    import json
+
+    from src.services.screening.ranker import _parse_ranking_response_detail
+
+    candidates = _candidates(12)
+    response = json.dumps(
+        {
+            "market_view": "v",
+            "selection_logic": "s",
+            "portfolio_risk": "r",
+            "ranked": [
+                {
+                    "code": pick.code,
+                    "llm_score": 80 - index,
+                    "confidence": 0.8,
+                    "sector": "银行",
+                    "theme": "同业主题",
+                    "reason": "r",
+                    "risk": "k",
+                    "catalysts": ["降息"],
+                    "risk_flags": [],
+                }
+                for index, pick in enumerate(candidates)
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+    result = _parse_ranking_response_detail(response, candidates)
+
+    assert result.coverage == 1.0
+    assert len(result.picks) == 12
+    assert all(pick.llm_theme == "同业主题" for pick in result.picks)
+    assert all(pick.llm_catalysts == ["降息"] for pick in result.picks)
+
+
 def test_rank_candidates_with_metadata_tries_fallback_after_invalid_json() -> None:
     candidates = [
         Pick(rank=1, code="600519", name="贵州茅台", final_score=90.0, screen_score=90.0),
