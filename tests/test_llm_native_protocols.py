@@ -1679,6 +1679,7 @@ def test_minimax_m4_chat_and_responses_normalize_legacy_m3_disabled_reasoning() 
     )
     assert resp_payload["reasoning"] == {"effort": "low"}
     assert "thinking" not in resp_payload
+    assert "include" not in resp_payload
 
     resp_extra_none = build_responses_api_payload(
         wire_model="MiniMax-M4",
@@ -1686,105 +1687,242 @@ def test_minimax_m4_chat_and_responses_normalize_legacy_m3_disabled_reasoning() 
         extra_body={"reasoning": {"effort": "none"}},
     )
     assert resp_extra_none["reasoning"] == {"effort": "low"}
+    assert "include" not in resp_extra_none
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_minimax_m4_responses_parses_reasoning_text_and_replays_documented_input_fields(stream: bool) -> None:
+def test_minimax_m4_responses_parses_documented_reasoning_text_and_omits_undocumented_replay_fields(
+    stream: bool,
+) -> None:
+    """MiniMax Create Response output reasoning_text is surfaced while stateless replay omits OpenAI-only fields."""
+    # Exact OutputItem shape from MiniMax Create Response OpenAPI spec (no encrypted_content, empty summary).
     reasoning = {
-        "id": "rs_1",
+        "id": "07229fa44f3853da55eef9fb8bd29297_rs",
         "type": "reasoning",
         "status": "completed",
         "summary": [],
-        "content": [{"type": "reasoning_text", "text": "synthetic fixture"}],
-        "encrypted_content": "opaque-fixture",
+        "content": [{"type": "reasoning_text", "text": "Need to look up current quote for 600519."}],
     }
-    expected_replayed = {
-        "id": "rs_1",
-        "type": "reasoning",
-        "summary": [],
-        "encrypted_content": "opaque-fixture",
+    fc = {
+        "id": "07229fa44f3853da55eef9fb8bd29297_fc_0",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": "call_function_1",
+        "name": "get_quote",
+        "arguments": '{"code":"600519"}',
     }
     model = "MiniMax-M4"
-    returned = {"id": "resp_1", "model": model, "status": "completed", "output": [reasoning]}
+    returned = {"id": "07229fa44f3853da55eef9fb8bd29297", "model": model, "status": "completed", "output": [reasoning, fc]}
+    entry = resolve_deployment(
+        model,
+        wire_protocol="openai_responses",
+        api_base="https://api.minimax.io/v1",
+        api_key="test-only",
+    )
     if stream:
-        entry = resolve_deployment(
-            model,
-            wire_protocol="openai_responses",
-            api_base="https://example.com/v1",
-            api_key="test-only",
-        )
         events = [
+            {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"id": reasoning["id"], "type": "reasoning", "status": "in_progress", "summary": [], "content": []},
+            },
+            {
+                "type": "response.reasoning_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "item_id": reasoning["id"],
+                "delta": "Need to look up ",
+            },
+            {
+                "type": "response.reasoning_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "item_id": reasoning["id"],
+                "delta": "current quote for 600519.",
+            },
             {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
+            {"type": "response.output_item.done", "output_index": 1, "item": fc},
             {"type": "response.completed", "response": returned},
         ]
-        chunks = iter_openai_stream_chunks(entry, [f"data: {json.dumps(e)}\n\n".encode() for e in events])
+        chunks = list(iter_openai_stream_chunks(entry, [f"data: {json.dumps(e)}\n\n".encode() for e in events]))
+        reasoning_text = "".join(
+            chunk.choices[0].delta.reasoning_content or ""
+            for chunk in chunks
+        )
         blocks = [block for chunk in chunks for block in (chunk.choices[0].delta.provider_blocks or [])]
+        assert reasoning_text == "Need to look up current quote for 600519."
+        assert blocks == []
     else:
-        reply = parse_responses_api_response(returned, default_model=model)
-        blocks = reply.choices[0].message.provider_blocks
-        assert reply.choices[0].message.reasoning_content == "synthetic fixture"
-    assert blocks == [expected_replayed]
-    next_input = build_responses_api_payload(
-        wire_model=model,
+        reply = parse_responses_api_response(
+            returned,
+            default_model=model,
+            endpoint_url="https://api.minimax.io/v1/responses",
+        )
+        assert reply.choices[0].message.reasoning_content == "Need to look up current quote for 600519."
+        assert reply.choices[0].message.provider_blocks is None
+        assert reply.choices[0].message.tool_calls is not None
+        assert reply.choices[0].message.tool_calls[0].id == "call_function_1"
+
+    # Even if an incoming assistant turn carries a raw reasoning item with OpenAI-only or output-only
+    # fields (id/encrypted_content/status/content) and empty summary, MiniMax Responses omits both the
+    # empty reasoning item and OpenAI-only include=["reasoning.encrypted_content"].
+    _, _, next_payload, _ = prepare_openai_request(
+        entry,
         messages=[
+            {"role": "user", "content": "Check 600519"},
             {
                 "role": "assistant",
-                "content": blocks,
+                "provider_blocks": [
+                    {**reasoning, "encrypted_content": "should-not-be-sent"},
+                    {"type": "function_call", "call_id": "call_function_1", "name": "get_quote", "arguments": '{"code":"600519"}'},
+                ],
                 "tool_calls": [
-                    {"id": "call_1", "type": "function", "function": {"name": "lookup_color", "arguments": '{"slot":23}'}}
+                    {"id": "call_function_1", "type": "function", "function": {"name": "get_quote", "arguments": '{"code":"600519"}'}}
                 ],
             },
-            {"role": "tool", "tool_call_id": "call_1", "content": "cobalt"},
+            {"role": "tool", "tool_call_id": "call_function_1", "content": "1500"},
         ],
-    )["input"]
-    assert next_input[0] == expected_replayed
-    assert "content" not in next_input[0]
-    assert "status" not in next_input[0]
-    assert next_input[1]["call_id"] == next_input[2]["call_id"] == "call_1"
+        stream=False,
+        kwargs={},
+    )
+    assert "include" not in next_payload
+    assert [item.get("role") or item.get("type") for item in next_payload["input"]] == [
+        "user",
+        "function_call",
+        "function_call_output",
+    ]
+    assert all(item.get("type") != "reasoning" for item in next_payload["input"])
+    assert next_payload["input"][1]["call_id"] == next_payload["input"][2]["call_id"] == "call_function_1"
 
 
-def test_minimax_m4_responses_non_stream_preserves_interleaved_reasoning_and_calls() -> None:
+@pytest.mark.parametrize("stream", [False, True])
+def test_minimax_m4_responses_replays_documented_summary_only_and_preserves_interleaved_order(
+    stream: bool,
+) -> None:
+    """When MiniMax returns non-empty summary_text items, replay sends only schema-documented type+summary."""
     r1 = {
-        "id": "rs_1",
+        "id": "07229fa4_rs_1",
         "type": "reasoning",
         "status": "completed",
-        "summary": [],
-        "content": [{"type": "reasoning_text", "text": "step 1"}],
-        "encrypted_content": "enc_1",
+        "summary": [{"type": "summary_text", "text": "step 1"}],
+        "content": [{"type": "reasoning_text", "text": "step 1 detail"}],
     }
     fc1 = {"type": "function_call", "call_id": "call_1", "name": "get_quote", "arguments": '{"code":"600519"}'}
     r2 = {
-        "id": "rs_2",
+        "id": "07229fa4_rs_2",
         "type": "reasoning",
         "status": "completed",
-        "summary": [],
-        "content": [{"type": "reasoning_text", "text": "step 2"}],
-        "encrypted_content": "enc_2",
+        "summary": [{"type": "summary_text", "text": "step 2"}],
+        "content": [{"type": "reasoning_text", "text": "step 2 detail"}],
     }
     fc2 = {"type": "function_call", "call_id": "call_2", "name": "get_news", "arguments": '{"code":"600519"}'}
-    reply = parse_responses_api_response(
-        {"id": "resp_interleaved", "model": "MiniMax-M4", "status": "completed", "output": [r1, fc1, r2, fc2]},
-        default_model="MiniMax-M4",
+    returned = {"id": "resp_interleaved", "model": "MiniMax-M4", "status": "completed", "output": [r1, fc1, r2, fc2]}
+    entry = resolve_deployment(
+        "MiniMax-M4",
+        wire_protocol="openai_responses",
+        api_base="https://api.minimax.io/v1",
+        api_key="test-only",
     )
-    assert reply.choices[0].message.reasoning_content == "step 1\nstep 2"
-    replayed = build_responses_api_payload(
-        wire_model="MiniMax-M4",
+    if stream:
+        events = [
+            {"type": "response.output_item.done", "output_index": 0, "item": r1},
+            {"type": "response.output_item.done", "output_index": 1, "item": fc1},
+            {"type": "response.output_item.done", "output_index": 2, "item": r2},
+            {"type": "response.output_item.done", "output_index": 3, "item": fc2},
+            {"type": "response.completed", "response": returned},
+        ]
+        chunks = list(iter_openai_stream_chunks(entry, [f"data: {json.dumps(e)}\n\n".encode() for e in events]))
+        blocks = [block for chunk in chunks for block in (chunk.choices[0].delta.provider_blocks or [])]
+        assert blocks == [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "step 1"}]},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "step 2"}]},
+        ]
+        replayed_payload = build_responses_api_payload(
+            wire_model="MiniMax-M4",
+            endpoint_url="https://api.minimax.io/v1/responses",
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": blocks,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "get_quote", "arguments": '{"code":"600519"}'}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok1"},
+            ],
+        )
+        assert "include" not in replayed_payload
+        assert replayed_payload["input"][0] == {"type": "reasoning", "summary": [{"type": "summary_text", "text": "step 1"}]}
+        assert replayed_payload["input"][1] == {"type": "reasoning", "summary": [{"type": "summary_text", "text": "step 2"}]}
+    else:
+        reply = parse_responses_api_response(
+            returned,
+            default_model="MiniMax-M4",
+            endpoint_url="https://api.minimax.io/v1/responses",
+        )
+        assert reply.choices[0].message.reasoning_content == "step 1\nstep 1 detail\nstep 2\nstep 2 detail"
+        replayed_payload = build_responses_api_payload(
+            wire_model="MiniMax-M4",
+            endpoint_url="https://api.minimax.io/v1/responses",
+            messages=[
+                {
+                    "role": "assistant",
+                    "provider_blocks": reply.choices[0].message.provider_blocks,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "get_quote", "arguments": '{"code":"600519"}'}},
+                        {"id": "call_2", "type": "function", "function": {"name": "get_news", "arguments": '{"code":"600519"}'}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok1"},
+                {"role": "tool", "tool_call_id": "call_2", "content": "ok2"},
+            ],
+        )
+        assert "include" not in replayed_payload
+        replayed = replayed_payload["input"]
+        assert [item["type"] for item in replayed[:4]] == ["reasoning", "function_call", "reasoning", "function_call"]
+        assert replayed[0] == {"type": "reasoning", "summary": [{"type": "summary_text", "text": "step 1"}]}
+        assert replayed[2] == {"type": "reasoning", "summary": [{"type": "summary_text", "text": "step 2"}]}
+        for r_item in (replayed[0], replayed[2]):
+            assert set(r_item.keys()) == {"type", "summary"}
+
+
+def test_minimax_host_responses_omits_include_and_undocumented_fields_for_third_party_model() -> None:
+    """Any model routed to api.minimax.io/v1/responses (e.g. DeepSeek-Flash) follows MiniMax Responses schema."""
+    entry = resolve_deployment(
+        {
+            "model_name": "minimax-deepseek-resp",
+            "model_info": {"dsa_api_surface": "responses"},
+            "litellm_params": {
+                "model": "openai/DeepSeek-Flash",
+                "api_base": "https://api.minimax.io/v1",
+                "api_key": "test-only",
+            },
+        }
+    )
+    _, _, payload, _ = prepare_openai_request(
+        entry,
         messages=[
             {
                 "role": "assistant",
-                "provider_blocks": reply.choices[0].message.provider_blocks,
+                "provider_blocks": [
+                    {
+                        "id": "rs_foreign",
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": "checked"}],
+                        "encrypted_content": "foreign-cipher",
+                    }
+                ],
                 "tool_calls": [
-                    {"id": "call_1", "type": "function", "function": {"name": "get_quote", "arguments": '{"code":"600519"}'}},
-                    {"id": "call_2", "type": "function", "function": {"name": "get_news", "arguments": '{"code":"600519"}'}},
+                    {"id": "call_1", "type": "function", "function": {"name": "quote", "arguments": "{}"}}
                 ],
             },
-            {"role": "tool", "tool_call_id": "call_1", "content": "ok1"},
-            {"role": "tool", "tool_call_id": "call_2", "content": "ok2"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
         ],
-    )["input"]
-    assert [item["type"] for item in replayed[:4]] == ["reasoning", "function_call", "reasoning", "function_call"]
-    assert replayed[0] == {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "enc_1"}
-    assert replayed[2] == {"id": "rs_2", "type": "reasoning", "summary": [], "encrypted_content": "enc_2"}
+        stream=False,
+        kwargs={},
+    )
+    assert "include" not in payload
+    assert payload["input"][0] == {"type": "reasoning", "summary": [{"type": "summary_text", "text": "checked"}]}
 
 
 def test_glm_53_54_enforces_thinking_and_clamps_reasoning_effort() -> None:
@@ -1878,6 +2016,7 @@ def test_gpt_63_astra_chat_and_responses_params() -> None:
     )
     assert resp_payload["max_output_tokens"] == 4096
     assert resp_payload["reasoning"] == {"effort": "max"}
+    assert "reasoning.encrypted_content" in resp_payload["include"]
 
 
 @pytest.mark.parametrize(
