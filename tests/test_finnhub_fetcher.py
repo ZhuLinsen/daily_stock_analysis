@@ -286,5 +286,71 @@ class TestUSDailyRoutingFallback(unittest.TestCase):
                         "FinnhubFetcher should have higher priority (lower index) than YfinanceFetcher")
 
 
+class TestFinnhubFetcherAuthAndRedaction(unittest.TestCase):
+    """Ensure Finnhub API key is sent via header and never leaked into errors or logs."""
+
+    SECRET = 'fh-super-secret-token-987654'
+
+    def setUp(self):
+        from data_provider.finnhub_fetcher import FinnhubFetcher
+        self.fetcher = FinnhubFetcher()
+        self.fetcher._api_key = self.SECRET
+
+    @patch('data_provider.finnhub_fetcher.requests.get')
+    def test_auth_sent_via_header_not_query_params(self, mock_get):
+        mock_get.return_value = _make_mock_response({
+            'c': [150.0], 'h': [151.0], 'l': [149.0], 'o': [149.5],
+            't': [1718000000], 'v': [1000000], 's': 'ok',
+        })
+        self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
+        self.assertNotIn('token', mock_get.call_args.kwargs['params'])
+        self.assertEqual(mock_get.call_args.kwargs['headers']['X-Finnhub-Token'], self.SECRET)
+
+        mock_get.return_value = _make_mock_response({'c': 150.0, 'pc': 148.0, 'h': 151.0, 'l': 148.0})
+        self.fetcher.get_realtime_quote('AAPL')
+        self.assertNotIn('token', mock_get.call_args.kwargs['params'])
+        self.assertEqual(mock_get.call_args.kwargs['headers']['X-Finnhub-Token'], self.SECRET)
+
+        mock_get.return_value = _make_mock_response({'result': [{'symbol': 'AAPL', 'description': 'APPLE INC'}]})
+        self.fetcher.get_stock_name('AAPL')
+        self.assertNotIn('token', mock_get.call_args.kwargs['params'])
+        self.assertEqual(mock_get.call_args.kwargs['headers']['X-Finnhub-Token'], self.SECRET)
+
+    @patch('data_provider.finnhub_fetcher.requests.get')
+    def test_http_503_errors_never_leak_api_key_in_exception_or_logs(self, mock_get):
+        import requests
+        from data_provider.base import DataFetchError
+
+        def _make_503(endpoint: str) -> requests.HTTPError:
+            resp = requests.Response()
+            resp.status_code = 503
+            resp.reason = 'Service Unavailable'
+            resp.url = f'https://finnhub.io/api/v1/{endpoint}?symbol=AAPL&token={self.SECRET}'
+            return requests.HTTPError(f'503 Server Error: Service Unavailable for url: {resp.url}', response=resp)
+
+        # 1. Daily candle failure
+        mock_get.side_effect = _make_503('stock/candle')
+        with self.assertRaises(DataFetchError) as ctx:
+            self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
+        self.assertNotIn(self.SECRET, str(ctx.exception))
+        self.assertIn('token=***', str(ctx.exception))
+
+        # 2. Realtime quote failure (WARNING log)
+        mock_get.side_effect = _make_503('quote')
+        with self.assertLogs('data_provider.finnhub_fetcher', level='WARNING') as warn_logs:
+            self.assertIsNone(self.fetcher.get_realtime_quote('AAPL'))
+        joined_warn = '\n'.join(warn_logs.output)
+        self.assertNotIn(self.SECRET, joined_warn)
+        self.assertIn('token=***', joined_warn)
+
+        # 3. Stock name search failure (DEBUG log)
+        mock_get.side_effect = _make_503('search')
+        with self.assertLogs('data_provider.finnhub_fetcher', level='DEBUG') as debug_logs:
+            self.assertIsNone(self.fetcher.get_stock_name('AAPL'))
+        joined_debug = '\n'.join(debug_logs.output)
+        self.assertNotIn(self.SECRET, joined_debug)
+        self.assertIn('token=***', joined_debug)
+
+
 if __name__ == '__main__':
     unittest.main()
