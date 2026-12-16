@@ -4412,3 +4412,326 @@ test('will-redirect guard and same-host cross-port cookie isolation protect desk
   );
   assert.equal('Cookie' in crossPortOnlyDesktopCookie, false);
 });
+
+test('resolvePortProbeHosts maps IPv4, wildcard, IPv6, and localhost bind hosts cleanly', (t) => {
+  const mainModule = loadMainModule(t, { platform: 'darwin' });
+
+  assert.deepEqual(mainModule.resolvePortProbeHosts('127.0.0.1'), ['127.0.0.1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('0.0.0.0'), ['127.0.0.1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('*'), ['127.0.0.1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('::'), ['::1', '127.0.0.1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('[::]'), ['::1', '127.0.0.1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('::1'), ['::1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('[::1]'), ['::1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('localhost'), ['127.0.0.1', '::1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('192.168.1.5'), ['192.168.1.5']);
+});
+
+test('findAvailablePort skips active listeners even when server.listen would succeed (#2842)', async (t) => {
+  const probedPorts = [];
+  const boundPorts = [];
+  const fakeNet = {
+    createConnection: ({ port, host }) => {
+      probedPorts.push({ port, host });
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => {
+        // Simulate a late post-destroy error event to confirm no uncaught error crash.
+        process.nextTick(() => socket.emit('error', Object.assign(new Error('destroyed'), { code: 'ECONNABORTED' })));
+      };
+      process.nextTick(() => {
+        if (port === 8000) {
+          socket.emit('connect');
+        } else if (port === 8001) {
+          socket.emit('error', Object.assign(new Error('reset'), { code: 'ECONNRESET' }));
+        } else if (port === 8002) {
+          socket.emit('timeout');
+        } else {
+          socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+        }
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = (port) => {
+        boundPorts.push(port);
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (cb) {
+          cb();
+        }
+      };
+      return server;
+    },
+  };
+
+  const mainModule = loadMainModule(t, { platform: 'darwin', net: fakeNet });
+  const selected = await mainModule.findAvailablePort(8000, 8010, '127.0.0.1');
+
+  assert.equal(selected, 8003);
+  assert.deepEqual(
+    probedPorts.map((item) => item.port),
+    [8000, 8001, 8002, 8003]
+  );
+  // Ports 8000/8001/8002 were already occupied and must never be temporarily bound.
+  assert.deepEqual(boundPorts, [8003]);
+});
+
+test('findAvailablePort skips a real OS wildcard 0.0.0.0 listener when probing 127.0.0.1 (#2842)', async (t) => {
+  const realNet = require('net');
+  const blocker = realNet.createServer();
+  await new Promise((resolve, reject) => {
+    blocker.once('error', reject);
+    blocker.listen(0, '0.0.0.0', resolve);
+  });
+  t.after(() => new Promise((resolve) => blocker.close(() => resolve())));
+
+  const occupiedPort = blocker.address().port;
+  const mainModule = loadMainModule(t, { platform: process.platform });
+  const selected = await mainModule.findAvailablePort(occupiedPort, occupiedPort + 10, '127.0.0.1');
+
+  assert.notEqual(selected, occupiedPort);
+  assert.ok(selected > occupiedPort && selected <= occupiedPort + 10);
+});
+
+test('desktop startup retries next port when backend exits with FastAPI port unavailable (#2842)', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-port-retry-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  const loadedUrls = [];
+  let readyCallback = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: {
+            set: async () => undefined,
+          },
+          webRequest: {
+            onBeforeSendHeaders: () => undefined,
+          },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL(url) {
+      loadedUrls.push(url);
+      return Promise.resolve();
+    }
+    isDestroyed() { return false; }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  let activeToken = '';
+  const fakeHttp = {
+    get: (url, options, callback) => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      const parsed = new URL(url);
+      if (Number(parsed.port) === 8001) {
+        const challenge = options.headers['X-DSA-Desktop-Challenge'];
+        const proof = mainModule.computeDesktopHealthProof(activeToken, challenge);
+        process.nextTick(() => {
+          const res = new EventEmitter();
+          res.statusCode = 200;
+          res.headers = { 'x-dsa-desktop-health-proof': proof };
+          res.resume = () => undefined;
+          callback(res);
+          res.emit('data', JSON.stringify({ status: 'ok' }));
+          res.emit('end');
+        });
+      } else {
+        process.nextTick(() => {
+          req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+        });
+      }
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args, options) => {
+        const portIndex = args.indexOf('--port');
+        const port = Number(args[portIndex + 1]);
+        spawnedPorts.push(port);
+        activeToken = options.env.DSA_DESKTOP_SESSION_TOKEN;
+
+        const proc = new EventEmitter();
+        proc.pid = 7000 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+
+        if (port === 8000) {
+          // Emit exit before final stdout chunk + close to verify output-drain race safety.
+          process.nextTick(() => {
+            proc.exitCode = 1;
+            proc.emit('exit', 1, null);
+            setTimeout(() => {
+              proc.stdout.emit('data', Buffer.from('Failed to start FastAPI server: FastAPI port '));
+              proc.stdout.emit('data', Buffer.from('is not available: 127.0.0.1:8000\n'));
+              proc.emit('close', 1, null);
+            }, 20);
+          });
+        }
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  await readyCallback();
+
+  assert.deepEqual(spawnedPorts, [8000, 8001]);
+  assert.equal(loadedUrls.length, 1);
+  assert.match(loadedUrls[0], /^http:\/\/127\.0\.0\.1:8001\//);
+});
+
+test('desktop startup does not retry next port on non-port backend failures', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-non-port-fail-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  let readyCallback = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return false; }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: () => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      process.nextTick(() => {
+        req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args) => {
+        const portIndex = args.indexOf('--port');
+        spawnedPorts.push(Number(args[portIndex + 1]));
+        const proc = new EventEmitter();
+        proc.pid = 7100;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        process.nextTick(() => {
+          proc.stderr.emit('data', Buffer.from('ModuleNotFoundError: No module named fastapi\n'));
+          proc.exitCode = 1;
+          proc.emit('exit', 1, null);
+          proc.emit('close', 1, null);
+        });
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  await readyCallback();
+
+  assert.deepEqual(spawnedPorts, [8000]);
+});
