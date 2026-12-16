@@ -351,6 +351,44 @@ class TestFinnhubFetcherAuthAndRedaction(unittest.TestCase):
         self.assertNotIn(self.SECRET, joined_debug)
         self.assertIn('token=***', joined_debug)
 
+    @patch('requests.adapters.HTTPAdapter.send', side_effect=AssertionError('must fail before network send'))
+    def test_real_requests_invalid_header_never_leaks_api_key(self, _mock_send):
+        from data_provider.base import DataFetchError
+
+        # Embedded CRLF triggers real requests.utils.check_header_validity -> InvalidHeader
+        part_a = 'fh-crlf-secret-partA'
+        part_b = 'fh-crlf-secret-partB'
+        self.fetcher._api_key = f'{part_a}\r\n{part_b}'
+
+        with self.assertRaises(DataFetchError) as ctx:
+            self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
+        err_text = str(ctx.exception)
+        self.assertIn('InvalidHeader', err_text)
+        self.assertNotIn(part_a, err_text)
+        self.assertNotIn(part_b, err_text)
+
+        with self.assertLogs('data_provider.finnhub_fetcher', level='WARNING') as warn_logs:
+            self.assertIsNone(self.fetcher.get_realtime_quote('AAPL'))
+        joined_warn = '\n'.join(warn_logs.output)
+        self.assertIn('InvalidHeader', joined_warn)
+        self.assertNotIn(part_a, joined_warn)
+        self.assertNotIn(part_b, joined_warn)
+
+        with self.assertLogs('data_provider.finnhub_fetcher', level='DEBUG') as debug_logs:
+            self.assertIsNone(self.fetcher.get_stock_name('AAPL'))
+        joined_debug = '\n'.join(debug_logs.output)
+        self.assertIn('InvalidHeader', joined_debug)
+        self.assertNotIn(part_a, joined_debug)
+        self.assertNotIn(part_b, joined_debug)
+
+    @patch('src.config.get_config')
+    def test_init_strips_trailing_crlf_from_api_key(self, mock_config):
+        mock_config.return_value = Config(finnhub_api_key=f'{self.SECRET}\r\n')
+        from data_provider.finnhub_fetcher import FinnhubFetcher
+        fetcher = FinnhubFetcher()
+        self.assertEqual(fetcher._api_key, self.SECRET)
+        self.assertEqual(fetcher._auth_headers(), {'X-Finnhub-Token': self.SECRET})
+
 
 if __name__ == '__main__':
     unittest.main()

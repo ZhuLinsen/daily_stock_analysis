@@ -34,7 +34,8 @@ class FinnhubFetcher(BaseFetcher):
     def __init__(self):
         from src.config import get_config
         config = get_config()
-        self._api_key = getattr(config, 'finnhub_api_key', None) or os.getenv('FINNHUB_API_KEY')
+        raw_key = getattr(config, 'finnhub_api_key', None) or os.getenv('FINNHUB_API_KEY')
+        self._api_key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
         if not self._api_key:
             logger.debug("[Finnhub] API key not configured, fetcher disabled")
 
@@ -43,16 +44,29 @@ class FinnhubFetcher(BaseFetcher):
 
     def _auth_headers(self) -> Dict[str, str]:
         """Pass Finnhub token via HTTP header so it never appears in request URLs."""
-        return {'X-Finnhub-Token': self._api_key} if self._api_key else {}
+        if not self._api_key:
+            return {}
+        return {'X-Finnhub-Token': self._api_key.strip()}
 
     def _sanitize_error(self, exc: Exception) -> str:
         """Redact API key and token query parameters before logging or raising."""
+        if isinstance(exc, requests.exceptions.InvalidHeader):
+            return "InvalidHeader: Finnhub API key contains invalid HTTP header characters"
         msg = _SECRET_QUERY_PARAM_RE.sub(r'\1***', str(exc))
         if self._api_key:
-            msg = msg.replace(self._api_key, '***')
-            encoded_key = quote(self._api_key, safe='')
-            if encoded_key and encoded_key != self._api_key:
-                msg = msg.replace(encoded_key, '***')
+            candidates = [
+                self._api_key,
+                self._api_key.strip(),
+                repr(self._api_key)[1:-1],
+                quote(self._api_key, safe=''),
+                quote(self._api_key.strip(), safe=''),
+            ]
+            for part in self._api_key.splitlines():
+                stripped_part = part.strip()
+                if len(stripped_part) >= 4:
+                    candidates.append(stripped_part)
+            for candidate in sorted({c for c in candidates if c}, key=len, reverse=True):
+                msg = msg.replace(candidate, '***')
         return msg
 
     def _fetch_raw_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
