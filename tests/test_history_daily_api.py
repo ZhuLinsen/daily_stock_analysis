@@ -729,6 +729,39 @@ class HistoryDailyApiTestCase(unittest.TestCase):
         for item in payload["items"]:
             self.assertTrue(item["is_latest"], item)
 
+    def test_all_view_old_variant_row_not_latest_when_newer_spelling_off_page(self) -> None:
+        """OR-COR-7a34d9e1：无日期全量视图分页后，is_latest 必须按 canonical
+        家族（含全部 raw 写法变体）的全局最大 id 判定。002460 旧报告落在当前页、
+        更新的 002460.SZ 报告在页外时，页内 002460 行不得标「最新分析」——
+        修复前 per-code 最新映射只含本页出现的 raw code，页外变体不可见，
+        旧行被错误升为 is_latest=true。"""
+        day_start, _ = HistoryService.shanghai_day_bounds_local(QUERY_DATE)
+        self._add_history("600519", day_start + timedelta(hours=1), name="贵州茅台")
+        bare_id = self._add_history("002460", day_start + timedelta(hours=2), name="赣锋锂业")
+        self._add_history("000002", day_start + timedelta(hours=3), name="万科")
+        sz_id = self._add_history("002460.SZ", day_start + timedelta(hours=4), name="赣锋锂业")
+
+        # limit=2：全量倒序第 1 页 = [002460.SZ, 000002]，第 2 页含 002460 旧行
+        # 而 002460.SZ 新报告在页外
+        page_two = self.client.get("/api/v1/history/daily", params={"page": 2, "limit": 2})
+        self.assertEqual(page_two.status_code, 200)
+        payload = page_two.json()
+        self.assertEqual(payload["total"], 4)
+        page_two_ids = [item["id"] for item in payload["items"]]
+        self.assertIn(bare_id, page_two_ids)
+        self.assertNotIn(sz_id, page_two_ids)
+        bare_row = next(item for item in payload["items"] if item["id"] == bare_id)
+        self.assertFalse(
+            bare_row["is_latest"],
+            "页外存在更新的 002460.SZ 报告，页内 002460 旧行不得标「最新分析」",
+        )
+
+        # 家族真最新行（在页内）仍正确标注为最新
+        page_one = self.client.get("/api/v1/history/daily", params={"page": 1, "limit": 2})
+        self.assertEqual(page_one.status_code, 200)
+        sz_row = next(item for item in page_one.json()["items"] if item["id"] == sz_id)
+        self.assertTrue(sz_row["is_latest"])
+
     def test_us_class_share_spellings_merge_into_one_group(self) -> None:
         """OR-COR-e330eb05：同日 BRK-B 与 BRK.B 是同一只伯克希尔的两种写法，必须
         归为一行——与既有历史查询的双拼写候选契约一致

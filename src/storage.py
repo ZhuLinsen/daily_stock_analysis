@@ -3617,52 +3617,68 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         """Read all eligible history records for the no-date daily panel (issue #2789).
 
         与 ``get_daily_history_snapshot`` 同一口径（排除 MARKET 与 market_review），
-        但不做按日归组：返回全量记录按分析时间倒序的分页结果 + 总数 + 全局
-        per-code 最新 id（供 is_latest 时效性标注）。
+        但不做按日归组：返回全量记录按分析时间倒序的分页结果 + 总数 + **全量**
+        per-raw-code 最新 id 映射（供 is_latest 时效性标注）。
 
-        快照一致性（OR-COR-55cf9873）：总数、分页记录与 per-code 最新 id 必须来自
-        **同一条语句**——仓库默认 SQLite 连接模式不自动开读事务，三条独立 SELECT
-        之间并发提交的写入会撕出「total 是旧快照、记录/最新 id 是新快照」的不一致
-        页。这里用窗口函数（``count(*) OVER ()`` + ``max(id) OVER (PARTITION BY
-        code)``）把三者压进同一语句：并发写入要么整体落在语句前、要么整体落在语句
-        后。窗口函数在 SQLite 3.25+ 可用（本项目最低版本远高于此）。
+        全量映射（OR-COR-7a34d9e1）：is_latest 的语义是记录 id 等于其 canonical
+        家族（含全部 raw 写法变体，如 002460 与 002460.SZ）的全局最大 id。分页
+        视图下变体可能分散在不同页，只看本页 code 会把页外已有更新报告的旧行错误
+        升为「最新分析」，因此 per-raw-code 映射必须覆盖全部 eligible code（跨
+        code 写法的家族归并只能由服务层在 Python 侧做，SQL 无法表达家族分组）。
 
-        per-code 最新 id 只覆盖本页出现的 raw code（窗口按 code 分区即全表口径，
-        页内行取到的就是该 code 的真实全局最大值）；跨 code 写法的 group 级合并
-        由服务层按页内变体归并（分页视图下页外变体不可见，属既定粒度）。
+        快照一致性（OR-COR-55cf9873）：总数、分页记录与全量 per-code 最新 id
+        必须读同一快照——仓库默认 SQLite 连接模式不自动开读事务（SELECT 各自
+        独立提交读），两条独立 SELECT 之间并发提交的写入会撕出「记录页是旧快照、
+        最新 id 是新快照」的不一致页。这里在同一 session 内显式开一个 SQLite
+        延迟读事务（与 ``_run_write_transaction`` 的显式 BEGIN 同一手法）：快照
+        在第一条语句（分页读取）开始读时固定，并发写入要么整体落在事务前、要么
+        整体落在事务后（读事务在 session 关闭、连接重置归还连接池时回滚结束）。
         """
         history = AnalysisHistory.__table__
         eligible = and_(
             or_(history.c.report_type.is_(None), history.c.report_type != "market_review"),
             history.c.code.not_in(("", "MARKET")),
         )
+        page_query = (
+            select(
+                AnalysisHistory,
+                func.count().over().label("total_count"),
+            )
+            .where(eligible)
+            .order_by(history.c.created_at.desc(), history.c.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        code_max_query = (
+            select(history.c.code, func.max(history.c.id))
+            .where(eligible)
+            .group_by(history.c.code)
+        )
+        records: List[AnalysisHistory] = []
+        total = 0
+        global_latest: Dict[str, int] = {}
         with self.get_session() as session:
-            rows = session.execute(
-                select(
-                    AnalysisHistory,
-                    func.count().over().label("total_count"),
-                    func.max(history.c.id).over(partition_by=history.c.code).label("code_max_id"),
-                )
-                .where(eligible)
-                .order_by(history.c.created_at.desc(), history.c.id.desc())
-                .offset(offset)
-                .limit(limit)
-            ).all()
+            if self._is_sqlite_engine:
+                # Deferred read transaction: pin one WAL snapshot for the page
+                # query, the per-code map, and the empty-page count below.
+                session.connection().exec_driver_sql("BEGIN")
+            rows = session.execute(page_query).all()
             if rows:
                 records = [row[0] for row in rows]
                 total = int(rows[0][1] or 0)
-                global_latest: Dict[str, int] = {
-                    str(record.code): int(row[2]) for record, row in zip(records, rows)
-                }
             else:
                 # 空页（偏移越界）：无行可承载窗口计数，退回单条 COUNT——
-                # 此时没有可撕裂的页内记录，只有总数需要给出。
-                records = []
+                # 仍读同一事务快照，此时没有可撕裂的页内记录。
                 total = int(
                     session.execute(select(func.count()).select_from(history).where(eligible)).scalar()
                     or 0
                 )
-                global_latest = {}
+            global_latest = {
+                str(code): int(max_id)
+                for code, max_id in session.execute(code_max_query)
+            }
+            # 读事务不显式 commit/rollback（会使 ORM 实例过期、返回后无法取属性）；
+            # 由 with 退出时 session.close() 触发连接重置，届时回滚读事务、释放快照。
         return list(records), total, global_latest
 
     def get_latest_analysis_by_query_id(
