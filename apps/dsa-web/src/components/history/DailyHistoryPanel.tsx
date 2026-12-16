@@ -203,7 +203,8 @@ const DailyHistoryList: React.FC<{
     seq: number,
     signal: AbortSignal,
   ) => {
-    let { collectedById, snapshotTotal, firstPageToken, nextPage, attempts, stage } = progress;
+    const { collectedById } = progress;
+    let { snapshotTotal, firstPageToken, nextPage, attempts, stage } = progress;
     const isStale = () => seq !== requestSeqRef.current;
     try {
       let boundaryMoved = false;
