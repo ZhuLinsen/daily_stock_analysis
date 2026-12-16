@@ -3633,6 +3633,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         延迟读事务（与 ``_run_write_transaction`` 的显式 BEGIN 同一手法）：快照
         在第一条语句（分页读取）开始读时固定，并发写入要么整体落在事务前、要么
         整体落在事务后（读事务在 session 关闭、连接重置归还连接池时回滚结束）。
+        快照固定仅适用于 SQLite（仓库当前唯一支持方言）；其他方言依赖各自
+        隔离级别，不在此保证。另注：非 WAL 模式下读事务会以共享锁覆盖两条
+        语句的读取窗口、延长并发写方等待（至 busy_timeout），生产部署建议
+        启用 WAL 模式以避免该等待。
         """
         history = AnalysisHistory.__table__
         eligible = and_(

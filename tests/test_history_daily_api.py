@@ -664,12 +664,13 @@ class HistoryDailyApiTestCase(unittest.TestCase):
         self.assertTrue(requery["items"][0]["is_latest"])
 
     def test_all_snapshot_stays_consistent_when_concurrent_write_lands_after_total(self) -> None:
-        """OR-COR-55cf9873：无日期全量快照（issue #2789）的三条独立 SELECT——总数、
-        记录页、全局 per-code 最新 id——在仓库默认 SQLite 连接模式下不共享读事务
-        （SELECT 不自动开读事务），第一条总数查询读完后并发提交一条新报告，会读出
-        撕裂纹：total 是旧快照、records/global_latest 是新快照（total=1 但返回两条
-        记录、且列表外的新报告参与 is_latest 判定）。修复后三条查询合并为单条窗口
-        函数语句，并发写入要么整体落在语句前、要么整体落在语句后，不得撕裂。
+        """OR-COR-55cf9873：无日期全量快照（issue #2789）的分页读取、
+        全局 per-code 最新 id 映射与总数在仓库默认 SQLite 连接模式下不共享
+        读事务（SELECT 不自动开读事务），第一条查询读完后并发提交一条新报告，
+        会读出撕裂纹：total 是旧快照、records/global_latest 是新快照（total=1
+        但返回两条记录、且列表外的新报告参与 is_latest 判定）。修复后在同一
+        SQLite 延迟读事务内固定单一快照执行全部分页/映射/计数查询，并发写入
+        要么整体落在快照前、要么整体落在快照后，不得撕裂。
         """
         day_start, _day_end = HistoryService.shanghai_day_bounds_local(QUERY_DATE)
         self._add_history("600519", day_start + timedelta(hours=1), name="贵州茅台")
