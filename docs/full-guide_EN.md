@@ -1861,8 +1861,9 @@ The ledger validates a manual or CSV sale against holdings on the trade date and
 
 ### Portfolio view preference persistence on `/portfolio`
 
-- The selected account view (single account or all accounts) and cost basis method (`fifo` / `avg`) are persisted in browser `localStorage` and restored automatically when returning from other routes or reloading the page.
-- When restoring a specific account ID, `/portfolio` validates it against active accounts before fetching snapshot, risk, and ledger events; if that account was archived or deleted, the selection falls back to the first remaining active account (or all accounts when none remain) and updates storage. Corrupted or unavailable storage falls back cleanly to the default view.
+- The selected account view (single account or all accounts) and cost basis method (`fifo` / `avg`) are persisted in browser `localStorage`, and in Electron Desktop are additionally stored in `<appDir>/portfolio-preferences.json` via IPC so preferences survive restarts even when the local backend port changes (e.g., `8000` -> `8001`).
+- Single-account preferences store an account fingerprint (`accountId`, `name`, `broker`, `market`, `baseCurrency`, `createdAt`). Before fetching snapshot, risk, and ledger events on restore, `/portfolio` verifies the fingerprint against active accounts; if the account was deleted, archived, or belongs to a different database, the page falls back safely to the read-only All accounts view with an inline warning (never silently enabling writes on another account) and uses compare-and-swap before updating storage so concurrent tabs are not overwritten.
+- If the initial account-list request fails transiently, `/portfolio` preserves the stored preference, renders an in-place "Retry loading accounts" action, and does not show an empty-ledger placeholder until accounts are verified. If browser storage rejects writes (`QuotaExceededError`), stale stored keys are evicted and a warning is surfaced so stale selections cannot silently revive on the next visit.
 
 ### Portfolio account archive on `/portfolio`
 

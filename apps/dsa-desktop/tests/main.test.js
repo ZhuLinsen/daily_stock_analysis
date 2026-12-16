@@ -4412,3 +4412,62 @@ test('will-redirect guard and same-host cross-port cookie isolation protect desk
   );
   assert.equal('Cookie' in crossPortOnlyDesktopCookie, false);
 });
+
+test('desktop portfolio preferences persist in appDir across port changes with strict sanitization and CAS', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-portfolio-prefs-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const mainModule = loadMainModule(t, { platform: 'darwin' });
+
+  // Empty dir returns clean null defaults.
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: null,
+    costMethod: null,
+  });
+
+  // Valid fingerprint + costMethod persist atomically.
+  const fingerprint = {
+    accountId: 2,
+    name: 'US Margin',
+    broker: 'IBKR',
+    market: 'us',
+    baseCurrency: 'USD',
+    createdAt: '2026-03-19T00:00:00Z',
+  };
+  const writeResult = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: fingerprint, costMethod: 'avg' },
+    { appDir: tempRoot }
+  );
+  assert.equal(writeResult.ok, true);
+  assert.equal(writeResult.skipped, false);
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: fingerprint,
+    costMethod: 'avg',
+  });
+
+  // CAS write skips when expectedSelectedAccount does not match current persisted value.
+  const casSkipped = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 'all', expectedSelectedAccount: { ...fingerprint, accountId: 99 } },
+    { appDir: tempRoot }
+  );
+  assert.equal(casSkipped.ok, true);
+  assert.equal(casSkipped.skipped, true);
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }).selectedAccount, fingerprint);
+
+  // Bare numeric accountId without fingerprint is rejected to null; invalid costMethod rejected.
+  mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 2, costMethod: 'invalid' },
+    { appDir: tempRoot }
+  );
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: null,
+    costMethod: null,
+  });
+
+  // Corrupted JSON degrades cleanly to null defaults.
+  fs.writeFileSync(path.join(tempRoot, 'portfolio-preferences.json'), '{not-valid-json', 'utf-8');
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: null,
+    costMethod: null,
+  });
+});

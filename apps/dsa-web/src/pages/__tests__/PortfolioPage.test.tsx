@@ -9,6 +9,8 @@ import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
 import {
   PORTFOLIO_COST_METHOD_STORAGE_KEY,
   PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY,
+  buildPortfolioAccountFingerprint,
+  serializeStoredPortfolioAccount,
 } from '../../utils/portfolioPreferences';
 import PortfolioPage from '../PortfolioPage';
 
@@ -3902,16 +3904,16 @@ describe('PortfolioPage FX refresh', () => {
     expect(screen.queryByText('暂无流水')).not.toBeInTheDocument();
   });
 
-  it('persists selected account and cost method across unmount/remount and restores explicit all-accounts choice', async () => {
-    getAccounts.mockResolvedValue(makeAccounts([
+  it('persists account fingerprint and cost method across unmount/remount and restores explicit all-accounts choice', async () => {
+    const accountsPayload = makeAccounts([
       { id: 1, name: 'Main' },
       { id: 2, name: 'US Margin', market: 'us', baseCurrency: 'USD' },
-    ]));
+    ]);
+    getAccounts.mockResolvedValue(accountsPayload);
 
     const firstMount = render(<PortfolioPage />);
     await waitForInitialLoad();
 
-    // Fresh mount without user interaction should not write default preferences.
     expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBeNull();
     expect(window.localStorage.getItem(PORTFOLIO_COST_METHOD_STORAGE_KEY)).toBeNull();
 
@@ -3920,17 +3922,20 @@ describe('PortfolioPage FX refresh', () => {
     fireEvent.change(costMethodSelect, { target: { value: 'avg' } });
 
     await waitFor(() => {
-      expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe('2');
+      const storedRaw = window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY);
+      expect(storedRaw).toBeTruthy();
+      expect(JSON.parse(storedRaw!)).toMatchObject({
+        accountId: 2,
+        name: 'US Margin',
+        market: 'us',
+        baseCurrency: 'USD',
+      });
       expect(window.localStorage.getItem(PORTFOLIO_COST_METHOD_STORAGE_KEY)).toBe('avg');
     });
 
-    // Simulate navigating to another page and coming back to /portfolio.
     firstMount.unmount();
     vi.clearAllMocks();
-    getAccounts.mockResolvedValue(makeAccounts([
-      { id: 1, name: 'Main' },
-      { id: 2, name: 'US Margin', market: 'us', baseCurrency: 'USD' },
-    ]));
+    getAccounts.mockResolvedValue(accountsPayload);
 
     const secondMount = render(<PortfolioPage />);
     await waitForInitialLoad();
@@ -3949,10 +3954,9 @@ describe('PortfolioPage FX refresh', () => {
       includeRealtime: false,
     });
     expect(listTrades).toHaveBeenCalledWith(expect.objectContaining({ accountId: 2 }));
-    // Single-account write actions are immediately unlocked without re-selecting.
     expect(screen.getByRole('button', { name: '删除账户' })).toBeEnabled();
 
-    // Explicitly switching back to all accounts persists 'all' across remount.
+    // Explicitly switching back to all accounts persists 'all'.
     fireEvent.change(restoredAccountSelect, { target: { value: 'all' } });
     await waitFor(() => {
       expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe('all');
@@ -3960,10 +3964,7 @@ describe('PortfolioPage FX refresh', () => {
 
     secondMount.unmount();
     vi.clearAllMocks();
-    getAccounts.mockResolvedValue(makeAccounts([
-      { id: 1, name: 'Main' },
-      { id: 2, name: 'US Margin', market: 'us', baseCurrency: 'USD' },
-    ]));
+    getAccounts.mockResolvedValue(accountsPayload);
 
     render(<PortfolioPage />);
     await waitForInitialLoad();
@@ -3976,8 +3977,10 @@ describe('PortfolioPage FX refresh', () => {
     });
   });
 
-  it('validates a persisted numeric account before fetching snapshot/events and falls back cleanly if it was deleted', async () => {
-    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, '99');
+  it('falls back safely to read-only all-accounts with a warning when archived account is missing and avoids silent writes (OR-COR-a2086b20)', async () => {
+    const staleAccount = makeAccounts([{ id: 99, name: 'Archived Account' }]).accounts[0];
+    const staleRaw = serializeStoredPortfolioAccount(buildPortfolioAccountFingerprint(staleAccount)!);
+    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, staleRaw);
     window.localStorage.setItem(PORTFOLIO_COST_METHOD_STORAGE_KEY, 'avg');
 
     const pendingAccounts = deferredPromise<ReturnType<typeof makeAccounts>>();
@@ -3985,13 +3988,14 @@ describe('PortfolioPage FX refresh', () => {
 
     render(<PortfolioPage />);
 
-    // While active accounts are still resolving, do not query stale account #99.
+    // While active accounts are resolving, do not query stale account #99 or show empty ledger.
     await waitFor(() => expect(getAccounts).toHaveBeenCalledTimes(1));
     expect(getSnapshot).not.toHaveBeenCalled();
     expect(getRisk).not.toHaveBeenCalled();
     expect(listTrades).not.toHaveBeenCalled();
     expect(screen.getByText('刷新中...')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '加载中...' })).toBeDisabled();
+    expect(screen.getByText('账户校验中...')).toBeInTheDocument();
+    expect(screen.queryByText('暂无流水')).not.toBeInTheDocument();
 
     await act(async () => {
       pendingAccounts.resolve(makeAccounts([
@@ -4002,114 +4006,127 @@ describe('PortfolioPage FX refresh', () => {
     });
 
     await waitFor(() => expect(getSnapshot).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(getRisk).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(listTrades).toHaveBeenCalledTimes(1));
 
-    expect(screen.getAllByRole('combobox')[0]).toHaveValue('1');
-    expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe('1');
+    // Must fall back to read-only 'all' (NEVER silently enable writes on account #1).
+    expect(screen.getAllByRole('combobox')[0]).toHaveValue('all');
+    expect(screen.getByRole('button', { name: '删除账户' })).toBeDisabled();
+    expect(screen.getByText('上次选中的账户已失效')).toBeInTheDocument();
+    expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe('all');
     expect(getSnapshot).toHaveBeenCalledWith({
-      accountId: 1,
+      accountId: undefined,
       costMethod: 'avg',
       includeRealtime: false,
     });
     expect(getSnapshot).not.toHaveBeenCalledWith(expect.objectContaining({ accountId: 99 }));
-    expect(listTrades).toHaveBeenCalledWith(expect.objectContaining({ accountId: 1 }));
-    expect(listTrades).not.toHaveBeenCalledWith(expect.objectContaining({ accountId: 99 }));
   });
 
-  it('falls back to all accounts and updates storage when all accounts have been removed', async () => {
-    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, '99');
-    getAccounts.mockResolvedValue({ accounts: [] });
+  it('rejects cross-database numeric ID reuse when account fingerprint does not match (OR-COR-a30105fc)', async () => {
+    const oldDbAccount = {
+      ...makeAccounts([{ id: 2, name: 'Old DB Account', market: 'us', baseCurrency: 'USD' }]).accounts[0],
+      createdAt: '2026-01-01T00:00:00Z',
+    };
+    window.localStorage.setItem(
+      PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY,
+      serializeStoredPortfolioAccount(buildPortfolioAccountFingerprint(oldDbAccount)!),
+    );
+
+    // New database reuses primary key id=2 for a different account.
+    getAccounts.mockResolvedValue({
+      accounts: [
+        makeAccounts([{ id: 1, name: 'New DB 1' }]).accounts[0],
+        {
+          ...makeAccounts([{ id: 2, name: 'New DB 2', market: 'cn', baseCurrency: 'CNY' }]).accounts[0],
+          createdAt: '2026-12-16T08:00:00Z',
+        },
+      ],
+    });
 
     render(<PortfolioPage />);
     await waitForInitialLoad();
 
-    expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe('all');
+    expect(screen.getAllByRole('combobox')[0]).toHaveValue('all');
+    expect(screen.getByRole('button', { name: '删除账户' })).toBeDisabled();
+    expect(screen.getByText('上次选中的账户已失效')).toBeInTheDocument();
     expect(getSnapshot).toHaveBeenCalledWith({
       accountId: undefined,
       costMethod: 'fifo',
       includeRealtime: false,
     });
-    expect(getSnapshot).not.toHaveBeenCalledWith(expect.objectContaining({ accountId: 99 }));
   });
 
-  it('updates persisted selection on account creation and deletion', async () => {
-    getAccounts.mockResolvedValue(makeAccounts([{ id: 1, name: 'Main' }]));
-    createAccount.mockResolvedValue({
-      id: 7,
-      name: 'HK Account',
-      broker: 'Demo',
-      market: 'hk',
-      baseCurrency: 'HKD',
-      isActive: true,
-      ownerId: null,
-      createdAt: '2026-06-18T00:00:00Z',
-      updatedAt: '2026-06-18T00:00:00Z',
+  it('does not overwrite a newer choice made in another tab while async fallback is in flight (OR-COR-b39a9a6c)', async () => {
+    const archivedAcc3 = makeAccounts([{ id: 3, name: 'Archived #3' }]).accounts[0];
+    const tabBAcc1 = makeAccounts([{ id: 1, name: 'Main' }]).accounts[0];
+    const staleRaw = serializeStoredPortfolioAccount(buildPortfolioAccountFingerprint(archivedAcc3)!);
+    const tabBRaw = serializeStoredPortfolioAccount(buildPortfolioAccountFingerprint(tabBAcc1)!);
+    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, staleRaw);
+
+    const pendingAccounts = deferredPromise<ReturnType<typeof makeAccounts>>();
+    getAccounts.mockReturnValueOnce(pendingAccounts.promise);
+
+    render(<PortfolioPage />);
+    await waitFor(() => expect(getAccounts).toHaveBeenCalledTimes(1));
+
+    // Tab B explicitly writes a newer selection before Tab A finishes validating.
+    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, tabBRaw);
+
+    await act(async () => {
+      pendingAccounts.resolve(makeAccounts([{ id: 1, name: 'Main' }]));
+      await pendingAccounts.promise;
     });
 
-    const { unmount } = render(<PortfolioPage />);
-    await waitForInitialLoad();
+    await waitFor(() => expect(getSnapshot).toHaveBeenCalledTimes(1));
+    // Tab A must NOT overwrite Tab B's newer preference in localStorage.
+    expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe(tabBRaw);
+  });
 
-    // Creating a new account persists its ID.
-    getAccounts.mockResolvedValue(makeAccounts([
+  it('evicts stale storage and warns when localStorage is readable but rejects writes (OR-COR-3b8afb01)', async () => {
+    const accountsPayload = makeAccounts([
       { id: 1, name: 'Main' },
-      { id: 7, name: 'HK Account', market: 'hk', baseCurrency: 'HKD' },
-    ]));
-    fireEvent.click(screen.getByRole('button', { name: '新建账户' }));
-    fireEvent.change(screen.getByPlaceholderText('账户名称（必填）'), { target: { value: 'HK Account' } });
-    fireEvent.click(screen.getByRole('button', { name: '创建账户' }));
-
-    await waitFor(() => {
-      expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe('7');
-    });
-
-    // Deleting the selected account persists the fallback remaining account.
-    getAccounts.mockResolvedValue(makeAccounts([{ id: 1, name: 'Main' }]));
-    fireEvent.click(screen.getByRole('button', { name: '删除账户' }));
-    const confirmDialog = await screen.findByRole('dialog');
-    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认删除' }));
-
-    await waitFor(() => {
-      expect(deleteAccount).toHaveBeenCalledWith(7);
-      expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe('1');
-    });
-
-    unmount();
-  });
-
-  it('falls back gracefully on corrupted or throwing localStorage', async () => {
-    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, 'corrupted-id');
-    window.localStorage.setItem(PORTFOLIO_COST_METHOD_STORAGE_KEY, 'unknown-method');
-
-    const first = render(<PortfolioPage />);
-    await waitForInitialLoad();
-
-    const [accountSelect, costSelect] = screen.getAllByRole('combobox');
-    expect(accountSelect).toHaveValue('all');
-    expect(costSelect).toHaveValue('fifo');
-    first.unmount();
-
-    // Simulate private-mode / quota errors when accessing localStorage.
-    vi.clearAllMocks();
+      { id: 2, name: 'US Margin', market: 'us', baseCurrency: 'USD' },
+    ]);
+    const acc2Raw = serializeStoredPortfolioAccount(buildPortfolioAccountFingerprint(accountsPayload.accounts[1])!);
+    const backing = new Map<string, string>([
+      [PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, acc2Raw],
+      [PORTFOLIO_COST_METHOD_STORAGE_KEY, 'avg'],
+    ]);
     const originalDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
     Object.defineProperty(window, 'localStorage', {
       configurable: true,
-      get() {
-        throw new Error('localStorage unavailable');
-      },
+      value: {
+        get length() { return backing.size; },
+        clear: () => backing.clear(),
+        key: (i: number) => Array.from(backing.keys())[i] ?? null,
+        getItem: (k: string) => backing.get(k) ?? null,
+        removeItem: (k: string) => { backing.delete(k); },
+        setItem: () => { throw new Error('QuotaExceededError'); },
+      } as Storage,
     });
+
     try {
-      render(<PortfolioPage />);
+      getAccounts.mockResolvedValue(accountsPayload);
+      const first = render(<PortfolioPage />);
       await waitForInitialLoad();
 
-      const [safeAccountSelect, safeCostSelect] = screen.getAllByRole('combobox');
-      expect(safeAccountSelect).toHaveValue('all');
-      expect(safeCostSelect).toHaveValue('fifo');
+      const [accountSelect, costSelect] = screen.getAllByRole('combobox');
+      expect(accountSelect).toHaveValue('2');
+      expect(costSelect).toHaveValue('avg');
 
-      fireEvent.change(safeAccountSelect, { target: { value: '1' } });
-      fireEvent.change(safeCostSelect, { target: { value: 'avg' } });
-      expect(safeAccountSelect).toHaveValue('1');
-      expect(safeCostSelect).toHaveValue('avg');
+      // User switches back to 'all' & 'fifo' while quota rejects setItem.
+      fireEvent.change(accountSelect, { target: { value: 'all' } });
+      fireEvent.change(costSelect, { target: { value: 'fifo' } });
+
+      expect(await screen.findByText('视图偏好未保存')).toBeInTheDocument();
+      // Stale keys were evicted so remount does NOT silently revive #2 or avg.
+      first.unmount();
+      vi.clearAllMocks();
+      getAccounts.mockResolvedValue(accountsPayload);
+
+      render(<PortfolioPage />);
+      await waitForInitialLoad();
+      expect(screen.getAllByRole('combobox')[0]).toHaveValue('all');
+      expect(screen.getAllByRole('combobox')[1]).toHaveValue('fifo');
     } finally {
       if (originalDescriptor) {
         Object.defineProperty(window, 'localStorage', originalDescriptor);
@@ -4117,22 +4134,131 @@ describe('PortfolioPage FX refresh', () => {
     }
   });
 
-  it('preserves persisted account and surfaces error cleanly if getAccounts fails during restore', async () => {
-    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, '2');
-    getAccounts.mockRejectedValueOnce(
-      createApiError(createParsedApiError({ title: '账户加载失败', message: 'Accounts endpoint 503' })),
-    );
+  it('offers in-place retry and avoids fake empty-ledger message when getAccounts fails transiently (OR-COR-dac9746c)', async () => {
+    const accountsPayload = makeAccounts([
+      { id: 1, name: 'Main' },
+      { id: 2, name: 'US Margin', market: 'us', baseCurrency: 'USD' },
+    ]);
+    const acc2Raw = serializeStoredPortfolioAccount(buildPortfolioAccountFingerprint(accountsPayload.accounts[1])!);
+    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, acc2Raw);
+
+    getAccounts
+      .mockRejectedValueOnce(
+        createApiError(createParsedApiError({ title: '账户加载失败', message: 'Accounts endpoint 503' })),
+      )
+      .mockResolvedValueOnce(accountsPayload);
 
     render(<PortfolioPage />);
 
     expect(await screen.findByText('账户加载失败')).toBeInTheDocument();
-    expect(screen.getByText('Accounts endpoint 503')).toBeInTheDocument();
-    // Should not fire an unvalidated query for account 2 or clobber saved preference.
+    expect(screen.getByText('暂未加载事件流水')).toBeInTheDocument();
+    expect(screen.queryByText('暂无流水')).not.toBeInTheDocument();
     expect(getSnapshot).not.toHaveBeenCalled();
     expect(listTrades).not.toHaveBeenCalled();
-    expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe('2');
-    // Loading placeholder should settle once getAccounts rejects.
-    expect(screen.queryByText('刷新中...')).not.toBeInTheDocument();
-    expect(screen.getByText('持仓快照不可用')).toBeInTheDocument();
+    expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe(acc2Raw);
+
+    // Retry in-place without reloading the page.
+    fireEvent.click(screen.getByRole('button', { name: '重试加载账户' }));
+
+    await waitFor(() => expect(getSnapshot).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(listTrades).toHaveBeenCalledTimes(1));
+    expect(screen.getAllByRole('combobox')[0]).toHaveValue('2');
+    expect(getSnapshot).toHaveBeenCalledWith({
+      accountId: 2,
+      costMethod: 'fifo',
+      includeRealtime: false,
+    });
+  });
+
+  it('restores account and cost method from Desktop IPC bridge across backend port changes (OR-COM-fe0674e6)', async () => {
+    const accountsPayload = makeAccounts([
+      { id: 1, name: 'Main' },
+      { id: 2, name: 'US Margin', market: 'us', baseCurrency: 'USD' },
+    ]);
+    const acc2Fingerprint = buildPortfolioAccountFingerprint(accountsPayload.accounts[1])!;
+    const setPortfolioPreferences = vi.fn().mockResolvedValue({ ok: true, skipped: false });
+    const getPortfolioPreferences = vi.fn().mockResolvedValue({
+      selectedAccount: acc2Fingerprint,
+      costMethod: 'avg',
+    });
+
+    // Empty localStorage simulates Desktop restarting on port 8001 instead of 8000.
+    window.localStorage.clear();
+    (window as { dsaDesktop?: unknown }).dsaDesktop = {
+      version: '3.36.0',
+      getPortfolioPreferences,
+      setPortfolioPreferences,
+    };
+
+    try {
+      getAccounts.mockResolvedValue(accountsPayload);
+      render(<PortfolioPage />);
+      await waitForInitialLoad();
+
+      const [accountSelect, costSelect] = screen.getAllByRole('combobox');
+      expect(getPortfolioPreferences).toHaveBeenCalledTimes(1);
+      expect(accountSelect).toHaveValue('2');
+      expect(costSelect).toHaveValue('avg');
+      expect(getSnapshot).toHaveBeenCalledWith({
+        accountId: 2,
+        costMethod: 'avg',
+        includeRealtime: false,
+      });
+
+      // Subsequent changes sync back to Desktop IPC bridge.
+      fireEvent.change(accountSelect, { target: { value: '1' } });
+      await waitFor(() => {
+        expect(setPortfolioPreferences).toHaveBeenCalledWith({
+          selectedAccount: buildPortfolioAccountFingerprint(accountsPayload.accounts[0]),
+        });
+      });
+    } finally {
+      delete (window as { dsaDesktop?: unknown }).dsaDesktop;
+    }
+  });
+
+  it('updates persisted fingerprint on account creation and deletion', async () => {
+    const mainAccounts = makeAccounts([{ id: 1, name: 'Main' }]);
+    const createdAccount = {
+      id: 7,
+      name: 'HK Account',
+      broker: 'Demo',
+      market: 'hk' as const,
+      baseCurrency: 'HKD',
+      isActive: true,
+      ownerId: null,
+      createdAt: '2026-06-18T00:00:00Z',
+      updatedAt: '2026-06-18T00:00:00Z',
+    };
+    getAccounts.mockResolvedValue(mainAccounts);
+    createAccount.mockResolvedValue(createdAccount);
+
+    const { unmount } = render(<PortfolioPage />);
+    await waitForInitialLoad();
+
+    getAccounts.mockResolvedValue({ accounts: [...mainAccounts.accounts, createdAccount] });
+    fireEvent.click(screen.getByRole('button', { name: '新建账户' }));
+    fireEvent.change(screen.getByPlaceholderText('账户名称（必填）'), { target: { value: 'HK Account' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建账户' }));
+
+    await waitFor(() => {
+      const raw = window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY);
+      expect(raw).toBeTruthy();
+      expect(JSON.parse(raw!).accountId).toBe(7);
+    });
+
+    getAccounts.mockResolvedValue(mainAccounts);
+    fireEvent.click(screen.getByRole('button', { name: '删除账户' }));
+    const confirmDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认删除' }));
+
+    await waitFor(() => {
+      expect(deleteAccount).toHaveBeenCalledWith(7);
+      const raw = window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY);
+      expect(raw).toBeTruthy();
+      expect(JSON.parse(raw!).accountId).toBe(1);
+    });
+
+    unmount();
   });
 });

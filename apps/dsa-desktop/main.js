@@ -57,6 +57,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const DESKTOP_UPDATE_BACKUP_DIR = '.dsa-desktop-update-backup';
 const DESKTOP_UPDATE_BACKUP_STAGING_PREFIX = `${DESKTOP_UPDATE_BACKUP_DIR}.staging-`;
 const DESKTOP_UPDATE_BACKUP_MANIFEST_FILE = 'runtime-state.json';
+const DESKTOP_PORTFOLIO_PREFERENCES_FILE = 'portfolio-preferences.json';
 const DESKTOP_BACKEND_DEFAULT_HOST = '127.0.0.1';
 const DESKTOP_SESSION_COOKIE_NAME = 'dsa_desktop_session';
 const DESKTOP_SESSION_ENV_VAR = 'DSA_DESKTOP_SESSION_TOKEN';
@@ -3602,9 +3603,120 @@ ipcMain.handle('desktop:open-logs-dir', async (event) => {
   assertMainWindowSender(event, 'Open logs directory');
   return openDesktopLogsDir();
 });
+function sanitizePortfolioAccountFingerprint(raw) {
+  if (raw === 'all') {
+    return 'all';
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const accountId = Number(raw.accountId);
+  if (!Number.isSafeInteger(accountId) || accountId <= 0) {
+    return null;
+  }
+  const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 200) : '';
+  const market = typeof raw.market === 'string' ? raw.market.trim().slice(0, 32) : '';
+  const baseCurrency = typeof raw.baseCurrency === 'string' ? raw.baseCurrency.trim().slice(0, 16) : '';
+  const createdAt = typeof raw.createdAt === 'string' ? raw.createdAt.trim().slice(0, 64) : '';
+  const broker = typeof raw.broker === 'string'
+    ? (raw.broker.trim().slice(0, 200) || null)
+    : null;
+  if (!name || !market || !baseCurrency || !createdAt) {
+    return null;
+  }
+  return {
+    accountId,
+    name,
+    broker,
+    market,
+    baseCurrency,
+    createdAt,
+  };
+}
+
+function sanitizePortfolioCostMethod(raw) {
+  if (raw === 'fifo' || raw === 'avg') {
+    return raw;
+  }
+  return null;
+}
+
+function sanitizeDesktopPortfolioPreferences(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { selectedAccount: null, costMethod: null };
+  }
+  return {
+    selectedAccount: sanitizePortfolioAccountFingerprint(raw.selectedAccount),
+    costMethod: sanitizePortfolioCostMethod(raw.costMethod),
+  };
+}
+
+function resolveDesktopPortfolioPreferencesPath(appDir = resolveAppDir()) {
+  return path.join(appDir, DESKTOP_PORTFOLIO_PREFERENCES_FILE);
+}
+
+function readDesktopPortfolioPreferences({ appDir = resolveAppDir() } = {}) {
+  const filePath = resolveDesktopPortfolioPreferencesPath(appDir);
+  try {
+    if (!fs.existsSync(filePath)) {
+      return { selectedAccount: null, costMethod: null };
+    }
+    const content = fs.readFileSync(filePath, 'utf-8');
+    return sanitizeDesktopPortfolioPreferences(JSON.parse(content));
+  } catch (_error) {
+    return { selectedAccount: null, costMethod: null };
+  }
+}
+
+function writeDesktopPortfolioPreferences(payload, { appDir = resolveAppDir() } = {}) {
+  const filePath = resolveDesktopPortfolioPreferencesPath(appDir);
+  const current = readDesktopPortfolioPreferences({ appDir });
+  const input = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+
+  if (Object.prototype.hasOwnProperty.call(input, 'expectedSelectedAccount')) {
+    const expected = sanitizePortfolioAccountFingerprint(input.expectedSelectedAccount);
+    if (JSON.stringify(current.selectedAccount) !== JSON.stringify(expected)) {
+      return { ok: true, skipped: true, preferences: current };
+    }
+  }
+
+  const next = {
+    selectedAccount: Object.prototype.hasOwnProperty.call(input, 'selectedAccount')
+      ? sanitizePortfolioAccountFingerprint(input.selectedAccount)
+      : current.selectedAccount,
+    costMethod: Object.prototype.hasOwnProperty.call(input, 'costMethod')
+      ? sanitizePortfolioCostMethod(input.costMethod)
+      : current.costMethod,
+  };
+
+  const tempPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    ensureDirectory(appDir);
+    fs.writeFileSync(tempPath, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
+    fs.renameSync(tempPath, filePath);
+    return { ok: true, skipped: false, preferences: next };
+  } catch (error) {
+    try {
+      if (fs.existsSync(tempPath)) {
+        fs.unlinkSync(tempPath);
+      }
+    } catch (_cleanupError) {
+    }
+    return { ok: false, skipped: false, error: String(error), preferences: current };
+  }
+}
+
 ipcMain.handle('desktop:copy-startup-diagnostics', (event) => {
   assertMainWindowSender(event, 'Copy startup diagnostics');
   return copyDesktopStartupDiagnostics();
+});
+ipcMain.handle('desktop:get-portfolio-preferences', (event) => {
+  assertMainWindowSender(event, 'Portfolio preferences read');
+  return readDesktopPortfolioPreferences();
+});
+ipcMain.handle('desktop:set-portfolio-preferences', (event, payload) => {
+  assertMainWindowSender(event, 'Portfolio preferences write');
+  return writeDesktopPortfolioPreferences(payload);
 });
 
 async function createWindow() {
@@ -3866,6 +3978,7 @@ module.exports = {
   openSafeExternalUrl,
   parseSemver,
   readEnvFileValue,
+  readDesktopPortfolioPreferences,
   redactDiagnosticText,
   resolveAppDir,
   resolveBackendBindHost,
@@ -3880,6 +3993,7 @@ module.exports = {
   stripDesktopSessionCookieHeader,
   verifyDesktopHealthProof,
   waitForHealth,
+  writeDesktopPortfolioPreferences,
   __getDesktopSessionTokenForTest() {
     return ensureDesktopSessionToken();
   },
