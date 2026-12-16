@@ -10,9 +10,15 @@ Design rules:
   ad-hoc equity closures (e.g., National Days of Mourning such as 2018-12-05
   and 2025-01-09, verified open against ``us_futures``) where COMEX/NYMEX
   metals and energy futures traded normal full sessions and published official
-  daily settlements, and applying COMEX/NYMEX regular close (16:00
-  America/Chicago, DST-aware) and shortened early-close sessions (12:45
-  America/Chicago on Black Friday / Christmas Eve).
+  daily settlements.
+- Conservatively applies COMEX/NYMEX regular close (16:00 America/Chicago,
+  DST-aware) unless an explicit per-date ``early_closes`` override is supplied.
+  Equity ``XNYS`` early closes (e.g., Black Friday, Christmas Eve, July 3rd)
+  are intentionally NOT mapped to a shorter close because CME metals/energy
+  holiday close times differ from equity half-days and vary by holiday and year
+  (e.g., 13:45 CT on day-after-Thanksgiving, regular 16:00 CT on some July 3rd
+  sessions); defaulting to 16:00 CT prevents premature lookahead leakage across
+  all years.
 - Enforces a conservative post-close publication buffer for daily Yahoo bars
   (default 30 minutes, internal policy) so unfinished or unsettled bars cannot
   leak across an analysis cutoff timestamp.
@@ -38,12 +44,12 @@ _CME_TZ = ZoneInfo("America/Chicago")
 _SHFE_TZ = ZoneInfo("Asia/Shanghai")
 
 _CME_REGULAR_CLOSE = time(16, 0)
-_CME_EARLY_CLOSE = time(12, 45)
 _SHFE_REGULAR_CLOSE = time(15, 0)
 
 # XNYS aligns with COMEX/NYMEX daily settlement trade dates (excludes US federal
-# holidays where Globex has no separate daily settlement) and identifies
-# shortened US market sessions (Black Friday, Christmas Eve).
+# holidays where Globex has no separate daily settlement). Equity early_closes
+# on XNYS are NOT automatically reused because CME metals/energy holiday close
+# times differ from NYSE equity half-days (e.g., 13:45 CT on Black Friday).
 _EXCHANGE_CALENDAR_CODE: Mapping[str, str] = {
     "COMEX": "XNYS",
     "NYMEX": "XNYS",
@@ -63,11 +69,6 @@ _EXCHANGE_REGULAR_CLOSE: Mapping[str, time] = {
     "NYMEX": _CME_REGULAR_CLOSE,
     "SHFE": _SHFE_REGULAR_CLOSE,
     "INE": _SHFE_REGULAR_CLOSE,
-}
-
-_EXCHANGE_EARLY_CLOSE: Mapping[str, time] = {
-    "COMEX": _CME_EARLY_CLOSE,
-    "NYMEX": _CME_EARLY_CLOSE,
 }
 
 _CALENDAR_CACHE: dict[str, object] = {}
@@ -161,19 +162,6 @@ def _is_us_futures_session(
         return bool(us_futures_cal.is_session(candidate.isoformat()))
     except Exception:  # noqa: BLE001 - out-of-range fallback
         return True
-def _extract_calendar_early_close_dates(cal: object) -> set[date]:
-    raw_early = getattr(cal, "early_closes", None)
-    if raw_early is None:
-        return set()
-    dates: set[date] = set()
-    try:
-        for ts in raw_early:
-            d = ts.date() if hasattr(ts, "date") else ts
-            if isinstance(d, date):
-                dates.add(d)
-    except Exception:  # noqa: BLE001 - stub calendars may omit early_closes
-        return set()
-    return dates
 
 
 def resolve_exchange_sessions(
@@ -190,6 +178,9 @@ def resolve_exchange_sessions(
 
     Never fabricates weekday sessions when ``exchange_calendars`` is unavailable:
     returns ``(None, False)`` so callers degrade explicitly to ``calendar_unknown``.
+    Unverified equity ``XNYS`` early-close dates conservatively use the
+    exchange's regular close (16:00 America/Chicago for COMEX/NYMEX) unless an
+    explicit per-date ``early_closes`` override is supplied.
     """
     if start_date > end_date:
         return (), True
@@ -227,8 +218,6 @@ def resolve_exchange_sessions(
         )
         return None, False
 
-    calendar_early_dates = _extract_calendar_early_close_dates(cal)
-    default_early_time = _EXCHANGE_EARLY_CLOSE.get(normalized)
     early_map = early_closes or {}
     session_dates_set: set[date] = set()
     for ts in raw_sessions:
@@ -258,8 +247,6 @@ def resolve_exchange_sessions(
     sessions: list[CommoditySession] = []
     for session_date in sorted(session_dates_set):
         close_override = early_map.get(session_date)
-        if close_override is None and default_early_time is not None and session_date in calendar_early_dates:
-            close_override = default_early_time
         close_utc = session_close_utc(
             normalized,
             session_date,

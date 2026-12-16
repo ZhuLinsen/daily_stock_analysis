@@ -81,20 +81,34 @@ class TestCmeSessionCloseAndDst:
         ]
 
     def test_early_close_and_holiday_exclusion(self) -> None:
-        # Nov 26 Thanksgiving closed; Nov 27 early close at 12:45 CST (18:45 UTC).
+        # Nov 26 Thanksgiving closed; explicit confirmed Nov 27 early close at 13:45 CST (19:45 UTC).
         cal = _StubCalendar([date(2026, 11, 25), date(2026, 11, 27)])
         sessions, known = resolve_exchange_sessions(
             "COMEX",
             start_date=date(2026, 11, 25),
             end_date=date(2026, 11, 27),
-            early_closes={date(2026, 11, 27): time(12, 45)},
+            early_closes={date(2026, 11, 27): time(13, 45)},
             calendar_loader=lambda _code: cal,
         )
         assert known is True
         assert sessions is not None
         assert [s.trade_date for s in sessions] == [date(2026, 11, 25), date(2026, 11, 27)]
-        assert sessions[-1].close_at == datetime(2026, 11, 27, 18, 45, tzinfo=timezone.utc)
-        assert sessions[-1].eligible_at == datetime(2026, 11, 27, 19, 15, tzinfo=timezone.utc)
+        assert sessions[-1].close_at == datetime(2026, 11, 27, 19, 45, tzinfo=timezone.utc)
+        assert sessions[-1].eligible_at == datetime(2026, 11, 27, 20, 15, tzinfo=timezone.utc)
+
+        # Without explicit early_closes override, even a calendar exposing equity early_closes
+        # conservatively uses regular 16:00 CST close (22:00 UTC, eligible 22:30 UTC).
+        cal.early_closes = [SimpleNamespace(date=lambda: date(2026, 11, 27))]
+        conservative_sessions, conservative_known = resolve_exchange_sessions(
+            "COMEX",
+            start_date=date(2026, 11, 25),
+            end_date=date(2026, 11, 27),
+            calendar_loader=lambda _code: cal,
+        )
+        assert conservative_known is True
+        assert conservative_sessions is not None
+        assert conservative_sessions[-1].close_at == datetime(2026, 11, 27, 22, 0, tzinfo=timezone.utc)
+        assert conservative_sessions[-1].eligible_at == datetime(2026, 11, 27, 22, 30, tzinfo=timezone.utc)
 
     def test_calendar_unavailable_returns_unknown_without_inventing_weekdays(self) -> None:
         visible, known = resolve_visible_sessions(
@@ -214,20 +228,90 @@ class TestDomesticShfeNightSessionAttribution:
 
 
 class TestRealExchangeCalendarAndCrossMarketHolidays:
-    def test_real_xnys_calendar_excludes_thanksgiving_and_detects_black_friday_early_close(self) -> None:
+    @pytest.mark.parametrize("exchange", ["COMEX", "NYMEX"])
+    def test_real_xnys_calendar_excludes_thanksgiving_and_uses_conservative_close_on_black_friday(
+        self,
+        exchange: str,
+    ) -> None:
+        """OR-COR-e7b6a9d3: do not inherit XNYS equity early close (12:45 CT) for COMEX/NYMEX.
+
+        On 2026-11-27 (day after US Thanksgiving), CME metals & energy close at 13:45 CT
+        (19:45 UTC), NOT 12:45 CT (18:45 UTC). Without an explicit exchange-specific
+        early-close override, resolve_exchange_sessions conservatively applies regular
+        16:00 CT (22:00 UTC) + 30 min buffer (22:30 UTC) so 19:15-20:15 UTC cutoffs
+        never prematurely expose same-day bars.
+        """
         pytest.importorskip("exchange_calendars")
         sessions, known = resolve_exchange_sessions(
-            "COMEX",
+            exchange,
             start_date=date(2026, 11, 25),
             end_date=date(2026, 11, 27),
         )
         assert known is True
         assert sessions is not None
-        # Thanksgiving 2026-11-26 has no COMEX settlement; Black Friday closes early at 12:45 CST (18:45 UTC).
+        # Thanksgiving 2026-11-26 has no COMEX/NYMEX settlement; Black Friday uses conservative 16:00 CST (22:00 UTC).
         assert [s.trade_date for s in sessions] == [date(2026, 11, 25), date(2026, 11, 27)]
         assert sessions[0].close_at == datetime(2026, 11, 25, 22, 0, tzinfo=timezone.utc)
-        assert sessions[1].close_at == datetime(2026, 11, 27, 18, 45, tzinfo=timezone.utc)
-        assert sessions[1].eligible_at == datetime(2026, 11, 27, 19, 15, tzinfo=timezone.utc)
+        assert sessions[1].close_at == datetime(2026, 11, 27, 22, 0, tzinfo=timezone.utc)
+        assert sessions[1].eligible_at == datetime(2026, 11, 27, 22, 30, tzinfo=timezone.utc)
+
+        # Every cutoff in 19:15..20:15 UTC (and up to 22:29 UTC) MUST treat 2026-11-27 as ineligible.
+        for cutoff in (
+            datetime(2026, 11, 27, 19, 15, tzinfo=timezone.utc),
+            datetime(2026, 11, 27, 19, 20, tzinfo=timezone.utc),
+            datetime(2026, 11, 27, 19, 45, tzinfo=timezone.utc),
+            datetime(2026, 11, 27, 20, 15, tzinfo=timezone.utc),
+            datetime(2026, 11, 27, 22, 29, tzinfo=timezone.utc),
+        ):
+            visible, vis_known = resolve_visible_sessions(exchange, cutoff_at=cutoff)
+            assert vis_known is True
+            assert visible is not None
+            assert visible[-1].trade_date == date(2026, 11, 25)
+            assert date(2026, 11, 27) not in [s.trade_date for s in visible]
+
+        # Post-close + 30 min publication buffer (22:30 UTC) makes 2026-11-27 eligible.
+        visible_after, vis_after_known = resolve_visible_sessions(
+            exchange,
+            cutoff_at=datetime(2026, 11, 27, 22, 30, tzinfo=timezone.utc),
+        )
+        assert vis_after_known is True
+        assert visible_after is not None
+        assert visible_after[-1].trade_date == date(2026, 11, 27)
+
+    @pytest.mark.parametrize(
+        ("target_date", "expected_close_utc", "expected_eligible_utc"),
+        [
+            # 2025-07-03 (CDT, UTC-5): XNYS early close, CME metals/energy regular 16:00 CDT -> 21:00 UTC.
+            (
+                date(2025, 7, 3),
+                datetime(2025, 7, 3, 21, 0, tzinfo=timezone.utc),
+                datetime(2025, 7, 3, 21, 30, tzinfo=timezone.utc),
+            ),
+            # 2026-12-24 (CST, UTC-6): XNYS early close, conservatively 16:00 CST -> 22:00 UTC unless overridden.
+            (
+                date(2026, 12, 24),
+                datetime(2026, 12, 24, 22, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 24, 22, 30, tzinfo=timezone.utc),
+            ),
+        ],
+    )
+    def test_real_xnys_other_early_close_days_use_conservative_regular_close(
+        self,
+        target_date: date,
+        expected_close_utc: datetime,
+        expected_eligible_utc: datetime,
+    ) -> None:
+        pytest.importorskip("exchange_calendars")
+        sessions, known = resolve_exchange_sessions(
+            "COMEX",
+            start_date=target_date,
+            end_date=target_date,
+        )
+        assert known is True
+        assert sessions is not None
+        assert len(sessions) == 1
+        assert sessions[0].close_at == expected_close_utc
+        assert sessions[0].eligible_at == expected_eligible_utc
 
     @pytest.mark.parametrize("exchange", ["COMEX", "NYMEX"])
     def test_real_calendar_includes_settlement_on_nyse_national_day_of_mourning(self, exchange: str) -> None:

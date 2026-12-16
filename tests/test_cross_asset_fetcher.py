@@ -1594,3 +1594,57 @@ class TestCommoditiesIssue2823:
         assert gold.symbol == "GCZ26.CMX"
         assert gold.is_proxy is False
         assert "GC=F" not in requested_symbols
+
+    def test_black_friday_2026_11_27_prevents_premature_same_day_leak_until_conservative_close(self):
+        """OR-COR-e7b6a9d3 end-to-end cutoff guard on 2026-11-27 across COMEX and NYMEX."""
+        pytest.importorskip("exchange_calendars")
+        idx = pd.DatetimeIndex(["2026-11-24", "2026-11-25", "2026-11-27"])
+        frames = {
+            "HGH27.CMX": pd.DataFrame({"Close": [6.30, 6.40, 6.99]}, index=idx),
+            "GCG27.CMX": pd.DataFrame({"Close": [2600.0, 2620.0, 2750.0]}, index=idx),
+            "SIH27.CMX": pd.DataFrame({"Close": [30.0, 30.5, 33.0]}, index=idx),
+            "CLF27.NYM": pd.DataFrame({"Close": [70.0, 71.0, 78.0]}, index=idx),
+        }
+        expected_nov25 = {"COPPER": 6.40, "GOLD": 2620.0, "SILVER": 30.5, "CRUDE_OIL": 71.0}
+        expected_nov27 = {"COPPER": 6.99, "GOLD": 2750.0, "SILVER": 33.0, "CRUDE_OIL": 78.0}
+
+        fetcher = CrossAssetFetcher(timeout_seconds=8.0, stale_days=2)
+        with _patch_yf({}), patch.object(
+            CrossAssetFetcher,
+            "_fetch_yf_commodity_history",
+            new=staticmethod(lambda sym, *, start, end, timeout=None: frames.get(sym)),
+        ):
+            for cutoff in (
+                datetime(2026, 11, 27, 19, 15, tzinfo=timezone.utc),
+                datetime(2026, 11, 27, 19, 20, tzinfo=timezone.utc),
+                datetime(2026, 11, 27, 20, 15, tzinfo=timezone.utc),
+            ):
+                snap = fetcher.fetch_market_snapshot("us", date(2026, 11, 27), cutoff_at=cutoff)
+                for key, nov25_val in expected_nov25.items():
+                    item = snap["commodities"][key]
+                    assert item.status == "ok"
+                    assert item.as_of == "2026-11-25"
+                    assert item.value == pytest.approx(nov25_val)
+                    assert item.stale is False
+                    assert item.window_1d is not None
+                    assert item.window_1d.start == "2026-11-24"
+                    assert item.window_1d.end == "2026-11-25"
+                    assert item.window_1d.state == "comparable"
+                    assert "calendar_session_mismatch" not in (item.limitations or [])
+
+            snap_after = fetcher.fetch_market_snapshot(
+                "us",
+                date(2026, 11, 27),
+                cutoff_at=datetime(2026, 11, 27, 22, 30, tzinfo=timezone.utc),
+            )
+            for key, nov27_val in expected_nov27.items():
+                item = snap_after["commodities"][key]
+                assert item.status == "ok"
+                assert item.as_of == "2026-11-27"
+                assert item.as_of_timestamp == datetime(2026, 11, 27, 22, 0, tzinfo=timezone.utc)
+                assert item.value == pytest.approx(nov27_val)
+                assert item.stale is False
+                assert item.window_1d is not None
+                assert item.window_1d.start == "2026-11-25"
+                assert item.window_1d.end == "2026-11-27"
+                assert item.window_1d.state == "comparable"
