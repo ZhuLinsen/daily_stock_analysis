@@ -189,8 +189,16 @@ def _worker_console() -> Any:
 
 
 _WORKER_QUERY_SECRET = re.compile(
-    r"([?&](?:token|api_?key|access_token|key)=)[^&#\s]+", re.IGNORECASE,
+    r"([?&](?:token|api_?key|access_token|key|secret|sign)=)[^&#\s'\"]+", re.IGNORECASE,
 )
+_WORKER_TELEGRAM_BOT_PATH_SECRET = re.compile(
+    r"(/bot)([^/\s?#'\"]+)(?=/[A-Za-z][A-Za-z0-9_]*)", re.IGNORECASE,
+)
+
+
+def _sanitize_worker_text(text: str) -> str:
+    redacted = _WORKER_QUERY_SECRET.sub(r"\1***", text)
+    return _WORKER_TELEGRAM_BOT_PATH_SECRET.sub(r"\1***", redacted)
 
 
 class _WorkerFormatter(logging.Formatter):
@@ -201,7 +209,7 @@ class _WorkerFormatter(logging.Formatter):
         self.original = original or logging.Formatter()
 
     def format(self, record: logging.LogRecord) -> str:
-        return _WORKER_QUERY_SECRET.sub(r"\1***", self.original.format(record))
+        return _sanitize_worker_text(self.original.format(record))
 
 
 def _initialize_child_worker_logging(config: Any, log_id: str, result_queue: Any = None) -> bool:
@@ -323,7 +331,7 @@ def _run_scheduled_analysis_process(
         _flush_logging_handlers()
         result_queue.put({
             "success": success,
-            "error": _WORKER_QUERY_SECRET.sub(r"\1***", service._last_error) if service._last_error else None,
+            "error": _sanitize_worker_text(service._last_error) if service._last_error else None,
             "skipped": service._last_skip_reason,
             # OR-COR-a35bdd10：子进程内被推迟的企微推送，交父进程代发。
             "pending_wecom_reports": _drain_pending_wecom_reports(),
@@ -535,6 +543,7 @@ class RuntimeSchedulerService:
         self._last_run_at: Optional[str] = None
         self._last_success_at: Optional[str] = None
         self._last_error: Optional[str] = None
+        self._last_warning: Optional[str] = None
         self._last_skipped_at: Optional[str] = None
         self._last_skip_reason: Optional[str] = None
         # One instance may run many sequential workers. Distinct services,
@@ -792,6 +801,7 @@ class RuntimeSchedulerService:
                 process.start()
                 self._analysis_process = process
                 self._last_run_at = run_started_at.isoformat()
+                self._last_warning = None
 
             result = None
             deadline = time.monotonic() + timeout
@@ -802,11 +812,14 @@ class RuntimeSchedulerService:
                 try:
                     result = result_queue.get(timeout=min(0.2, remaining))
                     if result and result.get("event") == "worker_log_unavailable":
-                        logger.warning(
-                            "Scheduled worker %s could not open or write log files. "
-                            "Check LOG_DIR permissions and free disk space. Analysis is continuing.",
-                            self._worker_log_id,
+                        warning_message = (
+                            f"Scheduled worker {self._worker_log_id} could not open or write log files. "
+                            "Check LOG_DIR permissions and free disk space. Analysis is continuing."
                         )
+                        with self._analysis_process_lock:
+                            if generation == self._analysis_generation:
+                                self._last_warning = warning_message
+                        logger.warning("%s", warning_message)
                         result = None
                 except Empty:
                     if not process.is_alive():
@@ -1275,6 +1288,7 @@ class RuntimeSchedulerService:
             # Unlocked read: may briefly show the baseline timeout string
             # until _apply_timeout_partial_outcome finishes. See that method.
             "last_error": self._last_error,
+            "last_warning": self._last_warning,
             "last_skipped_at": self._last_skipped_at,
             "last_skip_reason": self._last_skip_reason,
         }

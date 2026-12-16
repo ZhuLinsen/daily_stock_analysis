@@ -1931,6 +1931,89 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
             self.assertEqual(worker_summary["exitcode"], 0)
             self.assertTrue(worker_summary["success"], f"Worker reported error: {worker_summary}")
 
+    def test_worker_sanitizer_masks_telegram_bot_token_in_url_path_and_query(self) -> None:
+        from src.services.runtime_scheduler import _WorkerFormatter, _sanitize_worker_text
+
+        token = "987654321:AAFakeTelegramSecretToken_xyz"
+        err_msg = (
+            "HTTPSConnectionPool(host='api.telegram.org', port=443): "
+            f"Max retries exceeded with url: /bot{token}/sendMessage "
+            f"(Caused by NewConnectionError) and https://api.telegram.org/bot{token}/sendDocument?token=extra_secret"
+        )
+        sanitized = _sanitize_worker_text(err_msg)
+        self.assertNotIn(token, sanitized)
+        self.assertNotIn("extra_secret", sanitized)
+        self.assertIn("/bot***/sendMessage", sanitized)
+        self.assertIn("/bot***/sendDocument?token=***", sanitized)
+        # Non-credential repository paths containing /bot/ must stay untouched.
+        self.assertEqual(_sanitize_worker_text("/app/bot/dispatcher.py:12"), "/app/bot/dispatcher.py:12")
+
+        formatter = _WorkerFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        record = logging.LogRecord(
+            name="src.notification_sender.telegram_sender",
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg="Telegram send failed: %s",
+            args=(err_msg,),
+            exc_info=None,
+        )
+        formatted = formatter.format(record)
+        self.assertNotIn(token, formatted)
+        self.assertIn("/bot***/sendMessage", formatted)
+
+    def test_worker_log_unavailable_persists_last_warning_in_scheduler_status(self) -> None:
+        from queue import Queue
+
+        class _FakeQueue(Queue):
+            def cancel_join_thread(self):
+                return None
+
+            def close(self):
+                return None
+
+        class _FakeProcess:
+            def __init__(self, target, args, name):
+                self._queue = args[0]
+                self.pid = 4242
+                self.exitcode = 0
+                self._alive = False
+
+            def start(self):
+                self._queue.put({"event": "worker_log_unavailable"})
+                self._queue.put({"success": True, "error": None, "skipped": None, "pending_wecom_reports": []})
+
+            def is_alive(self):
+                return self._alive
+
+            def join(self, timeout=None):
+                return None
+
+        class _FakeContext:
+            def Queue(self):
+                return _FakeQueue()
+
+            def Process(self, target, args, name):
+                return _FakeProcess(target, args, name)
+
+        config = SimpleNamespace(
+            stock_list=["600519"],
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+            wecom_aibot_enabled=False,
+        )
+        service = RuntimeSchedulerService(config_provider=lambda: config, owns_schedule=True)
+        service._run_lock.acquire()
+        with patch("multiprocessing.get_context", return_value=_FakeContext()):
+            service._run_analysis_with_watchdog(lock_held=True, generation=0)
+
+        status = service.status()
+        self.assertIsNone(status["last_error"])
+        self.assertIsNotNone(status["last_warning"])
+        self.assertIn("could not open or write log files", status["last_warning"])
+        self.assertIn("LOG_DIR", status["last_warning"])
+
 
 if __name__ == "__main__":
     unittest.main()
