@@ -231,11 +231,12 @@ export const ScreeningResultsToolbar: React.FC<{
 };
 
 export const CandidateComparisonMatrix: React.FC<{
+  activeFactors?: ReadonlySet<string>;
   candidates: ScreeningCandidate[];
   language: UiLanguage;
   onRemove: (code: string) => void;
   onClear: () => void;
-}> = ({ candidates, language, onRemove, onClear }) => {
+}> = ({ candidates, language, onRemove, onClear, activeFactors }) => {
   const qcopy = SCREENING_QUANT_TEXT[language];
   const copy = SCREENING_TEXT[language];
 
@@ -299,7 +300,8 @@ export const CandidateComparisonMatrix: React.FC<{
       candidates.flatMap((c) =>
         Object.entries(c.factorScores || {})
           .filter(([, val]) => typeof val === 'number' && Number.isFinite(val))
-          .map(([k]) => normalizeFactorKey(k)),
+          .map(([k]) => normalizeFactorKey(k))
+          .filter((key) => !activeFactors || activeFactors.has(key)),
       ),
     ),
   );

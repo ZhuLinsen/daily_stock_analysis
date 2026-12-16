@@ -66,6 +66,8 @@ class MetricVM:
     label: str
     value: str
     tone: str = "neutral"  # up | down | warn | neutral
+    # Structured cells for rich layouts. Plain-text channels still consume value.
+    pattern_rows: Tuple[Tuple[str, str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -341,7 +343,14 @@ def _build_attribution(signal_attr: Any, labels: Mapping[str, str]) -> Optional[
     )
 
 
-def _build_technicals(data_persp: Mapping[str, Any], labels: Mapping[str, str], lang: str) -> Tuple[MetricVM, ...]:
+def _build_technicals(
+    data_persp: Mapping[str, Any],
+    labels: Mapping[str, str],
+    lang: str,
+    candlestick_patterns: Any = None,
+) -> Tuple[MetricVM, ...]:
+    from src.services.candlestick_evidence import candlestick_display_rows, format_candlestick_evidence
+
     trend = _mapping(data_persp.get("trend_status"))
     price = _mapping(data_persp.get("price_position"))
     chip = _mapping(data_persp.get("chip_structure"))
@@ -361,6 +370,7 @@ def _build_technicals(data_persp: Mapping[str, Any], labels: Mapping[str, str], 
         )
     elif data_persp:
         chip_value = _text(get_chip_unavailable_reason(dict(data_persp), lang))
+    candlestick_text = format_candlestick_evidence(candlestick_patterns, lang)
     return _compact((
         _metric(labels.get("ma_alignment_label", "均线排列"), trend.get("ma_alignment")),
         _metric(labels.get("ma5_label", "MA5"), _format_number(price.get("ma5"))),
@@ -371,6 +381,11 @@ def _build_technicals(data_persp: Mapping[str, Any], labels: Mapping[str, str], 
         _metric(labels.get("support_level_label", "支撑位"), _format_number(price.get("support_level"))),
         _metric(labels.get("resistance_level_label", "压力位"), _format_number(price.get("resistance_level"))),
         _metric(labels.get("chip_label", "筹码"), chip_value),
+        MetricVM(
+            label=labels.get("candlestick_patterns_label", "近期 K 线形态"),
+            value=candlestick_text,
+            pattern_rows=tuple(candlestick_display_rows(candlestick_patterns, lang)),
+        ) if candlestick_text else None,
     ))
 
 
@@ -663,7 +678,12 @@ def build_stock_viewmodel(
         checklist=_build_checklist(battle.get("action_checklist"), labels),
         attribution=_build_attribution(dashboard.get("signal_attribution"), labels),
         snapshot_items=snapshot_items,
-        technicals=_build_technicals(data_persp, labels, lang),
+        technicals=_build_technicals(
+            data_persp,
+            labels,
+            lang,
+            candlestick_patterns=getattr(result, "candlestick_patterns", None),
+        ),
         news_items=_compact((
             _metric(labels.get("earnings_outlook_label", "业绩预期"), intel.get("earnings_outlook")),
             _metric(labels.get("sentiment_summary_label", "舆情情绪"), intel.get("sentiment_summary")),

@@ -1,4 +1,8 @@
-import type { ReportLanguage } from '../types/analysis';
+import type {
+  CandlestickPatternEvidence,
+  CandlestickPatternId,
+  ReportLanguage,
+} from '../types/analysis';
 
 export const normalizeReportLanguage = (value?: string | null): ReportLanguage =>
   value === 'en' ? 'en' : value === 'ko' ? 'ko' : 'zh';
@@ -76,6 +80,7 @@ const REPORT_TEXT = {
     laggingBoard: '领跌',
     neutralBoard: '中性',
     reanalyze: '重新分析',
+    candlestickPatterns: '近期 K 线形态',
     strategyConsensus: {
       title: '多策略共识',
       bull: '多',
@@ -171,6 +176,7 @@ const REPORT_TEXT = {
     laggingBoard: 'Lagging',
     neutralBoard: 'Neutral',
     reanalyze: 'Reanalyze',
+    candlestickPatterns: 'Recent candlestick patterns',
     strategyConsensus: {
       title: 'Multi-Strategy Consensus',
       bull: 'Bull',
@@ -266,6 +272,7 @@ const REPORT_TEXT = {
     laggingBoard: '약세',
     neutralBoard: '중립',
     reanalyze: '재분석',
+    candlestickPatterns: '최근 캔들 패턴',
     strategyConsensus: {
       title: '다중 전략 컨센서스',
       bull: '매수',
@@ -292,3 +299,174 @@ const REPORT_TEXT = {
 } as const;
 
 export const getReportText = (language?: string | null) => REPORT_TEXT[normalizeReportLanguage(language)];
+
+interface CandlestickCatalogEntry {
+  direction: 'bullish' | 'bearish';
+  strength: 'medium' | 'strong';
+  formationRank: number;
+  names: Record<ReportLanguage, string>;
+}
+
+const CANDLESTICK_CATALOG: Record<CandlestickPatternId, CandlestickCatalogEntry> = {
+  morning_star: {
+    direction: 'bullish',
+    strength: 'strong',
+    formationRank: 3,
+    names: { zh: '早晨之星', en: 'Morning Star', ko: '샛별형' },
+  },
+  evening_star: {
+    direction: 'bearish',
+    strength: 'strong',
+    formationRank: 3,
+    names: { zh: '黄昏之星', en: 'Evening Star', ko: '저녁별형' },
+  },
+  bullish_engulfing: {
+    direction: 'bullish',
+    strength: 'strong',
+    formationRank: 2,
+    names: { zh: '看涨吞没', en: 'Bullish Engulfing', ko: '상승 장악형' },
+  },
+  bearish_engulfing: {
+    direction: 'bearish',
+    strength: 'strong',
+    formationRank: 2,
+    names: { zh: '看跌吞没', en: 'Bearish Engulfing', ko: '하락 장악형' },
+  },
+  three_white_soldiers: {
+    direction: 'bullish',
+    strength: 'strong',
+    formationRank: 3,
+    names: { zh: '红三兵', en: 'Three White Soldiers', ko: '적삼병' },
+  },
+  three_black_crows: {
+    direction: 'bearish',
+    strength: 'strong',
+    formationRank: 3,
+    names: { zh: '三只乌鸦', en: 'Three Black Crows', ko: '흑삼병' },
+  },
+  hammer: {
+    direction: 'bullish',
+    strength: 'medium',
+    formationRank: 1,
+    names: { zh: '锤子线', en: 'Hammer', ko: '망치형' },
+  },
+  hanging_man: {
+    direction: 'bearish',
+    strength: 'medium',
+    formationRank: 1,
+    names: { zh: '上吊线', en: 'Hanging Man', ko: '교수형' },
+  },
+  inverted_hammer: {
+    direction: 'bullish',
+    strength: 'medium',
+    formationRank: 1,
+    names: { zh: '倒锤子', en: 'Inverted Hammer', ko: '역망치형' },
+  },
+  shooting_star: {
+    direction: 'bearish',
+    strength: 'medium',
+    formationRank: 1,
+    names: { zh: '流星线', en: 'Shooting Star', ko: '유성형' },
+  },
+  double_bottom: {
+    direction: 'bullish',
+    strength: 'strong',
+    formationRank: 4,
+    names: { zh: '双底突破', en: 'Confirmed Double Bottom', ko: '이중 바닥 돌파' },
+  },
+};
+
+const CANDLESTICK_DIRECTION_LABELS: Record<ReportLanguage, Record<'bullish' | 'bearish', string>> = {
+  zh: { bullish: '偏多', bearish: '偏空' },
+  en: { bullish: 'Bullish', bearish: 'Bearish' },
+  ko: { bullish: '상승 우세', bearish: '하락 우세' },
+};
+
+const STRICT_ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+const isStrictIsoCalendarDate = (value: unknown): value is string => {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const match = STRICT_ISO_DATE_RE.exec(value);
+  if (!match) {
+    return false;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  return (
+    utc.getUTCFullYear() === year &&
+    utc.getUTCMonth() === month - 1 &&
+    utc.getUTCDate() === day
+  );
+};
+
+export const getCandlestickRows = (
+  patterns: readonly CandlestickPatternEvidence[] | null | undefined,
+  language?: string | null,
+) => {
+  if (!Array.isArray(patterns) || patterns.length === 0) {
+    return [];
+  }
+  const lang = normalizeReportLanguage(language);
+  const byId = new Map<CandlestickPatternId, CandlestickPatternEvidence>();
+
+  for (const item of patterns) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const { patternId, direction, strength, confirmedDate } = item as Partial<CandlestickPatternEvidence>;
+    if (
+      typeof patternId !== 'string' ||
+      !Object.prototype.hasOwnProperty.call(CANDLESTICK_CATALOG, patternId)
+    ) {
+      continue;
+    }
+    const id = patternId as CandlestickPatternId;
+    const spec = CANDLESTICK_CATALOG[id];
+    if (direction !== spec.direction || strength !== spec.strength) {
+      continue;
+    }
+    if (!isStrictIsoCalendarDate(confirmedDate)) {
+      continue;
+    }
+    const existing = byId.get(id);
+    if (!existing || confirmedDate > existing.confirmedDate) {
+      byId.set(id, {
+        patternId: id,
+        direction: spec.direction,
+        strength: spec.strength,
+        confirmedDate,
+      });
+    }
+  }
+
+  if (byId.size === 0) {
+    return [];
+  }
+
+  const strengthRank = (s: 'medium' | 'strong') => (s === 'strong' ? 3 : 2);
+  const validItems = Array.from(byId.values())
+    .sort((a, b) => {
+      if (a.confirmedDate !== b.confirmedDate) {
+        return a.confirmedDate > b.confirmedDate ? -1 : 1;
+      }
+      const sDiff = strengthRank(b.strength) - strengthRank(a.strength);
+      if (sDiff !== 0) {
+        return sDiff;
+      }
+      const fDiff = CANDLESTICK_CATALOG[b.patternId].formationRank - CANDLESTICK_CATALOG[a.patternId].formationRank;
+      if (fDiff !== 0) {
+        return fDiff;
+      }
+      return a.patternId.localeCompare(b.patternId);
+    })
+    .slice(0, 2);
+  return validItems.map((item) => ({
+    ...item,
+    name: CANDLESTICK_CATALOG[item.patternId].names[lang],
+    label: CANDLESTICK_DIRECTION_LABELS[lang][item.direction],
+  }));
+};

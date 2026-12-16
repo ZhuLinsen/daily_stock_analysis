@@ -7,11 +7,13 @@ Tools:
 """
 
 from datetime import date
+from decimal import Decimal, DecimalException
 import logging
 import math
 from typing import Optional
 
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
+from src.core.candlestick_patterns import detect_candlestick_patterns, to_agent_patterns
 
 logger = logging.getLogger(__name__)
 
@@ -243,7 +245,6 @@ calculate_ma_tool = ToolDefinition(
 def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     """Analyse volume-price patterns over recent trading days."""
     from src.services.history_loader import load_history_df
-    import pandas as pd
 
     df, source = load_history_df(stock_code, days=max(days + 20, 60))
 
@@ -270,9 +271,12 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
 
     # Volume-price correlation (last N days)
     try:
-        import numpy as np
-        vp_corr = float(pd.Series(volume.values, dtype=float).corr(pd.Series(close.values, dtype=float)))
-        vp_corr = round(vp_corr, 3)
+        pairs = df[["volume", "close"]].astype(float).replace([math.inf, -math.inf], float("nan")).dropna()
+        vp_corr = None
+        # Floating-point centering can give a constant decimal series nonzero variance.
+        if pairs["volume"].nunique() > 1 and pairs["close"].nunique() > 1:
+            corr = float(pairs["volume"].corr(pairs["close"]))
+            vp_corr = round(corr, 3) if math.isfinite(corr) else None
     except Exception:
         vp_corr = None
 
@@ -359,161 +363,82 @@ get_volume_analysis_tool = ToolDefinition(
 
 def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
     """Detect common candlestick and chart patterns in recent price history."""
-    from src.services.history_loader import load_history_df
+    from src.services.history_loader import agent_volume_unverified, load_history_df
 
     df, source = load_history_df(stock_code, days=max(days, 120))
 
     if df is None or df.empty:
         return {"error": f"No historical data for {stock_code}"}
 
-    history_close = df["close"].values  # everything loaded: the trend before a candle may precede the scan
+    from src.services.history_loader import closed_agent_bars
+    df = closed_agent_bars(stock_code, df)
+    history = df  # full loaded history: pre-trend before a candle may precede the scan window
     df = df.tail(days).copy().reset_index(drop=True)
     if len(df) < 10:
         return {"error": f"Insufficient data for pattern analysis (got {len(df)} days, need >= 10)"}
 
-    o = df["open"].values
     h = df["high"].values
     l = df["low"].values   # noqa: E741
     c = df["close"].values
-    v = df["volume"].values if "volume" in df.columns else None
 
-    patterns_detected = []
     n = len(c)
-
-    # ---- Helpers ----
-    def body(i):
-        return abs(c[i] - o[i])
-
-    def upper_shadow(i):
-        return h[i] - max(c[i], o[i])
-
-    def lower_shadow(i):
-        return min(c[i], o[i]) - l[i]
-
-    def is_bullish(i):
-        return c[i] > o[i]
-
-    def is_bearish(i):
-        return c[i] < o[i]
-
-    avg_body = sum(body(i) for i in range(n)) / n if n > 0 else 1
-
-    # --- Single-candle patterns (last 3 days) ---
-    for i in range(max(0, n - 3), n):
-        bd = body(i)
-        us = upper_shadow(i)
-        ls = lower_shadow(i)
-        # Long-shadow candles are named by the trend before them: MA5 against MA10 on the closes
-        # before the candle, and only when the last of those closes is beyond MA5 the same way
-        # (below it in a decline, above it in an advance). Otherwise, or with fewer than 10 closes,
-        # the trend is unclear and the candle gets no name.
-        end = len(history_close) - n + i
-        falling = rising = False
-        if end >= 10:
-            before = history_close[end - 10:end]
-            ma5, ma10, prev_close = sum(before[5:]) / 5, sum(before) / 10, before[-1]
-            # isclose: values that tie as quoted can differ by float rounding once summed; a tie is no direction.
-            if not (math.isclose(ma5, ma10) or math.isclose(prev_close, ma5)):
-                falling = ma5 < ma10 and prev_close < ma5
-                rising = ma5 > ma10 and prev_close > ma5
-
-        # Doji
-        if bd < avg_body * 0.1 and (us + ls) > bd * 3:
-            patterns_detected.append({
-                "pattern": "十字星 (Doji)", "type": "reversal_signal",
-                "day_offset": -(n - 1 - i),
-                "strength": "弱", "desc": "多空平衡，可能变盘信号"
-            })
-
-        # Hammer after a decline / Hanging Man after an advance
-        if ls > body(i) * 2 and us < body(i) * 0.5 and (falling or rising):
-            label, desc = (
-                ("锤子线 (Hammer)", "下影线长，潜在支撑/反转") if falling
-                else ("上吊线 (Hanging Man)", "下影线长，上涨后的潜在见顶")
+    expected_sessions = None
+    if "date" in history.columns:
+        try:
+            from data_provider.base import normalize_stock_code
+            from src.core.candlestick_patterns import _coerce_bar_date
+            from src.core.trading_calendar import (
+                get_exchange_sessions_in_range,
+                get_market_for_stock,
             )
-            patterns_detected.append({
-                "pattern": label, "type": "reversal_signal",
-                "day_offset": -(n - 1 - i),
-                "strength": "中", "desc": desc
-            })
 
-        # Inverted Hammer after a decline / Shooting Star after an advance
-        if us > body(i) * 2 and ls < body(i) * 0.5 and (falling or rising):
-            label, signal, desc = (
-                ("倒锤子", "reversal_signal", "上影线长，下跌后的潜在反转") if falling
-                else ("流星线 (Shooting Star)", "bearish_signal", "上影线长，潜在压力/反转")
-            )
-            patterns_detected.append({
-                "pattern": label, "type": signal,
-                "day_offset": -(n - 1 - i),
-                "strength": "中", "desc": desc
-            })
+            parsed_dates = [
+                d
+                for d in (_coerce_bar_date(v) for v in history["date"].tolist())
+                if d is not None
+            ]
+            if parsed_dates and len(parsed_dates) == len(history):
+                mkt = get_market_for_stock(normalize_stock_code(stock_code))
+                if not mkt and str(stock_code or "").strip().lower().startswith(("sh", "sz", "csi")):
+                    mkt = "cn"
+                sessions = (
+                    get_exchange_sessions_in_range(mkt, min(parsed_dates), max(parsed_dates))
+                    if mkt
+                    else None
+                )
+                # Only align to the exchange grid when the input actually consists of
+                # real exchange sessions (preserving synthetic calendar-day fixtures).
+                if sessions and set(parsed_dates).issubset(set(sessions)):
+                    expected_sessions = sessions
+        except Exception:
+            expected_sessions = None
+    hits = detect_candlestick_patterns(
+        history,
+        days=days,
+        expected_sessions=expected_sessions,
+    )
+    patterns_detected = to_agent_patterns(hits)
 
-        # Big bullish / bearish candle
-        if bd > avg_body * 2.5:
-            label = "大阳线" if is_bullish(i) else "大阴线"
-            t = "bullish" if is_bullish(i) else "bearish"
-            patterns_detected.append({
-                "pattern": label, "type": t,
-                "day_offset": -(n - 1 - i),
-                "strength": "强", "desc": "实体大，方向明确"
-            })
-
-    # --- Multi-candle patterns (use last 10 days) ---
-    if n >= 3:
-        i = n - 1
-        # Morning Star (早晨之星) — bottom reversal
-        if (is_bearish(i - 2) and body(i - 2) > avg_body * 1.5
-                and body(i - 1) < avg_body * 0.4
-                and is_bullish(i) and body(i) > avg_body * 1.5
-                and c[i] > (o[i - 2] + c[i - 2]) / 2):
-            patterns_detected.append({
-                "pattern": "早晨之星 (Morning Star)", "type": "bullish_reversal",
-                "day_offset": -2, "strength": "强", "desc": "三根K线底部反转形态"
-            })
-
-        # Evening Star (黄昏之星) — top reversal
-        if (is_bullish(i - 2) and body(i - 2) > avg_body * 1.5
-                and body(i - 1) < avg_body * 0.4
-                and is_bearish(i) and body(i) > avg_body * 1.5
-                and c[i] < (o[i - 2] + c[i - 2]) / 2):
-            patterns_detected.append({
-                "pattern": "黄昏之星 (Evening Star)", "type": "bearish_reversal",
-                "day_offset": -2, "strength": "强", "desc": "三根K线顶部反转形态"
-            })
-
-        # Engulfing (吞没形态)
-        if (is_bullish(i) and is_bearish(i - 1)
-                and o[i] < c[i - 1] and c[i] > o[i - 1]):
-            patterns_detected.append({
-                "pattern": "看涨吞没 (Bullish Engulfing)", "type": "bullish_reversal",
-                "day_offset": -1, "strength": "强", "desc": "阳线完全覆盖前一阴线"
-            })
-        elif (is_bearish(i) and is_bullish(i - 1)
-              and o[i] > c[i - 1] and c[i] < o[i - 1]):
-            patterns_detected.append({
-                "pattern": "看跌吞没 (Bearish Engulfing)", "type": "bearish_reversal",
-                "day_offset": -1, "strength": "强", "desc": "阴线完全覆盖前一阳线"
-            })
-
-    # --- Chart patterns over the window ---
-    # Double bottom detection (简化版: 两个相近低点 + 中间高点)
-    recent_lows_idx = sorted(range(n), key=lambda i: l[i])[:5]
-    if len(recent_lows_idx) >= 2:
-        lo1, lo2 = sorted(recent_lows_idx[:2])
-        if lo2 - lo1 >= 5 and abs(l[lo1] - l[lo2]) / max(l[lo1], l[lo2]) < 0.03:
-            mid_high = max(h[lo1:lo2 + 1])
-            if mid_high > l[lo1] * 1.03:
-                patterns_detected.append({
-                    "pattern": "双底 (Double Bottom)", "type": "bullish_reversal",
-                    "day_offset": -(n - 1 - lo2),
-                    "strength": "强", "desc": "两个相近低点，W型底部形态"
-                })
+    def has_breakout_volume():
+        """Require a complete five-day baseline and a valid volume for the breakout day."""
+        if "volume" not in df:
+            return False
+        try:
+            if df.attrs.get("volume_unverified") or agent_volume_unverified(stock_code):
+                return False
+            # Decimal strings reject boolean flags and preserve equality at the 1.5x boundary.
+            volumes = [Decimal(str(value)) for value in df["volume"].tail(6)]
+            if not all(v.is_finite() and v >= 0 for v in volumes):
+                return False
+            avg_5d = sum(volumes[:-1]) / 5
+            return avg_5d > 0 and volumes[-1] > avg_5d * Decimal("1.5")
+        except (DecimalException, TypeError, ValueError):
+            return False
 
     # Upward breakout: closes above 20d high (excluding last day itself)
     if n >= 21:
         high_20d = max(h[n - 21:n - 1])
-        if c[-1] > high_20d and (v is None or v[-1] > sum(v[n - 6:n - 1]) / 5 * 1.5):
+        if c[-1] > high_20d and has_breakout_volume():
             patterns_detected.append({
                 "pattern": "放量突破20日高点", "type": "bullish_breakout",
                 "day_offset": 0, "strength": "强", "desc": "收盘突破近20日最高，量能配合"

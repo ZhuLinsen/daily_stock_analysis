@@ -719,6 +719,7 @@ class AgentOrchestrator:
                         tc for tc in (stage_result.meta.get("tool_calls_log") or [])
                     )
                     models_used.extend(stage_result.meta.get("models_used", []))
+                    self._merge_stage_tool_failures(ctx, stage_result)
 
                 elapsed_s = time.time() - t0
                 if tech_result.status == StageStatus.FAILED:
@@ -884,6 +885,7 @@ class AgentOrchestrator:
                             tc for tc in (stage_result.meta.get("tool_calls_log") or [])
                         )
                         models_used.extend(stage_result.meta.get("models_used", []))
+                        self._merge_stage_tool_failures(ctx, stage_result)
                         if stage_result.status == StageStatus.FAILED:
                             self._record_degraded_stage(ctx, stage_result.stage_name, stage_result)
                     ctx.opinions.extend(batch.opinions)
@@ -951,6 +953,7 @@ class AgentOrchestrator:
                 tc for tc in (result.meta.get("tool_calls_log") or [])
             )
             models_used.extend(result.meta.get("models_used", []))
+            self._merge_stage_tool_failures(ctx, result)
             elapsed_s = time.time() - t0
             if progress_callback:
                 progress_callback(stream_event(
@@ -1200,6 +1203,8 @@ class AgentOrchestrator:
                 if k not in base_data or base_data[k] != v:
                     ctx.data[k] = v
             for k, v in (sub_ctx.meta or {}).items():
+                if k == "tool_failures":
+                    continue
                 if k not in base_meta or base_meta[k] != v:
                     ctx.meta[k] = v
 
@@ -1213,6 +1218,32 @@ class AgentOrchestrator:
                 ))
 
         return tech_result, intel_result
+
+    @staticmethod
+    def _merge_stage_tool_failures(ctx: AgentContext, stage_result: StageResult) -> None:
+        """Deterministically merge validated low-sensitivity stage tool failures on the main thread."""
+        from src.agent.tool_semantics import (
+            MAX_HANDOFF_FACTS,
+            ToolFailureFact,
+            rank_and_bound_failure_facts,
+        )
+
+        incoming = stage_result.meta.get("tool_failures")
+        if not isinstance(incoming, (list, tuple)):
+            return
+        valid_incoming = [item for item in incoming if type(item) is ToolFailureFact]
+        if not valid_incoming:
+            return
+        existing = ctx.meta.get("tool_failures")
+        valid_existing = (
+            [item for item in existing if type(item) is ToolFailureFact]
+            if isinstance(existing, (list, tuple))
+            else []
+        )
+        ctx.meta["tool_failures"] = rank_and_bound_failure_facts(
+            [*valid_existing, *valid_incoming],
+            limit=MAX_HANDOFF_FACTS,
+        )
 
     def _build_specialist_agents(self, ctx: AgentContext) -> list:
         """Build specialist sub-agents based on requested skills.

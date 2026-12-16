@@ -10,12 +10,36 @@
 """
 
 import logging
+import math
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List
 
 from src.repositories.stock_repo import StockRepository
 
 logger = logging.getLogger(__name__)
+
+
+def _optional_finite_float(value: Any, *, non_negative: bool = False) -> Optional[float]:
+    """Convert optional numeric fields while preserving 0.0 and dropping NaN/Inf."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    if non_negative and numeric < 0.0:
+        return None
+    return numeric
+
+
+def _positive_finite_float(value: Any) -> Optional[float]:
+    """Return a positive finite float for OHLC price fields, or None if unusable."""
+    numeric = _optional_finite_float(value)
+    if numeric is None or numeric <= 0.0:
+        return None
+    return numeric
 
 
 class StockService:
@@ -126,8 +150,14 @@ class StockService:
             # 获取股票名称
             stock_name = manager.get_stock_name(stock_code)
 
-            ohlc_synthesized = bool(getattr(df, "attrs", {}).get("ohlc_synthesized", False))
-            raw_adjustment = getattr(df, "attrs", {}).get("price_adjustment")
+            attrs = getattr(df, "attrs", {}) or {}
+            ohlc_synthesized = bool(attrs.get("ohlc_synthesized", False))
+            volume_unavailable = bool(attrs.get("volume_unavailable", False))
+            amount_unavailable = bool(attrs.get("amount_unavailable", False))
+            volume_missing_dates = set(attrs.get("volume_missing_dates") or ())
+            amount_missing_dates = set(attrs.get("amount_missing_dates") or ())
+            pct_chg_missing_dates = set(attrs.get("pct_chg_missing_dates") or ())
+            raw_adjustment = attrs.get("price_adjustment")
             if isinstance(raw_adjustment, str):
                 normalized_adj = raw_adjustment.strip().lower()
                 if normalized_adj in ("none", "unadjusted"):
@@ -143,24 +173,61 @@ class StockService:
 
             # 转换为响应格式
             data = []
+            any_positive_ohlc = False
+            skipped_invalid_close = 0
             for _, row in df.iterrows():
+                close_val = _positive_finite_float(row.get("close"))
+                if close_val is None:
+                    skipped_invalid_close += 1
+                    continue
+
                 date_val = row.get("date")
                 if hasattr(date_val, "strftime"):
                     date_str = date_val.strftime("%Y-%m-%d")
                 else:
                     date_str = str(date_val)
-                
+
+                if ohlc_synthesized:
+                    open_val, high_val, low_val = 0.0, 0.0, 0.0
+                else:
+                    open_val = _positive_finite_float(row.get("open")) or 0.0
+                    high_val = _positive_finite_float(row.get("high")) or 0.0
+                    low_val = _positive_finite_float(row.get("low")) or 0.0
+                    if open_val > 0.0 or high_val > 0.0 or low_val > 0.0:
+                        any_positive_ohlc = True
+
                 data.append({
                     "date": date_str,
-                    "open": 0.0 if ohlc_synthesized else float(row.get("open", 0)),
-                    "high": 0.0 if ohlc_synthesized else float(row.get("high", 0)),
-                    "low": 0.0 if ohlc_synthesized else float(row.get("low", 0)),
-                    "close": float(row.get("close", 0)),
-                    "volume": float(row.get("volume", 0)) if row.get("volume") else None,
-                    "amount": float(row.get("amount", 0)) if row.get("amount") else None,
-                    "change_percent": float(row.get("pct_chg", 0)) if row.get("pct_chg") else None,
+                    "open": open_val,
+                    "high": high_val,
+                    "low": low_val,
+                    "close": close_val,
+                    "volume": (
+                        None
+                        if (volume_unavailable or date_str in volume_missing_dates)
+                        else _optional_finite_float(row.get("volume"), non_negative=True)
+                    ),
+                    "amount": (
+                        None
+                        if (amount_unavailable or date_str in amount_missing_dates)
+                        else _optional_finite_float(row.get("amount"), non_negative=True)
+                    ),
+                    "change_percent": (
+                        None
+                        if date_str in pct_chg_missing_dates
+                        else _optional_finite_float(row.get("pct_chg"))
+                    ),
                 })
-            
+
+            if skipped_invalid_close:
+                logger.warning(
+                    "Skipped %d history row(s) with non-finite or non-positive close for %s",
+                    skipped_invalid_close,
+                    stock_code,
+                )
+            if data and not ohlc_synthesized and not any_positive_ohlc:
+                ohlc_synthesized = True
+
             return {
                 "stock_code": stock_code,
                 "stock_name": stock_name,

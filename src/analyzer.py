@@ -17,7 +17,7 @@ import logging
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, Iterator, List, Tuple, Callable, Union
 
 from json_repair import repair_json
@@ -118,6 +118,7 @@ from src.schemas.decision_action import build_action_fields, normalize_decision_
 from src.schemas.decision_scale import (
     CANONICAL_DECISION_SCALE_PROMPT_EN,
     CANONICAL_DECISION_SCALE_PROMPT_ZH,
+    extract_decision_guardrail_reason,
     score_band_metadata,
 )
 from src.schemas.report_schema import AnalysisReportSchema
@@ -2260,10 +2261,22 @@ class AnalysisResult:
     # ========== 基本面上下文（仅运行时，用于通知拼装；不持久化到 to_dict）==========
     fundamental_context: Optional[Dict[str, Any]] = None
     market_structure_context: Optional[Dict[str, Any]] = None
+    # ========== 近期已确认 K 线形态证据（确定性引擎产出，不从模型输出反填）==========
+    candlestick_patterns: List[Dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
-        return {
+        from src.services.candlestick_evidence import (
+            normalize_candlestick_patterns,
+            sanitize_candlestick_payload,
+        )
+
+        safe_dashboard = self.dashboard
+        if isinstance(self.dashboard, dict):
+            cleaned_dash = sanitize_candlestick_payload({"dashboard": self.dashboard})
+            safe_dashboard = cleaned_dash.get("dashboard", self.dashboard)
+
+        payload = {
             'code': self.code,
             'name': self.name,
             'sentiment_score': self.sentiment_score,
@@ -2274,7 +2287,7 @@ class AnalysisResult:
             'report_language': self.report_language,
             'action': self.action,
             'action_label': self.action_label,
-            'dashboard': self.dashboard,  # 决策仪表盘数据
+            'dashboard': safe_dashboard,  # 决策仪表盘数据
             'trend_analysis': self.trend_analysis,
             'short_term_outlook': self.short_term_outlook,
             'medium_term_outlook': self.medium_term_outlook,
@@ -2304,6 +2317,10 @@ class AnalysisResult:
             'model_used': self.model_used,
             'market_structure_context': self.market_structure_context,
         }
+        normalized_patterns = normalize_candlestick_patterns(self.candlestick_patterns)
+        if normalized_patterns:
+            payload['candlestick_patterns'] = normalized_patterns
+        return payload
 
     def get_core_conclusion(self) -> str:
         """获取核心结论（一句话）"""
@@ -2402,7 +2419,15 @@ def populate_decision_action_fields(
         report_type=report_type,
         report_language=getattr(result, "report_language", "zh"),
         sentiment_score=getattr(result, "sentiment_score", None),
-        guardrail_reason=getattr(result, "guardrail_reason", None),
+        guardrail_reason=extract_decision_guardrail_reason(
+            {
+                "guardrail_reason": getattr(result, "guardrail_reason", None),
+                "downgrade_reason": getattr(result, "downgrade_reason", None),
+                "decision_score_guardrail_reason": getattr(result, "decision_score_guardrail_reason", None),
+                "dashboard": getattr(result, "dashboard", None),
+                "metadata": getattr(result, "metadata", None),
+            }
+        ),
         align_with_score=align_with_score,
     )
     result.action = fields["action"]
@@ -5633,6 +5658,14 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             )
             if quant_section:
                 prompt += quant_section
+            from src.services.candlestick_evidence import format_candlestick_prompt_section
+
+            pattern_section = format_candlestick_prompt_section(
+                trend.get('candlestick_patterns'),
+                report_language=report_language,
+            )
+            if pattern_section:
+                prompt += pattern_section
         
         # 添加昨日对比数据
         if 'yesterday' in context:

@@ -326,12 +326,12 @@ def is_kc_cy_stock(code: str) -> bool:
     """
     Check if the stock is a STAR Market (科创板) or ChiNext (创业板) stock based on its code.
 
-    - STAR Market: Codes starting with 688
-    - ChiNext: Codes starting with 300
+    - STAR Market: Codes starting with 688, and 689 for STAR Market CDRs
+    - ChiNext: Codes starting with 30 (300, 301)
     Both have a ±20% limit.
     """
     c = (code or "").strip().split(".")[0]
-    return c.startswith("688") or c.startswith("30")
+    return c.startswith(("688", "689", "30"))
 
 
 def canonical_stock_code(code: str) -> str:
@@ -364,6 +364,52 @@ class RateLimitError(DataFetchError):
 class DataSourceUnavailableError(DataFetchError):
     """数据源不可用异常"""
     pass
+
+
+def collect_missing_pct_chg_dates(
+    dates: Any,
+    raw_pct_chg: pd.Series,
+    closes: Any = None,
+) -> frozenset[str]:
+    """Return ISO date strings where derived ``pct_chg`` lacked a valid prior close."""
+    if dates is None or raw_pct_chg is None or len(raw_pct_chg) == 0:
+        return frozenset()
+    numeric_pct = pd.to_numeric(raw_pct_chg, errors="coerce")
+    missing_mask = numeric_pct.isna() | numeric_pct.isin([float("inf"), float("-inf")])
+    if closes is not None:
+        numeric_close = pd.to_numeric(
+            pd.Series(closes, index=numeric_pct.index),
+            errors="coerce",
+        )
+        valid_close = (
+            numeric_close.notna()
+            & ~numeric_close.isin([float("inf"), float("-inf")])
+            & (numeric_close > 0)
+        )
+        prev_valid_close = valid_close.shift(1, fill_value=False)
+        missing_mask = missing_mask | ~valid_close | ~prev_valid_close
+    if not bool(missing_mask.any()):
+        return frozenset()
+    date_series = pd.Series(dates, index=numeric_pct.index)
+    parsed_dates = pd.to_datetime(date_series.loc[missing_mask], errors="coerce")
+    return frozenset(parsed_dates.dt.strftime("%Y-%m-%d").dropna().tolist())
+
+
+def derive_pct_chg_with_missing_dates(
+    dates: Any,
+    closes: Any,
+) -> Tuple[pd.Series, frozenset[str]]:
+    """Derive ``pct_chg`` (%) from chronological closes without forward-filling invalid bars."""
+    close_series = pd.to_numeric(pd.Series(closes), errors="coerce")
+    valid_close = (
+        close_series.notna()
+        & ~close_series.isin([float("inf"), float("-inf")])
+        & (close_series > 0)
+    )
+    sanitized_close = close_series.where(valid_close)
+    raw_pct_chg = sanitized_close.pct_change(fill_method=None) * 100.0
+    missing_dates = collect_missing_pct_chg_dates(dates, raw_pct_chg, closes=close_series)
+    return raw_pct_chg, missing_dates
 
 
 class BaseFetcher(ABC):
@@ -622,10 +668,12 @@ class BaseFetcher(ABC):
         # 量比：当日成交量 / 5日平均成交量
         # 注意：此处的 volume_ratio 是“日线成交量 / 前5日均量(shift 1)”的相对倍数，
         # 与部分交易软件口径的“分时量比（同一时刻对比）”不同，含义更接近“放量倍数”。
-        # 该行为目前保留（按需求不改逻辑）。
-        avg_volume_5 = df['volume'].rolling(window=5, min_periods=1).mean()
-        df['volume_ratio'] = df['volume'] / avg_volume_5.shift(1)
-        df['volume_ratio'] = df['volume_ratio'].fillna(1.0)
+        prior_avg = df['volume'].rolling(window=5, min_periods=1).mean().shift(1)
+        ratio = df['volume'] / prior_avg.where(prior_avg > 0)
+        # 首根日线沿用 1.0；已知均量非正时无法计算，保留缺失值。
+        df['volume_ratio'] = ratio.replace([float('inf'), float('-inf')], float('nan'))
+        if not df.empty:
+            df.iloc[0, df.columns.get_loc('volume_ratio')] = 1.0
         
         # 保留2位小数
         for col in ['ma5', 'ma10', 'ma20', 'volume_ratio']:

@@ -198,6 +198,63 @@ class TestTickFlowFetcher(unittest.TestCase):
 
         self.assertAlmostEqual(df.iloc[1]["pct_chg"], 0.5)
 
+    def test_descending_daily_rows_keep_upstream_pct_chg_and_change_pct_aligned(self):
+        pct_rows = pd.DataFrame(
+            [
+                {
+                    "symbol": "600519.SH",
+                    "trade_date": None,
+                    "open": 9.0,
+                    "high": 9.5,
+                    "low": 8.5,
+                    "close": 9.0,
+                    "volume": 50,
+                    "amount": 500,
+                    "pct_chg": 99.0,
+                },
+                {
+                    "symbol": "600519.SH",
+                    "trade_date": "2024-01-03",
+                    "open": 10.5,
+                    "high": 11.5,
+                    "low": 10.0,
+                    "close": 11.0,
+                    "volume": 200,
+                    "amount": 2500,
+                    "pct_chg": 2.0,
+                },
+                {
+                    "symbol": "600519.SH",
+                    "trade_date": "2024-01-02",
+                    "open": 10.0,
+                    "high": 10.8,
+                    "low": 9.8,
+                    "close": 10.0,
+                    "volume": 100,
+                    "amount": 1000,
+                    "pct_chg": 1.0,
+                },
+            ],
+            index=[10, 20, 30],
+        )
+        fetcher = TickFlowFetcher(api_key="sk-test")
+        fetcher._client = _FakeClient(daily_data=pct_rows)
+
+        df = fetcher.get_daily_data("600519", start_date="2024-01-01", end_date="2024-01-04")
+        self.assertEqual([str(d)[:10] for d in df["date"]], ["2024-01-02", "2024-01-03"])
+        self.assertAlmostEqual(df.iloc[0]["pct_chg"], 1.0)
+        self.assertAlmostEqual(df.iloc[1]["pct_chg"], 2.0)
+
+        ratio_rows = pct_rows.drop(columns=["pct_chg"]).copy()
+        ratio_rows["change_pct"] = [0.99, 0.02, 0.01]
+        fetcher_ratio = TickFlowFetcher(api_key="sk-test")
+        fetcher_ratio._client = _FakeClient(daily_data=ratio_rows)
+
+        ratio_df = fetcher_ratio.get_daily_data("600519", start_date="2024-01-01", end_date="2024-01-04")
+        self.assertEqual([str(d)[:10] for d in ratio_df["date"]], ["2024-01-02", "2024-01-03"])
+        self.assertAlmostEqual(ratio_df.iloc[0]["pct_chg"], 1.0)
+        self.assertAlmostEqual(ratio_df.iloc[1]["pct_chg"], 2.0)
+
     def test_coerce_frame_wraps_scalar_dict_as_one_row(self):
         df = TickFlowFetcher._coerce_frame({"symbol": "600519.SH", "revenue": 1.0})
 
