@@ -117,6 +117,60 @@ def test_arn_and_api_selection():
             Route(host, "chat/test")
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "us.openai.gpt-oss-20b-1:0",
+        "us.anthropic.other-v1:0",
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123def456",
+        "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-oss-20b-1:0",
+        "arn:aws:bedrock:us-east-1:123456789012:inference-profile/team-amazon.nova-lite",
+    ],
+)
+def test_invoke_rejects_unknown_model_families_without_disabling_converse(model):
+    with pytest.raises(ValueError, match="Claude or Nova.*Converse"):
+        Route(RUNTIME, "invoke/" + model)
+    route = Route(RUNTIME, "converse/" + model)
+    assert route.model == model
+    assert route.payload({"messages": [{"role": "user", "content": "Hi"}]}) == {
+        "messages": [{"role": "user", "content": [{"text": "Hi"}]}],
+    }
+
+
+def test_invoke_claude_profile_uses_anthropic_messages():
+    profile = (
+        "arn:aws:bedrock:us-east-1:123456789012:inference-profile/"
+        "global.anthropic.claude-haiku-4-5-20251001-v1:0"
+    )
+    route = Route(RUNTIME, "invoke/" + profile)
+    message = {"role": "user", "content": "Hi"}
+    assert route.model == profile
+    assert route.payload({"messages": [message], "max_completion_tokens": 8}) == {
+        "anthropic_version": "bedrock-2023-05-31",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+        "max_tokens": 8,
+    }
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "amazon.nova-lite-v1:0",
+        "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0",
+        "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-lite-v1:0",
+    ],
+)
+def test_invoke_nova_uses_messages_v1(model):
+    route = Route(RUNTIME, "invoke/" + model)
+    message = {"role": "user", "content": "Hi"}
+    assert route.model == model
+    assert route.payload({"messages": [message], "max_completion_tokens": 8}) == {
+        "schemaVersion": "messages-v1",
+        "messages": [{"role": "user", "content": [{"text": "Hi"}]}],
+        "inferenceConfig": {"maxTokens": 8},
+    }
+
+
 def _frame(kind, payload):
     def field(k, v):
         return bytes([len(k)]) + k + b"\x07" + struct.pack(">H", len(v)) + v

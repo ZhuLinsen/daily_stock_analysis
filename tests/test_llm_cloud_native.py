@@ -807,6 +807,24 @@ def test_bedrock_direct_and_settings_probe(monkeypatch, tmp_path, prefix, model,
 
 
 @pytest.mark.parametrize("stream", [False, True])
+def test_bedrock_invoke_rejects_gpt_oss_profile_before_http(monkeypatch, stream):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "test-key")
+    profile = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-oss-20b-1:0"
+    transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(lambda _: pytest.fail("Unexpected Bedrock request"))
+    )
+    with pytest.raises(ValueError, match="Claude or Nova.*Converse"):
+        result = transport.completion(
+            model=f"bedrock/invoke/{profile}",
+            messages=[{"role": "user", "content": "Hi"}],
+            stream=stream,
+        )
+        if stream:
+            list(result)
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(("prefix", "service", "model"), [
     ("bedrock", "bedrock", "openai.gpt-oss-20b-1:0"),
     ("bedrock_mantle", "bedrock-mantle", "openai.gpt-oss-20b"),
@@ -1431,6 +1449,14 @@ def test_p1_4_keyless_bedrock_channel_test_and_router_message_length(tmp_path: A
     assert res["success"] is False
     assert res["details"]["reason"] == "unsupported_provider_requires_gateway"
     assert res["details"]["hint_code"] == "gateway_required"
+    assert "API key" in res["error"]
+    assert "BEDROCK_USE_AWS_CREDENTIALS" in res["error"]
+
+    sagemaker = svc.test_llm_channel(
+        name="aws_sagemaker", protocol="sagemaker", base_url="", api_key="", models=["sagemaker/my-endpoint"],
+    )
+    assert sagemaker["details"]["hint_code"] == "gateway_required"
+    assert "LLM_CHANNELS=custom" in sagemaker["error"]
 
     long_alias = "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0"
     router = NativeUnifiedRouter(

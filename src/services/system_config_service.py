@@ -1886,7 +1886,7 @@ class SystemConfigService:
                     ),
                     redaction_values=redaction_values,
                 )
-        # Keyless IAM routes still need a gateway. Bedrock also accepts API keys.
+        # Unsaved channel tests cannot use the server's AWS credentials.
         from src.llm.native_resolve import BEDROCK_PROVIDERS, GATEWAY_REQUIRED_PROVIDERS
 
         gateway_only = GATEWAY_REQUIRED_PROVIDERS
@@ -1904,10 +1904,16 @@ class SystemConfigService:
                         gateway_provider = m_pref
                         break
         if gateway_provider and (norm_proto_for_gw in gateway_only or not base_url.strip()):
-            gw_msg = (
-                f"Provider '{gateway_provider}' requires an OpenAI-compatible gateway "
-                "(no built-in AWS IAM SigV4). Configure an OpenAI-compatible endpoint/relay via LLM_CHANNELS=custom."
-            )
+            if gateway_provider in BEDROCK_PROVIDERS:
+                gw_msg = (
+                    "Enter a regional Bedrock endpoint and API key for this channel test. "
+                    "For IAM at runtime, set AWS_REGION and BEDROCK_USE_AWS_CREDENTIALS=true."
+                )
+            else:
+                gw_msg = (
+                    f"Provider '{gateway_provider}' requires an OpenAI-compatible gateway. "
+                    "Configure an endpoint or relay via LLM_CHANNELS=custom."
+                )
             return self._build_llm_channel_result(
                 success=False,
                 message="LLM channel configuration is invalid",

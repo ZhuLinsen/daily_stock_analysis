@@ -105,7 +105,7 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   区域优先读取 `AWS_REGION`，其次读取 `AWS_DEFAULT_REGION`。Mantle 使用 `bedrock_mantle/openai.gpt-oss-20b`。请核对目标区域支持的模型 ID 和路径。渠道模式下选择 `openai` 协议，输入带前缀的模型名、渠道密钥和区域地址（如 `https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1` 或 `https://bedrock-mantle.us-west-2.api.aws/v1`）。部分 Mantle 模型使用 `/openai/v1`。Runtime 不支持获取 OpenAI 模型列表，请手动填写模型 ID。
   Runtime 的 GPT-OSS 模型可能在正文前返回 `<reasoning>` 区块。分析器和渠道测试会在解析结果前移除完整的前置区块。
 
-  使用 IAM 时请先安装 `python -m pip install botocore`，设置 `AWS_REGION` 和
+  `requirements.txt` 已包含 `botocore`。使用 IAM 时，设置 `AWS_REGION` 和
   `BEDROCK_USE_AWS_CREDENTIALS=true`，不填写 API 密钥。运行时通过 AWS 凭据链
   （环境变量、配置文件、角色等）为每次请求生成 SigV4 签名。API 密钥优先。
   网页中的临时渠道测试不会读取服务器 IAM 凭据。SageMaker 仍需 `LLM_CHANNELS=custom` 网关。
@@ -127,7 +127,9 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
 
 使用 Chat Completions 或 Responses 发送图片时，Runtime 可选 `us.openai.gpt-5.4`，Mantle 可选 `openai.gpt-5.4`。模型名仍需保留接口前缀。Mantle 会为 GPT-5 和 GPT-6 自动选择 `/openai/v1`，GPT-OSS 使用 `/v1` 且只接受文本。
 
-请按工具调用和图像输入的需要选择模型。Invoke 支持 Claude 和 Nova 的请求格式。八种接口均支持普通和流式生成。Responses 请求设置 `store=false`。客户端使用 botocore 读取 AWS 二进制事件流和生成 SigV4 签名。
+`bedrock/invoke/` 只接受能识别出 Claude 或 Nova 的模型 ID、基础模型 ARN 或系统定义的推理配置文件 ARN。客户端会在发送请求前拒绝其他目标。若使用其他模型，或应用推理配置文件的 ID 无法表明模型系列，可在模型支持 Converse 时将 `bedrock/converse/` 加在模型 ID 或 ARN 前。
+
+请按工具调用和图像输入的需要选择模型。八种接口均支持普通和流式生成。Responses 请求设置 `store=false`。客户端使用 botocore 读取 AWS 二进制事件流和生成 SigV4 签名。
 
 设置 `AWS_REGION=us-east-1`、`BEDROCK_TEST_SURFACE=runtime-converse`、`BEDROCK_TEST_MODEL=us.amazon.nova-lite-v1:0` 和 `BEDROCK_TEST_STREAM=1` 后，可运行 `python -m scripts.bedrock_smoke` 发起一次付费验证。已设置 Bedrock 密钥时优先使用密钥，否则使用本机 AWS 凭据链。
 
@@ -245,6 +247,6 @@ python scripts/check_env.py --llm  # 发起真实最小模型请求验证连通�
 | 返回 404 或 HTML 页面（`hint_code=missing_v1`） | Base URL 缺少 `/v1` 或误拼接了 `/chat/completions` | 将 Base URL 填至兼容入口（如 `https://your-relay.example.com/v1`）。 |
 | HTTP 403 被拦截（`hint_code=waf_blocked`） | Cloudflare / WAF 拦截，并非 API Key 错误 | 检查出口代理 IP 或联系中转站管理员。 |
 | `hint_code=responses_unsupported` | 中转站不支持 `/responses` 接口 | 将渠道 `API Surface` 改回 `chat_completions`。 |
-| `hint_code=gateway_required` | 缺少 Bedrock 区域配置或使用了 IAM 路由 | 设置 Bedrock 区域与 API 密钥，或使用 `LLM_CHANNELS=custom` 接入 IAM 网关。 |
+| `hint_code=gateway_required` | Bedrock 区域或渠道配置不完整，或尝试直连 SageMaker | Bedrock 运行时需设置区域并提供 API 密钥或启用 `BEDROCK_USE_AWS_CREDENTIALS=true`。临时渠道测试需填写区域端点和 API 密钥。SageMaker 请通过 `LLM_CHANNELS=custom` 接入兼容网关。 |
 | `hint_code=vertex_auth_dependency_missing` | 使用 Vertex AI GCP ADC 但未安装 `google-auth` | 执行 `pip install google-auth`，或改用 `VERTEXAI_API_KEY`（Vertex Express）。 |
 | Ollama 报 404 | 误将 Ollama 地址写进 `OPENAI_BASE_URL` | 改用 `OLLAMA_API_BASE=http://127.0.0.1:11434` 或 `LLM_CHANNELS=ollama`。 |

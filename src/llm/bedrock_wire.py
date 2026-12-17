@@ -43,16 +43,20 @@ class Route:
             raise ValueError("Enter a Bedrock model ID")
         if mantle and self.api in {"invoke", "converse"}:
             raise ValueError("InvokeModel and Converse require Bedrock Runtime")
-        self.nova = self.api == "invoke" and "amazon.nova-" in self.model
-        if (
-            self.api == "invoke"
-            and not self.nova
-            and "anthropic." not in self.model
-            and not self.model.startswith("arn:")
-        ):
-            raise ValueError(
-                "Invoke accepts Claude or Nova. Use Converse for other model families."
+        self.nova = False
+        if self.api == "invoke":
+            # Invoke needs a model-specific body. An opaque profile cannot select one.
+            target = re.fullmatch(
+                r"(?:arn:[^:]+:bedrock:[^:]+:\d*:(?:foundation-model|inference-profile)/)?"
+                r"(?:[a-z-]+\.)?(anthropic\.claude|amazon\.nova)-[\w.:-]+",
+                self.model,
             )
+            if not target:
+                raise ValueError(
+                    "Invoke requires a model ID or ARN identifying Claude or Nova. "
+                    "Use Converse for other models or opaque profiles."
+                )
+            self.nova = target[1] == "amazon.nova"
 
     def url(self, stream: bool) -> str:
         if self.api == "messages":
