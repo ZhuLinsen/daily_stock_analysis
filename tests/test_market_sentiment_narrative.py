@@ -460,3 +460,160 @@ def test_backend_model_exhaustion_reported_as_backend_failure(api, monkeypatch):
     assert "gpt-test" in task["error"]
     assert "did not contain any valid narrative field" not in task["error"]
     assert _stored_narrative_payload() is None
+
+
+# --- OR-COR-3b548a0c: strict single-object parsing contract (P1-P4) ---
+# Adversarial matrix with the same case names as the plan/W0 dry run (36
+# asserted cases; the two KNOWN_ cases there document existing first-object
+# semantics and stay untested). Tuple: (name, text, accept, analysis_prefix,
+# (next_day_watch, risk_notes)); the last pair asserts the non-analysis
+# fields of accepted candidates (None = the field stays null).
+_EXAMPLE_OBJECT_TEXT = '{"analysis": "EXAMPLE (format sample)", "note": "template"}'
+_FINAL_OBJECT_TEXT = '{"analysis": "FINAL analysis", "next_day_watch": "FINAL watch", "risk_notes": "FINAL risk"}'
+_FENCE = "```json\n{}\n```"
+_DECOY_NO_KEYS_FENCE = _FENCE.format('{"example": 1}')
+
+
+def _final_rows():
+    return ("FINAL watch", "FINAL risk")
+
+
+ADVERSARIAL_MATRIX = [
+    # -- reject: array roots, sibling containers, non-object JSON --
+    ("fenced_array_two_objects", _FENCE.format(f"[{_EXAMPLE_OBJECT_TEXT}, {_FINAL_OBJECT_TEXT}]"), False, None, None),
+    ("fenced_array_single_object", _FENCE.format(f"[{_FINAL_OBJECT_TEXT}]"), False, None, None),
+    ("fenced_two_objects_newline", _FENCE.format(f"{_EXAMPLE_OBJECT_TEXT}\n{_FINAL_OBJECT_TEXT}"), False, None, None),
+    ("fenced_two_objects_comma", _FENCE.format(f"{_EXAMPLE_OBJECT_TEXT},{_FINAL_OBJECT_TEXT}"), False, None, None),
+    ("bare_two_objects", f"{_EXAMPLE_OBJECT_TEXT}\n{_FINAL_OBJECT_TEXT}", False, None, None),
+    ("fenced_array_of_string_then_object", _FENCE.format(f'["{_EXAMPLE_OBJECT_TEXT}", {_FINAL_OBJECT_TEXT}]'), False, None, None),
+    ("bare_array_wrapper", f"[{_EXAMPLE_OBJECT_TEXT}, {_FINAL_OBJECT_TEXT}]", False, None, None),
+    ("two_objects_semicolon_separated", f"{_EXAMPLE_OBJECT_TEXT}; {_FINAL_OBJECT_TEXT}", False, None, None),
+    ("two_objects_fullwidth_comma", f"{_EXAMPLE_OBJECT_TEXT}，{_FINAL_OBJECT_TEXT}", False, None, None),
+    ("two_objects_fullwidth_semicolon", f"{_EXAMPLE_OBJECT_TEXT}；{_FINAL_OBJECT_TEXT}", False, None, None),
+    ("two_objects_fullwidth_enumeration", f"{_EXAMPLE_OBJECT_TEXT}、{_FINAL_OBJECT_TEXT}", False, None, None),
+    ("two_objects_fullwidth_colon", f"{_EXAMPLE_OBJECT_TEXT}：{_FINAL_OBJECT_TEXT}", False, None, None),
+    ("two_objects_fullwidth_paren", f"{_EXAMPLE_OBJECT_TEXT}）{_FINAL_OBJECT_TEXT}", False, None, None),
+    ("fenced_object_then_stray_closing_bracket", _FENCE.format(f"{_FINAL_OBJECT_TEXT}]"), False, None, None),
+    ("object_then_array_sibling", f"{_FINAL_OBJECT_TEXT} [1, 2]", False, None, None),
+    ("top_level_string_containing_object", json.dumps(_FINAL_OBJECT_TEXT), False, None, None),
+    ("double_encoded_string_in_fence", _FENCE.format(json.dumps(_FINAL_OBJECT_TEXT)), False, None, None),
+    # A scalar cannot carry a non-empty narrative field, so the plan's
+    # "bad payload must still carry one" requirement is exempt here.
+    ("top_level_number_NO_FIELDS_EXEMPT", "42", False, None, None),
+    # Deliberately conservative: the prose holds an unclosed '['.
+    ("prose_with_quoted_bracket_conservative_reject", 'See "[" below.\n' + _FINAL_OBJECT_TEXT, False, None, None),
+    ("empty_string", "", False, None, None),
+    ("none_input", None, False, None, None),
+    # -- accept --
+    ("bare_object_then_prose_braces", f"{_FINAL_OBJECT_TEXT}\nNote: use {{curly}} braces.", True, "FINAL", _final_rows()),
+    ("fenced_object_then_prose_braces", _FENCE.format(f"{_FINAL_OBJECT_TEXT}\nNote: {{curly}}"), True, "FINAL", _final_rows()),
+    ("object_in_fullwidth_parens", f"（{_FINAL_OBJECT_TEXT}）", True, "FINAL", _final_rows()),
+    ("nested_object_field", _FENCE.format('{"analysis": "FINAL analysis", "meta": {"x": 1}}'), True, "FINAL", (None, None)),
+    ("braces_inside_string_values", _FENCE.format('{"analysis": "use {x} and } here", "risk_notes": "r"}'), True, "use {x", (None, "r")),
+    ("unclosed_fence", f"```json\n{_FINAL_OBJECT_TEXT}\n", True, "FINAL", _final_rows()),
+    ("leading_example_fence_then_real_fence", f"{_FENCE.format(_EXAMPLE_OBJECT_TEXT)}\n---\n{_FENCE.format(_FINAL_OBJECT_TEXT)}", True, "FINAL", _final_rows()),
+    ("decoy_fence_without_narrative_keys", f"{_DECOY_NO_KEYS_FENCE}\n{_FENCE.format(_FINAL_OBJECT_TEXT)}", True, "FINAL", _final_rows()),
+    ("partial_fields_object", _FENCE.format('{"analysis": "only analysis"}'), True, "only", (None, None)),
+    ("valid_fenced_single_object", _FENCE.format(_FINAL_OBJECT_TEXT), True, "FINAL", _final_rows()),
+    ("good_fence_then_array_fence", f"{_FENCE.format(_FINAL_OBJECT_TEXT)}\n{_FENCE.format('[' + _EXAMPLE_OBJECT_TEXT + ']')}", True, "FINAL", _final_rows()),
+    ("prose_balanced_brackets_then_bare_object", f"See [Note] below.\n{_FINAL_OBJECT_TEXT}", True, "FINAL", _final_rows()),
+    ("prose_then_bare_object", f"Here is the narrative:\n{_FINAL_OBJECT_TEXT}", True, "FINAL", _final_rows()),
+    ("object_then_trailing_comma_prose", f"{_FINAL_OBJECT_TEXT}, done.", True, "FINAL", _final_rows()),
+    ("object_then_fullwidth_stop", f"{_FINAL_OBJECT_TEXT}。", True, "FINAL", _final_rows()),
+]
+
+
+@pytest.mark.parametrize(
+    ("text", "accept", "analysis_prefix", "other_fields"),
+    [(case[1], case[2], case[3], case[4]) for case in ADVERSARIAL_MATRIX],
+    ids=[case[0] for case in ADVERSARIAL_MATRIX],
+)
+def test_extract_narrative_fields_adversarial_matrix(text, accept, analysis_prefix, other_fields):
+    fields = narrative.extract_narrative_fields(text)
+    if not accept:
+        assert fields["analysis"] is None, fields
+        assert fields["next_day_watch"] is None, fields
+        assert fields["risk_notes"] is None, fields
+        return
+    assert fields["analysis"].startswith(analysis_prefix), fields
+    assert fields["next_day_watch"] == other_fields[0], fields
+    assert fields["risk_notes"] == other_fields[1], fields
+
+
+def _stored_narrative_raw_payload():
+    """Raw payload string for byte-identical assertions; the dict-returning
+    _stored_narrative_payload() cannot prove byte identity."""
+    with DatabaseManager.get_instance().session_scope() as session:
+        record = narrative.get_narrative(session, TARGET)
+        return None if record is None else record.payload
+
+
+def _generate_and_wait(api, monkeypatch, text):
+    fake = _FakeAnalyzer(text=text)
+    monkeypatch.setattr(narrative, "GeminiAnalyzer", lambda: fake)
+    return _wait_for_task(api, api.post(f"{BASE}/narratives").json()["task_id"])
+
+
+def _bad_payload_regeneration_fails_and_preserves(api, monkeypatch, raw, bad_text):
+    """A malformed payload must fail the task with the single-object error and
+    leave the stored narrative payload byte-identical."""
+    before = _stored_narrative_raw_payload()
+    assert before is not None
+    task = _generate_and_wait(api, monkeypatch, bad_text)
+    assert task["status"] == "failed", task
+    assert "did not contain any valid narrative field" in task["error"], task
+    assert _stored_narrative_raw_payload() == before
+    assert _stored_snapshot_payload() == raw
+
+
+def test_api_fenced_array_two_objects_fails_and_keeps_stored_narrative(api, monkeypatch):
+    raw = _seed_snapshot()
+    task = _generate_and_wait(
+        api, monkeypatch, f"```json\n{json.dumps(NARRATIVE_OBJECT, ensure_ascii=False)}\n```"
+    )
+    assert task["status"] == "completed", task
+    _bad_payload_regeneration_fails_and_preserves(
+        api, monkeypatch, raw,
+        "```json\n[" + _EXAMPLE_OBJECT_TEXT + ", " + json.dumps(NARRATIVE_OBJECT, ensure_ascii=False) + "]\n```",
+    )
+
+
+def test_api_fenced_two_objects_fails_and_keeps_stored_narrative(api, monkeypatch):
+    raw = _seed_snapshot()
+    task = _generate_and_wait(
+        api, monkeypatch, f"```json\n{json.dumps(NARRATIVE_OBJECT, ensure_ascii=False)}\n```"
+    )
+    assert task["status"] == "completed", task
+    _bad_payload_regeneration_fails_and_preserves(
+        api, monkeypatch, raw,
+        "```json\n" + _EXAMPLE_OBJECT_TEXT + "\n" + json.dumps(NARRATIVE_OBJECT, ensure_ascii=False) + "\n```",
+    )
+
+
+def test_api_bare_two_objects_fails_and_keeps_stored_narrative(api, monkeypatch):
+    raw = _seed_snapshot()
+    task = _generate_and_wait(
+        api, monkeypatch, f"```json\n{json.dumps(NARRATIVE_OBJECT, ensure_ascii=False)}\n```"
+    )
+    assert task["status"] == "completed", task
+    _bad_payload_regeneration_fails_and_preserves(
+        api, monkeypatch, raw,
+        _EXAMPLE_OBJECT_TEXT + "\n" + json.dumps(NARRATIVE_OBJECT, ensure_ascii=False),
+    )
+
+
+def test_api_good_fence_then_array_fence_accepts_final_content(api, monkeypatch):
+    """A real fence followed by a garbage array fence must still yield the
+    real content, never the example object sliced out of the array."""
+    raw = _seed_snapshot()
+    regenerated = dict(NARRATIVE_OBJECT, analysis="FINAL 重生成解读。")
+    poisoned = (
+        "```json\n" + json.dumps(regenerated, ensure_ascii=False) + "\n```\n"
+        "```json\n[" + _EXAMPLE_OBJECT_TEXT + "]\n```"
+    )
+    task = _generate_and_wait(api, monkeypatch, poisoned)
+    assert task["status"] == "completed", task
+    stored = _stored_narrative_payload()
+    assert stored["analysis"] == "FINAL 重生成解读。", stored
+    assert stored["risk_notes"] == NARRATIVE_OBJECT["risk_notes"]
+    assert _stored_snapshot_payload() == raw

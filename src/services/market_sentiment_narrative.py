@@ -11,6 +11,7 @@ from datetime import date
 import json
 import logging
 import re
+import unicodedata
 
 from sqlalchemy.exc import IntegrityError
 
@@ -27,6 +28,10 @@ NARRATIVE_FIELDS = ("analysis", "next_day_watch", "risk_notes")
 _FIELD_LIMIT = 4000
 _LANGUAGE_NAMES = {"zh": "中文", "en": "English", "ko": "한국어"}
 _FENCE_PATTERN = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
+# Membership must be tested against this set, never against a string: `"" in
+# "{}[]"` is True in Python (empty substring), which would wrongly reject a
+# trailing tail that strips down to nothing.
+_BRACKET_CHARS = frozenset("{}[]")
 # JSON decoding keeps unpaired UTF-16 surrogates; they cannot be encoded as
 # UTF-8 and would fail the whole side-table write (see market_analyzer's
 # identical guard for review payloads).
@@ -105,7 +110,8 @@ def build_prompt(trade_date: date, snapshot_payload: dict) -> str:
     )
 
 
-def _balanced_object(text: str) -> str | None:
+def _balanced_object_span(text: str) -> tuple[int, int] | None:
+    """(start, end) span of the first balanced ``{...}`` object, or None."""
     start = text.find("{")
     if start < 0:
         return None
@@ -126,7 +132,7 @@ def _balanced_object(text: str) -> str | None:
         elif char == "}":
             depth -= 1
             if depth == 0:
-                return text[start:index + 1]
+                return start, index + 1
     return None
 
 
@@ -145,16 +151,69 @@ def _clean_field(value) -> str | None:
     return text[:_FIELD_LIMIT]
 
 
-def _candidate_fields(raw: str | None) -> dict | None:
-    """Narrative fields from one JSON candidate, or None when unusable."""
-    try:
-        data = json.loads(raw)
-    except (TypeError, ValueError, RecursionError):
-        return None
-    if not isinstance(data, dict):
-        return None
+def _narrative_fields(data: dict) -> dict | None:
     fields = {field: _clean_field(data.get(field)) for field in NARRATIVE_FIELDS}
     return fields if any(fields.values()) else None
+
+
+def _stripped_tail(tail: str) -> str:
+    """Drop leading whitespace and punctuation (any script) from a tail, but
+    never strip the bracket characters {}[] -- a bracket there means another
+    JSON container follows the object."""
+    index = 0
+    while index < len(tail):
+        char = tail[index]
+        if char in _BRACKET_CHARS:
+            break
+        if char.isspace() or unicodedata.category(char)[0] in ("P", "Z"):
+            index += 1
+            continue
+        break
+    return tail[index:]
+
+
+def _fields_from_candidate(raw: str | None) -> dict | None:
+    """Narrative fields from one candidate, or None when unusable.
+
+    Strict single-object contract: the whole candidate must decode to a JSON
+    object with at least one cleaned non-empty narrative field. A dict
+    without narrative keys is not accepted either, so an earlier candidate
+    may still win; any other valid JSON value (list, string, number, bool,
+    null) rejects the candidate outright -- never by slicing into it. Slicing
+    the first balanced object is only a fallback for text that is not valid
+    JSON as a whole, and even then (a) the object must not sit inside an
+    unclosed array container, (b) no second JSON container may follow it
+    (whitespace and punctuation in between are tolerated), and (c) the slice
+    itself must decode to an object.
+    """
+    if raw is None:
+        return None
+    text = raw.strip()
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        pass
+    else:
+        return _narrative_fields(data) if isinstance(data, dict) else None
+    start = text.find("{")
+    if start < 0:
+        return None
+    if text[:start].count("[") > text[:start].count("]"):
+        # (a) Plain bracket count, deliberately conservative about prose
+        # holding an unclosed '['.
+        return None
+    span = _balanced_object_span(text)
+    if span is None:
+        return None
+    if _stripped_tail(text[span[1]:])[:1] in _BRACKET_CHARS:
+        # (b) Another JSON container follows the object.
+        return None
+    try:
+        data = json.loads(text[span[0]:span[1]])
+    except (TypeError, ValueError, RecursionError):
+        return None
+    # (c) The slice itself must be an object.
+    return _narrative_fields(data) if isinstance(data, dict) else None
 
 
 def extract_narrative_fields(text: str | None) -> dict:
@@ -162,14 +221,18 @@ def extract_narrative_fields(text: str | None) -> dict:
 
     Fenced candidates are validated last-to-first (the #1584 market-review
     appendix pattern), so a leading example fence cannot shadow the real
-    JSON fence; a fenceless response falls back to the first balanced object.
+    JSON fence; a fenceless response falls back to the whole text. Every
+    candidate must be a single JSON object with at least one non-empty
+    narrative field (see ``_fields_from_candidate``); when every candidate
+    is rejected the all-null return makes ``generate_narrative`` fail before
+    any write, so an existing narrative is preserved byte-for-byte.
     """
     if text:
         for fenced in reversed(_FENCE_PATTERN.findall(text)):
-            fields = _candidate_fields(_balanced_object(fenced))
+            fields = _fields_from_candidate(fenced)
             if fields is not None:
                 return fields
-        fields = _candidate_fields(_balanced_object(text))
+        fields = _fields_from_candidate(text)
         if fields is not None:
             return fields
     return dict.fromkeys(NARRATIVE_FIELDS)
