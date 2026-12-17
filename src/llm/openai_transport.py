@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optio
 from urllib.parse import urlsplit
 import uuid
 
+from src.llm.generation_params import is_minimax_m4_model
 from src.llm.native_resolve import (
     is_official_openai_url,
     resolve_env_reference,
@@ -409,7 +410,6 @@ _GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 _GEMINI_STRICT_THOUGHT_SIGNATURE_RE = re.compile(
     r"(?:^|[/.:])gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)"
 )
-_MINIMAX_M4_RE = re.compile(r"^minimax-m4(?:(?::|-)(?:free|discount))?$")
 _GLM_ALWAYS_THINKING_RE = re.compile(
     r"(?:^|[/:.])glm-(?:5\.[3-9]|5\.\d{2,}|[6-9](?:\.\d+)?)(?:$|[-.:@])"
 )
@@ -418,9 +418,8 @@ _DISABLING_EFFORT_VALUES = frozenset({"none", "off", "disabled", "disable", "min
 
 
 def _is_minimax_m4_model(wire_model: str) -> bool:
-    """Return True for MiniMax M4 models that enforce adaptive thinking."""
-    leaf = str(wire_model or "").strip().lower().split("/")[-1]
-    return bool(_MINIMAX_M4_RE.match(leaf))
+    """Return True for MiniMax M4 family models (M4 / M4-Highspeed)."""
+    return is_minimax_m4_model(wire_model)
 
 
 def _is_minimax_responses_target(
@@ -798,9 +797,12 @@ def build_chat_completions_payload(
     ):
         body["max_completion_tokens"] = body.pop("max_tokens")
 
-    # Normalize always-on thinking and effort constraints for MiniMax M4 and GLM-5.3+/5.4+
-    # BEFORE reasoning_content eligibility checks so legacy disabled configs never trigger HTTP 400.
+    # Normalize always-on thinking, unsupported sampling params, and effort constraints
+    # for MiniMax M4 family and GLM-5.3+/5.4+ BEFORE reasoning_content eligibility checks
+    # so legacy disabled configs or sampling params never trigger HTTP 400.
     if _is_minimax_m4_model(wire_model):
+        body.pop("temperature", None)
+        body.pop("top_p", None)
         raw_thinking = body.get("thinking")
         if _thinking_config_disables_thinking(raw_thinking) or (
             isinstance(raw_thinking, Mapping)
@@ -1504,10 +1506,13 @@ def build_responses_api_payload(
         if value is not None and key not in {"store", "parallel_tool_calls"} and not str(key).startswith("_dsa_"):
             body[key] = value
 
-    # Normalize always-on thinking and effort constraints for MiniMax M4 on Responses API.
+    # Normalize always-on thinking, unsupported sampling params, and effort constraints
+    # for MiniMax M4 family on Responses API.
     # Zhipu GLM Responses API natively supports reasoning.effort=none/minimal to skip thinking,
     # so GLM Responses payloads are forwarded verbatim.
     if _is_minimax_m4_model(wire_model):
+        body.pop("temperature", None)
+        body.pop("top_p", None)
         extra_effort = body.pop("reasoning_effort", None)
         if extra_effort is not None:
             existing_r = body.get("reasoning")

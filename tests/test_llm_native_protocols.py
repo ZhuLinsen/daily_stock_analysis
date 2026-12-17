@@ -1568,22 +1568,30 @@ def test_claude_5_plus_converts_legacy_enabled_budget_to_adaptive() -> None:
     assert payload["max_tokens"] == 2048
 
 
+@pytest.mark.parametrize("wire_model", ["MiniMax-M4", "MiniMax-M4-Highspeed"])
 @pytest.mark.parametrize("effort", [None, "low", "medium", "high", "xhigh", "max"])
-def test_minimax_m4_messages_uses_native_effort(effort: str | None) -> None:
+def test_minimax_m4_messages_uses_native_effort_and_omits_sampling_params(
+    wire_model: str,
+    effort: str | None,
+) -> None:
     payload = build_anthropic_payload(
-        wire_model="MiniMax-M4",
+        wire_model=wire_model,
         messages=[{"role": "user", "content": "17 + 26?"}],
         reasoning_effort=effort,
         max_tokens=2048,
         temperature=0.7,
+        top_p=0.9,
+        extra_body={"temperature": 0.5, "top_p": 0.8},
     )
     assert payload.get("output_config") == ({"effort": effort} if effort else None)
     assert "thinking" not in payload
     assert "reasoning_effort" not in payload
     assert payload["max_tokens"] == 2048
-    assert payload["temperature"] == 0.7
+    assert "temperature" not in payload
+    assert "top_p" not in payload
 
 
+@pytest.mark.parametrize("wire_model", ["MiniMax-M4", "MiniMax-M4-Highspeed"])
 @pytest.mark.parametrize(
     "options",
     [
@@ -1593,28 +1601,35 @@ def test_minimax_m4_messages_uses_native_effort(effort: str | None) -> None:
         {"deployment_extra_body": {"thinking": {"type": "enabled", "budget_tokens": 2048}}},
     ],
 )
-def test_minimax_m4_messages_respects_always_on_thinking(options: dict) -> None:
+def test_minimax_m4_messages_respects_always_on_thinking(wire_model: str, options: dict) -> None:
     payload = build_anthropic_payload(
-        wire_model="MiniMax-M4",
+        wire_model=wire_model,
         messages=[{"role": "user", "content": "17 + 26?"}],
         reasoning_effort="none",
+        temperature=0.7,
+        top_p=0.9,
         **options,
     )
     assert payload["thinking"] == {"type": "adaptive"}
     assert payload["output_config"] == {"effort": "low"}
+    assert "temperature" not in payload
+    assert "top_p" not in payload
 
 
-def test_minimax_m4_chat_and_responses_normalize_legacy_m3_disabled_reasoning() -> None:
-    """Reusing a legacy MiniMax M3 deployment on M4 never emits disabled thinking or effort='none'."""
+@pytest.mark.parametrize("wire_model", ["MiniMax-M4", "MiniMax-M4-Highspeed"])
+def test_minimax_m4_chat_and_responses_normalize_legacy_m3_disabled_reasoning(wire_model: str) -> None:
+    """Reusing a legacy MiniMax M3 deployment on M4/M4-Highspeed omits sampling params and normalizes disabled thinking."""
     chat_entry = resolve_deployment(
         {
             "model_name": "minimax-m4-chat",
             "litellm_params": {
-                "model": "openai/MiniMax-M4",
+                "model": f"openai/{wire_model}",
                 "api_base": "https://api.minimax.io/v1",
                 "api_key": "test-only",
+                "temperature": 0.7,
+                "top_p": 0.9,
                 "reasoning_effort": "none",
-                "extra_body": {"thinking": {"type": "disabled"}},
+                "extra_body": {"thinking": {"type": "disabled"}, "temperature": 0.4, "top_p": 0.8},
             },
         }
     )
@@ -1633,15 +1648,17 @@ def test_minimax_m4_chat_and_responses_normalize_legacy_m3_disabled_reasoning() 
             {"role": "tool", "tool_call_id": "call_1", "content": "1500"},
         ],
         stream=False,
-        kwargs={},
+        kwargs={"temperature": 0.7, "top_p": 0.9},
     )
     assert chat_payload["thinking"] == {"type": "adaptive"}
     assert chat_payload["reasoning_effort"] == "low"
     assert chat_payload["messages"][1]["reasoning_content"] == "step-1"
+    assert "temperature" not in chat_payload
+    assert "top_p" not in chat_payload
 
     # Adaptive thinking does not inject synthetic empty reasoning_content into migrated turns.
     migrated_chat = build_chat_completions_payload(
-        wire_model="MiniMax-M4",
+        wire_model=wire_model,
         messages=[
             {"role": "user", "content": "Analyze 600519"},
             {
@@ -1653,21 +1670,27 @@ def test_minimax_m4_chat_and_responses_normalize_legacy_m3_disabled_reasoning() 
             },
             {"role": "tool", "tool_call_id": "call_1", "content": "1500"},
         ],
-        deployment_extra_body={"thinking": {"type": "disabled"}},
+        temperature=0.7,
+        top_p=0.9,
+        deployment_extra_body={"thinking": {"type": "disabled"}, "temperature": 0.3, "top_p": 0.85},
     )
     assert migrated_chat["thinking"] == {"type": "adaptive"}
     assert "reasoning_content" not in migrated_chat["messages"][1]
+    assert "temperature" not in migrated_chat
+    assert "top_p" not in migrated_chat
 
     resp_entry = resolve_deployment(
         {
             "model_name": "minimax-m4-resp",
             "model_info": {"dsa_api_surface": "responses"},
             "litellm_params": {
-                "model": "openai/MiniMax-M4",
+                "model": f"openai/{wire_model}",
                 "api_base": "https://api.minimax.io/v1",
                 "api_key": "test-only",
+                "temperature": 0.7,
+                "top_p": 0.9,
                 "reasoning_effort": "none",
-                "extra_body": {"thinking": {"type": "disabled"}},
+                "extra_body": {"thinking": {"type": "disabled"}, "temperature": 0.4, "top_p": 0.8},
             },
         }
     )
@@ -1675,19 +1698,54 @@ def test_minimax_m4_chat_and_responses_normalize_legacy_m3_disabled_reasoning() 
         resp_entry,
         messages=[{"role": "user", "content": "Analyze 600519"}],
         stream=False,
-        kwargs={},
+        kwargs={"temperature": 0.7, "top_p": 0.9},
     )
     assert resp_payload["reasoning"] == {"effort": "low"}
     assert "thinking" not in resp_payload
     assert "include" not in resp_payload
+    assert "temperature" not in resp_payload
+    assert "top_p" not in resp_payload
 
     resp_extra_none = build_responses_api_payload(
-        wire_model="MiniMax-M4",
+        wire_model=wire_model,
         messages=[{"role": "user", "content": "Analyze 600519"}],
-        extra_body={"reasoning": {"effort": "none"}},
+        temperature=0.7,
+        top_p=0.9,
+        extra_body={"reasoning": {"effort": "none"}, "temperature": 0.5, "top_p": 0.85},
     )
     assert resp_extra_none["reasoning"] == {"effort": "low"}
     assert "include" not in resp_extra_none
+    assert "temperature" not in resp_extra_none
+    assert "top_p" not in resp_extra_none
+
+
+def test_minimax_m3_preserves_sampling_params_across_native_protocols() -> None:
+    chat = build_chat_completions_payload(
+        wire_model="MiniMax-M3",
+        messages=[{"role": "user", "content": "hi"}],
+        temperature=0.7,
+        top_p=0.9,
+    )
+    assert chat["temperature"] == 0.7
+    assert chat["top_p"] == 0.9
+
+    resp = build_responses_api_payload(
+        wire_model="MiniMax-M3",
+        messages=[{"role": "user", "content": "hi"}],
+        temperature=0.7,
+        top_p=0.9,
+    )
+    assert resp["temperature"] == 0.7
+    assert resp["top_p"] == 0.9
+
+    anth = build_anthropic_payload(
+        wire_model="MiniMax-M3",
+        messages=[{"role": "user", "content": "hi"}],
+        temperature=0.7,
+        top_p=0.9,
+    )
+    assert anth["temperature"] == 0.7
+    assert anth["top_p"] == 0.9
 
 
 @pytest.mark.parametrize("stream", [False, True])

@@ -17,7 +17,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional
 import uuid
 
-from src.llm.generation_params import anthropic_claude_5_plus_version
+from src.llm.generation_params import anthropic_claude_5_plus_version, is_minimax_m4_model
 from src.llm.native_resolve import resolve_anthropic_endpoint_url, resolve_env_reference
 from src.llm.native_types import (
     DeploymentSpec,
@@ -63,15 +63,13 @@ _REASONING_EFFORT_BUDGETS: Dict[str, int] = {
 _ADAPTIVE_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 _DISABLING_EFFORT_LEVELS = frozenset({"none", "off", "disabled", "disable", "minimal"})
 _DISABLING_THINKING_TYPES = frozenset({"disabled", "disable", "off", "none"})
-_MINIMAX_M4_RE = re.compile(r"^minimax-m4(?:(?::|-)(?:free|discount))?$")
 _GLM_ALWAYS_THINKING_RE = re.compile(
     r"(?:^|[/:.])glm-(?:5\.[3-9]|5\.\d{2,}|[6-9](?:\.\d+)?)(?:$|[-.:@])"
 )
 
 
 def _is_minimax_m4_model(wire_model: str) -> bool:
-    leaf = str(wire_model or "").strip().lower().split("/")[-1]
-    return bool(_MINIMAX_M4_RE.match(leaf))
+    return is_minimax_m4_model(wire_model)
 
 
 def _is_glm_always_thinking_model(wire_model: str) -> bool:
@@ -640,6 +638,8 @@ def build_anthropic_payload(
             if isinstance(output_config, dict):
                 output_config.setdefault("effort", effort)
     elif is_minimax_m4:
+        for param in ("temperature", "top_p"):
+            body.pop(param, None)
         normalized_m4_effort = "low" if effort in _DISABLING_EFFORT_LEVELS else effort
         if normalized_m4_effort in _ADAPTIVE_EFFORT_LEVELS:
             output_config = body.setdefault("output_config", {})

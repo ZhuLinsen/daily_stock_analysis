@@ -227,6 +227,20 @@ def is_anthropic_claude_5_plus(model: str) -> bool:
     return anthropic_claude_5_plus_version(model) is not None
 
 
+_MINIMAX_M4_MODEL_PATTERN = re.compile(
+    r"^minimax-m4(?:-highspeed)?(?:(?::|-)(?:free|discount))?$"
+)
+
+
+def is_minimax_m4_model(model: str) -> bool:
+    """Return whether ``model`` belongs to the MiniMax M4 family."""
+    raw = str(model or "").strip().lower()
+    if not raw:
+        return False
+    leaf = raw.split("/")[-1]
+    return bool(_MINIMAX_M4_MODEL_PATTERN.match(leaf))
+
+
 def _is_anthropic_temperature_deprecated_part(part: str) -> bool:
     """Return whether a model token belongs to an Anthropic Claude 5+ model."""
     return _anthropic_claude_5_plus_version_for_part(part) is not None
@@ -234,6 +248,8 @@ def _is_anthropic_temperature_deprecated_part(part: str) -> bool:
 
 def _should_omit_litellm_temperature(model: str) -> bool:
     """Return whether a model family should rely on the provider default temperature."""
+    if is_minimax_m4_model(model):
+        return True
     return any(
         part.startswith(("gpt-5", "gpt5", "gpt-6", "gpt6"))
         or part in {"o1", "o3", "o4"}
