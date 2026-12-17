@@ -38,6 +38,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from src.core.stock_execution_context import get_current_stock_cancellation
+from src.llm.bedrock_auth import bedrock_request_auth
 from src.llm.native_pool import DeploymentPool, parse_retry_after
 from src.llm.native_resolve import resolve_headers_env, url_origin
 from src.llm.native_types import (
@@ -763,6 +764,7 @@ def execute_pooled_completion(
                     json=payload,
                     timeout=attempt_timeout,
                     follow_redirects=False,
+                    **bedrock_request_auth(entry, secrets, url),
                 ) as resp:
                     status_code = resp.status_code
                     resp_headers = resp.headers
@@ -1282,6 +1284,7 @@ def _open_stream_attempt(
             json=payload,
             timeout=attempt_timeout,
             follow_redirects=False,
+            **bedrock_request_auth(entry, secrets, url),
         )
         resp = ctx.__enter__()
     except httpx.TimeoutException as exc:

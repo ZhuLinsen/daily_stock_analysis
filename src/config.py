@@ -846,6 +846,8 @@ _CLOUD_IAM_NO_OPENAI_WRAP_PREFIXES: frozenset[str] = frozenset(
         "azure",
         "azure_ai",
         "azure_text",
+        "bedrock",
+        "bedrock_mantle",
         "sagemaker",
         "sagemaker_chat",
         "sagemaker_nova",

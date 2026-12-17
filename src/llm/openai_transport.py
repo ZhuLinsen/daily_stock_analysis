@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from src.llm.native_resolve import (
+    BEDROCK_PROVIDERS,
     is_official_openai_url,
     resolve_env_reference,
     resolve_openai_endpoint_url,
@@ -38,6 +39,7 @@ from src.llm.native_types import (
     parse_strict_bool,
 )
 from src.llm.sse import SSEStreamState, iter_sse_json_events
+from src.llm.bedrock_wire import Route as BedrockRoute, Stream as BedrockStream
 
 _CHAT_COMPLETIONS_OPTIONAL_KEYS = (
     "temperature",
@@ -719,7 +721,7 @@ def build_chat_completions_payload(
         "max_tokens" in body
         and "max_completion_tokens" not in body
         and provider not in {"azure", "azure_ai"}
-        and _uses_max_completion_tokens(wire_model)
+        and (provider in BEDROCK_PROVIDERS or _uses_max_completion_tokens(wire_model))
     ):
         body["max_completion_tokens"] = body.pop("max_tokens")
 
@@ -2428,6 +2430,20 @@ def prepare_openai_request(
     for param in omit_set:
         payload.pop(param, None)
 
+    if entry.provider in BEDROCK_PROVIDERS:
+        route = BedrockRoute(entry.api_base, entry.wire_model)
+        if entry.protocol == "openai_responses":
+            payload.update(model=route.model, store=False)
+        else:
+            url = route.url(stream)
+            payload = route.payload(payload)
+            token = None
+            if route.api == "messages":
+                for name in list(headers):
+                    if name.lower() == "authorization":
+                        token = headers.pop(name).removeprefix("Bearer ")
+            headers.update(route.headers(token, stream))
+
     return url, headers, payload, req_timeout
 
 
@@ -2444,12 +2460,25 @@ def parse_openai_response(
             provider=entry.provider or "openai",
             secrets=secrets,
         )
+    if entry.provider in BEDROCK_PROVIDERS:
+        check_in_band_json_error(payload, provider=entry.provider, secrets=secrets)
+        payload = BedrockRoute(entry.api_base, entry.wire_model).completion(dict(payload))
     return parse_chat_completion_response(
         payload,
         default_model=entry.wire_model,
         provider=entry.provider or "openai",
         secrets=secrets,
     )
+
+
+def _bedrock_events(entry: DeploymentSpec, chunks: Iterable[bytes]) -> Iterator[bytes]:
+    decoder = BedrockStream(BedrockRoute(entry.api_base, entry.wire_model))
+    try:
+        for chunk in chunks:
+            yield from decoder.feed(chunk)
+        yield decoder.end()
+    except ValueError as exc:
+        raise NativeIncompleteStreamError("Incomplete Bedrock reply", provider=entry.provider) from exc
 
 
 def iter_openai_stream_chunks(
@@ -2467,6 +2496,8 @@ def iter_openai_stream_chunks(
             secrets=secrets,
             cancel_check=cancel_check,
         )
+    if entry.provider in BEDROCK_PROVIDERS:
+        byte_chunks = _bedrock_events(entry, byte_chunks)
     return _iter_chat_stream_chunks(
         byte_chunks,
         default_model=entry.wire_model,

@@ -1,0 +1,223 @@
+"""No-network protocol checks for Bedrock text, image input, tools and streaming."""
+
+import base64
+import json
+import struct
+from zlib import crc32
+
+import pytest
+
+from src.llm.bedrock_wire import Route, Stream
+
+RUNTIME = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+MANTLE = "https://bedrock-mantle.us-east-1.api.aws/v1"
+
+
+@pytest.mark.parametrize(
+    "model", ["openai.gpt-5.4", "openai.gpt-6.2-astra", "openai.gpt-oss-20b"]
+)
+def test_mantle_selects_the_openai_path_per_model(model: str) -> None:
+    prefix = MANTLE if "gpt-oss" in model else MANTLE.replace("/v1", "/openai/v1")
+    for api, path in [("chat", "chat/completions"), ("responses", "responses")]:
+        route = Route(MANTLE, f"{api}/{model}")
+        assert route.url(False) == route.url(True) == f"{prefix}/{path}"
+
+
+@pytest.mark.parametrize(
+    ("base", "api", "suffix"),
+    [
+        (RUNTIME, "chat", "/chat/completions"),
+        (RUNTIME, "responses", "/responses"),
+        (RUNTIME, "messages", "/anthropic/v1/messages"),
+        (RUNTIME, "invoke", "/invoke-with-response-stream"),
+        (RUNTIME, "converse", "/converse-stream"),
+        (MANTLE, "chat", "/chat/completions"),
+        (MANTLE, "responses", "/responses"),
+        (MANTLE, "messages", "/anthropic/v1/messages"),
+    ],
+)
+def test_multimodal_tool_history(base, api, suffix):
+    route = Route(base, f"{api}/us.anthropic.claude-haiku-4-5-20251001-v1:0")
+    request = {
+        "model": "unused",
+        "stream": True,
+        "max_tokens": 120,
+        "messages": [
+            {"role": "system", "content": "be concise"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Where?"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,YWJj"},
+                    },
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "t1",
+                        "type": "function",
+                        "function": {"name": "locate", "arguments": '{"city":"Paris"}'},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "t1", "content": "result"},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "locate",
+                    "description": "Locate a city",
+                    "parameters": {"type": "object"},
+                },
+            }
+        ],
+    }
+    payload = route.payload(request)
+    assert route.url(True).endswith(suffix)
+    for value in ["be concise", "Where?", "YWJj", "locate", "t1", "Paris", "result"]:
+        assert value in json.dumps(payload)
+    headers = route.headers("test-token", True)
+    if api == "messages":
+        assert headers["x-api-key"] == "test-token" and "Authorization" not in headers
+        assert headers["anthropic-version"] == "2023-06-01"
+    else:
+        assert headers["Authorization"] == "Bearer test-token"
+    if api == "responses":
+        assert payload["store"] is False and payload["max_output_tokens"] == 120
+    if api in {"converse", "invoke"}:
+        assert "model" not in payload and "stream" not in payload
+
+
+def test_arn_and_api_selection():
+    profile = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/my-profile:0"
+    assert (
+        Route(RUNTIME, "converse/" + profile)
+        .url(False)
+        .endswith("profile%2Fmy-profile%3A0/converse")
+    )
+    assert (
+        Route(MANTLE.replace("/v1", "/openai/v1"), "responses/model")
+        .url(False)
+        .endswith("/openai/v1/responses")
+    )
+    with pytest.raises(ValueError):
+        Route(MANTLE, "invoke/anthropic.claude-haiku-4-5")
+    for host in [
+        "http://example.org",
+        RUNTIME.replace(".amazonaws.com", ".amazonaws.com.evil.test"),
+        MANTLE + "/../bad",
+    ]:
+        with pytest.raises(ValueError):
+            Route(host, "chat/test")
+
+
+def _frame(kind, payload):
+    def field(k, v):
+        return bytes([len(k)]) + k + b"\x07" + struct.pack(">H", len(v)) + v
+
+    headers = field(b":message-type", b"event") + field(b":event-type", kind.encode())
+    data = json.dumps(payload).encode()
+    prelude = struct.pack(">II", 16 + len(headers) + len(data), len(headers))
+    message = prelude + struct.pack(">I", crc32(prelude)) + headers + data
+    return message + struct.pack(">I", crc32(message))
+
+
+@pytest.mark.parametrize("api", ["converse", "invoke", "messages", "responses", "chat"])
+def test_stream_handles_arbitrary_network_boundaries(api):
+    route = Route(RUNTIME, api + "/us.anthropic.claude-example")
+    if api == "converse":
+        data = _frame("contentBlockDelta", {"delta": {"text": "你好"}})
+        data += _frame("messageStop", {"stopReason": "end_turn"})
+    else:
+        events = [
+            {
+                "type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": "你好"},
+            },
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"},
+        ]
+        if api == "responses":
+            events = [
+                {"type": "response.output_text.delta", "delta": "你好"},
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "usage": {"input_tokens": 1, "output_tokens": 2},
+                    },
+                },
+            ]
+        if api == "chat":
+            events = [
+                {"choices": [{"delta": {"content": "你好"}, "finish_reason": "stop"}]}
+            ]
+        if api == "invoke":
+            data = b"".join(
+                _frame(
+                    "chunk",
+                    {"bytes": base64.b64encode(json.dumps(e).encode()).decode()},
+                )
+                for e in events
+            )
+        else:
+            data = b"".join(
+                b"data: " + json.dumps(e, ensure_ascii=False).encode() + b"\r\n\r\n"
+                for e in events
+            )
+    decoder = Stream(route)
+    chunks = [
+        json.loads(out[6:])
+        for n in range(len(data))
+        for out in decoder.feed(data[n : n + 1])
+    ]
+    assert chunks[0]["choices"][0]["delta"]["content"] == "你好"
+    assert decoder.end().endswith(b"data: [DONE]\n\n")
+    with pytest.raises(ValueError, match="before its final event"):
+        Stream(route).end()
+
+
+def test_responses_stream_keeps_call_id_and_index():
+    decoder = Stream(Route(MANTLE, "responses/example"))
+    events = [
+        {
+            "type": "response.output_item.added",
+            "item": {"type": "function_call", "name": "lookup", "call_id": "call-a"},
+            "output_index": 2,
+        },
+        {
+            "type": "response.function_call_arguments.delta",
+            "output_index": 2,
+            "delta": "{}",
+        },
+        {"type": "response.completed", "response": {"status": "completed"}},
+    ]
+    calls = [
+        json.loads(out[6:])["choices"][0]["delta"]["tool_calls"][0]
+        for event in events
+        for out in decoder.feed(f"data: {json.dumps(event)}\n\n".encode())
+    ]
+    assert calls[0]["id"] == "call-a"
+    assert calls[0]["index"] == calls[1]["index"] == 0
+    assert calls[1]["function"]["arguments"] == "{}"
+    assert b'"finish_reason": "tool_calls"' in decoder.end()
+
+
+def test_runtime_gpt_oss_reasoning_never_enters_the_answer():
+    route = Route(RUNTIME, "chat/openai.gpt-oss-20b-1:0")
+    value = route.completion(
+        {"choices": [{"message": {"content": "<reasoning>fixture</reasoning>answer"}}]}
+    )
+    assert value["choices"][0]["message"]["content"] == "answer"
+    decoder = Stream(route)
+    chunks = []
+    for text in ["<reas", "oning>fixture</reas", "oning>answer"]:
+        event = {"choices": [{"delta": {"content": text}}]}
+        chunks.extend(decoder.feed(f"data: {json.dumps(event)}\n\n".encode()))
+    assert b"fixture" not in b"".join(chunks) and b"answer" in b"".join(chunks)
