@@ -463,11 +463,12 @@ def test_backend_model_exhaustion_reported_as_backend_failure(api, monkeypatch):
 
 
 # --- OR-COR-3b548a0c: strict single-object parsing contract (P1-P4) ---
-# Adversarial matrix with the same case names as the plan/W0 dry run (36
-# asserted cases; the two KNOWN_ cases there document existing first-object
-# semantics and stay untested). Tuple: (name, text, accept, analysis_prefix,
-# (next_day_watch, risk_notes)); the last pair asserts the non-analysis
-# fields of accepted candidates (None = the field stays null).
+# Adversarial matrix with the same case names as the plan/W0 dry run (41
+# asserted cases under the v4 contract; the single KNOWN_ case there
+# documents the pre-existing last-fence-wins convention and stays untested).
+# Tuple: (name, text, accept, analysis_prefix, (next_day_watch, risk_notes));
+# the last pair asserts the non-analysis fields of accepted candidates
+# (None = the field stays null).
 _EXAMPLE_OBJECT_TEXT = '{"analysis": "EXAMPLE (format sample)", "note": "template"}'
 _FINAL_OBJECT_TEXT = '{"analysis": "FINAL analysis", "next_day_watch": "FINAL watch", "risk_notes": "FINAL risk"}'
 _FENCE = "```json\n{}\n```"
@@ -504,6 +505,14 @@ ADVERSARIAL_MATRIX = [
     ("prose_with_quoted_bracket_conservative_reject", 'See "[" below.\n' + _FINAL_OBJECT_TEXT, False, None, None),
     ("empty_string", "", False, None, None),
     ("none_input", None, False, None, None),
+    # -- v4: a candidate must hold exactly ONE JSON value, even when prose
+    # separates the two (the former KNOWN_ prose-separated case is now a
+    # rejected case) --
+    ("two_objects_separated_by_prose", f"{_EXAMPLE_OBJECT_TEXT} and {_FINAL_OBJECT_TEXT}", False, None, None),
+    ("two_objects_separated_by_chinese_label", f"{_EXAMPLE_OBJECT_TEXT}\n最终答案：\n{_FINAL_OBJECT_TEXT}", False, None, None),
+    ("fenced_two_objects_with_label", _FENCE.format(f"{_EXAMPLE_OBJECT_TEXT}\n最终答案：\n{_FINAL_OBJECT_TEXT}"), False, None, None),
+    ("object_then_json_example_in_prose", f'{_FINAL_OBJECT_TEXT}\n格式示例：{{"analysis": "x"}}', False, None, None),
+    ("object_then_unbalanced_bracket_prose", f"{_FINAL_OBJECT_TEXT}\nSee [note", True, "FINAL", _final_rows()),
     # -- accept --
     ("bare_object_then_prose_braces", f"{_FINAL_OBJECT_TEXT}\nNote: use {{curly}} braces.", True, "FINAL", _final_rows()),
     ("fenced_object_then_prose_braces", _FENCE.format(f"{_FINAL_OBJECT_TEXT}\nNote: {{curly}}"), True, "FINAL", _final_rows()),
@@ -617,3 +626,17 @@ def test_api_good_fence_then_array_fence_accepts_final_content(api, monkeypatch)
     assert stored["analysis"] == "FINAL 重生成解读。", stored
     assert stored["risk_notes"] == NARRATIVE_OBJECT["risk_notes"]
     assert _stored_snapshot_payload() == raw
+
+
+def test_api_fenced_two_objects_with_label_fails_and_keeps_stored_narrative(api, monkeypatch):
+    """Two objects in one fence separated by a label line must fail the task
+    instead of storing the leading example object."""
+    raw = _seed_snapshot()
+    task = _generate_and_wait(
+        api, monkeypatch, f"```json\n{json.dumps(NARRATIVE_OBJECT, ensure_ascii=False)}\n```"
+    )
+    assert task["status"] == "completed", task
+    _bad_payload_regeneration_fails_and_preserves(
+        api, monkeypatch, raw,
+        "```json\n" + _EXAMPLE_OBJECT_TEXT + "\n最终答案：\n" + _FINAL_OBJECT_TEXT + "\n```",
+    )

@@ -110,11 +110,11 @@ def build_prompt(trade_date: date, snapshot_payload: dict) -> str:
     )
 
 
-def _balanced_object_span(text: str) -> tuple[int, int] | None:
-    """(start, end) span of the first balanced ``{...}`` object, or None."""
-    start = text.find("{")
-    if start < 0:
-        return None
+def _balanced_span(text: str, start: int) -> tuple[int, int] | None:
+    """(start, end) span of the balanced ``{...}``/``[...]`` group opening at
+    ``start`` (strings and escapes are skipped)."""
+    opener = text[start]
+    closer = "}" if opener == "{" else "]"
     depth, in_string, escaped = 0, False, False
     for index in range(start, len(text)):
         char = text[index]
@@ -127,13 +127,36 @@ def _balanced_object_span(text: str) -> tuple[int, int] | None:
                 in_string = False
         elif char == '"':
             in_string = True
-        elif char == "{":
+        elif char == opener:
             depth += 1
-        elif char == "}":
+        elif char == closer:
             depth -= 1
             if depth == 0:
                 return start, index + 1
     return None
+
+
+def _has_later_json_container(text: str, end: int) -> bool:
+    """True when any balanced brace/bracket group after ``end`` decodes as
+    JSON: a second JSON value follows the object, prose in between
+    notwithstanding."""
+    index = end
+    while index < len(text):
+        if text[index] not in _BRACKET_CHARS:
+            index += 1
+            continue
+        span = _balanced_span(text, index)
+        if span is None:
+            index += 1
+            continue
+        try:
+            json.loads(text[span[0]:span[1]])
+        except (TypeError, ValueError, RecursionError):
+            pass
+        else:
+            return True
+        index = span[1]
+    return False
 
 
 def _clean_field(value) -> str | None:
@@ -182,9 +205,11 @@ def _fields_from_candidate(raw: str | None) -> dict | None:
     null) rejects the candidate outright -- never by slicing into it. Slicing
     the first balanced object is only a fallback for text that is not valid
     JSON as a whole, and even then (a) the object must not sit inside an
-    unclosed array container, (b) no second JSON container may follow it
-    (whitespace and punctuation in between are tolerated), and (c) the slice
-    itself must decode to an object.
+    unclosed array container, (b) no JSON container may directly follow it
+    (whitespace and punctuation in between are tolerated), (c) the slice
+    itself must decode to an object, and (d) no second JSON value may appear
+    later in the candidate, even behind prose: a candidate holds exactly one
+    JSON value.
     """
     if raw is None:
         return None
@@ -202,11 +227,15 @@ def _fields_from_candidate(raw: str | None) -> dict | None:
         # (a) Plain bracket count, deliberately conservative about prose
         # holding an unclosed '['.
         return None
-    span = _balanced_object_span(text)
+    span = _balanced_span(text, start)
     if span is None:
         return None
     if _stripped_tail(text[span[1]:])[:1] in _BRACKET_CHARS:
-        # (b) Another JSON container follows the object.
+        # (b) Another JSON container directly follows the object.
+        return None
+    if _has_later_json_container(text, span[1]):
+        # (d) A second JSON value follows the object, even behind prose: a
+        # candidate must hold exactly one JSON value.
         return None
     try:
         data = json.loads(text[span[0]:span[1]])
