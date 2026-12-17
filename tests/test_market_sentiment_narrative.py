@@ -463,8 +463,8 @@ def test_backend_model_exhaustion_reported_as_backend_failure(api, monkeypatch):
 
 
 # --- OR-COR-3b548a0c: strict single-object parsing contract (P1-P4) ---
-# Adversarial matrix with the same case names as the plan/W0 dry run (41
-# asserted cases under the v4 contract; the single KNOWN_ case there
+# Adversarial matrix with the same case names as the plan/W0 dry run (49
+# asserted cases under the v4.1 contract; the single KNOWN_ case there
 # documents the pre-existing last-fence-wins convention and stays untested).
 # Tuple: (name, text, accept, analysis_prefix, (next_day_watch, risk_notes));
 # the last pair asserts the non-analysis fields of accepted candidates
@@ -513,6 +513,18 @@ ADVERSARIAL_MATRIX = [
     ("fenced_two_objects_with_label", _FENCE.format(f"{_EXAMPLE_OBJECT_TEXT}\n最终答案：\n{_FINAL_OBJECT_TEXT}"), False, None, None),
     ("object_then_json_example_in_prose", f'{_FINAL_OBJECT_TEXT}\n格式示例：{{"analysis": "x"}}', False, None, None),
     ("object_then_unbalanced_bracket_prose", f"{_FINAL_OBJECT_TEXT}\nSee [note", True, "FINAL", _final_rows()),
+    # -- W2 review round 1: (d) spans must start on openers only and a group
+    # that fails to decode must be rescanned, so prose cannot hide a later
+    # valid JSON value (payloads use plain concatenation, not f-string brace
+    # escaping) --
+    ("object_then_prose_stray_brace_then_json_array", _EXAMPLE_OBJECT_TEXT + '\nsee } ["FINAL analysis"]', False, None, None),
+    ("object_then_non_json_group_hiding_json", _EXAMPLE_OBJECT_TEXT + '\nformat: {example {"analysis": "FINAL analysis"}}', False, None, None),
+    ("nested_failing_groups_hiding_json", _EXAMPLE_OBJECT_TEXT + "\n" + "{" * 7 + '"analysis": "FINAL analysis"' + "}" * 7, False, None, None),
+    ("stray_closer_then_json_array", _EXAMPLE_OBJECT_TEXT + '\n] ["x"]', False, None, None),
+    ("prose_brace_before_object_conservative_reject", '"Output must start with {\n' + _FINAL_OBJECT_TEXT, False, None, None),
+    ("object_then_trailing_json_scalar", _FINAL_OBJECT_TEXT + " 42", True, "FINAL", _final_rows()),
+    ("object_then_trailing_json_bool_and_string", _FINAL_OBJECT_TEXT + ' true "x"', True, "FINAL", _final_rows()),
+    ("decoy_fence_last_without_narrative_keys", _FENCE.format(_FINAL_OBJECT_TEXT) + "\n" + _DECOY_NO_KEYS_FENCE, True, "FINAL", _final_rows()),
     # -- accept --
     ("bare_object_then_prose_braces", f"{_FINAL_OBJECT_TEXT}\nNote: use {{curly}} braces.", True, "FINAL", _final_rows()),
     ("fenced_object_then_prose_braces", _FENCE.format(f"{_FINAL_OBJECT_TEXT}\nNote: {{curly}}"), True, "FINAL", _final_rows()),
@@ -639,4 +651,19 @@ def test_api_fenced_two_objects_with_label_fails_and_keeps_stored_narrative(api,
     _bad_payload_regeneration_fails_and_preserves(
         api, monkeypatch, raw,
         "```json\n" + _EXAMPLE_OBJECT_TEXT + "\n最终答案：\n" + _FINAL_OBJECT_TEXT + "\n```",
+    )
+
+
+def test_api_prose_stray_brace_then_json_array_fails_and_keeps_stored_narrative(api, monkeypatch):
+    """A stray '}' in prose followed by a valid JSON array must fail the task
+    instead of storing the leading example object (W2 round-1 blocker repro
+    A: the scan must start on openers only)."""
+    raw = _seed_snapshot()
+    task = _generate_and_wait(
+        api, monkeypatch, f"```json\n{json.dumps(NARRATIVE_OBJECT, ensure_ascii=False)}\n```"
+    )
+    assert task["status"] == "completed", task
+    _bad_payload_regeneration_fails_and_preserves(
+        api, monkeypatch, raw,
+        "```json\n" + _EXAMPLE_OBJECT_TEXT + '\nsee } ["FINAL analysis"]' + "\n```",
     )

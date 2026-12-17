@@ -139,10 +139,18 @@ def _balanced_span(text: str, start: int) -> tuple[int, int] | None:
 def _has_later_json_container(text: str, end: int) -> bool:
     """True when any balanced brace/bracket group after ``end`` decodes as
     JSON: a second JSON value follows the object, prose in between
-    notwithstanding."""
+    notwithstanding.
+
+    Spans start on openers (``{``/``[``) only: a stray ``}``/``]`` in prose
+    would otherwise be taken as a group start and swallow a later valid group
+    (a ``}`` pairs with ``]`` as its closer under an opener-agnostic scan).
+    A group that fails to decode advances by one character -- never by its
+    whole span -- so an inner valid group is rescanned and an outer non-JSON
+    group cannot hide it.
+    """
     index = end
     while index < len(text):
-        if text[index] not in _BRACKET_CHARS:
+        if text[index] not in "{[":
             index += 1
             continue
         span = _balanced_span(text, index)
@@ -155,7 +163,7 @@ def _has_later_json_container(text: str, end: int) -> bool:
             pass
         else:
             return True
-        index = span[1]
+        index += 1
     return False
 
 
@@ -207,9 +215,9 @@ def _fields_from_candidate(raw: str | None) -> dict | None:
     JSON as a whole, and even then (a) the object must not sit inside an
     unclosed array container, (b) no JSON container may directly follow it
     (whitespace and punctuation in between are tolerated), (c) the slice
-    itself must decode to an object, and (d) no second JSON value may appear
-    later in the candidate, even behind prose: a candidate holds exactly one
-    JSON value.
+    itself must decode to an object, and (d) no second JSON object or array
+    may appear later in the candidate, even behind prose (trailing JSON
+    scalars are not containers): a candidate holds exactly one JSON value.
     """
     if raw is None:
         return None
