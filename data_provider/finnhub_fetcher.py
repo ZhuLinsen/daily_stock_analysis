@@ -48,6 +48,15 @@ class FinnhubFetcher(BaseFetcher):
             return {}
         return {'X-Finnhub-Token': self._api_key.strip()}
 
+    @staticmethod
+    def _reject_redirect(resp: requests.Response, symbol: str) -> None:
+        """Fail safely on 3xx responses so X-Finnhub-Token is never forwarded across origins."""
+        status_code = getattr(resp, 'status_code', None)
+        if isinstance(status_code, int) and 300 <= status_code < 400:
+            raise DataFetchError(
+                f"[Finnhub] Unexpected HTTP redirect ({status_code}) for {symbol}"
+            )
+
     def _sanitize_error(self, exc: Exception) -> str:
         """Redact API key and token query parameters before logging or raising."""
         if isinstance(exc, requests.exceptions.InvalidHeader):
@@ -98,9 +107,18 @@ class FinnhubFetcher(BaseFetcher):
 
         try:
             self.random_sleep(0.3, 0.8)
-            resp = requests.get(url, params=params, headers=self._auth_headers(), timeout=15)
+            resp = requests.get(
+                url,
+                params=params,
+                headers=self._auth_headers(),
+                allow_redirects=False,
+                timeout=15,
+            )
+            self._reject_redirect(resp, symbol)
             resp.raise_for_status()
             data = resp.json()
+        except DataFetchError:
+            raise
         except Exception as e:
             raise DataFetchError(
                 f"[Finnhub] HTTP request failed for {symbol}: {self._sanitize_error(e)}"
@@ -156,8 +174,10 @@ class FinnhubFetcher(BaseFetcher):
                 f"{_FINNHUB_BASE_URL}/quote",
                 params={'symbol': symbol},
                 headers=self._auth_headers(),
+                allow_redirects=False,
                 timeout=15,
             )
+            self._reject_redirect(resp, symbol)
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
@@ -208,8 +228,10 @@ class FinnhubFetcher(BaseFetcher):
                 f"{_FINNHUB_BASE_URL}/search",
                 params={'q': symbol},
                 headers=self._auth_headers(),
+                allow_redirects=False,
                 timeout=10,
             )
+            self._reject_redirect(resp, symbol)
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
