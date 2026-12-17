@@ -1389,6 +1389,9 @@ class NotificationService(
                     tech_lines.append(f"**量能**：{result.volume_analysis}")
                 if hasattr(result, 'pattern_analysis') and result.pattern_analysis:
                     tech_lines.append(f"**形态**：{result.pattern_analysis}")
+                candlestick_text = self._format_candlestick_evidence(result, report_language)
+                if candlestick_text:
+                    tech_lines.append(f"**{labels['candlestick_patterns_label']}**：{candlestick_text}")
                 if tech_lines:
                     report_lines.extend([
                         "#### 📊 技术面分析",
@@ -1775,6 +1778,7 @@ class NotificationService(
                     ])
 
                 self._append_market_snapshot(report_lines, result)
+                self._append_candlestick_evidence(report_lines, result, report_language)
 
                 # ========== 数据透视 ==========
                 data_persp = dashboard.get('data_perspective') if isinstance(dashboard, dict) else None
@@ -2055,6 +2059,10 @@ class NotificationService(
                 one_sentence = str(raw_one_sentence) if raw_one_sentence else ""
                 if one_sentence:
                     lines.append(f"📌 **{one_sentence[:80]}**")
+                    lines.append("")
+                candlestick_text = self._format_candlestick_evidence(result, report_language)
+                if candlestick_text:
+                    lines.append(f"**{labels['candlestick_patterns_label']}**: {candlestick_text}")
                     lines.append("")
                 # 重要信息区（舆情+基本面）
                 info_lines = []
@@ -2357,6 +2365,7 @@ class NotificationService(
             lines.extend([excerpt, ""])
 
         self._append_market_snapshot(lines, result)
+        self._append_candlestick_evidence(lines, result, report_language)
 
         # 核心决策（一句话）
         raw_one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
@@ -2499,6 +2508,31 @@ class NotificationService(
         if not mapping:
             return raw_source
         return mapping.get(normalize_report_language(language), mapping.get("en", raw_source))
+
+    @staticmethod
+    def _format_candlestick_evidence(result: AnalysisResult, report_language: Optional[str]) -> str:
+        from src.services.candlestick_evidence import format_candlestick_evidence
+
+        return format_candlestick_evidence(
+            getattr(result, "candlestick_patterns", None),
+            report_language,
+        )
+
+    def _append_candlestick_evidence(
+        self,
+        lines: List[str],
+        result: AnalysisResult,
+        report_language: Optional[str] = None,
+    ) -> None:
+        lang = report_language or self._get_report_language(result)
+        text = self._format_candlestick_evidence(result, lang)
+        if not text:
+            return
+        labels = get_report_labels(lang)
+        lines.extend([
+            f"**{labels['candlestick_patterns_label']}**: {text}",
+            "",
+        ])
 
     def _append_market_snapshot(self, lines: List[str], result: AnalysisResult) -> None:
         snapshot = getattr(result, 'market_snapshot', None)
