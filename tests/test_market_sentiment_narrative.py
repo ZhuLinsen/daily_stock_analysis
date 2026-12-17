@@ -463,9 +463,11 @@ def test_backend_model_exhaustion_reported_as_backend_failure(api, monkeypatch):
 
 
 # --- OR-COR-3b548a0c: strict single-object parsing contract (P1-P4) ---
-# Adversarial matrix with the same case names as the plan/W0 dry run (49
-# asserted cases under the v4.1 contract; the single KNOWN_ case there
-# documents the pre-existing last-fence-wins convention and stays untested).
+# Adversarial matrix with the same case names as the plan/W0 dry run (59
+# asserted cases: the 49 of the v4.1 contract, with the balanced-brackets
+# prose row turned from accept to reject, plus 10 added in r4; the single
+# KNOWN_ case there documents the pre-existing last-fence-wins convention
+# and stays untested).
 # Tuple: (name, text, accept, analysis_prefix, (next_day_watch, risk_notes));
 # the last pair asserts the non-analysis fields of accepted candidates
 # (None = the field stays null).

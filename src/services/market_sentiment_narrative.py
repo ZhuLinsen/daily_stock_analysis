@@ -231,9 +231,9 @@ def _fields_from_candidate(raw: str | None) -> dict | None:
     the first balanced object is only a fallback for text that is not valid
     JSON as a whole, and even then (a) no array opener may precede the
     object anywhere in the text before it (inside a prose string literal
-    too) and the '{' must not sit inside a string literal, (b) no array
-    closer may follow it and no JSON container may directly follow it
-    (whitespace and punctuation in between are tolerated), (c) the slice
+    too) and the '{' must not sit inside a JSON string literal, (b) no
+    ']' may follow it anywhere and no JSON container may directly follow
+    it (whitespace and punctuation in between are tolerated), (c) the slice
     itself must decode to an object, and (d) no second JSON object or array
     may appear later in the candidate, even behind prose (trailing JSON
     scalars are not containers): a candidate holds exactly one JSON value.
@@ -253,16 +253,16 @@ def _fields_from_candidate(raw: str | None) -> dict | None:
     if "[" in text[:start] or _ends_inside_string(text, start):
         # (a) An array opener anywhere before the object -- one inside a
         # prose string literal included, since a ']' in such a literal must
-        # not cancel a real '[' -- or an unclosed quote, which puts the '{'
-        # inside a JSON string literal instead of at the top level.
+        # not cancel a real '[' -- or an unclosed double quote, which puts
+        # the '{' inside a JSON string literal instead of at the top level.
         return None
     span = _balanced_span(text, start)
     if span is None:
         return None
     tail = text[span[1]:]
     if "]" in tail:
-        # (b) An array closer after the object: the remnant of an array
-        # whose opener was dropped.
+        # (b) Any ']' after the object, prose included: the remnant of an
+        # array whose opener was dropped or mangled.
         return None
     if _stripped_tail(tail)[:1] in _BRACKET_CHARS:
         # (b) Another JSON container directly follows the object.
