@@ -30,9 +30,9 @@ def call_tool(request):
     if request.param == "agent":
         registry = get_tool_registry(config)
 
-        def call(name):
+        def call(name, **overrides):
             _, text, ok, *_ = execute_runner_tool_call(
-                tool_call=ToolCall("test", name, args), tool_registry=registry,
+                tool_call=ToolCall("test", name, {**args, **overrides}), tool_registry=registry,
             )
             assert ok, text
             return json.loads(text, parse_constant=_reject_constant)
@@ -40,10 +40,10 @@ def call_tool(request):
         types = pytest.importorskip("mcp.types")
         server, _ = build_mcp_server(McpReadOnlySurface(config))
 
-        def call(name):
+        def call(name, **overrides):
             response = asyncio.run(server.request_handlers[types.CallToolRequest](
                 types.CallToolRequest(
-                    method="tools/call", params=types.CallToolRequestParams(name=name, arguments=args),
+                    method="tools/call", params=types.CallToolRequestParams(name=name, arguments={**args, **overrides}),
                 )
             )).root
             assert not response.isError, response.content
@@ -136,3 +136,15 @@ def test_trend_volume_ratio_distinguishes_unavailable_from_zero(prior, current, 
     if expected is None:
         assert "缩量" not in result.volume_trend
         assert "暂无数据" in result.volume_trend
+
+
+@pytest.mark.parametrize(("periods", "count", "alignment"), [
+    ("20,60", 0, "数据不足"),
+    ("5,20", 1, "多头排列"),
+])
+def test_ma_alignment_requires_an_available_average(call_tool, daily_bars, periods, count, alignment):
+    daily_bars([10, 11, 12, 13, 14, 15], [100] * 6)
+    result = call_tool("calculate_ma", periods=periods)
+    assert result["ma"]["ma20"] is None
+    assert result["total_ma_count"] == result["above_ma_count"] == count
+    assert result["ma_alignment"] == alignment
