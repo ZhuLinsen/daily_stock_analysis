@@ -537,10 +537,24 @@ ADVERSARIAL_MATRIX = [
     ("partial_fields_object", _FENCE.format('{"analysis": "only analysis"}'), True, "only", (None, None)),
     ("valid_fenced_single_object", _FENCE.format(_FINAL_OBJECT_TEXT), True, "FINAL", _final_rows()),
     ("good_fence_then_array_fence", f"{_FENCE.format(_FINAL_OBJECT_TEXT)}\n{_FENCE.format('[' + _EXAMPLE_OBJECT_TEXT + ']')}", True, "FINAL", _final_rows()),
-    ("prose_balanced_brackets_then_bare_object", f"See [Note] below.\n{_FINAL_OBJECT_TEXT}", True, "FINAL", _final_rows()),
     ("prose_then_bare_object", f"Here is the narrative:\n{_FINAL_OBJECT_TEXT}", True, "FINAL", _final_rows()),
     ("object_then_trailing_comma_prose", f"{_FINAL_OBJECT_TEXT}, done.", True, "FINAL", _final_rows()),
     ("object_then_fullwidth_stop", f"{_FINAL_OBJECT_TEXT}。", True, "FINAL", _final_rows()),
+    # -- r4 (OpenReview review 6385300097): the object must not sit in an
+    # array whose opener is cancelled by a ']' inside an element string,
+    # must not leave an array closer behind, and must not sit inside a JSON
+    # string literal; plain bracket counting accepted all of these --
+    ("bot_prose_then_array_with_closing_bracket_in_string", '输出如下：\n["区间上界 100%]", {"analysis":"EXAMPLE"}, "仅为格式示例"]', False, None, None),
+    ("fenced_prose_then_array_with_closing_bracket_in_string", _FENCE.format('输出如下：\n["区间上界 100%]", {"analysis":"EXAMPLE"}, "仅为格式示例"]'), False, None, None),
+    ("dropped_array_opener_stray_closer_after_object", '"a", ' + _EXAMPLE_OBJECT_TEXT + ', "x"]', False, None, None),
+    ("prose_closing_bracket_after_object", _FINAL_OBJECT_TEXT + "\nSee note]", False, None, None),
+    ("object_inside_json_string_unescaped_inner_quotes", '输出："{"analysis": "EXAMPLE"}"', False, None, None),
+    ("prose_odd_ascii_quote_before_object_conservative_reject", 'He said 5" screen:\n' + _FINAL_OBJECT_TEXT, False, None, None),
+    ("prose_brackets_before_object_conservative_reject", "See [Note] below.\n" + _FINAL_OBJECT_TEXT, False, None, None),
+    ("prose_quotes_before_object", '字段 "analysis" 如下：\n' + _FINAL_OBJECT_TEXT, True, "FINAL", _final_rows()),
+    ("prose_stray_closer_before_object", "参考 ] 记号：\n" + _FINAL_OBJECT_TEXT, True, "FINAL", _final_rows()),
+    ("prose_json_string_with_escaped_quote_before_object", '"a \\" b" then:\n' + _FINAL_OBJECT_TEXT, True, "FINAL", _final_rows()),
+    ("single_quoted_wrapper", "输出：'{\"analysis\": \"FINAL analysis\"}'", True, "FINAL", (None, None)),
 ]
 
 
@@ -666,4 +680,31 @@ def test_api_prose_stray_brace_then_json_array_fails_and_keeps_stored_narrative(
     _bad_payload_regeneration_fails_and_preserves(
         api, monkeypatch, raw,
         "```json\n" + _EXAMPLE_OBJECT_TEXT + '\nsee } ["FINAL analysis"]' + "\n```",
+    )
+
+
+def test_api_fenced_prose_array_with_closing_bracket_in_string_fails_and_keeps_stored_narrative(api, monkeypatch):
+    """OpenReview review 6385300097: an array whose ']' inside an element
+    string cancels its '[' must not yield the embedded example object."""
+    raw = _seed_snapshot()
+    task = _generate_and_wait(
+        api, monkeypatch, f"```json\n{json.dumps(NARRATIVE_OBJECT, ensure_ascii=False)}\n```"
+    )
+    assert task["status"] == "completed", task
+    _bad_payload_regeneration_fails_and_preserves(
+        api, monkeypatch, raw,
+        '```json\n输出如下：\n["区间上界 100%]", {"analysis":"EXAMPLE"}, "仅为格式示例"]\n```',
+    )
+
+
+def test_api_object_inside_json_string_fails_and_keeps_stored_narrative(api, monkeypatch):
+    """A '{' that sits inside a JSON string literal is not an object start."""
+    raw = _seed_snapshot()
+    task = _generate_and_wait(
+        api, monkeypatch, f"```json\n{json.dumps(NARRATIVE_OBJECT, ensure_ascii=False)}\n```"
+    )
+    assert task["status"] == "completed", task
+    _bad_payload_regeneration_fails_and_preserves(
+        api, monkeypatch, raw,
+        '```json\n输出："{"analysis": "EXAMPLE"}"\n```',
     )

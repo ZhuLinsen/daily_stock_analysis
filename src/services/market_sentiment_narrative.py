@@ -203,6 +203,23 @@ def _stripped_tail(tail: str) -> str:
     return tail[index:]
 
 
+def _ends_inside_string(text: str, end: int) -> bool:
+    """True when the string-aware scan of ``text[:end]`` ends inside a JSON
+    string literal (``"`` toggles, ``\\`` escapes inside one)."""
+    in_string = escaped = False
+    for char in text[:end]:
+        if escaped:
+            escaped = False
+        elif in_string:
+            if char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+    return in_string
+
+
 def _fields_from_candidate(raw: str | None) -> dict | None:
     """Narrative fields from one candidate, or None when unusable.
 
@@ -212,8 +229,10 @@ def _fields_from_candidate(raw: str | None) -> dict | None:
     may still win; any other valid JSON value (list, string, number, bool,
     null) rejects the candidate outright -- never by slicing into it. Slicing
     the first balanced object is only a fallback for text that is not valid
-    JSON as a whole, and even then (a) the object must not sit inside an
-    unclosed array container, (b) no JSON container may directly follow it
+    JSON as a whole, and even then (a) no array opener may precede the
+    object anywhere in the text before it (inside a prose string literal
+    too) and the '{' must not sit inside a string literal, (b) no array
+    closer may follow it and no JSON container may directly follow it
     (whitespace and punctuation in between are tolerated), (c) the slice
     itself must decode to an object, and (d) no second JSON object or array
     may appear later in the candidate, even behind prose (trailing JSON
@@ -231,14 +250,21 @@ def _fields_from_candidate(raw: str | None) -> dict | None:
     start = text.find("{")
     if start < 0:
         return None
-    if text[:start].count("[") > text[:start].count("]"):
-        # (a) Plain bracket count, deliberately conservative about prose
-        # holding an unclosed '['.
+    if "[" in text[:start] or _ends_inside_string(text, start):
+        # (a) An array opener anywhere before the object -- one inside a
+        # prose string literal included, since a ']' in such a literal must
+        # not cancel a real '[' -- or an unclosed quote, which puts the '{'
+        # inside a JSON string literal instead of at the top level.
         return None
     span = _balanced_span(text, start)
     if span is None:
         return None
-    if _stripped_tail(text[span[1]:])[:1] in _BRACKET_CHARS:
+    tail = text[span[1]:]
+    if "]" in tail:
+        # (b) An array closer after the object: the remnant of an array
+        # whose opener was dropped.
+        return None
+    if _stripped_tail(tail)[:1] in _BRACKET_CHARS:
         # (b) Another JSON container directly follows the object.
         return None
     if _has_later_json_container(text, span[1]):
