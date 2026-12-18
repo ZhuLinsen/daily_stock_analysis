@@ -2014,6 +2014,196 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         self.assertIn("could not open or write log files", status["last_warning"])
         self.assertIn("LOG_DIR", status["last_warning"])
 
+    def test_console_handler_broken_pipe_never_leaks_telegram_token_to_stderr(self) -> None:
+        import io
+        from queue import Queue
+        import urllib3
+
+        from src.notification_sender.telegram_sender import TelegramSender
+        from src.services.runtime_scheduler import (
+            SCHEDULED_WORKER_LOG_PREFIX,
+            _initialize_child_worker_logging,
+        )
+
+        class _BrokenStdout:
+            def writable(self) -> bool:
+                return True
+
+            def write(self, _data: str) -> int:
+                raise BrokenPipeError("broken stdout pipe")
+
+            def flush(self) -> None:
+                return None
+
+        token = "987654321:AAFakeTelegramBrokenPipeSecret_999"
+        root = logging.getLogger()
+        saved_handlers = list(root.handlers)
+        saved_level = root.level
+        stderr_buf = io.StringIO()
+        result_queue: Queue = Queue()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                cfg = SimpleNamespace(log_dir=tmp_dir, log_level="INFO", debug=False)
+                with patch.object(sys, "stdout", _BrokenStdout()), patch.object(sys, "stderr", stderr_buf):
+                    ok = _initialize_child_worker_logging(cfg, "broken_pipe_test", result_queue=result_queue)
+                    self.assertTrue(ok)
+                    sender = TelegramSender(
+                        SimpleNamespace(
+                            telegram_bot_token=token,
+                            telegram_chat_id="123456",
+                            telegram_message_thread_id=None,
+                        )
+                    )
+
+                    def _fail_urlopen(pool, method, url, *args, **kwargs):
+                        raise urllib3.exceptions.MaxRetryError(
+                            pool,
+                            url,
+                            reason=urllib3.exceptions.NewConnectionError(pool, "connection refused"),
+                        )
+
+                    with patch("urllib3.connectionpool.HTTPConnectionPool.urlopen", new=_fail_urlopen):
+                        sent = sender._send_telegram_photo(b"\x89PNG\r\n\x1a\nfake")
+                    self.assertFalse(sent)
+
+                stderr_text = stderr_buf.getvalue()
+                self.assertNotIn(token, stderr_text)
+                self.assertNotIn("Arguments:", stderr_text)
+                self.assertTrue(result_queue.empty())
+
+                log_files = list(Path(tmp_dir).glob(f"{SCHEDULED_WORKER_LOG_PREFIX}_broken_pipe_test*.log"))
+                self.assertGreaterEqual(len(log_files), 2)
+                for log_file in log_files:
+                    content = log_file.read_text(encoding="utf-8")
+                    self.assertNotIn(token, content)
+                    self.assertIn("/bot***/sendPhoto", content)
+        finally:
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+                if isinstance(handler, logging.FileHandler):
+                    handler.close()
+            for handler in saved_handlers:
+                root.addHandler(handler)
+            root.setLevel(saved_level)
+
+    def test_worker_logging_redacts_feishu_discord_slack_and_serverchan_credentials(self) -> None:
+        import io
+        import urllib3
+
+        from src.notification_sender.discord_sender import DiscordSender
+        from src.notification_sender.feishu_sender import FeishuSender
+        from src.notification_sender.slack_sender import SlackSender
+        from src.services.runtime_scheduler import (
+            SCHEDULED_WORKER_LOG_PREFIX,
+            _initialize_child_worker_logging,
+            _sanitize_worker_text,
+        )
+
+        feishu_secret = "feishu-hook-secret-uuid-9876543210"
+        discord_id = "123456789012345678"
+        discord_token = "DiscordWebhookSecretToken_AbCdEf123456"
+        slack_team = "T00AA11BB"
+        slack_bot = "B22CC33DD"
+        slack_secret = "SlackIncomingWebhookSecret_XyZ789"
+        serverchan_key = "sctp12345tSecretSendKey999"
+
+        # Verify structural sanitizer preserves normal repository paths.
+        self.assertEqual(_sanitize_worker_text("/app/bot/dispatcher.py:12"), "/app/bot/dispatcher.py:12")
+        self.assertEqual(
+            _sanitize_worker_text("/app/src/services/screening/ranker.py:9"),
+            "/app/src/services/screening/ranker.py:9",
+        )
+        sc_redacted = _sanitize_worker_text(
+            f"HTTPSConnectionPool(host='12345.push.ft07.com', port=443): "
+            f"Max retries exceeded with url: /send/{serverchan_key}.send"
+        )
+        self.assertNotIn(serverchan_key, sc_redacted)
+        self.assertIn("/send/***.send", sc_redacted)
+
+        root = logging.getLogger()
+        saved_handlers = list(root.handlers)
+        saved_level = root.level
+        console_buf = io.StringIO()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                cfg = SimpleNamespace(log_dir=tmp_dir, log_level="INFO", debug=False)
+                with patch.object(sys, "stdout", console_buf):
+                    ok = _initialize_child_worker_logging(cfg, "webhook_redact_test")
+                    self.assertTrue(ok)
+
+                    feishu_sender = FeishuSender(
+                        SimpleNamespace(
+                            feishu_webhook_url=f"https://open.feishu.cn/open-apis/bot/v2/hook/{feishu_secret}",
+                            feishu_app_id=None,
+                            feishu_app_secret=None,
+                            feishu_folder_token=None,
+                            feishu_max_bytes=20000,
+                            webhook_verify_ssl=True,
+                        )
+                    )
+                    discord_sender = DiscordSender(
+                        SimpleNamespace(
+                            discord_bot_token=None,
+                            discord_main_channel_id=None,
+                            discord_webhook_url=f"https://discord.com/api/webhooks/{discord_id}/{discord_token}",
+                            discord_max_words=2000,
+                            discord_bot_status=None,
+                            webhook_verify_ssl=True,
+                        )
+                    )
+                    slack_sender = SlackSender(
+                        SimpleNamespace(
+                            slack_bot_token=None,
+                            slack_channel_id=None,
+                            slack_webhook_url=(
+                                f"https://hooks.slack.com/services/{slack_team}/{slack_bot}/{slack_secret}"
+                            ),
+                            webhook_verify_ssl=True,
+                        )
+                    )
+
+                    def _fail_urlopen(pool, method, url, *args, **kwargs):
+                        raise urllib3.exceptions.MaxRetryError(
+                            pool,
+                            url,
+                            reason=urllib3.exceptions.NewConnectionError(pool, "dns failed"),
+                        )
+
+                    with patch("urllib3.connectionpool.HTTPConnectionPool.urlopen", new=_fail_urlopen), patch(
+                        "src.notification_sender.discord_sender.time.sleep"
+                    ):
+                        self.assertFalse(
+                            feishu_sender._post_webhook_payload(
+                                {"msg_type": "text", "content": {"text": "hi"}},
+                                None,
+                            )
+                        )
+                        self.assertFalse(discord_sender._send_discord_webhook("hi"))
+                        self.assertFalse(slack_sender._send_slack_webhook("hi"))
+
+                outputs = [console_buf.getvalue()]
+                log_files = list(Path(tmp_dir).glob(f"{SCHEDULED_WORKER_LOG_PREFIX}_webhook_redact_test*.log"))
+                self.assertGreaterEqual(len(log_files), 2)
+                for log_file in log_files:
+                    outputs.append(log_file.read_text(encoding="utf-8"))
+
+                for text in outputs:
+                    for secret in (feishu_secret, discord_id, discord_token, slack_team, slack_bot, slack_secret):
+                        self.assertNotIn(secret, text)
+                    self.assertIn("/open-apis/bot/v2/hook/***", text)
+                    self.assertIn("/api/webhooks/***/***", text)
+                    self.assertIn("/services/***/***/***", text)
+        finally:
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+                if isinstance(handler, logging.FileHandler):
+                    handler.close()
+            for handler in saved_handlers:
+                root.addHandler(handler)
+            root.setLevel(saved_level)
+
 
 if __name__ == "__main__":
     unittest.main()

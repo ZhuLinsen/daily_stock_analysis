@@ -189,16 +189,47 @@ def _worker_console() -> Any:
 
 
 _WORKER_QUERY_SECRET = re.compile(
-    r"([?&](?:token|api_?key|access_token|key|secret|sign)=)[^&#\s'\"]+", re.IGNORECASE,
+    r"([?&](?:token|api_?key|access_token|key|secret|sign)=)[^&#\s'\"\)\]]+",
+    re.IGNORECASE,
 )
 _WORKER_TELEGRAM_BOT_PATH_SECRET = re.compile(
-    r"(/bot)([^/\s?#'\"]+)(?=/[A-Za-z][A-Za-z0-9_]*)", re.IGNORECASE,
+    r"(/bot)([^/\s?#'\"\)\]]+)(?=/[A-Za-z][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+_WORKER_FEISHU_WEBHOOK_SECRET = re.compile(
+    r"(/open-apis/bot/v\d+/hook/)([^/\s?#'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_DISCORD_WEBHOOK_SECRET = re.compile(
+    r"((?:/api(?:/v\d+)?)?/webhooks/)([^/\s?#'\"\)\]]+)/([^/\s?#'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_SLACK_WEBHOOK_SECRET = re.compile(
+    r"(/services/)(T[A-Za-z0-9]+)/(B[A-Za-z0-9]+)/([^/\s?#'\"\)\]]+)",
+)
+_WORKER_SLACK_HOST_WEBHOOK_SECRET = re.compile(
+    r"(hooks\.slack(?:-gov)?\.com[^\n]*?/services/)([^/\s?#'\"\)\]]+)/([^/\s?#'\"\)\]]+)/([^/\s?#'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_SERVERCHAN_PATH_SECRET = re.compile(
+    r"(/(?:send/)?)(sc(?:x-[^/\s?#'\"\)\]]+|tp[^/\s?#'\"\)\]]+|t[^/\s?#'\"\)\]]+))(\.send)",
+    re.IGNORECASE,
+)
+_WORKER_AUTH_HEADER_SECRET = re.compile(
+    r"((?:authorization['\"]?\s*[:=]\s*['\"]?(?:bearer|bot|basic)\s+)|\bBearer\s+)([^\s,'\"}\]\)]+)",
+    re.IGNORECASE,
 )
 
 
 def _sanitize_worker_text(text: str) -> str:
     redacted = _WORKER_QUERY_SECRET.sub(r"\1***", text)
-    return _WORKER_TELEGRAM_BOT_PATH_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_TELEGRAM_BOT_PATH_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_FEISHU_WEBHOOK_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_DISCORD_WEBHOOK_SECRET.sub(r"\1***/***", redacted)
+    redacted = _WORKER_SLACK_WEBHOOK_SECRET.sub(r"\1***/***/***", redacted)
+    redacted = _WORKER_SLACK_HOST_WEBHOOK_SECRET.sub(r"\1***/***/***", redacted)
+    redacted = _WORKER_SERVERCHAN_PATH_SECRET.sub(r"\1***\3", redacted)
+    return _WORKER_AUTH_HEADER_SECRET.sub(r"\1***", redacted)
 
 
 class _WorkerFormatter(logging.Formatter):
@@ -210,6 +241,11 @@ class _WorkerFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         return _sanitize_worker_text(self.original.format(record))
+
+
+def _ignore_console_handler_error(_record: logging.LogRecord) -> None:
+    """Suppress StreamHandler emit errors without dumping raw unformatted records to stderr."""
+    return None
 
 
 def _initialize_child_worker_logging(config: Any, log_id: str, result_queue: Any = None) -> bool:
@@ -237,6 +273,8 @@ def _initialize_child_worker_logging(config: Any, log_id: str, result_queue: Any
         handler.setFormatter(_WorkerFormatter(handler.formatter))
         if isinstance(handler, logging.FileHandler):
             handler.handleError = report_error
+        else:
+            handler.handleError = _ignore_console_handler_error
 
     raw_log_dir = getattr(config, "log_dir", None)
     log_dir = (
