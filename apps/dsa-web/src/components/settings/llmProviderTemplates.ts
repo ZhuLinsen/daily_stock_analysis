@@ -12,7 +12,7 @@ export type LLMProviderCapability =
 /** Filter recommendations only; saved and hand-typed model IDs stay in channel state. */
 export function filterDiscoveredTextModels(models: string[]): string[] {
   const miniMaxId = (model: string) => model.split('/').at(-1)?.toLowerCase() || '';
-  const current = (model: string) => /^minimax-m(?:3|3\.1-flash)(?::free|-free|-discount)?$/.test(miniMaxId(model));
+  const current = (model: string) => /^minimax-m(?:4(?:-highspeed)?|3|3\.1-flash)(?::free|-free|-discount)?$/.test(miniMaxId(model));
   const filtered = models.filter((model) => !/^minimax-(?:m\d|(?:text|vl)-01)/.test(miniMaxId(model)) || current(model));
   const miniMaxModels = filtered.filter(current).sort((left, right) => (
     Number(miniMaxId(right).startsWith('minimax-m3.1-flash'))
@@ -33,6 +33,7 @@ export interface LLMProviderTemplate {
   protocol: ChannelProtocol;
   baseUrl: string;
   placeholderModels: string;
+  previousPlaceholderModels?: ReadonlyArray<string>;
   capabilities: LLMProviderCapability[];
   configHint?: string;
   registration?: { label: string; url: string };
@@ -117,7 +118,8 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: '通义千问（Dashscope）',
     protocol: 'openai',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    placeholderModels: 'qwen3.7-plus,qwen3.7-flash',
+    placeholderModels: 'qwen3.7-plus,qwen4-max,qwen3.7-flash',
+    previousPlaceholderModels: ['qwen3.7-plus,qwen3.7-flash'],
     capabilities: ['openai-compatible', 'model-discovery'],
     officialSources: [
       { label: 'DashScope Text Generation', url: 'https://help.aliyun.com/zh/model-studio/text-generation-model/' },
@@ -128,7 +130,8 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: '智谱 GLM',
     protocol: 'openai',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-    placeholderModels: 'glm-5.3,glm-5.3-flash',
+    placeholderModels: 'glm-5.4,glm-5.3-flash',
+    previousPlaceholderModels: ['glm-5.3,glm-5.3-flash'],
     capabilities: ['openai-compatible'],
     officialSources: [{ label: 'Zhipu Model Overview', url: 'https://docs.bigmodel.cn/cn/guide/start/model-overview' }],
   },
@@ -146,7 +149,8 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: 'MiniMax 官方',
     protocol: 'openai',
     baseUrl: 'https://api.minimax.io/v1',
-    placeholderModels: 'MiniMax-M3.1-Flash,MiniMax-M3',
+    placeholderModels: 'MiniMax-M3.1-Flash,MiniMax-M3,MiniMax-M4',
+    previousPlaceholderModels: ['MiniMax-M3.1-Flash,MiniMax-M3'],
     capabilities: ['openai-compatible'],
     officialSources: [
       { label: 'MiniMax OpenAI API', url: 'https://platform.minimax.io/docs/api-reference/text-chat' },
@@ -205,7 +209,8 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: 'Gemini 官方',
     protocol: 'gemini',
     baseUrl: '',
-    placeholderModels: 'gemini-4-hydrogen,gemini-3.5-flash-lite',
+    placeholderModels: 'gemini-4-hydrogen,gemini-4-neon,gemini-3.5-flash-lite',
+    previousPlaceholderModels: ['gemini-4-hydrogen,gemini-3.5-flash-lite'],
     capabilities: ['official-api', 'vision'],
     officialSources: [{ label: 'Gemini Models', url: 'https://ai.google.dev/gemini-api/docs/models' }],
   },
@@ -214,7 +219,8 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: 'Anthropic 官方',
     protocol: 'anthropic',
     baseUrl: '',
-    placeholderModels: 'claude-sonnet-5-5,claude-opus-5-5',
+    placeholderModels: 'claude-sonnet-5-5,claude-opus-5-5,claude-haiku-5-5,claude-fable-5-2',
+    previousPlaceholderModels: ['claude-sonnet-5-5,claude-opus-5-5'],
     capabilities: ['official-api'],
     officialSources: [
       { label: 'Anthropic Models', url: 'https://docs.anthropic.com/en/docs/about-claude/models/all-models' },
@@ -225,7 +231,8 @@ export const LLM_PROVIDER_TEMPLATES: LLMProviderTemplate[] = [
     label: 'OpenAI 官方',
     protocol: 'openai',
     baseUrl: 'https://api.openai.com/v1',
-    placeholderModels: 'gpt-6.2-sol,gpt-6.1-terra',
+    placeholderModels: 'gpt-6.2-sol,gpt-6.3-astra',
+    previousPlaceholderModels: ['gpt-6.2-sol,gpt-6.1-terra'],
     capabilities: ['official-api', 'openai-compatible', 'model-discovery'],
     officialSources: [{ label: 'OpenAI Models', url: 'https://platform.openai.com/docs/models' }],
   },
@@ -291,11 +298,34 @@ export function isKnownProviderTemplate(channelId: string): boolean {
   return channelId !== 'custom' && Boolean(getProviderTemplate(channelId));
 }
 
+export function matchesProviderDefaultBaseUrl(
+  baseUrl: string,
+  template?: LLMProviderTemplate,
+): boolean {
+  if (!baseUrl) {
+    return true;
+  }
+  return Boolean(template && baseUrl === template.baseUrl);
+}
+
+export function matchesProviderDefaultModels(
+  models: string,
+  template?: LLMProviderTemplate,
+): boolean {
+  if (!models) {
+    return true;
+  }
+  return Boolean(
+    template
+    && (models === template.placeholderModels || template.previousPlaceholderModels?.includes(models)),
+  );
+}
+
 export const MODEL_PLACEHOLDERS_BY_PROTOCOL: Record<ChannelProtocol, string> = {
-  openai: 'gpt-6.2-sol,qwen3.7-plus',
+  openai: 'gpt-6.2-sol,qwen4-max',
   deepseek: 'deepseek-flash,deepseek-v4-pro',
-  gemini: 'gemini-4-hydrogen,gemini-3.5-flash-lite',
-  anthropic: 'claude-sonnet-5-5,claude-opus-5-5',
+  gemini: 'gemini-4-hydrogen,gemini-4-neon',
+  anthropic: 'claude-sonnet-5-5,claude-fable-5-2',
   vertex_ai: 'gemini-4-hydrogen',
   ollama: 'llama3.2,qwen2.5',
 };
