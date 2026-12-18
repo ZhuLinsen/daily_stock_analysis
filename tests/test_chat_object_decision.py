@@ -149,3 +149,18 @@ def test_mutable_dict_lookup_ignores_stale_bucket_and_handles_casefold_expansion
     # Empty / whitespace input degrades cleanly
     assert object_mentions("", registry, lookup) == ()
     assert decide_chat_object("   ", None, registry, lookup).kind == "maintain"
+
+
+@pytest.mark.parametrize(("message", "code"), [
+    ("Please analyze 贵州茅台(600519) in depth", "600519"),
+    ("Please analyze AAPL in depth", "AAPL"),
+    ("Analyze AAPL", "AAPL"),
+])
+def test_english_report_analysis(message, code):
+    registry, lookup = _stock_lookup()
+    old = decide_chat_object("分析 MSFT", None, registry, lookup).target.identity
+    result = decide_chat_object(message, old, registry, lookup)
+    assert result.kind == "confirm"
+    assert result.target.identity.stock_code == code
+    for other in ("Do not analyze AAPL", "If you analyze AAPL", "He said 'Analyze AAPL'"):
+        assert decide_chat_object(other, old, registry, lookup).kind != "confirm"

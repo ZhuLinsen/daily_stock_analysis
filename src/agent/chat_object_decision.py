@@ -151,7 +151,9 @@ def object_mentions(text: str, registry: IndexRegistry, lookup: dict) -> tuple[O
     return tuple(sorted(mentions, key=lambda item: (item.start, item.end)))
 
 
-_OPERATIONS = re.compile(r"换成|改看|切换到|分析|看看|研究|诊断|看")
+_OPERATIONS = re.compile(
+    r"换成|改看|切换到|分析|看看|研究|诊断|看|^\s*(?i:(?:please\s+)?analyze)(?=\s)"
+)
 _SWITCHES = {"换成", "改看", "切换到"}
 _CLAUSE = re.compile(r"[，。！？!?；;,\n]")
 _ASIDE = re.compile(r"[，。！？!?；;,\n]|顺带|顺便|另外|然后|并(?:且)?(?:比较|对比)")
