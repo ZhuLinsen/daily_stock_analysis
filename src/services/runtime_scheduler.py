@@ -215,6 +215,14 @@ _WORKER_SERVERCHAN_PATH_SECRET = re.compile(
     r"(/(?:send/)?)(sc(?:x-[^/\s?#'\"\)\]]+|tp[^/\s?#'\"\)\]]+|t[^/\s?#'\"\)\]]+))(\.send)",
     re.IGNORECASE,
 )
+_WORKER_BARK_URL_SECRET = re.compile(
+    r"(https?://api\.day\.app/)([^/\s?#'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_BARK_POOL_SECRET = re.compile(
+    r"(api\.day\.app[^\n]*?url:\s*/)([^/\s?#'\"\)\]]+)",
+    re.IGNORECASE,
+)
 _WORKER_AUTH_HEADER_SECRET = re.compile(
     r"((?:authorization['\"]?\s*[:=]\s*['\"]?(?:bearer|bot|basic)\s+)|\bBearer\s+)([^\s,'\"}\]\)]+)",
     re.IGNORECASE,
@@ -229,6 +237,8 @@ def _sanitize_worker_text(text: str) -> str:
     redacted = _WORKER_SLACK_WEBHOOK_SECRET.sub(r"\1***/***/***", redacted)
     redacted = _WORKER_SLACK_HOST_WEBHOOK_SECRET.sub(r"\1***/***/***", redacted)
     redacted = _WORKER_SERVERCHAN_PATH_SECRET.sub(r"\1***\3", redacted)
+    redacted = _WORKER_BARK_URL_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_BARK_POOL_SECRET.sub(r"\1***", redacted)
     return _WORKER_AUTH_HEADER_SECRET.sub(r"\1***", redacted)
 
 

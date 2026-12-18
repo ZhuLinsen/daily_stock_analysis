@@ -281,7 +281,11 @@ class CustomWebhookSender:
                     logger.error(f"Custom Webhook {i+1} send failed")
                     
             except Exception as e:
-                logger.error(f"Custom Webhook {i+1} send exception: {e}")
+                logger.error(
+                    "Custom Webhook %d send exception: %s",
+                    i + 1,
+                    self._sanitize_exception_for_log(url, e),
+                )
         
         logger.info(f"Custom Webhook dispatch completed: {success_count}/{len(self._custom_webhook_urls)} succeeded")
         return success_count > 0
@@ -330,7 +334,11 @@ class CustomWebhookSender:
                             i + 1,
                         )
             except Exception as e:
-                logger.error("Custom Webhook %d image send exception: %s", i + 1, e)
+                logger.error(
+                    "Custom Webhook %d image send exception: %s",
+                    i + 1,
+                    self._sanitize_exception_for_log(url, e),
+                )
         return success_count > 0
 
     _DINGTALK_RATE_LIMIT_ERRCODES = frozenset({88, 130101, 410100})
@@ -393,6 +401,29 @@ class CustomWebhookSender:
             sanitized,
         )
         return sanitized[:max_len]
+
+    def _sanitize_exception_for_log(self, url: str, exc: Exception) -> str:
+        """Redact target webhook URL path/query and bearer token from exception text before logging."""
+        text = str(exc or "")
+        if self._custom_webhook_bearer_token:
+            text = text.replace(self._custom_webhook_bearer_token, "[REDACTED]")
+        if url:
+            text = text.replace(url, self._mask_url_for_log(url))
+            try:
+                parsed = urlparse(url)
+                raw_target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+                if raw_target and raw_target != "/":
+                    text = text.replace(raw_target, "/[REDACTED]")
+                if parsed.path and parsed.path != "/":
+                    text = text.replace(parsed.path, "/[REDACTED]")
+                if parsed.query:
+                    text = text.replace(parsed.query, "[REDACTED]")
+                for segment in parsed.path.split("/"):
+                    if segment and len(segment) >= 6:
+                        text = text.replace(segment, "[REDACTED]")
+            except ValueError:
+                pass
+        return self._sanitize_error_text(text, max_len=300)
 
     @classmethod
     def _inspect_dingtalk_response(cls, url: str, response: Any) -> Optional[Dict[str, Any]]:
@@ -758,7 +789,12 @@ class CustomWebhookSender:
                 else:
                     logger.error("Custom Webhook Discord chunk %d/%d send failed", idx + 1, total)
             except Exception as exc:
-                logger.error("Custom Webhook Discord chunk %d/%d exception: %s", idx + 1, total, exc)
+                logger.error(
+                    "Custom Webhook Discord chunk %d/%d exception: %s",
+                    idx + 1,
+                    total,
+                    self._sanitize_exception_for_log(url, exc),
+                )
             if idx < total - 1:
                 time.sleep(1)
         return ok == total
@@ -807,7 +843,12 @@ class CustomWebhookSender:
                 else:
                     logger.error(f"DingTalk chunked send failed: chunk {idx+1}/{total}")
             except Exception as exc:
-                logger.error("DingTalk chunked send exception: chunk %d/%d: %s", idx + 1, total, exc)
+                logger.error(
+                    "DingTalk chunked send exception: chunk %d/%d: %s",
+                    idx + 1,
+                    total,
+                    self._sanitize_exception_for_log(url, exc),
+                )
 
             if idx < total - 1:
                 _time.sleep(1)

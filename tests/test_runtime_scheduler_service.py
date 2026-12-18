@@ -2204,6 +2204,83 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 root.addHandler(handler)
             root.setLevel(saved_level)
 
+    def test_worker_logging_redacts_bark_and_custom_webhook_path_credentials(self) -> None:
+        import io
+        import urllib3
+
+        from src.notification_sender.custom_webhook_sender import CustomWebhookSender
+        from src.services.runtime_scheduler import (
+            SCHEDULED_WORKER_LOG_PREFIX,
+            _initialize_child_worker_logging,
+            _sanitize_worker_text,
+        )
+
+        bark_key = "BarkDeviceSecretKey_987654321"
+        self_hosted_key = "SelfHostedBarkKey_AbCdEf123"
+        bearer_secret = "CustomBearerSecret_XyZ456"
+
+        # Verify direct sanitizer masks Bark pool errors even outside CustomWebhookSender.
+        bark_err = (
+            "HTTPSConnectionPool(host='api.day.app', port=443): "
+            f"Max retries exceeded with url: /{bark_key} (Caused by NewConnectionError)"
+        )
+        self.assertNotIn(bark_key, _sanitize_worker_text(bark_err))
+        self.assertIn("url: /***", _sanitize_worker_text(bark_err))
+
+        root = logging.getLogger()
+        saved_handlers = list(root.handlers)
+        saved_level = root.level
+        console_buf = io.StringIO()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                cfg = SimpleNamespace(log_dir=tmp_dir, log_level="INFO", debug=False)
+                with patch.object(sys, "stdout", console_buf):
+                    ok = _initialize_child_worker_logging(cfg, "bark_redact_test")
+                    self.assertTrue(ok)
+
+                    sender = CustomWebhookSender(
+                        SimpleNamespace(
+                            custom_webhook_urls=[
+                                f"https://api.day.app/{bark_key}",
+                                f"https://bark.private.example/{self_hosted_key}/push",
+                            ],
+                            custom_webhook_bearer_token=bearer_secret,
+                            custom_webhook_body_template=None,
+                            webhook_verify_ssl=True,
+                        )
+                    )
+
+                    def _fail_urlopen(pool, method, url, *args, **kwargs):
+                        raise urllib3.exceptions.MaxRetryError(
+                            pool,
+                            url,
+                            reason=urllib3.exceptions.NewConnectionError(pool, "dns failed"),
+                        )
+
+                    with patch("urllib3.connectionpool.HTTPConnectionPool.urlopen", new=_fail_urlopen):
+                        self.assertFalse(sender.send_to_custom("Daily report"))
+
+                outputs = [console_buf.getvalue()]
+                log_files = list(Path(tmp_dir).glob(f"{SCHEDULED_WORKER_LOG_PREFIX}_bark_redact_test*.log"))
+                self.assertGreaterEqual(len(log_files), 2)
+                for log_file in log_files:
+                    outputs.append(log_file.read_text(encoding="utf-8"))
+
+                for text in outputs:
+                    for secret in (bark_key, self_hosted_key, bearer_secret):
+                        self.assertNotIn(secret, text)
+                    self.assertIn("Custom Webhook 1 send exception", text)
+                    self.assertIn("Custom Webhook 2 send exception", text)
+        finally:
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+                if isinstance(handler, logging.FileHandler):
+                    handler.close()
+            for handler in saved_handlers:
+                root.addHandler(handler)
+            root.setLevel(saved_level)
+
 
 if __name__ == "__main__":
     unittest.main()
