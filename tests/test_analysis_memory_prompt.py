@@ -230,4 +230,3 @@ class TestAnalysisMemoryStorageIntegration:
 
         assert "advice=watch" in section
         assert "等待量能确认" not in section
-
