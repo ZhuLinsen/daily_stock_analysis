@@ -163,7 +163,7 @@ def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: i
     default_periods = [5, 10, 20, 30, 60, 120, 250]
     if periods:
         try:
-            requested = [int(p.strip()) for p in periods.split(",") if p.strip().isdigit()]
+            requested = [int(p.strip()) for p in periods.split(",") if p.strip().isdigit() and int(p.strip()) > 0]
             period_list = sorted(set(requested)) if requested else default_periods
         except Exception:
             period_list = default_periods
