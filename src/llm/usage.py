@@ -35,6 +35,7 @@ _LEGACY_AUDIT_MARKER_NAMES = frozenset(
         "market_phase",
         "daily_market_context",
         "analysis_context_pack",
+        "analysis_memory",
         "quote",
         "news_context",
     }

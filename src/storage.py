@@ -3229,7 +3229,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
     def get_analysis_history(
         self,
-        code: Optional[str] = None,
+        code: Optional[Union[str, List[str]]] = None,
         query_id: Optional[str] = None,
         days: int = 30,
         limit: int = 50,
@@ -3254,11 +3254,21 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 conditions.append(AnalysisHistory.created_at >= cutoff_date)
 
             if code:
-                conditions.append(AnalysisHistory.code == code)
+                if isinstance(code, (list, tuple, set)):
+                    codes = [c for c in code if c]
+                    if codes:
+                        conditions.append(AnalysisHistory.code.in_(codes))
+                else:
+                    conditions.append(AnalysisHistory.code == code)
 
             # exclude_query_id only applies when not doing exact lookup (query_id is None)
             if exclude_query_id and not query_id:
-                conditions.append(AnalysisHistory.query_id != exclude_query_id)
+                conditions.append(
+                    or_(
+                        AnalysisHistory.query_id.is_(None),
+                        AnalysisHistory.query_id != exclude_query_id,
+                    )
+                )
 
             results = session.execute(
                 select(AnalysisHistory)
