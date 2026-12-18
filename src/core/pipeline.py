@@ -934,6 +934,7 @@ class StockAnalysisPipeline:
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
             volume_unverified = False
+            intraday_volume_context: Optional[Dict[str, Any]] = None
             try:
                 from src.core.trading_calendar import (
                     get_exchange_sessions_in_range,
@@ -976,9 +977,22 @@ class StockAnalysisPipeline:
                     # Issue #234: Augment with realtime for intraday MA calculation
                     if self.config.enable_realtime_quote and realtime_quote:
                         df = self._augment_historical_with_realtime(
-                            df, realtime_quote, code, market=market
+                            df,
+                            realtime_quote,
+                            code,
+                            market=market,
+                            market_phase_context=market_phase_context_dict,
                         )
+                    df = self._apply_us_intraday_volume_context(
+                        df,
+                        code,
+                        market=_mkt,
+                        market_phase_context=market_phase_context_dict,
+                    )
                     volume_unverified = bool(df.attrs.get("volume_unverified"))
+                    raw_intraday_ctx = df.attrs.get("intraday_volume_context")
+                    if isinstance(raw_intraday_ctx, dict):
+                        intraday_volume_context = dict(raw_intraday_ctx)
                     trend_result = self.trend_analyzer.analyze(
                         df,
                         code,
@@ -1006,6 +1020,7 @@ class StockAnalysisPipeline:
                     fundamental_context,
                     trend_result,
                     volume_unverified=volume_unverified,
+                    intraday_volume_context=intraday_volume_context,
                     market_phase_context=market_phase_context_dict,
                     market_phase_summary=market_phase_summary,
                     daily_market_context=daily_market_context,
@@ -1425,6 +1440,20 @@ class StockAnalysisPipeline:
         if realtime_quote:
             # 使用 getattr 安全获取字段，缺失字段返回 None 或默认值
             volume_ratio = getattr(realtime_quote, 'volume_ratio', None)
+            volume_ratio_desc = self._describe_volume_ratio(volume_ratio) if volume_ratio else '无数据'
+            if volume_ratio is None and trend_result is not None:
+                vr_basis = getattr(trend_result, 'volume_ratio_basis', 'daily_5d')
+                if vr_basis == 'intraday_rvol_5d' and trend_result.volume_ratio_5d is not None:
+                    volume_ratio = round(float(trend_result.volume_ratio_5d), 2)
+                    vr_window = getattr(trend_result, 'volume_ratio_window', None)
+                    base_desc = self._describe_volume_ratio(volume_ratio)
+                    volume_ratio_desc = (
+                        f"盘中同期量比({vr_window})，{base_desc}"
+                        if vr_window
+                        else f"盘中同期量比，{base_desc}"
+                    )
+                elif vr_basis == 'intraday_unavailable':
+                    volume_ratio_desc = '盘中量能无法判断'
             quote_source = getattr(realtime_quote, 'source', None)
             quote_source_name = getattr(quote_source, 'value', quote_source)
             quote_source_name = str(quote_source_name) if quote_source_name is not None else None
@@ -1435,7 +1464,7 @@ class StockAnalysisPipeline:
                 'price': getattr(realtime_quote, 'price', None),
                 'change_pct': getattr(realtime_quote, 'change_pct', None),
                 'volume_ratio': volume_ratio,
-                'volume_ratio_desc': self._describe_volume_ratio(volume_ratio) if volume_ratio else '无数据',
+                'volume_ratio_desc': volume_ratio_desc,
                 'turnover_rate': getattr(realtime_quote, 'turnover_rate', None),
                 'pe_ratio': getattr(realtime_quote, 'pe_ratio', None),
                 'pb_ratio': getattr(realtime_quote, 'pb_ratio', None),
@@ -1484,6 +1513,12 @@ class StockAnalysisPipeline:
                 'signal_reasons': trend_result.signal_reasons,
                 'risk_factors': trend_result.risk_factors,
             }
+            if getattr(trend_result, 'volume_ratio_basis', 'daily_5d') != 'daily_5d':
+                enhanced['trend_analysis']['volume_ratio_basis'] = trend_result.volume_ratio_basis
+                if trend_result.volume_ratio_basis in ('intraday_rvol_5d', 'intraday_unavailable'):
+                    enhanced.pop('volume_change_ratio', None)
+            if getattr(trend_result, 'volume_ratio_window', None):
+                enhanced['trend_analysis']['volume_ratio_window'] = trend_result.volume_ratio_window
             if getattr(trend_result, 'quant_factors', None):
                 enhanced['trend_analysis']['quant_factors'] = trend_result.quant_factors
             from src.services.candlestick_evidence import normalize_candlestick_patterns
@@ -1600,9 +1635,14 @@ class StockAnalysisPipeline:
                         pass
                 yesterday = enhanced.get('yesterday')
                 tencent_cn = market_code == 'cn' and source_name == RealtimeSource.TENCENT.value
-                if tencent_cn:
+                us_intraday_partial = market_code == 'us' and (
+                    phase_ctx.get('is_partial_bar') is True
+                    or getattr(trend_result, 'volume_ratio_basis', 'daily_5d')
+                    in ('intraday_rvol_5d', 'intraday_unavailable')
+                )
+                if tencent_cn or us_intraday_partial:
                     enhanced.pop('volume_change_ratio', None)
-                if vol is not None and isinstance(yesterday, dict):
+                if not us_intraday_partial and vol is not None and isinstance(yesterday, dict):
                     if tencent_cn:
                         quote_session = session_date if session_started else orig_today_date
                         yesterday_date = str(yesterday.get('date') or '')[:10]
@@ -1959,6 +1999,7 @@ class StockAnalysisPipeline:
         trend_result: Optional[TrendAnalysisResult] = None,
         *,
         volume_unverified: bool = False,
+        intraday_volume_context: Optional[Dict[str, Any]] = None,
         market_phase_context: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
         daily_market_context: Optional[DailyMarketContext] = None,
@@ -2112,9 +2153,22 @@ class StockAnalysisPipeline:
                             df = historical_df
                             if self.config.enable_realtime_quote and realtime_quote:
                                 df = self._augment_historical_with_realtime(
-                                    df, realtime_quote, code, market=market
+                                    df,
+                                    realtime_quote,
+                                    code,
+                                    market=market,
+                                    market_phase_context=market_phase_context,
                                 )
+                            df = self._apply_us_intraday_volume_context(
+                                df,
+                                code,
+                                market=market,
+                                market_phase_context=market_phase_context,
+                            )
                             volume_unverified = volume_unverified or bool(df.attrs.get("volume_unverified"))
+                            raw_intraday_ctx = df.attrs.get("intraday_volume_context")
+                            if isinstance(raw_intraday_ctx, dict):
+                                intraday_volume_context = dict(raw_intraday_ctx)
                             refreshed_trend = self.trend_analyzer.analyze(
                                 df,
                                 code,
@@ -2189,7 +2243,11 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "agent_litellm_model", None),
                     call_type="agent_analysis",
                 )
-                with agent_volume_scope(code, unverified=volume_unverified):
+                with agent_volume_scope(
+                    code,
+                    unverified=volume_unverified,
+                    intraday_volume_context=intraday_volume_context,
+                ):
                     agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
@@ -3633,12 +3691,113 @@ class StockAnalysisPipeline:
         else:
             return "震荡整理 ↔️"
 
+    def _apply_us_intraday_volume_context(
+        self,
+        df: pd.DataFrame,
+        code: str,
+        *,
+        market: Optional[str] = None,
+        market_phase_context: Optional[Dict[str, Any]] = None,
+    ) -> pd.DataFrame:
+        """Attach US regular-session same-time RVOL (or fail-closed unavailable) when ``df`` ends on a partial bar."""
+        if df is None or df.empty or "date" not in df.columns:
+            return df
+        resolved_market = market if market else get_market_for_stock(normalize_stock_code(code))
+        if resolved_market != "us":
+            return df
+        if "intraday_volume_context" in df.attrs:
+            return df
+
+        from src.core.intraday_volume import compute_us_intraday_rvol
+        from src.core.trading_calendar import MarketPhase, infer_market_phase
+
+        phase_ctx = market_phase_context if isinstance(market_phase_context, dict) else None
+        market_now: Optional[datetime] = None
+        session_date: Optional[date] = None
+        is_partial_bar = False
+
+        if phase_ctx is not None:
+            is_partial_bar = phase_ctx.get("is_partial_bar") is True
+            raw_local = phase_ctx.get("market_local_time")
+            if isinstance(raw_local, datetime):
+                market_now = raw_local
+            elif isinstance(raw_local, str) and raw_local.strip():
+                try:
+                    market_now = datetime.fromisoformat(raw_local.strip().replace("Z", "+00:00"))
+                except ValueError:
+                    market_now = None
+            raw_session_date = phase_ctx.get("session_date")
+            if isinstance(raw_session_date, date) and not isinstance(raw_session_date, datetime):
+                session_date = raw_session_date
+            elif isinstance(raw_session_date, str) and len(raw_session_date.strip()) >= 10:
+                try:
+                    session_date = date.fromisoformat(raw_session_date.strip()[:10])
+                except ValueError:
+                    session_date = None
+        if market_now is None:
+            market_now = get_market_now("us")
+        if session_date is None:
+            session_date = market_now.date()
+        if phase_ctx is None:
+            inferred_phase = infer_market_phase("us", current_time=market_now)
+            is_partial_bar = inferred_phase in {
+                MarketPhase.INTRADAY,
+                MarketPhase.CLOSING_AUCTION,
+            }
+
+        if not is_partial_bar:
+            return df
+
+        last_val = df["date"].max()
+        last_date = (
+            last_val.date()
+            if hasattr(last_val, "date")
+            else (last_val if isinstance(last_val, date) else pd.Timestamp(last_val).date())
+        )
+        if last_date < session_date:
+            # Latest bar in df is a prior completed session, not today's partial bar.
+            return df
+
+        intraday_bars = None
+        fetcher_manager = getattr(self, "fetcher_manager", None)
+        getter = getattr(fetcher_manager, "get_intraday_bars", None)
+        if callable(getter):
+            try:
+                intraday_bars = getter(code, interval="5m", period="15d")
+            except Exception as exc:
+                logger.debug("[US intraday RVOL] Failed to load 5m bars for %s: %s", code, exc)
+
+        rvol_result = compute_us_intraday_rvol(
+            intraday_bars,
+            market_now=market_now,
+            session_date=session_date,
+        )
+        updated = df.copy()
+        updated.attrs["intraday_volume_context"] = rvol_result.to_dict()
+        if rvol_result.basis == "intraday_rvol_5d" and rvol_result.ratio is not None:
+            logger.info(
+                "[US intraday RVOL] %s aligned ratio=%.2f window=%s sessions=%d bars=%d",
+                code,
+                rvol_result.ratio,
+                rvol_result.window_label,
+                rvol_result.prior_sessions_used,
+                rvol_result.bars_used,
+            )
+        else:
+            logger.info(
+                "[US intraday RVOL] %s marked unavailable (reason=%s); skipping partial/full volume comparison",
+                code,
+                rvol_result.reason,
+            )
+        return updated
+
     def _augment_historical_with_realtime(
         self,
         df: pd.DataFrame,
         realtime_quote: Any,
         code: str,
         market: Optional[str] = None,
+        market_phase_context: Optional[Dict[str, Any]] = None,
     ) -> pd.DataFrame:
         """
         使用当日实时行情补齐历史 OHLCV，用于盘中 MA 计算。
@@ -3737,6 +3896,13 @@ class StockAnalysisPipeline:
             df = pd.concat([df, new_df], ignore_index=True)
         if volume_unverified:
             df.attrs["volume_unverified"] = True
+        if market == "us":
+            df = self._apply_us_intraday_volume_context(
+                df,
+                code,
+                market=market,
+                market_phase_context=market_phase_context,
+            )
         return df
 
     def _build_context_snapshot(

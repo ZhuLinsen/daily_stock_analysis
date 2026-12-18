@@ -112,6 +112,7 @@ from src.report_language import (
     localize_confidence_level,
     localize_operation_advice,
     localize_trend_prediction,
+    localize_volume_status,
     normalize_report_language,
 )
 from src.schemas.decision_action import build_action_fields, normalize_decision_action
@@ -913,7 +914,7 @@ def _format_quant_factors_prompt_section(
     trend_dict = trend if isinstance(trend, dict) else {}
     has_trend_extras = any(
         trend_dict.get(k) is not None for k in ("ma60", "volume_ratio_5d", "rsi_6", "rsi_12", "rsi_24")
-    )
+    ) or trend_dict.get("volume_ratio_basis") in ("intraday_rvol_5d", "intraday_unavailable")
     if not has_qf and not has_trend_extras:
         return ""
 
@@ -971,18 +972,34 @@ def _format_quant_factors_prompt_section(
         else:
             ma60_str = _opt_from(trend_dict, "ma60")
         vr5_str = _opt_from(trend_dict, "volume_ratio_5d")
+        vr_basis = trend_dict.get("volume_ratio_basis", "daily_5d")
+        vr_window = trend_dict.get("volume_ratio_window")
         rsi6_str = _opt_from(trend_dict, "rsi_6")
         rsi12_str = _opt_from(trend_dict, "rsi_12")
         rsi24_str = _opt_from(trend_dict, "rsi_24")
         rsi_status = trend_dict.get("rsi_status", "neutral")
         if english:
+            if vr_basis == "intraday_rvol_5d":
+                window_part = f" ({vr_window})" if vr_window else ""
+                vr_segment = f"intraday_rvol_5d{window_part}={vr5_str}"
+            elif vr_basis == "intraday_unavailable":
+                vr_segment = "intraday_volume_ratio=Unavailable (skipped from technical scoring)"
+            else:
+                vr_segment = f"volume_ratio_5d={vr5_str}"
             lines.append(
-                f"- Trend Complements: MA60={ma60_str} | volume_ratio_5d={vr5_str} | "
+                f"- Trend Complements: MA60={ma60_str} | {vr_segment} | "
                 f"RSI(6/12/24)={rsi6_str} / {rsi12_str} / {rsi24_str} (rsi_status={rsi_status})"
             )
         else:
+            if vr_basis == "intraday_rvol_5d":
+                window_part = f" {vr_window}" if vr_window else ""
+                vr_segment = f"盘中同期五日量比(RVOL at Time{window_part})={vr5_str}"
+            elif vr_basis == "intraday_unavailable":
+                vr_segment = "盘中量比=盘中量能无法判断（已跳过技术量能评分）"
+            else:
+                vr_segment = f"五日量比(volume_ratio_5d)={vr5_str}"
             lines.append(
-                f"- 趋势补充指标: MA60={ma60_str} | 五日量比(volume_ratio_5d)={vr5_str} | "
+                f"- 趋势补充指标: MA60={ma60_str} | {vr_segment} | "
                 f"RSI(6/12/24)={rsi6_str} / {rsi12_str} / {rsi24_str} (rsi_status={rsi_status})"
             )
 
@@ -1053,6 +1070,23 @@ def _sanitize_trend_analysis_for_prompt(
             "down-weight the volume signal and do not treat it mechanically as strong confirmation."
             if english
             else f"成交量较昨日变化约 {parsed_volume_change:.2f} 倍，可能存在异常数据或一次性冲量；量能信号必须降权解读，不能机械视为强确认。"
+        )
+
+    vr_basis = trend_dict.get("volume_ratio_basis")
+    if vr_basis == "intraday_unavailable":
+        prompt_notes.append(
+            "Regular session is in progress with an incomplete daily bar and no aligned historical same-time intraday volume baseline; "
+            "volume is marked unavailable and skipped from technical scoring. Do not conclude shrink-volume rally or weak upside momentum from partial cumulative daily volume."
+            if english
+            else "当前处于美股盘中未完成日线阶段且缺少可对齐的历史同期分钟成交量，已标记「盘中量能无法判断」并跳过技术量能评分；严禁依据未完成日线累计成交量得出「缩量上涨」「上涨动能不足」或「缩量回调」结论。"
+        )
+    elif vr_basis == "intraday_rvol_5d":
+        vr_window = trend_dict.get("volume_ratio_window") or "same-time intraday window"
+        prompt_notes.append(
+            f"Intraday relative volume is aligned to {vr_window} against the prior 5 eligible regular sessions (RVOL at Time); "
+            "interpret volume strictly on this intraday same-time basis rather than comparing partial cumulative volume against full-day averages."
+            if english
+            else f"当前量比为按 {vr_window} 对齐过去 5 个有效交易日同时段的盘中同期相对成交量（RVOL at Time），请按盘中同期口径解读量能，不得与完整日线全天均量混用。"
         )
 
     trend_dict["signal_reasons"] = signal_reasons
@@ -5565,6 +5599,11 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     alignment_note = "Judge structure strength with the active skills"
                     bias_label = "Price Position"
                     reasons_label = "Supporting factors"
+                localized_volume_status = (
+                    localize_volume_status(trend.get('volume_status'), 'en')
+                    if trend.get('volume_status')
+                    else unknown_text
+                )
                 prompt += f"""
 ### {trend_title}
 | Indicator | Value | Assessment |
@@ -5574,7 +5613,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | Trend Strength | {trend.get('trend_strength', 0)}/100 | |
 | **{bias_label} (MA5)** | **{trend.get('bias_ma5', 0):+.2f}%** | {bias_warning} |
 | {bias_label} (MA10) | {trend.get('bias_ma10', 0):+.2f}% | |
-| Volume Status | {trend.get('volume_status', unknown_text)} | {trend.get('volume_trend', '')} |
+| Volume Status | {localized_volume_status} | {trend.get('volume_trend', '')} |
 | System Signal | {trend.get('buy_signal', unknown_text)} | |
 | System Score | {trend.get('signal_score', 0)}/100 | |
 
@@ -5670,16 +5709,29 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         # 添加昨日对比数据
         if 'yesterday' in context:
             volume_change = context.get('volume_change_ratio', 'N/A')
+            trend_vr_basis = (
+                (context.get('trend_analysis') or {}).get('volume_ratio_basis')
+                if isinstance(context.get('trend_analysis'), dict)
+                else None
+            )
+            if volume_change == 'N/A' and trend_vr_basis in ('intraday_rvol_5d', 'intraday_unavailable'):
+                volume_change_display = (
+                    "N/A (incomplete US intraday bar; not divided by prior full-day volume)"
+                    if english
+                    else "N/A（美股盘中未完成日线，不直接与昨日全天成交量相除）"
+                )
+            else:
+                volume_change_display = f"{volume_change}x" if english else f"{volume_change}倍"
             if english:
                 prompt += f"""
 ### Volume and Price Change
-- Volume vs. previous day: {volume_change}x
+- Volume vs. previous day: {volume_change_display}
 - Price vs. previous day: {context.get('price_change_ratio', 'N/A')}%
 """
             else:
                 prompt += f"""
 ### 量价变化
-- 成交量较昨日变化：{volume_change}倍
+- 成交量较昨日变化：{volume_change_display}
 - 价格较昨日变化：{context.get('price_change_ratio', 'N/A')}%
 """
             parsed_volume_change = _safe_float(volume_change, default=math.nan)

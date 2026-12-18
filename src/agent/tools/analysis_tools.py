@@ -38,6 +38,28 @@ def _extract_latest_bar_date(df) -> Optional[date]:
     return parsed.max().date()
 
 
+def _matching_scoped_intraday_volume_context(stock_code: str, df) -> Optional[dict]:
+    """Return scoped US intraday volume context only when ``df`` reaches that session date."""
+    from src.services.history_loader import agent_intraday_volume_context
+
+    scoped_ctx = agent_intraday_volume_context(stock_code)
+    if scoped_ctx is None:
+        return None
+    latest_bar_date = _extract_latest_bar_date(df)
+    scoped_session_raw = scoped_ctx.get("session_date")
+    scoped_session_date = None
+    if isinstance(scoped_session_raw, str) and len(scoped_session_raw) >= 10:
+        try:
+            scoped_session_date = date.fromisoformat(scoped_session_raw[:10])
+        except ValueError:
+            scoped_session_date = None
+    if scoped_session_date is None or (
+        latest_bar_date is not None and latest_bar_date >= scoped_session_date
+    ):
+        return scoped_ctx
+    return None
+
+
 def _fetch_trend_data(stock_code: str):
     """Fetch historical OHLCV (DataFrame) for trend analysis. DB first, then DataFetcher fallback."""
     from src.services.history_loader import load_history_df
@@ -62,6 +84,11 @@ def _handle_analyze_trend(stock_code: str) -> dict:
 
     if len(df) < 20:
         return {"error": f"Insufficient data for trend analysis on {stock_code} (need >= 20 days)"}
+
+    scoped_intraday_ctx = _matching_scoped_intraday_volume_context(stock_code, df)
+    if scoped_intraday_ctx is not None and "intraday_volume_context" not in df.attrs:
+        df = df.copy()
+        df.attrs["intraday_volume_context"] = scoped_intraday_ctx
 
     analyzer = StockTrendAnalyzer()
     try:
@@ -95,6 +122,16 @@ def _handle_analyze_trend(stock_code: str) -> dict:
         "volume_status": result.volume_status.value,
         "volume_ratio_5d": round(result.volume_ratio_5d, 2) if result.volume_ratio_5d is not None else None,
         "volume_trend": result.volume_trend,
+        **(
+            {"volume_ratio_basis": result.volume_ratio_basis}
+            if getattr(result, "volume_ratio_basis", "daily_5d") != "daily_5d"
+            else {}
+        ),
+        **(
+            {"volume_ratio_window": result.volume_ratio_window}
+            if getattr(result, "volume_ratio_window", None)
+            else {}
+        ),
         "support_ma5": result.support_ma5,
         "support_ma10": result.support_ma10,
         "resistance_levels": result.resistance_levels,
@@ -255,23 +292,51 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     if len(df) < 5:
         return {"error": f"Insufficient data for volume analysis (got {len(df)} days, need >= 5)"}
 
-    close = df["close"]
-    volume = df["volume"]
+    scoped_intraday_ctx = _matching_scoped_intraday_volume_context(stock_code, df)
+    completed_df = df.iloc[:-1] if (scoped_intraday_ctx is not None and len(df) > 1) else df
 
-    # Average volumes
+    close = completed_df["close"]
+    volume = completed_df["volume"]
+
+    # Average volumes (exclude incomplete US intraday bar from completed-day baselines)
     avg_vol_5 = float(volume.tail(5).mean())
     avg_vol_10 = float(volume.tail(10).mean())
-    avg_vol_20 = float(volume.tail(20).mean()) if len(df) >= 20 else avg_vol_10
-    latest_vol = float(volume.iloc[-1])
-    vol_ratio_5d = round(latest_vol / avg_vol_5, 2) if avg_vol_5 > 0 else None
-    vol_ratio_20d = round(latest_vol / avg_vol_20, 2) if avg_vol_20 > 0 else None
+    avg_vol_20 = float(volume.tail(20).mean()) if len(completed_df) >= 20 else avg_vol_10
+    latest_vol = float(df["volume"].iloc[-1])
+
+    volume_ratio_basis: Optional[str] = None
+    volume_ratio_window: Optional[str] = None
+    if scoped_intraday_ctx is not None:
+        basis = scoped_intraday_ctx.get("basis")
+        if basis == "intraday_rvol_5d":
+            raw_ratio = scoped_intraday_ctx.get("ratio")
+            try:
+                parsed_ratio = float(raw_ratio)
+            except (TypeError, ValueError):
+                parsed_ratio = float("nan")
+            if math.isfinite(parsed_ratio) and parsed_ratio >= 0.0:
+                vol_ratio_5d = round(parsed_ratio, 2)
+                volume_ratio_basis = "intraday_rvol_5d"
+                raw_window = scoped_intraday_ctx.get("window_label")
+                if isinstance(raw_window, str) and raw_window.strip():
+                    volume_ratio_window = raw_window.strip()
+            else:
+                vol_ratio_5d = None
+                volume_ratio_basis = "intraday_unavailable"
+        else:
+            vol_ratio_5d = None
+            volume_ratio_basis = "intraday_unavailable"
+        vol_ratio_20d = None
+    else:
+        vol_ratio_5d = round(latest_vol / avg_vol_5, 2) if avg_vol_5 > 0 else None
+        vol_ratio_20d = round(latest_vol / avg_vol_20, 2) if avg_vol_20 > 0 else None
 
     # Price direction for each day
     price_up = close.diff() > 0  # True = up day
 
     # Volume-price correlation (last N days)
     try:
-        pairs = df[["volume", "close"]].astype(float).replace([math.inf, -math.inf], float("nan")).dropna()
+        pairs = completed_df[["volume", "close"]].astype(float).replace([math.inf, -math.inf], float("nan")).dropna()
         vp_corr = None
         # Floating-point centering can give a constant decimal series nonzero variance.
         if pairs["volume"].nunique() > 1 and pairs["close"].nunique() > 1:
@@ -281,8 +346,8 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
         vp_corr = None
 
     # Detect shrinking volume on up days (bearish divergence) vs expanding on up days (healthy)
-    up_days = df[price_up]
-    down_days = df[~price_up]
+    up_days = completed_df[price_up]
+    down_days = completed_df[~price_up]
     avg_up_vol = float(up_days["volume"].mean()) if len(up_days) > 0 else 0
     avg_down_vol = float(down_days["volume"].mean()) if len(down_days) > 0 else 0
 
@@ -321,6 +386,16 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
         "avg_volume_20d": round(avg_vol_20, 0),
         "volume_ratio_vs_5d": vol_ratio_5d,
         "volume_ratio_vs_20d": vol_ratio_20d,
+        **(
+            {"volume_ratio_basis": volume_ratio_basis}
+            if volume_ratio_basis
+            else {}
+        ),
+        **(
+            {"volume_ratio_window": volume_ratio_window}
+            if volume_ratio_window
+            else {}
+        ),
         "avg_up_day_volume": round(avg_up_vol, 0),
         "avg_down_day_volume": round(avg_down_vol, 0),
         "volume_trend": vol_trend,

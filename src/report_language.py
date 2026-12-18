@@ -331,6 +331,8 @@ _VOLUME_STATUS_CANONICAL_MAP = {
     "light volume pullback": "shrink_volume_pullback",
     "量能正常": "normal_volume",
     "normal volume": "normal_volume",
+    "盘中量能无法判断": "intraday_volume_unavailable",
+    "intraday volume unavailable": "intraday_volume_unavailable",
 }
 
 _VOLUME_STATUS_TRANSLATIONS = {
@@ -339,6 +341,11 @@ _VOLUME_STATUS_TRANSLATIONS = {
     "shrink_volume_up": {"zh": "缩量上涨", "en": "Light Volume Up", "ko": "거래량 감소 상승"},
     "shrink_volume_pullback": {"zh": "缩量回调", "en": "Light Volume Pullback", "ko": "거래량 감소 조정"},
     "normal_volume": {"zh": "量能正常", "en": "Normal Volume", "ko": "거래량 보통"},
+    "intraday_volume_unavailable": {
+        "zh": "盘中量能无法判断",
+        "en": "Intraday Volume Unavailable",
+        "ko": "장중 거래량 판단 불가",
+    },
 }
 
 _TECH_VOLUME_KO_TRANSLATIONS = {

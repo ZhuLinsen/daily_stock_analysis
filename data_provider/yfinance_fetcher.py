@@ -1104,6 +1104,45 @@ class YfinanceFetcher(BaseFetcher):
             logger.warning(f"[Yfinance] Failed to fetch {stock_code} realtime quote: {e}")
             return None
 
+    def get_us_intraday_bars(
+        self,
+        stock_code: str,
+        *,
+        period: str = "15d",
+        interval: str = "5m",
+    ) -> Optional[pd.DataFrame]:
+        """Fetch best-effort US regular-session intraday bars for same-time RVOL."""
+        yf_index_symbol, _ = get_us_index_yf_symbol(stock_code)
+        if not (self._is_us_stock(stock_code) or yf_index_symbol):
+            return None
+
+        from src.core.stock_execution_context import is_current_stock_cancelled
+
+        if is_current_stock_cancelled():
+            return None
+
+        try:
+            import yfinance as yf
+
+            symbol = self._convert_stock_code(stock_code)
+            hist = yf.Ticker(symbol).history(
+                period=period,
+                interval=interval,
+                prepost=False,
+                auto_adjust=False,
+            )
+            if isinstance(hist, pd.DataFrame) and not hist.empty:
+                return hist
+        except Exception as e:
+            logger.debug(
+                "[Yfinance] Failed to fetch %s intraday bars (%s/%s): %s",
+                stock_code,
+                interval,
+                period,
+                e,
+            )
+        return None
+
     def get_stock_name(self, stock_code: str, *, allow_network: bool = True) -> Optional[str]:
         """Resolve display name for supported US, HK, and JP/KR/TW symbols via Yahoo Finance."""
         cache_key = (stock_code or "").strip().upper()

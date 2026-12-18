@@ -1137,5 +1137,370 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
         self.assertEqual(enhanced_existing["yesterday"]["date"], "2026-11-12")
 
 
+def _make_us_daily_df(
+    session_dates,
+    *,
+    full_day_volume: int = 44_500_000,
+    last_day_volume: int = 17_829_051,
+    last_day_gain_pct: float = 5.5,
+) -> pd.DataFrame:
+    rows = []
+    base = 700.0
+    for idx, d in enumerate(session_dates):
+        close = base + idx * 2.0
+        if idx == len(session_dates) - 1:
+            prev_close = rows[-1]["close"]
+            close = round(prev_close * (1.0 + last_day_gain_pct / 100.0), 2)
+            vol = last_day_volume
+        else:
+            vol = full_day_volume
+        rows.append(
+            {
+                "code": "MU",
+                "date": d,
+                "open": close - 1.5,
+                "high": close + 2.0,
+                "low": close - 2.0,
+                "close": close,
+                "volume": vol,
+                "amount": close * vol,
+                "pct_chg": last_day_gain_pct if idx == len(session_dates) - 1 else 0.4,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _make_us_5m_bars(
+    day_window_totals: dict,
+    *,
+    bars_in_window: int = 21,
+    extra_after_window_bars: int = 57,
+    extra_bar_volume: int = 450_000,
+    include_in_progress_bar_for_day: date | None = None,
+) -> pd.DataFrame:
+    """Build America/New_York 5-minute OHLCV bars for exact RVOL-at-Time tests."""
+    tz = ZoneInfo("America/New_York")
+    records = []
+    for session_day, window_total in day_window_totals.items():
+        open_dt = datetime(session_day.year, session_day.month, session_day.day, 9, 30, tzinfo=tz)
+        per_bar, remainder = divmod(int(window_total), bars_in_window)
+        for i in range(bars_in_window):
+            ts = open_dt + timedelta(minutes=5 * i)
+            vol = per_bar + (remainder if i == bars_in_window - 1 else 0)
+            records.append((ts, vol))
+        if include_in_progress_bar_for_day == session_day:
+            # In-progress bar starting exactly at cutoff (must be excluded).
+            records.append((open_dt + timedelta(minutes=5 * bars_in_window), 9_999_999))
+        elif session_day != max(day_window_totals.keys()):
+            for j in range(extra_after_window_bars):
+                ts = open_dt + timedelta(minutes=5 * (bars_in_window + j))
+                records.append((ts, extra_bar_volume))
+    index = pd.DatetimeIndex([r[0] for r in records])
+    return pd.DataFrame({"Volume": [r[1] for r in records]}, index=index)
+
+
+class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
+    """Regression suite for Issue #2845 (US intraday RVOL at Time & fail-closed guard)."""
+
+    MU_PRIOR_WINDOW_TOTALS = {
+        date(2026, 12, 9): 21_238_443,
+        date(2026, 12, 10): 21_943_256,
+        date(2026, 12, 11): 20_344_040,
+        date(2026, 12, 14): 18_070_722,
+        date(2026, 12, 15): 16_579_735,
+        date(2026, 12, 16): 17_829_051,
+    }
+
+    def setUp(self) -> None:
+        self.pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        self.pipeline.config = SimpleNamespace(enable_realtime_technical_indicators=True)
+        self.pipeline.search_service = None
+        self.pipeline.fetcher_manager = MagicMock()
+        self.pipeline.trend_analyzer = StockTrendAnalyzer()
+
+    def _mu_daily_sessions(self) -> list[date]:
+        from src.core.trading_calendar import get_exchange_sessions_in_range
+
+        sessions = get_exchange_sessions_in_range("us", date(2026, 11, 10), date(2026, 12, 16))
+        self.assertIsNotNone(sessions)
+        return list(sessions[-25:])
+
+    def test_mu_intraday_1115_computes_aligned_rvol_091_instead_of_040_shrink_volume(self) -> None:
+        from src.stock_analyzer import VolumeStatus
+
+        now_et = datetime(2026, 12, 16, 11, 15, tzinfo=ZoneInfo("America/New_York"))
+        phase = build_market_phase_context(market="us", current_time=now_et).to_dict()
+        self.assertEqual(phase["phase"], "intraday")
+        self.assertTrue(phase["is_partial_bar"])
+
+        sessions = self._mu_daily_sessions()
+        hist_df = _make_us_daily_df(sessions[:-1], full_day_volume=44_500_000, last_day_volume=44_500_000)
+        bars_5m = _make_us_5m_bars(
+            self.MU_PRIOR_WINDOW_TOTALS,
+            bars_in_window=21,
+            include_in_progress_bar_for_day=date(2026, 12, 16),
+        )
+        self.pipeline.fetcher_manager.get_intraday_bars.return_value = bars_5m
+
+        quote = UnifiedRealtimeQuote(
+            code="MU",
+            name="Micron Technology",
+            source=RealtimeSource.FALLBACK,
+            price=784.13,
+            open_price=755.0,
+            high=786.0,
+            low=750.0,
+            pre_close=743.25,
+            volume=17_829_051,
+            change_pct=5.50,
+            volume_ratio=None,
+            quote_date="2026-12-16",
+        )
+
+        with patch("src.core.pipeline.get_market_now", return_value=now_et):
+            augmented = self.pipeline._augment_historical_with_realtime(
+                hist_df, quote, "MU", market="us", market_phase_context=phase,
+            )
+            trend = self.pipeline.trend_analyzer.analyze(augmented, "MU")
+
+            context = {
+                "code": "MU",
+                "date": "2026-12-15",
+                "today": {"date": "2026-12-15", "close": 743.25, "volume": 44_500_000},
+                "yesterday": {"date": "2026-12-14", "close": 740.00, "volume": 44_000_000},
+            }
+            enhanced = self.pipeline._enhance_context(
+                context, quote, None, trend,
+                stock_name="Micron Technology",
+                fundamental_context={"status": "not_supported"},
+                market_phase_context=phase,
+            )
+
+        self.assertEqual(trend.volume_ratio_basis, "intraday_rvol_5d")
+        self.assertEqual(trend.volume_ratio_window, "09:30-11:15 ET")
+        self.assertAlmostEqual(trend.volume_ratio_5d, 0.9080, places=3)
+        self.assertEqual(trend.volume_status, VolumeStatus.NORMAL)
+        self.assertNotIn("缩量上涨", trend.volume_trend)
+        self.assertIn("09:30-11:15 ET", trend.volume_trend)
+        self.assertNotIn("volume_change_ratio", enhanced)
+        self.assertEqual(enhanced["realtime"]["volume_ratio"], 0.91)
+        self.assertIn("09:30-11:15 ET", enhanced["realtime"]["volume_ratio_desc"])
+
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        prompt_zh = analyzer._format_prompt(enhanced, "Micron Technology", report_language="zh")
+        self.assertIn("RVOL at Time 09:30-11:15 ET)=0.91", prompt_zh)
+        self.assertNotIn("缩量上涨，上攻动能不足", prompt_zh)
+        self.assertIn("美股盘中未完成日线，不直接与昨日全天成交量相除", prompt_zh)
+
+    def test_delayed_5m_feed_aligns_historical_baseline_to_latest_completed_today_bar(self) -> None:
+        from src.core.intraday_volume import compute_us_intraday_rvol
+
+        # Wall clock is 11:30 ET (15m ahead), while Yahoo 5m bars for today stop at 11:10 (09:30-11:15).
+        now_et = datetime(2026, 12, 16, 11, 30, tzinfo=ZoneInfo("America/New_York"))
+        bars_5m = _make_us_5m_bars(self.MU_PRIOR_WINDOW_TOTALS, bars_in_window=21)
+        rvol = compute_us_intraday_rvol(bars_5m, market_now=now_et, session_date=date(2026, 12, 16))
+        self.assertEqual(rvol.basis, "intraday_rvol_5d")
+        self.assertEqual(rvol.window_label, "09:30-11:15 ET")
+        self.assertEqual(rvol.bars_used, 21)
+        self.assertAlmostEqual(rvol.ratio, 0.9080, places=3)
+
+    def test_opening_minutes_and_missing_minute_data_fail_closed_and_skip_volume_scoring(self) -> None:
+        from src.core.intraday_volume import compute_us_intraday_rvol
+        from src.stock_analyzer import VolumeStatus
+
+        # 1. Opening < 5 minutes (09:32 ET)
+        early_now = datetime(2026, 12, 16, 9, 32, tzinfo=ZoneInfo("America/New_York"))
+        bars_5m = _make_us_5m_bars(self.MU_PRIOR_WINDOW_TOTALS, bars_in_window=21)
+        early_rvol = compute_us_intraday_rvol(bars_5m, market_now=early_now, session_date=date(2026, 12, 16))
+        self.assertEqual(early_rvol.basis, "intraday_unavailable")
+        self.assertEqual(early_rvol.reason, "opening_window_incomplete")
+        self.assertIsNone(early_rvol.ratio)
+
+        # 2. Missing 5m bars during intraday (even with no realtime_quote when DB already holds today's partial bar)
+        now_et = datetime(2026, 12, 16, 11, 15, tzinfo=ZoneInfo("America/New_York"))
+        phase = build_market_phase_context(market="us", current_time=now_et).to_dict()
+        sessions = self._mu_daily_sessions()
+        partial_df = _make_us_daily_df(sessions, full_day_volume=44_500_000, last_day_volume=17_829_051)
+        self.pipeline.fetcher_manager.get_intraday_bars.return_value = None
+
+        guarded = self.pipeline._apply_us_intraday_volume_context(
+            partial_df, "MU", market="us", market_phase_context=phase,
+        )
+        trend_unavail = self.pipeline.trend_analyzer.analyze(guarded, "MU")
+        # Baseline comparison against an unguarded partial bar that wrongly triggered SHRINK_VOLUME_UP (6/15 pts)
+        trend_raw_bug = self.pipeline.trend_analyzer.analyze(partial_df, "MU")
+        self.assertEqual(trend_raw_bug.volume_status, VolumeStatus.SHRINK_VOLUME_UP)
+
+        self.assertIsNone(trend_unavail.volume_ratio_5d)
+        self.assertEqual(trend_unavail.volume_ratio_basis, "intraday_unavailable")
+        self.assertEqual(trend_unavail.volume_status, VolumeStatus.UNAVAILABLE)
+        self.assertIn("盘中量能无法判断", trend_unavail.volume_trend)
+        # Skipping the 15-point volume component must NOT penalize a rallying stock like SHRINK_VOLUME_UP did.
+        self.assertGreater(trend_unavail.signal_score, trend_raw_bug.signal_score)
+
+        enhanced = self.pipeline._enhance_context(
+            {
+                "code": "MU",
+                "date": "2026-12-16",
+                "today": {"date": "2026-12-16", "close": 784.13, "volume": 17_829_051},
+                "yesterday": {"date": "2026-12-15", "close": 743.25, "volume": 44_500_000},
+                "volume_change_ratio": 0.40,
+            },
+            None,
+            None,
+            trend_unavail,
+            stock_name="Micron Technology",
+            fundamental_context={"status": "not_supported"},
+            market_phase_context=phase,
+        )
+        self.assertNotIn("volume_change_ratio", enhanced)
+
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        prompt_zh = analyzer._format_prompt(enhanced, "Micron Technology", report_language="zh")
+        prompt_en = analyzer._format_prompt(enhanced, "Micron Technology", report_language="en")
+        self.assertIn("盘中量能无法判断", prompt_zh)
+        self.assertIn("严禁依据未完成日线累计成交量得出", prompt_zh)
+        self.assertNotIn("0.40", prompt_zh)
+        self.assertIn("Intraday Volume Unavailable", prompt_en)
+        self.assertIn("Do not conclude shrink-volume rally", prompt_en)
+
+    def test_early_close_day_and_post_early_close_baseline_filtering(self) -> None:
+        from src.core.intraday_volume import compute_us_intraday_rvol
+
+        # 1. During Black Friday 2026-11-27 11:15 ET (XNYS closes 13:00 ET): 105m <= 210m, valid RVOL.
+        bf_totals = {
+            date(2026, 11, 19): 10_000_000,
+            date(2026, 11, 20): 10_000_000,
+            date(2026, 11, 23): 10_000_000,
+            date(2026, 11, 24): 10_000_000,
+            date(2026, 11, 25): 10_000_000,
+            date(2026, 11, 27): 12_000_000,
+        }
+        bf_bars = _make_us_5m_bars(bf_totals, bars_in_window=21)
+        bf_rvol = compute_us_intraday_rvol(
+            bf_bars,
+            market_now=datetime(2026, 11, 27, 11, 15, tzinfo=ZoneInfo("America/New_York")),
+            session_date=date(2026, 11, 27),
+        )
+        self.assertEqual(bf_rvol.basis, "intraday_rvol_5d")
+        self.assertAlmostEqual(bf_rvol.ratio, 1.2, places=3)
+
+        # 2. Monday 2026-11-30 14:30 ET (300m elapsed): Black Friday 2026-11-27 closed at 13:00 ET (210m),
+        # so 2026-11-27 MUST be skipped rather than distorting the 5-day denominator!
+        tz = ZoneInfo("America/New_York")
+        full_days = [
+            date(2026, 11, 19),
+            date(2026, 11, 20),
+            date(2026, 11, 23),
+            date(2026, 11, 24),
+            date(2026, 11, 25),
+        ]
+        records = []
+        # Full prior days: 60 bars (09:30-14:30) totaling 30_000_000 each
+        for d in full_days:
+            open_dt = datetime(d.year, d.month, d.day, 9, 30, tzinfo=tz)
+            for i in range(60):
+                records.append((open_dt + timedelta(minutes=5 * i), 500_000))
+        # Early-close Black Friday: 42 bars (09:30-13:00) totaling only 4_200_000 (would skew average if included!)
+        bf_open = datetime(2026, 11, 27, 9, 30, tzinfo=tz)
+        for i in range(42):
+            records.append((bf_open + timedelta(minutes=5 * i), 100_000))
+        # Monday 2026-11-30: 60 bars (09:30-14:30) totaling 30_000_000 -> true RVOL = 1.00 (not 1.21!)
+        mon_open = datetime(2026, 11, 30, 9, 30, tzinfo=tz)
+        for i in range(60):
+            records.append((mon_open + timedelta(minutes=5 * i), 500_000))
+        mon_bars = pd.DataFrame(
+            {"Volume": [r[1] for r in records]},
+            index=pd.DatetimeIndex([r[0] for r in records]),
+        )
+        mon_rvol = compute_us_intraday_rvol(
+            mon_bars,
+            market_now=datetime(2026, 11, 30, 14, 30, tzinfo=tz),
+            session_date=date(2026, 11, 30),
+        )
+        self.assertEqual(mon_rvol.basis, "intraday_rvol_5d")
+        self.assertEqual(mon_rvol.window_label, "09:30-14:30 ET")
+        self.assertAlmostEqual(mon_rvol.ratio, 1.0, places=3)
+
+        # 3. After Black Friday 13:00 ET close (13:05 ET = postmarket): uses full daily_5d without 5m fetch.
+        post_bf_now = datetime(2026, 11, 27, 13, 5, tzinfo=tz)
+        post_bf_phase = build_market_phase_context(market="us", current_time=post_bf_now).to_dict()
+        self.assertEqual(post_bf_phase["phase"], "postmarket")
+        self.assertFalse(post_bf_phase["is_partial_bar"])
+        self.pipeline.fetcher_manager.get_intraday_bars.reset_mock()
+        post_df = _make_us_daily_df(self._mu_daily_sessions(), full_day_volume=40_000_000, last_day_volume=40_000_000)
+        untouched = self.pipeline._apply_us_intraday_volume_context(
+            post_df, "MU", market="us", market_phase_context=post_bf_phase,
+        )
+        self.pipeline.fetcher_manager.get_intraday_bars.assert_not_called()
+        self.assertNotIn("intraday_volume_context", untouched.attrs)
+
+    def test_postmarket_uses_complete_daily_volume_without_intraday_fetch(self) -> None:
+        now_et = datetime(2026, 12, 16, 16, 10, tzinfo=ZoneInfo("America/New_York"))
+        phase = build_market_phase_context(market="us", current_time=now_et).to_dict()
+        self.assertEqual(phase["phase"], "postmarket")
+        self.assertFalse(phase["is_partial_bar"])
+
+        daily_df = _make_us_daily_df(self._mu_daily_sessions(), full_day_volume=40_000_000, last_day_volume=50_000_000)
+        out = self.pipeline._apply_us_intraday_volume_context(
+            daily_df, "MU", market="us", market_phase_context=phase,
+        )
+        self.pipeline.fetcher_manager.get_intraday_bars.assert_not_called()
+        trend = self.pipeline.trend_analyzer.analyze(out, "MU")
+        self.assertEqual(trend.volume_ratio_basis, "daily_5d")
+        self.assertAlmostEqual(trend.volume_ratio_5d, 1.25, places=2)
+
+    def test_agent_tools_respect_scoped_intraday_volume_context_only_for_partial_date(self) -> None:
+        from src.agent.tools.analysis_tools import _handle_analyze_trend, _handle_get_volume_analysis
+        from src.report_language import localize_volume_status
+        from src.services.history_loader import agent_volume_scope
+
+        sessions = self._mu_daily_sessions()
+        partial_df = _make_us_daily_df(sessions, full_day_volume=44_500_000, last_day_volume=17_829_051)
+        prior_only_df = _make_us_daily_df(sessions[:-1], full_day_volume=44_500_000, last_day_volume=44_500_000)
+        scoped_ctx = {
+            "ratio": 0.908,
+            "basis": "intraday_rvol_5d",
+            "window_label": "09:30-11:15 ET",
+            "session_date": "2026-12-16",
+        }
+        with agent_volume_scope("MU", unverified=False, intraday_volume_context=scoped_ctx):
+            with patch("src.services.history_loader.load_history_df", return_value=(partial_df, "db_cache")):
+                res_partial = _handle_analyze_trend("MU")
+                vol_partial = _handle_get_volume_analysis("MU")
+            with patch("src.services.history_loader.load_history_df", return_value=(prior_only_df, "db_cache")):
+                res_prior = _handle_analyze_trend("MU")
+                vol_prior = _handle_get_volume_analysis("MU")
+
+        self.assertEqual(res_partial["volume_ratio_basis"], "intraday_rvol_5d")
+        self.assertEqual(res_partial["volume_ratio_window"], "09:30-11:15 ET")
+        self.assertEqual(res_partial["volume_ratio_5d"], 0.91)
+        self.assertEqual(res_partial["volume_status"], "量能正常")
+        self.assertEqual(vol_partial["volume_ratio_basis"], "intraday_rvol_5d")
+        self.assertEqual(vol_partial["volume_ratio_window"], "09:30-11:15 ET")
+        self.assertEqual(vol_partial["volume_ratio_vs_5d"], 0.91)
+        self.assertIsNone(vol_partial["volume_ratio_vs_20d"])
+        self.assertNotEqual(vol_partial["pattern"], "近期明显缩量")
+
+        self.assertNotIn("volume_ratio_basis", res_prior)
+        self.assertEqual(res_prior["volume_ratio_5d"], 1.0)
+        self.assertNotIn("volume_ratio_basis", vol_prior)
+        self.assertEqual(vol_prior["volume_ratio_vs_5d"], 1.0)
+
+        # Unavailable scoped intraday context also avoids false shrink-volume in get_volume_analysis.
+        unavail_ctx = {"ratio": None, "basis": "intraday_unavailable", "session_date": "2026-12-16"}
+        with agent_volume_scope("MU", unverified=False, intraday_volume_context=unavail_ctx):
+            with patch("src.services.history_loader.load_history_df", return_value=(partial_df, "db_cache")):
+                vol_unavail = _handle_get_volume_analysis("MU")
+        self.assertEqual(vol_unavail["volume_ratio_basis"], "intraday_unavailable")
+        self.assertIsNone(vol_unavail["volume_ratio_vs_5d"])
+        self.assertIsNone(vol_unavail["volume_ratio_vs_20d"])
+        self.assertNotEqual(vol_unavail["pattern"], "近期明显缩量")
+
+        self.assertEqual(localize_volume_status("盘中量能无法判断", "en"), "Intraday Volume Unavailable")
+        self.assertEqual(localize_volume_status("盘中量能无法判断", "ko"), "장중 거래량 판단 불가")
+        self.assertEqual(localize_volume_status("Intraday Volume Unavailable", "zh"), "盘中量能无法判断")
+
+
 if __name__ == "__main__":
     unittest.main()

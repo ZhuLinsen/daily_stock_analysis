@@ -145,16 +145,46 @@ def _history_code_candidates(stock_code: str, stock_identity=None) -> Tuple[List
 _unverified_volume_code: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "_unverified_volume_code", default=None,
 )
+_intraday_volume_scope: contextvars.ContextVar[Optional[Tuple[str, Dict[str, Any]]]] = contextvars.ContextVar(
+    "_intraday_volume_scope", default=None,
+)
 
 
 @contextmanager
-def agent_volume_scope(stock_code: str, *, unverified: bool) -> Iterator[None]:
-    """Limit an overlay's volume warning to the current Agent execution."""
+def agent_volume_scope(
+    stock_code: str,
+    *,
+    unverified: bool,
+    intraday_volume_context: Optional[Dict[str, Any]] = None,
+) -> Iterator[None]:
+    """Limit an overlay's volume warning/intraday context to the current Agent execution."""
     token = _unverified_volume_code.set(stock_code if unverified else None)
+    intraday_token = _intraday_volume_scope.set(
+        (stock_code, dict(intraday_volume_context))
+        if isinstance(intraday_volume_context, dict)
+        else None
+    )
     try:
         yield
     finally:
+        _intraday_volume_scope.reset(intraday_token)
         _unverified_volume_code.reset(token)
+
+
+def agent_intraday_volume_context(stock_code: str) -> Optional[Dict[str, Any]]:
+    """Return scoped intraday volume context when ``stock_code`` matches the active Agent scope."""
+    scoped = _intraday_volume_scope.get()
+    if scoped is None:
+        return None
+    scoped_code, ctx = scoped
+    if scoped_code == stock_code:
+        return dict(ctx)
+    from src.agent.tools.execution import get_tool_stock_identity
+
+    _, current = _history_code_candidates(stock_code, get_tool_stock_identity(stock_code))
+    if current == _history_code_candidates(scoped_code)[1]:
+        return dict(ctx)
+    return None
 
 
 def agent_volume_unverified(stock_code: str) -> bool:
