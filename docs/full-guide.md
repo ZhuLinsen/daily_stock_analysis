@@ -1681,6 +1681,10 @@ python main.py --debug
 兼容性核验结论：除配置和模型侧语义外，该决策稳定性链路覆盖 `src/analyzer.py`、`src/core/pipeline.py`、`src/core/backtest_engine.py`、`src/report_language.py` 及 `src/agent` 决策路径的运行时行为，建议复核报告决策类型映射与回测入口联动。
 核验路径：相关逻辑在上述运行时路径与对应测试（`tests/test_backtest_engine.py`、`tests/test_analyzer_news_prompt.py`、`tests/test_decision_stability.py`、`tests/test_agent_pipeline.py` 等）中生效；未在 `src/config.py`、`src/report.py`、存储/持久化链路新增配置字段或清理逻辑。
 
+### 历史分析参考
+
+主分析链路在生成报告前会读取该股票近 30 天内最近 3 条已保存的分析历史，仅把结构化字段（日期、评分、操作建议、买入参考价、止损位、目标位）作为「历史分析参考」注入提示词，并排除本轮 `query_id`。旧 LLM 正文不会进入提示词，避免旧结论误导本次分析。提示词同时要求：历史仅作连续性参考、不构成买卖依据；若本次结论与最近一次明显不同，需在风险提示或分析摘要中说明原因。无历史记录或读取失败时该段落自动省略，不新增配置项、不改数据库结构。
+
 ### 建议动作 Taxonomy（#1390 P0）
 
 个股报告在保留 `operation_advice` 自由文本的同时，新增可选 `action` / `action_label` 字段，作为 Web 历史列表、同股历史、StockBar 和回测结果行的结构化展示辅助。`decision_type` 仍保持旧的 `buy|hold|sell` 三态统计口径；`action` 为空时不会改写既有 `decision_type` 推断链。

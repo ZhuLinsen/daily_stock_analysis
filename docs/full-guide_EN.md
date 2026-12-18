@@ -1490,6 +1490,10 @@ This post-processing update only adjusts advisory wording and stability logic an
 Compatibility check result: decision operability and runtime post-processing paths are changed, while model/provider/API configuration and persistence semantics remain unchanged; the compatibility boundary is now in analysis/pipeline/agent intent inference and stabilization mapping.
 Verification trail: the runtime behavior is implemented in `src/analyzer.py`, `src/core/pipeline.py`, `src/core/backtest_engine.py`, `src/report_language.py`, and `src/agent` decision-path modules (with corresponding tests in `tests/test_backtest_engine.py`, `tests/test_analyzer_news_prompt.py`, `tests/test_decision_stability.py`, and `tests/test_agent_pipeline.py`); it does not add/remove runtime config fields or config-cleanup logic in `src/config.py` or persistence code paths.
 
+### Prior Analysis Memory
+
+Before generating a report, the main analysis pipeline reads the stock's 3 most recent saved analyses from the last 30 days and injects only structured fields (date, score, operation advice, reference buy/stop/target prices) as a Prior Analysis Memory prompt section; the current run's `query_id` is excluded. Previous LLM narratives are never injected, so old conclusions cannot anchor the new analysis. The prompt states that history is continuity context only, not a buy/sell basis, and requires explaining any clear change from the latest prior conclusion in risk alerts or the analysis summary. The section is omitted when no history exists or the lookup fails; no new config item or database schema change.
+
 ### Decision Action Taxonomy (#1390 P0)
 
 Single-stock reports now keep the existing free-text `operation_advice` and add optional `action` / `action_label` fields for structured display in Web history, StockBar, same-stock history, and backtest result rows. `decision_type` remains the legacy `buy|hold|sell` statistics contract; an empty `action` does not rewrite the existing `decision_type` inference chain.
