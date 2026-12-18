@@ -10,6 +10,7 @@ import {
   PORTFOLIO_COST_METHOD_STORAGE_KEY,
   PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY,
   buildPortfolioAccountFingerprint,
+  resetDesktopPortfolioPreferencesSessionState,
   serializeStoredPortfolioAccount,
 } from '../../utils/portfolioPreferences';
 import PortfolioPage from '../PortfolioPage';
@@ -105,6 +106,7 @@ type AccountItem = {
   name: string;
   market?: 'cn' | 'hk' | 'us' | 'jp' | 'kr' | 'tw';
   baseCurrency?: string;
+  ledgerScope?: string;
 };
 
 function makeAccounts(items: AccountItem[] = [{ id: 1, name: 'Main' }]) {
@@ -119,6 +121,7 @@ function makeAccounts(items: AccountItem[] = [{ id: 1, name: 'Main' }]) {
       ownerId: null,
       createdAt: '2026-03-19T00:00:00Z',
       updatedAt: '2026-03-19T00:00:00Z',
+      ledgerScope: item.ledgerScope ?? 'db-scope-default',
     })),
   };
 }
@@ -294,6 +297,8 @@ describe('PortfolioPage FX refresh', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
+    resetDesktopPortfolioPreferencesSessionState();
+    delete (window as { dsaDesktop?: unknown }).dsaDesktop;
 
     getAccounts.mockResolvedValue(makeAccounts());
     getSnapshot.mockImplementation(async ({ accountId }: { accountId?: number } = {}) => makeSnapshot({ accountId, fxStale: true }));
@@ -4021,9 +4026,9 @@ describe('PortfolioPage FX refresh', () => {
     expect(getSnapshot).not.toHaveBeenCalledWith(expect.objectContaining({ accountId: 99 }));
   });
 
-  it('rejects cross-database numeric ID reuse when account fingerprint does not match (OR-COR-a30105fc)', async () => {
+  it('rejects cross-database numeric ID reuse and cloned backup databases when ledgerScope differs (OR-COR-a30105fc)', async () => {
     const oldDbAccount = {
-      ...makeAccounts([{ id: 2, name: 'Old DB Account', market: 'us', baseCurrency: 'USD' }]).accounts[0],
+      ...makeAccounts([{ id: 2, name: 'US Margin', market: 'us', baseCurrency: 'USD', ledgerScope: 'db-scope-a' }]).accounts[0],
       createdAt: '2026-01-01T00:00:00Z',
     };
     window.localStorage.setItem(
@@ -4031,13 +4036,14 @@ describe('PortfolioPage FX refresh', () => {
       serializeStoredPortfolioAccount(buildPortfolioAccountFingerprint(oldDbAccount)!),
     );
 
-    // New database reuses primary key id=2 for a different account.
+    // Cloned backup database B has IDENTICAL account id/name/broker/market/baseCurrency/createdAt,
+    // differing ONLY in backend database ledgerScope.
     getAccounts.mockResolvedValue({
       accounts: [
-        makeAccounts([{ id: 1, name: 'New DB 1' }]).accounts[0],
+        makeAccounts([{ id: 1, name: 'Main', ledgerScope: 'db-scope-b' }]).accounts[0],
         {
-          ...makeAccounts([{ id: 2, name: 'New DB 2', market: 'cn', baseCurrency: 'CNY' }]).accounts[0],
-          createdAt: '2026-12-16T08:00:00Z',
+          ...oldDbAccount,
+          ledgerScope: 'db-scope-b',
         },
       ],
     });
@@ -4205,19 +4211,87 @@ describe('PortfolioPage FX refresh', () => {
         includeRealtime: false,
       });
 
-      // Subsequent changes sync back to Desktop IPC bridge.
+      // Subsequent changes sync back to Desktop IPC bridge ONLY (no localStorage dual-write).
       fireEvent.change(accountSelect, { target: { value: '1' } });
       await waitFor(() => {
         expect(setPortfolioPreferences).toHaveBeenCalledWith({
           selectedAccount: buildPortfolioAccountFingerprint(accountsPayload.accounts[0]),
         });
       });
+      expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBeNull();
+      expect(window.localStorage.getItem(PORTFOLIO_COST_METHOD_STORAGE_KEY)).toBeNull();
     } finally {
       delete (window as { dsaDesktop?: unknown }).dsaDesktop;
     }
   });
 
-  it('updates persisted fingerprint on account creation and deletion', async () => {
+  it('surfaces warning and never revives stale desktop file preferences when desktop write fails (OR-COR-3b8afb01)', async () => {
+    const accountsPayload = makeAccounts([
+      { id: 1, name: 'Main' },
+      { id: 2, name: 'US Margin', market: 'us', baseCurrency: 'USD' },
+    ]);
+    const acc2Fingerprint = buildPortfolioAccountFingerprint(accountsPayload.accounts[1])!;
+    // Simulate a read-only desktop preference file that still returns stale #2 + avg on disk.
+    const getPortfolioPreferences = vi.fn().mockResolvedValue({
+      selectedAccount: acc2Fingerprint,
+      costMethod: 'avg',
+    });
+    const setPortfolioPreferences = vi.fn().mockResolvedValue({
+      ok: false,
+      skipped: false,
+      clearedStale: false,
+      error: 'EACCES: permission denied',
+    });
+
+    const desktopRuntime = {
+      version: '3.36.0',
+      getPortfolioPreferences,
+      setPortfolioPreferences,
+    };
+    (window as { dsaDesktop?: unknown }).dsaDesktop = desktopRuntime;
+
+    try {
+      getAccounts.mockResolvedValue(accountsPayload);
+      const firstMount = render(<PortfolioPage />);
+      await waitForInitialLoad();
+
+      const [accountSelect, costSelect] = screen.getAllByRole('combobox');
+      expect(accountSelect).toHaveValue('2');
+      expect(costSelect).toHaveValue('avg');
+
+      // User switches to read-only 'all' and 'fifo' while desktop file replace fails.
+      fireEvent.change(accountSelect, { target: { value: 'all' } });
+      fireEvent.change(costSelect, { target: { value: 'fifo' } });
+
+      expect(await screen.findByText('视图偏好未保存')).toBeInTheDocument();
+      // Desktop IPC is authoritative; browser localStorage is not used to mask desktop write failure.
+      expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBeNull();
+      expect(window.localStorage.getItem(PORTFOLIO_COST_METHOD_STORAGE_KEY)).toBeNull();
+
+      // Navigate away and return to /portfolio within the same Desktop session.
+      firstMount.unmount();
+      vi.clearAllMocks();
+      getAccounts.mockResolvedValue(accountsPayload);
+
+      render(<PortfolioPage />);
+      await waitForInitialLoad();
+
+      // Must keep 'all' + 'fifo' and keep warning visible; stale #2 + avg must NOT revive.
+      expect(screen.getAllByRole('combobox')[0]).toHaveValue('all');
+      expect(screen.getAllByRole('combobox')[1]).toHaveValue('fifo');
+      expect(screen.getByRole('button', { name: '删除账户' })).toBeDisabled();
+      expect(screen.getByText('视图偏好未保存')).toBeInTheDocument();
+      expect(getSnapshot).toHaveBeenCalledWith({
+        accountId: undefined,
+        costMethod: 'fifo',
+        includeRealtime: false,
+      });
+    } finally {
+      delete (window as { dsaDesktop?: unknown }).dsaDesktop;
+    }
+  });
+
+  it('updates persisted fingerprint on account creation and falls back to read-only all on archive without auto-persisting another account (OR-COR-a2086b20)', async () => {
     const mainAccounts = makeAccounts([{ id: 1, name: 'Main' }]);
     const createdAccount = {
       id: 7,
@@ -4229,11 +4303,12 @@ describe('PortfolioPage FX refresh', () => {
       ownerId: null,
       createdAt: '2026-06-18T00:00:00Z',
       updatedAt: '2026-06-18T00:00:00Z',
+      ledgerScope: 'db-scope-default',
     };
     getAccounts.mockResolvedValue(mainAccounts);
     createAccount.mockResolvedValue(createdAccount);
 
-    const { unmount } = render(<PortfolioPage />);
+    const firstMount = render(<PortfolioPage />);
     await waitForInitialLoad();
 
     getAccounts.mockResolvedValue({ accounts: [...mainAccounts.accounts, createdAccount] });
@@ -4254,11 +4329,66 @@ describe('PortfolioPage FX refresh', () => {
 
     await waitFor(() => {
       expect(deleteAccount).toHaveBeenCalledWith(7);
-      const raw = window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY);
-      expect(raw).toBeTruthy();
-      expect(JSON.parse(raw!).accountId).toBe(1);
+      expect(screen.getAllByRole('combobox')[0]).toHaveValue('all');
+      expect(screen.getByRole('button', { name: '删除账户' })).toBeDisabled();
+      expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe('all');
     });
 
-    unmount();
+    // Navigating away and returning must remain on read-only 'all' (NEVER silently restore #1).
+    firstMount.unmount();
+    vi.clearAllMocks();
+    getAccounts.mockResolvedValue(mainAccounts);
+
+    render(<PortfolioPage />);
+    await waitForInitialLoad();
+    expect(screen.getAllByRole('combobox')[0]).toHaveValue('all');
+    expect(screen.getByRole('button', { name: '删除账户' })).toBeDisabled();
+    expect(getSnapshot).toHaveBeenCalledWith({
+      accountId: undefined,
+      costMethod: 'fifo',
+      includeRealtime: false,
+    });
+  });
+
+  it('does not overwrite a newer selection made in another tab while account archive is in flight (OR-COR-b39a9a6c)', async () => {
+    const initialAccounts = makeAccounts([
+      { id: 1, name: 'Main' },
+      { id: 3, name: 'To Archive' },
+      { id: 5, name: 'Other Tab Target' },
+    ]);
+    const acc3Raw = serializeStoredPortfolioAccount(buildPortfolioAccountFingerprint(initialAccounts.accounts[1])!);
+    const acc5Raw = serializeStoredPortfolioAccount(buildPortfolioAccountFingerprint(initialAccounts.accounts[2])!);
+    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, acc3Raw);
+
+    getAccounts
+      .mockResolvedValueOnce(initialAccounts)
+      .mockResolvedValueOnce({
+        accounts: [initialAccounts.accounts[0], initialAccounts.accounts[2]],
+      });
+
+    const pendingDelete = deferredPromise<{ deleted: number }>();
+    deleteAccount.mockReturnValueOnce(pendingDelete.promise);
+
+    render(<PortfolioPage />);
+    await waitForInitialLoad();
+    expect(screen.getAllByRole('combobox')[0]).toHaveValue('3');
+
+    fireEvent.click(screen.getByRole('button', { name: '删除账户' }));
+    const confirmDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认删除' }));
+
+    await waitFor(() => expect(deleteAccount).toHaveBeenCalledWith(3));
+
+    // While Tab A's archive request is still in flight, Tab B explicitly selects account #5.
+    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, acc5Raw);
+
+    await act(async () => {
+      pendingDelete.resolve({ deleted: 1 });
+      await pendingDelete.promise;
+    });
+
+    await waitFor(() => expect(screen.getAllByRole('combobox')[0]).toHaveValue('all'));
+    // Tab A's archive completion must NOT overwrite Tab B's newer explicit choice (#5).
+    expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe(acc5Raw);
   });
 });

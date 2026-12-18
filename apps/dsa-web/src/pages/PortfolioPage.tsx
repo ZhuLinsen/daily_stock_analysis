@@ -62,6 +62,7 @@ import {
   readDesktopPortfolioPreferences,
   readStoredPortfolioAccountSnapshot,
   readStoredPortfolioCostMethodSnapshot,
+  serializeStoredPortfolioAccount,
   writeDesktopPortfolioPreferences,
   writeStoredPortfolioAccount,
   writeStoredPortfolioCostMethod,
@@ -680,15 +681,19 @@ const PortfolioPage: React.FC = () => {
     document.title = text.documentTitle;
   }, [text.documentTitle]);
 
+  const hasDesktopPrefsRef = useRef<boolean>(hasDesktopPortfolioPreferencesBridge());
   const initialAccountSnapshotRef = useRef<StoredPortfolioAccountSnapshot | null>(null);
   if (initialAccountSnapshotRef.current === null) {
-    initialAccountSnapshotRef.current = readStoredPortfolioAccountSnapshot();
+    initialAccountSnapshotRef.current = hasDesktopPrefsRef.current
+      ? { raw: null, value: null }
+      : readStoredPortfolioAccountSnapshot();
   }
   const initialCostSnapshotRef = useRef<StoredPortfolioCostMethodSnapshot | null>(null);
   if (initialCostSnapshotRef.current === null) {
-    initialCostSnapshotRef.current = readStoredPortfolioCostMethodSnapshot();
+    initialCostSnapshotRef.current = hasDesktopPrefsRef.current
+      ? { raw: null, value: null }
+      : readStoredPortfolioCostMethodSnapshot();
   }
-  const hasDesktopPrefsRef = useRef<boolean>(hasDesktopPortfolioPreferencesBridge());
   const needsInitialAccountRestore = hasDesktopPrefsRef.current
     || (initialAccountSnapshotRef.current.value !== null && initialAccountSnapshotRef.current.value !== 'all');
   const initialRestoreDoneRef = useRef<boolean>(!needsInitialAccountRestore);
@@ -806,11 +811,13 @@ const PortfolioPage: React.FC = () => {
   const eventsRequestRef = useRef(0);
   const eventsCommittedSeqRef = useRef(0);
   const activeQueryAccountIdRef = useRef<number | undefined>(queryAccountId);
+  const accountsRef = useRef<PortfolioAccountItem[]>(accounts);
   const activeSnapshotScopeKeyRef = useRef(snapshotScopeKey);
   const activeEventsScopeKeyRef = useRef(eventsScopeKey);
   const activeEventPageRef = useRef(eventPage);
   const refreshPortfolioDataRef = useRef<(page?: number) => Promise<void>>(async () => undefined);
   activeQueryAccountIdRef.current = queryAccountId;
+  accountsRef.current = accounts;
   activeSnapshotScopeKeyRef.current = snapshotScopeKey;
   activeEventsScopeKeyRef.current = eventsScopeKey;
   activeEventPageRef.current = eventPage;
@@ -919,47 +926,40 @@ const PortfolioPage: React.FC = () => {
       isRestoreFallback?: boolean;
     } = {},
   ) => {
+    if (hasDesktopPrefsRef.current) {
+      const payload: {
+        selectedAccount: StoredPortfolioAccountPreference;
+        expectedSelectedAccount?: StoredPortfolioAccountPreference | null;
+      } = { selectedAccount: preference };
+      if ('expectedDesktopAccount' in options) {
+        payload.expectedSelectedAccount = options.expectedDesktopAccount ?? null;
+      }
+      void writeDesktopPortfolioPreferences(payload).then((desktopWrite) => {
+        if (!mountedRef.current || options.isRestoreFallback) return;
+        applyStorageWriteOutcome(desktopWrite);
+      });
+      return;
+    }
     const localWrite = writeStoredPortfolioAccount(
       preference,
       undefined,
       'expectedRaw' in options ? { expectedRaw: options.expectedRaw } : {},
     );
     if (options.isRestoreFallback) {
-      if (hasDesktopPrefsRef.current) {
-        void writeDesktopPortfolioPreferences({
-          selectedAccount: preference,
-          expectedSelectedAccount: options.expectedDesktopAccount ?? null,
-        });
-      }
-      return;
-    }
-    if (hasDesktopPrefsRef.current) {
-      void writeDesktopPortfolioPreferences({ selectedAccount: preference }).then((desktopOk) => {
-        if (!mountedRef.current) return;
-        if (desktopOk || localWrite.ok) {
-          setPreferenceSaveFailureKind(null);
-        } else {
-          applyStorageWriteOutcome(localWrite);
-        }
-      });
       return;
     }
     applyStorageWriteOutcome(localWrite);
   }, [applyStorageWriteOutcome]);
 
   const persistCostMethodPreference = useCallback((nextCostMethod: PortfolioCostMethod) => {
-    const localWrite = writeStoredPortfolioCostMethod(nextCostMethod);
     if (hasDesktopPrefsRef.current) {
-      void writeDesktopPortfolioPreferences({ costMethod: nextCostMethod }).then((desktopOk) => {
+      void writeDesktopPortfolioPreferences({ costMethod: nextCostMethod }).then((desktopWrite) => {
         if (!mountedRef.current) return;
-        if (desktopOk || localWrite.ok) {
-          setPreferenceSaveFailureKind(null);
-        } else {
-          applyStorageWriteOutcome(localWrite);
-        }
+        applyStorageWriteOutcome(desktopWrite);
       });
       return;
     }
+    const localWrite = writeStoredPortfolioCostMethod(nextCostMethod);
     applyStorageWriteOutcome(localWrite);
   }, [applyStorageWriteOutcome]);
 
@@ -980,6 +980,8 @@ const PortfolioPage: React.FC = () => {
       if (!mountedRef.current || requestId < accountsCommittedSeqRef.current) return;
       accountsCommittedSeqRef.current = requestId;
       const items = response.accounts || [];
+      const previousAccounts = accountsRef.current;
+      accountsRef.current = items;
       setAccounts(items);
       setAccountsLoadError(null);
 
@@ -989,12 +991,18 @@ const PortfolioPage: React.FC = () => {
         const desktopAccountPref = desktopPrefs?.selectedAccount ?? null;
         const desktopCostMethod = desktopPrefs?.costMethod ?? null;
 
-        if (desktopCostMethod && !userModifiedCostMethodRef.current) {
-          setCostMethod(desktopCostMethod);
-          writeStoredPortfolioCostMethod(desktopCostMethod);
+        if (hasDesktopPrefsRef.current) {
+          if (desktopCostMethod && !userModifiedCostMethodRef.current) {
+            setCostMethod(desktopCostMethod);
+          }
+          if (desktopPrefs?.writeFailed) {
+            setPreferenceSaveFailureKind(desktopPrefs.clearedStale ? 'cleared' : 'readonly');
+          }
         }
 
-        const candidateAccountPref = desktopAccountPref ?? localAccountSnapshot?.value ?? null;
+        const candidateAccountPref = hasDesktopPrefsRef.current
+          ? desktopAccountPref
+          : (localAccountSnapshot?.value ?? null);
         if (!userModifiedAccountRef.current) {
           if (candidateAccountPref && candidateAccountPref !== 'all') {
             const matched = items.find((item) => matchesPortfolioAccountFingerprint(item, candidateAccountPref));
@@ -1002,12 +1010,6 @@ const PortfolioPage: React.FC = () => {
               activeQueryAccountIdRef.current = matched.id;
               setSelectedAccount(matched.id);
               setRestoredAccountFallback(false);
-              if (desktopAccountPref && localAccountSnapshot?.raw === null) {
-                const matchedFingerprint = buildPortfolioAccountFingerprint(matched);
-                if (matchedFingerprint) {
-                  writeStoredPortfolioAccount(matchedFingerprint);
-                }
-              }
             } else {
               // Archived, deleted, or cross-DB mismatched account: fall back safely to read-only 'all'.
               activeQueryAccountIdRef.current = undefined;
@@ -1029,13 +1031,22 @@ const PortfolioPage: React.FC = () => {
         setAccountsLoading(false);
       } else {
         const currentAccountId = activeQueryAccountIdRef.current;
-        if (items.length === 0) {
-          activeQueryAccountIdRef.current = undefined;
-          setSelectedAccount('all');
-        } else if (currentAccountId !== undefined && !items.some((item) => item.id === currentAccountId)) {
+        if (currentAccountId !== undefined && !items.some((item) => item.id === currentAccountId)) {
+          const vanishedAccount = previousAccounts.find((item) => item.id === currentAccountId);
+          const vanishedFingerprint = buildPortfolioAccountFingerprint(vanishedAccount);
           activeQueryAccountIdRef.current = undefined;
           setSelectedAccount('all');
           setRestoredAccountFallback(true);
+          if (vanishedFingerprint) {
+            persistSelectedAccountPreference('all', {
+              expectedRaw: serializeStoredPortfolioAccount(vanishedFingerprint),
+              expectedDesktopAccount: vanishedFingerprint,
+              isRestoreFallback: true,
+            });
+          }
+        } else if (items.length === 0) {
+          activeQueryAccountIdRef.current = undefined;
+          setSelectedAccount('all');
         }
         setAccountSelectionReady(true);
         setAccountsLoading(false);
@@ -1741,6 +1752,11 @@ const PortfolioPage: React.FC = () => {
       setAccountDeleteLoading(true);
       setWriteWarning(null);
       const deletedAccountId = pendingAccountDelete.accountId;
+      const deletedAccount = accounts.find((item) => item.id === deletedAccountId);
+      const deletedFingerprint = buildPortfolioAccountFingerprint(deletedAccount);
+      const expectedRaw = deletedFingerprint
+        ? serializeStoredPortfolioAccount(deletedFingerprint)
+        : null;
       await portfolioApi.deleteAccount(deletedAccountId);
       if (!mountedRef.current) return;
       setCsvCommitResultsByAccount((prev) => {
@@ -1749,16 +1765,21 @@ const PortfolioPage: React.FC = () => {
         delete next[deletedAccountId];
         return next;
       });
-      const nextAccount = accounts.find((item) => item.id !== deletedAccountId);
-      const nextSelection: AccountOption = nextAccount?.id ?? 'all';
+      const hasRemainingAccounts = accounts.some((item) => item.id !== deletedAccountId);
       userModifiedAccountRef.current = true;
-      activeQueryAccountIdRef.current = nextSelection === 'all' ? undefined : nextSelection;
-      setSelectedAccount(nextSelection);
+      activeQueryAccountIdRef.current = undefined;
+      setSelectedAccount('all');
       setRestoredAccountFallback(false);
-      const nextFingerprint = nextAccount ? buildPortfolioAccountFingerprint(nextAccount) : null;
-      persistSelectedAccountPreference(nextFingerprint ?? 'all');
+      if (deletedFingerprint && expectedRaw !== null) {
+        // Fall back to read-only 'all' with CAS so we neither auto-enable another
+        // unchosen write target nor clobber a newer explicit selection in another tab.
+        persistSelectedAccountPreference('all', {
+          expectedRaw,
+          expectedDesktopAccount: deletedFingerprint,
+        });
+      }
       setPendingAccountDelete(null);
-      setShowCreateAccount(!nextAccount);
+      setShowCreateAccount(!hasRemainingAccounts);
       await loadAccounts();
       if (!mountedRef.current) return;
       activeEventPageRef.current = 1;
@@ -1851,9 +1872,7 @@ const PortfolioPage: React.FC = () => {
       setAccountsLoadError(null);
       setRestoredAccountFallback(false);
       const createdFingerprint = buildPortfolioAccountFingerprint(created);
-      if (createdFingerprint) {
-        persistSelectedAccountPreference(createdFingerprint);
-      }
+      persistSelectedAccountPreference(createdFingerprint ?? 'all');
       setShowCreateAccount(false);
       setWriteWarning(null);
       setAccountForm({
@@ -2032,9 +2051,7 @@ const PortfolioPage: React.FC = () => {
     }
     const matched = accounts.find((item) => item.id === next);
     const fingerprint = buildPortfolioAccountFingerprint(matched);
-    if (fingerprint) {
-      persistSelectedAccountPreference(fingerprint);
-    }
+    persistSelectedAccountPreference(fingerprint ?? 'all');
   };
 
   const handleSelectCostMethod = (rawValue: string) => {

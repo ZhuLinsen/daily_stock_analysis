@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -1221,6 +1222,42 @@ class PortfolioApiTestCase(unittest.TestCase):
     def test_event_list_invalid_page_size_returns_422(self) -> None:
         resp = self.client.get("/api/v1/portfolio/trades", params={"page_size": 101})
         self.assertEqual(resp.status_code, 422)
+
+    def test_account_endpoints_expose_stable_ledger_scope_that_changes_for_backup_clone(self) -> None:
+        create_resp = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Primary", "broker": "IBKR", "market": "us", "base_currency": "USD"},
+        )
+        self.assertEqual(create_resp.status_code, 200)
+        created = create_resp.json()
+        self.assertTrue(created.get("ledger_scope"))
+
+        list_resp = self.client.get("/api/v1/portfolio/accounts")
+        self.assertEqual(list_resp.status_code, 200)
+        listed = list_resp.json()["accounts"][0]
+        self.assertEqual(listed["ledger_scope"], created["ledger_scope"])
+
+        update_resp = self.client.put(
+            f"/api/v1/portfolio/accounts/{created['id']}",
+            json={"broker": "Schwab"},
+        )
+        self.assertEqual(update_resp.status_code, 200)
+        self.assertEqual(update_resp.json()["ledger_scope"], created["ledger_scope"])
+
+        # Pointing the API to a backup clone rotates ledger_scope even with identical account row.
+        clone_db = self.data_dir / "portfolio_api_clone.db"
+        DatabaseManager.reset_instance()
+        shutil.copyfile(self.db_path, clone_db)
+        os.environ["DATABASE_PATH"] = str(clone_db)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+
+        clone_list_resp = self.client.get("/api/v1/portfolio/accounts")
+        self.assertEqual(clone_list_resp.status_code, 200)
+        clone_account = clone_list_resp.json()["accounts"][0]
+        self.assertEqual(clone_account["id"], created["id"])
+        self.assertEqual(clone_account["created_at"], created["created_at"])
+        self.assertNotEqual(clone_account["ledger_scope"], created["ledger_scope"])
 
 
 if __name__ == "__main__":

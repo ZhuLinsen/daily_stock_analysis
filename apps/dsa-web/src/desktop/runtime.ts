@@ -6,7 +6,9 @@ export type DesktopRuntimeApi = {
   openReleasePage?: (releaseUrl?: string) => Promise<boolean>;
   onUpdateStateChange?: (listener: (state: RawDesktopUpdateState) => void) => (() => void) | void;
   getPortfolioPreferences?: () => Promise<unknown>;
-  setPortfolioPreferences?: (payload: Record<string, unknown>) => Promise<{ ok?: boolean; skipped?: boolean } | boolean | void>;
+  setPortfolioPreferences?: (
+    payload: Record<string, unknown>,
+  ) => Promise<{ ok?: boolean; skipped?: boolean; clearedStale?: boolean } | boolean | void>;
 };
 
 export type DesktopWindow = Window & {

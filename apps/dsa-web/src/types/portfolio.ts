@@ -15,6 +15,7 @@ export interface PortfolioAccountItem {
   isActive: boolean;
   createdAt?: string | null;
   updatedAt?: string | null;
+  ledgerScope?: string | null;
 }
 
 export interface PortfolioAccountListResponse {

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -2066,6 +2067,72 @@ class PortfolioServiceTestCase(unittest.TestCase):
             by_currency = {pos["currency"]: pos for pos in snapshot["accounts"][0]["positions"]}
             self.assertAlmostEqual(by_currency["CNY"]["quantity"], 20.0, places=4)
             self.assertAlmostEqual(by_currency["KRW"]["quantity"], 20.0, places=4)
+
+    def test_account_ledger_scope_distinguishes_backup_clones_and_in_memory_dbs(self) -> None:
+        account_a = self.service.create_account(
+            name="US Margin",
+            broker="IBKR",
+            market="us",
+            base_currency="USD",
+        )
+        scope_a = account_a["ledger_scope"]
+        self.assertIsInstance(scope_a, str)
+        self.assertTrue(len(scope_a) >= 32)
+
+        # Recording trades and restarting on the exact same DB file keeps ledger_scope stable.
+        self.service.record_trade(
+            account_id=account_a["id"],
+            symbol="AAPL",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=180.0,
+            currency="USD",
+        )
+        DatabaseManager.reset_instance()
+        reopened_a = PortfolioService()
+        listed_a = reopened_a.list_accounts()
+        self.assertEqual(listed_a[0]["ledger_scope"], scope_a)
+
+        # Clone the SQLite DB file as an independent backup ledger B.
+        clone_path = Path(self.temp_dir.name) / "portfolio_clone_b.db"
+        DatabaseManager.reset_instance()
+        shutil.copyfile(self.db_path, clone_path)
+
+        os.environ["DATABASE_PATH"] = str(clone_path)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+        service_b = PortfolioService()
+        listed_b = service_b.list_accounts()
+        scope_b = listed_b[0]["ledger_scope"]
+        self.assertEqual(listed_b[0]["id"], account_a["id"])
+        self.assertEqual(listed_b[0]["created_at"], account_a["created_at"])
+        self.assertNotEqual(scope_b, scope_a)
+
+        # Even if clone B is later copied back in-place over A (same path & inode),
+        # A's rotated instance identity differs from the original scope_a.
+        DatabaseManager.reset_instance()
+        shutil.copyfile(clone_path, self.db_path)
+        os.environ["DATABASE_PATH"] = str(self.db_path)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+        service_overwritten = PortfolioService()
+        scope_overwritten = service_overwritten.list_accounts()[0]["ledger_scope"]
+        self.assertNotEqual(scope_overwritten, scope_a)
+        self.assertNotEqual(scope_overwritten, scope_b)
+
+        # Two independent in-memory SQLite databases also receive distinct ledger scopes.
+        DatabaseManager.reset_instance()
+        db_mem_1 = DatabaseManager(db_url="sqlite:///:memory:")
+        svc_mem_1 = PortfolioService(repo=PortfolioRepository(db_mem_1))
+        mem_acc_1 = svc_mem_1.create_account(name="Same", broker="IBKR", market="us", base_currency="USD")
+
+        DatabaseManager.reset_instance()
+        db_mem_2 = DatabaseManager(db_url="sqlite:///:memory:")
+        svc_mem_2 = PortfolioService(repo=PortfolioRepository(db_mem_2))
+        mem_acc_2 = svc_mem_2.create_account(name="Same", broker="IBKR", market="us", base_currency="USD")
+
+        self.assertNotEqual(mem_acc_1["ledger_scope"], mem_acc_2["ledger_scope"])
 
 
 if __name__ == "__main__":

@@ -117,6 +117,14 @@ class PortfolioService:
     def __init__(self, repo: Optional[PortfolioRepository] = None):
         self.repo = repo or PortfolioRepository()
 
+    def _get_ledger_scope(self) -> Optional[str]:
+        getter = getattr(self.repo, "get_ledger_scope", None)
+        if callable(getter):
+            value = getter()
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
     # ------------------------------------------------------------------
     # Account CRUD
     # ------------------------------------------------------------------
@@ -141,11 +149,12 @@ class PortfolioService:
             base_currency=base_currency_norm,
             owner_id=(owner_id or "").strip() or None,
         )
-        return self._account_to_dict(row)
+        return self._account_to_dict(row, ledger_scope=self._get_ledger_scope())
 
     def list_accounts(self, include_inactive: bool = False) -> List[Dict[str, Any]]:
         rows = self.repo.list_accounts(include_inactive=include_inactive)
-        return [self._account_to_dict(r) for r in rows]
+        ledger_scope = self._get_ledger_scope()
+        return [self._account_to_dict(r, ledger_scope=ledger_scope) for r in rows]
 
     def update_account(
         self,
@@ -180,7 +189,7 @@ class PortfolioService:
         row = self.repo.update_account(account_id, fields)
         if row is None:
             return None
-        return self._account_to_dict(row)
+        return self._account_to_dict(row, ledger_scope=self._get_ledger_scope())
 
     def deactivate_account(self, account_id: int) -> bool:
         return self.repo.deactivate_account(account_id)
@@ -2094,7 +2103,7 @@ class PortfolioService:
         )
 
     @staticmethod
-    def _account_to_dict(row: Any) -> Dict[str, Any]:
+    def _account_to_dict(row: Any, ledger_scope: Optional[str] = None) -> Dict[str, Any]:
         return {
             "id": row.id,
             "owner_id": row.owner_id,
@@ -2105,6 +2114,7 @@ class PortfolioService:
             "is_active": bool(row.is_active),
             "created_at": row.created_at.isoformat() if row.created_at else None,
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            "ledger_scope": ledger_scope,
         }
 
     @staticmethod

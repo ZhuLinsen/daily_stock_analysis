@@ -36,6 +36,7 @@ class PortfolioAccountItem(BaseModel):
     is_active: bool
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
+    ledger_scope: Optional[str] = None
 
 
 class PortfolioAccountListResponse(BaseModel):

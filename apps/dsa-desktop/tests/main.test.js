@@ -4425,7 +4425,7 @@ test('desktop portfolio preferences persist in appDir across port changes with s
     costMethod: null,
   });
 
-  // Valid fingerprint + costMethod persist atomically.
+  // Valid fingerprint (with ledgerScope) + costMethod persist atomically.
   const fingerprint = {
     accountId: 2,
     name: 'US Margin',
@@ -4433,6 +4433,7 @@ test('desktop portfolio preferences persist in appDir across port changes with s
     market: 'us',
     baseCurrency: 'USD',
     createdAt: '2026-03-19T00:00:00Z',
+    ledgerScope: 'db-scope-a',
   };
   const writeResult = mainModule.writeDesktopPortfolioPreferences(
     { selectedAccount: fingerprint, costMethod: 'avg' },
@@ -4440,10 +4441,26 @@ test('desktop portfolio preferences persist in appDir across port changes with s
   );
   assert.equal(writeResult.ok, true);
   assert.equal(writeResult.skipped, false);
+  assert.equal(writeResult.clearedStale, false);
   assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
     selectedAccount: fingerprint,
     costMethod: 'avg',
   });
+
+  // Fingerprint missing ledgerScope is rejected to null.
+  const unscopedFingerprint = { ...fingerprint };
+  delete unscopedFingerprint.ledgerScope;
+  mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: unscopedFingerprint },
+    { appDir: tempRoot }
+  );
+  assert.equal(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }).selectedAccount, null);
+
+  // Restore valid fingerprint before testing CAS.
+  mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: fingerprint, costMethod: 'avg' },
+    { appDir: tempRoot }
+  );
 
   // CAS write skips when expectedSelectedAccount does not match current persisted value.
   const casSkipped = mainModule.writeDesktopPortfolioPreferences(
@@ -4470,4 +4487,99 @@ test('desktop portfolio preferences persist in appDir across port changes with s
     selectedAccount: null,
     costMethod: null,
   });
+});
+
+test('desktop portfolio preference write failure prevents stale disk file from reviving in session (OR-COR-3b8afb01)', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-portfolio-prefs-fail-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const mainModule = loadMainModule(t, { platform: 'darwin' });
+  const fingerprint = {
+    accountId: 2,
+    name: 'US Margin',
+    broker: 'IBKR',
+    market: 'us',
+    baseCurrency: 'USD',
+    createdAt: '2026-03-19T00:00:00Z',
+    ledgerScope: 'db-scope-a',
+  };
+
+  assert.equal(
+    mainModule.writeDesktopPortfolioPreferences(
+      { selectedAccount: fingerprint, costMethod: 'avg' },
+      { appDir: tempRoot }
+    ).ok,
+    true
+  );
+
+  // Case 1: renameSync AND unlinkSync fail (read-only dir) — stale disk file remains,
+  // yet same-session reads return the user's newer 'all' + 'fifo' with writeFailed=true.
+  const readOnlyFs = {
+    existsSync: (...args) => fs.existsSync(...args),
+    readFileSync: (...args) => fs.readFileSync(...args),
+    writeFileSync: (...args) => fs.writeFileSync(...args),
+    renameSync: () => { throw new Error('EACCES: permission denied'); },
+    unlinkSync: (targetPath) => {
+      if (String(targetPath).endsWith('.tmp')) {
+        return fs.unlinkSync(targetPath);
+      }
+      throw new Error('EACCES: unlink denied');
+    },
+  };
+
+  const failAccount = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 'all' },
+    { appDir: tempRoot, fsImpl: readOnlyFs }
+  );
+  assert.equal(failAccount.ok, false);
+  assert.equal(failAccount.clearedStale, false);
+
+  const failCost = mainModule.writeDesktopPortfolioPreferences(
+    { costMethod: 'fifo' },
+    { appDir: tempRoot, fsImpl: readOnlyFs }
+  );
+  assert.equal(failCost.ok, false);
+  assert.equal(failCost.clearedStale, false);
+
+  // Same-session read returns updated preferences instead of stale #2 + avg on disk.
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: 'all',
+    costMethod: 'fifo',
+    writeFailed: true,
+    clearedStale: false,
+  });
+
+  // Subsequent successful write flushes to disk and clears the session override.
+  const recovered = mainModule.writeDesktopPortfolioPreferences(
+    { costMethod: 'fifo' },
+    { appDir: tempRoot }
+  );
+  assert.equal(recovered.ok, true);
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: 'all',
+    costMethod: 'fifo',
+  });
+
+  // Case 2: renameSync fails while unlinkSync succeeds -> stale disk file is evicted.
+  assert.equal(
+    mainModule.writeDesktopPortfolioPreferences(
+      { selectedAccount: fingerprint, costMethod: 'avg' },
+      { appDir: tempRoot }
+    ).ok,
+    true
+  );
+  const evictableFs = {
+    existsSync: (...args) => fs.existsSync(...args),
+    readFileSync: (...args) => fs.readFileSync(...args),
+    writeFileSync: (...args) => fs.writeFileSync(...args),
+    renameSync: () => { throw new Error('ENOSPC: no space left'); },
+    unlinkSync: (...args) => fs.unlinkSync(...args),
+  };
+  const evictedWrite = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 'all' },
+    { appDir: tempRoot, fsImpl: evictableFs }
+  );
+  assert.equal(evictedWrite.ok, false);
+  assert.equal(evictedWrite.clearedStale, true);
+  assert.equal(fs.existsSync(path.join(tempRoot, 'portfolio-preferences.json')), false);
 });

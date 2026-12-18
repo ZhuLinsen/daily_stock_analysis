@@ -3618,10 +3618,11 @@ function sanitizePortfolioAccountFingerprint(raw) {
   const market = typeof raw.market === 'string' ? raw.market.trim().slice(0, 32) : '';
   const baseCurrency = typeof raw.baseCurrency === 'string' ? raw.baseCurrency.trim().slice(0, 16) : '';
   const createdAt = typeof raw.createdAt === 'string' ? raw.createdAt.trim().slice(0, 64) : '';
+  const ledgerScope = typeof raw.ledgerScope === 'string' ? raw.ledgerScope.trim().slice(0, 128) : '';
   const broker = typeof raw.broker === 'string'
     ? (raw.broker.trim().slice(0, 200) || null)
     : null;
-  if (!name || !market || !baseCurrency || !createdAt) {
+  if (!name || !market || !baseCurrency || !createdAt || !ledgerScope) {
     return null;
   }
   return {
@@ -3631,6 +3632,7 @@ function sanitizePortfolioAccountFingerprint(raw) {
     market,
     baseCurrency,
     createdAt,
+    ledgerScope,
   };
 }
 
@@ -3651,58 +3653,99 @@ function sanitizeDesktopPortfolioPreferences(raw) {
   };
 }
 
+const desktopPortfolioPreferencesSessionOverrides = new Map();
+
 function resolveDesktopPortfolioPreferencesPath(appDir = resolveAppDir()) {
   return path.join(appDir, DESKTOP_PORTFOLIO_PREFERENCES_FILE);
 }
 
-function readDesktopPortfolioPreferences({ appDir = resolveAppDir() } = {}) {
+function readDesktopPortfolioPreferences({ appDir = resolveAppDir(), fsImpl = fs } = {}) {
   const filePath = resolveDesktopPortfolioPreferencesPath(appDir);
+  const resolvedPath = path.resolve(filePath);
+  const sessionOverride = desktopPortfolioPreferencesSessionOverrides.get(resolvedPath);
+  if (sessionOverride) {
+    return {
+      selectedAccount: sessionOverride.preferences.selectedAccount,
+      costMethod: sessionOverride.preferences.costMethod,
+      writeFailed: true,
+      clearedStale: Boolean(sessionOverride.clearedStale),
+    };
+  }
   try {
-    if (!fs.existsSync(filePath)) {
+    if (!fsImpl.existsSync(filePath)) {
       return { selectedAccount: null, costMethod: null };
     }
-    const content = fs.readFileSync(filePath, 'utf-8');
+    const content = fsImpl.readFileSync(filePath, 'utf-8');
     return sanitizeDesktopPortfolioPreferences(JSON.parse(content));
   } catch (_error) {
     return { selectedAccount: null, costMethod: null };
   }
 }
 
-function writeDesktopPortfolioPreferences(payload, { appDir = resolveAppDir() } = {}) {
+function writeDesktopPortfolioPreferences(payload, { appDir = resolveAppDir(), fsImpl = fs } = {}) {
   const filePath = resolveDesktopPortfolioPreferencesPath(appDir);
-  const current = readDesktopPortfolioPreferences({ appDir });
+  const resolvedPath = path.resolve(filePath);
+  const current = readDesktopPortfolioPreferences({ appDir, fsImpl });
+  const currentPrefs = {
+    selectedAccount: current.selectedAccount,
+    costMethod: current.costMethod,
+  };
   const input = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
 
   if (Object.prototype.hasOwnProperty.call(input, 'expectedSelectedAccount')) {
     const expected = sanitizePortfolioAccountFingerprint(input.expectedSelectedAccount);
-    if (JSON.stringify(current.selectedAccount) !== JSON.stringify(expected)) {
-      return { ok: true, skipped: true, preferences: current };
+    if (JSON.stringify(currentPrefs.selectedAccount) !== JSON.stringify(expected)) {
+      return { ok: true, skipped: true, clearedStale: false, preferences: currentPrefs };
     }
   }
 
   const next = {
     selectedAccount: Object.prototype.hasOwnProperty.call(input, 'selectedAccount')
       ? sanitizePortfolioAccountFingerprint(input.selectedAccount)
-      : current.selectedAccount,
+      : currentPrefs.selectedAccount,
     costMethod: Object.prototype.hasOwnProperty.call(input, 'costMethod')
       ? sanitizePortfolioCostMethod(input.costMethod)
-      : current.costMethod,
+      : currentPrefs.costMethod,
   };
 
   const tempPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
     ensureDirectory(appDir);
-    fs.writeFileSync(tempPath, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
-    fs.renameSync(tempPath, filePath);
-    return { ok: true, skipped: false, preferences: next };
+    fsImpl.writeFileSync(tempPath, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
+    fsImpl.renameSync(tempPath, filePath);
+    desktopPortfolioPreferencesSessionOverrides.delete(resolvedPath);
+    return { ok: true, skipped: false, clearedStale: false, preferences: next };
   } catch (error) {
     try {
-      if (fs.existsSync(tempPath)) {
-        fs.unlinkSync(tempPath);
+      if (fsImpl.existsSync(tempPath)) {
+        fsImpl.unlinkSync(tempPath);
       }
     } catch (_cleanupError) {
     }
-    return { ok: false, skipped: false, error: String(error), preferences: current };
+    let clearedStale = false;
+    try {
+      if (fsImpl.existsSync(filePath)) {
+        fsImpl.unlinkSync(filePath);
+      }
+      clearedStale = !fsImpl.existsSync(filePath);
+    } catch (_evictError) {
+      try {
+        clearedStale = !fsImpl.existsSync(filePath);
+      } catch (_statError) {
+        clearedStale = false;
+      }
+    }
+    desktopPortfolioPreferencesSessionOverrides.set(resolvedPath, {
+      preferences: next,
+      clearedStale,
+    });
+    return {
+      ok: false,
+      skipped: false,
+      clearedStale,
+      error: String(error),
+      preferences: next,
+    };
   }
 }
 

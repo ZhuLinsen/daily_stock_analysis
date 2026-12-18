@@ -1,4 +1,4 @@
-import { getDesktopRuntimeApi } from '../desktop/runtime';
+import { getDesktopRuntimeApi, type DesktopRuntimeApi } from '../desktop/runtime';
 import type { PortfolioAccountItem, PortfolioCostMethod } from '../types/portfolio';
 
 export const PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY = 'dsa.portfolio.selectedAccount';
@@ -13,6 +13,7 @@ export type StoredPortfolioAccountFingerprint = {
   market: string;
   baseCurrency: string;
   createdAt: string;
+  ledgerScope: string;
 };
 
 export type StoredPortfolioAccountPreference = 'all' | StoredPortfolioAccountFingerprint;
@@ -36,9 +37,25 @@ export type PortfolioPreferenceWriteResult = {
 export type DesktopPortfolioPreferences = {
   selectedAccount: StoredPortfolioAccountPreference | null;
   costMethod: PortfolioCostMethod | null;
+  writeFailed?: boolean;
+  clearedStale?: boolean;
+};
+
+type DesktopSessionFallback = {
+  runtime: DesktopRuntimeApi;
+  selectedAccount?: StoredPortfolioAccountPreference;
+  costMethod?: PortfolioCostMethod;
+  clearedStale: boolean;
 };
 
 const POSITIVE_INTEGER_PATTERN = /^[1-9]\d*$/;
+let desktopSessionFallback: DesktopSessionFallback | null = null;
+let desktopWriteQueue: Promise<unknown> = Promise.resolve();
+
+export function resetDesktopPortfolioPreferencesSessionState(): void {
+  desktopSessionFallback = null;
+  desktopWriteQueue = Promise.resolve();
+}
 
 export function getPortfolioPreferencesStorage(): Storage | null {
   if (typeof window === 'undefined') {
@@ -83,8 +100,9 @@ export function buildPortfolioAccountFingerprint(
   const market = typeof account.market === 'string' ? account.market.trim() : '';
   const baseCurrency = typeof account.baseCurrency === 'string' ? account.baseCurrency.trim() : '';
   const createdAt = typeof account.createdAt === 'string' ? account.createdAt.trim() : '';
+  const ledgerScope = typeof account.ledgerScope === 'string' ? account.ledgerScope.trim() : '';
   const broker = typeof account.broker === 'string' ? (account.broker.trim() || null) : null;
-  if (!name || !market || !baseCurrency || !createdAt) {
+  if (!name || !market || !baseCurrency || !createdAt || !ledgerScope) {
     return null;
   }
   return {
@@ -94,6 +112,7 @@ export function buildPortfolioAccountFingerprint(
     market,
     baseCurrency,
     createdAt,
+    ledgerScope,
   };
 }
 
@@ -101,7 +120,7 @@ export function matchesPortfolioAccountFingerprint(
   account: PortfolioAccountItem,
   saved: StoredPortfolioAccountFingerprint,
 ): boolean {
-  if (!saved.createdAt) {
+  if (!saved.createdAt || !saved.ledgerScope) {
     return false;
   }
   const current = buildPortfolioAccountFingerprint(account);
@@ -115,6 +134,7 @@ export function matchesPortfolioAccountFingerprint(
     && current.market === saved.market
     && current.baseCurrency === saved.baseCurrency
     && current.createdAt === saved.createdAt
+    && current.ledgerScope === saved.ledgerScope
   );
 }
 
@@ -138,13 +158,14 @@ export function parseStoredPortfolioAccountObject(raw: unknown): StoredPortfolio
   const market = typeof record.market === 'string' ? record.market.trim() : '';
   const baseCurrency = typeof record.baseCurrency === 'string' ? record.baseCurrency.trim() : '';
   const createdAt = typeof record.createdAt === 'string' ? record.createdAt.trim() : '';
+  const ledgerScope = typeof record.ledgerScope === 'string' ? record.ledgerScope.trim() : '';
   const broker = typeof record.broker === 'string'
     ? (record.broker.trim() || null)
     : record.broker === null || record.broker === undefined
       ? null
       : null;
 
-  if (!name || !market || !baseCurrency || !createdAt) {
+  if (!name || !market || !baseCurrency || !createdAt || !ledgerScope) {
     return null;
   }
   return {
@@ -154,6 +175,7 @@ export function parseStoredPortfolioAccountObject(raw: unknown): StoredPortfolio
     market,
     baseCurrency,
     createdAt,
+    ledgerScope,
   };
 }
 
@@ -282,39 +304,137 @@ export async function readDesktopPortfolioPreferences(): Promise<DesktopPortfoli
   if (!runtime || typeof runtime.getPortfolioPreferences !== 'function') {
     return null;
   }
+  let base: DesktopPortfolioPreferences = {
+    selectedAccount: null,
+    costMethod: null,
+    writeFailed: false,
+    clearedStale: false,
+  };
   try {
     const raw = await runtime.getPortfolioPreferences();
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      return { selectedAccount: null, costMethod: null };
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const record = raw as Record<string, unknown>;
+      base = {
+        selectedAccount: parseStoredPortfolioAccountObject(record.selectedAccount),
+        costMethod: record.costMethod === 'avg' || record.costMethod === 'fifo'
+          ? record.costMethod
+          : null,
+        writeFailed: record.writeFailed === true,
+        clearedStale: record.clearedStale === true,
+      };
     }
-    const record = raw as Record<string, unknown>;
-    return {
-      selectedAccount: parseStoredPortfolioAccountObject(record.selectedAccount),
-      costMethod: record.costMethod === 'avg' || record.costMethod === 'fifo'
-        ? record.costMethod
-        : null,
-    };
   } catch {
-    return null;
+    // If the IPC read fails while a same-session write override exists, keep
+    // the in-session override instead of reviving stale defaults.
+    if (!desktopSessionFallback || desktopSessionFallback.runtime !== runtime) {
+      return null;
+    }
   }
+
+  if (desktopSessionFallback && desktopSessionFallback.runtime === runtime) {
+    return {
+      selectedAccount: desktopSessionFallback.selectedAccount !== undefined
+        ? desktopSessionFallback.selectedAccount
+        : base.selectedAccount,
+      costMethod: desktopSessionFallback.costMethod !== undefined
+        ? desktopSessionFallback.costMethod
+        : base.costMethod,
+      writeFailed: true,
+      clearedStale: desktopSessionFallback.clearedStale,
+    };
+  }
+  return base;
 }
 
 export async function writeDesktopPortfolioPreferences(payload: {
   selectedAccount?: StoredPortfolioAccountPreference;
   expectedSelectedAccount?: StoredPortfolioAccountPreference | null;
   costMethod?: PortfolioCostMethod;
-}): Promise<boolean> {
+}): Promise<PortfolioPreferenceWriteResult> {
   const runtime = getDesktopRuntimeApi();
-  if (!runtime || typeof runtime.setPortfolioPreferences !== 'function') {
-    return false;
+  const setPortfolioPreferences = runtime?.setPortfolioPreferences;
+  if (!runtime || typeof setPortfolioPreferences !== 'function') {
+    return { ok: false, skipped: false, clearedStale: false };
   }
-  try {
-    const result = await runtime.setPortfolioPreferences(payload);
-    if (result && typeof result === 'object' && 'ok' in result) {
-      return Boolean(result.ok);
+
+  const execute = async (): Promise<PortfolioPreferenceWriteResult> => {
+    const activeFallback = desktopSessionFallback && desktopSessionFallback.runtime === runtime
+      ? desktopSessionFallback
+      : null;
+
+    const effectivePayload: Record<string, unknown> = { ...payload };
+    const hasCasAccountGuard = 'expectedSelectedAccount' in payload;
+    if (activeFallback) {
+      if (
+        !hasCasAccountGuard
+        && !('selectedAccount' in payload)
+        && activeFallback.selectedAccount !== undefined
+      ) {
+        effectivePayload.selectedAccount = activeFallback.selectedAccount;
+      }
+      if (!('costMethod' in payload) && activeFallback.costMethod !== undefined) {
+        effectivePayload.costMethod = activeFallback.costMethod;
+      }
     }
-    return result !== false;
-  } catch {
-    return false;
-  }
+
+    try {
+      const result = await setPortfolioPreferences.call(runtime, effectivePayload);
+      const ok = result && typeof result === 'object' && 'ok' in result
+        ? Boolean(result.ok)
+        : result !== false;
+      const skipped = Boolean(result && typeof result === 'object' && 'skipped' in result && result.skipped);
+      const clearedStale = Boolean(
+        result && typeof result === 'object' && 'clearedStale' in result && result.clearedStale,
+      );
+
+      if (ok && !skipped) {
+        if (activeFallback) {
+          const remainingAccount = 'selectedAccount' in effectivePayload
+            ? undefined
+            : activeFallback.selectedAccount;
+          const remainingCost = 'costMethod' in effectivePayload
+            ? undefined
+            : activeFallback.costMethod;
+          if (remainingAccount === undefined && remainingCost === undefined) {
+            desktopSessionFallback = null;
+          } else {
+            desktopSessionFallback = {
+              runtime,
+              selectedAccount: remainingAccount,
+              costMethod: remainingCost,
+              clearedStale: activeFallback.clearedStale,
+            };
+          }
+        }
+      } else if (!ok) {
+        desktopSessionFallback = {
+          runtime,
+          selectedAccount: 'selectedAccount' in effectivePayload
+            ? (effectivePayload.selectedAccount as StoredPortfolioAccountPreference)
+            : activeFallback?.selectedAccount,
+          costMethod: 'costMethod' in effectivePayload
+            ? (effectivePayload.costMethod as PortfolioCostMethod)
+            : activeFallback?.costMethod,
+          clearedStale,
+        };
+      }
+      return { ok, skipped, clearedStale };
+    } catch {
+      desktopSessionFallback = {
+        runtime,
+        selectedAccount: 'selectedAccount' in effectivePayload
+          ? (effectivePayload.selectedAccount as StoredPortfolioAccountPreference)
+          : activeFallback?.selectedAccount,
+        costMethod: 'costMethod' in effectivePayload
+          ? (effectivePayload.costMethod as PortfolioCostMethod)
+          : activeFallback?.costMethod,
+        clearedStale: false,
+      };
+      return { ok: false, skipped: false, clearedStale: false };
+    }
+  };
+
+  const run = desktopWriteQueue.then(execute, execute);
+  desktopWriteQueue = run.then(() => undefined, () => undefined);
+  return run;
 }

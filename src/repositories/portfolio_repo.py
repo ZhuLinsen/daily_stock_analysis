@@ -48,6 +48,15 @@ class PortfolioRepository:
     def __init__(self, db_manager: Optional[DatabaseManager] = None):
         self.db = db_manager or DatabaseManager.get_instance()
 
+    def get_ledger_scope(self) -> Optional[str]:
+        """Return the opaque database-level identity scope for portfolio accounts."""
+        getter = getattr(self.db, "get_database_fingerprint", None)
+        if callable(getter):
+            value = getter()
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
     # ------------------------------------------------------------------
     # Account CRUD
     # ------------------------------------------------------------------

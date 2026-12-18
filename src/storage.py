@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import threading
 import time
 import uuid
@@ -72,6 +73,7 @@ T = TypeVar("T")
 CURRENT_SCHEMA_VERSION = "2026-06-05-create-all-baseline"
 CHAT_STATE_SCHEMA_VERSION = "2026-10-06-chat-active-stock"
 INTELLIGENCE_ITEM_NULL_SCOPE_VALUE = "__dsa_null_scope__"
+DATABASE_INSTANCE_META_PRIMARY_KEY = "primary"
 
 # SQLAlchemy ORM 基类
 Base = declarative_base()
@@ -102,6 +104,17 @@ class DatabaseSchemaMigration(Base):
     version = Column(String(64), primary_key=True)
     description = Column(String(255), nullable=False)
     applied_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
+
+
+class DatabaseInstanceMeta(Base):
+    """Persistent per-database instance identity bound to the storage target."""
+
+    __tablename__ = 'database_instance_meta'
+
+    meta_key = Column(String(64), primary_key=True)
+    instance_id = Column(String(64), nullable=False)
+    bound_target_hash = Column(String(64), nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
 
 
 class StockDaily(Base):
@@ -1446,6 +1459,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 db_url = config.get_db_url()
 
             self._db_url = db_url
+            self._runtime_instance_id = uuid.uuid4().hex
+            self._database_fingerprint: Optional[str] = None
             self._sqlite_wal_enabled = config.sqlite_wal_enabled
             self._sqlite_busy_timeout_ms = config.sqlite_busy_timeout_ms
             self._sqlite_write_retry_max = config.sqlite_write_retry_max
@@ -1487,6 +1502,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_schema_migration_record()
             self._ensure_intelligence_items_unique_index()
             self._ensure_chat_session_schema()
+            self._ensure_database_instance_identity()
 
             self._initialized = True
             logger.info(f"Database initialization completed: {db_url}")
@@ -1505,12 +1521,108 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 )
             self._engine = None
             self._SessionLocal = None
+            self._database_fingerprint = None
             if not is_candidate:
                 # 冷启动失败：沿用既有语义清空类级单例，下次调用重新构建。
                 self.__class__._instance = None
             # 候选实例失败：仅丢弃候选自身；类级单例与已发布的健康实例
             # 保持原样（是否发布由 __new__ 决定）。
             raise
+
+    def _compute_storage_target_hash(self) -> str:
+        """Return an opaque hash identifying the physical storage target."""
+        if self._is_sqlite_engine:
+            if self._sqlite_file_db:
+                db_file = (self._engine.url.database or "").strip()
+                real_path = os.path.normcase(os.path.realpath(db_file))
+                try:
+                    st = os.stat(real_path)
+                    raw = f"sqlite-file:{real_path}:{st.st_dev}:{st.st_ino}"
+                except OSError:
+                    raw = f"sqlite-file:{real_path}"
+            else:
+                raw = f"sqlite-memory:{self._runtime_instance_id}"
+        else:
+            url = self._engine.url
+            raw = (
+                f"db-url:{url.drivername}://{url.username or ''}@"
+                f"{url.host or ''}:{url.port or ''}/{url.database or ''}"
+            )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _ensure_database_instance_identity(self) -> str:
+        """Ensure a stable per-database fingerprint that rotates when cloned to a new target."""
+        target_hash = self._compute_storage_target_hash()
+        existing_instance_id: Optional[str] = None
+
+        with self._SessionLocal() as read_session:
+            row = read_session.get(DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY)
+            if row is not None:
+                existing_instance_id = row.instance_id
+                if row.bound_target_hash == target_hash and row.instance_id:
+                    self._database_fingerprint = hashlib.sha256(
+                        f"{row.instance_id}:{target_hash}".encode("utf-8")
+                    ).hexdigest()
+                    return self._database_fingerprint
+
+        instance_id: Optional[str] = None
+        session = self._SessionLocal()
+        try:
+            if self._is_sqlite_engine:
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            row = session.get(DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY)
+            if row is None:
+                new_id = uuid.uuid4().hex
+                session.add(
+                    DatabaseInstanceMeta(
+                        meta_key=DATABASE_INSTANCE_META_PRIMARY_KEY,
+                        instance_id=new_id,
+                        bound_target_hash=target_hash,
+                    )
+                )
+                session.commit()
+                instance_id = new_id
+            elif row.bound_target_hash != target_hash or not row.instance_id:
+                new_id = uuid.uuid4().hex
+                row.instance_id = new_id
+                row.bound_target_hash = target_hash
+                row.updated_at = datetime.now()
+                session.commit()
+                instance_id = new_id
+            else:
+                instance_id = row.instance_id
+                session.rollback()
+        except IntegrityError:
+            session.rollback()
+            with self._SessionLocal() as verify_session:
+                existing = verify_session.get(DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY)
+            if existing is not None and existing.instance_id:
+                instance_id = existing.instance_id
+            else:
+                instance_id = self._runtime_instance_id
+        except OperationalError as exc:
+            session.rollback()
+            logger.warning(
+                "Could not persist database instance identity; falling back to runtime fingerprint: %s",
+                exc,
+            )
+            instance_id = existing_instance_id or self._runtime_instance_id
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+        self._database_fingerprint = hashlib.sha256(
+            f"{instance_id}:{target_hash}".encode("utf-8")
+        ).hexdigest()
+        return self._database_fingerprint
+
+    def get_database_fingerprint(self) -> str:
+        """Return an opaque per-database identity fingerprint for client scope binding."""
+        if self._database_fingerprint:
+            return self._database_fingerprint
+        return self._ensure_database_instance_identity()
 
     def _ensure_schema_migration_record(
         self,
