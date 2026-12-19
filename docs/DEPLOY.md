@@ -147,7 +147,7 @@ vim .env  # 填入配置
 
 ### 4. 运行
 
-`main.py` 的旧参数 `--webui` 和 `--webui-only` 分别对应 `--serve` 和 `--serve-only`。独立入口 `webui.py` 已弃用。迁移时请显式核对 `WEBUI_HOST` 和 `WEBUI_PORT`，尤其是原先依赖 `API_HOST` 和 `API_PORT` 回退的部署。`--serve-only` 会跳过启动即分析，GitHub Actions 下 `main.py` 会跳过 Web 服务启动。依赖这些行为或原有停机清理流程时，请在验证完成前保留原入口。
+`main.py` 的旧参数 `--webui` 和 `--webui-only` 已弃用，分别与 `--serve` 和 `--serve-only` 1:1 等价。独立入口 `webui.py` 为前台 ASGI 兼容入口，与 `python main.py --serve-only` **并非** 1:1 等价：未设置 `WEBUI_HOST`/`WEBUI_PORT` 时回退读取 `API_HOST`/`API_PORT`；不覆盖 `SCHEDULE_RUN_IMMEDIATELY`（`main.py --serve-only` 在启用调度时会将其置为 `false`）；前台运行 Uvicorn，收到 `SIGTERM` 时触发应用 lifespan 停机清理（`main.py` 在守护线程中运行 Uvicorn，主等待循环不转发 `SIGTERM`）；在 `GITHUB_ACTIONS=true` 时仍正常监听（`main.py` 会跳过 Web 服务启动）。依赖上述任一行为的部署请继续使用 `webui.py`。
 
 ```bash
 # 单次运行
