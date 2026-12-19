@@ -28,6 +28,7 @@ vi.mock('react-router-dom', async () => {
 vi.mock('../../api/history', () => ({
   historyApi: {
     getList: vi.fn(),
+    getLatestBatch: vi.fn(),
     getDetail: vi.fn(),
     getNews: vi.fn().mockResolvedValue({ total: 0, items: [] }),
     getMarkdown: vi.fn().mockResolvedValue('# report'),
@@ -1387,77 +1388,65 @@ describe('HomePage', () => {
     expect(await screen.findByRole('button', { name: /Apple/ })).toBeInTheDocument();
   });
 
-  it('limits concurrent fallback history lookups for large watchlists', async () => {
-    const codes = Array.from({ length: 10 }, (_, index) => `T${String(index + 1).padStart(3, '0')}`);
-    type HistoryListResponse = Awaited<ReturnType<typeof historyApi.getList>>;
-    const pending = new Map<string, (response: HistoryListResponse) => void>();
-    let inFlight = 0;
+  it('batches large watchlists with bounded concurrency and no per-stock fan-out', async () => {
+    const codes = Array.from({ length: 558 }, (_, i) => String(600000 + i));
+    const pending = new Set<() => void>();
+    const batch = vi.mocked(historyApi.getLatestBatch);
     let maxInFlight = 0;
-
     vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue(codes);
     vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
-    vi.mocked(historyApi.getList).mockImplementation((
-      params: { stockCode?: string; limit?: number } = {},
-      options: { signal?: AbortSignal } = {},
-    ) => {
-      if (!params.stockCode || !codes.includes(params.stockCode)) {
-        return Promise.resolve({
-          total: 0,
-          page: 1,
-          limit: params.limit ?? 20,
-          items: [],
-        });
-      }
+    batch.mockImplementation((requested, options) => new Promise((resolve) => {
+      const settle = () => {
+        if (pending.delete(settle)) resolve(requested.map(() => null));
+      };
+      pending.add(settle);
+      maxInFlight = Math.max(maxInFlight, pending.size);
+      options?.signal?.addEventListener('abort', settle, { once: true });
+    }));
 
-      inFlight += 1;
-      maxInFlight = Math.max(maxInFlight, inFlight);
-      return new Promise<HistoryListResponse>((resolve) => {
-        const stockCode = params.stockCode!;
-        const settle = (response: HistoryListResponse) => {
-          if (!pending.delete(stockCode)) {
-            return;
-          }
-          inFlight -= 1;
-          resolve(response);
-        };
-        pending.set(stockCode, settle);
-        options.signal?.addEventListener('abort', () => {
-          settle({ total: 0, page: 1, limit: 1, items: [] });
-        }, { once: true });
-      });
-    });
-
-    render(
-      <MemoryRouter>
-        <HomePage />
-      </MemoryRouter>,
-    );
-
+    render(<MemoryRouter><HomePage /></MemoryRouter>);
     await waitFor(() => expect(pending.size).toBe(4));
+    await act(async () => { [...pending].forEach((resolve) => resolve()); });
+    await waitFor(() => expect(pending.size).toBe(2));
+    await act(async () => { [...pending].forEach((resolve) => resolve()); });
+
     expect(maxInFlight).toBe(4);
-    expect(vi.mocked(historyApi.getList).mock.calls
-      .filter(([params]) => Boolean(params?.stockCode && codes.includes(params.stockCode)))
-      .every(([, options]) => options?.signal instanceof AbortSignal)).toBe(true);
+    expect(batch.mock.calls.map(([requested]) => requested.length)).toEqual([100, 100, 100, 100, 100, 58]);
+    expect(batch.mock.calls.flatMap(([requested]) => requested)).toEqual(codes);
+    expect(batch.mock.calls.every(([, options]) => options?.signal instanceof AbortSignal)).toBe(true);
+    const singleCodes = vi.mocked(historyApi.getList).mock.calls.map(([params]) => params?.stockCode);
+    expect(singleCodes.filter((code) => code && code !== 'MARKET')).toEqual([]);
+  });
 
-    for (let index = 0; index < codes.length; index += 1) {
-      await waitFor(() => expect(pending.size).toBeGreaterThan(0));
-      const nextPending = pending.entries().next().value as [string, (response: HistoryListResponse) => void];
-      await act(async () => {
-        nextPending[1]({
-          total: 0,
-          page: 1,
-          limit: 1,
-          items: [],
-        });
-      });
-    }
+  it('keeps missing slots aligned and retries failed watchlist batches without a request per stock', async () => {
+    vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue(['MSFT', 'AAPL']);
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(historyApi.getLatestBatch)
+      .mockRejectedValueOnce(new Error('unavailable'))
+      .mockResolvedValue([null, { ...historyItem, stockCode: 'AAPL', stockName: 'Apple' }]);
 
-    await waitFor(() => {
-      const stockCodeCalls = vi.mocked(historyApi.getList).mock.calls
-        .filter(([params]) => Boolean(params?.stockCode && codes.includes(params.stockCode)));
-      expect(stockCodeCalls).toHaveLength(codes.length);
+    render(<MemoryRouter><HomePage /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: '自选' }));
+    expect(await screen.findAllByLabelText('今日状态未知')).toHaveLength(2);
+    expect(screen.getByRole('button', { name: '仅未分析' })).toBeDisabled();
+    let finishRefresh!: (codes: string[]) => void;
+    const refreshed = new Promise<string[]>((resolve) => { finishRefresh = resolve; });
+    vi.mocked(systemConfigApi.getWatchlist).mockReturnValueOnce(refreshed);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '刷新自选股列表' }));
     });
-    expect(maxInFlight).toBe(4);
+    expect(historyApi.getStockBarList).toHaveBeenCalledTimes(2);
+    expect(historyApi.getLatestBatch).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      finishRefresh(['MSFT', 'AAPL']);
+      await refreshed;
+    });
+    expect(await screen.findByRole('button', { name: '打开 AAPL 最新分析详情' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '打开 MSFT 最新分析详情' })).not.toBeInTheDocument();
+    expect(historyApi.getLatestBatch).toHaveBeenCalledTimes(2);
+    expect(historyApi.getLatestBatch).toHaveBeenLastCalledWith(['MSFT', 'AAPL'], { signal: expect.any(AbortSignal) });
+    expect(vi.mocked(historyApi.getList).mock.calls.some(([params]) => params?.limit === 1)).toBe(false);
   });
 
   it('keeps pending watchlist submission disabled while fallback history lookup is unresolved', async () => {

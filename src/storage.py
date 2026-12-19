@@ -3360,6 +3360,24 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             
             return list(results), total
     
+    def get_latest_history_by_code(self, codes: List[str]) -> Dict[str, AnalysisHistory]:
+        """Read one complete record per stored code without loading older report bodies."""
+        if not codes:
+            return {}
+        # Rank narrow index columns first. Sorting by id alone would pick backfilled reports.
+        ranked = select(
+            AnalysisHistory.id,
+            func.row_number().over(
+                partition_by=AnalysisHistory.code,
+                order_by=(AnalysisHistory.created_at.desc(), AnalysisHistory.id.desc()),
+            ).label("position"),
+        ).where(AnalysisHistory.code.in_(codes)).subquery()
+        query = select(AnalysisHistory).join(
+            ranked, AnalysisHistory.id == ranked.c.id,
+        ).where(ranked.c.position == 1)
+        with self.get_session() as session:
+            return {record.code: record for record in session.execute(query).scalars()}
+
     def get_analysis_history_by_id(self, record_id: int) -> Optional[AnalysisHistory]:
         """
         根据数据库主键 ID 查询单条分析历史记录

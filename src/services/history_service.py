@@ -260,6 +260,21 @@ class HistoryService:
 
         return candidates
     
+    def get_latest_for_watchlist(self, stock_codes: List[str]) -> List[Optional[Dict[str, Any]]]:
+        """Resolve the same aliases as get_history_list, retaining input order and missing slots."""
+        groups = [self._history_code_filter_candidates(code) for code in stock_codes]
+        codes = list(dict.fromkeys(code for group in groups for code in group))
+        records = self.db.get_latest_history_by_code(codes)
+        items = []
+        for group in groups:
+            latest = max(
+                (records[code] for code in group if code in records),
+                key=lambda record: (record.created_at or datetime.min, record.id),
+                default=None,
+            )
+            items.append(self._record_to_list_item_dict(latest) if latest is not None else None)
+        return items
+
     def get_history_list(
         self,
         stock_code: Optional[str] = None,
