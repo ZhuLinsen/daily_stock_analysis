@@ -147,6 +147,8 @@ vim .env  # 填入配置
 
 ### 4. 运行
 
+`main.py` 的旧参数 `--webui` 和 `--webui-only` 分别对应 `--serve` 和 `--serve-only`。独立入口 `webui.py` 已弃用。迁移时请显式核对 `WEBUI_HOST` 和 `WEBUI_PORT`，尤其是原先依赖 `API_HOST` 和 `API_PORT` 回退的部署。`--serve-only` 会跳过启动即分析，GitHub Actions 下 `main.py` 会跳过 Web 服务启动。依赖这些行为或原有停机清理流程时，请在验证完成前保留原入口。
+
 ```bash
 # 单次运行
 python main.py
@@ -158,10 +160,10 @@ python main.py --schedule
 nohup python main.py --schedule > /dev/null 2>&1 &
 
 # 启动 Web 管理界面（云服务器需先在 .env 中设置 WEBUI_HOST=0.0.0.0）
-python main.py --webui-only
+python main.py --serve-only
 
 # 启动 Web 界面（启动时执行一次分析；需每日定时请加 --schedule 或设 SCHEDULE_ENABLED=true）
-python main.py --webui
+python main.py --serve
 ```
 
 > 不知道怎么访问？→ [云服务器 Web 界面访问指南](deploy-webui-cloud.md)
@@ -359,7 +361,7 @@ deploy:
   npm run build
   cd ../..
   # 启动服务
-  python main.py --webui-only
+  python main.py --serve-only
   ```
 
 **验证**：用浏览器开发者工具（F12 → Network）检查是否有 `/assets/index-*.js` 和 `/assets/index-*.css` 的 404 错误；如有，说明资源缺失，按上述步骤重新构建即可。

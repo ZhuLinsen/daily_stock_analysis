@@ -143,6 +143,8 @@ vim .env  # Fill in configuration
 
 ### 4. Run
 
+In `main.py`, replace the legacy flags `--webui` and `--webui-only` with `--serve` and `--serve-only`, respectively. The standalone `webui.py` launcher is deprecated. Check `WEBUI_HOST` and `WEBUI_PORT` explicitly when migrating, especially if you rely on the `API_HOST` and `API_PORT` fallbacks. The `--serve-only` option skips immediate analysis, and `main.py` skips Web startup in GitHub Actions. Keep the existing launcher until you verify these behaviors and shutdown cleanup in your deployment.
+
 ```bash
 # Single run
 python main.py
