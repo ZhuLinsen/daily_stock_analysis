@@ -416,6 +416,7 @@ Add these Secrets:
 | `BRAVE_API_KEYS` | Brave Search API Key | Optional |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search | Optional |
 | `TUSHARE_TOKEN` | Tushare Token | Optional |
+| `FINNHUB_API_KEY` | Finnhub US stock data source API key (for symbol lookup and supplementing existing US realtime quotes; daily candles require a compatible plan and automatically fall back to other enabled daily sources when unavailable) | Optional |
 | `GEMINI_MODEL` | Model name (default gemini-4-hydrogen) | Optional |
 
 > *Note: Configure at least one notification channel, multiple channels supported for simultaneous push

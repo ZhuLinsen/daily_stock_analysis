@@ -685,6 +685,7 @@ class StockAnalysisPipeline:
         analysis_target: Optional[AnalysisTarget] = None,
         *,
         portfolio_context: Optional[Dict[str, Any]] = None,
+        cross_asset_cutoff_at: Optional[datetime] = None,
     ) -> Optional[AnalysisResult]:
         """
         分析单只股票（增强版：含量比、换手率、筹码分析、多维度情报）
@@ -932,21 +933,59 @@ class StockAnalysisPipeline:
 
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
+            volume_unverified = False
             try:
+                from src.core.trading_calendar import (
+                    get_exchange_sessions_in_range,
+                    resolve_pattern_closed_through,
+                )
                 from src.services.history_loader import get_frozen_target_date
-                _mkt = get_market_for_stock(normalize_stock_code(code))
+                _mkt = market if market else get_market_for_stock(normalize_stock_code(code))
                 frozen = get_frozen_target_date()
                 end_date = frozen if frozen else get_market_now(_mkt).date()
                 start_date = end_date - timedelta(days=89)  # ~60 trading days for MA60
                 historical_bars = self.db.get_data_range(code, start_date, end_date)
                 if historical_bars:
-                    df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
+                    from src.services.history_loader import cached_daily_frame
+                    historical_df = cached_daily_frame(historical_bars)
+                    closed_through = None
+                    expected_sessions = None
+                    try:
+                        closed_through = resolve_pattern_closed_through(
+                            market_phase_context_dict,
+                            frozen_target=frozen,
+                        )
+                        if closed_through is not None:
+                            expected_sessions = get_exchange_sessions_in_range(
+                                _mkt, start_date, closed_through
+                            )
+                            if not expected_sessions:
+                                # Fail closed when exchange session grid cannot be verified.
+                                closed_through = None
+                                expected_sessions = None
+                    except Exception as cal_exc:
+                        logger.warning(
+                            "%s(%s) candlestick cutoff resolution failed: %s",
+                            log_stock_name,
+                            code,
+                            cal_exc,
+                        )
+                        closed_through = None
+                        expected_sessions = None
+                    df = historical_df
                     # Issue #234: Augment with realtime for intraday MA calculation
                     if self.config.enable_realtime_quote and realtime_quote:
                         df = self._augment_historical_with_realtime(
                             df, realtime_quote, code, market=market
                         )
-                    trend_result = self.trend_analyzer.analyze(df, code)
+                    volume_unverified = bool(df.attrs.get("volume_unverified"))
+                    trend_result = self.trend_analyzer.analyze(
+                        df,
+                        code,
+                        pattern_bars=historical_df,
+                        closed_through=closed_through,
+                        expected_sessions=expected_sessions,
+                    )
                     logger.info(
                         f"{log_stock_name}({code}) trend analysis: {trend_result.trend_status.name}, "
                         f"buy_signal={trend_result.buy_signal.name}, score={trend_result.signal_score}"
@@ -966,6 +1005,7 @@ class StockAnalysisPipeline:
                     chip_data,
                     fundamental_context,
                     trend_result,
+                    volume_unverified=volume_unverified,
                     market_phase_context=market_phase_context_dict,
                     market_phase_summary=market_phase_summary,
                     daily_market_context=daily_market_context,
@@ -1106,6 +1146,11 @@ class StockAnalysisPipeline:
                     market,
                     target_date=daily_market_target_date,
                     stock_code=code,
+                    cutoff_at=cross_asset_cutoff_at
+                    or self._extract_cross_asset_cutoff(
+                        market_phase_context,
+                        market_phase_context_dict,
+                    ),
                 ),
                 report_language=report_language,
             )
@@ -1225,6 +1270,7 @@ class StockAnalysisPipeline:
 
             # Step 7.7: price_position fallback
             if result:
+                self._attach_candlestick_patterns(result, trend_result)
                 fill_price_position_if_needed(result, trend_result, realtime_quote)
                 action_source_advice = getattr(result, "operation_advice", None)
                 stabilize_decision_with_structure(result, trend_result, fundamental_context)
@@ -1440,6 +1486,13 @@ class StockAnalysisPipeline:
             }
             if getattr(trend_result, 'quant_factors', None):
                 enhanced['trend_analysis']['quant_factors'] = trend_result.quant_factors
+            from src.services.candlestick_evidence import normalize_candlestick_patterns
+
+            normalized_patterns = normalize_candlestick_patterns(
+                getattr(trend_result, 'candlestick_patterns', None)
+            )
+            if normalized_patterns:
+                enhanced['trend_analysis']['candlestick_patterns'] = normalized_patterns
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
         # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。
@@ -1791,6 +1844,7 @@ class StockAnalysisPipeline:
             if _is_current_stock_cancelled():
                 return False
             df, source = self.fetcher_manager.get_daily_data(code, days=min_days)
+            df = self._filter_closed_daily_bars(df, target)
             if not _is_current_stock_cancelled() and df is not None and not df.empty:
                 self.db.save_daily_data(df, code, source)
                 logger.info("[%s] Prefetched %d rows of history for agent (source: %s)", code, len(df), source)
@@ -1904,6 +1958,7 @@ class StockAnalysisPipeline:
         fundamental_context: Optional[Dict[str, Any]] = None,
         trend_result: Optional[TrendAnalysisResult] = None,
         *,
+        volume_unverified: bool = False,
         market_phase_context: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
         daily_market_context: Optional[DailyMarketContext] = None,
@@ -1916,6 +1971,7 @@ class StockAnalysisPipeline:
         """
         try:
             from src.agent.factory import build_agent_executor
+            from src.services.history_loader import agent_volume_scope
             if _is_current_stock_cancelled():
                 return None
             report_language = normalize_report_language(getattr(self.config, "report_language", "zh"))
@@ -2015,8 +2071,12 @@ class StockAnalysisPipeline:
                 )
 
             market = "cn" if is_index else get_market_for_stock(normalize_stock_code(code))
-            if history_backfilled and not is_trend_result_populated(trend_result):
+            if history_backfilled:
                 try:
+                    from src.core.trading_calendar import (
+                        get_exchange_sessions_in_range,
+                        resolve_pattern_closed_through,
+                    )
                     from src.services.history_loader import get_frozen_target_date
 
                     frozen = get_frozen_target_date()
@@ -2024,17 +2084,60 @@ class StockAnalysisPipeline:
                     start_date = end_date - timedelta(days=89)
                     historical_bars = self.db.get_data_range(code, start_date, end_date)
                     if historical_bars and len(historical_bars) >= 20:
-                        df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
-                        if self.config.enable_realtime_quote and realtime_quote:
-                            df = self._augment_historical_with_realtime(
-                                df, realtime_quote, code, market=market
+                        from src.services.history_loader import cached_daily_frame
+                        historical_df = cached_daily_frame(historical_bars)
+                        closed_through = None
+                        expected_sessions = None
+                        try:
+                            closed_through = resolve_pattern_closed_through(
+                                market_phase_context,
+                                frozen_target=frozen,
                             )
-                        refreshed_trend = self.trend_analyzer.analyze(df, code)
-                        if is_trend_result_populated(refreshed_trend):
-                            trend_result = refreshed_trend
-                            initial_context["trend_result"] = self._safe_to_dict(
-                                refreshed_trend
+                            if closed_through is not None:
+                                expected_sessions = get_exchange_sessions_in_range(
+                                    market, start_date, closed_through
+                                )
+                                if not expected_sessions:
+                                    closed_through = None
+                                    expected_sessions = None
+                        except Exception as cal_exc:
+                            logger.warning(
+                                "%s post-backfill candlestick cutoff failed: %s",
+                                code,
+                                cal_exc,
                             )
+                            closed_through = None
+                            expected_sessions = None
+                        if not is_trend_result_populated(trend_result):
+                            df = historical_df
+                            if self.config.enable_realtime_quote and realtime_quote:
+                                df = self._augment_historical_with_realtime(
+                                    df, realtime_quote, code, market=market
+                                )
+                            volume_unverified = volume_unverified or bool(df.attrs.get("volume_unverified"))
+                            refreshed_trend = self.trend_analyzer.analyze(
+                                df,
+                                code,
+                                pattern_bars=historical_df,
+                                closed_through=closed_through,
+                                expected_sessions=expected_sessions,
+                            )
+                            if is_trend_result_populated(refreshed_trend):
+                                trend_result = refreshed_trend
+                                initial_context["trend_result"] = self._safe_to_dict(
+                                    refreshed_trend
+                                )
+                        else:
+                            # Backfill widened historical window (e.g., 30 -> 60 bars):
+                            # refresh deterministic candlestick evidence without altering score.
+                            refreshed_patterns = self.trend_analyzer._detect_confirmed_patterns(
+                                historical_df,
+                                pattern_bars=historical_df,
+                                closed_through=closed_through,
+                                expected_sessions=expected_sessions,
+                            )
+                            trend_result.candlestick_patterns = refreshed_patterns
+                            initial_context["trend_result"] = self._safe_to_dict(trend_result)
                 except Exception as e:
                     logger.warning(
                         "%s post-backfill trend analysis failed: %s",
@@ -2086,7 +2189,8 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "agent_litellm_model", None),
                     call_type="agent_analysis",
                 )
-                agent_result = executor.run(message, context=initial_context)
+                with agent_volume_scope(code, unverified=volume_unverified):
+                    agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
                     success=False,
@@ -2111,9 +2215,12 @@ class StockAnalysisPipeline:
                 query_id,
                 trend_result=trend_result,
             )
+            if result is not None:
+                self._attach_candlestick_patterns(result, trend_result)
 
             # 三态计数取自 Agent 实际消费的搜索工具结果：渠道不可用为 None（未执行
             # 检索），渠道可用则从 0 起步、拿到多少算多少。
+            news_search_limitation = None
             if result is not None and news_evidence is not None:
                 result.news_result_count = news_evidence.resolve(
                     search_available=bool(
@@ -2129,6 +2236,10 @@ class StockAnalysisPipeline:
                     social_evidence_context,
                     persisted_intelligence_context,
                 )
+                if result.news_result_count == 0 and not result.news_evidence_present:
+                    news_search_limitation = news_evidence.empty_search_limitation(
+                        getattr(agent_result, "tool_calls_log", None) or []
+                    )
             record_llm_run(
                 success=bool(result and getattr(result, "success", True)),
                 model=getattr(result, "model_used", None) if result else getattr(agent_result, "model", None),
@@ -2219,6 +2330,7 @@ class StockAnalysisPipeline:
                     result,
                     market_phase_summary=market_phase_summary,
                     analysis_context_pack_overview=analysis_context_pack_overview,
+                    news_search_limitations=[news_search_limitation] if news_search_limitation else [],
                     report_language=getattr(result, "report_language", None)
                     or getattr(self.config, "report_language", "zh"),
                 )
@@ -2678,25 +2790,43 @@ class StockAnalysisPipeline:
         target_context["daily_market_context"] = safe_context
         target_context["daily_market_context_summary"] = prompt_section
 
+    @staticmethod
+    def _extract_cross_asset_cutoff(
+        market_phase_context: Any,
+        market_phase_context_dict: Any,
+    ) -> Optional[datetime]:
+        """Extract the frozen aware analysis timestamp from the market phase context."""
+        candidate = getattr(market_phase_context, "market_local_time", None)
+        if isinstance(candidate, datetime) and candidate.tzinfo is not None and candidate.utcoffset() is not None:
+            return candidate
+        if isinstance(market_phase_context_dict, dict):
+            raw_time = market_phase_context_dict.get("market_local_time")
+            if isinstance(raw_time, str) and raw_time.strip():
+                text = raw_time.strip()
+                if text.endswith("Z"):
+                    text = text[:-1] + "+00:00"
+                try:
+                    parsed = datetime.fromisoformat(text)
+                except ValueError:
+                    return None
+                if parsed.tzinfo is not None and parsed.utcoffset() is not None:
+                    return parsed
+        return None
+
     def _load_cross_asset_context(
         self,
         market: str,
         *,
         target_date: Optional[date] = None,
         stock_code: Optional[str] = None,
+        cutoff_at: Optional[datetime] = None,
     ) -> Optional[CrossAssetContext]:
-        """Load the low-sensitivity cross-asset context (Issue #1910).
+        """Load the low-sensitivity cross-asset context (Issue #1910 / #2823).
 
         Mirrors ``_load_daily_market_context``: strict switch short-circuit +
-        all-swallowing ``try/except`` → ``None``. When the switch is off the
+        all-swallowing ``try/except`` -> ``None``. When the switch is off the
         pipeline performs zero cross-asset work: no fetching, no prompt
         injection.
-
-        Note: the config gate requires the attribute to be explicitly ``True``.
-        With the opt-in default (``cross_asset_context_enabled=False``) an
-        unconfigured deployment has zero cross-asset behaviour; config objects
-        predating the field (legacy snapshots / lightweight test stubs) are
-        treated as disabled as well.
         """
         if getattr(self.config, "cross_asset_context_enabled", None) is not True:
             return None
@@ -2704,11 +2834,14 @@ class StockAnalysisPipeline:
         try:
             trade_date = target_date or date.today()
             service = get_default_cross_asset_context_service()
+            kwargs: Dict[str, Any] = {"config": self.config}
+            if cutoff_at is not None:
+                kwargs["cutoff_at"] = cutoff_at
             return service.get_context(
                 market,
                 trade_date,
                 stock_code,
-                config=self.config,
+                **kwargs,
             )
         except Exception as exc:
             logger.warning("Failed to load cross-asset context, continuing stock analysis: %s", exc, exc_info=True)
@@ -3982,6 +4115,21 @@ class StockAnalysisPipeline:
             return "", None
 
     @staticmethod
+    def _attach_candlestick_patterns(result: Any, trend_result: Any) -> None:
+        """Attach validated deterministic candlestick patterns from a populated trend result."""
+        from src.services.candlestick_evidence import normalize_candlestick_patterns
+
+        if result is None:
+            return
+        if is_trend_result_populated(trend_result):
+            patterns = normalize_candlestick_patterns(
+                getattr(trend_result, "candlestick_patterns", None)
+            )
+        else:
+            patterns = []
+        result.candlestick_patterns = patterns
+
+    @staticmethod
     def _without_runtime_prompt_context(context: Dict[str, Any]) -> Dict[str, Any]:
         """
         Return a shallow copy without runtime-only prompt context.
@@ -4429,6 +4577,8 @@ class StockAnalysisPipeline:
         current_time: Optional[datetime] = None,
         force_refresh: bool = False,
         analysis_target: Optional[AnalysisTarget] = None,
+        *,
+        cross_asset_cutoff_at: Optional[datetime] = None,
     ) -> Optional[AnalysisResult]:
         """
         处理单只股票的完整流程
@@ -4509,6 +4659,11 @@ class StockAnalysisPipeline:
                 analyze_kwargs["current_time"] = current_time
             if analysis_target is not None:
                 analyze_kwargs["analysis_target"] = analysis_target
+            if cross_asset_cutoff_at is not None and _supports_explicit_keyword(
+                self.analyze_stock,
+                "cross_asset_cutoff_at",
+            ):
+                analyze_kwargs["cross_asset_cutoff_at"] = cross_asset_cutoff_at
             explicit_portfolio_context = getattr(self, "portfolio_context", None)
             if not isinstance(explicit_portfolio_context, dict):
                 hydrated_portfolio_context = self._resolve_local_portfolio_context(

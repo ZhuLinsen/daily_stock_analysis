@@ -27,6 +27,7 @@ from data_provider.tushare_fetcher import (
 )
 from src.services.screening.config import get_screening_env_value
 from src.services.screening.source_guard import call_with_timeout, parse_source_timeout_seconds
+from src.utils.sanitize import sanitize_diagnostic_text
 
 logger = logging.getLogger(__name__)
 
@@ -75,10 +76,17 @@ def fetch_snapshot_with_fallback(
     fallback_max_age_hours: float | None = None,
     cache_ttl_seconds: float = 0.0,
     market: str = "cn",
+    us_sector_scan: bool = False,
 ) -> pd.DataFrame:
     """Try live sources, optionally falling back to the last-good snapshot."""
     if market == "us":
-        return _fetch_us_snapshot_with_fallback(required_columns)
+        return _fetch_us_snapshot_with_fallback(
+            sector_scan=us_sector_scan,
+            required_columns=required_columns,
+            fallback_snapshot_path=fallback_snapshot_path,
+            fallback_max_age_hours=fallback_max_age_hours,
+            cache_ttl_seconds=cache_ttl_seconds,
+        )
 
     errors = []
     required = required_columns or []
@@ -90,6 +98,7 @@ def fetch_snapshot_with_fallback(
             max_age_hours=cache_ttl_seconds / 3600.0,
             fresh=True,
             requested_snapshot_sources=sources,
+            expected_market="cn",
         )
         if cached is not None:
             return cached
@@ -133,6 +142,7 @@ def fetch_snapshot_with_fallback(
         required_columns=required,
         source_errors=errors,
         max_age_hours=fallback_max_age_hours,
+        expected_market="cn",
     )
     if cached is not None:
         return cached
@@ -140,17 +150,178 @@ def fetch_snapshot_with_fallback(
     raise RuntimeError(f"All snapshot sources failed: {'; '.join(errors)}")
 
 
+def _market_snapshot_cache_path(
+    fallback_snapshot_path: str | Path | None,
+    market: str,
+) -> Path | None:
+    if fallback_snapshot_path is None:
+        return None
+    path = Path(fallback_snapshot_path)
+    normalized = str(market or "cn").strip().lower()
+    if normalized == "cn":
+        return path
+    return path.with_name(f"{path.stem}.{normalized}{path.suffix}")
+
+
 def _fetch_us_snapshot_with_fallback(
     required_columns: list[str] | None = None,
+    *,
+    sector_scan: bool = False,
+    fallback_snapshot_path: str | Path | None = None,
+    fallback_max_age_hours: float | None = None,
+    cache_ttl_seconds: float = 0.0,
 ) -> pd.DataFrame:
-    """Fetch US equity snapshot via yfinance adapter."""
-    from src.services.screening.snapshot_us import fetch_us_snapshot
+    """Fetch US equity snapshot via yfinance with isolated cache and fallback."""
+    from src.services.screening.snapshot_us import (
+        _US_CALENDAR_FALLBACK_MAX_AGE_DAYS,
+        _US_SECTOR_SCOPE,
+        fetch_us_sector_snapshot,
+        fetch_us_snapshot,
+        resolve_us_completed_session,
+        resolve_us_universe,
+        us_universe_hash,
+    )
 
-    df = fetch_us_snapshot()
-    missing = _missing_required_columns(df, required_columns or [])
-    if missing:
-        logger.warning("US snapshot missing columns: %s", ",".join(missing))
-    return df
+    required = required_columns or []
+    tickers, universe_source = resolve_us_universe("auto")
+    if sector_scan and universe_source == "env":
+        raise RuntimeError("Custom US universe selected")
+    universe_sig = _US_SECTOR_SCOPE if sector_scan else us_universe_hash(tickers)
+    expected_as_of, calendar_fallback = resolve_us_completed_session()
+    expected_as_of_str = expected_as_of.isoformat()
+    recent_as_of_window = _US_CALENDAR_FALLBACK_MAX_AGE_DAYS if calendar_fallback else None
+    if sector_scan and calendar_fallback:
+        raise RuntimeError("Cannot confirm completed US session for sector scan")
+    cache_path = _market_snapshot_cache_path(fallback_snapshot_path, "us.sectors" if sector_scan else "us")
+    source = "yahoo_screener" if sector_scan else "yfinance"
+    us_sources = [source]
+
+    if cache_ttl_seconds > 0:
+        cached = _read_last_good_snapshot(
+            cache_path,
+            required_columns=required,
+            source_errors=[],
+            max_age_hours=cache_ttl_seconds / 3600.0,
+            fresh=True,
+            requested_snapshot_sources=us_sources,
+            expected_market="us",
+            expected_universe_hash=universe_sig,
+            expected_as_of=expected_as_of_str,
+            allow_recent_as_of_days=recent_as_of_window,
+        )
+        if cached is not None:
+            return cached
+
+    errors: list[str] = []
+    disabled_reason = _source_disabled_reason(source)
+    if disabled_reason:
+        errors.append(f"{source}: {disabled_reason}")
+    else:
+        try:
+            df = _call_snapshot_wrapper(
+                lambda: fetch_us_sector_snapshot(expected_as_of) if sector_scan else fetch_us_snapshot(
+                    tickers,
+                    universe_source=universe_source,
+                    expected_as_of=expected_as_of,
+                    calendar_fallback=calendar_fallback,
+                ),
+                source=source,
+            )
+            if not df.empty:
+                missing = _missing_required_columns(df, required)
+                if missing:
+                    error = f"missing required columns {','.join(missing)}"
+                    errors.append(f"{source}: {error}")
+                    _record_source_failure(source, error)
+                else:
+                    df.attrs.setdefault("snapshot_source", source)
+                    df.attrs["source_errors"] = list(errors)
+                    df.attrs["fallback_used"] = False
+                    df.attrs["stale"] = False
+                    df.attrs["stale_age_hours"] = None
+                    meta = dict(df.attrs.get("snapshot_meta") or {})
+                    meta.setdefault("market", "us")
+                    meta.setdefault("provider", source)
+                    meta.setdefault("as_of", expected_as_of_str)
+                    meta.setdefault("currency", "USD")
+                    meta.setdefault("universe_source", universe_source)
+                    meta.setdefault("universe_hash", universe_sig)
+                    meta.setdefault("requested_count", len(tickers))
+                    meta.setdefault("received_count", int(len(df)))
+                    meta.setdefault("calendar_fallback", calendar_fallback)
+                    meta["cache_used"] = False
+                    meta["stale"] = False
+                    meta["stale_age_hours"] = None
+                    df.attrs["snapshot_meta"] = meta
+                    is_cacheable = bool(df.attrs.get("us_cacheable", True))
+                    provider_degraded = bool(df.attrs.get("us_provider_degraded", False))
+                    if is_cacheable:
+                        _write_last_good_snapshot(
+                            cache_path,
+                            df,
+                            source_priority=us_sources,
+                            market="us",
+                        )
+                        _record_source_success(source, rows=len(df))
+                        logger.info("US snapshot fetched from %s: %d rows", source, len(df))
+                        return df
+
+                    degraded_reason = sanitize_diagnostic_text(
+                        df.attrs.get("us_degraded_reason")
+                        or (
+                            f"partial coverage ({len(df)}/{len(tickers)} symbols)"
+                            if len(df) < len(tickers)
+                            else "degraded snapshot"
+                        )
+                    )
+                    if provider_degraded:
+                        _record_source_failure(source, degraded_reason)
+                        degraded_errors = [*errors, f"{source}: {degraded_reason}"]
+                        cached_fuller = _read_last_good_snapshot(
+                            cache_path,
+                            required_columns=required,
+                            source_errors=list(degraded_errors),
+                            max_age_hours=fallback_max_age_hours,
+                            expected_market="us",
+                            expected_universe_hash=universe_sig,
+                            expected_as_of=str(meta.get("as_of") or expected_as_of_str),
+                            allow_recent_as_of_days=recent_as_of_window,
+                        )
+                        if cached_fuller is not None and len(cached_fuller) > len(df):
+                            return cached_fuller
+                    elif not bool(meta.get("calendar_fallback")):
+                        _record_source_success(source, rows=len(df))
+                    logger.info(
+                        "US snapshot fetched from %s: %d rows (cacheable=%s, degraded=%s)",
+                        source,
+                        len(df),
+                        is_cacheable,
+                        provider_degraded,
+                    )
+                    return df
+            else:
+                errors.append(f"{source}: returned empty data")
+                _record_source_failure(source, "returned empty data")
+        except Exception as exc:  # noqa: BLE001 - fall back to validated cache.
+            safe_error = sanitize_diagnostic_text(exc) or type(exc).__name__
+            errors.append(f"{source}: {safe_error}")
+            _record_source_failure(source, safe_error)
+            logger.warning("US snapshot source %s failed: %s", source, safe_error)
+
+    cached = _read_last_good_snapshot(
+        cache_path,
+        required_columns=required,
+        source_errors=errors,
+        max_age_hours=fallback_max_age_hours,
+        expected_market="us",
+        expected_universe_hash=universe_sig,
+        expected_as_of=expected_as_of_str,
+        allow_recent_as_of_days=recent_as_of_window,
+    )
+    if cached is not None:
+        return cached
+
+    raise RuntimeError(sanitize_diagnostic_text(f"All US snapshot sources failed: {'; '.join(errors)}"))
 
 
 def _missing_required_columns(df: pd.DataFrame, required_columns: list[str]) -> list[str]:
@@ -249,7 +420,7 @@ def _record_source_failure(source: str, error: object | None = None) -> None:
         state["total_failures"] = float(state.get("total_failures", 0.0)) + 1.0
         state["last_failure_at"] = time.time()
         if error is not None:
-            state["last_error"] = " ".join(str(error).split())
+            state["last_error"] = sanitize_diagnostic_text(error)
         if permission_denied:
             state["disabled_until"] = now + float(TUSHARE_PERMISSION_COOLDOWN_SECONDS)
             state["disabled_by_permission"] = True
@@ -285,7 +456,7 @@ def snapshot_source_health_snapshot(
                 "cooldown_remaining_seconds": round(cooldown_remaining, 4),
                 "last_success_at": float(state.get("last_success_at", 0.0)),
                 "last_failure_at": float(state.get("last_failure_at", 0.0)),
-                "last_error": str(state.get("last_error", "")),
+                "last_error": sanitize_diagnostic_text(state.get("last_error", "")),
             }
     return snapshot
 
@@ -295,25 +466,38 @@ def _write_last_good_snapshot(
     df: pd.DataFrame,
     *,
     source_priority: list[str] | None = None,
+    market: str = "cn",
 ) -> None:
     if path_like is None:
         return
     path = Path(path_like)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        snapshot_meta = (
+            dict(df.attrs.get("snapshot_meta"))
+            if isinstance(df.attrs.get("snapshot_meta"), dict)
+            else {}
+        )
+        metadata: dict[str, object] = {
+            "market": str(market or "cn").strip().lower(),
+            "snapshot_source": str(df.attrs.get("snapshot_source", "")),
+            "source_priority": [
+                str(source).strip()
+                for source in (source_priority or [])
+                if str(source).strip()
+            ],
+            "row_count": int(len(df)),
+            "columns": list(df.columns),
+        }
+        if snapshot_meta:
+            metadata["snapshot_meta"] = snapshot_meta
+            for key in ("universe_source", "universe_hash", "requested_count", "as_of"):
+                if snapshot_meta.get(key) is not None:
+                    metadata[key] = snapshot_meta[key]
         payload = {
             "version": _SNAPSHOT_CACHE_VERSION,
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "metadata": {
-                "snapshot_source": str(df.attrs.get("snapshot_source", "")),
-                "source_priority": [
-                    str(source).strip()
-                    for source in (source_priority or [])
-                    if str(source).strip()
-                ],
-                "row_count": int(len(df)),
-                "columns": list(df.columns),
-            },
+            "metadata": metadata,
             "frame": json.loads(
                 df.to_json(orient="split", date_format="iso", force_ascii=False)
             ),
@@ -333,6 +517,10 @@ def _read_last_good_snapshot(
     max_age_hours: float | None = None,
     fresh: bool = False,
     requested_snapshot_sources: list[str] | None = None,
+    expected_market: str | None = None,
+    expected_universe_hash: str | None = None,
+    expected_as_of: str | None = None,
+    allow_recent_as_of_days: int | None = None,
 ) -> pd.DataFrame | None:
     if path_like is None:
         return None
@@ -349,6 +537,40 @@ def _read_last_good_snapshot(
         metadata = payload.get("metadata")
         if not isinstance(metadata, dict):
             raise ValueError("missing cache metadata")
+        if expected_market is not None:
+            cached_market = str(metadata.get("market") or "cn").strip().lower()
+            if cached_market != str(expected_market).strip().lower():
+                raise ValueError(
+                    f"cached snapshot market {cached_market} does not match expected {expected_market}"
+                )
+        if expected_universe_hash is not None:
+            cached_hash = str(metadata.get("universe_hash") or "").strip()
+            if not cached_hash or cached_hash != str(expected_universe_hash).strip():
+                raise ValueError("cached snapshot universe_hash mismatch")
+        if expected_as_of is not None:
+            cached_as_of = str(metadata.get("as_of") or "").strip()
+            expected_as_of_clean = str(expected_as_of).strip()
+            if not cached_as_of:
+                raise ValueError(
+                    f"cached snapshot session <missing> does not match expected {expected_as_of_clean}"
+                )
+            if allow_recent_as_of_days is not None:
+                try:
+                    cached_dt = date.fromisoformat(cached_as_of[:10])
+                    expected_dt = date.fromisoformat(expected_as_of_clean[:10])
+                except ValueError as exc:
+                    raise ValueError(
+                        f"cached snapshot session {cached_as_of} is invalid for expected {expected_as_of_clean}"
+                    ) from exc
+                age_days = (expected_dt - cached_dt).days
+                if age_days < 0 or age_days > max(0, int(allow_recent_as_of_days)):
+                    raise ValueError(
+                        f"cached snapshot session {cached_as_of} outside allowed window for expected {expected_as_of_clean}"
+                    )
+            elif cached_as_of != expected_as_of_clean:
+                raise ValueError(
+                    f"cached snapshot session {cached_as_of} does not match expected {expected_as_of_clean}"
+                )
         cached_snapshot_source = str(metadata.get("snapshot_source", "")).strip()
         if fresh and requested_snapshot_sources is not None:
             requested_priority = [
@@ -415,6 +637,14 @@ def _read_last_good_snapshot(
     )
     if isinstance(metadata, dict):
         cached.attrs["last_good_created_at"] = str(payload.get("created_at", ""))
+        raw_meta = metadata.get("snapshot_meta")
+        if isinstance(raw_meta, dict):
+            restored_meta = dict(raw_meta)
+            restored_meta.setdefault("provider", str(metadata.get("snapshot_source", "")))
+            restored_meta["cache_used"] = True
+            restored_meta["stale"] = not fresh
+            restored_meta["stale_age_hours"] = round(stale_age_hours, 4)
+            cached.attrs["snapshot_meta"] = restored_meta
     if fresh:
         logger.info(
             "Using fresh snapshot cache %s: age_hours=%s rows=%d",

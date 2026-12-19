@@ -20,7 +20,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, Future
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional, Dict, List, Any, TYPE_CHECKING, Tuple, Literal, Callable
 
@@ -136,6 +136,9 @@ class TaskInfo:
     # parser 来源的可选资产类型（``index``/``stock``/``None``）；SSE 与任务列表
     # 从这里透传，不得在消费端重新猜测。
     asset_type: Optional[str] = None
+    # Internal batch-frozen UTC cutoff strictly scoped to cross-asset cache reuse
+    # (never overrides stock analysis execution-time current_time).
+    cross_asset_reference_time: Optional[datetime] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert task info into an API-friendly dictionary."""
@@ -191,6 +194,7 @@ class TaskInfo:
             dedupe_key=self.dedupe_key,
             analysis_target=self.analysis_target,
             asset_type=self.asset_type,
+            cross_asset_reference_time=self.cross_asset_reference_time,
         )
 
 
@@ -489,6 +493,8 @@ class AnalysisTaskQueue:
                 if normalized:
                     canonical_codes.append(normalized)
 
+        batch_cross_asset_reference_time = datetime.now(timezone.utc)
+
         with self._data_lock:
             for idx, stock_code in enumerate(canonical_codes):
                 analysis_target = targets_by_index.get(idx)
@@ -518,6 +524,7 @@ class AnalysisTaskQueue:
                     dedupe_key=dedupe_key,
                     analysis_target=analysis_target,
                     asset_type=asset_type_from_analysis_target(analysis_target),
+                    cross_asset_reference_time=batch_cross_asset_reference_time,
                 )
                 self._tasks[task_id] = task_info
                 self._analyzing_stocks[dedupe_key] = task_id
@@ -788,6 +795,7 @@ class AnalysisTaskQueue:
             analysis_phase = task.analysis_phase
             query_source = task.query_source or "api"
             portfolio_context = dict(task.portfolio_context) if isinstance(task.portfolio_context, dict) else None
+            cross_asset_reference_time = task.cross_asset_reference_time
             task.status = TaskStatus.PROCESSING
             task.started_at = datetime.now()
             task.message = "正在分析中..."
@@ -815,21 +823,24 @@ class AnalysisTaskQueue:
                     trigger_source=query_source,
                     event_sink=lambda event: self.append_task_flow_event(task_id, event),
                 )
-            result = service.analyze_stock(
-                stock_code=stock_code,
-                report_type=report_type,
-                force_refresh=force_refresh,
-                query_id=task_id,
-                trace_id=trace_id,
-                send_notification=notify,
-                progress_callback=_on_progress,
-                skills=skills,
-                analysis_phase=analysis_phase,
-                query_source=query_source,
-                portfolio_context=portfolio_context,
-                report_language=report_language,
-                analysis_target=analysis_target,
-            )
+            analyze_kwargs: Dict[str, Any] = {
+                "stock_code": stock_code,
+                "report_type": report_type,
+                "force_refresh": force_refresh,
+                "query_id": task_id,
+                "trace_id": trace_id,
+                "send_notification": notify,
+                "progress_callback": _on_progress,
+                "skills": skills,
+                "analysis_phase": analysis_phase,
+                "query_source": query_source,
+                "portfolio_context": portfolio_context,
+                "report_language": report_language,
+                "analysis_target": analysis_target,
+            }
+            if cross_asset_reference_time is not None:
+                analyze_kwargs["cross_asset_reference_time"] = cross_asset_reference_time
+            result = service.analyze_stock(**analyze_kwargs)
             reset_run_diagnostic_context(diag_token)
             diag_token = None
             

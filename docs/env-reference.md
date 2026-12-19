@@ -84,6 +84,9 @@ SCREENING_ENABLED=false
 # SCREENING_EASTMONEY_JITTER_SEC=0.3
 # 选股支持 last-good 快照、日线历史和行业/概念 provider 缓存，默认目录为 data/screening。
 # 如需自定义，可覆盖以下路径；留空不会改写既有 DSA 配置。
+# 美股默认按 11 个行业扫描，无可用行业快照时回退到 49 只量价样本。设置 SCREENING_US_TICKERS 后只对指定代码执行量价策略（如 AAPL,MSFT,NVDA,BRK.B）。
+# 美股缓存与 A 股隔离存储（默认相邻文件 data/screening/snapshot.last_good.us.json）。
+# SCREENING_US_TICKERS=
 # SCREENING_DATA_DIR=data/screening
 # SCREENING_FALLBACK_SNAPSHOT_PATH=data/screening/snapshot.last_good.json
 # 5 分钟内重复选股默认复用最近一次成功的全市场快照；设为 0 可关闭。
@@ -98,6 +101,11 @@ SCREENING_ENABLED=false
 # 单次 LLM 请求超时秒数；选股会复用该配置，超时后降级返回非 LLM 排序结果。
 # LLM_TIMEOUT_SEC=60
 # 选股 LLM 重排请求输出上限，默认 2048。
+# 候选池超过 3 只时只要求排序必需字段（code/llm_score/confidence/sector/theme/reason/
+# risk/catalysts/risk_flags）。实测（deepseek/deepseek-flash，默认 60s 超时）：6 只与 12 只
+# 候选在 2048 下正常返回（约 7s / 10s，覆盖率 1.0）；30 只候选在 4096 下仍截断失败。
+# 仅当确认响应因输出截断失败（如 finish_reason=length），且端点仍有上下文/输出余量时，
+# 才需要按模型调整该值；推理型模型会先消耗思考 token，调高预算也会拉长单次耗时。
 # LLM_MAX_TOKENS=2048
 
 # Finnhub（可选，美股数据源，免费 tier 60 calls/min）
@@ -314,7 +322,7 @@ MODELFLARE_KEY=
 # LLM_OPENAI_PROTOCOL=openai
 # LLM_OPENAI_BASE_URL=https://api.openai.com/v1
 # LLM_OPENAI_API_KEY=sk-xxx
-# LLM_OPENAI_MODELS=gpt-6.2-sol,gpt-6.1-terra
+# LLM_OPENAI_MODELS=gpt-6.2-sol,gpt-6.3-astra
 # LITELLM_MODEL=openai/gpt-6.2-sol
 #
 # DeepSeek 官方
@@ -329,14 +337,14 @@ MODELFLARE_KEY=
 # LLM_CHANNELS=gemini
 # LLM_GEMINI_PROTOCOL=gemini
 # LLM_GEMINI_API_KEY=xxx
-# LLM_GEMINI_MODELS=gemini-4-hydrogen,gemini-3.5-flash-lite
+# LLM_GEMINI_MODELS=gemini-4-hydrogen,gemini-4-neon,gemini-3.5-flash-lite
 # LITELLM_MODEL=gemini/gemini-4-hydrogen
 #
 # Anthropic Claude 官方（官方协议，Base URL 留空）
 # LLM_CHANNELS=anthropic
 # LLM_ANTHROPIC_PROTOCOL=anthropic
 # LLM_ANTHROPIC_API_KEY=sk-ant-xxx
-# LLM_ANTHROPIC_MODELS=claude-sonnet-5-5,claude-opus-5-5
+# LLM_ANTHROPIC_MODELS=claude-sonnet-5-5,claude-opus-5-5,claude-haiku-5-5,claude-fable-5-2
 # LITELLM_MODEL=anthropic/claude-sonnet-5-5
 #
 # Kimi / Moonshot（OpenAI Compatible）
@@ -352,7 +360,7 @@ MODELFLARE_KEY=
 # LLM_DASHSCOPE_PROTOCOL=openai
 # LLM_DASHSCOPE_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 # LLM_DASHSCOPE_API_KEY=sk-xxx
-# LLM_DASHSCOPE_MODELS=qwen3.7-plus,qwen3.7-flash
+# LLM_DASHSCOPE_MODELS=qwen3.7-plus,qwen4-max,qwen3.7-flash
 # LITELLM_MODEL=openai/qwen3.7-plus
 #
 # 智谱 GLM（OpenAI Compatible）
@@ -360,8 +368,8 @@ MODELFLARE_KEY=
 # LLM_ZHIPU_PROTOCOL=openai
 # LLM_ZHIPU_BASE_URL=https://open.bigmodel.cn/api/paas/v4
 # LLM_ZHIPU_API_KEY=xxx
-# LLM_ZHIPU_MODELS=glm-5.3,glm-5.3-flash
-# LITELLM_MODEL=openai/glm-5.3
+# LLM_ZHIPU_MODELS=glm-5.4,glm-5.3-flash
+# LITELLM_MODEL=openai/glm-5.4
 #
 # MiniMax（OpenAI Compatible）
 # 来源：官方 OpenAI API 兼容文档 https://platform.minimax.io/docs/api-reference/text-chat
@@ -370,8 +378,8 @@ MODELFLARE_KEY=
 # LLM_MINIMAX_PROTOCOL=openai
 # LLM_MINIMAX_BASE_URL=https://api.minimax.io/v1
 # LLM_MINIMAX_API_KEY=xxx
-# LLM_MINIMAX_MODELS=MiniMax-M2.7,MiniMax-M2.7-highspeed
-# LITELLM_MODEL=openai/MiniMax-M2.7
+# LLM_MINIMAX_MODELS=MiniMax-M3.1-Flash,MiniMax-M3,MiniMax-M4
+# LITELLM_MODEL=openai/MiniMax-M3.1-Flash
 #
 # 小米 MiMo（OpenAI Compatible）
 # Base URL 与模型名请以 MiMo 官方文档/控制台为准。
@@ -983,8 +991,8 @@ DAILY_MARKET_CONTEXT_ENABLED=true
 # both includes AU alongside CN/HK/US/JP/KR/TW; see docs/asx_support.md.
 # 大盘复盘指数涨跌颜色：green_up=绿涨红跌（默认），red_up=红涨绿跌
 # MARKET_REVIEW_COLOR_SCHEME=green_up
-# 跨资产外围上下文（Issue #1910）：是否注入“外围环境与跨资产”低敏摘要（指数/VIX/美债10Y）。
-# 默认关闭（opt-in）：不配置时主分析流程零行为差异；显式开启后，数据源失败自动降级为 unknown 最小上下文，不中断主分析。
+# 跨资产外围上下文（Issue #1910 / #2823）：是否注入“外围环境与跨资产”低敏摘要（指数/汇率/VIX/美债10Y/商品期货：铜、黄金、白银、WTI 原油）。
+# 默认关闭（opt-in）：不配置时主分析流程零行为差异；显式开启后，商品仅提供背景行情证据（不参与风险偏好投票），数据源失败自动降级为 unknown 最小上下文，不中断主分析。
 CROSS_ASSET_CONTEXT_ENABLED=false
 # 进阶调优（一般无需修改）：跨资产上下文单次组装总预算（秒，默认 8；条目间协作式软上限：
 # 超时的资产组标记 timeout，不影响主分析）；收盘数据 stale 判定天数（默认 2；指数/利率按交易日+1 自然日判定）

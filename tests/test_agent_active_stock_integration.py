@@ -1840,7 +1840,8 @@ def test_legacy_history_read_preserves_existing_stock_and_index_cache_routes(db,
         assert set(frame["close"]) == {price}
 
 
-def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, monkeypatch):
+@pytest.mark.parametrize("target_day,bar_day", [(9, "2026-10-09"), (6, "2026-09-30")])
+def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, monkeypatch, target_day, bar_day):
     from datetime import date, timedelta
     import pandas as pd
     from data_provider.base import DataFetcherManager
@@ -1850,7 +1851,9 @@ def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, 
     from src.agent.tools.registry import ToolRegistry
     from src.services import history_loader, stock_list_parser
 
-    target = date(2026, 10, 6)
+    # A frozen National Day holiday can only return the preceding session's close.
+    target = date(2026, 10, target_day)
+    bar_date = date.fromisoformat(bar_day)
     registry = stock_list_parser.default_index_registry()
     identity = StockIdentity.from_code("sh000001", registry)
     stock_bars = pd.DataFrame([{"date": target - timedelta(days=i), "close": 111} for i in range(30)])
@@ -1864,7 +1867,11 @@ def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, 
 
     def fetch_index(parsed, **kwargs):
         calls.append(parsed)
-        return pd.DataFrame([{"date": target, "close": 333}]), "controlled-index"
+        rows = [{"date": bar_date, "close": 333}]
+        if target != bar_date:
+            # A provider may append a non-final quote at the requested cutoff.
+            rows.append({"date": target, "close": 444})
+        return pd.DataFrame(rows), "controlled-index"
 
     monkeypatch.setattr(manager, "_get_cn_index_daily_data", fetch_index)
 
@@ -1891,7 +1898,8 @@ def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, 
     assert [(item.asset_type, item.canonical_id) for item in calls] == [("index", "sh000001")]
     assert json.loads(result[1])["data"][0]["close"] == 333
     assert {row.close for row in db.get_data_range("000001", target - timedelta(days=40), target)} == {111}
-    assert [row.close for row in db.get_data_range("sh000001", target - timedelta(days=40), target)] == [333]
+    saved = db.get_data_range("sh000001", target - timedelta(days=40), target)
+    assert [(row.date, row.close) for row in saved] == [(bar_date, 333)]
 
 
 @pytest.mark.parametrize("arch", ["single", "multi"])
