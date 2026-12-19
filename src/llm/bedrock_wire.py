@@ -13,6 +13,8 @@ from collections.abc import Iterator
 from typing import Any
 from urllib.parse import quote
 
+from src.llm.native_types import NativeConfigError
+
 _APIS = {"invoke", "converse", "chat", "responses", "messages"}
 _REGION = r"[a-z]{2}(?:-[a-z0-9]+)+-\d+"
 
@@ -20,7 +22,7 @@ _REGION = r"[a-z]{2}(?:-[a-z0-9]+)+-\d+"
 class Route:
     """An AWS origin, one API, and the full model or profile identifier."""
 
-    def __init__(self, base: str, model: str):
+    def __init__(self, base: str, model: str, *, responses: bool = False):
         self.base = base.rstrip("/")
         runtime = re.fullmatch(
             rf"https://bedrock-runtime\.({_REGION})\.amazonaws\.com/openai/v1",
@@ -39,6 +41,13 @@ class Route:
         self.api, self.model = (
             (prefix, rest) if sep and prefix in _APIS else ("chat", model)
         )
+        if responses:
+            if sep and prefix in _APIS and prefix != "responses":
+                raise NativeConfigError(
+                    "The Bedrock model prefix conflicts with api_surface=responses.",
+                    provider=self.service,
+                )
+            self.api = "responses"
         if not self.model.strip() or self.model in {".", ".."}:
             raise ValueError("Enter a Bedrock model ID")
         if mantle and self.api in {"invoke", "converse"}:
@@ -57,6 +66,20 @@ class Route:
                     "Use Converse for other models or opaque profiles."
                 )
             self.nova = target[1] == "amazon.nova"
+
+    def stream_decoder(self) -> Any:
+        """Check for the binary decoder before sending a billable request."""
+        if self.api not in {"invoke", "converse"}:
+            return None
+        try:
+            from botocore.eventstream import EventStreamBuffer
+        except ImportError:
+            raise NativeConfigError(
+                'Run pip install "botocore>=1.39" for Bedrock InvokeModel or Converse streams.',
+                provider="bedrock",
+                error_code="bedrock_stream_dependency_missing",
+            ) from None
+        return EventStreamBuffer
 
     def url(self, stream: bool) -> str:
         if self.api == "messages":
@@ -139,8 +162,9 @@ class Route:
                     if isinstance(text, str) and text.lstrip().startswith(
                         "<reasoning>"
                     ):
-                        _, _, message["content"] = text.partition("</reasoning>")
-                        message["content"] = message["content"].lstrip()
+                        _, closed, answer = text.partition("</reasoning>")
+                        if closed:
+                            message["content"] = answer.lstrip()
             return response
         if self.api == "responses":
             parts = response.get("output") or []
@@ -420,11 +444,8 @@ class Stream:
             if route.service == "bedrock" and route.model.startswith("openai.gpt-oss-")
             else None
         )
-        self.frames: Any = None
-        if route.api in {"invoke", "converse"}:
-            from botocore.eventstream import EventStreamBuffer
-
-            self.frames = EventStreamBuffer()
+        decoder = route.stream_decoder()
+        self.frames = decoder() if decoder else None
 
     def _events(self, data: bytes) -> Iterator[tuple[str, dict[str, Any]]]:
         if self.frames is not None:
@@ -565,7 +586,10 @@ class Stream:
     def end(self) -> bytes:
         if not self.finished:
             raise ValueError("Bedrock stream ended before its final event")
+        # A token limit can cut off a leading tag or its closing delimiter.
+        pending = self._chunk({"content": self.prefix}) if self.prefix else b""
         return (
-            self._chunk({}, _finish(self.reason, bool(self.calls)))
+            pending
+            + self._chunk({}, _finish(self.reason, bool(self.calls)))
             + b"data: [DONE]\n\n"
         )

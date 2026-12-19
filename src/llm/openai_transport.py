@@ -2431,11 +2431,14 @@ def prepare_openai_request(
         payload.pop(param, None)
 
     if entry.provider in BEDROCK_PROVIDERS:
-        route = BedrockRoute(entry.api_base, entry.wire_model)
+        route = BedrockRoute(entry.api_base, entry.wire_model, responses=entry.protocol == "openai_responses")
+        if stream:
+            route.stream_decoder()
+        url = route.url(stream)
         if entry.protocol == "openai_responses":
+            # The native Responses adapter already owns the payload and both decoders.
             payload.update(model=route.model, store=False)
         else:
-            url = route.url(stream)
             payload = route.payload(payload)
             token = None
             if route.api == "messages":

@@ -105,7 +105,10 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   区域优先读取 `AWS_REGION`，其次读取 `AWS_DEFAULT_REGION`。Mantle 使用 `bedrock_mantle/openai.gpt-oss-20b`。请核对目标区域支持的模型 ID 和路径。渠道模式下选择 `openai` 协议，输入带前缀的模型名、渠道密钥和区域地址（如 `https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1` 或 `https://bedrock-mantle.us-west-2.api.aws/v1`）。部分 Mantle 模型使用 `/openai/v1`。Runtime 不支持获取 OpenAI 模型列表，请手动填写模型 ID。
   Runtime 的 GPT-OSS 模型可能在正文前返回 `<reasoning>` 区块。分析器和渠道测试会在解析结果前移除完整的前置区块。
 
-  `requirements.txt` 已包含 `botocore`。使用 IAM 时，设置 `AWS_REGION` 和
+  使用 API 密钥调用 Chat Completions、Responses 和 Messages 无需额外安装 AWS 依赖。
+  使用 IAM 或流式调用 InvokeModel、Converse 时，请先运行 `pip install "botocore>=1.39"`。
+  [AWS 官方文档](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html)说明 Runtime Chat Completions 支持 SigV4。
+  使用 IAM 时，设置 `AWS_REGION` 和
   `BEDROCK_USE_AWS_CREDENTIALS=true`，不填写 API 密钥。运行时通过 AWS 凭据链
   （环境变量、配置文件、角色等）为每次请求生成 SigV4 签名。API 密钥优先。
   网页中的临时渠道测试不会读取服务器 IAM 凭据。SageMaker 仍需 `LLM_CHANNELS=custom` 网关。
@@ -129,9 +132,9 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
 
 `bedrock/invoke/` 只接受能识别出 Claude 或 Nova 的模型 ID、基础模型 ARN 或系统定义的推理配置文件 ARN。客户端会在发送请求前拒绝其他目标。若使用其他模型，或应用推理配置文件的 ID 无法表明模型系列，可在模型支持 Converse 时将 `bedrock/converse/` 加在模型 ID 或 ARN 前。
 
-请按工具调用和图像输入的需要选择模型。八种接口均支持普通和流式生成。Responses 请求设置 `store=false`。客户端使用 botocore 读取 AWS 二进制事件流和生成 SigV4 签名。
+请按工具调用和图像输入的需要选择模型。八种接口均支持普通和流式生成。Responses 请求设置 `store=false`。显式配置 `api_surface=responses` 时也会按模型选择 Mantle 路径，例如 `openai.gpt-5.4` 使用 `/openai/v1/responses`。
 
-设置 `AWS_REGION=us-east-1`、`BEDROCK_TEST_SURFACE=runtime-converse`、`BEDROCK_TEST_MODEL=us.amazon.nova-lite-v1:0` 和 `BEDROCK_TEST_STREAM=1` 后，可运行 `python -m scripts.bedrock_smoke` 发起一次付费验证。已设置 Bedrock 密钥时优先使用密钥，否则使用本机 AWS 凭据链。
+运行 `python main.py --doctor` 可离线检查配置。运行 `python scripts/check_env.py --llm` 会使用已配置的模型发起付费请求。
 
 ### 本地模型（Ollama / Hermes）
 

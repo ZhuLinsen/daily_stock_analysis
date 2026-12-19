@@ -138,7 +138,7 @@ pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 > **LLM 依赖**：安装 `requirements.txt` 即可通过原生 `httpx` 使用 OpenAI、Anthropic、Gemini、DeepSeek、Azure OpenAI/Foundry、Cohere、Vertex AI Express、Amazon Bedrock、Ollama 及第三方中转站。使用 Google Vertex AI 的 GCP ADC / Service Account 认证时，需额外安装 `pip install google-auth`。
 >
-> **AWS**：Bedrock Runtime 和 Mantle 支持直连。设置 `AWS_REGION` 和 `AWS_BEARER_TOKEN_BEDROCK`。若使用 IAM SigV4，请留空 API 密钥并设置 `BEDROCK_USE_AWS_CREDENTIALS=true`。SageMaker 需通过 `LLM_CHANNELS=custom` 接入 OpenAI 兼容网关。
+> **AWS**：Bedrock Runtime 和 Mantle 支持直连。设置 `AWS_REGION` 和 `AWS_BEARER_TOKEN_BEDROCK`。使用 IAM 或流式调用 InvokeModel、Converse 时需先安装 `botocore>=1.39`。若使用 IAM SigV4，请留空 API 密钥并设置 `BEDROCK_USE_AWS_CREDENTIALS=true`。SageMaker 需通过 `LLM_CHANNELS=custom` 接入 OpenAI 兼容网关。
 
 ### 3. 配置环境变量
 

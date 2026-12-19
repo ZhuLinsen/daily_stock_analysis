@@ -864,6 +864,61 @@ def test_bedrock_signs_final_request(monkeypatch, stream, prefix, service, model
     assert "test-secret" not in str(request.headers)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("prefix", ["", "responses/"])
+@pytest.mark.parametrize(("model", "path"), [
+    ("openai.gpt-5.4", "/openai/v1/responses"),
+    ("openai.gpt-oss-20b", "/v1/responses"),
+])
+def test_mantle_explicit_responses_uses_model_route(monkeypatch, stream, prefix, model, path):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        reply = {
+            "id": "resp_1", "model": model, "status": "completed",
+            "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "OK"}]}],
+        }
+        if stream:
+            events = [
+                {"type": "response.output_text.delta", "delta": "OK"},
+                {"type": "response.completed", "response": reply},
+            ]
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+        return httpx.Response(200, json=reply)
+
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(respond))
+    result = transport.completion(
+        model=f"bedrock_mantle/{prefix}{model}", api_surface="responses",
+        messages=[{"role": "user", "content": "hi"}], stream=stream, api_key="fixture",
+    )
+    if stream:
+        assert "".join(c.choices[0].delta.content or "" for c in result if c.choices) == "OK"
+    else:
+        assert result.choices[0].message.content == "OK"
+    [request] = calls
+    assert str(request.url) == f"https://bedrock-mantle.us-east-1.api.aws{path}"
+    payload = json.loads(request.content)
+    assert payload["model"] == model and payload["store"] is False
+    assert "input" in payload and "messages" not in payload
+
+
+def test_binary_stream_requires_decoder_before_dispatch(monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setitem(sys.modules, "botocore.eventstream", None)
+    transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(lambda _request: pytest.fail("unexpected HTTP request")),
+    )
+    with pytest.raises(NativeConfigError, match="pip install.*botocore"):
+        list(transport.completion(
+            model="bedrock/converse/us.amazon.nova-lite-v1:0", api_key="fixture",
+            messages=[{"role": "user", "content": "hi"}], stream=True,
+        ))
+
+
 def test_bedrock_signing_is_opt_in_and_never_for_an_untrusted_probe(monkeypatch):
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     model = "bedrock/openai.gpt-oss-20b-1:0"

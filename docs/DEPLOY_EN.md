@@ -134,7 +134,7 @@ pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 > **LLM dependencies** — Installing `requirements.txt` enables native `httpx` access to OpenAI, Anthropic, Gemini, DeepSeek, Azure OpenAI/Foundry, Cohere, Vertex AI Express, Amazon Bedrock, Ollama and third-party relays. Run `pip install google-auth` if you use Google Vertex AI with GCP ADC or service account credentials.
 >
-> **AWS** — For direct Bedrock Runtime or Mantle access, set `AWS_REGION` and `AWS_BEARER_TOKEN_BEDROCK`. To use IAM SigV4, omit the API key and set `BEDROCK_USE_AWS_CREDENTIALS=true`. SageMaker requires an OpenAI-compatible gateway via `LLM_CHANNELS=custom`.
+> **AWS** — For direct Bedrock Runtime or Mantle access, set `AWS_REGION` and `AWS_BEARER_TOKEN_BEDROCK`. Install `botocore>=1.39` for IAM or streamed InvokeModel and Converse calls. To use IAM SigV4, omit the API key and set `BEDROCK_USE_AWS_CREDENTIALS=true`. SageMaker requires an OpenAI-compatible gateway via `LLM_CHANNELS=custom`.
 
 ### 3. Configure Environment Variables
 

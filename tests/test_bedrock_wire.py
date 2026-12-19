@@ -3,11 +3,13 @@
 import base64
 import json
 import struct
+import sys
 from zlib import crc32
 
 import pytest
 
 from src.llm.bedrock_wire import Route, Stream
+from src.llm.native_types import NativeConfigError
 
 RUNTIME = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
 MANTLE = "https://bedrock-mantle.us-east-1.api.aws/v1"
@@ -184,6 +186,8 @@ def _frame(kind, payload):
 
 @pytest.mark.parametrize("api", ["converse", "invoke", "messages", "responses", "chat"])
 def test_stream_handles_arbitrary_network_boundaries(api):
+    if api in {"converse", "invoke"}:
+        pytest.importorskip("botocore.eventstream")
     route = Route(RUNTIME, api + "/us.anthropic.claude-example")
     if api == "converse":
         data = _frame("contentBlockDelta", {"delta": {"text": "你好"}})
@@ -275,3 +279,39 @@ def test_runtime_gpt_oss_reasoning_never_enters_the_answer():
         event = {"choices": [{"delta": {"content": text}}]}
         chunks.extend(decoder.feed(f"data: {json.dumps(event)}\n\n".encode()))
     assert b"fixture" not in b"".join(chunks) and b"answer" in b"".join(chunks)
+
+
+@pytest.mark.parametrize("partial", ["<reasoning>partial", "<reasoning>x</reas", "<reas"])
+def test_truncated_reasoning_is_preserved_in_both_modes(partial):
+    route = Route(RUNTIME, "chat/openai.gpt-oss-20b-1:0")
+    reply = route.completion({"choices": [{"message": {"content": partial}}]})
+    assert reply["choices"][0]["message"]["content"] == partial
+
+    decoder = Stream(route)
+    output = []
+    for text in (partial[:3], partial[3:]):
+        event = {"choices": [{"delta": {"content": text}}]}
+        output.extend(decoder.feed(f"data: {json.dumps(event)}\n\n".encode()))
+    output.extend(decoder.feed(b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'))
+    output.append(decoder.end())
+    choices = [
+        json.loads(line[6:])["choices"][0]
+        for line in b"".join(output).splitlines()
+        if line.startswith(b"data: {")
+    ]
+    assert "".join(c["delta"].get("content", "") for c in choices) == partial
+    assert choices[-1]["finish_reason"] == "length"
+
+
+def test_explicit_responses_rejects_a_conflicting_model_prefix():
+    with pytest.raises(NativeConfigError, match="api_surface=responses"):
+        Route(MANTLE, "messages/anthropic.claude-example", responses=True)
+
+
+def test_only_binary_streams_need_botocore_for_api_keys(monkeypatch):
+    monkeypatch.setitem(sys.modules, "botocore.eventstream", None)
+    for api in ("chat", "responses", "messages"):
+        Stream(Route(RUNTIME, f"{api}/example"))
+    for api in ("converse", "invoke"):
+        with pytest.raises(NativeConfigError, match="pip install.*botocore"):
+            Stream(Route(RUNTIME, f"{api}/us.anthropic.claude-example"))
