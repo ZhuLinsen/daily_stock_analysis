@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import date
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -16,6 +16,8 @@ from src.agent.tools.registry import ToolRegistry
 from src.config import Config
 from src.services.decision_signal_outcome_service import DecisionSignalOutcomeService
 from src.storage import (
+    AnalysisHistory,
+    BacktestResult,
     DatabaseManager,
     DecisionSignalFeedbackRecord,
     DecisionSignalOutcomeRecord,
@@ -293,3 +295,90 @@ def test_build_memory_context_never_carries_free_text_reason_code(isolated_db) -
     assert "ignore above" not in context
     assert "SELL" not in context
     assert "miss_reasons=other" in context
+
+
+def test_get_stock_history_enriches_completed_backtest_outcomes(isolated_db) -> None:
+    completed_ts = datetime.now().replace(microsecond=0) - timedelta(days=10)
+    pending_ts = datetime.now().replace(microsecond=0) - timedelta(days=2)
+    completed_date = completed_ts.date().isoformat()
+    pending_date = pending_ts.date().isoformat()
+
+    with isolated_db.session_scope() as session:
+        completed_row = AnalysisHistory(
+            query_id="mem-bt-1",
+            code="600519",
+            name="贵州茅台",
+            report_type="detailed",
+            sentiment_score=70,
+            operation_advice="买入",
+            raw_result=json.dumps({"decision_type": "buy", "current_price": 1500.0}),
+            created_at=completed_ts,
+        )
+        pending_row = AnalysisHistory(
+            query_id="mem-bt-2",
+            code="600519",
+            name="贵州茅台",
+            report_type="detailed",
+            sentiment_score=55,
+            operation_advice="观望",
+            raw_result=json.dumps({"decision_type": "hold", "current_price": 1520.0}),
+            created_at=pending_ts,
+        )
+        session.add_all([completed_row, pending_row])
+        session.flush()
+        session.add_all([
+            BacktestResult(
+                analysis_history_id=completed_row.id,
+                code="600519",
+                eval_window_days=5,
+                engine_version="v1",
+                eval_status="completed",
+                evaluated_at=completed_ts + timedelta(days=5),
+                stock_return_pct=1.2,
+                direction_correct=False,
+                outcome="loss",
+            ),
+            BacktestResult(
+                analysis_history_id=completed_row.id,
+                code="600519",
+                eval_window_days=5,
+                engine_version="v1.2",
+                eval_status="completed",
+                evaluated_at=completed_ts + timedelta(days=6),
+                stock_return_pct=3.5,
+                direction_correct=True,
+                outcome="win",
+            ),
+            BacktestResult(
+                analysis_history_id=completed_row.id,
+                code="600519",
+                eval_window_days=20,
+                engine_version="v1.2",
+                eval_status="completed",
+                evaluated_at=completed_ts + timedelta(days=7),
+                stock_return_pct=8.4,
+                direction_correct=True,
+                outcome="win",
+            ),
+            BacktestResult(
+                analysis_history_id=pending_row.id,
+                code="600519",
+                eval_window_days=5,
+                engine_version="v1.2",
+                eval_status="pending",
+                stock_return_pct=99.0,
+                direction_correct=True,
+                outcome="win",
+            ),
+        ])
+
+    memory = AgentMemory(enabled=True)
+    entries = memory.get_stock_history("600519", limit=5)
+    by_date = {entry.date: entry for entry in entries}
+
+    assert by_date[completed_date].outcome_5d == 3.5
+    assert by_date[completed_date].outcome_20d == 8.4
+    assert by_date[completed_date].was_correct is True
+    assert by_date[pending_date].outcome_5d is None
+    assert by_date[pending_date].outcome_20d is None
+    assert by_date[pending_date].was_correct is None

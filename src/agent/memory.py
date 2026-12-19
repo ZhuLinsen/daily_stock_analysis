@@ -132,10 +132,11 @@ class AgentMemory:
         stock_code: str,
         limit: int = 5,
     ) -> List[AnalysisMemoryEntry]:
-        """Retrieve recent analysis results for a stock.
+        """Retrieve recent analysis results for a stock with completed backtest outcomes.
 
-        Returns structured entries that can be injected into agent
-        context for learning from past predictions.
+        Returns structured entries enriched from ``BacktestResult`` rows
+        (when available) that can be injected into agent context for learning
+        from past predictions.
         """
         if not self.enabled:
             return []
@@ -144,6 +145,10 @@ class AgentMemory:
             from src.storage import get_db
             db = get_db()
             records = db.get_analysis_history(code=stock_code, limit=limit)
+            history_ids = [
+                int(r.id) for r in records if isinstance(getattr(r, "id", None), int)
+            ]
+            outcomes_by_history_id = self._load_backtest_outcomes(db, history_ids)
             entries = []
             for r in records:
                 raw_result: Dict[str, Any] = {}
@@ -162,18 +167,94 @@ class AgentMemory:
                 if price_at_analysis is None:
                     price_at_analysis = 0.0
 
+                record_id = getattr(r, "id", None)
+                outcome = outcomes_by_history_id.get(int(record_id), {}) if isinstance(record_id, int) else {}
+
                 entries.append(AnalysisMemoryEntry(
                     stock_code=stock_code,
                     date=(r.created_at.date().isoformat() if getattr(r, "created_at", None) else ""),
                     signal=signal,
                     sentiment_score=getattr(r, "sentiment_score", 50) or 50,
                     price_at_analysis=float(price_at_analysis or 0.0),
-                    was_correct=None,
+                    outcome_5d=outcome.get("outcome_5d"),
+                    outcome_20d=outcome.get("outcome_20d"),
+                    was_correct=outcome.get("was_correct"),
                 ))
             return entries
         except Exception as exc:
             logger.debug("[AgentMemory] get_stock_history failed: %s", exc)
             return []
+
+    @staticmethod
+    def _load_backtest_outcomes(db: Any, history_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+        """Batch-load completed backtest outcomes keyed by ``analysis_history_id``."""
+        if not history_ids or not hasattr(db, "session_scope"):
+            return {}
+        try:
+            from sqlalchemy import select
+            from src.storage import BacktestResult
+
+            with db.session_scope() as session:
+                rows = session.execute(
+                    select(
+                        BacktestResult.analysis_history_id,
+                        BacktestResult.eval_window_days,
+                        BacktestResult.stock_return_pct,
+                        BacktestResult.direction_correct,
+                        BacktestResult.outcome,
+                        BacktestResult.evaluated_at,
+                        BacktestResult.id,
+                    ).where(
+                        BacktestResult.analysis_history_id.in_(history_ids),
+                        BacktestResult.eval_status == "completed",
+                    )
+                ).all()
+        except Exception as exc:
+            logger.debug("[AgentMemory] _load_backtest_outcomes failed: %s", exc)
+            return {}
+
+        # Keep the latest completed row per (analysis_history_id, eval_window_days).
+        by_history_window: Dict[int, Dict[int, Any]] = {}
+        for row in rows:
+            hid, window, ret_pct, dir_ok, outcome_str, eval_at, row_id = row
+            win_map = by_history_window.setdefault(int(hid), {})
+            key = int(window)
+            sort_key = (eval_at.isoformat() if eval_at is not None else "", int(row_id or 0))
+            prev = win_map.get(key)
+            if prev is None or sort_key >= prev["sort_key"]:
+                win_map[key] = {
+                    "sort_key": sort_key,
+                    "stock_return_pct": (float(ret_pct) if isinstance(ret_pct, (int, float)) and not isinstance(ret_pct, bool) else None),
+                    "direction_correct": dir_ok if isinstance(dir_ok, bool) else None,
+                    "outcome": (str(outcome_str).strip().lower() if outcome_str is not None else ""),
+                }
+
+        results: Dict[int, Dict[str, Any]] = {}
+        for hid, win_map in by_history_window.items():
+            # Prefer default 10d window for was_correct, then 20d, 5d, or latest available window.
+            primary = None
+            for preferred_window in (10, 20, 5):
+                if preferred_window in win_map:
+                    primary = win_map[preferred_window]
+                    break
+            if primary is None and win_map:
+                primary = win_map[max(win_map)]
+
+            was_correct: Optional[bool] = None
+            if primary is not None:
+                if primary["direction_correct"] is not None:
+                    was_correct = primary["direction_correct"]
+                elif primary["outcome"] == "win":
+                    was_correct = True
+                elif primary["outcome"] == "loss":
+                    was_correct = False
+
+            results[hid] = {
+                "outcome_5d": win_map[5]["stock_return_pct"] if 5 in win_map else None,
+                "outcome_20d": win_map[20]["stock_return_pct"] if 20 in win_map else None,
+                "was_correct": was_correct,
+            }
+        return results
 
     # -----------------------------------------------------------------
     # Decision-signal review (read-only feedback loop, Issue #1903)
@@ -222,8 +303,9 @@ class AgentMemory:
     ) -> CalibrationResult:
         """Compute confidence calibration for an agent or skill.
 
-        When ``AGENT_MEMORY_ENABLED=false`` or insufficient samples,
-        returns a neutral calibration (factor = 1.0).
+        When ``AGENT_MEMORY_ENABLED=false``, insufficient samples, or no real
+        ``avg_confidence`` is present in the summary (current ``backtest_summaries``
+        schema does not store ``avg_confidence``), returns neutral (factor = 1.0).
         """
         result = CalibrationResult(agent_name=agent_name)
 
@@ -278,9 +360,10 @@ class AgentMemory:
     # -----------------------------------------------------------------
 
     def get_skill_performance(self, skill_id: str) -> Dict[str, Any]:
-        """Get performance metrics for a skill.
+        """Get legacy backtest performance metrics for a skill.
 
-        Used by :class:`SkillAggregator` for weight computation.
+        Note: ``BacktestService.get_skill_summary()`` currently returns ``None``;
+        live auto-weighting uses ``SkillOpinionWeightService`` instead.
         """
         if not self.enabled:
             return {"available": False}
