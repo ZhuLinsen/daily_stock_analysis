@@ -20,6 +20,43 @@ KNOWN_AUTHOR_LOGINS = {
     "Alfred": "massif-01",
     "massif0601@gmail.com": "massif-01",
 }
+DOWNLOADS_START_MARKER = "<!-- release-downloads:start -->"
+DOWNLOADS_END_MARKER = "<!-- release-downloads:end -->"
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_DOWNLOADS_MARKER_BLOCK_RE = re.compile(
+    rf"(?:^\n+|\n+)?^[ \t]*{re.escape(DOWNLOADS_START_MARKER)}[ \t]*\n.*?"
+    rf"^[ \t]*{re.escape(DOWNLOADS_END_MARKER)}[ \t]*(?:\n+|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+_GENERATED_MATRIX_ROW_PATTERN = (
+    r"[ \t]*\|[ \t]*(?:Windows|macOS|Checksums)[ \t]*\|"
+    r"[^\n|]*\|"
+    r"[^\n|]*\|"
+    r"[^\n|]*(?:"
+    r"daily-stock-analysis-(?:windows-(?:installer|noinstall)|macos-(?:arm64|x64))-v\d+\.\d+\.\d+\.(?:exe|zip|dmg)"
+    r"|SHA256SUMS\.txt"
+    r")[^\n|]*\|"
+    r"[^\n]*\|[ \t]*"
+)
+_GENERATED_MATRIX_CORE_PATTERN = (
+    r"[ \t]*\|[ \t]*Platform[ \t]*\|[ \t]*Architecture[ \t]*\|[ \t]*Package[ \t]*\|"
+    r"[ \t]*Download[ \t]*\|[ \t]*Notes[ \t]*\|[ \t]*\n"
+    r"[ \t]*\|(?:[ \t]*:?-{3,}:?[ \t]*\|){5}[ \t]*"
+    rf"(?:\n{_GENERATED_MATRIX_ROW_PATTERN})+"
+)
+_EMPTY_AFTER_TABLE_DOWNLOADS_SECTION_RE = re.compile(
+    rf"(?:^\n+|\n+)?^#{{2,3}}[ \t]+Downloads[ \t]*\n(?:[ \t]*\n)*{_GENERATED_MATRIX_CORE_PATTERN}"
+    r"(?:(?:[ \t]*\n)+(?=^#{1,6}[ \t]+)|(?:[ \t]*\n)*[ \t]*\Z)",
+    re.MULTILINE,
+)
+_STANDALONE_GENERATED_MATRIX_RE = re.compile(
+    rf"(?:^\n+|\n+)?^{_GENERATED_MATRIX_CORE_PATTERN}[ \t]*(?:\n+|\Z)",
+    re.MULTILINE,
+)
+_DOWNLOADS_ORPHAN_MARKER_RE = re.compile(
+    rf"^[ \t]*(?:{re.escape(DOWNLOADS_START_MARKER)}|{re.escape(DOWNLOADS_END_MARKER)})[ \t]*(?:\n+|\Z)",
+    re.MULTILINE,
+)
 
 
 def _run_git(*args: str) -> str:
@@ -179,6 +216,99 @@ def _changelog_text(tag: str) -> str:
     return CHANGELOG.read_text(encoding="utf-8")
 
 
+def _normalized_github_repo(raw_repo: str | None = None) -> str:
+    repo = (os.environ.get("GITHUB_REPOSITORY", "") if raw_repo is None else raw_repo).strip()
+    if not repo or not _GITHUB_REPO_RE.fullmatch(repo):
+        return ""
+    owner, name = repo.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        return ""
+    return repo
+
+
+def _release_download_rows(tag: str) -> list[tuple[str, str, str, str, str]]:
+    _version(tag)
+    return [
+        (
+            "Windows",
+            "x64",
+            "Installer (`.exe`)",
+            f"daily-stock-analysis-windows-installer-{tag}.exe",
+            "Recommended, auto-update supported",
+        ),
+        (
+            "Windows",
+            "x64",
+            "Portable (`.zip`)",
+            f"daily-stock-analysis-windows-noinstall-{tag}.zip",
+            "Extract and run",
+        ),
+        (
+            "macOS",
+            "Apple Silicon (`arm64`)",
+            "Disk Image (`.dmg`)",
+            f"daily-stock-analysis-macos-arm64-{tag}.dmg",
+            "M1/M2/M3/M4+",
+        ),
+        (
+            "macOS",
+            "Intel (`x64`)",
+            "Disk Image (`.dmg`)",
+            f"daily-stock-analysis-macos-x64-{tag}.dmg",
+            "Intel Macs",
+        ),
+        (
+            "Checksums",
+            "All",
+            "`SHA256SUMS.txt`",
+            "SHA256SUMS.txt",
+            "Compare with `Get-FileHash -Algorithm SHA256` (Windows) or `shasum -a 256` (macOS)",
+        ),
+    ]
+
+
+def _format_download_target(repo: str, tag: str, filename: str) -> str:
+    if repo:
+        return f"[`{filename}`](https://github.com/{repo}/releases/download/{tag}/{filename})"
+    return f"`{filename}`"
+
+
+def _downloads_section(tag: str, repo: str | None = None) -> list[str]:
+    normalized_repo = _normalized_github_repo(repo)
+    lines = [
+        DOWNLOADS_START_MARKER,
+        "### Downloads",
+        "",
+        "| Platform | Architecture | Package | Download | Notes |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for platform, arch, package, filename, note in _release_download_rows(tag):
+        target = _format_download_target(normalized_repo, tag, filename)
+        lines.append(f"| {platform} | {arch} | {package} | {target} | {note} |")
+    lines.append(DOWNLOADS_END_MARKER)
+    return lines
+
+
+def _replace_stripped_block(match: re.Match[str]) -> str:
+    source = match.string
+    if match.start() == 0 or match.end() == len(source):
+        return ""
+    return "\n\n"
+
+
+def _strip_downloads_section(body: str) -> str:
+    cleaned = body.replace("\r\n", "\n")
+    if _DOWNLOADS_MARKER_BLOCK_RE.search(cleaned):
+        cleaned = _DOWNLOADS_MARKER_BLOCK_RE.sub(_replace_stripped_block, cleaned)
+    else:
+        cleaned = _DOWNLOADS_ORPHAN_MARKER_RE.sub("", cleaned)
+        cleaned = _EMPTY_AFTER_TABLE_DOWNLOADS_SECTION_RE.sub(_replace_stripped_block, cleaned)
+        cleaned = _STANDALONE_GENERATED_MATRIX_RE.sub(_replace_stripped_block, cleaned)
+    if not cleaned.strip():
+        return ""
+    return cleaned.strip("\n")
+
+
 def build(tag: str) -> str:
     previous_tag = _previous_tag(tag)
     # GitHub applies the categories and exclusions configured in .github/release.yml.
@@ -197,6 +327,8 @@ def build(tag: str) -> str:
     contributors = _contributors(previous_tag, tag)
 
     lines = [f"## {tag}", ""]
+    lines.extend(_downloads_section(tag))
+    lines.append("")
     if highlights:
         lines.append("### Highlights")
         lines.extend(f"- {item}" for item in highlights)
@@ -226,7 +358,10 @@ def archive_release(tag: str) -> None:
     if release["isDraft"] or not release["publishedAt"] or not body:
         raise ValueError(f"{tag} needs published release notes before it can be archived")
     date = release["publishedAt"][:10]
-    body = body.removeprefix(f"## {tag}\n").lstrip()
+    body = re.sub(rf"^## {re.escape(tag)}[ \t]*(?:\n+|\Z)", "", body)
+    body = _strip_downloads_section(body)
+    if not body:
+        raise ValueError(f"{tag} needs published release notes before it can be archived")
     entry = f"## [{tag[1:]}] - {date}\n\n{body}\n\n"
     references = re.search(r"^\[Unreleased\]: .+$", text, re.MULTILINE)
     end_of_versions = references.start() if references else len(text)
