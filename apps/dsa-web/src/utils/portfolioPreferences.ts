@@ -3,6 +3,8 @@ import type { PortfolioAccountItem, PortfolioCostMethod } from '../types/portfol
 
 export const PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY = 'dsa.portfolio.selectedAccount';
 export const PORTFOLIO_COST_METHOD_STORAGE_KEY = 'dsa.portfolio.costMethod';
+export const PORTFOLIO_RETIRED_ACCOUNT_STORAGE_KEY = 'dsa.portfolio.retiredAccount';
+export const PORTFOLIO_ADVANCED_ACCOUNT_STORAGE_KEY = 'dsa.portfolio.advancedAccount';
 
 export type PortfolioAccountSelection = 'all' | number;
 
@@ -41,6 +43,8 @@ export type DesktopPortfolioPreferences = {
   clearedStale?: boolean;
 };
 
+export type DesktopPortfolioPreferenceWriteListener = (result: PortfolioPreferenceWriteResult) => void;
+
 type DesktopSessionFallback = {
   runtime: DesktopRuntimeApi;
   selectedAccount?: StoredPortfolioAccountPreference;
@@ -48,13 +52,44 @@ type DesktopSessionFallback = {
   clearedStale: boolean;
 };
 
+type StoredAdvancedAccountEntry = {
+  baseRaw: string;
+  fingerprint: StoredPortfolioAccountFingerprint;
+};
+
 const POSITIVE_INTEGER_PATTERN = /^[1-9]\d*$/;
+const MAX_RETIRED_ACCOUNT_TOKENS = 16;
+
 let desktopSessionFallback: DesktopSessionFallback | null = null;
-let desktopWriteQueue: Promise<unknown> = Promise.resolve();
+let desktopQueueByRuntime = new WeakMap<DesktopRuntimeApi, Promise<unknown>>();
+const desktopWriteListeners = new Set<DesktopPortfolioPreferenceWriteListener>();
 
 export function resetDesktopPortfolioPreferencesSessionState(): void {
   desktopSessionFallback = null;
-  desktopWriteQueue = Promise.resolve();
+  desktopQueueByRuntime = new WeakMap<DesktopRuntimeApi, Promise<unknown>>();
+  desktopWriteListeners.clear();
+}
+
+export function subscribeDesktopPortfolioPreferenceWriteOutcome(
+  listener: DesktopPortfolioPreferenceWriteListener,
+): () => void {
+  desktopWriteListeners.add(listener);
+  return () => {
+    desktopWriteListeners.delete(listener);
+  };
+}
+
+function enqueueDesktopOperation<T>(
+  runtime: DesktopRuntimeApi,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = desktopQueueByRuntime.get(runtime) ?? Promise.resolve();
+  const next = previous.then(operation, operation);
+  desktopQueueByRuntime.set(
+    runtime,
+    next.then(() => undefined, () => undefined),
+  );
+  return next;
 }
 
 export function getPortfolioPreferencesStorage(): Storage | null {
@@ -116,6 +151,20 @@ export function buildPortfolioAccountFingerprint(
   };
 }
 
+function isSameAccountStaticIdentity(
+  left: StoredPortfolioAccountFingerprint,
+  right: StoredPortfolioAccountFingerprint,
+): boolean {
+  return (
+    left.accountId === right.accountId
+    && left.name === right.name
+    && left.broker === right.broker
+    && left.market === right.market
+    && left.baseCurrency === right.baseCurrency
+    && left.createdAt === right.createdAt
+  );
+}
+
 export function matchesPortfolioAccountFingerprint(
   account: PortfolioAccountItem,
   saved: StoredPortfolioAccountFingerprint,
@@ -127,15 +176,14 @@ export function matchesPortfolioAccountFingerprint(
   if (!current) {
     return false;
   }
-  return (
-    current.accountId === saved.accountId
-    && current.name === saved.name
-    && current.broker === saved.broker
-    && current.market === saved.market
-    && current.baseCurrency === saved.baseCurrency
-    && current.createdAt === saved.createdAt
-    && current.ledgerScope === saved.ledgerScope
-  );
+  const scopeMatches = current.ledgerScope === saved.ledgerScope
+    || (
+      Array.isArray(account.previousLedgerScopes)
+      && account.previousLedgerScopes.some(
+        (item) => typeof item === 'string' && item.trim() === saved.ledgerScope,
+      )
+    );
+  return isSameAccountStaticIdentity(current, saved) && scopeMatches;
 }
 
 export function parseStoredPortfolioAccountObject(raw: unknown): StoredPortfolioAccountPreference | null {
@@ -197,6 +245,47 @@ export function parseStoredPortfolioAccountRaw(raw?: string | null): StoredPortf
   }
 }
 
+function readRetiredAccountTokens(storage: Storage): string[] {
+  try {
+    const raw = storage.getItem(PORTFOLIO_RETIRED_ACCOUNT_STORAGE_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is string => typeof item === 'string' && item.length > 0 && item !== 'all');
+    }
+    if (typeof parsed === 'string' && parsed.length > 0 && parsed !== 'all') {
+      return [parsed];
+    }
+  } catch {
+    // Ignore malformed sidecar state.
+  }
+  return [];
+}
+
+function readAdvancedAccountEntry(storage: Storage): StoredAdvancedAccountEntry | null {
+  try {
+    const raw = storage.getItem(PORTFOLIO_ADVANCED_ACCOUNT_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
+    const baseRaw = typeof record.baseRaw === 'string' ? record.baseRaw : '';
+    const fingerprint = parseStoredPortfolioAccountObject(record.fingerprint);
+    if (!baseRaw || baseRaw === 'all' || !fingerprint || fingerprint === 'all') {
+      return null;
+    }
+    return { baseRaw, fingerprint };
+  } catch {
+    return null;
+  }
+}
+
 export function readStoredPortfolioAccountSnapshot(
   storage: Storage | null = getPortfolioPreferencesStorage(),
 ): StoredPortfolioAccountSnapshot {
@@ -205,10 +294,33 @@ export function readStoredPortfolioAccountSnapshot(
   }
   try {
     const raw = storage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY);
-    return {
-      raw,
-      value: parseStoredPortfolioAccountRaw(raw),
-    };
+    if (!raw) {
+      return { raw: null, value: null };
+    }
+    if (raw === 'all') {
+      return { raw: 'all', value: 'all' };
+    }
+    const retiredTokens = readRetiredAccountTokens(storage);
+    if (retiredTokens.includes(raw)) {
+      return { raw: 'all', value: 'all' };
+    }
+    const baseValue = parseStoredPortfolioAccountRaw(raw);
+    if (!baseValue || baseValue === 'all') {
+      return { raw, value: baseValue };
+    }
+    const advanced = readAdvancedAccountEntry(storage);
+    if (
+      advanced
+      && advanced.baseRaw === raw
+      && isSameAccountStaticIdentity(advanced.fingerprint, baseValue)
+    ) {
+      const advancedRaw = serializeStoredPortfolioAccount(advanced.fingerprint);
+      if (retiredTokens.includes(advancedRaw)) {
+        return { raw: 'all', value: 'all' };
+      }
+      return { raw: advancedRaw, value: advanced.fingerprint };
+    }
+    return { raw, value: baseValue };
   } catch {
     return { raw: null, value: null };
   }
@@ -240,36 +352,143 @@ function evictStaleStorageKey(storage: Storage, key: string): boolean {
   }
 }
 
+function matchesExpectedAccountPreference(
+  current: StoredPortfolioAccountPreference | null,
+  expected: StoredPortfolioAccountPreference | null,
+  expectedLedgerScopes?: string[],
+): boolean {
+  if (JSON.stringify(current) === JSON.stringify(expected)) {
+    return true;
+  }
+  if (
+    !current
+    || current === 'all'
+    || !expected
+    || expected === 'all'
+    || !Array.isArray(expectedLedgerScopes)
+  ) {
+    return false;
+  }
+  const allowedScopes = new Set(
+    expectedLedgerScopes
+      .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+      .map((item) => item.trim()),
+  );
+  allowedScopes.add(expected.ledgerScope);
+  return isSameAccountStaticIdentity(current, expected) && allowedScopes.has(current.ledgerScope);
+}
+
 export function writeStoredPortfolioAccount(
   preference: StoredPortfolioAccountPreference,
   storage: Storage | null = getPortfolioPreferencesStorage(),
-  options: { expectedRaw?: string | null } = {},
+  options: {
+    expectedRaw?: string | null;
+    expectedAccount?: StoredPortfolioAccountFingerprint | null;
+    expectedLedgerScopes?: string[];
+  } = {},
 ): PortfolioPreferenceWriteResult {
   if (!storage) {
     return { ok: false, skipped: false, clearedStale: false };
   }
 
-  if ('expectedRaw' in options) {
+  const hasConditionalGuard = 'expectedRaw' in options || 'expectedAccount' in options;
+  if (hasConditionalGuard) {
+    // Web Storage has no cross-process lock between getItem and setItem (HTML Standard).
+    // Conditional fallbacks and scope advances NEVER overwrite PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY;
+    // they write only to disjoint sidecar keys keyed to the exact retired/base raw token so a
+    // concurrent explicit selection written to PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY in another
+    // window/process can never be clobbered.
+    let rawSelected: string | null = null;
+    let currentSnapshot: StoredPortfolioAccountSnapshot = { raw: null, value: null };
     try {
-      const currentRaw = storage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY);
-      if (currentRaw !== options.expectedRaw) {
-        return { ok: true, skipped: true, clearedStale: false };
+      rawSelected = storage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY);
+      currentSnapshot = readStoredPortfolioAccountSnapshot(storage);
+    } catch {
+      return { ok: false, skipped: false, clearedStale: false };
+    }
+
+    const expectedRawMatches = (
+      'expectedRaw' in options
+      && options.expectedRaw !== undefined
+      && (rawSelected === options.expectedRaw || currentSnapshot.raw === options.expectedRaw)
+    );
+    const expectedAccountMatches = Boolean(
+      options.expectedAccount
+      && matchesExpectedAccountPreference(
+        currentSnapshot.value,
+        options.expectedAccount,
+        options.expectedLedgerScopes,
+      ),
+    );
+
+    if (!expectedRawMatches && !expectedAccountMatches) {
+      return { ok: true, skipped: true, clearedStale: false };
+    }
+
+    if (preference === 'all') {
+      const tokensToRetire = [
+        rawSelected,
+        currentSnapshot.raw,
+        options.expectedRaw ?? null,
+      ].filter((token): token is string => typeof token === 'string' && token.length > 0 && token !== 'all');
+      if (tokensToRetire.length === 0) {
+        return { ok: true, skipped: false, clearedStale: false };
       }
+      try {
+        const existing = readRetiredAccountTokens(storage);
+        const merged = [...existing.filter((item) => !tokensToRetire.includes(item)), ...tokensToRetire]
+          .slice(-MAX_RETIRED_ACCOUNT_TOKENS);
+        storage.setItem(PORTFOLIO_RETIRED_ACCOUNT_STORAGE_KEY, JSON.stringify(merged));
+        return { ok: true, skipped: false, clearedStale: false };
+      } catch {
+        return { ok: false, skipped: false, clearedStale: false };
+      }
+    }
+
+    if (!rawSelected || rawSelected === 'all') {
+      return { ok: true, skipped: true, clearedStale: false };
+    }
+    try {
+      const entry: StoredAdvancedAccountEntry = {
+        baseRaw: rawSelected,
+        fingerprint: preference,
+      };
+      storage.setItem(PORTFOLIO_ADVANCED_ACCOUNT_STORAGE_KEY, JSON.stringify(entry));
+      return { ok: true, skipped: false, clearedStale: false };
     } catch {
       return { ok: false, skipped: false, clearedStale: false };
     }
   }
 
+  const serialized = serializeStoredPortfolioAccount(preference);
   try {
-    storage.setItem(
-      PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY,
-      serializeStoredPortfolioAccount(preference),
-    );
+    storage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, serialized);
+    if (serialized !== 'all') {
+      const retired = readRetiredAccountTokens(storage);
+      if (retired.includes(serialized)) {
+        const filtered = retired.filter((item) => item !== serialized);
+        if (filtered.length === 0) {
+          storage.removeItem(PORTFOLIO_RETIRED_ACCOUNT_STORAGE_KEY);
+        } else {
+          storage.setItem(PORTFOLIO_RETIRED_ACCOUNT_STORAGE_KEY, JSON.stringify(filtered));
+        }
+      }
+      const advanced = readAdvancedAccountEntry(storage);
+      if (advanced && advanced.baseRaw === serialized && serializeStoredPortfolioAccount(advanced.fingerprint) !== serialized) {
+        storage.removeItem(PORTFOLIO_ADVANCED_ACCOUNT_STORAGE_KEY);
+      }
+    }
     return { ok: true, skipped: false, clearedStale: false };
   } catch {
     // Evict any stale selection so a previously saved single account cannot
     // silently revive on the next mount when storage quota rejects writes.
     const clearedStale = evictStaleStorageKey(storage, PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY);
+    try {
+      storage.removeItem(PORTFOLIO_RETIRED_ACCOUNT_STORAGE_KEY);
+      storage.removeItem(PORTFOLIO_ADVANCED_ACCOUNT_STORAGE_KEY);
+    } catch {
+      // Best-effort cleanup of sidecar keys.
+    }
     return { ok: false, skipped: false, clearedStale };
   }
 }
@@ -301,69 +520,103 @@ export function hasDesktopPortfolioPreferencesBridge(): boolean {
 
 export async function readDesktopPortfolioPreferences(): Promise<DesktopPortfolioPreferences | null> {
   const runtime = getDesktopRuntimeApi();
-  if (!runtime || typeof runtime.getPortfolioPreferences !== 'function') {
+  const getPortfolioPreferences = runtime?.getPortfolioPreferences;
+  if (!runtime || typeof getPortfolioPreferences !== 'function') {
     return null;
   }
-  let base: DesktopPortfolioPreferences = {
-    selectedAccount: null,
-    costMethod: null,
-    writeFailed: false,
-    clearedStale: false,
-  };
-  try {
-    const raw = await runtime.getPortfolioPreferences();
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      const record = raw as Record<string, unknown>;
-      base = {
-        selectedAccount: parseStoredPortfolioAccountObject(record.selectedAccount),
-        costMethod: record.costMethod === 'avg' || record.costMethod === 'fifo'
-          ? record.costMethod
-          : null,
-        writeFailed: record.writeFailed === true,
-        clearedStale: record.clearedStale === true,
+
+  // Serialize reads behind queued writes on the same runtime so remounting
+  // /portfolio while preference writes are still in flight never reads pre-queue stale values.
+  return enqueueDesktopOperation(runtime, async () => {
+    let base: DesktopPortfolioPreferences = {
+      selectedAccount: null,
+      costMethod: null,
+      writeFailed: false,
+      clearedStale: false,
+    };
+    try {
+      const raw = await getPortfolioPreferences.call(runtime);
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const record = raw as Record<string, unknown>;
+        base = {
+          selectedAccount: parseStoredPortfolioAccountObject(record.selectedAccount),
+          costMethod: record.costMethod === 'avg' || record.costMethod === 'fifo'
+            ? record.costMethod
+            : null,
+          writeFailed: record.writeFailed === true,
+          clearedStale: record.clearedStale === true,
+        };
+      }
+    } catch {
+      if (!desktopSessionFallback || desktopSessionFallback.runtime !== runtime) {
+        return null;
+      }
+    }
+
+    if (desktopSessionFallback && desktopSessionFallback.runtime === runtime) {
+      return {
+        selectedAccount: desktopSessionFallback.selectedAccount !== undefined
+          ? desktopSessionFallback.selectedAccount
+          : base.selectedAccount,
+        costMethod: desktopSessionFallback.costMethod !== undefined
+          ? desktopSessionFallback.costMethod
+          : base.costMethod,
+        writeFailed: true,
+        clearedStale: desktopSessionFallback.clearedStale,
       };
     }
-  } catch {
-    // If the IPC read fails while a same-session write override exists, keep
-    // the in-session override instead of reviving stale defaults.
-    if (!desktopSessionFallback || desktopSessionFallback.runtime !== runtime) {
-      return null;
-    }
-  }
-
-  if (desktopSessionFallback && desktopSessionFallback.runtime === runtime) {
-    return {
-      selectedAccount: desktopSessionFallback.selectedAccount !== undefined
-        ? desktopSessionFallback.selectedAccount
-        : base.selectedAccount,
-      costMethod: desktopSessionFallback.costMethod !== undefined
-        ? desktopSessionFallback.costMethod
-        : base.costMethod,
-      writeFailed: true,
-      clearedStale: desktopSessionFallback.clearedStale,
-    };
-  }
-  return base;
+    return base;
+  });
 }
 
-export async function writeDesktopPortfolioPreferences(payload: {
-  selectedAccount?: StoredPortfolioAccountPreference;
-  expectedSelectedAccount?: StoredPortfolioAccountPreference | null;
-  costMethod?: PortfolioCostMethod;
-}): Promise<PortfolioPreferenceWriteResult> {
+export async function writeDesktopPortfolioPreferences(
+  payload: {
+    selectedAccount?: StoredPortfolioAccountPreference;
+    expectedSelectedAccount?: StoredPortfolioAccountPreference | null;
+    expectedLedgerScopes?: string[];
+    costMethod?: PortfolioCostMethod;
+  },
+  options: { silentOutcome?: boolean } = {},
+): Promise<PortfolioPreferenceWriteResult> {
   const runtime = getDesktopRuntimeApi();
   const setPortfolioPreferences = runtime?.setPortfolioPreferences;
   if (!runtime || typeof setPortfolioPreferences !== 'function') {
     return { ok: false, skipped: false, clearedStale: false };
   }
 
+  const notifyOutcome = (outcome: PortfolioPreferenceWriteResult) => {
+    if (options.silentOutcome || outcome.skipped) {
+      return;
+    }
+    desktopWriteListeners.forEach((listener) => {
+      try {
+        listener(outcome);
+      } catch {
+        // Ignore listener errors.
+      }
+    });
+  };
+
   const execute = async (): Promise<PortfolioPreferenceWriteResult> => {
     const activeFallback = desktopSessionFallback && desktopSessionFallback.runtime === runtime
       ? desktopSessionFallback
       : null;
 
-    const effectivePayload: Record<string, unknown> = { ...payload };
     const hasCasAccountGuard = 'expectedSelectedAccount' in payload;
+    if (
+      hasCasAccountGuard
+      && activeFallback
+      && activeFallback.selectedAccount !== undefined
+      && !matchesExpectedAccountPreference(
+        activeFallback.selectedAccount,
+        payload.expectedSelectedAccount ?? null,
+        payload.expectedLedgerScopes,
+      )
+    ) {
+      return { ok: true, skipped: true, clearedStale: false };
+    }
+
+    const effectivePayload: Record<string, unknown> = { ...payload };
     if (activeFallback) {
       if (
         !hasCasAccountGuard
@@ -418,7 +671,9 @@ export async function writeDesktopPortfolioPreferences(payload: {
           clearedStale,
         };
       }
-      return { ok, skipped, clearedStale };
+      const outcome = { ok, skipped, clearedStale };
+      notifyOutcome(outcome);
+      return outcome;
     } catch {
       desktopSessionFallback = {
         runtime,
@@ -430,11 +685,11 @@ export async function writeDesktopPortfolioPreferences(payload: {
           : activeFallback?.costMethod,
         clearedStale: false,
       };
-      return { ok: false, skipped: false, clearedStale: false };
+      const outcome = { ok: false, skipped: false, clearedStale: false };
+      notifyOutcome(outcome);
+      return outcome;
     }
   };
 
-  const run = desktopWriteQueue.then(execute, execute);
-  desktopWriteQueue = run.then(() => undefined, () => undefined);
-  return run;
+  return enqueueDesktopOperation(runtime, execute);
 }

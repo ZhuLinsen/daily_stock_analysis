@@ -86,6 +86,7 @@ const MAC_DESKTOP_SYSTEM_PATH_ENTRIES = Object.freeze([
 const DESKTOP_BACKEND_PATH_DELIMITER = isWindows ? ';' : ':';
 const DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES = Object.freeze([
   '.env',
+  DESKTOP_PORTFOLIO_PREFERENCES_FILE,
   path.join('data', 'stock_analysis.db'),
   path.join('data', 'stock_analysis.db-wal'),
   path.join('data', 'stock_analysis.db-shm'),
@@ -3682,6 +3683,36 @@ function readDesktopPortfolioPreferences({ appDir = resolveAppDir(), fsImpl = fs
   }
 }
 
+function matchesDesktopExpectedPortfolioAccount(currentAccount, expectedAccount, rawAllowedScopes) {
+  if (JSON.stringify(currentAccount) === JSON.stringify(expectedAccount)) {
+    return true;
+  }
+  if (
+    !currentAccount
+    || currentAccount === 'all'
+    || !expectedAccount
+    || expectedAccount === 'all'
+    || !Array.isArray(rawAllowedScopes)
+  ) {
+    return false;
+  }
+  const allowedScopes = new Set(
+    rawAllowedScopes
+      .filter((item) => typeof item === 'string' && item.trim())
+      .map((item) => item.trim().slice(0, 128))
+  );
+  allowedScopes.add(expectedAccount.ledgerScope);
+  return (
+    currentAccount.accountId === expectedAccount.accountId
+    && currentAccount.name === expectedAccount.name
+    && currentAccount.broker === expectedAccount.broker
+    && currentAccount.market === expectedAccount.market
+    && currentAccount.baseCurrency === expectedAccount.baseCurrency
+    && currentAccount.createdAt === expectedAccount.createdAt
+    && allowedScopes.has(currentAccount.ledgerScope)
+  );
+}
+
 function writeDesktopPortfolioPreferences(payload, { appDir = resolveAppDir(), fsImpl = fs } = {}) {
   const filePath = resolveDesktopPortfolioPreferencesPath(appDir);
   const resolvedPath = path.resolve(filePath);
@@ -3694,7 +3725,7 @@ function writeDesktopPortfolioPreferences(payload, { appDir = resolveAppDir(), f
 
   if (Object.prototype.hasOwnProperty.call(input, 'expectedSelectedAccount')) {
     const expected = sanitizePortfolioAccountFingerprint(input.expectedSelectedAccount);
-    if (JSON.stringify(currentPrefs.selectedAccount) !== JSON.stringify(expected)) {
+    if (!matchesDesktopExpectedPortfolioAccount(currentPrefs.selectedAccount, expected, input.expectedLedgerScopes)) {
       return { ok: true, skipped: true, clearedStale: false, preferences: currentPrefs };
     }
   }

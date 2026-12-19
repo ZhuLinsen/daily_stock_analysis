@@ -37,6 +37,7 @@ class PortfolioAccountItem(BaseModel):
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     ledger_scope: Optional[str] = None
+    previous_ledger_scopes: Optional[List[str]] = None
 
 
 class PortfolioAccountListResponse(BaseModel):
@@ -81,10 +82,12 @@ class PortfolioCorporateActionCreateRequest(BaseModel):
 
 class PortfolioEventCreatedResponse(BaseModel):
     id: int
+    ledger_scope: Optional[str] = None
 
 
 class PortfolioDeleteResponse(BaseModel):
     deleted: int
+    ledger_scope: Optional[str] = None
 
 
 class PortfolioTradeListItem(BaseModel):
@@ -250,6 +253,7 @@ class PortfolioImportCommitResponse(BaseModel):
     failed_count: int
     dry_run: bool
     errors: List[str] = Field(default_factory=list)
+    ledger_scope: Optional[str] = None
 
 
 class PortfolioImportBrokerItem(BaseModel):

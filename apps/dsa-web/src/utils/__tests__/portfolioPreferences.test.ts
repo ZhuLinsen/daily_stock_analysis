@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  PORTFOLIO_ADVANCED_ACCOUNT_STORAGE_KEY,
   PORTFOLIO_COST_METHOD_STORAGE_KEY,
+  PORTFOLIO_RETIRED_ACCOUNT_STORAGE_KEY,
   PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY,
   buildPortfolioAccountFingerprint,
   matchesPortfolioAccountFingerprint,
@@ -28,6 +30,7 @@ const SAMPLE_ACCOUNT = {
   createdAt: '2026-03-19T00:00:00Z',
   updatedAt: '2026-03-19T00:00:00Z',
   ledgerScope: 'db-scope-a',
+  previousLedgerScopes: [] as string[],
 };
 
 describe('portfolioPreferences', () => {
@@ -65,7 +68,7 @@ describe('portfolioPreferences', () => {
     expect(normalizeStoredPortfolioCostMethod(null)).toBe('fifo');
   });
 
-  it('builds, serializes, and strictly verifies account fingerprints against cross-DB and backup-clone collisions', () => {
+  it('builds, serializes, and verifies fingerprints across linear lineage while rejecting cross-DB or diverged clones (OR-COR-a30105fc)', () => {
     const fingerprint = buildPortfolioAccountFingerprint(SAMPLE_ACCOUNT);
     expect(fingerprint).toEqual({
       accountId: 2,
@@ -78,9 +81,27 @@ describe('portfolioPreferences', () => {
     });
 
     expect(matchesPortfolioAccountFingerprint(SAMPLE_ACCOUNT, fingerprint!)).toBe(true);
-    // Cloned backup database with identical account row fields but different ledgerScope must NOT match.
+    // Linear tracked write on the SAME ledger advances ledgerScope while keeping db-scope-a in previousLedgerScopes.
     expect(
-      matchesPortfolioAccountFingerprint({ ...SAMPLE_ACCOUNT, ledgerScope: 'db-scope-b' }, fingerprint!),
+      matchesPortfolioAccountFingerprint(
+        {
+          ...SAMPLE_ACCOUNT,
+          ledgerScope: 'db-scope-a-after-trade',
+          previousLedgerScopes: ['db-scope-a'],
+        },
+        fingerprint!,
+      ),
+    ).toBe(true);
+    // Diverged backup clone or in-place legacy overwrite rotates ledgerScope and clears previousLedgerScopes.
+    expect(
+      matchesPortfolioAccountFingerprint(
+        {
+          ...SAMPLE_ACCOUNT,
+          ledgerScope: 'db-scope-b-diverged',
+          previousLedgerScopes: [],
+        },
+        fingerprint!,
+      ),
     ).toBe(false);
     // Missing ledgerScope is rejected so unscoped accounts cannot collide across DBs.
     expect(buildPortfolioAccountFingerprint({ ...SAMPLE_ACCOUNT, ledgerScope: null })).toBeNull();
@@ -109,27 +130,97 @@ describe('portfolioPreferences', () => {
     expect(parseStoredPortfolioAccountRaw(serializeStoredPortfolioAccount(fingerprint!))).toEqual(fingerprint);
   });
 
-  it('supports compare-and-swap writes so concurrent tabs are not overwritten', () => {
-    const fingerprint = buildPortfolioAccountFingerprint(SAMPLE_ACCOUNT)!;
-    const rawFingerprint = serializeStoredPortfolioAccount(fingerprint);
-    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, rawFingerprint);
+  it('keeps concurrent explicit selections intact even when written between getItem and setItem (OR-COR-b39a9a6c)', () => {
+    const acc3 = buildPortfolioAccountFingerprint({ ...SAMPLE_ACCOUNT, id: 3, name: 'To Archive' })!;
+    const acc5 = buildPortfolioAccountFingerprint({ ...SAMPLE_ACCOUNT, id: 5, name: 'Window B Choice' })!;
+    const raw3 = serializeStoredPortfolioAccount(acc3);
+    const raw5 = serializeStoredPortfolioAccount(acc5);
 
-    // Another tab switches to 'all' before stale fallback runs.
+    // Case 1: Window B already wrote 'all' before Window A checks.
     window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, 'all');
-
     const skipped = writeStoredPortfolioAccount('all', window.localStorage, {
-      expectedRaw: rawFingerprint,
+      expectedRaw: raw3,
     });
     expect(skipped).toEqual({ ok: true, skipped: true, clearedStale: false });
-    expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe('all');
+    expect(readStoredPortfolioAccountSnapshot(window.localStorage).value).toBe('all');
 
-    // CAS write succeeds when storage still matches expectedRaw.
-    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, rawFingerprint);
-    const written = writeStoredPortfolioAccount('all', window.localStorage, {
-      expectedRaw: rawFingerprint,
+    // Case 2: Single-window retirement resolves effective snapshot to 'all' without clobbering primary key.
+    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, raw3);
+    const retired = writeStoredPortfolioAccount('all', window.localStorage, {
+      expectedRaw: raw3,
     });
-    expect(written).toEqual({ ok: true, skipped: false, clearedStale: false });
-    expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe('all');
+    expect(retired).toEqual({ ok: true, skipped: false, clearedStale: false });
+    expect(readStoredPortfolioAccountSnapshot(window.localStorage)).toEqual({
+      raw: 'all',
+      value: 'all',
+    });
+
+    // Case 3 (exact lockless Web Storage race): Window A reads raw3 in getItem, then BEFORE Window A's
+    // setItem executes, Window B in another browser process saves #5 (raw5). Window A's fallback write
+    // finishes afterward and MUST NOT overwrite Window B's #5!
+    window.localStorage.clear();
+    window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, raw3);
+
+    let injectedConcurrentWindowBWrite = false;
+    const racingStorage = {
+      get length() { return window.localStorage.length; },
+      clear: () => window.localStorage.clear(),
+      key: (index: number) => window.localStorage.key(index),
+      removeItem: (key: string) => window.localStorage.removeItem(key),
+      getItem: (key: string) => {
+        const value = window.localStorage.getItem(key);
+        if (key === PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY && !injectedConcurrentWindowBWrite) {
+          return value;
+        }
+        return value;
+      },
+      setItem: (key: string, value: string) => {
+        if (!injectedConcurrentWindowBWrite) {
+          injectedConcurrentWindowBWrite = true;
+          // Window B writes #5 right after Window A finished getItem and right before Window A's setItem!
+          writeStoredPortfolioAccount(acc5, window.localStorage);
+        }
+        window.localStorage.setItem(key, value);
+      },
+    } as Storage;
+
+    const raceOutcome = writeStoredPortfolioAccount('all', racingStorage, {
+      expectedRaw: raw3,
+    });
+    expect(raceOutcome).toEqual({ ok: true, skipped: false, clearedStale: false });
+    expect(injectedConcurrentWindowBWrite).toBe(true);
+    expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe(raw5);
+    expect(readStoredPortfolioAccountSnapshot(window.localStorage)).toEqual({
+      raw: raw5,
+      value: acc5,
+    });
+  });
+
+  it('advances stored account ledgerScope via sidecar without clobbering concurrent window selections', () => {
+    const acc2V1 = buildPortfolioAccountFingerprint(SAMPLE_ACCOUNT)!;
+    const acc2V2 = { ...acc2V1, ledgerScope: 'db-scope-a-v2' };
+    const acc5 = buildPortfolioAccountFingerprint({ ...SAMPLE_ACCOUNT, id: 5, name: 'Other Window' })!;
+
+    writeStoredPortfolioAccount(acc2V1, window.localStorage);
+    const advanced = writeStoredPortfolioAccount(acc2V2, window.localStorage, {
+      expectedRaw: serializeStoredPortfolioAccount(acc2V1),
+      expectedAccount: acc2V1,
+    });
+    expect(advanced).toEqual({ ok: true, skipped: false, clearedStale: false });
+    expect(window.localStorage.getItem(PORTFOLIO_ADVANCED_ACCOUNT_STORAGE_KEY)).toBeTruthy();
+    expect(readStoredPortfolioAccountSnapshot(window.localStorage).value).toEqual(acc2V2);
+
+    // Retiring acc2V2 afterwards retires both base raw and advanced raw cleanly.
+    writeStoredPortfolioAccount('all', window.localStorage, {
+      expectedRaw: serializeStoredPortfolioAccount(acc2V2),
+      expectedAccount: acc2V2,
+    });
+    expect(readStoredPortfolioAccountSnapshot(window.localStorage).value).toBe('all');
+    expect(window.localStorage.getItem(PORTFOLIO_RETIRED_ACCOUNT_STORAGE_KEY)).toBeTruthy();
+
+    // Selecting #5 ignores old sidecars for #2.
+    writeStoredPortfolioAccount(acc5, window.localStorage);
+    expect(readStoredPortfolioAccountSnapshot(window.localStorage).value).toEqual(acc5);
   });
 
   it('evicts stale keys when storage is readable but setItem throws QuotaExceededError', () => {
@@ -193,6 +284,58 @@ describe('portfolioPreferences', () => {
     expect(setPortfolioPreferences).toHaveBeenLastCalledWith({
       selectedAccount: 'all',
       costMethod: 'avg',
+    });
+  });
+
+  it('serializes desktop reads behind in-flight queued writes so remounts never read stale pre-queue account (OR-COR-3b8afb01)', async () => {
+    const fingerprint = buildPortfolioAccountFingerprint(SAMPLE_ACCOUNT)!;
+    let resolveFirstWrite!: (value: { ok: boolean; skipped: boolean; clearedStale: boolean }) => void;
+    const delayedFirstWrite = new Promise<{ ok: boolean; skipped: boolean; clearedStale: boolean }>((resolve) => {
+      resolveFirstWrite = resolve;
+    });
+
+    const persistedAccount: unknown = fingerprint;
+    let persistedCost = 'avg';
+    const getPortfolioPreferences = vi.fn().mockImplementation(async () => ({
+      selectedAccount: persistedAccount,
+      costMethod: persistedCost,
+    }));
+    const setPortfolioPreferences = vi.fn()
+      .mockImplementationOnce(async (payload: { costMethod?: string }) => {
+        const res = await delayedFirstWrite;
+        if (res.ok && payload.costMethod) {
+          persistedCost = payload.costMethod;
+        }
+        return res;
+      })
+      .mockImplementationOnce(async () => ({
+        ok: false,
+        skipped: false,
+        clearedStale: false,
+      }));
+
+    (window as { dsaDesktop?: unknown }).dsaDesktop = {
+      version: '3.36.0',
+      getPortfolioPreferences,
+      setPortfolioPreferences,
+    };
+
+    // 1. Cost method IPC is still in flight; 2. User switches account to 'all' (queued behind #1);
+    // 3. Remount calls readDesktopPortfolioPreferences() BEFORE #1 resolves.
+    const costWritePromise = writeDesktopPortfolioPreferences({ costMethod: 'fifo' });
+    const accountWritePromise = writeDesktopPortfolioPreferences({ selectedAccount: 'all' });
+    const remountReadPromise = readDesktopPortfolioPreferences();
+
+    expect(getPortfolioPreferences).not.toHaveBeenCalled();
+
+    resolveFirstWrite({ ok: true, skipped: false, clearedStale: false });
+    await Promise.all([costWritePromise, accountWritePromise]);
+
+    expect(await remountReadPromise).toEqual({
+      selectedAccount: 'all',
+      costMethod: 'fifo',
+      writeFailed: true,
+      clearedStale: false,
     });
   });
 
