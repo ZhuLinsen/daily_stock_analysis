@@ -2053,6 +2053,8 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 
 - `get_daily_history` 会先尝试复用本地 `stock_daily` 日线缓存；缓存新鲜且至少覆盖首页默认的 30 条记录时，不再重复请求外部数据源。
 - `get_daily_history` 的 `volume_ratio` 在前期均量非正、无法计算时为 `null`（首根日线仍为 `1.0`）。趋势分析的五日量比缺少有效分母时也返回空值，避免误判为缩量；前期均量为正且当日成交量为零时，量比仍为零。美股常规交易时段盘中（未完成日线）不再用当日累计成交量直接除以过去 5 个完整交易日均量，而是按 XNYS 交易日历将当日已完成 5 分钟 K 线与前 5 个符合条件的常规交易日同一开盘后时间窗口对齐计算盘中同期量比（RVOL at Time，自动跳过提前收盘日）；开盘不足 5 分钟或分钟数据缺失时显式标记「盘中量能无法判断」并跳过 15 分技术量能评分，盘后与非交易时段保持完整日线口径。旧缓存中已有的有限量比保留原值。首次读取与命中缓存时，缺失的日涨跌幅（例如长桥首根日线的 `pct_chg`）均返回 `null`。价格或成交量恒定时，`get_volume_analysis` 的量价相关系数返回 `null`，其余指标照常返回。
+- 当历史数据不足以计算任何一条所请求的均线时，`calculate_ma` 的 `ma_alignment` 返回“数据不足”，`total_ma_count` 为 0。
+- `get_volume_analysis` 计算上涨日和下跌日均量时排除平盘日和缺少前收盘价的首日。只有窗口内同时出现上涨日和下跌日，才会比较两组均量。
 - 当 Agent 请求的天数多于本地缓存记录数时，工具会返回实际可用记录，并通过 `partial_cache=true`、`requested_days`、`actual_records` 标明这是部分缓存命中。
 - 缓存缺失或过期时，工具仍会按原逻辑从数据源获取日线数据；获取成功后会 best-effort 写回 `stock_daily`，保存失败不会阻断 Agent 回复。
 - `search_stock_news` 与 `search_comprehensive_intel` 成功返回后会 best-effort 写入 `news_intel`，复用现有 URL / fallback key 去重逻辑。
