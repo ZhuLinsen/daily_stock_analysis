@@ -1,14 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for the runtime report ViewModel (src/services/report_viewmodel.py)."""
 
-import sys
 import unittest
-from unittest.mock import MagicMock
-
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.analyzer import AnalysisResult
 from src.market_analyzer import MarketIndex, MarketOverview

@@ -8,7 +8,9 @@ WebUI 启动脚本
 直接运行 `python webui.py` 将启动 Web 后端服务。
 
 等效命令：
-    python main.py --webui-only
+    python main.py --serve-only
+
+Note: ``webui.py`` is a deprecated compatibility wrapper; prefer ``python main.py --serve-only``.
 
 Usage:
   python webui.py
@@ -33,6 +35,7 @@ def main() -> int:
 
     print(f"正在启动 Web 服务: http://{host}:{port}")
     print(f"API 文档: http://{host}:{port}/docs")
+    print("提示: webui.py 已弃用，后续请改用 `python main.py --serve-only`。")
     print()
 
     try:
@@ -42,6 +45,7 @@ def main() -> int:
 
         setup_env()
         setup_logging(log_prefix="web_server")
+        logger.warning("webui.py is deprecated; please use 'python main.py --serve-only' instead.")
 
         from api.middlewares.security_guard import uvicorn_proxy_kwargs
 
