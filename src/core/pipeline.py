@@ -1423,6 +1423,12 @@ class StockAnalysisPipeline:
             增强后的上下文
         """
         enhanced = context.copy()
+        # The report can read a newer DB row than the frozen daily trend,
+        # including when no live quote arrived to replace today's partial bar.
+        if (isinstance(market_phase_context, dict)
+                and market_phase_context.get("is_partial_bar") is True
+                and get_market_for_stock(normalize_stock_code(context.get("code", ""))) == "us"):
+            enhanced.pop("volume_change_ratio", None)
         enhanced["report_language"] = normalize_report_language(getattr(self.config, "report_language", "zh"))
         
         # 添加股票名称
@@ -2201,6 +2207,14 @@ class StockAnalysisPipeline:
                         e,
                         exc_info=True,
                     )
+
+            if intraday_volume_context and isinstance(initial_context.get("realtime_quote"), dict):
+                from src.core.intraday_volume import aligned_quote_fields
+
+                initial_context["realtime_quote"] = {
+                    **initial_context["realtime_quote"],
+                    **aligned_quote_fields(intraday_volume_context),
+                }
 
             analysis_context = self._load_agent_analysis_context(
                 code, stock_name, analysis_target=analysis_target
@@ -3756,8 +3770,7 @@ class StockAnalysisPipeline:
             if hasattr(last_val, "date")
             else (last_val if isinstance(last_val, date) else pd.Timestamp(last_val).date())
         )
-        if last_date < session_date:
-            # Latest bar in df is a prior completed session, not today's partial bar.
+        if last_date != session_date:
             return df
 
         intraday_bars = None
@@ -3765,7 +3778,7 @@ class StockAnalysisPipeline:
         getter = getattr(fetcher_manager, "get_intraday_bars", None)
         if callable(getter):
             try:
-                intraday_bars = getter(code, interval="5m", period="15d")
+                intraday_bars = getter(code, interval="5m", period="1mo")
             except Exception as exc:
                 logger.debug("[US intraday RVOL] Failed to load 5m bars for %s: %s", code, exc)
 
@@ -3776,6 +3789,13 @@ class StockAnalysisPipeline:
         )
         updated = df.copy()
         updated.attrs["intraday_volume_context"] = rvol_result.to_dict()
+        # Agent tools load completed history only. Keep the actual session row
+        # with its previous date so they can reuse this quote without refetching.
+        if len(df) >= 2:
+            updated.attrs["intraday_volume_context"].update({
+                "previous_date": pd.Timestamp(df.iloc[-2]["date"]).date().isoformat(),
+                "partial_bar": df.iloc[-1].to_dict(),
+            })
         if rvol_result.basis == "intraday_rvol_5d" and rvol_result.ratio is not None:
             logger.info(
                 "[US intraday RVOL] %s aligned ratio=%.2f window=%s sessions=%d bars=%d",

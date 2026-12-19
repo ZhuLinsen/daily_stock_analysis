@@ -1277,6 +1277,30 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
             )
 
         self.assertEqual(trend.volume_ratio_basis, "intraday_rvol_5d")
+        self.pipeline.fetcher_manager.get_intraday_bars.assert_called_once_with(
+            "MU", interval="5m", period="1mo"
+        )
+        from src.agent.tools.analysis_tools import _handle_analyze_trend, _handle_get_volume_analysis
+        from src.services.history_loader import (
+            agent_volume_scope, reset_frozen_target_date, set_frozen_target_date,
+        )
+
+        scoped = augmented.attrs["intraday_volume_context"]
+        with agent_volume_scope("MU", unverified=False, intraday_volume_context=scoped):
+            token = set_frozen_target_date(sessions[-2])
+            try:
+                with patch("src.storage.get_db") as db, patch("src.services.history_loader._get_fetcher_manager") as fm:
+                    db.return_value.get_data_range.return_value = []
+                    fm.return_value.get_daily_data.return_value = (_make_us_daily_df(sessions), "yfinance")
+                    self.assertEqual(_handle_analyze_trend("MU")["volume_ratio_5d"], 0.91)
+                    volume = _handle_get_volume_analysis("MU")
+                    self.assertEqual(volume["volume_ratio_vs_5d"], 0.91)
+                    self.assertEqual(volume["period_days"], len(hist_df))
+                    self.assertEqual(fm.return_value.get_daily_data.call_args.kwargs["end_date"], "2026-12-15")
+            finally:
+                reset_frozen_target_date(token)
+            with patch("src.services.history_loader.load_history_df", return_value=(hist_df.iloc[:-1], "db_cache")):
+                self.assertNotIn("volume_ratio_basis", _handle_get_volume_analysis("MU"))
         self.assertEqual(trend.volume_ratio_window, "09:30-11:15 ET")
         self.assertAlmostEqual(trend.volume_ratio_5d, 0.9080, places=3)
         self.assertEqual(trend.volume_status, VolumeStatus.NORMAL)
@@ -1293,6 +1317,9 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
         self.assertIn("美股盘中未完成日线，不直接与昨日全天成交量相除", prompt_zh)
 
     def test_intraday_prompt_uses_one_basis_even_when_provider_has_a_daily_ratio(self) -> None:
+        from src.agent.tools.data_tools import _handle_get_realtime_quote
+        from src.services.history_loader import agent_volume_scope
+        from src.services.history_service import HistoryService
         from src.stock_analyzer import TrendAnalysisResult, VolumeStatus
 
         quote = UnifiedRealtimeQuote(code="MU", name="Micron", price=100,
@@ -1302,14 +1329,49 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
         for basis, expected in (("intraday_rvol_5d", 0.75), ("intraday_unavailable", None)):
             trend.volume_ratio_basis = basis
             trend.volume_ratio_5d = expected
-            rt = self.pipeline._enhance_context(
+            enhanced = self.pipeline._enhance_context(
                 {"code": "MU"}, quote, None, trend, stock_name="Micron",
                 fundamental_context={"status": "not_supported"},
-            )["realtime"]
+            )
+            rt = enhanced["realtime"]
+            with agent_volume_scope("MU", unverified=False, intraday_volume_context={"basis": basis, "ratio": expected}):
+                with patch("src.agent.tools.data_tools._get_fetcher_manager") as manager:
+                    manager.return_value.get_realtime_quote.return_value = quote
+                    agent_rt = _handle_get_realtime_quote("MU")
+                    self.assertEqual(agent_rt["volume_ratio"], expected)
+                    self.assertEqual(agent_rt["volume_ratio_basis"], basis)
+                    self.assertEqual(_handle_get_realtime_quote("AAPL")["volume_ratio"], 0.40)
+            history = HistoryService.__new__(HistoryService)
+            for saved in (enhanced, {"realtime_quote": agent_rt}):
+                snapshot = {"enhanced_context": saved, "realtime_quote_raw": {"volume_ratio": 0.40}}
+                self.assertEqual(history._extract_history_market_fields(snapshot)["volume_ratio"], expected)
             self.assertEqual(rt.get("volume_ratio"), expected)
             self.assertNotIn("萎缩", rt["volume_ratio_desc"])
             self.assertIn(VolumeStatus.NORMAL.value if expected else "无法判断", rt["volume_ratio_desc"])
         self.assertEqual(quote.volume_ratio, 0.40)
+
+    def test_partial_db_report_omits_full_day_comparison_without_live_quote(self) -> None:
+        enhanced = self.pipeline._enhance_context(
+            {"code": "MU", "volume_change_ratio": 0.40}, None, None, None,
+            fundamental_context={"status": "not_supported"},
+            market_phase_context={"is_partial_bar": True},
+        )
+        self.assertNotIn("volume_change_ratio", enhanced)
+
+    def test_yfinance_minutes_use_standard_month_range(self) -> None:
+        from data_provider.base import DataFetcherManager
+        from data_provider.yfinance_fetcher import YfinanceFetcher
+
+        manager = DataFetcherManager.__new__(DataFetcherManager)
+        manager._fetchers = [YfinanceFetcher.__new__(YfinanceFetcher)]
+        with patch("yfinance.Ticker") as ticker:
+            bars = pd.DataFrame({"Volume": [1]})
+            ticker.return_value.history.return_value = bars
+            self.assertIs(manager.get_intraday_bars("MU"), bars)
+            ticker.assert_called_once_with("MU")
+            ticker.return_value.history.assert_called_once_with(
+                period="1mo", interval="5m", prepost=False, auto_adjust=False
+            )
 
     def test_delayed_5m_feed_aligns_historical_baseline_to_latest_completed_today_bar(self) -> None:
         from src.core.intraday_volume import compute_us_intraday_rvol

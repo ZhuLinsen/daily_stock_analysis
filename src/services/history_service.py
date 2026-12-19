@@ -389,6 +389,23 @@ class HistoryService:
                         source.get("turnoverRate"),
                         source.get("turnover"),
                     )
+            # A missing aligned ratio is intentional. Never fall back to a
+            # full-day provider value for the same unfinished US session.
+            if isinstance(enhanced, dict):
+                for key in ("realtime_quote", "trend_analysis", "trend_result"):
+                    evidence = enhanced.get(key)
+                    if not isinstance(evidence, dict):
+                        continue
+                    basis = evidence.get("volume_ratio_basis")
+                    if basis == "intraday_unavailable":
+                        volume_ratio = None
+                        break
+                    if basis == "intraday_rvol_5d":
+                        field = "volume_ratio" if key == "realtime_quote" else "volume_ratio_5d"
+                        volume_ratio = self._safe_float(evidence.get(field))
+                        if volume_ratio is not None:
+                            volume_ratio = round(volume_ratio, 2)
+                        break
 
         return {
             "current_price": self._safe_float(realtime_fields.get("current_price")),

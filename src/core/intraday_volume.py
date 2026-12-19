@@ -28,6 +28,19 @@ _US_TZ = ZoneInfo(MARKET_TIMEZONE["us"])
 SessionWindowResolver = Callable[[date], Tuple[Optional[datetime], Optional[datetime]]]
 
 
+def aligned_quote_fields(context: Dict[str, Any]) -> Dict[str, Any]:
+    """Override a provider's full-day ratio only for a scoped partial session."""
+    basis = context.get("basis")
+    if basis not in ("intraday_rvol_5d", "intraday_unavailable"):
+        return {}
+    ratio = context.get("ratio") if basis == "intraday_rvol_5d" else None
+    return {
+        "volume_ratio": round(ratio, 2) if ratio is not None else None,
+        "volume_ratio_basis": basis,
+        "volume_ratio_window": context.get("window_label"),
+    }
+
+
 @dataclass
 class IntradayVolumeRatioResult:
     """Result of time-aligned intraday relative volume calculation."""

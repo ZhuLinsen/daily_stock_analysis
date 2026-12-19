@@ -38,13 +38,14 @@ def _extract_latest_bar_date(df) -> Optional[date]:
     return parsed.max().date()
 
 
-def _matching_scoped_intraday_volume_context(stock_code: str, df) -> Optional[dict]:
-    """Return scoped US intraday volume context only when ``df`` reaches that session date."""
+def _with_scoped_intraday_volume(stock_code: str, df):
+    """Reuse the active session only on its matching history, never on stale rows."""
+    import pandas as pd
     from src.services.history_loader import agent_intraday_volume_context
 
     scoped_ctx = agent_intraday_volume_context(stock_code)
     if scoped_ctx is None:
-        return None
+        return df, None
     latest_bar_date = _extract_latest_bar_date(df)
     scoped_session_raw = scoped_ctx.get("session_date")
     scoped_session_date = None
@@ -53,11 +54,19 @@ def _matching_scoped_intraday_volume_context(stock_code: str, df) -> Optional[di
             scoped_session_date = date.fromisoformat(scoped_session_raw[:10])
         except ValueError:
             scoped_session_date = None
-    if scoped_session_date is None or (
-        latest_bar_date is not None and latest_bar_date >= scoped_session_date
-    ):
-        return scoped_ctx
-    return None
+    if scoped_session_date is None or latest_bar_date is None:
+        return df, None
+    if latest_bar_date == scoped_session_date:
+        return df, scoped_ctx
+    partial = scoped_ctx.get("partial_bar")
+    if (latest_bar_date < scoped_session_date
+            and latest_bar_date.isoformat() == scoped_ctx.get("previous_date")
+            and isinstance(partial, dict)
+            and str(partial.get("date"))[:10] == scoped_session_date.isoformat()):
+        augmented = pd.concat([df, pd.DataFrame([partial])], ignore_index=True)
+        augmented.attrs.update(df.attrs)
+        return augmented, scoped_ctx
+    return df, None
 
 
 def _fetch_trend_data(stock_code: str):
@@ -85,7 +94,7 @@ def _handle_analyze_trend(stock_code: str) -> dict:
     if len(df) < 20:
         return {"error": f"Insufficient data for trend analysis on {stock_code} (need >= 20 days)"}
 
-    scoped_intraday_ctx = _matching_scoped_intraday_volume_context(stock_code, df)
+    df, scoped_intraday_ctx = _with_scoped_intraday_volume(stock_code, df)
     if scoped_intraday_ctx is not None and "intraday_volume_context" not in df.attrs:
         df = df.copy()
         df.attrs["intraday_volume_context"] = scoped_intraday_ctx
@@ -289,7 +298,7 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     if df is None or df.empty:
         return {"error": f"No historical data for {stock_code}"}
 
-    scoped_intraday_ctx = _matching_scoped_intraday_volume_context(stock_code, df)
+    df, scoped_intraday_ctx = _with_scoped_intraday_volume(stock_code, df)
     # Select the requested number of completed sessions before computing baselines.
     completed_df = (df.iloc[:-1] if scoped_intraday_ctx is not None else df).tail(days)
     if len(completed_df) < 5:

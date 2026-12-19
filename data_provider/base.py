@@ -2665,7 +2665,7 @@ class DataFetcherManager:
         stock_code: str,
         *,
         interval: str = "5m",
-        period: str = "15d",
+        period: str = "1mo",
     ) -> Optional[pd.DataFrame]:
         """Fetch best-effort US intraday minute bars from configured fetchers."""
         normalized = normalize_stock_code(stock_code)

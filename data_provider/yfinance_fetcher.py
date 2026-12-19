@@ -1108,7 +1108,7 @@ class YfinanceFetcher(BaseFetcher):
         self,
         stock_code: str,
         *,
-        period: str = "15d",
+        period: str = "1mo",
         interval: str = "5m",
     ) -> Optional[pd.DataFrame]:
         """Fetch best-effort US regular-session intraday bars for same-time RVOL."""
