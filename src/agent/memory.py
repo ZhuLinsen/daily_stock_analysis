@@ -149,10 +149,7 @@ class AgentMemory:
             from src.report_language import localize_operation_advice
             db = get_db()
             records = db.get_analysis_history(code=stock_code, limit=limit)
-            history_ids = [
-                int(r.id) for r in records if isinstance(getattr(r, "id", None), int)
-            ]
-            outcomes_by_history_id = self._load_backtest_outcomes(db, history_ids)
+            outcomes_by_history_id = self._load_backtest_outcomes(db, records)
             entries = []
             for r in records:
                 raw_result: Dict[str, Any] = {}
@@ -199,14 +196,37 @@ class AgentMemory:
             return []
 
     @staticmethod
-    def _load_backtest_outcomes(db: Any, history_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+    def _load_backtest_outcomes(db: Any, records: List[Any]) -> Dict[int, Dict[str, Any]]:
         """Batch-load completed backtest outcomes keyed by ``analysis_history_id``."""
-        if not history_ids or not hasattr(db, "session_scope"):
+        if not records or not hasattr(db, "session_scope"):
             return {}
         try:
             from sqlalchemy import select
             from src.config import get_config
+            from src.repositories.backtest_repo import BacktestRepository
             from src.storage import BacktestResult
+
+            # Guard against SQLite primary-key reuse when an older report is
+            # deleted before its pending backtest batch commits and a new report
+            # receives the same id.
+            expected_by_id: Dict[int, tuple[str, Any]] = {}
+            expected_codes = set()
+            for r in records:
+                record_id = getattr(r, "id", None)
+                if not isinstance(record_id, int) or isinstance(record_id, bool):
+                    continue
+                record_code = getattr(r, "code", None)
+                if not isinstance(record_code, str) or not record_code:
+                    continue
+                expected_date = BacktestRepository.parse_analysis_date_from_snapshot(
+                    getattr(r, "context_snapshot", None)
+                )
+                if expected_date is None and getattr(r, "created_at", None):
+                    expected_date = r.created_at.date()
+                expected_by_id[record_id] = (record_code, expected_date)
+                expected_codes.add(record_code)
+            if not expected_by_id:
+                return {}
 
             config = get_config()
             version = config.backtest_engine_version
@@ -215,12 +235,15 @@ class AgentMemory:
                 rows = session.execute(
                     select(
                         BacktestResult.analysis_history_id,
+                        BacktestResult.code,
+                        BacktestResult.analysis_date,
                         BacktestResult.eval_window_days,
                         BacktestResult.stock_return_pct,
                         BacktestResult.direction_correct,
                         BacktestResult.direction_expected,
                     ).where(
-                        BacktestResult.analysis_history_id.in_(history_ids),
+                        BacktestResult.analysis_history_id.in_(list(expected_by_id)),
+                        BacktestResult.code.in_(expected_codes),
                         BacktestResult.eval_status == "completed",
                         BacktestResult.engine_version == version,
                         BacktestResult.eval_window_days.in_({5, 20, days}),
@@ -230,10 +253,20 @@ class AgentMemory:
             logger.debug("[AgentMemory] _load_backtest_outcomes failed: %s", exc)
             return {}
 
-        # Unique per history id, window and engine. Never substitute another
-        # window's verdict or infer direction correctness from position P&L.
+        # Unique per history id, window and engine. Require matching stock code
+        # (and analysis_date when present) so orphaned rows from reused ids are
+        # ignored. Never substitute another window's verdict or infer direction
+        # correctness from position P&L.
         results: Dict[int, Dict[str, Any]] = {}
-        for hid, window, ret_pct, correct, expected in rows:
+        for hid, bt_code, bt_date, window, ret_pct, correct, expected in rows:
+            identity = expected_by_id.get(hid)
+            if identity is None:
+                continue
+            record_code, expected_date = identity
+            if bt_code != record_code:
+                continue
+            if bt_date is not None and expected_date is not None and bt_date != expected_date:
+                continue
             if ret_pct is None or not math.isfinite(ret_pct):
                 continue
             entry = results.setdefault(hid, {"engine_version": version})
