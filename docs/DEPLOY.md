@@ -115,6 +115,21 @@ Docker 镜像启动入口会自动创建并修复 `./data`、`./logs`、`./repor
 
 ---
 
+### Railway 使用已发布的容器镜像
+
+如果从源码构建时遇到 cache mount 缺少 ID 或不支持 `VOLUME` 的错误（#2835），可直接部署镜像，跳过仓库 Dockerfile 的解析。此路径部署的是已发布的版本，不能自动带入未发布的源码修改。
+
+1. 在 [Railway 服务](https://docs.railway.com/services) 中选择 Docker Image，填写 `ghcr.io/zhulinsen/daily_stock_analysis:latest`。生产环境建议用已验证的镜像摘要固定版本。先保持服务私有。
+2. 挂载一个 [Railway Volume](https://docs.railway.com/volumes/reference) 到 `/app/data`，设置 `DATABASE_PATH=/app/data/stock_analysis.db`、`ENV_FILE=/app/data/runtime.env`。单实例运行，资源有限时从 `MAX_WORKERS=1` 开始。定时任务可在同一服务设置 `SCHEDULE_ENABLED=true`，避免多个服务并发写入同一 SQLite 文件。
+3. 将健康检查路径设为 `/health`。Railway 的[自定义启动命令](https://docs.railway.com/deployments/start-command)会覆盖镜像入口。使用以下单行命令展开平台端口，并保留镜像的数据目录权限修复及降权流程。
+
+   ```sh
+   /bin/sh -c 'exec /usr/local/bin/docker-entrypoint.sh python main.py --serve-only --host 0.0.0.0 --port "$PORT"'
+   ```
+
+4. 在开放公网访问前，通过私有终端以容器内的 `dsa` 用户编辑持久卷上的 `/app/data/runtime.env`，确认文件中有 `ADMIN_AUTH_ENABLED=true`。认证模块直接读取这个文件，仅设置同名平台变量不会启用认证。保留已有配置，重启服务后以同一用户执行 `python -m src.auth reset_password`，交互设置管理员密码。确认未登录时受保护的接口要求认证，再绑定公网域名。
+5. 检查 `/health`、登录和历史记录。重启后确认记录仍在。升级前先备份卷，记录当前镜像摘要，以便恢复匹配的数据和镜像。
+
 ## 🖥️ 方案二：直接部署
 
 ### 1. 安装 Python 环境
