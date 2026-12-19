@@ -111,6 +111,19 @@ function mergeTaskUpdate(
 
 export type InlineErrorResolver = (language: UiLanguage) => string;
 
+export type SelectHistoryItemOptions = {
+  isUserInitiated?: boolean;
+  shouldCommit?: () => boolean;
+  validateReport?: (report: AnalysisReport) => boolean;
+  suppressError?: boolean;
+};
+
+export type SelectHistoryItemOutcome =
+  | { status: 'selected'; report: AnalysisReport }
+  | { status: 'rejected'; report: AnalysisReport }
+  | { status: 'failed'; error: unknown }
+  | { status: 'stale' };
+
 const clearInlineInputErrorState = {
   inputError: undefined,
   inputErrorResolver: null as InlineErrorResolver | null,
@@ -231,8 +244,12 @@ export interface StockPoolState {
   loadMarketReviewHistory: () => Promise<void>;
   refreshMarketReviewHistory: (silent?: boolean) => Promise<void>;
   loadMoreMarketReviewHistory: () => Promise<void>;
-  selectHistoryItem: (recordId: number, isUserInitiated?: boolean) => Promise<void>;
+  selectHistoryItem: (
+    recordId: number,
+    options?: boolean | SelectHistoryItemOptions,
+  ) => Promise<SelectHistoryItemOutcome>;
   cancelPendingReportSelection: () => void;
+  clearSelectedReport: () => void;
   toggleHistorySelection: (recordId: number) => void;
   toggleSelectAllVisible: () => void;
   deleteSelectedHistory: () => Promise<void>;
@@ -649,7 +666,7 @@ async function fetchHistory(
       const selectedReport = get().selectedReport;
       if (latestCompletedTaskItem && latestCompletedTaskItem.id !== selectedReport?.meta.id) {
         await get().selectHistoryItem(latestCompletedTaskItem.id, false);
-      } else if (autoSelectFirst && response.items.length > 0 && !selectedReport) {
+      } else if (autoSelectFirst && response.items.length > 0 && !selectedReport && manualSelectionRequestId === 0) {
         await get().selectHistoryItem(response.items[0].id, false);
       }
     }
@@ -837,7 +854,11 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     await fetchMarketReviewHistory(get, set, { reset: false });
   },
 
-  selectHistoryItem: async (recordId, isUserInitiated = true) => {
+  selectHistoryItem: async (recordId, optionsOrIsUserInitiated = true) => {
+    const options: SelectHistoryItemOptions = typeof optionsOrIsUserInitiated === 'boolean'
+      ? { isUserInitiated: optionsOrIsUserInitiated }
+      : optionsOrIsUserInitiated;
+    const isUserInitiated = options.isUserInitiated ?? true;
     const requestId = ++reportRequestSeq;
     if (isUserInitiated) {
       manualSelectionRequestSeq += 1;
@@ -851,8 +872,16 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
 
     try {
       const report = normalizeSelectedReport(await historyApi.getDetail(recordId));
-      if (requestId !== reportRequestSeq) {
-        return;
+      if (requestId !== reportRequestSeq || (options.shouldCommit && !options.shouldCommit())) {
+        if (requestId === reportRequestSeq && get().isLoadingReport) {
+          set({ isLoadingReport: false });
+        }
+        return { status: 'stale' };
+      }
+
+      if (options.validateReport && !options.validateReport(report)) {
+        set({ isLoadingReport: false });
+        return { status: 'rejected', report };
       }
 
       set({
@@ -865,21 +894,26 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
         stockHistoryRequestSeq += 1;
         resetStockHistoryState(set);
         set({ isHistoryTrendOpen: false });
-        return;
+        return { status: 'selected', report };
       }
 
       if (get().isHistoryTrendOpen) {
         await fetchStockHistory(get, set, { reset: true });
       }
+      return { status: 'selected', report };
     } catch (error) {
-      if (requestId !== reportRequestSeq) {
-        return;
+      if (requestId !== reportRequestSeq || (options.shouldCommit && !options.shouldCommit())) {
+        if (requestId === reportRequestSeq && get().isLoadingReport) {
+          set({ isLoadingReport: false });
+        }
+        return { status: 'stale' };
       }
 
       set({
-        error: getParsedApiError(error),
+        ...(options.suppressError ? {} : { error: getParsedApiError(error) }),
         isLoadingReport: false,
       });
+      return { status: 'failed', error };
     } finally {
       if (isUserInitiated && manualSelectionRequestId === requestId) {
         manualSelectionRequestId = 0;
@@ -894,6 +928,19 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     if (get().isLoadingReport) {
       set({ isLoadingReport: false });
     }
+  },
+
+  clearSelectedReport: () => {
+    reportRequestSeq += 1;
+    manualSelectionRequestSeq += 1;
+    manualSelectionRequestId = 0;
+    stockHistoryRequestSeq += 1;
+    resetStockHistoryState(set);
+    set({
+      selectedReport: null,
+      isLoadingReport: false,
+      isHistoryTrendOpen: false,
+    });
   },
 
   toggleHistorySelection: (recordId) => {

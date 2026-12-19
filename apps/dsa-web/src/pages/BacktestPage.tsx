@@ -79,6 +79,14 @@ function parseEvalWindowDays(value: string): number | undefined {
   return parsed;
 }
 
+function buildWorkspaceReportHref(code: string, analysisHistoryId: number | null | undefined): string {
+  const baseHref = `/?stock=${encodeURIComponent(code)}`;
+  if (typeof analysisHistoryId === 'number' && Number.isSafeInteger(analysisHistoryId) && analysisHistoryId > 0) {
+    return `${baseHref}&recordId=${encodeURIComponent(String(analysisHistoryId))}`;
+  }
+  return baseHref;
+}
+
 function labelFromMap(value: string | null | undefined, labels: Record<string, string>): string {
   if (!value) return '--';
   return labels[value] ?? value;
@@ -1000,7 +1008,7 @@ const BacktestPage: React.FC = () => {
                                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                                     <span className="font-semibold text-foreground">{qt.replayTitle}</span>
                                     <a
-                                      href={`/?stock=${encodeURIComponent(row.code)}`}
+                                      href={buildWorkspaceReportHref(row.code, row.analysisHistoryId)}
                                       className="inline-flex items-center gap-1 rounded-lg border border-primary/35 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/20"
                                     >
                                       {qt.openReportAction}
