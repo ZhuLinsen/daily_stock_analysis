@@ -7051,11 +7051,11 @@ class SystemConfigService:
                         "key": models_key,
                         "code": "responses_requires_openai_model_provider",
                         "message": (
-                            "Responses API surface requires every model to use the OpenAI "
-                            f"provider route; incompatible: {', '.join(incompatible_models[:3])}"
+                            "Responses requires a compatible OpenAI, Azure or Bedrock route. "
+                            f"Incompatible models: {', '.join(incompatible_models[:3])}"
                         ),
                         "severity": "error",
-                        "expected": "openai/<model> or an unprefixed OpenAI-compatible model ID",
+                        "expected": "OpenAI-compatible model ID, Azure deployment or Bedrock Responses model",
                         "actual": ", ".join(incompatible_models[:3]),
                     }
                 )

@@ -19,6 +19,12 @@ _APIS = {"invoke", "converse", "chat", "responses", "messages"}
 _REGION = r"[a-z]{2}(?:-[a-z0-9]+)+-\d+"
 
 
+def split_api_prefix(model: str) -> tuple[str | None, str]:
+    """Keep slashes inside model IDs and ARNs unless the first segment selects an API."""
+    prefix, sep, rest = model.partition("/")
+    return (prefix, rest) if sep and prefix in _APIS else (None, model)
+
+
 class Route:
     """An AWS origin, one API, and the full model or profile identifier."""
 
@@ -37,12 +43,10 @@ class Route:
         self.region = match[1]
         self.service = "bedrock-mantle" if mantle else "bedrock"
         self.origin = "https://" + self.base.split("/")[2]
-        prefix, sep, rest = model.partition("/")
-        self.api, self.model = (
-            (prefix, rest) if sep and prefix in _APIS else ("chat", model)
-        )
+        prefix, self.model = split_api_prefix(model)
+        self.api = prefix or "chat"
         if responses:
-            if sep and prefix in _APIS and prefix != "responses":
+            if prefix and prefix != "responses":
                 raise NativeConfigError(
                     "The Bedrock model prefix conflicts with api_surface=responses.",
                     provider=self.service,

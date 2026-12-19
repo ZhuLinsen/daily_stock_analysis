@@ -466,6 +466,21 @@ git push -u origin main
 
 > *注：通知渠道至少配置一个，支持多渠道同时推送
 
+##### Amazon Bedrock 示例
+
+默认工作流不会将 `AWS_REGION` 和 `AWS_BEARER_TOKEN_BEDROCK` 传给分析任务。可直接使用现有的 `custom` 渠道。将 Bedrock API 密钥保存为仓库 **Secret** `LLM_CUSTOM_API_KEY`，再在 **Variables** 中逐项添加以下仓库变量。
+
+```dotenv
+LLM_CHANNELS=custom
+LLM_CUSTOM_PROTOCOL=openai
+LLM_CUSTOM_API_SURFACE=responses
+LLM_CUSTOM_BASE_URL=https://bedrock-mantle.us-east-1.api.aws/v1
+LLM_CUSTOM_MODELS=bedrock_mantle/openai.gpt-5.4
+LITELLM_MODEL=bedrock_mantle/openai.gpt-5.4
+```
+
+此例通过 Mantle 调用 Responses。请按账号可用的区域和模型调整地址和模型名，并保持 `LITELLM_MODEL` 与渠道中的模型名一致。若已有其他渠道，在 `LLM_CHANNELS` 列表中追加 `custom` 即可。
+
 #### 3. 验证 Workflow 文件
 
 确保 `.github/workflows/00-daily-analysis.yml` 文件存在且已提交：

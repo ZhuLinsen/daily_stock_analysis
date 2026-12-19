@@ -906,6 +906,84 @@ def test_mantle_explicit_responses_uses_model_route(monkeypatch, stream, prefix,
     assert "input" in payload and "messages" not in payload
 
 
+@pytest.mark.parametrize(("base", "model", "surface", "path", "wire_model"), [
+    ("https://bedrock-mantle.us-east-1.api.aws/v1", "bedrock_mantle/openai.gpt-5.4",
+     "responses", "/openai/v1/responses", "openai.gpt-5.4"),
+    ("https://bedrock-mantle.us-east-1.api.aws/v1", "bedrock_mantle/responses/openai.gpt-oss-20b",
+     "responses", "/v1/responses", "openai.gpt-oss-20b"),
+    ("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1", "bedrock/us.openai.gpt-5.4",
+     "responses", "/openai/v1/responses", "us.openai.gpt-5.4"),
+    ("https://relay.example/v1", "bedrock/us.amazon.nova-lite-v1:0",
+     "chat_completions", "/v1/chat/completions", "bedrock/us.amazon.nova-lite-v1:0"),
+    ("https://relay.example/v1", "bedrock_mantle/openai.gpt-5.4",
+     "responses", "/v1/responses", "bedrock_mantle/openai.gpt-5.4"),
+])
+def test_bedrock_channel_validation_probe_and_runtime(tmp_path, base, model, surface, path, wire_model):
+    from src.core.config_manager import ConfigManager
+    from src.llm.transport import use_transport
+    from src.services.system_config_service import SystemConfigService
+
+    env_path = tmp_path / ".env"
+    service = SystemConfigService(manager=ConfigManager(env_path=env_path))
+    alias = f"openai/{model}" if model == wire_model else model
+    channel = {
+        "LLM_CHANNELS": "custom",
+        "LLM_CUSTOM_PROTOCOL": "openai",
+        "LLM_CUSTOM_API_SURFACE": surface,
+        "LLM_CUSTOM_BASE_URL": base,
+        "LLM_CUSTOM_API_KEY": "channel-key",
+        "LLM_CUSTOM_MODELS": model,
+        "LITELLM_MODEL": alias,
+    }
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        if surface == "chat_completions":
+            return _openai_chat_ok_response()
+        return httpx.Response(200, json={
+            "id": "resp_1", "status": "completed", "model": wire_model,
+            "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "OK"}]}],
+        })
+
+    http = httpx.MockTransport(respond)
+    env = {"ENV_FILE": str(env_path), "AWS_REGION": "us-east-1", "AWS_BEARER_TOKEN_BEDROCK": "ambient-key"}
+    with patch.dict(os.environ, env, clear=True), use_transport(NativeUnifiedTransport(http_transport=http)):
+        validation = service.validate(items=[{"key": k, "value": v} for k, v in channel.items()])
+        assert validation["valid"], validation
+        probe = service.test_llm_channel(
+            name="custom", protocol="openai", api_surface=surface, base_url=base,
+            api_key=channel["LLM_CUSTOM_API_KEY"], models=[model],
+        )
+        assert probe["success"], probe
+        os.environ.update(channel)
+        config = Config._load_from_env()
+        assert not config.llm_channel_config_issues
+        assert [entry["model_name"] for entry in config.llm_model_list] == [alias]
+        router = NativeUnifiedRouter(model_list=config.llm_model_list, http_transport=http)
+        result = router.completion(model=config.litellm_model, messages=[{"role": "user", "content": "hi"}])
+        assert result.choices[0].message.content == "OK"
+
+    assert len(calls) == 2
+    for request in calls:
+        assert request.url.host == httpx.URL(base).host
+        assert request.url.path == path
+        assert request.headers["authorization"] == "Bearer channel-key"
+        body = json.loads(request.content)
+        assert body["model"] == wire_model
+        assert ("input" in body) == (surface == "responses")
+
+
+def test_bedrock_responses_channel_rejects_conflicting_api_prefix():
+    from src.config import apply_litellm_api_surface, find_incompatible_llm_channel_models
+
+    model = "bedrock/converse/us.amazon.nova-lite-v1:0"
+    assert find_incompatible_llm_channel_models([model], "openai", "responses") == [model]
+    with pytest.raises(ValueError, match="Responses"):
+        apply_litellm_api_surface(model, "responses")
+
+
 def test_binary_stream_requires_decoder_before_dispatch(monkeypatch):
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     monkeypatch.setitem(sys.modules, "botocore.eventstream", None)

@@ -130,7 +130,11 @@ Set `LITELLM_MODEL` to the service, API prefix and model ID. Without an API pref
 | Mantle | Responses | `bedrock_mantle/responses/openai.gpt-oss-20b` |
 | Mantle | Messages | `bedrock_mantle/messages/anthropic.claude-haiku-4-5` |
 
-For image input on Chat Completions or Responses, try `us.openai.gpt-5.4` on Runtime or `openai.gpt-5.4` on Mantle. Keep the API prefix in the model field. Mantle automatically uses `/openai/v1` for hosted GPT-5 and GPT-6 models. GPT-OSS uses `/v1` on Mantle and accepts text only.
+For a direct regional endpoint, set `LLM_<CHANNEL>_API_SURFACE=responses` on an `openai` channel. Both `bedrock_mantle/openai.gpt-5.4` and `bedrock_mantle/responses/openai.gpt-5.4` work. Do not combine this setting with `chat/`, `messages/`, `invoke/` or `converse/`.
+
+For a third-party OpenAI-compatible gateway, enter the full ID returned by the gateway, including any `bedrock/` or `bedrock_mantle/` prefix. For example, the gateway model `bedrock/us.amazon.nova-lite-v1:0` has the primary model alias `openai/bedrock/us.amazon.nova-lite-v1:0`. Requests send the original ID and the channel key to the gateway.
+
+For image input on Chat Completions or Responses, try `us.openai.gpt-5.4` on Runtime or `openai.gpt-5.4` on Mantle. Mantle automatically uses `/openai/v1` for hosted GPT-5 and GPT-6 models. GPT-OSS uses `/v1` on Mantle and accepts text only.
 
 `bedrock/invoke/` accepts model IDs, foundation model ARNs and system-defined inference profile ARNs that identify Claude or Nova. The client rejects other targets before sending a request. For other model families or application profiles with opaque IDs, use `bedrock/converse/` followed by the model ID or ARN if the model supports Converse.
 

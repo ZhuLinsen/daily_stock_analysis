@@ -422,6 +422,21 @@ Add these Secrets:
 
 > *Note: Configure at least one notification channel, multiple channels supported for simultaneous push
 
+##### Amazon Bedrock example
+
+The default workflow does not pass `AWS_REGION` or `AWS_BEARER_TOKEN_BEDROCK` to the analysis job. Use the existing `custom` channel. Save the Bedrock API key as a repository **Secret** named `LLM_CUSTOM_API_KEY`. Under **Variables**, add each of the following as a separate repository variable.
+
+```dotenv
+LLM_CHANNELS=custom
+LLM_CUSTOM_PROTOCOL=openai
+LLM_CUSTOM_API_SURFACE=responses
+LLM_CUSTOM_BASE_URL=https://bedrock-mantle.us-east-1.api.aws/v1
+LLM_CUSTOM_MODELS=bedrock_mantle/openai.gpt-5.4
+LITELLM_MODEL=bedrock_mantle/openai.gpt-5.4
+```
+
+This example uses Responses on Mantle. Choose a region and model available to your account and keep `LITELLM_MODEL` identical to the channel model. If you already use other channels, append `custom` to the `LLM_CHANNELS` list.
+
 #### 3. Verify Workflow File
 
 Ensure `.github/workflows/00-daily-analysis.yml` file exists and is committed:
