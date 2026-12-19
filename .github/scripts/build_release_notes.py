@@ -28,9 +28,30 @@ _DOWNLOADS_MARKER_BLOCK_RE = re.compile(
     rf"^[ \t]*{re.escape(DOWNLOADS_END_MARKER)}[ \t]*(?:\n+|\Z)",
     re.MULTILINE | re.DOTALL,
 )
-_DOWNLOADS_HEADING_SECTION_RE = re.compile(
-    r"(?:^\n+|\n+)?^#{2,3}[ \t]+Downloads[ \t]*\n.*?(?=^#{1,3}[ \t]+|\Z)",
-    re.MULTILINE | re.DOTALL,
+_GENERATED_MATRIX_ROW_PATTERN = (
+    r"[ \t]*\|[ \t]*(?:Windows|macOS|Checksums)[ \t]*\|"
+    r"[^\n|]*\|"
+    r"[^\n|]*\|"
+    r"[^\n|]*(?:"
+    r"daily-stock-analysis-(?:windows-(?:installer|noinstall)|macos-(?:arm64|x64))-v\d+\.\d+\.\d+\.(?:exe|zip|dmg)"
+    r"|SHA256SUMS\.txt"
+    r")[^\n|]*\|"
+    r"[^\n]*\|[ \t]*"
+)
+_GENERATED_MATRIX_CORE_PATTERN = (
+    r"[ \t]*\|[ \t]*Platform[ \t]*\|[ \t]*Architecture[ \t]*\|[ \t]*Package[ \t]*\|"
+    r"[ \t]*Download[ \t]*\|[ \t]*Notes[ \t]*\|[ \t]*\n"
+    r"[ \t]*\|(?:[ \t]*:?-{3,}:?[ \t]*\|){5}[ \t]*"
+    rf"(?:\n{_GENERATED_MATRIX_ROW_PATTERN})+"
+)
+_EMPTY_AFTER_TABLE_DOWNLOADS_SECTION_RE = re.compile(
+    rf"(?:^\n+|\n+)?^#{{2,3}}[ \t]+Downloads[ \t]*\n(?:[ \t]*\n)*{_GENERATED_MATRIX_CORE_PATTERN}"
+    r"(?:(?:[ \t]*\n)+(?=^#{1,6}[ \t]+)|(?:[ \t]*\n)*[ \t]*\Z)",
+    re.MULTILINE,
+)
+_STANDALONE_GENERATED_MATRIX_RE = re.compile(
+    rf"(?:^\n+|\n+)?^{_GENERATED_MATRIX_CORE_PATTERN}[ \t]*(?:\n+|\Z)",
+    re.MULTILINE,
 )
 _DOWNLOADS_ORPHAN_MARKER_RE = re.compile(
     rf"^[ \t]*(?:{re.escape(DOWNLOADS_START_MARKER)}|{re.escape(DOWNLOADS_END_MARKER)})[ \t]*(?:\n+|\Z)",
@@ -275,18 +296,14 @@ def _replace_stripped_block(match: re.Match[str]) -> str:
     return "\n\n"
 
 
-def _replace_heading_downloads_block(match: re.Match[str]) -> str:
-    block = match.group(0)
-    if not any(token in block for token in ("daily-stock-analysis-", "SHA256SUMS.txt", "| Platform |")):
-        return block
-    return _replace_stripped_block(match)
-
-
 def _strip_downloads_section(body: str) -> str:
     cleaned = body.replace("\r\n", "\n")
-    cleaned = _DOWNLOADS_MARKER_BLOCK_RE.sub(_replace_stripped_block, cleaned)
-    cleaned = _DOWNLOADS_HEADING_SECTION_RE.sub(_replace_heading_downloads_block, cleaned)
-    cleaned = _DOWNLOADS_ORPHAN_MARKER_RE.sub("", cleaned)
+    if _DOWNLOADS_MARKER_BLOCK_RE.search(cleaned):
+        cleaned = _DOWNLOADS_MARKER_BLOCK_RE.sub(_replace_stripped_block, cleaned)
+    else:
+        cleaned = _DOWNLOADS_ORPHAN_MARKER_RE.sub("", cleaned)
+        cleaned = _EMPTY_AFTER_TABLE_DOWNLOADS_SECTION_RE.sub(_replace_stripped_block, cleaned)
+        cleaned = _STANDALONE_GENERATED_MATRIX_RE.sub(_replace_stripped_block, cleaned)
     if not cleaned.strip():
         return ""
     return cleaned.strip("\n")

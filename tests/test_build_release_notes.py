@@ -508,3 +508,145 @@ def test_archive_strips_markerless_or_relocated_downloads_without_touching_unrel
     with pytest.raises(ValueError, match="published release notes"):
         module.archive_release("v1.2.0")
     assert changelog.read_text(encoding="utf-8") == "## [Unreleased]\n"
+
+
+def test_archive_preserves_upgrade_note_after_markerless_matrix_table(monkeypatch, tmp_path) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    matrix_lines = module._downloads_section("v1.2.0", repo="owner/project")[1:-1]
+    edited_release_body = "\n".join(
+        [
+            "## v1.2.0",
+            "",
+            *matrix_lines,
+            "",
+            "> Upgrade note: back up `.env` and `stock_analysis.db` before upgrading.",
+            "",
+            "## What's Changed",
+            "* Fixed release archive safety (#2876)",
+        ]
+    )
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *a, **kw: json.dumps(
+            {
+                "isDraft": False,
+                "publishedAt": "2026-12-19T09:00:00Z",
+                "body": edited_release_body,
+                "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+            }
+        ),
+    )
+
+    module.archive_release("v1.2.0")
+
+    archived = changelog.read_text(encoding="utf-8")
+    section = module._section_for(archived, "1.2.0")
+    assert "| Platform | Architecture | Package | Download | Notes |" not in section
+    assert "daily-stock-analysis-windows-installer-v1.2.0.exe" not in section
+    assert section == (
+        "### Downloads\n\n"
+        "> Upgrade note: back up `.env` and `stock_analysis.db` before upgrading.\n\n"
+        "## What's Changed\n"
+        "* Fixed release archive safety (#2876)"
+    )
+
+
+def test_archive_stops_after_markers_and_preserves_separate_handwritten_downloads_section(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    release_body = "\n".join(
+        [
+            "## v1.2.0",
+            "",
+            *module._downloads_section("v1.2.0", repo="owner/project"),
+            "",
+            "### Highlights",
+            "- Desktop packaging updates",
+            "",
+            "### Downloads",
+            "Verify `daily-stock-analysis-windows-installer-v1.2.0.exe` against `SHA256SUMS.txt` and back up `.env` before upgrading.",
+            "",
+            "## What's Changed",
+            "* Hardened archive stripping (#2876)",
+        ]
+    )
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *a, **kw: json.dumps(
+            {
+                "isDraft": False,
+                "publishedAt": "2026-12-19T09:00:00Z",
+                "body": release_body,
+                "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+            }
+        ),
+    )
+
+    module.archive_release("v1.2.0")
+
+    archived = changelog.read_text(encoding="utf-8")
+    section = module._section_for(archived, "1.2.0")
+    assert "release-downloads:" not in section
+    assert "| Platform | Architecture | Package | Download | Notes |" not in section
+    assert section == (
+        "### Highlights\n"
+        "- Desktop packaging updates\n\n"
+        "### Downloads\n"
+        "Verify `daily-stock-analysis-windows-installer-v1.2.0.exe` against `SHA256SUMS.txt` and back up `.env` before upgrading.\n\n"
+        "## What's Changed\n"
+        "* Hardened archive stripping (#2876)"
+    )
+
+
+def test_archive_preserves_historical_handwritten_downloads_mentioning_sha256sums(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    historical_body = (
+        "## v1.0.5\n\n"
+        "### Downloads\n\n"
+        "- Download `daily-stock-analysis-windows-installer-v1.0.5.exe` from Assets.\n"
+        "- Compare its hash with `SHA256SUMS.txt` and back up local settings before upgrading.\n\n"
+        "## What's Changed\n"
+        "* Legacy release notes (#2500)"
+    )
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *a, **kw: json.dumps(
+            {
+                "isDraft": False,
+                "publishedAt": "2026-10-01T00:00:00Z",
+                "body": historical_body,
+                "url": "https://github.com/owner/project/releases/tag/v1.0.5",
+            }
+        ),
+    )
+
+    module.archive_release("v1.0.5")
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.0.5") == (
+        "### Downloads\n\n"
+        "- Download `daily-stock-analysis-windows-installer-v1.0.5.exe` from Assets.\n"
+        "- Compare its hash with `SHA256SUMS.txt` and back up local settings before upgrading.\n\n"
+        "## What's Changed\n"
+        "* Legacy release notes (#2500)"
+    )
