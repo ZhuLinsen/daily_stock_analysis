@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -18,6 +19,10 @@ DEFAULT_DAYS = 30
 DEFAULT_LIMIT = 3
 
 _STOCK_ACTIONS = frozenset({"buy", "add", "hold", "reduce", "sell", "watch", "avoid", "alert"})
+_INDEX_FORM_RE = re.compile(
+    r"^(?:(?:sh|sz|csi)\d{6}|\d{6}\.(?:sh|sz|csi))$",
+    re.IGNORECASE,
+)
 
 
 def _fmt_price(value: Any) -> Optional[str]:
@@ -89,12 +94,27 @@ def _section_text(lines: List[str], count: int, days: int, language: str) -> str
 
 
 def _history_code_candidates(code: str) -> List[str]:
+    text = str(code or "").strip()
+    if not text:
+        return []
     try:
         from src.services.history_service import HistoryService
 
-        return HistoryService._history_code_filter_candidates(code)
+        candidates = HistoryService._history_code_filter_candidates(text)
     except Exception:
-        return [code]
+        return [text]
+    if _INDEX_FORM_RE.match(text):
+        # Without a resolvable index entry the parser degrades an index code to a
+        # stock and the alias expansion would pull in the same-number stock.
+        try:
+            from src.services.stock_list_parser import ParseStatus, parse_analysis_target
+
+            is_index = parse_analysis_target(text).asset_type == ParseStatus.INDEX
+        except Exception:
+            is_index = False
+        if not is_index:
+            return [text]
+    return candidates
 
 
 def build_analysis_memory_section(

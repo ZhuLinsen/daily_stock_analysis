@@ -172,7 +172,7 @@ class TestAnalysisMemoryPrompt:
 
 class TestAnalysisMemoryStorageIntegration:
     def test_excludes_current_query_before_limit_and_handles_duplicate_query_ids(self, isolated_db):
-        now = datetime(2026, 12, 18, 15, 0)
+        now = datetime.now()
         _insert_history(isolated_db, code="000829", query_id="q-current", created_at=now, score=30)
         _insert_history(isolated_db, code="000829", query_id="q-current", created_at=now - timedelta(minutes=1), score=31)
         _insert_history(isolated_db, code="000829", query_id="q-old-1", created_at=now - timedelta(days=1), score=32)
@@ -191,7 +191,7 @@ class TestAnalysisMemoryStorageIntegration:
         assert "最近 3 次已保存分析" in section
 
     def test_index_alias_history_is_merged_and_bare_stock_isolated(self, isolated_db):
-        now = datetime(2026, 12, 18, 15, 0)
+        now = datetime.now()
         _insert_history(isolated_db, code="sh000300", query_id="q-old", created_at=now - timedelta(days=2), score=40)
         _insert_history(isolated_db, code="SZ399300", query_id="q-new-1", created_at=now - timedelta(days=1), score=41)
         _insert_history(isolated_db, code="000300.CSI", query_id="q-new-2", created_at=now, score=42)
@@ -204,6 +204,20 @@ class TestAnalysisMemoryStorageIntegration:
         assert "score=42" in section
         assert "score=99" not in section
         assert "最近 3 次已保存分析" in section
+
+    def test_empty_index_registry_isolates_index_and_bare_stock_both_ways(self, isolated_db):
+        now = datetime.now()
+        _insert_history(isolated_db, code="sh000300", query_id="q-index", created_at=now, score=40)
+        _insert_history(isolated_db, code="000300", query_id="q-stock", created_at=now, score=99)
+
+        with patch("src.data.stock_index_loader._load_active_index_rows", return_value=[]):
+            index_section = build_analysis_memory_section("sh000300", db=isolated_db)
+            stock_section = build_analysis_memory_section("000300", db=isolated_db)
+
+        assert "score=40" in index_section
+        assert "score=99" not in index_section
+        assert "score=99" in stock_section
+        assert "score=40" not in stock_section
 
     def test_saved_multiline_advice_is_not_injected(self, isolated_db):
         result = AnalysisResult(
