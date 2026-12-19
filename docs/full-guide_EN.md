@@ -130,8 +130,8 @@ Go to your forked repo → `Settings` → `Secrets and variables` → `Actions` 
 | `MARKDOWN_TO_IMAGE_MAX_CHARS` | Skip image conversion above this Markdown length (default 15000) | Optional |
 | `MD2IMG_ENGINE` | Image renderer: `wkhtmltoimage` (default), `markdown-to-file`, or `playwright`. Debian/Ubuntu deployments using `wkhtmltoimage` should install both `wkhtmltopdf` and `fonts-noto-cjk` so supported Chinese and Korean report text renders correctly | Optional |
 | `SHARE_IMAGE_XIAOHONGSHU_URL` | Xiaohongshu profile URL shown in share images; empty disables the link | Optional |
-| `SHARE_IMAGE_XIAOHONGSHU_HANDLE` | Xiaohongshu nickname shown in share images; when all Xiaohongshu settings are empty, uses bundled nickname `@霸天土小豆` | Optional |
-| `SHARE_IMAGE_XIAOHONGSHU_QR_PATH` | QR image path, absolute or relative to the project root; when all Xiaohongshu settings are empty, uses the bundled QR | Optional |
+| `SHARE_IMAGE_XIAOHONGSHU_HANDLE` | Xiaohongshu nickname shown in share images; when all Xiaohongshu settings are empty, uses bundled nickname `@霸天土小豆` on Chinese (`zh`) posters only (omitted on `en`/`ko`); explicit custom settings apply to all languages | Optional |
+| `SHARE_IMAGE_XIAOHONGSHU_QR_PATH` | QR image path, absolute or relative to the project root; when all Xiaohongshu settings are empty, uses the bundled QR on Chinese (`zh`) posters only (omitted on `en`/`ko`); explicit custom settings apply to all languages | Optional |
 | `NOTIFICATION_REPORT_CHANNELS` | Report route channels for single-stock, aggregate daily, market review, merged push, and Feishu document success notifications. Empty means all configured channels | Optional |
 | `NOTIFICATION_ALERT_CHANNELS` | Alert route channels for EventMonitor notifications. Empty means all configured channels | Optional |
 | `NOTIFICATION_SYSTEM_ERROR_CHANNELS` | Reserved system_error route channels. No automatic system error producer is added in P3; empty means all configured channels | Optional |
@@ -1934,13 +1934,53 @@ External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can con
    pip install "mcp>=1.0.0,<2"
    ```
 
-2. Configure your MCP client to run:
+2. Verify startup from the root of a full repository checkout (both `.env` and relative `DATABASE_PATH` resolve relative to the working directory):
 
    ```bash
    python -m src.mcp_server
    ```
 
    Pass `--include-macro` if you also want optional `fxmacrodata_*` tools exposed.
+
+3. Add the server using your client's config format, pointing its working directory at the full repository checkout (use the venv Python executable path when using a virtualenv):
+
+   - **Cursor and other `mcpServers` JSON clients that honor `cwd`** (e.g., `.cursor/mcp.json`):
+
+     ```json
+     {
+       "mcpServers": {
+         "dsa": {
+           "command": "python",
+           "args": ["-m", "src.mcp_server"],
+           "cwd": "/path/to/daily_stock_analysis"
+         }
+       }
+     }
+     ```
+
+   - **JSON clients that ignore `cwd` (such as Claude Code)**: start from the repository root, or change directory inside the command wrapper:
+
+     ```json
+     {
+       "mcpServers": {
+         "dsa": {
+           "command": "/bin/sh",
+           "args": ["-c", "cd /path/to/daily_stock_analysis && exec python -m src.mcp_server"]
+         }
+       }
+     }
+     ```
+
+     On Windows, use `"command": "cmd"` and `"args": ["/c", "cd /d C:\\path\\to\\daily_stock_analysis && python -m src.mcp_server"]`.
+
+   - **Codex (`~/.codex/config.toml` or trusted `.codex/config.toml`)**:
+
+     ```toml
+     [mcp_servers.dsa]
+     command = "python"
+     args = ["-m", "src.mcp_server"]
+     cwd = "/path/to/daily_stock_analysis"
+     ```
 
 Default safety boundaries:
 - Exposes only `ToolSurface` tools marked `read_only=True`, plus `resolve_stock` (single `query` or batch `queries`, up to 20 items), `start_stock_analysis`, `get_analysis_status`, and `get_latest_report`.

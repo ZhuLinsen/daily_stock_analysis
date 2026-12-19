@@ -353,21 +353,40 @@ def _nested_mapping(value: object, *keys: str) -> Mapping[str, Any]:
     return current if isinstance(current, Mapping) else {}
 
 
+def _normalize_poster_language(value: object) -> Optional[str]:
+    """Normalize an explicit report language value to zh, en, or ko."""
+
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower().replace("_", "-")
+    if not normalized:
+        return None
+    if normalized.startswith("en") or normalized == "english":
+        return "en"
+    if normalized.startswith("ko") or normalized in {"korean", "kr"}:
+        return "ko"
+    if normalized.startswith("zh") or normalized in {"cn", "chinese"}:
+        return "zh"
+    return None
+
+
 def _poster_language(
     markdown_text: str,
     payload: Optional[Mapping[str, Any]] = None,
+    *,
+    report_language: Optional[str] = None,
 ) -> str:
-    """Resolve poster chrome language from the persisted contract or report."""
+    """Resolve poster chrome language from explicit contract, payload, or report."""
 
+    explicit_language = _normalize_poster_language(report_language)
+    if explicit_language is not None:
+        return explicit_language
     if isinstance(payload, Mapping):
-        raw_language = payload.get("report_language") or payload.get("language")
-        normalized = str(raw_language or "").strip().lower().replace("_", "-")
-        if normalized.startswith("en"):
-            return "en"
-        if normalized.startswith("ko"):
-            return "ko"
-        if normalized.startswith("zh"):
-            return "zh"
+        payload_language = _normalize_poster_language(
+            payload.get("report_language") or payload.get("language")
+        )
+        if payload_language is not None:
+            return payload_language
     if re.search(r"[\uac00-\ud7af]", markdown_text or ""):
         return "ko"
     if re.search(
@@ -964,7 +983,12 @@ def _market_segments(markdown_text: str) -> list[MarketSegment]:
     return segments
 
 
-def _stock_data(markdown_text: str, generated_on: date) -> StockPoster:
+def _stock_data(
+    markdown_text: str,
+    generated_on: date,
+    *,
+    report_language: Optional[str] = None,
+) -> StockPoster:
     headings = _stock_headings(markdown_text)
     if headings:
         name, code = headings[0]
@@ -1019,7 +1043,7 @@ def _stock_data(markdown_text: str, generated_on: date) -> StockPoster:
 
     poster = StockPoster(
         title=name or "个股分析",
-        language=_poster_language(markdown_text),
+        language=_poster_language(markdown_text, report_language=report_language),
         code=code,
         report_date=_extract_date(markdown_text, generated_on),
         action=action_value,
@@ -1138,11 +1162,13 @@ def _stock_data_from_payload(
     payload: Mapping[str, Any],
     markdown_text: str,
     generated_on: date,
+    *,
+    report_language: Optional[str] = None,
 ) -> StockPoster:
     """Prefer the analysis JSON contract and retain Markdown as a field fallback."""
 
-    poster = _stock_data(markdown_text, generated_on)
-    poster.language = _poster_language(markdown_text, payload)
+    poster = _stock_data(markdown_text, generated_on, report_language=report_language)
+    poster.language = _poster_language(markdown_text, payload, report_language=report_language)
     dashboard = payload.get("dashboard")
     if not isinstance(dashboard, Mapping):
         dashboard = {}
@@ -1296,9 +1322,13 @@ def _stock_data_from_payload(
     return poster
 
 
-def _market_title(markdown_text: str) -> str:
+def _market_title(
+    markdown_text: str,
+    *,
+    report_language: Optional[str] = None,
+) -> str:
     first_title = next((title for title, _body, _level in _extract_sections(markdown_text)), "")
-    language = _poster_language(markdown_text)
+    language = _poster_language(markdown_text, report_language=report_language)
     if language in {"en", "ko"} and _is_market_review_title(first_title):
         return first_title
     market = _market_label(first_title)
@@ -1427,7 +1457,13 @@ def _market_fund_metrics(markdown_text: str) -> list[tuple[str, str, str]]:
     return metrics[:3]
 
 
-def _market_data(markdown_text: str, generated_on: date, *, include_theme_tables: bool = True) -> MarketPoster:
+def _market_data(
+    markdown_text: str,
+    generated_on: date,
+    *,
+    include_theme_tables: bool = True,
+    report_language: Optional[str] = None,
+) -> MarketPoster:
     overview = _section(markdown_text, "盘面总览", "market summary", "breadth & liquidity", "시장 요약")
     score_match = re.search(
         r"(?:盘面信号|市场信号|market signal|시장 신호)\*{0,2}\s*[:：]\s*(\d{1,3})/100(?:\s*[（(]([^，,)]+)[，,]\s*([^）)]+)[）)])?",
@@ -1436,8 +1472,8 @@ def _market_data(markdown_text: str, generated_on: date, *, include_theme_tables
     )
     quote = _QUOTE_RE.search(markdown_text)
     poster = MarketPoster(
-        title=_market_title(markdown_text),
-        language=_poster_language(markdown_text),
+        title=_market_title(markdown_text, report_language=report_language),
+        language=_poster_language(markdown_text, report_language=report_language),
         report_date=_extract_date(markdown_text, generated_on),
         summary=_compact_text(quote.group(1), limit=58) if quote else "",
         score=score_match.group(1) if score_match else "",
@@ -1604,13 +1640,20 @@ def _market_data_from_payload(
     payload: Mapping[str, Any],
     markdown_text: str,
     generated_on: date,
+    *,
+    report_language: Optional[str] = None,
 ) -> MarketPoster:
     """Overlay exact market metrics from the persisted market-review payload."""
 
     concepts = payload.get("concepts")
     has_saved_concepts = isinstance(concepts, Mapping) and bool(concepts.get("top") or concepts.get("bottom"))
-    poster = _market_data(markdown_text, generated_on, include_theme_tables=not has_saved_concepts)
-    poster.language = _poster_language(markdown_text, payload)
+    poster = _market_data(
+        markdown_text,
+        generated_on,
+        include_theme_tables=not has_saved_concepts,
+        report_language=report_language,
+    )
+    poster.language = _poster_language(markdown_text, payload, report_language=report_language)
     payload_title = _clean_value(payload.get("title"), limit=36)
     if payload_title and not _DATE_RE.match(payload_title):
         poster.title = payload_title
@@ -2013,6 +2056,8 @@ def _multi_market_body(
     segments: list[MarketSegment],
     generated_on: date,
     structured_payload: Optional[Mapping[str, Any]] = None,
+    *,
+    report_language: Optional[str] = None,
 ) -> str:
     blocks: list[str] = []
     markets = structured_payload.get("markets") if isinstance(structured_payload, Mapping) else None
@@ -2032,9 +2077,14 @@ def _multi_market_body(
         markdown = segment.markdown
         if isinstance(payload, Mapping):
             markdown = strip_invalid_saved_ranking_tables(markdown, payload.get("concepts"))
-            data = _market_data_from_payload(payload, markdown, generated_on)
+            data = _market_data_from_payload(
+                payload,
+                markdown,
+                generated_on,
+                report_language=report_language,
+            )
         else:
-            data = _market_data(markdown, generated_on)
+            data = _market_data(markdown, generated_on, report_language=report_language)
         title = data.title or segment.title
         blocks.append(
             f'<section class="poster-section market-region-title"><h2><b>◎</b>{_escape(title)}</h2></section>'
@@ -2101,16 +2151,22 @@ def build_share_image_html(
     generated_on: Optional[date] = None,
     structured_payload: Optional[Mapping[str, Any]] = None,
     branding: Optional[ShareImageBranding] = None,
+    report_language: Optional[str] = None,
 ) -> str:
     """Build a deterministic 1080px stock, market, or dashboard share poster.
 
     Structured analysis JSON is preferred when available; stable Markdown remains
     the compatibility fallback. Unknown fields are omitted. Optional social
     branding is supplied by deployment config and never fetched at render time.
+    Explicit ``report_language`` takes precedence over payload and Markdown inference.
     """
 
     generated = generated_on or date.today()
-    language = _poster_language(markdown_text, structured_payload)
+    language = _poster_language(
+        markdown_text,
+        structured_payload,
+        report_language=report_language,
+    )
     headings = _extract_sections(markdown_text)
     first_title = headings[0][0] if headings else "股票智能分析报告"
     stock_headings = _stock_headings(markdown_text)
@@ -2136,22 +2192,33 @@ def build_share_image_html(
                 market_segments,
                 generated,
                 structured_payload=structured_payload,
+                report_language=report_language,
             )
         else:
             if isinstance(structured_payload, Mapping):
                 markdown_text = strip_invalid_saved_ranking_tables(markdown_text, structured_payload.get("concepts"))
-                data = _market_data_from_payload(structured_payload, markdown_text, generated)
+                data = _market_data_from_payload(
+                    structured_payload,
+                    markdown_text,
+                    generated,
+                    report_language=report_language,
+                )
             else:
-                data = _market_data(markdown_text, generated)
+                data = _market_data(markdown_text, generated, report_language=report_language)
             title = data.title
             language = data.language
             subtitle = data.summary or _poster_text(language, "market_subtitle")
             content = _market_body(data, markdown_text)
     elif report_kind == "stock":
         data = (
-            _stock_data_from_payload(structured_payload, markdown_text, generated)
+            _stock_data_from_payload(
+                structured_payload,
+                markdown_text,
+                generated,
+                report_language=report_language,
+            )
             if isinstance(structured_payload, Mapping)
-            else _stock_data(markdown_text, generated)
+            else _stock_data(markdown_text, generated, report_language=report_language)
         )
         title = data.title
         language = data.language

@@ -142,8 +142,8 @@ daily_stock_analysis/
 | `MARKDOWN_TO_IMAGE_MAX_CHARS` | 超过此长度不转图片，避免超大图片（默认 15000） | 可选 |
 | `MD2IMG_ENGINE` | 转图引擎：`wkhtmltoimage`（默认）、`markdown-to-file` 或 `playwright`（需安装 Web 依赖与 Chromium） | 可选 |
 | `SHARE_IMAGE_XIAOHONGSHU_URL` | 分享图小红书主页 URL；留空可不显示链接 | 可选 |
-| `SHARE_IMAGE_XIAOHONGSHU_HANDLE` | 分享图小红书昵称；全部小红书配置留空时显示内置昵称 `@霸天土小豆` | 可选 |
-| `SHARE_IMAGE_XIAOHONGSHU_QR_PATH` | 分享图小红书二维码文件路径；支持绝对路径或相对项目根目录，全部小红书配置留空时使用仓库内置二维码 | 可选 |
+| `SHARE_IMAGE_XIAOHONGSHU_HANDLE` | 分享图小红书昵称；全部小红书配置留空时仅在中文（`zh`）海报显示内置昵称 `@霸天土小豆`（`en`/`ko` 默认隐藏）；显式配置自定义值后对所有报告语言生效 | 可选 |
+| `SHARE_IMAGE_XIAOHONGSHU_QR_PATH` | 分享图小红书二维码文件路径；支持绝对路径或相对项目根目录，全部小红书配置留空时仅在中文（`zh`）海报使用仓库内置二维码（`en`/`ko` 默认隐藏）；显式配置自定义值后对所有报告语言生效 | 可选 |
 | `PREFETCH_REALTIME_QUOTES` | 设为 `false` 可禁用实时行情预取，避免 efinance/akshare_em 全市场拉取（默认 true） | 可选 |
 
 > 兼容性说明：`REPORT_SHOW_LLM_MODEL` 维持默认 `true` 的原始展示语义，关闭时只影响底部模型文案输出。该配置不会变更 provider/model/Base URL、LiteLLM 路由、模型保存、迁移或清理语义；回退方式为恢复或删除该变量，并设为 `true`。
@@ -2153,13 +2153,53 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
    pip install "mcp>=1.0.0,<2"
    ```
 
-2. 在客户端 MCP 配置中启动：
+2. 先在完整仓库检出根目录验证可启动（`.env` 与相对 `DATABASE_PATH` 均相对于工作目录解析）：
 
    ```bash
    python -m src.mcp_server
    ```
 
    如需额外暴露宏观工具（`fxmacrodata_*`），可追加 `--include-macro`。
+
+3. 按客户端格式写入 MCP 配置，并将工作目录指向完整仓库检出（使用虚拟环境时把 `python` 替换为对应解释器绝对路径）：
+
+   - **Cursor 等支持 `cwd` 的 `mcpServers` JSON 客户端**（如 `.cursor/mcp.json`）：
+
+     ```json
+     {
+       "mcpServers": {
+         "dsa": {
+           "command": "python",
+           "args": ["-m", "src.mcp_server"],
+           "cwd": "/path/to/daily_stock_analysis"
+         }
+       }
+     }
+     ```
+
+   - **Claude Code 等会忽略 `cwd` 字段的 JSON 客户端**：请从仓库根目录启动，或在启动命令中先切换目录，例如：
+
+     ```json
+     {
+       "mcpServers": {
+         "dsa": {
+           "command": "/bin/sh",
+           "args": ["-c", "cd /path/to/daily_stock_analysis && exec python -m src.mcp_server"]
+         }
+       }
+     }
+     ```
+
+     Windows 可改为 `"command": "cmd"`、`"args": ["/c", "cd /d C:\\path\\to\\daily_stock_analysis && python -m src.mcp_server"]`。
+
+   - **Codex（`~/.codex/config.toml` 或可信仓库 `.codex/config.toml`）**：
+
+     ```toml
+     [mcp_servers.dsa]
+     command = "python"
+     args = ["-m", "src.mcp_server"]
+     cwd = "/path/to/daily_stock_analysis"
+     ```
 
 默认安全边界：
 - 仅开放 `ToolSurface` 中声明为 `read_only=True` 的工具，以及 `resolve_stock`（支持单个 `query` 或批量 `queries`，最多 20 条）、`start_stock_analysis`、`get_analysis_status`、`get_latest_report`。

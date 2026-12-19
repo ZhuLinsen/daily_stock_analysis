@@ -199,11 +199,10 @@ python main.py --serve-only
 
 ```bash
 pip install "mcp>=1.0.0,<2"
-python -m src.mcp_server
-# MCP 客戶端配置：{"mcpServers":{"dsa":{"command":"python","args":["-m","src.mcp_server"]}}}
+python -m src.mcp_server  # 僅在倉庫根目錄啟動時可直接解析 src
 ```
 
-> 安全邊界、批量 `resolve_stock` 與可選 `--include-macro` 詳見 [完整指南](./full-guide.md#只读-mcp-stdio-服务可选)。
+> 外部客戶端（如 Cursor 的 `mcpServers` JSON 或 Codex 的 `config.toml` `[mcp_servers.dsa]`）從倉庫外啟動時，需將工作目錄 `cwd` 指向完整倉庫檢出（忽略 `cwd` 的客戶端如 Claude Code 需在命令中 `cd` 到倉庫根目錄）。完整可複製配置示例、安全邊界、批量 `resolve_stock` 與可選 `--include-macro` 詳見 [完整指南](./full-guide.md#只读-mcp-stdio-服务可选)。
 
 ## 📱 推送效果
 

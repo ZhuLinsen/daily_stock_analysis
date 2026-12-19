@@ -213,15 +213,16 @@ codex plugin add daily-stock-analysis@daily-stock-analysis
 /plugin install daily-stock-analysis@daily-stock-analysis
 ```
 
-**Read-only MCP server (3-line setup, requires a full repo checkout):**
+**Read-only MCP server (optional, requires a full repo checkout):**
 
 ```bash
 pip install "mcp>=1.0.0,<2"
-python -m src.mcp_server
-# MCP client config: {"mcpServers":{"dsa":{"command":"python","args":["-m","src.mcp_server"]}}}
+python -m src.mcp_server  # Resolves src directly only from the repo root
 ```
 
-Local checkout: `codex plugin marketplace add /path/to/daily_stock_analysis`. Before using the skill, deploy and configure DSA per the [Full Guide](./full-guide_EN.md), or point the agent at an existing checkout via `DSA_REPO_ROOT` / asking the user (examples `chdir` into that root so relative `DATABASE_PATH` / market-review locks match the Web process). In-chat market review with `send_notification=False` requires a checkout that supports that parameter; older checkouts such as v3.35.0 should be updated first to avoid `TypeError` or accidental pushes. For HTTP, see [OpenClaw integration](./openclaw-skill-integration.md) / [Grok Bot integration](./grok-bot-integration.md): in-chat stock analysis must send `"notify": false`, and market review must send `"send_notification": false`. Read-only MCP safety boundaries, batch `resolve_stock`, and optional `--include-macro` are documented in the [Full Guide](./full-guide_EN.md#read-only-mcp-stdio-server-optional); the MCP server is not bundled in the plugin package.
+When starting from outside the checkout, configure `cwd` to the full repo checkout (Cursor uses `mcpServers` JSON; Codex uses `config.toml` `[mcp_servers.dsa]`; clients that ignore `cwd` such as Claude Code must `cd` into the repo root in the command). See the [Full Guide](./full-guide_EN.md#read-only-mcp-stdio-server-optional) for copyable client configs, safety boundaries, batch `resolve_stock`, and optional `--include-macro` (not bundled in the plugin package).
+
+Local checkout: `codex plugin marketplace add /path/to/daily_stock_analysis`. Before using the skill, deploy and configure DSA per the [Full Guide](./full-guide_EN.md), or point the agent at an existing checkout via `DSA_REPO_ROOT` / asking the user (examples `chdir` into that root so relative `DATABASE_PATH` / market-review locks match the Web process). In-chat market review with `send_notification=False` requires a checkout that supports that parameter; older checkouts such as v3.35.0 should be updated first to avoid `TypeError` or accidental pushes. For HTTP, see [OpenClaw integration](./openclaw-skill-integration.md) / [Grok Bot integration](./grok-bot-integration.md): in-chat stock analysis must send `"notify": false`, and market review must send `"send_notification": false`.
 
 ## 📱 Sample Output
 

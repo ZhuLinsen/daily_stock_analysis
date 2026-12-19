@@ -44,6 +44,7 @@ from src.report_language import (
     get_signal_level,
     get_chip_unavailable_reason,
     is_chip_structure_unavailable,
+    is_supported_report_language_value,
     localize_chip_health,
     localize_conflict_severity,
     localize_consensus_level,
@@ -616,16 +617,39 @@ class NotificationService(
         )
 
     @staticmethod
-    def _supports_viewmodel_kwarg(fn: Any) -> bool:
-        """Return True only when callable explicitly accepts a ``viewmodel`` parameter."""
+    def _supports_explicit_kwarg(fn: Any, kwarg_name: str) -> bool:
+        """Return True only when callable explicitly accepts ``kwarg_name``."""
         try:
-            param = inspect.signature(fn).parameters.get("viewmodel")
+            param = inspect.signature(fn).parameters.get(kwarg_name)
         except (TypeError, ValueError):
             return False
         return param is not None and param.kind in (
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             inspect.Parameter.KEYWORD_ONLY,
         )
+
+    @classmethod
+    def _supports_viewmodel_kwarg(cls, fn: Any) -> bool:
+        """Return True only when callable explicitly accepts a ``viewmodel`` parameter."""
+        return cls._supports_explicit_kwarg(fn, "viewmodel")
+
+    def _resolve_share_image_report_language(
+        self,
+        *,
+        report_language: Optional[str] = None,
+        structured_payload: Optional[Mapping[str, Any]] = None,
+    ) -> str:
+        """Resolve report language for image rendering without overriding payload language."""
+        if is_supported_report_language_value(report_language):
+            return normalize_report_language(report_language)
+        if isinstance(structured_payload, Mapping):
+            payload_language = (
+                structured_payload.get("report_language")
+                or structured_payload.get("language")
+            )
+            if is_supported_report_language_value(payload_language):
+                return normalize_report_language(payload_language)
+        return self._get_report_language()
 
     @staticmethod
     def detect_configured_channels(config: Config) -> List[NotificationChannel]:
@@ -3075,6 +3099,7 @@ class NotificationService(
         cooldown_key: Optional[str] = None,
         structured_payload: Optional[Dict[str, Any]] = None,
         viewmodel: Optional[Any] = None,
+        report_language: Optional[str] = None,
     ) -> NotificationDispatchResult:
         """
         Send a notification and return per-channel diagnostics.
@@ -3196,10 +3221,15 @@ class NotificationService(
         }
         if channels_needing_image:
             from src.md2img import markdown_to_image
+            resolved_report_language = self._resolve_share_image_report_language(
+                report_language=report_language,
+                structured_payload=structured_payload,
+            )
             image_bytes = markdown_to_image(
                 content,
                 max_chars=self._markdown_to_image_max_chars,
                 structured_payload=structured_payload,
+                report_language=resolved_report_language,
             )
             if image_bytes:
                 logger.info("Markdown converted to image, sending image to %s",
@@ -3306,6 +3336,7 @@ class NotificationService(
         cooldown_key: Optional[str] = None,
         structured_payload: Optional[Dict[str, Any]] = None,
         viewmodel: Optional[Any] = None,
+        report_language: Optional[str] = None,
     ) -> bool:
         """
         统一发送接口 - 向所有已配置的渠道发送。
@@ -3324,6 +3355,10 @@ class NotificationService(
         }
         if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_with_results):
             dispatch_kwargs["viewmodel"] = viewmodel
+        if report_language is not None and self._supports_explicit_kwarg(
+            self.send_with_results, "report_language"
+        ):
+            dispatch_kwargs["report_language"] = report_language
         result = self.send_with_results(content, **dispatch_kwargs)
         return bool(result.success)
 
