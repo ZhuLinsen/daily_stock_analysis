@@ -170,30 +170,78 @@ class HistoryService:
             # share one branch.
             target = parse_analysis_target(raw_code)
             if target.asset_type == ParseStatus.INDEX:
-                index_keys = [target.canonical_id]
-                legacy_upper = (
+                index_keys: List[str] = []
+
+                def add_index_key(candidate: str) -> None:
+                    candidate = str(candidate or "").strip()
+                    if not candidate or candidate.isdigit() or candidate in index_keys:
+                        return
+                    parsed = parse_analysis_target(candidate)
+                    if (
+                        parsed.asset_type == ParseStatus.INDEX
+                        and parsed.canonical_id == target.canonical_id
+                    ):
+                        index_keys.append(candidate)
+
+                add_index_key(target.canonical_id)
+                add_index_key(
                     canonical_stock_code(target.canonical_id)
                     or target.canonical_id.upper()
                 )
-                if legacy_upper and legacy_upper not in index_keys:
-                    index_keys.append(legacy_upper)
                 entry = target.matched_index
                 if entry is not None:
+                    sh_sz_pairs: List[Tuple[str, str]] = []
+                    if (
+                        entry.exchange in {"SH", "SZ"}
+                        and entry.bare_code.isdigit()
+                        and len(entry.bare_code) == 6
+                    ):
+                        sh_sz_pairs.append((entry.exchange, entry.bare_code))
                     for alias in entry.aliases:
                         alias = str(alias or "").strip()
                         if not alias:
                             continue
-                        if alias not in index_keys:
-                            index_keys.append(alias)
-                        # sqlite ``IN`` comparison is case-sensitive: a legacy
-                        # record may have been persisted under the uppercase
-                        # alias form (``SZ399300`` for registry alias
-                        # ``sz399300``), so the persisted-read candidate set must
-                        # carry both the raw alias and its uppercase form. The
-                        # bare same-code stock (``000300``) is still never added.
-                        alias_upper = alias.upper()
-                        if alias_upper and alias_upper not in index_keys:
-                            index_keys.append(alias_upper)
+                        add_index_key(alias)
+                        # sqlite ``IN`` comparison is case-sensitive: legacy
+                        # records may have been persisted under uppercase,
+                        # dotted-prefix, or ``.SS`` exchange alias forms
+                        # (e.g. ``SZ399300``, ``SZ.399001``, ``SH.000001``)
+                        # that ``parse_analysis_target`` and
+                        # ``_display_stock_code`` classify as this same index.
+                        # Include every explicit form verified by the parser
+                        # while still excluding bare numeric stock codes.
+                        add_index_key(alias.upper())
+                        alias_lower = alias.lower()
+                        if (
+                            alias_lower.startswith(("sh", "sz"))
+                            and alias_lower[2:].isdigit()
+                            and len(alias_lower[2:]) == 6
+                        ):
+                            pair = (alias_lower[:2].upper(), alias_lower[2:])
+                            if pair not in sh_sz_pairs:
+                                sh_sz_pairs.append(pair)
+                        elif "." in alias_lower:
+                            base_part, suffix_part = alias_lower.split(".", 1)
+                            if (
+                                base_part.isdigit()
+                                and len(base_part) == 6
+                                and suffix_part in {"sh", "sz"}
+                            ):
+                                pair = (suffix_part.upper(), base_part)
+                                if pair not in sh_sz_pairs:
+                                    sh_sz_pairs.append(pair)
+
+                    for exch, bare in sh_sz_pairs:
+                        prefixes = [exch, "SS"] if exch == "SH" else [exch]
+                        for pfx in prefixes:
+                            pfx_lower = pfx.lower()
+                            add_index_key(f"{pfx_lower}{bare}")
+                            add_index_key(f"{pfx}{bare}")
+                            add_index_key(f"{pfx}.{bare}")
+                            add_index_key(f"{pfx_lower}.{bare}")
+                            add_index_key(f"{bare}.{pfx}")
+                            add_index_key(f"{bare}.{pfx_lower}")
+
                 for key in index_keys:
                     if key and key not in candidates:
                         candidates.append(key)
@@ -206,16 +254,25 @@ class HistoryService:
             return candidates
 
         def add_hk_variants(digits: str) -> None:
-            if not digits or not digits.isdigit():
+            if not digits or not digits.isdigit() or len(digits) > 5:
                 return
 
             normalized_digits = digits.zfill(5)
             add(f"HK{normalized_digits}")
             add(f"{normalized_digits}.HK")
+            # Keep 5-digit bare legacy HK codes symmetric only when the bare
+            # token itself parses as an HK stock (never collides with non-HK/index).
+            if len(normalized_digits) == 5:
+                bare_target = parse_analysis_target(normalized_digits)
+                if bare_target.asset_type != ParseStatus.INDEX and bare_target.exchange == "HK":
+                    add(normalized_digits)
 
-            unpadded_digits = digits.lstrip("0")
+            unpadded_digits = normalized_digits.lstrip("0")
             if unpadded_digits:
-                add(f"{unpadded_digits}.HK")
+                for width in range(len(unpadded_digits), 5):
+                    padded_digits = unpadded_digits.zfill(width)
+                    add(f"HK{padded_digits}")
+                    add(f"{padded_digits}.HK")
 
         resolved = resolve_index_stock_code(raw_canonical) or resolve_index_stock_code(normalized)
         resolved_normalized = ""
@@ -251,12 +308,21 @@ class HistoryService:
             elif normalized.startswith(("0", "1", "2", "3")):
                 exchange = "SZ"
 
+            def add_stock_alias(candidate: str) -> None:
+                # Never leak an index-classified alias (e.g. SZ.399001) into
+                # stock history reads or DELETE /by-code candidate sets.
+                if parse_analysis_target(candidate).asset_type == ParseStatus.INDEX:
+                    return
+                add(candidate)
+
             if exchange:
-                add(f"{normalized}.{exchange}")
-                add(f"{exchange}{normalized}")
+                add_stock_alias(f"{normalized}.{exchange}")
+                add_stock_alias(f"{exchange}{normalized}")
+                add_stock_alias(f"{exchange}.{normalized}")
                 if exchange == "SH":
-                    add(f"{normalized}.SS")
-                    add(f"SS{normalized}")
+                    add_stock_alias(f"{normalized}.SS")
+                    add_stock_alias(f"SS{normalized}")
+                    add_stock_alias(f"SS.{normalized}")
 
         return candidates
     
