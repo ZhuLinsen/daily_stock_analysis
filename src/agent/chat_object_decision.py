@@ -153,8 +153,13 @@ def object_mentions(text: str, registry: IndexRegistry, lookup: dict) -> tuple[O
 
 _OPERATIONS = re.compile(r"换成|改看|切换到|分析|看看|研究|诊断|看")
 _SWITCHES = {"换成", "改看", "切换到"}
-_CLAUSE = re.compile(r"[，。！？!?；;,\n]")
-_ASIDE = re.compile(r"[，。！？!?；;,\n]|顺带|顺便|另外|然后|并(?:且)?(?:比较|对比)")
+_CLAUSE = re.compile(r"[，。！？!?；;,\n]|而是")
+_ASIDE = re.compile(_CLAUSE.pattern + r"|顺带|顺便|另外|然后|并(?:且)?(?:比较|对比)")
+_ENGLISH_REQUEST = re.compile(
+    r"\s*(?:please[ \t]+)?analyze[ \t]+(?:(?P<label>[^()\n]+)\()?"
+    r"(?P<code>[\w.^-]+?)(?(label)\))(?:[ \t]+in[ \t]+depth)?[.!?。]?\s*",
+    re.IGNORECASE,
+)
 _OBJECT_QUESTION = re.compile(r"\s*(?:现在|目前|当前)?(?:还)?(?:(?:能|可以|适合|值得)(?:买|卖|持有|投资)|(?:有)?什么|怎么样|如何)")
 
 
@@ -180,6 +185,8 @@ def _qualification(text: str, operation) -> tuple[str, str]:
                    for opening, closing in (("“", "”"), ("「", "」"), ("‘", "’")))
             or prefix.count('"') % 2 or prefix.count("'") % 2):
         return "uncertain", prefix
+    if re.search(r"(?<!要)不(?:再)?\s*$", prefix):
+        return "denied", prefix
     if _STRONG_COMPARE_PATTERN.search(prefix):
         return "comparison", prefix
     return "affirmative", prefix
@@ -202,16 +209,47 @@ def _target(text: str, operation, mentions) -> tuple[Optional[ObjectMention], bo
     return next((item for item in targets if item.kind == "code"), targets[0]), True
 
 
+def _english_request(text: str, mentions, registry: IndexRegistry, lookup: dict) -> Optional[ObjectDecision]:
+    """Match a complete code request or the Web report's name(code) form."""
+    request = _ENGLISH_REQUEST.fullmatch(text)
+    if not request:
+        return None
+    code = next((m for m in mentions if m.kind == "code"
+                 and (m.start, m.end) == request.span("code")), None)
+    if not code or not code.identity:
+        return None
+    if request["label"]:
+        # Uppercase display names (APPLE, TESLA) can look like tickers. Only
+        # disregard the overlap when the index agrees with the explicit code.
+        rows = lookup["names"].get(request["label"].strip().casefold(), ())
+        if rows:
+            try:
+                matches = any(kind == code.identity.asset_type
+                              and validate_chat_identity(raw, registry, lookup) == code.identity
+                              for raw, _label, kind in rows)
+            except ValueError:
+                matches = False
+            if not matches:
+                return ObjectDecision("clarify")
+        elif any(m.end <= request.end("label") and m.identity != code.identity for m in mentions):
+            return ObjectDecision("clarify")
+    return ObjectDecision("confirm", target=code, changes_target=True)
+
+
 def decide_chat_object(message: str, current: Optional[StockIdentity], registry: IndexRegistry,
                        lookup: dict) -> ObjectDecision:
     """One mutually exclusive decision; callers apply live/history fact eligibility."""
     text = unicodedata.normalize("NFKC", message)
     mentions = object_mentions(text, registry, lookup)
-    affirmative, uncertain, denied = [], False, False
+    english = _english_request(text, mentions, registry, lookup)
+    if english:
+        return english
+    affirmative, uncertain = [], False
+    denied = set()
     for operation in _OPERATIONS.finditer(text):
         qualification, prefix = _qualification(text, operation)
         if qualification == "denied":
-            denied = True
+            denied.add(operation.start())
             continue
         if qualification == "uncertain":
             uncertain = True
@@ -230,25 +268,29 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
     # Comparison participants come only from comparison clauses, not from a
     # denied/quoted target in another clause.
     participants = []
-    for clause_match in re.finditer(r"[^，。！？!?；;,\n]+", text):
-        clause = clause_match.group()
-        if not any(pattern.search(clause) for pattern in (
-            _STRONG_COMPARE_PATTERN, _WEAK_COMPARE_HINT_PATTERN, _CHOICE_COMPARE_PATTERN,
-        )):
+    relevant = []
+    boundaries = list(_CLAUSE.finditer(text))
+    starts = [0] + [m.end() for m in boundaries]
+    ends = [m.start() for m in boundaries] + [len(text)]
+    for offset, end in zip(starts, ends):
+        clause = text[offset:end]
+        if any(offset <= pos < end for pos in denied):
             continue
+        local = [item for item in mentions if offset <= item.start and item.end <= end]
         comparison = min((match for pattern in (
             _STRONG_COMPARE_PATTERN, _WEAK_COMPARE_HINT_PATTERN, _CHOICE_COMPARE_PATTERN,
-        ) if (match := pattern.search(text, clause_match.start(), clause_match.end()))),
-                         key=lambda match: match.start())
+        ) if (match := pattern.search(text, offset, end))), key=lambda match: match.start(), default=None)
+        if comparison is None:
+            if not re.match(r"\s*(?:顺带|顺便|另外)", clause):
+                relevant.extend(local)
+            continue
         qualification, _prefix = _qualification(text, comparison)
         if qualification == "denied":
-            denied = True
             continue
         if qualification == "uncertain":
             uncertain = True
             continue
-        offset = clause_match.start()
-        local = [item for item in mentions if offset <= item.start and item.end <= offset + len(clause)]
+        relevant.extend(local)
         codes = [item.identity.stock_code for item in local if item.identity]
         if _is_compare_message(clause, codes, current.stock_code if current else "", registry):
             if any(item.identity is None for item in local):
@@ -270,35 +312,27 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
     # unique-candidate-in-arbitrary-prose confirmation bypass.
     standalone = [item for item in mentions if not text[:item.start].strip()
                   and not text[item.end:].strip(" \t\r\n。！？!?，,")]
-    if standalone and not denied:
+    if standalone:
         if standalone[0].identity is None:
             return ObjectDecision("clarify", changes_target=True)
         return ObjectDecision("confirm", target=standalone[0], changes_target=True)
     # Existing Web asks name/code-subject questions as well as verb-first
     # requests. Bind the explicit subject to its question predicate, not to a
     # unique incidental mention in the whole message.
-    if not denied:
-        for subject in mentions:
-            if not re.fullmatch(r"\s*(?:请问\s*)?", text[:subject.start]):
-                continue
-            question = _OBJECT_QUESTION.match(text, subject.end)
-            if question is not None:
-                qualification, _prefix = _qualification(text, question)
-                if qualification != "affirmative" or subject.identity is None:
-                    return ObjectDecision("clarify")
-                return ObjectDecision("confirm", target=subject, changes_target=True)
+    for subject in relevant:
+        start = max(offset for offset in starts if offset <= subject.start)
+        if not re.fullmatch(r"\s*(?:请问\s*)?", text[start:subject.start]):
+            continue
+        question = _OBJECT_QUESTION.match(text, subject.end)
+        if question is not None:
+            qualification, _prefix = _qualification(text, question)
+            if qualification != "affirmative" or subject.identity is None:
+                return ObjectDecision("clarify")
+            return ObjectDecision("confirm", target=subject, changes_target=True)
     # Multiple objects requested without an established operation are not an
     # implicit comparison. Explicit background asides cannot affect this turn.
-    if not denied:
-        relevant = []
-        for clause_match in re.finditer(r"[^，。！？!?；;,\n]+", text):
-            if re.match(r"\s*(?:顺带|顺便|另外)", clause_match.group()):
-                continue
-            relevant.extend(item.identity for item in mentions
-                            if clause_match.start() <= item.start and item.end <= clause_match.end()
-                            and item.identity is not None)
-        if len(set(relevant)) > 1:
-            return ObjectDecision("clarify")
+    if len({item.identity for item in relevant if item.identity is not None}) > 1:
+        return ObjectDecision("clarify")
     if current is None and re.fullmatch(
         r"\s*(?:(?:分析|看看|研究|诊断)(?:一下子|一下|下)?\s*)?"
         r"(?:近期|最近|当前)?(?:风险|走势|估值|基本面|技术面|财务状况|盈利能力|它|还能买吗|怎么样)"

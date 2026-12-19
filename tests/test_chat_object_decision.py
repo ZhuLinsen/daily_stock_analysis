@@ -149,3 +149,65 @@ def test_mutable_dict_lookup_ignores_stale_bucket_and_handles_casefold_expansion
     # Empty / whitespace input degrades cleanly
     assert object_mentions("", registry, lookup) == ()
     assert decide_chat_object("   ", None, registry, lookup).kind == "maintain"
+
+
+@pytest.mark.parametrize(("message", "code"), [
+    ("Please analyze 贵州茅台(600519) in depth", "600519"),
+    ("Please analyze AAPL in depth", "AAPL"),
+    ("Analyze AAPL", "AAPL"),
+])
+def test_english_report_analysis(message, code):
+    registry, lookup = _stock_lookup()
+    old = decide_chat_object("分析 MSFT", None, registry, lookup).target.identity
+    result = decide_chat_object(message, old, registry, lookup)
+    assert result.kind == "confirm"
+    assert result.target.identity.stock_code == code
+    for other in ("Do not analyze AAPL", "If you analyze AAPL", "He said 'Analyze AAPL'"):
+        assert decide_chat_object(other, old, registry, lookup).kind != "confirm"
+
+
+@pytest.mark.parametrize(("message", "expected"), [
+    ("不分析贵州茅台", None),
+    ("暂不看贵州茅台", None),
+    ("不再分析贵州茅台", None),
+    ("不分析贵州茅台，分析五粮液", "000858"),
+    ("不比较贵州茅台和五粮液，分析山西汾酒", "600809"),
+    ("不妨分析贵州茅台", "600519"),
+])
+def test_direct_negative_is_local_to_the_action(message, expected):
+    result = decide_chat_object(message, None, *_stock_lookup())
+    assert result.kind == ("confirm" if expected else "maintain")
+    assert (result.target.identity.stock_code if result.target else None) == expected
+
+
+@pytest.mark.parametrize(("message", "kind", "code"), [
+    ("Please analyze APPLE(AAPL) in depth", "confirm", "AAPL"),
+    ("Please analyze TESLA(TSLA) in depth", "confirm", "TSLA"),
+    ("Please analyze APPLE(TSLA) in depth", "clarify", None),
+    ("Analyze AAPL only if there is no active stock", "maintain", None),
+    ("Please analyze AAPL, NVDA and TSLA in depth", "clarify", None),
+    ("Please analyze AAPL\nPlease analyze NVDA", "clarify", None),
+    ("Please analyze Apple Inc. in depth", "maintain", None),
+    ("要不换成600519？", "confirm", "600519"),
+    ("如果不分析贵州茅台会怎样？", "clarify", None),
+    ("有人说“不分析贵州茅台”，这是什么建议？", "clarify", None),
+    ("贵州茅台现在能买吗？暂不分析行业走势", "confirm", "600519"),
+    ("不分析行业走势，贵州茅台现在能买吗？", "confirm", "600519"),
+    ("贵州茅台、山西汾酒，暂不分析行业走势", "clarify", None),
+])
+def test_qualified_requests_preserve_independent_targets(message, kind, code):
+    registry, lookup = _stock_lookup()
+    current = decide_chat_object("分析 MSFT", None, registry, lookup).target.identity
+    result = decide_chat_object(message, current, registry, lookup)
+    assert result.kind == kind
+    assert (result.target.identity.stock_code if result.target else None) == code
+
+
+@pytest.mark.parametrize("message", [
+    "不切换到贵州茅台而是比较五粮液和山西汾酒",
+    "要不比较五粮液和山西汾酒？",
+])
+def test_comparison_scope_excludes_rejected_switch(message):
+    result = decide_chat_object(message, None, *_stock_lookup())
+    assert result.kind == "compare"
+    assert {item.stock_code for item in result.participants} == {"000858", "600809"}
