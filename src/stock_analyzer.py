@@ -386,8 +386,26 @@ class StockTrendAnalyzer:
             result.risk_factors.append(INSUFFICIENT_DATA_RISK_FACTOR)
             return result
         
-        # 确保数据按日期排序
-        df = df.sort_values('date').reset_index(drop=True)
+        # 确保数据按日期排序（兼容混合 Timestamp / datetime.date / ISO 字符串）
+        def _sort_dates(col: pd.Series) -> pd.Series:
+            normalized = []
+            for raw in col:
+                if raw is None or (isinstance(raw, float) and math.isnan(raw)):
+                    normalized.append(pd.NaT)
+                    continue
+                try:
+                    ts = pd.Timestamp(raw)
+                    if pd.isna(ts):
+                        normalized.append(pd.NaT)
+                    elif ts.tzinfo is not None:
+                        normalized.append(ts.tz_convert("UTC").tz_localize(None))
+                    else:
+                        normalized.append(ts)
+                except Exception:
+                    normalized.append(pd.NaT)
+            return pd.Series(normalized, index=col.index)
+
+        df = df.sort_values('date', key=_sort_dates).reset_index(drop=True)
         
         # 计算均线
         df = self._calculate_mas(df)
@@ -694,7 +712,23 @@ class StockTrendAnalyzer:
                 result.volume_trend = "盘中量能无法判断（当前为未完成日线且缺少可对齐的历史同期分钟数据）"
                 return
 
-        vol_5d_avg = df['volume'].iloc[-6:-1].mean()
+        prior_df = df.iloc[:-1]
+        if any(
+            col in prior_df.columns
+            for col in ("is_partial", "is_partial_bar", "is_estimated", "is_synthetic", "realtime_augmented")
+        ):
+            from src.core.candlestick_patterns import _is_explicitly_unclosed_row
+
+            keep_prior = [
+                not _is_explicitly_unclosed_row(row, prior_df.columns)
+                for row in prior_df.to_dict(orient="records")
+            ]
+            prior_df = prior_df if all(keep_prior) else prior_df.loc[keep_prior]
+        if len(prior_df) < 5:
+            result.volume_ratio_5d = None
+            result.volume_trend = "量比暂无数据"
+            return
+        vol_5d_avg = prior_df['volume'].tail(5).mean()
         
         # An undefined ratio must not fall through as a zero-volume pullback.
         ratio = float(latest['volume']) / float(vol_5d_avg) if vol_5d_avg > 0 and math.isfinite(vol_5d_avg) else None

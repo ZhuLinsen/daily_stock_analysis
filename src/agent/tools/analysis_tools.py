@@ -13,7 +13,11 @@ import math
 from typing import Optional
 
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
-from src.core.candlestick_patterns import detect_candlestick_patterns, to_agent_patterns
+from src.core.candlestick_patterns import (
+    _is_explicitly_unclosed_row,
+    detect_candlestick_patterns,
+    to_agent_patterns,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,13 +30,77 @@ _ANALYSIS_READ_POLICY = ToolPolicy.declared(
 )
 
 
+def _date_sort_key(series):
+    """Normalize mixed Timestamp/date/str series to comparable naive Timestamps for sorting."""
+    import pandas as pd
+
+    values = []
+    for raw in series:
+        if raw is None or (isinstance(raw, float) and math.isnan(raw)):
+            values.append(pd.NaT)
+            continue
+        try:
+            ts = pd.Timestamp(raw)
+            if pd.isna(ts):
+                values.append(pd.NaT)
+            elif ts.tzinfo is not None:
+                values.append(ts.tz_convert("UTC").tz_localize(None))
+            else:
+                values.append(ts)
+        except Exception:
+            values.append(pd.NaT)
+    return pd.Series(values, index=series.index)
+
+
+def _concat_aligned_partial_bar(df, partial: dict):
+    """Append ``partial`` onto ``df`` while keeping ``date`` column dtype homogeneous."""
+    import pandas as pd
+
+    partial_df = pd.DataFrame([partial])
+    base_df = df
+    if "date" in base_df.columns and "date" in partial_df.columns:
+        base_dates = base_df["date"]
+        if pd.api.types.is_datetime64_any_dtype(base_dates):
+            tz = getattr(base_dates.dtype, "tz", None)
+            parsed = pd.to_datetime(partial_df["date"], errors="coerce")
+            if tz is not None:
+                parsed = (
+                    parsed.dt.tz_localize(tz)
+                    if getattr(parsed.dtype, "tz", None) is None
+                    else parsed.dt.tz_convert(tz)
+                )
+            partial_df["date"] = parsed
+        else:
+            non_null = base_dates.dropna()
+            if not non_null.empty and any(isinstance(v, pd.Timestamp) for v in non_null):
+                base_df = base_df.copy()
+                base_df.attrs.update(df.attrs)
+                base_df["date"] = pd.to_datetime(base_df["date"], errors="coerce")
+                partial_df["date"] = pd.to_datetime(partial_df["date"], errors="coerce")
+            elif not non_null.empty and isinstance(non_null.iloc[-1], str):
+                partial_df["date"] = pd.to_datetime(partial_df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+            else:
+                partial_df["date"] = pd.to_datetime(partial_df["date"], errors="coerce").dt.date
+    if not partial_df.empty:
+        keep_cols = [c for c in partial_df.columns if c == "date" or not bool(partial_df[c].isna().all())]
+        missing_all_na = [c for c in partial_df.columns if c not in keep_cols and c not in base_df.columns]
+        partial_df = partial_df[keep_cols]
+    else:
+        missing_all_na = []
+    augmented = pd.concat([base_df, partial_df], ignore_index=True)
+    for col in missing_all_na:
+        augmented[col] = None
+    augmented.attrs.update(df.attrs)
+    return augmented
+
+
 def _extract_latest_bar_date(df) -> Optional[date]:
     """Return the latest valid calendar date present in `df['date']`, or None."""
     if df is None or getattr(df, "empty", True) or "date" not in df.columns:
         return None
     import pandas as pd
 
-    parsed = pd.to_datetime(df["date"], errors="coerce").dropna()
+    parsed = _date_sort_key(df["date"]).dropna()
     if parsed.empty:
         return None
     return parsed.max().date()
@@ -40,7 +108,6 @@ def _extract_latest_bar_date(df) -> Optional[date]:
 
 def _with_scoped_intraday_volume(stock_code: str, df):
     """Reuse the active session only on its matching history, never on stale rows."""
-    import pandas as pd
     from src.services.history_loader import agent_intraday_volume_context
 
     scoped_ctx = agent_intraday_volume_context(stock_code)
@@ -63,8 +130,7 @@ def _with_scoped_intraday_volume(stock_code: str, df):
             and latest_bar_date.isoformat() == scoped_ctx.get("previous_date")
             and isinstance(partial, dict)
             and str(partial.get("date"))[:10] == scoped_session_date.isoformat()):
-        augmented = pd.concat([df, pd.DataFrame([partial])], ignore_index=True)
-        augmented.attrs.update(df.attrs)
+        augmented = _concat_aligned_partial_bar(df, partial)
         return augmented, scoped_ctx
     return df, None
 
@@ -299,19 +365,32 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
         return {"error": f"No historical data for {stock_code}"}
 
     df, scoped_intraday_ctx = _with_scoped_intraday_volume(stock_code, df)
-    # Select the requested number of completed sessions before computing baselines.
-    completed_df = (df.iloc[:-1] if scoped_intraday_ctx is not None else df).tail(days)
+    if "date" in df.columns:
+        df = df.sort_values("date", key=_date_sort_key).reset_index(drop=True)
+    # Select the requested number of completed sessions before computing baselines;
+    # exclude both today's active partial session and any older pre-close cached rows.
+    base_df = df.iloc[:-1] if scoped_intraday_ctx is not None else df
+    keep_completed = [
+        not _is_explicitly_unclosed_row(row, base_df.columns)
+        for row in base_df.to_dict(orient="records")
+    ]
+    completed_pool = base_df if all(keep_completed) else base_df.loc[keep_completed]
+    completed_df = completed_pool.tail(days)
     if len(completed_df) < 5:
         return {"error": f"Insufficient data for volume analysis (got {len(completed_df)} days, need >= 5)"}
 
     close = completed_df["close"]
     volume = completed_df["volume"]
 
-    # Average volumes (exclude incomplete US intraday bar from completed-day baselines)
+    # Average volumes (exclude incomplete US intraday bar and stale partial bars from completed-day baselines)
     avg_vol_5 = float(volume.tail(5).mean())
     avg_vol_10 = float(volume.tail(10).mean())
     avg_vol_20 = float(volume.tail(20).mean()) if len(completed_df) >= 20 else avg_vol_10
-    latest_vol = float(df["volume"].iloc[-1])
+    latest_vol = (
+        float(df["volume"].iloc[-1])
+        if scoped_intraday_ctx is not None
+        else float(completed_df["volume"].iloc[-1])
+    )
 
     volume_ratio_basis: Optional[str] = None
     volume_ratio_window: Optional[str] = None
@@ -612,9 +691,9 @@ def _handle_calculate_quant_factors(stock_code: str, days: int = 120) -> dict:
     frozen = get_frozen_target_date()
     if "date" in df.columns:
         if frozen is not None:
-            parsed_dates = pd.to_datetime(df["date"], errors="coerce").dt.date
+            parsed_dates = _date_sort_key(df["date"]).dt.date
             df = df[parsed_dates.isna() | (parsed_dates <= frozen)].copy()
-        df = df.sort_values("date").reset_index(drop=True)
+        df = df.sort_values("date", key=_date_sort_key).reset_index(drop=True)
 
     if len(df) > lookback:
         df = df.tail(lookback).reset_index(drop=True)

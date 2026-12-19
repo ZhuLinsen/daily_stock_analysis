@@ -297,7 +297,10 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         "volume": quote.volume,
         "amount": quote.amount,
         "volume_ratio": quote.volume_ratio,
-        **aligned_quote_fields(agent_intraday_volume_context(stock_code) or {}),
+        **aligned_quote_fields(
+            agent_intraday_volume_context(stock_code) or {},
+            quote=quote,
+        ),
         "turnover_rate": quote.turnover_rate,
         "amplitude": quote.amplitude,
         "open": quote.open_price,

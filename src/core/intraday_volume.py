@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -28,11 +29,67 @@ _US_TZ = ZoneInfo(MARKET_TIMEZONE["us"])
 SessionWindowResolver = Callable[[date], Tuple[Optional[datetime], Optional[datetime]]]
 
 
-def aligned_quote_fields(context: Dict[str, Any]) -> Dict[str, Any]:
-    """Override a provider's full-day ratio only for a scoped partial session."""
+def extract_quote_session_date(quote: Any, *, market_tz: Any = None) -> Optional[str]:
+    """Return explicit ``YYYY-MM-DD`` provider session date from a quote object or dict, if any."""
+    if quote is None:
+        return None
+    is_map = isinstance(quote, Mapping)
+    for attr in ("session_date", "trade_date", "quote_date", "provider_timestamp"):
+        raw_val = quote.get(attr) if is_map else getattr(quote, attr, None)
+        if raw_val is None:
+            continue
+        parsed_date: Optional[str] = None
+        if isinstance(raw_val, datetime):
+            dt = raw_val
+            if dt.tzinfo is not None and market_tz is not None:
+                dt = dt.astimezone(market_tz)
+            parsed_date = dt.date().isoformat()
+        elif isinstance(raw_val, date):
+            parsed_date = raw_val.isoformat()
+        else:
+            text = str(raw_val).strip()
+            if len(text) == 10 and text[4:5] == "-" and text[7:8] == "-":
+                try:
+                    parsed_date = date.fromisoformat(text).isoformat()
+                except ValueError:
+                    parsed_date = None
+            elif text:
+                iso_text = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+                try:
+                    dt = datetime.fromisoformat(iso_text)
+                    if dt.tzinfo is not None and market_tz is not None:
+                        dt = dt.astimezone(market_tz)
+                    parsed_date = dt.date().isoformat()
+                except ValueError:
+                    parsed_date = None
+        if parsed_date is not None:
+            return parsed_date
+    return None
+
+
+def aligned_quote_fields(
+    context: Dict[str, Any],
+    quote: Any = None,
+    *,
+    market_tz: Any = None,
+) -> Dict[str, Any]:
+    """Override a provider's full-day ratio only for a scoped partial session matching the quote date."""
     basis = context.get("basis")
     if basis not in ("intraday_rvol_5d", "intraday_unavailable"):
         return {}
+    tz = market_tz if market_tz is not None else _US_TZ
+    quote_session_date = extract_quote_session_date(quote, market_tz=tz)
+    if quote_session_date is not None:
+        expected_session_date = extract_quote_session_date(
+            {"session_date": context.get("session_date")},
+            market_tz=tz,
+        )
+        if expected_session_date is None:
+            from src.core.trading_calendar import get_market_now
+
+            expected_session_date = get_market_now("us").date().isoformat()
+        if quote_session_date != expected_session_date:
+            return {}
     ratio = context.get("ratio") if basis == "intraday_rvol_5d" else None
     return {
         "volume_ratio": round(ratio, 2) if ratio is not None else None,
@@ -88,7 +145,13 @@ def _to_us_datetime(value: datetime) -> datetime:
 
 
 def _normalize_intraday_frame(intraday_df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
-    """Return a US-ET-indexed DataFrame with a clean numeric ``volume`` column."""
+    """Return a US-ET-indexed DataFrame preserving bar timestamps and marking missing/zero volume NaN.
+
+    Yahoo Finance's ``yfinance`` SDK fills missing minute ``Volume`` entries with ``0``
+    whenever OHLC prices are present. Keeping observed timestamps in the index with
+    ``NaN`` volume prevents both middle-bar and trailing-bar missing volumes from
+    passing completeness checks or shrinking the elapsed window silently.
+    """
     if intraday_df is None or not isinstance(intraday_df, pd.DataFrame) or intraday_df.empty:
         return None
     if not isinstance(intraday_df.index, pd.DatetimeIndex):
@@ -109,10 +172,11 @@ def _normalize_intraday_frame(intraday_df: Optional[pd.DataFrame]) -> Optional[p
         idx = idx.tz_convert(_US_TZ)
 
     volumes = pd.to_numeric(intraday_df[vol_col], errors="coerce")
-    cleaned = pd.DataFrame({"volume": volumes.to_numpy()}, index=idx)
-    cleaned = cleaned.dropna(subset=["volume"])
-    cleaned = cleaned[cleaned["volume"].map(lambda v: math.isfinite(float(v)) and float(v) >= 0.0)]
-    if cleaned.empty:
+    valid_volumes = volumes.map(
+        lambda v: float(v) if (pd.notna(v) and math.isfinite(float(v)) and float(v) > 0.0) else float("nan")
+    )
+    cleaned = pd.DataFrame({"volume": valid_volumes.to_numpy(dtype=float)}, index=idx)
+    if cleaned["volume"].dropna().empty:
         return None
 
     cleaned = cleaned.sort_index()
@@ -193,7 +257,7 @@ def compute_us_intraday_rvol(
         return _unavailable("misaligned_today_intraday_bars", session_date=target_date)
     offsets = pd.timedelta_range(start=timedelta(0), end=effective_cutoff - open_et - bar_step, freq=bar_step)
     today_window_bars = frame[(frame.index >= open_et) & (frame.index < effective_cutoff)]
-    if not today_window_bars.index.equals(open_et + offsets):
+    if not today_window_bars.index.equals(open_et + offsets) or bool(today_window_bars["volume"].isna().any()):
         return _unavailable("incomplete_today_intraday_bars", session_date=target_date)
 
     today_cum_vol = float(today_window_bars["volume"].sum())
@@ -220,7 +284,7 @@ def compute_us_intraday_rvol(
         if hist_cutoff > hist_close_et:
             continue
         prior_bars = frame[(frame.index >= hist_open_et) & (frame.index < hist_cutoff)]
-        if not prior_bars.index.equals(hist_open_et + offsets):
+        if not prior_bars.index.equals(hist_open_et + offsets) or bool(prior_bars["volume"].isna().any()):
             continue
         prior_vol = float(prior_bars["volume"].sum())
         if not math.isfinite(prior_vol) or prior_vol <= 0.0:
