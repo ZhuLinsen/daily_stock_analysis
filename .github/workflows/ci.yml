@@ -56,13 +56,12 @@ jobs:
               - '!**/*.md'
               - '!LICENSE'
             docker:
-              # Keep runtime and template inputs covered for Dockerfile build/import smoke,
-              # while skipping frontend test-only and Markdown-only changes on PRs.
+              # Keep runtime, template, and Dockerfile-compiled frontend inputs covered
+              # (docker/Dockerfile copies apps/dsa-web and tsc -b compiles all of src,
+              # including src tests), while skipping non-compiled tests/e2e and Markdown.
               - '{*.py,api/**,bot/**,data_provider/**,src/**,strategies/**,templates/**,apps/dsa-web/**,docker/**,requirements.txt,.dockerignore,.github/workflows/ci.yml}'
               - '!**/*.md'
-              - '!apps/dsa-web/src/**/__tests__/**'
-              - '!apps/dsa-web/**/*.test.ts'
-              - '!apps/dsa-web/**/*.test.tsx'
+              - '!apps/dsa-web/vite.config.test.ts'
               - '!apps/dsa-web/tests/**'
               - '!apps/dsa-web/e2e/**'
             desktop_upgrade:

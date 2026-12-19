@@ -140,6 +140,13 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "!apps/dsa-desktop/tests/**",
         "!apps/dsa-desktop/**/*.test.*",
     ]
+    assert parsed_filters["docker"] == [
+        "{*.py,api/**,bot/**,data_provider/**,src/**,strategies/**,templates/**,apps/dsa-web/**,docker/**,requirements.txt,.dockerignore,.github/workflows/ci.yml}",
+        "!**/*.md",
+        "!apps/dsa-web/vite.config.test.ts",
+        "!apps/dsa-web/tests/**",
+        "!apps/dsa-web/e2e/**",
+    ]
     assert "docker:" in filters
     assert "docker/**" in filters
     assert set(
@@ -473,6 +480,46 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
     assert outputs(["apps/dsa-web/src/App.tsx"]) == (False, False, True, True, True, False)
     assert outputs(["apps/dsa-web/package-lock.json"]) == (False, False, True, True, True, False)
     assert outputs(["apps/dsa-web/src/pages/__tests__/PortfolioPage.test.tsx"]) == (
+        False,
+        False,
+        True,
+        True,
+        False,
+        False,
+    )
+    assert outputs(["apps/dsa-web/src/components/layout/__tests__/DesktopUpdateIndicator.test.tsx"]) == (
+        False,
+        False,
+        True,
+        True,
+        False,
+        False,
+    )
+    assert outputs(["apps/dsa-web/src/App.test.tsx"]) == (
+        False,
+        False,
+        True,
+        True,
+        False,
+        False,
+    )
+    assert outputs(["apps/dsa-web/src/locales/settingsHelp.test.ts"]) == (
+        False,
+        False,
+        True,
+        True,
+        False,
+        False,
+    )
+    assert outputs(["apps/dsa-web/vite.config.ts"]) == (
+        False,
+        False,
+        True,
+        True,
+        True,
+        False,
+    )
+    assert outputs(["apps/dsa-web/vite.config.test.ts"]) == (
         False,
         False,
         False,
