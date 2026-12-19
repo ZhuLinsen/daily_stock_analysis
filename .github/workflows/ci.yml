@@ -147,7 +147,7 @@ jobs:
       - name: ✅ Docs and fixture contract tests
         run: |
           set +e
-          matched="$(grep -lE '\bdocs\b|THIRD_PARTY_NOTICES|\bfixtures\b' tests/test_*.py)"
+          matched="$(grep -rlE --include='test_*.py' '\bdocs\b|THIRD_PARTY_NOTICES|\bfixtures\b' tests)"
           grep_rc=$?
           set -e
           if [ "$grep_rc" -eq 1 ]; then
@@ -157,7 +157,7 @@ jobs:
             echo "Failed to discover docs/fixture contract tests (grep exit $grep_rc)" >&2
             exit "$grep_rc"
           fi
-          mapfile -t files <<< "$matched"
+          mapfile -t files < <(printf '%s\n' "$matched" | LC_ALL=C sort)
           echo "Running ${#files[@]} docs/fixture contract test files"
           python -m pytest -m "not network" -q "${files[@]}"
 
