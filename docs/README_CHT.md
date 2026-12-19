@@ -207,6 +207,16 @@ python -m src.mcp_server
 
 ## 📱 推送效果
 
+> 以下為使用倉庫內建渲染器（`share_image.py` / `email_card_renderer.py`）基於脫敏示例數據生成的真實排版預覽，僅供展示，不構成投資建議。
+
+<p align="center">
+  <img src="assets/preview_share_poster_zh.png" alt="個股分享海報示例（含 K 線形態）" width="420">&nbsp;&nbsp;
+  <img src="assets/preview_email_card_us.png" alt="機構卡片郵件報告示例（美股脫敏數據）" width="320">
+</p>
+
+<details>
+<summary>查看純文字推送格式示例（點擊展開）</summary>
+
 ### 決策儀表盤
 
 ```markdown
@@ -244,6 +254,8 @@ python -m src.mcp_server
 領漲: 互聯網服務、文化傳媒、小金屬
 領跌: 保險、航空機場、光伏設備
 ```
+
+</details>
 
 ## ⚙️ 配置說明
 
