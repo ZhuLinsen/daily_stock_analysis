@@ -20,7 +20,7 @@ jobs:
     name: 🔎 Change Detection
     runs-on: ubuntu-latest
     outputs:
-      backend: ${{ steps.filter.outputs.backend_non_web == 'true' || steps.filter.outputs.backend_web_contract == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.backend_contract_assets == 'true') }}
+      backend: ${{ steps.filter.outputs.backend_non_web == 'true' || steps.filter.outputs.backend_web_contract == 'true' || (github.event_name != 'pull_request' && github.event_name != 'push' && steps.filter.outputs.backend_contract_assets == 'true') }}
       backend_docs: ${{ steps.filter.outputs.backend_contract_assets }}
       docker: ${{ steps.filter.outputs.docker }}
       frontend: ${{ steps.filter.outputs.frontend_code }}
@@ -70,6 +70,8 @@ jobs:
             futu_packaging:
               - '{requirements.txt,main.py,src/brokers/futu/**,scripts/build-backend.ps1,scripts/build-backend-macos.sh,scripts/build-desktop-macos.sh,scripts/macos-signature-audit.sh,scripts/build-all.ps1,scripts/build-all-macos.sh,scripts/build-desktop.ps1,scripts/install-macos.sh,scripts/smoke-desktop-upgrade.py,apps/dsa-desktop/**,.github/workflows/ci.yml}'
               - '!**/*.md'
+              - '!apps/dsa-desktop/tests/**'
+              - '!apps/dsa-desktop/**/*.test.*'
             frontend_code:
               - '{apps/dsa-web/**,scripts/web_auth_smoke.sh}'
               - '!**/*.md'
@@ -111,30 +113,8 @@ jobs:
     steps:
       - name: 📥 Checkout
         uses: actions/checkout@v5
-      - name: 🐍 Setup Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-      - name: ⚡ Setup uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-          cache-dependency-glob: |
-            requirements.txt
-            .github/requirements-ci.txt
-      - name: 📦 Install dependencies
-        run: |
-          for attempt in 1 2 3; do
-            if uv pip install --system -r .github/requirements-ci.txt; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "Dependency install failed after ${attempt} attempts." >&2
-              exit 1
-            fi
-            echo "Dependency install attempt ${attempt} failed, retrying in 15s..." >&2
-            sleep 15
-          done
+      - name: ⚙️ Setup backend environment
+        uses: ./.github/actions/setup-backend
       - name: 🔌 Verify global Futu SDK
         if: matrix.shard == 1
         run: python -c "import futu; print('✅ futu SDK import OK')"
@@ -151,7 +131,7 @@ jobs:
         env:
           PYTEST_SPLITS: '3'
           PYTEST_GROUP: ${{ matrix.shard }}
-          PYTEST_FIRST_SHARD_OVERHEAD: '33'
+          PYTEST_FIRST_SHARD_OVERHEAD: '25'
         run: ./scripts/ci_gate.sh offline-tests
 
   docs-contract-tests:
@@ -162,30 +142,8 @@ jobs:
     steps:
       - name: 📥 Checkout
         uses: actions/checkout@v5
-      - name: 🐍 Setup Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-      - name: ⚡ Setup uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-          cache-dependency-glob: |
-            requirements.txt
-            .github/requirements-ci.txt
-      - name: 📦 Install dependencies
-        run: |
-          for attempt in 1 2 3; do
-            if uv pip install --system -r .github/requirements-ci.txt; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "Dependency install failed after ${attempt} attempts." >&2
-              exit 1
-            fi
-            echo "Dependency install attempt ${attempt} failed, retrying in 15s..." >&2
-            sleep 15
-          done
+      - name: ⚙️ Setup backend environment
+        uses: ./.github/actions/setup-backend
       - name: ✅ Docs and fixture contract tests
         run: |
           set +e
@@ -237,7 +195,7 @@ jobs:
     name: docker-build
     runs-on: ubuntu-latest
     needs: [changes]
-    if: needs.changes.outputs.docker == 'true' || github.event_name != 'pull_request'
+    if: needs.changes.outputs.docker == 'true' || (github.event_name != 'pull_request' && github.event_name != 'push')
     steps:
       - name: 📥 Checkout
         uses: actions/checkout@v5

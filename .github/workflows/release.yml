@@ -83,36 +83,14 @@ jobs:
         with:
           ref: ${{ needs.validate-release.outputs.release_sha }}
 
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-
-      - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-          cache-dependency-glob: |
-            requirements.txt
-            .github/requirements-ci.txt
-
-      - name: Install backend gate dependencies
-        run: |
-          for attempt in 1 2 3; do
-            if uv pip install --system -r .github/requirements-ci.txt; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "Dependency install failed after ${attempt} attempts." >&2
-              exit 1
-            fi
-            echo "Dependency install attempt ${attempt} failed, retrying in 15s..." >&2
-            sleep 15
-          done
+      - name: ⚙️ Setup backend environment
+        uses: ./.github/actions/setup-backend
 
       - name: Run backend gate shard ${{ matrix.shard }}/3 before publish
         env:
           PYTEST_SPLITS: '3'
           PYTEST_GROUP: ${{ matrix.shard }}
-          PYTEST_FIRST_SHARD_OVERHEAD: '33'
+          PYTEST_FIRST_SHARD_OVERHEAD: '23'
         run: |
           if [ "${{ matrix.shard }}" = "1" ]; then
             ./scripts/ci_gate.sh
