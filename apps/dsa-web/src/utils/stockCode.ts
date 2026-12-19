@@ -30,16 +30,21 @@ export function normalizeStockCode(stockCode: string): string {
     return `HK${upper}`;
   }
 
-  // Strip SH/SZ prefix (e.g. SH600519 → 600519)
-  if ((upper.startsWith('SH') || upper.startsWith('SZ')) && !upper.startsWith('SH.') && !upper.startsWith('SZ.')) {
+  // Strip SH/SZ/SS prefix (e.g. SH600519 → 600519, SS600519 → 600519)
+  if (
+    (upper.startsWith('SH') || upper.startsWith('SZ') || upper.startsWith('SS')) &&
+    !upper.startsWith('SH.') &&
+    !upper.startsWith('SZ.') &&
+    !upper.startsWith('SS.')
+  ) {
     const candidate = code.slice(2);
     if (/^\d{5,6}$/.test(candidate)) {
       return candidate;
     }
   }
 
-  // Strip dotted SH/SZ prefix (e.g. SH.600519 → 600519)
-  if (upper.startsWith('SH.') || upper.startsWith('SZ.')) {
+  // Strip dotted SH/SZ/SS prefix (e.g. SH.600519 → 600519, SS.600519 → 600519)
+  if (upper.startsWith('SH.') || upper.startsWith('SZ.') || upper.startsWith('SS.')) {
     const candidate = code.slice(3);
     if (/^\d{5,6}$/.test(candidate)) {
       return candidate;

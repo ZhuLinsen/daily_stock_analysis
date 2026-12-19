@@ -21,6 +21,7 @@ interface StockHistoryTrendDrawerProps {
   items: HistoryItem[];
   total: number;
   hasMore: boolean;
+  injectedReportId?: number | null;
   isLoading: boolean;
   isLoadingMore: boolean;
   error?: unknown;
@@ -175,12 +176,38 @@ interface ComparableAdvice {
   tone: DecisionActionTone;
 }
 
+const resolveEffectiveInjectedId = (
+  items: HistoryItem[],
+  report: AnalysisReport,
+  hasMore: boolean,
+  injectedReportId?: number | null,
+): number | null => {
+  if (!hasMore) {
+    return null;
+  }
+  if (injectedReportId !== undefined) {
+    return injectedReportId;
+  }
+  // Standalone fallback when caller omits `injectedReportId`: detect the prepended
+  // older selected report pattern produced by `includeSelectedReport`.
+  if (items.length >= 2 && items[0].id === report.meta.id) {
+    const firstMs = parseCreatedAtMs(items[0].createdAt);
+    const secondMs = parseCreatedAtMs(items[1].createdAt);
+    if (firstMs !== null && secondMs !== null && firstMs < secondMs) {
+      return items[0].id;
+    }
+  }
+  return null;
+};
+
 const resolveComparableAdvice = (
   item: AdviceSource,
   actionLabels: DecisionActionLabelMap,
 ): ComparableAdvice | null => {
+  // Only compare structured `action` or explicit `actionLabel`; raw `operationAdvice`
+  // can be ambiguous/unparsed across languages (e.g. "buy or sell" vs "买入或卖出").
   const structuredLabel = getDecisionActionLabel(item.action, item.actionLabel, null, null, actionLabels);
-  const label = (structuredLabel || item.operationAdvice || '').trim();
+  const label = (structuredLabel || '').trim();
   if (!label) {
     return null;
   }
@@ -369,6 +396,7 @@ export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = (
   items,
   total,
   hasMore,
+  injectedReportId,
   isLoading,
   isLoadingMore,
   error,
@@ -387,13 +415,19 @@ export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = (
     () => getTargetEntries(getSortedValidEntries(items), report),
     [items, report],
   );
+  const deltaEntries = useMemo(() => {
+    const effectiveInjectedId = resolveEffectiveInjectedId(items, report, hasMore, injectedReportId);
+    return effectiveInjectedId === null
+      ? targetEntries
+      : targetEntries.filter((entry) => entry.item.id !== effectiveInjectedId);
+  }, [hasMore, injectedReportId, items, report, targetEntries]);
   const summary = useMemo(
     () => summarizeView(items, report, t, actionLabels, language, currentRecordId, targetEntries[0]?.item),
     [actionLabels, currentRecordId, items, language, report, t, targetEntries],
   );
   const latestDelta = useMemo(
-    () => computeLatestDelta(targetEntries, report, actionLabels),
-    [actionLabels, report, targetEntries],
+    () => computeLatestDelta(deltaEntries, report, actionLabels),
+    [actionLabels, deltaEntries, report],
   );
 
   useEffect(() => {

@@ -402,6 +402,7 @@ const HomePage: React.FC = () => {
     stockHistoryItems,
     stockHistoryTotal,
     stockHistoryHasMore,
+    stockHistoryInjectedReportId,
     isLoadingStockHistory,
     isLoadingMoreStockHistory,
     stockHistoryError,
@@ -2092,6 +2093,7 @@ const HomePage: React.FC = () => {
                     items={stockHistoryItems}
                     total={stockHistoryTotal}
                     hasMore={stockHistoryHasMore}
+                    injectedReportId={stockHistoryInjectedReportId}
                     isLoading={isLoadingStockHistory}
                     isLoadingMore={isLoadingMoreStockHistory}
                     error={stockHistoryError}

@@ -36,6 +36,7 @@ export function useHomeDashboardState() {
       stockHistoryItems: state.stockHistoryItems,
       stockHistoryTotal: state.stockHistoryTotal,
       stockHistoryHasMore: state.stockHistoryHasMore,
+      stockHistoryInjectedReportId: state.stockHistoryInjectedReportId,
       isLoadingStockHistory: state.isLoadingStockHistory,
       isLoadingMoreStockHistory: state.isLoadingMoreStockHistory,
       stockHistoryError: state.stockHistoryError,

@@ -153,9 +153,14 @@ describe('asset-aware identity keys (PR #2312)', () => {
 
   it('keeps legacy stock normalization for stock/unknown codes', () => {
     expect(toAssetAwareCodeKey('SH600519', 'stock')).toBe('600519');
+    expect(toAssetAwareCodeKey('SS600519', 'stock')).toBe('600519');
+    expect(toAssetAwareCodeKey('ss600519', undefined)).toBe('600519');
+    expect(toAssetAwareCodeKey('SS.600519', undefined)).toBe('600519');
+    expect(toAssetAwareCodeKey('SSNC', undefined)).toBe('SSNC');
     expect(toAssetAwareCodeKey('600519.SH', undefined)).toBe('600519');
     expect(toAssetAwareCodeKey('00700.HK', undefined)).toBe('HK00700');
     expect(toAssetAwareCodeKey('sh600519', undefined)).toBe('600519');
+    expect(areAssetAwareCodesEquivalent('SS600519', 'stock', '600519', 'stock')).toBe(true);
   });
 
   it('resolves registered aliases and legacy Shanghai suffixes', () => {

@@ -206,6 +206,7 @@ export interface StockPoolState {
   stockHistoryTotal: number;
   stockHistoryPage: number;
   stockHistoryHasMore: boolean;
+  stockHistoryInjectedReportId: number | null;
   isLoadingStockHistory: boolean;
   isLoadingMoreStockHistory: boolean;
   stockHistoryError: ParsedApiError | null;
@@ -280,6 +281,7 @@ const initialState = {
   stockHistoryTotal: 0,
   stockHistoryPage: 1,
   stockHistoryHasMore: false,
+  stockHistoryInjectedReportId: null as number | null,
   isLoadingStockHistory: false,
   isLoadingMoreStockHistory: false,
   stockHistoryError: null as ParsedApiError | null,
@@ -488,12 +490,12 @@ function includeSelectedReport(
   items: HistoryItem[],
   report: AnalysisReport,
   range: StockHistoryRange,
-): HistoryItem[] {
+): { items: HistoryItem[]; injectedReportId: number | null } {
   const current = reportToHistoryItem(report);
   if (!current || !isDateInHistoryRange(current.createdAt, range) || items.some((item) => item.id === current.id)) {
-    return items;
+    return { items, injectedReportId: null };
   }
-  return [current, ...items];
+  return { items: [current, ...items], injectedReportId: current.id };
 }
 
 function dedupeHistoryItems(items: HistoryItem[]): HistoryItem[] {
@@ -513,6 +515,7 @@ function resetStockHistoryState(set: (partial: Partial<StockPoolState>) => void)
     stockHistoryTotal: 0,
     stockHistoryPage: 1,
     stockHistoryHasMore: false,
+    stockHistoryInjectedReportId: null,
     isLoadingStockHistory: false,
     isLoadingMoreStockHistory: false,
     stockHistoryError: null,
@@ -552,15 +555,28 @@ async function fetchStockHistory(
       return null;
     }
 
-    const nextItems = reset
-      ? dedupeHistoryItems(includeSelectedReport(response.items, report, state.stockHistoryFilters.range))
+    const prevInjectedId = reset ? null : get().stockHistoryInjectedReportId;
+    const mergedReset = reset
+      ? includeSelectedReport(response.items, report, state.stockHistoryFilters.range)
+      : null;
+    const nextItems = mergedReset
+      ? dedupeHistoryItems(mergedReset.items)
       : dedupeHistoryItems([...get().stockHistoryItems, ...response.items]);
+    const nextInjectedReportId = mergedReset
+      ? mergedReset.injectedReportId
+      : (prevInjectedId !== null && response.items.some((item) => item.id === prevInjectedId)
+          ? null
+          : prevInjectedId);
+    const loadedServerCount = nextInjectedReportId !== null ? nextItems.length - 1 : nextItems.length;
     const nextTotal = Math.max(response.total, nextItems.length);
     set({
       stockHistoryItems: nextItems,
       stockHistoryTotal: nextTotal,
       stockHistoryPage: page,
-      stockHistoryHasMore: nextItems.length < nextTotal,
+      stockHistoryHasMore: nextInjectedReportId !== null
+        ? response.items.length > 0 && loadedServerCount < response.total
+        : nextItems.length < nextTotal,
+      stockHistoryInjectedReportId: nextInjectedReportId,
     });
     return response;
   } catch (error) {

@@ -302,7 +302,7 @@ describe('StockHistoryTrendDrawer', () => {
     expect(strip).toHaveTextContent('3d apart');
   });
 
-  it('shows negative score delta, unchanged advice across structured and legacy records, and sub-day interval', () => {
+  it('shows negative score delta, unchanged advice across structured and explicit actionLabel records, and sub-day interval', () => {
     window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
 
     render(
@@ -326,8 +326,8 @@ describe('StockHistoryTrendDrawer', () => {
               stockCode: '600519',
               sentimentScore: 5,
               action: null,
-              actionLabel: null,
-              operationAdvice: '持有',
+              actionLabel: '持有',
+              operationAdvice: '观望',
               createdAt: '2026-05-18T02:00:00Z',
             },
           ]}
@@ -741,5 +741,294 @@ describe('StockHistoryTrendDrawer', () => {
     expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
     expect(screen.getByText(`最近一次 ${formatDateTime(newerEnReview.createdAt, 'zh')}`)).toBeInTheDocument();
     expect(screen.queryByText(`最近一次 ${formatDateTime(olderZhReview.createdAt, 'zh')}`)).not.toBeInTheDocument();
+  });
+
+  it('hides delta when hasMore leaves an injected older report as the only second record until load more fills the gap', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    const szOldest: HistoryItem = {
+      id: 1,
+      queryId: 'q-1',
+      stockCode: '000660.SZ',
+      region: 'cn',
+      sentimentScore: 40,
+      action: 'watch',
+      createdAt: '2026-05-01T08:00:00Z',
+    };
+    const krNewer: HistoryItem = {
+      id: 30,
+      queryId: 'q-30',
+      stockCode: '000660.KS',
+      region: 'kr',
+      sentimentScore: 80,
+      action: 'buy',
+      createdAt: '2026-05-15T08:00:00Z',
+    };
+    const szLatest: HistoryItem = {
+      id: 20,
+      queryId: 'q-20',
+      stockCode: '000660.SZ',
+      region: 'cn',
+      sentimentScore: 70,
+      action: 'buy',
+      createdAt: '2026-05-10T08:00:00Z',
+    };
+    const szPrevPage2: HistoryItem = {
+      id: 19,
+      queryId: 'q-19',
+      stockCode: '000660.SZ',
+      region: 'cn',
+      sentimentScore: 62,
+      action: 'hold',
+      createdAt: '2026-05-09T08:00:00Z',
+    };
+    const szReport: AnalysisReport = {
+      ...report,
+      meta: {
+        ...report.meta,
+        id: 1,
+        stockCode: '000660.SZ',
+        assetType: 'stock',
+        createdAt: szOldest.createdAt,
+      },
+    };
+
+    const baseProps = {
+      report: szReport,
+      isLoading: false,
+      isLoadingMore: false,
+      filters: { range: 'all' as const, model: 'all', sort: 'desc' as const },
+      onClose: vi.fn(),
+      onRangeChange: vi.fn(),
+      onLoadMore: vi.fn(),
+      onSelectRecord: vi.fn(),
+      onRetry: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          {...baseProps}
+          items={[szOldest, krNewer, szLatest]}
+          total={4}
+          hasMore={true}
+          injectedReportId={1}
+        />
+      </UiLanguageProvider>,
+    );
+
+    // Must not compare May 10 against injected May 1 (+30 / 9d) while page 2 is unloaded
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+    expect(screen.getByText(`最近一次 ${formatDateTime(szLatest.createdAt, 'zh')}`)).toBeInTheDocument();
+
+    // Standalone fallback when injectedReportId prop is omitted
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          {...baseProps}
+          items={[szOldest, krNewer, szLatest]}
+          total={4}
+          hasMore={true}
+        />
+      </UiLanguageProvider>,
+    );
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+
+    // After loading page 2 with contiguous May 9 record, delta compares May 10 vs May 9 (+8 / 1d)
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          {...baseProps}
+          items={[szOldest, krNewer, szLatest, szPrevPage2]}
+          total={4}
+          hasMore={true}
+          injectedReportId={1}
+        />
+      </UiLanguageProvider>,
+    );
+    const strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('持有');
+    expect(strip).toHaveTextContent('买入');
+    expect(strip).toHaveTextContent('间隔 1 天');
+    expect(strip).not.toHaveTextContent('+30');
+    expect(strip).not.toHaveTextContent('9 天');
+  });
+
+  it('matches legacy SS-prefixed Shanghai codes with canonical numeric codes from either entry', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    const legacySsOlder: HistoryItem = {
+      id: 1,
+      queryId: 'ss-1',
+      stockCode: 'SS600519',
+      sentimentScore: 62,
+      action: 'watch',
+      createdAt: '2026-05-15T08:00:00Z',
+    };
+    const canonicalNewer: HistoryItem = {
+      id: 2,
+      queryId: 'ss-2',
+      stockCode: '600519',
+      sentimentScore: 70,
+      action: 'buy',
+      createdAt: '2026-05-18T08:00:00Z',
+    };
+
+    const { rerender } = render(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: {
+              ...report.meta,
+              id: 1,
+              stockCode: 'SS600519',
+              createdAt: legacySsOlder.createdAt,
+            },
+          }}
+          items={[legacySsOlder, canonicalNewer]}
+          total={2}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    let strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('观望');
+    expect(strip).toHaveTextContent('买入');
+    expect(screen.getByText(`最近一次 ${formatDateTime(canonicalNewer.createdAt, 'zh')}`)).toBeInTheDocument();
+
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: {
+              ...report.meta,
+              id: 2,
+              stockCode: '600519',
+              createdAt: canonicalNewer.createdAt,
+            },
+          }}
+          items={[canonicalNewer, legacySsOlder]}
+          total={2}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(screen.getByText(`最近一次 ${formatDateTime(canonicalNewer.createdAt, 'zh')}`)).toBeInTheDocument();
+  });
+
+  it('omits action delta when both records lack structured action and actionLabel', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    const { rerender } = render(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={report}
+          items={[
+            {
+              id: 62,
+              queryId: 'q-62',
+              stockCode: '600519',
+              sentimentScore: 60,
+              action: null,
+              actionLabel: null,
+              operationAdvice: '买入或卖出',
+              createdAt: '2026-05-18T08:00:00Z',
+            },
+            {
+              id: 61,
+              queryId: 'q-61',
+              stockCode: '600519',
+              sentimentScore: 60,
+              action: null,
+              actionLabel: null,
+              operationAdvice: 'buy or sell',
+              createdAt: '2026-05-17T08:00:00Z',
+            },
+          ]}
+          total={2}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    const strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip.querySelector('.text-secondary-text')).toHaveTextContent('0');
+    expect(strip).not.toHaveTextContent('→');
+    expect(strip).not.toHaveTextContent('buy or sell');
+    expect(strip).not.toHaveTextContent('买入或卖出');
+
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={report}
+          items={[
+            {
+              id: 62,
+              queryId: 'q-62',
+              stockCode: '600519',
+              sentimentScore: undefined,
+              action: null,
+              actionLabel: null,
+              operationAdvice: '买入或卖出',
+              createdAt: '2026-05-18T08:00:00Z',
+            },
+            {
+              id: 61,
+              queryId: 'q-61',
+              stockCode: '600519',
+              sentimentScore: undefined,
+              action: null,
+              actionLabel: null,
+              operationAdvice: 'buy or sell',
+              createdAt: '2026-05-17T08:00:00Z',
+            },
+          ]}
+          total={2}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
   });
 });
