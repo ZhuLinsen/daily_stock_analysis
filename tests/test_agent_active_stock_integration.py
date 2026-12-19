@@ -87,6 +87,11 @@ def action_chat_api(actual_chat_api, monkeypatch):
 @pytest.mark.parametrize("arch", ["single", "multi"])
 @pytest.mark.parametrize("prior,message,expected,clarify", [
     (None, "不要分析300750", None, False),
+    (None, "不分析贵州茅台", None, False),
+    ("300750", "不分析贵州茅台", "300750", False),
+    ("300750", "如果不分析贵州茅台会怎样？", "300750", True),
+    ("300750", "Analyze AAPL only if there is no active stock", "300750", False),
+    ("300750", "Please analyze AAPL, NVDA and TSLA in depth", "300750", True),
     ("600519", "不要改看300750，继续分析600519", "600519", False),
     ("600519", "是否改看300750？", "600519", True),
     (None, "是否改看300750？", None, True),
@@ -773,6 +778,23 @@ def test_legacy_recovery_invalidates_unconfirmed_switch_without_name_fact(db, ch
 def _resolve(service, session_id, message, skills=None, **kwargs):
     return service.prepare_session_turn(SimpleNamespace(agent_skills=["technical"]), session_id, message,
                                         skills, **kwargs)
+
+
+def test_english_report_switch_persists_only_explicit_target(db):
+    from src.services.agent_chat_session_service import AgentChatSessionService
+
+    service = AgentChatSessionService(db)
+    sid = "english-report"
+    for message in ("分析 MSFT", "Please analyze Apple Inc. in depth"):
+        db.save_conversation_user_turn(sid, message, None)
+    db.ensure_chat_session_generation(sid)
+    assert service.get_session_detail(sid, limit=1).active_stock_context["stock_code"] == "MSFT"
+    turn = _resolve(service, sid, "Please analyze APPLE(AAPL) in depth",
+                    context={"stock_code": "AAPL", "previous_price": 123})
+    assert turn.stock_scope.allowed_stock_codes == {"AAPL"}
+    assert turn.effective_context["previous_price"] == 123
+    service.commit_user_turn(turn)
+    assert _resolve(service, sid, "风险呢").active_stock_context["stock_code"] == "AAPL"
 
 
 def test_service_accepts_unique_names_but_not_client_hints_and_preserves_followup_source(db, chat_stock_index):
