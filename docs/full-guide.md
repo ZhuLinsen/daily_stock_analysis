@@ -1203,6 +1203,14 @@ Issue #1742 在个股分析报告的 `dashboard.signal_attribution` 中新增信
 - **双底突破严格确认**：要求两个经左右各 2 根有效 K 线确认的局部低点（间距 ≥ 5 根、低点价差严格 < 3%、两低点间颈线高出较高低点严格 > 3%），仅在首次以**收盘价严格站上颈线**（且不早于第二低点确认完成、突破前未创更低低点）的最近 2 个已完成交易日内输出，不重复顺延旧突破。
 - **报告与 API 契约**：报告最多展示 2 条高优先级形态，仅持久化 4 个受控机器字段（`pattern_id`、`direction`、`strength`、`confirmed_date`），所有中/英/韩展示文案均由白名单目录生成；API 通过可选 `report.details.candlestick_patterns` 暴露，历史回放与 `SAVE_CONTEXT_SNAPSHOT=false` 均兼容，无形态或旧记录静默不展示，无需新增任何配置开关或告警规则。
 
+#### 个股商品期货与业务联动（Issue #2824）
+
+在复用既有 `CROSS_ASSET_CONTEXT_ENABLED=true` 开关（默认 `false`，不新增配置项；关闭后 100% 恢复原行为）与 #2823 商品期货快照的基础上，普通个股分析按股票独立解析 `CrossAssetContext.sector_links` 并注入结构化商品-业务联动证据：
+
+- **三层可追溯角色识别（零泛化误命中）**：覆盖铜产业链（上游矿企 / 中游冶炼 / 下游线缆与铜材加工 / 一体化企业）及黄金、白银、WTI 原油产业链。优先采用带来源和日期的主营构成 / 业务分部披露，其次匹配明确维护的代表性公司映射（保留年报来源与日期）；仅具备行业/板块分类标签时严格标记为 `industry_only`（仅提示可能相关，不推断受益或受损方向）；白酒、银行、软件、食用油及宽泛板块标签等无关个股零命中且不塞入无关商品段落。
+- **缓存只读隔离**：`CrossAssetContextService` 仍按 `(market, trade_date, cutoff)` 共享只读市场级行情快照（缓存内 `sector_links` 恒为空），单股阶段通过 `resolve_stock_commodity_context()` 拷贝生成该股专属关联对象，任意顺序或并发分析油企、铜矿、冶炼、线缆与无关公司均互不串用。
+- **证据分层、冲突复查与历史快照冻结**：Prompt（包裹于 `UNTRUSTED` 哨兵并转义/清洗外部不可信文本）与历史报告 Markdown 按「市场事实（区分上涨、下跌、真实持平 `0.00%`、换月不可比 `rollover` 与缺数）」「公司关联（含依据与日期）」「尚待确认（调价周期、套保比例、TC/RC 或裂解价差、库存成本）与反例」分开展示；当期货走势与原技术面趋势冲突时，标注双边时点、受影响假设与复查条件，绝不机械覆盖评级或给出交易指令。关联证据在生成时随 `raw_result.commodity_links` 与 `context_snapshot` 冻结落库，历史报告回看始终展示分析时点的证据而不被今日行情改写。
+
 #### 告警、持仓和历史联动（Issue #1386 P6）
 
 P6 将既有 `market_phase_summary` 与 `analysis_context_pack_overview` 复用到告警、持仓、历史、回测和通知链路，不新增 phase/pack 协议，也不做数据库迁移。告警触发记录仍使用现有 `diagnostics` 文本字段；当 diagnostics 可 JSON 化时，worker 会在 `status=triggered` 记录中合并写入 `analysis_visibility.market_phase_summary`、`analysis_visibility.analysis_context_pack_overview` 和 `analysis_visibility.source`。旧纯文本 diagnostics 继续保留原文，Alert API 派生字段为空且 `analysis_visibility_source=legacy_text`。

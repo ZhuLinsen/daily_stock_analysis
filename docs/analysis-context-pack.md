@@ -152,6 +152,13 @@ P3 当时不持久化完整 pack，不新增 API/Web/Bot/Desktop 字段，不改
 - **预算与缓存隔离**：核心投票四组（`indices -> volatility -> rates -> fx`）始终优先消耗预算，预算耗尽时直接返回超时条目且不加载交易日历；剩余预算内通过有界信号量控制的惰性 4 线程池执行带提交队列的统一完成循环（跨市场竞争全局槽位时在剩余预算内等待释放而非 50ms 提前超时，单品种无数据时立即触发其连续降级，不被慢速兄弟阻塞）；`CrossAssetContextService` 先校验 `CROSS_ASSET_CONTEXT_ENABLED` 再查写缓存，按 `(market, trade_date, cutoff_at_utc, timeout, stale)` 缓存（上限 256 LRU + 同键并发去重 + 新抓取结果写入前 `as_of_timestamp <= cutoff_at` 校验；含瞬时商品 `timeout`/`rate_limited` 降级的快照不写入长缓存以允许同批后续任务恢复）；API/Web 批量任务通过独立的 `cross_asset_reference_time` / `cross_asset_cutoff_at` 冻结跨资产截止时间，绝不覆盖股票主链路的实际执行时刻 `current_time`。商品错误字段仅落盘受控错误码，异常详情脱敏后仅记录日志，不写入持久化快照。
 - **Prompt 渲染与数据权限**：`src/cross_asset_context_prompt.py` 按 `COPPER / GOLD / SILVER / CRUDE_OIL` 固定顺序逐行渲染（总行数仍受 `_MAX_LINES = 18` 约束，永不截断 `END_UNTRUSTED_CROSS_ASSET_SUMMARY` 与 guardrail），对非可比/滞后/代理条目一律隐藏涨跌幅。Yahoo Finance 为个人投研用途免费延迟源，可能限流或缺少部分远月历史，任何异常均按单品种降级而不中断股票主流程。
 
+### #2824 个股商品与业务联动（`sector_links`）
+
+在复用 `CROSS_ASSET_CONTEXT_ENABLED` 开关与 #2823 商品行情/质量状态的前提下，`src/services/stock_commodity_linkage.py` 在单股阶段将只读市场快照衍生为独立个股 `sector_links`（共享缓存对象恒保持 `sector_links=[]` 只读隔离，彻底消除跨股票串用）：
+
+- **角色与依据分层**：覆盖铜（矿企上游 / 冶炼中游 / 线缆与铜加工下游 / 一体化）及金、银、WTI 原油产业链。按「主营分部/业务披露 -> 带年报来源与日期的维护映射 -> 受控细分行业标签（`industry_only`，仅提示可能相关，严禁推断受益方向）」三级解析；无关股票零命中并隐藏商品期货行与联动段落。
+- **证据拆分、冲突复查与历史冻结**：`SectorLink.to_safe_dict()` 扩展低敏白名单字段（`role`、`exposure`、`evidence_source`、`evidence_date`、`market_fact`、`company_linkage`、`pending_verification`、`counter_evidence`、`conflict_note`、`limitations`），`src/cross_asset_context_prompt.py` 在 `UNTRUSTED` 哨兵内仅渲染该股关联品种并拆分市场事实（含上涨/下跌/真实持平 `0.00%`/换月不可比/缺数）、公司关联、尚待确认与反例；与原技术面趋势冲突时标注双方时点与待复查假设，不机械覆盖评级或买卖动作。生成时证据快照随 `raw_result.commodity_links` 与 `context_snapshot` 持久化，`HistoryService` 回看历史报告时只读当时快照，绝不用最新行情重写旧结论。
+
 ## P4 历史记录、任务状态与 Web 可见性
 
 P4 把 P3 已构建的 `AnalysisContextPack` 投影为公共低敏 `analysis_context_pack_overview`。该 overview 由专用 renderer 生成，公共 API 不允许直接返回 `AnalysisContextPack.to_safe_dict()` 或完整 pack dump。renderer 只输出白名单字段：`pack_version`、`created_at`、`subject.code` / `stock_name` / `market`、数据块 `key` / `label` / `status` / `source` / `warnings` / `missing_reasons`、按 block status 计数的 `counts`、顶层 `data_quality.warnings` 和 `metadata.trigger_source` / `metadata.news_result_count`。P5 在同一 overview 上追加 `data_quality` 低敏对象，不重复顶层 `warnings`。
@@ -346,7 +353,7 @@ P0 只记录历史消费面。完整 pack 不应默认公开到历史详情或�
 | 持仓 | `src/services/portfolio_service.py`, `api/v1/schemas/portfolio.py` |
 | 回测 | `src/services/backtest_service.py`, `src/repositories/backtest_repo.py` |
 | 历史 | `src/services/history_service.py`, `api/v1/endpoints/history.py`, `api/v1/endpoints/analysis.py`, `api/v1/schemas/history.py` |
-| 跨资产上下文（一期 / #2823 商品） | `src/schemas/cross_asset_context.py`, `data_provider/commodity_sessions.py`, `data_provider/cross_asset_fetcher.py`, `src/services/cross_asset_context_service.py`, `src/cross_asset_context_prompt.py` |
+| 跨资产上下文（一期 / #2823 商品 / #2824 个股联动） | `src/schemas/cross_asset_context.py`, `data_provider/commodity_sessions.py`, `data_provider/cross_asset_fetcher.py`, `src/services/cross_asset_context_service.py`, `src/services/stock_commodity_linkage.py`, `src/cross_asset_context_prompt.py` |
 | 通知 | `src/notification.py`, `docs/notifications.md` |
 
 ## 兼容与安全边界

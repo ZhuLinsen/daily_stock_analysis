@@ -2263,6 +2263,8 @@ class AnalysisResult:
     market_structure_context: Optional[Dict[str, Any]] = None
     # ========== 近期已确认 K 线形态证据（确定性引擎产出，不从模型输出反填）==========
     candlestick_patterns: List[Dict[str, str]] = field(default_factory=list)
+    # ========== 分析时点商品与业务联动证据快照（Issue #2824，仅在开启跨资产且有可靠关联时非空）==========
+    commodity_links: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -2270,6 +2272,7 @@ class AnalysisResult:
             normalize_candlestick_patterns,
             sanitize_candlestick_payload,
         )
+        from src.services.stock_commodity_linkage import normalize_persisted_commodity_links
 
         safe_dashboard = self.dashboard
         if isinstance(self.dashboard, dict):
@@ -2320,6 +2323,9 @@ class AnalysisResult:
         normalized_patterns = normalize_candlestick_patterns(self.candlestick_patterns)
         if normalized_patterns:
             payload['candlestick_patterns'] = normalized_patterns
+        normalized_commodity_links = normalize_persisted_commodity_links(self.commodity_links)
+        if normalized_commodity_links:
+            payload['commodity_links'] = normalized_commodity_links
         return payload
 
     def get_core_conclusion(self) -> str:

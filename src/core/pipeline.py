@@ -80,6 +80,10 @@ from src.services.daily_market_context import (
     format_daily_market_context_prompt_section,
 )
 from src.services.cross_asset_context_service import get_default_cross_asset_context_service
+from src.services.stock_commodity_linkage import (
+    normalize_persisted_commodity_links,
+    resolve_stock_commodity_context,
+)
 from src.cross_asset_context_prompt import format_cross_asset_context_prompt_section
 from src.schemas.cross_asset_context import CrossAssetContext
 from src.services.social_sentiment_service import SocialSentimentService
@@ -1153,6 +1157,10 @@ class StockAnalysisPipeline:
                     ),
                 ),
                 report_language=report_language,
+                stock_code=code,
+                stock_name=stock_name,
+                fundamental_context=fundamental_context,
+                trend_result=trend_result,
             )
             if portfolio_context is not None:
                 enhanced_context["portfolio_context"] = dict(portfolio_context)
@@ -1271,6 +1279,7 @@ class StockAnalysisPipeline:
             # Step 7.7: price_position fallback
             if result:
                 self._attach_candlestick_patterns(result, trend_result)
+                self._attach_commodity_links(result, enhanced_context)
                 fill_price_position_if_needed(result, trend_result, realtime_quote)
                 action_source_advice = getattr(result, "operation_advice", None)
                 stabilize_decision_with_structure(result, trend_result, fundamental_context)
@@ -2853,18 +2862,49 @@ class StockAnalysisPipeline:
         cross_asset_context: Optional[CrossAssetContext],
         *,
         report_language: str,
+        stock_code: Optional[str] = None,
+        stock_name: Optional[str] = None,
+        fundamental_context: Optional[Dict[str, Any]] = None,
+        trend_result: Any = None,
     ) -> None:
         """Attach only the safe cross-asset summary to runtime analysis context.
 
-        Writes ``cross_asset_context`` (safe dict) plus
-        ``cross_asset_context_summary`` (rendered prompt section), only when
-        the rendered section is non-empty — mirroring
-        ``_attach_daily_market_context``. The raw payload never enters the
-        runtime context.
+        Treats ``cross_asset_context`` (which may be a shared market-day cached
+        snapshot) as READ-ONLY input, resolves fresh per-stock ``sector_links``
+        without mutating the shared object (Issue #2824), and writes
+        ``cross_asset_context`` (safe dict) plus ``cross_asset_context_summary``
+        (rendered prompt section) only when the rendered section is non-empty.
         """
         if cross_asset_context is None:
             return
-        safe_context = cross_asset_context.to_safe_dict()
+        effective_context = cross_asset_context
+        if not cross_asset_context.sector_links and not cross_asset_context.stock_linkage_evaluated:
+            eff_code = stock_code if stock_code is not None else target_context.get("code")
+            eff_name = stock_name if stock_name is not None else target_context.get("stock_name")
+            eff_fund = (
+                fundamental_context
+                if isinstance(fundamental_context, dict)
+                else (
+                    target_context.get("fundamental_context")
+                    if isinstance(target_context.get("fundamental_context"), dict)
+                    else None
+                )
+            )
+            eff_trend = trend_result if trend_result is not None else target_context.get("trend_analysis")
+            if eff_code is not None or eff_fund is not None:
+                resolved = resolve_stock_commodity_context(
+                    cross_asset_context,
+                    stock_code=str(eff_code) if eff_code is not None else None,
+                    stock_name=str(eff_name) if eff_name is not None else None,
+                    fundamental_context=eff_fund,
+                    prior_trend=eff_trend,
+                    stock_as_of=str(target_context.get("date") or "") or None,
+                    is_index_etf=bool(target_context.get("is_index_etf")),
+                    report_language=report_language,
+                )
+                if resolved is not None:
+                    effective_context = resolved
+        safe_context = effective_context.to_safe_dict()
         prompt_section = format_cross_asset_context_prompt_section(
             safe_context,
             report_language=report_language,
@@ -2873,6 +2913,19 @@ class StockAnalysisPipeline:
             return
         target_context["cross_asset_context"] = safe_context
         target_context["cross_asset_context_summary"] = prompt_section
+
+    @staticmethod
+    def _attach_commodity_links(
+        result: Any,
+        enhanced_context: Dict[str, Any],
+    ) -> None:
+        """Freeze analysis-time commodity linkage evidence onto AnalysisResult (fail-open)."""
+        try:
+            cross_ctx = enhanced_context.get("cross_asset_context")
+            raw_links = cross_ctx.get("sector_links") if isinstance(cross_ctx, dict) else None
+            result.commodity_links = normalize_persisted_commodity_links(raw_links)
+        except Exception as exc:
+            logger.debug("Failed to attach commodity links to result: %s", exc)
 
     def _agent_result_to_analysis_result(
         self,
