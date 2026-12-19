@@ -3770,7 +3770,34 @@ class StockAnalysisPipeline:
             if hasattr(last_val, "date")
             else (last_val if isinstance(last_val, date) else pd.Timestamp(last_val).date())
         )
-        if last_date != session_date:
+        if last_date < session_date and phase_ctx:
+            # A frozen history query ends at the previous close. If live quotes
+            # failed, look up just this session without widening pattern history.
+            from src.services.history_loader import cached_daily_frame, get_frozen_target_date
+
+            if (last_date != get_frozen_target_date()
+                    or str(phase_ctx.get("effective_daily_bar_date")) != last_date.isoformat()
+                    or market_now.date() != session_date):
+                return df
+            try:
+                bars = self.db.get_data_range(code, session_date, session_date)
+                if len(bars) != 1 or bars[0].date != session_date or bars[0].code != code:
+                    return df
+                # StockDaily.updated_at is local time. Never use a later close
+                # when replaying an earlier point in time.
+                stamp = bars[0].updated_at
+                if not isinstance(stamp, datetime) or stamp.timestamp() > market_now.timestamp():
+                    return df
+                partial = cached_daily_frame(bars)
+                partial["is_partial_bar"] = True
+                partial["volume_ratio"] = None
+                extended = pd.concat([df, partial], ignore_index=True)
+                extended.attrs.update(df.attrs)
+                df = extended
+            except Exception as exc:
+                logger.debug("[US intraday RVOL] No usable partial session for %s: %s", code, exc)
+                return df
+        elif last_date != session_date:
             return df
 
         intraday_bars = None

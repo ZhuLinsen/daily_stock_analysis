@@ -106,6 +106,57 @@ def _make_pipeline(*, agent_mode: bool = False, save_context_snapshot: bool = Tr
 
 
 class PipelineMarketPhaseContextTestCase(unittest.TestCase):
+    def test_frozen_us_session_uses_only_already_cached_partial_row_when_quote_fails(self):
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+        from src.core.trading_calendar import get_exchange_sessions_in_range
+        from src.stock_analyzer import StockTrendAnalyzer
+        from src.storage import StockDaily
+
+        now = datetime(2026, 12, 16, 11, 15, tzinfo=ZoneInfo("America/New_York"))
+        sessions = get_exchange_sessions_in_range("us", date(2026, 10, 1), now.date())
+        for agent, future in ((False, False), (True, False), (False, True)):
+            with self.subTest(agent=agent, future=future):
+                pipeline = _make_pipeline(agent_mode=agent)
+                pipeline.config.enable_realtime_quote = True
+                pipeline.fetch_and_save_stock_data = MagicMock(return_value=(True, None))
+                pipeline._resolve_local_portfolio_context = MagicMock(return_value=None)
+                pipeline._analyze_with_agent = MagicMock(return_value=_analysis_result())
+                pipeline.fetcher_manager.get_intraday_bars.return_value = None
+                pipeline.trend_analyzer = MagicMock(wraps=StockTrendAnalyzer())
+                bars = [
+                    StockDaily(code="MU", date=d, open=101, high=105, low=100, close=102,
+                               volume=400 if d == now.date() else 1000,
+                               updated_at=now + timedelta(minutes=5 if future else -5))
+                    for d in sessions
+                ]
+                pipeline.db.get_data_range.side_effect = lambda code, start, end: [
+                    row for row in bars if start <= row.date <= end
+                ]
+                pipeline.db.get_analysis_context.return_value = {
+                    "code": "MU", "today": bars[-1].to_dict(), "yesterday": bars[-2].to_dict(),
+                    "volume_change_ratio": 0.4,
+                }
+                result = pipeline.process_single_stock("MU", report_type=ReportType.SIMPLE, current_time=now)
+                self.assertIsNotNone(result)
+                self.assertEqual(pipeline.db.get_data_range.call_args_list[0].args[-1], sessions[-2])
+                analysis = pipeline.trend_analyzer.analyze.call_args
+                self.assertEqual(analysis.kwargs["pattern_bars"]["date"].max(), sessions[-2])
+                if future:
+                    self.assertEqual(analysis.args[0]["date"].max(), sessions[-2])
+                    pipeline.fetcher_manager.get_intraday_bars.assert_not_called()
+                    continue
+                self.assertEqual(analysis.args[0]["date"].max(), now.date())
+                if agent:
+                    scoped = pipeline._analyze_with_agent.call_args.kwargs["intraday_volume_context"]
+                    self.assertEqual(scoped["basis"], "intraday_unavailable")
+                    self.assertEqual(scoped["previous_date"], sessions[-2].isoformat())
+                else:
+                    enhanced = pipeline.analyzer.analyze.call_args.args[0]
+                    self.assertNotIn("volume_change_ratio", enhanced)
+                    self.assertEqual(enhanced["trend_analysis"]["volume_ratio_basis"], "intraday_unavailable")
+                    self.assertIsNone(enhanced["trend_analysis"]["volume_ratio_5d"])
+
     def test_jp_kr_analysis_context_uses_daily_fetcher_when_db_context_missing(self):
         pipeline = _make_pipeline()
         pipeline.db.get_analysis_context.side_effect = [None, None]
