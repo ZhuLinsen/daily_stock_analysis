@@ -1,14 +1,16 @@
 import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
-import type { AnalysisReport, HistoryItem, StockHistoryFilters, StockHistoryRange } from '../../types/analysis';
+import type { AnalysisReport, DecisionAction, HistoryItem, StockHistoryFilters, StockHistoryRange } from '../../types/analysis';
 import { getSentimentColor } from '../../types/analysis';
 import {
   buildDecisionActionLabelMap,
   getDecisionActionLabel,
   getDecisionActionTone,
   type DecisionActionLabelMap,
+  type DecisionActionTone,
 } from '../../utils/decisionAction';
 import { formatDateTime, formatShortDateTime } from '../../utils/format';
+import { areAssetAwareCodesEquivalent } from '../../utils/stockCode';
 import { Badge, Button, Card } from '../common';
 import { DashboardStateBlock } from '../dashboard';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
@@ -84,6 +86,165 @@ const formatAdviceParts = (item: AdviceSource, actionLabels: DecisionActionLabel
 
 const formatAdvice = (item: AdviceSource, actionLabels: DecisionActionLabelMap): string =>
   formatAdviceParts(item, actionLabels)[0];
+
+const MS_PER_DAY = 86_400_000;
+const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/;
+
+const parseCreatedAtMs = (value?: string | null): number | null => {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const datePrefix = ISO_DATE_PREFIX_RE.exec(trimmed);
+  if (datePrefix) {
+    const year = Number(datePrefix[1]);
+    const month = Number(datePrefix[2]);
+    const day = Number(datePrefix[3]);
+    const check = new Date(Date.UTC(year, month - 1, day));
+    if (
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day
+    ) {
+      return null;
+    }
+  }
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+interface ComparableAdvice {
+  action: DecisionAction | null;
+  label: string;
+  tone: DecisionActionTone;
+}
+
+const resolveComparableAdvice = (
+  item: AdviceSource,
+  actionLabels: DecisionActionLabelMap,
+): ComparableAdvice | null => {
+  const structuredLabel = getDecisionActionLabel(item.action, item.actionLabel, null, null, actionLabels);
+  const label = (structuredLabel || item.operationAdvice || '').trim();
+  if (!label) {
+    return null;
+  }
+  return {
+    action: item.action ?? null,
+    label,
+    tone: getDecisionActionTone(item.action, item.actionLabel, item.operationAdvice),
+  };
+};
+
+interface LatestDelta {
+  scoreDelta: number | null;
+  scoreDeltaText: string | null;
+  actionDelta: {
+    changed: boolean;
+    previousLabel: string;
+    previousTone: DecisionActionTone;
+    latestLabel: string;
+    latestTone: DecisionActionTone;
+  } | null;
+  elapsedDays: number | null;
+}
+
+const normalizeScoreDelta = (latestScore?: number, previousScore?: number): number | null => {
+  if (
+    typeof latestScore !== 'number' ||
+    !Number.isFinite(latestScore) ||
+    typeof previousScore !== 'number' ||
+    !Number.isFinite(previousScore)
+  ) {
+    return null;
+  }
+  const raw = latestScore - previousScore;
+  const rounded = Number.isInteger(raw) ? raw : Number(raw.toFixed(1));
+  return rounded === 0 ? 0 : rounded;
+};
+
+const computeLatestDelta = (
+  items: HistoryItem[],
+  actionLabels: DecisionActionLabelMap,
+): LatestDelta | null => {
+  const seenIds = new Set<number>();
+  const validEntries: Array<{ item: HistoryItem; timestampMs: number }> = [];
+
+  for (const item of items) {
+    if (seenIds.has(item.id)) {
+      continue;
+    }
+    seenIds.add(item.id);
+    const timestampMs = parseCreatedAtMs(item.createdAt);
+    if (timestampMs === null) {
+      continue;
+    }
+    validEntries.push({ item, timestampMs });
+  }
+
+  if (validEntries.length < 2) {
+    return null;
+  }
+
+  validEntries.sort((a, b) => b.timestampMs - a.timestampMs || b.item.id - a.item.id);
+
+  const latest = validEntries[0];
+  const previous = validEntries[1];
+
+  if (!areAssetAwareCodesEquivalent(
+    latest.item.stockCode,
+    latest.item.assetType,
+    previous.item.stockCode,
+    previous.item.assetType,
+  )) {
+    return null;
+  }
+
+  const scoreDelta = normalizeScoreDelta(latest.item.sentimentScore, previous.item.sentimentScore);
+  const scoreDeltaText = scoreDelta === null
+    ? null
+    : scoreDelta > 0
+      ? `+${scoreDelta}`
+      : `${scoreDelta}`;
+
+  const latestAdvice = resolveComparableAdvice(latest.item, actionLabels);
+  const previousAdvice = resolveComparableAdvice(previous.item, actionLabels);
+  const actionDelta = latestAdvice && previousAdvice
+    ? {
+        changed:
+          latestAdvice.action && previousAdvice.action
+            ? latestAdvice.action !== previousAdvice.action
+            : latestAdvice.label !== previousAdvice.label,
+        previousLabel: previousAdvice.label,
+        previousTone: previousAdvice.tone,
+        latestLabel: latestAdvice.label,
+        latestTone: latestAdvice.tone,
+      }
+    : null;
+
+  if (scoreDelta === null && actionDelta === null) {
+    return null;
+  }
+
+  const elapsedDays = latest.timestampMs >= previous.timestampMs
+    ? Math.floor((latest.timestampMs - previous.timestampMs) / MS_PER_DAY)
+    : null;
+
+  return {
+    scoreDelta,
+    scoreDeltaText,
+    actionDelta,
+    elapsedDays,
+  };
+};
+
+const getScoreDeltaClassName = (delta: number): string => {
+  if (delta > 0) return 'text-success';
+  if (delta < 0) return 'text-danger';
+  return 'text-secondary-text';
+};
 
 const summarizeView = (
   items: HistoryItem[],
@@ -193,6 +354,10 @@ export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = (
     () => summarizeView(items, report, t, actionLabels, language, currentRecordId),
     [actionLabels, currentRecordId, items, language, report, t],
   );
+  const latestDelta = useMemo(
+    () => computeLatestDelta(items, actionLabels),
+    [actionLabels, items],
+  );
 
   useEffect(() => {
     setSelectedRecordId(currentRecordId);
@@ -266,6 +431,54 @@ export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = (
               title={summary.modelSummary}
             />
           </div>
+
+          {latestDelta ? (
+            <div
+              role="region"
+              aria-label={t('stockTrend.deltaLabel')}
+              data-testid="stock-history-delta-strip"
+              className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-border/70 bg-background/45 px-4 py-2.5 text-xs text-secondary-text"
+            >
+              <span className="font-medium text-foreground">{t('stockTrend.deltaLabel')}</span>
+              {latestDelta.scoreDelta !== null && latestDelta.scoreDeltaText !== null ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <span>{t('stockTrend.deltaScore')}</span>
+                  <span className={`font-mono text-sm font-semibold ${getScoreDeltaClassName(latestDelta.scoreDelta)}`}>
+                    {latestDelta.scoreDeltaText}
+                  </span>
+                </span>
+              ) : null}
+              {latestDelta.actionDelta ? (
+                <span className="inline-flex flex-wrap items-center gap-1.5">
+                  {latestDelta.actionDelta.changed ? (
+                    <>
+                      <Badge variant={latestDelta.actionDelta.previousTone} size="sm" className="shadow-none">
+                        {latestDelta.actionDelta.previousLabel}
+                      </Badge>
+                      <span aria-hidden="true" className="text-muted-text">→</span>
+                      <Badge variant={latestDelta.actionDelta.latestTone} size="sm" className="shadow-none">
+                        {latestDelta.actionDelta.latestLabel}
+                      </Badge>
+                    </>
+                  ) : (
+                    <>
+                      <Badge variant={latestDelta.actionDelta.latestTone} size="sm" className="shadow-none">
+                        {latestDelta.actionDelta.latestLabel}
+                      </Badge>
+                      <span className="text-muted-text">{t('stockTrend.deltaActionUnchanged')}</span>
+                    </>
+                  )}
+                </span>
+              ) : null}
+              {latestDelta.elapsedDays !== null ? (
+                <span className="font-mono text-muted-text">
+                  {latestDelta.elapsedDays === 0
+                    ? t('stockTrend.deltaLessThanOneDay')
+                    : t('stockTrend.deltaDays', { days: latestDelta.elapsedDays })}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
 
           <Card variant="bordered" padding="md" className="home-panel-card">
             <div className="flex flex-wrap items-center justify-between gap-3">

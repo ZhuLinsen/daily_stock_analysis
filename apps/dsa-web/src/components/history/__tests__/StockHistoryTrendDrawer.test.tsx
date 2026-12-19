@@ -233,4 +233,346 @@ describe('StockHistoryTrendDrawer', () => {
     expect(enShort).toMatch(/^05\/18/);
     expect(screen.queryByText(/^\/2026/)).not.toBeInTheDocument();
   });
+
+  it('sorts items descending by createdAt before computing positive delta and action switch', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+
+    const older: HistoryItem = {
+      id: 10,
+      queryId: 'q-10',
+      stockCode: 'SH600519',
+      sentimentScore: 62,
+      action: 'watch',
+      actionLabel: '观望',
+      operationAdvice: 'Watch',
+      createdAt: '2026-05-15T08:00:00Z',
+    };
+    const newest: HistoryItem = {
+      id: 12,
+      queryId: 'q-12',
+      stockCode: '600519.SH',
+      sentimentScore: 70,
+      action: 'buy',
+      actionLabel: '买入',
+      operationAdvice: 'Buy',
+      createdAt: '2026-05-18T08:00:00Z',
+    };
+    const oldestSelected: HistoryItem = {
+      id: 5,
+      queryId: 'q-5',
+      stockCode: '600519',
+      sentimentScore: 40,
+      action: 'avoid',
+      actionLabel: '回避',
+      operationAdvice: 'Avoid',
+      createdAt: '2026-05-01T08:00:00Z',
+    };
+
+    render(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 5, createdAt: oldestSelected.createdAt },
+          }}
+          items={[oldestSelected, older, newest]}
+          total={3}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    const strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('Latest vs previous');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip.querySelector('.text-success')).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('Watch');
+    expect(strip).toHaveTextContent('→');
+    expect(strip).toHaveTextContent('Buy');
+    expect(strip).toHaveTextContent('3d apart');
+  });
+
+  it('shows negative score delta, unchanged advice across structured and legacy records, and sub-day interval', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    render(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={report}
+          items={[
+            {
+              id: 21,
+              queryId: 'q-21',
+              stockCode: '600519',
+              sentimentScore: 0,
+              action: 'hold',
+              actionLabel: '持有',
+              operationAdvice: '卖出',
+              createdAt: '2026-05-18T10:00:00Z',
+            },
+            {
+              id: 20,
+              queryId: 'q-20',
+              stockCode: '600519',
+              sentimentScore: 5,
+              action: null,
+              actionLabel: null,
+              operationAdvice: '持有',
+              createdAt: '2026-05-18T02:00:00Z',
+            },
+          ]}
+          total={2}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    const strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('-5');
+    expect(strip.querySelector('.text-danger')).toHaveTextContent('-5');
+    expect(strip).toHaveTextContent('持有');
+    expect(strip).toHaveTextContent('未变');
+    expect(strip).not.toHaveTextContent('→');
+    expect(strip).toHaveTextContent('不足 1 天');
+  });
+
+  it('shows zero score delta when both records have identical finite scores', () => {
+    render(
+      <StockHistoryTrendDrawer
+        report={report}
+        items={[
+          {
+            id: 31,
+            queryId: 'q-31',
+            stockCode: '600519',
+            sentimentScore: 60,
+            action: 'hold',
+            createdAt: '2026-05-18T08:00:00Z',
+          },
+          {
+            id: 30,
+            queryId: 'q-30',
+            stockCode: '600519',
+            sentimentScore: 60,
+            action: 'hold',
+            createdAt: '2026-05-17T08:00:00Z',
+          },
+        ]}
+        total={2}
+        hasMore={false}
+        isLoading={false}
+        isLoadingMore={false}
+        filters={{ range: 'all', model: 'all', sort: 'desc' }}
+        onClose={vi.fn()}
+        onRangeChange={vi.fn()}
+        onLoadMore={vi.fn()}
+        onSelectRecord={vi.fn()}
+        onRetry={vi.fn()}
+      />,
+    );
+
+    const strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip.querySelector('.text-secondary-text')).toHaveTextContent('0');
+    expect(strip).toHaveTextContent('间隔 1 天');
+  });
+
+  it('omits missing score delta without fabricating 0', () => {
+    render(
+      <StockHistoryTrendDrawer
+        report={report}
+        items={[
+          {
+            id: 41,
+            queryId: 'q-41',
+            stockCode: '600519',
+            sentimentScore: undefined,
+            action: 'buy',
+            createdAt: '2026-05-18T08:00:00Z',
+          },
+          {
+            id: 40,
+            queryId: 'q-40',
+            stockCode: '600519',
+            sentimentScore: 55,
+            action: 'watch',
+            createdAt: '2026-05-16T08:00:00Z',
+          },
+        ]}
+        total={2}
+        hasMore={false}
+        isLoading={false}
+        isLoadingMore={false}
+        filters={{ range: 'all', model: 'all', sort: 'desc' }}
+        onClose={vi.fn()}
+        onRangeChange={vi.fn()}
+        onLoadMore={vi.fn()}
+        onSelectRecord={vi.fn()}
+        onRetry={vi.fn()}
+      />,
+    );
+
+    const strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).not.toHaveTextContent('分数');
+    expect(strip).toHaveTextContent('观望');
+    expect(strip).toHaveTextContent('→');
+    expect(strip).toHaveTextContent('买入');
+    expect(strip).toHaveTextContent('间隔 2 天');
+  });
+
+  it('hides delta strip for single record, duplicate ids, mismatched codes/asset types, invalid dates, or empty fields', () => {
+    const baseProps = {
+      report,
+      total: 2,
+      hasMore: false,
+      isLoading: false,
+      isLoadingMore: false,
+      filters: { range: 'all' as const, model: 'all', sort: 'desc' as const },
+      onClose: vi.fn(),
+      onRangeChange: vi.fn(),
+      onLoadMore: vi.fn(),
+      onSelectRecord: vi.fn(),
+      onRetry: vi.fn(),
+    };
+
+    const { rerender } = render(<StockHistoryTrendDrawer {...baseProps} items={items} total={1} />);
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+
+    // Duplicate IDs must not compare a record with itself
+    rerender(<StockHistoryTrendDrawer {...baseProps} items={[items[0], items[0]]} />);
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+
+    // Mismatched stock codes
+    rerender(
+      <StockHistoryTrendDrawer
+        {...baseProps}
+        items={[
+          { ...items[0], id: 2, stockCode: '600519', createdAt: '2026-05-18T08:00:00Z' },
+          { ...items[0], id: 1, stockCode: '000001', createdAt: '2026-05-17T08:00:00Z' },
+        ]}
+      />,
+    );
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+
+    // Same digits but different asset types (index vs stock)
+    rerender(
+      <StockHistoryTrendDrawer
+        {...baseProps}
+        items={[
+          { ...items[0], id: 2, stockCode: 'sh000016', assetType: 'index', createdAt: '2026-05-18T08:00:00Z' },
+          { ...items[0], id: 1, stockCode: '000016', assetType: 'stock', createdAt: '2026-05-17T08:00:00Z' },
+        ]}
+      />,
+    );
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+
+    // Invalid calendar rollover date leaves only 1 valid record
+    rerender(
+      <StockHistoryTrendDrawer
+        {...baseProps}
+        items={[
+          { ...items[0], id: 2, createdAt: '2026-02-30T08:00:00Z' },
+          { ...items[0], id: 1, createdAt: '2026-05-17T08:00:00Z' },
+        ]}
+      />,
+    );
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+
+    // Both score and advice missing
+    rerender(
+      <StockHistoryTrendDrawer
+        {...baseProps}
+        items={[
+          {
+            id: 2,
+            queryId: 'q-2',
+            stockCode: '600519',
+            sentimentScore: undefined,
+            operationAdvice: '',
+            action: null,
+            actionLabel: null,
+            createdAt: '2026-05-18T08:00:00Z',
+          },
+          {
+            id: 1,
+            queryId: 'q-1',
+            stockCode: '600519',
+            sentimentScore: undefined,
+            operationAdvice: '',
+            action: null,
+            actionLabel: null,
+            createdAt: '2026-05-17T08:00:00Z',
+          },
+        ]}
+      />,
+    );
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+  });
+
+  it('ignores invalid-dated rows when two valid records exist and handles decimal score rounding', () => {
+    render(
+      <StockHistoryTrendDrawer
+        report={report}
+        items={[
+          {
+            id: 99,
+            queryId: 'q-99',
+            stockCode: '600519',
+            sentimentScore: 99,
+            action: 'sell',
+            createdAt: 'invalid-date',
+          },
+          {
+            id: 51,
+            queryId: 'q-51',
+            stockCode: '600519',
+            sentimentScore: 70.3,
+            action: null,
+            actionLabel: null,
+            operationAdvice: undefined,
+            createdAt: '2026-05-18',
+          },
+          {
+            id: 50,
+            queryId: 'q-50',
+            stockCode: '600519',
+            sentimentScore: 70.1,
+            action: 'watch',
+            createdAt: '2026-05-15',
+          },
+        ]}
+        total={3}
+        hasMore={false}
+        isLoading={false}
+        isLoadingMore={false}
+        filters={{ range: 'all', model: 'all', sort: 'desc' }}
+        onClose={vi.fn()}
+        onRangeChange={vi.fn()}
+        onLoadMore={vi.fn()}
+        onSelectRecord={vi.fn()}
+        onRetry={vi.fn()}
+      />,
+    );
+
+    const strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+0.2');
+    expect(strip).toHaveTextContent('间隔 3 天');
+    expect(strip).not.toHaveTextContent('卖出');
+    expect(strip).not.toHaveTextContent('→');
+  });
 });
