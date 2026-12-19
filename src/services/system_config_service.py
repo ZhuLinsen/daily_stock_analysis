@@ -74,6 +74,7 @@ from src.llm.hermes import (
 )
 from src.core.config_manager import ConfigManager
 from src.core.config_registry import (
+    DESKTOP_SETTINGS_HIDDEN_FROM_UI,
     build_schema_response,
     get_category_definitions,
     get_field_definition,
@@ -608,6 +609,8 @@ class SystemConfigService:
         all_keys = (set(config_map.keys()) | registered_keys) - RESERVED_DESKTOP_SECRET_ENV_KEYS
         if include_schema:
             all_keys = self._get_schema_config_keys(config_map, registered_keys) - RESERVED_DESKTOP_SECRET_ENV_KEYS
+        if os.getenv("DSA_DESKTOP_MODE") == "true":
+            all_keys = all_keys - DESKTOP_SETTINGS_HIDDEN_FROM_UI
 
         category_orders = {
             item["category"]: item["display_order"]

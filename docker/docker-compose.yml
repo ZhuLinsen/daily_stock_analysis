@@ -37,7 +37,7 @@ x-common: &common
 
     # Web/API service bind address (must be 0.0.0.0 inside container)
     - WEBUI_HOST=0.0.0.0
-    # API_PORT 从 .env 文件读取，无需在此硬编码
+    # 保留已有部署的 API_PORT 优先级，未配置时使用 WEBUI_PORT
 
     # 代理设置（如果需要）
     # - http_proxy=http://host.docker.internal:10809
@@ -66,7 +66,10 @@ services:
   server:
     <<: *common
     container_name: stock-server
-    command: ["python", "main.py", "--serve-only", "--host", "0.0.0.0", "--port", "${API_PORT:-8000}"]
+    command: ["python", "main.py", "--serve-only", "--host", "0.0.0.0", "--port", "${API_PORT:-${WEBUI_PORT:-8000}}"]
+    # 仅服务模式要求 HTTP 就绪。定时分析容器没有 HTTP 服务。
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${API_PORT:-${WEBUI_PORT:-8000}}/api/health || curl -fsS http://localhost:${API_PORT:-${WEBUI_PORT:-8000}}/health"]
     # 若使用 network_mode: host，则以下 ports 映射无效，端口由 command 中的 --port 指定
     ports:
-      - "${API_PORT:-8000}:${API_PORT:-8000}"
+      - "${API_PORT:-${WEBUI_PORT:-8000}}:${API_PORT:-${WEBUI_PORT:-8000}}"

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 精简配置样例，保留完整参考，支持 Actions 多行配置。兼容旧版服务端口，并在桌面设置中保留监听地址。
 - [新功能] 个股报告展示最近两个已收盘交易日确认的 K 线形态，网页、新版邮件和分享图按行显示名称、日期与方向，排除港股收市竞价和盘中缓存的未完成日线，旧报告无数据时隐藏，修正分享图数字区间分隔符丢失（#2783）。
 
 - [新功能] 只读 MCP 工具 `resolve_stock` 新增可选批量参数 `queries`（支持最多 20 条代码/名称混合解析并返回逐项结果与汇总计数，保持单条 `query` 契约完全兼容）；同时在 `build_mcp_server` 中按需关闭 MCP SDK 前置参数校验并补齐应用层类型检查，统一所有 `tools/call` 无效参数均返回结构化 JSON `{"ok": false, "error": "invalid_arguments"}` 与 `isError=true`，并同步更新中英文指南批量示例与真实 MCP SDK 回归测试。

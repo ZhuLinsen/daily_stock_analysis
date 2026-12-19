@@ -53,7 +53,7 @@ class TestRegistryAndEnvExampleDefaultOff:
         assert definition["default_value"] == "false"
 
     def test_env_example_ships_false_never_true(self):
-        text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+        text = (REPO_ROOT / "docs" / "env-reference.md").read_text(encoding="utf-8")
         enabled_lines = [
             line
             for line in text.splitlines()
