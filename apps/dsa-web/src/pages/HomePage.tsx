@@ -403,6 +403,7 @@ const HomePage: React.FC = () => {
     stockHistoryTotal,
     stockHistoryHasMore,
     stockHistoryInjectedReportId,
+    stockHistoryIsContiguous,
     isLoadingStockHistory,
     isLoadingMoreStockHistory,
     stockHistoryError,
@@ -2094,6 +2095,7 @@ const HomePage: React.FC = () => {
                     total={stockHistoryTotal}
                     hasMore={stockHistoryHasMore}
                     injectedReportId={stockHistoryInjectedReportId}
+                    isContiguous={stockHistoryIsContiguous}
                     isLoading={isLoadingStockHistory}
                     isLoadingMore={isLoadingMoreStockHistory}
                     error={stockHistoryError}

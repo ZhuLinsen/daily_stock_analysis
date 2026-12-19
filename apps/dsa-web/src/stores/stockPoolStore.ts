@@ -207,6 +207,8 @@ export interface StockPoolState {
   stockHistoryPage: number;
   stockHistoryHasMore: boolean;
   stockHistoryInjectedReportId: number | null;
+  stockHistoryIsContiguous: boolean;
+  stockHistoryServerTotal: number | null;
   isLoadingStockHistory: boolean;
   isLoadingMoreStockHistory: boolean;
   stockHistoryError: ParsedApiError | null;
@@ -282,6 +284,8 @@ const initialState = {
   stockHistoryPage: 1,
   stockHistoryHasMore: false,
   stockHistoryInjectedReportId: null as number | null,
+  stockHistoryIsContiguous: true,
+  stockHistoryServerTotal: null as number | null,
   isLoadingStockHistory: false,
   isLoadingMoreStockHistory: false,
   stockHistoryError: null as ParsedApiError | null,
@@ -516,6 +520,8 @@ function resetStockHistoryState(set: (partial: Partial<StockPoolState>) => void)
     stockHistoryPage: 1,
     stockHistoryHasMore: false,
     stockHistoryInjectedReportId: null,
+    stockHistoryIsContiguous: true,
+    stockHistoryServerTotal: null,
     isLoadingStockHistory: false,
     isLoadingMoreStockHistory: false,
     stockHistoryError: null,
@@ -555,18 +561,31 @@ async function fetchStockHistory(
       return null;
     }
 
+    const prevItems = reset ? [] : get().stockHistoryItems;
     const prevInjectedId = reset ? null : get().stockHistoryInjectedReportId;
+    const prevContiguous = reset ? true : get().stockHistoryIsContiguous;
+    const prevServerTotal = reset ? response.total : (get().stockHistoryServerTotal ?? get().stockHistoryTotal);
     const mergedReset = reset
       ? includeSelectedReport(response.items, report, state.stockHistoryFilters.range)
       : null;
     const nextItems = mergedReset
       ? dedupeHistoryItems(mergedReset.items)
-      : dedupeHistoryItems([...get().stockHistoryItems, ...response.items]);
+      : dedupeHistoryItems([...prevItems, ...response.items]);
     const nextInjectedReportId = mergedReset
       ? mergedReset.injectedReportId
       : (prevInjectedId !== null && response.items.some((item) => item.id === prevInjectedId)
           ? null
           : prevInjectedId);
+    // Exclude a synthetically prepended selected report when checking overlap so
+    // encountering it naturally on a later server page does not break contiguity.
+    const prevServerIds = new Set(
+      prevItems
+        .filter((item) => item.id !== prevInjectedId)
+        .map((item) => item.id),
+    );
+    const hasOverlap = !reset && response.items.some((item) => prevServerIds.has(item.id));
+    const totalChanged = !reset && response.total !== prevServerTotal;
+    const nextIsContiguous = reset ? true : (prevContiguous && !totalChanged && !hasOverlap);
     const loadedServerCount = nextInjectedReportId !== null ? nextItems.length - 1 : nextItems.length;
     const nextTotal = Math.max(response.total, nextItems.length);
     set({
@@ -577,6 +596,8 @@ async function fetchStockHistory(
         ? response.items.length > 0 && loadedServerCount < response.total
         : nextItems.length < nextTotal,
       stockHistoryInjectedReportId: nextInjectedReportId,
+      stockHistoryIsContiguous: nextIsContiguous,
+      stockHistoryServerTotal: response.total,
     });
     return response;
   } catch (error) {

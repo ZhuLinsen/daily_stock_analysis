@@ -230,9 +230,24 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
         candidates = HistoryService._history_code_filter_candidates("sh900999")
         self.assertEqual(
             set(candidates),
-            {"SH900999", "900999", "900999.SH", "900999.SS", "SS900999"},
+            {"SH900999", "SH.900999", "900999", "900999.SH", "900999.SS", "SS900999", "SS.900999"},
         )
         self.assertNotIn("sh900999", candidates)
+
+    def test_dotted_legacy_shanghai_prefix_matches_canonical_code(self):
+        """``SS.600519`` and ``SH.600519`` must converge with ``600519`` in
+        history filter candidates so both drawer entry points see the same rows."""
+        canonical_candidates = set(HistoryService._history_code_filter_candidates("600519"))
+        self.assertIn("SS.600519", canonical_candidates)
+        self.assertIn("SH.600519", canonical_candidates)
+        self.assertEqual(
+            set(HistoryService._history_code_filter_candidates("SS.600519")),
+            canonical_candidates,
+        )
+        self.assertEqual(
+            set(HistoryService._history_code_filter_candidates("SH.600519")),
+            canonical_candidates,
+        )
 
 
 def _analysis_context_pack_overview() -> dict:

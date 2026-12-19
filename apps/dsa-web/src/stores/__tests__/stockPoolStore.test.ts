@@ -233,7 +233,7 @@ describe('stockPoolStore', () => {
     useStockPoolStore.setState({ selectedReport: oldestSelectedReport });
     vi.mocked(historyApi.getList)
       .mockResolvedValueOnce({
-        total: 2,
+        total: 3,
         page: 1,
         limit: 20,
         items: [page1Sz],
@@ -250,6 +250,7 @@ describe('stockPoolStore', () => {
     let state = useStockPoolStore.getState();
     expect(state.stockHistoryInjectedReportId).toBe(1);
     expect(state.stockHistoryHasMore).toBe(true);
+    expect(state.stockHistoryIsContiguous).toBe(true);
     expect(state.stockHistoryItems.map((item) => item.id)).toEqual([1, 20]);
 
     await useStockPoolStore.getState().loadMoreStockHistory();
@@ -257,7 +258,102 @@ describe('stockPoolStore', () => {
     state = useStockPoolStore.getState();
     expect(state.stockHistoryInjectedReportId).toBeNull();
     expect(state.stockHistoryHasMore).toBe(false);
+    expect(state.stockHistoryIsContiguous).toBe(true);
     expect(state.stockHistoryItems.map((item) => item.id)).toEqual([1, 20, 19]);
+  });
+
+  it('marks history non-contiguous when total shrinks between pages and resets on reload', async () => {
+    const oldestSelectedReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 1,
+        stockCode: '000660.SZ',
+        createdAt: '2026-05-01T08:00:00Z',
+      },
+    };
+    const page1Sz = {
+      ...historyItem,
+      id: 20,
+      queryId: 'q-20',
+      stockCode: '000660.SZ',
+      sentimentScore: 70,
+      createdAt: '2026-05-10T08:00:00Z',
+    };
+    const page1Selected = {
+      ...historyItem,
+      id: 1,
+      queryId: 'q-1',
+      stockCode: '000660.SZ',
+      sentimentScore: 40,
+      createdAt: '2026-05-01T08:00:00Z',
+    };
+    const reloadedSzPrev = {
+      ...historyItem,
+      id: 19,
+      queryId: 'q-19',
+      stockCode: '000660.SZ',
+      sentimentScore: 62,
+      createdAt: '2026-05-09T08:00:00Z',
+    };
+
+    useStockPoolStore.setState({ selectedReport: oldestSelectedReport });
+    vi.mocked(historyApi.getList)
+      .mockResolvedValueOnce({
+        total: 3,
+        page: 1,
+        limit: 20,
+        items: [page1Sz],
+      })
+      .mockResolvedValueOnce({
+        total: 2,
+        page: 2,
+        limit: 20,
+        items: [page1Selected],
+      })
+      .mockResolvedValueOnce({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [page1Sz, reloadedSzPrev],
+      });
+
+    await useStockPoolStore.getState().openHistoryTrend();
+    expect(useStockPoolStore.getState().stockHistoryIsContiguous).toBe(true);
+
+    await useStockPoolStore.getState().loadMoreStockHistory();
+    let state = useStockPoolStore.getState();
+    expect(state.stockHistoryInjectedReportId).toBeNull();
+    expect(state.stockHistoryHasMore).toBe(false);
+    expect(state.stockHistoryIsContiguous).toBe(false);
+
+    await useStockPoolStore.getState().openHistoryTrend();
+    state = useStockPoolStore.getState();
+    expect(state.stockHistoryIsContiguous).toBe(true);
+    expect(state.stockHistoryItems.map((item) => item.id)).toEqual([1, 20, 19]);
+  });
+
+  it('marks history non-contiguous when later page overlaps an already-loaded server item or total grows', async () => {
+    const page1 = { ...historyItem, id: 20, queryId: 'q-20', stockCode: '600519' };
+    const page2Overlap = { ...historyItem, id: 20, queryId: 'q-20', stockCode: '600519' };
+    const page2New = { ...historyItem, id: 19, queryId: 'q-19', stockCode: '600519' };
+
+    useStockPoolStore.setState({ selectedReport: { ...historyReport, meta: { ...historyReport.meta, id: 20 } } });
+    vi.mocked(historyApi.getList)
+      .mockResolvedValueOnce({ total: 2, page: 1, limit: 20, items: [page1] })
+      .mockResolvedValueOnce({ total: 2, page: 2, limit: 20, items: [page2Overlap, page2New] });
+
+    await useStockPoolStore.getState().openHistoryTrend();
+    await useStockPoolStore.getState().loadMoreStockHistory();
+    expect(useStockPoolStore.getState().stockHistoryIsContiguous).toBe(false);
+
+    vi.mocked(historyApi.getList)
+      .mockResolvedValueOnce({ total: 2, page: 1, limit: 20, items: [page1] })
+      .mockResolvedValueOnce({ total: 3, page: 2, limit: 20, items: [page2New] });
+
+    await useStockPoolStore.getState().openHistoryTrend();
+    await useStockPoolStore.getState().loadMoreStockHistory();
+    expect(useStockPoolStore.getState().stockHistoryIsContiguous).toBe(false);
   });
 
   it('deduplicates same-stock trend records when loading more pages', async () => {

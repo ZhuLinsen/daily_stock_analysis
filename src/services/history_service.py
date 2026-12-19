@@ -254,9 +254,11 @@ class HistoryService:
             if exchange:
                 add(f"{normalized}.{exchange}")
                 add(f"{exchange}{normalized}")
+                add(f"{exchange}.{normalized}")
                 if exchange == "SH":
                     add(f"{normalized}.SS")
                     add(f"SS{normalized}")
+                    add(f"SS.{normalized}")
 
         return candidates
     

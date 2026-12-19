@@ -1031,4 +1031,48 @@ describe('StockHistoryTrendDrawer', () => {
 
     expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
   });
+
+  it('hides delta strip when paginated snapshot is marked non-contiguous even if hasMore is false', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    render(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={report}
+          items={[
+            {
+              id: 72,
+              queryId: 'q-72',
+              stockCode: '600519',
+              sentimentScore: 70,
+              action: 'buy',
+              createdAt: '2026-05-10T08:00:00Z',
+            },
+            {
+              id: 71,
+              queryId: 'q-71',
+              stockCode: '600519',
+              sentimentScore: 40,
+              action: 'watch',
+              createdAt: '2026-05-01T08:00:00Z',
+            },
+          ]}
+          total={2}
+          hasMore={false}
+          isContiguous={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+    expect(screen.getByText(`最近一次 ${formatDateTime('2026-05-10T08:00:00Z', 'zh')}`)).toBeInTheDocument();
+  });
 });

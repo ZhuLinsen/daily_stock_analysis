@@ -22,6 +22,7 @@ interface StockHistoryTrendDrawerProps {
   total: number;
   hasMore: boolean;
   injectedReportId?: number | null;
+  isContiguous?: boolean;
   isLoading: boolean;
   isLoadingMore: boolean;
   error?: unknown;
@@ -397,6 +398,7 @@ export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = (
   total,
   hasMore,
   injectedReportId,
+  isContiguous = true,
   isLoading,
   isLoadingMore,
   error,
@@ -426,8 +428,8 @@ export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = (
     [actionLabels, currentRecordId, items, language, report, t, targetEntries],
   );
   const latestDelta = useMemo(
-    () => computeLatestDelta(deltaEntries, report, actionLabels),
-    [actionLabels, deltaEntries, report],
+    () => (isContiguous ? computeLatestDelta(deltaEntries, report, actionLabels) : null),
+    [actionLabels, deltaEntries, isContiguous, report],
   );
 
   useEffect(() => {
