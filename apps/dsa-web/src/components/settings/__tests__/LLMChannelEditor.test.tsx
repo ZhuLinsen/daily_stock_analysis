@@ -2396,6 +2396,31 @@ describe('LLMChannelEditor', () => {
     expect(selectOptionValues('主模型')).toContain('openai/openai/gpt-4o-mini');
   });
 
+  it.each([
+    ['https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1', 'bedrock/us.amazon.nova-lite-v1:0', ''],
+    ['https://bedrock-mantle.us-east-1.api.aws/v1', 'bedrock_mantle/openai.gpt-5.4', ''],
+    ['https://relay.example/v1', 'bedrock/us.amazon.nova-lite-v1:0', 'openai/'],
+    ['https://relay.example/v1', 'bedrock_mantle/openai.gpt-5.4', 'openai/'],
+  ])('selects the runtime alias at %s for %s', (baseUrl: string, model: string, prefix: string) => {
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'custom' },
+          { key: 'LLM_CUSTOM_PROTOCOL', value: 'openai' },
+          { key: 'LLM_CUSTOM_BASE_URL', value: baseUrl },
+          { key: 'LLM_CUSTOM_API_KEY', value: 'channel-key' },
+          { key: 'LLM_CUSTOM_MODELS', value: model },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        modelProviderPrefixes={['openai', 'bedrock', 'bedrock_mantle']}
+        onSaved={() => {}}
+      />
+    );
+
+    expect(selectOptionValues('主模型').filter(Boolean)).toEqual([prefix + model]);
+  });
+
   it('discovers models and writes selected values back to channel config', async () => {
     discoverLLMChannelModels.mockResolvedValue({
       success: true,

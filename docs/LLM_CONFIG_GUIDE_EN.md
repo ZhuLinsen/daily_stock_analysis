@@ -65,7 +65,7 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
 - **Custom headers**: pass gateway/tenant headers via `LLM_<CHANNEL>_EXTRA_HEADERS={"X-Tenant":"demo"}`.
 - **Priority rule**: `YAML > LLM_CHANNELS > single-provider keys`. When `LLM_CHANNELS` is set, standalone keys such as `OPENAI_API_KEY` or `DEEPSEEK_API_KEY` are ignored.
 
-### Native Cloud Providers (Azure / Cohere / Vertex AI) & Bedrock Gateway
+### Native Cloud Providers (Azure / Cohere / Vertex AI / Amazon Bedrock)
 
 - **Azure OpenAI / Azure AI Foundry** (zero extra deps; supports classic deployments, `/openai/v1`, Foundry `/models`, `api-key`, and Entra `AZURE_AD_TOKEN`):
 
@@ -94,7 +94,53 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   - **Express API Key (zero extra deps)**: set `VERTEXAI_API_KEY=...` and `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen`.
   - **GCP ADC / Service Account**: install optional `pip install google-auth`, then set `GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json`, `VERTEXAI_PROJECT=your-project`, `VERTEXAI_LOCATION=us-central1` (or `global`), and `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen` (or `vertex_ai/claude-sonnet-4-6`).
 
-- **AWS Bedrock / SageMaker**: direct AWS IAM SigV4 is not built in. Connect via an OpenAI-compatible endpoint or relay using `LLM_CHANNELS=custom` (`LLM_CUSTOM_BASE_URL`, `LLM_CUSTOM_API_KEY`, `LLM_CUSTOM_MODELS`).
+- **Amazon Bedrock** supports Runtime and Mantle using a Bedrock API key or AWS credentials.
+
+  ```env
+  AWS_REGION=us-west-2
+  AWS_BEARER_TOKEN_BEDROCK=your-bedrock-api-key
+  LITELLM_MODEL=bedrock/openai.gpt-oss-20b-1:0
+  ```
+
+  The resolver checks `AWS_REGION` then `AWS_DEFAULT_REGION`. For Mantle use `bedrock_mantle/openai.gpt-oss-20b`. Check the model ID and path in the selected Region. In channel settings choose `openai`, enter the prefixed model and a channel key, and use `https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1` or `https://bedrock-mantle.us-west-2.api.aws/v1`. Some Mantle models require `/openai/v1`. Enter Runtime model IDs manually because Runtime has no OpenAI model list.
+  For Runtime GPT-OSS, the analyzer and channel test remove a complete leading `<reasoning>` block before interpreting the result.
+
+  API-key calls to Chat Completions, Responses and Messages need no AWS packages.
+  For IAM or streaming InvokeModel and Converse, run `pip install "botocore>=1.39"`.
+  [AWS documents SigV4 for Runtime Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html).
+  For IAM, set `AWS_REGION` and
+  `BEDROCK_USE_AWS_CREDENTIALS=true`, and omit the API key. The native
+  transport signs each request with SigV4 using the AWS credential chain
+  (environment, profile or role). API keys take precedence. Unsaved web
+  channel tests cannot use ambient IAM credentials. SageMaker still needs
+  an OpenAI-compatible relay via `LLM_CHANNELS=custom`.
+
+### Bedrock API selection
+
+Set `LITELLM_MODEL` to the service, API prefix and model ID. Without an API prefix the adapter uses Chat Completions. These examples use `us-east-1`.
+
+| Service | API | Model setting |
+| --- | --- | --- |
+| Runtime | InvokeModel / InvokeModelWithResponseStream | `bedrock/invoke/us.anthropic.claude-haiku-4-5-20251001-v1:0` |
+| Runtime | Converse / ConverseStream | `bedrock/converse/us.amazon.nova-lite-v1:0` |
+| Runtime | Chat Completions | `bedrock/chat/openai.gpt-oss-20b-1:0` |
+| Runtime | Responses | `bedrock/responses/us.openai.gpt-5.4` |
+| Runtime | Messages | `bedrock/messages/us.anthropic.claude-haiku-4-5-20251001-v1:0` |
+| Mantle | Chat Completions | `bedrock_mantle/chat/openai.gpt-oss-20b` |
+| Mantle | Responses | `bedrock_mantle/responses/openai.gpt-oss-20b` |
+| Mantle | Messages | `bedrock_mantle/messages/anthropic.claude-haiku-4-5` |
+
+For a direct regional endpoint, set `LLM_<CHANNEL>_API_SURFACE=responses` on an `openai` channel. Both `bedrock_mantle/openai.gpt-5.4` and `bedrock_mantle/responses/openai.gpt-5.4` work. Do not combine this setting with `chat/`, `messages/`, `invoke/` or `converse/`.
+
+For a third-party OpenAI-compatible gateway, enter the full ID returned by the gateway, including any `bedrock/` or `bedrock_mantle/` prefix. For example, the gateway model `bedrock/us.amazon.nova-lite-v1:0` has the primary model alias `openai/bedrock/us.amazon.nova-lite-v1:0`. Requests send the original ID and the channel key to the gateway.
+
+For image input on Chat Completions or Responses, try `us.openai.gpt-5.4` on Runtime or `openai.gpt-5.4` on Mantle. Mantle automatically uses `/openai/v1` for hosted GPT-5 and GPT-6 models. GPT-OSS uses `/v1` on Mantle and accepts text only.
+
+`bedrock/invoke/` accepts model IDs, foundation model ARNs and system-defined inference profile ARNs that identify Claude or Nova. The client rejects other targets before sending a request. For other model families or application profiles with opaque IDs, use `bedrock/converse/` followed by the model ID or ARN if the model supports Converse.
+
+Use a model that supports the requested tools and image inputs. All eight APIs support regular or streamed generation. Responses requests set `store=false`. An explicit `api_surface=responses` also uses the model's Mantle path, including `/openai/v1/responses` for `openai.gpt-5.4`.
+
+Run `python main.py --doctor` to check the configuration offline. Run `python scripts/check_env.py --llm` to send a billable request with the configured model.
 
 ### Local Models (Ollama / Hermes)
 
@@ -210,6 +256,6 @@ python scripts/check_env.py --llm  # Live minimal LLM request to verify connecti
 | HTTP 404 or HTML body (`hint_code=missing_v1`) | Missing `/v1` in Base URL or extra `/chat/completions` | Set Base URL to the provider root (e.g. `https://your-relay.example.com/v1`). |
 | HTTP 403 blocked (`hint_code=waf_blocked`) | Blocked by Cloudflare / WAF, not an invalid key | Check egress proxy IP or contact your relay administrator. |
 | `hint_code=responses_unsupported` | Relay does not expose `/responses` | Switch channel `API Surface` back to `chat_completions`. |
-| `hint_code=gateway_required` | Direct `bedrock/` or `sagemaker/` prefix used | Connect via an OpenAI-compatible endpoint or relay using `LLM_CHANNELS=custom`. |
+| `hint_code=gateway_required` | Incomplete Bedrock region or channel settings, or a direct SageMaker connection | Set the Bedrock region and supply an API key or enable `BEDROCK_USE_AWS_CREDENTIALS=true` at runtime. Unsaved channel tests require a regional endpoint and an API key. For SageMaker, use a compatible gateway via `LLM_CHANNELS=custom`. |
 | `hint_code=vertex_auth_dependency_missing` | Vertex AI GCP ADC used without `google-auth` | Run `pip install google-auth`, or switch to `VERTEXAI_API_KEY` (Vertex Express). |
 | Ollama returns 404 | Ollama URL placed in `OPENAI_BASE_URL` | Use `OLLAMA_API_BASE=http://127.0.0.1:11434` or `LLM_CHANNELS=ollama`. |

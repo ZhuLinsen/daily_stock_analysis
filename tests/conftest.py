@@ -16,10 +16,20 @@ from warnings import warn
 import anyio.to_thread
 import fastapi.testclient
 import httpx
+import pytest
 import starlette.testclient
 from anyio._backends import _asyncio
 
 T = TypeVar("T")
+
+
+@pytest.fixture(autouse=True)
+def isolate_bedrock_environment(request, monkeypatch):
+    """Offline gateway tests must not dispatch with the developer's AWS profile."""
+    if request.node.get_closest_marker("network") is None:
+        for key in ("AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION", "BEDROCK_USE_AWS_CREDENTIALS"):
+            monkeypatch.delenv(key, raising=False)
+
 
 _original_call_soon_threadsafe = asyncio.BaseEventLoop.call_soon_threadsafe
 

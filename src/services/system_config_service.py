@@ -208,6 +208,10 @@ class SystemConfigService:
     """Service layer for reading, validating, and updating runtime configuration."""
 
     _GENERATION_BACKEND_STATUS_EXACT_KEYS = {
+        "BEDROCK_USE_AWS_CREDENTIALS",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_BEARER_TOKEN_BEDROCK",
         "GENERATION_BACKEND",
         "GENERATION_FALLBACK_BACKEND",
         "GENERATION_BACKEND_TIMEOUT_SECONDS",
@@ -1882,26 +1886,34 @@ class SystemConfigService:
                     ),
                     redaction_values=redaction_values,
                 )
-        # P1-4: Detect gateway-required AWS routes (bedrock/*, sagemaker/*) BEFORE generic
-        # missing_api_key validation so keyless IAM channel tests surface gateway_required.
-        from src.llm.native_resolve import GATEWAY_REQUIRED_PROVIDERS
+        # Unsaved channel tests cannot use the server's AWS credentials.
+        from src.llm.native_resolve import BEDROCK_PROVIDERS, GATEWAY_REQUIRED_PROVIDERS
 
+        gateway_only = GATEWAY_REQUIRED_PROVIDERS
+        if not api_key:
+            gateway_only = gateway_only | BEDROCK_PROVIDERS
         gateway_provider = ""
         norm_proto_for_gw = (protocol or "").strip().lower()
-        if norm_proto_for_gw in GATEWAY_REQUIRED_PROVIDERS:
+        if norm_proto_for_gw in gateway_only:
             gateway_provider = norm_proto_for_gw
         else:
             for raw_m in raw_models:
                 if "/" in str(raw_m or ""):
                     m_pref = str(raw_m).split("/", 1)[0].strip().lower()
-                    if m_pref in GATEWAY_REQUIRED_PROVIDERS:
+                    if m_pref in gateway_only:
                         gateway_provider = m_pref
                         break
-        if gateway_provider and (norm_proto_for_gw in GATEWAY_REQUIRED_PROVIDERS or not base_url.strip()):
-            gw_msg = (
-                f"Provider '{gateway_provider}' requires an OpenAI-compatible gateway "
-                "(no built-in AWS IAM SigV4). Configure an OpenAI-compatible endpoint/relay via LLM_CHANNELS=custom."
-            )
+        if gateway_provider and (norm_proto_for_gw in gateway_only or not base_url.strip()):
+            if gateway_provider in BEDROCK_PROVIDERS:
+                gw_msg = (
+                    "Enter a regional Bedrock endpoint and API key for this channel test. "
+                    "For IAM at runtime, set AWS_REGION and BEDROCK_USE_AWS_CREDENTIALS=true."
+                )
+            else:
+                gw_msg = (
+                    f"Provider '{gateway_provider}' requires an OpenAI-compatible gateway. "
+                    "Configure an endpoint or relay via LLM_CHANNELS=custom."
+                )
             return self._build_llm_channel_result(
                 success=False,
                 message="LLM channel configuration is invalid",
@@ -4485,6 +4497,10 @@ class SystemConfigService:
     @staticmethod
     def _is_setup_relevant_env_key(key: str) -> bool:
         if key in {
+            "BEDROCK_USE_AWS_CREDENTIALS",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+            "AWS_BEARER_TOKEN_BEDROCK",
             "STOCK_LIST",
             "DATABASE_PATH",
             "LITELLM_CONFIG",
@@ -4645,6 +4661,11 @@ class SystemConfigService:
     @classmethod
     def _provider_has_setup_credentials(cls, provider: str, effective_map: Dict[str, str]) -> bool:
         normalized = canonicalize_llm_channel_protocol(provider)
+        if normalized in {"bedrock", "bedrock_mantle"}:
+            return cls._has_any_config_value(effective_map, ("AWS_REGION", "AWS_DEFAULT_REGION")) and (
+                cls._has_any_config_value(effective_map, ("AWS_BEARER_TOKEN_BEDROCK",))
+                or parse_env_bool(effective_map.get("BEDROCK_USE_AWS_CREDENTIALS"), default=False)
+            )
         if normalized == "ollama":
             return True
         if normalized == "gemini":
@@ -7030,11 +7051,11 @@ class SystemConfigService:
                         "key": models_key,
                         "code": "responses_requires_openai_model_provider",
                         "message": (
-                            "Responses API surface requires every model to use the OpenAI "
-                            f"provider route; incompatible: {', '.join(incompatible_models[:3])}"
+                            "Responses requires a compatible OpenAI, Azure or Bedrock route. "
+                            f"Incompatible models: {', '.join(incompatible_models[:3])}"
                         ),
                         "severity": "error",
-                        "expected": "openai/<model> or an unprefixed OpenAI-compatible model ID",
+                        "expected": "OpenAI-compatible model ID, Azure deployment or Bedrock Responses model",
                         "actual": ", ".join(incompatible_models[:3]),
                     }
                 )
