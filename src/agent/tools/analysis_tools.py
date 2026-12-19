@@ -288,12 +288,11 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     if df is None or df.empty:
         return {"error": f"No historical data for {stock_code}"}
 
-    df = df.tail(days).copy()
-    if len(df) < 5:
-        return {"error": f"Insufficient data for volume analysis (got {len(df)} days, need >= 5)"}
-
     scoped_intraday_ctx = _matching_scoped_intraday_volume_context(stock_code, df)
-    completed_df = df.iloc[:-1] if (scoped_intraday_ctx is not None and len(df) > 1) else df
+    # Select the requested number of completed sessions before computing baselines.
+    completed_df = (df.iloc[:-1] if scoped_intraday_ctx is not None else df).tail(days)
+    if len(completed_df) < 5:
+        return {"error": f"Insufficient data for volume analysis (got {len(completed_df)} days, need >= 5)"}
 
     close = completed_df["close"]
     volume = completed_df["volume"]
@@ -380,7 +379,7 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     return {
         "code": stock_code,
         "source": source,
-        "period_days": len(df),
+        "period_days": len(completed_df),
         "latest_volume": latest_vol,
         "avg_volume_5d": round(avg_vol_5, 0),
         "avg_volume_20d": round(avg_vol_20, 0),

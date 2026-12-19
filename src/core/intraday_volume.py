@@ -174,10 +174,14 @@ def compute_us_intraday_rvol(
     if effective_offset_minutes < interval_minutes:
         return _unavailable("opening_window_incomplete", session_date=target_date)
 
-    # Re-slice today strictly to completed bars within [open_et, effective_cutoff).
-    today_window_bars = frame[(frame.index >= open_et) & (frame.index <= effective_cutoff - bar_step)]
-    if today_window_bars.empty:
-        return _unavailable("missing_today_intraday_bars", session_date=target_date)
+    # Verify the entire grid, not just the last timestamp or the row count.
+    # Missing/invalid bars cannot be treated as zero-volume intervals.
+    if (effective_cutoff - open_et) % bar_step:
+        return _unavailable("misaligned_today_intraday_bars", session_date=target_date)
+    offsets = pd.timedelta_range(start=timedelta(0), end=effective_cutoff - open_et - bar_step, freq=bar_step)
+    today_window_bars = frame[(frame.index >= open_et) & (frame.index < effective_cutoff)]
+    if not today_window_bars.index.equals(open_et + offsets):
+        return _unavailable("incomplete_today_intraday_bars", session_date=target_date)
 
     today_cum_vol = float(today_window_bars["volume"].sum())
     if not math.isfinite(today_cum_vol) or today_cum_vol <= 0.0:
@@ -202,8 +206,8 @@ def compute_us_intraday_rvol(
         # Skip prior early-close sessions that closed before the current elapsed window.
         if hist_cutoff > hist_close_et:
             continue
-        prior_bars = frame[(frame.index >= hist_open_et) & (frame.index <= hist_cutoff - bar_step)]
-        if prior_bars.empty:
+        prior_bars = frame[(frame.index >= hist_open_et) & (frame.index < hist_cutoff)]
+        if not prior_bars.index.equals(hist_open_et + offsets):
             continue
         prior_vol = float(prior_bars["volume"].sum())
         if not math.isfinite(prior_vol) or prior_vol <= 0.0:

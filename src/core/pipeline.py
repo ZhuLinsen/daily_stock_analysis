@@ -1441,18 +1441,20 @@ class StockAnalysisPipeline:
             # 使用 getattr 安全获取字段，缺失字段返回 None 或默认值
             volume_ratio = getattr(realtime_quote, 'volume_ratio', None)
             volume_ratio_desc = self._describe_volume_ratio(volume_ratio) if volume_ratio else '无数据'
-            if volume_ratio is None and trend_result is not None:
+            if trend_result is not None:
                 vr_basis = getattr(trend_result, 'volume_ratio_basis', 'daily_5d')
                 if vr_basis == 'intraday_rvol_5d' and trend_result.volume_ratio_5d is not None:
                     volume_ratio = round(float(trend_result.volume_ratio_5d), 2)
                     vr_window = getattr(trend_result, 'volume_ratio_window', None)
-                    base_desc = self._describe_volume_ratio(volume_ratio)
+                    # The daily thresholds differ from those used for intraday scoring.
+                    base_desc = trend_result.volume_status.value
                     volume_ratio_desc = (
                         f"盘中同期量比({vr_window})，{base_desc}"
                         if vr_window
                         else f"盘中同期量比，{base_desc}"
                     )
                 elif vr_basis == 'intraday_unavailable':
+                    volume_ratio = None
                     volume_ratio_desc = '盘中量能无法判断'
             quote_source = getattr(realtime_quote, 'source', None)
             quote_source_name = getattr(quote_source, 'value', quote_source)

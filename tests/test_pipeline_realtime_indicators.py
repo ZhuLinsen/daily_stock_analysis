@@ -1292,6 +1292,25 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
         self.assertNotIn("缩量上涨，上攻动能不足", prompt_zh)
         self.assertIn("美股盘中未完成日线，不直接与昨日全天成交量相除", prompt_zh)
 
+    def test_intraday_prompt_uses_one_basis_even_when_provider_has_a_daily_ratio(self) -> None:
+        from src.stock_analyzer import TrendAnalysisResult, VolumeStatus
+
+        quote = UnifiedRealtimeQuote(code="MU", name="Micron", price=100,
+                                     source=RealtimeSource.FALLBACK, volume_ratio=0.40)
+        trend = TrendAnalysisResult(code="MU", volume_ratio_basis="intraday_rvol_5d",
+                                    volume_ratio_5d=0.75, volume_status=VolumeStatus.NORMAL)
+        for basis, expected in (("intraday_rvol_5d", 0.75), ("intraday_unavailable", None)):
+            trend.volume_ratio_basis = basis
+            trend.volume_ratio_5d = expected
+            rt = self.pipeline._enhance_context(
+                {"code": "MU"}, quote, None, trend, stock_name="Micron",
+                fundamental_context={"status": "not_supported"},
+            )["realtime"]
+            self.assertEqual(rt.get("volume_ratio"), expected)
+            self.assertNotIn("萎缩", rt["volume_ratio_desc"])
+            self.assertIn(VolumeStatus.NORMAL.value if expected else "无法判断", rt["volume_ratio_desc"])
+        self.assertEqual(quote.volume_ratio, 0.40)
+
     def test_delayed_5m_feed_aligns_historical_baseline_to_latest_completed_today_bar(self) -> None:
         from src.core.intraday_volume import compute_us_intraday_rvol
 
@@ -1450,6 +1469,20 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
         self.assertEqual(trend.volume_ratio_basis, "daily_5d")
         self.assertAlmostEqual(trend.volume_ratio_5d, 1.25, places=2)
 
+    def test_intraday_windows_require_each_bar_at_the_expected_time(self) -> None:
+        from src.core.intraday_volume import compute_us_intraday_rvol
+
+        tz = ZoneInfo("America/New_York")
+        now = datetime(2026, 12, 16, 11, 15, tzinfo=tz)
+        bars = _make_us_5m_bars(self.MU_PRIOR_WINDOW_TOTALS)
+        for day in (15, 16):
+            missing = datetime(2026, 12, day, 10, 5, tzinfo=tz)
+            for damaged in (bars.drop(missing), bars.rename(index={missing: missing + timedelta(minutes=1)})):
+                with self.subTest(day=day, rows=len(damaged)):
+                    result = compute_us_intraday_rvol(damaged, market_now=now)
+                    self.assertIsNone(result.ratio)
+                    self.assertEqual(result.basis, "intraday_unavailable")
+
     def test_agent_tools_respect_scoped_intraday_volume_context_only_for_partial_date(self) -> None:
         from src.agent.tools.analysis_tools import _handle_analyze_trend, _handle_get_volume_analysis
         from src.report_language import localize_volume_status
@@ -1468,6 +1501,12 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
             with patch("src.services.history_loader.load_history_df", return_value=(partial_df, "db_cache")):
                 res_partial = _handle_analyze_trend("MU")
                 vol_partial = _handle_get_volume_analysis("MU")
+                self.assertEqual(vol_partial["period_days"], len(partial_df) - 1)
+                five = _handle_get_volume_analysis("MU", days=5)
+                self.assertEqual(five["period_days"], 5)
+                self.assertEqual(five["volume_ratio_vs_5d"], 0.91)
+            with patch("src.services.history_loader.load_history_df", return_value=(partial_df.tail(5), "db_cache")):
+                self.assertIn("error", _handle_get_volume_analysis("MU", days=5))
             with patch("src.services.history_loader.load_history_df", return_value=(prior_only_df, "db_cache")):
                 res_prior = _handle_analyze_trend("MU")
                 vol_prior = _handle_get_volume_analysis("MU")
