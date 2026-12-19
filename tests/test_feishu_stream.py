@@ -168,6 +168,58 @@ def test_send_to_chat_chunked_uses_chat_id(monkeypatch):
         assert call["user_id"] is None
 
 
+def test_stream_preserves_lines_that_fit_without_page_markers(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    tables = "\n---\n".join(
+        f"| 股票 | 信号 | 摘要 |\n| --- | --- | --- |\n| Stock-{i} | Hold | {'涨' * 60} |"
+        for i in range(3)
+    )
+    for limit, text in [(230, tables), (55, "早盘走势\n[查看完整报告](https://example.com/report)\n收盘")]:
+        client = DummyFeishuReplyClient(max_bytes=limit)
+        assert client.send_to_chat("chat", text)
+        pages = [call["content"] for call in client.calls]
+        assert all(len(page.encode()) <= limit for page in pages)
+        for line in format_feishu_markdown(text).splitlines():
+            assert any(line in page for page in pages)
+
+
+def test_stream_multisection_chinese_report_fits_serialized_request(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    client = DummyFeishuReplyClient(max_bytes=20000)
+    section = "\n".join(["中" * 80] * 45)
+    report = "\n---\n".join([section] * 3)
+    assert client.send_to_chat("chat", report)
+    pages = [call["content"] for call in client.calls]
+    assert len(pages) > 1
+    assert sum(page.count("中") for page in pages) == 10800
+    for page in pages:
+        assert len(page.encode()) <= 20000
+        assert client._app_card_wire_bytes(client._interactive_card_json(page, False, None), "chat") <= 30000
+
+
+def test_stream_card_budget_counts_json_escaping_and_mentions(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    client = DummyFeishuReplyClient(max_bytes=20000)
+    text = ('"\\中' * 3800)
+    assert client.reply_text("msg", text, at_user=True, user_id="user")
+    assert len(client.calls) > 1
+    assert "".join(c["content"].split("\n\n📄")[0] for c in client.calls) == text
+    for call in client.calls:
+        card = client._interactive_card_json(call["content"], True, "user")
+        assert client._app_card_wire_bytes(card, "") <= 30000
+
+
+def test_stream_tiny_budget_never_splits_a_unicode_character(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    client = DummyFeishuReplyClient(max_bytes=5)
+    assert client.send_to_chat("chat", "中📈a中")
+    assert "".join(call["content"] for call in client.calls) == "中📈a中"
+    assert all(len(call["content"].encode()) <= 5 for call in client.calls)
+    client = DummyFeishuReplyClient(max_bytes=2)
+    assert not client.send_to_chat("chat", "a中")
+    assert not client.calls
+
+
 def test_send_to_chat_uses_legacy_feishu_markdown_formatter():
     client = DummyFeishuReplyClient(max_bytes=1000)
     text = "# 日报\n\n[详情](https://example.com/report)"

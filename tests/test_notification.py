@@ -355,6 +355,38 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
         mock_webhook.assert_not_called()
 
     @mock.patch("src.notification.get_config")
+    def test_feishu_stream_table_is_formatted_before_pagination(self, mock_get_config):
+        from bot.platforms.feishu_stream import FeishuReplyClient
+        from src.formatters import format_feishu_markdown
+
+        cfg = _make_config(feishu_app_id="cli_test", feishu_app_secret="test", feishu_max_bytes=210)
+        mock_get_config.return_value = cfg
+        service = NotificationService(source_message=_make_feishu_message())
+        client = object.__new__(FeishuReplyClient)
+        client._max_bytes = cfg.feishu_max_bytes
+        client._send_interactive_card = mock.Mock(return_value=True)
+        report = "[dsa-market-region]: # (cn)\n\n| Stock | Signal |\n| --- | --- |\n"
+        report += "\n".join(f"| Stock-{i:02} | Hold |" for i in range(24))
+        with mock.patch("bot.platforms.feishu_stream.FEISHU_SDK_AVAILABLE", True), \
+             mock.patch("src.config.get_config", return_value=cfg), \
+             mock.patch("bot.platforms.feishu_stream.FeishuReplyClient", return_value=client), \
+             mock.patch("time.sleep"):
+            result = service.send_with_results(report, route_type="report")
+
+        self.assertTrue(result.success)
+        self.assertGreater(client._send_interactive_card.call_count, 1)
+        rows = []
+        for call in client._send_interactive_card.call_args_list:
+            self.assertEqual(call.kwargs["chat_id"], "chat-1")
+            text = call.args[0]
+            self.assertLessEqual(len(text.encode()), 210)
+            self.assertNotIn("dsa-market-region", text)
+            rows.extend(line for line in text.splitlines() if line and not line.startswith("📄"))
+        expected = format_feishu_markdown(report.split("\n\n", 1)[1]).splitlines()
+        self.assertEqual(len(expected), 24)
+        self.assertEqual(rows, expected)
+
+    @mock.patch("src.notification.get_config")
     def test_send_feishu_stream_reply_strips_hidden_metadata_before_chunking(
         self,
         mock_get_config: mock.MagicMock,
@@ -371,13 +403,11 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
 
         with mock.patch("bot.platforms.feishu_stream.FEISHU_SDK_AVAILABLE", True), \
              mock.patch("src.config.get_config", return_value=cfg), \
-             mock.patch("bot.platforms.feishu_stream.FeishuReplyClient", return_value=reply_client), \
-             mock.patch.object(service, "_send_feishu_stream_chunked", return_value=True) as mock_chunked:
+             mock.patch("bot.platforms.feishu_stream.FeishuReplyClient", return_value=reply_client):
             result = service._send_feishu_stream_reply("chat-1", content)
 
         self.assertTrue(result)
-        mock_chunked.assert_called_once_with(reply_client, "chat-1", "# 市场复盘\n\n正文", 10)
-        reply_client.send_to_chat.assert_not_called()
+        reply_client.send_to_chat.assert_called_once_with("chat-1", "# 市场复盘\n\n正文")
 
     @mock.patch("src.notification.get_config")
     def test_feishu_context_failure_does_not_fallback_to_static_webhook(self, mock_get_config: mock.MagicMock):

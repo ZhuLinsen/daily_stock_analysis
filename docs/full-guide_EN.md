@@ -1127,6 +1127,8 @@ The notification channel matrix and `--check-notify` CLI details are documented 
 
 ### Feishu
 
+For standard interactive cards in Feishu and Lark Stream replies, the sender formats the entire table before paginating by line. Each page respects `FEISHU_MAX_BYTES` for text and a separate 30,000-byte request limit including JSON escaping and mentions. It omits page numbers if they would exceed either limit. Only oversized lines are split at character boundaries. If one character cannot fit, delivery fails before any page is sent.
+
 Webhook and App Bot interactive cards can include a button to the Web workspace. The sender reads `FEISHU_CARD_WEB_URL` first and uses `DSA_WEB_URL` when it is unset or empty. Use an `http://` or `https://` address reachable by recipients. Clear both values to remove the button. `FEISHU_MAX_BYTES` sets the content budget per page. Pagination also checks the full JSON request body against a budget of 20,000 bytes for Webhook and 30,000 bytes for App Bot. If the workspace URL leaves too little room to paginate, the sender omits the button. [Feishu custom bot guide](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot) · [Lark message limits](https://open.larksuite.com/document/server-docs/im-v1/faq)
 
 > ⚠️ **Key distinction**: `FEISHU_WEBHOOK_SECRET` (webhook signing secret) and `FEISHU_APP_SECRET` (Feishu App Secret) are two completely different configuration variables and cannot be used interchangeably.

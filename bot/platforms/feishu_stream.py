@@ -45,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 FEISHU_DOMAIN = "https://open.feishu.cn"
 LARK_DOMAIN = "https://open.larksuite.com"
+_APP_MAX_REQUEST_BYTES = 30_000
 
 _LARK_SDK_LOCK = threading.Lock()
 _LARK_STREAM_CACHE: Dict[str, Any] = {}
@@ -224,7 +225,7 @@ class _StopGuardedSDKLoop:
         return getattr(self._loop, name)
 
 from bot.models import BotMessage, BotResponse, ChatType
-from src.formatters import format_feishu_markdown, chunk_content_by_max_bytes
+from src.formatters import PAGE_MARKER_PREFIX, format_feishu_markdown
 from src.config import get_config
 
 
@@ -371,9 +372,8 @@ class FeishuReplyClient:
             extract_card_v2_fallback_markdown,
         )
 
-        app_max_request_bytes = 30_000
         max_bytes = getattr(self, "_max_bytes", 20000)
-        card_budget = max(2_000, min(max_bytes, app_max_request_bytes) - 4_000)
+        card_budget = max(2_000, min(max_bytes, _APP_MAX_REQUEST_BYTES) - 4_000)
 
         def _prepare(web_url: str) -> Optional[list[tuple[dict, str]]]:
             try:
@@ -393,7 +393,7 @@ class FeishuReplyClient:
                 return None
             prepared = [(card, json.dumps(card, ensure_ascii=False)) for card in cards]
             if any(
-                self._app_card_wire_bytes(payload, chat_id) > app_max_request_bytes
+                self._app_card_wire_bytes(payload, chat_id) > _APP_MAX_REQUEST_BYTES
                 for _, payload in prepared
             ):
                 return None
@@ -448,6 +448,15 @@ class FeishuReplyClient:
                 time.sleep(1)
         return all_ok
 
+    @staticmethod
+    def _interactive_card_json(content: str, at_user: bool, user_id: Optional[str]) -> str:
+        if at_user and user_id:
+            content = f'<at user_id="{user_id}"></at> {content}'
+        return json.dumps({
+            "config": {"wide_screen_mode": True},
+            "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": content}}],
+        }, ensure_ascii=False)
+
     def _send_interactive_card(self, content: str, message_id: Optional[str] = None,
                                chat_id: Optional[str] = None,
                                receive_id_type: str = "chat_id",
@@ -467,26 +476,7 @@ class FeishuReplyClient:
             是否发送成功
         """
         try:
-            # 如果需要 @用户，在内容前添加 @ 标记
-            final_content = content
-            if at_user and user_id:
-                final_content = f"<at user_id=\"{user_id}\"></at> {content}"
-
-            # 构建交互卡片 payload
-            card_data = {
-                "config": {"wide_screen_mode": True},
-                "elements": [
-                    {
-                        "tag": "div",
-                        "text": {
-                            "tag": "lark_md",
-                            "content": final_content
-                        }
-                    }
-                ]
-            }
-
-            content_json = json.dumps(card_data)
+            content_json = self._interactive_card_json(content, at_user, user_id)
 
             if message_id:
                 # 回复消息
@@ -550,28 +540,10 @@ class FeishuReplyClient:
         Returns:
             是否发送成功
         """
-        # 将文本转换为飞书 Markdown 格式
-        formatted_text = format_feishu_markdown(text)
-
-        # 检查是否需要分段发送
-        content_bytes = len(formatted_text.encode('utf-8'))
-        if content_bytes > self._max_bytes:
-            logger.info(
-                f"[Feishu Stream] Reply message content too long ({content_bytes} bytes), sending in chunks"
-            )
-            return self._send_to_chat_chunked(
-                formatted_text,
-                lambda chunk: self._send_interactive_card(
-                    chunk,
-                    message_id=message_id,
-                    at_user=at_user,
-                    user_id=user_id,
-                ),
-            )
-
-        # 单条消息，使用交互卡片
-        return self._send_interactive_card(
-            formatted_text, message_id=message_id, at_user=at_user, user_id=user_id
+        return self._send_text_pages(
+            text, lambda chunk: self._send_interactive_card(
+                chunk, message_id=message_id, at_user=at_user, user_id=user_id,
+            ), at_user=at_user, user_id=user_id,
         )
 
     def send_to_chat(self, chat_id: str, text: str,
@@ -599,45 +571,66 @@ class FeishuReplyClient:
             if v2_result is not None:
                 return v2_result
 
-        # 将文本转换为飞书 Markdown 格式
-        formatted_text = format_feishu_markdown(text)
+        return self._send_text_pages(
+            text, lambda chunk: self._send_interactive_card(
+                chunk, chat_id=chat_id, receive_id_type=receive_id_type,
+            ), chat_id=chat_id,
+        )
 
-        # 检查是否需要分段发送
-        content_bytes = len(formatted_text.encode('utf-8'))
-        if content_bytes > self._max_bytes:
-            logger.info(
-                f"[Feishu Stream] Outbound message content too long ({content_bytes} bytes), sending in chunks"
-            )
-            return self._send_to_chat_chunked(
-                formatted_text,
-                lambda chunk: self._send_interactive_card(
-                    chunk,
-                    chat_id=chat_id,
-                    receive_id_type=receive_id_type,
-                ),
-            )
+    def _send_text_pages(
+        self, text: str, send_func: Callable[[str], bool], *,
+        chat_id: str = "", at_user: bool = False, user_id: Optional[str] = None,
+    ) -> bool:
+        """先转换整张表，按行分页。发送前同时检查正文预算与转义后的请求体。"""
+        content = format_feishu_markdown(text)
 
-        # 单条消息，使用交互卡片
-        return self._send_interactive_card(formatted_text, chat_id=chat_id, receive_id_type=receive_id_type)
+        def fits(chunk: str) -> bool:
+            if len(chunk.encode("utf-8")) > self._max_bytes:
+                return False
+            card = self._interactive_card_json(chunk, at_user, user_id)
+            return self._app_card_wire_bytes(card, chat_id) <= _APP_MAX_REQUEST_BYTES
 
-    def _send_to_chat_chunked(self, content: str, send_func: Callable[[str], bool]) -> bool:
-        """
-        分批发送消息（支持交互卡片和分段发送）
+        if not content:
+            return False
+        if fits(content):
+            return send_func(content)
 
-        Args:
-            content: 消息文本
-            send_func: 发送单个分片的函数，返回是否发送成功
+        chunks = []
+        start = 0
+        while start < len(content):
+            if content[start] == "\n":
+                start += 1
+                continue
+            # 二分查找能放进一张卡的最长前缀。按 Python 字符切片，避免拆开 UTF-8 编码。
+            lo, hi = start, min(len(content), start + self._max_bytes, start + _APP_MAX_REQUEST_BYTES)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if fits(content[start:mid]):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo <= start:
+                logger.error("[Feishu Stream] Card budget cannot fit one character")
+                return False
+            # 只在单行本身超限时才切行。分页边界取代换行，避免产生单独的空卡。
+            cut = content.rfind("\n", start, lo + 1) if lo < len(content) else -1
+            if cut > start:
+                chunks.append(content[start:cut])
+                start = cut + 1
+            else:
+                chunks.append(content[start:lo])
+                start = lo
 
-        Returns:
-            是否全部发送成功
-        """
-        chunks = chunk_content_by_max_bytes(content, self._max_bytes, add_page_marker=True)
+        # 小预算下优先保留完整股票行和链接，不能为了页码拆行。
+        marked = [f"{chunk}{PAGE_MARKER_PREFIX} {i}/{len(chunks)}" for i, chunk in enumerate(chunks, 1)]
+        if all(fits(page) for page in marked):
+            chunks = marked
         success_count = 0
         for i, chunk in enumerate(chunks):
             if send_func(chunk):
                 success_count += 1
             else:
-                logger.error(f"[Feishu Stream] Failed to send message: {chunk}")
+                logger.error("[Feishu Stream] Failed to send page %s/%s", i + 1, len(chunks))
             if i < len(chunks) - 1:
                 time.sleep(1)
         return success_count == len(chunks)
