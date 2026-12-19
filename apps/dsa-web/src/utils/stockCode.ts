@@ -199,10 +199,20 @@ export function resolveRegisteredIndexCanonical(
   const trimmed = (code ?? '').trim();
   if (!trimmed) return null;
   const folded = trimmed.toLowerCase();
-  const shanghaiCode = /^(\d{6})\.ss$/.exec(folded)?.[1];
-  const keys = shanghaiCode
-    ? new Set([folded, `${shanghaiCode}.sh`, `sh${shanghaiCode}`])
-    : new Set([folded]);
+  const keys = new Set([folded]);
+  const dottedPrefixMatch = /^(sh|ss|sz)\.(\d{6})$/.exec(folded);
+  const suffixMatch = /^(\d{6})\.(sh|ss|sz)$/.exec(folded);
+  if (dottedPrefixMatch) {
+    const exch = dottedPrefixMatch[1] === 'ss' ? 'sh' : dottedPrefixMatch[1];
+    const digits = dottedPrefixMatch[2];
+    keys.add(`${exch}${digits}`);
+    keys.add(`${digits}.${exch}`);
+  } else if (suffixMatch) {
+    const digits = suffixMatch[1];
+    const exch = suffixMatch[2] === 'ss' ? 'sh' : suffixMatch[2];
+    keys.add(`${exch}${digits}`);
+    keys.add(`${digits}.${exch}`);
+  }
   for (const item of index) {
     if (!item || item.assetType !== 'index') continue;
     const candidates = [item.canonicalCode, item.displayCode, ...(item.aliases ?? [])];

@@ -1113,4 +1113,106 @@ describe('StockHistoryTrendDrawer', () => {
     expect(strip).toHaveTextContent('买入');
     expect(strip).toHaveTextContent('间隔 1 天');
   });
+
+  it('matches canonical HK00700 and 4-digit suffix 0700.HK neighbors identically and keeps sz399001 index isolated from bare stock 399001', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    const hkFourDigitHistory: HistoryItem[] = [
+      { id: 3, queryId: 'hk4-3', stockCode: 'HK00700', assetType: 'stock', sentimentScore: 70, action: 'buy', createdAt: '2026-05-17T08:00:00Z' },
+      { id: 2, queryId: 'hk4-2', stockCode: '0700.HK', assetType: 'stock', sentimentScore: 62, action: 'hold', createdAt: '2026-05-16T08:00:00Z' },
+      { id: 1, queryId: 'hk4-1', stockCode: 'HK00700', assetType: 'stock', sentimentScore: 40, action: 'watch', createdAt: '2026-05-15T08:00:00Z' },
+    ];
+
+    const { rerender } = render(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 3, stockCode: 'HK00700', assetType: 'stock', createdAt: '2026-05-17T08:00:00Z' },
+          }}
+          items={hkFourDigitHistory}
+          deltaItems={hkFourDigitHistory}
+          total={3}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    let strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('间隔 1 天');
+    expect(strip).not.toHaveTextContent('+30');
+
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 2, stockCode: '0700.HK', assetType: 'stock', createdAt: '2026-05-16T08:00:00Z' },
+          }}
+          items={hkFourDigitHistory}
+          deltaItems={hkFourDigitHistory}
+          total={3}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('间隔 1 天');
+
+    // Registered index sz399001 (including rows persisted as SZ.399001 surfaced as sz399001/index)
+    // computes +8 / 1d and ignores any same-number bare stock 399001 row.
+    const indexHistory: HistoryItem[] = [
+      { id: 13, queryId: 'idx-3', stockCode: 'sz399001', assetType: 'index', sentimentScore: 70, action: 'buy', createdAt: '2026-05-17T08:00:00Z' },
+      { id: 14, queryId: 'stk-bare', stockCode: '399001', assetType: 'stock', sentimentScore: 95, action: 'sell', createdAt: '2026-05-16T12:00:00Z' },
+      { id: 12, queryId: 'idx-2', stockCode: 'sz399001', assetType: 'index', sentimentScore: 62, action: 'hold', createdAt: '2026-05-16T08:00:00Z' },
+      { id: 11, queryId: 'idx-1', stockCode: 'sz399001', assetType: 'index', sentimentScore: 40, action: 'watch', createdAt: '2026-05-15T08:00:00Z' },
+    ];
+
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 12, stockCode: 'sz399001', assetType: 'index', createdAt: '2026-05-16T08:00:00Z' },
+          }}
+          items={indexHistory}
+          deltaItems={indexHistory}
+          total={3}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('间隔 1 天');
+    expect(strip).not.toHaveTextContent('-25');
+  });
 });
