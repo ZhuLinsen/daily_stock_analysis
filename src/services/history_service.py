@@ -1359,6 +1359,7 @@ class HistoryService:
         try:
             from src.analyzer import AnalysisResult
             from src.services.candlestick_evidence import extract_candlestick_patterns
+            from src.services.stock_commodity_linkage import extract_persisted_commodity_links
             # Extract dashboard data if available
             dashboard = raw_result.get("dashboard", {})
             context_snapshot = parse_json_field(getattr(record, "context_snapshot", None))
@@ -1367,6 +1368,7 @@ class HistoryService:
                 context_snapshot,
             )
             candlestick_patterns = extract_candlestick_patterns(raw_result, context_snapshot)
+            commodity_links = extract_persisted_commodity_links(raw_result, context_snapshot)
 
             # Build AnalysisResult with available data
             result = AnalysisResult(
@@ -1412,6 +1414,7 @@ class HistoryService:
                 change_pct=raw_result.get("change_pct"),
                 model_used=raw_result.get("model_used"),
                 candlestick_patterns=candlestick_patterns,
+                commodity_links=commodity_links,
             )
             guardrail_reason = extract_decision_guardrail_reason(raw_result)
             if guardrail_reason:
@@ -1560,6 +1563,16 @@ class HistoryService:
                 f"**{labels['candlestick_patterns_label']}**: {candlestick_text}",
                 "",
             ])
+
+        # ========== 商品与业务联动快照（按生成时证据回看，不读取实时行情）==========
+        from src.services.stock_commodity_linkage import format_commodity_linkage_markdown_lines
+
+        commodity_md_lines = format_commodity_linkage_markdown_lines(
+            getattr(result, "commodity_links", None),
+            report_language=report_language,
+        )
+        if commodity_md_lines:
+            report_lines.extend(commodity_md_lines)
 
         # ========== 数据透视 ==========
         data_persp = dashboard.get('data_perspective') if isinstance(dashboard, dict) else None

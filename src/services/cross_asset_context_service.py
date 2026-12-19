@@ -24,7 +24,7 @@ import time
 from collections import OrderedDict
 from concurrent.futures import Future
 from datetime import date, datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from src.schemas.cross_asset_context import (
     CROSS_ASSET_GROUPS,
@@ -33,6 +33,11 @@ from src.schemas.cross_asset_context import (
     CrossAssetDataQuality,
     CrossAssetGroupQuality,
     CrossAssetItem,
+)
+from src.services.stock_commodity_linkage import (
+    CURATED_STOCK_COMMODITY_PROFILES,
+    resolve_stock_commodity_context,
+    resolve_stock_commodity_links,
 )
 
 logger = logging.getLogger(__name__)
@@ -684,6 +689,13 @@ class CrossAssetContextService:
         stock_code: Optional[str] = None,
         *,
         industry: Optional[str] = None,
+        stock_name: Optional[str] = None,
+        fundamental_context: Optional[Mapping[str, Any]] = None,
+        business_profile: Any = None,
+        prior_trend: Any = None,
+        stock_as_of: Optional[str] = None,
+        is_index_etf: bool = False,
+        report_language: str = "zh",
         config: Any = None,
         cutoff_at: Optional[datetime] = None,
     ) -> CrossAssetContext:
@@ -693,6 +705,10 @@ class CrossAssetContextService:
         context (fail-open). Evaluates the enabled switch BEFORE touching the
         cache so toggling the switch never leaks enabled data when off or
         poisons the cache with disabled entries when turned back on.
+
+        Market snapshots are cached strictly per ``(market, trade_date, cutoff)``
+        with ``sector_links=[]`` and treated as READ-ONLY inputs when building
+        per-stock commodity linkages (Issue #2824).
         """
 
         try:
@@ -742,13 +758,27 @@ class CrossAssetContextService:
                 stale_days,
             )
 
+            def _personalize(base_ctx: CrossAssetContext) -> CrossAssetContext:
+                return self._apply_per_stock_linkage(
+                    base_ctx,
+                    stock_code=stock_code,
+                    stock_name=stock_name,
+                    industry=industry,
+                    fundamental_context=fundamental_context,
+                    business_profile=business_profile,
+                    prior_trend=prior_trend,
+                    stock_as_of=stock_as_of,
+                    is_index_etf=is_index_etf,
+                    report_language=report_language,
+                )
+
             # 3. Check cache and coordinate concurrent in-flight callers on exact key.
             wait_future: Optional[Future[CrossAssetContext]] = None
             own_future: Optional[Future[CrossAssetContext]] = None
             with self._lock:
                 cached = self._cache_get_locked(cache_key, cutoff_utc=cutoff_utc)
                 if cached is not None:
-                    return cached
+                    return _personalize(cached)
                 existing_inflight = self._inflight.get(cache_key)
                 if existing_inflight is not None:
                     wait_future = existing_inflight
@@ -760,7 +790,7 @@ class CrossAssetContextService:
                 wait_timeout = max(2.0, timeout_seconds + 2.0)
                 result = wait_future.result(timeout=wait_timeout)
                 if cutoff_utc is None or _context_respects_cutoff(result, cutoff_utc):
-                    return result
+                    return _personalize(result)
                 return build_minimal_unknown_context(
                     market=normalized,
                     trade_date=trade_date,
@@ -768,7 +798,7 @@ class CrossAssetContextService:
                     cutoff_at=cutoff_utc,
                 )
 
-            # 4. First caller executes I/O outside lock and fulfills waiters.
+            # 4. First caller executes I/O outside lock and fulfills waiters with pure market snapshot.
             assert own_future is not None
             try:
                 fetcher = self._get_fetcher(effective_config)
@@ -789,7 +819,7 @@ class CrossAssetContextService:
                     with self._lock:
                         self._cache_set_locked(cache_key, context)
                 own_future.set_result(context)
-                return context
+                return _personalize(context)
             except Exception as exc:
                 logger.warning(
                     "Cross-asset context assembly failed, falling back to minimal unknown context: %s",
@@ -878,7 +908,55 @@ class CrossAssetContextService:
         self._cache.move_to_end(key)
         return context
 
+    @staticmethod
+    def _apply_per_stock_linkage(
+        market_context: CrossAssetContext,
+        *,
+        stock_code: Optional[str] = None,
+        stock_name: Optional[str] = None,
+        industry: Optional[str] = None,
+        fundamental_context: Optional[Mapping[str, Any]] = None,
+        business_profile: Any = None,
+        prior_trend: Any = None,
+        stock_as_of: Optional[str] = None,
+        is_index_etf: bool = False,
+        report_language: str = "zh",
+    ) -> CrossAssetContext:
+        """Build a fresh per-stock copy without mutating ``market_context``."""
+        has_extra_stock_inputs = any(
+            x is not None
+            for x in (industry, stock_name, fundamental_context, business_profile, prior_trend, stock_as_of)
+        ) or is_index_etf
+        if stock_code is None and not has_extra_stock_inputs:
+            return market_context
+
+        links = resolve_stock_commodity_links(
+            market_context,
+            stock_code=stock_code,
+            stock_name=stock_name,
+            industry=industry,
+            fundamental_context=fundamental_context,
+            business_profile=business_profile,
+            prior_trend=prior_trend,
+            stock_as_of=stock_as_of,
+            is_index_etf=is_index_etf,
+            report_language=report_language,
+        )
+        if not links and not has_extra_stock_inputs:
+            return market_context
+        return market_context.model_copy(
+            update={
+                "sector_links": list(links),
+                "stock_linkage_evaluated": True,
+            }
+        )
+
     def _cache_set_locked(self, key: CacheKey, context: CrossAssetContext) -> None:
+        # Defense-in-depth: shared market cache NEVER stores stock-specific sector_links.
+        if context.sector_links or context.stock_linkage_evaluated:
+            context = context.model_copy(
+                update={"sector_links": [], "stock_linkage_evaluated": False}
+            )
         now = time.time()
         expired = [
             cached_key
