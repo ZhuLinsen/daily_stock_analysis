@@ -1213,7 +1213,64 @@ describe('BacktestPage', () => {
     expect(screen.getByLabelText('Chronological Simulated Equity Curve')).toBeInTheDocument();
     fireEvent.click(await screen.findByLabelText('Expand trade replay details'));
     expect(await screen.findByText('Trade Execution & Window Excursion Replay')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Open in Workspace' })).toHaveAttribute('href', '/?stock=600519');
+    expect(screen.getByRole('link', { name: 'Open in Workspace' })).toHaveAttribute('href', '/?stock=600519&recordId=101');
+  });
+
+  it('appends exact recordId to workspace link only when analysisHistoryId is a positive safe integer', async () => {
+    mockGetResults.mockResolvedValueOnce({
+      total: 5,
+      page: 1,
+      limit: 20,
+      items: [
+        {
+          ...baseResultItem,
+          analysisHistoryId: 42,
+          code: '0700.HK',
+          stockName: '腾讯控股',
+        },
+        {
+          ...baseResultItem,
+          analysisHistoryId: 0,
+          code: '600519',
+          stockName: '贵州茅台',
+        },
+        {
+          ...baseResultItem,
+          analysisHistoryId: -7,
+          code: 'AAPL',
+          stockName: 'Apple',
+        },
+        {
+          ...baseResultItem,
+          analysisHistoryId: 12.5,
+          code: 'TSLA',
+          stockName: 'Tesla',
+        },
+        {
+          ...baseResultItem,
+          analysisHistoryId: Number.MAX_SAFE_INTEGER + 1,
+          code: 'MSFT',
+          stockName: 'Microsoft',
+        },
+      ],
+    });
+
+    render(<BacktestPage />);
+
+    const expandButtons = await screen.findAllByLabelText('展开回测交易回放详情');
+    expect(expandButtons).toHaveLength(5);
+    for (const button of expandButtons) {
+      fireEvent.click(button);
+    }
+
+    const links = await screen.findAllByRole('link', { name: '查看分析工作台' });
+    expect(links.map((link) => link.getAttribute('href'))).toEqual([
+      '/?stock=0700.HK&recordId=42',
+      '/?stock=600519',
+      '/?stock=AAPL',
+      '/?stock=TSLA',
+      '/?stock=MSFT',
+    ]);
   });
 
   it('uses simulatedEntryPrice as MFE/MAE excursion basis and resets expanded rows on pagination', async () => {

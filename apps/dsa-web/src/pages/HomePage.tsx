@@ -42,6 +42,7 @@ import { getSampleAnalysisReport } from '../data/sampleReport';
 import { normalizeReportLanguage } from '../utils/reportLanguage';
 import { localizeMarketReviewStageMessage } from '../utils/marketReviewStageMessage';
 import type {
+  AnalysisReport,
   AnalyzeAsyncResponse,
   HistoryItem,
   MarketReviewPayload,
@@ -52,7 +53,12 @@ import type {
 import type { RunFlowSnapshotSource } from '../types/runFlow';
 import { getTodayInShanghai, shiftDateKey } from '../utils/format';
 import { useStockIndex } from '../hooks/useStockIndex';
-import { resolveRegisteredIndexCanonical, toAssetAwareCodeKey, type AssetAwareAssetType } from '../utils/stockCode';
+import {
+  areStockCodesEquivalent,
+  resolveRegisteredIndexCanonical,
+  toAssetAwareCodeKey,
+  type AssetAwareAssetType,
+} from '../utils/stockCode';
 
 type MarketReviewNotice = {
   variant: 'success' | 'warning' | 'danger';
@@ -80,6 +86,40 @@ const TASK_PANEL_COLLAPSED_STORAGE_KEY = 'dsa.home.taskPanelCollapsed';
 const SERVER_LOCAL_DATE_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
 const FALLBACK_EXCHANGE_QUALIFIED_CODE_RE = /^(?:(?:sh|sz|csi)\.?\d{5,6}|\d{5,6}\.(?:sh|ss|sz|csi))$/i;
 const FALLBACK_INDEX_ONLY_CODE_RE = /^(?:(?:sh\.?000\d{3}|000\d{3}\.(?:sh|ss))|(?:sz\.?(?:399|980)\d{3}|(?:399|980)\d{3}\.sz)|(?:csi\.?\d{6}|\d{6}\.csi))$/i;
+const POSITIVE_RECORD_ID_RE = /^[1-9]\d*$/;
+
+type PendingDeepLinkState = {
+  code: string;
+  recordId?: number;
+  fallbackFromRecordId?: boolean;
+  token: number;
+};
+
+type DeepLinkFallbackNotice =
+  | { kind: 'unavailable'; recordId: number; stockCode?: string }
+  | { kind: 'stock_mismatch'; recordId: number; stockCode: string };
+
+function parseDeepLinkRecordId(value: string | null): number | undefined {
+  if (!value || !POSITIVE_RECORD_ID_RE.test(value)) {
+    return undefined;
+  }
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function canonicalizeFallbackIndexCode(value: string): string {
+  const trimmed = value.trim().toLowerCase();
+  const prefixMatch = /^(sh|sz|csi)\.?(\d{5,6})$/.exec(trimmed);
+  if (prefixMatch) {
+    return `${prefixMatch[1]}${prefixMatch[2]}`;
+  }
+  const suffixMatch = /^(\d{5,6})\.(sh|ss|sz|csi)$/.exec(trimmed);
+  if (suffixMatch) {
+    const market = suffixMatch[2] === 'ss' ? 'sh' : suffixMatch[2];
+    return `${market}${suffixMatch[1]}`;
+  }
+  return trimmed;
+}
 
 type BatchAnalyzeStatus = {
   variant: 'success' | 'warning' | 'danger';
@@ -336,7 +376,16 @@ const HomePage: React.FC = () => {
   const [todayAnalysisRefreshVersion, setTodayAnalysisRefreshVersion] = useState(0);
   const [isHistoryInitialLoadSettled, setIsHistoryInitialLoadSettled] = useState(false);
   const [isStockBarInitialLoadSettled, setIsStockBarInitialLoadSettled] = useState(false);
-  const [pendingDeepLink, setPendingDeepLink] = useState<{ code: string; token: number } | null>(null);
+  const [pendingDeepLink, setPendingDeepLink] = useState<PendingDeepLinkState | null>(null);
+  const [deepLinkFallbackNotice, setDeepLinkFallbackNotice] = useState<DeepLinkFallbackNotice | null>(null);
+  const [skipInitialAutoSelectFirst] = useState<boolean>(() => {
+    const state = location.state as StockAnalysisNavigationState | null;
+    const stateCode = typeof state?.stockCode === 'string' ? state.stockCode.trim() : '';
+    if (stateCode) {
+      return false;
+    }
+    return parseDeepLinkRecordId(new URLSearchParams(location.search).get('recordId')) !== undefined;
+  });
   const [completedTaskRefreshPendingCounts, setCompletedTaskRefreshPendingCounts] = useState<Map<string, number>>(
     new Map(),
   );
@@ -351,6 +400,7 @@ const HomePage: React.FC = () => {
   const stockBarLoadStartedRef = useRef(false);
   const lastHandledNavigationKeyRef = useRef<string | null>(null);
   const deepLinkRequestSeqRef = useRef(0);
+  const isDeepLinkReportFetchInFlightRef = useRef(false);
   const selectedReportIdRef = useRef<number | undefined>(undefined);
   const taskPanelPreferenceSettledRef = useRef(readTaskPanelCollapsedPreference() !== null);
   const dashboardScrollRef = useRef<HTMLElement | null>(null);
@@ -417,6 +467,7 @@ const HomePage: React.FC = () => {
     refreshMarketReviewHistory,
     selectHistoryItem,
     cancelPendingReportSelection,
+    clearSelectedReport,
     submitAnalysis,
     notify,
     setNotify,
@@ -441,8 +492,74 @@ const HomePage: React.FC = () => {
 
   const cancelPendingDeepLink = useCallback(() => {
     deepLinkRequestSeqRef.current += 1;
+    if (isDeepLinkReportFetchInFlightRef.current) {
+      isDeepLinkReportFetchInFlightRef.current = false;
+      cancelPendingReportSelection();
+    }
     setPendingDeepLink(null);
-  }, []);
+  }, [cancelPendingReportSelection]);
+
+  const deepLinkFallbackMessage = useMemo(() => {
+    if (!deepLinkFallbackNotice) {
+      return '';
+    }
+    if (deepLinkFallbackNotice.kind === 'stock_mismatch') {
+      return t('home.deepLinkRecordStockMismatch', {
+        recordId: deepLinkFallbackNotice.recordId,
+        stock: deepLinkFallbackNotice.stockCode,
+      });
+    }
+    if (deepLinkFallbackNotice.stockCode) {
+      return t('home.deepLinkRecordUnavailableWithStock', {
+        recordId: deepLinkFallbackNotice.recordId,
+        stock: deepLinkFallbackNotice.stockCode,
+      });
+    }
+    return t('home.deepLinkRecordUnavailable', {
+      recordId: deepLinkFallbackNotice.recordId,
+    });
+  }, [deepLinkFallbackNotice, t]);
+
+  const doesReportMatchDeepLinkStock = useCallback(
+    (rawCode: string, report: AnalysisReport): boolean => {
+      const requestedCode = rawCode.trim();
+      const reportCode = (report.meta.stockCode ?? '').trim();
+      if (
+        !requestedCode
+        || requestedCode.toUpperCase() === 'MARKET'
+        || !reportCode
+        || reportCode.toUpperCase() === 'MARKET'
+        || report.meta.reportType === 'market_review'
+      ) {
+        return false;
+      }
+
+      const normalizedRequestedForIndex = requestedCode.replace(/^(sh|sz|csi)\.(?=\d{5,6}$)/i, '$1');
+      const normalizedReportForIndex = reportCode.replace(/^(sh|sz|csi)\.(?=\d{5,6}$)/i, '$1');
+      const requestedIndexCanonical = resolveRegisteredIndexCanonical(stockIndexItems, normalizedRequestedForIndex);
+      const reportIndexCanonical = resolveRegisteredIndexCanonical(stockIndexItems, normalizedReportForIndex);
+      const isReportIndex = report.meta.assetType === 'index'
+        || (report.meta.assetType == null && (Boolean(reportIndexCanonical) || FALLBACK_INDEX_ONLY_CODE_RE.test(reportCode)));
+
+      if (isReportIndex) {
+        const targetReportIndexKey = reportIndexCanonical ?? canonicalizeFallbackIndexCode(reportCode);
+        if (requestedIndexCanonical) {
+          return requestedIndexCanonical === targetReportIndexKey;
+        }
+        if (FALLBACK_EXCHANGE_QUALIFIED_CODE_RE.test(requestedCode)) {
+          return canonicalizeFallbackIndexCode(requestedCode) === targetReportIndexKey;
+        }
+        return false;
+      }
+
+      if (requestedIndexCanonical || FALLBACK_INDEX_ONLY_CODE_RE.test(requestedCode)) {
+        return false;
+      }
+
+      return areStockCodesEquivalent(requestedCode, reportCode);
+    },
+    [stockIndexItems],
+  );
 
   const localizedInputError = useMemo(
     () => localizeStockPoolInputError(
@@ -697,8 +814,13 @@ const HomePage: React.FC = () => {
     setTodayAnalysisRefreshVersion((version) => version + 1);
   }, []);
 
+  const handleLoadInitialHistory = useCallback(
+    () => (skipInitialAutoSelectFirst ? refreshHistory(false) : loadInitialHistory()),
+    [loadInitialHistory, refreshHistory, skipInitialAutoSelectFirst],
+  );
+
   useDashboardLifecycle({
-    loadInitialHistory,
+    loadInitialHistory: handleLoadInitialHistory,
     refreshHistory,
     refreshHistoryForCompletedTask,
     loadMarketReviewHistory,
@@ -865,6 +987,7 @@ const HomePage: React.FC = () => {
 
   const handleHistoryItemClick = useCallback((recordId: number) => {
     cancelPendingDeepLink();
+    setDeepLinkFallbackNotice(null);
     setSamplePreviewOpen(false);
     clearMarketReviewState();
     void selectHistoryItem(recordId);
@@ -891,6 +1014,7 @@ const HomePage: React.FC = () => {
       originalQueryOverride?: string,
     ) => {
       cancelPendingDeepLink();
+      setDeepLinkFallbackNotice(null);
       setSamplePreviewOpen(false);
       void submitAnalysis({
         stockCode,
@@ -906,9 +1030,11 @@ const HomePage: React.FC = () => {
   useEffect(() => {
     const state = location.state as StockAnalysisNavigationState | null;
     const stateCode = typeof state?.stockCode === 'string' ? state.stockCode.trim() : '';
-    const queryCode = !stateCode ? (new URLSearchParams(location.search).get('stock') || '').trim() : '';
+    const searchParams = !stateCode ? new URLSearchParams(location.search) : null;
+    const queryCode = searchParams ? (searchParams.get('stock') || '').trim() : '';
+    const queryRecordId = searchParams ? parseDeepLinkRecordId(searchParams.get('recordId')) : undefined;
     const stockCode = stateCode || queryCode;
-    if (!stockCode) {
+    if (!stockCode && queryRecordId === undefined) {
       lastHandledNavigationKeyRef.current = null;
       return;
     }
@@ -917,21 +1043,133 @@ const HomePage: React.FC = () => {
       return;
     }
     lastHandledNavigationKeyRef.current = navKey;
+    setDeepLinkFallbackNotice(null);
     const stockName = typeof state?.stockName === 'string' ? state.stockName.trim() : '';
-    setQuery(stockCode);
+    if (stockCode) {
+      setQuery(stockCode);
+    }
     navigate(location.pathname, { replace: true, state: null });
-    if (state?.autoAnalyze) {
+    if (state?.autoAnalyze && stockCode) {
       cancelPendingDeepLink();
       handleSubmitAnalysis(stockCode, stockName || undefined, 'import', state.skills);
       return;
     }
+    if (isDeepLinkReportFetchInFlightRef.current) {
+      isDeepLinkReportFetchInFlightRef.current = false;
+      cancelPendingReportSelection();
+    }
     const token = ++deepLinkRequestSeqRef.current;
-    setPendingDeepLink({ code: stockCode, token });
-  }, [cancelPendingDeepLink, handleSubmitAnalysis, location.key, location.pathname, location.search, location.state, navigate, setQuery]);
+    setPendingDeepLink({ code: stockCode, recordId: queryRecordId, token });
+  }, [
+    cancelPendingDeepLink,
+    cancelPendingReportSelection,
+    handleSubmitAnalysis,
+    location.key,
+    location.pathname,
+    location.search,
+    location.state,
+    navigate,
+    setQuery,
+  ]);
+
+  useEffect(() => {
+    if (!pendingDeepLink || pendingDeepLink.recordId === undefined || !isStockIndexReady) {
+      return undefined;
+    }
+
+    const { code: rawCode, recordId, token: requestToken } = pendingDeepLink;
+    const trimmedCode = rawCode.trim();
+    const hasStockFilter = trimmedCode.length > 0;
+    let isCanceled = false;
+
+    setSamplePreviewOpen(false);
+    clearMarketReviewState();
+    isDeepLinkReportFetchInFlightRef.current = true;
+
+    void (async () => {
+      const outcome = await selectHistoryItem(recordId, {
+        isUserInitiated: true,
+        suppressError: true,
+        shouldCommit: () => !isCanceled && requestToken === deepLinkRequestSeqRef.current,
+        validateReport: hasStockFilter
+          ? (report) => doesReportMatchDeepLinkStock(trimmedCode, report)
+          : undefined,
+      });
+      isDeepLinkReportFetchInFlightRef.current = false;
+
+      if (isCanceled || requestToken !== deepLinkRequestSeqRef.current) {
+        return;
+      }
+
+      if (outcome.status === 'selected') {
+        setDeepLinkFallbackNotice(null);
+        setPendingDeepLink(null);
+        return;
+      }
+
+      if (outcome.status === 'rejected') {
+        clearSelectedReport();
+        setDeepLinkFallbackNotice({
+          kind: 'stock_mismatch',
+          recordId,
+          stockCode: trimmedCode,
+        });
+        if (trimmedCode && trimmedCode.toUpperCase() !== 'MARKET') {
+          setPendingDeepLink({
+            code: trimmedCode,
+            fallbackFromRecordId: true,
+            token: requestToken,
+          });
+        } else {
+          setPendingDeepLink(null);
+        }
+        return;
+      }
+
+      if (outcome.status === 'failed') {
+        clearSelectedReport();
+        if (trimmedCode && trimmedCode.toUpperCase() !== 'MARKET') {
+          setDeepLinkFallbackNotice({
+            kind: 'unavailable',
+            recordId,
+            stockCode: trimmedCode,
+          });
+          setPendingDeepLink({
+            code: trimmedCode,
+            fallbackFromRecordId: true,
+            token: requestToken,
+          });
+        } else {
+          setDeepLinkFallbackNotice({
+            kind: 'unavailable',
+            recordId,
+          });
+          setPendingDeepLink(null);
+        }
+      }
+    })();
+
+    return () => {
+      isCanceled = true;
+      if (isDeepLinkReportFetchInFlightRef.current) {
+        isDeepLinkReportFetchInFlightRef.current = false;
+        cancelPendingReportSelection();
+      }
+    };
+  }, [
+    cancelPendingReportSelection,
+    clearMarketReviewState,
+    clearSelectedReport,
+    doesReportMatchDeepLinkStock,
+    isStockIndexReady,
+    pendingDeepLink,
+    selectHistoryItem,
+  ]);
 
   useEffect(() => {
     if (
       !pendingDeepLink
+      || pendingDeepLink.recordId !== undefined
       || !isStockIndexReady
       || !isHistoryInitialLoadSettled
       || !isStockBarInitialLoadSettled
@@ -943,7 +1181,11 @@ const HomePage: React.FC = () => {
 
     const rawCode = pendingDeepLink.code.trim();
     const requestToken = pendingDeepLink.token;
+    const isFallbackFromRecordId = Boolean(pendingDeepLink.fallbackFromRecordId);
     if (!rawCode || rawCode.toUpperCase() === 'MARKET') {
+      if (isFallbackFromRecordId) {
+        clearSelectedReport();
+      }
       setPendingDeepLink(null);
       return undefined;
     }
@@ -954,6 +1196,9 @@ const HomePage: React.FC = () => {
     const identity = isFallbackExchangeQualified ? null : getWatchlistCodeIdentity(rawCode);
     const targetKey = identity?.key ?? '';
     if (!isFallbackExchangeQualified && (!targetKey || targetKey === 'MARKET')) {
+      if (isFallbackFromRecordId) {
+        clearSelectedReport();
+      }
       setPendingDeepLink(null);
       return undefined;
     }
@@ -989,6 +1234,9 @@ const HomePage: React.FC = () => {
       }
       setPendingDeepLink(null);
       if (recordId === undefined) {
+        if (isFallbackFromRecordId) {
+          clearSelectedReport();
+        }
         return;
       }
       setSamplePreviewOpen(false);
@@ -996,7 +1244,10 @@ const HomePage: React.FC = () => {
       if (selectedReportIdRef.current === recordId) {
         cancelPendingReportSelection();
       } else {
-        void selectHistoryItem(recordId);
+        void selectHistoryItem(recordId, {
+          isUserInitiated: true,
+          shouldCommit: () => requestToken === deepLinkRequestSeqRef.current,
+        });
       }
     };
 
@@ -1069,6 +1320,7 @@ const HomePage: React.FC = () => {
   }, [
     cancelPendingReportSelection,
     clearMarketReviewState,
+    clearSelectedReport,
     getWatchlistCodeIdentity,
     historyItems,
     isHistoryInitialLoadSettled,
@@ -1101,6 +1353,7 @@ const HomePage: React.FC = () => {
     }
 
     cancelPendingDeepLink();
+    setDeepLinkFallbackNotice(null);
     void submitAnalysis({
       stockCode: selectedReport.meta.stockCode,
       stockName: selectedReport.meta.stockName,
@@ -1330,6 +1583,7 @@ const HomePage: React.FC = () => {
 
   const handleTriggerMarketReview = useCallback(async () => {
     cancelPendingDeepLink();
+    setDeepLinkFallbackNotice(null);
     setSamplePreviewOpen(false);
     setIsSubmittingMarketReview(true);
     setMarketReviewError(null);
@@ -1975,6 +2229,27 @@ const HomePage: React.FC = () => {
             data-testid="home-dashboard-scroll"
             className="flex-1 min-w-0 min-h-0 overflow-x-auto overflow-y-auto px-3 pb-4 md:px-6 touch-pan-y"
           >
+            {deepLinkFallbackNotice ? (
+              <div className="mb-3" data-testid="deep-link-fallback-notice">
+                <InlineAlert
+                  variant="warning"
+                  title={t('home.deepLinkFallbackTitle')}
+                  message={deepLinkFallbackMessage}
+                  action={(
+                    <button
+                      type="button"
+                      onClick={() => setDeepLinkFallbackNotice(null)}
+                      aria-label={t('common.close')}
+                      className="-my-1 -mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg opacity-70 transition-colors hover:bg-warning/15 hover:opacity-100"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  )}
+                  className="rounded-xl px-3 py-2 text-xs shadow-none"
+                />
+              </div>
+            ) : null}
+
             {marketReviewNotice ? (
               <div className="mb-3">
                 <InlineAlert

@@ -5354,4 +5354,708 @@ describe('HomePage', () => {
       window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
     }
   });
+
+  it('loads and highlights the exact evaluated historical report for /?stock=<code>&recordId=<id> instead of the latest report', async () => {
+    const latestMoutaiReport = {
+      meta: {
+        id: 205,
+        queryId: 'q-205',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-25T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '茅台最新报告（不应被精确深链抢先加载）',
+        operationAdvice: '持有',
+        trendPrediction: '高位震荡',
+        sentimentScore: 71,
+      },
+    };
+    const evaluatedMoutaiReport = {
+      meta: {
+        id: 101,
+        queryId: 'q-101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-10T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '回测命中的那份茅台历史快照 #101',
+        operationAdvice: '买入',
+        trendPrediction: '放量突破',
+        sentimentScore: 88,
+      },
+    };
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 1,
+      items: [
+        {
+          id: 205,
+          stockCode: '600519',
+          stockName: '贵州茅台',
+          reportType: 'detailed',
+          sentimentScore: 71,
+          operationAdvice: '持有',
+          analysisCount: 2,
+          lastAnalysisTime: '2026-03-25T16:00:00+08:00',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      return Promise.resolve({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [
+          { ...historyItem, id: 205, createdAt: '2026-03-25T08:00:00Z', sentimentScore: 71 },
+          { ...historyItem, id: 101, createdAt: '2026-03-10T08:00:00Z', sentimentScore: 88 },
+        ],
+      });
+    });
+    vi.mocked(historyApi.getDaily).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 100,
+      items: [
+        {
+          id: 205,
+          code: '600519',
+          name: '贵州茅台',
+          sentimentScore: 71,
+          operationAdvice: '持有',
+          trendPrediction: '高位震荡',
+          analysisCount: 1,
+          isLatest: true,
+          createdAt: '2026-03-25T16:00:00+08:00',
+        },
+        {
+          id: 101,
+          code: '600519',
+          name: '贵州茅台',
+          sentimentScore: 88,
+          operationAdvice: '买入',
+          trendPrediction: '放量突破',
+          analysisCount: 1,
+          isLatest: false,
+          createdAt: '2026-03-10T16:00:00+08:00',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 101 ? Promise.resolve(evaluatedMoutaiReport) : Promise.resolve(latestMoutaiReport)
+    ));
+
+    render(
+      <MemoryRouter initialEntries={['/?stock=600519&recordId=101']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    const input = await screen.findByPlaceholderText(/输入股票代码/);
+    await waitFor(() => expect((input as HTMLInputElement).value).toBe('600519'));
+    expect(navigateMock).toHaveBeenCalledWith('/', { replace: true, state: null });
+    expect(await screen.findByText('回测命中的那份茅台历史快照 #101')).toBeInTheDocument();
+    expect(screen.queryByText('茅台最新报告（不应被精确深链抢先加载）')).not.toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(101);
+    expect(screen.queryByTestId('deep-link-fallback-notice')).not.toBeInTheDocument();
+
+    const exactRow = await screen.findByTestId('daily-history-row-101');
+    const latestRow = screen.getByTestId('daily-history-row-205');
+    expect(exactRow).toHaveAttribute('aria-pressed', 'true');
+    expect(exactRow).toHaveClass('home-subpanel-selected');
+    expect(latestRow).toHaveAttribute('aria-pressed', 'false');
+    expect(latestRow).not.toHaveClass('home-subpanel-selected');
+  });
+
+  it('supports /?recordId=<id> without stock param and shows localized empty-state fallback on 404', async () => {
+    const standaloneReport = {
+      meta: {
+        id: 77,
+        queryId: 'q-77',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-12T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '仅凭 recordId 打开的苹果历史快照',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 85,
+      },
+    };
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{ ...historyItem, id: 10, stockCode: '600519', stockName: '贵州茅台' }],
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 77) {
+        return Promise.resolve(standaloneReport);
+      }
+      return Promise.reject({ response: { status: 404, data: { message: 'Not found' } } });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/?recordId=77']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('仅凭 recordId 打开的苹果历史快照')).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(77);
+    expect(screen.queryByTestId('deep-link-fallback-notice')).not.toBeInTheDocument();
+    unmount();
+
+    useStockPoolStore.getState().resetDashboardState();
+    vi.mocked(historyApi.getDetail).mockClear();
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    try {
+      render(
+        <MemoryRouter initialEntries={['/?recordId=999']}>
+          <UiLanguageProvider>
+            <UiLanguageToggle />
+            <HomePage />
+          </UiLanguageProvider>
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByText('无法加载历史报告 #999（可能已被删除）。')).toBeInTheDocument();
+      expect(screen.getByText('开始分析')).toBeInTheDocument();
+      expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(999);
+
+      fireEvent.click(screen.getByRole('button', { name: /切换界面语言|Switch UI language/ }));
+      expect(
+        await screen.findByText('Could not load historical report #999 (it may have been deleted).'),
+      ).toBeInTheDocument();
+    } finally {
+      window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    }
+  });
+
+  it.each(['0', '-1', 'abc', '01', '1.5'])(
+    'ignores invalid recordId=%s and preserves existing /?stock=<code> behavior identically',
+    async (invalidRecordId) => {
+      const latestReport = {
+        meta: {
+          id: 205,
+          queryId: 'q-205',
+          stockCode: '600519',
+          stockName: '贵州茅台',
+          reportType: 'detailed' as const,
+          reportLanguage: 'zh' as const,
+          createdAt: '2026-03-25T08:00:00Z',
+        },
+        summary: {
+          analysisSummary: '非法 recordId 回退至茅台最新报告',
+          operationAdvice: '买入',
+          trendPrediction: '看多',
+          sentimentScore: 81,
+        },
+      };
+
+      vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+        total: 1,
+        items: [
+          {
+            id: 205,
+            stockCode: '600519',
+            stockName: '贵州茅台',
+            reportType: 'detailed',
+            sentimentScore: 81,
+            operationAdvice: '买入',
+            analysisCount: 1,
+            lastAnalysisTime: '2026-03-25T09:00:00+08:00',
+          },
+        ],
+      });
+      vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string } = {}) => {
+        if (params.reportType === 'market_review') {
+          return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+        }
+        return Promise.resolve({
+          total: 1,
+          page: 1,
+          limit: 20,
+          items: [{ ...historyItem, id: 205 }],
+        });
+      });
+      vi.mocked(historyApi.getDetail).mockResolvedValue(latestReport);
+
+      render(
+        <MemoryRouter initialEntries={[`/?stock=600519&recordId=${encodeURIComponent(invalidRecordId)}`]}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByText('非法 recordId 回退至茅台最新报告')).toBeInTheDocument();
+      expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(205);
+      expect(screen.queryByTestId('deep-link-fallback-notice')).not.toBeInTheDocument();
+    },
+  );
+
+  it('falls back to latest report for stock (or empty state if none) with localized notice when recordId returns 404', async () => {
+    const latestMoutaiReport = {
+      meta: {
+        id: 205,
+        queryId: 'q-205',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-25T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '原快照已删后回退加载的茅台最新报告',
+        operationAdvice: '持有',
+        trendPrediction: '震荡',
+        sentimentScore: 74,
+      },
+    };
+    const unrelatedAaplReport = {
+      meta: {
+        id: 40,
+        queryId: 'q-40',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-25T09:00:00Z',
+      },
+      summary: {
+        analysisSummary: '绝不应在茅台回退空状态时显示的苹果报告',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 86,
+      },
+    };
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 1,
+      items: [
+        {
+          id: 205,
+          stockCode: '600519',
+          stockName: '贵州茅台',
+          reportType: 'detailed',
+          sentimentScore: 74,
+          operationAdvice: '持有',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-25T16:00:00+08:00',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      return Promise.resolve({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [{ ...historyItem, id: 205 }],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 205) {
+        return Promise.resolve(latestMoutaiReport);
+      }
+      return Promise.reject({ response: { status: 404, data: { message: 'Record deleted' } } });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/?stock=600519&recordId=999']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText('无法加载历史报告 #999（可能已被删除），已回退至 600519 的最新报告。'),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('原快照已删后回退加载的茅台最新报告')).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(999);
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(205);
+    unmount();
+
+    // Part B: 600519 has NO remaining reports while AAPL (#40) exists in historyItems
+    useStockPoolStore.getState().resetDashboardState();
+    vi.mocked(historyApi.getDetail).mockClear();
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 1,
+      items: [
+        {
+          id: 40,
+          stockCode: 'AAPL',
+          stockName: 'Apple',
+          reportType: 'detailed',
+          sentimentScore: 86,
+          operationAdvice: '买入',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-25T17:00:00+08:00',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string; stockCode?: string } = {}) => {
+      if (params.reportType === 'market_review' || params.stockCode === '600519') {
+        return Promise.resolve({ total: 0, page: 1, limit: 1, items: [] });
+      }
+      return Promise.resolve({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [{ ...historyItem, id: 40, stockCode: 'AAPL', stockName: 'Apple' }],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 40) {
+        return Promise.resolve(unrelatedAaplReport);
+      }
+      return Promise.reject({ response: { status: 404, data: { message: 'Record deleted' } } });
+    });
+
+    try {
+      render(
+        <MemoryRouter initialEntries={['/?stock=600519&recordId=999']}>
+          <UiLanguageProvider>
+            <HomePage />
+          </UiLanguageProvider>
+        </MemoryRouter>,
+      );
+
+      expect(
+        await screen.findByText(
+          'Could not load historical report #999 (it may have been deleted). Falling back to the latest report for 600519.',
+        ),
+      ).toBeInTheDocument();
+      await waitFor(() => {
+        expect(vi.mocked(historyApi.getList)).toHaveBeenCalledWith(
+          { stockCode: '600519', limit: 1 },
+          expect.objectContaining({ signal: expect.any(AbortSignal) }),
+        );
+      });
+      expect(screen.getByText('Start analysis')).toBeInTheDocument();
+      expect(screen.queryByText('绝不应在茅台回退空状态时显示的苹果报告')).not.toBeInTheDocument();
+      expect(vi.mocked(historyApi.getDetail)).not.toHaveBeenCalledWith(40);
+    } finally {
+      window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    }
+  });
+
+  it('accepts equivalent HK/US code aliases for recordId deep-links while blocking mismatched stocks and index/stock collisions', async () => {
+    const hkReport = {
+      meta: {
+        id: 22,
+        queryId: 'q-hk-22',
+        stockCode: 'HK00700',
+        stockName: '腾讯控股',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-10T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '0700.HK 别名匹配的腾讯历史快照',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 86,
+      },
+    };
+    const aaplReport = {
+      meta: {
+        id: 55,
+        queryId: 'q-us-55',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-11T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '小写 aapl 别名匹配的苹果历史快照',
+        operationAdvice: '持有',
+        trendPrediction: '震荡偏多',
+        sentimentScore: 79,
+      },
+    };
+    const reusedPkTslaReport = {
+      meta: {
+        id: 999,
+        queryId: 'q-reused-999',
+        stockCode: 'TSLA',
+        stockName: 'Tesla',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-25T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: 'SQLite 主键复用后的特斯拉报告（严禁误展示）',
+        operationAdvice: '卖出',
+        trendPrediction: '看空',
+        sentimentScore: 32,
+      },
+    };
+    const latestMoutaiReport = {
+      meta: {
+        id: 205,
+        queryId: 'q-205',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-24T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '拦截主键复用后回退展示的茅台最新报告',
+        operationAdvice: '买入',
+        trendPrediction: '稳健',
+        sentimentScore: 82,
+      },
+    };
+    const sameDigitsBareStockReport = {
+      meta: {
+        id: 41,
+        queryId: 'q-41',
+        stockCode: '000016',
+        stockName: '*ST康佳A',
+        assetType: 'stock' as const,
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-19T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '同数字个股 000016 报告（严禁被指数 sh000016 深链打开）',
+        operationAdvice: '回避',
+        trendPrediction: '看空',
+        sentimentScore: 25,
+      },
+    };
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 22) return Promise.resolve(hkReport);
+      if (recordId === 55) return Promise.resolve(aaplReport);
+      if (recordId === 999) return Promise.resolve(reusedPkTslaReport);
+      if (recordId === 41) return Promise.resolve(sameDigitsBareStockReport);
+      return Promise.resolve(latestMoutaiReport);
+    });
+
+    // 1. HK alias: /?stock=0700.HK&recordId=22 matches report.meta.stockCode === 'HK00700'
+    const { unmount: unmountHk } = render(
+      <MemoryRouter initialEntries={['/?stock=0700.HK&recordId=22']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('0700.HK 别名匹配的腾讯历史快照')).toBeInTheDocument();
+    expect(screen.queryByTestId('deep-link-fallback-notice')).not.toBeInTheDocument();
+    unmountHk();
+
+    // 2. US case alias: /?stock=aapl&recordId=55 matches report.meta.stockCode === 'AAPL'
+    useStockPoolStore.getState().resetDashboardState();
+    const { unmount: unmountUs } = render(
+      <MemoryRouter initialEntries={['/?stock=aapl&recordId=55']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('小写 aapl 别名匹配的苹果历史快照')).toBeInTheDocument();
+    expect(screen.queryByTestId('deep-link-fallback-notice')).not.toBeInTheDocument();
+    unmountUs();
+
+    // 3. Reused PK mismatch: /?stock=600519&recordId=999 rejects TSLA (#999) and falls back to 600519 (#205)
+    useStockPoolStore.getState().resetDashboardState();
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 2,
+      items: [
+        {
+          id: 999,
+          stockCode: 'TSLA',
+          stockName: 'Tesla',
+          reportType: 'detailed',
+          sentimentScore: 32,
+          operationAdvice: '卖出',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-25T16:00:00+08:00',
+        },
+        {
+          id: 205,
+          stockCode: '600519',
+          stockName: '贵州茅台',
+          reportType: 'detailed',
+          sentimentScore: 82,
+          operationAdvice: '买入',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-24T16:00:00+08:00',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      return Promise.resolve({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [
+          { ...historyItem, id: 999, stockCode: 'TSLA', stockName: 'Tesla' },
+          { ...historyItem, id: 205, stockCode: '600519', stockName: '贵州茅台' },
+        ],
+      });
+    });
+
+    const { unmount: unmountMismatch } = render(
+      <MemoryRouter initialEntries={['/?stock=600519&recordId=999']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(
+      await screen.findByText('历史报告 #999 的标的与 600519 不匹配，已拦截并回退至 600519 的最新报告。'),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('拦截主键复用后回退展示的茅台最新报告')).toBeInTheDocument();
+    expect(screen.queryByText('SQLite 主键复用后的特斯拉报告（严禁误展示）')).not.toBeInTheDocument();
+    unmountMismatch();
+
+    // 4. Index vs bare stock mismatch: /?stock=sh000016&recordId=41 rejects bare stock 000016 (#41)
+    useStockPoolStore.getState().resetDashboardState();
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 1, items: [] });
+    render(
+      <MemoryRouter initialEntries={['/?stock=sh000016&recordId=41']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(
+      await screen.findByText('历史报告 #41 的标的与 sh000016 不匹配，已拦截并回退至 sh000016 的最新报告。'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('同数字个股 000016 报告（严禁被指数 sh000016 深链打开）')).not.toBeInTheDocument();
+    expect(screen.getByText('开始分析')).toBeInTheDocument();
+  });
+
+  it('cancels in-flight recordId deep-link fetch on rapid URL switch or manual action without overwriting newer state', async () => {
+    const slowTslaReport = {
+      meta: {
+        id: 102,
+        queryId: 'q-tsla-102',
+        stockCode: 'TSLA',
+        stockName: 'Tesla',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-10T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '迟到的特斯拉精确快照不应覆盖新选择',
+        operationAdvice: '观望',
+        trendPrediction: '震荡',
+        sentimentScore: 60,
+      },
+    };
+    const fastAaplReport = {
+      meta: {
+        id: 101,
+        queryId: 'q-aapl-101',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-12T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '后发起但先返回的苹果精确快照 #101',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 89,
+      },
+    };
+
+    let resolveSlowTsla!: (report: typeof slowTslaReport) => void;
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 102) {
+        return new Promise((resolve) => {
+          resolveSlowTsla = resolve;
+        });
+      }
+      return Promise.resolve(fastAaplReport);
+    });
+
+    const dummyNavigator = {
+      createHref: () => '/',
+      go: vi.fn(),
+      push: vi.fn(),
+      replace: vi.fn(),
+    };
+    const { rerender, unmount } = render(
+      <Router
+        location={{ pathname: '/', search: '?stock=TSLA&recordId=102', hash: '', state: null, key: 'rk-1' }}
+        navigator={dummyNavigator}
+      >
+        <HomePage />
+      </Router>,
+    );
+
+    await waitFor(() => expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(102));
+
+    // Rapidly navigate to /?stock=AAPL&recordId=101 before 102 settles
+    rerender(
+      <Router
+        location={{ pathname: '/', search: '?stock=AAPL&recordId=101', hash: '', state: null, key: 'rk-2' }}
+        navigator={dummyNavigator}
+      >
+        <HomePage />
+      </Router>,
+    );
+
+    expect(await screen.findByText('后发起但先返回的苹果精确快照 #101')).toBeInTheDocument();
+
+    // Now slow 102 resolves; it must NOT overwrite AAPL #101 or show a mismatch banner
+    await act(async () => {
+      resolveSlowTsla(slowTslaReport);
+    });
+    expect(screen.getByText('后发起但先返回的苹果精确快照 #101')).toBeInTheDocument();
+    expect(screen.queryByText('迟到的特斯拉精确快照不应覆盖新选择')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('deep-link-fallback-notice')).not.toBeInTheDocument();
+    unmount();
+
+    // Part B: Unmounting while getDetail(102) rejects with 404 leaves store completely clean
+    useStockPoolStore.getState().resetDashboardState();
+    let rejectSlow404!: (reason?: unknown) => void;
+    vi.mocked(historyApi.getDetail).mockImplementationOnce(
+      () => new Promise((_, reject) => {
+        rejectSlow404 = reject;
+      }),
+    );
+
+    const { unmount: unmountInFlight } = render(
+      <MemoryRouter initialEntries={['/?stock=TSLA&recordId=102']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(102));
+    unmountInFlight();
+
+    await act(async () => {
+      rejectSlow404({ response: { status: 404 } });
+    });
+    expect(useStockPoolStore.getState().selectedReport).toBeNull();
+    expect(useStockPoolStore.getState().isLoadingReport).toBe(false);
+    expect(useStockPoolStore.getState().error).toBeNull();
+  });
 });

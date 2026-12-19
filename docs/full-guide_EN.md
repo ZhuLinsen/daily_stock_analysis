@@ -1664,7 +1664,7 @@ FastAPI provides RESTful API service for configuration management and triggering
 - **Market-position card** - A-share stock reports show a market theme layer and a stock position layer, separating market themes, primary theme, theme phase, stock role, and missing evidence.
 - **Input data-block visibility** - Regular analysis reports expose a low-sensitivity `AnalysisContextPack` overview through history details, sync responses, and completed task status; the Web report page shows the data-block summary collapsed after Strategy and News, with block status, source, missing reasons, and fallback summaries available on expansion.
 - **Ask-stock discussion object** - The server saves an accepted explicit code or a unique indexed name. Follow-ups, reloads, reopening and session switches restore server state. Explicit switches change the main object; comparisons only expand the current turn's scope, and an initial comparison does not select a main object. A report link is a hint, not confirmation. Execution failure or stopping does not undo accepted state.
-- **Backtest Validation** - Evaluate historical analysis accuracy, query direction win rate and simulated returns
+- **Backtest Validation** - Evaluate historical analysis accuracy, query direction win rate and simulated returns, and jump from expanded rows via `/?stock=<code>&recordId=<analysisHistoryId>` (or `/?recordId=<id>`) directly to the exact evaluated historical report snapshot (falling back with a localized notice to the latest report for `stock` or the empty state if deleted or mismatched)
 - **API Documentation** - Visit `/docs` for Swagger UI
 
 ### Product behavior notes
