@@ -198,7 +198,8 @@ def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: i
     result["above_ma_count"] = above_count
     result["total_ma_count"] = len(ma_values)
     result["ma_alignment"] = (
-        "多头排列" if above_count == len(ma_values)
+        "数据不足" if not ma_values
+        else "多头排列" if above_count == len(ma_values)
         else "空头排列" if above_count == 0
         else f"混合({above_count}/{len(ma_values)}条均线上方)"
     )
