@@ -4846,7 +4846,12 @@ class StockAnalysisPipeline:
             else ThreadPoolExecutor(max_workers=self.max_workers)
         )
         try:
-            if len(stock_codes) >= 5 or not dry_run:
+            # A timed-out prefetch retains its worker until the provider returns.
+            # Reserve the only scheduled slot for real analyses in serial runs.
+            from src.services.runtime_scheduler import is_runtime_scheduler_child_process
+
+            serial_schedule = self.max_workers == 1 and is_runtime_scheduler_child_process()
+            if not serial_schedule and (len(stock_codes) >= 5 or not dry_run):
                 if isinstance(executor, _DaemonThreadStockExecutor):
                     prefetch = executor.submit_prefetch(
                         lambda _: self._prefetch_batch_data(stock_codes, dry_run)
