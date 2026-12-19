@@ -16,7 +16,7 @@ from sqlalchemy import and_, case, delete, desc, func, or_, select
 from src.core.backtest_engine import OVERALL_SENTINEL_CODE
 from src.services.stock_code_utils import resolve_daily_stock_identity
 
-from src.storage import BacktestResult, BacktestSummary, DatabaseManager, AnalysisHistory
+from src.storage import BacktestResult, BacktestSummary, DatabaseManager, AnalysisHistory, StockDaily
 
 logger = logging.getLogger(__name__)
 
@@ -327,6 +327,109 @@ class BacktestRepository:
             ).scalar() or 0
             return int(count)
 
+    @staticmethod
+    def _corrupted_completed_condition():
+        return or_(
+            BacktestResult.start_price <= 0,
+            BacktestResult.start_price > 1e308,
+            BacktestResult.start_price < -1e308,
+            BacktestResult.end_close > 1e308,
+            BacktestResult.end_close < -1e308,
+            BacktestResult.stock_return_pct > 1e308,
+            BacktestResult.stock_return_pct < -1e308,
+            BacktestResult.simulated_return_pct > 1e308,
+            BacktestResult.simulated_return_pct < -1e308,
+            BacktestResult.start_price != BacktestResult.start_price,
+            BacktestResult.end_close != BacktestResult.end_close,
+            BacktestResult.stock_return_pct != BacktestResult.stock_return_pct,
+            BacktestResult.simulated_return_pct != BacktestResult.simulated_return_pct,
+            and_(
+                BacktestResult.stock_return_pct.is_(None),
+                or_(
+                    BacktestResult.position_recommendation.is_(None),
+                    BacktestResult.position_recommendation != "long",
+                    BacktestResult.simulated_exit_price.is_(None),
+                    BacktestResult.simulated_return_pct.is_(None),
+                ),
+            ),
+        )
+
+    def has_corrupted_completed_results(
+        self,
+        *,
+        code: Optional[str],
+        eval_window_days: Optional[int] = None,
+        engine_version: Optional[str] = None,
+        code_candidates: Optional[Tuple[str, ...]] = None,
+    ) -> bool:
+        """Return True if any completed row in the bucket holds corrupted numbers."""
+        with self.db.get_session() as session:
+            conditions = self._build_result_conditions(
+                code=code,
+                eval_window_days=eval_window_days,
+                engine_version=engine_version,
+                analysis_date_from=None,
+                analysis_date_to=None,
+                days=None,
+                code_candidates=code_candidates,
+            )
+            conditions.append(BacktestResult.eval_status == "completed")
+            conditions.append(self._corrupted_completed_condition())
+            row = session.execute(
+                select(BacktestResult.id).where(and_(*conditions)).limit(1)
+            ).scalar_one_or_none()
+            return row is not None
+
+    def list_codes_with_incomplete_ohlc(self) -> set[str]:
+        """Return distinct StockDaily codes that have any NULL or non-finite OHLC cell."""
+        with self.db.get_session() as session:
+            conditions = []
+            for col in (StockDaily.open, StockDaily.high, StockDaily.low, StockDaily.close):
+                conditions.append(col.is_(None))
+                conditions.append(col > 1e308)
+                conditions.append(col < -1e308)
+                conditions.append(col != col)
+            rows = session.execute(
+                select(StockDaily.code).distinct().where(or_(*conditions))
+            ).scalars().all()
+            return {str(c) for c in rows if c}
+
+    def count_clean_completed_results(
+        self,
+        *,
+        code: Optional[str],
+        eval_window_days: Optional[int] = None,
+        engine_version: Optional[str] = None,
+        code_candidates: Optional[Tuple[str, ...]] = None,
+    ) -> int:
+        """Count completed rows in the bucket excluding corrupted numeric rows."""
+        with self.db.get_session() as session:
+            conditions = self._build_result_conditions(
+                code=code,
+                eval_window_days=eval_window_days,
+                engine_version=engine_version,
+                analysis_date_from=None,
+                analysis_date_to=None,
+                days=None,
+                code_candidates=code_candidates,
+            )
+            completed_conditions = [*conditions, BacktestResult.eval_status == "completed"]
+            total_completed = (
+                session.execute(
+                    select(func.count(BacktestResult.id)).where(and_(*completed_conditions))
+                ).scalar()
+                or 0
+            )
+            corrupted_completed = (
+                session.execute(
+                    select(func.count(BacktestResult.id)).where(
+                        and_(*completed_conditions, self._corrupted_completed_condition())
+                    )
+                ).scalar()
+                or 0
+            )
+            return max(0, int(total_completed) - int(corrupted_completed))
+
     def list_results(
         self,
         *,
@@ -337,6 +440,7 @@ class BacktestRepository:
         analysis_date_to: Optional[date] = None,
         days: Optional[int] = None,
         limit: Optional[int] = None,
+        code_candidates: Optional[Tuple[str, ...]] = None,
     ) -> List[BacktestResult]:
         with self.db.get_session() as session:
             conditions = self._build_result_conditions(
@@ -346,6 +450,7 @@ class BacktestRepository:
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 days=days,
+                code_candidates=code_candidates,
             )
             where_clause = and_(*conditions) if conditions else True
             query = (
