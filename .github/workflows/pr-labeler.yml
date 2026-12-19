@@ -1,0 +1,100 @@
+# 轻量 PR 自动标签（仅调用 GitHub API，不检出或执行任何 fork PR 代码）
+name: PR Labeler
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+concurrency:
+  group: pr-labeler-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+
+jobs:
+  labeler:
+    name: 🏷️ 自动标签
+    runs-on: ubuntu-latest
+    steps:
+      - name: 🏷️ 按改动路径与规模更新标签
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const pullNumber = context.payload.pull_request?.number;
+            if (!Number.isInteger(pullNumber) || pullNumber <= 0) {
+              core.setFailed('A valid PR number is required.');
+              return;
+            }
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: pullNumber,
+              per_page: 100,
+            });
+
+            const labelsToAdd = new Set();
+            for (const file of files) {
+              const filename = (file.filename || '').toLowerCase();
+              if (filename.includes('notification') || filename.includes('webhook')) labelsToAdd.add('notification');
+              if (filename.includes('feishu')) labelsToAdd.add('feishu');
+              if (filename.includes('data_provider') || filename.includes('fetcher')) labelsToAdd.add('data-source');
+              if (filename.includes('analyzer') || filename.includes('ai')) labelsToAdd.add('ai');
+              if (filename.endsWith('.md') || filename.includes('doc')) labelsToAdd.add('documentation');
+              if (filename.includes('workflow') || filename.includes('.github')) labelsToAdd.add('ci/cd');
+              if (filename.includes('config')) labelsToAdd.add('configuration');
+              if (filename.includes('test')) labelsToAdd.add('testing');
+            }
+
+            const totalChanges = files.reduce(
+              (sum, file) => sum + (file.additions || 0) + (file.deletions || 0),
+              0
+            );
+            let sizeLabel = 'size/XL';
+            if (totalChanges < 50) sizeLabel = 'size/S';
+            else if (totalChanges < 200) sizeLabel = 'size/M';
+            else if (totalChanges < 500) sizeLabel = 'size/L';
+            labelsToAdd.add(sizeLabel);
+
+            const existingLabels = (
+              await github.rest.issues.listLabelsOnIssue({
+                owner,
+                repo,
+                issue_number: pullNumber,
+              })
+            ).data.map((label) => label.name);
+
+            for (const label of existingLabels) {
+              if (label.startsWith('size/') && label !== sizeLabel) {
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner,
+                    repo,
+                    issue_number: pullNumber,
+                    name: label,
+                  });
+                } catch (err) {
+                  if (err.status !== 404) throw err;
+                }
+              }
+            }
+
+            const missingLabels = Array.from(labelsToAdd).filter(
+              (label) => !existingLabels.includes(label)
+            );
+            if (missingLabels.length > 0) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: pullNumber,
+                labels: missingLabels,
+              });
+              console.log(`Added labels: ${missingLabels.join(', ')}`);
+            } else {
+              console.log('Labels already up to date.');
+            }

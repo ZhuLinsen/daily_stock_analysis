@@ -20,25 +20,13 @@ jobs:
     runs-on: ubuntu-latest
     
     steps:
-      - name: 🏷️ 标记并关闭过期内容
+      - name: 🏷️ 标记并关闭过期 PR
         uses: actions/stale@v10
         with:
-          # ===== Issue 配置 =====
-          days-before-issue-stale: 7
-          days-before-issue-close: 7
-          stale-issue-label: 'stale'
-          stale-issue-message: |
-            👋 这个 Issue 已经 **7 天** 没有活动了。
-            
-            如果问题仍然存在，请回复说明最新情况，我们会继续跟进。
-            如果问题已解决或不再需要，可以直接关闭此 Issue。
-            
-            **如果 7 天内没有回复，此 Issue 将自动关闭。**
-          close-issue-message: |
-            🔒 由于长时间没有活动，此 Issue 已自动关闭。
-            
-            如果问题仍然存在，欢迎重新打开或创建新的 Issue。
-          
+          # ===== Issue 改为下方步骤处理（支持豁免关联 Open PR 的 Issue）=====
+          days-before-issue-stale: -1
+          days-before-issue-close: -1
+
           # ===== PR 配置 =====
           days-before-pr-stale: 21
           days-before-pr-close: 14
@@ -58,22 +46,208 @@ jobs:
             如果您仍希望合入这些更改，请重新打开或创建新的 PR。
           
           # ===== 排除规则 =====
-          # 带有这些标签的不会被标记为 stale
-          exempt-issue-labels: 'pinned,security,enhancement,help wanted,good first issue'
           exempt-pr-labels: 'pinned,security,work-in-progress,wip'
           
           # 排除草稿 PR
           exempt-draft-pr: true
           
           # ===== 其他配置 =====
-          # 每次运行最多处理的数量
           operations-per-run: 50
-          
-          # 只处理这些状态的
           only-labels: ''
-          
-          # 移除 stale 标签（当有新活动时）
           remove-stale-when-updated: true
-          
-          # 调试模式（设为 true 时只打印不实际操作）
           debug-only: false
+
+      - name: 🧹 标记并关闭过期 Issues（豁免 bug 与关联 Open PR）
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const DAYS_BEFORE_STALE = 30;
+            const DAYS_BEFORE_CLOSE = 14;
+            const STALE_LABEL = 'stale';
+            const EXEMPT_LABELS = new Set([
+              'pinned',
+              'security',
+              'bug',
+              'enhancement',
+              'help wanted',
+              'good first issue',
+            ]);
+            const OPERATIONS_PER_RUN = 50;
+            const DEBUG_ONLY = false;
+            const DAY_MS = 24 * 60 * 60 * 1000;
+            const BOT_EVENT_BUFFER_MS = 2 * 60 * 1000;
+            const STALE_MESSAGE = [
+              '👋 这个 Issue 已经 **30 天** 没有活动了。',
+              '',
+              '如果问题仍然存在，请回复说明最新情况，我们会继续跟进。',
+              '如果问题已解决或不再需要，可以直接关闭此 Issue。',
+              '',
+              '**如果 14 天内没有回复，此 Issue 将自动关闭。**',
+            ].join('\n');
+            const CLOSE_MESSAGE = [
+              '🔒 由于长时间没有活动，此 Issue 已自动关闭。',
+              '',
+              '如果问题仍然存在，欢迎重新打开或创建新的 Issue。',
+            ].join('\n');
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const fullName = `${owner}/${repo}`.toLowerCase();
+            const now = Date.now();
+
+            // Collect issue numbers linked to any open PR (GraphQL closing references + keyword refs).
+            const linkedIssues = new Set();
+            const refPattern = /\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|ref(?:s|erences?)?)\s*:?\s*(?<![/\w.-])#(\d+)\b/gi;
+            let cursor = null;
+            let hasNextPage = true;
+            const prQuery = `
+              query($owner: String!, $repo: String!, $cursor: String) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequests(states: OPEN, first: 100, after: $cursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes {
+                      number
+                      title
+                      body
+                      closingIssuesReferences(first: 50) {
+                        nodes {
+                          number
+                          repository { nameWithOwner }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+            while (hasNextPage) {
+              const res = await github.graphql(prQuery, { owner, repo, cursor });
+              const prs = res.repository.pullRequests;
+              for (const pr of prs.nodes || []) {
+                for (const ref of pr.closingIssuesReferences?.nodes || []) {
+                  if ((ref.repository?.nameWithOwner || '').toLowerCase() === fullName) {
+                    linkedIssues.add(Number(ref.number));
+                  }
+                }
+                const text = `${pr.title || ''}\n${pr.body || ''}`;
+                for (const match of text.matchAll(refPattern)) {
+                  linkedIssues.add(Number(match[1]));
+                }
+              }
+              hasNextPage = prs.pageInfo.hasNextPage;
+              cursor = prs.pageInfo.endCursor;
+            }
+            core.info(`Open PR linked/exempt issues: ${Array.from(linkedIssues).sort((a, b) => a - b).join(', ') || '(none)'}`);
+
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: 'open',
+              per_page: 100,
+            });
+
+            let ops = 0;
+            const removeStale = async (issueNumber, reason) => {
+              core.info(`[unstale] #${issueNumber} (${reason})`);
+              if (!DEBUG_ONLY) {
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                    name: STALE_LABEL,
+                  });
+                } catch (err) {
+                  if (err.status !== 404) throw err;
+                }
+              }
+              ops += 1;
+            };
+
+            for (const issue of issues) {
+              if (ops >= OPERATIONS_PER_RUN) break;
+              if (issue.pull_request || issue.locked) continue;
+
+              const labelNames = (issue.labels || []).map((l) =>
+                (typeof l === 'string' ? l : l.name || '').toLowerCase()
+              );
+              const hasStale = labelNames.includes(STALE_LABEL);
+              const isExempt =
+                linkedIssues.has(Number(issue.number)) ||
+                labelNames.some((name) => EXEMPT_LABELS.has(name));
+
+              if (isExempt) {
+                if (hasStale) {
+                  await removeStale(issue.number, 'exempt label or linked open PR');
+                }
+                continue;
+              }
+
+              const updatedAt = new Date(issue.updated_at).getTime();
+
+              if (hasStale) {
+                const events = await github.paginate(github.rest.issues.listEvents, {
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  per_page: 100,
+                });
+                let staleAddedAt = null;
+                for (const ev of events) {
+                  if (
+                    ev.event === 'labeled' &&
+                    (ev.label?.name || '').toLowerCase() === STALE_LABEL
+                  ) {
+                    const ts = new Date(ev.created_at).getTime();
+                    if (staleAddedAt === null || ts > staleAddedAt) {
+                      staleAddedAt = ts;
+                    }
+                  }
+                }
+                if (staleAddedAt === null) {
+                  staleAddedAt = updatedAt;
+                }
+                if (updatedAt > staleAddedAt + BOT_EVENT_BUFFER_MS) {
+                  await removeStale(issue.number, 'updated after stale label');
+                  continue;
+                }
+                if (now - staleAddedAt >= DAYS_BEFORE_CLOSE * DAY_MS) {
+                  core.info(`[close] #${issue.number} (stale >= ${DAYS_BEFORE_CLOSE}d)`);
+                  if (!DEBUG_ONLY) {
+                    await github.rest.issues.createComment({
+                      owner,
+                      repo,
+                      issue_number: issue.number,
+                      body: CLOSE_MESSAGE,
+                    });
+                    await github.rest.issues.update({
+                      owner,
+                      repo,
+                      issue_number: issue.number,
+                      state: 'closed',
+                      state_reason: 'not_planned',
+                    });
+                  }
+                  ops += 1;
+                }
+              } else if (now - updatedAt >= DAYS_BEFORE_STALE * DAY_MS) {
+                core.info(`[stale] #${issue.number} (idle >= ${DAYS_BEFORE_STALE}d)`);
+                if (!DEBUG_ONLY) {
+                  // Comment first so the stale label timestamp is later than the bot's own comment.
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: STALE_MESSAGE,
+                  });
+                  await github.rest.issues.addLabels({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    labels: [STALE_LABEL],
+                  });
+                }
+                ops += 1;
+              }
+            }
+            core.info(`Processed ${ops} stale issue operation(s).`);
