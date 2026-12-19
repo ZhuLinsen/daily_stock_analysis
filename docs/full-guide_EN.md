@@ -1928,7 +1928,7 @@ Technical indicator rules use daily-close edge triggers only. Partial-bar filter
 
 ## Read-Only MCP Stdio Server (Optional)
 
-External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can connect to DSA over an optional read-only stdio MCP server.
+External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can connect to DSA over an optional read-only stdio MCP server for market quotes, persisted reports, async analysis tasks, and built-in strategy resources.
 
 1. Install the optional dependency (kept out of core `requirements.txt`):
 
@@ -1942,10 +1942,27 @@ External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can con
    python -m src.mcp_server
    ```
 
-   Pass `--include-macro` if you also want optional `fxmacrodata_*` tools exposed.
+   Pass `--include-macro` if you also want optional `fxmacrodata_*` tools exposed. Minimal `mcpServers` configuration example:
+
+   ```json
+   {
+     "mcpServers": {
+       "daily-stock-analysis": {
+         "command": "python",
+         "args": ["-m", "src.mcp_server"],
+         "cwd": "/path/to/daily_stock_analysis"
+       }
+     }
+   }
+   ```
+
+Built-in strategy resources (MCP `resources`):
+- Exposes all 20 built-in analysis strategies (`strategies/*.yaml`) via `resources/list` and `resources/read`, sorted alphabetically by strategy name under read-only URIs `dsa://strategies/{name}` (for example `dsa://strategies/dragon_head` and `dsa://strategies/shrink_pullback`) with `application/json` MIME type.
+- Reading a strategy resource returns structured JSON (`uri`, `name`, `display_name`, `description`, `category`, `core_rules`, `required_tools`, `aliases`, `market_regimes`, `instructions`, and `source`) so external agents can directly reuse DSA's strategy methodology.
 
 Default safety boundaries:
 - Exposes only `ToolSurface` tools marked `read_only=True`, plus `resolve_stock` (single `query` or batch `queries`, up to 20 items), `start_stock_analysis`, `get_analysis_status`, and `get_latest_report`.
+- Strategy `resources` strictly perform exact lookups against the in-memory built-in strategy whitelist (`SkillManager.load_builtin_skills()`) and never construct filesystem paths from URIs; custom `AGENT_SKILL_DIR` directories are neither exposed nor allowed to override built-in resources, and unknown or non-canonical URIs (including `../` traversal) are rejected.
 - For batch `resolve_stock` calls (e.g. `{"queries": ["600519", "sh000016", "csi999999"]}`), responses include `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}` even when some entries fail to resolve: top-level `ok` means the batch completed, while per-item status is indicated by each item's `ok` field in `results`.
 - Keeps `get_portfolio_snapshot` and all config-write tools disabled; `start_stock_analysis` defaults to `notify=False` so automated clients do not trigger chat broadcasts.
 - `start_stock_analysis` consumes model-call quota and saves a local report; some quote and search tools may update local caches.

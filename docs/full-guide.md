@@ -2147,7 +2147,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 
 ## 只读 MCP Stdio 服务（可选）
 
-外部 AI 客户端（如 Claude Code、Cursor、Codex、Gemini CLI）可通过可选的只读 stdio MCP 服务接入 DSA 的行情、历史报告和异步分析能力。
+外部 AI 客户端（如 Claude Code、Cursor、Codex、Gemini CLI）可通过可选的只读 stdio MCP 服务接入 DSA 的行情、历史报告、异步分析能力与内置分析策略资源。
 
 1. 安装可选依赖（不影响核心运行与 Docker 镜像体积）：
 
@@ -2161,10 +2161,27 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
    python -m src.mcp_server
    ```
 
-   如需额外暴露宏观工具（`fxmacrodata_*`），可追加 `--include-macro`。
+   如需额外暴露宏观工具（`fxmacrodata_*`），可追加 `--include-macro`。极简 `mcpServers` 配置示例：
+
+   ```json
+   {
+     "mcpServers": {
+       "daily-stock-analysis": {
+         "command": "python",
+         "args": ["-m", "src.mcp_server"],
+         "cwd": "/path/to/daily_stock_analysis"
+       }
+     }
+   }
+   ```
+
+内置策略只读资源（MCP `resources`）：
+- 通过 `resources/list` 与 `resources/read` 暴露仓库内置的 20 套分析策略（`strategies/*.yaml`），按策略名排序，固定只读 URI 形如 `dsa://strategies/{name}`（例如 `dsa://strategies/dragon_head`、`dsa://strategies/shrink_pullback`），MIME 类型为 `application/json`。
+- 读取单条资源返回结构化 JSON（含 `uri`、`name`、`display_name`、`description`、`category`、`core_rules`、`required_tools`、`aliases`、`market_regimes`、`instructions`、`source`），方便外部 Agent 直接复用 DSA 的策略评估框架。
 
 默认安全边界：
 - 仅开放 `ToolSurface` 中声明为 `read_only=True` 的工具，以及 `resolve_stock`（支持单个 `query` 或批量 `queries`，最多 20 条）、`start_stock_analysis`、`get_analysis_status`、`get_latest_report`。
+- 策略 `resources` 仅从内存中的内置策略白名单（`SkillManager.load_builtin_skills()`）精确查表，绝不拼接文件系统路径；不暴露用户自定义 `AGENT_SKILL_DIR` 目录，也不允许同名自定义策略覆盖内置资源，任意未注册或含 `../` 等非规范语法的 URI 均直接拒绝。
 - 批量调用 `resolve_stock` 时（如 `{"queries": ["600519", "sh000016", "csi999999"]}`），即使包含未识别项也会返回 `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}`：顶层 `ok` 仅表示批次处理完成，单项是否成功以 `results` 中各元素的 `ok` 为准。
 - 默认关闭 `get_portfolio_snapshot` 与所有写配置能力；`start_stock_analysis` 默认 `notify=False`，避免外部 Agent 自动触发群推送。
 - `start_stock_analysis` 会消耗模型调用额度并保存本地分析报告；部分行情与检索工具可能更新本地缓存。
