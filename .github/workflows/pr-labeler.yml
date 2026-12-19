@@ -38,17 +38,28 @@ jobs:
               per_page: 100,
             });
 
-            const labelsToAdd = new Set();
+            const MANAGED_TOPIC_LABELS = new Set([
+              'notification',
+              'feishu',
+              'data-source',
+              'ai',
+              'documentation',
+              'ci/cd',
+              'configuration',
+              'testing',
+            ]);
+
+            const desiredLabels = new Set();
             for (const file of files) {
               const filename = (file.filename || '').toLowerCase();
-              if (filename.includes('notification') || filename.includes('webhook')) labelsToAdd.add('notification');
-              if (filename.includes('feishu')) labelsToAdd.add('feishu');
-              if (filename.includes('data_provider') || filename.includes('fetcher')) labelsToAdd.add('data-source');
-              if (filename.includes('analyzer') || filename.includes('ai')) labelsToAdd.add('ai');
-              if (filename.endsWith('.md') || filename.includes('doc')) labelsToAdd.add('documentation');
-              if (filename.includes('workflow') || filename.includes('.github')) labelsToAdd.add('ci/cd');
-              if (filename.includes('config')) labelsToAdd.add('configuration');
-              if (filename.includes('test')) labelsToAdd.add('testing');
+              if (filename.includes('notification') || filename.includes('webhook')) desiredLabels.add('notification');
+              if (filename.includes('feishu')) desiredLabels.add('feishu');
+              if (filename.includes('data_provider') || filename.includes('fetcher')) desiredLabels.add('data-source');
+              if (filename.includes('analyzer') || filename.includes('ai')) desiredLabels.add('ai');
+              if (filename.endsWith('.md') || filename.includes('doc')) desiredLabels.add('documentation');
+              if (filename.includes('workflow') || filename.includes('.github')) desiredLabels.add('ci/cd');
+              if (filename.includes('config')) desiredLabels.add('configuration');
+              if (filename.includes('test')) desiredLabels.add('testing');
             }
 
             const totalChanges = files.reduce(
@@ -59,33 +70,47 @@ jobs:
             if (totalChanges < 50) sizeLabel = 'size/S';
             else if (totalChanges < 200) sizeLabel = 'size/M';
             else if (totalChanges < 500) sizeLabel = 'size/L';
-            labelsToAdd.add(sizeLabel);
+            desiredLabels.add(sizeLabel);
 
             const existingLabels = (
-              await github.rest.issues.listLabelsOnIssue({
+              await github.paginate(github.rest.issues.listLabelsOnIssue, {
                 owner,
                 repo,
                 issue_number: pullNumber,
+                per_page: 100,
               })
-            ).data.map((label) => label.name);
+            ).map((label) => (typeof label === 'string' ? label : label.name));
+            const existingLower = new Set(existingLabels.map((label) => label.toLowerCase()));
+            const desiredLower = new Set(Array.from(desiredLabels, (label) => label.toLowerCase()));
+            // Avoid stripping managed topic labels if GitHub truncated pulls.listFiles at 3000 items.
+            const fileListTruncated = files.length >= 3000;
 
-            for (const label of existingLabels) {
-              if (label.startsWith('size/') && label !== sizeLabel) {
-                try {
-                  await github.rest.issues.removeLabel({
-                    owner,
-                    repo,
-                    issue_number: pullNumber,
-                    name: label,
-                  });
-                } catch (err) {
-                  if (err.status !== 404) throw err;
-                }
+            const labelsToRemove = existingLabels.filter((label) => {
+              const lower = label.toLowerCase();
+              if (lower.startsWith('size/') && lower !== sizeLabel.toLowerCase()) return true;
+              if (!fileListTruncated && MANAGED_TOPIC_LABELS.has(lower) && !desiredLower.has(lower)) {
+                return true;
+              }
+              return false;
+            });
+
+            const removedLabels = [];
+            for (const label of labelsToRemove) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: pullNumber,
+                  name: label,
+                });
+                removedLabels.push(label);
+              } catch (err) {
+                if (err.status !== 404) throw err;
               }
             }
 
-            const missingLabels = Array.from(labelsToAdd).filter(
-              (label) => !existingLabels.includes(label)
+            const missingLabels = Array.from(desiredLabels).filter(
+              (label) => !existingLower.has(label.toLowerCase())
             );
             if (missingLabels.length > 0) {
               await github.rest.issues.addLabels({
@@ -94,7 +119,14 @@ jobs:
                 issue_number: pullNumber,
                 labels: missingLabels,
               });
+            }
+
+            if (removedLabels.length > 0) {
+              console.log(`Removed labels: ${removedLabels.join(', ')}`);
+            }
+            if (missingLabels.length > 0) {
               console.log(`Added labels: ${missingLabels.join(', ')}`);
-            } else {
+            }
+            if (removedLabels.length === 0 && missingLabels.length === 0) {
               console.log('Labels already up to date.');
             }
