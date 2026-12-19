@@ -2216,12 +2216,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # === 处理 --webui / --webui-only 参数，映射到 --serve / --serve-only ===
     if args.webui:
+        logger.warning("--webui is deprecated and mapped to --serve; please switch to --serve.")
         args.serve = True
     if args.webui_only:
+        logger.warning("--webui-only is deprecated and mapped to --serve-only; please switch to --serve-only.")
         args.serve_only = True
 
     # 兼容旧版 WEBUI_ENABLED 环境变量
     if config.webui_enabled and not (args.serve or args.serve_only):
+        logger.warning("WEBUI_ENABLED is deprecated and mapped to --serve; please launch with --serve instead.")
         args.serve = True
 
     # === 启动 Web 服务 (如果启用) ===

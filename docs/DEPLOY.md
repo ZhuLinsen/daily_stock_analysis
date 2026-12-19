@@ -147,6 +147,8 @@ vim .env  # 填入配置
 
 ### 4. 运行
 
+`main.py` 的旧参数 `--webui` 和 `--webui-only` 已弃用，分别与 `--serve` 和 `--serve-only` 1:1 等价。独立入口 `webui.py` 为前台 ASGI 兼容入口，与 `python main.py --serve-only` **并非** 1:1 等价：未设置 `WEBUI_HOST`/`WEBUI_PORT` 时回退读取 `API_HOST`/`API_PORT`；不覆盖 `SCHEDULE_RUN_IMMEDIATELY`（`main.py --serve-only` 在启用调度时会将其置为 `false`）；前台运行 Uvicorn，收到 `SIGTERM` 时触发应用 lifespan 停机清理（`main.py` 在守护线程中运行 Uvicorn，主等待循环不转发 `SIGTERM`）；在 `GITHUB_ACTIONS=true` 时仍正常监听（`main.py` 会跳过 Web 服务启动）。依赖上述任一行为的部署请继续使用 `webui.py`。
+
 ```bash
 # 单次运行
 python main.py
@@ -158,10 +160,10 @@ python main.py --schedule
 nohup python main.py --schedule > /dev/null 2>&1 &
 
 # 启动 Web 管理界面（云服务器需先在 .env 中设置 WEBUI_HOST=0.0.0.0）
-python main.py --webui-only
+python main.py --serve-only
 
 # 启动 Web 界面（启动时执行一次分析；需每日定时请加 --schedule 或设 SCHEDULE_ENABLED=true）
-python main.py --webui
+python main.py --serve
 ```
 
 > 不知道怎么访问？→ [云服务器 Web 界面访问指南](deploy-webui-cloud.md)
@@ -359,7 +361,7 @@ deploy:
   npm run build
   cd ../..
   # 启动服务
-  python main.py --webui-only
+  python main.py --serve-only
   ```
 
 **验证**：用浏览器开发者工具（F12 → Network）检查是否有 `/assets/index-*.js` 和 `/assets/index-*.css` 的 404 错误；如有，说明资源缺失，按上述步骤重新构建即可。

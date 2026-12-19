@@ -13,14 +13,7 @@ These tests pin the fixes for the report readability issues:
 - attribution weights took four bullet lines.
 """
 
-import sys
 import unittest
-from unittest.mock import MagicMock
-
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.analyzer import AnalysisResult
 from src.notification import NotificationService

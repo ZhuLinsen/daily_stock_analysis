@@ -4,11 +4,14 @@
 WebUI 启动脚本
 ===================================
 
-用于启动 Web 服务界面。
+独立前台 ASGI 兼容入口。
 直接运行 `python webui.py` 将启动 Web 后端服务。
 
-等效命令：
-    python main.py --webui-only
+注意：本入口与 `python main.py --serve-only` 不是 1:1 等价替代，保留以下独立行为：
+  1. 未设置 WEBUI_HOST/WEBUI_PORT 时回退读取 API_HOST/API_PORT
+  2. 不覆盖 SCHEDULE_RUN_IMMEDIATELY（`main.py --serve-only` 在启用调度时会将其置为 false）
+  3. 主线程前台运行 uvicorn.run，SIGTERM 可触发应用 lifespan 停机清理
+  4. GITHUB_ACTIONS=true 时仍正常绑定监听（`main.py` 会跳过 Web 服务启动）
 
 Usage:
   python webui.py
@@ -33,6 +36,11 @@ def main() -> int:
 
     print(f"正在启动 Web 服务: http://{host}:{port}")
     print(f"API 文档: http://{host}:{port}/docs")
+    print("说明：webui.py 为独立前台 ASGI 兼容入口（与 python main.py --serve-only 非 1:1 等价）：")
+    print("  - 未设置 WEBUI_HOST/WEBUI_PORT 时回退读取 API_HOST/API_PORT")
+    print("  - 不覆盖 SCHEDULE_RUN_IMMEDIATELY")
+    print("  - 前台运行 Uvicorn，SIGTERM 触发 lifespan 停机清理")
+    print("  - GITHUB_ACTIONS=true 时仍正常监听")
     print()
 
     try:
@@ -42,6 +50,13 @@ def main() -> int:
 
         setup_env()
         setup_logging(log_prefix="web_server")
+        logger.info(
+            "Running standalone foreground ASGI compatibility entrypoint webui.py "
+            "(not 1:1 equivalent to main.py --serve-only: falls back to "
+            "API_HOST/API_PORT, does not override SCHEDULE_RUN_IMMEDIATELY, "
+            "handles SIGTERM via foreground Uvicorn lifespan shutdown cleanup, "
+            "and still listens when GITHUB_ACTIONS=true)."
+        )
 
         from api.middlewares.security_guard import uvicorn_proxy_kwargs
 
