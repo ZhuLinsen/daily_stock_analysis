@@ -88,7 +88,60 @@ const formatAdvice = (item: AdviceSource, actionLabels: DecisionActionLabelMap):
   formatAdviceParts(item, actionLabels)[0];
 
 const MS_PER_DAY = 86_400_000;
+const MARKET_REVIEW_HISTORY_CODE = 'MARKET';
 const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/;
+
+const isMarketReviewReport = (report: AnalysisReport): boolean =>
+  report.meta.reportType === 'market_review' ||
+  (report.meta.stockCode ?? '').trim().toUpperCase() === MARKET_REVIEW_HISTORY_CODE;
+
+const isMarketReviewItem = (item: HistoryItem): boolean =>
+  item.reportType === 'market_review' ||
+  (item.stockCode ?? '').trim().toUpperCase() === MARKET_REVIEW_HISTORY_CODE;
+
+interface DatedHistoryEntry {
+  item: HistoryItem;
+  timestampMs: number;
+}
+
+const getSortedValidEntries = (items: HistoryItem[]): DatedHistoryEntry[] => {
+  const seenIds = new Set<number>();
+  const validEntries: DatedHistoryEntry[] = [];
+
+  for (const item of items) {
+    if (seenIds.has(item.id)) {
+      continue;
+    }
+    seenIds.add(item.id);
+    const timestampMs = parseCreatedAtMs(item.createdAt);
+    if (timestampMs === null) {
+      continue;
+    }
+    validEntries.push({ item, timestampMs });
+  }
+
+  validEntries.sort((a, b) => b.timestampMs - a.timestampMs || b.item.id - a.item.id);
+  return validEntries;
+};
+
+const getTargetEntries = (
+  sortedEntries: DatedHistoryEntry[],
+  report: AnalysisReport,
+): DatedHistoryEntry[] => {
+  if (isMarketReviewReport(report)) {
+    return sortedEntries.filter((entry) => isMarketReviewItem(entry.item));
+  }
+  return sortedEntries.filter(
+    (entry) =>
+      !isMarketReviewItem(entry.item) &&
+      areAssetAwareCodesEquivalent(
+        entry.item.stockCode,
+        entry.item.assetType,
+        report.meta.stockCode,
+        report.meta.assetType,
+      ),
+  );
+};
 
 const parseCreatedAtMs = (value?: string | null): number | null => {
   if (typeof value !== 'string') {
@@ -166,41 +219,20 @@ const normalizeScoreDelta = (latestScore?: number, previousScore?: number): numb
 };
 
 const computeLatestDelta = (
-  items: HistoryItem[],
+  targetEntries: DatedHistoryEntry[],
+  report: AnalysisReport,
   actionLabels: DecisionActionLabelMap,
 ): LatestDelta | null => {
-  const seenIds = new Set<number>();
-  const validEntries: Array<{ item: HistoryItem; timestampMs: number }> = [];
-
-  for (const item of items) {
-    if (seenIds.has(item.id)) {
-      continue;
-    }
-    seenIds.add(item.id);
-    const timestampMs = parseCreatedAtMs(item.createdAt);
-    if (timestampMs === null) {
-      continue;
-    }
-    validEntries.push({ item, timestampMs });
-  }
-
-  if (validEntries.length < 2) {
+  // Market review history shares `MARKET` across regions/languages and stores a
+  // placeholder score (50) plus localized "view review" copy, never a trading signal delta.
+  if (isMarketReviewReport(report) || targetEntries.length < 2) {
     return null;
   }
 
-  validEntries.sort((a, b) => b.timestampMs - a.timestampMs || b.item.id - a.item.id);
-
-  const latest = validEntries[0];
-  const previous = validEntries[1];
-
-  if (!areAssetAwareCodesEquivalent(
-    latest.item.stockCode,
-    latest.item.assetType,
-    previous.item.stockCode,
-    previous.item.assetType,
-  )) {
-    return null;
-  }
+  // `targetEntries` is already deduped by id, sorted newest-first by valid timestamp
+  // (id desc tie-break), and filtered to records asset-aware equivalent to `report.meta`.
+  const latest = targetEntries[0];
+  const previous = targetEntries[1];
 
   const scoreDelta = normalizeScoreDelta(latest.item.sentimentScore, previous.item.sentimentScore);
   const scoreDeltaText = scoreDelta === null
@@ -253,6 +285,7 @@ const summarizeView = (
   actionLabels: DecisionActionLabelMap,
   language: UiLanguage,
   currentId?: number,
+  latestItem?: HistoryItem,
 ) => {
   const scores = items
     .map((item) => item.sentimentScore)
@@ -281,7 +314,7 @@ const summarizeView = (
           trendPrediction: report.summary.trendPrediction,
         }, actionLabels),
     averageScore,
-    latestTime: formatDateTime(items[0]?.createdAt || report.meta.createdAt, language),
+    latestTime: formatDateTime(latestItem?.createdAt || report.meta.createdAt, language),
     modelSummary: modelEntries
       .map(([model, count]) => `${model} ${t('stockTrend.modelCountSuffix', { count })}`)
       .join(' / ') || t('stockTrend.neverRecorded'),
@@ -350,13 +383,17 @@ export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = (
   const currentRecordId = report.meta.id;
   const [selectedRecordId, setSelectedRecordId] = useState(currentRecordId);
   const actionLabels = useMemo(() => buildDecisionActionLabelMap(t), [t]);
+  const targetEntries = useMemo(
+    () => getTargetEntries(getSortedValidEntries(items), report),
+    [items, report],
+  );
   const summary = useMemo(
-    () => summarizeView(items, report, t, actionLabels, language, currentRecordId),
-    [actionLabels, currentRecordId, items, language, report, t],
+    () => summarizeView(items, report, t, actionLabels, language, currentRecordId, targetEntries[0]?.item),
+    [actionLabels, currentRecordId, items, language, report, t, targetEntries],
   );
   const latestDelta = useMemo(
-    () => computeLatestDelta(items, actionLabels),
-    [actionLabels, items],
+    () => computeLatestDelta(targetEntries, report, actionLabels),
+    [actionLabels, report, targetEntries],
   );
 
   useEffect(() => {

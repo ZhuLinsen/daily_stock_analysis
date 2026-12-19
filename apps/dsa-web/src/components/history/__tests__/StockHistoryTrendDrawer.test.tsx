@@ -291,6 +291,8 @@ describe('StockHistoryTrendDrawer', () => {
     );
 
     const strip = screen.getByTestId('stock-history-delta-strip');
+    expect(screen.getByText(`Latest ${formatDateTime(newest.createdAt, 'en')}`)).toBeInTheDocument();
+    expect(screen.queryByText(`Latest ${formatDateTime(oldestSelected.createdAt, 'en')}`)).not.toBeInTheDocument();
     expect(strip).toHaveTextContent('Latest vs previous');
     expect(strip).toHaveTextContent('+8');
     expect(strip.querySelector('.text-success')).toHaveTextContent('+8');
@@ -574,5 +576,170 @@ describe('StockHistoryTrendDrawer', () => {
     expect(strip).toHaveTextContent('间隔 3 天');
     expect(strip).not.toHaveTextContent('卖出');
     expect(strip).not.toHaveTextContent('→');
+  });
+
+  it('excludes cross-market alias records that do not match the drawer target stock', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    const szReport: AnalysisReport = {
+      ...report,
+      meta: {
+        ...report.meta,
+        id: 1,
+        stockCode: '000660.SZ',
+        stockName: '深市示例',
+        assetType: 'stock',
+        createdAt: '2026-05-10T08:00:00Z',
+      },
+    };
+    const krOlder: HistoryItem = {
+      id: 10,
+      queryId: 'q-10',
+      stockCode: '000660.KS',
+      region: 'kr',
+      sentimentScore: 55,
+      action: 'watch',
+      createdAt: '2026-05-15T08:00:00Z',
+    };
+    const krNewer: HistoryItem = {
+      id: 11,
+      queryId: 'q-11',
+      stockCode: '000660.KS',
+      region: 'kr',
+      sentimentScore: 73,
+      action: 'buy',
+      createdAt: '2026-05-18T08:00:00Z',
+    };
+    const szOlder: HistoryItem = {
+      id: 1,
+      queryId: 'q-1',
+      stockCode: '000660.SZ',
+      region: 'cn',
+      sentimentScore: 42,
+      action: 'watch',
+      createdAt: '2026-05-10T08:00:00Z',
+    };
+    const szNewer: HistoryItem = {
+      id: 2,
+      queryId: 'q-2',
+      stockCode: '000660.SZ',
+      region: 'cn',
+      sentimentScore: 50,
+      action: 'hold',
+      createdAt: '2026-05-13T08:00:00Z',
+    };
+
+    const { rerender } = render(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={szReport}
+          items={[szOlder, krNewer, krOlder]}
+          total={3}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+    expect(screen.getByText(`最近一次 ${formatDateTime(szOlder.createdAt, 'zh')}`)).toBeInTheDocument();
+    expect(screen.queryByText(`最近一次 ${formatDateTime(krNewer.createdAt, 'zh')}`)).not.toBeInTheDocument();
+
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={szReport}
+          items={[szOlder, krNewer, krOlder, szNewer]}
+          total={4}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    const strip = screen.getByTestId('stock-history-delta-strip');
+    expect(screen.getByText(`最近一次 ${formatDateTime(szNewer.createdAt, 'zh')}`)).toBeInTheDocument();
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('观望');
+    expect(strip).toHaveTextContent('持有');
+    expect(strip).toHaveTextContent('间隔 3 天');
+    expect(strip).not.toHaveTextContent('+18');
+    expect(strip).not.toHaveTextContent('买入');
+  });
+
+  it('hides delta strip for market review history while keeping latest summary date sorted', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    const olderZhReview: HistoryItem = {
+      id: 1,
+      queryId: 'mr-1',
+      stockCode: 'MARKET',
+      reportType: 'market_review',
+      region: 'cn',
+      sentimentScore: 50,
+      operationAdvice: '查看复盘',
+      action: null,
+      actionLabel: null,
+      createdAt: '2026-05-01T08:00:00Z',
+    };
+    const newerEnReview: HistoryItem = {
+      id: 2,
+      queryId: 'mr-2',
+      stockCode: 'MARKET',
+      reportType: 'market_review',
+      region: 'us',
+      sentimentScore: 50,
+      operationAdvice: 'View review',
+      action: null,
+      actionLabel: null,
+      createdAt: '2026-05-20T08:00:00Z',
+    };
+
+    render(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: {
+              ...report.meta,
+              id: 1,
+              stockCode: 'MARKET',
+              stockName: '大盘复盘',
+              reportType: 'market_review',
+              createdAt: olderZhReview.createdAt,
+            },
+          }}
+          items={[olderZhReview, newerEnReview]}
+          total={2}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+    expect(screen.getByText(`最近一次 ${formatDateTime(newerEnReview.createdAt, 'zh')}`)).toBeInTheDocument();
+    expect(screen.queryByText(`最近一次 ${formatDateTime(olderZhReview.createdAt, 'zh')}`)).not.toBeInTheDocument();
   });
 });
