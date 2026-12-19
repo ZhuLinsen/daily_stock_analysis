@@ -528,26 +528,36 @@ def _phase_booleans(
     return is_trading_day, is_market_open_now, is_partial_bar
 
 
+def get_session_open_close(
+    market: Optional[str],
+    session_date: date,
+) -> Tuple[Optional[datetime], Optional[datetime]]:
+    """Return regular-session ``(open, close)`` in market local timezone, or ``(None, None)``."""
+    ex = MARKET_EXCHANGE.get(market or "")
+    tz_name = MARKET_TIMEZONE.get(market or "")
+    if not ex or not tz_name or not _XCALS_AVAILABLE:
+        return None, None
+
+    try:
+        cal = xcals.get_calendar(ex)
+        if not cal.is_session(session_date):
+            return None, None
+        session = cal.date_to_session(session_date, direction="previous")
+        close = _as_market_datetime(cal.session_close(session), tz_name)
+        return (
+            _as_market_datetime(cal.session_open(session), tz_name),
+            _daily_session_end(market, close) if close else None,
+        )
+    except Exception as e:
+        logger.warning("trading_calendar.get_session_open_close unavailable: %s", e)
+        return None, None
+
+
 def _session_open_close_for_today(
     market: str,
     market_now: datetime,
 ) -> Tuple[Optional[datetime], Optional[datetime]]:
-    ex = MARKET_EXCHANGE.get(market)
-    tz_name = MARKET_TIMEZONE.get(market)
-    if not ex or not tz_name or not _XCALS_AVAILABLE:
-        return None, None
-
-    cal = xcals.get_calendar(ex)
-    local_date = market_now.date()
-    if not cal.is_session(local_date):
-        return None, None
-
-    session = cal.date_to_session(local_date, direction="previous")
-    close = _as_market_datetime(cal.session_close(session), tz_name)
-    return (
-        _as_market_datetime(cal.session_open(session), tz_name),
-        _daily_session_end(market, close) if close else None,
-    )
+    return get_session_open_close(market, market_now.date())
 
 
 def _phase_minutes(

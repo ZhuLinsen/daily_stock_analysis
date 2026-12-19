@@ -389,6 +389,54 @@ class HistoryService:
                         source.get("turnoverRate"),
                         source.get("turnover"),
                     )
+            # A missing aligned ratio is intentional. Never fall back to a
+            # full-day provider value for the same unfinished US session, and
+            # never pair today's intraday RVOL with a dated prior-session quote.
+            if isinstance(enhanced, dict):
+                from src.core.intraday_volume import extract_quote_session_date
+
+                quote_session_date = None
+                for q_src in (realtime, quote_raw, quote, enhanced.get("realtime_quote")):
+                    if isinstance(q_src, dict):
+                        quote_session_date = extract_quote_session_date(q_src)
+                        if quote_session_date is not None:
+                            break
+                expected_session_date = None
+                phase_ctx = enhanced.get("market_phase_context")
+                if isinstance(phase_ctx, dict):
+                    expected_session_date = extract_quote_session_date(
+                        {"session_date": phase_ctx.get("session_date")}
+                    )
+                if expected_session_date is None and isinstance(enhanced.get("today"), dict):
+                    expected_session_date = extract_quote_session_date(
+                        {"session_date": enhanced["today"].get("date")}
+                    )
+                if expected_session_date is None:
+                    expected_session_date = extract_quote_session_date(
+                        {"session_date": enhanced.get("date")}
+                    )
+                quote_mismatches_session = (
+                    quote_session_date is not None
+                    and expected_session_date is not None
+                    and quote_session_date != expected_session_date
+                )
+
+                for key in ("realtime_quote", "trend_analysis", "trend_result"):
+                    if key != "realtime_quote" and quote_mismatches_session:
+                        continue
+                    evidence = enhanced.get(key)
+                    if not isinstance(evidence, dict):
+                        continue
+                    basis = evidence.get("volume_ratio_basis")
+                    if basis == "intraday_unavailable":
+                        volume_ratio = None
+                        break
+                    if basis == "intraday_rvol_5d":
+                        field = "volume_ratio" if key == "realtime_quote" else "volume_ratio_5d"
+                        volume_ratio = self._safe_float(evidence.get(field))
+                        if volume_ratio is not None:
+                            volume_ratio = round(volume_ratio, 2)
+                        break
 
         return {
             "current_price": self._safe_float(realtime_fields.get("current_price")),

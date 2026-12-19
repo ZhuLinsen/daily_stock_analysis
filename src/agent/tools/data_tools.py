@@ -275,6 +275,9 @@ def _compact_portfolio_risk(risk: dict, top_n: int = 10) -> dict:
 
 def _handle_get_realtime_quote(stock_code: str) -> dict:
     """Get real-time stock quote."""
+    from src.core.intraday_volume import aligned_quote_fields
+    from src.services.history_loader import agent_intraday_volume_context
+
     manager = _get_fetcher_manager()
     target = get_tool_analysis_target(stock_code)
     quote = manager.get_realtime_quote(stock_code, **({"analysis_target": target} if target is not None else {}))
@@ -294,6 +297,10 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         "volume": quote.volume,
         "amount": quote.amount,
         "volume_ratio": quote.volume_ratio,
+        **aligned_quote_fields(
+            agent_intraday_volume_context(stock_code) or {},
+            quote=quote,
+        ),
         "turnover_rate": quote.turnover_rate,
         "amplitude": quote.amplitude,
         "open": quote.open_price,
