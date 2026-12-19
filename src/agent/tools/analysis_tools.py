@@ -12,6 +12,7 @@ import logging
 import math
 from typing import Optional
 
+from src.agent.data_evidence import record_data_artifact
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
 from src.core.candlestick_patterns import detect_candlestick_patterns, to_agent_patterns
 
@@ -123,6 +124,7 @@ def _handle_analyze_trend(stock_code: str) -> dict:
             f"Provider fallback unavailable; computed from cached bars as of {date_text} "
             f"(target date {effective_target.isoformat()})"
         )
+    record_data_artifact("trend_result", result, stock_code=stock_code)
     return payload
 
 

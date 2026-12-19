@@ -1213,7 +1213,7 @@ P6 将既有 `market_phase_summary` 与 `analysis_context_pack_overview` 复用�
 
 历史列表、单股历史、StockBar 和详情会从 `context_snapshot` 提取 `market_phase_summary`；旧记录、缺失 snapshot 或解析失败返回 `null`。回测结果项增加 `market_phase` 与 `market_phase_summary`，结果列表和 performance/summary 查询支持 `analysis_phase=premarket|intraday|postmarket|unknown`；统计统一把 `intraday`、`lunch_break`、`closing_auction` 归入 intraday，把 `non_trading`、缺失和非法值归入 unknown。带 phase 过滤的回测查询会在 repository 层按 SQL 条件批量读取结果和 snapshot，先 bucket 再分页，并在 summary diagnostics 中返回 `phase_breakdown` 与 `raw_phase_counts`。
 
-通知摘要复用统一公开格式化 helper，只输出阶段标签、trigger source、partial-bar warning、数据质量等级和前两条 limitations；不会输出 raw context pack、Prompt、新闻正文或持仓敏感明细。完整单股报告与结构化卡片（Markdown、WeChat、Email、Feishu 2.0、Telegram HTML、WeCom Markdown）同时会从 `analysis_context_pack_overview` 提取一行 `zh`/`en`/`ko` 非新闻异常降级提示（仅纳入非 `news` 维度的 `fetch_failed` / `missing` / `partial`，排除结构性 `not_supported`、正常盘中估算与 `fallback`，全部正常或旧记录缺少 overview 时不展示，`report_brief.j2` 保持紧凑不变）。Web 告警历史、持仓、历史列表、StockBar 和回测页同步展示阶段 badge、质量摘要、phase filter 与 breakdown。
+通知摘要复用统一公开格式化 helper，只输出阶段标签、trigger source、partial-bar warning、数据质量等级和前两条 limitations；不会输出 raw context pack、Prompt、新闻正文或持仓敏感明细。完整单股报告与结构化卡片（Markdown、WeChat、Email、PushPlus HTML、Feishu 2.0、Telegram HTML、WeCom Markdown）同时会从 `analysis_context_pack_overview` 提取一行 `zh`/`en`/`ko` 非新闻异常降级提示（仅纳入非 `news` 维度的 `fetch_failed` / `missing` / `partial`，排除结构性 `not_supported`、正常盘中估算、`fallback` 以及显式关闭的 `ENABLE_REALTIME_QUOTE=false` / `ENABLE_CHIP_DISTRIBUTION=false`，全部正常或旧记录缺少 overview 时不展示，`report_brief.j2` 与 `REPORT_SUMMARY_ONLY=true` 保持紧凑不变）。Web 告警历史、持仓、历史列表、StockBar 和回测页同步展示阶段 badge、质量摘要、phase filter 与 breakdown。
 
 #### 文档、配置与迁移说明（Issue #1386 P7）
 

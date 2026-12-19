@@ -18,9 +18,11 @@ from src.analysis_context_pack_prompt import (
 from src.market_phase_summary import MARKET_PHASE_SUMMARY_KEY
 from src.report_language import SUPPORTED_REPORT_LANGUAGES, normalize_report_language
 from src.schemas.analysis_context_pack import ContextFieldStatus
+from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 
 
 ANALYSIS_CONTEXT_PACK_OVERVIEW_KEY = "analysis_context_pack_overview"
+_CN_ETF_PREFIXES = ("51", "52", "56", "58", "15", "16", "18")
 _ALL_STATUSES = tuple(status.value for status in ContextFieldStatus)
 _DATA_QUALITY_BLOCK_KEYS = {"quote", "daily_bars", "technical", "news", "fundamentals", "chip"}
 _DEGRADED_DISPLAY_STATUSES = frozenset({"fetch_failed", "missing", "partial"})
@@ -195,17 +197,46 @@ def sanitize_context_snapshot_for_api(context_snapshot: Any) -> Any:
     return context_snapshot
 
 
+def _classify_structural_subject(
+    subject_code: str,
+    subject_market: str,
+) -> tuple[bool, bool]:
+    """Return ``(is_index, is_cn_etf)`` for legacy and current overview subjects."""
+    raw_code = str(subject_code or "").strip()
+    if not raw_code:
+        return False, False
+    try:
+        parsed = parse_analysis_target(raw_code)
+        if parsed.asset_type == ParseStatus.INDEX:
+            return True, False
+    except Exception:
+        pass
+    if subject_market and subject_market != "cn":
+        return False, False
+    cleaned = raw_code.upper()
+    for suffix in (".SH", ".SZ", ".SS"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    if cleaned.startswith(("SH", "SZ")) and len(cleaned) == 8 and cleaned[2:].isdigit():
+        cleaned = cleaned[2:]
+    is_cn_etf = len(cleaned) == 6 and cleaned.isdigit() and cleaned.startswith(_CN_ETF_PREFIXES)
+    return False, is_cn_etf
+
+
 def format_non_news_degraded_dimensions_line(
     overview: Any,
     *,
     report_language: str = "zh",
+    subject_code_hint: Optional[str] = None,
 ) -> str:
     """Format one concise localized line for non-news degraded/timed-out dimensions.
 
     Only abnormal states (``fetch_failed``, ``missing``, ``partial``) on allowlisted
     non-news dimensions are surfaced. Structural ``not_supported``, ``available``,
     ``fallback``, ``estimated``, ``stale``, normal intraday overlay ``partial``,
-    and the ``news`` block (owned by ``empty_news_disclosure``) are excluded.
+    intentionally disabled optional switches, and the ``news`` block (owned by
+    ``empty_news_disclosure``) are excluded.
     """
     lang = normalize_report_language(report_language)
     mapping = _coerce_overview_mapping(overview, report_language=lang)
@@ -217,10 +248,19 @@ def format_non_news_degraded_dimensions_line(
         return ""
 
     subject = mapping.get("subject")
+    subject_code = (
+        str(subject.get("code") or "").strip()
+        if isinstance(subject, Mapping)
+        else ""
+    ) or str(subject_code_hint or "").strip()
     subject_market = (
         str(subject.get("market") or "").strip().lower()
         if isinstance(subject, Mapping)
         else ""
+    )
+    is_index_subject, is_cn_etf_subject = _classify_structural_subject(
+        subject_code,
+        subject_market,
     )
 
     by_key: Dict[str, tuple[str, List[str], List[str]]] = {}
@@ -248,7 +288,17 @@ def format_non_news_degraded_dimensions_line(
             if isinstance(raw_reasons, list)
             else []
         )
+        all_tokens = (*warnings, *reasons)
+        has_timeout_token = any("timeout" in token or "timed_out" in token for token in all_tokens)
+        has_failed_token = any("failed" in token for token in all_tokens)
 
+        # Intentionally disabled optional capabilities are configuration choices, not runtime failures.
+        if (
+            key == "quote"
+            and status == "missing"
+            and "realtime_quote_disabled" in all_tokens
+        ):
+            continue
         # Normal intraday realtime overlay marks technical as partial with estimated item;
         # it is not a failed or missing data dimension.
         if (
@@ -259,18 +309,49 @@ def format_non_news_degraded_dimensions_line(
         ):
             continue
         # Skip redundant fundamentals partial when only capital_flow degraded (already
-        # surfaced via capital_flow) or when all remaining sub-blocks are structural not_supported.
+        # surfaced via capital_flow), when all remaining sub-blocks are structural not_supported,
+        # or on legacy/current CN ETF and Index snapshots where corporate fundamentals are structural.
+        if key == "fundamentals":
+            if status == "partial" and (
+                "capital_flow_only_degraded" in warnings
+                or "structural_partial_only" in warnings
+                or (
+                    (is_cn_etf_subject or is_index_subject)
+                    and not has_timeout_token
+                    and not has_failed_token
+                )
+            ):
+                continue
+            if (
+                status == "missing"
+                and is_index_subject
+                and not has_timeout_token
+                and not has_failed_token
+            ):
+                continue
+        # Capital flow is structurally unsupported on indices, CN ETFs, and non-CN/HK markets.
         if (
-            key == "fundamentals"
-            and status == "partial"
-            and ("capital_flow_only_degraded" in warnings or "structural_partial_only" in warnings)
+            key == "capital_flow"
+            and status == "missing"
+            and (
+                "capital_flow_not_supported" in all_tokens
+                or is_index_subject
+                or is_cn_etf_subject
+                or (subject_market and subject_market not in {"cn", "hk"})
+            )
         ):
             continue
-        # Chip distribution providers are CN-only; protect legacy non-CN snapshots too.
+        # Chip distribution providers apply to CN individual stocks only and may be intentionally disabled.
         if (
             key == "chip"
             and status == "missing"
-            and ("chip_not_supported" in reasons or (subject_market and subject_market != "cn"))
+            and (
+                "chip_not_supported" in all_tokens
+                or "chip_distribution_disabled" in all_tokens
+                or is_index_subject
+                or is_cn_etf_subject
+                or (subject_market and subject_market != "cn")
+            )
         ):
             continue
 
@@ -287,7 +368,7 @@ def format_non_news_degraded_dimensions_line(
         if entry is None:
             continue
         status, warnings, reasons = entry
-        if status == "fetch_failed" and any(
+        if status in {"fetch_failed", "partial"} and any(
             "timeout" in token or "timed_out" in token for token in (*warnings, *reasons)
         ):
             status_key = "timed_out"
@@ -325,14 +406,20 @@ def non_news_degraded_dimensions_disclosure(
     lang = normalize_report_language(raw_lang)
 
     if isinstance(result, Mapping):
+        code_hint = result.get("code") or result.get("stock_code")
         overview = result.get(ANALYSIS_CONTEXT_PACK_OVERVIEW_KEY)
         if overview is None and "context_snapshot" in result:
             overview = extract_analysis_context_pack_overview(result.get("context_snapshot"))
     else:
+        code_hint = getattr(result, "code", None)
         overview = getattr(result, ANALYSIS_CONTEXT_PACK_OVERVIEW_KEY, None)
         if overview is None:
             overview = extract_analysis_context_pack_overview(getattr(result, "context_snapshot", None))
-    return format_non_news_degraded_dimensions_line(overview, report_language=lang)
+    return format_non_news_degraded_dimensions_line(
+        overview,
+        report_language=lang,
+        subject_code_hint=str(code_hint or "").strip() or None,
+    )
 
 
 def _coerce_overview_mapping(

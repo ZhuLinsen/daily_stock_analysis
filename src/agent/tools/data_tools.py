@@ -15,6 +15,7 @@ from datetime import date
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.agent.data_evidence import record_data_artifact
 from src.agent.tools.execution import check_tool_execution, get_tool_stock_identity, get_tool_analysis_target
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
 
@@ -285,6 +286,7 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
             "note": "All data sources unavailable (network or circuit-breaker). Skip this tool and proceed with historical data only.",
         }
 
+    record_data_artifact("realtime_quote", quote, stock_code=stock_code)
     return {
         "code": quote.code,
         "name": quote.name,
@@ -379,6 +381,20 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
     if source == "db_cache" and records:
         response_code = records[-1].get("code") or response_code
 
+    if records:
+        latest_record = records[-1]
+        prev_record = records[-2] if len(records) >= 2 else {}
+        record_data_artifact(
+            "daily_bars",
+            {
+                "today": dict(latest_record),
+                "yesterday": dict(prev_record) if isinstance(prev_record, dict) else {},
+                "date": latest_record.get("date"),
+                "data_missing": False,
+            },
+            stock_code=stock_code,
+        )
+
     return _append_history_metadata({
         "code": response_code,
         "source": source,
@@ -428,6 +444,7 @@ def _handle_get_chip_distribution(stock_code: str) -> dict:
     if chip is None:
         return {"error": f"No chip distribution data available for {stock_code}"}
 
+    record_data_artifact("chip_data", chip, stock_code=stock_code)
     return {
         "code": chip.code,
         "date": chip.date,
@@ -485,6 +502,8 @@ def _handle_get_analysis_context(stock_code: str) -> dict:
         else:
             safe_context[k] = v
 
+    if not safe_context.get("data_missing"):
+        record_data_artifact("daily_bars", dict(safe_context), stock_code=stock_code)
     return safe_context
 
 
@@ -520,6 +539,8 @@ def _handle_get_stock_info(stock_code: str) -> dict:
         logger.warning(f"get_stock_info via fundamental pipeline failed for {stock_code}: {e}")
         fundamental_context = manager.build_failed_fundamental_context(stock_code, str(e))
 
+    if isinstance(fundamental_context, dict):
+        record_data_artifact("fundamental_context", dict(fundamental_context), stock_code=stock_code)
     compact_context = _compact_fundamental_context(fundamental_context)
     valuation = compact_context.get("valuation", {}).get("data", {})
     sector_rankings = compact_context.get("boards", {}).get("data", {})
@@ -704,6 +725,8 @@ def _handle_get_capital_flow(stock_code: str) -> dict:
             "error": f"capital flow fetch failed: {exc}",
         }
 
+    if isinstance(ctx, dict):
+        record_data_artifact("capital_flow_block", dict(ctx), stock_code=stock_code)
     status = ctx.get("status", "not_supported")
     if status == "not_supported":
         return {

@@ -610,7 +610,6 @@ def build_stock_viewmodel(
     show_llm_model: bool = True,
     fundamentals_fn: Optional[FundamentalsFn] = None,
     empty_news_fn: Optional[Callable[[Any, str], str]] = None,
-    degraded_dimensions_fn: Optional[Callable[[Any, str], str]] = None,
     history_rows: Optional[Sequence[Any]] = None,
 ) -> StockReportViewModel:
     lang = normalize_report_language(report_language or getattr(result, "report_language", None))
@@ -650,8 +649,7 @@ def build_stock_viewmodel(
     if empty_news_fn is not None:
         disclosure = _text(empty_news_fn(result, lang))
 
-    effective_degraded_fn = degraded_dimensions_fn or non_news_degraded_dimensions_disclosure
-    degraded_disclosure = _text(effective_degraded_fn(result, lang))
+    degraded_disclosure = _text(non_news_degraded_dimensions_disclosure(result, lang))
 
     context_sections = _build_context_sections(dashboard, history_rows, labels, lang)
 
@@ -724,7 +722,6 @@ def build_dashboard_viewmodel(
     market_status_line: str = "",
     fundamentals_fn: Optional[FundamentalsFn] = None,
     empty_news_fn: Optional[Callable[[Any, str], str]] = None,
-    degraded_dimensions_fn: Optional[Callable[[Any, str], str]] = None,
     market_review: Optional[MarketReviewViewModel] = None,
     history_by_code: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> DashboardReportViewModel:
@@ -742,7 +739,6 @@ def build_dashboard_viewmodel(
                 show_llm_model=show_llm_model,
                 fundamentals_fn=fundamentals_fn,
                 empty_news_fn=empty_news_fn,
-                degraded_dimensions_fn=degraded_dimensions_fn,
                 history_rows=(
                     history_by_code.get(getattr(r, "code", ""), ())
                     if isinstance(history_by_code, Mapping) else ()

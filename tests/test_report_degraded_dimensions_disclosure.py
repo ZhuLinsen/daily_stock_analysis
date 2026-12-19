@@ -612,3 +612,794 @@ def test_pipeline_marks_chip_not_supported_for_non_cn_etf_and_index():
         analysis_target=index_target,
     )
     assert cn_index.metadata.get("chip_not_supported") is True
+
+
+def test_disabled_realtime_quote_or_chip_distribution_never_emits_false_missing_warning():
+    from src.core.pipeline import StockAnalysisPipeline
+
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.query_source = "unit_test"
+    pipeline.config = SimpleNamespace(
+        enable_realtime_quote=False,
+        enable_chip_distribution=False,
+    )
+
+    artifacts = _base_artifacts(realtime_quote=None, chip_data=None)
+    _, disabled_overview = pipeline._build_analysis_context_pack_outputs(
+        artifacts,
+        report_language="zh",
+        code="600519",
+        query_id="q-disabled",
+    )
+    assert disabled_overview is not None
+    # P5 input data quality scoring remains untouched (missing=35), while public degraded banner skips disabled switches
+    assert disabled_overview["data_quality"]["block_scores"]["quote"] == 35
+    assert disabled_overview["data_quality"]["block_scores"]["chip"] == 35
+    for lang in SUPPORTED_REPORT_LANGUAGES:
+        assert format_non_news_degraded_dimensions_line(disabled_overview, report_language=lang) == ""
+
+    pipeline.config = SimpleNamespace(
+        enable_realtime_quote=True,
+        enable_chip_distribution=True,
+    )
+    _, enabled_overview = pipeline._build_analysis_context_pack_outputs(
+        artifacts,
+        report_language="zh",
+        code="600519",
+        query_id="q-enabled",
+    )
+    assert format_non_news_degraded_dimensions_line(enabled_overview, report_language="zh") == (
+        "⚠️ 部分数据维度受限：行情（缺失）、筹码（缺失），以下结论仅基于已获取数据。"
+    )
+
+
+def test_cn_sector_only_capital_flow_without_per_stock_flow_surfaces_degraded_capital_flow():
+    from unittest.mock import Mock
+
+    manager = DataFetcherManager.__new__(DataFetcherManager)
+    manager._fundamental_adapter = Mock()
+    manager._get_fetchers_snapshot = lambda: []
+    manager._run_with_retry = lambda task, timeout, name, **kw: (task(), None, 5)
+
+    fake_cfg = SimpleNamespace(
+        enable_capital_flow=True,
+        fundamental_fetch_timeout_seconds=1.5,
+        fundamental_cache_ttl_seconds=0,
+        fundamental_cache_max_entries=16,
+        fundamental_retry_max=0,
+    )
+
+    def _healthy_non_cf_context(cf_block):
+        return {
+            "market": "cn",
+            "status": "partial" if cf_block.get("status") != "ok" else "ok",
+            "coverage": {
+                "valuation": "ok",
+                "growth": "ok",
+                "earnings": "ok",
+                "institution": "ok",
+                "capital_flow": cf_block.get("status", "ok"),
+                "dragon_tiger": "ok",
+                "boards": "ok",
+            },
+            "capital_flow": cf_block,
+        }
+
+    with patch("src.config.get_config", return_value=fake_cfg):
+        # Case A: sector_rankings succeeded (so manager status="ok"), but stock_flow timed out
+        manager._fundamental_adapter.get_capital_flow.return_value = {
+            "status": "partial",
+            "stock_flow": {},
+            "sector_rankings": {"top": [{"name": "白酒", "net_inflow": 1e8}], "bottom": []},
+            "source_chain": ["sector_flow:akshare"],
+            "errors": ["stock_individual_fund_flow:ReadTimeout"],
+        }
+        cf_timeout = manager.get_capital_flow_context("600519", budget_seconds=1.5)
+        assert cf_timeout["status"] == "ok"
+        overview_timeout = render_analysis_context_pack_overview(
+            AnalysisContextBuilder.build(
+                _base_artifacts(fundamental_context=_healthy_non_cf_context(cf_timeout))
+            )
+        )
+        assert format_non_news_degraded_dimensions_line(overview_timeout, report_language="zh") == (
+            "⚠️ 部分数据维度受限：资金流（超时），以下结论仅基于已获取数据。"
+        )
+        assert format_non_news_degraded_dimensions_line(overview_timeout, report_language="en") == (
+            "⚠️ Degraded data dimensions: capital flow (timed out); conclusions below reflect available data only."
+        )
+
+        # Case B: sector_rankings succeeded, stock_flow failed with non-timeout error
+        manager._fundamental_adapter.get_capital_flow.return_value = {
+            "status": "partial",
+            "stock_flow": {},
+            "sector_rankings": {"top": [{"name": "白酒", "net_inflow": 1e8}], "bottom": []},
+            "source_chain": ["sector_flow:akshare"],
+            "errors": ["stock_individual_fund_flow:ConnectionError"],
+        }
+        cf_failed = manager.get_capital_flow_context("600519", budget_seconds=1.5)
+        overview_failed = render_analysis_context_pack_overview(
+            AnalysisContextBuilder.build(
+                _base_artifacts(fundamental_context=_healthy_non_cf_context(cf_failed))
+            )
+        )
+        assert format_non_news_degraded_dimensions_line(overview_failed, report_language="zh") == (
+            "⚠️ 部分数据维度受限：资金流（获取失败），以下结论仅基于已获取数据。"
+        )
+
+        # Case C: sector_rankings succeeded, stock_flow empty without explicit error
+        manager._fundamental_adapter.get_capital_flow.return_value = {
+            "status": "partial",
+            "stock_flow": {},
+            "sector_rankings": {"top": [{"name": "白酒", "net_inflow": 1e8}], "bottom": []},
+            "source_chain": ["sector_flow:akshare"],
+            "errors": [],
+        }
+        cf_missing = manager.get_capital_flow_context("600519", budget_seconds=1.5)
+        overview_missing = render_analysis_context_pack_overview(
+            AnalysisContextBuilder.build(
+                _base_artifacts(fundamental_context=_healthy_non_cf_context(cf_missing))
+            )
+        )
+        assert format_non_news_degraded_dimensions_line(overview_missing, report_language="zh") == (
+            "⚠️ 部分数据维度受限：资金流（缺失），以下结论仅基于已获取数据。"
+        )
+
+
+def test_hk_futu_opend_capital_flow_failure_surfaces_degraded_while_yfinance_only_hk_stays_silent():
+    import threading
+    from unittest.mock import Mock
+    from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+
+    def _make_hk_manager():
+        mgr = DataFetcherManager.__new__(DataFetcherManager)
+        mgr._fundamental_cache = {}
+        mgr._fundamental_cache_lock = threading.Lock()
+        mgr._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+        mgr._prune_fundamental_cache = lambda *args, **kwargs: None
+        mgr._run_with_retry = lambda task, timeout, name, **kw: (task(), None, 5)
+        mgr._yfinance_fundamental_adapter = Mock()
+        mgr._yfinance_fundamental_adapter.get_fundamental_bundle.return_value = {
+            "status": "ok",
+            "growth": {"revenue_yoy": 12.0, "net_profit_yoy": 15.0, "roe": 18.0, "gross_margin": 45.0},
+            "earnings": {"financial_report": {"net_profit_parent": 3e10, "revenue": 1e11, "operating_cash_flow": 4e10}},
+            "belong_boards": [{"name": "Internet"}],
+            "source_chain": [{"provider": "yfinance.info", "result": "ok", "duration_ms": 5}],
+            "errors": [],
+        }
+        return mgr
+
+    hk_quote = UnifiedRealtimeQuote(
+        code="HK00700",
+        name="腾讯控股",
+        price=380.0,
+        source=RealtimeSource.TENCENT,
+        pe_ratio=19.5,
+        pb_ratio=3.6,
+        total_mv=3.6e12,
+        circ_mv=3.6e12,
+    )
+    fake_cfg = SimpleNamespace(
+        fundamental_stage_timeout_seconds=3.0,
+        fundamental_fetch_timeout_seconds=1.5,
+        fundamental_cache_ttl_seconds=0,
+        fundamental_cache_max_entries=16,
+        fundamental_retry_max=0,
+    )
+
+    # 1. Futu OpenD NOT configured -> HK capital_flow is structural not_supported (silent)
+    mgr_no_futu = _make_hk_manager()
+    with (
+        patch("src.config.get_config", return_value=fake_cfg),
+        patch("data_provider.futu_fetcher.FutuFetcher.has_configured_endpoint", return_value=False),
+    ):
+        ctx_no_futu = mgr_no_futu._build_offshore_fundamental_context(
+            "HK00700",
+            market="hk",
+            realtime_quote=hk_quote,
+        )
+    assert ctx_no_futu["capital_flow"]["status"] == "not_supported"
+    ov_no_futu = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="HK00700",
+                stock_name="腾讯控股",
+                market="hk",
+                chip_data=None,
+                fundamental_context=ctx_no_futu,
+                metadata={"query_id": "q-hk-nofutu", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_no_futu, report_language="zh") == ""
+
+    # 2. Futu OpenD configured, Futu get_capital_flow returns None (all Futu blocks empty -> falls back to yfinance for growth/earnings)
+    mgr_futu_fail = _make_hk_manager()
+    fake_futu_fetcher = Mock()
+    fake_futu_fetcher.get_financial_report.return_value = None
+    fake_futu_fetcher.get_stock_basicinfo.return_value = None
+    fake_futu_fetcher.get_company_profile.return_value = None
+    fake_futu_fetcher.get_corporate_actions_dividends.return_value = None
+    fake_futu_fetcher.get_corporate_actions_stock_splits.return_value = None
+    fake_futu_fetcher.get_capital_flow.return_value = None
+    fake_futu_fetcher.get_owner_plate.return_value = None
+    mgr_futu_fail._futu_fundamental_fetcher = fake_futu_fetcher
+
+    with (
+        patch("src.config.get_config", return_value=fake_cfg),
+        patch("data_provider.futu_fetcher.FutuFetcher.has_configured_endpoint", return_value=True),
+    ):
+        ctx_futu_fail = mgr_futu_fail._build_offshore_fundamental_context(
+            "HK00700",
+            market="hk",
+            realtime_quote=hk_quote,
+        )
+    assert ctx_futu_fail["capital_flow"]["status"] == "failed"
+    ov_futu_fail = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="HK00700",
+                stock_name="腾讯控股",
+                market="hk",
+                chip_data=None,
+                fundamental_context=ctx_futu_fail,
+                metadata={"query_id": "q-hk-futufail", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_futu_fail, report_language="zh") == (
+        "⚠️ 部分数据维度受限：资金流（获取失败），以下结论仅基于已获取数据。"
+    )
+
+
+def test_fundamental_bundle_timeout_with_reused_realtime_quote_valuation_surfaces_timed_out():
+    import threading
+    from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+
+    manager = DataFetcherManager.__new__(DataFetcherManager)
+    manager._fundamental_cache = {}
+    manager._fundamental_cache_lock = threading.Lock()
+    manager._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+    manager._prune_fundamental_cache = lambda *args, **kwargs: None
+
+    cn_quote = UnifiedRealtimeQuote(
+        code="600519",
+        name="贵州茅台",
+        price=1880.0,
+        source=RealtimeSource.TENCENT,
+        pe_ratio=26.5,
+        pb_ratio=8.4,
+        total_mv=2.36e12,
+        circ_mv=2.36e12,
+    )
+    fake_cfg = SimpleNamespace(
+        enable_fundamental_pipeline=True,
+        fundamental_stage_timeout_seconds=2.0,
+        fundamental_fetch_timeout_seconds=1.0,
+        fundamental_cache_ttl_seconds=0,
+        fundamental_cache_max_entries=16,
+        fundamental_retry_max=0,
+    )
+    healthy_cf = {
+        "status": "ok",
+        "data": {"stock_flow": {"main_net_inflow": 1.2e8}, "sector_rankings": {}},
+        "source_chain": [{"provider": "akshare", "result": "ok", "duration_ms": 10}],
+        "errors": [],
+    }
+    healthy_block = {
+        "status": "ok",
+        "data": {"is_on_list": False},
+        "source_chain": [{"provider": "akshare", "result": "ok", "duration_ms": 5}],
+        "errors": [],
+    }
+
+    with (
+        patch("src.config.get_config", return_value=fake_cfg),
+        patch.object(
+            manager,
+            "_run_with_retry",
+            return_value=(None, "fundamental_bundle timeout (>1.0s)", 1000),
+        ),
+        patch.object(manager, "get_capital_flow_context", return_value=healthy_cf),
+        patch.object(manager, "get_dragon_tiger_context", return_value=healthy_block),
+        patch.object(manager, "get_board_context", return_value=healthy_block),
+    ):
+        ctx = manager.get_fundamental_context("600519", realtime_quote=cn_quote, budget_seconds=2.0)
+
+    assert ctx["status"] == "partial"
+    assert ctx["valuation"]["status"] == "ok"
+    assert ctx["growth"]["status"] == "failed"
+
+    overview = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(_base_artifacts(fundamental_context=ctx))
+    )
+    assert format_non_news_degraded_dimensions_line(overview, report_language="zh") == (
+        "⚠️ 部分数据维度受限：基本面（超时），以下结论仅基于已获取数据。"
+    )
+    assert format_non_news_degraded_dimensions_line(overview, report_language="en") == (
+        "⚠️ Degraded data dimensions: fundamentals (timed out); conclusions below reflect available data only."
+    )
+    assert format_non_news_degraded_dimensions_line(overview, report_language="ko") == (
+        "⚠️ 일부 데이터 차원 제한: 펀더멘털(시간 초과) — 아래 결론은 확보된 데이터만 반영했습니다."
+    )
+
+
+def test_agent_mode_tool_recovery_clears_false_pre_run_missing_in_report_and_saved_history():
+    from threading import Event
+    from unittest.mock import Mock
+    from data_provider.realtime_types import ChipDistribution, RealtimeSource, UnifiedRealtimeQuote
+    from src.agent.executor import AgentResult
+    from src.agent.llm_adapter import ToolCall
+    from src.agent.runner import _execute_tools
+    from src.agent.runtime_facts import AgentRuntimeFacts
+    from src.agent.tools import data_tools
+    from src.agent.tools.registry import ToolRegistry
+    from src.config import Config
+    from src.core.pipeline import StockAnalysisPipeline
+    from src.enums import ReportType
+    from src.search_service import SearchResponse
+    from src.stock_analyzer import TrendAnalysisResult
+
+    recovered_chip = ChipDistribution(
+        code="600519",
+        date="2026-05-24",
+        source="akshare",
+        profit_ratio=0.72,
+        avg_cost=1520.0,
+        cost_90_low=1400.0,
+        cost_90_high=1680.0,
+        concentration_90=0.09,
+        cost_70_low=1460.0,
+        cost_70_high=1620.0,
+        concentration_70=0.05,
+    )
+    quote = UnifiedRealtimeQuote(
+        code="600519",
+        name="贵州茅台",
+        price=1880.0,
+        source=RealtimeSource.TENCENT,
+    )
+    healthy_fund = {
+        "market": "cn",
+        "status": "ok",
+        "coverage": {
+            "valuation": "ok",
+            "growth": "ok",
+            "earnings": "ok",
+            "institution": "ok",
+            "capital_flow": "ok",
+            "dragon_tiger": "ok",
+            "boards": "ok",
+        },
+        "capital_flow": {
+            "status": "ok",
+            "data": {"stock_flow": {"main_net_inflow": 1e8}, "sector_rankings": {}},
+        },
+    }
+
+    # 1. Accepted tool recovery during executor.run() clears pre-run chip=None
+    def _run_with_recovered_chip(*args, **kwargs):
+        registry = ToolRegistry()
+        registry.register(data_tools.get_chip_distribution_tool)
+        trace = []
+        fake_mgr = Mock()
+        fake_mgr.get_chip_distribution.return_value = recovered_chip
+        with patch.object(data_tools, "_get_fetcher_manager", return_value=fake_mgr):
+            _execute_tools(
+                [ToolCall(id="tc-chip", name="get_chip_distribution", arguments={"stock_code": "600519"})],
+                registry,
+                1,
+                None,
+                trace,
+                tool_call_timeout_seconds=10.0,
+            )
+        return AgentResult(
+            success=True,
+            content="{}",
+            tool_calls_log=trace,
+            runtime_facts=AgentRuntimeFacts(),
+            dashboard={
+                "sentiment_score": 76,
+                "trend_prediction": "看多",
+                "operation_advice": "买入",
+                "decision_type": "buy",
+                "confidence_level": "中",
+                "analysis_summary": "Agent 恢复筹码数据。",
+            },
+        )
+
+    with (
+        patch("src.core.pipeline.get_db") as mock_get_db,
+        patch("src.core.pipeline.DataFetcherManager"),
+        patch("src.core.pipeline.GeminiAnalyzer"),
+        patch("src.core.pipeline.NotificationService"),
+        patch("src.core.pipeline.SearchService") as mock_search,
+        patch("src.agent.factory.build_agent_executor") as mock_build_exec,
+        patch.object(StockAnalysisPipeline, "_ensure_agent_history", return_value=False),
+        patch.object(StockAnalysisPipeline, "_load_persisted_intelligence_context", return_value=None),
+    ):
+        mock_get_db.return_value.get_analysis_context.return_value = {
+            "today": {"close": 1880.0},
+            "yesterday": {"close": 1860.0},
+            "date": "2026-05-24",
+        }
+        mock_get_db.return_value.save_analysis_history.return_value = 42
+        mock_search.return_value.is_available = True
+        mock_search.return_value.search_stock_news.return_value = SearchResponse("post-hoc", [], "fixture")
+        mock_build_exec.return_value.run.side_effect = _run_with_recovered_chip
+
+        pipeline = StockAnalysisPipeline(
+            config=Config(report_language="zh", enable_chip_distribution=True, enable_realtime_quote=True)
+        )
+        result = pipeline._analyze_with_agent(
+            code="600519",
+            stock_name="贵州茅台",
+            report_type=ReportType.SIMPLE,
+            query_id="q-agent-chip-recovered",
+            realtime_quote=quote,
+            chip_data=None,
+            fundamental_context=healthy_fund,
+            trend_result=TrendAnalysisResult(code="600519", current_price=1880.0, ma5=1860.0),
+        )
+
+    assert result is not None and result.success
+    assert non_news_degraded_dimensions_disclosure(result, "zh") == ""
+
+    saved_kwargs = mock_get_db.return_value.save_analysis_history.call_args.kwargs
+    saved_snapshot = saved_kwargs["context_snapshot"]
+    chip_block = next(
+        b for b in saved_snapshot["analysis_context_pack_overview"]["blocks"] if b["key"] == "chip"
+    )
+    assert chip_block["status"] == "available"
+
+    history_service = HistoryService.__new__(HistoryService)
+    record = SimpleNamespace(
+        id=42,
+        code="600519",
+        name="贵州茅台",
+        sentiment_score=76,
+        trend_prediction="看多",
+        operation_advice="买入",
+        analysis_summary="Agent 恢复筹码数据。",
+        news_content="",
+        created_at=None,
+        raw_result=json.dumps(result.to_dict(), ensure_ascii=False),
+        context_snapshot=json.dumps(saved_snapshot, ensure_ascii=False),
+    )
+    rebuilt = history_service._rebuild_analysis_result(result.to_dict(), record)
+    hist_md = history_service._generate_single_stock_markdown(rebuilt, record)
+    assert "筹码（缺失）" not in hist_md
+
+    # 2. Timed-out background tool worker does NOT leak late completion into post-run overview
+    release = Event()
+
+    def _run_with_timed_out_chip(*args, **kwargs):
+        registry = ToolRegistry()
+        registry.register(data_tools.get_chip_distribution_tool)
+        trace = []
+        fake_mgr = Mock()
+
+        def _slow_chip(_code):
+            release.wait(5.0)
+            return recovered_chip
+
+        fake_mgr.get_chip_distribution.side_effect = _slow_chip
+        with patch.object(data_tools, "_get_fetcher_manager", return_value=fake_mgr):
+            try:
+                _execute_tools(
+                    [ToolCall(id="tc-chip-timeout", name="get_chip_distribution", arguments={"stock_code": "600519"})],
+                    registry,
+                    1,
+                    None,
+                    trace,
+                    tool_call_timeout_seconds=0.05,
+                )
+            finally:
+                release.set()
+        return AgentResult(
+            success=True,
+            content="{}",
+            tool_calls_log=trace,
+            runtime_facts=AgentRuntimeFacts(),
+            dashboard={
+                "sentiment_score": 60,
+                "trend_prediction": "震荡",
+                "operation_advice": "观望",
+                "decision_type": "hold",
+                "confidence_level": "低",
+                "analysis_summary": "筹码工具超时。",
+            },
+        )
+
+    with (
+        patch("src.core.pipeline.get_db") as mock_get_db_to,
+        patch("src.core.pipeline.DataFetcherManager"),
+        patch("src.core.pipeline.GeminiAnalyzer"),
+        patch("src.core.pipeline.NotificationService"),
+        patch("src.core.pipeline.SearchService") as mock_search_to,
+        patch("src.agent.factory.build_agent_executor") as mock_build_exec_to,
+        patch.object(StockAnalysisPipeline, "_ensure_agent_history", return_value=False),
+        patch.object(StockAnalysisPipeline, "_load_persisted_intelligence_context", return_value=None),
+    ):
+        mock_get_db_to.return_value.get_analysis_context.return_value = {
+            "today": {"close": 1880.0},
+            "yesterday": {"close": 1860.0},
+            "date": "2026-05-24",
+        }
+        mock_get_db_to.return_value.save_analysis_history.return_value = 43
+        mock_search_to.return_value.is_available = True
+        mock_search_to.return_value.search_stock_news.return_value = SearchResponse("post-hoc", [], "fixture")
+        mock_build_exec_to.return_value.run.side_effect = _run_with_timed_out_chip
+
+        pipeline_to = StockAnalysisPipeline(
+            config=Config(report_language="zh", enable_chip_distribution=True, enable_realtime_quote=True)
+        )
+        result_to = pipeline_to._analyze_with_agent(
+            code="600519",
+            stock_name="贵州茅台",
+            report_type=ReportType.SIMPLE,
+            query_id="q-agent-chip-timeout",
+            realtime_quote=quote,
+            chip_data=None,
+            fundamental_context=healthy_fund,
+            trend_result=TrendAnalysisResult(code="600519", current_price=1880.0, ma5=1860.0),
+        )
+
+    assert result_to is not None and result_to.success
+    assert non_news_degraded_dimensions_disclosure(result_to, "zh") == (
+        "⚠️ 部分数据维度受限：筹码（缺失），以下结论仅基于已获取数据。"
+    )
+
+
+def test_cn_etf_with_efinance_quote_lacking_pe_pb_never_emits_false_fundamental_partial():
+    import threading
+    from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+
+    manager = DataFetcherManager.__new__(DataFetcherManager)
+    manager._fundamental_cache = {}
+    manager._fundamental_cache_lock = threading.Lock()
+    manager._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+    manager._prune_fundamental_cache = lambda *args, **kwargs: None
+
+    # Real efinance ETF quote shape: price is present, corporate PE/PB/MV are None
+    efinance_etf_quote = UnifiedRealtimeQuote(
+        code="510300",
+        name="沪深300ETF",
+        price=3.95,
+        source=RealtimeSource.EFINANCE,
+        pe_ratio=None,
+        pb_ratio=None,
+        total_mv=None,
+        circ_mv=None,
+    )
+    fake_cfg = SimpleNamespace(
+        enable_fundamental_pipeline=True,
+        fundamental_stage_timeout_seconds=2.0,
+        fundamental_fetch_timeout_seconds=1.0,
+        fundamental_cache_ttl_seconds=0,
+        fundamental_cache_max_entries=16,
+        fundamental_retry_max=0,
+    )
+
+    with (
+        patch("src.config.get_config", return_value=fake_cfg),
+        patch.object(
+            manager,
+            "_run_with_retry",
+            return_value=(
+                {
+                    "status": "not_supported",
+                    "growth": {},
+                    "earnings": {},
+                    "institution": {},
+                    "source_chain": [],
+                    "errors": ["stock_financial_abstract:empty"],
+                },
+                None,
+                5,
+            ),
+        ),
+    ):
+        etf_ctx = manager.get_fundamental_context(
+            "510300",
+            realtime_quote=efinance_etf_quote,
+            budget_seconds=2.0,
+        )
+
+    assert etf_ctx["status"] == "partial"
+    assert etf_ctx["valuation"]["status"] == "partial"
+
+    etf_overview = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="510300",
+                stock_name="沪深300ETF",
+                chip_data=None,
+                fundamental_context=etf_ctx,
+                metadata={"query_id": "q-etf-efinance", "chip_not_supported": True},
+            )
+        )
+    )
+    for lang in SUPPORTED_REPORT_LANGUAGES:
+        assert format_non_news_degraded_dimensions_line(etf_overview, report_language=lang) == ""
+
+    # Contrast: genuine stage timeout on ETF (budget_seconds=0 without pre-fetched quote) still surfaces timeout
+    with patch("src.config.get_config", return_value=fake_cfg):
+        etf_timeout_ctx = manager.get_fundamental_context("510300", budget_seconds=0.0)
+    etf_timeout_overview = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="510300",
+                stock_name="沪深300ETF",
+                chip_data=None,
+                fundamental_context=etf_timeout_ctx,
+                metadata={"query_id": "q-etf-timeout", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(etf_timeout_overview, report_language="zh") == (
+        "⚠️ 部分数据维度受限：基本面（超时），以下结论仅基于已获取数据。"
+    )
+
+
+def test_single_stock_report_respects_report_summary_only_parity_with_viewmodel():
+    from src.config import Config
+
+    overview = {
+        "subject": {"code": "600519", "market": "cn"},
+        "blocks": [
+            {"key": "quote", "status": "available"},
+            {"key": "daily_bars", "status": "available"},
+            {"key": "technical", "status": "available"},
+            {
+                "key": "fundamentals",
+                "status": "fetch_failed",
+                "warnings": ["fundamental_timeout"],
+                "missing_reasons": ["fundamental_pipeline_failed"],
+            },
+            {"key": "chip", "status": "missing", "missing_reasons": ["chip_distribution_missing"]},
+        ],
+    }
+    result = _make_result(report_language="zh", overview=overview)
+    expected_line = format_non_news_degraded_dimensions_line(overview, report_language="zh")
+    assert expected_line
+
+    summary_cfg = Config(
+        report_language="zh",
+        report_summary_only=True,
+        single_stock_notify=True,
+        report_type="simple",
+    )
+    with patch("src.notification.get_config", return_value=summary_cfg):
+        service = NotificationService()
+        single_text = service.generate_single_stock_report(result)
+        vm_summary = service.build_report_viewmodel([result], summary_only=True)
+        tg_summary = "\n".join(render_telegram_html_chunks(vm_summary))
+
+    assert expected_line not in single_text
+    assert expected_line not in strip_telegram_html_tags(tg_summary)
+
+
+def test_legacy_persisted_cn_etf_and_index_snapshots_never_emit_false_degraded_warnings():
+    history_service = HistoryService.__new__(HistoryService)
+
+    # 1. Pre-upgrade persisted CN ETF (510300): chip was saved as missing without chip_not_supported,
+    # and fundamentals was saved as partial without structural_partial_only
+    legacy_etf_overview = {
+        "subject": {"code": "510300", "stock_name": "沪深300ETF", "market": "cn"},
+        "blocks": [
+            {"key": "quote", "status": "available"},
+            {"key": "daily_bars", "status": "available"},
+            {"key": "technical", "status": "available"},
+            {"key": "fundamentals", "status": "partial", "warnings": [], "missing_reasons": []},
+            {"key": "chip", "status": "missing", "warnings": [], "missing_reasons": ["chip_distribution_missing"]},
+        ],
+    }
+    etf_raw = _make_result(code="510300", name="沪深300ETF", report_language="zh").to_dict()
+    etf_record = SimpleNamespace(
+        id=101,
+        code="510300",
+        name="沪深300ETF",
+        sentiment_score=65,
+        trend_prediction="震荡",
+        operation_advice="持有",
+        analysis_summary="ETF 趋势平稳。",
+        news_content="",
+        created_at=None,
+        raw_result=json.dumps(etf_raw, ensure_ascii=False),
+        context_snapshot=json.dumps({"analysis_context_pack_overview": legacy_etf_overview}, ensure_ascii=False),
+    )
+    rebuilt_etf = history_service._rebuild_analysis_result(etf_raw, etf_record)
+    assert non_news_degraded_dimensions_disclosure(rebuilt_etf, "zh") == ""
+    assert "部分数据维度受限" not in history_service._generate_single_stock_markdown(rebuilt_etf, etf_record)
+
+    # 2. Pre-upgrade persisted CN Index (sh000001 and 000300.SH): chip and fundamentals saved as missing
+    for idx_code in ("sh000001", "000300.SH"):
+        legacy_idx_overview = {
+            "subject": {"code": idx_code, "stock_name": "指数", "market": "cn"},
+            "blocks": [
+                {"key": "quote", "status": "available"},
+                {"key": "daily_bars", "status": "available"},
+                {"key": "technical", "status": "available"},
+                {
+                    "key": "fundamentals",
+                    "status": "missing",
+                    "warnings": [],
+                    "missing_reasons": ["fundamental_context_missing"],
+                },
+                {
+                    "key": "chip",
+                    "status": "missing",
+                    "warnings": [],
+                    "missing_reasons": ["chip_distribution_missing"],
+                },
+            ],
+        }
+        assert format_non_news_degraded_dimensions_line(legacy_idx_overview, report_language="zh") == ""
+
+    # Genuine core bar failure on an index still surfaces cleanly
+    degraded_idx_overview = {
+        "subject": {"code": "sh000001", "stock_name": "上证指数", "market": "cn"},
+        "blocks": [
+            {"key": "quote", "status": "available"},
+            {"key": "daily_bars", "status": "missing", "missing_reasons": ["daily_bars_missing"]},
+            {"key": "technical", "status": "available"},
+            {"key": "chip", "status": "missing", "missing_reasons": ["chip_distribution_missing"]},
+        ],
+    }
+    assert format_non_news_degraded_dimensions_line(degraded_idx_overview, report_language="zh") == (
+        "⚠️ 部分数据维度受限：日线（缺失），以下结论仅基于已获取数据。"
+    )
+
+
+def test_pushplus_html_webview_card_and_markdown_fallback_render_degraded_line_once():
+    from src.config import Config
+    from src.notification_sender.pushplus_sender import PushplusSender
+
+    overview = {
+        "subject": {"code": "600519", "market": "cn"},
+        "blocks": [
+            {"key": "quote", "status": "available"},
+            {"key": "daily_bars", "status": "available"},
+            {"key": "technical", "status": "available"},
+            {
+                "key": "fundamentals",
+                "status": "fetch_failed",
+                "warnings": ["fundamental_timeout"],
+                "missing_reasons": ["fundamental_pipeline_failed"],
+            },
+        ],
+    }
+    result = _make_result(report_language="zh", overview=overview)
+    expected_line = format_non_news_degraded_dimensions_line(overview, report_language="zh")
+    md_full = render("markdown", [result], report_date="2026-05-24", summary_only=False)
+    assert md_full is not None
+    vm = build_dashboard_viewmodel([result], report_language="zh", report_date="2026-05-24")
+
+    # 1. Native HTML card path (webview=True, <= 19.5KB)
+    sender_html = PushplusSender(SimpleNamespace(pushplus_token="tok-test", pushplus_max_bytes=20000))
+    captured_html = []
+    with patch.object(
+        sender_html,
+        "_send_pushplus_message",
+        side_effect=lambda api_url, body, title, **kw: (captured_html.append((body, kw)), True)[1],
+    ):
+        assert sender_html.send_to_pushplus(md_full, title="测试报告", viewmodel=vm) is True
+    assert len(captured_html) == 1
+    html_body, html_kw = captured_html[0]
+    assert html_kw.get("template") == "html"
+    assert html_body.count(expected_line) == 1
+    assert ".tint.amber{background:#623712" in html_body
+
+    # 2. Markdown fallback path when HTML card exceeds byte cap
+    sender_md = PushplusSender(SimpleNamespace(pushplus_token="tok-test", pushplus_max_bytes=2500))
+    captured_md = []
+    with patch.object(
+        sender_md,
+        "_send_pushplus_message",
+        side_effect=lambda api_url, body, title, **kw: (captured_md.append((body, kw)), True)[1],
+    ):
+        assert sender_md.send_to_pushplus(md_full, title="测试报告", viewmodel=vm) is True
+    assert len(captured_md) >= 1
+    md_joined = "\n".join(body for body, _ in captured_md)
+    assert all(kw.get("template") != "html" for _, kw in captured_md)
+    assert md_joined.count(expected_line) == 1
