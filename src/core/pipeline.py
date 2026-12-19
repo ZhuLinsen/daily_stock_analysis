@@ -685,6 +685,7 @@ class StockAnalysisPipeline:
         analysis_target: Optional[AnalysisTarget] = None,
         *,
         portfolio_context: Optional[Dict[str, Any]] = None,
+        cross_asset_cutoff_at: Optional[datetime] = None,
     ) -> Optional[AnalysisResult]:
         """
         分析单只股票（增强版：含量比、换手率、筹码分析、多维度情报）
@@ -1145,6 +1146,11 @@ class StockAnalysisPipeline:
                     market,
                     target_date=daily_market_target_date,
                     stock_code=code,
+                    cutoff_at=cross_asset_cutoff_at
+                    or self._extract_cross_asset_cutoff(
+                        market_phase_context,
+                        market_phase_context_dict,
+                    ),
                 ),
                 report_language=report_language,
             )
@@ -2784,25 +2790,43 @@ class StockAnalysisPipeline:
         target_context["daily_market_context"] = safe_context
         target_context["daily_market_context_summary"] = prompt_section
 
+    @staticmethod
+    def _extract_cross_asset_cutoff(
+        market_phase_context: Any,
+        market_phase_context_dict: Any,
+    ) -> Optional[datetime]:
+        """Extract the frozen aware analysis timestamp from the market phase context."""
+        candidate = getattr(market_phase_context, "market_local_time", None)
+        if isinstance(candidate, datetime) and candidate.tzinfo is not None and candidate.utcoffset() is not None:
+            return candidate
+        if isinstance(market_phase_context_dict, dict):
+            raw_time = market_phase_context_dict.get("market_local_time")
+            if isinstance(raw_time, str) and raw_time.strip():
+                text = raw_time.strip()
+                if text.endswith("Z"):
+                    text = text[:-1] + "+00:00"
+                try:
+                    parsed = datetime.fromisoformat(text)
+                except ValueError:
+                    return None
+                if parsed.tzinfo is not None and parsed.utcoffset() is not None:
+                    return parsed
+        return None
+
     def _load_cross_asset_context(
         self,
         market: str,
         *,
         target_date: Optional[date] = None,
         stock_code: Optional[str] = None,
+        cutoff_at: Optional[datetime] = None,
     ) -> Optional[CrossAssetContext]:
-        """Load the low-sensitivity cross-asset context (Issue #1910).
+        """Load the low-sensitivity cross-asset context (Issue #1910 / #2823).
 
         Mirrors ``_load_daily_market_context``: strict switch short-circuit +
-        all-swallowing ``try/except`` → ``None``. When the switch is off the
+        all-swallowing ``try/except`` -> ``None``. When the switch is off the
         pipeline performs zero cross-asset work: no fetching, no prompt
         injection.
-
-        Note: the config gate requires the attribute to be explicitly ``True``.
-        With the opt-in default (``cross_asset_context_enabled=False``) an
-        unconfigured deployment has zero cross-asset behaviour; config objects
-        predating the field (legacy snapshots / lightweight test stubs) are
-        treated as disabled as well.
         """
         if getattr(self.config, "cross_asset_context_enabled", None) is not True:
             return None
@@ -2810,11 +2834,14 @@ class StockAnalysisPipeline:
         try:
             trade_date = target_date or date.today()
             service = get_default_cross_asset_context_service()
+            kwargs: Dict[str, Any] = {"config": self.config}
+            if cutoff_at is not None:
+                kwargs["cutoff_at"] = cutoff_at
             return service.get_context(
                 market,
                 trade_date,
                 stock_code,
-                config=self.config,
+                **kwargs,
             )
         except Exception as exc:
             logger.warning("Failed to load cross-asset context, continuing stock analysis: %s", exc, exc_info=True)
@@ -4550,6 +4577,8 @@ class StockAnalysisPipeline:
         current_time: Optional[datetime] = None,
         force_refresh: bool = False,
         analysis_target: Optional[AnalysisTarget] = None,
+        *,
+        cross_asset_cutoff_at: Optional[datetime] = None,
     ) -> Optional[AnalysisResult]:
         """
         处理单只股票的完整流程
@@ -4630,6 +4659,11 @@ class StockAnalysisPipeline:
                 analyze_kwargs["current_time"] = current_time
             if analysis_target is not None:
                 analyze_kwargs["analysis_target"] = analysis_target
+            if cross_asset_cutoff_at is not None and _supports_explicit_keyword(
+                self.analyze_stock,
+                "cross_asset_cutoff_at",
+            ):
+                analyze_kwargs["cross_asset_cutoff_at"] = cross_asset_cutoff_at
             explicit_portfolio_context = getattr(self, "portfolio_context", None)
             if not isinstance(explicit_portfolio_context, dict):
                 hydrated_portfolio_context = self._resolve_local_portfolio_context(

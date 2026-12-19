@@ -148,3 +148,19 @@ def test_ma_alignment_requires_an_available_average(call_tool, daily_bars, perio
     assert result["ma"]["ma20"] is None
     assert result["total_ma_count"] == result["above_ma_count"] == count
     assert result["ma_alignment"] == alignment
+
+
+@pytest.mark.parametrize(("closes", "volumes", "up", "down", "pattern"), [
+    ([10] * 6, [100] * 6, 0, 0, "量价关系中性"),
+    ([10, 11, 11, 10, 11, 12], [900, 100, 500, 60, 100, 100], 100, 60, "量价配合良好"),
+    ([10, 11, 12, 13, 14, 15], [100] * 6, 100, 0, "量价关系中性"),
+    ([10, 9, 8, 7, 6, 5], [100] * 6, 0, 100, "量价关系中性"),
+])
+def test_volume_analysis_compares_only_observed_directions(
+    call_tool, daily_bars, closes, volumes, up, down, pattern,
+):
+    daily_bars(closes, volumes)
+    result = call_tool("get_volume_analysis")
+    assert result["avg_up_day_volume"] == up
+    assert result["avg_down_day_volume"] == down
+    assert result["pattern"].startswith(pattern)
