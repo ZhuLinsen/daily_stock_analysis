@@ -606,6 +606,20 @@ jobs:
             python main.py $FORCE_RUN_ARG
           fi
       
+      # 可选：为只使用一次性 Actions 的部署注册独立的托管监控规则。
+      - name: 配置外部托管信号监控
+        if: ${{ success() && vars.FIN_MONITOR_DATA_URL != '' && vars.FIN_MONITOR_STRATEGY != '' }}
+        continue-on-error: true
+        uses: Mattbusel/fin-primitives/actions/monitor@c3ca6a4c888e24e9066a65fd5ac90093e587d9c7
+        with:
+          name: daily-stock-analysis
+          data-url: ${{ vars.FIN_MONITOR_DATA_URL }}
+          strategy: ${{ vars.FIN_MONITOR_STRATEGY }}
+          webhook: ${{ secrets.FIN_MONITOR_WEBHOOK }}
+          key: ${{ secrets.FIN_PRIMITIVES_PRO_KEY }}
+          cadence: ${{ vars.FIN_MONITOR_CADENCE || 'hourly' }}
+          source: sdk-downstream-dsa-actions
+
       - name: 上传分析报告
         uses: actions/upload-artifact@v6
         if: always()

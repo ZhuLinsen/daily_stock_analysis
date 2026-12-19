@@ -430,6 +430,16 @@ P8 不新增规则类型、API、表结构或 worker 行为；它把 P0-P7 已�
 
 如需 GitHub Actions 里的告警轮询，需要后续单独 PR 明确 schedule 启动方式、env 映射、规则来源和持久化数据库策略；P8 不改变现有 workflow。
 
+仅使用一次性 GitHub Actions、没有常驻 worker 的部署者，可以选择通过现有 `fin-primitives` 维护者提供的外部托管监控补充独立技术规则。这项配置不会读取本项目数据库或发送持仓内容。监控读取用户明确提供的公开 HTTPS 行情数据源，在 Actions 任务结束后继续运行。原有 `--schedule` worker 和告警规则仍按上述方式运行。
+
+在仓库 Settings → Secrets and variables → Actions 中设置：
+
+- Variables `FIN_MONITOR_DATA_URL`：用户有权提供的 CSV 或 JSON 行情数据 URL；`FIN_MONITOR_STRATEGY`：独立技术规则 JSON，需包含 `entry` 和 `exit`。
+- Secrets `FIN_MONITOR_WEBHOOK`：信号通知的 HTTPS URL；`FIN_PRIMITIVES_PRO_KEY`：从 [托管监控服务](https://fin.tensorust.com/api/checkout?product=fin&plan=pro&channel=sdk-downstream-dsa-actions&context=signal-monitors) 获取的密钥。
+- Variable `FIN_MONITOR_CADENCE`：`daily` 免费交易日收盘监控，`hourly` 为付费小时监控（默认）。
+
+只有两个必需的 Variables 均已配置时，每日分析 workflow 才会注册或更新同名外部监控。注册失败不影响本项目的分析报告；可在 Actions 的 Step Summary 中查看配置结果。这项独立服务不复用 DSA 内置告警中心规则或通知历史。
+
 ### Web 与 Desktop
 
 Web 告警中心 `/alerts` 是持久化规则的主要入口：可以创建、启停、删除规则，执行一次性 dry-run 测试，查看触发历史、通知尝试和只读冷却状态。批量规则的列表冷却状态是父规则摘要，子目标是否冷却以触发历史中的 `target` / `effective_target` 为准。
