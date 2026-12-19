@@ -297,7 +297,10 @@ def test_build_memory_context_never_carries_free_text_reason_code(isolated_db) -
     assert "miss_reasons=other" in context
 
 
-def test_get_stock_history_enriches_completed_backtest_outcomes(isolated_db) -> None:
+def test_get_stock_history_enriches_completed_backtest_outcomes(isolated_db, monkeypatch) -> None:
+    config = Config.get_instance()
+    monkeypatch.setattr(config, "backtest_eval_window_days", 5)
+    monkeypatch.setattr(config, "backtest_engine_version", "v1.2")
     completed_ts = datetime.now().replace(microsecond=0) - timedelta(days=10)
     pending_ts = datetime.now().replace(microsecond=0) - timedelta(days=2)
     completed_date = completed_ts.date().isoformat()
@@ -333,8 +336,9 @@ def test_get_stock_history_enriches_completed_backtest_outcomes(isolated_db) -> 
                 eval_window_days=5,
                 engine_version="v1",
                 eval_status="completed",
-                evaluated_at=completed_ts + timedelta(days=5),
+                evaluated_at=completed_ts + timedelta(days=8),
                 stock_return_pct=1.2,
+                direction_expected="up",
                 direction_correct=False,
                 outcome="loss",
             ),
@@ -346,8 +350,20 @@ def test_get_stock_history_enriches_completed_backtest_outcomes(isolated_db) -> 
                 eval_status="completed",
                 evaluated_at=completed_ts + timedelta(days=6),
                 stock_return_pct=3.5,
+                direction_expected="up",
                 direction_correct=True,
                 outcome="win",
+            ),
+            BacktestResult(
+                analysis_history_id=completed_row.id,
+                code="600519",
+                eval_window_days=10,
+                engine_version="v1.2",
+                eval_status="completed",
+                stock_return_pct=-5,
+                direction_expected="up",
+                direction_correct=False,
+                outcome="loss",
             ),
             BacktestResult(
                 analysis_history_id=completed_row.id,
@@ -382,3 +398,41 @@ def test_get_stock_history_enriches_completed_backtest_outcomes(isolated_db) -> 
     assert by_date[pending_date].outcome_5d is None
     assert by_date[pending_date].outcome_20d is None
     assert by_date[pending_date].was_correct is None
+
+    agent = _make_agent(memory)
+    ctx = AgentContext(query="q", stock_code="600519")
+    prompt = agent._build_memory_context(ctx)
+    assert "backtest_engine=v1.2" in prompt
+    assert "was_correct=True (window=5d)" in prompt
+    monkeypatch.setattr(config, "backtest_eval_window_days", 10)
+    assert "was_correct=False (window=10d)" in agent._build_memory_context(ctx)
+    monkeypatch.setattr(config, "backtest_eval_window_days", 15)
+    assert "was_correct=" not in agent._build_memory_context(ctx)
+    monkeypatch.setattr(config, "backtest_eval_window_days", 5)
+    monkeypatch.setattr(config, "backtest_engine_version", "v1")
+    legacy = agent._build_memory_context(ctx)
+    assert "outcome_5d=1.2" in legacy
+    assert "outcome_20d=" not in legacy
+    assert "was_correct=False (window=5d)" in legacy
+
+
+def test_korean_buy_signal_never_inherits_flat_backtest_verdict(isolated_db, monkeypatch):
+    config = Config.get_instance()
+    monkeypatch.setattr(config, "backtest_eval_window_days", 5)
+    with isolated_db.session_scope() as session:
+        row = AnalysisHistory(
+            query_id="ko-buy", code="600519", name="test", report_type="detailed",
+            operation_advice="매수", raw_result=json.dumps({"decision_type": "buy"}),
+        )
+        session.add(row)
+        session.flush()
+        session.add(BacktestResult(
+            analysis_history_id=row.id, code=row.code, eval_window_days=5,
+            engine_version=config.backtest_engine_version, eval_status="completed",
+            stock_return_pct=5, direction_expected="flat", direction_correct=False,
+        ))
+    agent = _make_agent(AgentMemory(enabled=True))
+    prompt = agent._build_memory_context(AgentContext(query="q", stock_code="600519"))
+    assert "signal=buy" in prompt
+    assert "outcome_5d=5.0" in prompt
+    assert "was_correct=" not in prompt

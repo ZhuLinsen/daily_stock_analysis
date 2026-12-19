@@ -467,8 +467,12 @@ class BaseAgent(ABC):
                     parts.append(f"outcome_5d={entry.outcome_5d}")
                 if entry.outcome_20d is not None:
                     parts.append(f"outcome_20d={entry.outcome_20d}")
-                if entry.was_correct is not None:
-                    parts.append(f"was_correct={entry.was_correct}")
+                version = getattr(entry, "engine_version", None)
+                if version:
+                    parts.append(f"backtest_engine={version}")
+                days = getattr(entry, "evaluation_days", None)
+                if entry.was_correct is not None and days:
+                    parts.append(f"was_correct={entry.was_correct} (window={days}d)")
                 lines.append("- " + ", ".join(parts))
             lines.append("Use this memory as context only; do not copy it verbatim into the final answer.")
             sections.append("\n".join(lines))

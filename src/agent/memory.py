@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -57,6 +58,8 @@ class AnalysisMemoryEntry:
     outcome_5d: Optional[float] = None  # % change after 5 days
     outcome_20d: Optional[float] = None  # % change after 20 days
     was_correct: Optional[bool] = None
+    evaluation_days: Optional[int] = None
+    engine_version: Optional[str] = None
 
 
 @dataclass
@@ -143,6 +146,7 @@ class AgentMemory:
 
         try:
             from src.storage import get_db
+            from src.report_language import localize_operation_advice
             db = get_db()
             records = db.get_analysis_history(code=stock_code, limit=limit)
             history_ids = [
@@ -162,7 +166,7 @@ class AgentMemory:
                 elif isinstance(getattr(r, "raw_result", None), dict):
                     raw_result = dict(r.raw_result)
 
-                signal = raw_result.get("decision_type") or getattr(r, "operation_advice", "") or "hold"
+                signal = raw_result.get("decision_type") or getattr(r, "operation_advice", "")
                 price_at_analysis = raw_result.get("current_price")
                 if price_at_analysis is None:
                     price_at_analysis = 0.0
@@ -170,15 +174,24 @@ class AgentMemory:
                 record_id = getattr(r, "id", None)
                 outcome = outcomes_by_history_id.get(int(record_id), {}) if isinstance(record_id, int) else {}
 
+                # Only attach a verdict when the stored direction actually
+                # evaluates the signal shown in the prompt.
+                expected = {
+                    "Buy": "up", "Strong Buy": "up", "Sell": "down", "Strong Sell": "down",
+                    "Reduce": "down", "Hold": "not_down", "Watch": "flat",
+                }.get(localize_operation_advice(signal, "en"))
+                matches = expected is not None and expected == outcome.get("direction_expected")
                 entries.append(AnalysisMemoryEntry(
                     stock_code=stock_code,
                     date=(r.created_at.date().isoformat() if getattr(r, "created_at", None) else ""),
-                    signal=signal,
+                    signal=signal or "hold",
                     sentiment_score=getattr(r, "sentiment_score", 50) or 50,
                     price_at_analysis=float(price_at_analysis or 0.0),
                     outcome_5d=outcome.get("outcome_5d"),
                     outcome_20d=outcome.get("outcome_20d"),
-                    was_correct=outcome.get("was_correct"),
+                    was_correct=outcome.get("was_correct") if matches else None,
+                    evaluation_days=outcome.get("evaluation_days") if matches else None,
+                    engine_version=outcome.get("engine_version"),
                 ))
             return entries
         except Exception as exc:
@@ -192,8 +205,12 @@ class AgentMemory:
             return {}
         try:
             from sqlalchemy import select
+            from src.config import get_config
             from src.storage import BacktestResult
 
+            config = get_config()
+            version = config.backtest_engine_version
+            days = config.backtest_eval_window_days
             with db.session_scope() as session:
                 rows = session.execute(
                     select(
@@ -201,59 +218,29 @@ class AgentMemory:
                         BacktestResult.eval_window_days,
                         BacktestResult.stock_return_pct,
                         BacktestResult.direction_correct,
-                        BacktestResult.outcome,
-                        BacktestResult.evaluated_at,
-                        BacktestResult.id,
+                        BacktestResult.direction_expected,
                     ).where(
                         BacktestResult.analysis_history_id.in_(history_ids),
                         BacktestResult.eval_status == "completed",
+                        BacktestResult.engine_version == version,
+                        BacktestResult.eval_window_days.in_({5, 20, days}),
                     )
                 ).all()
         except Exception as exc:
             logger.debug("[AgentMemory] _load_backtest_outcomes failed: %s", exc)
             return {}
 
-        # Keep the latest completed row per (analysis_history_id, eval_window_days).
-        by_history_window: Dict[int, Dict[int, Any]] = {}
-        for row in rows:
-            hid, window, ret_pct, dir_ok, outcome_str, eval_at, row_id = row
-            win_map = by_history_window.setdefault(int(hid), {})
-            key = int(window)
-            sort_key = (eval_at.isoformat() if eval_at is not None else "", int(row_id or 0))
-            prev = win_map.get(key)
-            if prev is None or sort_key >= prev["sort_key"]:
-                win_map[key] = {
-                    "sort_key": sort_key,
-                    "stock_return_pct": (float(ret_pct) if isinstance(ret_pct, (int, float)) and not isinstance(ret_pct, bool) else None),
-                    "direction_correct": dir_ok if isinstance(dir_ok, bool) else None,
-                    "outcome": (str(outcome_str).strip().lower() if outcome_str is not None else ""),
-                }
-
+        # Unique per history id, window and engine. Never substitute another
+        # window's verdict or infer direction correctness from position P&L.
         results: Dict[int, Dict[str, Any]] = {}
-        for hid, win_map in by_history_window.items():
-            # Prefer default 10d window for was_correct, then 20d, 5d, or latest available window.
-            primary = None
-            for preferred_window in (10, 20, 5):
-                if preferred_window in win_map:
-                    primary = win_map[preferred_window]
-                    break
-            if primary is None and win_map:
-                primary = win_map[max(win_map)]
-
-            was_correct: Optional[bool] = None
-            if primary is not None:
-                if primary["direction_correct"] is not None:
-                    was_correct = primary["direction_correct"]
-                elif primary["outcome"] == "win":
-                    was_correct = True
-                elif primary["outcome"] == "loss":
-                    was_correct = False
-
-            results[hid] = {
-                "outcome_5d": win_map[5]["stock_return_pct"] if 5 in win_map else None,
-                "outcome_20d": win_map[20]["stock_return_pct"] if 20 in win_map else None,
-                "was_correct": was_correct,
-            }
+        for hid, window, ret_pct, correct, expected in rows:
+            if ret_pct is None or not math.isfinite(ret_pct):
+                continue
+            entry = results.setdefault(hid, {"engine_version": version})
+            if window in (5, 20):
+                entry[f"outcome_{window}d"] = float(ret_pct)
+            if window == days and isinstance(correct, bool):
+                entry.update(was_correct=correct, evaluation_days=days, direction_expected=expected)
         return results
 
     # -----------------------------------------------------------------

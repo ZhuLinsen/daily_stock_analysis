@@ -2051,6 +2051,8 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 
 ## Agent 工具数据缓存与持久化
 
+多 Agent 开启 `AGENT_MEMORY_ENABLED=true` 后，历史摘要可附上当前 `BACKTEST_ENGINE_VERSION` 已完成的 5 日和 20 日收益。只有 `BACKTEST_EVAL_WINDOW_DAYS` 指定窗口的回测方向与展示信号一致时，摘要才给出方向对错并注明窗口。缺少对应结果时保留历史信号，不借用其他版本或期限的判定。
+
 - `get_daily_history` 会先尝试复用本地 `stock_daily` 日线缓存；缓存新鲜且至少覆盖首页默认的 30 条记录时，不再重复请求外部数据源。
 - `get_daily_history` 的 `volume_ratio` 在前期均量非正、无法计算时为 `null`（首根日线仍为 `1.0`）。趋势分析的五日量比缺少有效分母时也返回空值，避免误判为缩量；前期均量为正且当日成交量为零时，量比仍为零。旧缓存中已有的有限量比保留原值。首次读取与命中缓存时，缺失的日涨跌幅（例如长桥首根日线的 `pct_chg`）均返回 `null`。价格或成交量恒定时，`get_volume_analysis` 的量价相关系数返回 `null`，其余指标照常返回。
 - 当 Agent 请求的天数多于本地缓存记录数时，工具会返回实际可用记录，并通过 `partial_cache=true`、`requested_days`、`actual_records` 标明这是部分缓存命中。
