@@ -16,7 +16,7 @@ import sys
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | %(pathname)s:%(lineno)d | %(message)s"
@@ -86,6 +86,7 @@ def setup_logging(
     console_level: Optional[int] = None,
     debug: bool = False,
     extra_quiet_loggers: Optional[List[str]] = None,
+    configure_handler: Optional[Callable[[logging.Handler], None]] = None,
 ) -> None:
     """
     统一的日志系统初始化
@@ -101,6 +102,7 @@ def setup_logging(
         console_level: 控制台日志级别（可选，优先于 debug 参数）
         debug: 是否启用调试模式（控制台输出 DEBUG 级别）
         extra_quiet_loggers: 额外需要降低日志级别的第三方库列表
+        configure_handler: 可选，仅针对本次创建的处理器，在写入初始化消息前配置
     """
     # 确定控制台日志级别
     if console_level is not None:
@@ -156,6 +158,9 @@ def setup_logging(
     debug_handler.setLevel(logging.DEBUG)
     debug_handler.setFormatter(rel_formatter)
     root_logger.addHandler(debug_handler)
+    if configure_handler is not None:
+        for handler in (console_handler, file_handler, debug_handler):
+            configure_handler(handler)
 
     # 降低第三方库的日志级别
     quiet_loggers = DEFAULT_QUIET_LOGGERS.copy()
