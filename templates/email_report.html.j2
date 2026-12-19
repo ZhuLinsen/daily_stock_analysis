@@ -216,6 +216,9 @@ body{padding:8px 4px!important}
 {% if s.empty_news_disclosure %}
 <div class="tint amber" style="border:1px solid #fde68a;border-radius:6px;padding:7px 10px;font-size:12px;margin-bottom:10px;word-break:break-word">{{ s.empty_news_disclosure }}</div>
 {% endif %}
+{% if s.degraded_dimensions_disclosure %}
+<div class="tint amber" style="border:1px solid #fde68a;border-radius:6px;padding:7px 10px;font-size:12px;margin-bottom:10px;word-break:break-word">{{ s.degraded_dimensions_disclosure }}</div>
+{% endif %}
 {% if s.risk_alerts %}
 <table role="presentation" class="w tint red" cellpadding="0" cellspacing="0" style="border:1px solid #fecaca;border-left:3px solid #dc2626;border-radius:0 6px 6px 0;margin-bottom:12px">
 <tr><td style="padding:9px 12px">

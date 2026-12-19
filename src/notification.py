@@ -24,6 +24,7 @@ from datetime import datetime
 from typing import List, Dict, Any, Mapping, Optional, Sequence, Tuple, TYPE_CHECKING
 from enum import Enum
 
+from src.analysis_context_pack_overview import non_news_degraded_dimensions_disclosure
 from src.config import Config, get_config
 from src.enums import ReportType
 from src.market_phase_summary import format_public_market_status_line, format_public_phase_pack_excerpt
@@ -1342,6 +1343,9 @@ class NotificationService(
                     f"**Confidence：{confidence_stars}**",
                     "",
                 ])
+                degraded_disclosure = non_news_degraded_dimensions_disclosure(result, report_language)
+                if degraded_disclosure:
+                    report_lines.extend([degraded_disclosure, ""])
                 self._append_market_snapshot(report_lines, result)
 
                 # 核心看点
@@ -1715,6 +1719,9 @@ class NotificationService(
                     f"## {signal_emoji} {stock_name} ({result.code})",
                     "",
                 ])
+                degraded_disclosure = non_news_degraded_dimensions_disclosure(result, report_language)
+                if degraded_disclosure:
+                    report_lines.extend([degraded_disclosure, ""])
                 # ========== 舆情与基本面概览（放在最前面）==========
                 intel = dashboard.get('intelligence') if isinstance(dashboard, dict) else None
                 intel = intel if isinstance(intel, dict) else {}
@@ -2071,6 +2078,9 @@ class NotificationService(
                 news_disclosure = self._empty_news_disclosure(result, report_language)
                 if news_disclosure:
                     info_lines.append(news_disclosure)
+                degraded_disclosure = non_news_degraded_dimensions_disclosure(result, report_language)
+                if degraded_disclosure:
+                    info_lines.append(degraded_disclosure)
 
                 # 业绩预期
                 if intel.get('earnings_outlook'):
@@ -2386,6 +2396,17 @@ class NotificationService(
             lines.append("")
             lines.append(news_disclosure)
             info_added = True
+        degraded_disclosure = (
+            ""
+            if bool(getattr(self, "_report_summary_only", False))
+            else non_news_degraded_dimensions_disclosure(result, report_language)
+        )
+        if degraded_disclosure:
+            if not info_added:
+                lines.append(f"### 📰 {labels['info_heading']}")
+                lines.append("")
+                info_added = True
+            lines.append(degraded_disclosure)
         if intel:
             if intel.get('earnings_outlook'):
                 if not info_added:

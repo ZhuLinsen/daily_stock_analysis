@@ -4266,6 +4266,14 @@ class DataFetcherManager:
         if market != "hk" or not FutuFetcher.has_configured_endpoint():
             return _use_yfinance()
 
+        def _use_yfinance_with_futu_cf_errors(cf_errors: List[str]):
+            yf_payload, yf_err, yf_ms, yf_provider = _use_yfinance()
+            if cf_errors and isinstance(yf_payload, dict):
+                yf_copy = dict(yf_payload)
+                yf_copy["_futu_capital_flow_errors"] = list(cf_errors)
+                return yf_copy, yf_err, yf_ms, yf_provider
+            return yf_payload, yf_err, yf_ms, yf_provider
+
         futu_fetcher = getattr(self, "_futu_fundamental_fetcher", None)
         if futu_fetcher is None:
             try:
@@ -4273,7 +4281,7 @@ class DataFetcherManager:
                 self._futu_fundamental_fetcher = futu_fetcher
             except Exception as exc:  # noqa: BLE001 - fail open to yfinance
                 logger.warning("[futu-fundamental] fetcher init failed, using yfinance: %s", exc)
-                return _use_yfinance()
+                return _use_yfinance_with_futu_cf_errors([f"capital_flow:futu init failed: {exc}"])
 
         adapter = FutuFundamentalAdapter(futu_fetcher)
         futu_payload, futu_err, futu_ms = self._run_with_retry(
@@ -4312,7 +4320,15 @@ class DataFetcherManager:
                 stock_code,
                 futu_payload.get("status"),
             )
-        return _use_yfinance()
+            futu_cf_errors = [
+                str(err)
+                for err in (futu_payload.get("errors") or [])
+                if isinstance(err, str)
+                and (err.startswith("capital_flow:") or err.startswith("futu_adapter:"))
+            ]
+            return _use_yfinance_with_futu_cf_errors(futu_cf_errors)
+        futu_cf_errors = [f"capital_flow:{futu_err}"] if futu_err else []
+        return _use_yfinance_with_futu_cf_errors(futu_cf_errors)
 
     def _build_offshore_fundamental_context(
         self,
@@ -4467,12 +4483,32 @@ class DataFetcherManager:
             if isinstance(bundle_payload.get("capital_flow"), dict) and bundle_payload.get("capital_flow")
             else {}
         )
+        futu_cf_errors = [
+            str(err)
+            for err in (
+                *adapter_errors,
+                *(
+                    bundle_payload.get("_futu_capital_flow_errors")
+                    if isinstance(bundle_payload.get("_futu_capital_flow_errors"), list)
+                    else ()
+                ),
+            )
+            if isinstance(err, str)
+            and (err.startswith("capital_flow:") or err.startswith("futu_adapter:"))
+        ]
         if futu_capital_flow:
             result_ctx["capital_flow"] = self._build_fundamental_block(
                 "ok" if futu_capital_flow.get("latest") or futu_capital_flow.get("rows") else "partial",
                 futu_capital_flow,
                 bundle_chain,
                 [],
+            )
+        elif futu_cf_errors:
+            result_ctx["capital_flow"] = self._build_fundamental_block(
+                "failed",
+                {},
+                [{"provider": "futu.capital_flow", "result": "failed", "duration_ms": bundle_ms}],
+                futu_cf_errors,
             )
         else:
             result_ctx["capital_flow"] = self._build_fundamental_block(
