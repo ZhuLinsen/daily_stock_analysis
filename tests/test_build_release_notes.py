@@ -12,6 +12,7 @@ import pytest
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = ROOT_DIR / ".github" / "scripts" / "build_release_notes.py"
+RELEASE_WORKFLOW_PATH = ROOT_DIR / ".github" / "workflows" / "release.yml"
 
 
 def _load_release_notes_module():
@@ -310,3 +311,200 @@ def test_archive_matches_tagged_bullets_without_stripping_markdown_whitespace(mo
     archived = changelog.read_text(encoding="utf-8")
     assert archived.startswith("## [Unreleased]\n\n- later item  \n\n## [1.0.0]")
     assert archived.endswith("### 补充说明\n\n- released item  \n\n")
+
+
+def test_build_includes_download_matrix_matching_release_workflow_contract(monkeypatch, tmp_path) -> None:
+    module = _load_release_notes_module()
+    workflow_text = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert 'daily-stock-analysis-windows-installer-$env:RELEASE_TAG.exe' in workflow_text
+    assert 'daily-stock-analysis-windows-noinstall-$env:RELEASE_TAG.zip' in workflow_text
+    assert 'daily-stock-analysis-macos-${{ matrix.arch }}-${RELEASE_TAG}.dmg' in workflow_text
+    assert "arch: arm64" in workflow_text and "arch: x64" in workflow_text
+    assert "sha256sum * > SHA256SUMS.txt" in workflow_text
+
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [3.37.0]\n### 发布亮点\n- feat: 新增下载矩阵\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+    monkeypatch.setattr(module, "_run_git", lambda *args: "v3.37.0\nv3.36.0")
+    monkeypatch.setattr(module, "_contributors", lambda previous, tag: ["@octocat"])
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *args, **kwargs: "## What's Changed\n* Added desktop matrix (#2873)\n",
+    )
+    monkeypatch.setenv("GITHUB_REPOSITORY", "ZhuLinsen/daily_stock_analysis")
+
+    body = module.build("v3.37.0")
+
+    expected_assets = [
+        "daily-stock-analysis-windows-installer-v3.37.0.exe",
+        "daily-stock-analysis-windows-noinstall-v3.37.0.zip",
+        "daily-stock-analysis-macos-arm64-v3.37.0.dmg",
+        "daily-stock-analysis-macos-x64-v3.37.0.dmg",
+        "SHA256SUMS.txt",
+    ]
+    for asset in expected_assets:
+        expected_link = (
+            f"[`{asset}`](https://github.com/ZhuLinsen/daily_stock_analysis/releases/download/v3.37.0/{asset})"
+        )
+        assert expected_link in body
+
+    assert "latest.yml" not in body
+    assert ".blockmap" not in body
+    assert body.index("## v3.37.0") < body.index("### Downloads") < body.index("### Highlights")
+    assert body.index("### Highlights") < body.index("## What's Changed") < body.index("### Contributors")
+
+
+@pytest.mark.parametrize("raw_repo", [None, "", "   ", "../bad", "invalid-repo-name"])
+def test_build_download_matrix_falls_back_to_plain_filenames_without_valid_repo(
+    monkeypatch,
+    tmp_path,
+    raw_repo,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+    monkeypatch.setattr(module, "_run_git", lambda *args: "v1.2.0\nv1.1.0")
+    monkeypatch.setattr(module, "_contributors", lambda previous, tag: [])
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *args, **kwargs: "## What's Changed\n* Improved release notes (#2873)\n",
+    )
+    if raw_repo is None:
+        monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_REPOSITORY", raw_repo)
+
+    body = module.build("v1.2.0")
+
+    assert "### Downloads" in body
+    assert "/releases/download/" not in body
+    for asset in (
+        "daily-stock-analysis-windows-installer-v1.2.0.exe",
+        "daily-stock-analysis-windows-noinstall-v1.2.0.zip",
+        "daily-stock-analysis-macos-arm64-v1.2.0.dmg",
+        "daily-stock-analysis-macos-x64-v1.2.0.dmg",
+        "SHA256SUMS.txt",
+    ):
+        assert f"| `{asset}` |" in body
+    assert "latest.yml" not in body
+    assert ".blockmap" not in body
+
+
+def test_archive_strips_generated_downloads_section_and_preserves_other_sections(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    repo = "https://github.com/owner/project"
+    changelog = tmp_path / "CHANGELOG.md"
+    tagged_changelog = (
+        "# Changelog\n\n## [Unreleased]\n\n- [新功能] 已发布条目\n\n"
+        "## [1.0.0]\n\n### 发布亮点\n\n- 旧版本说明\n\n"
+        f"[Unreleased]: {repo}/compare/v1.0.0...HEAD\n"
+    )
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/project")
+
+    git_output = {
+        ("tag", "--merged", "v1.1.0", "--sort=-v:refname"): "v1.1.0\nv1.0.0",
+        ("show", "v1.1.0:docs/CHANGELOG.md"): tagged_changelog,
+        ("show", "v1.0.0:docs/CHANGELOG.md"): tagged_changelog.replace("- [新功能] 已发布条目\n", ""),
+    }
+    monkeypatch.setattr(module, "_run_git", lambda *args: git_output[args])
+    monkeypatch.setattr(module, "_contributors", lambda previous, tag: ["@octocat"])
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *args, **kwargs: "## What's Changed\n* Added download matrix (#2873)\n",
+    )
+    changelog.write_text("## [1.1.0]\n### 发布亮点\n- feat: 桌面端下载直链\n", encoding="utf-8")
+    generated_body = module.build("v1.1.0")
+    assert "### Downloads" in generated_body
+    assert "### Highlights\n- 桌面端下载直链" in generated_body
+
+    changelog.write_text(
+        tagged_changelog.replace("- [新功能] 已发布条目\n", "- [新功能] 已发布条目\n- [改进] 未发布条目\n"),
+        encoding="utf-8",
+    )
+
+    published = {
+        "isDraft": False,
+        "publishedAt": "2026-12-19T08:00:00Z",
+        "body": generated_body.replace("\n", "\r\n"),
+        "url": f"{repo}/releases/tag/v1.1.0",
+    }
+    monkeypatch.setattr(module.subprocess, "check_output", lambda *args, **kwargs: json.dumps(published))
+
+    module.archive_release("v1.1.0")
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert "### Downloads" not in archived
+    assert "release-downloads:" not in archived
+    assert "SHA256SUMS.txt" not in archived
+    assert "daily-stock-analysis-windows-installer-" not in archived
+    assert module._section_for(archived, "Unreleased") == "- [改进] 未发布条目"
+    assert module._section_for(archived, "1.1.0") == (
+        "### Highlights\n"
+        "- 桌面端下载直链\n\n"
+        "## What's Changed\n"
+        "* Added download matrix (#2873)\n\n"
+        "### Contributors\n"
+        "@octocat\n\n"
+        "### 补充说明\n\n"
+        "- [新功能] 已发布条目"
+    )
+    assert f"[Unreleased]: {repo}/compare/v1.1.0...HEAD" in archived
+    assert f"[1.1.0]: {repo}/releases/tag/v1.1.0" in archived
+
+    # Re-archiving must remain a no-op deduplicated by version header.
+    monkeypatch.setattr(module.subprocess, "check_output", lambda *a, **kw: pytest.fail("should not refetch"))
+    module.archive_release("v1.1.0")
+    assert changelog.read_text(encoding="utf-8") == archived
+
+
+def test_archive_strips_markerless_or_relocated_downloads_without_touching_unrelated_headings(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+
+    markerless = (
+        "### Downloads\n\n"
+        "| Platform | Architecture | Package | Download | Notes |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| Windows | x64 | Installer (`.exe`) | `daily-stock-analysis-windows-installer-v1.2.0.exe` | Recommended |\n\n"
+        "## What's Changed\n"
+        "* Preserved level-2 heading (#2873)"
+    )
+    assert module._strip_downloads_section(markerless) == "## What's Changed\n* Preserved level-2 heading (#2873)"
+
+    relocated_with_trailing_spaces = (
+        "### Highlights\n"
+        "- Hard break preserved  \n\n"
+        f"{module.DOWNLOADS_START_MARKER}\n"
+        "### Downloads\n\n"
+        "| Platform | Architecture | Package | Download | Notes |\n"
+        f"{module.DOWNLOADS_END_MARKER}"
+    )
+    assert module._strip_downloads_section(relocated_with_trailing_spaces) == (
+        "### Highlights\n- Hard break preserved  "
+    )
+
+    unrelated_downloads = "### Downloads\n- Added CSV report download endpoint (#9999)\n\n### Contributors\nMaintainers"
+    assert module._strip_downloads_section(unrelated_downloads) == unrelated_downloads
+
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+    only_downloads = "## v1.2.0\n\n" + "\n".join(module._downloads_section("v1.2.0", repo="owner/project"))
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *a, **kw: json.dumps({"isDraft": False, "publishedAt": "2026-12-19", "body": only_downloads}),
+    )
+    with pytest.raises(ValueError, match="published release notes"):
+        module.archive_release("v1.2.0")
+    assert changelog.read_text(encoding="utf-8") == "## [Unreleased]\n"
