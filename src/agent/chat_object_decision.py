@@ -162,6 +162,8 @@ def _qualification(text: str, operation) -> tuple[str, str]:
     boundaries = list(_CLAUSE.finditer(text[:operation.start()]))
     left = boundaries[-1].end() if boundaries else 0
     prefix = text[left:operation.start()]
+    if re.search(r"(?:不(?:再)?|停止|避免)\s*$", prefix):
+        return "denied", prefix
     if re.search(r"(?:不要|别|不想|不必|不用|无需|禁止)[^，。！？!?；;,\n]*$", prefix):
         return "denied", prefix
     if re.search(r"是否|要不要|能否|可否|如果|假如|假设|(?:^|\s)若", prefix):
