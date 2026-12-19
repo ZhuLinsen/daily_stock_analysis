@@ -5,6 +5,27 @@ import os
 import src.webui_frontend as webui_frontend
 
 
+def test_legacy_webui_preserves_api_bindings_and_warns_without_command_substitution(monkeypatch, capsys, caplog):
+    import webui
+
+    monkeypatch.delenv("WEBUI_HOST", raising=False)
+    monkeypatch.delenv("WEBUI_PORT", raising=False)
+    monkeypatch.setenv("API_HOST", "127.0.0.2")
+    monkeypatch.setenv("API_PORT", "8888")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr("src.config.setup_env", lambda: None)
+    monkeypatch.setattr("src.logging_config.setup_logging", lambda **kwargs: None)
+    calls = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **kw: calls.append((app, kw)))
+    assert webui.main() == 0
+    assert calls[0][1]["host"] == "127.0.0.2"
+    assert calls[0][1]["port"] == 8888
+    output = capsys.readouterr().out
+    assert "已弃用" in output
+    assert "webui.py is deprecated" in caplog.text
+    assert "--serve-only" not in output + caplog.text
+
+
 def _prepare_fake_repo(tmp_path, monkeypatch):
     repo_root = tmp_path / "repo"
     module_path = repo_root / "src" / "webui_frontend.py"
