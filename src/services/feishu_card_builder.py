@@ -726,15 +726,12 @@ def build_feishu_cards_v2(
     lang = str(getattr(viewmodel, "report_language", "zh") or "zh").strip().lower()
     ui = _ui(lang)
     is_dashboard = hasattr(viewmodel, "stocks")
-    footer_parts = [
-        p for p in (
-            getattr(viewmodel, "generated_at", ""),
-            ", ".join(getattr(viewmodel, "models_used", ()) or ()),
-            getattr(viewmodel, "disclaimer", ""),
-        )
-        if p
-    ]
-    footer = " · ".join(footer_parts)
+    raw_footer_parts = (
+        getattr(viewmodel, "generated_at", ""),
+        ", ".join(getattr(viewmodel, "models_used", ()) or ()),
+        getattr(viewmodel, "disclaimer", ""),
+    )
+    footer = " · ".join(escaped for p in raw_footer_parts if (escaped := _esc_md(p)))
 
     if not is_dashboard:
         elems = _build_market_review_elements(viewmodel, ui)
@@ -776,17 +773,21 @@ def build_feishu_cards_v2(
         cards.extend(mv_pages)
 
     if getattr(viewmodel, "summary_only", False) or not stocks:
-        summary_elems = [
-            {
+        summary_elems: List[Dict[str, Any]] = []
+        for s in stocks:
+            one = _esc_md(getattr(s, "one_sentence", ""))
+            summary_elems.append({
                 "tag": "markdown",
                 "content": (
-                    f"{s.signal_emoji} **{s.name} (`{s.code}`)** · {s.signal_text}"
+                    f"{_esc_md(getattr(s, 'signal_emoji', ''))} "
+                    f"**{_esc_md(getattr(s, 'name', ''))} (`{_esc_md(getattr(s, 'code', ''))}`)** "
+                    f"· {_esc_md(getattr(s, 'signal_text', ''))}"
                     + (f" · {ui['score']} {s.sentiment_score}" if s.sentiment_score is not None else "")
-                    + (f"\n  <font color='grey'>{s.one_sentence}</font>" if s.one_sentence else "")
+                    + (f"\n  <font color='grey'>{one}</font>" if one else "")
                 ),
-            }
-            for s in stocks
-        ] or [{"tag": "markdown", "content": getattr(viewmodel, "title", "")}]
+            })
+        if not summary_elems:
+            summary_elems = [{"tag": "markdown", "content": _esc_md(getattr(viewmodel, "title", ""))}]
         tmpl = "red" if (getattr(viewmodel, "sell_count", 0) or getattr(viewmodel, "alert_count", 0)) else (
             "green" if getattr(viewmodel, "buy_count", 0) else "orange"
         )

@@ -716,6 +716,65 @@ def test_feishu_card_v2_panel_contrast_escaping_and_fallback_tag_stripping():
     assert "22.40元" in fallback_md
 
 
+def test_feishu_card_v2_summary_only_and_footer_escape_untrusted_markdown():
+    tricky_summary = replace(
+        _sample_stock(
+            name="*ST示范 <at id=all>提醒</at>",
+            code="600`001",
+            signal_text="买入~观察 <a href='https://evil.example'>x</a>",
+        ),
+        one_sentence="关注 *MA5* 与 `支撑` <at id=all>全员</at> ~风险~ <font color='red'>x</font>",
+    )
+    tag_only_thesis = replace(
+        _sample_stock(name="正常股份", code="600002"),
+        one_sentence="<at id=all></at>",
+    )
+    vm_summary = replace(
+        _sample_dashboard(include_market=False, stocks=(tricky_summary, tag_only_thesis)),
+        summary_only=True,
+        models_used=("model*1 <at id=all>m</at>",),
+        disclaimer="*仅供参考* ~非投资建议~",
+    )
+    cards = build_feishu_cards_v2(vm_summary, keyword="[DSA*alert]")
+    assert len(cards) == 1
+    body_text = "\n".join(
+        el["content"]
+        for el in cards[0]["body"]["elements"]
+        if el.get("tag") == "markdown"
+    )
+
+    # Untrusted control tags are stripped and markdown metacharacters are escaped
+    assert "<at id=all>" not in body_text
+    assert "<a href=" not in body_text
+    assert r"\*ST示范" in body_text
+    assert r"600\`001" in body_text
+    assert r"买入\~观察" in body_text
+    assert r"关注 \*MA5\* 与 \`支撑\`" in body_text
+    assert r"\~风险\~" in body_text
+    assert r"model\*1" in body_text
+    assert r"\*仅供参考\* \~非投资建议\~" in body_text
+    # Tag-only thesis omits the empty grey subtitle line
+    assert "<font color='grey'></font>" not in body_text
+    # Webhook security keyword stays literal so Feishu keyword verification still matches
+    assert "<font color='grey'>[DSA*alert]</font>" in body_text
+
+    # Empty-stocks fallback title is also escaped
+    vm_empty = replace(
+        _sample_dashboard(include_market=False, stocks=()),
+        summary_only=True,
+        title="日报 *汇总* <at id=all>alert</at>",
+    )
+    empty_cards = build_feishu_cards_v2(vm_empty)
+    assert len(empty_cards) == 1
+    empty_body_text = "\n".join(
+        el["content"]
+        for el in empty_cards[0]["body"]["elements"]
+        if el.get("tag") == "markdown"
+    )
+    assert "<at id=all>" not in empty_body_text
+    assert r"日报 \*汇总\*" in empty_body_text
+
+
 # ---------------------------------------------------------------------------
 # 4. WeCom Semantic Color Markdown Renderer & Sender Tests
 # ---------------------------------------------------------------------------
