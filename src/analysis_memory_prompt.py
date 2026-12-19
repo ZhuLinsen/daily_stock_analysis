@@ -104,15 +104,22 @@ def _history_code_candidates(code: str) -> List[str]:
     except Exception:
         return [text]
     if _INDEX_FORM_RE.match(text):
-        # Without a resolvable index entry the parser degrades an index code to a
-        # stock and the alias expansion would pull in the same-number stock.
+        # Without a loadable index registry the parser degrades index codes to
+        # stocks, so alias expansion would pull in the same-number stock.
         try:
-            from src.services.stock_list_parser import ParseStatus, parse_analysis_target
+            from src.services.stock_list_parser import (
+                ParseStatus,
+                default_index_registry,
+                parse_analysis_target,
+            )
 
-            is_index = parse_analysis_target(text).asset_type == ParseStatus.INDEX
+            registry = default_index_registry()
+            if len(registry) == 0:
+                return [text]
+            target = parse_analysis_target(text, registry)
+            if target.asset_type == ParseStatus.UNSUPPORTED:
+                return [text]
         except Exception:
-            is_index = False
-        if not is_index:
             return [text]
     return candidates
 

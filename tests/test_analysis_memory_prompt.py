@@ -219,6 +219,22 @@ class TestAnalysisMemoryStorageIntegration:
         assert "score=99" in stock_section
         assert "score=40" not in stock_section
 
+    def test_prefixed_a_share_stock_reuses_bare_code_history(self, isolated_db):
+        now = datetime.now()
+        _insert_history(isolated_db, code="600519", query_id="q-bare", created_at=now, score=33)
+
+        for code in ("600519.SH", "SH600519"):
+            section = build_analysis_memory_section(code, db=isolated_db)
+            assert "score=33" in section
+
+    def test_explicit_hk_code_reuses_bare_code_history(self, isolated_db):
+        now = datetime.now()
+        _insert_history(isolated_db, code="00700", query_id="q-bare-hk", created_at=now, score=55)
+
+        for code in ("HK00700", "00700.HK"):
+            section = build_analysis_memory_section(code, db=isolated_db)
+            assert "score=55" in section
+
     def test_saved_multiline_advice_is_not_injected(self, isolated_db):
         result = AnalysisResult(
             code="000829",
