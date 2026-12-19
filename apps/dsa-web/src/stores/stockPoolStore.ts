@@ -203,12 +203,11 @@ export interface StockPoolState {
   isLoadingReport: boolean;
   isHistoryTrendOpen: boolean;
   stockHistoryItems: HistoryItem[];
+  stockHistoryPage1Items: HistoryItem[];
   stockHistoryTotal: number;
   stockHistoryPage: number;
   stockHistoryHasMore: boolean;
   stockHistoryInjectedReportId: number | null;
-  stockHistoryIsContiguous: boolean;
-  stockHistoryServerTotal: number | null;
   isLoadingStockHistory: boolean;
   isLoadingMoreStockHistory: boolean;
   stockHistoryError: ParsedApiError | null;
@@ -280,12 +279,11 @@ const initialState = {
   isLoadingReport: false,
   isHistoryTrendOpen: false,
   stockHistoryItems: [] as HistoryItem[],
+  stockHistoryPage1Items: [] as HistoryItem[],
   stockHistoryTotal: 0,
   stockHistoryPage: 1,
   stockHistoryHasMore: false,
   stockHistoryInjectedReportId: null as number | null,
-  stockHistoryIsContiguous: true,
-  stockHistoryServerTotal: null as number | null,
   isLoadingStockHistory: false,
   isLoadingMoreStockHistory: false,
   stockHistoryError: null as ParsedApiError | null,
@@ -516,12 +514,11 @@ function dedupeHistoryItems(items: HistoryItem[]): HistoryItem[] {
 function resetStockHistoryState(set: (partial: Partial<StockPoolState>) => void) {
   set({
     stockHistoryItems: [],
+    stockHistoryPage1Items: [],
     stockHistoryTotal: 0,
     stockHistoryPage: 1,
     stockHistoryHasMore: false,
     stockHistoryInjectedReportId: null,
-    stockHistoryIsContiguous: true,
-    stockHistoryServerTotal: null,
     isLoadingStockHistory: false,
     isLoadingMoreStockHistory: false,
     stockHistoryError: null,
@@ -563,8 +560,6 @@ async function fetchStockHistory(
 
     const prevItems = reset ? [] : get().stockHistoryItems;
     const prevInjectedId = reset ? null : get().stockHistoryInjectedReportId;
-    const prevContiguous = reset ? true : get().stockHistoryIsContiguous;
-    const prevServerTotal = reset ? response.total : (get().stockHistoryServerTotal ?? get().stockHistoryTotal);
     const mergedReset = reset
       ? includeSelectedReport(response.items, report, state.stockHistoryFilters.range)
       : null;
@@ -576,28 +571,19 @@ async function fetchStockHistory(
       : (prevInjectedId !== null && response.items.some((item) => item.id === prevInjectedId)
           ? null
           : prevInjectedId);
-    // Exclude a synthetically prepended selected report when checking overlap so
-    // encountering it naturally on a later server page does not break contiguity.
-    const prevServerIds = new Set(
-      prevItems
-        .filter((item) => item.id !== prevInjectedId)
-        .map((item) => item.id),
-    );
-    const hasOverlap = !reset && response.items.some((item) => prevServerIds.has(item.id));
-    const totalChanged = !reset && response.total !== prevServerTotal;
-    const nextIsContiguous = reset ? true : (prevContiguous && !totalChanged && !hasOverlap);
     const loadedServerCount = nextInjectedReportId !== null ? nextItems.length - 1 : nextItems.length;
     const nextTotal = Math.max(response.total, nextItems.length);
     set({
       stockHistoryItems: nextItems,
+      // Keep the raw atomic page-1 server response untouched by injected rows
+      // or later OFFSET pages so delta computation is immune to count()/OFFSET drift.
+      stockHistoryPage1Items: reset ? dedupeHistoryItems(response.items) : get().stockHistoryPage1Items,
       stockHistoryTotal: nextTotal,
       stockHistoryPage: page,
       stockHistoryHasMore: nextInjectedReportId !== null
         ? response.items.length > 0 && loadedServerCount < response.total
         : nextItems.length < nextTotal,
       stockHistoryInjectedReportId: nextInjectedReportId,
-      stockHistoryIsContiguous: nextIsContiguous,
-      stockHistoryServerTotal: response.total,
     });
     return response;
   } catch (error) {

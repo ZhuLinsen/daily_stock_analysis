@@ -212,6 +212,12 @@ class HistoryService:
             normalized_digits = digits.zfill(5)
             add(f"HK{normalized_digits}")
             add(f"{normalized_digits}.HK")
+            # Keep 5-digit bare legacy HK codes symmetric only when the bare
+            # token itself parses as an HK stock (never collides with non-HK/index).
+            if len(normalized_digits) == 5:
+                bare_target = parse_analysis_target(normalized_digits)
+                if bare_target.asset_type != ParseStatus.INDEX and bare_target.exchange == "HK":
+                    add(normalized_digits)
 
             unpadded_digits = digits.lstrip("0")
             if unpadded_digits:
@@ -251,14 +257,21 @@ class HistoryService:
             elif normalized.startswith(("0", "1", "2", "3")):
                 exchange = "SZ"
 
+            def add_stock_alias(candidate: str) -> None:
+                # Never leak an index-classified alias (e.g. SZ.399001) into
+                # stock history reads or DELETE /by-code candidate sets.
+                if parse_analysis_target(candidate).asset_type == ParseStatus.INDEX:
+                    return
+                add(candidate)
+
             if exchange:
                 add(f"{normalized}.{exchange}")
                 add(f"{exchange}{normalized}")
-                add(f"{exchange}.{normalized}")
+                add_stock_alias(f"{exchange}.{normalized}")
                 if exchange == "SH":
                     add(f"{normalized}.SS")
                     add(f"SS{normalized}")
-                    add(f"SS.{normalized}")
+                    add_stock_alias(f"SS.{normalized}")
 
         return candidates
     

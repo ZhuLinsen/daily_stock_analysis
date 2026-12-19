@@ -810,18 +810,32 @@ describe('StockHistoryTrendDrawer', () => {
         <StockHistoryTrendDrawer
           {...baseProps}
           items={[szOldest, krNewer, szLatest]}
+          deltaItems={[krNewer, szLatest]}
           total={4}
           hasMore={true}
-          injectedReportId={1}
         />
       </UiLanguageProvider>,
     );
 
-    // Must not compare May 10 against injected May 1 (+30 / 9d) while page 2 is unloaded
+    // Must not compare May 10 against injected May 1 (+30 / 9d) when page 1 only has May 10
     expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
     expect(screen.getByText(`最近一次 ${formatDateTime(szLatest.createdAt, 'zh')}`)).toBeInTheDocument();
 
-    // Standalone fallback when injectedReportId prop is omitted
+    // Even after page 2 loads May 1 (e.g. count()-vs-OFFSET race skipped May 9), delta stays hidden
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          {...baseProps}
+          items={[szOldest, krNewer, szLatest]}
+          deltaItems={[krNewer, szLatest]}
+          total={3}
+          hasMore={false}
+        />
+      </UiLanguageProvider>,
+    );
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+
+    // Standalone fallback when deltaItems prop is omitted still skips injected older row while hasMore=true
     rerender(
       <UiLanguageProvider>
         <StockHistoryTrendDrawer
@@ -834,15 +848,15 @@ describe('StockHistoryTrendDrawer', () => {
     );
     expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
 
-    // After loading page 2 with contiguous May 9 record, delta compares May 10 vs May 9 (+8 / 1d)
+    // On fresh atomic page-1 snapshot containing both May 10 and May 9, delta shows +8 / 1d
     rerender(
       <UiLanguageProvider>
         <StockHistoryTrendDrawer
           {...baseProps}
           items={[szOldest, krNewer, szLatest, szPrevPage2]}
-          total={4}
-          hasMore={true}
-          injectedReportId={1}
+          deltaItems={[krNewer, szLatest, szPrevPage2]}
+          total={3}
+          hasMore={false}
         />
       </UiLanguageProvider>,
     );
@@ -1032,34 +1046,26 @@ describe('StockHistoryTrendDrawer', () => {
     expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
   });
 
-  it('hides delta strip when paginated snapshot is marked non-contiguous even if hasMore is false', () => {
+  it('matches canonical HK00700 and legacy bare 00700 records identically from either entry', () => {
     window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
 
-    render(
+    const hkHistory: HistoryItem[] = [
+      { id: 1, queryId: 'hk-1', stockCode: 'HK00700', sentimentScore: 40, action: 'avoid', createdAt: '2026-05-15T08:00:00Z' },
+      { id: 2, queryId: 'hk-2', stockCode: '00700', sentimentScore: 62, action: 'watch', createdAt: '2026-05-16T08:00:00Z' },
+      { id: 3, queryId: 'hk-3', stockCode: 'HK00700', sentimentScore: 70, action: 'buy', createdAt: '2026-05-17T08:00:00Z' },
+    ];
+
+    const { rerender } = render(
       <UiLanguageProvider>
         <StockHistoryTrendDrawer
-          report={report}
-          items={[
-            {
-              id: 72,
-              queryId: 'q-72',
-              stockCode: '600519',
-              sentimentScore: 70,
-              action: 'buy',
-              createdAt: '2026-05-10T08:00:00Z',
-            },
-            {
-              id: 71,
-              queryId: 'q-71',
-              stockCode: '600519',
-              sentimentScore: 40,
-              action: 'watch',
-              createdAt: '2026-05-01T08:00:00Z',
-            },
-          ]}
-          total={2}
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 3, stockCode: 'HK00700', createdAt: '2026-05-17T08:00:00Z' },
+          }}
+          items={hkHistory}
+          deltaItems={hkHistory}
+          total={3}
           hasMore={false}
-          isContiguous={false}
           isLoading={false}
           isLoadingMore={false}
           filters={{ range: 'all', model: 'all', sort: 'desc' }}
@@ -1072,7 +1078,39 @@ describe('StockHistoryTrendDrawer', () => {
       </UiLanguageProvider>,
     );
 
-    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
-    expect(screen.getByText(`最近一次 ${formatDateTime('2026-05-10T08:00:00Z', 'zh')}`)).toBeInTheDocument();
+    let strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('观望');
+    expect(strip).toHaveTextContent('买入');
+    expect(strip).toHaveTextContent('间隔 1 天');
+
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 2, stockCode: '00700', createdAt: '2026-05-16T08:00:00Z' },
+          }}
+          items={hkHistory}
+          deltaItems={hkHistory}
+          total={3}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('观望');
+    expect(strip).toHaveTextContent('买入');
+    expect(strip).toHaveTextContent('间隔 1 天');
   });
 });

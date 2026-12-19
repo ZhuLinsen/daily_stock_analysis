@@ -19,10 +19,9 @@ import type { UiLanguage, UiTextKey } from '../../i18n/uiText';
 interface StockHistoryTrendDrawerProps {
   report: AnalysisReport;
   items: HistoryItem[];
+  deltaItems?: HistoryItem[];
   total: number;
   hasMore: boolean;
-  injectedReportId?: number | null;
-  isContiguous?: boolean;
   isLoading: boolean;
   isLoadingMore: boolean;
   error?: unknown;
@@ -177,19 +176,15 @@ interface ComparableAdvice {
   tone: DecisionActionTone;
 }
 
-const resolveEffectiveInjectedId = (
+const resolveStandaloneInjectedId = (
   items: HistoryItem[],
   report: AnalysisReport,
   hasMore: boolean,
-  injectedReportId?: number | null,
 ): number | null => {
   if (!hasMore) {
     return null;
   }
-  if (injectedReportId !== undefined) {
-    return injectedReportId;
-  }
-  // Standalone fallback when caller omits `injectedReportId`: detect the prepended
+  // Standalone fallback when caller omits `deltaItems`: detect the prepended
   // older selected report pattern produced by `includeSelectedReport`.
   if (items.length >= 2 && items[0].id === report.meta.id) {
     const firstMs = parseCreatedAtMs(items[0].createdAt);
@@ -395,10 +390,9 @@ const RangeControls: React.FC<{
 export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = ({
   report,
   items,
+  deltaItems,
   total,
   hasMore,
-  injectedReportId,
-  isContiguous = true,
   isLoading,
   isLoadingMore,
   error,
@@ -417,19 +411,25 @@ export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = (
     () => getTargetEntries(getSortedValidEntries(items), report),
     [items, report],
   );
+  // Compute delta strictly from the single atomic page-1 snapshot when provided
+  // so cross-page OFFSET drift (including count()-vs-OFFSET deletes) can never pair
+  // non-adjacent records.
   const deltaEntries = useMemo(() => {
-    const effectiveInjectedId = resolveEffectiveInjectedId(items, report, hasMore, injectedReportId);
-    return effectiveInjectedId === null
+    if (deltaItems !== undefined) {
+      return getTargetEntries(getSortedValidEntries(deltaItems), report);
+    }
+    const injectedId = resolveStandaloneInjectedId(items, report, hasMore);
+    return injectedId === null
       ? targetEntries
-      : targetEntries.filter((entry) => entry.item.id !== effectiveInjectedId);
-  }, [hasMore, injectedReportId, items, report, targetEntries]);
+      : targetEntries.filter((entry) => entry.item.id !== injectedId);
+  }, [deltaItems, hasMore, items, report, targetEntries]);
   const summary = useMemo(
     () => summarizeView(items, report, t, actionLabels, language, currentRecordId, targetEntries[0]?.item),
     [actionLabels, currentRecordId, items, language, report, t, targetEntries],
   );
   const latestDelta = useMemo(
-    () => (isContiguous ? computeLatestDelta(deltaEntries, report, actionLabels) : null),
-    [actionLabels, deltaEntries, isContiguous, report],
+    () => computeLatestDelta(deltaEntries, report, actionLabels),
+    [actionLabels, deltaEntries, report],
   );
 
   useEffect(() => {

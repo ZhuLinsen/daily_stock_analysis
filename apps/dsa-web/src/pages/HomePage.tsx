@@ -400,10 +400,9 @@ const HomePage: React.FC = () => {
     isHistoryTrendOpen,
     marketReviewHistoryItems,
     stockHistoryItems,
+    stockHistoryPage1Items,
     stockHistoryTotal,
     stockHistoryHasMore,
-    stockHistoryInjectedReportId,
-    stockHistoryIsContiguous,
     isLoadingStockHistory,
     isLoadingMoreStockHistory,
     stockHistoryError,
@@ -2092,10 +2091,9 @@ const HomePage: React.FC = () => {
                     key={`stock-history-${selectedReport.meta.id}`}
                     report={selectedReport}
                     items={stockHistoryItems}
+                    deltaItems={stockHistoryPage1Items}
                     total={stockHistoryTotal}
                     hasMore={stockHistoryHasMore}
-                    injectedReportId={stockHistoryInjectedReportId}
-                    isContiguous={stockHistoryIsContiguous}
                     isLoading={isLoadingStockHistory}
                     isLoadingMore={isLoadingMoreStockHistory}
                     error={stockHistoryError}

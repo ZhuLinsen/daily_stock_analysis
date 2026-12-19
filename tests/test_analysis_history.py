@@ -249,6 +249,76 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
             canonical_candidates,
         )
 
+    def test_dotted_stock_alias_skips_index_codes_and_preserves_hk_symmetry(self):
+        """Stock candidate expansion must not emit dotted aliases that resolve
+        to an index (e.g. ``SZ.399001``), while canonical ``HK00700`` includes
+        the legacy 5-digit bare code ``00700`` symmetrically."""
+        sz399001_stock_candidates = set(HistoryService._history_code_filter_candidates("399001"))
+        self.assertNotIn("SZ.399001", sz399001_stock_candidates)
+
+        sh000001_stock_candidates = set(HistoryService._history_code_filter_candidates("000001"))
+        self.assertNotIn("SH.000001", sh000001_stock_candidates)
+
+        hk_canonical = set(HistoryService._history_code_filter_candidates("HK00700"))
+        hk_bare = set(HistoryService._history_code_filter_candidates("00700"))
+        hk_suffix = set(HistoryService._history_code_filter_candidates("00700.HK"))
+        self.assertIn("00700", hk_canonical)
+        self.assertEqual(hk_canonical, hk_bare)
+        self.assertEqual(hk_canonical, hk_suffix)
+
+        # A 5-digit token that does not parse as HK must not pick up bare non-HK digits via HK prefix.
+        self.assertNotIn("99999", HistoryService._history_code_filter_candidates("HK99999"))
+
+    def test_delete_by_code_399001_does_not_delete_dotted_index_history(self):
+        """``DELETE /api/v1/history/by-code/399001`` must not delete ``SZ.399001``
+        or canonical ``sz399001`` index records."""
+        import tempfile
+        from pathlib import Path
+        from api.v1.endpoints.history import delete_history_by_code
+        from src.analyzer import AnalysisResult
+
+        orig_env = {k: os.environ.get(k) for k in ("ENV_FILE", "DATABASE_PATH")}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            env_path.write_text("STOCK_LIST=600519\n", encoding="utf-8")
+            os.environ["ENV_FILE"] = str(env_path)
+            os.environ["DATABASE_PATH"] = str(Path(tmpdir) / "history.db")
+            Config._instance = None
+            DatabaseManager.reset_instance()
+            try:
+                db = DatabaseManager.get_instance()
+                for code, qid in (
+                    ("399001", "q-stock"),
+                    ("SZ.399001", "q-idx-dotted"),
+                    ("sz399001", "q-idx-canon"),
+                ):
+                    db.save_analysis_history(
+                        result=AnalysisResult(
+                            code=code,
+                            name=code,
+                            sentiment_score=50,
+                            trend_prediction="Neutral",
+                            operation_advice="Hold",
+                            analysis_summary="test",
+                        ),
+                        query_id=qid,
+                        report_type="detailed",
+                        news_content="",
+                    )
+
+                res = delete_history_by_code("399001", db_manager=db)
+                self.assertEqual(res.deleted, 1)
+                remaining, _ = db.get_analysis_history_paginated(limit=10)
+                self.assertEqual({r.code for r in remaining}, {"SZ.399001", "sz399001"})
+            finally:
+                Config._instance = None
+                DatabaseManager.reset_instance()
+                for key, value in orig_env.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
 
 def _analysis_context_pack_overview() -> dict:
     return {

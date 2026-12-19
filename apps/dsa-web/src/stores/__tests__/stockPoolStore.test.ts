@@ -250,19 +250,20 @@ describe('stockPoolStore', () => {
     let state = useStockPoolStore.getState();
     expect(state.stockHistoryInjectedReportId).toBe(1);
     expect(state.stockHistoryHasMore).toBe(true);
-    expect(state.stockHistoryIsContiguous).toBe(true);
     expect(state.stockHistoryItems.map((item) => item.id)).toEqual([1, 20]);
+    expect(state.stockHistoryPage1Items.map((item) => item.id)).toEqual([20]);
 
     await useStockPoolStore.getState().loadMoreStockHistory();
 
     state = useStockPoolStore.getState();
     expect(state.stockHistoryInjectedReportId).toBeNull();
     expect(state.stockHistoryHasMore).toBe(false);
-    expect(state.stockHistoryIsContiguous).toBe(true);
     expect(state.stockHistoryItems.map((item) => item.id)).toEqual([1, 20, 19]);
+    // Page-1 snapshot remains pinned to the raw page-1 server response.
+    expect(state.stockHistoryPage1Items.map((item) => item.id)).toEqual([20]);
   });
 
-  it('marks history non-contiguous when total shrinks between pages and resets on reload', async () => {
+  it('keeps page-1 delta snapshot isolated from count()-vs-OFFSET deletion races on page 2', async () => {
     const oldestSelectedReport = {
       ...historyReport,
       meta: {
@@ -280,7 +281,7 @@ describe('stockPoolStore', () => {
       sentimentScore: 70,
       createdAt: '2026-05-10T08:00:00Z',
     };
-    const page1Selected = {
+    const page2StaleSelected = {
       ...historyItem,
       id: 1,
       queryId: 'q-1',
@@ -305,11 +306,12 @@ describe('stockPoolStore', () => {
         limit: 20,
         items: [page1Sz],
       })
+      // Simulate delete committed between count() (still 3) and OFFSET 20 (skips id 19).
       .mockResolvedValueOnce({
-        total: 2,
+        total: 3,
         page: 2,
         limit: 20,
-        items: [page1Selected],
+        items: [page2StaleSelected],
       })
       .mockResolvedValueOnce({
         total: 2,
@@ -319,41 +321,19 @@ describe('stockPoolStore', () => {
       });
 
     await useStockPoolStore.getState().openHistoryTrend();
-    expect(useStockPoolStore.getState().stockHistoryIsContiguous).toBe(true);
+    expect(useStockPoolStore.getState().stockHistoryPage1Items.map((item) => item.id)).toEqual([20]);
 
     await useStockPoolStore.getState().loadMoreStockHistory();
     let state = useStockPoolStore.getState();
     expect(state.stockHistoryInjectedReportId).toBeNull();
-    expect(state.stockHistoryHasMore).toBe(false);
-    expect(state.stockHistoryIsContiguous).toBe(false);
+    // Stale total=3 with only 2 distinct loaded items ([1, 20]) keeps hasMore=true,
+    // and page-1 snapshot must NOT absorb the shifted page-2 record (id 1).
+    expect(state.stockHistoryHasMore).toBe(true);
+    expect(state.stockHistoryPage1Items.map((item) => item.id)).toEqual([20]);
 
     await useStockPoolStore.getState().openHistoryTrend();
     state = useStockPoolStore.getState();
-    expect(state.stockHistoryIsContiguous).toBe(true);
-    expect(state.stockHistoryItems.map((item) => item.id)).toEqual([1, 20, 19]);
-  });
-
-  it('marks history non-contiguous when later page overlaps an already-loaded server item or total grows', async () => {
-    const page1 = { ...historyItem, id: 20, queryId: 'q-20', stockCode: '600519' };
-    const page2Overlap = { ...historyItem, id: 20, queryId: 'q-20', stockCode: '600519' };
-    const page2New = { ...historyItem, id: 19, queryId: 'q-19', stockCode: '600519' };
-
-    useStockPoolStore.setState({ selectedReport: { ...historyReport, meta: { ...historyReport.meta, id: 20 } } });
-    vi.mocked(historyApi.getList)
-      .mockResolvedValueOnce({ total: 2, page: 1, limit: 20, items: [page1] })
-      .mockResolvedValueOnce({ total: 2, page: 2, limit: 20, items: [page2Overlap, page2New] });
-
-    await useStockPoolStore.getState().openHistoryTrend();
-    await useStockPoolStore.getState().loadMoreStockHistory();
-    expect(useStockPoolStore.getState().stockHistoryIsContiguous).toBe(false);
-
-    vi.mocked(historyApi.getList)
-      .mockResolvedValueOnce({ total: 2, page: 1, limit: 20, items: [page1] })
-      .mockResolvedValueOnce({ total: 3, page: 2, limit: 20, items: [page2New] });
-
-    await useStockPoolStore.getState().openHistoryTrend();
-    await useStockPoolStore.getState().loadMoreStockHistory();
-    expect(useStockPoolStore.getState().stockHistoryIsContiguous).toBe(false);
+    expect(state.stockHistoryPage1Items.map((item) => item.id)).toEqual([20, 19]);
   });
 
   it('deduplicates same-stock trend records when loading more pages', async () => {
