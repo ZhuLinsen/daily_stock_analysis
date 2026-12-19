@@ -435,6 +435,12 @@ class NotificationService(
         return empty_news_disclosure(result, language)
 
     @staticmethod
+    def _degraded_dimensions_disclosure(result: "AnalysisResult", language: str = "zh") -> str:
+        from src.analysis_context_pack_overview import non_news_degraded_dimensions_disclosure
+
+        return non_news_degraded_dimensions_disclosure(result, language)
+
+    @staticmethod
     def _append_data_sources_line(
         lines: List[str],
         result: AnalysisResult,
@@ -611,6 +617,7 @@ class NotificationService(
             market_status_line=self._public_market_status_line(results, report_language),
             fundamentals_fn=self._extract_fundamentals_for_viewmodel,
             empty_news_fn=self._empty_news_disclosure,
+            degraded_dimensions_fn=self._degraded_dimensions_disclosure,
             market_review=effective_market_review,
             history_by_code=effective_history,
         )
@@ -1342,6 +1349,9 @@ class NotificationService(
                     f"**Confidence：{confidence_stars}**",
                     "",
                 ])
+                degraded_disclosure = self._degraded_dimensions_disclosure(result, report_language)
+                if degraded_disclosure:
+                    report_lines.extend([degraded_disclosure, ""])
                 self._append_market_snapshot(report_lines, result)
 
                 # 核心看点
@@ -1715,6 +1725,9 @@ class NotificationService(
                     f"## {signal_emoji} {stock_name} ({result.code})",
                     "",
                 ])
+                degraded_disclosure = self._degraded_dimensions_disclosure(result, report_language)
+                if degraded_disclosure:
+                    report_lines.extend([degraded_disclosure, ""])
                 # ========== 舆情与基本面概览（放在最前面）==========
                 intel = dashboard.get('intelligence') if isinstance(dashboard, dict) else None
                 intel = intel if isinstance(intel, dict) else {}
@@ -2071,6 +2084,9 @@ class NotificationService(
                 news_disclosure = self._empty_news_disclosure(result, report_language)
                 if news_disclosure:
                     info_lines.append(news_disclosure)
+                degraded_disclosure = self._degraded_dimensions_disclosure(result, report_language)
+                if degraded_disclosure:
+                    info_lines.append(degraded_disclosure)
 
                 # 业绩预期
                 if intel.get('earnings_outlook'):
@@ -2386,6 +2402,13 @@ class NotificationService(
             lines.append("")
             lines.append(news_disclosure)
             info_added = True
+        degraded_disclosure = self._degraded_dimensions_disclosure(result, report_language)
+        if degraded_disclosure:
+            if not info_added:
+                lines.append(f"### 📰 {labels['info_heading']}")
+                lines.append("")
+                info_added = True
+            lines.append(degraded_disclosure)
         if intel:
             if intel.get('earnings_outlook'):
                 if not info_added:

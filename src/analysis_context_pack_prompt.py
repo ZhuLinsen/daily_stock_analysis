@@ -13,6 +13,7 @@ BLOCK_LABELS_ZH = {
     "technical": "技术",
     "chip": "筹码",
     "fundamentals": "基本面",
+    "capital_flow": "资金流",
     "news": "新闻",
 }
 
@@ -22,6 +23,7 @@ BLOCK_LABELS_EN = {
     "technical": "technical",
     "chip": "chip",
     "fundamentals": "fundamentals",
+    "capital_flow": "capital flow",
     "news": "news",
 }
 

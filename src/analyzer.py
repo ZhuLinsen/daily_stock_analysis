@@ -2261,6 +2261,8 @@ class AnalysisResult:
     # ========== 基本面上下文（仅运行时，用于通知拼装；不持久化到 to_dict）==========
     fundamental_context: Optional[Dict[str, Any]] = None
     market_structure_context: Optional[Dict[str, Any]] = None
+    market_phase_summary: Optional[Dict[str, Any]] = None
+    analysis_context_pack_overview: Optional[Dict[str, Any]] = None
     # ========== 近期已确认 K 线形态证据（确定性引擎产出，不从模型输出反填）==========
     candlestick_patterns: List[Dict[str, str]] = field(default_factory=list)
 

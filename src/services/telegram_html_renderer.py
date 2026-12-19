@@ -387,6 +387,8 @@ def _render_stock_block(s: Any, ui: Dict[str, str]) -> str:
         detail_lines.append(f"{_inline_esc(n.label)}：{_inline_esc(n.value)}")
     if getattr(s, "empty_news_disclosure", ""):
         detail_lines.append(_inline_esc(s.empty_news_disclosure))
+    if getattr(s, "degraded_dimensions_disclosure", ""):
+        detail_lines.append(_inline_esc(s.degraded_dimensions_disclosure))
     for sec in list(getattr(s, "context_sections", ()) or ()):
         sec_lines = [
             _inline_esc(sub)

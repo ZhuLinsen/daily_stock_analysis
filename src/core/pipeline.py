@@ -30,7 +30,7 @@ import pandas as pd
 from src.config import FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT, get_config, Config
 from src.storage import get_db
 from data_provider import DataFetcherManager
-from data_provider.base import is_bse_code, normalize_stock_code
+from data_provider.base import _is_etf_code, is_bse_code, normalize_stock_code
 from data_provider.realtime_types import ChipDistribution, RealtimeSource, safe_float
 from src.analyzer import (
     GeminiAnalyzer,
@@ -1179,6 +1179,7 @@ class StockAnalysisPipeline:
                     news_result_count=news_result_count,
                     query_id=query_id,
                     portfolio_context=portfolio_context,
+                    analysis_target=analysis_target,
                 ),
                 report_language=report_language,
                 code=code,
@@ -2163,6 +2164,7 @@ class StockAnalysisPipeline:
                     query_id=query_id,
                     base_context=analysis_context,
                     portfolio_context=portfolio_context,
+                    analysis_target=analysis_target,
                 ),
                 report_language=report_language,
                 code=code,
@@ -3998,6 +4000,22 @@ class StockAnalysisPipeline:
             logger.debug("Failed to read local intelligence evidence (fail-open): %s", exc)
             return None
 
+    def _is_chip_structurally_not_supported(
+        self,
+        *,
+        code: str,
+        market: str,
+        analysis_target: Optional[AnalysisTarget] = None,
+    ) -> bool:
+        if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX:
+            return True
+        market_key = str(market or "").strip().lower()
+        if market_key and market_key != "cn":
+            return True
+        if _is_etf_code(code):
+            return True
+        return False
+
     def _build_legacy_analysis_artifacts(
         self,
         *,
@@ -4015,7 +4033,18 @@ class StockAnalysisPipeline:
         news_result_count: Optional[int],
         query_id: str,
         portfolio_context: Optional[Dict[str, Any]] = None,
+        analysis_target: Optional[AnalysisTarget] = None,
     ) -> PipelineAnalysisArtifacts:
+        artifact_metadata: Dict[str, Any] = {
+            "query_id": query_id,
+            "trigger_source": self.query_source,
+        }
+        if self._is_chip_structurally_not_supported(
+            code=code,
+            market=market,
+            analysis_target=analysis_target,
+        ):
+            artifact_metadata["chip_not_supported"] = True
         return PipelineAnalysisArtifacts(
             code=code,
             stock_name=stock_name,
@@ -4029,10 +4058,7 @@ class StockAnalysisPipeline:
             fundamental_context=fundamental_context,
             news_context=news_context,
             news_result_count=news_result_count,
-            metadata={
-                "query_id": query_id,
-                "trigger_source": self.query_source,
-            },
+            metadata=artifact_metadata,
             portfolio_context=dict(portfolio_context) if isinstance(portfolio_context, dict) else None,
         )
 
@@ -4048,6 +4074,7 @@ class StockAnalysisPipeline:
         query_id: str,
         base_context: Optional[Dict[str, Any]] = None,
         portfolio_context: Optional[Dict[str, Any]] = None,
+        analysis_target: Optional[AnalysisTarget] = None,
     ) -> PipelineAnalysisArtifacts:
         context_candidate = base_context
         if not isinstance(context_candidate, dict):
@@ -4066,6 +4093,17 @@ class StockAnalysisPipeline:
                 "yesterday": {},
             }
 
+        artifact_metadata: Dict[str, Any] = {
+            "query_id": query_id,
+            "trigger_source": self.query_source,
+        }
+        if self._is_chip_structurally_not_supported(
+            code=code,
+            market=market,
+            analysis_target=analysis_target,
+        ):
+            artifact_metadata["chip_not_supported"] = True
+
         return PipelineAnalysisArtifacts(
             code=code,
             stock_name=stock_name,
@@ -4079,10 +4117,7 @@ class StockAnalysisPipeline:
             fundamental_context=fundamental_context,
             news_context=initial_context.get("news_context"),
             news_result_count=None,
-            metadata={
-                "query_id": query_id,
-                "trigger_source": self.query_source,
-            },
+            metadata=artifact_metadata,
             portfolio_context=dict(portfolio_context) if isinstance(portfolio_context, dict) else None,
         )
 

@@ -16,12 +16,85 @@ from src.analysis_context_pack_prompt import (
     iter_analysis_context_pack_block_keys,
 )
 from src.market_phase_summary import MARKET_PHASE_SUMMARY_KEY
+from src.report_language import SUPPORTED_REPORT_LANGUAGES, normalize_report_language
 from src.schemas.analysis_context_pack import ContextFieldStatus
 
 
 ANALYSIS_CONTEXT_PACK_OVERVIEW_KEY = "analysis_context_pack_overview"
 _ALL_STATUSES = tuple(status.value for status in ContextFieldStatus)
 _DATA_QUALITY_BLOCK_KEYS = {"quote", "daily_bars", "technical", "news", "fundamentals", "chip"}
+_DEGRADED_DISPLAY_STATUSES = frozenset({"fetch_failed", "missing", "partial"})
+_NON_NEWS_DIMENSION_ORDER = (
+    "quote",
+    "daily_bars",
+    "technical",
+    "fundamentals",
+    "capital_flow",
+    "chip",
+    "portfolio",
+)
+_NON_NEWS_DIMENSION_LABELS: Dict[str, Dict[str, str]] = {
+    "zh": {
+        "quote": "行情",
+        "daily_bars": "日线",
+        "technical": "技术",
+        "fundamentals": "基本面",
+        "capital_flow": "资金流",
+        "chip": "筹码",
+        "portfolio": "持仓",
+    },
+    "en": {
+        "quote": "quote",
+        "daily_bars": "daily bars",
+        "technical": "technical",
+        "fundamentals": "fundamentals",
+        "capital_flow": "capital flow",
+        "chip": "chip",
+        "portfolio": "portfolio",
+    },
+    "ko": {
+        "quote": "시세",
+        "daily_bars": "일봉",
+        "technical": "기술",
+        "fundamentals": "펀더멘털",
+        "capital_flow": "자금 흐름",
+        "chip": "매물대",
+        "portfolio": "포트폴리오",
+    },
+}
+_DEGRADED_STATUS_LABELS: Dict[str, Dict[str, str]] = {
+    "zh": {
+        "timed_out": "超时",
+        "fetch_failed": "获取失败",
+        "missing": "缺失",
+        "partial": "部分缺失",
+    },
+    "en": {
+        "timed_out": "timed out",
+        "fetch_failed": "fetch failed",
+        "missing": "missing",
+        "partial": "partial",
+    },
+    "ko": {
+        "timed_out": "시간 초과",
+        "fetch_failed": "수집 실패",
+        "missing": "누락",
+        "partial": "부분 누락",
+    },
+}
+_DEGRADED_LINE_TEMPLATES: Dict[str, str] = {
+    "zh": "⚠️ 部分数据维度受限：{items}，以下结论仅基于已获取数据。",
+    "en": "⚠️ Degraded data dimensions: {items}; conclusions below reflect available data only.",
+    "ko": "⚠️ 일부 데이터 차원 제한: {items} — 아래 결론은 확보된 데이터만 반영했습니다.",
+}
+if (
+    set(_NON_NEWS_DIMENSION_LABELS) != set(SUPPORTED_REPORT_LANGUAGES)
+    or set(_DEGRADED_STATUS_LABELS) != set(SUPPORTED_REPORT_LANGUAGES)
+    or set(_DEGRADED_LINE_TEMPLATES) != set(SUPPORTED_REPORT_LANGUAGES)
+):
+    raise RuntimeError(
+        "Non-news degraded dimension disclosures must cover every SUPPORTED_REPORT_LANGUAGES value"
+    )
 logger = logging.getLogger(__name__)
 
 
@@ -120,6 +193,178 @@ def sanitize_context_snapshot_for_api(context_snapshot: Any) -> Any:
             sanitized["enhanced_context"] = safe_enhanced_context
         return sanitized
     return context_snapshot
+
+
+def format_non_news_degraded_dimensions_line(
+    overview: Any,
+    *,
+    report_language: str = "zh",
+) -> str:
+    """Format one concise localized line for non-news degraded/timed-out dimensions.
+
+    Only abnormal states (``fetch_failed``, ``missing``, ``partial``) on allowlisted
+    non-news dimensions are surfaced. Structural ``not_supported``, ``available``,
+    ``fallback``, ``estimated``, ``stale``, normal intraday overlay ``partial``,
+    and the ``news`` block (owned by ``empty_news_disclosure``) are excluded.
+    """
+    lang = normalize_report_language(report_language)
+    mapping = _coerce_overview_mapping(overview, report_language=lang)
+    if not mapping:
+        return ""
+
+    blocks = mapping.get("blocks")
+    if not isinstance(blocks, list) or not blocks:
+        return ""
+
+    subject = mapping.get("subject")
+    subject_market = (
+        str(subject.get("market") or "").strip().lower()
+        if isinstance(subject, Mapping)
+        else ""
+    )
+
+    by_key: Dict[str, tuple[str, List[str], List[str]]] = {}
+    for block in blocks:
+        if not isinstance(block, Mapping):
+            continue
+        key = str(block.get("key") or "").strip()
+        if not key or key == "news" or key not in _NON_NEWS_DIMENSION_ORDER:
+            continue
+        if key in by_key:
+            continue
+        status = str(block.get("status") or "").strip().lower()
+        if status not in _DEGRADED_DISPLAY_STATUSES:
+            continue
+
+        raw_warnings = block.get("warnings")
+        warnings = (
+            [str(w).strip().lower() for w in raw_warnings if isinstance(w, str) and str(w).strip()]
+            if isinstance(raw_warnings, list)
+            else []
+        )
+        raw_reasons = block.get("missing_reasons")
+        reasons = (
+            [str(r).strip().lower() for r in raw_reasons if isinstance(r, str) and str(r).strip()]
+            if isinstance(raw_reasons, list)
+            else []
+        )
+
+        # Normal intraday realtime overlay marks technical as partial with estimated item;
+        # it is not a failed or missing data dimension.
+        if (
+            key == "technical"
+            and status == "partial"
+            and "intraday_realtime_overlay" in warnings
+            and not reasons
+        ):
+            continue
+        # Skip redundant fundamentals partial when only capital_flow degraded (already
+        # surfaced via capital_flow) or when all remaining sub-blocks are structural not_supported.
+        if (
+            key == "fundamentals"
+            and status == "partial"
+            and ("capital_flow_only_degraded" in warnings or "structural_partial_only" in warnings)
+        ):
+            continue
+        # Chip distribution providers are CN-only; protect legacy non-CN snapshots too.
+        if (
+            key == "chip"
+            and status == "missing"
+            and ("chip_not_supported" in reasons or (subject_market and subject_market != "cn"))
+        ):
+            continue
+
+        by_key[key] = (status, warnings, reasons)
+
+    if not by_key:
+        return ""
+
+    dim_labels = _NON_NEWS_DIMENSION_LABELS[lang]
+    status_labels = _DEGRADED_STATUS_LABELS[lang]
+    items: List[str] = []
+    for key in _NON_NEWS_DIMENSION_ORDER:
+        entry = by_key.get(key)
+        if entry is None:
+            continue
+        status, warnings, reasons = entry
+        if status == "fetch_failed" and any(
+            "timeout" in token or "timed_out" in token for token in (*warnings, *reasons)
+        ):
+            status_key = "timed_out"
+        else:
+            status_key = status
+        dim_text = dim_labels[key]
+        status_text = status_labels[status_key]
+        if lang == "zh":
+            items.append(f"{dim_text}（{status_text}）")
+        elif lang == "ko":
+            items.append(f"{dim_text}({status_text})")
+        else:
+            items.append(f"{dim_text} ({status_text})")
+
+    if not items:
+        return ""
+    sep = "、" if lang == "zh" else ", "
+    return _DEGRADED_LINE_TEMPLATES[lang].format(items=sep.join(items))
+
+
+def non_news_degraded_dimensions_disclosure(
+    result: Any,
+    report_language: Optional[str] = None,
+) -> str:
+    """Derive the non-news degraded dimensions line from an AnalysisResult or stored dict."""
+    if result is None:
+        return ""
+    raw_lang = report_language
+    if not raw_lang:
+        raw_lang = (
+            result.get("report_language")
+            if isinstance(result, Mapping)
+            else getattr(result, "report_language", None)
+        )
+    lang = normalize_report_language(raw_lang)
+
+    if isinstance(result, Mapping):
+        overview = result.get(ANALYSIS_CONTEXT_PACK_OVERVIEW_KEY)
+        if overview is None and "context_snapshot" in result:
+            overview = extract_analysis_context_pack_overview(result.get("context_snapshot"))
+    else:
+        overview = getattr(result, ANALYSIS_CONTEXT_PACK_OVERVIEW_KEY, None)
+        if overview is None:
+            overview = extract_analysis_context_pack_overview(getattr(result, "context_snapshot", None))
+    return format_non_news_degraded_dimensions_line(overview, report_language=lang)
+
+
+def _coerce_overview_mapping(
+    overview: Any,
+    *,
+    report_language: str = "zh",
+) -> Optional[Mapping[str, Any]]:
+    if overview is None:
+        return None
+    if not isinstance(overview, (Mapping, str)):
+        blocks_attr = getattr(overview, "blocks", None)
+        if isinstance(blocks_attr, Mapping):
+            return render_analysis_context_pack_overview(overview, report_language=report_language)
+        model_dump = getattr(overview, "model_dump", None)
+        if callable(model_dump):
+            try:
+                dumped = model_dump(mode="json")
+            except TypeError:
+                dumped = model_dump()
+            except Exception:
+                return None
+            overview = dumped if isinstance(dumped, Mapping) else None
+    mapping = _as_mapping(overview)
+    if not mapping:
+        return None
+    if "blocks" not in mapping and ANALYSIS_CONTEXT_PACK_OVERVIEW_KEY in mapping:
+        mapping = _as_mapping(mapping.get(ANALYSIS_CONTEXT_PACK_OVERVIEW_KEY))
+        if not mapping:
+            return None
+    if isinstance(mapping.get("blocks"), Mapping):
+        return render_analysis_context_pack_overview(mapping, report_language=report_language)
+    return mapping
 
 
 def _as_mapping(value: Any) -> Optional[Mapping[str, Any]]:
