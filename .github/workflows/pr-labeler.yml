@@ -85,14 +85,64 @@ jobs:
             // Avoid stripping managed topic labels if GitHub truncated pulls.listFiles at 3000 items.
             const fileListTruncated = files.length >= 3000;
 
-            const labelsToRemove = existingLabels.filter((label) => {
+            const isSelfBotActor = (actor) =>
+              actor?.type === 'Bot' &&
+              String(actor?.login || '').toLowerCase() === 'github-actions[bot]';
+
+            const staleSizeLabels = existingLabels.filter((label) => {
               const lower = label.toLowerCase();
-              if (lower.startsWith('size/') && lower !== sizeLabel.toLowerCase()) return true;
-              if (!fileListTruncated && MANAGED_TOPIC_LABELS.has(lower) && !desiredLower.has(lower)) {
-                return true;
-              }
-              return false;
+              return lower.startsWith('size/') && lower !== sizeLabel.toLowerCase();
             });
+            const candidateTopicLabels = fileListTruncated
+              ? []
+              : existingLabels.filter((label) => {
+                  const lower = label.toLowerCase();
+                  return MANAGED_TOPIC_LABELS.has(lower) && !desiredLower.has(lower);
+                });
+
+            // Only remove a managed topic label when its latest `labeled` event came from this bot.
+            const preservedManualLabels = [];
+            const botOwnedTopicLabels = [];
+            if (candidateTopicLabels.length > 0) {
+              const events = await github.paginate(github.rest.issues.listEvents, {
+                owner,
+                repo,
+                issue_number: pullNumber,
+                per_page: 100,
+              });
+              const latestLabelActor = new Map();
+              for (let idx = 0; idx < events.length; idx += 1) {
+                const ev = events[idx];
+                if (ev.event !== 'labeled') continue;
+                const labelName = String(ev.label?.name || '').toLowerCase();
+                if (!labelName) continue;
+                const ts = ev.created_at ? new Date(ev.created_at).getTime() : NaN;
+                const prev = latestLabelActor.get(labelName);
+                if (!Number.isFinite(ts)) {
+                  // Missing/invalid timestamp makes provenance ambiguous; preserve the label.
+                  latestLabelActor.set(labelName, { ts: prev?.ts ?? NaN, idx, actor: null });
+                  continue;
+                }
+                const isNewer =
+                  !prev ||
+                  !Number.isFinite(prev.ts) ||
+                  ts > prev.ts ||
+                  (ts === prev.ts && idx >= prev.idx);
+                if (isNewer) {
+                  latestLabelActor.set(labelName, { ts, idx, actor: ev.actor || null });
+                }
+              }
+              for (const label of candidateTopicLabels) {
+                const last = latestLabelActor.get(label.toLowerCase());
+                if (last && isSelfBotActor(last.actor)) {
+                  botOwnedTopicLabels.push(label);
+                } else {
+                  preservedManualLabels.push(label);
+                }
+              }
+            }
+
+            const labelsToRemove = [...staleSizeLabels, ...botOwnedTopicLabels];
 
             const removedLabels = [];
             for (const label of labelsToRemove) {
@@ -121,6 +171,9 @@ jobs:
               });
             }
 
+            if (preservedManualLabels.length > 0) {
+              console.log(`Preserved non-bot topic labels: ${preservedManualLabels.join(', ')}`);
+            }
             if (removedLabels.length > 0) {
               console.log(`Removed labels: ${removedLabels.join(', ')}`);
             }

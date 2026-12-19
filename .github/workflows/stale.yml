@@ -95,10 +95,7 @@ jobs:
             const now = Date.now();
 
             // Collect issue numbers linked to any open PR (GraphQL closing references + keyword refs).
-            const linkedIssues = new Set();
             const refPattern = /\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|ref(?:s|erences?)?)\s*:?\s*(?<![/\w.-])#(\d+)\b/gi;
-            let cursor = null;
-            let hasNextPage = true;
             const prQuery = `
               query($owner: String!, $repo: String!, $cursor: String) {
                 repository(owner: $owner, name: $repo) {
@@ -119,23 +116,30 @@ jobs:
                 }
               }
             `;
-            while (hasNextPage) {
-              const res = await github.graphql(prQuery, { owner, repo, cursor });
-              const prs = res.repository.pullRequests;
-              for (const pr of prs.nodes || []) {
-                for (const ref of pr.closingIssuesReferences?.nodes || []) {
-                  if ((ref.repository?.nameWithOwner || '').toLowerCase() === fullName) {
-                    linkedIssues.add(Number(ref.number));
+            const collectLinkedIssues = async () => {
+              const result = new Set();
+              let cursor = null;
+              let hasNextPage = true;
+              while (hasNextPage) {
+                const res = await github.graphql(prQuery, { owner, repo, cursor });
+                const prs = res.repository.pullRequests;
+                for (const pr of prs.nodes || []) {
+                  for (const ref of pr.closingIssuesReferences?.nodes || []) {
+                    if ((ref.repository?.nameWithOwner || '').toLowerCase() === fullName) {
+                      result.add(Number(ref.number));
+                    }
+                  }
+                  const text = `${pr.title || ''}\n${pr.body || ''}`;
+                  for (const match of text.matchAll(refPattern)) {
+                    result.add(Number(match[1]));
                   }
                 }
-                const text = `${pr.title || ''}\n${pr.body || ''}`;
-                for (const match of text.matchAll(refPattern)) {
-                  linkedIssues.add(Number(match[1]));
-                }
+                hasNextPage = prs.pageInfo.hasNextPage;
+                cursor = prs.pageInfo.endCursor;
               }
-              hasNextPage = prs.pageInfo.hasNextPage;
-              cursor = prs.pageInfo.endCursor;
-            }
+              return result;
+            };
+            let linkedIssues = await collectLinkedIssues();
             core.info(`Open PR linked/exempt issues: ${Array.from(linkedIssues).sort((a, b) => a - b).join(', ') || '(none)'}`);
 
             const issues = await github.paginate(github.rest.issues.listForRepo, {
@@ -160,7 +164,7 @@ jobs:
             const isExemptIssue = (issueNumber, labelNames) =>
               linkedIssues.has(Number(issueNumber)) ||
               labelNames.some((name) => EXEMPT_LABELS.has(name));
-            const getLatestStaleLabeledAt = async (issueNumber) => {
+            const getStaleLifecycleState = async (issueNumber) => {
               const events = await github.paginate(github.rest.issues.listEvents, {
                 owner,
                 repo,
@@ -168,18 +172,42 @@ jobs:
                 per_page: 100,
               });
               let staleAddedAt = null;
-              for (const ev of events) {
+              let staleAddedIdx = -1;
+              let lastReopenedAt = null;
+              let lastReopenedIdx = -1;
+              for (let idx = 0; idx < events.length; idx += 1) {
+                const ev = events[idx];
+                const ts = ev.created_at ? new Date(ev.created_at).getTime() : NaN;
+                if (!Number.isFinite(ts)) continue;
                 if (
                   ev.event === 'labeled' &&
                   (ev.label?.name || '').toLowerCase() === STALE_LABEL
                 ) {
-                  const ts = new Date(ev.created_at).getTime();
-                  if (Number.isFinite(ts) && (staleAddedAt === null || ts > staleAddedAt)) {
+                  if (
+                    staleAddedAt === null ||
+                    ts > staleAddedAt ||
+                    (ts === staleAddedAt && idx > staleAddedIdx)
+                  ) {
                     staleAddedAt = ts;
+                    staleAddedIdx = idx;
+                  }
+                } else if (ev.event === 'reopened') {
+                  if (
+                    lastReopenedAt === null ||
+                    ts > lastReopenedAt ||
+                    (ts === lastReopenedAt && idx > lastReopenedIdx)
+                  ) {
+                    lastReopenedAt = ts;
+                    lastReopenedIdx = idx;
                   }
                 }
               }
-              return staleAddedAt;
+              const reopenedAfterStale =
+                staleAddedAt !== null &&
+                lastReopenedAt !== null &&
+                (lastReopenedAt > staleAddedAt ||
+                  (lastReopenedAt === staleAddedAt && lastReopenedIdx > staleAddedIdx));
+              return { staleAddedAt, lastReopenedAt, reopenedAfterStale };
             };
             const hasHumanCommentSince = async (issueNumber, staleAddedAt) => {
               // Floor to whole seconds so second-granularity `since` never drops same-second replies.
@@ -197,7 +225,7 @@ jobs:
                 const updatedAt = comment.updated_at ? new Date(comment.updated_at).getTime() : NaN;
                 if (
                   (Number.isFinite(createdAt) && createdAt >= staleAddedAt) ||
-                  (Number.isFinite(updatedAt) && updatedAt > staleAddedAt)
+                  (Number.isFinite(updatedAt) && updatedAt >= staleAddedAt)
                 ) {
                   return true;
                 }
@@ -254,9 +282,14 @@ jobs:
                     continue;
                   }
 
-                  let staleAddedAt = await getLatestStaleLabeledAt(liveIssue.number);
+                  const lifecycle = await getStaleLifecycleState(liveIssue.number);
+                  let staleAddedAt = lifecycle.staleAddedAt;
                   if (staleAddedAt === null) {
                     core.warning(`[skip] #${liveIssue.number} has stale label but no labeled event found.`);
+                    continue;
+                  }
+                  if (lifecycle.reopenedAfterStale) {
+                    await removeStale(liveIssue.number, 'reopened after stale label');
                     continue;
                   }
                   if (await hasHumanCommentSince(liveIssue.number, staleAddedAt)) {
@@ -264,7 +297,7 @@ jobs:
                     continue;
                   }
                   if (now - staleAddedAt >= DAYS_BEFORE_CLOSE * DAY_MS) {
-                    // Re-verify live state, labels, lock, and comments right before closing.
+                    // Re-verify live state, labels, lock, reopen/comments, and open PR links right before closing.
                     const { data: confirmIssue } = await github.rest.issues.get({
                       owner,
                       repo,
@@ -280,18 +313,28 @@ jobs:
                       continue;
                     }
                     if (confirmIssue.updated_at !== liveIssue.updated_at) {
-                      const confirmStaleAddedAt = await getLatestStaleLabeledAt(confirmIssue.number);
-                      if (confirmStaleAddedAt === null) {
+                      const confirmLifecycle = await getStaleLifecycleState(confirmIssue.number);
+                      if (confirmLifecycle.staleAddedAt === null) {
                         core.warning(`[skip] #${confirmIssue.number} lost stale labeled event before close.`);
                         continue;
                       }
-                      staleAddedAt = confirmStaleAddedAt;
+                      if (confirmLifecycle.reopenedAfterStale) {
+                        await removeStale(confirmIssue.number, 'reopened after stale label');
+                        continue;
+                      }
+                      staleAddedAt = confirmLifecycle.staleAddedAt;
                     }
                     if (await hasHumanCommentSince(confirmIssue.number, staleAddedAt)) {
                       await removeStale(confirmIssue.number, 'commented after stale label');
                       continue;
                     }
                     if (now - staleAddedAt < DAYS_BEFORE_CLOSE * DAY_MS) {
+                      continue;
+                    }
+                    // Refresh open PR links immediately before closing to catch PRs opened mid-scan.
+                    linkedIssues = await collectLinkedIssues();
+                    if (isExemptIssue(confirmIssue.number, confirmLabels)) {
+                      await removeStale(confirmIssue.number, 'exempt label or linked open PR');
                       continue;
                     }
 
