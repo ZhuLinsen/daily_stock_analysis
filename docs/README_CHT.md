@@ -25,7 +25,7 @@
 
 每日自動分析自選股 -> 生成決策儀表盤 -> 推送到 Telegram / Discord / Slack / 郵件 / 企業微信 / 飛書。
 
-[**產品預覽**](#-產品預覽) · [**功能特性**](#-功能特性) · [**快速開始**](#-快速開始) · [**推送效果**](#-推送效果) · [**文檔中心**](./INDEX.md) · [**完整指南**](./full-guide.md)
+[**線上官網與範例**](https://dsa.zhulinsen.tech) · [**下載桌面端（Win/macOS）**](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest) · [**產品預覽**](#-產品預覽) · [**功能特性**](#-功能特性) · [**快速開始**](#-快速開始) · [**推送效果**](#-推送效果) · [**文檔中心**](./INDEX.md) · [**完整指南**](./full-guide.md)
 
 繁體中文 | [English](README_EN.md) | [简体中文](../README.md)
 
@@ -175,6 +175,9 @@ pip install -r requirements.txt
 # 配置環境變數
 cp .env.example .env && vim .env
 
+# 離線自檢配置與環境（可選）
+python main.py --doctor
+
 # 運行分析
 python main.py
 ```
@@ -190,7 +193,16 @@ python main.py --schedule
 python main.py --serve-only
 ```
 
-> Docker 部署、定時任務、雲端伺服器訪問請參考 [完整指南](./full-guide.md)；桌面客戶端打包請參考 [桌面端打包說明](./desktop-package.md)。
+> Docker 部署、定時任務、雲端伺服器訪問請參考 [完整指南](./full-guide.md)；桌面客戶端安裝包請前往 [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest) 下載，自行打包請參考 [桌面端打包說明](./desktop-package.md)。
+
+### 只讀 MCP 服務（可選，需完整倉庫檢出）
+
+```bash
+pip install "mcp>=1.0.0,<2"
+python -m src.mcp_server  # 僅在倉庫根目錄啟動時可直接解析 src
+```
+
+> 外部客戶端（如 Cursor 的 `mcpServers` JSON 或 Codex 的 `config.toml` `[mcp_servers.dsa]`）從倉庫外啟動時，需將工作目錄 `cwd` 指向完整倉庫檢出（忽略 `cwd` 的客戶端如 Claude Code 需在命令中 `cd` 到倉庫根目錄）。完整可複製配置示例、安全邊界、批量 `resolve_stock` 與可選 `--include-macro` 詳見 [完整指南](./full-guide.md#只读-mcp-stdio-服务可选)。
 
 ## 📱 推送效果
 
@@ -241,8 +253,8 @@ python main.py --serve-only
 Web 工作台提供配置管理、任務監控、手動分析、歷史報告、完整 Markdown 報告、Agent 問股、回測、持倉管理、智能匯入和淺色 / 深色主題。啟動方式：
 
 ```bash
-python main.py --webui
-python main.py --webui-only
+python main.py --serve
+python main.py --serve-only
 ```
 
 訪問 `http://127.0.0.1:8000` 即可使用。認證、智能匯入、搜尋補全、歷史報告複製、雲端伺服器訪問等細節見 [本地 WebUI 管理介面](./full-guide.md#本地-webui-管理界面)。

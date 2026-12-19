@@ -23,7 +23,7 @@ from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import List, Dict, Any, Optional, Tuple, Callable
+from typing import List, Dict, Any, Iterable, Optional, Tuple, Callable
 
 import pandas as pd
 
@@ -47,6 +47,7 @@ from src.report_language import (
     get_placeholder_text,
     get_unknown_text,
     infer_decision_type_from_advice,
+    is_supported_report_language_value,
     localize_confidence_level,
     localize_operation_advice,
     localize_trend_prediction,
@@ -4967,6 +4968,31 @@ class StockAnalysisPipeline:
         
         return results
 
+    def _resolve_share_image_report_language(
+        self,
+        results: Optional[Iterable[Any]] = None,
+    ) -> Optional[str]:
+        """Match report generation language for poster rendering when known."""
+        result_list = list(results) if results is not None else None
+        for item in result_list or ():
+            language = getattr(item, "report_language", None)
+            if is_supported_report_language_value(language):
+                return normalize_report_language(language)
+
+        resolver = getattr(getattr(self, "notifier", None), "_get_report_language", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(result_list)
+            except TypeError:
+                resolved = resolver()
+            if is_supported_report_language_value(resolved):
+                return normalize_report_language(resolved)
+
+        config_language = getattr(getattr(self, "config", None), "report_language", None)
+        if is_supported_report_language_value(config_language):
+            return normalize_report_language(config_language)
+        return None
+
     def _send_single_stock_notification(
         self,
         result: AnalysisResult,
@@ -5034,6 +5060,10 @@ class StockAnalysisPipeline:
                 }
                 if _supports_explicit_keyword(self.notifier.send, "structured_payload"):
                     send_kwargs["structured_payload"] = _share_image_payload(result)
+                if _supports_explicit_keyword(self.notifier.send, "report_language"):
+                    single_report_language = self._resolve_share_image_report_language([result])
+                    if single_report_language is not None:
+                        send_kwargs["report_language"] = single_report_language
                 if _supports_explicit_keyword(self.notifier.send, "viewmodel"):
                     vm_builder = getattr(self.notifier, "build_report_viewmodel", None)
                     if callable(vm_builder):
@@ -5315,6 +5345,7 @@ class StockAnalysisPipeline:
                 single_share_payload = (
                     _share_image_payload(results[0]) if len(results) == 1 else None
                 )
+                share_image_language = self._resolve_share_image_report_language(results)
 
                 def _get_md2img_hint() -> str:
                     try:
@@ -5333,6 +5364,8 @@ class StockAnalysisPipeline:
                     }
                     if single_share_payload is not None:
                         image_kwargs["structured_payload"] = single_share_payload
+                    if share_image_language is not None:
+                        image_kwargs["report_language"] = share_image_language
                     image_bytes = markdown_to_image(report, **image_kwargs)
                     if image_bytes:
                         logger.info(
@@ -5382,6 +5415,8 @@ class StockAnalysisPipeline:
                             }
                             if single_share_payload is not None:
                                 wechat_image_kwargs["structured_payload"] = single_share_payload
+                            if share_image_language is not None:
+                                wechat_image_kwargs["report_language"] = share_image_language
                             wechat_image_bytes = markdown_to_image(
                                 dashboard_content,
                                 **wechat_image_kwargs,
@@ -5509,6 +5544,11 @@ class StockAnalysisPipeline:
                                         }
                                         if group_payload is not None:
                                             group_image_kwargs["structured_payload"] = group_payload
+                                        group_report_language = self._resolve_share_image_report_language(
+                                            group_results
+                                        )
+                                        if group_report_language is not None:
+                                            group_image_kwargs["report_language"] = group_report_language
                                         grp_image_bytes = markdown_to_image(
                                             grp_report,
                                             **group_image_kwargs,

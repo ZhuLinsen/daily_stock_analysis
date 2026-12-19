@@ -42,6 +42,7 @@ from src.storage import DatabaseManager
 from src.report_language import (
     get_sentiment_label,
     get_localized_stock_name,
+    is_supported_report_language_value,
     localize_operation_advice,
     localize_trend_prediction,
     normalize_report_language,
@@ -164,6 +165,27 @@ def _history_share_image_input(
 
 def _history_share_image_branding(config: object) -> ShareImageBranding:
     return share_image_branding_from_config(config)
+
+
+def _history_share_image_language(
+    result: Mapping[str, Any],
+    payload: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
+    """Return the persisted report language when present, without defaulting to zh."""
+
+    raw_result = result.get("raw_result")
+    context_snapshot = result.get("context_snapshot")
+    candidates = (
+        result.get("report_language"),
+        raw_result.get("report_language") if isinstance(raw_result, Mapping) else None,
+        context_snapshot.get("report_language") if isinstance(context_snapshot, Mapping) else None,
+        payload.get("report_language") if isinstance(payload, Mapping) else None,
+        payload.get("language") if isinstance(payload, Mapping) else None,
+    )
+    for candidate in candidates:
+        if is_supported_report_language_value(candidate):
+            return normalize_report_language(candidate)
+    return None
 
 
 def _stock_bar_group_key(record_code: str, display_code: str) -> str:
@@ -950,11 +972,13 @@ def get_history_share_image_html(
             },
         )
 
+    payload = _history_share_image_payload(result)
     try:
         html = build_share_image_html(
             markdown_content,
-            structured_payload=_history_share_image_payload(result),
+            structured_payload=payload,
             branding=_history_share_image_branding(config),
+            report_language=_history_share_image_language(result, payload),
         )
     except Exception as exc:
         logger.error("Share image HTML generation failed for %s: %s", record_id, exc)
@@ -995,10 +1019,12 @@ def get_history_share_image(
     result, markdown_content = _history_share_image_input(record_id, db_manager)
 
     config = get_config()
+    payload = _history_share_image_payload(result)
     image_bytes = markdown_to_image(
         markdown_content,
         max_chars=getattr(config, "markdown_to_image_max_chars", 15000),
-        structured_payload=_history_share_image_payload(result),
+        structured_payload=payload,
+        report_language=_history_share_image_language(result, payload),
     )
     if image_bytes is None:
         engine = getattr(config, "md2img_engine", "wkhtmltoimage")

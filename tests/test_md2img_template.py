@@ -178,3 +178,22 @@ def test_markdown_to_file_renderer_returns_none_when_share_poster_build_fails(mo
 
     with patch("src.md2img.build_share_image_html", side_effect=FileNotFoundError("missing qr")):
         assert _markdown_to_image_m2f("# 贵州茅台 600519") is None
+
+
+def test_markdown_to_image_forwards_explicit_report_language():
+    config = SimpleNamespace(md2img_engine="wkhtmltoimage")
+    with (
+        patch("src.config.get_config", return_value=config),
+        patch("imgkit.from_string", return_value=b"png") as render,
+    ):
+        assert (
+            markdown_to_image(
+                "# 2026-08-24 决策简报\n\n**三星电子(005930.KS)** 삼성전자\n",
+                report_language="zh",
+            )
+            == b"png"
+        )
+
+    html = render.call_args.args[0]
+    assert '<html lang="zh-CN">' in html
+    assert DEFAULT_XIAOHONGSHU_HANDLE in html

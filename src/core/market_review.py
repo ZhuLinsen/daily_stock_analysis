@@ -742,6 +742,10 @@ def run_market_review(
                     send_params = {}
                 if "structured_payload" in send_params:
                     send_kwargs["structured_payload"] = market_review_payload
+                if "report_language" in send_params:
+                    send_kwargs["report_language"] = normalize_report_language(
+                        getattr(runtime_config, "report_language", "zh")
+                    )
                 if "viewmodel" in send_params:
                     try:
                         review_viewmodel = build_market_review_viewmodel_from_context(

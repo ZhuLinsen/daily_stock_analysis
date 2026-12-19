@@ -2070,3 +2070,458 @@ def test_japanese_market_share_image_uses_korean_report_font_contract():
     assert 'html[lang="ko"] body' in html
     assert '"Noto Sans CJK KR"' in html
     assert "日経平均株価" in html
+
+
+@pytest.mark.parametrize("report_language", ["en", "ko"])
+def test_non_chinese_share_image_omits_bundled_default_xiaohongshu_branding(report_language: str):
+    branding = share_image_branding_from_config(object())
+    assert branding.is_default_xiaohongshu is True
+
+    html = build_share_image_html(
+        "# AAPL Analysis Report\n\n## Core Conclusion\n\n- Bullish trend.\n",
+        generated_on=date(2026, 8, 24),
+        structured_payload={
+            "code": "AAPL",
+            "name": "Apple",
+            "report_language": report_language,
+        },
+        branding=branding,
+    )
+
+    assert 'class="qr-card' not in html
+    assert "data:image/jpeg;base64," not in html
+    assert DEFAULT_XIAOHONGSHU_HANDLE not in html
+    assert 'class="footer-brand full"' in html
+    assert PROJECT_REPOSITORY in html
+
+
+@pytest.mark.parametrize("report_language", ["en", "ko"])
+def test_non_chinese_share_image_keeps_explicitly_configured_social_branding(report_language: str):
+    branding = share_image_branding_from_config(
+        SimpleNamespace(
+            share_image_xiaohongshu_url="https://example.com/custom",
+            share_image_xiaohongshu_handle="@custom_account",
+        )
+    )
+    assert branding.is_default_xiaohongshu is False
+
+    html = build_share_image_html(
+        "# AAPL Analysis Report\n\n## Core Conclusion\n\n- Bullish trend.\n",
+        generated_on=date(2026, 8, 24),
+        structured_payload={
+            "code": "AAPL",
+            "name": "Apple",
+            "report_language": report_language,
+        },
+        branding=branding,
+    )
+
+    assert "@custom_account" in html
+    assert 'href="https://example.com/custom"' in html
+    assert 'class="footer-brand full"' not in html
+
+
+def _make_runtime_config(
+    *,
+    report_language: str,
+    report_summary_only: bool = False,
+    markdown_to_image_channels=None,
+    stock_email_groups=None,
+):
+    return SimpleNamespace(
+        report_language=report_language,
+        report_summary_only=report_summary_only,
+        report_show_llm_model=False,
+        report_renderer_enabled=False,
+        report_history_compare_n=0,
+        markdown_to_image_channels=list(markdown_to_image_channels or []),
+        markdown_to_image_max_chars=15000,
+        md2img_engine="wkhtmltoimage",
+        stock_email_groups=list(stock_email_groups or []),
+        share_image_xiaohongshu_url=None,
+        share_image_xiaohongshu_handle=None,
+        share_image_xiaohongshu_id=None,
+        share_image_xiaohongshu_qr_path=None,
+        feishu_send_as_file=False,
+        notification_report_channels=[],
+        notification_alert_channels=[],
+        notification_system_error_channels=[],
+        notification_dedup_enabled=False,
+        notification_cooldown_seconds=0,
+        notification_min_severity=None,
+        notification_daily_digest_enabled=False,
+        notification_timezone=None,
+    )
+
+
+def test_explicit_report_language_overrides_payload_and_markdown_inference():
+    branding = share_image_branding_from_config(object())
+
+    zh_html = build_share_image_html(
+        "# 2026-08-24 决策简报\n\n**三星电子(005930.KS)** 评分 78 | 삼성전자 维持强势\n",
+        generated_on=date(2026, 8, 24),
+        structured_payload={
+            "code": "005930.KS",
+            "name": "三星电子",
+            "report_language": "ko",
+        },
+        branding=branding,
+        report_language="zh",
+    )
+    assert '<html lang="zh-CN">' in zh_html
+    assert 'class="qr-card' in zh_html
+    assert "data:image/jpeg;base64," in zh_html
+    assert DEFAULT_XIAOHONGSHU_HANDLE in zh_html
+    assert 'class="footer-brand full"' not in zh_html
+
+    en_html = build_share_image_html(
+        "# 2026-08-24 Decision Brief\n\n> 2 stocks | Buy 2\n\n**Apple(AAPL)** Score 80\n**Microsoft(MSFT)** Score 75\n",
+        generated_on=date(2026, 8, 24),
+        branding=branding,
+        report_language="en",
+    )
+    assert '<html lang="en">' in en_html
+    assert 'class="qr-card' not in en_html
+    assert "data:image/jpeg;base64," not in en_html
+    assert DEFAULT_XIAOHONGSHU_HANDLE not in en_html
+    assert 'class="footer-brand full"' in en_html
+
+    multi_market_zh_html = build_share_image_html(
+        "# A股市场复盘\n\n## 盘面总览\n- 观察三星电子(삼성전자)\n\n# 韩股市场复盘\n\n## 盘面总览\n- 삼성전자\n",
+        generated_on=date(2026, 8, 24),
+        branding=branding,
+        report_language="zh",
+    )
+    assert '<html lang="zh-CN">' in multi_market_zh_html
+    assert 'class="qr-card' in multi_market_zh_html
+    assert DEFAULT_XIAOHONGSHU_HANDLE in multi_market_zh_html
+
+
+@pytest.mark.parametrize(
+    ("report_type_name", "summary_only"),
+    [("simple", True), ("brief", False)],
+)
+def test_english_multi_stock_notifications_omit_bundled_branding_across_channels(
+    monkeypatch,
+    report_type_name: str,
+    summary_only: bool,
+):
+    from src.analyzer import AnalysisResult
+    from src.core.pipeline import StockAnalysisPipeline
+    from src.enums import ReportType
+    from src.notification import NotificationChannel, NotificationService
+
+    config = _make_runtime_config(
+        report_language="en",
+        report_summary_only=summary_only,
+        markdown_to_image_channels=["wechat", "telegram", "email"],
+        stock_email_groups=[(["AAPL", "MSFT"], ["en@example.com"])],
+    )
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    monkeypatch.setattr("src.notification.get_config", lambda: config)
+    monkeypatch.setattr("src.core.pipeline.get_config", lambda: config)
+
+    notifier = NotificationService.__new__(NotificationService)
+    notifier._config = config
+    notifier._source_message = None
+    notifier._report_show_llm_model = False
+    notifier._report_summary_only = summary_only
+    notifier._markdown_to_image_channels = {"wechat", "telegram", "email"}
+    notifier._markdown_to_image_max_chars = 15000
+    notifier._feishu_send_as_file = False
+    notifier._available_channels = [
+        NotificationChannel.WECHAT,
+        NotificationChannel.TELEGRAM,
+        NotificationChannel.EMAIL,
+    ]
+    notifier.is_available = lambda: True
+    notifier.get_available_channels = lambda: list(notifier._available_channels)
+    notifier.get_channels_for_route = lambda route_type, channels=None: list(
+        channels if channels is not None else notifier._available_channels
+    )
+    notifier.should_broadcast_static_channels = lambda: True
+    notifier.evaluate_noise_control = lambda *args, **kwargs: SimpleNamespace(
+        should_send=True, message=""
+    )
+    notifier.record_noise_control = lambda _decision: None
+    notifier.release_noise_control = lambda _decision: None
+    notifier.send_to_context = lambda _content: False
+    notifier._send_wechat_image = lambda _img: True
+    notifier._send_telegram_photo = lambda _img: True
+    notifier._send_email_with_inline_image = lambda _img, receivers=None: True
+    notifier.save_report_to_file = lambda _content, filename=None: "/tmp/report.md"
+
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.notifier = notifier
+    pipeline.config = config
+    pipeline.save_context_snapshot = False
+    pipeline.db = None
+
+    results = [
+        AnalysisResult(
+            code="AAPL",
+            name="Apple",
+            sentiment_score=80,
+            trend_prediction="Bullish",
+            operation_advice="Buy",
+            decision_type="buy",
+            confidence_level="High",
+            report_language="",
+            analysis_summary="Strong momentum above moving averages.",
+            dashboard={"core_conclusion": {"one_sentence": "Strong uptrend holds."}},
+        ),
+        AnalysisResult(
+            code="MSFT",
+            name="Microsoft",
+            sentiment_score=74,
+            trend_prediction="Bullish",
+            operation_advice="Hold",
+            decision_type="hold",
+            confidence_level="Medium",
+            report_language="",
+            analysis_summary="Consolidating near support.",
+            dashboard={"core_conclusion": {"one_sentence": "Hold for breakout."}},
+        ),
+    ]
+
+    rendered_htmls = []
+
+    def fake_imgkit(html, output, options=None):
+        rendered_htmls.append(html)
+        return b"\x89PNG\r\n\x1a\nfake"
+
+    monkeypatch.setattr("imgkit.from_string", fake_imgkit)
+
+    pipeline._send_notifications(results, ReportType.from_str(report_type_name))
+
+    assert len(rendered_htmls) == 3  # aggregate (telegram), wechat, email group
+    for html in rendered_htmls:
+        assert '<html lang="en">' in html
+        assert 'class="qr-card' not in html
+        assert "data:image/jpeg;base64," not in html
+        assert DEFAULT_XIAOHONGSHU_HANDLE not in html
+        assert 'class="footer-brand full"' in html
+
+
+def test_chinese_brief_with_korean_stock_name_keeps_bundled_branding_across_channels(monkeypatch):
+    from src.analyzer import AnalysisResult
+    from src.core.pipeline import StockAnalysisPipeline
+    from src.enums import ReportType
+    from src.notification import NotificationChannel, NotificationService
+
+    config = _make_runtime_config(
+        report_language="zh",
+        report_summary_only=False,
+        markdown_to_image_channels=["wechat", "telegram", "email"],
+        stock_email_groups=[(["005930.KS", "000660.KS"], ["zh@example.com"])],
+    )
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    monkeypatch.setattr("src.notification.get_config", lambda: config)
+    monkeypatch.setattr("src.core.pipeline.get_config", lambda: config)
+
+    notifier = NotificationService.__new__(NotificationService)
+    notifier._config = config
+    notifier._source_message = None
+    notifier._report_show_llm_model = False
+    notifier._report_summary_only = False
+    notifier._markdown_to_image_channels = {"wechat", "telegram", "email"}
+    notifier._markdown_to_image_max_chars = 15000
+    notifier._feishu_send_as_file = False
+    notifier._available_channels = [
+        NotificationChannel.WECHAT,
+        NotificationChannel.TELEGRAM,
+        NotificationChannel.EMAIL,
+    ]
+    notifier.is_available = lambda: True
+    notifier.get_available_channels = lambda: list(notifier._available_channels)
+    notifier.get_channels_for_route = lambda route_type, channels=None: list(
+        channels if channels is not None else notifier._available_channels
+    )
+    notifier.should_broadcast_static_channels = lambda: True
+    notifier.evaluate_noise_control = lambda *args, **kwargs: SimpleNamespace(
+        should_send=True, message=""
+    )
+    notifier.record_noise_control = lambda _decision: None
+    notifier.release_noise_control = lambda _decision: None
+    notifier.send_to_context = lambda _content: False
+    notifier._send_wechat_image = lambda _img: True
+    notifier._send_telegram_photo = lambda _img: True
+    notifier._send_email_with_inline_image = lambda _img, receivers=None: True
+    notifier.save_report_to_file = lambda _content, filename=None: "/tmp/report.md"
+
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.notifier = notifier
+    pipeline.config = config
+    pipeline.save_context_snapshot = False
+    pipeline.db = None
+
+    results = [
+        AnalysisResult(
+            code="005930.KS",
+            name="三星电子",
+            sentiment_score=76,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            confidence_level="高",
+            report_language="",
+            analysis_summary="三星电子(삼성전자) 短期震荡偏强。",
+            dashboard={"core_conclusion": {"one_sentence": "三星电子(삼성전자) 回踩支撑关注。"}},
+        ),
+        AnalysisResult(
+            code="000660.KS",
+            name="SK海力士",
+            sentiment_score=70,
+            trend_prediction="震荡",
+            operation_advice="持有",
+            decision_type="hold",
+            confidence_level="中",
+            report_language="",
+            analysis_summary="SK海力士 维持箱体整理。",
+            dashboard={"core_conclusion": {"one_sentence": "维持观望等待突破。"}},
+        ),
+    ]
+
+    rendered_htmls = []
+
+    def fake_imgkit(html, output, options=None):
+        rendered_htmls.append(html)
+        return b"\x89PNG\r\n\x1a\nfake"
+
+    monkeypatch.setattr("imgkit.from_string", fake_imgkit)
+
+    pipeline._send_notifications(results, ReportType.BRIEF)
+
+    assert len(rendered_htmls) == 3  # aggregate (telegram), wechat, email group
+    for html in rendered_htmls:
+        assert '<html lang="zh-CN">' in html
+        assert 'class="qr-card' in html
+        assert "data:image/jpeg;base64," in html
+        assert DEFAULT_XIAOHONGSHU_HANDLE in html
+        assert 'class="footer-brand full"' not in html
+
+
+def test_notification_send_with_results_uses_config_and_preserves_payload_language(monkeypatch):
+    from src.notification import NotificationChannel, NotificationService
+
+    config = _make_runtime_config(
+        report_language="en",
+        markdown_to_image_channels=["telegram"],
+    )
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    monkeypatch.setattr("src.notification.get_config", lambda: config)
+
+    notifier = NotificationService.__new__(NotificationService)
+    notifier._markdown_to_image_channels = {"telegram"}
+    notifier._markdown_to_image_max_chars = 15000
+    notifier._available_channels = [NotificationChannel.TELEGRAM]
+    notifier.should_broadcast_static_channels = lambda: True
+    notifier.get_channels_for_route = lambda route_type: [NotificationChannel.TELEGRAM]
+    notifier.send_to_context = lambda _content: False
+    notifier.evaluate_noise_control = lambda *args, **kwargs: SimpleNamespace(
+        should_send=True, message=""
+    )
+    notifier.record_noise_control = lambda _decision: None
+    notifier.release_noise_control = lambda _decision: None
+    notifier._send_to_static_channel = lambda *args, **kwargs: True
+
+    rendered_htmls = []
+
+    def fake_imgkit(html, output, options=None):
+        rendered_htmls.append(html)
+        return b"\x89PNG\r\n\x1a\nfake"
+
+    monkeypatch.setattr("imgkit.from_string", fake_imgkit)
+
+    # Case 1: config REPORT_LANGUAGE=en with English brief Markdown (no structured payload).
+    notifier.send_with_results(
+        "# 2026-08-24 Decision Brief\n\n> 2 stocks | Buy 2\n\n**Apple(AAPL)** Score 80\n",
+        route_type="report",
+    )
+    # Case 2: config REPORT_LANGUAGE=zh must not overwrite explicit payload report_language=en.
+    config.report_language = "zh"
+    notifier.send_with_results(
+        "# AAPL\n\n## Core Conclusion\n\n- Bullish\n",
+        route_type="report",
+        structured_payload={"code": "AAPL", "name": "Apple", "report_language": "en"},
+    )
+    # Case 3: explicit report_language="zh" overrides Hangul text in Markdown.
+    notifier.send_with_results(
+        "# 2026-08-24 决策简报\n\n**三星电子(005930.KS)** 삼성전자\n",
+        route_type="report",
+        report_language="zh",
+    )
+
+    assert len(rendered_htmls) == 3
+    assert '<html lang="en">' in rendered_htmls[0]
+    assert DEFAULT_XIAOHONGSHU_HANDLE not in rendered_htmls[0]
+    assert '<html lang="en">' in rendered_htmls[1]
+    assert DEFAULT_XIAOHONGSHU_HANDLE not in rendered_htmls[1]
+    assert '<html lang="zh-CN">' in rendered_htmls[2]
+    assert DEFAULT_XIAOHONGSHU_HANDLE in rendered_htmls[2]
+
+
+def test_pipeline_single_stock_notification_forwards_explicit_report_language(monkeypatch):
+    from src.analyzer import AnalysisResult
+    from src.core.pipeline import StockAnalysisPipeline
+    from src.enums import ReportType
+    from src.notification import NotificationChannel, NotificationService
+
+    config = _make_runtime_config(
+        report_language="zh",
+        markdown_to_image_channels=["telegram"],
+    )
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    monkeypatch.setattr("src.notification.get_config", lambda: config)
+    monkeypatch.setattr("src.core.pipeline.get_config", lambda: config)
+
+    notifier = NotificationService.__new__(NotificationService)
+    notifier._config = config
+    notifier._report_show_llm_model = False
+    notifier._report_summary_only = False
+    notifier._markdown_to_image_channels = {"telegram"}
+    notifier._markdown_to_image_max_chars = 15000
+    notifier._available_channels = [NotificationChannel.TELEGRAM]
+    notifier.should_broadcast_static_channels = lambda: True
+    notifier.get_channels_for_route = lambda route_type: [NotificationChannel.TELEGRAM]
+    notifier.send_to_context = lambda _content: False
+    notifier.evaluate_noise_control = lambda *args, **kwargs: SimpleNamespace(
+        should_send=True, message=""
+    )
+    notifier.record_noise_control = lambda _decision: None
+    notifier.release_noise_control = lambda _decision: None
+    notifier._send_to_static_channel = lambda *args, **kwargs: True
+
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.notifier = notifier
+    pipeline.config = config
+    pipeline.save_context_snapshot = False
+    pipeline.db = None
+
+    result = AnalysisResult(
+        code="005930.KS",
+        name="三星电子",
+        sentiment_score=76,
+        trend_prediction="看多",
+        operation_advice="买入",
+        decision_type="buy",
+        confidence_level="高",
+        report_language="zh",
+        analysis_summary="三星电子(삼성전자) 短期震荡偏强。",
+        dashboard={"core_conclusion": {"one_sentence": "삼성전자 回踩支撑关注。"}},
+    )
+
+    rendered_htmls = []
+    monkeypatch.setattr(
+        "imgkit.from_string",
+        lambda html, output, options=None: (rendered_htmls.append(html), b"\x89PNG\r\n\x1a\nfake")[1],
+    )
+
+    pipeline._send_single_stock_notification(result, ReportType.BRIEF)
+
+    assert len(rendered_htmls) == 1
+    assert '<html lang="zh-CN">' in rendered_htmls[0]
+    assert 'class="qr-card' in rendered_htmls[0]
+    assert DEFAULT_XIAOHONGSHU_HANDLE in rendered_htmls[0]
+
+
