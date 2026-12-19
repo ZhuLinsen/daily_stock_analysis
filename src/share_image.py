@@ -179,6 +179,9 @@ class ShareImageBranding:
     # renders only the public nickname/handle below the QR code.
     xiaohongshu_id: str = ""
     xiaohongshu_qr_path: str = ""
+    # True only when bundled defaults were filled because no social branding was configured.
+    # Non-Chinese posters omit bundled Xiaohongshu branding unless explicitly configured.
+    is_default_xiaohongshu: bool = False
 
     @property
     def has_xiaohongshu(self) -> bool:
@@ -197,15 +200,18 @@ def share_image_branding_from_config(config: object) -> ShareImageBranding:
     account_id = str(getattr(config, "share_image_xiaohongshu_id", None) or "").strip()
     qr_path = str(getattr(config, "share_image_xiaohongshu_qr_path", None) or "").strip()
 
+    is_default_xiaohongshu = False
     if not any((url, handle, qr_path)):
         handle = DEFAULT_XIAOHONGSHU_HANDLE
         qr_path = DEFAULT_XIAOHONGSHU_QR_PATH
+        is_default_xiaohongshu = True
 
     return ShareImageBranding(
         xiaohongshu_url=url,
         xiaohongshu_handle=handle,
         xiaohongshu_id=account_id,
         xiaohongshu_qr_path=qr_path,
+        is_default_xiaohongshu=is_default_xiaohongshu,
     )
 
 
@@ -2044,6 +2050,8 @@ def _safe_web_url(value: str) -> str:
 
 def _xiaohongshu_card(branding: ShareImageBranding, language: str) -> str:
     if not branding.has_xiaohongshu:
+        return ""
+    if branding.is_default_xiaohongshu and (language or "zh").strip().lower() != "zh":
         return ""
 
     label = _poster_text(language, "xiaohongshu")

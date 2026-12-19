@@ -2070,3 +2070,53 @@ def test_japanese_market_share_image_uses_korean_report_font_contract():
     assert 'html[lang="ko"] body' in html
     assert '"Noto Sans CJK KR"' in html
     assert "日経平均株価" in html
+
+
+@pytest.mark.parametrize("report_language", ["en", "ko"])
+def test_non_chinese_share_image_omits_bundled_default_xiaohongshu_branding(report_language: str):
+    branding = share_image_branding_from_config(object())
+    assert branding.is_default_xiaohongshu is True
+
+    html = build_share_image_html(
+        "# AAPL Analysis Report\n\n## Core Conclusion\n\n- Bullish trend.\n",
+        generated_on=date(2026, 8, 24),
+        structured_payload={
+            "code": "AAPL",
+            "name": "Apple",
+            "report_language": report_language,
+        },
+        branding=branding,
+    )
+
+    assert 'class="qr-card' not in html
+    assert "data:image/jpeg;base64," not in html
+    assert DEFAULT_XIAOHONGSHU_HANDLE not in html
+    assert 'class="footer-brand full"' in html
+    assert PROJECT_REPOSITORY in html
+
+
+@pytest.mark.parametrize("report_language", ["en", "ko"])
+def test_non_chinese_share_image_keeps_explicitly_configured_social_branding(report_language: str):
+    branding = share_image_branding_from_config(
+        SimpleNamespace(
+            share_image_xiaohongshu_url="https://example.com/custom",
+            share_image_xiaohongshu_handle="@custom_account",
+        )
+    )
+    assert branding.is_default_xiaohongshu is False
+
+    html = build_share_image_html(
+        "# AAPL Analysis Report\n\n## Core Conclusion\n\n- Bullish trend.\n",
+        generated_on=date(2026, 8, 24),
+        structured_payload={
+            "code": "AAPL",
+            "name": "Apple",
+            "report_language": report_language,
+        },
+        branding=branding,
+    )
+
+    assert "@custom_account" in html
+    assert 'href="https://example.com/custom"' in html
+    assert 'class="footer-brand full"' not in html
+
