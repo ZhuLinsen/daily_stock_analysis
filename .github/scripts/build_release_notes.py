@@ -70,17 +70,47 @@ _THEMATIC_BREAK_RE = re.compile(
     r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"
 )
 _SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-_HTML_COMMENT_LINE_RE = re.compile(r"^ {0,3}<!--.*-->[ \t]*$")
+_LINK_REF_DEF_RE = re.compile(
+    r"^ {0,3}\[(?!\^)(?:\\.|[^\[\]\\])+\]:[ \t]*(?:<[^<>\s]*>|\S+)"
+    r"(?:[ \t]+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?[ \t]*$"
+)
 _LIST_MARKER_RE = re.compile(r"^( {0,3})([-+*]|[0-9]{1,9}[.)])(.*)$")
-_NON_LAZY_BLOCK_START_RE = re.compile(r"^ {0,3}(?:[#<>|]|`{3,}|~{3,})")
+_UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
+_TABLE_DELIMITER_CELL_RE = re.compile(r"^:?-+:?$")
+_HTML_TYPE1_START_RE = re.compile(
+    r"^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)",
+    re.IGNORECASE,
+)
+_HTML_TYPE1_END_RE = re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE)
+_HTML_TYPE2_START_RE = re.compile(r"^ {0,3}<!--")
+_HTML_TYPE2_END_RE = re.compile(r"-->")
+_HTML_TYPE3_START_RE = re.compile(r"^ {0,3}<\?")
+_HTML_TYPE3_END_RE = re.compile(r"\?>")
+_HTML_TYPE4_START_RE = re.compile(r"^ {0,3}<![A-Z]")
+_HTML_TYPE4_END_RE = re.compile(r">")
+_HTML_TYPE5_START_RE = re.compile(r"^ {0,3}<!\[CDATA\[")
+_HTML_TYPE5_END_RE = re.compile(r"\]\]>")
+_HTML_TYPE6_START_RE = re.compile(
+    r"^ {0,3}</?(?:"
+    r"address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|"
+    r"dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
+    r"h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|"
+    r"nav|noframes|ol|optgroup|option|p|param|search|section|summary|"
+    r"table|tbody|td|tfoot|th|thead|title|tr|track|ul"
+    r")(?:[ \t>]|/>|$)",
+    re.IGNORECASE,
+)
+_HTML_TYPE7_OPEN_TAG_RE = re.compile(
+    r"^ {0,3}<[A-Za-z][A-Za-z0-9-]*"
+    r"(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^ \t\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
+    r"[ \t]*/?>[ \t]*$"
+)
+_HTML_TYPE7_CLOSE_TAG_RE = re.compile(r"^ {0,3}</[A-Za-z][A-Za-z0-9-]*[ \t]*>[ \t]*$")
 _START_MARKER_LINE_RE = re.compile(rf"^ {{0,3}}{re.escape(DOWNLOADS_START_MARKER)}[ \t]*$")
 _END_MARKER_LINE_RE = re.compile(rf"^ {{0,3}}{re.escape(DOWNLOADS_END_MARKER)}[ \t]*$")
 _DOWNLOADS_HEADING_LINE_RE = re.compile(r"^ {0,3}#{2,3}[ \t]+Downloads[ \t]*$")
 _SECTION_BOUNDARY_HEADING_RE = re.compile(r"^ {0,3}#{1,3}(?:[ \t]+|$)")
 _ANY_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)")
-_BLOCKQUOTE_LINE_RE = re.compile(r"^ {0,3}>")
-_LIST_ITEM_LINE_RE = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]+")
-_INDENTED_CODE_LINE_RE = re.compile(r"^(?: {4,}|\t)")
 _MATRIX_HEADER_LINE_RE = re.compile(
     r"^ {0,3}\|[ \t]*Platform[ \t]*\|[ \t]*Architecture[ \t]*\|[ \t]*Package[ \t]*\|"
     r"[ \t]*Download[ \t]*\|[ \t]*Notes[ \t]*\|[ \t]*$"
@@ -383,27 +413,138 @@ def _parse_list_item_prefix(
     return (base_cols + 1, (" " * (ws_cols - 1)) + rest)
 
 
+def _starts_interrupting_html_block(text: str) -> int | None:
+    if _HTML_TYPE1_START_RE.match(text):
+        return 1
+    if _HTML_TYPE2_START_RE.match(text):
+        return 2
+    if _HTML_TYPE3_START_RE.match(text):
+        return 3
+    if _HTML_TYPE4_START_RE.match(text):
+        return 4
+    if _HTML_TYPE5_START_RE.match(text):
+        return 5
+    if _HTML_TYPE6_START_RE.match(text):
+        return 6
+    return None
+
+
+def _detect_html_block_start(text: str, *, can_use_type7: bool) -> int | None:
+    interrupting = _starts_interrupting_html_block(text)
+    if interrupting is not None:
+        return interrupting
+    if can_use_type7 and (
+        _HTML_TYPE7_OPEN_TAG_RE.match(text) or _HTML_TYPE7_CLOSE_TAG_RE.match(text)
+    ):
+        return 7
+    return None
+
+
+def _html_block_closes_on_line(hb_type: int, text: str) -> bool:
+    if hb_type == 1:
+        return _HTML_TYPE1_END_RE.search(text) is not None
+    if hb_type == 2:
+        return _HTML_TYPE2_END_RE.search(text) is not None
+    if hb_type == 3:
+        return _HTML_TYPE3_END_RE.search(text) is not None
+    if hb_type == 4:
+        return _HTML_TYPE4_END_RE.search(text) is not None
+    if hb_type == 5:
+        return _HTML_TYPE5_END_RE.search(text) is not None
+    return False
+
+
+def _gfm_table_header_cols(text: str) -> int | None:
+    if (
+        not text.strip()
+        or _leading_indent_columns(text) >= 4
+        or _UNESCAPED_PIPE_RE.search(text) is None
+    ):
+        return None
+    trimmed = text.strip(" \t")
+    if trimmed.startswith("|"):
+        trimmed = trimmed[1:]
+    if trimmed.endswith("|"):
+        trailing_backslashes = len(trimmed) - 1 - len(trimmed[:-1].rstrip("\\"))
+        if trailing_backslashes % 2 == 0:
+            trimmed = trimmed[:-1]
+    cells = _UNESCAPED_PIPE_RE.split(trimmed)
+    return len(cells) if cells else None
+
+
+def _gfm_table_delimiter_cols(text: str) -> int | None:
+    if _leading_indent_columns(text) >= 4:
+        return None
+    trimmed = text.strip(" \t")
+    if not trimmed:
+        return None
+    if "|" not in trimmed:
+        if ":" in trimmed and _TABLE_DELIMITER_CELL_RE.match(trimmed):
+            return 1
+        return None
+    if trimmed.startswith("|"):
+        trimmed = trimmed[1:]
+    if trimmed.endswith("|"):
+        trimmed = trimmed[:-1]
+    cells = [cell.strip(" \t") for cell in trimmed.split("|")]
+    if not cells or not all(_TABLE_DELIMITER_CELL_RE.match(cell) for cell in cells):
+        return None
+    return len(cells)
+
+
+def _terminates_gfm_table(text: str) -> bool:
+    if not text.strip():
+        return True
+    if _leading_indent_columns(text) >= 4:
+        return True
+    if _ANY_ATX_HEADING_RE.match(text):
+        return True
+    if _FENCE_OPEN_BACKTICK_RE.match(text) or _FENCE_OPEN_TILDE_RE.match(text):
+        return True
+    if _strip_blockquote_prefix(text) is not None:
+        return True
+    if _THEMATIC_BREAK_RE.match(text):
+        return True
+    if _parse_list_item_prefix(text, interrupts_paragraph=False) is not None:
+        return True
+    if _starts_interrupting_html_block(text) is not None:
+        return True
+    return False
+
+
 def _is_lazy_paragraph_continuation(text: str) -> bool:
     if not text.strip():
         return False
-    if _NON_LAZY_BLOCK_START_RE.match(text):
+    if _ANY_ATX_HEADING_RE.match(text):
+        return False
+    if _FENCE_OPEN_BACKTICK_RE.match(text) or _FENCE_OPEN_TILDE_RE.match(text):
+        return False
+    if _strip_blockquote_prefix(text) is not None:
         return False
     if _THEMATIC_BREAK_RE.match(text):
         return False
-    if _parse_list_item_prefix(text, interrupts_paragraph=True) is not None:
+    if _parse_list_item_prefix(text, interrupts_paragraph=False) is not None:
+        return False
+    if _starts_interrupting_html_block(text) is not None:
         return False
     return True
 
 
-def _markdown_protected_line_masks(lines: list[str]) -> tuple[list[bool], list[bool]]:
+def _markdown_block_line_masks(
+    lines: list[str],
+) -> tuple[list[bool], list[bool], list[bool], list[bool]]:
     protected = [False] * len(lines)
     in_fence = [False] * len(lines)
+    in_table_body = [False] * len(lines)
+    is_section_boundary = [False] * len(lines)
     # Each container entry is [kind, child_indent, awaiting_first_content].
     containers: list[list[object]] = []
     fence: tuple[str, int, int] | None = None
+    html_block: tuple[int, int] | None = None
     in_paragraph = False
-    prev_was_indented_code_or_blank = True
-    in_top_indented_code = False
+    paragraph_start_idx: int | None = None
+    last_paragraph_cols: int | None = None
+    in_gfm_table = False
 
     def _mark_containers_non_empty() -> None:
         for entry in containers:
@@ -422,6 +563,7 @@ def _markdown_protected_line_masks(lines: list[str]) -> tuple[list[bool], list[b
                 if bq_rest is None:
                     if (
                         fence is None
+                        and html_block is None
                         and in_paragraph
                         and _is_lazy_paragraph_continuation(rem)
                     ):
@@ -442,6 +584,7 @@ def _markdown_protected_line_masks(lines: list[str]) -> tuple[list[bool], list[b
                     if stripped is None:
                         if (
                             fence is None
+                            and html_block is None
                             and in_paragraph
                             and _is_lazy_paragraph_continuation(rem)
                         ):
@@ -454,8 +597,13 @@ def _markdown_protected_line_masks(lines: list[str]) -> tuple[list[bool], list[b
         if matched_depth < len(containers):
             containers = containers[:matched_depth]
             in_paragraph = False
+            paragraph_start_idx = None
+            last_paragraph_cols = None
+            in_gfm_table = False
             if fence is not None and len(containers) < fence[2]:
                 fence = None
+            if html_block is not None and len(containers) < html_block[1]:
+                html_block = None
 
         if fence is not None:
             in_fence[idx] = True
@@ -465,23 +613,55 @@ def _markdown_protected_line_masks(lines: list[str]) -> tuple[list[bool], list[b
             if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", rem):
                 fence = None
             in_paragraph = False
-            in_top_indented_code = False
-            prev_was_indented_code_or_blank = False
+            paragraph_start_idx = None
+            last_paragraph_cols = None
+            in_gfm_table = False
             continue
+
+        if html_block is not None:
+            hb_type, _ = html_block
+            if hb_type in (6, 7) and not rem.strip():
+                html_block = None
+            else:
+                protected[idx] = True
+                _mark_containers_non_empty()
+                if hb_type in (1, 2, 3, 4, 5) and _html_block_closes_on_line(hb_type, rem):
+                    html_block = None
+                in_paragraph = False
+                paragraph_start_idx = None
+                last_paragraph_cols = None
+                in_gfm_table = False
+                continue
 
         if lazy_continued:
             protected[idx] = True
             _mark_containers_non_empty()
             in_paragraph = True
-            in_top_indented_code = False
-            prev_was_indented_code_or_blank = False
+            last_paragraph_cols = _gfm_table_header_cols(rem)
+            in_gfm_table = False
             continue
+
+        if in_gfm_table:
+            if _terminates_gfm_table(rem):
+                in_gfm_table = False
+            else:
+                in_table_body[idx] = True
+                if containers:
+                    protected[idx] = True
+                    _mark_containers_non_empty()
+                in_paragraph = False
+                paragraph_start_idx = None
+                last_paragraph_cols = None
+                continue
 
         while True:
             bq_rest = _strip_blockquote_prefix(rem)
             if bq_rest is not None:
                 containers.append(["blockquote", 0, False])
                 in_paragraph = False
+                paragraph_start_idx = None
+                last_paragraph_cols = None
+                in_gfm_table = False
                 rem = bq_rest
                 continue
             list_parsed = _parse_list_item_prefix(
@@ -492,6 +672,9 @@ def _markdown_protected_line_masks(lines: list[str]) -> tuple[list[bool], list[b
                 child_indent, rem = list_parsed
                 containers.append(["list", child_indent, not bool(rem.strip())])
                 in_paragraph = False
+                paragraph_start_idx = None
+                last_paragraph_cols = None
+                in_gfm_table = False
                 continue
             break
 
@@ -502,58 +685,118 @@ def _markdown_protected_line_masks(lines: list[str]) -> tuple[list[bool], list[b
             in_fence[idx] = True
             protected[idx] = True
             in_paragraph = False
-            in_top_indented_code = False
-            prev_was_indented_code_or_blank = False
+            paragraph_start_idx = None
+            last_paragraph_cols = None
+            in_gfm_table = False
             continue
+
+        hb_start = _detect_html_block_start(
+            rem,
+            can_use_type7=(not in_paragraph and not in_gfm_table),
+        )
+        if hb_start is not None:
+            if not containers and hb_start == 2 and (
+                _START_MARKER_LINE_RE.match(rem) or _END_MARKER_LINE_RE.match(rem)
+            ):
+                in_paragraph = False
+                paragraph_start_idx = None
+                last_paragraph_cols = None
+                in_gfm_table = False
+                continue
+            protected[idx] = True
+            _mark_containers_non_empty()
+            if hb_start in (1, 2, 3, 4, 5):
+                if not _html_block_closes_on_line(hb_start, rem):
+                    html_block = (hb_start, len(containers))
+            else:
+                html_block = (hb_start, len(containers))
+            in_paragraph = False
+            paragraph_start_idx = None
+            last_paragraph_cols = None
+            in_gfm_table = False
+            continue
+
+        if in_paragraph and _SETEXT_UNDERLINE_RE.match(rem):
+            if containers:
+                protected[idx] = True
+                _mark_containers_non_empty()
+            else:
+                if paragraph_start_idx is not None:
+                    is_section_boundary[paragraph_start_idx] = True
+                is_section_boundary[idx] = True
+            in_paragraph = False
+            paragraph_start_idx = None
+            last_paragraph_cols = None
+            continue
+
+        if in_paragraph and last_paragraph_cols is not None:
+            delim_cols = _gfm_table_delimiter_cols(rem)
+            if delim_cols is not None and delim_cols == last_paragraph_cols:
+                if containers:
+                    protected[idx] = True
+                    _mark_containers_non_empty()
+                in_gfm_table = True
+                in_paragraph = False
+                paragraph_start_idx = None
+                last_paragraph_cols = None
+                continue
 
         if containers:
             protected[idx] = True
-            in_top_indented_code = False
-            prev_was_indented_code_or_blank = False
             if not rem.strip():
                 in_paragraph = False
+                paragraph_start_idx = None
+                last_paragraph_cols = None
             else:
                 was_awaiting = bool(containers[-1][2])
                 _mark_containers_non_empty()
                 if (
                     _ANY_ATX_HEADING_RE.match(rem)
                     or _THEMATIC_BREAK_RE.match(rem)
-                    or _HTML_COMMENT_LINE_RE.match(rem)
-                    or (in_paragraph and _SETEXT_UNDERLINE_RE.match(rem))
+                    or (not in_paragraph and _LINK_REF_DEF_RE.match(rem))
                     or (not in_paragraph and not was_awaiting and _leading_indent_columns(rem) >= 4)
                 ):
                     in_paragraph = False
+                    paragraph_start_idx = None
+                    last_paragraph_cols = None
                 else:
+                    if not in_paragraph:
+                        paragraph_start_idx = idx
                     in_paragraph = True
+                    last_paragraph_cols = _gfm_table_header_cols(rem)
             continue
 
         if not rem.strip():
-            if in_top_indented_code:
-                protected[idx] = True
             in_paragraph = False
-            prev_was_indented_code_or_blank = True
-        elif (
-            not in_paragraph
-            and _leading_indent_columns(rem) >= 4
-            and (in_top_indented_code or prev_was_indented_code_or_blank)
-        ):
-            in_top_indented_code = True
+            paragraph_start_idx = None
+            last_paragraph_cols = None
+        elif not in_paragraph and _leading_indent_columns(rem) >= 4:
             protected[idx] = True
             in_paragraph = False
-            prev_was_indented_code_or_blank = True
+            paragraph_start_idx = None
+            last_paragraph_cols = None
         else:
-            in_top_indented_code = False
-            prev_was_indented_code_or_blank = False
+            if _SECTION_BOUNDARY_HEADING_RE.match(rem):
+                is_section_boundary[idx] = True
             if (
                 _ANY_ATX_HEADING_RE.match(rem)
                 or _THEMATIC_BREAK_RE.match(rem)
-                or _HTML_COMMENT_LINE_RE.match(rem)
-                or (in_paragraph and _SETEXT_UNDERLINE_RE.match(rem))
+                or (not in_paragraph and _LINK_REF_DEF_RE.match(rem))
             ):
                 in_paragraph = False
+                paragraph_start_idx = None
+                last_paragraph_cols = None
             else:
+                if not in_paragraph:
+                    paragraph_start_idx = idx
                 in_paragraph = True
+                last_paragraph_cols = _gfm_table_header_cols(rem)
 
+    return protected, in_fence, in_table_body, is_section_boundary
+
+
+def _markdown_protected_line_masks(lines: list[str]) -> tuple[list[bool], list[bool]]:
+    protected, in_fence, _, _ = _markdown_block_line_masks(lines)
     return protected, in_fence
 
 
@@ -587,40 +830,25 @@ def _parse_download_cell(cell: str, tag: str, filename: str) -> tuple[str, str] 
 
 def _is_exact_generated_matrix_at(
     lines: list[str],
-    in_fence: list[bool],
+    protected: list[bool],
+    in_table_body: list[bool],
     start_idx: int,
     tag: str | None,
     repo: str | None,
 ) -> bool:
     if start_idx < 0 or start_idx + 7 > len(lines):
         return False
-    if any(in_fence[idx] for idx in range(start_idx, start_idx + 7)):
+    if in_table_body[start_idx]:
+        return False
+    if any(protected[idx] for idx in range(start_idx, start_idx + 7)):
         return False
     if not _MATRIX_HEADER_LINE_RE.match(lines[start_idx]):
         return False
     if not _MATRIX_SEPARATOR_LINE_RE.match(lines[start_idx + 1]):
         return False
 
-    if start_idx > 0 and lines[start_idx - 1].strip() and not in_fence[start_idx - 1]:
-        prev = lines[start_idx - 1]
-        if (
-            not _DOWNLOADS_HEADING_LINE_RE.match(prev)
-            and not _START_MARKER_LINE_RE.match(prev)
-            and not _INDENTED_CODE_LINE_RE.match(prev)
-            and "|" in prev
-        ):
-            return False
-
-    if start_idx + 7 < len(lines) and lines[start_idx + 7].strip() and not in_fence[start_idx + 7]:
-        nxt = lines[start_idx + 7]
-        if (
-            not _END_MARKER_LINE_RE.match(nxt)
-            and not _ANY_ATX_HEADING_RE.match(nxt)
-            and not _BLOCKQUOTE_LINE_RE.match(nxt)
-            and not _LIST_ITEM_LINE_RE.match(nxt)
-            and "|" in nxt
-        ):
-            return False
+    if start_idx + 7 < len(lines) and not _terminates_gfm_table(lines[start_idx + 7]):
+        return False
 
     if tag is not None:
         _version(tag)
@@ -664,7 +892,9 @@ def _is_exact_generated_matrix_at(
 
 def _strip_matrices_in_downloads_sections(
     lines: list[str],
-    in_fence: list[bool],
+    protected: list[bool],
+    in_table_body: list[bool],
+    is_section_boundary: list[bool],
     removed: list[bool],
     region_start: int,
     region_end: int,
@@ -674,17 +904,19 @@ def _strip_matrices_in_downloads_sections(
     matched_any = False
     idx = region_start
     while idx < region_end:
-        if not in_fence[idx] and _DOWNLOADS_HEADING_LINE_RE.match(lines[idx]):
+        if not protected[idx] and _DOWNLOADS_HEADING_LINE_RE.match(lines[idx]):
             sec_end = idx + 1
             while sec_end < region_end:
-                if not in_fence[sec_end] and _SECTION_BOUNDARY_HEADING_RE.match(lines[sec_end]):
+                if not protected[sec_end] and is_section_boundary[sec_end]:
                     break
                 sec_end += 1
             matched_in_section = False
             cursor = idx + 1
             while cursor + 7 <= sec_end:
+                if not protected[cursor] and _ANY_ATX_HEADING_RE.match(lines[cursor]):
+                    break
                 if not removed[cursor] and _is_exact_generated_matrix_at(
-                    lines, in_fence, cursor, tag, repo
+                    lines, protected, in_table_body, cursor, tag, repo
                 ):
                     for k in range(cursor, cursor + 7):
                         removed[k] = True
@@ -751,9 +983,9 @@ def _splice_removed_lines(lines: list[str], in_fence: list[bool], removed: list[
 def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None = None) -> str:
     if tag is not None:
         _version(tag)
-    cleaned = body.replace("\r\n", "\n")
+    cleaned = body.replace("\r\n", "\n").replace("\r", "\n")
     lines = cleaned.split("\n")
-    protected, in_fence = _markdown_protected_line_masks(lines)
+    protected, in_fence, in_table_body, is_section_boundary = _markdown_block_line_masks(lines)
     removed = [False] * len(lines)
 
     pairs: list[tuple[int, int]] = []
@@ -771,12 +1003,24 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
     matched_marked_matrix = False
     for start_idx, end_idx in pairs:
         matched_in_pair = _strip_matrices_in_downloads_sections(
-            lines, protected, removed, start_idx + 1, end_idx, tag, repo
+            lines,
+            protected,
+            in_table_body,
+            is_section_boundary,
+            removed,
+            start_idx + 1,
+            end_idx,
+            tag,
+            repo,
         )
         cursor = start_idx + 1
         while cursor + 7 <= end_idx:
+            if not protected[cursor] and (
+                is_section_boundary[cursor] or _ANY_ATX_HEADING_RE.match(lines[cursor])
+            ):
+                break
             if not removed[cursor] and _is_exact_generated_matrix_at(
-                lines, protected, cursor, tag, repo
+                lines, protected, in_table_body, cursor, tag, repo
             ):
                 for k in range(cursor, cursor + 7):
                     removed[k] = True
@@ -789,7 +1033,7 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
             for k in range(start_idx + 1, end_idx)
         ) and not any(
             not protected[k]
-            and _SECTION_BOUNDARY_HEADING_RE.match(lines[k])
+            and (is_section_boundary[k] or _ANY_ATX_HEADING_RE.match(lines[k]))
             and not _DOWNLOADS_HEADING_LINE_RE.match(lines[k])
             for k in range(start_idx + 1, end_idx)
         )
@@ -801,7 +1045,7 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
 
     if not matched_marked_matrix:
         if _strip_matrices_in_downloads_sections(
-            lines, protected, removed, 0, len(lines), tag, repo
+            lines, protected, in_table_body, is_section_boundary, removed, 0, len(lines), tag, repo
         ):
             for idx, line in enumerate(lines):
                 if removed[idx] or protected[idx]:
@@ -869,14 +1113,16 @@ def archive_release(tag: str) -> None:
 
     args = ["gh", "release", "view", tag, "--json", "body,publishedAt,isDraft,url"]
     release = json.loads(subprocess.check_output(args, cwd=ROOT, encoding="utf-8"))
-    body = (release["body"] or "").replace("\r\n", "\n").strip()
-    if release["isDraft"] or not release["publishedAt"] or not body:
+    raw_body = (release["body"] or "").replace("\r\n", "\n").replace("\r", "\n")
+    if release["isDraft"] or not release["publishedAt"] or not raw_body.strip():
         raise ValueError(f"{tag} needs published release notes before it can be archived")
     date = release["publishedAt"][:10]
     expected_repo = _repo_from_release_url(release.get("url"))
-    body = re.sub(rf"^## {re.escape(tag)}[ \t]*(?:\n+|\Z)", "", body)
+    body = re.sub(r"^(?:[ \t]*\n)+", "", raw_body).rstrip("\n")
+    body = re.sub(rf"^ {{0,3}}## {re.escape(tag)}[ \t]*(?:\n|\Z)", "", body)
+    body = re.sub(r"^(?:[ \t]*\n)+", "", body)
     body = _strip_downloads_section(body, tag=tag, repo=expected_repo or None)
-    if not body:
+    if not body.strip():
         raise ValueError(f"{tag} needs published release notes before it can be archived")
     entry = f"## [{tag[1:]}] - {date}\n\n{body}\n\n"
     references = re.search(r"^\[Unreleased\]: .+$", text, re.MULTILINE)

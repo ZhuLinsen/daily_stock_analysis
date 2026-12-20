@@ -1149,3 +1149,506 @@ def test_archive_preserves_fences_after_non_interrupting_or_empty_list_and_neste
 
     archived = changelog.read_text(encoding="utf-8")
     assert module._section_for(archived, "1.2.0") == preserved_tail
+
+
+def test_archive_preserves_list_fence_after_autolink_lazy_continuation_and_html_pre_blocks(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    generated_lines = module._downloads_section("v1.2.0", repo="owner/project")
+    autolink_list_fence = "\n".join(
+        [
+            "- Copy the template at",
+            "<https://example.com>",
+            "",
+            "    ```markdown",
+            *(f"  {line}" if line else "" for line in generated_lines),
+            "    ```",
+        ]
+    )
+    inline_span_list_fence = "\n".join(
+        [
+            "- Contact <maintainers@example.com> or",
+            "<span>copy the snippet below</span>:",
+            "",
+            "    ```markdown",
+            *(f"  {line}" if line else "" for line in generated_lines),
+            "    ```",
+        ]
+    )
+    html_pre_block = "\n".join(
+        [
+            "<pre>",
+            *generated_lines,
+            "</pre>",
+        ]
+    )
+    multiline_html_comment = "\n".join(
+        [
+            "<!--",
+            *generated_lines[1:-1],
+            "-->",
+        ]
+    )
+    preserved_tail = "\n\n".join(
+        [
+            "## What's Changed",
+            autolink_list_fence,
+            inline_span_list_fence,
+            html_pre_block,
+            multiline_html_comment,
+        ]
+    )
+    release_body = "\n".join(["## v1.2.0", "", *generated_lines, "", preserved_tail])
+
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *a, **kw: json.dumps(
+            {
+                "isDraft": False,
+                "publishedAt": "2026-12-20T11:00:00Z",
+                "body": release_body,
+                "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+            }
+        ),
+    )
+
+    module.archive_release("v1.2.0")
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.2.0") == preserved_tail
+
+
+def test_archive_preserves_single_cell_pipeless_sixth_row_in_marked_and_unmarked_matrices(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    marked_lines = module._downloads_section("v1.2.0", repo="owner/project")
+    marked_extended = "\n".join(
+        [
+            *marked_lines[:-1],
+            "Windows ARM64 package will follow.",
+            marked_lines[-1],
+        ]
+    )
+    expected_marked_table = "\n".join(
+        [
+            *marked_lines[1:-1],
+            "Windows ARM64 package will follow.",
+        ]
+    )
+
+    unmarked_extended = "\n".join(
+        [
+            *module._downloads_section("v1.2.1", repo="owner/project")[1:-1],
+            "Windows ARM64 package will follow.",
+        ]
+    )
+    outer_open_table_wrapping_matrix = "\n".join(
+        [
+            "### Downloads",
+            "",
+            "| Stage | Details |",
+            "| --- | --- |",
+            "Pending mirror verification",
+            *module._downloads_section("v1.2.2", repo="owner/project")[3:-1],
+        ]
+    )
+
+    payloads = {
+        "v1.2.0": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T12:00:00Z",
+            "body": f"## v1.2.0\n\n{marked_extended}\n\n## What's Changed\n* Marked 1-cell row (#2876)",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+        },
+        "v1.2.1": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T13:00:00Z",
+            "body": f"## v1.2.1\n\n{unmarked_extended}\n\n## What's Changed\n* Unmarked 1-cell row (#2876)",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.1",
+        },
+        "v1.2.2": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T14:00:00Z",
+            "body": f"## v1.2.2\n\n{outer_open_table_wrapping_matrix}\n\n## What's Changed\n* Outer table (#2876)",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.2",
+        },
+    }
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, **kw: json.dumps(payloads[command[3]]),
+    )
+
+    module.archive_release("v1.2.0")
+    module.archive_release("v1.2.1")
+    module.archive_release("v1.2.2")
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.2.0") == (
+        f"{expected_marked_table}\n\n## What's Changed\n* Marked 1-cell row (#2876)"
+    )
+    assert module._section_for(archived, "1.2.1") == (
+        f"{unmarked_extended}\n\n## What's Changed\n* Unmarked 1-cell row (#2876)"
+    )
+    assert module._section_for(archived, "1.2.2") == (
+        f"{outer_open_table_wrapping_matrix}\n\n## What's Changed\n* Outer table (#2876)"
+    )
+
+
+def test_archive_handles_setext_lazy_continuations_single_col_tables_ordered_lists_and_setext_boundaries(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    def _indent_nonempty(lines: list[str], spaces: int) -> list[str]:
+        prefix = " " * spaces
+        return [f"{prefix}{line}" if line else "" for line in lines]
+
+    marked_120 = module._downloads_section("v1.2.0", repo="owner/project")
+    setext_lazy_list_fence = "\n".join(
+        [
+            "- Template",
+            "===",
+            "",
+            "    ~~~markdown",
+            *_indent_nonempty(marked_120, 2),
+            "    ~~~",
+        ]
+    )
+    setext_lazy_nested_bq_fence = "\n".join(
+        [
+            "- > Template",
+            "===",
+            "",
+            "    ~~~markdown",
+            *_indent_nonempty(marked_120, 2),
+            "    ~~~",
+        ]
+    )
+    table_then_ordered_2_fence = "\n".join(
+        [
+            "| Step | Details |",
+            "| --- | --- |",
+            "| 1 | Preview |",
+            "2. ~~~markdown",
+            *_indent_nonempty(marked_120, 3),
+            "   ~~~",
+        ]
+    )
+    expected_120 = "\n\n".join(
+        [
+            "## What's Changed",
+            setext_lazy_list_fence,
+            setext_lazy_nested_bq_fence,
+            table_then_ordered_2_fence,
+        ]
+    )
+
+    single_col_colon_table_121 = "\n".join(
+        [
+            "### Downloads",
+            "",
+            "| Stage |",
+            ":---:",
+            "| Pending |",
+            *module._downloads_section("v1.2.1", repo="owner/project")[3:-1],
+            "",
+            "## What's Changed",
+            "* Single-column outer table (#2876)",
+        ]
+    )
+
+    unmarked_122 = "\n".join(module._downloads_section("v1.2.2", repo="owner/project")[1:-1])
+    unmarked_then_ordered_2 = f"{unmarked_122}\n2. Upgrade\n\n## What's Changed\n* Ordered item after table (#2876)"
+
+    unmarked_123 = "\n".join(module._downloads_section("v1.2.3", repo="owner/project")[1:-1])
+    unmarked_then_indented_code = (
+        f"{unmarked_123}\n    verify_checksum.sh\n\n## What's Changed\n* Indented code after table (#2876)"
+    )
+
+    rollback_table_124 = "\n".join(module._downloads_section("v1.2.4", repo="owner/project")[3:-1])
+    setext_rollback_boundary_124 = (
+        "### Downloads\n\n"
+        "See Assets.\n\n"
+        "Rollback\n"
+        "--------\n\n"
+        f"{rollback_table_124}"
+    )
+
+    standalone_multiline_comment_125 = "\n".join(
+        [
+            "<!--",
+            *module._downloads_section("v1.2.5", repo="owner/project")[1:-1],
+            "-->",
+            "",
+            "## What's Changed",
+            "* Standalone multiline comment (#2876)",
+        ]
+    )
+
+    payloads = {
+        "v1.2.0": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T15:00:00Z",
+            "body": "\n".join(["## v1.2.0", "", *marked_120, "", expected_120]),
+            "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+        },
+        "v1.2.1": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T16:00:00Z",
+            "body": f"## v1.2.1\n\n{single_col_colon_table_121}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.1",
+        },
+        "v1.2.2": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T17:00:00Z",
+            "body": f"## v1.2.2\n\n{unmarked_then_ordered_2}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.2",
+        },
+        "v1.2.3": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T18:00:00Z",
+            "body": f"## v1.2.3\n\n{unmarked_then_indented_code}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.3",
+        },
+        "v1.2.4": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T19:00:00Z",
+            "body": f"## v1.2.4\n\n{setext_rollback_boundary_124}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.4",
+        },
+        "v1.2.5": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T20:00:00Z",
+            "body": f"## v1.2.5\n\n{standalone_multiline_comment_125}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.5",
+        },
+    }
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, **kw: json.dumps(payloads[command[3]]),
+    )
+
+    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2", "v1.2.3", "v1.2.4", "v1.2.5"):
+        module.archive_release(rel_tag)
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.2.0") == expected_120
+    assert module._section_for(archived, "1.2.1") == single_col_colon_table_121
+    assert module._section_for(archived, "1.2.2") == (
+        "### Downloads\n\n2. Upgrade\n\n## What's Changed\n* Ordered item after table (#2876)"
+    )
+    assert module._section_for(archived, "1.2.3") == (
+        "### Downloads\n\n    verify_checksum.sh\n\n## What's Changed\n* Indented code after table (#2876)"
+    )
+    assert module._section_for(archived, "1.2.4") == setext_rollback_boundary_124
+    assert module._section_for(archived, "1.2.5") == standalone_multiline_comment_125
+
+
+def test_archive_handles_sibling_list_items_marked_rollback_boundaries_and_leading_indented_body(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    def _indent_nonempty(lines: list[str], spaces: int) -> list[str]:
+        prefix = " " * spaces
+        return [f"{prefix}{line}" if line else "" for line in lines]
+
+    marked_120 = module._downloads_section("v1.2.0", repo="owner/project")
+    empty_sibling_then_top_fence = "\n".join(
+        [
+            "- First",
+            "-",
+            "",
+            "  ~~~markdown",
+            *marked_120,
+            "  ~~~",
+        ]
+    )
+    ordered_sibling_reindented_fence = "\n".join(
+        [
+            "1.  First",
+            "2. ~~~markdown",
+            *_indent_nonempty(marked_120, 3),
+            "   ~~~",
+        ]
+    )
+    expected_120 = "\n\n".join(
+        [
+            "## What's Changed",
+            empty_sibling_then_top_fence,
+            ordered_sibling_reindented_fence,
+        ]
+    )
+
+    table_121 = "\n".join(module._downloads_section("v1.2.1", repo="owner/project")[3:-1])
+    marked_with_setext_rollback_121 = "\n".join(
+        [
+            "## v1.2.1",
+            "",
+            module.DOWNLOADS_START_MARKER,
+            "### Downloads",
+            "",
+            table_121,
+            "",
+            "Rollback",
+            "--------",
+            "",
+            table_121,
+            module.DOWNLOADS_END_MARKER,
+            "",
+            "## Notes",
+            "* Keep Setext Rollback inside markers (#2876)",
+        ]
+    )
+    expected_121 = f"Rollback\n--------\n\n{table_121}\n\n## Notes\n* Keep Setext Rollback inside markers (#2876)"
+
+    marked_122 = "\n".join(module._downloads_section("v1.2.2", repo="owner/project"))
+    headerless_indented_body_122 = f"    - Example\n\n  ~~~markdown\n{marked_122}\n  ~~~"
+
+    payloads = {
+        "v1.2.0": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T21:00:00Z",
+            "body": "\n".join(["## v1.2.0", "", *marked_120, "", expected_120]),
+            "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+        },
+        "v1.2.1": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T22:00:00Z",
+            "body": marked_with_setext_rollback_121,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.1",
+        },
+        "v1.2.2": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T23:00:00Z",
+            "body": headerless_indented_body_122,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.2",
+        },
+    }
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, **kw: json.dumps(payloads[command[3]]),
+    )
+
+    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2"):
+        module.archive_release(rel_tag)
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.2.0") == expected_120
+    assert f"\n\n    - Example\n\n  ~~~markdown\n{marked_122}\n  ~~~\n\n" in archived
+    assert module._section_for(archived, "1.2.1") == expected_121
+
+
+def test_archive_handles_bare_cr_leading_blank_lines_pipefree_summary_h4_rollback_and_link_defs(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    def _indent_nonempty(lines: list[str], spaces: int) -> list[str]:
+        prefix = " " * spaces
+        return [f"{prefix}{line}" if line else "" for line in lines]
+
+    marked_120 = "\n".join(module._downloads_section("v1.2.0", repo="owner/project"))
+    bare_cr_body_120 = f"\r~~~markdown\n{marked_120}\n~~~"
+
+    marked_121 = "\n".join(module._downloads_section("v1.2.1", repo="owner/project"))
+    pipefree_summary_body_121 = f"Summary\n:---:\n2. Copy\n\n   ~~~markdown\n{marked_121}\n~~~"
+
+    table_122 = "\n".join(module._downloads_section("v1.2.2", repo="owner/project")[3:-1])
+    h4_marked_rollback_122 = (
+        f"{module.DOWNLOADS_START_MARKER}\n"
+        f"#### Rollback\n\n{table_122}\n"
+        f"{module.DOWNLOADS_END_MARKER}\n\nNotes"
+    )
+
+    marked_123_lines = module._downloads_section("v1.2.3", repo="owner/project")
+    link_ref_def_body_123 = "\n".join(
+        [
+            "[docs]: https://example.com",
+            "2. ~~~markdown",
+            *_indent_nonempty(marked_123_lines, 3),
+            "   ~~~",
+        ]
+    )
+
+    leading_blank_only_downloads_124 = " \n## v1.2.4\n\n" + "\n".join(
+        module._downloads_section("v1.2.4", repo="owner/project")
+    )
+
+    payloads = {
+        "v1.2.0": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T23:10:00Z",
+            "body": bare_cr_body_120,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+        },
+        "v1.2.1": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T23:20:00Z",
+            "body": pipefree_summary_body_121,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.1",
+        },
+        "v1.2.2": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T23:30:00Z",
+            "body": h4_marked_rollback_122,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.2",
+        },
+        "v1.2.3": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T23:40:00Z",
+            "body": link_ref_def_body_123,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.3",
+        },
+        "v1.2.4": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T23:50:00Z",
+            "body": leading_blank_only_downloads_124,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.4",
+        },
+    }
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, **kw: json.dumps(payloads[command[3]]),
+    )
+
+    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2", "v1.2.3"):
+        module.archive_release(rel_tag)
+    with pytest.raises(ValueError, match="published release notes"):
+        module.archive_release("v1.2.4")
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.2.0") == f"~~~markdown\n{marked_120}\n~~~"
+    assert module._section_for(archived, "1.2.1") == pipefree_summary_body_121
+    assert module._section_for(archived, "1.2.2") == h4_marked_rollback_122
+    assert module._section_for(archived, "1.2.3") == link_ref_def_body_123
+    assert "## [1.2.4]" not in archived
