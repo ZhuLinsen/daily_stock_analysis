@@ -212,7 +212,7 @@ _WORKER_URL_USERINFO_SECRET = re.compile(
     re.IGNORECASE,
 )
 _WORKER_URL_ASSIGN_SECRET = re.compile(
-    r"(\burl=)((?:https?|socks[45][ah]?)://[^\s'\"\)\],;]+)",
+    r"(\burl=)((?:https?|socks[45][ah]?)://[^\s'\"\)\],]+)",
     re.IGNORECASE,
 )
 _WORKER_WITH_URL_SECRET = re.compile(
@@ -432,17 +432,19 @@ def _redact_worker_code_query_param(match: re.Match) -> str:
 
 def _redact_worker_url_assign(match: re.Match) -> str:
     """Mask urllib3 ``url=http(s)://...`` diagnostic URLs down to scheme and host."""
-    raw_url = match.group(2)
+    raw_match = match.group(2)
+    raw_url = raw_match.rstrip(";")
+    trailing = raw_match[len(raw_url):]
     try:
         parsed = urlsplit(raw_url)
     except (ValueError, UnicodeEncodeError):
-        return f"{match.group(1)}[REDACTED_URL]"
+        return f"{match.group(1)}[REDACTED_URL]{trailing}"
     if not parsed.scheme or not parsed.netloc:
-        return f"{match.group(1)}[REDACTED_URL]"
+        return f"{match.group(1)}[REDACTED_URL]{trailing}"
     host = parsed.netloc.rsplit("@", 1)[-1]
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
-        return f"{match.group(1)}{parsed.scheme}://{host}/[REDACTED]"
-    return f"{match.group(1)}{parsed.scheme}://{host}{parsed.path}"
+        return f"{match.group(1)}{parsed.scheme}://{host}/[REDACTED]{trailing}"
+    return f"{match.group(1)}{parsed.scheme}://{host}{parsed.path}{trailing}"
 
 
 def _redact_worker_with_url(match: re.Match) -> str:

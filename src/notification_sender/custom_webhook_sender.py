@@ -421,7 +421,7 @@ class CustomWebhookSender:
     @classmethod
     def _sanitize_error_text(cls, text: Any, max_len: int = 200) -> str:
         """Redact URLs, tokens, and inline secrets from untrusted webhook response messages."""
-        raw = re.sub(r"\s+", " ", str(text or "")).strip()
+        raw = re.sub(r"\s+", " ", "" if text is None else str(text)).strip()
         if not raw:
             return ""
         # Redact quoted/escaped-JSON credentials before URL masking so trailing `\"`
@@ -438,9 +438,15 @@ class CustomWebhookSender:
             r"\1/[REDACTED]",
             sanitized,
         )
+        def _mask_url_match(match: re.Match) -> str:
+            raw_match = match.group(0)
+            stripped = raw_match.rstrip(";")
+            trailing = raw_match[len(stripped):]
+            return f"{cls._mask_url_for_log(stripped)}{trailing}"
+
         sanitized = re.sub(
-            r"(?i)(?:https?|socks[45][ah]?)://[^\s\"'\\<>\)\],;]+",
-            lambda match: cls._mask_url_for_log(match.group(0)),
+            r"(?i)(?:https?|socks[45][ah]?)://[^\s\"'\\<>\)\],]+",
+            _mask_url_match,
             sanitized,
         )
         return sanitized[:max_len]
@@ -665,7 +671,7 @@ class CustomWebhookSender:
     @classmethod
     def _sanitize_error_text_for_urls(cls, urls: Iterable[str], raw_text: Any, *, max_len: int = 300) -> str:
         """Redact target/redirected webhook URL paths, params, queries, userinfo, and echoed secrets."""
-        text = str(raw_text or "")
+        text = "" if raw_text is None else str(raw_text)
         url_variants: List[str] = []
         path_targets: List[str] = []
         for raw_url in urls:
@@ -774,7 +780,7 @@ class CustomWebhookSender:
 
     def _sanitize_text_for_urls(self, urls: Iterable[str], raw_text: Any, *, max_len: int = 300) -> str:
         """Redact bearer token and target/redirected webhook URL credentials from log text."""
-        text = str(raw_text or "")
+        text = "" if raw_text is None else str(raw_text)
         if self._custom_webhook_bearer_token:
             for variant in self._expand_secret_variants(self._custom_webhook_bearer_token):
                 text = _replace_secret_token(text, variant, "[REDACTED]")
@@ -807,14 +813,15 @@ class CustomWebhookSender:
         errcode = data.get("errcode")
         if errcode is None:
             return None
+        sanitized_errcode = cls._sanitize_error_text_for_urls(related_urls, str(errcode), max_len=64)
         if isinstance(errcode, bool):
             errcode_int = None
         else:
             try:
-                errcode_int = int(errcode)
+                errcode_int = int(sanitized_errcode)
             except (TypeError, ValueError):
                 errcode_int = None
-        if errcode_int == 0 or str(errcode).strip() == "0":
+        if errcode_int == 0 or sanitized_errcode.strip() == "0":
             return None
 
         raw_errmsg = str(data.get("errmsg") or "unknown error")
@@ -832,11 +839,7 @@ class CustomWebhookSender:
                 or ("size" in raw_lower and "exceed" in raw_lower)
             )
         )
-        safe_errcode = (
-            str(errcode_int)
-            if errcode_int is not None
-            else (cls._sanitize_error_text_for_urls(related_urls, errcode, max_len=64) or "unknown")
-        )
+        safe_errcode = str(errcode_int) if errcode_int is not None else (sanitized_errcode or "unknown")
         safe_errmsg = (
             cls._sanitize_error_text_for_urls(
                 related_urls,

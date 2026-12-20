@@ -3020,6 +3020,11 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         self.assertNotIn(dedicated_redir_secret, redacted_warn)
         self.assertNotIn("abc123", redacted_warn)
         self.assertIn("url=http://gateway.invalid:80/[REDACTED]", redacted_warn)
+        semi_warn = _sanitize_worker_text(
+            f"Failed to parse headers (url=http://gateway.invalid:80/push;key={dedicated_redir_secret})"
+        )
+        self.assertNotIn(dedicated_redir_secret, semi_warn)
+        self.assertIn("url=http://gateway.invalid:80/[REDACTED])", semi_warn)
 
         socks_err = requests.exceptions.ProxyError(
             OSError(5, f"proxy connect socks5://user:{socks_pwd}@proxy.invalid:1080")
@@ -3037,11 +3042,13 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         self.assertEqual(sanitized_proxy_exc, "ProxyError (cause=OSError, errno=5)")
         self.assertNotIn(
             socks_pwd,
-            CustomWebhookSender._sanitize_error_text(f"proxy connect socks5h://user:{socks_pwd}@proxy.invalid:1080"),
+            CustomWebhookSender._sanitize_error_text(
+                f'{{"error":"socks5h://user:abc;{socks_pwd}@proxy.invalid:1080"}}'
+            ),
         )
         self.assertNotIn(
             socks_pwd,
-            _sanitize_worker_text(f"proxy connect socks5://user:{socks_pwd}@proxy.invalid:1080"),
+            _sanitize_worker_text(f"proxy connect socks5://user:abc;{socks_pwd}@proxy.invalid:1080"),
         )
 
         # 3. Redirected DingTalk HTTP 200 API error (int errcode=42 and string errcode echoing secret).
@@ -3068,6 +3075,15 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         ding_info = CustomWebhookSender._inspect_dingtalk_response("https://gateway.example/notify", str_errcode_resp)
         self.assertIsNotNone(ding_info)
         self.assertNotIn(ding_redir_tok, ding_info["summary"])
+        num_secret_tok = "1234567890123456"
+        num_errcode_resp = MagicMock(status_code=200)
+        num_errcode_resp.url = f"https://oapi.dingtalk.com/robot/send?access_token={num_secret_tok}"
+        num_errcode_resp.history = []
+        num_errcode_resp.headers = {}
+        num_errcode_resp.json.return_value = {"errcode": num_secret_tok, "errmsg": "bad"}
+        num_ding_info = CustomWebhookSender._inspect_dingtalk_response("https://gateway.example/notify", num_errcode_resp)
+        self.assertIsNotNone(num_ding_info)
+        self.assertNotIn(num_secret_tok, num_ding_info["summary"])
 
         # 4. Requests-normalized segments, dingtalk_webhook_url, and unpaired surrogates in malformed config URLs.
         norm_literals = _extract_worker_secret_literals(
