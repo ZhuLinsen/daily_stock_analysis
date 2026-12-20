@@ -249,11 +249,43 @@ def extract_realtime_detail_fields(context_snapshot: Any) -> Dict[str, Any]:
     change_pct = None
 
     enhanced = snapshot_obj.get("enhanced_context")
-    if isinstance(enhanced, dict):
-        realtime = enhanced.get("realtime")
-        if isinstance(realtime, dict):
-            current_price = realtime.get("price")
-            change_pct = realtime.get("change_pct")
+    realtime = enhanced.get("realtime") if isinstance(enhanced, dict) else None
+    enhanced_rt_quote = enhanced.get("realtime_quote") if isinstance(enhanced, dict) else None
+    top_rt_quote = snapshot_obj.get("realtime_quote")
+    quote_ineligible = any(
+        isinstance(src, dict)
+        and bool(src.get("is_stale_for_session") or src.get("is_unverified_for_session"))
+        for src in (realtime, enhanced_rt_quote, top_rt_quote)
+    )
+    if quote_ineligible:
+        if isinstance(enhanced, dict):
+            today = enhanced.get("today")
+            phase_ctx = enhanced.get("market_phase_context")
+            phase_summary = snapshot_obj.get("market_phase_summary")
+            trend_ctx = enhanced.get("trend_analysis") or enhanced.get("trend_result")
+            expected_sd = str(
+                (phase_ctx.get("session_date") if isinstance(phase_ctx, dict) else None)
+                or (phase_summary.get("session_date") if isinstance(phase_summary, dict) else None)
+                or (trend_ctx.get("volume_ratio_session_date") if isinstance(trend_ctx, dict) else None)
+                or ""
+            )[:10]
+            if isinstance(today, dict) and today.get("close") is not None:
+                today_sd = str(today.get("date") or "")[:10]
+                if not expected_sd or today_sd == expected_sd:
+                    current_price = today.get("close")
+                    change_pct = (
+                        today.get("pct_chg")
+                        if today.get("pct_chg") is not None
+                        else enhanced.get("price_change_ratio")
+                    )
+        return {
+            "current_price": current_price,
+            "change_pct": change_pct,
+        }
+
+    if isinstance(realtime, dict):
+        current_price = realtime.get("price")
+        change_pct = realtime.get("change_pct")
 
     for field in ("realtime_quote_raw", "realtime_quote"):
         realtime_payload = snapshot_obj.get(field)

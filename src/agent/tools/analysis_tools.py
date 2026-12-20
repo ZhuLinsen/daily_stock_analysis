@@ -53,16 +53,24 @@ def _extract_latest_bar_date(df) -> Optional[date]:
 
 
 def _strip_explicitly_unclosed_rows(df):
-    """Drop rows explicitly flagged as unclosed/partial while preserving DataFrame attrs."""
+    """Drop rows with invalid/NaT dates or explicitly flagged as unclosed/partial while preserving DataFrame attrs."""
     if df is None or getattr(df, "empty", True):
         return df
+    work = df
+    if "date" in work.columns:
+        norm_dates = _date_sort_key(work["date"])
+        if not bool(norm_dates.notna().all()):
+            work = work.loc[norm_dates.notna()].reset_index(drop=True)
+            work.attrs.update(df.attrs)
+            if work.empty:
+                return work
     unclosed_cols = ("is_partial", "is_partial_bar", "is_estimated", "is_synthetic", "realtime_augmented")
-    if not any(col in df.columns for col in unclosed_cols):
-        return df
-    keep = [not _is_explicitly_unclosed_row(row, df.columns) for row in df.to_dict(orient="records")]
+    if not any(col in work.columns for col in unclosed_cols):
+        return work
+    keep = [not _is_explicitly_unclosed_row(row, work.columns) for row in work.to_dict(orient="records")]
     if all(keep):
-        return df
-    filtered = df.loc[keep].reset_index(drop=True)
+        return work
+    filtered = work.loc[keep].reset_index(drop=True)
     filtered.attrs.update(df.attrs)
     return filtered
 

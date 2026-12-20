@@ -6045,7 +6045,19 @@ Output the complete Decision Dashboard in JSON format."""
         realtime = context.get('realtime', {}) or {}
         yesterday = context.get('yesterday', {}) or {}
 
-        prev_close = yesterday.get('close')
+        raw_today_pre = today.get('pre_close')
+        has_verified_today_pre = False
+        if isinstance(raw_today_pre, (int, float)) and not isinstance(raw_today_pre, bool):
+            try:
+                has_verified_today_pre = float(raw_today_pre) > 0 and float(raw_today_pre) == float(raw_today_pre)
+            except (TypeError, ValueError):
+                has_verified_today_pre = False
+        if has_verified_today_pre:
+            prev_close = float(raw_today_pre)
+        elif today.get('prev_close_unverified'):
+            prev_close = None
+        else:
+            prev_close = yesterday.get('close')
         close = today.get('close')
         high = today.get('high')
         low = today.get('low')
