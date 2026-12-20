@@ -404,7 +404,13 @@ class CustomWebhookSender:
         return sanitized[:max_len]
 
     @classmethod
-    def _inspect_dingtalk_response(cls, url: str, response: Any) -> Optional[Dict[str, Any]]:
+    def _inspect_dingtalk_response(
+        cls,
+        url: str,
+        response: Any,
+        *,
+        bearer_token: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         """Inspect DingTalk JSON payloads on HTTP 2xx and classify retryability and chunk fallback."""
         if not cls._is_dingtalk_api_host(url):
             return None
@@ -442,19 +448,37 @@ class CustomWebhookSender:
                 or ("size" in raw_lower and "exceed" in raw_lower)
             )
         )
-        safe_errmsg = cls._sanitize_error_text(raw_errmsg) or "unknown error"
+        safe_errmsg = (
+            sanitize_notification_error(
+                cls._sanitize_error_text(raw_errmsg, max_len=1000),
+                url,
+                bearer_token,
+                max_length=200,
+            )
+            or "unknown error"
+        )
+        safe_errcode = (
+            sanitize_notification_error(str(errcode), url, bearer_token, max_length=64)
+            or "unknown"
+        )
         return {
             "errcode": errcode,
-            "summary": f"errcode={errcode} ({safe_errmsg})",
+            "summary": f"errcode={safe_errcode} ({safe_errmsg})",
             "retryable": retryable,
             "rate_limited": rate_limited,
             "allow_chunk_fallback": allow_chunk_fallback,
         }
 
     @classmethod
-    def _extract_dingtalk_error(cls, url: str, response: Any) -> Optional[str]:
+    def _extract_dingtalk_error(
+        cls,
+        url: str,
+        response: Any,
+        *,
+        bearer_token: Optional[str] = None,
+    ) -> Optional[str]:
         """Inspect DingTalk JSON payloads on HTTP 2xx so API-level errors fail closed."""
-        info = cls._inspect_dingtalk_response(url, response)
+        info = cls._inspect_dingtalk_response(url, response, bearer_token=bearer_token)
         return info["summary"] if info is not None else None
 
     def _post_custom_webhook_with_detail(self, url: str, payload: dict, timeout: int = 30) -> Tuple[bool, bool, bool]:
@@ -469,7 +493,11 @@ class CustomWebhookSender:
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         response = requests.post(url, data=body, headers=headers, timeout=timeout, verify=self._webhook_verify_ssl)
         if 200 <= response.status_code < 300:
-            dingtalk_info = self._inspect_dingtalk_response(url, response)
+            dingtalk_info = self._inspect_dingtalk_response(
+                url,
+                response,
+                bearer_token=self._custom_webhook_bearer_token,
+            )
             if dingtalk_info is not None:
                 logger.error("Custom Webhook DingTalk API error: %s", dingtalk_info["summary"])
                 return False, bool(dingtalk_info["allow_chunk_fallback"]), bool(dingtalk_info["rate_limited"])
@@ -561,7 +589,11 @@ class CustomWebhookSender:
 
         latency_ms = int((time.perf_counter() - started_at) * 1000)
         if 200 <= response.status_code < 300:
-            dingtalk_info = self._inspect_dingtalk_response(url, response)
+            dingtalk_info = self._inspect_dingtalk_response(
+                url,
+                response,
+                bearer_token=self._custom_webhook_bearer_token,
+            )
             if dingtalk_info is not None:
                 return {
                     "channel": "custom",

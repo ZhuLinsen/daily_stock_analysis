@@ -123,7 +123,6 @@ _STRUCTURED_SENSITIVE_KEY_PARTS = frozenset({
     "key",
     "keys",
     "token",
-    "tokens",
     "secret",
     "secrets",
     "password",
@@ -137,6 +136,15 @@ _STRUCTURED_SENSITIVE_KEY_PARTS = frozenset({
     "credential",
     "credentials",
 })
+_AUTH_PLURAL_TOKENS_SUFFIXES = (
+    "_API_TOKENS",
+    "_AUTH_TOKENS",
+    "_ACCESS_TOKENS",
+    "_REFRESH_TOKENS",
+    "_BEARER_TOKENS",
+    "_BOT_TOKENS",
+    "_SESSION_TOKENS",
+)
 _STRUCTURED_NON_SENSITIVE_KEYS = frozenset({
     "cache_key",
     "prompt_cache_key",
@@ -272,6 +280,8 @@ def _is_sensitive_structured_key(key: Any) -> bool:
     normalized = "_".join(parts)
     if normalized in _STRUCTURED_NON_SENSITIVE_KEYS:
         return False
+    if f"_{normalized}".upper().endswith(_AUTH_PLURAL_TOKENS_SUFFIXES):
+        return True
     if _is_sensitive_mapping_key(key_text):
         return True
     return bool(set(parts) & _STRUCTURED_SENSITIVE_KEY_PARTS)
@@ -425,14 +435,50 @@ def collect_actions_env_mask_values(
                     elif len(qv) >= 8:
                         _add_candidate(qv, explicit_secret=explicit_secret)
 
-    def _walk_structured(node: Any, *, parent_sensitive: bool = False) -> None:
+    def _walk_structured(
+        node: Any,
+        *,
+        parent_sensitive: bool = False,
+        depth: int = 0,
+        visited: set[tuple[int, bool]] | None = None,
+        budget: list[int] | None = None,
+    ) -> None:
+        if depth > 32:
+            return
+        if visited is None:
+            visited = set()
+        if budget is None:
+            budget = [2048]
+        if budget[0] <= 0:
+            return
+        budget[0] -= 1
         if isinstance(node, Mapping):
+            state = (id(node), parent_sensitive)
+            if state in visited:
+                return
+            visited.add(state)
             for k, v in node.items():
                 key_sensitive = parent_sensitive or _is_sensitive_structured_key(k)
-                _walk_structured(v, parent_sensitive=key_sensitive)
+                _walk_structured(
+                    v,
+                    parent_sensitive=key_sensitive,
+                    depth=depth + 1,
+                    visited=visited,
+                    budget=budget,
+                )
         elif isinstance(node, (list, tuple)):
+            state = (id(node), parent_sensitive)
+            if state in visited:
+                return
+            visited.add(state)
             for elem in node:
-                _walk_structured(elem, parent_sensitive=parent_sensitive)
+                _walk_structured(
+                    elem,
+                    parent_sensitive=parent_sensitive,
+                    depth=depth + 1,
+                    visited=visited,
+                    budget=budget,
+                )
         elif node is not None and not isinstance(node, bool):
             scalar_str = str(node).strip()
             if not scalar_str:
@@ -464,8 +510,12 @@ def collect_actions_env_mask_values(
             "SLACK_CHANNEL_ID",
             "FEISHU_APP_ID",
         }
+        is_token_budget_key = key_upper.endswith("_TOKENS") and not key_upper.endswith(
+            _AUTH_PLURAL_TOKENS_SUFFIXES
+        )
         is_explicit_secret_key = (
             not is_non_secret_id_key
+            and not is_token_budget_key
             and not is_url_secret_key
             and not is_structured_credential_blob
             and (
@@ -475,7 +525,7 @@ def collect_actions_env_mask_values(
                     "_KEY",
                     "_KEYS",
                     "_TOKEN",
-                    "_TOKENS",
+                    *_AUTH_PLURAL_TOKENS_SUFFIXES,
                     "_SECRET",
                     "_SECRETS",
                     "_PASSWORD",
@@ -495,6 +545,16 @@ def collect_actions_env_mask_values(
 
         for match in _TOKEN_LIKE_PATTERN.finditer(val_str):
             _add_candidate(match.group(0), explicit_secret=True)
+
+        if is_explicit_secret_key:
+            _add_candidate(val_str, explicit_secret=True)
+            if not val_str.startswith(("{", "[")) and ("," in val_str or ";" in val_str):
+                for part in re.split(r"[,;]+", val_str):
+                    item = part.strip().strip("\"'")
+                    if item.startswith(("http://", "https://")):
+                        _add_url_masks(item, explicit_secret=True)
+                    else:
+                        _add_candidate(item, explicit_secret=True)
 
         if is_structured_credential_blob or val_str.startswith(("{", "[")):
             parsed_obj = None
@@ -522,15 +582,6 @@ def collect_actions_env_mask_values(
                     _add_candidate(match.group(1), explicit_secret=True)
                 for match in _INLINE_AUTH_SCHEME_VALUE_PATTERN.finditer(val_str):
                     _add_candidate(match.group(0), explicit_secret=True)
-        elif is_explicit_secret_key:
-            _add_candidate(val_str, explicit_secret=True)
-            if "," in val_str or ";" in val_str:
-                for part in re.split(r"[,;]+", val_str):
-                    item = part.strip().strip("\"'")
-                    if item.startswith(("http://", "https://")):
-                        _add_url_masks(item, explicit_secret=True)
-                    else:
-                        _add_candidate(item, explicit_secret=True)
         elif is_url_secret_key:
             if "," in val_str or ";" in val_str:
                 for part in re.split(r"[,;]+", val_str):

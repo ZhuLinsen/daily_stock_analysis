@@ -294,6 +294,10 @@ def test_actions_env_file_masks_migrated_webhooks_and_credentials(tmp_path):
         'LITELLM_CONFIG_YAML=\'{"model_list":[{"model_name":"demo","litellm_params":{"api_key":"yaml-json-key-999"}}]}\'',
         "EMAIL_PASSWORD=123456789",
         "LLM_MY_API_KEY=ab123",
+        "BRACKET_PASSWORD=[abc]pass",
+        "BRACE_API_KEY={foo}123",
+        "LLM_MAX_TOKENS=2048",
+        "AGENT_CONTEXT_COMPRESSION_TRIGGER_TOKENS=32000",
     ])
     completed = subprocess.run(
         [bash, "-e", "-c", setup],
@@ -332,11 +336,32 @@ def test_actions_env_file_masks_migrated_webhooks_and_credentials(tmp_path):
         "yaml-json-key-999",
         "123456789",
         "ab123",
+        "[abc]pass",
+        "{foo}123",
     ):
         assert expected_mask in mask_commands
 
-    for non_secret in ("600519", "AAPL", "600519,AAPL", "5", "full", "simple", "INFO", "true", "false"):
+    for non_secret in (
+        "600519", "AAPL", "600519,AAPL", "5", "full", "simple", "INFO", "true", "false",
+        "2048", "32000",
+    ):
         assert non_secret not in mask_commands
+
+    # YAML alias cycles and shared DAG bombs must complete in bounded time without RecursionError.
+    import time as _time
+    from src.utils.sanitize import collect_actions_env_mask_values
+
+    cycle_yaml = "api_key: &a [*a]\n"
+    dag_lines = ["l0: &l0 [yaml-dag-secret-777, yaml-dag-secret-777]"]
+    for idx in range(1, 25):
+        dag_lines.append(f"l{idx}: &l{idx} [*l{idx - 1}, *l{idx - 1}]")
+    dag_lines.append("api_key: *l24")
+    t0 = _time.monotonic()
+    dag_masks = collect_actions_env_mask_values({"LITELLM_CONFIG_YAML": cycle_yaml})
+    dag_masks2 = collect_actions_env_mask_values({"LITELLM_CONFIG_YAML": "\n".join(dag_lines)})
+    assert (_time.monotonic() - t0) < 0.2
+    assert isinstance(dag_masks, list)
+    assert "yaml-dag-secret-777" in dag_masks2
 
 
 def test_notification_senders_redact_webhook_credentials_in_console_and_file_logs(tmp_path):
@@ -552,6 +577,31 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
         ):
             assert custom_sender.send_to_custom("hello") is False
 
+        custom_ding_tok = "ding123secret"
+        custom_ding_bearer = "custom_ding_bearer_998877"
+        custom_ding_sender = CustomWebhookSender(SimpleNamespace(
+            custom_webhook_urls=[f"https://oapi.dingtalk.com/robot/send?access_token={custom_ding_tok}"],
+            custom_webhook_bearer_token=custom_ding_bearer,
+            custom_webhook_body_template="",
+            webhook_verify_ssl=True,
+        ))
+        with patch(
+            "src.notification_sender.custom_webhook_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "errcode": 310000,
+                    "errmsg": f"invalid credential {custom_ding_tok} {custom_ding_bearer}",
+                },
+            ),
+        ):
+            assert custom_ding_sender.send_to_custom("hello") is False
+            attempts = custom_ding_sender.test_custom_webhooks("hello")
+            assert len(attempts) == 1 and attempts[0]["success"] is False
+            assert custom_ding_tok not in attempts[0]["message"]
+            assert custom_ding_bearer not in attempts[0]["message"]
+
         pushplus_tok = "pushplus_secret_token_889900"
         pushplus_sender = PushplusSender(SimpleNamespace(
             pushplus_token=pushplus_tok,
@@ -637,6 +687,8 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
         "ABCDEF_secret",
         bark_key,
         "custom_bearer_secret_112233",
+        custom_ding_tok,
+        custom_ding_bearer,
         pushplus_tok,
         pushover_tok,
         pushover_user,
