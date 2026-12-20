@@ -49,7 +49,7 @@ _GENERIC_PATH_SEGMENTS = frozenset({
 })
 _BARK_NON_KEY_SEGMENTS = frozenset({"push", "ping"})
 _SECRET_QUERY_KEY_HINTS = (
-    "key", "secret", "token", "auth", "pass", "pwd", "sign", "sig", "credential", "device",
+    "key", "secret", "token", "auth", "pass", "pwd", "sign", "sig", "signature", "credential", "device", "code",
 )
 
 
@@ -59,7 +59,11 @@ def _replace_secret_token(text: str, secret: str, replacement: str) -> str:
         return text
     if len(secret) >= 8:
         return text.replace(secret, replacement)
-    prefix = r"(?<![A-Za-z0-9_])" if (secret[0].isalnum() or secret[0] == "_") else ""
+    prefix = (
+        r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrtbf]))"
+        if (secret[0].isalnum() or secret[0] == "_")
+        else ""
+    )
     suffix = r"(?![A-Za-z0-9_])" if (secret[-1].isalnum() or secret[-1] == "_") else ""
     return re.sub(f"{prefix}{re.escape(secret)}{suffix}", lambda _m: replacement, text)
 _UNQUOTED_VALUE_STOP_CHARS = frozenset(" \t\r\n\f\v,;&\"')]}")
@@ -436,20 +440,33 @@ class CustomWebhookSender:
         return sanitized[:max_len]
 
     @staticmethod
-    def _collect_query_secret_values(query: str) -> List[str]:
-        """Extract credential-named query parameter values while preserving literal '+'."""
+    def _is_opaque_query_secret(value: str) -> bool:
+        """Return True for opaque (>=8-char) credential-like query values."""
+        if len(value) < 8 or "://" in value or any(ch.isspace() for ch in value):
+            return False
+        has_digit = any(ch.isdigit() for ch in value)
+        has_upper = any(ch.isupper() for ch in value)
+        has_lower = any(ch.islower() for ch in value)
+        return has_digit and (has_upper or (has_lower and len(value) >= 12))
+
+    @classmethod
+    def _collect_query_secret_values(cls, query: str) -> List[str]:
+        """Extract credential-named or opaque query parameter values while preserving literal '+'."""
         secrets_found: List[str] = []
         for part in query.split("&"):
             if not part or "=" not in part:
                 continue
             raw_key, raw_val = part.split("=", 1)
             key_lower = unquote_plus(raw_key).strip().lower()
-            if not any(hint in key_lower for hint in _SECRET_QUERY_KEY_HINTS):
-                continue
+            is_secret_key = any(hint in key_lower for hint in _SECRET_QUERY_KEY_HINTS)
+            candidates: List[str] = []
             for candidate in (raw_val, unquote(raw_val), unquote_plus(raw_val)):
                 cleaned = candidate.strip()
-                if len(cleaned) >= 2:
-                    secrets_found.append(cleaned)
+                if len(cleaned) >= 2 and cleaned not in candidates:
+                    candidates.append(cleaned)
+            if not is_secret_key and not any(cls._is_opaque_query_secret(c) for c in candidates):
+                continue
+            secrets_found.extend(candidates)
         return secrets_found
 
     @staticmethod

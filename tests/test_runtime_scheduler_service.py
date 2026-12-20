@@ -2729,8 +2729,33 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
             for secret in ("CANARYaccess", "CANARYclient", "CANARYabc"):
                 self.assertNotIn(secret, redacted)
 
+        # Direct standalone checks for JSON-escaped \n short tokens and Azure ?code= query secrets.
+        bark_direct = CustomWebhookSender._sanitize_error_text_for_url(
+            "https://bark.private.example/Ab7c91",
+            '{"message":"invalid\\nAb7c91"}',
+        )
+        self.assertNotIn("Ab7c91", bark_direct)
+        self.assertIn("invalid\\n[REDACTED]", bark_direct)
+        auth_direct = CustomWebhookSender._sanitize_error_text_for_url(
+            "https://hooks.example.org/notify?auth=st&group=analysis",
+            '{"message":"invalid\\nst","stage":"history","group":"analysis"}',
+        )
+        self.assertNotIn("\\nst\"", auth_direct)
+        self.assertIn("invalid\\n[REDACTED]", auth_direct)
+        self.assertIn('"stage":"history"', auth_direct)
+        self.assertIn('"group":"analysis"', auth_direct)
+        azure_direct = CustomWebhookSender._sanitize_error_text_for_url(
+            "https://func.example.org/api/notify?code=CANARYfunc123&group=analysis",
+            '{"error":"bad CANARYfunc123","group":"analysis"}',
+        )
+        self.assertNotIn("CANARYfunc123", azure_direct)
+        self.assertIn('"group":"analysis"', azure_direct)
+
         plus_ding = "CANARY+ding"
         short_self_bark = "Ac78X"
+        escaped_self_bark = "Ab7c91"
+        azure_func_code = "CANARYfunc123"
+        opaque_query_secret = "Opaque99Tok"
         discord_token = "CANARYdiscord_xyz_123456"
         short_pushplus = "xyZ"
         escaped_ntfy = 'ntfy"esc\\tok'
@@ -2753,7 +2778,9 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                     custom_webhook_urls=[
                         "https://hooks.example.org/notify?auth=st&group=analysis",
                         f"https://bark.private.example/{short_self_bark}",
+                        f"https://bark.private.example/{escaped_self_bark}",
                         f"https://oapi.dingtalk.com/robot/send?access_token={plus_ding}",
+                        f"https://func.example.org/api/notify?code={azure_func_code}&x={opaque_query_secret}&group=analysis",
                     ],
                 )
                 with patch.object(sys, "stdout", console_buf):
@@ -2780,12 +2807,18 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                         )
                         self.assertFalse(ding_sender.send_to_custom("Daily report"))
 
-                    # 3. 5-char self-hosted Bark key echoed in HTTP 400 debug body.
-                    bark_resp = SimpleNamespace(status_code=400, text=f'{{"message":"invalid {short_self_bark}"}}')
+                    # 3. 5-char self-hosted Bark key and JSON-escaped \n short key in HTTP 400 debug body.
+                    bark_resp = SimpleNamespace(
+                        status_code=400,
+                        text=f'{{"message":"invalid {short_self_bark}\\n{escaped_self_bark}"}}',
+                    )
                     with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=bark_resp):
                         bark_sender = CustomWebhookSender(
                             SimpleNamespace(
-                                custom_webhook_urls=[f"https://bark.private.example/{short_self_bark}"],
+                                custom_webhook_urls=[
+                                    f"https://bark.private.example/{short_self_bark}",
+                                    f"https://bark.private.example/{escaped_self_bark}",
+                                ],
                                 custom_webhook_bearer_token=None,
                                 custom_webhook_body_template=None,
                                 webhook_verify_ssl=True,
@@ -2793,8 +2826,8 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                         )
                         self.assertFalse(bark_sender.send_to_custom("Daily report"))
 
-                    # 4. Short ?auth=st echoed standalone must still redact without corrupting 'stage'/'Custom'.
-                    auth_resp = SimpleNamespace(status_code=401, text='{"message":"invalid st"}')
+                    # 4. Short ?auth=st echoed after JSON-escaped \n must redact without corrupting 'stage'/'Custom'.
+                    auth_resp = SimpleNamespace(status_code=401, text='{"message":"invalid\\nst"}')
                     with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=auth_resp):
                         auth_sender = CustomWebhookSender(
                             SimpleNamespace(
@@ -2805,6 +2838,24 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                             )
                         )
                         self.assertFalse(auth_sender.send_to_custom("Daily report"))
+
+                    # 4b. Azure Functions ?code=... and opaque query secrets redact while group=analysis stays intact.
+                    azure_resp = SimpleNamespace(
+                        status_code=403,
+                        text=f'{{"error":"bad {azure_func_code} {opaque_query_secret}","group":"analysis"}}',
+                    )
+                    with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=azure_resp):
+                        azure_sender = CustomWebhookSender(
+                            SimpleNamespace(
+                                custom_webhook_urls=[
+                                    f"https://func.example.org/api/notify?code={azure_func_code}&x={opaque_query_secret}&group=analysis",
+                                ],
+                                custom_webhook_bearer_token=None,
+                                custom_webhook_body_template=None,
+                                webhook_verify_ssl=True,
+                            )
+                        )
+                        self.assertFalse(azure_sender.send_to_custom("Daily report"))
 
                     # 5. Dedicated DiscordSender HTTP 401 echoing webhook token.
                     discord_resp = SimpleNamespace(
@@ -2871,6 +2922,9 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                     for secret in (
                         plus_ding,
                         short_self_bark,
+                        escaped_self_bark,
+                        azure_func_code,
+                        opaque_query_secret,
                         discord_token,
                         short_pushplus,
                         escaped_ntfy,
@@ -2879,8 +2933,9 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                         self.assertNotIn(secret, text, msg=f"{label} leaked {secret}")
                     self.assertIn("[600519] stage=history event=start", text, msg=label)
                     self.assertIn("Custom Webhook stock_analysis_worker analysis ok", text, msg=label)
-                self.assertNotIn('"invalid st"', outputs[2][1])
-                self.assertIn("invalid [REDACTED]", outputs[2][1])
+                self.assertNotIn('"invalid\\nst"', outputs[2][1])
+                self.assertIn('invalid\\n[REDACTED]', outputs[2][1])
+                self.assertIn('"group":"analysis"', outputs[2][1])
         finally:
             for handler in list(root.handlers):
                 root.removeHandler(handler)
