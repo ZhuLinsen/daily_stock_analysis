@@ -341,6 +341,7 @@ function buildDeepLinkHistoryQueryCodes(
       addCode(`HK.${digits}`);
       if (unpadded.length > 0 && unpadded !== digits) {
         addCode(`HK.${unpadded}`);
+        addCode(`HK${unpadded}`);
       }
     }
   }
@@ -656,6 +657,7 @@ const HomePage: React.FC = () => {
   });
   const isHomePageMountedRef = useRef(true);
   const selectedReportIdRef = useRef<number | undefined>(undefined);
+  const selectedReportRef = useRef<AnalysisReport | null>(null);
   const taskPanelPreferenceSettledRef = useRef(readTaskPanelCollapsedPreference() !== null);
   const dashboardScrollRef = useRef<HTMLElement | null>(null);
   const strategyMenuRef = useRef<HTMLDivElement | null>(null);
@@ -745,6 +747,7 @@ const HomePage: React.FC = () => {
     refreshStockBar,
   } = useHomeDashboardState();
   selectedReportIdRef.current = selectedReport?.meta.id;
+  selectedReportRef.current = selectedReport;
 
   const cancelPendingDeepLink = useCallback(
     (options?: { keepEmptyScopeLock?: boolean }) => {
@@ -1896,7 +1899,18 @@ const HomePage: React.FC = () => {
       }
       setSamplePreviewOpen(false);
       clearMarketReviewState();
-      if (selectedReportIdRef.current === recordId) {
+      if (
+        selectedReportIdRef.current === recordId
+        && selectedReportRef.current
+        && matchesDeepLinkRecord(
+          {
+            stockCode: selectedReportRef.current.meta.stockCode,
+            reportType: selectedReportRef.current.meta.reportType,
+            assetType: selectedReportRef.current.meta.assetType,
+          },
+          allowSingleBackendMatch,
+        )
+      ) {
         cancelPendingReportSelection();
         setPendingDeepLink(null);
         return;
@@ -2055,7 +2069,7 @@ const HomePage: React.FC = () => {
 
     void (async () => {
       try {
-        await selectHistoryItem(recordId, {
+        const outcome = await selectHistoryItem(recordId, {
           isUserInitiated: true,
           shouldCommit: () => isHomePageMountedRef.current && !isCanceled && requestToken === deepLinkRequestSeqRef.current,
           validateReport: (report) => {
@@ -2090,6 +2104,15 @@ const HomePage: React.FC = () => {
             return false;
           },
         });
+        if (
+          outcome.status === 'rejected'
+          && !isCanceled
+          && isHomePageMountedRef.current
+          && requestToken === deepLinkRequestSeqRef.current
+          && (selectedReportIdRef.current === undefined || selectedReportIdRef.current === recordId)
+        ) {
+          clearSelectedReport({ lockEmptyScope: true });
+        }
       } finally {
         if (activeDeepLinkFetchIdRef.current === fetchId) {
           activeDeepLinkFetchIdRef.current = null;
@@ -2113,6 +2136,7 @@ const HomePage: React.FC = () => {
   }, [
     cancelPendingReportSelection,
     clearMarketReviewState,
+    clearSelectedReport,
     doesReportMatchDeepLinkStock,
     effectiveIndexRegistry,
     isStockIndexFallback,
@@ -2637,11 +2661,16 @@ const HomePage: React.FC = () => {
               })),
             ]);
           } else if (chunk.length > 0) {
-            const firstIdentity = getWatchlistCodeIdentity(chunk[0]);
+            const queuedCode = typeof result.message === 'string'
+              ? /^分析任务已加入队列:\s*(\S+)\s*$/.exec(result.message.trim())?.[1]
+              : undefined;
+            const targetCodeForPin = queuedCode ?? chunk[0];
+            const isTargetIndex = Boolean(resolveRegisteredIndexCanonical(effectiveIndexRegistry, targetCodeForPin))
+              || FALLBACK_INDEX_ONLY_CODE_RE.test(targetCodeForPin);
             await useStockPoolStore.getState().reconcileSubmissionPinToken(pinToken, [
               {
-                stockCode: chunk[0],
-                assetType: firstIdentity.assetType,
+                stockCode: targetCodeForPin,
+                assetType: isTargetIndex ? 'index' : 'stock',
                 taskId: result.taskId,
               },
             ]);
@@ -2742,7 +2771,7 @@ const HomePage: React.FC = () => {
       setIsBatchAnalyzingWatchlist(false);
     }
   }, [
-    getWatchlistCodeIdentity,
+    effectiveIndexRegistry,
     getWatchlistCodeKey,
     isStockIndexReady,
     notify,

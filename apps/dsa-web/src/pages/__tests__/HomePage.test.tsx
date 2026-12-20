@@ -7751,11 +7751,37 @@ describe('HomePage', () => {
           items: [{ ...historyItem, id: 208, stockCode: 'HK.00700', stockName: '腾讯控股', createdAt: '2026-03-26T12:00:00Z' }],
         });
       }
+      if (params.stockCode === 'HK700') {
+        return Promise.resolve({
+          total: 1,
+          page: 1,
+          limit: 20,
+          items: [{ ...historyItem, id: 209, stockCode: 'HK700', stockName: '腾讯控股', createdAt: '2026-03-26T13:00:00Z' }],
+        });
+      }
       return Promise.resolve({ total: 0, page: 1, limit: 20, items: [] });
     });
+    const newerHk700Report209 = {
+      meta: {
+        id: 209,
+        queryId: 'q-hk700-209',
+        stockCode: 'HK700',
+        stockName: '腾讯控股',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-26T13:00:00Z',
+      },
+      summary: {
+        analysisSummary: '规范 URL /?stock=HK00700&recordId=999 回退命中的最新 HK700 报告 #209',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 91,
+      },
+    };
     vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
       if (recordId === 105) return Promise.resolve(newerAaplUs105);
       if (recordId === 100) return Promise.resolve(olderAapl100);
+      if (recordId === 209) return Promise.resolve(newerHk700Report209);
       if (recordId === 208) return Promise.resolve(newerHkDotReport208);
       return Promise.reject({ response: { status: 404, data: { message: 'Not found' } } });
     });
@@ -7776,11 +7802,11 @@ describe('HomePage', () => {
       </MemoryRouter>,
     );
     expect(
-      await screen.findByText('规范 URL /?stock=HK00700&recordId=999 回退命中的最新 HK.00700 报告 #208'),
+      await screen.findByText('规范 URL /?stock=HK00700&recordId=999 回退命中的最新 HK700 报告 #209'),
     ).toBeInTheDocument();
     unmountCanonicalHk();
 
-    // 3. Fallback index mode never silently renders a DIFFERENT index (`sh000300`) when ID #10 of `sz399999.SZ` is reused
+    // 3. Fallback index mode never silently renders a DIFFERENT index (`sh000300`) even when initial unfiltered list ALSO returns #10 (`sz399001`)
     useStockPoolStore.getState().resetDashboardState();
     stockIndexItems = [];
     stockIndexFallback = true;
@@ -7790,34 +7816,132 @@ describe('HomePage', () => {
       if (params.reportType === 'market_review') {
         return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
       }
-      if (params.stockCode === 'sz399999.SZ' || params.stockCode === 'sz399999') {
-        return Promise.resolve({
-          total: 1,
-          page: 1,
-          limit: 1,
-          items: [{ ...historyItem, id: 10, stockCode: 'sz399999', stockName: '测试深证指数', assetType: 'index' }],
-        });
-      }
-      return Promise.resolve({ total: 0, page: 1, limit: 20, items: [] });
+      return Promise.resolve({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [{ ...historyItem, id: 10, stockCode: 'sz399001', stockName: '深证成指', assetType: 'index' }],
+      });
     });
     vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
       recordId === 10
         ? Promise.resolve({
             ...csi300Report,
             meta: { ...csi300Report.meta, id: 10 },
-            summary: { ...csi300Report.summary, analysisSummary: '主键复用后的异指数 sh000300（严禁被 sz399999.SZ 误展示）' },
+            summary: { ...csi300Report.summary, analysisSummary: '主键复用后的异指数 sh000300（严禁被 sz399001.SZ 误展示）' },
           })
         : Promise.reject({ response: { status: 404 } })
     ));
 
     const { unmount: unmountFallbackIndexReuse } = render(
-      <MemoryRouter initialEntries={['/?stock=sz399999.SZ']}>
+      <MemoryRouter initialEntries={['/?stock=sz399001.SZ']}>
         <HomePage />
       </MemoryRouter>,
     );
     await waitFor(() => expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(10));
-    expect(screen.queryByText('主键复用后的异指数 sh000300（严禁被 sz399999.SZ 误展示）')).not.toBeInTheDocument();
+    expect(screen.queryByText('主键复用后的异指数 sh000300（严禁被 sz399001.SZ 误展示）')).not.toBeInTheDocument();
+    expect(useStockPoolStore.getState().selectedReport).toBeNull();
     unmountFallbackIndexReuse();
+
+    // 3b. Single-item watchlist `sh000016` under `/stocks.index.json` fallback does NOT unpin or replace pinned stock `000016` (#301)
+    useStockPoolStore.getState().resetDashboardState();
+    stockIndexItems = [];
+    stockIndexFallback = true;
+    stockIndexLoaded = false;
+    const pinnedStock000016Report = {
+      meta: {
+        id: 301,
+        queryId: 'q-stk-301',
+        stockCode: '000016',
+        stockName: '深康佳A',
+        assetType: 'stock' as const,
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-10T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '索引失败时也绝不能被单条指数自选 sh000016 解锁覆盖的个股 000016 快照 #301',
+        operationAdvice: '观望',
+        trendPrediction: '震荡',
+        sentimentScore: 60,
+      },
+    };
+    const newerStock000016Report302 = {
+      meta: {
+        id: 302,
+        queryId: 'q-stk-302',
+        stockCode: '000016',
+        stockName: '深康佳A',
+        assetType: 'stock' as const,
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-26T15:00:00Z',
+      },
+      summary: {
+        analysisSummary: '后台完成的个股 000016 新报告 #302（不应覆盖 #301）',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 81,
+      },
+    };
+    vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue(['sh000016']);
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{ ...historyItem, id: 301, stockCode: '000016', stockName: '深康佳A', assetType: 'stock' }],
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 301 ? Promise.resolve(pinnedStock000016Report) : Promise.resolve(newerStock000016Report302)
+    ));
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'single-watchlist-sh000016',
+      status: 'pending',
+    });
+
+    const { unmount: unmountSingleWatchlistIndex } = render(
+      <MemoryRouter initialEntries={['/?stock=000016&recordId=301']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(
+      await screen.findByText('索引失败时也绝不能被单条指数自选 sh000016 解锁覆盖的个股 000016 快照 #301'),
+    ).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole('button', { name: '自选' }));
+    const analyzeSingleIndexBtn = await screen.findByRole('button', { name: '分析全部' });
+    await waitFor(() => expect(analyzeSingleIndexBtn).not.toBeDisabled());
+    fireEvent.click(analyzeSingleIndexBtn);
+    await waitFor(() => expect(vi.mocked(analysisApi.analyzeAsync)).toHaveBeenCalled());
+
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 302, stockCode: '000016', stockName: '深康佳A', assetType: 'stock', createdAt: '2026-03-26T15:00:00Z' },
+        { ...historyItem, id: 301, stockCode: '000016', stockName: '深康佳A', assetType: 'stock', createdAt: '2026-03-10T08:00:00Z' },
+      ],
+    });
+    const fallbackWatchlistStream = vi.mocked(useTaskStream).mock.calls.at(-1)?.[0];
+    await act(async () => {
+      fallbackWatchlistStream?.onTaskCompleted?.({
+        taskId: 'bg-stk-000016',
+        stockCode: '000016',
+        stockName: '深康佳A',
+        assetType: 'stock',
+        status: 'completed',
+        progress: 100,
+        reportType: 'detailed',
+        createdAt: '2026-03-26T15:00:00Z',
+      });
+    });
+    expect(
+      screen.getByText('索引失败时也绝不能被单条指数自选 sh000016 解锁覆盖的个股 000016 快照 #301'),
+    ).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).not.toHaveBeenCalledWith(302);
+    unmountSingleWatchlistIndex();
 
     // 4. Watchlist batch analyze unpins matching pinned snapshot #101 (`600519`) so completed task auto-selects #206
     useStockPoolStore.getState().resetDashboardState();

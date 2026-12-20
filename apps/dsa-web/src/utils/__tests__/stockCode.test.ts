@@ -246,6 +246,8 @@ describe('asset-aware identity keys (PR #2312)', () => {
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000922.CSI')).toBe('sh000922');
 
     // Unsupported or stock-degraded forms on backend must return null
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh930955.CSI')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh931052.CSI')).toBeNull();
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'ss000300.CSI')).toBeNull();
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sz399300.CSI')).toBeNull();
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000016.CSI')).toBeNull();

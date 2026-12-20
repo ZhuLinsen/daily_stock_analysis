@@ -322,17 +322,18 @@ export function resolveRegisteredIndexCanonical(
     keys.add(`sz${digits}`);
     keys.add(`${digits}.sz`);
   }
-  const shCsiDigits = /^sh(\d{6})\.csi$/.exec(folded)?.[1];
-  if (shCsiDigits) {
-    keys.add(`${shCsiDigits}.csi`);
-  }
+  const shCsiDigits = /^sh(000\d{3})\.csi$/.exec(folded)?.[1];
+  const shCsiAliasKey = shCsiDigits ? `${shCsiDigits}.csi` : null;
   for (const item of index) {
     if (!item || item.assetType !== 'index') continue;
+    const canonical = (item.canonicalCode ?? '').trim().toLowerCase();
+    const allowShCsiAlias = Boolean(shCsiAliasKey && canonical.startsWith('sh'));
     const candidates = [item.canonicalCode, item.displayCode, ...(item.aliases ?? [])];
     for (const candidate of candidates) {
-      if (candidate && keys.has(candidate.trim().toLowerCase())) {
-        const canonical = (item.canonicalCode ?? '').trim();
-        return canonical ? canonical.toLowerCase() : null;
+      if (!candidate) continue;
+      const candidateFolded = candidate.trim().toLowerCase();
+      if (keys.has(candidateFolded) || (allowShCsiAlias && candidateFolded === shCsiAliasKey)) {
+        return canonical || null;
       }
     }
   }
