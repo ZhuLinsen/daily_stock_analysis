@@ -442,6 +442,37 @@ class TestNotificationMarkdownFormatters(unittest.TestCase):
         self.assertIn("• 收盘价 23.50 · 昨收 23.10 · 开盘 23.20 · 最高 24.10", feishu_snapshot)
         self.assertIn("最低 23.00 · 涨跌幅 +1.73%", feishu_snapshot)
 
+    def test_format_feishu_markdown_blocks_separates_wide_rows_and_protects_commonmark_fences(self):
+        from src.formatters import format_feishu_markdown_blocks
+
+        text = (
+            "  Intro\n\n"
+            "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+            "|------|------|--------|------|------|------|------|-----------|\n"
+            "| 上证指数 | 3000.62 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |\n"
+            "| 深证成指 | 9500.18 | 🔴 +1.68% | 9410.00 | 9540.20 | 9395.50 | 1.54% | 5810.45 |\n"
+            "  - 备注\n\n"
+            "~~~python\n"
+            "# keep verbatim\n"
+            "- keep verbatim\n"
+            "~~~\n\n"
+            "  ```python\n"
+            "  # indented fence\n"
+            "  ```\n"
+        )
+        blocks = format_feishu_markdown_blocks(text)
+        rejoined = "".join(f"{sep}{block}" for sep, block in blocks)
+        self.assertEqual(rejoined, format_feishu_markdown(text))
+
+        block_texts = [block for _, block in blocks]
+        self.assertEqual(block_texts[0], "Intro")
+        self.assertTrue(block_texts[1].startswith("• **上证指数**\n  "))
+        self.assertTrue(block_texts[2].startswith("• **深证成指**\n  "))
+        self.assertNotIn("备注", block_texts[2])
+        self.assertEqual(block_texts[3], "  - 备注")
+        self.assertEqual(block_texts[4], "~~~python\n# keep verbatim\n- keep verbatim\n~~~")
+        self.assertEqual(block_texts[5], "  ```python\n  # indented fence\n  ```")
+
     def test_feishu_formatter_preserves_empty_table_cells(self):
         text = (
             "| Header1 | Header2 | Header3 |\n"

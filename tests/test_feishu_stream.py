@@ -359,18 +359,112 @@ def test_stream_falls_back_when_single_wide_table_record_exceeds_budget(monkeypa
     assert joined == "".join(formatted_lines)
 
 
+def test_stream_wide_table_followed_by_indented_note_does_not_split_record(monkeypatch):
+    """Exact formatter record boundaries prevent a trailing indented note from merging into the last micro-card."""
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    indices_md = (
+        "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+        "|------|------|--------|------|------|------|------|-----------|\n"
+        "| 上证指数 | 3000.6 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |\n"
+        "| 深证成指 | 9500.18 | 🔴 +1.68% | 9410.00 | 9540.20 | 9395.50 | 1.54% | 5810.45 |"
+    )
+    formatted_indices = format_feishu_markdown(indices_md).splitlines()
+    sh_record = "\n".join(formatted_indices[:3])
+    sz_record = "\n".join(formatted_indices[3:])
+    assert len(sz_record.encode("utf-8")) == 157
+
+    report = f"{indices_md}\n  - 备注"
+
+    for mode in ("send_to_chat", "reply_text"):
+        # Budget 166 fits the 157-byte 深证成指 record intact without markers,
+        # but merging "  - 备注" (168 bytes) would have forced splitting it.
+        client = DummyFeishuReplyClient(max_bytes=166)
+        if mode == "send_to_chat":
+            assert client.send_to_chat("chat_1", report)
+        else:
+            assert client.reply_text("msg_1", report, at_user=True, user_id="ou_1")
+        pages = [call["content"] for call in client.calls]
+        assert len(pages) == 3
+        assert all(len(page.encode("utf-8")) <= 166 for page in pages)
+        assert pages[0] == sh_record
+        assert pages[1] == sz_record
+        assert pages[2] == "  - 备注"
+
+        # Budget 167 fits the 157-byte record PLUS "\n\n📄 2/3" (10 bytes).
+        client_marked = DummyFeishuReplyClient(max_bytes=167)
+        if mode == "send_to_chat":
+            assert client_marked.send_to_chat("chat_1", report)
+        else:
+            assert client_marked.reply_text("msg_1", report, at_user=True, user_id="ou_1")
+        pages_marked = [call["content"] for call in client_marked.calls]
+        assert len(pages_marked) == 3
+        assert all(len(page.encode("utf-8")) <= 167 for page in pages_marked)
+        assert pages_marked[0] == f"{sh_record}\n\n📄 1/3"
+        assert pages_marked[1] == f"{sz_record}\n\n📄 2/3"
+        assert pages_marked[2] == "  - 备注\n\n📄 3/3"
+
+
 def test_stream_keeps_closed_fenced_code_block_intact_when_it_fits(monkeypatch):
     monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
-    code_block = "```python\nprice = 100.0\nvolume = 2000\n```"
-    report = f"{'a' * 140}\n\n{code_block}"
-    client = DummyFeishuReplyClient(max_bytes=170)
-    assert client.send_to_chat("chat_1", report)
+    code_blocks = [
+        "```python\nprice = 100.0\nvolume = 2000\n```",
+        "~~~python\nprice = 100.0\nvolume = 2000\n~~~",
+        "  ```python\n  price = 100.0\n  volume = 2000\n  ```",
+        "````markdown\n```python\nx = 1\n```\n````",
+    ]
+    for code_block in code_blocks:
+        report = f"{'a' * 140}\n\n{code_block}"
+        client = DummyFeishuReplyClient(max_bytes=170)
+        assert client.send_to_chat("chat_1", report)
+        pages = [call["content"] for call in client.calls]
+        assert len(pages) == 2
+        assert pages[0].endswith("\n\n📄 1/2")
+        assert pages[1].endswith("\n\n📄 2/2")
+        assert all(len(page.encode("utf-8")) <= 170 for page in pages)
+        assert pages[1].startswith(code_block)
+
+
+def test_stream_uses_exact_per_page_marker_width_across_digit_boundaries(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+
+    # 9 -> 10 digit boundary: page 1 + "\n\n📄 1/10" is exactly 40 bytes (11-byte marker),
+    # while page 10 + "\n\n📄 10/10" is 28 bytes (12-byte marker).
+    report_10 = "x" * 29 + "\n" + "\n".join(["y" * 16] * 9)
+    client_10 = DummyFeishuReplyClient(max_bytes=40)
+    assert client_10.send_to_chat("chat_1", report_10)
+    pages_10 = [call["content"] for call in client_10.calls]
+    assert len(pages_10) == 10
+    assert all(len(page.encode("utf-8")) <= 40 for page in pages_10)
+    assert all(page.endswith(f"\n\n📄 {i}/10") for i, page in enumerate(pages_10, 1))
+    assert pages_10[0] == f"{'x' * 29}\n\n📄 1/10"
+
+    # 99 -> 100 digit boundary: page 1 + "\n\n📄 1/100" is exactly 41 bytes (12-byte marker).
+    report_100 = "x" * 29 + "\n" + "\n".join(["y" * 16] * 99)
+    client_100 = DummyFeishuReplyClient(max_bytes=41)
+    assert client_100.send_to_chat("chat_1", report_100)
+    pages_100 = [call["content"] for call in client_100.calls]
+    assert len(pages_100) == 100
+    assert all(len(page.encode("utf-8")) <= 41 for page in pages_100)
+    assert all(page.endswith(f"\n\n📄 {i}/100") for i, page in enumerate(pages_100, 1))
+    assert pages_100[0] == f"{'x' * 29}\n\n📄 1/100"
+
+    # Small budget with a single oversized line still keeps valid page markers (no 24-byte cutoff).
+    client_small = DummyFeishuReplyClient(max_bytes=32)
+    assert client_small.send_to_chat("chat_1", "a" * 41)
+    pages_small = [call["content"] for call in client_small.calls]
+    assert len(pages_small) == 2
+    assert all(len(page.encode("utf-8")) <= 32 for page in pages_small)
+    assert pages_small[0] == f"{'a' * 22}\n\n📄 1/2"
+    assert pages_small[1] == f"{'a' * 19}\n\n📄 2/2"
+
+
+def test_stream_oversized_line_skips_whitespace_only_cards(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    client = DummyFeishuReplyClient(max_bytes=5)
+    assert client.send_to_chat("chat_1", "xxxxx     yyyyy")
     pages = [call["content"] for call in client.calls]
-    assert len(pages) == 2
-    assert pages[0].endswith("\n\n📄 1/2")
-    assert pages[1].endswith("\n\n📄 2/2")
-    assert all(len(page.encode("utf-8")) <= 170 for page in pages)
-    assert code_block in pages[1]
+    assert pages == ["xxxxx", "yyyyy"]
+    assert all(page.strip() for page in pages)
 
 
 def test_send_to_chat_uses_legacy_feishu_markdown_formatter():

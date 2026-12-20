@@ -20,7 +20,12 @@ PAGE_MARKER_SAFE_BYTES = 16 # "\n\n📄 9999/9999"
 PAGE_MARKER_SAFE_LEN = 13   # "\n\n📄 9999/9999"
 MIN_MAX_WORDS = 10
 MIN_MAX_BYTES = 40
-FENCED_CODE_BLOCK_RE = re.compile(r"(^```[^\n]*\n.*?^```[ \t]*$)", re.MULTILINE | re.DOTALL)
+FENCED_CODE_BLOCK_RE = re.compile(
+    r"(^ {0,3}(?:(?P<bt>`{3,})[^`\r\n]*|(?P<tilde>~{3,})[^\r\n]*)\r?\n"
+    r"(?:.*?\r?\n)?"
+    r"^ {0,3}(?(bt)(?P=bt)`*|(?P=tilde)~*)[ \t]*\r?$)",
+    re.MULTILINE | re.DOTALL,
+)
 FENCED_CODE_BLOCK_PLACEHOLDER = "@@DSA_FENCED_CODE_BLOCK_{}@@"
 HIDDEN_MARKDOWN_METADATA_RE = re.compile(
     r"^\[dsa-[^\]]+\]:\s+#\s+\([^)\n]*\)\s*$",
@@ -818,7 +823,13 @@ def _format_two_column_table_row(header: List[str], row: List[str]) -> str:
     return f"{key}：{value}"
 
 
-def _flush_table_as_key_value_rows(buffer: List[str], output: List[str], *, bullet: str) -> None:
+def _flush_table_as_key_value_rows(
+    buffer: List[str],
+    output: List[str],
+    *,
+    bullet: str,
+    group_wide_rows: bool = False,
+) -> None:
     if not buffer:
         return
 
@@ -870,14 +881,20 @@ def _flush_table_as_key_value_rows(buffer: List[str], output: List[str], *, bull
                 metric_items.append(f"{key} {val}")
 
             groups = [metric_items[i:i + 4] for i in range(0, len(metric_items), 4)]
+            record_lines: List[str] = []
             if use_title_header:
-                output.append(f"{bullet} **{first_cell}**")
+                record_lines.append(f"{bullet} **{first_cell}**")
                 for grp in groups:
-                    output.append("  " + " · ".join(grp))
+                    record_lines.append("  " + " · ".join(grp))
             elif groups:
-                output.append(f"{bullet} " + " · ".join(groups[0]))
+                record_lines.append(f"{bullet} " + " · ".join(groups[0]))
                 for grp in groups[1:]:
-                    output.append("  " + " · ".join(grp))
+                    record_lines.append("  " + " · ".join(grp))
+            if record_lines:
+                if group_wide_rows:
+                    output.append("\n".join(record_lines))
+                else:
+                    output.extend(record_lines)
             continue
 
         pairs = []
@@ -1359,8 +1376,12 @@ def slice_at_max_bytes(text: str, max_bytes: int) -> tuple[str, str]:
     return truncated, text[len(truncated):]
 
 
-def _format_feishu_markdown_unprotected(content: str) -> str:
-    lines = []
+def _format_feishu_markdown_entries_unprotected(
+    content: str,
+    *,
+    group_wide_rows: bool = False,
+) -> List[str]:
+    entries: List[str] = []
     table_buffer: List[str] = []
 
     for raw_line in content.splitlines():
@@ -1373,7 +1394,9 @@ def _format_feishu_markdown_unprotected(content: str) -> str:
 
         # 刷新表格缓冲区
         if table_buffer:
-            _flush_table_as_key_value_rows(table_buffer, lines, bullet="•")
+            _flush_table_as_key_value_rows(
+                table_buffer, entries, bullet="•", group_wide_rows=group_wide_rows,
+            )
             table_buffer = []
 
         # 转换标题（# ## ### 等）
@@ -1391,13 +1414,59 @@ def _format_feishu_markdown_unprotected(content: str) -> str:
         elif line.startswith('- '):
             line = f"• {line[2:].strip()}"
 
-        lines.append(line)
+        entries.append(line)
 
     # 处理末尾的表格
     if table_buffer:
-        _flush_table_as_key_value_rows(table_buffer, lines, bullet="•")
+        _flush_table_as_key_value_rows(
+            table_buffer, entries, bullet="•", group_wide_rows=group_wide_rows,
+        )
 
-    return "\n".join(lines).strip()
+    return entries
+
+
+def _format_feishu_markdown_unprotected(content: str) -> str:
+    return "\n".join(_format_feishu_markdown_entries_unprotected(content)).strip()
+
+
+def format_feishu_markdown_blocks(content: str) -> List[Tuple[str, str]]:
+    """Format Feishu Markdown and return atomic ``(separator, block)`` units.
+
+    Each wide-table micro-card record (header + metric lines) and each closed
+    CommonMark fenced code block is emitted as one atomic block using the exact
+    boundaries produced by the formatter, without guessing from post-formatted
+    indentation. Joining ``sep + block`` for all returned pairs matches
+    ``format_feishu_markdown(content)`` verbatim.
+    """
+    protected, fenced_blocks = _protect_fenced_code_blocks(content)
+    entries = _format_feishu_markdown_entries_unprotected(protected, group_wide_rows=True)
+    restored = [_restore_fenced_code_blocks(entry, fenced_blocks) for entry in entries]
+
+    # Trim outer whitespace identically to format_feishu_markdown().strip().
+    start = 0
+    end = len(restored)
+    while start < end and not restored[start].strip():
+        start += 1
+    while end > start and not restored[end - 1].strip():
+        end -= 1
+    if start >= end:
+        return []
+
+    trimmed = restored[start:end]
+    trimmed[0] = trimmed[0].lstrip()
+    trimmed[-1] = trimmed[-1].rstrip()
+
+    items: List[Tuple[str, str]] = []
+    pending_sep = ""
+    for entry in trimmed:
+        if not entry:
+            if items:
+                pending_sep += "\n"
+            continue
+        sep = (pending_sep + "\n") if items else ""
+        items.append((sep, entry))
+        pending_sep = ""
+    return items
 
 
 def format_feishu_markdown(content: str) -> str:
