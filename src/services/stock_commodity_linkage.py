@@ -63,9 +63,10 @@ _SENSITIVE_KV_RE = re.compile(
     r"""session[_-]?token|license[_-]?key|private[_-]?key|secret[_-]?key|read[_-]?key|readkey|client[_-]?secret|"""
     r"""token|secret|password|passwd|pwd|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie|"""
     r"""send[_-]?key|sendkey|webhook[_-]?url|webhook)\b(?:\\?["'`])?\s*[:=]\s*"""
-    r"""(?:\\?["'`](?:(?:Bearer|Basic|Token|Digest)\s+)?[^"'`]+\\?["'`]|(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s,;}{\]]+)"""
+    r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s,;}{\]]+)"""
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_COMPACT_TZ_OFFSET_RE = re.compile(r"([+-]\d{2})(\d{2})$")
 _SENTINELS = (
     "BEGIN_UNTRUSTED_CROSS_ASSET_SUMMARY",
     "END_UNTRUSTED_CROSS_ASSET_SUMMARY",
@@ -984,7 +985,7 @@ _DISCLOSURE_PATTERNS: Tuple[Tuple[str, CommodityLinkRole, re.Pattern[str]], ...]
         "COPPER",
         "upstream_miner",
         re.compile(
-            r"(?i)(?:矿产铜|自产铜|铜矿采选|铜矿开采|铜矿勘探|铜精矿采选|铜矿山开采|"
+            r"(?i)(?:矿产铜|自产铜(?!箔|杆|线|材|带|管|排|丝|粉|球)|铜矿采选|铜矿开采|铜矿勘探|铜精矿采选|铜矿山开采|"
             r"mined\s+copper|copper\s+mining|copper\s+ore\s+extraction|copper\s+concentrate\s+mining)"
         ),
     ),
@@ -1000,8 +1001,8 @@ _DISCLOSURE_PATTERNS: Tuple[Tuple[str, CommodityLinkRole, re.Pattern[str]], ...]
         "COPPER",
         "downstream_cable_fabricator",
         re.compile(
-            r"(?i)(?:电线电缆|电力电缆|海底电缆|特种电缆|电磁线|漆包线|电解铜箔|锂电铜箔|标准铜箔|"
-            r"铜杆加工|铜管加工|铜板带|铜排制造|采购电解铜|采购阴极铜|采购铜材|"
+            r"(?i)(?:电线电缆|电力电缆|海底电缆|特种电缆|电磁线|漆包线|电解铜箔|锂电铜箔|标准铜箔|铜箔|"
+            r"铜杆加工|铜管加工|铜板带|铜排制造|采购电解铜|外购电解铜|采购阴极铜|采购铜材|"
             r"power\s+cable|submarine\s+cable|wire\s+and\s+cable|magnet\s+wire|copper\s+foil|"
             r"copper\s+fabrication|procure[sd]?\s+copper\s+cathode)"
         ),
@@ -1011,7 +1012,7 @@ _DISCLOSURE_PATTERNS: Tuple[Tuple[str, CommodityLinkRole, re.Pattern[str]], ...]
         "GOLD",
         "upstream_miner",
         re.compile(
-            r"(?i)(?:矿产金|自产金|黄金采选|金矿采选|金矿开采|黄金矿山开采|"
+            r"(?i)(?:矿产金|自产金(?!饰|箔|丝)|黄金采选|金矿采选|金矿开采|黄金矿山开采|"
             r"mined\s+gold|gold\s+mining|gold\s+ore\s+extraction)"
         ),
     ),
@@ -1036,7 +1037,7 @@ _DISCLOSURE_PATTERNS: Tuple[Tuple[str, CommodityLinkRole, re.Pattern[str]], ...]
         "SILVER",
         "upstream_miner",
         re.compile(
-            r"(?i)(?:矿产银|自产银|白银采选|银矿采选|银矿开采|伴生银矿开采|"
+            r"(?i)(?:矿产银|自产银(?!浆|粉|丝)|白银采选|银矿采选|银矿开采|伴生银矿开采|"
             r"mined\s+silver|silver\s+mining|silver\s+ore\s+extraction)"
         ),
     ),
@@ -1094,17 +1095,17 @@ _CLAUSE_SPLIT_RE = re.compile(
     r"|(?i:(?=\s*[（(]?\s*\b(?:excluding|without)\b))"
 )
 _CLAUSE_NEGATION_RE = re.compile(
-    r"(?i)(?:不从事|未从事|不再从事|不涉及|未涉及|不开展|未开展|不生产|不经营|不拥有|无自产|无矿山|无自有|"
+    r"(?i)(?:不从事|未从事|不再从事|不涉及|未涉及|不开展|未开展|不生产|不经营|不拥有|没有|并无|无自产|无矿山|无自有|"
     r"非自产|非铜|非金|非银|非油|不含|不包括|并非|不是|"
     r"已剥离|剥离了?|拟剥离|已退出|退出了?|已出售|已转让|已关停|已停产|停产|终止经营|不再保留|"
     r"^无|(?<![A-Za-z0-9])无(?=自产|自有|矿产|铜矿|金矿|银矿|油气|原油)|"
-    r"\b(?:does\s+not|do\s+not|did\s+not|not\s+engage|not\s+involved|no\s+longer|no\s+self[- ]?mined|no\s+mined|"
+    r"\b(?:no(?!\s*\.)|does\s+not|do\s+not|did\s+not|not\s+engage|not\s+involved|no\s+longer|no\s+self[- ]?mined|no\s+mined|"
     r"without|exclud(?:ing|ed|es)|divested|disposed|exited|ceased|discontinued|shut\s+down|non-operating)\b)"
 )
 _NON_OPERATING_SERVICE_CLAUSE_RE = re.compile(
-    r"(?i)(?:软件|信息化|系统集成|SaaS|云平台|管理咨询|技术咨询|咨询服务|设计院|认证服务|培训服务|广告|猎头|招聘|证券研究|财经媒体|ERP|"
+    r"(?i)(?:软件|信息化|系统集成|SaaS|云平台|管理咨询|技术咨询|咨询服务|技术服务|技术开发|设计院|认证服务|培训服务|广告|猎头|招聘|证券研究|财经媒体|ERP|"
     r"设备|装备|机械|维护|维修|检修|运维|工程承包|工程施工|工程设计|勘察设计|选矿药剂|爆破服务|监理|"
-    r"\b(?:software|it\s+services?|consulting|cloud\s+platform|information\s+technology|"
+    r"\b(?:software|it\s+services?|consulting|technical\s+services?|cloud\s+platform|information\s+technology|"
     r"equipment|machinery|maintenance|repair|epc\s+contractor|engineering\s+services?)\b)"
 )
 _HEDGING_NEGATED_RE = re.compile(
@@ -1120,10 +1121,10 @@ _PRICING_CYCLE_DISCLOSED_RE = re.compile(
     r"(?i)(?:调价周期\s*[:：约为]?\s*\d|月度均价结算|点价周期\s*[:：约为]?\s*\d|(?:order\s+)?repricing\s+cycle\s*(?:of|is|[:=])?\s*\d)"
 )
 _ASSET_MENTION_PATTERNS: Dict[str, re.Pattern[str]] = {
-    "COPPER": re.compile(r"(?i)(?:铜|\bcopper\b)"),
-    "GOLD": re.compile(r"(?i)(?:黄金|金矿|金价|\bgold\b)"),
-    "SILVER": re.compile(r"(?i)(?:白银|银粉|银浆|银价|\bsilver\b)"),
-    "CRUDE_OIL": re.compile(r"(?i)(?:原油|航油|燃油|成品油|油气|\bcrude\b|\bjet\s+fuel\b|\bbunker\b)"),
+    "COPPER": re.compile(r"(?i)(?:铜|铜矿|\bcopper\b)"),
+    "GOLD": re.compile(r"(?i)(?:黄金|金矿|金价|足金|\bgold\b)"),
+    "SILVER": re.compile(r"(?i)(?:白银|银矿|银粉|银浆|银价|\bsilver\b)"),
+    "CRUDE_OIL": re.compile(r"(?i)(?:原油|石油|油田|航油|燃油|成品油|油气|\bcrude\b|\boil\b|\bjet\s+fuel\b|\bbunker\b)"),
 }
 _ROLE_STAGE_MAP: Dict[CommodityLinkRole, str] = {
     "upstream_miner": "upstream",
@@ -1307,10 +1308,12 @@ def _parse_timestamp_utc(value: Any, *, market: str = "cn") -> Optional[datetime
         dt_obj = value
     elif isinstance(value, str):
         text = value.strip()
-        if len(text) <= 10 or ("T" not in text and "t" not in text and ":" not in text):
+        if len(text) <= 10 or ("T" not in text and "t" not in text and ":" not in text and " " not in text[10:]):
             return None
         if text.endswith(("Z", "z")):
             text = text[:-1] + "+00:00"
+        else:
+            text = _COMPACT_TZ_OFFSET_RE.sub(r"\1:\2", text)
         try:
             dt_obj = datetime.fromisoformat(text)
         except ValueError:
@@ -1511,10 +1514,9 @@ def _is_future_dated_mapping(
 
 
 def _extract_source_from_chain(source_chain: Any) -> Optional[str]:
+    """Extract only genuine business/company-profile providers (never realtime_quote/valuation/earnings chains)."""
     if not isinstance(source_chain, list):
         return None
-    preferred: Optional[str] = None
-    fallback: Optional[str] = None
     for entry in source_chain:
         if isinstance(entry, Mapping):
             res = str(entry.get("result") or "ok").strip().lower()
@@ -1522,22 +1524,16 @@ def _extract_source_from_chain(source_chain: Any) -> Optional[str]:
             if not provider or res in {"not_supported", "error", "failed"}:
                 continue
             low = provider.lower()
-            if any(tok in low for tok in ("profile", "business", "segment", "fundamental", "annual", "cninfo", "sec")):
-                preferred = provider
-                break
-            if fallback is None and low != "fundamental_pipeline":
-                fallback = provider
+            if any(tok in low for tok in ("profile", "business", "segment", "annual_report", "cninfo", "sec")):
+                return provider
         elif isinstance(entry, str):
             tok = _clean_source_token(entry, "")
             if not tok:
                 continue
             low = tok.lower()
             if low.startswith(("company_profile:", "business_profile:", "revenue_breakdown:", "business_segments:")):
-                preferred = tok
-                break
-            if fallback is None and low.startswith(("institution:", "fundamental_bundle:")):
-                fallback = tok
-    return preferred or fallback
+                return tok
+    return None
 
 
 def _parse_segment_weight(seg: Mapping[str, Any]) -> Tuple[float, bool, bool]:
@@ -1547,76 +1543,66 @@ def _parse_segment_weight(seg: Mapping[str, Any]) -> Tuple[float, bool, bool]:
         if raw_val is None or isinstance(raw_val, bool):
             continue
         if isinstance(raw_val, str):
-            txt = raw_val.strip().rstrip("%").strip()
+            norm_raw = raw_val.replace("％", "%").strip()
+            if not norm_raw:
+                continue
+            has_pct_sign = "%" in norm_raw
+            txt = norm_raw.rstrip("%").strip()
             try:
                 num = float(txt)
             except ValueError:
-                continue
-            if "%" in raw_val or key.endswith("_pct") or num > 1.0:
+                return 0.0, True, True
+            if has_pct_sign or key.endswith("_pct") or num > 1.0:
                 num = num / 100.0
         elif isinstance(raw_val, (int, float)):
             num = float(raw_val)
             if not math.isfinite(num):
-                continue
+                return 0.0, True, True
             if key.endswith("_pct") or (1.0 < num <= 100.0):
                 num = num / 100.0
         else:
             continue
-        if not math.isfinite(num):
-            continue
-        if num <= 0.0:
+        if not math.isfinite(num) or num <= 0.0:
             return 0.0, True, True
         return max(0.001, min(1.0, num)), True, False
     return 1.0, False, False
 
 
-def _extract_earnings_report_date(
-    fundamental_context: Optional[Mapping[str, Any]],
-    ref_date: Optional[date],
-    *,
-    cutoff_utc: Optional[datetime] = None,
-    market: str = "cn",
-) -> Optional[str]:
-    if not isinstance(fundamental_context, Mapping):
-        return None
-    earnings = fundamental_context.get("earnings")
-    if not isinstance(earnings, Mapping):
-        return None
-    data = earnings.get("data") if isinstance(earnings.get("data"), Mapping) else earnings
-    if not isinstance(data, Mapping):
-        return None
-    fin_rep = data.get("financial_report")
-    if isinstance(fin_rep, Mapping):
-        if _is_future_dated_mapping(fin_rep, ref_date, cutoff_utc=cutoff_utc, market=market):
-            return None
-        return _extract_primary_iso_date(fin_rep)
-    return None
+def _stable_sum(values: Iterable[float]) -> float:
+    return round(math.fsum(sorted(float(v) for v in values)), 9)
+
+
+def _date_rank_key(iso_dt: Optional[str]) -> int:
+    parsed = _parse_iso_date_obj(iso_dt)
+    return -parsed.toordinal() if parsed is not None else 0
 
 
 def _select_role_provenance(
     records: Sequence[Tuple[float, bool, bool, str, Optional[str], str]],
     default_source: str,
-) -> Tuple[str, Optional[str], bool]:
-    """Order-invariant provenance selection strictly within a role's matched records."""
+) -> Tuple[str, Optional[str], bool, str]:
+    """Order-invariant provenance & snippet selection strictly from the SAME top-ranked record."""
     if not records:
-        return default_source, None, False
+        return default_source, None, False, ""
     ranked = sorted(
         records,
         key=lambda rec: (
             -int(rec[1]),
-            -float(rec[0]),
-            rec[4] or "",
+            -round(float(rec[0]), 9),
+            _date_rank_key(rec[4]),
+            -int(rec[2]),
             rec[3] if rec[2] else "",
             rec[5],
         ),
     )
     best = ranked[0]
-    total_w = sum(float(r[0]) for r in records)
-    traceable_w = sum(float(r[0]) for r in records if r[1])
-    is_traceable = bool(best[1]) and (total_w <= 0.0 or (traceable_w / total_w) > 0.50)
+    total_w = _stable_sum(r[0] for r in records)
+    traceable_w = _stable_sum(r[0] for r in records if r[1])
+    is_traceable = bool(best[1]) and (total_w <= 0.0 or round(traceable_w / total_w, 9) > 0.50)
     chosen_src = best[3] if best[2] else default_source
     chosen_dt = best[4]
-    return chosen_src, chosen_dt, is_traceable
+    chosen_snip = best[5]
+    return chosen_src, chosen_dt, is_traceable, chosen_snip
 
 
 def _extract_tier1_business_candidates(
@@ -1629,13 +1615,13 @@ def _extract_tier1_business_candidates(
 ) -> List[_ResolvedCandidate]:
     """Tier 1: Extract traceable company role from main-business segments or disclosures."""
     default_source = "company_business_disclosure"
-    top_explicit_source: Optional[str] = None
-    top_date: Optional[str] = None
+    top_profile_source: Optional[str] = None
+    top_profile_date: Optional[str] = None
 
     if isinstance(fundamental_context, Mapping):
         if _is_future_dated_mapping(fundamental_context, ref_date, cutoff_utc=cutoff_utc, market=market):
             return []
-        top_explicit_source = (
+        top_profile_source = (
             _clean_source_token(
                 fundamental_context.get("source") or fundamental_context.get("provider"),
                 "",
@@ -1643,12 +1629,8 @@ def _extract_tier1_business_candidates(
             or _extract_source_from_chain(fundamental_context.get("source_chain"))
             or None
         )
-        top_date = _extract_primary_iso_date(fundamental_context) or _extract_earnings_report_date(
-            fundamental_context,
-            ref_date,
-            cutoff_utc=cutoff_utc,
-            market=market,
-        )
+        # Never borrow earnings/quote dates onto an undated business_profile!
+        top_profile_date = _extract_primary_iso_date(fundamental_context)
 
     disclosure_keys = (
         "business_profile",
@@ -1660,13 +1642,13 @@ def _extract_tier1_business_candidates(
     )
     containers: List[Tuple[Any, Optional[str], Optional[str]]] = []
     if business_profile is not None:
-        containers.append((business_profile, top_explicit_source, top_date))
+        containers.append((business_profile, None, None))
 
     if isinstance(fundamental_context, Mapping):
         for key in disclosure_keys:
             val = fundamental_context.get(key)
             if val is not None:
-                containers.append((val, top_explicit_source, top_date))
+                containers.append((val, top_profile_source, top_profile_date))
 
         for block_name in ("institution", "earnings", "growth", "valuation"):
             block = fundamental_context.get(block_name)
@@ -1677,9 +1659,9 @@ def _extract_tier1_business_candidates(
             block_src = (
                 _clean_source_token(block.get("source") or block.get("provider"), "")
                 or _extract_source_from_chain(block.get("source_chain"))
-                or top_explicit_source
+                or None
             )
-            block_dt = _extract_primary_iso_date(block) or top_date
+            block_dt = _extract_primary_iso_date(block)
             nested_targets: List[Mapping[str, Any]] = []
             block_data = block.get("data")
             if isinstance(block_data, Mapping):
@@ -1841,11 +1823,11 @@ def _extract_tier1_business_candidates(
                     if role not in role_snips or snip < role_snips[role]:
                         role_snips[role] = snip
 
-            if stmt_has_hedge and stmt_assets:
-                target_h = (stmt_assets & hedge_named_assets) if hedge_named_assets else (stmt_assets if len(stmt_assets) == 1 else set())
+            if stmt_has_hedge:
+                target_h = hedge_named_assets if hedge_named_assets else (stmt_assets if len(stmt_assets) == 1 else set())
                 hedge_assets_in_seg.update(target_h)
-            if stmt_has_pricing and stmt_assets:
-                target_p = (stmt_assets & pricing_named_assets) if pricing_named_assets else (stmt_assets if len(stmt_assets) == 1 else set())
+            if stmt_has_pricing:
+                target_p = pricing_named_assets if pricing_named_assets else (stmt_assets if len(stmt_assets) == 1 else set())
                 pricing_assets_in_seg.update(target_p)
 
         if not matched_assets_in_seg:
@@ -1876,9 +1858,9 @@ def _extract_tier1_business_candidates(
             if not has_exp_w or len(roles_set) > 1:
                 entry["all_explicit_weights"] = False
             for r in roles_set:
-                entry["role_weights"][r] = entry["role_weights"].get(r, 0.0) + per_role_w
+                entry["role_weights"].setdefault(r, []).append(per_role_w)
                 if has_exp_w and len(roles_set) == 1:
-                    entry["role_explicit_weights"][r] = entry["role_explicit_weights"].get(r, 0.0) + weight
+                    entry["role_explicit_weights"].setdefault(r, []).append(weight)
                 entry["role_records"].setdefault(r, []).append(
                     (
                         per_role_w,
@@ -1902,35 +1884,38 @@ def _extract_tier1_business_candidates(
         Tuple[str, CommodityLinkRole, float, str, str, Optional[str], bool, Dict[str, Any], bool, bool, Tuple[str, ...]]
     ] = []
     for asset, info in by_asset.items():
-        r_weights: Dict[CommodityLinkRole, float] = info["role_weights"]
-        r_exp_weights: Dict[CommodityLinkRole, float] = info["role_explicit_weights"]
+        r_weights: Dict[CommodityLinkRole, float] = {
+            r: _stable_sum(vals) for r, vals in info["role_weights"].items()
+        }
+        r_exp_weights: Dict[CommodityLinkRole, float] = {
+            r: _stable_sum(vals) for r, vals in info["role_explicit_weights"].items()
+        }
         r_records: Dict[CommodityLinkRole, List[Tuple[float, bool, bool, str, Optional[str], str]]] = info["role_records"]
         sorted_roles = sorted(
             r_weights.keys(),
-            key=lambda r: (-float(r_weights[r]), _ROLE_TIEBREAK_ORDER.index(r)),
+            key=lambda r: (-r_weights[r], _ROLE_TIEBREAK_ORDER.index(r)),
         )
         top_role = sorted_roles[0]
-        total_w = sum(r_weights.values())
+        total_w = _stable_sum(r_weights.values())
         asset_diversified = False
         conflicting_roles = False
 
         if len(sorted_roles) == 1:
             chosen_role = top_role
-            chosen_src, chosen_dt, is_traceable = _select_role_provenance(r_records.get(chosen_role, ()), default_source)
-            ranked_snips = sorted(r_records.get(chosen_role, ()), key=lambda rec: (-int(rec[1]), -float(rec[0]), rec[5]))
-            snippet = ranked_snips[0][5] if ranked_snips else ""
+            chosen_src, chosen_dt, is_traceable, snippet = _select_role_provenance(
+                r_records.get(chosen_role, ()),
+                default_source,
+            )
             stages = (_ROLE_STAGE_MAP.get(chosen_role, "unknown"),)
         else:
-            total_exp = sum(r_exp_weights.values())
+            total_exp = _stable_sum(r_exp_weights.values())
             top_exp = r_exp_weights.get(top_role, 0.0)
-            if info["all_explicit_weights"] and total_exp > 0.0 and (top_exp / total_exp) >= 0.80:
+            if info["all_explicit_weights"] and total_exp > 0.0 and round(top_exp / total_exp, 9) >= 0.80:
                 chosen_role = top_role
-                chosen_src, chosen_dt, is_traceable = _select_role_provenance(
+                chosen_src, chosen_dt, is_traceable, snippet = _select_role_provenance(
                     r_records.get(chosen_role, ()),
                     default_source,
                 )
-                ranked_snips = sorted(r_records.get(chosen_role, ()), key=lambda rec: (-int(rec[1]), -float(rec[0]), rec[5]))
-                snippet = ranked_snips[0][5] if ranked_snips else ""
                 asset_diversified = True
                 stages = (_ROLE_STAGE_MAP.get(chosen_role, "unknown"),)
             else:
@@ -1944,17 +1929,15 @@ def _extract_tier1_business_candidates(
                 for r in sorted_roles:
                     recs_for_r = r_records.get(r, [])
                     all_recs.extend(recs_for_r)
-                    _rs, _rd, r_ok = _select_role_provenance(recs_for_r, default_source)
+                    _rs, _rd, r_ok, best_snip = _select_role_provenance(recs_for_r, default_source)
                     if not r_ok:
                         each_role_traceable = False
-                    if recs_for_r:
-                        best_snip = sorted(recs_for_r, key=lambda rec: (-int(rec[1]), -float(rec[0]), rec[5]))[0][5]
-                        if best_snip and best_snip not in combined_snips:
-                            combined_snips.append(best_snip)
+                    if best_snip and best_snip not in combined_snips:
+                        combined_snips.append(best_snip)
                     st = _ROLE_STAGE_MAP.get(r, "unknown")
                     if st not in stage_list:
                         stage_list.append(st)
-                chosen_src, chosen_dt, merged_ok = _select_role_provenance(all_recs, default_source)
+                chosen_src, chosen_dt, merged_ok, _merged_snip = _select_role_provenance(all_recs, default_source)
                 is_traceable = each_role_traceable and merged_ok
                 snippet = sanitize_linkage_text("；".join(combined_snips), max_len=96)
                 stages = tuple(stage_list)

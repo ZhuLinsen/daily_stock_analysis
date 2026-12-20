@@ -2173,3 +2173,223 @@ class TestCodexRound2Regressions:
         )
         assert resolve_stock_commodity_links(fcx_before, stock_code="FCX") == []
         assert len(resolve_stock_commodity_links(fcx_after, stock_code="FCX")) == 2
+
+    def test_final_surgical_round3_edge_cases(self):
+        """#93 Round 3 surgical regression checks:
+        1. Escaped/mixed quotes inside JSON secrets never leak across Prompt, to_dict(), or Markdown;
+        2. Anonymous/undated business_profile never borrows realtime_quote source_chain or earnings report_date;
+        3. Compact ISO-8601 timezone offset ('+0800') enforced by point-in-time gate on Python 3.10+;
+        4. '自产铜箔'/'外购电解铜，自产铜杆加工' -> downstream_cable_fabricator; '没有'/'No'/'技术服务' -> [];
+           while 'No. 1 copper mining project' remains valid upstream_miner;
+        5. Order-invariant floating-point summation at 0.50 provenance and 0.80 dominance thresholds;
+        6. Equal-weight segments emit provenance (source, date) and snippet from the exact same top-ranked record;
+        7. '银矿套保比例80%，银矿调价周期30天' never falsely clears COPPER hedging/pricing while crediting SILVER;
+        8. Full-width '0％' and unparseable ratio strings are skipped before classification.
+        """
+        import json as _json
+
+        shared_ctx = _build_shared_context(copper_5d=3.40, silver_5d=2.10)
+
+        # 1. Escaped double quotes and mixed inner single/double quotes in JSON secret values
+        escaped_secret_ctx = resolve_stock_commodity_context(
+            shared_ctx,
+            stock_code="609601",
+            fundamental_context={
+                "business_profile": {
+                    "main_business": (
+                        '电力电缆制造 {"password":"a\\"TEST_SECRET_123"} '
+                        '{"api_key":"a\'MIXED_SECRET_456"} '
+                        "{'token':'b\\\"SINGLE_QUOTED_789'}"
+                    ),
+                    "source": "cninfo_2026_interim",
+                    "as_of": "2026-06-30",
+                }
+            },
+        )
+        assert escaped_secret_ctx is not None and len(escaped_secret_ctx.sector_links) == 1
+        prompt_out = format_cross_asset_context_prompt_section(escaped_secret_ctx, report_language="zh")
+        ar = AnalysisResult(
+            code="609601",
+            name="测试线缆",
+            sentiment_score=60,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            analysis_summary="摘要",
+            commodity_links=[l.to_safe_dict() for l in escaped_secret_ctx.sector_links],
+        )
+        dict_out = _json.dumps(ar.to_dict(), ensure_ascii=False)
+        md_out = "\n".join(format_commodity_linkage_markdown_lines(ar.commodity_links, report_language="zh"))
+        for label, surface in (("prompt", prompt_out), ("to_dict", dict_out), ("markdown", md_out)):
+            assert "TEST_SECRET_123" not in surface, label
+            assert "MIXED_SECRET_456" not in surface, label
+            assert "SINGLE_QUOTED_789" not in surface, label
+
+        # 2. Anonymous/undated business_profile must NOT borrow quote/earnings source_chain or earnings report_date
+        mixed_fund = {
+            "source_chain": ["realtime_quote:efinance", "earnings:akshare"],
+            "earnings": {
+                "source": "akshare_fin",
+                "data": {"financial_report": {"report_date": "2026-06-30"}},
+            },
+            "business_profile": {"main_business": "铜矿开采"},
+        }
+        curated_603606 = resolve_stock_commodity_links(shared_ctx, stock_code="603606", fundamental_context=mixed_fund)
+        assert curated_603606[0].evidence_tier == "curated_mapping"
+        assert curated_603606[0].role == "downstream_cable_fabricator"
+
+        uncurated_anon = resolve_stock_commodity_links(shared_ctx, stock_code="609602", fundamental_context=mixed_fund)
+        assert uncurated_anon[0].role == "industry_only"
+        assert uncurated_anon[0].directional_inference_allowed is False
+        assert uncurated_anon[0].evidence_date is None
+
+        # 3. Compact ISO-8601 offset '+0800' point-in-time gate
+        midday_ctx = build_cross_asset_context(
+            market="cn",
+            trade_date=TRADE_DATE,
+            snapshot=_shared_four_commodity_snapshot(),
+            cutoff_at=datetime(2026, 10, 22, 4, 0, tzinfo=timezone.utc),  # 12:00:00+08:00
+        )
+        assert (
+            resolve_stock_commodity_links(
+                midday_ctx,
+                stock_code="609603",
+                fundamental_context={
+                    "business_profile": {
+                        "main_business": "自产铜矿采选销售",
+                        "source": "cninfo_compact_tz",
+                        "as_of": "2026-06-30",
+                        "published_at": "2026-10-22T20:00:00+0800",
+                    }
+                },
+            )
+            == []
+        )
+        compact_past = resolve_stock_commodity_links(
+            midday_ctx,
+            stock_code="609603",
+            fundamental_context={
+                "business_profile": {
+                    "main_business": "自产铜矿采选销售",
+                    "source": "cninfo_compact_tz",
+                    "as_of": "2026-06-30",
+                    "published_at": "2026-10-22T09:15:00+0800",
+                }
+            },
+        )
+        assert len(compact_past) == 1 and compact_past[0].role == "upstream_miner"
+
+        # 4. Downstream '自产铜箔'/'自产铜杆加工' vs negations ('没有'/'No') vs '技术服务' vs 'No. 1 copper mining'
+        for ds_text in ("公司自产铜箔用于锂电池", "外购电解铜，自产铜杆加工"):
+            ds_links = resolve_stock_commodity_links(
+                shared_ctx,
+                stock_code="609604",
+                fundamental_context={
+                    "business_profile": {"main_business": ds_text, "source": "cninfo", "as_of": "2026-06-30"}
+                },
+            )
+            assert len(ds_links) == 1 and ds_links[0].role == "downstream_cable_fabricator", ds_text
+
+        for neg_or_svc in ("公司没有铜矿开采业务", "No copper mining operations", "铜矿开采技术服务"):
+            assert (
+                resolve_stock_commodity_links(
+                    shared_ctx,
+                    stock_code="609605",
+                    fundamental_context={
+                        "business_profile": {"main_business": neg_or_svc, "source": "cninfo", "as_of": "2026-06-30"}
+                    },
+                )
+                == []
+            ), neg_or_svc
+
+        no1_mine = resolve_stock_commodity_links(
+            shared_ctx,
+            stock_code="609606",
+            fundamental_context={
+                "business_profile": {
+                    "main_business": "No. 1 copper mining project in production",
+                    "source": "sec_10k",
+                    "as_of": "2026-06-30",
+                }
+            },
+        )
+        assert len(no1_mine) == 1 and no1_mine[0].role == "upstream_miner"
+
+        # 5. Float summation order invariance at 0.50 provenance boundary and 0.80 dominance boundary
+        prov_boundary_segs = [
+            {"name": "自产铜矿A", "ratio": 0.08, "source": "cninfo_a", "as_of": "2026-06-30"},
+            {"name": "自产铜矿B", "ratio": 0.42, "source": "cninfo_b", "as_of": "2026-06-30"},
+            {"name": "自产铜矿C", "ratio": 0.50},
+        ]
+        p_fwd = resolve_stock_commodity_links(
+            shared_ctx, stock_code="609607", fundamental_context={"business_segments": prov_boundary_segs}
+        )[0]
+        p_rev = resolve_stock_commodity_links(
+            shared_ctx,
+            stock_code="609607",
+            fundamental_context={"business_segments": list(reversed(prov_boundary_segs))},
+        )[0]
+        assert (p_fwd.role, p_fwd.directional_inference_allowed) == (p_rev.role, p_rev.directional_inference_allowed)
+        assert p_fwd.directional_inference_allowed is False  # exactly 0.50 traceable <= 0.50 threshold
+
+        dom_boundary_segs = [
+            {"name": "自产铜矿A", "ratio": 0.01, "source": "cninfo_a", "as_of": "2026-06-30"},
+            {"name": "自产铜矿B", "ratio": 0.06, "source": "cninfo_b", "as_of": "2026-06-30"},
+            {"name": "自产铜矿C", "ratio": 0.73, "source": "cninfo_c", "as_of": "2026-06-30"},
+            {"name": "电力电缆D", "ratio": 0.20, "source": "cninfo_d", "as_of": "2026-06-30"},
+        ]
+        d_fwd = resolve_stock_commodity_links(
+            shared_ctx, stock_code="609608", fundamental_context={"business_segments": dom_boundary_segs}
+        )[0]
+        d_rev = resolve_stock_commodity_links(
+            shared_ctx,
+            stock_code="609608",
+            fundamental_context={"business_segments": list(reversed(dom_boundary_segs))},
+        )[0]
+        assert (d_fwd.role, d_fwd.directional_inference_allowed) == (d_rev.role, d_rev.directional_inference_allowed)
+        assert d_fwd.role == "upstream_miner" and d_fwd.directional_inference_allowed is True
+
+        # 6. Provenance (source, date) and snippet come from the exact same top-ranked record in any order
+        equal_segs = [
+            {"name": "自产铜矿甲", "ratio": 0.5, "source": "src_a", "as_of": "2026-06-30"},
+            {"name": "自产铜矿乙", "ratio": 0.5, "source": "src_b", "as_of": "2025-12-31"},
+        ]
+        eq_fwd = resolve_stock_commodity_links(
+            shared_ctx, stock_code="609609", fundamental_context={"business_segments": equal_segs}
+        )[0]
+        eq_rev = resolve_stock_commodity_links(
+            shared_ctx,
+            stock_code="609609",
+            fundamental_context={"business_segments": list(reversed(equal_segs))},
+        )[0]
+        assert eq_fwd.evidence_source == eq_rev.evidence_source == "src_a"
+        assert eq_fwd.evidence_date == eq_rev.evidence_date == "2026-06-30"
+        assert "自产铜矿甲" in eq_fwd.company_linkage and "自产铜矿甲" in eq_rev.company_linkage
+        assert "自产铜矿乙" not in eq_fwd.company_linkage and "自产铜矿乙" not in eq_rev.company_linkage
+
+        # 7. '银矿套保比例80%，银矿调价周期30天' credits SILVER without falsely clearing COPPER
+        silver_hedge_links = resolve_stock_commodity_links(
+            shared_ctx,
+            stock_code="609610",
+            fundamental_context={
+                "business_profile": {
+                    "main_business": "电力电缆制造，银矿套保比例80%，银矿调价周期30天；银矿开采",
+                    "source": "cninfo_2026_interim",
+                    "as_of": "2026-06-30",
+                }
+            },
+        )
+        sh_map = {l.asset: l for l in silver_hedge_links}
+        assert "undisclosed_hedging_and_pricing_cycle" in sh_map["COPPER"].limitations
+        assert "undisclosed_hedging_and_pricing_cycle" not in sh_map["SILVER"].limitations
+
+        # 8. Full-width '0％' and unparseable 'N/A' ratio strings are excluded
+        for non_pos in (
+            {"name": "铜矿开采", "ratio": "0％", "source": "cninfo", "as_of": "2026-06-30"},
+            {"name": "铜矿开采", "share_pct": "N/A", "source": "cninfo", "as_of": "2026-06-30"},
+        ):
+            assert (
+                resolve_stock_commodity_links(
+                    shared_ctx, stock_code="609611", fundamental_context={"business_segments": [non_pos]}
+                )
+                == []
+            )
