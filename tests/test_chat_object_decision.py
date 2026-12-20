@@ -171,13 +171,80 @@ def test_english_report_analysis(message, code):
     ("暂不看贵州茅台", None),
     ("不再分析贵州茅台", None),
     ("不分析贵州茅台，分析五粮液", "000858"),
+    ("不分析贵州茅台而是分析五粮液", "000858"),
+    ("不分析贵州茅台，而是分析五粮液", "000858"),
+    ("不分析贵州茅台，还是分析五粮液吧", "000858"),
     ("不比较贵州茅台和五粮液，分析山西汾酒", "600809"),
     ("不妨分析贵州茅台", "600519"),
+    ("不得不分析贵州茅台", "600519"),
+    ("不能不分析贵州茅台", "600519"),
+    ("不可不分析贵州茅台", "600519"),
+    ("不要不分析贵州茅台", "600519"),
+    ("何不分析贵州茅台", "600519"),
+    ("要不再分析一下贵州茅台", "600519"),
 ])
 def test_direct_negative_is_local_to_the_action(message, expected):
     result = decide_chat_object(message, None, *_stock_lookup())
     assert result.kind == ("confirm" if expected else "maintain")
     assert (result.target.identity.stock_code if result.target else None) == expected
+
+
+@pytest.mark.parametrize(("message", "kind", "code", "participants"), [
+    # Conditional/modal/attribution scope across "而是", commas, and continuation newlines
+    ("如果不分析贵州茅台而是分析五粮液会怎样？", "clarify", None, ()),
+    ("如果不分析贵州茅台而是比较五粮液和山西汾酒会怎样？", "clarify", None, ()),
+    ("如果不分析贵州茅台，而是分析五粮液会怎样？", "clarify", None, ()),
+    ("如果不分析贵州茅台，而是比较五粮液和山西汾酒会怎样？", "clarify", None, ()),
+    ("假设不分析贵州茅台而是分析五粮液", "clarify", None, ()),
+    ("假如不分析贵州茅台而是分析五粮液呢？", "clarify", None, ()),
+    ("若不分析贵州茅台而是分析五粮液会怎样？", "clarify", None, ()),
+    ("是否不分析贵州茅台而是分析五粮液？", "clarify", None, ()),
+    ("是否分析贵州茅台，还是分析五粮液？", "clarify", None, ()),
+    ("他说不分析贵州茅台而是分析五粮液", "clarify", None, ()),
+    ("他说：\n分析贵州茅台", "clarify", None, ()),
+    ("如果不分析贵州茅台会怎样？\n分析五粮液", "confirm", "000858", ()),
+    # Pre-code conditions/prose in English requests vs valid display names
+    ("Please analyze only if there is no active stock: Apple(AAPL) in depth", "maintain", None, ()),
+    ("Please analyze if there is no active stock Apple(AAPL) in depth", "maintain", None, ()),
+    ("Please analyze my friend told me about Apple(AAPL) in depth", "maintain", None, ()),
+    ("Please analyze 仅在没有主标的时：Apple(AAPL) in depth", "maintain", None, ()),
+    ("Please analyze AAPL?", "maintain", None, ()),
+    ("Please analyze Apple Inc.(AAPL) in depth", "confirm", "AAPL", ()),
+    ("Please analyze The Walt Disney Company(DIS) in depth", "confirm", "DIS", ()),
+    ("Please analyze Berkshire Hathaway(BRK.B) in depth", "confirm", "BRK.B", ()),
+    ("Please analyze MSFT Corp(AAPL) in depth", "clarify", None, ()),
+    # Subject questions with leading conditionals, stock names starting with "若", and multi-question ambiguity
+    ("如果当前没有主标的，600519现在能买吗？", "clarify", None, ()),
+    ("如果当前没有主标的，\n600519现在能买吗？", "clarify", None, ()),
+    ("如果当前没有主标的：\n600519现在能买吗？", "clarify", None, ()),
+    ("不分析行业走势，但如果当前没有主标的，600519现在能买吗？", "clarify", None, ()),
+    ("若羽臣现在能买吗？", "confirm", "003010", ()),
+    ("如果当前没有主标的，若羽臣现在能买吗？", "clarify", None, ()),
+    ("我有两个问题：\n600519现在能买吗？\n000858现在能买吗？", "clarify", None, ()),
+    ("我有两个问题：600519现在能买吗？000858现在能买吗？", "clarify", None, ()),
+    ("600519现在能买吗？000858呢？", "clarify", None, ()),
+    ("600519现在能买吗？600519估值怎么样？", "confirm", "600519", ()),
+    # Denied actions coexisting with affirmative comparisons or subject questions
+    ("不分析行业走势但仍请比较五粮液和山西汾酒", "compare", None, ("000858", "600809")),
+    ("不分析行业走势直接比较五粮液和山西汾酒", "compare", None, ("000858", "600809")),
+    ("不分析贵州茅台直接比较五粮液和山西汾酒", "compare", None, ("000858", "600809")),
+    ("不要比较贵州茅台和五粮液，而是比较五粮液和山西汾酒", "compare", None, ("000858", "600809")),
+    ("不要分析贵州茅台但不要比较五粮液和山西汾酒", "maintain", None, ()),
+    ("五粮液现在能买吗但暂不分析行业走势", "confirm", "000858", ()),
+    ("五粮液现在能买吗暂不分析行业走势", "confirm", "000858", ()),
+    ("不分析行业走势但五粮液现在能买吗？", "confirm", "000858", ()),
+    ("贵州茅台暂不分析，五粮液现在能买吗？", "confirm", "000858", ()),
+    # Double negation stays affirmative even with an active MSFT target
+    ("不得不分析贵州茅台", "confirm", "600519", ()),
+    ("不能不分析贵州茅台", "confirm", "600519", ()),
+])
+def test_pr2859_openreview_counterexamples_and_scope_invariants(message, kind, code, participants):
+    registry, lookup = _stock_lookup()
+    current = decide_chat_object("分析 MSFT", None, registry, lookup).target.identity
+    result = decide_chat_object(message, current, registry, lookup)
+    assert result.kind == kind
+    assert (result.target.identity.stock_code if result.target else None) == code
+    assert tuple(item.stock_code for item in result.participants) == participants
 
 
 @pytest.mark.parametrize(("message", "kind", "code"), [

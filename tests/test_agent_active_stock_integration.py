@@ -797,6 +797,103 @@ def test_english_report_switch_persists_only_explicit_target(db):
     assert _resolve(service, sid, "风险呢").active_stock_context["stock_code"] == "AAPL"
 
 
+def test_openreview_pr2859_counterexamples_session_replay_and_real_tool_scope(db):
+    from src.agent.factory import get_tool_registry
+    from src.agent.tools.execution import _resolve_tool_stock_access
+    from src.services.agent_chat_session_service import AgentChatSessionService
+
+    service = AgentChatSessionService(db)
+    tool_registry = get_tool_registry()
+
+    # 1) Legacy version-0 replay must keep MSFT for every conditional, pre-code condition,
+    #    and multi-question counterexample (including explicit-code switch variants).
+    replay_cases = [
+        ("v0-ershi-code", "如果不分析贵州茅台而是分析000858会怎样？"),
+        ("v0-ershi-compare", "如果不分析贵州茅台而是比较五粮液和山西汾酒会怎样？"),
+        ("v0-en-cond", "Please analyze only if there is no active stock: Apple(AAPL) in depth"),
+        ("v0-comma-question", "如果当前没有主标的，600519现在能买吗？"),
+        ("v0-multi-question", "我有两个问题：\n600519现在能买吗？\n000858现在能买吗？"),
+    ]
+    for sid, msg in replay_cases:
+        db.save_conversation_user_turn(sid, "分析 MSFT", None)
+        db.save_conversation_user_turn(sid, msg, None)
+        db.ensure_chat_session_generation(sid)
+        detail = service.get_session_detail(sid, limit=1)
+        assert (detail.active_stock_context or {}).get("stock_code") == "MSFT", sid
+
+    # 2) Live session turns, follow-up inheritance, and real execution.py stock_scope_violation guard.
+    live_cases = [
+        ("live-ershi-switch", "如果不分析贵州茅台而是分析五粮液会怎样？", "MSFT", True, {"MSFT"}, ["000858"]),
+        ("live-ershi-compare", "如果不分析贵州茅台而是比较五粮液和山西汾酒会怎样？", "MSFT", True, {"MSFT"}, ["000858", "600809"]),
+        ("live-en-cond", "Please analyze only if there is no active stock: Apple(AAPL) in depth", "MSFT", False, {"MSFT"}, ["AAPL"]),
+        ("live-comma-q", "如果当前没有主标的，600519现在能买吗？", "MSFT", True, {"MSFT"}, ["600519"]),
+        ("live-multi-q", "我有两个问题：\n600519现在能买吗？\n000858现在能买吗？", "MSFT", True, {"MSFT"}, ["600519", "000858"]),
+        ("live-dan-compare", "不分析行业走势但仍请比较五粮液和山西汾酒", "MSFT", False, {"MSFT", "000858", "600809"}, ["600519"]),
+        ("live-dan-question", "五粮液现在能买吗但暂不分析行业走势", "000858", False, {"000858"}, ["MSFT"]),
+        ("live-double-neg-1", "不得不分析贵州茅台", "600519", False, {"600519"}, ["MSFT"]),
+        ("live-double-neg-2", "不能不分析贵州茅台", "600519", False, {"600519"}, ["MSFT"]),
+    ]
+    for sid, msg, expected_active, expect_clarify, expected_scope, denied_codes in live_cases:
+        init = _resolve(service, sid, "分析 MSFT")
+        service.commit_user_turn(init)
+        turn = _resolve(service, sid, msg)
+        assert (turn.active_stock_context or {}).get("stock_code") == expected_active, sid
+        assert bool(turn.clarification) is expect_clarify, sid
+        assert turn.stock_scope.allowed_stock_codes == expected_scope, sid
+        for allowed in expected_scope:
+            err, _access = _resolve_tool_stock_access(
+                tool_registry, "get_daily_history", {"stock_code": allowed}, turn.stock_scope,
+            )
+            assert err is None, (sid, allowed, err)
+        for denied in denied_codes:
+            err, _access = _resolve_tool_stock_access(
+                tool_registry, "get_daily_history", {"stock_code": denied}, turn.stock_scope,
+            )
+            assert err and err["error"] == "stock_scope_violation", (sid, denied, err)
+        service.commit_user_turn(turn)
+        followup = _resolve(service, sid, "风险呢")
+        assert (followup.active_stock_context or {}).get("stock_code") == expected_active, sid
+
+
+@pytest.mark.parametrize("arch", ["single", "multi"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_openreview_pr2859_counterexamples_http_stream_and_nonstream(
+    action_chat_api, bundled_chat_stock_index, db, arch, stream,
+):
+    client, requests, calls, config = action_chat_api
+    config.agent_arch = arch
+    endpoint = "/api/v1/agent/chat/stream" if stream else "/api/v1/agent/chat"
+
+    cases = [
+        ("ershi-switch", "如果不分析贵州茅台而是分析五粮液会怎样？", "MSFT", True, {"MSFT"}),
+        ("en-cond", "Please analyze only if there is no active stock: Apple(AAPL) in depth", "MSFT", False, {"MSFT"}),
+        ("dan-compare", "不分析行业走势但仍请比较五粮液和山西汾酒", "MSFT", False, {"MSFT", "000858", "600809"}),
+        ("dan-question", "五粮液现在能买吗但暂不分析行业走势", "000858", False, {"000858"}),
+        ("double-neg", "不得不分析贵州茅台", "600519", False, {"600519"}),
+    ]
+    for idx, (tag, msg, expected_active, expect_clarify, expected_scope) in enumerate(cases):
+        sid = f"pr2859-{arch}-{int(stream)}-{idx}-{tag}"
+        seed = client.post("/api/v1/agent/chat", json={"session_id": sid, "message": "分析 MSFT", "skills": []})
+        assert seed.status_code == 200
+        before_count = len(requests) + len(calls)
+        resp = client.post(endpoint, json={"session_id": sid, "message": msg, "skills": []})
+        assert resp.status_code == 200
+        if stream:
+            events = [json.loads(line[6:]) for line in resp.text.splitlines() if line.startswith("data: ")]
+            assert events[0]["type"] == "accepted" and events[-1]["type"] == "done"
+            accepted_code = (events[0]["active_stock_context"] or {}).get("stock_code")
+        else:
+            body = resp.json()
+            accepted_code = (body["active_stock_context"] or {}).get("stock_code")
+        assert accepted_code == expected_active, (arch, stream, tag)
+        snap = db.read_chat_session_snapshot(sid)
+        assert (snap["active_stock_context"] or {}).get("stock_code") == expected_active, (arch, stream, tag)
+        if expect_clarify:
+            assert len(requests) + len(calls) == before_count, (arch, stream, tag)
+        elif arch == "single":
+            assert requests[-1].stock_scope.allowed_stock_codes == expected_scope, (arch, stream, tag)
+
+
 def test_service_accepts_unique_names_but_not_client_hints_and_preserves_followup_source(db, chat_stock_index):
     from src.services.agent_chat_session_service import AgentChatSessionService
 
