@@ -289,13 +289,30 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
         expected_hk700 = {
             "HK00700",
             "00700.HK",
+            "HK.00700",
             "00700",
             "HK0700",
             "0700.HK",
+            "HK.0700",
             "HK700",
             "700.HK",
+            "HK.700",
         }
-        for hk_code in ("HK00700", "00700", "00700.HK", "0700.HK", "700.HK", "HK0700", "HK700", "hk00700", "0700.hk"):
+        for hk_code in (
+            "HK00700",
+            "00700",
+            "00700.HK",
+            "0700.HK",
+            "700.HK",
+            "HK0700",
+            "HK700",
+            "HK.00700",
+            "HK.0700",
+            "HK.700",
+            "hk00700",
+            "0700.hk",
+            "hk.0700",
+        ):
             self.assertEqual(
                 set(HistoryService._history_code_filter_candidates(hk_code)),
                 expected_hk700,
@@ -305,17 +322,35 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
         expected_hk1 = {
             "HK00001",
             "00001.HK",
+            "HK.00001",
             "00001",
             "HK0001",
             "0001.HK",
+            "HK.0001",
             "HK001",
             "001.HK",
+            "HK.001",
             "HK01",
             "01.HK",
+            "HK.01",
             "HK1",
             "1.HK",
+            "HK.1",
         }
-        for hk_code in ("HK00001", "00001", "00001.HK", "0001.HK", "001.HK", "01.HK", "1.HK", "HK0001", "HK1"):
+        for hk_code in (
+            "HK00001",
+            "00001",
+            "00001.HK",
+            "0001.HK",
+            "001.HK",
+            "01.HK",
+            "1.HK",
+            "HK0001",
+            "HK1",
+            "HK.00001",
+            "HK.0001",
+            "HK.1",
+        ):
             self.assertEqual(
                 set(HistoryService._history_code_filter_candidates(hk_code)),
                 expected_hk1,
@@ -326,8 +361,135 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
         self.assertNotIn("99999", HistoryService._history_code_filter_candidates("HK99999"))
         self.assertEqual(
             set(HistoryService._history_code_filter_candidates("HK80700")),
-            {"HK80700", "80700.HK"},
+            {"HK80700", "80700.HK", "HK.80700"},
         )
+
+        # US bare ticker and .US suffix symmetry without affecting MARKET or ASX.
+        for us_code in ("AAPL", "aapl", "AAPL.US", "aapl.us"):
+            self.assertEqual(
+                set(HistoryService._history_code_filter_candidates(us_code)),
+                {"AAPL", "AAPL.US"},
+            )
+        self.assertEqual(HistoryService._history_code_filter_candidates("MARKET"), ["MARKET"])
+        self.assertEqual(HistoryService._history_code_filter_candidates("BHP.AX"), ["BHP.AX"])
+
+    def test_in_memory_sqlite_hk_dotted_prefix_neighbors_match_canonical(self):
+        """Regression for OR-COM-08bf9e35: reports saved sequentially as
+        ``HK01810`` (score 40), ``HK.01810`` (score 62), ``HK01810`` (score 70)
+        must return ``[70, 62, 40]`` from both the May 17 (``HK01810``) and
+        May 16 (``HK.01810``) report detail entry points, and group into a
+        single stock-bar row with ``analysis_count == 3``."""
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            saved_ids = []
+            for code, score, ts, qid in (
+                ("HK01810", 40, datetime(2026, 5, 15, 8, 0, 0), "q-xm-may15"),
+                ("HK.01810", 62, datetime(2026, 5, 16, 8, 0, 0), "q-xm-may16"),
+                ("HK01810", 70, datetime(2026, 5, 17, 8, 0, 0), "q-xm-may17"),
+            ):
+                record_id = db.save_analysis_history(
+                    result=AnalysisResult(
+                        code=code,
+                        name="小米集团",
+                        sentiment_score=score,
+                        trend_prediction="看多",
+                        operation_advice="买入",
+                        analysis_summary="test",
+                    ),
+                    query_id=qid,
+                    report_type="detailed",
+                    news_content="",
+                )
+                with db.get_session() as session:
+                    row = session.get(AnalysisHistory, record_id)
+                    row.created_at = ts
+                    session.commit()
+                saved_ids.append(record_id)
+
+            service = HistoryService(db)
+            for entry_code in ("HK01810", "HK.01810", "HK.1810", "01810.HK", "1810.HK", "01810"):
+                listing = service.get_history_list(stock_code=entry_code, page=1, limit=20)
+                self.assertEqual([item["sentiment_score"] for item in listing["items"]], [70, 62, 40])
+                self.assertEqual(listing["total"], 3)
+
+            if get_history_detail is not None:
+                may17_detail = get_history_detail(str(saved_ids[2]), db_manager=db)
+                may16_detail = get_history_detail(str(saved_ids[1]), db_manager=db)
+                for detail in (may17_detail, may16_detail):
+                    drawer_page1 = service.get_history_list(
+                        stock_code=detail.meta.stock_code, page=1, limit=20
+                    )
+                    self.assertEqual(
+                        [item["sentiment_score"] for item in drawer_page1["items"]],
+                        [70, 62, 40],
+                    )
+
+            if get_stock_bar is not None:
+                bar = get_stock_bar(start_date=None, end_date=None, limit=10, db_manager=db)
+                self.assertEqual(len(bar.items), 1)
+                self.assertEqual(bar.items[0].analysis_count, 3)
+        finally:
+            DatabaseManager.reset_instance()
+
+    def test_in_memory_sqlite_us_suffix_neighbors_match_bare_ticker(self):
+        """Regression for OR-COM-3a2ce8fc: reports saved sequentially as
+        ``AAPL`` (score 40), ``AAPL.US`` (score 62), ``AAPL`` (score 70)
+        must return ``[70, 62, 40]`` from both the May 17 (``AAPL``) and
+        May 16 (``AAPL.US``) report detail entry points, and group into a
+        single stock-bar row with ``analysis_count == 3``."""
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            saved_ids = []
+            for code, score, ts, qid in (
+                ("AAPL", 40, datetime(2026, 5, 15, 8, 0, 0), "q-aapl-may15"),
+                ("AAPL.US", 62, datetime(2026, 5, 16, 8, 0, 0), "q-aapl-may16"),
+                ("AAPL", 70, datetime(2026, 5, 17, 8, 0, 0), "q-aapl-may17"),
+            ):
+                record_id = db.save_analysis_history(
+                    result=AnalysisResult(
+                        code=code,
+                        name="Apple",
+                        sentiment_score=score,
+                        trend_prediction="Bullish",
+                        operation_advice="Buy",
+                        analysis_summary="test",
+                    ),
+                    query_id=qid,
+                    report_type="detailed",
+                    news_content="",
+                )
+                with db.get_session() as session:
+                    row = session.get(AnalysisHistory, record_id)
+                    row.created_at = ts
+                    session.commit()
+                saved_ids.append(record_id)
+
+            service = HistoryService(db)
+            for entry_code in ("AAPL", "AAPL.US", "aapl", "aapl.us"):
+                listing = service.get_history_list(stock_code=entry_code, page=1, limit=20)
+                self.assertEqual([item["sentiment_score"] for item in listing["items"]], [70, 62, 40])
+                self.assertEqual(listing["total"], 3)
+
+            if get_history_detail is not None:
+                may17_detail = get_history_detail(str(saved_ids[2]), db_manager=db)
+                may16_detail = get_history_detail(str(saved_ids[1]), db_manager=db)
+                for detail in (may17_detail, may16_detail):
+                    drawer_page1 = service.get_history_list(
+                        stock_code=detail.meta.stock_code, page=1, limit=20
+                    )
+                    self.assertEqual(
+                        [item["sentiment_score"] for item in drawer_page1["items"]],
+                        [70, 62, 40],
+                    )
+
+            if get_stock_bar is not None:
+                bar = get_stock_bar(start_date=None, end_date=None, limit=10, db_manager=db)
+                self.assertEqual(len(bar.items), 1)
+                self.assertEqual(bar.items[0].analysis_count, 3)
+        finally:
+            DatabaseManager.reset_instance()
 
     def test_in_memory_sqlite_hk_four_digit_suffix_history_neighbors_match_canonical(self):
         """Regression for OR-COM-fb9f957f: reports saved sequentially as

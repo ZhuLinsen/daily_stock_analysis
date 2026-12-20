@@ -8,19 +8,19 @@
  *   SZ000001    → 000001     000001.SZ   → 000001
  *   BJ920748    → 920748     920748.BJ   → 920748
  *   HK00700     → HK00700    00700       → HK00700
- *   00700.HK    → HK00700
+ *   00700.HK    → HK00700    HK.00700    → HK00700
  *   hk1810      → HK01810    1810.HK     → HK01810
  *   7203.T      → 7203.T     005930.KS   → 005930.KS
- *   AAPL        → AAPL       TSLA        → TSLA
+ *   AAPL        → AAPL       AAPL.US     → AAPL
  */
 export function normalizeStockCode(stockCode: string): string {
   const code = stockCode.trim();
   const upper = code.toUpperCase();
 
-  // Normalize HK prefix to a canonical 5-digit form (e.g. hk1810 → HK01810)
-  if (upper.startsWith('HK') && !upper.startsWith('HK.')) {
-    const candidate = upper.slice(2);
-    if (/^\d{1,5}$/.test(candidate) && candidate.length >= 1 && candidate.length <= 5) {
+  // Normalize HK and dotted HK. prefix to a canonical 5-digit form (e.g. hk1810 / HK.01810 → HK01810)
+  if (upper.startsWith('HK')) {
+    const candidate = upper.startsWith('HK.') ? upper.slice(3) : upper.slice(2);
+    if (/^\d{1,5}$/.test(candidate)) {
       return `HK${candidate.padStart(5, '0')}`;
     }
   }
@@ -88,6 +88,11 @@ export function normalizeStockCode(stockCode: string): string {
     // 00700.HK → HK00700
     if (suffix === 'HK' && /^\d{1,5}$/.test(base)) {
       return `HK${base.padStart(5, '0')}`;
+    }
+
+    // AAPL.US / aapl.us → AAPL
+    if (suffix === 'US' && /^[A-Za-z]{1,5}$/.test(base)) {
+      return base.toUpperCase();
     }
 
     // 600519.SH → 600519

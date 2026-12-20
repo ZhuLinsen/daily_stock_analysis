@@ -34,10 +34,14 @@ describe('normalizeStockCode', () => {
     expect(normalizeStockCode('920748.BJ')).toBe('920748');
   });
 
-  it('normalizes HK prefix to 5-digit form', () => {
+  it('normalizes HK prefix (including dotted HK.) to 5-digit form', () => {
     expect(normalizeStockCode('HK00700')).toBe('HK00700');
     expect(normalizeStockCode('HK1810')).toBe('HK01810');
     expect(normalizeStockCode('HK700')).toBe('HK00700');
+    expect(normalizeStockCode('HK.01810')).toBe('HK01810');
+    expect(normalizeStockCode('HK.00700')).toBe('HK00700');
+    expect(normalizeStockCode('HK.700')).toBe('HK00700');
+    expect(normalizeStockCode('hk.1810')).toBe('HK01810');
     expect(normalizeStockCode('hk00700')).toBe('HK00700');
     expect(normalizeStockCode('hk1810')).toBe('HK01810');
   });
@@ -53,11 +57,20 @@ describe('normalizeStockCode', () => {
     expect(normalizeStockCode('700.HK')).toBe('HK00700');
   });
 
-  it('keeps US tickers as-is', () => {
+  it('keeps US tickers canonical and strips .US suffix', () => {
     expect(normalizeStockCode('AAPL')).toBe('AAPL');
+    expect(normalizeStockCode('AAPL.US')).toBe('AAPL');
+    expect(normalizeStockCode('aapl.us')).toBe('AAPL');
+    expect(normalizeStockCode('HKD.US')).toBe('HKD');
+    expect(normalizeStockCode('SHOP.US')).toBe('SHOP');
+    expect(normalizeStockCode('BJRI.US')).toBe('BJRI');
+    expect(normalizeStockCode('SSNC.US')).toBe('SSNC');
     expect(normalizeStockCode('TSLA')).toBe('TSLA');
     expect(normalizeStockCode('GOOGL')).toBe('GOOGL');
     expect(normalizeStockCode('BRK.B')).toBe('BRK.B');
+    expect(normalizeStockCode('BHP.AX')).toBe('BHP.AX');
+    expect(areStockCodesEquivalent('AAPL', 'AAPL.US')).toBe(true);
+    expect(areStockCodesEquivalent('HK01810', 'HK.01810')).toBe(true);
   });
 
   it('keeps JP/KR Yahoo suffix codes in canonical uppercase suffix form', () => {

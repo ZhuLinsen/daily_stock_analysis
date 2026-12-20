@@ -1215,4 +1215,108 @@ describe('StockHistoryTrendDrawer', () => {
     expect(strip).toHaveTextContent('间隔 1 天');
     expect(strip).not.toHaveTextContent('-25');
   });
+
+  it('matches dotted HK.01810 with HK01810 and AAPL.US with AAPL identically from either entry', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    const hkDottedHistory: HistoryItem[] = [
+      { id: 23, queryId: 'xm-3', stockCode: 'HK01810', assetType: 'stock', sentimentScore: 70, action: 'buy', createdAt: '2026-05-17T08:00:00Z' },
+      { id: 22, queryId: 'xm-2', stockCode: 'HK.01810', assetType: 'stock', sentimentScore: 62, action: 'hold', createdAt: '2026-05-16T08:00:00Z' },
+      { id: 21, queryId: 'xm-1', stockCode: 'HK01810', assetType: 'stock', sentimentScore: 40, action: 'watch', createdAt: '2026-05-15T08:00:00Z' },
+    ];
+
+    const { rerender } = render(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 23, stockCode: 'HK01810', assetType: 'stock', createdAt: '2026-05-17T08:00:00Z' },
+          }}
+          items={hkDottedHistory}
+          deltaItems={hkDottedHistory}
+          total={3}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    let strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('间隔 1 天');
+    expect(strip).not.toHaveTextContent('+30');
+
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 22, stockCode: 'HK.01810', assetType: 'stock', createdAt: '2026-05-16T08:00:00Z' },
+          }}
+          items={hkDottedHistory}
+          deltaItems={hkDottedHistory}
+          total={3}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('间隔 1 天');
+
+    const usHistory: HistoryItem[] = [
+      { id: 33, queryId: 'us-3', stockCode: 'AAPL', assetType: 'stock', sentimentScore: 70, action: 'buy', createdAt: '2026-05-17T08:00:00Z' },
+      { id: 32, queryId: 'us-2', stockCode: 'AAPL.US', assetType: 'stock', sentimentScore: 62, action: 'hold', createdAt: '2026-05-16T08:00:00Z' },
+      { id: 31, queryId: 'us-1', stockCode: 'AAPL', assetType: 'stock', sentimentScore: 40, action: 'watch', createdAt: '2026-05-15T08:00:00Z' },
+    ];
+
+    for (const activeMeta of [
+      { id: 33, stockCode: 'AAPL', createdAt: '2026-05-17T08:00:00Z' },
+      { id: 32, stockCode: 'AAPL.US', createdAt: '2026-05-16T08:00:00Z' },
+    ]) {
+      rerender(
+        <UiLanguageProvider>
+          <StockHistoryTrendDrawer
+            report={{
+              ...report,
+              meta: { ...report.meta, ...activeMeta, assetType: 'stock' },
+            }}
+            items={usHistory}
+            deltaItems={usHistory}
+            total={3}
+            hasMore={false}
+            isLoading={false}
+            isLoadingMore={false}
+            filters={{ range: 'all', model: 'all', sort: 'desc' }}
+            onClose={vi.fn()}
+            onRangeChange={vi.fn()}
+            onLoadMore={vi.fn()}
+            onSelectRecord={vi.fn()}
+            onRetry={vi.fn()}
+          />
+        </UiLanguageProvider>,
+      );
+
+      strip = screen.getByTestId('stock-history-delta-strip');
+      expect(strip).toHaveTextContent('+8');
+      expect(strip).toHaveTextContent('间隔 1 天');
+      expect(strip).not.toHaveTextContent('+30');
+    }
+  });
 });

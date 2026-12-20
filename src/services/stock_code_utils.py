@@ -269,9 +269,9 @@ def _build_hk_market_variants(hk_digits: str) -> List[str]:
     if unpadded == padded:
         variants.pop(3)
         variants.pop(3)
-    if len(unpadded) < 4:
-        four_digit = unpadded.zfill(4)
-        variants.extend([f"HK{four_digit}", f"{four_digit}.HK", f"HK.{four_digit}"])
+    for width in range(len(unpadded) + 1, 5):
+        mid_padded = unpadded.zfill(width)
+        variants.extend([f"HK{mid_padded}", f"{mid_padded}.HK", f"HK.{mid_padded}"])
     if len(unpadded) <= 4 and unpadded != padded:
         variants.extend([unpadded, f"HK.{unpadded}"])
     return variants

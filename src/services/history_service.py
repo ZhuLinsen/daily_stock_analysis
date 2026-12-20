@@ -260,6 +260,7 @@ class HistoryService:
             normalized_digits = digits.zfill(5)
             add(f"HK{normalized_digits}")
             add(f"{normalized_digits}.HK")
+            add(f"HK.{normalized_digits}")
             # Keep 5-digit bare legacy HK codes symmetric only when the bare
             # token itself parses as an HK stock (never collides with non-HK/index).
             if len(normalized_digits) == 5:
@@ -273,6 +274,7 @@ class HistoryService:
                     padded_digits = unpadded_digits.zfill(width)
                     add(f"HK{padded_digits}")
                     add(f"{padded_digits}.HK")
+                    add(f"HK.{padded_digits}")
 
         resolved = resolve_index_stock_code(raw_canonical) or resolve_index_stock_code(normalized)
         resolved_normalized = ""
@@ -295,8 +297,15 @@ class HistoryService:
             add(yahoo_symbol)
             add(normalize_us_hyphen_symbol(yahoo_symbol) or yahoo_symbol)
 
+        if re.fullmatch(r"[A-Z]{1,5}\.US", normalized):
+            add(normalized[:-3])
+        elif re.fullmatch(r"[A-Z]{1,5}", normalized):
+            add(f"{normalized}.US")
+
         if normalized.startswith("HK") and normalized[2:].isdigit():
             add_hk_variants(normalized[2:])
+        elif normalized.startswith("HK.") and normalized[3:].isdigit():
+            add_hk_variants(normalized[3:])
         elif normalized.isdigit() and len(normalized) == 5:
             add_hk_variants(normalized)
         elif normalized.isdigit() and len(normalized) == 6:
@@ -545,7 +554,9 @@ class HistoryService:
         code = str(raw_code or "").strip()
         upper_code = code.upper()
         is_us_class_share = bool(
-            code and HistoryService._US_CLASS_SHARE_CODE_RE.match(upper_code)
+            code
+            and not upper_code.endswith(".US")
+            and HistoryService._US_CLASS_SHARE_CODE_RE.match(upper_code)
         )
         if code:
             try:
@@ -571,7 +582,12 @@ class HistoryService:
                 folded = normalize_us_hyphen_symbol(code)
                 if folded:
                     return folded
-        return normalize_stock_code(display_code or "")
+        normalized_display = normalize_stock_code(display_code or "")
+        if re.fullmatch(r"[A-Za-z]{1,5}\.[Uu][Ss]", normalized_display):
+            return normalized_display[:-3].upper()
+        if re.fullmatch(r"[A-Za-z]{1,5}", normalized_display):
+            return normalized_display.upper()
+        return normalized_display
 
     def get_daily_history(
         self,
