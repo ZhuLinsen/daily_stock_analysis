@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from src.report_language import normalize_report_language
 from src.schemas.cross_asset_context import CROSS_ASSET_GROUPS
+from src.services.stock_commodity_linkage import sanitize_linkage_text
 
 _UNTRUSTED_CROSS_ASSET_SENTINELS = (
     "BEGIN_UNTRUSTED_CROSS_ASSET_SUMMARY",
@@ -32,7 +33,7 @@ _MAX_LINES = 18
 _MAX_LINES_WITH_STOCK_LINKS = 36
 _MAX_ITEMS_PER_GROUP_LINE = 3
 _MAX_STOCK_COMMODITY_LINKS = 3
-_MAX_LINK_FIELD_CHARS = 360
+_MAX_LINK_FIELD_CHARS = 520
 
 # OR-COR-b2857f2a: untrusted numerics must stay convertible to float and
 # renderable without overflow; anything beyond this bound is treated as
@@ -745,10 +746,7 @@ def _coerce_bounded_number(value: Any) -> Optional[float]:
 
 
 def _sanitize_bounded_link_field(value: Any, *, max_len: int = _MAX_LINK_FIELD_CHARS) -> str:
-    cleaned = _escape_sentinels(_sanitize_untrusted_text(value))
-    if len(cleaned) > max_len:
-        return cleaned[: max_len - 1].rstrip() + "…"
-    return cleaned
+    return sanitize_linkage_text(value, max_len=max_len)
 
 
 def _extract_valid_commodity_links(payload: Mapping[str, Any]) -> List[Dict[str, str]]:

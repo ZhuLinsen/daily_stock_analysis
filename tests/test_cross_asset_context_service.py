@@ -203,7 +203,11 @@ class TestCacheAndSwitch:
         first = service.get_context("cn", TRADE_DATE, "600519")
         second = service.get_context("cn", TRADE_DATE, "000001")
         assert fetcher.calls == 1
-        assert first is second
+        assert first is not second
+        assert first.stock_linkage_evaluated is True
+        assert second.stock_linkage_evaluated is True
+        assert first.risk_appetite == second.risk_appetite
+        assert first.indices == second.indices
 
     def test_different_market_or_date_refetches(self):
         fetcher = _StubFetcher()

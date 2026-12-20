@@ -937,6 +937,7 @@ class StockAnalysisPipeline:
 
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
+            trend_bar_date: Optional[str] = None
             volume_unverified = False
             try:
                 from src.core.trading_calendar import (
@@ -983,6 +984,7 @@ class StockAnalysisPipeline:
                             df, realtime_quote, code, market=market
                         )
                     volume_unverified = bool(df.attrs.get("volume_unverified"))
+                    trend_bar_date = self._extract_last_bar_iso_date(df)
                     trend_result = self.trend_analyzer.analyze(
                         df,
                         code,
@@ -1137,6 +1139,7 @@ class StockAnalysisPipeline:
                 fundamental_context,
                 market_phase_context=market_phase_context_dict,
                 portfolio_context=portfolio_context,
+                trend_bar_date=trend_bar_date,
             )
             enhanced_context["market_phase_context"] = market_phase_context_dict
             self._attach_daily_market_context(
@@ -1161,6 +1164,7 @@ class StockAnalysisPipeline:
                 stock_name=stock_name,
                 fundamental_context=fundamental_context,
                 trend_result=trend_result,
+                trend_as_of=trend_bar_date,
             )
             if portfolio_context is not None:
                 enhanced_context["portfolio_context"] = dict(portfolio_context)
@@ -1399,6 +1403,7 @@ class StockAnalysisPipeline:
         fundamental_context: Optional[Dict[str, Any]] = None,
         market_phase_context: Optional[Dict[str, Any]] = None,
         portfolio_context: Optional[Dict[str, Any]] = None,
+        trend_bar_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         增强分析上下文
@@ -1493,6 +1498,8 @@ class StockAnalysisPipeline:
                 'signal_reasons': trend_result.signal_reasons,
                 'risk_factors': trend_result.risk_factors,
             }
+            if trend_bar_date:
+                enhanced['trend_analysis']['as_of'] = trend_bar_date
             if getattr(trend_result, 'quant_factors', None):
                 enhanced['trend_analysis']['quant_factors'] = trend_result.quant_factors
             from src.services.candlestick_evidence import normalize_candlestick_patterns
@@ -2857,6 +2864,24 @@ class StockAnalysisPipeline:
             return None
 
     @staticmethod
+    def _extract_last_bar_iso_date(df: Optional[pd.DataFrame]) -> Optional[str]:
+        """Return YYYY-MM-DD of the latest bar actually present in *df*."""
+        if df is None or getattr(df, "empty", True):
+            return None
+        try:
+            if "date" in df.columns:
+                parsed = pd.to_datetime(df["date"], errors="coerce").dropna()
+            elif isinstance(df.index, pd.DatetimeIndex):
+                parsed = pd.to_datetime(pd.Series(df.index), errors="coerce").dropna()
+            else:
+                return None
+            if parsed.empty:
+                return None
+            return parsed.max().strftime("%Y-%m-%d")
+        except Exception:
+            return None
+
+    @staticmethod
     def _attach_cross_asset_context(
         target_context: Dict[str, Any],
         cross_asset_context: Optional[CrossAssetContext],
@@ -2866,6 +2891,7 @@ class StockAnalysisPipeline:
         stock_name: Optional[str] = None,
         fundamental_context: Optional[Dict[str, Any]] = None,
         trend_result: Any = None,
+        trend_as_of: Optional[str] = None,
     ) -> None:
         """Attach only the safe cross-asset summary to runtime analysis context.
 
@@ -2903,10 +2929,14 @@ class StockAnalysisPipeline:
                 )
             )
             eff_trend = trend_result if trend_result is not None else target_context.get("trend_analysis")
+            eff_trend_as_of = trend_as_of
+            if not eff_trend_as_of and isinstance(target_context.get("trend_analysis"), dict):
+                eff_trend_as_of = str(target_context["trend_analysis"].get("as_of") or "") or None
             if eff_code is not None or eff_fund is not None:
                 base_market_context = (
                     cross_asset_context.model_copy(
-                        update={"sector_links": [], "stock_linkage_evaluated": False}
+                        update={"sector_links": [], "stock_linkage_evaluated": False},
+                        deep=True,
                     )
                     if (cross_asset_context.sector_links or cross_asset_context.stock_linkage_evaluated)
                     else cross_asset_context
@@ -2918,6 +2948,7 @@ class StockAnalysisPipeline:
                     fundamental_context=eff_fund,
                     prior_trend=eff_trend,
                     stock_as_of=str(target_context.get("date") or "") or None,
+                    trend_as_of=eff_trend_as_of,
                     is_index_etf=bool(target_context.get("is_index_etf")),
                     report_language=report_language,
                 )

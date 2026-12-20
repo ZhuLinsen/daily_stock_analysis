@@ -20,12 +20,18 @@ import json
 import logging
 import math
 import re
-from dataclasses import dataclass, fields, is_dataclass
-from datetime import datetime
+from dataclasses import dataclass, fields, is_dataclass, replace
+from datetime import date, datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
 
 from src.report_language import normalize_report_language
-from src.stock_analyzer import INSUFFICIENT_DATA_RISK_FACTOR, is_trend_result_populated
+from src.stock_analyzer import (
+    INSUFFICIENT_DATA_RISK_FACTOR,
+    _TREND_ALL_SCHEMA_FIELDS,
+    is_trend_result_populated,
+)
+from src.utils.sanitize import sanitize_decision_signal_text
 from src.schemas.cross_asset_context import (
     CommodityEvidenceTier,
     CommodityLinkExposure,
@@ -42,12 +48,16 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED_COMMODITIES: Tuple[str, ...] = ("COPPER", "GOLD", "SILVER", "CRUDE_OIL")
 _MAX_LINKS_PER_STOCK = 3
-_MAX_TEXT_LEN = 360
+_MAX_TEXT_LEN = 520
 _MAX_SOURCE_LEN = 64
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
 _HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
-_MD_EXT_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:https?|javascript|data):[^)]*\)", re.IGNORECASE)
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_MD_REF_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\[[^\]]*\]")
+_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_AUTOLINK_RE = re.compile(r"<(?:https?|ftp|javascript|data|mailto):[^>]*>", re.IGNORECASE)
+_RAW_URL_RE = re.compile(r"https?://[^\s,;)\]}]+", re.IGNORECASE)
 _SENSITIVE_KV_RE = re.compile(
     r"(?i)\b(?:api[_-]?key|access[_-]?token|token|secret|password|authorization|cookie|sendkey|webhook[_-]?url)\s*[:=]\s*\S+"
 )
@@ -55,6 +65,62 @@ _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SENTINELS = (
     "BEGIN_UNTRUSTED_CROSS_ASSET_SUMMARY",
     "END_UNTRUSTED_CROSS_ASSET_SUMMARY",
+)
+_MARKET_TIMEZONES: Dict[str, str] = {
+    "cn": "Asia/Shanghai",
+    "hk": "Asia/Shanghai",
+    "tw": "Asia/Taipei",
+    "jp": "Asia/Tokyo",
+    "kr": "Asia/Seoul",
+    "us": "America/New_York",
+    "au": "Australia/Sydney",
+}
+_PRICE_BASIS_ZH: Dict[str, str] = {"close": "收盘", "settlement": "结算"}
+_PRICE_BASIS_EN: Dict[str, str] = {"close": "close", "settlement": "settle"}
+
+_TREND_STATUS_TRANSLATIONS: Dict[str, Dict[str, str]] = {
+    "强势多头": {"zh": "强势多头", "en": "Strong Bull"},
+    "strong_bull": {"zh": "强势多头", "en": "Strong Bull"},
+    "多头排列": {"zh": "多头排列", "en": "Bullish Alignment"},
+    "bull": {"zh": "多头排列", "en": "Bullish Alignment"},
+    "弱势多头": {"zh": "弱势多头", "en": "Weak Bull"},
+    "weak_bull": {"zh": "弱势多头", "en": "Weak Bull"},
+    "盘整": {"zh": "盘整", "en": "Consolidation"},
+    "consolidation": {"zh": "盘整", "en": "Consolidation"},
+    "弱势空头": {"zh": "弱势空头", "en": "Weak Bear"},
+    "weak_bear": {"zh": "弱势空头", "en": "Weak Bear"},
+    "空头排列": {"zh": "空头排列", "en": "Bearish Alignment"},
+    "bear": {"zh": "空头排列", "en": "Bearish Alignment"},
+    "强势空头": {"zh": "强势空头", "en": "Strong Bear"},
+    "strong_bear": {"zh": "强势空头", "en": "Strong Bear"},
+}
+_BUY_SIGNAL_TRANSLATIONS: Dict[str, Dict[str, str]] = {
+    "强烈买入": {"zh": "强烈买入", "en": "Strong Buy"},
+    "strong_buy": {"zh": "强烈买入", "en": "Strong Buy"},
+    "买入": {"zh": "买入", "en": "Buy"},
+    "buy": {"zh": "买入", "en": "Buy"},
+    "持有": {"zh": "持有", "en": "Hold"},
+    "hold": {"zh": "持有", "en": "Hold"},
+    "观望": {"zh": "观望", "en": "Watch"},
+    "wait": {"zh": "观望", "en": "Watch"},
+    "watch": {"zh": "观望", "en": "Watch"},
+    "减仓": {"zh": "减仓", "en": "Reduce"},
+    "reduce": {"zh": "减仓", "en": "Reduce"},
+    "卖出": {"zh": "卖出", "en": "Sell"},
+    "sell": {"zh": "卖出", "en": "Sell"},
+    "强烈卖出": {"zh": "强烈卖出", "en": "Strong Sell"},
+    "strong_sell": {"zh": "强烈卖出", "en": "Strong Sell"},
+}
+_ROLE_TIEBREAK_ORDER: Tuple[CommodityLinkRole, ...] = (
+    "integrated_producer_processor",
+    "upstream_miner",
+    "upstream_producer",
+    "midstream_smelter",
+    "midstream_refiner",
+    "downstream_cable_fabricator",
+    "downstream_processor",
+    "downstream_consumer",
+    "industry_only",
 )
 
 _COMMODITY_NAMES_ZH: Dict[str, str] = {
@@ -135,6 +201,9 @@ class _ResolvedCandidate:
     diversified: bool = False
     hedging_disclosed: bool = False
     pricing_cycle_disclosed: bool = False
+    traceable: bool = True
+    unverified_provenance: bool = False
+    conflicting_roles: bool = False
 
 
 @dataclass(frozen=True)
@@ -162,6 +231,7 @@ class _CuratedCompanyProfile:
     specs: Tuple[_CuratedCommoditySpec, ...]
     evidence_source: str
     evidence_date: str
+    published_date: str = "2026-04-30"
     diversified: bool = False
 
 
@@ -288,6 +358,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_10k_2025",
         evidence_date="2025-12-31",
+        published_date="2026-02-28",
         diversified=True,
     ),
     ("us", "SCCO"): _CuratedCompanyProfile(
@@ -302,6 +373,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_10k_2025",
         evidence_date="2025-12-31",
+        published_date="2026-02-28",
         diversified=False,
     ),
     # --- Copper chain: midstream smelters / integrated ---
@@ -515,6 +587,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_10k_2025",
         evidence_date="2025-12-31",
+        published_date="2026-02-28",
         diversified=True,
     ),
     ("us", "AEM"): _CuratedCompanyProfile(
@@ -529,6 +602,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_annual_report_2025",
         evidence_date="2025-12-31",
+        published_date="2026-02-28",
         diversified=False,
     ),
     ("cn", "000603"): _CuratedCompanyProfile(
@@ -564,6 +638,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_annual_report_2025",
         evidence_date="2025-12-31",
+        published_date="2026-02-28",
         diversified=True,
     ),
     ("cn", "600612"): _CuratedCompanyProfile(
@@ -592,6 +667,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_fy2025_annual_report",
         evidence_date="2025-03-31",
+        published_date="2025-06-13",
         diversified=False,
     ),
     ("cn", "300842"): _CuratedCompanyProfile(
@@ -733,6 +809,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_10k_2025",
         evidence_date="2025-12-31",
+        published_date="2026-02-28",
         diversified=True,
     ),
     ("us", "COP"): _CuratedCompanyProfile(
@@ -747,6 +824,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_10k_2025",
         evidence_date="2025-12-31",
+        published_date="2026-02-28",
         diversified=False,
     ),
     ("us", "VLO"): _CuratedCompanyProfile(
@@ -761,6 +839,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_10k_2025",
         evidence_date="2025-12-31",
+        published_date="2026-02-28",
         diversified=False,
     ),
     ("us", "MPC"): _CuratedCompanyProfile(
@@ -775,6 +854,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_10k_2025",
         evidence_date="2025-12-31",
+        published_date="2026-02-28",
         diversified=False,
     ),
     ("cn", "601111"): _CuratedCompanyProfile(
@@ -817,6 +897,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_10k_2025",
         evidence_date="2025-12-31",
+        published_date="2026-02-28",
         diversified=False,
     ),
 }
@@ -1001,11 +1082,65 @@ _NON_COMMODITY_DIVERSIFICATION_RE = re.compile(
     r"(?i)(?:锂电池|储能系统|软件服务|房地产|医药|白酒|光伏组件|风电整机|汽车整车|消费电子|智慧机场|"
     r"lithium\s+battery|energy\s+storage|software|real\s+estate|pharmaceutical|ev\s+manufacturing)"
 )
+_CLAUSE_SPLIT_RE = re.compile(r"[，,。；;！!？?\n\r]+|(?i:\b(?:but|whereas|while)\b)")
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?i)(?:不从事|未从事|不再从事|不涉及|未涉及|不开展|未开展|不生产|不经营|已剥离|剥离了?|已退出|退出|已出售|已转让|"
+    r"无自产|非自产|不含|不包括|并非|不是|"
+    r"does\s+not|do\s+not|did\s+not|not\s+engage|not\s+involved|no\s+longer|without|exclud(?:ing|es)|divested|exited)"
+)
+_NON_OPERATING_SERVICE_CLAUSE_RE = re.compile(
+    r"(?i)(?:软件|信息化|系统集成|SaaS|云平台|管理咨询|技术咨询|咨询服务|设计院|认证服务|培训服务|广告|猎头|招聘|证券研究|财经媒体|ERP|"
+    r"software|it\s+services?|consulting|cloud\s+platform|information\s+technology)"
+)
+_HEDGING_NEGATED_RE = re.compile(
+    r"(?i)(?:未披露套保|套保比例不明|套保比例未披露|无套保披露|hedg(?:e|ing)\s+ratio\s+(?:undisclosed|unknown|not\s+disclosed))"
+)
+_PRICING_NEGATED_RE = re.compile(
+    r"(?i)(?:未披露调价|调价周期不明|调价周期未披露|repricing\s+cycle\s+(?:undisclosed|unknown|not\s+disclosed))"
+)
 _HEDGING_DISCLOSED_RE = re.compile(
-    r"(?i)(?:套保比例\s*\d|套期保值比例\s*\d|hedg(?:e|ing)\s+ratio\s*[:=]?\s*\d)"
+    r"(?i)(?:套保比例\s*[:：约为]?\s*\d|套期保值比例\s*[:：约为]?\s*\d|hedg(?:e|ing)\s+ratio\s*(?:of|is|[:=])?\s*\d)"
 )
 _PRICING_CYCLE_DISCLOSED_RE = re.compile(
-    r"(?i)(?:调价周期\s*\d|月度均价结算|点价周期\s*\d|repricing\s+cycle\s*[:=]?\s*\d)"
+    r"(?i)(?:调价周期\s*[:：约为]?\s*\d|月度均价结算|点价周期\s*[:：约为]?\s*\d|(?:order\s+)?repricing\s+cycle\s*(?:of|is|[:=])?\s*\d)"
+)
+
+_PROFILE_BUSINESS_KEYS = frozenset(
+    {
+        "main_business",
+        "business_scope",
+        "business_summary",
+        "summary",
+        "description",
+        "profile",
+        "longbusinesssummary",
+        "role_hint",
+        "business_description",
+        "core_business",
+        "主营业务",
+        "经营范围",
+        "公司简介",
+        "业务简介",
+        "业务概况",
+        "业务描述",
+        "主营构成",
+        "主要产品",
+        "核心业务",
+        "产品与服务",
+    }
+)
+_DATE_META_KEYS: Tuple[str, ...] = (
+    "as_of",
+    "report_date",
+    "filing_date",
+    "evidence_date",
+    "published_at",
+    "disclosure_date",
+    "报告期",
+    "披露日期",
+    "公告日期",
+    "截止日期",
+    "更新日期",
 )
 
 
@@ -1013,18 +1148,41 @@ _PRICING_CYCLE_DISCLOSED_RE = re.compile(
 # Sanitization and canonicalization helpers
 # ---------------------------------------------------------------------------
 def sanitize_linkage_text(value: Any, *, max_len: int = _MAX_TEXT_LEN) -> str:
-    """Sanitize untrusted external text: strip control chars, HTML/links, secrets, sentinels, and bound length."""
+    """Sanitize untrusted external text: strip control chars, images/links/HTML, secrets, sentinels, and bound length."""
     text = _CONTROL_CHARS_RE.sub(" ", str(value or "")).strip()
     if not text:
         return ""
-    text = _MD_EXT_LINK_RE.sub(r"\1", text)
+    text = _MD_IMAGE_RE.sub(r"\1", text)
+    text = _MD_REF_IMAGE_RE.sub(r"\1", text)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    text = _AUTOLINK_RE.sub(" ", text)
     text = _HTML_TAG_RE.sub(" ", text)
+    text = sanitize_decision_signal_text(text)
+    text = _RAW_URL_RE.sub("[REDACTED_URL]", text)
     text = _SENSITIVE_KV_RE.sub("[REDACTED]", text)
     for sentinel in _SENTINELS:
         text = text.replace(sentinel, sentinel.replace("_", r"\_"))
     text = re.sub(r"\s{2,}", " ", text).strip()
     if len(text) > max_len:
-        return text[: max_len - 1].rstrip() + "…"
+        cutoff = max_len - 1
+        slice_text = text[:cutoff]
+        if (
+            cutoff < len(text)
+            and slice_text
+            and slice_text[-1].isascii()
+            and slice_text[-1].isalnum()
+            and text[cutoff].isascii()
+            and text[cutoff].isalnum()
+        ):
+            boundary = max(
+                slice_text.rfind(" "),
+                slice_text.rfind(";"),
+                slice_text.rfind(","),
+                slice_text.rfind("/"),
+            )
+            if boundary >= max(1, cutoff - 24):
+                slice_text = slice_text[:boundary]
+        return slice_text.rstrip() + "…"
     return text
 
 
@@ -1042,38 +1200,105 @@ def _clean_iso_date(value: Any) -> Optional[str]:
     return candidate
 
 
+def _parse_iso_date_obj(value: Any) -> Optional[date]:
+    cleaned = _clean_iso_date(value)
+    if not cleaned:
+        return None
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError:
+        return None
+
+
+def _resolve_reference_date(
+    market_context: CrossAssetContext,
+    stock_as_of: Optional[str],
+) -> Optional[date]:
+    """Determine point-in-time reference date so future filings/disclosures are rejected."""
+    market = str(market_context.market or "cn").strip().lower() or "cn"
+    trade_dt = _parse_iso_date_obj(market_context.trade_date)
+    cutoff_dt: Optional[date] = None
+    raw_cutoff = getattr(market_context, "cutoff_at", None)
+    if isinstance(raw_cutoff, datetime) and raw_cutoff.tzinfo is not None and raw_cutoff.utcoffset() is not None:
+        tz_name = _MARKET_TIMEZONES.get(market, "UTC")
+        try:
+            cutoff_dt = raw_cutoff.astimezone(ZoneInfo(tz_name)).date()
+        except Exception:
+            cutoff_dt = raw_cutoff.astimezone(timezone.utc).date()
+    elif isinstance(raw_cutoff, str) and raw_cutoff.strip():
+        cutoff_dt = _parse_iso_date_obj(raw_cutoff)
+
+    anchors = [d for d in (trade_dt, cutoff_dt) if d is not None]
+    if anchors:
+        return min(anchors)
+    return _parse_iso_date_obj(stock_as_of)
+
+
 def _clean_source_token(value: Any, default: str) -> str:
     cleaned = sanitize_linkage_text(value, max_len=_MAX_SOURCE_LEN)
     return cleaned if cleaned else default
 
 
 def canonicalize_stock_identity(market: Any, stock_code: Any) -> Tuple[str, str]:
-    """Normalize ``(market, stock_code)`` without cross-market ticker collisions."""
+    """Normalize ``(market, stock_code)`` aligned with ``data_provider.base.normalize_stock_code``."""
     norm_market = str(market or "cn").strip().lower() or "cn"
-    raw = str(stock_code or "").strip().upper()
+    raw = str(stock_code or "").strip()
     if not raw:
         return norm_market, ""
+    upper = raw.upper()
 
-    if raw.startswith("HK") and raw[2:].isdigit():
-        return "hk", raw[2:].zfill(5)
-    if raw.endswith(".HK") and raw[:-3].isdigit():
-        return "hk", raw[:-3].zfill(5)
-    if raw.startswith("US.") and raw[3:].isalpha():
-        return "us", raw[3:]
-    if raw.startswith(("SH", "SZ", "BJ")) and len(raw) == 8 and raw[2:].isdigit():
-        return "cn", raw[2:]
-    if raw.endswith((".SS", ".SZ", ".BJ")) and len(raw) == 9 and raw[:6].isdigit():
-        return "cn", raw[:6]
+    if upper.startswith("HK.") and upper[3:].isdigit() and 1 <= len(upper[3:]) <= 5:
+        return "hk", upper[3:].zfill(5)
+    if upper.startswith("HK") and not upper.startswith("HK.") and upper[2:].isdigit() and 1 <= len(upper[2:]) <= 5:
+        return "hk", upper[2:].zfill(5)
+    if upper.endswith(".HK") and upper[:-3].isdigit() and 1 <= len(upper[:-3]) <= 5:
+        return "hk", upper[:-3].zfill(5)
 
-    if norm_market == "hk" and raw.isdigit():
-        return "hk", raw.zfill(5)
-    if norm_market == "cn" and raw.isdigit():
-        return "cn", raw.zfill(6) if len(raw) <= 6 else raw
-    if norm_market == "us" and re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", raw):
-        return "us", raw
-    if raw.isalpha() and norm_market not in {"hk", "jp", "kr", "tw"}:
-        return "us", raw
-    return norm_market, raw
+    if upper.startswith("US.") and re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", upper[3:]):
+        return "us", upper[3:]
+    if upper.endswith(".US") and re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", upper[:-3]):
+        return "us", upper[:-3]
+
+    has_cn_qualifier = (
+        (upper.startswith(("SH.", "SZ.", "SS.", "BJ.")) and upper[3:].isdigit())
+        or (
+            upper.startswith(("SH", "SZ", "SS", "BJ"))
+            and not upper.startswith(("SH.", "SZ.", "SS.", "BJ."))
+            and upper[2:].isdigit()
+        )
+        or (upper.endswith((".SH", ".SZ", ".SS", ".BJ")) and upper.rsplit(".", 1)[0].isdigit())
+    )
+
+    normalized = upper
+    try:
+        from data_provider.base import normalize_stock_code
+
+        normalized = normalize_stock_code(raw).strip().upper()
+    except Exception:
+        normalized = upper
+
+    if normalized.startswith("HK") and normalized[2:].isdigit() and 1 <= len(normalized[2:]) <= 5:
+        return "hk", normalized[2:].zfill(5)
+    if normalized.endswith(".T") and normalized[:-2].isdigit():
+        return "jp", normalized
+    if normalized.endswith((".KS", ".KQ")) and normalized.rsplit(".", 1)[0].isdigit():
+        return "kr", normalized
+    if normalized.endswith((".TW", ".TWO")) and normalized.rsplit(".", 1)[0].isdigit():
+        return "tw", normalized
+    if normalized.endswith(".AX"):
+        return "au", normalized
+    if has_cn_qualifier and normalized.isdigit():
+        return "cn", normalized.zfill(6) if len(normalized) <= 6 else normalized
+
+    if norm_market == "hk" and normalized.isdigit() and 1 <= len(normalized) <= 5:
+        return "hk", normalized.zfill(5)
+    if norm_market == "cn" and normalized.isdigit():
+        return "cn", normalized.zfill(6) if len(normalized) <= 6 else normalized
+    if norm_market == "us" and re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", normalized):
+        return "us", normalized
+    if normalized.isalpha() and norm_market not in {"hk", "jp", "kr", "tw", "au"}:
+        return "us", normalized
+    return norm_market, normalized
 
 
 # ---------------------------------------------------------------------------
@@ -1096,216 +1321,431 @@ def _is_index_or_etf_context(
     return False
 
 
-def _merge_roles(existing: CommodityLinkRole, incoming: CommodityLinkRole) -> CommodityLinkRole:
-    if existing == incoming:
-        return existing
-    upstream_set = {"upstream_miner", "upstream_producer"}
-    midstream_set = {"midstream_smelter", "midstream_refiner"}
-    if (existing in upstream_set and incoming in midstream_set) or (
-        existing in midstream_set and incoming in upstream_set
-    ):
-        return "integrated_producer_processor"
-    if existing == "integrated_producer_processor" or incoming == "integrated_producer_processor":
-        return "integrated_producer_processor"
-    # Keep higher-priority primary operating role if already concrete.
-    if existing == "industry_only":
-        return incoming
-    return existing
+def _extract_mapping_dates(mapping: Mapping[str, Any]) -> List[date]:
+    found: List[date] = []
+    for k in _DATE_META_KEYS:
+        if k in mapping:
+            parsed = _parse_iso_date_obj(mapping.get(k))
+            if parsed is not None:
+                found.append(parsed)
+    return found
+
+
+def _extract_primary_iso_date(mapping: Mapping[str, Any]) -> Optional[str]:
+    for k in _DATE_META_KEYS:
+        if k in mapping:
+            cleaned = _clean_iso_date(mapping.get(k))
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _is_future_dated_mapping(mapping: Mapping[str, Any], ref_date: Optional[date]) -> bool:
+    if ref_date is None:
+        return False
+    return any(dt > ref_date for dt in _extract_mapping_dates(mapping))
+
+
+def _extract_source_from_chain(source_chain: Any) -> Optional[str]:
+    if not isinstance(source_chain, list):
+        return None
+    preferred: Optional[str] = None
+    fallback: Optional[str] = None
+    for entry in source_chain:
+        if isinstance(entry, Mapping):
+            res = str(entry.get("result") or "ok").strip().lower()
+            provider = _clean_source_token(entry.get("provider") or entry.get("source"), "")
+            if not provider or res in {"not_supported", "error", "failed"}:
+                continue
+            low = provider.lower()
+            if any(tok in low for tok in ("profile", "business", "segment", "fundamental", "annual", "cninfo", "sec")):
+                preferred = provider
+                break
+            if fallback is None and low != "fundamental_pipeline":
+                fallback = provider
+        elif isinstance(entry, str):
+            tok = _clean_source_token(entry, "")
+            if not tok:
+                continue
+            low = tok.lower()
+            if low.startswith(("company_profile:", "business_profile:", "revenue_breakdown:", "business_segments:")):
+                preferred = tok
+                break
+            if fallback is None and low.startswith(("institution:", "fundamental_bundle:")):
+                fallback = tok
+    return preferred or fallback
+
+
+def _parse_segment_weight(seg: Mapping[str, Any]) -> Tuple[float, bool]:
+    for key in ("revenue_ratio", "ratio", "weight", "revenue_share", "share_pct", "revenue_pct"):
+        raw_val = seg.get(key)
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        if isinstance(raw_val, str):
+            txt = raw_val.strip().rstrip("%").strip()
+            try:
+                num = float(txt)
+            except ValueError:
+                continue
+            if "%" in raw_val or key.endswith("_pct") or num > 1.0:
+                num = num / 100.0
+        elif isinstance(raw_val, (int, float)):
+            num = float(raw_val)
+            if not math.isfinite(num):
+                continue
+            if key.endswith("_pct") or (1.0 < num <= 100.0):
+                num = num / 100.0
+        else:
+            continue
+        if math.isfinite(num) and num > 0.0:
+            return max(0.001, min(1.0, num)), True
+    return 1.0, False
+
+
+def _extract_earnings_report_date(
+    fundamental_context: Optional[Mapping[str, Any]],
+    ref_date: Optional[date],
+) -> Optional[str]:
+    if not isinstance(fundamental_context, Mapping):
+        return None
+    earnings = fundamental_context.get("earnings")
+    if not isinstance(earnings, Mapping):
+        return None
+    data = earnings.get("data") if isinstance(earnings.get("data"), Mapping) else earnings
+    if not isinstance(data, Mapping):
+        return None
+    fin_rep = data.get("financial_report")
+    if isinstance(fin_rep, Mapping):
+        if _is_future_dated_mapping(fin_rep, ref_date):
+            return None
+        return _extract_primary_iso_date(fin_rep)
+    return None
 
 
 def _extract_tier1_business_candidates(
     fundamental_context: Optional[Mapping[str, Any]],
     business_profile: Any,
+    *,
+    ref_date: Optional[date] = None,
 ) -> List[_ResolvedCandidate]:
     """Tier 1: Extract traceable company role from main-business segments or disclosures."""
-    containers: List[Any] = []
-    if business_profile is not None:
-        containers.append(business_profile)
+    default_source = "company_business_disclosure"
+    top_explicit_source: Optional[str] = None
+    top_date: Optional[str] = None
+
     if isinstance(fundamental_context, Mapping):
-        for key in (
-            "business_profile",
-            "revenue_breakdown",
-            "business_segments",
-            "main_business",
-            "company_profile",
-            "business_summary",
-        ):
+        if _is_future_dated_mapping(fundamental_context, ref_date):
+            return []
+        top_explicit_source = (
+            _clean_source_token(
+                fundamental_context.get("source") or fundamental_context.get("provider"),
+                "",
+            )
+            or _extract_source_from_chain(fundamental_context.get("source_chain"))
+            or None
+        )
+        top_date = _extract_primary_iso_date(fundamental_context) or _extract_earnings_report_date(
+            fundamental_context, ref_date
+        )
+
+    # Collect (container, inherited_explicit_source, inherited_date) across top-level & production block paths.
+    disclosure_keys = (
+        "business_profile",
+        "revenue_breakdown",
+        "business_segments",
+        "main_business",
+        "company_profile",
+        "business_summary",
+    )
+    containers: List[Tuple[Any, Optional[str], Optional[str]]] = []
+    if business_profile is not None:
+        containers.append((business_profile, top_explicit_source, top_date))
+
+    if isinstance(fundamental_context, Mapping):
+        for key in disclosure_keys:
             val = fundamental_context.get(key)
             if val is not None:
-                containers.append(val)
+                containers.append((val, top_explicit_source, top_date))
+
+        # Production DataFetcherManager._build_fundamental_block() & adapter bundles:
+        # e.g. fundamental_context["institution"]["data"]["company_profile"]
+        # and fundamental_context["institution"]["company_profile"].
+        for block_name in ("institution", "earnings", "growth", "valuation"):
+            block = fundamental_context.get(block_name)
+            if not isinstance(block, Mapping):
+                continue
+            if _is_future_dated_mapping(block, ref_date):
+                continue
+            block_src = (
+                _clean_source_token(block.get("source") or block.get("provider"), "")
+                or _extract_source_from_chain(block.get("source_chain"))
+                or top_explicit_source
+            )
+            block_dt = _extract_primary_iso_date(block) or top_date
+            nested_targets: List[Mapping[str, Any]] = []
+            block_data = block.get("data")
+            if isinstance(block_data, Mapping):
+                nested_targets.append(block_data)
+            nested_targets.append(block)
+            for target_map in nested_targets:
+                if _is_future_dated_mapping(target_map, ref_date):
+                    continue
+                t_dt = _extract_primary_iso_date(target_map) or block_dt
+                for key in disclosure_keys:
+                    val = target_map.get(key)
+                    if val is not None:
+                        containers.append((val, block_src, t_dt))
 
     if not containers:
         return []
 
-    default_source = "company_business_disclosure"
-    default_date: Optional[str] = None
-    if isinstance(fundamental_context, Mapping):
-        default_date = _clean_iso_date(
-            fundamental_context.get("as_of") or fundamental_context.get("report_date")
-        )
-
-    segments: List[Tuple[str, float, str, Optional[str]]] = []
+    # Each parsed segment: (text, weight, has_explicit_weight, src, has_explicit_src, dt, seg_hedge_bool, seg_price_bool)
+    segments: List[Tuple[str, float, bool, str, bool, Optional[str], bool, bool]] = []
     total_segment_count = 0
     explicit_diversified = False
 
-    for container in containers:
+    for container, inh_src, inh_dt in containers:
         if isinstance(container, str):
-            cleaned = sanitize_linkage_text(container, max_len=360)
+            cleaned = sanitize_linkage_text(container, max_len=_MAX_TEXT_LEN)
             if cleaned:
-                segments.append((cleaned, 1.0, default_source, default_date))
+                src_val = inh_src or default_source
+                segments.append((cleaned, 1.0, False, src_val, bool(inh_src), inh_dt, False, False))
         elif isinstance(container, Mapping):
-            src = _clean_source_token(
-                container.get("source") or container.get("provider"),
-                default_source,
-            )
-            dt = _clean_iso_date(
-                container.get("as_of")
-                or container.get("report_date")
-                or container.get("filing_date")
-                or container.get("evidence_date")
-            ) or default_date
+            if _is_future_dated_mapping(container, ref_date):
+                continue
+            own_src = _clean_source_token(container.get("source") or container.get("provider"), "")
+            eff_explicit_src = own_src or inh_src
+            src_val = eff_explicit_src or default_source
+            dt = _extract_primary_iso_date(container) or inh_dt
             if bool(container.get("diversified")):
                 explicit_diversified = True
+            cont_hedge = bool(container.get("hedging_disclosed") is True)
+            cont_pricing = bool(container.get("pricing_cycle_disclosed") is True)
+
             seg_list = container.get("segments") or container.get("revenue_breakdown")
             if isinstance(seg_list, list):
                 for seg in seg_list:
                     if isinstance(seg, Mapping):
+                        if _is_future_dated_mapping(seg, ref_date):
+                            continue
                         total_segment_count += 1
                         seg_text = sanitize_linkage_text(
                             " ".join(
                                 str(seg.get(k) or "")
                                 for k in ("segment", "name", "product", "business", "description", "role")
                             ),
-                            max_len=240,
+                            max_len=280,
                         )
-                        raw_ratio = seg.get("revenue_ratio")
-                        if raw_ratio is None and seg.get("share_pct") is not None:
-                            try:
-                                raw_ratio = float(seg.get("share_pct")) / 100.0
-                            except (TypeError, ValueError):
-                                raw_ratio = None
-                        weight = 1.0
-                        if isinstance(raw_ratio, (int, float)) and not isinstance(raw_ratio, bool) and math.isfinite(raw_ratio):
-                            weight = max(0.01, min(1.0, float(raw_ratio)))
-                            if weight < 0.70:
-                                explicit_diversified = True
-                        seg_dt = _clean_iso_date(seg.get("as_of") or seg.get("report_date")) or dt
-                        seg_src = _clean_source_token(seg.get("source"), src)
+                        weight, has_exp_w = _parse_segment_weight(seg)
+                        if has_exp_w and weight < 0.70:
+                            explicit_diversified = True
+                        seg_dt = _extract_primary_iso_date(seg) or dt
+                        seg_own_src = _clean_source_token(seg.get("source") or seg.get("provider"), "")
+                        seg_exp_src = seg_own_src or eff_explicit_src
+                        seg_src = seg_exp_src or default_source
+                        seg_hedge = bool(seg.get("hedging_disclosed") is True) or (cont_hedge and len(seg_list) == 1)
+                        seg_price = bool(seg.get("pricing_cycle_disclosed") is True) or (cont_pricing and len(seg_list) == 1)
                         if seg_text:
-                            segments.append((seg_text, weight, seg_src, seg_dt))
-            text_parts = [
-                str(container.get(k) or "")
-                for k in ("main_business", "summary", "description", "business_summary", "role_hint")
-                if container.get(k)
-            ]
+                            segments.append(
+                                (seg_text, weight, has_exp_w, seg_src, bool(seg_exp_src), seg_dt, seg_hedge, seg_price)
+                            )
+
+            text_parts: List[str] = []
+            for k, v in container.items():
+                if not v or k in {"segments", "revenue_breakdown"}:
+                    continue
+                if str(k).strip().lower() in _PROFILE_BUSINESS_KEYS:
+                    text_parts.append(str(v))
             if text_parts:
-                cleaned = sanitize_linkage_text(" ".join(text_parts), max_len=360)
+                cleaned = sanitize_linkage_text(" ".join(text_parts), max_len=_MAX_TEXT_LEN)
                 if cleaned:
-                    segments.append((cleaned, 1.0, src, dt))
+                    segments.append(
+                        (cleaned, 1.0, False, src_val, bool(eff_explicit_src), dt, cont_hedge, cont_pricing)
+                    )
         elif isinstance(container, list):
             for seg in container:
                 if isinstance(seg, Mapping):
+                    if _is_future_dated_mapping(seg, ref_date):
+                        continue
                     total_segment_count += 1
                     seg_text = sanitize_linkage_text(
                         " ".join(
                             str(seg.get(k) or "")
-                            for k in ("segment", "name", "product", "business", "description")
+                            for k in ("segment", "name", "product", "business", "description", "role")
                         ),
-                        max_len=240,
+                        max_len=280,
                     )
-                    raw_ratio = seg.get("revenue_ratio")
-                    if raw_ratio is None and seg.get("share_pct") is not None:
-                        try:
-                            raw_ratio = float(seg.get("share_pct")) / 100.0
-                        except (TypeError, ValueError):
-                            raw_ratio = None
-                    weight = 1.0
-                    if isinstance(raw_ratio, (int, float)) and not isinstance(raw_ratio, bool) and math.isfinite(raw_ratio):
-                        weight = max(0.01, min(1.0, float(raw_ratio)))
-                        if weight < 0.70:
-                            explicit_diversified = True
-                    seg_dt = _clean_iso_date(seg.get("as_of") or seg.get("report_date")) or default_date
-                    seg_src = _clean_source_token(seg.get("source"), default_source)
+                    weight, has_exp_w = _parse_segment_weight(seg)
+                    if has_exp_w and weight < 0.70:
+                        explicit_diversified = True
+                    seg_dt = _extract_primary_iso_date(seg) or inh_dt
+                    seg_own_src = _clean_source_token(seg.get("source") or seg.get("provider"), "")
+                    seg_exp_src = seg_own_src or inh_src
+                    seg_src = seg_exp_src or default_source
+                    seg_hedge = bool(seg.get("hedging_disclosed") is True)
+                    seg_price = bool(seg.get("pricing_cycle_disclosed") is True)
                     if seg_text:
-                        segments.append((seg_text, weight, seg_src, seg_dt))
+                        segments.append(
+                            (seg_text, weight, has_exp_w, seg_src, bool(seg_exp_src), seg_dt, seg_hedge, seg_price)
+                        )
 
     if not segments:
         return []
 
     by_asset: Dict[str, Dict[str, Any]] = {}
     has_non_commodity_segment = False
-    hedging_disclosed = False
-    pricing_disclosed = False
 
-    for raw_text, weight, src, dt in segments:
-        if _HEDGING_DISCLOSED_RE.search(raw_text):
-            hedging_disclosed = True
-        if _PRICING_CYCLE_DISCLOSED_RE.search(raw_text):
-            pricing_disclosed = True
+    for raw_text, weight, has_exp_w, src, has_exp_src, dt, seg_hedge_flag, seg_price_flag in segments:
         if _NON_COMMODITY_DIVERSIFICATION_RE.search(raw_text):
             has_non_commodity_segment = True
 
-        scrubbed = _PLACE_OR_FALSE_NOISE_RE.sub(" ", raw_text)
-        matched_this_segment = False
-        for asset, role, pattern in _DISCLOSURE_PATTERNS:
-            if pattern.search(scrubbed):
-                matched_this_segment = True
-                snippet = sanitize_linkage_text(raw_text, max_len=96)
-                entry = by_asset.get(asset)
-                if entry is None:
-                    by_asset[asset] = {
-                        "role": role,
-                        "weight": weight,
-                        "source": src,
-                        "date": dt,
-                        "snippet": snippet,
-                    }
-                else:
-                    entry["role"] = _merge_roles(entry["role"], role)
-                    entry["weight"] = max(entry["weight"], weight)
-                    if not entry["date"] and dt:
-                        entry["date"] = dt
-        if not matched_this_segment and total_segment_count >= 2:
-            has_non_commodity_segment = True
+        seg_has_hedge = seg_hedge_flag or (
+            bool(_HEDGING_DISCLOSED_RE.search(raw_text)) and not bool(_HEDGING_NEGATED_RE.search(raw_text))
+        )
+        seg_has_pricing = seg_price_flag or (
+            bool(_PRICING_CYCLE_DISCLOSED_RE.search(raw_text)) and not bool(_PRICING_NEGATED_RE.search(raw_text))
+        )
+
+        clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(raw_text) if c and c.strip()]
+        matched_assets_in_seg: Dict[str, Tuple[set[CommodityLinkRole], Dict[CommodityLinkRole, str]]] = {}
+
+        for clause in clauses:
+            if _NON_OPERATING_SERVICE_CLAUSE_RE.search(clause):
+                has_non_commodity_segment = True
+                continue
+            scrubbed = _PLACE_OR_FALSE_NOISE_RE.sub(" ", clause)
+            for asset, role, pattern in _DISCLOSURE_PATTERNS:
+                m = pattern.search(scrubbed)
+                if not m:
+                    continue
+                prefix = scrubbed[: m.start()]
+                if _NEGATION_PREFIX_RE.search(prefix):
+                    continue
+                roles_set, role_snips = matched_assets_in_seg.setdefault(asset, (set(), {}))
+                roles_set.add(role)
+                if role not in role_snips:
+                    role_snips[role] = sanitize_linkage_text(clause, max_len=96)
+
+        if not matched_assets_in_seg:
+            if total_segment_count >= 2:
+                has_non_commodity_segment = True
+            continue
+
+        for asset, (roles_set, role_snips) in matched_assets_in_seg.items():
+            entry = by_asset.get(asset)
+            if entry is None:
+                entry = {
+                    "role_weights": {},
+                    "role_explicit_weights": {},
+                    "all_explicit_weights": True,
+                    "role_snippets": {},
+                    "source": src,
+                    "date": dt,
+                    "traceable": bool(has_exp_src or dt),
+                    "hedging_disclosed": False,
+                    "pricing_disclosed": False,
+                }
+                by_asset[asset] = entry
+
+            per_role_w = weight / float(len(roles_set))
+            if not has_exp_w or len(roles_set) > 1:
+                entry["all_explicit_weights"] = False
+            for r in roles_set:
+                entry["role_weights"][r] = entry["role_weights"].get(r, 0.0) + per_role_w
+                if has_exp_w and len(roles_set) == 1:
+                    entry["role_explicit_weights"][r] = entry["role_explicit_weights"].get(r, 0.0) + weight
+                if r not in entry["role_snippets"] and r in role_snips:
+                    entry["role_snippets"][r] = role_snips[r]
+
+            if entry["source"] == default_source and has_exp_src:
+                entry["source"] = src
+            if not entry["date"] and dt:
+                entry["date"] = dt
+            if has_exp_src or dt:
+                entry["traceable"] = True
+            if seg_has_hedge:
+                entry["hedging_disclosed"] = True
+            if seg_has_pricing:
+                entry["pricing_disclosed"] = True
 
     if not by_asset:
         return []
 
-    is_diversified = explicit_diversified or has_non_commodity_segment or len(by_asset) >= 2
-    ordered_assets = sorted(
-        by_asset.keys(),
-        key=lambda a: (-float(by_asset[a]["weight"]), SUPPORTED_COMMODITIES.index(a)),
-    )
+    resolved_entries: List[Tuple[str, CommodityLinkRole, float, str, Dict[str, Any], bool, bool]] = []
+    for asset, info in by_asset.items():
+        r_weights: Dict[CommodityLinkRole, float] = info["role_weights"]
+        r_exp_weights: Dict[CommodityLinkRole, float] = info["role_explicit_weights"]
+        sorted_roles = sorted(
+            r_weights.keys(),
+            key=lambda r: (-float(r_weights[r]), _ROLE_TIEBREAK_ORDER.index(r)),
+        )
+        top_role = sorted_roles[0]
+        total_w = sum(r_weights.values())
+        asset_diversified = False
+        conflicting_roles = False
+
+        if len(sorted_roles) == 1:
+            chosen_role = top_role
+            snippet = info["role_snippets"].get(chosen_role, "")
+        else:
+            total_exp = sum(r_exp_weights.values())
+            top_exp = r_exp_weights.get(top_role, 0.0)
+            if info["all_explicit_weights"] and total_exp > 0.0 and (top_exp / total_exp) >= 0.80:
+                chosen_role = top_role
+                snippet = info["role_snippets"].get(chosen_role, "")
+                asset_diversified = True
+            else:
+                chosen_role = "integrated_producer_processor"
+                asset_diversified = True
+                conflicting_roles = True
+                combined_snips = [info["role_snippets"][r] for r in sorted_roles if r in info["role_snippets"]]
+                snippet = sanitize_linkage_text("；".join(combined_snips), max_len=96)
+
+        resolved_entries.append((asset, chosen_role, min(1.0, total_w), snippet, info, asset_diversified, conflicting_roles))
+
+    base_diversified = explicit_diversified or has_non_commodity_segment or len(resolved_entries) >= 2
+    resolved_entries.sort(key=lambda item: (-item[2], SUPPORTED_COMMODITIES.index(item[0])))
+
     results: List[_ResolvedCandidate] = []
-    for asset in ordered_assets[:_MAX_LINKS_PER_STOCK]:
-        info = by_asset[asset]
-        snippet = info["snippet"]
+    for asset, chosen_role, total_w, snippet, info, asset_div, conflicting in resolved_entries[:_MAX_LINKS_PER_STOCK]:
         results.append(
             _ResolvedCandidate(
                 asset=asset,
-                role=info["role"],
+                role=chosen_role,
                 evidence_tier="business_disclosure",
                 evidence_source=info["source"],
                 evidence_date=info["date"],
                 basis_note_zh=f"业务/分部披露（{snippet}）",
                 basis_note_en=f"Business/segment disclosure ({snippet})",
-                weight=float(info["weight"]),
-                diversified=is_diversified,
-                hedging_disclosed=hedging_disclosed,
-                pricing_cycle_disclosed=pricing_disclosed,
+                weight=float(total_w),
+                diversified=base_diversified or asset_div,
+                hedging_disclosed=bool(info["hedging_disclosed"]),
+                pricing_cycle_disclosed=bool(info["pricing_disclosed"]),
+                traceable=bool(info["traceable"]),
+                conflicting_roles=conflicting,
             )
         )
     return results
 
 
-def _extract_tier2_curated_candidates(market: str, stock_code: Any) -> List[_ResolvedCandidate]:
-    """Tier 2: Explicit curated profile keyed by canonical (market, code)."""
+def _extract_tier2_curated_candidates(
+    market: str,
+    stock_code: Any,
+    *,
+    ref_date: Optional[date] = None,
+) -> List[_ResolvedCandidate]:
+    """Tier 2: Explicit curated profile keyed by canonical (market, code) with point-in-time filing gate."""
     norm_market, canonical_code = canonicalize_stock_identity(market, stock_code)
     if not canonical_code:
         return []
     profile = CURATED_STOCK_COMMODITY_PROFILES.get((norm_market, canonical_code))
     if profile is None:
         return []
+    if ref_date is not None:
+        ev_dt = _parse_iso_date_obj(profile.evidence_date)
+        pub_dt = _parse_iso_date_obj(profile.published_date)
+        if (ev_dt is not None and ev_dt > ref_date) or (pub_dt is not None and pub_dt > ref_date):
+            return []
     return [
         _ResolvedCandidate(
             asset=spec.asset,
@@ -1326,6 +1766,8 @@ def _extract_tier3_industry_candidates(
     market: str,
     industry: Optional[str],
     fundamental_context: Optional[Mapping[str, Any]],
+    *,
+    ref_date: Optional[date] = None,
 ) -> List[_ResolvedCandidate]:
     """Tier 3: Strict whitelisted commodity industry label -> role='industry_only' (never directional!)."""
     labels: List[Tuple[str, str]] = []
@@ -1335,7 +1777,10 @@ def _extract_tier3_industry_candidates(
     board_source = "belong_boards"
     board_date: Optional[str] = None
     if isinstance(fundamental_context, Mapping):
-        board_date = _clean_iso_date(fundamental_context.get("as_of"))
+        raw_board_date = _clean_iso_date(fundamental_context.get("as_of"))
+        parsed_board_dt = _parse_iso_date_obj(raw_board_date)
+        if parsed_board_dt is not None and (ref_date is None or parsed_board_dt <= ref_date):
+            board_date = raw_board_date
         source_chain = fundamental_context.get("source_chain")
         if isinstance(source_chain, list):
             for entry in source_chain:
@@ -1351,10 +1796,6 @@ def _extract_tier3_industry_candidates(
                 if not name:
                     continue
                 btype = sanitize_linkage_text(item.get("type"), max_len=24)
-                # In A-shares ("cn"), exclude pure concept/theme boards ("*概念", type=="概念")
-                # to prevent noisy theme membership from triggering commodity links.
-                # Note: offshore yfinance_fundamental_adapter stores info.industry with type="概念",
-                # which is an industry classification (e.g. "Copper", "Gold") rather than a "*概念" tag.
                 if name.endswith(("概念", "龙头", "指数", "ETF", "板块")):
                     continue
                 if market == "cn" and btype == "概念":
@@ -1466,6 +1907,9 @@ def _evaluate_commodity_fact(
     contract_month = sanitize_linkage_text(item.contract_month or "", max_len=10)
     as_of = _clean_iso_date(item.as_of) or ("未知日期" if zh else "unknown-date")
     source = _clean_source_token(item.source, "unknown_source")
+    raw_basis = str(item.price_basis or "").strip().lower()
+    basis_zh = _PRICE_BASIS_ZH.get(raw_basis, "报价")
+    basis_en = _PRICE_BASIS_EN.get(raw_basis, "price")
 
     inst_parts = [p for p in (name, symbol, exchange, contract_month) if p]
     inst_header = " ".join(inst_parts)
@@ -1474,9 +1918,9 @@ def _evaluate_commodity_fact(
     if item.stale:
         lims.append("commodity_quote_stale")
         if zh:
-            fact = f"{inst_header} 收盘 {price_str}{unit_str}（截止 {as_of}，来源 {source}），数据滞后，暂停涨跌方向传导判断。"
+            fact = f"{inst_header} {basis_zh} {price_str}{unit_str}（截止 {as_of}，来源 {source}），数据滞后，暂停涨跌方向传导判断。"
         else:
-            fact = f"{inst_header} close {price_str}{unit_str} (as of {as_of}, source {source}) is stale; directional inference suspended."
+            fact = f"{inst_header} {basis_en} {price_str}{unit_str} (as of {as_of}, source {source}) is stale; directional inference suspended."
         return _EvaluatedCommodityFact("non_comparable", "none", None, None, None, fact, tuple(lims))
 
     if is_proxy:
@@ -1513,12 +1957,12 @@ def _evaluate_commodity_fact(
                 span_cm = f" {roll_win.start_contract_month}→{roll_win.end_contract_month}"
             if zh:
                 fact = (
-                    f"{inst_header} 收盘 {price_str}{unit_str}（截止 {as_of}，来源 {source}），"
+                    f"{inst_header} {basis_zh} {price_str}{unit_str}（截止 {as_of}，来源 {source}），"
                     f"区间发生合约换月{span_cm}导致跨期不可比，不能将换月跳空视作真实涨跌。"
                 )
             else:
                 fact = (
-                    f"{inst_header} close {price_str}{unit_str} (as of {as_of}, source {source}); "
+                    f"{inst_header} {basis_en} {price_str}{unit_str} (as of {as_of}, source {source}); "
                     f"contract rollover{span_cm} makes return windows non-comparable."
                 )
         else:
@@ -1528,9 +1972,9 @@ def _evaluate_commodity_fact(
             )
             lims.append(f"commodity_window_non_comparable:{state_code}")
             if zh:
-                fact = f"{inst_header} 收盘 {price_str}{unit_str}（截止 {as_of}，来源 {source}），历史可比窗口不足（{state_code}），暂停涨跌幅判断。"
+                fact = f"{inst_header} {basis_zh} {price_str}{unit_str}（截止 {as_of}，来源 {source}），历史可比窗口不足（{state_code}），暂停涨跌幅判断。"
             else:
-                fact = f"{inst_header} close {price_str}{unit_str} (as of {as_of}, source {source}); comparable return window unavailable ({state_code})."
+                fact = f"{inst_header} {basis_en} {price_str}{unit_str} (as of {as_of}, source {source}); comparable return window unavailable ({state_code})."
         return _EvaluatedCommodityFact("non_comparable", "none", None, None, None, fact, tuple(lims))
 
     primary_win: CommodityPrimaryWindow = "5d" if w5_ok else "1d"
@@ -1566,9 +2010,9 @@ def _evaluate_commodity_fact(
 
     win_summary = "，".join(window_parts) if zh else "; ".join(window_parts)
     if zh:
-        fact = f"{inst_header} 收盘 {price_str}{unit_str}，{win_summary}（截止 {as_of}，来源 {source}）。"
+        fact = f"{inst_header} {basis_zh} {price_str}{unit_str}，{win_summary}（截止 {as_of}，来源 {source}）。"
     else:
-        fact = f"{inst_header} close {price_str}{unit_str}; {win_summary} (as of {as_of}, source {source})."
+        fact = f"{inst_header} {basis_en} {price_str}{unit_str}; {win_summary} (as of {as_of}, source {source})."
     return _EvaluatedCommodityFact(state, primary_win, win_start, win_end, primary_pct, fact, tuple(lims))
 
 
@@ -1599,22 +2043,38 @@ def _coerce_trend_mapping(prior_trend: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _localize_trend_token(raw_token: str, table: Mapping[str, Mapping[str, str]], *, zh: bool) -> str:
+    cleaned = raw_token.strip()
+    if not cleaned:
+        return ""
+    entry = table.get(cleaned) or table.get(cleaned.lower())
+    if entry is not None:
+        return entry["zh" if zh else "en"]
+    return cleaned
+
+
 def _extract_prior_trend_stance(
     prior_trend: Any,
     *,
+    explicit_trend_as_of: Optional[str] = None,
     fallback_date: Optional[str] = None,
+    zh: bool = True,
 ) -> Tuple[Optional[str], Optional[str], str]:
-    """Return ``(stance: 'bullish'|'bearish'|None, anchor_date, short_label)``.
+    """Return ``(stance: 'bullish'|'bearish'|None, anchor_date, localized_short_label)``.
 
-    Reuses ``is_trend_result_populated`` and ``INSUFFICIENT_DATA_RISK_FACTOR`` so
-    uncomputed default zero-score placeholders (< 20 daily bars) are never
+    Strips non-schema metadata keys (``date``, ``as_of``) before calling
+    ``is_trend_result_populated`` so sparse zero-score placeholders are never
     misclassified as bearish signals.
     """
     mapped = _coerce_trend_mapping(prior_trend)
     if not mapped:
-        return None, fallback_date, ""
+        return None, explicit_trend_as_of or fallback_date, ""
 
-    as_of = _clean_iso_date(mapped.get("as_of") or mapped.get("date")) or fallback_date
+    as_of = (
+        _clean_iso_date(explicit_trend_as_of)
+        or _clean_iso_date(mapped.get("as_of") or mapped.get("date"))
+        or fallback_date
+    )
     risk_factors = mapped.get("risk_factors")
     if isinstance(risk_factors, (list, tuple, set)) and INSUFFICIENT_DATA_RISK_FACTOR in risk_factors:
         return None, as_of, ""
@@ -1624,20 +2084,23 @@ def _extract_prior_trend_stance(
     bs_obj = mapped.get("buy_signal")
     trend_status = str(getattr(ts_obj, "value", ts_obj) or "").strip()
     buy_signal = str(getattr(bs_obj, "value", bs_obj) or "").strip()
+    localized_ts = _localize_trend_token(trend_status, _TREND_STATUS_TRANSLATIONS, zh=zh)
+    localized_bs = _localize_trend_token(buy_signal, _BUY_SIGNAL_TRANSLATIONS, zh=zh)
     label = sanitize_linkage_text(
-        " / ".join(p for p in (trend_status, buy_signal) if p),
+        " / ".join(p for p in (localized_ts, localized_bs) if p),
         max_len=48,
     )
     if explicit_stance in {"bullish", "bearish"}:
         return explicit_stance, as_of, label or explicit_stance
 
-    if not is_trend_result_populated(mapped):
+    # Strip non-schema metadata keys (date/as_of/stance/etc.) before population check!
+    schema_only_map = {k: v for k, v in mapped.items() if k in _TREND_ALL_SCHEMA_FIELDS}
+    if not is_trend_result_populated(schema_only_map):
         return None, as_of, ""
 
     ts_norm = trend_status.lower()
     bs_norm = buy_signal.lower()
-    # Explicit neutral consolidation/wait is never a directional bullish or bearish technical call.
-    if ts_norm in {"盘整", "consolidation"} and bs_norm in {"观望", "持有", "wait", "hold"}:
+    if ts_norm in {"盘整", "consolidation"} and bs_norm in {"观望", "持有", "wait", "watch", "hold"}:
         return None, as_of, label
 
     score = mapped.get("signal_score")
@@ -1649,9 +2112,43 @@ def _extract_prior_trend_stance(
     bearish_tokens = {"强烈卖出", "卖出", "减仓", "强势空头", "空头排列", "strong_sell", "sell", "reduce", "strong_bear", "bear"}
     if ts_norm in bullish_tokens or bs_norm in bullish_tokens or (numeric_score is not None and numeric_score >= 65.0):
         return "bullish", as_of, label or "bullish"
-    if ts_norm in bearish_tokens or bs_norm in bearish_tokens or (numeric_score is not None and numeric_score <= 35.0):
+    if ts_norm in bearish_tokens or bs_norm in bearish_tokens or (
+        numeric_score is not None and 0.0 < numeric_score <= 35.0
+    ):
         return "bearish", as_of, label or "bearish"
     return None, as_of, label
+
+
+def _adapt_disclosed_pending_verification(
+    default_pending: str,
+    *,
+    hedging_disclosed: bool,
+    pricing_cycle_disclosed: bool,
+    zh: bool,
+) -> str:
+    """Adapt pending_verification text when hedging and/or repricing cycle are already disclosed."""
+    if not hedging_disclosed and not pricing_cycle_disclosed:
+        return default_pending
+    if hedging_disclosed and pricing_cycle_disclosed:
+        if zh:
+            return "虽已披露套保比例与调价/结算周期，但合同实际执行穿透率、库存成本结转滞后及当期加工/实现价差仍尚待确认，暂不能直接量化利润率变动。"
+        return (
+            "Although hedging ratio and repricing/settlement cycle are disclosed, realized contract pass-through "
+            "execution, inventory cost-accounting lag, and current processing/realized spreads still require verification."
+        )
+    if hedging_disclosed:
+        if zh:
+            return "虽已披露套保比例，但订单调价/结算周期、联动合同穿透率、库存成本结转及当期加工/实现价差仍尚待确认，暂不能直接判断利润率变化。"
+        return (
+            "Although hedging ratio is disclosed, order repricing/settlement cycle, pass-through contract coverage, "
+            "inventory cost accounting, and processing/realized spreads remain to be verified."
+        )
+    if zh:
+        return "虽已披露调价/结算周期，但套期保值比例、敞口库存成本结转及当期加工/实现价差仍尚待确认，暂不能直接判断利润率变化。"
+    return (
+        "Although repricing/settlement cycle is disclosed, hedging ratio, unhedged inventory cost accounting, "
+        "and current processing/realized spreads remain to be verified."
+    )
 
 
 def _build_role_transmission(
@@ -1673,21 +2170,29 @@ def _build_role_transmission(
     basis = candidate.basis_note_zh if zh else candidate.basis_note_en
     lims: List[str] = []
 
-    if not candidate.hedging_disclosed or not candidate.pricing_cycle_disclosed:
+    if not candidate.hedging_disclosed and not candidate.pricing_cycle_disclosed:
         lims.append("undisclosed_hedging_and_pricing_cycle")
+    elif not candidate.hedging_disclosed:
+        lims.append("undisclosed_hedging")
+    elif not candidate.pricing_cycle_disclosed:
+        lims.append("undisclosed_pricing_cycle")
     if candidate.diversified:
         lims.append("diversified_multi_commodity")
+    if candidate.unverified_provenance:
+        lims.append("unverified_disclosure_provenance")
+    if candidate.conflicting_roles:
+        lims.append("conflicting_or_integrated_roles")
 
-    # 1. Industry-label-only: strictly non-directional regardless of price move!
+    # 1. Industry-label-only (or unverified anonymous disclosure): strictly non-directional!
     if role == "industry_only":
         lims.append("industry_label_only_no_direction")
         if zh:
-            company_linkage = f"{basis}；尚未确认公司在{cname}产业链的具体环节（上游采选/中游冶炼/下游用料），禁止推断受益或受损方向。"
-            pending = "需核对最新年报/半年报主营构成、原材料采购或矿产自给披露，确认实际敞口前暂不作利润方向判断。"
+            company_linkage = f"{basis}；尚未确认公司在{cname}产业链的可追溯主营环节（上游采选/中游冶炼/下游用料），禁止推断受益或受损方向。"
+            pending = "需核对带来源与报告期的年报/半年报主营构成、原材料采购或矿产自给披露，确认实际敞口前暂不作利润方向判断。"
             counter = "若公司实际主营为无关细分产品或纯代工服务，该商品价格波动对公司业绩无实质传导。"
         else:
-            company_linkage = f"{basis}; specific value-chain role (upstream/midstream/downstream) is unverified — never infer directional profit benefit or harm."
-            pending = "Verify revenue breakdown, raw-material procurement, or self-sufficiency in company filings before inferring earnings impact."
+            company_linkage = f"{basis}; specific traceable value-chain role (upstream/midstream/downstream) is unverified — never infer directional profit benefit or harm."
+            pending = "Verify dated revenue breakdown, raw-material procurement, or self-sufficiency in company filings before inferring earnings impact."
             counter = "If actual operations focus on unrelated sub-segments or fixed-fee tolling, commodity swings will not materially transmit to earnings."
         return company_linkage, pending, counter, None, False, lims
 
@@ -1728,10 +2233,10 @@ def _build_role_transmission(
             lims.append("multi_commodity_divergence")
             peers_str = "、".join(divergent_peers)
             div_note_zh = f"公司业务多元且关联品种（与{peers_str}）走势分化，需按各分部营收与毛利占比综合权衡，不可用单一品种外推整体业绩。"
-            div_note_en = f" Business is diversified and linked commodities ({', '.join(divergent_peers)}) diverge; weight by segment gross-profit mix rather than extrapolating from one commodity."
+            div_note_en = f" Diversified business with divergent linked commodities ({', '.join(divergent_peers)}); weight by segment gross-profit mix rather than extrapolating from one commodity."
         else:
             div_note_zh = "公司业务多元，单一商品波动不等同于整体盈利同等幅度变化，需结合分部占比核对。"
-            div_note_en = " Business is diversified; weight exposure by segment revenue/gross-profit share rather than assuming 1:1 company-wide sensitivity."
+            div_note_en = " Diversified business; weight exposure by segment revenue/gross-profit share rather than assuming 1:1 company-wide sensitivity."
 
     # 2. Upstream miners / oil & gas E&P producers
     if role in {"upstream_miner", "upstream_producer"}:
@@ -1746,22 +2251,22 @@ def _build_role_transmission(
                 move_clause = f"公司自产资源收入端与{cname}价格相关，但当前期货涨跌窗口不可比或缺失，暂不作方向推断"
             company_linkage = f"{basis}；{move_clause}。{div_note_zh}".strip()
             if asset == "CRUDE_OIL":
-                pending = "实际实现油价贴水（WTI与布伦特/本地结算基准价差）、桶油完全成本、特别收益金/资源税费及套保锁价比例尚待确认。"
+                default_pending = "实际实现油价贴水（WTI与布伦特/本地结算基准价差）、桶油完全成本、特别收益金/资源税费及套保锁价比例尚待确认。"
                 counter = "若公司高比例远期套保锁定旧价、产销量下滑、或成本税费同步抬升，油价变动对利润的传导将被削弱甚至反转。"
             else:
-                pending = f"自产矿销量占比（对比低毛利外购冶炼/贸易量）、实际实现售价计价周期、矿山品位与完全成本及套保锁价比例尚待确认。"
+                default_pending = "自产矿销量占比（对比低毛利外购冶炼/贸易量）、实际实现售价计价周期、矿山品位与完全成本及套保锁价比例尚待确认。"
                 counter = f"若公司远期套保头寸锁死价格上限、外购冶炼占比高而自产矿占比低、或矿山减产/成本抬升，将推翻单纯按{cname}涨跌推断的利润方向。"
         else:
             if price_state == "up":
-                move_clause = f"recent {cname} gains provide a potential revenue-side tailwind on self-produced output, though net profit impact is not automatic"
+                move_clause = f"recent {cname} gains provide a potential revenue tailwind on self-produced output, though net profit impact is not automatic"
             elif price_state == "down":
                 move_clause = f"recent {cname} pullback creates potential pressure on realized selling prices and upstream revenue"
             elif price_state == "flat":
-                move_clause = f"recent {cname} price is truly flat (0.00%), leaving marginal price impulse neutral and revenue driven mainly by volume"
+                move_clause = f"recent {cname} price is truly flat (0.00%), leaving marginal price impulse neutral and revenue driven by volume"
             else:
                 move_clause = f"upstream revenue relates to {cname}, but return window is missing or non-comparable so directional inference is suspended"
             company_linkage = f"{basis}; {move_clause}.{div_note_en}".strip()
-            pending = "Realized benchmark pricing lag/discount, self-produced share vs trading/smelting mix, unit extraction cost, and forward hedging ratio remain to be verified."
+            default_pending = "Realized benchmark pricing lag/discount, self-produced share vs trading/smelting mix, unit extraction cost, and forward hedging ratio remain to be verified."
             counter = "Heavy forward price hedges, production/grade shortfalls, or concurrent cost/royalty inflation would invalidate direct earnings extrapolation."
 
     # 3. Midstream copper/precious smelters & crude refiners (spread-driven!)
@@ -1771,79 +2276,152 @@ def _build_role_transmission(
                 company_linkage = (
                     f"{basis}；炼化盈利核心取决于成品油/化工品裂解价差与原油在途库存损益，不能将原油单边涨跌直接判为利好或利空。{div_note_zh}"
                 ).strip()
-                pending = "成品油及芳烃/烯烃裂解价差、原油在途与库存计价周期、国内成品油调价机制影响及套保比例尚待确认，暂不能直接判断毛利变化。"
+                default_pending = "成品油及芳烃/烯烃裂解价差、原油在途与库存计价周期、国内成品油调价机制影响及套保比例尚待确认，暂不能直接判断毛利变化。"
                 counter = "原油上涨若源于供给冲击且下游需求疲软导致裂解价差收窄，炼厂毛利反而承压；原油下跌若伴随高价库存跌价，短期业绩亦可能受损。"
             else:
                 company_linkage = (
                     f"{basis}；中游冶炼外购矿石原料与产出金属同步随{cname}计价，盈利核心在TC/RC粗炼精炼加工费、副产品（如硫酸/伴生贵金属）及原料自给率，而非单纯金属单边涨跌。{div_note_zh}"
                 ).strip()
-                pending = "长单与现货TC/RC加工费水平、精矿原料自给率、敞口库存套保匹配度及副产品价格尚待确认，暂不能仅凭期货涨跌判断利润变化。"
+                default_pending = "长单与现货TC/RC加工费水平、精矿原料自给率、敞口库存套保匹配度及副产品价格尚待确认，暂不能仅凭期货涨跌判断利润变化。"
                 counter = f"若{cname}上涨由矿端紧缺驱动并伴随现货TC/RC加工费大幅压缩，纯冶炼环节利润反而可能受损；完全套保的加工敞口也会抵消单边价格弹性。"
         else:
             if asset == "CRUDE_OIL":
                 company_linkage = (
                     f"{basis}; refining profitability hinges on fuel/petrochemical crack spreads and crude transit inventory lag rather than standalone crude price direction.{div_note_en}"
                 ).strip()
-                pending = "Refined product/chemical crack spreads, crude inventory accounting lag, regulated fuel pricing adjustments, and hedging ratios remain to be verified."
+                default_pending = "Refined product/chemical crack spreads, crude inventory accounting lag, regulated fuel pricing adjustments, and hedging ratios remain to be verified."
                 counter = "Rising crude paired with weak downstream demand can compress crack spreads, while falling crude can trigger FIFO/weighted-average inventory write-downs."
             else:
                 company_linkage = (
                     f"{basis}; custom smelting buys concentrate and sells refined metal on {cname}-linked formulas, so margins depend primarily on TC/RC processing charges, by-product credits, and ore self-sufficiency.{div_note_en}"
                 ).strip()
-                pending = "Contract/spot TC/RC charges, concentrate self-sufficiency ratio, inventory hedging match, and sulfuric-acid/by-product credits remain unverified."
+                default_pending = "Contract/spot TC/RC charges, concentrate self-sufficiency ratio, inventory hedging match, and sulfuric-acid/by-product credits remain unverified."
                 counter = f"If {cname} rises due to concentrate tightness while spot TC/RC collapses, pure smelting margins can contract despite higher metal prices."
 
-    # 4. Integrated upstream + midstream producer/processor
+    # 4. Integrated or conflicting multi-stage exposure (directional inference disabled!)
     elif role == "integrated_producer_processor":
         if zh:
             company_linkage = (
-                f"{basis}；公司兼具上游自产资源弹性与中游外购冶炼/炼化加工敞口，{cname}波动在内部各板块间存在部分对冲或分化。{div_note_zh}"
+                f"{basis}；公司兼具{cname}产业链多环节敞口（上游自产与中下游冶炼/加工并存），价格波动在内部各板块间存在对冲或分化，暂停单边方向推断。{div_note_zh}"
             ).strip()
-            pending = "上游自产资源占比与外购原料加工占比、加工费/裂解价差、库存计价及集团套保头寸尚待确认，需拆分板块核对。"
-            counter = "若外购加工体量远大于自产资源且加工价差恶化（或集团高比例套保），整体业绩弹性将显著偏离上游纯矿企/纯油气开采企业。"
+            default_pending = "各业务环节营收与毛利占比、自产资源自给率、加工费/裂解价差、库存成本及集团套保头寸尚待确认，需拆分板块核对。"
+            counter = "若外购加工或下游耗材体量远大于自产资源且加工价差恶化（或集团高比例套保），整体业绩弹性将显著偏离上游纯资源企业。"
         else:
             company_linkage = (
-                f"{basis}; integrated upstream production and midstream smelting/refining create partial internal offset across segments when {cname} moves.{div_note_en}"
+                f"{basis}; multi-stage exposure across upstream production and midstream/downstream processing creates internal offset when {cname} moves, suspending one-sided directional inference.{div_note_en}"
             ).strip()
-            pending = "Self-produced resource ratio vs external feedstock processing volume, processing/crack spreads, inventory accounting, and group hedging remain to be verified."
-            counter = "Compression in midstream processing/crack spreads or high group hedging can offset upstream realization gains."
+            default_pending = "Segment revenue/gross-profit mix, self-sufficiency ratio, processing/crack spreads, inventory cost accounting, and group hedging remain to be verified."
+            counter = "Compression in midstream/downstream processing spreads or high group hedging can offset upstream realization gains."
 
     # 5. Downstream cable / copper fabricator / gold jewelry / silver paste / airline fuel consumer
     else:
-        if zh:
-            if price_state == "up":
-                move_clause = f"公司采购{cname}（或相关衍生燃料/原料）作为重要营业成本项，近期期货上行意味着原料采购成本与营运资金占用端值得重点关注"
-            elif price_state == "down":
-                move_clause = f"公司采购{cname}作为重要成本项，近期期货回落有助于缓解新签订单边际采购成本压力，但需关注前期高价库存减值与客户重新议价"
-            elif price_state == "flat":
-                move_clause = f"公司采购{cname}作为核心成本项，近期期货真实持平（0.00%），成本端边际冲击暂偏中性"
-            else:
-                move_clause = f"公司成本端关联{cname}采购，但当前期货窗口不可比或缺失，暂不推断成本边际方向"
-            company_linkage = f"{basis}；{move_clause}。{div_note_zh}".strip()
-            if asset == "CRUDE_OIL":
-                pending = "燃油附加费调整覆盖率、航煤与WTI原油裂解价差、套期保值头寸及客货票价转嫁能力尚待确认，暂不能直接量化利润变动。"
+        if asset == "CRUDE_OIL":
+            if zh:
+                if price_state == "up":
+                    move_clause = "公司运营以航油/燃油为重要营业成本项（受国际原油基准传导），近期油价上行意味着燃油成本与航煤裂解价差压力值得重点关注"
+                elif price_state == "down":
+                    move_clause = "公司运营以航油/燃油为重要营业成本项（受国际原油基准传导），近期油价回落有助于缓解边际燃油成本压力，但需结合航煤裂解价差与燃油附加费调整评估"
+                elif price_state == "flat":
+                    move_clause = "公司运营以航油/燃油为重要营业成本项（受国际原油基准传导），近期原油期货真实持平（0.00%），燃油成本边际冲击暂偏中性"
+                else:
+                    move_clause = "公司运营燃油成本受国际原油传导，但当前期货窗口不可比或缺失，暂不推断燃油成本边际方向"
+                company_linkage = f"{basis}；{move_clause}。{div_note_zh}".strip()
+                default_pending = "燃油附加费调整覆盖率、航煤与WTI原油裂解价差、燃油套保比例及客货票价转嫁能力尚待确认，暂不能直接量化利润变动。"
                 counter = "若票价/运价与燃油附加费顺畅转嫁成本，或航煤裂解价差走弱/燃油套保锁定成本，油价波动对净利率的冲击将显著弱于预期。"
-            elif asset == "GOLD":
-                pending = "黄金租赁对冲比例、加盟批发（按克加工费）与自营一口价库存占比、以及金价急涨急跌对终端消费克重需求的影响尚待确认。"
+            else:
+                if price_state == "up":
+                    move_clause = "jet/bunker fuel is a major operating expense linked to crude benchmarks; recent crude gains flag fuel-cost and crack-spread pressure to monitor"
+                elif price_state == "down":
+                    move_clause = "jet/bunker fuel is a major operating expense linked to crude benchmarks; recent crude pullback eases marginal fuel cost, subject to jet-fuel crack spreads and surcharge adjustments"
+                elif price_state == "flat":
+                    move_clause = "jet/bunker fuel cost links to crude benchmarks; recent crude futures are truly flat (0.00%), leaving marginal fuel-cost impulse neutral"
+                else:
+                    move_clause = "operating fuel cost links to crude benchmarks, but return window is missing/non-comparable so directional fuel-cost inference is suspended"
+                company_linkage = f"{basis}; {move_clause}.{div_note_en}".strip()
+                default_pending = "Fuel-surcharge pass-through coverage, jet-fuel-to-WTI crack spreads, fuel hedging ratio, and fare pricing power remain unverified; earnings impact cannot be quantified directly."
+                counter = "Strong fare and fuel-surcharge pass-through, narrower jet-fuel crack spreads, or locked-in fuel hedges can materially dampen crude-driven margin swings."
+        elif asset == "GOLD":
+            if zh:
+                if price_state == "up":
+                    move_clause = "公司采购黄金原料用于首饰加工批发零售，近期金价上行推升补库资金占用，需同步关注黄金租赁损益与终端克重消费弹性"
+                elif price_state == "down":
+                    move_clause = "公司采购黄金原料用于首饰加工批发零售，近期金价回落降低边际补库成本，但需关注自营库存成本跌价与终端观望情绪"
+                elif price_state == "flat":
+                    move_clause = "公司采购黄金原料用于首饰加工批发零售，近期金价真实持平（0.00%），原料端边际价格冲击暂偏中性"
+                else:
+                    move_clause = "公司黄金首饰加工零售业务关联黄金原料采购，但当前期货窗口不可比或缺失，暂不推断成本边际方向"
+                company_linkage = f"{basis}；{move_clause}。{div_note_zh}".strip()
+                default_pending = "黄金租赁对冲比例、加盟批发（按克加工费）与自营一口价库存成本占比、以及金价波动对终端消费克重需求的影响尚待确认。"
                 counter = "若以加盟周转赚取固定加工费且黄金租赁全额对冲库存，单边金价波动对毛利影响有限；反之金价急涨抑制终端动销可能拖累周转。"
-            elif asset == "SILVER":
-                pending = "“银点价+加工费”结算穿透率、银粉库存周转与套保比例、以及下游组件厂少银/铜电镀替代进度尚待确认。"
+            else:
+                if price_state == "up":
+                    move_clause = "bullion procurement drives jewelry fabrication/retail input cost; recent gold gains raise restocking outlay while interacting with gold-loan hedges and retail demand elasticity"
+                elif price_state == "down":
+                    move_clause = "bullion procurement drives jewelry fabrication/retail input cost; recent gold pullback lowers marginal restocking cost, though inventory valuation and buyer wait-and-see sentiment warrant review"
+                elif price_state == "flat":
+                    move_clause = "bullion procurement drives jewelry input cost; recent gold futures are truly flat (0.00%), leaving marginal raw-material impulse neutral"
+                else:
+                    move_clause = "jewelry fabrication/retail cost links to gold bullion procurement, but return window is missing/non-comparable so directional inference is suspended"
+                company_linkage = f"{basis}; {move_clause}.{div_note_en}".strip()
+                default_pending = "Gold-loan/leasing hedge ratio, wholesale per-gram fee mix vs self-operated fixed-price inventory cost, and retail demand elasticity remain to be verified."
+                counter = "High-turnover wholesale tolling ('bullion + per-gram fee') with matched gold-loan hedging neutralizes directional gold swings, whereas sharp gold spikes can curb retail volume."
+        elif asset == "SILVER":
+            if zh:
+                if price_state == "up":
+                    move_clause = "公司采购银粉作为核心生产原料，近期银价上行抬升原材料采购与营运资金压力，需重点跟踪加工费顺价与下游组件端接受度"
+                elif price_state == "down":
+                    move_clause = "公司采购银粉作为核心生产原料，近期银价回落有助于缓解边际采购与垫资压力，但需核对在库银粉库存成本跌价与加工费重谈情况"
+                elif price_state == "flat":
+                    move_clause = "公司采购银粉作为核心生产原料，近期白银期货真实持平（0.00%），原料成本边际冲击暂偏中性"
+                else:
+                    move_clause = "公司生产成本高度关联银粉采购，但当前白银期货窗口不可比或缺失，暂不推断成本边际方向"
+                company_linkage = f"{basis}；{move_clause}。{div_note_zh}".strip()
+                default_pending = "“银点价+加工费”结算穿透率、银粉库存周转与套保比例、以及下游组件厂少银/铜电镀替代进度尚待确认。"
                 counter = "若银价通过点价机制实时传导且库存完全套保，利润主要取决于出货量与加工费；若银价过高加速下游降银耗，反而可能压制需求。"
             else:
-                pending = "订单调价周期、“铜价联动+加工费”闭口合同占比、套保比例和库存成本不明，暂不能直接判断利润率变化；下一步核对公司披露和加工价差。"
-                counter = "若订单执行严格“原材料价格联动+加工费”闭口背靠背锁铜，铜价上涨未必侵蚀单位毛利；反之铜价下跌时若持有未套保高价库存，可能计提存货跌价。"
+                if price_state == "up":
+                    move_clause = "silver powder feedstock dominates production cost; recent silver gains raise raw-material and working-capital pressure alongside downstream pass-through scrutiny"
+                elif price_state == "down":
+                    move_clause = "silver powder feedstock dominates production cost; recent silver pullback eases marginal procurement outlay, subject to inventory write-downs and conversion-fee repricing"
+                elif price_state == "flat":
+                    move_clause = "silver powder feedstock dominates production cost; recent silver futures are truly flat (0.00%), leaving marginal feedstock impulse neutral"
+                else:
+                    move_clause = "manufacturing cost links closely to silver powder procurement, but return window is missing/non-comparable so directional cost inference is suspended"
+                company_linkage = f"{basis}; {move_clause}.{div_note_en}".strip()
+                default_pending = "Spot-silver-plus-conversion-fee pass-through coverage, silver-powder inventory hedging ratio, and downstream PV silver-thrifting substitution pace remain unverified."
+                counter = "Real-time spot pass-through paired with hedged inventory leaves margins driven by shipment volume and conversion fees, whereas high silver prices can accelerate PV silver thrifting."
         else:
-            if price_state == "up":
-                move_clause = f"company procures {cname} (or linked feedstock/fuel) on the cost side; recent futures gains flag raw-material cost and working-capital pressure to monitor"
-            elif price_state == "down":
-                move_clause = f"company procures {cname} on the cost side; recent futures pullback eases marginal procurement cost, though high-cost inventory write-downs and customer repricing must be checked"
-            elif price_state == "flat":
-                move_clause = f"company procures {cname} on the cost side; recent futures are truly flat (0.00%), leaving marginal cost impulse neutral"
+            if zh:
+                if price_state == "up":
+                    move_clause = f"公司采购电解铜/铜材作为重要营业成本项，近期{cname}期货上行意味着原料采购成本与营运资金占用端值得重点关注"
+                elif price_state == "down":
+                    move_clause = f"公司采购电解铜/铜材作为重要成本项，近期{cname}期货回落有助于缓解新签订单边际采购成本压力，但需关注前期高价库存减值与客户重新议价"
+                elif price_state == "flat":
+                    move_clause = f"公司采购电解铜/铜材作为核心成本项，近期{cname}期货真实持平（0.00%），成本端边际冲击暂偏中性"
+                else:
+                    move_clause = f"公司成本端关联电解铜/铜材采购，但当前{cname}期货窗口不可比或缺失，暂不推断成本边际方向"
+                company_linkage = f"{basis}；{move_clause}。{div_note_zh}".strip()
+                default_pending = "订单调价周期、“铜价联动+加工费”闭口合同占比、套保比例和库存成本不明，暂不能直接判断利润率变化；下一步核对公司披露和加工价差。"
+                counter = "若订单执行严格“原材料价格联动+加工费”闭口背靠背锁铜，铜价上涨未必侵蚀单位毛利；反之铜价下跌时若持有未套保高价库存，可能计提存货跌价。"
             else:
-                move_clause = f"cost structure links to {cname} procurement, but return window is missing/non-comparable so directional cost inference is suspended"
-            company_linkage = f"{basis}; {move_clause}.{div_note_en}".strip()
-            pending = "Order repricing lag, cost-plus pass-through contract coverage, hedging ratio, and inventory cost accounting remain undisclosed; profit change cannot be inferred yet — check filings and processing spreads next."
-            counter = "Back-to-back pass-through pricing ('metal price + processing fee') or matched inventory hedging would neutralize raw-material margin squeeze, whereas unhedged inventory write-downs can reverse apparent cost relief."
+                if price_state == "up":
+                    move_clause = "company procures copper cathode/rod as core conductor input; recent copper gains flag raw-material cost and working-capital pressure to monitor"
+                elif price_state == "down":
+                    move_clause = "company procures copper cathode/rod as core conductor input; recent copper pullback eases marginal input cost, though high-cost inventory write-downs and customer repricing warrant review"
+                elif price_state == "flat":
+                    move_clause = "company procures copper cathode/rod as core conductor input; recent copper futures are truly flat (0.00%), leaving marginal input-cost impulse neutral"
+                else:
+                    move_clause = "cost structure links to copper cathode/rod procurement, but return window is missing/non-comparable so directional cost inference is suspended"
+                company_linkage = f"{basis}; {move_clause}.{div_note_en}".strip()
+                default_pending = "Order repricing cycle, copper-linked cost-plus contract share, hedging ratio, and inventory cost accounting remain undisclosed; profit change cannot be inferred yet — check filings and conversion spreads next."
+                counter = "Back-to-back copper-plus-conversion-fee contracts with matched inventory hedging can neutralize raw-material margin squeeze, whereas unhedged high-cost inventory can face write-downs when copper falls."
+
+    pending = _adapt_disclosed_pending_verification(
+        default_pending,
+        hedging_disclosed=candidate.hedging_disclosed,
+        pricing_cycle_disclosed=candidate.pricing_cycle_disclosed,
+        zh=zh,
+    )
 
     # 6. Conflict check against prior technical trend (timestamped assumption review!)
     conflict_note: Optional[str] = None
@@ -1927,6 +2505,7 @@ def resolve_stock_commodity_links(
     business_profile: Any = None,
     prior_trend: Any = None,
     stock_as_of: Optional[str] = None,
+    trend_as_of: Optional[str] = None,
     is_index_etf: bool = False,
     report_language: str = "zh",
 ) -> List[SectorLink]:
@@ -1945,13 +2524,38 @@ def resolve_stock_commodity_links(
         lang = normalize_report_language(report_language)
         zh = lang not in ("en", "ko")
         market = str(market_context.market or "cn").strip().lower() or "cn"
+        ref_date = _resolve_reference_date(market_context, stock_as_of)
 
-        # Priority: Tier 1 (business disclosure) -> Tier 2 (curated mapping) -> Tier 3 (industry label only)
-        candidates = _extract_tier1_business_candidates(fundamental_context, business_profile)
-        if not candidates:
-            candidates = _extract_tier2_curated_candidates(market, stock_code)
-        if not candidates:
-            candidates = _extract_tier3_industry_candidates(market, industry, fundamental_context)
+        # Priority: Tier 1 (traceable business disclosure) -> Tier 2 (curated mapping) -> Tier 3 (industry label only)
+        tier1 = _extract_tier1_business_candidates(
+            fundamental_context,
+            business_profile,
+            ref_date=ref_date,
+        )
+        tier2 = _extract_tier2_curated_candidates(market, stock_code, ref_date=ref_date)
+        candidates: List[_ResolvedCandidate] = []
+        if tier1:
+            traceable_tier1 = [c for c in tier1 if c.traceable]
+            if traceable_tier1:
+                candidates = traceable_tier1
+            elif tier2:
+                # Untrusted anonymous/undated strings must not override dated curated profiles.
+                candidates = tier2
+            else:
+                # Uncurated stock with anonymous/undated disclosure: conservatively downgrade to non-directional.
+                candidates = [
+                    replace(c, role="industry_only", unverified_provenance=True)
+                    for c in tier1
+                ]
+        elif tier2:
+            candidates = tier2
+        else:
+            candidates = _extract_tier3_industry_candidates(
+                market,
+                industry,
+                fundamental_context,
+                ref_date=ref_date,
+            )
         if not candidates:
             return []
 
@@ -1967,7 +2571,9 @@ def resolve_stock_commodity_links(
         effective_stock_date = _clean_iso_date(stock_as_of) or _clean_iso_date(market_context.trade_date)
         prior_stance, prior_as_of, prior_label = _extract_prior_trend_stance(
             prior_trend,
+            explicit_trend_as_of=trend_as_of,
             fallback_date=effective_stock_date,
+            zh=zh,
         )
 
         links: List[SectorLink] = []
@@ -2002,10 +2608,7 @@ def resolve_stock_commodity_links(
                     combined_lims.append(code)
 
             asset_display = (_COMMODITY_NAMES_ZH if zh else _COMMODITY_NAMES_EN).get(cand.asset, cand.asset)
-            summary_reason = sanitize_linkage_text(
-                f"{company_linkage} {pending_verification}",
-                max_len=_MAX_TEXT_LEN,
-            )
+            summary_reason = sanitize_linkage_text(company_linkage, max_len=_MAX_TEXT_LEN)
             links.append(
                 SectorLink(
                     asset=cand.asset,
@@ -2054,10 +2657,11 @@ def resolve_stock_commodity_context(
     business_profile: Any = None,
     prior_trend: Any = None,
     stock_as_of: Optional[str] = None,
+    trend_as_of: Optional[str] = None,
     is_index_etf: bool = False,
     report_language: str = "zh",
 ) -> Optional[CrossAssetContext]:
-    """Return a fresh per-stock ``CrossAssetContext`` copy without mutating ``market_context``."""
+    """Return a deep-isolated per-stock ``CrossAssetContext`` copy without mutating ``market_context``."""
     if market_context is None:
         return None
     links = resolve_stock_commodity_links(
@@ -2069,6 +2673,7 @@ def resolve_stock_commodity_context(
         business_profile=business_profile,
         prior_trend=prior_trend,
         stock_as_of=stock_as_of,
+        trend_as_of=trend_as_of,
         is_index_etf=is_index_etf,
         report_language=report_language,
     )
@@ -2076,7 +2681,8 @@ def resolve_stock_commodity_context(
         update={
             "sector_links": list(links),
             "stock_linkage_evaluated": True,
-        }
+        },
+        deep=True,
     )
 
 
@@ -2203,7 +2809,7 @@ def format_commodity_linkage_markdown_lines(
         return []
 
     lang = normalize_report_language(report_language)
-    if lang == "en":
+    if lang in ("en", "ko"):
         heading = "### ⛓️ Commodity & Business Linkage"
         lbl_fact = "Market Facts"
         lbl_link = "Company Linkage"
@@ -2211,14 +2817,6 @@ def format_commodity_linkage_markdown_lines(
         lbl_pending = "Pending Verification"
         lbl_counter = "Counter-evidence"
         lbl_conflict = "Assumption Review"
-    elif lang == "ko":
-        heading = "### ⛓️ 원자재 및 사업 연동"
-        lbl_fact = "시장 사실"
-        lbl_link = "기업 연관"
-        lbl_basis = "근거"
-        lbl_pending = "확인 필요"
-        lbl_counter = "반례 조건"
-        lbl_conflict = "가정 재점검"
     else:
         heading = "### ⛓️ 商品与业务联动"
         lbl_fact = "市场事实"
@@ -2228,7 +2826,7 @@ def format_commodity_linkage_markdown_lines(
         lbl_counter = "反例/推翻条件"
         lbl_conflict = "冲突复查"
 
-    zh = lang == "zh"
+    zh = lang not in ("en", "ko")
     lines: List[str] = [heading, ""]
     for item in normalized:
         asset = item["asset"]

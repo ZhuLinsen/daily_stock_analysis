@@ -34,11 +34,7 @@ from src.schemas.cross_asset_context import (
     CrossAssetGroupQuality,
     CrossAssetItem,
 )
-from src.services.stock_commodity_linkage import (
-    CURATED_STOCK_COMMODITY_PROFILES,
-    resolve_stock_commodity_context,
-    resolve_stock_commodity_links,
-)
+from src.services.stock_commodity_linkage import resolve_stock_commodity_links
 
 logger = logging.getLogger(__name__)
 
@@ -694,6 +690,7 @@ class CrossAssetContextService:
         business_profile: Any = None,
         prior_trend: Any = None,
         stock_as_of: Optional[str] = None,
+        trend_as_of: Optional[str] = None,
         is_index_etf: bool = False,
         report_language: Optional[str] = None,
         config: Any = None,
@@ -774,6 +771,7 @@ class CrossAssetContextService:
                     business_profile=business_profile,
                     prior_trend=prior_trend,
                     stock_as_of=stock_as_of,
+                    trend_as_of=trend_as_of,
                     is_index_etf=is_index_etf,
                     report_language=effective_language,
                 )
@@ -925,13 +923,22 @@ class CrossAssetContextService:
         business_profile: Any = None,
         prior_trend: Any = None,
         stock_as_of: Optional[str] = None,
+        trend_as_of: Optional[str] = None,
         is_index_etf: bool = False,
         report_language: str = "zh",
     ) -> CrossAssetContext:
         """Build a fresh per-stock copy without mutating ``market_context``."""
         has_extra_stock_inputs = any(
             x is not None
-            for x in (industry, stock_name, fundamental_context, business_profile, prior_trend, stock_as_of)
+            for x in (
+                industry,
+                stock_name,
+                fundamental_context,
+                business_profile,
+                prior_trend,
+                stock_as_of,
+                trend_as_of,
+            )
         ) or is_index_etf
         if stock_code is None and not has_extra_stock_inputs:
             return market_context
@@ -945,23 +952,24 @@ class CrossAssetContextService:
             business_profile=business_profile,
             prior_trend=prior_trend,
             stock_as_of=stock_as_of,
+            trend_as_of=trend_as_of,
             is_index_etf=is_index_etf,
             report_language=report_language,
         )
-        if not links and not has_extra_stock_inputs:
-            return market_context
         return market_context.model_copy(
             update={
                 "sector_links": list(links),
                 "stock_linkage_evaluated": True,
-            }
+            },
+            deep=True,
         )
 
     def _cache_set_locked(self, key: CacheKey, context: CrossAssetContext) -> None:
         # Defense-in-depth: shared market cache NEVER stores stock-specific sector_links.
         if context.sector_links or context.stock_linkage_evaluated:
             context = context.model_copy(
-                update={"sector_links": [], "stock_linkage_evaluated": False}
+                update={"sector_links": [], "stock_linkage_evaluated": False},
+                deep=True,
             )
         now = time.time()
         expired = [
