@@ -587,7 +587,7 @@ jobs:
           fi
 
           # 处理 LITELLM YAML 配置文件
-          if [ -n "$LITELLM_CONFIG_YAML" ] && [ -n "$LITELLM_CONFIG" ]; then
+          if [ -n "${LITELLM_CONFIG_YAML:-}" ]; then
             echo "📝 使用 GitHub Actions Secrets/Variables 中的 LITELLM_CONFIG_YAML 配置"
             # 明文 YAML 只写入 runner 临时文件（不在 reports/ 或 logs/ 等会上传为产物的目录），退出时自动清理。
             umask 077

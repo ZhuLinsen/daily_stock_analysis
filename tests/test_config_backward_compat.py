@@ -292,18 +292,20 @@ def test_actions_forces_one_shot_run_and_keeps_litellm_yaml_out_of_artifacts(tmp
         "print(json.dumps({\n"
         "    'schedule_enabled': cfg.schedule_enabled,\n"
         "    'run_immediately': cfg.schedule_run_immediately,\n"
+        "    'llm_models': len(cfg.llm_model_list or []),\n"
         "    'litellm_path': path,\n"
         "    'litellm_text': Path(path).read_text(encoding='utf-8') if path and Path(path).exists() else None,\n"
         "}))\n"
         "PROBE\n"
     )
     script = setup + "\n" + probe
-    for configured_path in ("logs/litellm.yaml", "reports/litellm.yaml", "conf/routes.yaml"):
+    for configured_path in ("logs/litellm.yaml", "reports/litellm.yaml", "conf/routes.yaml", None):
         dsa_env = (
             "SCHEDULE_ENABLED=true\nRUN_IMMEDIATELY=false\nSCHEDULE_RUN_IMMEDIATELY=false\n"
-            f"LITELLM_CONFIG={configured_path}\n"
-            "LITELLM_CONFIG_YAML='model_list:\\n  - model_name: example\\n    litellm_params:\\n"
-            "      model: openai/x\\n      api_key: yaml-artifact-secret-123'\n"
+            + (f"LITELLM_CONFIG={configured_path}\n" if configured_path else "")
+            +
+            "LITELLM_CONFIG_YAML='model_list:\n  - model_name: example\n    litellm_params:\n"
+            "      model: openai/x\n      api_key: yaml-artifact-secret-123'\n"
         )
         completed = subprocess.run(
             [bash, "-e", "-c", script], check=True, cwd=work_dir,
@@ -314,6 +316,7 @@ def test_actions_forces_one_shot_run_and_keeps_litellm_yaml_out_of_artifacts(tmp
         assert result["schedule_enabled"] is False
         assert result["run_immediately"] is True
         assert result["litellm_path"].startswith(str(runner_temp))
+        assert result["llm_models"] == 1  # YAML-only DSA_ENV_FILE still loads its deployment
         assert "yaml-artifact-secret-123" in result["litellm_text"]
         # Plaintext YAML is cleaned on exit and never lands in uploaded artifact dirs.
         assert not Path(result["litellm_path"]).exists()
@@ -763,6 +766,13 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
     assert sanitize_notification_error("basic Authorization: Basic dXNlcjpwYXNz next") == (
         "basic Authorization: [REDACTED] next"
     )
+    for raw, expected in (
+        ('api_key="exampleKey123456789"', "api_key=[REDACTED]"),
+        ("token='exampleKey123456789'", "token=[REDACTED]"),
+        ('secret="two words" next', "secret=[REDACTED] next"),
+    ):
+        assert sanitize_decision_signal_text(raw) == expected
+        assert sanitize_notification_error(raw) == expected
     assert sanitize_notification_error("upstream rejected Basic dXNlcjpwYXNz header") == (
         "upstream rejected Basic [REDACTED] header"
     )
