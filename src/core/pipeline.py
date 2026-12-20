@@ -4563,19 +4563,29 @@ class StockAnalysisPipeline:
             merged_b["errors"] = next_errs
         return merged_b
 
-    @classmethod
-    def _is_blanket_synthetic_failed_fundamental_context(cls, ctx: Optional[Dict[str, Any]]) -> bool:
-        if not isinstance(ctx, dict):
+    @staticmethod
+    def _is_synthetic_failed_subblock(
+        sub_b: Optional[Dict[str, Any]],
+        sub_status: str,
+        *,
+        is_capital_flow: bool = False,
+    ) -> bool:
+        if sub_status != "failed":
             return False
-        if str(ctx.get("status") or "").strip().lower() != "failed":
+        if not isinstance(sub_b, dict):
+            return True
+        if DataFetcherManager._has_meaningful_payload(sub_b.get("data")):
             return False
-        non_cf_keys = ("valuation", "growth", "earnings", "institution", "dragon_tiger", "boards")
-        cov = ctx.get("coverage") if isinstance(ctx.get("coverage"), dict) else {}
-        if not all(str(cov.get(k) or "").strip().lower() in {"", "failed"} for k in non_cf_keys):
+        if is_capital_flow and _has_independent_capital_flow_evidence(sub_b, sub_status):
             return False
-        cf = ctx.get("capital_flow") if isinstance(ctx.get("capital_flow"), dict) else None
-        cf_st = str((cf or {}).get("status") or cov.get("capital_flow") or "").strip().lower()
-        return not _has_independent_capital_flow_evidence(cf, cf_st)
+        raw_chain = sub_b.get("source_chain")
+        if isinstance(raw_chain, list) and any(
+            isinstance(step, dict)
+            and str(step.get("provider") or "").strip() not in {"", "fundamental_pipeline"}
+            for step in raw_chain
+        ):
+            return False
+        return True
 
     def _should_replace_capital_flow_overlay_block(
         self,
@@ -4584,7 +4594,7 @@ class StockAnalysisPipeline:
         prev_cf_status: str,
         next_cf: Optional[Dict[str, Any]],
         next_cf_status: str,
-        is_blanket_prev_fail: bool,
+        is_synthetic_prev_cf: bool,
     ) -> Tuple[bool, str]:
         prev_has_sf = self._cf_block_has_valid_stock_flow(prev_cf)
         next_has_sf = self._cf_block_has_valid_stock_flow(next_cf)
@@ -4594,7 +4604,7 @@ class StockAnalysisPipeline:
             return True, "ok"
         if not next_cf_status:
             return False, prev_cf_status
-        if not prev_cf_status or is_blanket_prev_fail:
+        if not prev_cf_status or is_synthetic_prev_cf:
             return True, next_cf_status
         if prev_cf_status == "not_supported":
             if next_cf_status == "failed" and _has_independent_capital_flow_evidence(next_cf, next_cf_status):
@@ -4630,7 +4640,14 @@ class StockAnalysisPipeline:
 
         prev_cf = prev_ctx.get("capital_flow") if isinstance(prev_ctx.get("capital_flow"), dict) else None
         prev_cf_status = str((prev_cf or {}).get("status") or prev_cov.get("capital_flow") or "").strip().lower()
-        is_blanket_prev_fail = self._is_blanket_synthetic_failed_fundamental_context(prev_ctx)
+        is_synthetic_prev_cf = (
+            self._is_synthetic_failed_subblock(prev_cf, prev_cf_status, is_capital_flow=True)
+            if isinstance(prev_cf, dict)
+            else (
+                prev_overall == "failed"
+                and all(str(prev_cov.get(k) or "").strip().lower() in {"", "failed"} for k in non_cf_keys)
+            )
+        )
 
         merged = dict(prev_ctx)
         merged_cov = dict(prev_cov)
@@ -4649,14 +4666,36 @@ class StockAnalysisPipeline:
             next_rank = rank_map.get(next_b_st, 0)
             should_upgrade = False
             merge_partial_payload = False
+            is_synthetic_prev_b = (
+                self._is_synthetic_failed_subblock(prev_b, prev_b_st)
+                if isinstance(prev_b, dict)
+                else (
+                    prev_b_st == "failed"
+                    and prev_overall == "failed"
+                    and all(str(prev_cov.get(k) or "").strip().lower() in {"", "failed"} for k in non_cf_keys)
+                )
+            )
             if next_b_st == "not_supported":
-                should_upgrade = not prev_b_st or is_blanket_prev_fail
+                should_upgrade = not prev_b_st or is_synthetic_prev_b
             elif next_rank > prev_rank:
-                # Do not replace a failed block with an empty partial shell that carries zero data
-                # unless prev was also empty (e.g. blanket stage timeout -> verified partial).
-                if next_b_st == "partial" and isinstance(prev_b, dict) and DataFetcherManager._has_meaningful_payload(
-                    prev_b.get("data")
-                ) and not (isinstance(next_b, dict) and DataFetcherManager._has_meaningful_payload(next_b.get("data"))):
+                # Do not replace a populated block with an empty shell, and when upgrading
+                # partial -> ok over a block that had unresolved errors (e.g. dividend + income_stmt timeout),
+                # require actual non-metadata data recovery rather than pure currency/date metadata.
+                if (
+                    next_b_st == "partial"
+                    and isinstance(prev_b, dict)
+                    and self._has_non_metadata_payload(prev_b.get("data"))
+                    and not (isinstance(next_b, dict) and self._has_non_metadata_payload(next_b.get("data")))
+                ):
+                    should_upgrade = False
+                elif (
+                    prev_b_st == "partial"
+                    and next_b_st in {"ok", "available"}
+                    and isinstance(prev_b, dict)
+                    and isinstance(next_b, dict)
+                    and bool(prev_b.get("errors"))
+                    and not self._subblock_adds_meaningful_data(prev_b, next_b)
+                ):
                     should_upgrade = False
                 else:
                     should_upgrade = True
@@ -4688,7 +4727,7 @@ class StockAnalysisPipeline:
             prev_cf_status=prev_cf_status,
             next_cf=next_cf,
             next_cf_status=next_cf_status,
-            is_blanket_prev_fail=is_blanket_prev_fail,
+            is_synthetic_prev_cf=is_synthetic_prev_cf,
         )
         if replace_cf:
             if isinstance(next_cf, dict):
@@ -4823,13 +4862,15 @@ class StockAnalysisPipeline:
                     existing_cf_st = str(
                         (existing_cf or {}).get("status") or existing_cov.get("capital_flow") or ""
                     ).strip().lower()
-                    is_blanket_prev = self._is_blanket_synthetic_failed_fundamental_context(overlay_fundamental)
+                    is_synthetic_cf = self._is_synthetic_failed_subblock(
+                        existing_cf, existing_cf_st, is_capital_flow=True
+                    )
                     replace_cf, _ = self._should_replace_capital_flow_overlay_block(
                         prev_cf=existing_cf,
                         prev_cf_status=existing_cf_st,
                         next_cf=payload,
                         next_cf_status=new_cf_status,
-                        is_blanket_prev_fail=is_blanket_prev,
+                        is_synthetic_prev_cf=is_synthetic_cf,
                     )
                     if replace_cf:
                         updated_fund = dict(overlay_fundamental)
@@ -4845,6 +4886,22 @@ class StockAnalysisPipeline:
                             updated_fund,
                             code=code,
                         )
+                        sub_keys = (
+                            "valuation",
+                            "growth",
+                            "earnings",
+                            "institution",
+                            "capital_flow",
+                            "dragon_tiger",
+                            "boards",
+                        )
+                        if any(isinstance(updated_fund.get(sk), dict) for sk in sub_keys):
+                            rebuilt_cf_errs: List[Any] = []
+                            for sk in sub_keys:
+                                sb = updated_fund.get(sk)
+                                if isinstance(sb, dict) and isinstance(sb.get("errors"), list):
+                                    rebuilt_cf_errs.extend(sb["errors"])
+                            updated_fund["errors"] = rebuilt_cf_errs
                         overlay_fundamental = updated_fund
                         overlay_initial["fundamental_context"] = overlay_fundamental
                         refreshed = True

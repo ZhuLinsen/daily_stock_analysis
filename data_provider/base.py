@@ -18,7 +18,7 @@ import inspect
 import logging
 import random
 import time
-from threading import BoundedSemaphore, Event, Lock, RLock, Thread
+from threading import BoundedSemaphore, Event, RLock, Thread
 from abc import ABC, abstractmethod
 from contextvars import ContextVar, copy_context
 from datetime import date, datetime, timedelta, timezone
@@ -3795,6 +3795,7 @@ class DataFetcherManager:
         *,
         quarantine_key: Optional[Tuple[str, str]] = None,
         on_timeout: Optional[Callable[[], None]] = None,
+        stage_sink: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Any], Optional[str], int]:
         """
         Bound caller waiting without pretending to cancel the background task.
@@ -3810,6 +3811,9 @@ class DataFetcherManager:
         start = time.monotonic()
         timeout_value = max(0.0, timeout_seconds)
         if timeout_value <= 0:
+            if stage_sink is not None:
+                with self._fundamental_timeout_lock:
+                    stage_sink["closed"] = True
             return None, f"{task_name} timeout", 0
         result_holder: Dict[str, Any] = {}
         error_holder: Dict[str, Exception] = {}
@@ -3818,8 +3822,12 @@ class DataFetcherManager:
         state = {"completed": False, "timed_out": False}
         with self._fundamental_timeout_lock:
             if quarantine_key is not None and self._fundamental_timed_out_workers.get(quarantine_key, 0):
+                if stage_sink is not None:
+                    stage_sink["closed"] = True
                 return None, f"{task_name} timeout: previous request still running", int((time.monotonic() - start) * 1000)
             if not slots.acquire(blocking=False):
+                if stage_sink is not None:
+                    stage_sink["closed"] = True
                 return None, f"{task_name} timeout worker pool exhausted", int((time.monotonic() - start) * 1000)
 
         def runner() -> None:
@@ -3862,6 +3870,8 @@ class DataFetcherManager:
         with self._fundamental_timeout_lock:
             if not state["completed"]:
                 abandoned.set()
+                if stage_sink is not None:
+                    stage_sink["closed"] = True
                 if on_timeout is not None:
                     on_timeout()
                 if quarantine_key is not None:
@@ -3879,7 +3889,7 @@ class DataFetcherManager:
                 lower = text.lower()
                 return "timeout" in lower or "timed out" in lower
 
-            if isinstance(exc, TimeoutError):
+            if isinstance(exc, TimeoutError) or _has_to_word(exc_name):
                 if not raw_msg:
                     err_text = exc_name if _has_to_word(exc_name) else f"TimeoutError({exc_name})"
                 elif _has_to_word(raw_msg):
@@ -3895,12 +3905,13 @@ class DataFetcherManager:
 
     def _run_with_retry(
         self,
-        task: Callable[[], Any],
+        task: Callable[..., Any],
         timeout_seconds: float,
         task_name: str,
         *,
         quarantine_key: Optional[Tuple[str, str]] = None,
         on_timeout: Optional[Callable[[], None]] = None,
+        stage_sinks: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[Optional[Any], Optional[str], int]:
         """
         Execute a task with bounded budget and best-effort retries.
@@ -3917,12 +3928,25 @@ class DataFetcherManager:
         for _ in range(attempts):
             if remaining_seconds <= 0 or is_current_stock_cancelled():
                 break
+            attempt_sink: Optional[Dict[str, Any]] = None
+            attempt_task: Callable[[], Any] = task
+            if stage_sinks is not None:
+                with self._fundamental_timeout_lock:
+                    attempt_sink = {
+                        "lock": self._fundamental_timeout_lock,
+                        "closed": False,
+                        "snapshot": None,
+                        "cf_snapshot": None,
+                    }
+                    stage_sinks.append(attempt_sink)
+                attempt_task = lambda s=attempt_sink: task(s)
             result, err, cost_ms = self._run_with_timeout(
-                task,
+                attempt_task,
                 remaining_seconds,
                 task_name,
                 quarantine_key=quarantine_key,
                 on_timeout=on_timeout,
+                stage_sink=attempt_sink,
             )
             total_cost_ms += cost_ms
             remaining_seconds = max(0.0, remaining_seconds - cost_ms / 1000)
@@ -4080,11 +4104,14 @@ class DataFetcherManager:
             return DataFetcherManager._has_meaningful_payload(payload)
         report = payload.get("financial_report")
         if isinstance(report, dict):
-            for key in ("revenue", "net_profit_parent", "basic_eps", "gross_profit"):
+            for key in ("revenue", "net_profit_parent", "basic_eps", "gross_profit", "operating_cash_flow"):
                 if DataFetcherManager._has_meaningful_payload(report.get(key)):
                     return True
+            for sub_key in ("cashflow", "cash_flow"):
+                if DataFetcherManager._has_meaningful_payload(report.get(sub_key)):
+                    return True
         dividend = payload.get("dividend")
-        if DataFetcherManager._has_meaningful_payload(dividend):
+        if DataFetcherManager._dividend_contract_has_values(dividend):
             return True
         # Fall back to the generic check for other earnings sub-blocks.
         for key in ("financial_reports", "indicators"):
@@ -4332,12 +4359,16 @@ class DataFetcherManager:
         def _use_yfinance_with_futu_cf(
             cf_errors: List[str],
             cf_data: Optional[Dict[str, Any]] = None,
+            cf_duration_ms: int = 0,
         ):
             yf_payload, yf_err, yf_ms, yf_provider = _use_yfinance()
             if (cf_errors or cf_data) and isinstance(yf_payload, dict):
                 yf_copy = dict(yf_payload)
                 if cf_data:
                     yf_copy["capital_flow"] = dict(cf_data)
+                    yf_copy["_futu_capital_flow_chain"] = [
+                        {"provider": "futu.capital_flow", "result": "ok", "duration_ms": cf_duration_ms}
+                    ]
                 if cf_errors:
                     yf_copy["_futu_capital_flow_errors"] = list(cf_errors)
                 return yf_copy, yf_err, yf_ms, yf_provider
@@ -4359,26 +4390,26 @@ class DataFetcherManager:
             supports_futu_sink = "_stage_sink" in inspect.signature(futu_get_bundle).parameters
         except (TypeError, ValueError):
             supports_futu_sink = False
-        futu_sink_lock = Lock()
         futu_attempt_sinks: List[Dict[str, Any]] = []
 
-        def _freeze_current_futu_sink() -> None:
-            with futu_sink_lock:
-                if futu_attempt_sinks:
-                    futu_attempt_sinks[-1]["closed"] = True
-
-        def _invoke_futu_bundle():
+        def _invoke_futu_bundle(sink: Optional[Dict[str, Any]] = None):
             if supports_futu_sink:
-                sink: Dict[str, Any] = {"lock": futu_sink_lock, "closed": False, "cf_snapshot": None}
-                with futu_sink_lock:
-                    futu_attempt_sinks.append(sink)
-                return futu_get_bundle(stock_code, _stage_sink=sink)
+                active_sink = sink
+                if active_sink is None:
+                    active_sink = {
+                        "lock": self._fundamental_timeout_lock,
+                        "closed": False,
+                        "cf_snapshot": None,
+                    }
+                    with self._fundamental_timeout_lock:
+                        futu_attempt_sinks.append(active_sink)
+                return futu_get_bundle(stock_code, _stage_sink=active_sink)
             return futu_get_bundle(stock_code)
 
         futu_retry_kwargs: Dict[str, Any] = {}
         try:
-            if "on_timeout" in inspect.signature(self._run_with_retry).parameters:
-                futu_retry_kwargs["on_timeout"] = _freeze_current_futu_sink
+            if supports_futu_sink and "stage_sinks" in inspect.signature(self._run_with_retry).parameters:
+                futu_retry_kwargs["stage_sinks"] = futu_attempt_sinks
         except (TypeError, ValueError):
             pass
 
@@ -4442,7 +4473,7 @@ class DataFetcherManager:
         # step (e.g. `owner_plate`) hung; if an earlier step blocked before
         # `_capital_flow` ran, `cf_snapshot` is None so unverified bundle errors
         # are never misattributed to `capital_flow`.
-        with futu_sink_lock:
+        with self._fundamental_timeout_lock:
             for s in futu_attempt_sinks:
                 s["closed"] = True
             cf_snapshots = [s.get("cf_snapshot") for s in futu_attempt_sinks if isinstance(s.get("cf_snapshot"), tuple)]
@@ -4450,7 +4481,7 @@ class DataFetcherManager:
             valid_cf_data = next((snap[0] for snap in reversed(cf_snapshots) if snap[0]), None)
             last_cf_errors = cf_snapshots[-1][1] if not valid_cf_data else []
             if valid_cf_data or last_cf_errors:
-                return _use_yfinance_with_futu_cf(last_cf_errors, valid_cf_data)
+                return _use_yfinance_with_futu_cf(last_cf_errors, valid_cf_data, futu_ms)
         return _use_yfinance()
 
     def _build_offshore_fundamental_context(
@@ -4606,7 +4637,15 @@ class DataFetcherManager:
         )
         effective_bundle_status = "failed" if has_financial_bundle_failure else raw_bundle_status
         growth_status = self._infer_block_status(growth_payload, effective_bundle_status)
-        earnings_status = self._infer_block_status(earnings_payload, effective_bundle_status)
+        earnings_status = (
+            "ok"
+            if self._earnings_block_has_values(earnings_payload)
+            else (
+                effective_bundle_status
+                if effective_bundle_status in ("failed", "partial", "not_supported")
+                else "partial"
+            )
+        )
         supplement_gaps = (
             bundle_payload.get("_supplement_gaps")
             if isinstance(bundle_payload.get("_supplement_gaps"), list)
@@ -4643,33 +4682,25 @@ class DataFetcherManager:
                 return "dividend"
             return "all"
 
-        growth_matched_errors = list(non_cf_adapter_errors)
-        earnings_matched_errors = list(non_cf_adapter_errors)
+        growth_matched_errors: List[str] = []
+        earnings_matched_errors: List[str] = []
         if unrecovered_errors:
-            if supplement_gaps:
-                has_growth_gap = any(str(gap).startswith("growth.") for gap in supplement_gaps)
-                has_income_gap = any(
-                    str(gap).startswith("earnings.financial_report.") for gap in supplement_gaps
-                )
-                has_dividend_gap = "earnings.dividend" in supplement_gaps
-            else:
-                has_growth_gap = not isinstance(growth_payload, dict) or any(
-                    not self._has_meaningful_payload(growth_payload.get(f))
-                    for f in ("revenue_yoy", "net_profit_yoy", "gross_margin")
-                )
-                yf_report = earnings_payload.get("financial_report") if isinstance(earnings_payload, dict) else None
-                yf_dividend = earnings_payload.get("dividend") if isinstance(earnings_payload, dict) else None
-                has_income_gap = (
-                    not isinstance(yf_report, dict)
-                    or not self._has_meaningful_payload(yf_report.get("revenue"))
-                    or not self._has_meaningful_payload(yf_report.get("net_profit_parent"))
-                )
-                has_dividend_gap = not self._dividend_contract_has_values(yf_dividend)
-
             rep_dict = earnings_payload.get("financial_report") if isinstance(earnings_payload, dict) else None
+            div_dict = earnings_payload.get("dividend") if isinstance(earnings_payload, dict) else None
+            has_growth_gap = not isinstance(growth_payload, dict) or any(
+                not self._has_meaningful_payload(growth_payload.get(f))
+                for f in ("revenue_yoy", "net_profit_yoy", "gross_margin")
+            )
+            has_income_gap = (
+                not isinstance(rep_dict, dict)
+                or not self._has_meaningful_payload(rep_dict.get("revenue"))
+                or not self._has_meaningful_payload(rep_dict.get("net_profit_parent"))
+            )
+            has_dividend_gap = not self._dividend_contract_has_values(div_dict)
             has_cashflow_gap = not isinstance(rep_dict, dict) or (
                 not self._has_meaningful_payload(rep_dict.get("operating_cash_flow"))
                 and not self._has_meaningful_payload(rep_dict.get("cashflow"))
+                and not self._has_meaningful_payload(rep_dict.get("cash_flow"))
             )
 
             g_errs = [
@@ -4682,16 +4713,12 @@ class DataFetcherManager:
                 or (has_cashflow_gap and _err_category(e) in {"all", "cashflow"})
                 or (has_dividend_gap and _err_category(e) in {"all", "dividend"})
             ]
+            growth_matched_errors = g_errs
+            earnings_matched_errors = e_errs
             if g_errs:
                 growth_status = "partial" if self._has_meaningful_payload(growth_payload) else "failed"
-                growth_matched_errors = g_errs
-            elif growth_status == "ok":
-                growth_matched_errors = []
             if e_errs:
                 earnings_status = "partial" if self._earnings_block_has_values(earnings_payload) else "failed"
-                earnings_matched_errors = e_errs
-            elif earnings_status == "ok":
-                earnings_matched_errors = []
 
         result_ctx["growth"] = self._build_fundamental_block(
             growth_status,
@@ -4726,10 +4753,16 @@ class DataFetcherManager:
             if isinstance(err, str) and err.startswith("capital_flow:")
         ]
         if futu_capital_flow:
+            cf_chain = (
+                list(bundle_payload.get("_futu_capital_flow_chain"))
+                if isinstance(bundle_payload.get("_futu_capital_flow_chain"), list)
+                and bundle_payload.get("_futu_capital_flow_chain")
+                else bundle_chain
+            )
             result_ctx["capital_flow"] = self._build_fundamental_block(
                 "ok" if futu_capital_flow.get("latest") or futu_capital_flow.get("rows") else "partial",
                 futu_capital_flow,
-                bundle_chain,
+                cf_chain,
                 [],
             )
         elif futu_cf_errors:
@@ -5361,26 +5394,26 @@ class DataFetcherManager:
             supports_stage_sink = "_stage_sink" in inspect.signature(adapter_get_cf).parameters
         except (TypeError, ValueError):
             supports_stage_sink = False
-        sink_lock = Lock()
         attempt_sinks: List[Dict[str, Any]] = []
 
-        def _freeze_current_cf_sink() -> None:
-            with sink_lock:
-                if attempt_sinks:
-                    attempt_sinks[-1]["closed"] = True
-
-        def _invoke_capital_flow():
+        def _invoke_capital_flow(sink: Optional[Dict[str, Any]] = None):
             if supports_stage_sink:
-                attempt_sink: Dict[str, Any] = {"lock": sink_lock, "closed": False, "snapshot": None}
-                with sink_lock:
-                    attempt_sinks.append(attempt_sink)
-                return adapter_get_cf(stock_code, _stage_sink=attempt_sink)
+                active_sink = sink
+                if active_sink is None:
+                    active_sink = {
+                        "lock": self._fundamental_timeout_lock,
+                        "closed": False,
+                        "snapshot": None,
+                    }
+                    with self._fundamental_timeout_lock:
+                        attempt_sinks.append(active_sink)
+                return adapter_get_cf(stock_code, _stage_sink=active_sink)
             return adapter_get_cf(stock_code)
 
         cf_retry_kwargs: Dict[str, Any] = {"quarantine_key": ("akshare", "capital_flow")}
         try:
-            if "on_timeout" in inspect.signature(self._run_with_retry).parameters:
-                cf_retry_kwargs["on_timeout"] = _freeze_current_cf_sink
+            if supports_stage_sink and "stage_sinks" in inspect.signature(self._run_with_retry).parameters:
+                cf_retry_kwargs["stage_sinks"] = attempt_sinks
         except (TypeError, ValueError):
             pass
 
@@ -5391,7 +5424,7 @@ class DataFetcherManager:
             **cf_retry_kwargs,
         )
         if not isinstance(payload, dict):
-            with sink_lock:
+            with self._fundamental_timeout_lock:
                 for s in attempt_sinks:
                     s["closed"] = True
                 attempt_snapshots = [s.get("snapshot") for s in attempt_sinks]

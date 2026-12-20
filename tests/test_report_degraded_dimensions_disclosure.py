@@ -3758,3 +3758,230 @@ def test_codex_round3_surgical_edge_cases():
     assert format_non_news_degraded_dimensions_line(ov_hk_cf_up, report_language="zh") == (
         "⚠️ 部分数据维度受限：资金流（超时），以下结论仅基于已获取数据。"
     )
+
+    # 12. Third-party non-TimeoutError timeout exceptions (requests.exceptions.ReadTimeout / ConnectTimeout)
+    import requests
+
+    _, err_req_read, _ = mgr_empty_to._run_with_timeout(
+        lambda: (_ for _ in ()).throw(requests.exceptions.ReadTimeout("budget exceeded")),
+        0.5,
+        "bundle",
+    )
+    _, err_req_conn, _ = mgr_empty_to._run_with_timeout(
+        lambda: (_ for _ in ()).throw(requests.exceptions.ConnectTimeout()),
+        0.5,
+        "bundle",
+    )
+    assert err_req_read == "ReadTimeout: budget exceeded"
+    assert err_req_conn == "ConnectTimeout"
+
+    # 13. Single-lock stage_sink created on calling thread BEFORE worker start & closed under _fundamental_timeout_lock
+    precreated_sinks = []
+    slow_sink_rel = threading.Event()
+    slow_sink_workers = []
+
+    def _sink_task(s):
+        assert s["lock"] is mgr_empty_to._fundamental_timeout_lock
+        slow_sink_workers.append(threading.current_thread())
+        slow_sink_rel.wait(5.0)
+        return {}
+
+    try:
+        with patch("src.config.get_config", return_value=SimpleNamespace(fundamental_retry_max=1)):
+            mgr_empty_to._run_with_retry(_sink_task, 0.03, "single_lock_probe", stage_sinks=precreated_sinks)
+        assert len(precreated_sinks) == 1 and precreated_sinks[0]["closed"] is True
+    finally:
+        slow_sink_rel.set()
+        for w in slow_sink_workers:
+            w.join(timeout=2.0)
+
+    # 14. Recovered quarterly_cashflow:TimeoutError via info.operatingCashflow must NOT bleed into partial growth
+    class _RecoveredCashflowNoGrowthTicker:
+        def __init__(self, _sym):
+            self.info = {
+                "totalRevenue": 100.0,
+                "profitMargins": 0.1,
+                "operatingCashflow": 10.0,
+                "trailingAnnualDividendRate": 1.0,
+                "currentPrice": 50.0,
+            }
+            self.dividends = pd.Series([0.5, 0.5], index=pd.to_datetime(["2026-01-15", "2026-04-15"]))
+
+        @property
+        def quarterly_income_stmt(self):
+            return pd.DataFrame()
+
+        @property
+        def quarterly_cashflow(self):
+            raise TimeoutError()
+
+    with (
+        patch.dict(sys.modules, {"yfinance": SimpleNamespace(Ticker=_RecoveredCashflowNoGrowthTicker)}),
+        patch("src.config.get_config", return_value=offshore_cfg),
+    ):
+        mgr_rec_cf = DataFetcherManager(fetchers=[])
+        mgr_rec_cf._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+        mgr_rec_cf._yfinance_fundamental_adapter = YfinanceFundamentalAdapter()
+        ctx_rec_cf = mgr_rec_cf._build_offshore_fundamental_context(
+            "AAPL", market="us", realtime_quote=hk_quote
+        )
+    assert ctx_rec_cf["earnings"]["status"] == "ok"
+    assert ctx_rec_cf["growth"]["status"] == "partial"
+    assert ctx_rec_cf["growth"]["errors"] == []
+    ov_rec_cf = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="AAPL",
+                stock_name="Apple",
+                market="us",
+                chip_data=None,
+                fundamental_context=ctx_rec_cf,
+                metadata={"query_id": "q-no-cf-bleed", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_rec_cf, report_language="zh") == (
+        "⚠️ 部分数据维度受限：基本面（部分缺失），以下结论仅基于已获取数据。"
+    )
+
+    # 15. HK supplement contract: Futu financial_report.cash_flow & non-yfinance basic_eps must NOT false-trigger timeout,
+    # and Futu valid capital_flow preserved across owner_plate hang keeps futu.capital_flow in source_chain
+    mgr_hk_contract = DataFetcherManager(fetchers=[])
+    mgr_hk_contract._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+    mgr_hk_contract._yfinance_fundamental_adapter = Mock()
+    mgr_hk_contract._yfinance_fundamental_adapter.get_fundamental_bundle.return_value = {
+        "status": "not_supported",
+        "growth": {},
+        "earnings": {},
+        "belong_boards": [],
+        "source_chain": [],
+        "errors": ["quarterly_income_stmt:TimeoutError", "quarterly_cashflow:TimeoutError"],
+    }
+    with (
+        patch("src.config.get_config", return_value=offshore_cfg),
+        patch.object(FutuFetcher, "has_configured_endpoint", return_value=True),
+        patch.object(
+            FutuFundamentalAdapter,
+            "get_fundamental_bundle",
+            return_value={
+                "status": "partial",
+                "growth": {"revenue_yoy": 10.0, "net_profit_yoy": 12.0, "gross_margin": 40.0},
+                "earnings": {
+                    "financial_report": {
+                        "revenue": 1e11,
+                        "net_profit_parent": 3e10,
+                        "basic_eps": None,
+                        "gross_profit": 4e10,
+                        "cash_flow": {"经营活动产生的现金流量净额": 45.0},
+                    },
+                    "dividend": {},
+                },
+                "institution": {},
+                "capital_flow": {"latest": {"main_in_flow": 50.0}},
+                "belong_boards": [],
+                "source_chain": [{"provider": "futu.financials", "result": "ok", "duration_ms": 2}],
+                "errors": [],
+            },
+        ),
+    ):
+        mgr_hk_contract._futu_fundamental_fetcher = Mock()
+        ctx_hk_contract = mgr_hk_contract._build_offshore_fundamental_context(
+            "HK00700", market="hk", realtime_quote=hk_quote
+        )
+    ov_hk_contract = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="HK00700",
+                stock_name="腾讯控股",
+                market="hk",
+                chip_data=None,
+                fundamental_context=ctx_hk_contract,
+                metadata={"query_id": "q-hk-cash-flow-eps", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_hk_contract, report_language="zh") == ""
+
+    # 16. Metadata-only currency="USD" with dividend (earnings="ok" from manager) must NOT wipe prefetch partial timeout
+    next_ok_metadata_only = {
+        "market": "us",
+        "status": "ok",
+        "coverage": {"valuation": "ok", "growth": "ok", "earnings": "ok"},
+        "valuation": {"status": "ok", "data": {"pe_ratio": 25.0}, "errors": []},
+        "growth": {"status": "ok", "data": {"revenue_yoy": 10.0}, "errors": []},
+        "earnings": {
+            "status": "ok",
+            "data": {
+                "financial_report": {"currency": "USD", "revenue": None, "net_profit_parent": None},
+                "dividend": {"ttm_cash_dividend_per_share": 1.0, "ttm_dividend_yield_pct": 1.0},
+            },
+            "errors": [],
+        },
+        "errors": [],
+    }
+    merged_ok_meta, changed_ok_meta = pipeline._merge_agent_fundamental_context_overlay(
+        prev_div_only, next_ok_metadata_only, code="AAPL"
+    )
+    assert changed_ok_meta is False
+    assert "income_stmt:TimeoutError" in merged_ok_meta["earnings"]["errors"]
+
+    # 17. Arrival-order independence between capital_flow_block and fundamental_context over synthetic failed context
+    art_cf_valid = CapturedDataArtifact(
+        kind="capital_flow_block",
+        stock_code="600519",
+        query_code="600519",
+        asset_type="stock",
+        payload={
+            "status": "ok",
+            "data": {"stock_flow": {"main_net_inflow": 2.0e8}, "sector_rankings": {}},
+            "errors": [],
+        },
+    )
+    art_fund_val_ns = CapturedDataArtifact(
+        kind="fundamental_context",
+        stock_code="600519",
+        query_code="600519",
+        asset_type="stock",
+        payload={
+            "market": "cn",
+            "status": "partial",
+            "coverage": {
+                "valuation": "not_supported",
+                "growth": "ok",
+                "earnings": "ok",
+                "institution": "ok",
+                "capital_flow": "failed",
+                "dragon_tiger": "ok",
+                "boards": "ok",
+            },
+            "valuation": {"status": "not_supported", "data": {}, "errors": ["not supported"]},
+            "growth": {"status": "ok", "data": {"revenue_yoy": 15.0}, "errors": []},
+            "earnings": {"status": "ok", "data": {"financial_report": {"revenue": 1e11}}, "errors": []},
+            "institution": {"status": "ok", "data": {"top10_holders": [{"name": "茅台"}]}, "errors": []},
+            "capital_flow": {"status": "failed", "data": {}, "errors": ["stock_individual_fund_flow:ReadTimeout"]},
+            "dragon_tiger": {"status": "ok", "data": {}, "errors": []},
+            "boards": {"status": "ok", "data": {"boards": [{"name": "白酒"}]}, "errors": []},
+            "errors": ["stock_individual_fund_flow:ReadTimeout"],
+        },
+    )
+    for order_idx, artifacts_seq in enumerate(([art_cf_valid, art_fund_val_ns], [art_fund_val_ns, art_cf_valid])):
+        ov_ord = pipeline._build_post_agent_overview_overlay(
+            base_overview=base_syn_ov,
+            captured_artifacts=artifacts_seq,
+            code="600519",
+            stock_name="贵州茅台",
+            market="cn",
+            phase=None,
+            initial_context={
+                "realtime_quote": {"price": 1880.0},
+                "trend_result": {"trend_status": "多头", "ma5": 1850.0},
+                "fundamental_context": synthetic_prev,
+            },
+            analysis_context={"today": {"close": 1880.0}, "yesterday": {"close": 1860.0}},
+            fundamental_context=synthetic_prev,
+            portfolio_context=None,
+            analysis_target=None,
+            report_language="zh",
+            query_id=f"q-order-{order_idx}",
+        )
+        assert format_non_news_degraded_dimensions_line(ov_ord, report_language="zh") == ""
