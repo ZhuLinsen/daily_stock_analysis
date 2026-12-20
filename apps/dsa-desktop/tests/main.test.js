@@ -350,9 +350,10 @@ test('resolveDesktopConnectHost keeps desktop navigation local for public binds'
   const mainModule = loadMainModule(t);
 
   assert.equal(mainModule.resolveDesktopConnectHost('0.0.0.0'), '127.0.0.1');
-  assert.equal(mainModule.resolveDesktopConnectHost('::'), '127.0.0.1');
+  assert.equal(mainModule.resolveDesktopConnectHost('::'), '::1');
   assert.equal(mainModule.resolveDesktopConnectHost('*'), '127.0.0.1');
-  assert.equal(mainModule.resolveDesktopConnectHost('[::]'), '127.0.0.1');
+  assert.equal(mainModule.resolveDesktopConnectHost('[::]'), '::1');
+  assert.equal(mainModule.resolveDesktopConnectHost('[::1]'), '::1');
   assert.equal(mainModule.resolveDesktopConnectHost('192.168.1.9'), '192.168.1.9');
 });
 
@@ -4912,7 +4913,8 @@ test('desktop startup retries next port when backend exits with FastAPI port una
         proc.stderr = new EventEmitter();
 
         if (port === 8000) {
-          // Emit exit before final stdout chunk + close to verify output-drain race safety.
+          // Emit exit immediately, then emit final stdout chunks + close AFTER
+          // waitForHealth aborts (~250ms) so waitForOutputDrain() is truly exercised.
           process.nextTick(() => {
             proc.exitCode = 1;
             proc.emit('exit', 1, null);
@@ -4920,7 +4922,7 @@ test('desktop startup retries next port when backend exits with FastAPI port una
               proc.stdout.emit('data', Buffer.from('Failed to start FastAPI server: FastAPI port '));
               proc.stdout.emit('data', Buffer.from('is not available: 127.0.0.1:8000\n'));
               proc.emit('close', 1, null);
-            }, 20);
+            }, 290);
           });
         }
         return proc;
@@ -5047,4 +5049,779 @@ test('desktop startup does not retry next port on non-port backend failures', as
   await readyCallback();
 
   assert.deepEqual(spawnedPorts, [8000]);
+});
+
+test('findAvailablePort treats ETIMEDOUT as busy, settles on silent close, and strips IPv6 brackets when binding', async (t) => {
+  const listenedHosts = [];
+  const fakeNet = {
+    createConnection: ({ port }) => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        if (port === 8000) {
+          socket.emit('error', Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }));
+        } else {
+          socket.emit('close');
+        }
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = (_port, host) => {
+        listenedHosts.push(host);
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (cb) cb();
+      };
+      return server;
+    },
+  };
+
+  const mainModule = loadMainModule(t, { platform: 'darwin', net: fakeNet });
+  const selected = await mainModule.findAvailablePort(8000, 8005, '[::1]');
+
+  assert.equal(selected, 8001);
+  assert.deepEqual(listenedHosts, ['::1']);
+});
+
+test('desktop startup does not spawn a port-conflict retry after before-quit fires during output drain', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-quit-during-retry-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  let readyCallback = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return false; }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: () => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      process.nextTick(() => {
+        req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args) => {
+        const portIndex = args.indexOf('--port');
+        spawnedPorts.push(Number(args[portIndex + 1]));
+        const proc = new EventEmitter();
+        proc.pid = 7200;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        process.nextTick(() => {
+          proc.exitCode = 1;
+          proc.emit('exit', 1, null);
+          setTimeout(() => {
+            proc.stdout.emit('data', Buffer.from('FastAPI port is not available: 127.0.0.1:8000\n'));
+            void mainModule.handleAppBeforeQuit({});
+            proc.emit('close', 1, null);
+          }, 290);
+        });
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  await readyCallback();
+
+  assert.deepEqual(spawnedPorts, [8000]);
+});
+
+test('IPv6 bind hosts strip brackets in backend args while keeping bracketed IPv6 URLs', (t) => {
+  const mainModule = loadMainModule(t, { platform: 'darwin' });
+
+  assert.deepEqual(mainModule.buildBackendArgs({ host: '[::1]', port: 8000 }), [
+    '--serve-only',
+    '--host',
+    '::1',
+    '--port',
+    '8000',
+  ]);
+  assert.deepEqual(mainModule.buildBackendArgs({ host: '[::]', port: 8000 }), [
+    '--serve-only',
+    '--host',
+    '::',
+    '--port',
+    '8000',
+  ]);
+
+  const ipv6LoopbackConnect = mainModule.resolveDesktopConnectHost('[::1]');
+  const ipv6WildcardConnect = mainModule.resolveDesktopConnectHost('::');
+  assert.equal(ipv6LoopbackConnect, '::1');
+  assert.equal(ipv6WildcardConnect, '::1');
+  assert.equal(mainModule.buildBackendUrl(ipv6LoopbackConnect, 8000, '/api/health'), 'http://[::1]:8000/api/health');
+  assert.equal(mainModule.buildBackendUrl(ipv6WildcardConnect, 8000, '/api/health'), 'http://[::1]:8000/api/health');
+});
+
+test('findAvailablePort falls through to bind check on non-loopback probe timeout while skipping active peers', async (t) => {
+  const boundPorts = [];
+  const fakeNet = {
+    createConnection: ({ port }) => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        if (port === 8000) {
+          socket.emit('connect');
+        } else if (port === 8001) {
+          socket.emit('error', Object.assign(new Error('reset'), { code: 'ECONNRESET' }));
+        } else if (port === 8002) {
+          // Simulate Windows slow RST on a closed non-loopback local IP hitting timeout.
+          socket.emit('timeout');
+        } else {
+          socket.emit('error', Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }));
+        }
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = (port) => {
+        boundPorts.push(port);
+        process.nextTick(() => {
+          if (port === 8002) {
+            server.emit('error', Object.assign(new Error('in use'), { code: 'EADDRINUSE' }));
+          } else {
+            server.emit('listening');
+          }
+        });
+      };
+      server.close = (cb) => {
+        if (cb) cb();
+      };
+      return server;
+    },
+  };
+
+  const mainModule = loadMainModule(t, { platform: 'win32', net: fakeNet });
+  const selected = await mainModule.findAvailablePort(8000, 8005, '192.168.1.5');
+
+  assert.equal(selected, 8003);
+  // Active peers (8000/8001) were skipped without binding; timed-out non-loopback ports fell through to bind check.
+  assert.deepEqual(boundPorts, [8002, 8003]);
+});
+
+test('desktop startup retries next port on Uvicorn Address already in use and WinError 10048 races, but not bad bind host', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-uvicorn-race-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  const loadedUrls = [];
+  let readyCallback = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL(url) {
+      loadedUrls.push(url);
+      return Promise.resolve();
+    }
+    isDestroyed() { return false; }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  let activeToken = '';
+  const fakeHttp = {
+    get: (url, options, callback) => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      const parsed = new URL(url);
+      if (Number(parsed.port) === 8002) {
+        const challenge = options.headers['X-DSA-Desktop-Challenge'];
+        const proof = mainModule.computeDesktopHealthProof(activeToken, challenge);
+        process.nextTick(() => {
+          const res = new EventEmitter();
+          res.statusCode = 200;
+          res.headers = { 'x-dsa-desktop-health-proof': proof };
+          res.resume = () => undefined;
+          callback(res);
+          res.emit('data', JSON.stringify({ status: 'ok' }));
+          res.emit('end');
+        });
+      } else {
+        process.nextTick(() => {
+          req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+        });
+      }
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args, options) => {
+        const port = Number(args[args.indexOf('--port') + 1]);
+        spawnedPorts.push(port);
+        activeToken = options.env.DSA_DESKTOP_SESSION_TOKEN;
+        const proc = new EventEmitter();
+        proc.pid = 7300 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        if (port === 8000) {
+          process.nextTick(() => {
+            proc.stderr.emit(
+              'data',
+              Buffer.from("ERROR:    [Errno 48] error while attempting to bind on address ('127.0.0.1', 8000): address already in use\n")
+            );
+            proc.exitCode = 1;
+            proc.emit('exit', 1, null);
+            proc.emit('close', 1, null);
+          });
+        } else if (port === 8001) {
+          process.nextTick(() => {
+            proc.stderr.emit(
+              'data',
+              Buffer.from("ERROR:    [WinError 10048] error while attempting to bind on address ('127.0.0.1', 8001): only one usage of each socket address\n")
+            );
+            proc.exitCode = 1;
+            proc.emit('exit', 1, null);
+            proc.emit('close', 1, null);
+          });
+        }
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      "ERROR:    [Errno 99] error while attempting to bind on address ('10.99.99.99', 8000): cannot assign requested address"
+    ),
+    false
+  );
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput('WARNING: upstream peer reported EADDRINUSE before ModuleNotFoundError'),
+    false
+  );
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      "ERROR:    [WinError 10048] error while attempting to bind on address ('127.0.0.1', 8000): 通常每个套接字地址(协议/网络地址/端口)只允许使用一次。"
+    ),
+    true
+  );
+
+  await readyCallback();
+
+  assert.deepEqual(spawnedPorts, [8000, 8001, 8002]);
+  assert.equal(loadedUrls.length, 1);
+  assert.match(loadedUrls[0], /^http:\/\/127\.0\.0\.1:8002\//);
+});
+
+test('macOS closing the last window during output drain or port probe cancels startup retry without before-quit', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-mac-window-close-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  const appListeners = new Map();
+  let readyCallback = null;
+  let createdWindow = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this._destroyed = false;
+      createdWindow = this;
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return this._destroyed; }
+    closeForTest() {
+      this._destroyed = true;
+      this.emit('closed');
+      const onAllClosed = appListeners.get('window-all-closed');
+      if (onAllClosed) {
+        onAllClosed();
+      }
+    }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: () => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      process.nextTick(() => {
+        req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return req;
+    },
+  };
+
+  loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args) => {
+        const port = Number(args[args.indexOf('--port') + 1]);
+        spawnedPorts.push(port);
+        const proc = new EventEmitter();
+        proc.pid = 7400 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        process.nextTick(() => {
+          proc.exitCode = 1;
+          proc.emit('exit', 1, null);
+          setTimeout(() => {
+            proc.stdout.emit('data', Buffer.from('FastAPI port is not available: 127.0.0.1:8000\n'));
+            // Simulate macOS closing the last window during output drain without firing before-quit.
+            createdWindow.closeForTest();
+            proc.emit('close', 1, null);
+          }, 290);
+        });
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      on: (eventName, handler) => {
+        appListeners.set(eventName, handler);
+      },
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  await readyCallback();
+
+  assert.deepEqual(spawnedPorts, [8000]);
+});
+
+test('closing the window during manual retry stopBackend aborts before spawning an orphaned backend', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-retry-close-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  const appListeners = new Map();
+  let readyCallback = null;
+  let activeWindow = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this._destroyed = false;
+      activeWindow = this;
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return this._destroyed; }
+    closeForTest() {
+      this._destroyed = true;
+      this.emit('closed');
+      const onAllClosed = appListeners.get('window-all-closed');
+      if (onAllClosed) onAllClosed();
+    }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: () => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      process.nextTick(() => {
+        req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args) => {
+        spawnedPorts.push(Number(args[args.indexOf('--port') + 1]));
+        const proc = new EventEmitter();
+        proc.pid = 7500 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        process.nextTick(() => {
+          proc.stderr.emit('data', Buffer.from('ModuleNotFoundError: No module named fastapi\n'));
+          proc.exitCode = 1;
+          proc.emit('exit', 1, null);
+          proc.emit('close', 1, null);
+        });
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      on: (eventName, handler) => {
+        appListeners.set(eventName, handler);
+      },
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  // Initial startup fails on port 8000 -> enters ERROR state.
+  await readyCallback();
+  assert.deepEqual(spawnedPorts, [8000]);
+
+  // Simulate a lingering previous backend whose stopBackend() takes 30ms; close window mid-stop.
+  const lingeringBackend = new EventEmitter();
+  lingeringBackend.pid = 7599;
+  lingeringBackend.exitCode = null;
+  lingeringBackend.signalCode = null;
+  lingeringBackend.kill = () => {
+    setTimeout(() => {
+      activeWindow.closeForTest();
+      lingeringBackend.exitCode = 0;
+      lingeringBackend.emit('exit', 0, null);
+    }, 30);
+  };
+  mainModule.__setBackendProcessForTest(lingeringBackend);
+  t.after(() => mainModule.__setBackendProcessForTest(null));
+
+  const retryHandler = mainModule.__getIpcMainHandler('desktop:retry-startup');
+  await retryHandler();
+
+  assert.deepEqual(spawnedPorts, [8000]);
+});
+
+test('macOS activate reopening a window while an aborted startup unwinds drains pending startup and loads UI', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-mac-reopen-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  const loadedUrls = [];
+  const appListeners = new Map();
+  const openWindows = [];
+  let readyCallback = null;
+  let releaseFirstProbe = null;
+  let probeCallCount = 0;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this._destroyed = false;
+      openWindows.push(this);
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    static getAllWindows() {
+      return openWindows.filter((win) => !win.isDestroyed());
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL(url) {
+      loadedUrls.push(url);
+      return Promise.resolve();
+    }
+    isDestroyed() { return this._destroyed; }
+    closeForTest() {
+      this._destroyed = true;
+      this.emit('closed');
+      const onAllClosed = appListeners.get('window-all-closed');
+      if (onAllClosed) onAllClosed();
+    }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      probeCallCount += 1;
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      if (probeCallCount === 1) {
+        // Hold window A's port probe open so window B arrives via activate while run A is still in flight.
+        releaseFirstProbe = () => {
+          socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+        };
+      } else {
+        process.nextTick(() => {
+          socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+        });
+      }
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  let activeToken = '';
+  const fakeHttp = {
+    get: (_url, options, callback) => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      const challenge = options.headers['X-DSA-Desktop-Challenge'];
+      const proof = mainModule.computeDesktopHealthProof(activeToken, challenge);
+      process.nextTick(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.headers = { 'x-dsa-desktop-health-proof': proof };
+        res.resume = () => undefined;
+        callback(res);
+        res.emit('data', JSON.stringify({ status: 'ok' }));
+        res.emit('end');
+      });
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args, options) => {
+        const port = Number(args[args.indexOf('--port') + 1]);
+        spawnedPorts.push(port);
+        activeToken = options.env.DSA_DESKTOP_SESSION_TOKEN;
+        const proc = new EventEmitter();
+        proc.pid = 7600 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      on: (eventName, handler) => {
+        appListeners.set(eventName, handler);
+      },
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  // Start window A; wait until run A is blocked inside findAvailablePort().
+  const firstStartPromise = readyCallback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(typeof releaseFirstProbe, 'function');
+
+  // Close window A and immediately click Dock icon (activate) while run A is still unwinding.
+  openWindows[0].closeForTest();
+  const activateHandler = appListeners.get('activate');
+  assert.equal(typeof activateHandler, 'function');
+  activateHandler();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // Release window A's probe so run A unwinds and drains pending startup for window B.
+  releaseFirstProbe();
+  await firstStartPromise;
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  assert.equal(openWindows.length, 2);
+  assert.deepEqual(spawnedPorts, [8000]);
+  assert.equal(loadedUrls.length, 1);
+  assert.match(loadedUrls[0], /^http:\/\/127\.0\.0\.1:8000\//);
+  const finalState = await mainModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(finalState.stage, mainModule.STARTUP_STAGE.READY);
 });

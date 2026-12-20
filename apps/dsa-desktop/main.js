@@ -31,6 +31,11 @@ let desktopBackendOrigin = '';
 let desktopSessionToken = '';
 let isQuittingAfterBackendStop = false;
 let quitBackendStopInFlight = false;
+let startupLifecycleGeneration = 0;
+let activeStartupAbortCheck = null;
+let pendingStartupOptions = null;
+let pendingStartupPromise = null;
+let resolvePendingStartup = null;
 const guardedDesktopSessions = new WeakSet();
 
 const STARTUP_STAGE = {
@@ -68,8 +73,13 @@ const ALLOWED_EXTERNAL_PROTOCOLS = Object.freeze(new Set(['http:', 'https:']));
 const DESKTOP_QUIT_STOP_TIMEOUT_MS = 5000;
 const DESKTOP_QUIT_SIGKILL_AFTER_MS = 2000;
 const DESKTOP_PORT_PROBE_TIMEOUT_MS = 150;
-const DESKTOP_BACKEND_PORT_UNAVAILABLE_MARKER = 'FastAPI port is not available:';
 const DESKTOP_STARTUP_PORT_RETRY_LIMIT = 5;
+const LOOPBACK_PROBE_HOSTS = Object.freeze(new Set(['127.0.0.1', '::1', 'localhost']));
+const DESKTOP_BACKEND_PORT_CONFLICT_PATTERNS = Object.freeze([
+  /FastAPI port is not available:/i,
+  /error while attempting to bind on address[^\r\n]*(?:address already in use|winerror\s*10048|errno\s*(?:48|98)\b|eaddrinuse|only one usage of each socket address|通常每个套接字地址)/i,
+  /\[(?:errno\s*(?:48|98)|winerror\s*10048)\][^\r\n]*(?:address already in use|only one usage of each socket address|通常每个套接字地址)/i,
+]);
 const DESKTOP_SHARE_IMAGE_WIDTH = 1080;
 const DESKTOP_SHARE_IMAGE_INITIAL_HEIGHT = 720;
 const DESKTOP_SHARE_IMAGE_MAX_HEIGHT = 20000;
@@ -1654,13 +1664,22 @@ function normalizeBackendHost(value, fallback = '') {
   return normalized || fallback;
 }
 
+function stripIpv6Brackets(host) {
+  const normalized = normalizeBackendHost(host);
+  if (normalized.startsWith('[') && normalized.endsWith(']')) {
+    return normalized.slice(1, -1).trim();
+  }
+  return normalized;
+}
+
 function normalizeBackendBindHost(value, fallback = DESKTOP_BACKEND_DEFAULT_HOST) {
-  const host = normalizeBackendHost(value, fallback);
+  const rawHost = normalizeBackendHost(value, fallback);
+  const host = stripIpv6Brackets(rawHost) || fallback;
   const lowerHost = host.toLowerCase();
   if (lowerHost === '*') {
     return '0.0.0.0';
   }
-  if (lowerHost === '[::]') {
+  if (lowerHost === '::') {
     return '::';
   }
   return host;
@@ -1781,7 +1800,11 @@ function resolveBackendBindHost({
 
 function resolveDesktopConnectHost(bindHost) {
   const host = normalizeBackendBindHost(bindHost, DESKTOP_BACKEND_DEFAULT_HOST);
-  if (PUBLIC_BIND_HOSTS.has(host.toLowerCase())) {
+  const lowerHost = host.toLowerCase();
+  if (lowerHost === '::') {
+    return '::1';
+  }
+  if (PUBLIC_BIND_HOSTS.has(lowerHost)) {
     return DESKTOP_BACKEND_DEFAULT_HOST;
   }
   return host;
@@ -2180,12 +2203,15 @@ function ensureEnvFile(envPath) {
   fs.writeFileSync(envPath, '# Configure your API keys and stock list here.\n', 'utf-8');
 }
 
-function stripIpv6Brackets(host) {
-  const normalized = normalizeBackendHost(host);
-  if (normalized.startsWith('[') && normalized.endsWith(']')) {
-    return normalized.slice(1, -1);
+function isLoopbackProbeHost(host) {
+  return LOOPBACK_PROBE_HOSTS.has(stripIpv6Brackets(host).toLowerCase());
+}
+
+function hasBackendPortConflictOutput(text) {
+  if (!text) {
+    return false;
   }
-  return normalized;
+  return DESKTOP_BACKEND_PORT_CONFLICT_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 function resolvePortProbeHosts(bindHost) {
@@ -2207,6 +2233,7 @@ function isPortAcceptingConnection(port, probeHost, timeoutMs = DESKTOP_PORT_PRO
   if (typeof net.createConnection !== 'function') {
     return Promise.resolve(false);
   }
+  const treatTimeoutAsBusy = isLoopbackProbeHost(probeHost);
 
   return new Promise((resolve) => {
     let settled = false;
@@ -2234,26 +2261,48 @@ function isPortAcceptingConnection(port, probeHost, timeoutMs = DESKTOP_PORT_PRO
     // destroying it after connect/timeout never raises an unhandled error event.
     socket.on('error', (error) => {
       const code = error && typeof error.code === 'string' ? error.code : '';
-      finish(code === 'ECONNRESET');
+      if (code === 'ECONNRESET') {
+        finish(true);
+        return;
+      }
+      if (code === 'ETIMEDOUT') {
+        finish(treatTimeoutAsBusy);
+        return;
+      }
+      finish(false);
     });
     if (typeof socket.setTimeout === 'function') {
       socket.setTimeout(timeoutMs);
     }
     socket.once('connect', () => finish(true));
-    socket.once('timeout', () => finish(true));
+    socket.once('timeout', () => finish(treatTimeoutAsBusy));
+    socket.once('close', () => finish(false));
   });
 }
 
 function canBindPort(port, bindHost) {
+  const listenHost = stripIpv6Brackets(bindHost) || DESKTOP_BACKEND_DEFAULT_HOST;
   return new Promise((resolve) => {
     const server = net.createServer();
+    let settled = false;
+    const finish = (available) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(available);
+    };
     server.once('error', () => {
-      resolve(false);
+      finish(false);
     });
     server.once('listening', () => {
-      server.close(() => resolve(true));
+      server.close(() => finish(true));
     });
-    server.listen(port, bindHost);
+    try {
+      server.listen(port, listenHost);
+    } catch (_error) {
+      finish(false);
+    }
   });
 }
 
@@ -2522,7 +2571,7 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
   }
 
   let portUnavailable = false;
-  const maxOutputTailLength = 256;
+  const maxOutputTailLength = 512;
   let stdoutTail = '';
   let stderrTail = '';
   const trackPortUnavailableOutput = (chunkText, isStderr) => {
@@ -2531,7 +2580,7 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
     }
     const previousTail = isStderr ? stderrTail : stdoutTail;
     const combined = `${previousTail}${chunkText}`;
-    if (combined.includes(DESKTOP_BACKEND_PORT_UNAVAILABLE_MARKER)) {
+    if (hasBackendPortConflictOutput(combined)) {
       portUnavailable = true;
     }
     const nextTail = combined.slice(-maxOutputTailLength);
@@ -3435,10 +3484,42 @@ async function runDesktopStartupSequence({
   isRetry = false,
 } = {}) {
   if (startupLaunchInFlight) {
+    if (
+      !isQuittingAfterBackendStop &&
+      !quitBackendStopInFlight &&
+      typeof activeStartupAbortCheck === 'function' &&
+      activeStartupAbortCheck()
+    ) {
+      pendingStartupOptions = {
+        restoreFailed,
+        restoreResult,
+        macMigrationResult,
+        isRetry,
+      };
+      if (!pendingStartupPromise) {
+        pendingStartupPromise = new Promise((resolve) => {
+          resolvePendingStartup = resolve;
+        });
+      }
+      return pendingStartupPromise;
+    }
     return desktopStartupState || buildStartupState();
   }
   startupLaunchInFlight = true;
   lastStartupRestoreFailed = Boolean(restoreFailed);
+
+  const startupWindow = mainWindow;
+  const startupGeneration = startupLifecycleGeneration;
+  const isStartupAborted = () =>
+    isQuittingAfterBackendStop ||
+    quitBackendStopInFlight ||
+    startupGeneration !== startupLifecycleGeneration ||
+    Boolean(
+      startupWindow &&
+        ((typeof startupWindow.isDestroyed === 'function' && startupWindow.isDestroyed()) ||
+          mainWindow !== startupWindow)
+    );
+  activeStartupAbortCheck = isStartupAborted;
 
   const loadingPath = path.join(__dirname, 'renderer', 'loading.html');
   const startupStartedAt = Date.now();
@@ -3454,6 +3535,9 @@ async function runDesktopStartupSequence({
     if (isRetry) {
       logStartup('Retrying desktop startup sequence');
       const previousStopped = await stopBackend();
+      if (isStartupAborted()) {
+        return desktopStartupState;
+      }
       const previousStillRunning = Boolean(
         backendProcess && backendProcess.exitCode === null && !backendProcess.signalCode
       );
@@ -3546,10 +3630,28 @@ async function runDesktopStartupSequence({
     let healthInfo = null;
 
     for (let portAttempt = 1; portAttempt <= DESKTOP_STARTUP_PORT_RETRY_LIMIT; portAttempt += 1) {
+      if (isStartupAborted()) {
+        return desktopStartupState;
+      }
+      currentPhase = STARTUP_STAGE.INITIALIZING;
+      if (portAttempt > 1) {
+        setDesktopStartupState({
+          stage: STARTUP_STAGE.INITIALIZING,
+          failedStage: null,
+          error: null,
+          port: null,
+          host: backendConnectHost,
+          elapsedMs: Date.now() - startupStartedAt,
+          attempts: 0,
+        });
+      }
       const portFindStartedAt = Date.now();
       desktopBackendOrigin = '';
       desktopSessionToken = '';
       port = await findAvailablePort(nextStartPort, startPortMax, backendBindHost);
+      if (isStartupAborted()) {
+        return desktopStartupState;
+      }
       logStartup(`Using port ${port} (selected in ${Date.now() - portFindStartedAt}ms)`);
 
       currentPhase = STARTUP_STAGE.STARTING_BACKEND;
@@ -3564,8 +3666,10 @@ async function runDesktopStartupSequence({
       });
 
       let launchInfo = null;
+      let launchedProcess = null;
       try {
         launchInfo = startBackend({ port, envFile: envPath, dbPath, logDir, host: backendBindHost });
+        launchedProcess = backendProcess;
         launchSessionToken = launchInfo.sessionToken;
         logStartup(`Backend launch mode=${launchInfo.mode}`);
         logStartup(`Backend launch command=${launchInfo.command}`);
@@ -3584,6 +3688,15 @@ async function runDesktopStartupSequence({
         if (mainWindow && !mainWindow.isDestroyed() && !isWindowOnLoadingPage()) {
           await mainWindow.loadFile(loadingPath);
         }
+        return desktopStartupState;
+      }
+
+      if (isStartupAborted()) {
+        if (launchedProcess && backendProcess === launchedProcess && hasRunningBackendProcess()) {
+          await stopBackend();
+        }
+        desktopBackendOrigin = '';
+        desktopSessionToken = '';
         return desktopStartupState;
       }
 
@@ -3659,6 +3772,9 @@ async function runDesktopStartupSequence({
           250,
           1500,
           () => {
+            if (isStartupAborted()) {
+              return 'desktop window closed or app quitting';
+            }
             if (backendStartError) {
               return `backend start error: ${backendStartError.message}`;
             }
@@ -3678,16 +3794,33 @@ async function runDesktopStartupSequence({
         );
         break;
       } catch (healthError) {
+        if (isStartupAborted()) {
+          if (launchedProcess && backendProcess === launchedProcess && hasRunningBackendProcess()) {
+            await stopBackend();
+          }
+          desktopBackendOrigin = '';
+          desktopSessionToken = '';
+          return desktopStartupState;
+        }
         const backendExited = !backendProcess || backendProcess.exitCode !== null || Boolean(backendProcess.signalCode);
         if (backendExited && launchInfo && typeof launchInfo.waitForOutputDrain === 'function') {
           await launchInfo.waitForOutputDrain();
         }
-        const canRetryNextPort =
+        if (isStartupAborted()) {
+          if (launchedProcess && backendProcess === launchedProcess && hasRunningBackendProcess()) {
+            await stopBackend();
+          }
+          desktopBackendOrigin = '';
+          desktopSessionToken = '';
+          return desktopStartupState;
+        }
+        const reportedPortConflict =
           backendExited &&
-          !isQuittingAfterBackendStop &&
           launchInfo &&
           typeof launchInfo.isPortUnavailable === 'function' &&
-          launchInfo.isPortUnavailable() &&
+          launchInfo.isPortUnavailable();
+        const canRetryNextPort =
+          reportedPortConflict &&
           port < startPortMax &&
           portAttempt < DESKTOP_STARTUP_PORT_RETRY_LIMIT;
 
@@ -3699,8 +3832,21 @@ async function runDesktopStartupSequence({
           nextStartPort = port + 1;
           continue;
         }
+        if (reportedPortConflict) {
+          throw new Error(
+            `Backend port conflict persisted after ${portAttempt} attempt(s) (last port ${port}, range ${startPortMin}-${startPortMax}): ${healthError.message}`
+          );
+        }
         throw healthError;
       }
+    }
+    if (isStartupAborted()) {
+      if (hasRunningBackendProcess()) {
+        await stopBackend();
+      }
+      desktopBackendOrigin = '';
+      desktopSessionToken = '';
+      return desktopStartupState;
     }
     logStartup(`Backend ready in ${healthInfo.elapsedMs}ms (${healthInfo.attempts} probes)`);
 
@@ -3717,6 +3863,14 @@ async function runDesktopStartupSequence({
     const mainPageUrl = buildMainPageUrl(port, Date.now(), backendConnectHost);
     desktopBackendOrigin = new URL(mainPageUrl).origin;
     await configureDesktopSessionCookie(mainWindow, mainPageUrl, { token: launchSessionToken });
+    if (isStartupAborted()) {
+      if (hasRunningBackendProcess()) {
+        await stopBackend();
+      }
+      desktopBackendOrigin = '';
+      desktopSessionToken = '';
+      return desktopStartupState;
+    }
     await mainWindow.loadURL(mainPageUrl);
     logStartup(`Main page loadURL resolved in ${Date.now() - mainPageStartedAt}ms url=${mainPageUrl}`);
     logStartup(`Main UI loaded in ${Date.now() - startupStartedAt}ms`);
@@ -3747,6 +3901,30 @@ async function runDesktopStartupSequence({
     return desktopStartupState;
   } finally {
     startupLaunchInFlight = false;
+    activeStartupAbortCheck = null;
+    if (pendingStartupOptions) {
+      const nextOptions = pendingStartupOptions;
+      const resolveQueued = resolvePendingStartup;
+      pendingStartupOptions = null;
+      pendingStartupPromise = null;
+      resolvePendingStartup = null;
+      if (
+        !isQuittingAfterBackendStop &&
+        !quitBackendStopInFlight &&
+        mainWindow &&
+        (typeof mainWindow.isDestroyed !== 'function' || !mainWindow.isDestroyed())
+      ) {
+        const nextStatePromise = runDesktopStartupSequence(nextOptions);
+        if (resolveQueued) {
+          nextStatePromise.then(
+            resolveQueued,
+            () => resolveQueued(desktopStartupState || buildStartupState())
+          );
+        }
+      } else if (resolveQueued) {
+        resolveQueued(desktopStartupState || buildStartupState());
+      }
+    }
   }
 }
 
@@ -4055,6 +4233,7 @@ async function createWindow() {
   await mainWindow.loadFile(loadingPath);
   logStartup(`Loading page rendered in ${Date.now() - loadingPageStartedAt}ms`);
 
+  const createdWindow = mainWindow;
   const applyThemeBackground = () => {
     if (!mainWindow || mainWindow.isDestroyed()) {
       return;
@@ -4062,8 +4241,12 @@ async function createWindow() {
     mainWindow.setBackgroundColor(resolveWindowBackgroundColor());
   };
   nativeTheme.on('updated', applyThemeBackground);
-  mainWindow.once('closed', () => {
+  createdWindow.once('closed', () => {
     nativeTheme.removeListener('updated', applyThemeBackground);
+    if (mainWindow === createdWindow) {
+      mainWindow = null;
+    }
+    startupLifecycleGeneration += 1;
   });
 
   const webViewStartedAt = Date.now();
@@ -4141,6 +4324,7 @@ async function handleAppBeforeQuit(
     if (backendProcess) {
       clearBackendProcessIfCurrent(backendProcess);
     }
+    isQuittingAfterBackendStop = true;
     return true;
   }
 
@@ -4177,6 +4361,7 @@ app.on('activate', () => {
 });
 
 app.on('window-all-closed', () => {
+  startupLifecycleGeneration += 1;
   if (process.platform !== 'darwin') {
     app.quit();
     return;
@@ -4224,6 +4409,7 @@ module.exports = {
   extractReleaseMetadata,
   fetchLatestReleaseJson,
   findAvailablePort,
+  hasBackendPortConflictOutput,
   resolvePortProbeHosts,
   buildMainPageUrl,
   buildDesktopShareImageUrl,
