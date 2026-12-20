@@ -4515,10 +4515,12 @@ class StockAnalysisPipeline:
                 kind == "daily_bars"
                 and isinstance(payload, dict)
                 and not payload.get("data_missing")
+                and payload.get("today")
                 and (
                     not isinstance(overlay_daily, dict)
                     or bool(overlay_daily.get("data_missing"))
                     or not overlay_daily.get("today")
+                    or (not overlay_daily.get("yesterday") and bool(payload.get("yesterday")))
                 )
             ):
                 overlay_daily = dict(payload)
@@ -4530,30 +4532,43 @@ class StockAnalysisPipeline:
                     else ""
                 )
                 next_status = str(payload.get("status") or "").strip().lower()
+                prev_cf = (
+                    overlay_fundamental.get("capital_flow")
+                    if isinstance(overlay_fundamental, dict)
+                    and isinstance(overlay_fundamental.get("capital_flow"), dict)
+                    else None
+                )
+                next_cf = (
+                    payload.get("capital_flow")
+                    if isinstance(payload.get("capital_flow"), dict)
+                    else None
+                )
+                prev_has_stock_flow = self._cf_block_has_valid_stock_flow(prev_cf)
+                next_has_stock_flow = self._cf_block_has_valid_stock_flow(next_cf)
                 if (
                     not isinstance(overlay_fundamental, dict)
                     or not prev_status
                     or (prev_status == "failed" and next_status in {"ok", "partial"})
                     or (prev_status == "partial" and next_status == "ok")
+                    or (
+                        prev_status == "partial"
+                        and next_status == "partial"
+                        and next_has_stock_flow
+                        and not prev_has_stock_flow
+                    )
                 ):
                     merged_fund = dict(payload)
-                    if isinstance(overlay_fundamental, dict):
-                        prev_cf = overlay_fundamental.get("capital_flow")
-                        next_cf = merged_fund.get("capital_flow")
-                        prev_cf_status = (
-                            str(prev_cf.get("status") or "").strip().lower()
-                            if isinstance(prev_cf, dict)
-                            else ""
-                        )
-                        next_cf_status = (
-                            str(next_cf.get("status") or "").strip().lower()
-                            if isinstance(next_cf, dict)
-                            else ""
-                        )
-                        if (
-                            self._cf_block_has_valid_stock_flow(prev_cf)
-                            and not self._cf_block_has_valid_stock_flow(next_cf)
-                        ) or (prev_cf_status == "failed" and next_cf_status in {"", "not_supported"}):
+                    if isinstance(overlay_fundamental, dict) and isinstance(prev_cf, dict):
+                        prev_cf_status = str(prev_cf.get("status") or "").strip().lower()
+                        # Preserve valid stock-level flow when incoming payload lacks stock-level flow,
+                        # OR preserve an independently proven capital_flow failure (`prev_status != "failed"`,
+                        # i.e. NOT a synthetic blanket `build_failed_fundamental_context` placeholder)
+                        # unless incoming payload recovered valid stock-level flow.
+                        if (prev_has_stock_flow and not next_has_stock_flow) or (
+                            prev_status != "failed"
+                            and prev_cf_status == "failed"
+                            and not next_has_stock_flow
+                        ):
                             merged_fund["capital_flow"] = dict(prev_cf)
                             cov = (
                                 dict(merged_fund.get("coverage"))

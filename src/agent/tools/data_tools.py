@@ -381,36 +381,37 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
     if source == "db_cache" and records:
         response_code = records[-1].get("code") or response_code
 
-    try:
-        from src.services.history_loader import closed_agent_bars
+    if source != "db_cache_stale":
+        try:
+            from src.services.history_loader import closed_agent_bars
 
-        closed_df = closed_agent_bars(stock_code, df)
-        closed_tail = closed_df.tail(effective_days) if closed_df is not None and not closed_df.empty else None
-        if closed_tail is not None and not closed_tail.empty:
-            closed_valid = closed_tail.notna() & ~closed_tail.isin([float("inf"), float("-inf")])
-            closed_records = [
-                rec
-                for rec in closed_tail.astype(object).where(closed_valid, None).to_dict(orient="records")
-                if not rec.get("is_partial_bar") and not rec.get("is_estimated")
-            ]
-            if closed_records:
-                for rec in closed_records:
-                    if "date" in rec:
-                        rec["date"] = str(rec["date"])
-                latest_closed = closed_records[-1]
-                prev_closed = closed_records[-2] if len(closed_records) >= 2 else {}
-                record_data_artifact(
-                    "daily_bars",
-                    {
-                        "today": dict(latest_closed),
-                        "yesterday": dict(prev_closed) if isinstance(prev_closed, dict) else {},
-                        "date": latest_closed.get("date"),
-                        "data_missing": False,
-                    },
-                    stock_code=stock_code,
-                )
-    except Exception:
-        pass
+            closed_df = closed_agent_bars(stock_code, df)
+            closed_tail = closed_df.tail(effective_days) if closed_df is not None and not closed_df.empty else None
+            if closed_tail is not None and not closed_tail.empty:
+                closed_valid = closed_tail.notna() & ~closed_tail.isin([float("inf"), float("-inf")])
+                closed_records = [
+                    rec
+                    for rec in closed_tail.astype(object).where(closed_valid, None).to_dict(orient="records")
+                    if not rec.get("is_partial_bar") and not rec.get("is_estimated")
+                ]
+                if closed_records:
+                    for rec in closed_records:
+                        if "date" in rec:
+                            rec["date"] = str(rec["date"])
+                    latest_closed = closed_records[-1]
+                    prev_closed = closed_records[-2] if len(closed_records) >= 2 else {}
+                    record_data_artifact(
+                        "daily_bars",
+                        {
+                            "today": dict(latest_closed),
+                            "yesterday": dict(prev_closed) if isinstance(prev_closed, dict) else {},
+                            "date": latest_closed.get("date"),
+                            "data_missing": False,
+                        },
+                        stock_code=stock_code,
+                    )
+        except Exception:
+            pass
 
     return _append_history_metadata({
         "code": response_code,
@@ -519,7 +520,12 @@ def _handle_get_analysis_context(stock_code: str) -> dict:
         else:
             safe_context[k] = v
 
-    if not safe_context.get("data_missing"):
+    today_bar = safe_context.get("today") if isinstance(safe_context.get("today"), dict) else {}
+    if (
+        not safe_context.get("data_missing")
+        and not today_bar.get("is_partial_bar")
+        and not today_bar.get("is_estimated")
+    ):
         record_data_artifact("daily_bars", dict(safe_context), stock_code=stock_code)
     return safe_context
 

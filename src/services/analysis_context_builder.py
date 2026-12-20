@@ -622,27 +622,34 @@ def _build_capital_flow_block(
 
     status = _fundamental_status(raw_cf_status)
     effective_raw_status = raw_cf_status
-    stock_cf_errors = (
+    raw_cf_errors = (
         [
             err
             for err in (cf_mapping.get("errors") or ())
-            if isinstance(err, str)
-            and err.strip()
-            and not err.strip().lower().startswith("stock_sector_fund_flow_rank:")
+            if isinstance(err, str) and err.strip()
         ]
         if cf_mapping is not None and isinstance(cf_mapping.get("errors"), (list, tuple))
         else []
     )
+    stock_cf_errors = [
+        err
+        for err in raw_cf_errors
+        if not err.strip().lower().startswith("stock_sector_fund_flow_rank:")
+    ]
     if (
         cf_mapping is not None
         and "data" in cf_mapping
-        and status in {ContextFieldStatus.AVAILABLE, ContextFieldStatus.PARTIAL}
         and not _has_stock_level_capital_flow(cf_mapping.get("data"))
     ):
-        if stock_cf_errors:
-            status = ContextFieldStatus.FETCH_FAILED
-            effective_raw_status = "failed"
-        else:
+        if status in {ContextFieldStatus.AVAILABLE, ContextFieldStatus.PARTIAL}:
+            if stock_cf_errors:
+                status = ContextFieldStatus.FETCH_FAILED
+                effective_raw_status = "failed"
+            else:
+                status = ContextFieldStatus.MISSING
+                effective_raw_status = "missing"
+        elif status == ContextFieldStatus.FETCH_FAILED and raw_cf_errors and not stock_cf_errors:
+            # Only sector_rankings errored while stock_individual_fund_flow returned empty with no error.
             status = ContextFieldStatus.MISSING
             effective_raw_status = "missing"
 

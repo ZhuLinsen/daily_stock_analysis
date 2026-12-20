@@ -4681,11 +4681,22 @@ class DataFetcherManager:
         status_values = list(active_statuses.values())
         if institution_status == "ok":
             status_values.append("ok")
+        non_cf_supported_statuses = [
+            status
+            for block_key, status in active_statuses.items()
+            if block_key != "capital_flow" and status != "not_supported"
+        ]
+        if institution_status == "ok":
+            non_cf_supported_statuses.append("ok")
         supported_statuses = [value for value in status_values if value != "not_supported"]
         if not supported_statuses:
             result_ctx["status"] = "not_supported"
             result_ctx["data_quality"] = "unavailable"
-        elif all(value == "failed" for value in supported_statuses):
+        elif (
+            non_cf_supported_statuses
+            and all(value == "failed" for value in non_cf_supported_statuses)
+            and capital_flow_status in {"failed", "not_supported"}
+        ):
             result_ctx["status"] = "failed"
             result_ctx["data_quality"] = "unavailable"
         elif "failed" in status_values or "partial" in status_values:
