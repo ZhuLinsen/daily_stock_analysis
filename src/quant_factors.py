@@ -230,25 +230,9 @@ def _prepare_ohlcv_frame(df: pd.DataFrame) -> pd.DataFrame:
 
     work = df.copy()
     if "date" in work.columns:
-        def _sort_dates(col: pd.Series) -> pd.Series:
-            normalized = []
-            for raw in col:
-                if raw is None or (isinstance(raw, float) and math.isnan(raw)):
-                    normalized.append(pd.NaT)
-                    continue
-                try:
-                    ts = pd.Timestamp(raw)
-                    if pd.isna(ts):
-                        normalized.append(pd.NaT)
-                    elif ts.tzinfo is not None:
-                        normalized.append(ts.tz_convert("UTC").tz_localize(None))
-                    else:
-                        normalized.append(ts)
-                except Exception:
-                    normalized.append(pd.NaT)
-            return pd.Series(normalized, index=col.index)
+        from src.core.intraday_volume import normalize_daily_bar_dates
 
-        work = work.sort_values("date", key=_sort_dates).reset_index(drop=True)
+        work = work.sort_values("date", key=normalize_daily_bar_dates).reset_index(drop=True)
 
     work["close"] = pd.to_numeric(work["close"], errors="coerce")
     work = work[np.isfinite(work["close"]) & (work["close"] > 0)].copy()

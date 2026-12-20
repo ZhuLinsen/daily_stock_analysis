@@ -408,12 +408,21 @@ class HistoryService:
                     except Exception:
                         market_tz = _US_TZ
 
+                quote_present = realtime_fields.get("current_price") is not None or any(
+                    isinstance(src, dict) and bool(src)
+                    for src in (quote_raw, quote, realtime, enhanced.get("realtime_quote"))
+                )
                 quote_session_date = None
-                for q_src in (realtime, quote_raw, quote, enhanced.get("realtime_quote")):
-                    if isinstance(q_src, dict):
-                        quote_session_date = extract_quote_session_date(q_src, market_tz=market_tz)
-                        if quote_session_date is not None:
-                            break
+                # Prefer the raw persisted quote object first so enhanced mirrors cannot
+                # impute a session date when the provider quote itself was dateless.
+                if isinstance(quote_raw, dict) and quote_raw:
+                    quote_session_date = extract_quote_session_date(quote_raw, market_tz=market_tz)
+                else:
+                    for q_src in (quote, realtime, enhanced.get("realtime_quote")):
+                        if isinstance(q_src, dict) and q_src:
+                            quote_session_date = extract_quote_session_date(q_src, market_tz=market_tz)
+                            if quote_session_date is not None:
+                                break
                 expected_session_date = None
                 if isinstance(phase_ctx, dict):
                     expected_session_date = extract_quote_session_date(
@@ -436,24 +445,39 @@ class HistoryService:
                         market_tz=market_tz,
                     )
 
+                matched_intraday = False
+                has_intraday_evidence = False
                 for key in ("realtime_quote", "trend_analysis", "trend_result"):
                     evidence = enhanced.get(key)
                     if not isinstance(evidence, dict):
                         continue
-                    if key != "realtime_quote" and quote_session_date is not None:
-                        evidence_session_date = (
-                            extract_quote_session_date(
-                                {
-                                    "session_date": evidence.get("volume_ratio_session_date")
-                                    or evidence.get("session_date")
-                                },
-                                market_tz=market_tz,
-                            )
-                            or expected_session_date
-                        )
-                        if evidence_session_date is None or quote_session_date != evidence_session_date:
-                            continue
                     basis = evidence.get("volume_ratio_basis")
+                    if basis not in ("intraday_rvol_5d", "intraday_unavailable"):
+                        continue
+                    has_intraday_evidence = True
+                    evidence_session_date = (
+                        extract_quote_session_date(
+                            {
+                                "session_date": evidence.get("volume_ratio_session_date")
+                                or (evidence.get("session_date") if key != "realtime_quote" else None)
+                            },
+                            market_tz=market_tz,
+                        )
+                        or expected_session_date
+                    )
+                    if key == "realtime_quote":
+                        eq_date = extract_quote_session_date(evidence, market_tz=market_tz)
+                        if quote_session_date is None and not (isinstance(quote_raw, dict) and quote_raw):
+                            quote_session_date = eq_date
+                        if evidence_session_date is None:
+                            evidence_session_date = eq_date
+                    if quote_present and (
+                        quote_session_date is None
+                        or evidence_session_date is None
+                        or quote_session_date != evidence_session_date
+                    ):
+                        continue
+                    matched_intraday = True
                     if basis == "intraday_unavailable":
                         volume_ratio = None
                         break
@@ -463,6 +487,13 @@ class HistoryService:
                         if volume_ratio is not None:
                             volume_ratio = round(volume_ratio, 2)
                         break
+
+                if has_intraday_evidence and not matched_intraday and isinstance(quote_raw, dict) and quote_raw:
+                    # Do not keep an enhanced.realtime intraday override when the raw quote lacks matching date proof.
+                    volume_ratio = self._first_present(
+                        quote_raw.get("volume_ratio"),
+                        quote_raw.get("volumeRatio"),
+                    )
 
         return {
             "current_price": self._safe_float(realtime_fields.get("current_price")),

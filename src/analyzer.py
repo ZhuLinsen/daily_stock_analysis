@@ -5307,11 +5307,21 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         # 添加实时行情数据（量比、换手率等）
         if 'realtime' in context and english:
             rt = context['realtime']
+            rt_quote_date = rt.get('quote_date') or rt.get('resolved_quote_date')
+            rt_stale = bool(rt.get('is_stale_for_session'))
+            rt_date_row = ""
+            if rt_quote_date or rt_stale:
+                rt_date_note = (
+                    "Stale prior-session quote; do not mix with current intraday price/volume"
+                    if rt_stale
+                    else "Provider quote session date"
+                )
+                rt_date_row = f"| Quote Date | {rt_quote_date or 'Unverified'} | {rt_date_note} |\n"
             prompt += f"""
 ### Realtime Quote Details
 | Indicator | Value | Interpretation |
 |------|------|------|
-| Quote Currency | {rt.get('currency', 'N/A')} | Provider metadata |
+{rt_date_row}| Quote Currency | {rt.get('currency', 'N/A')} | Provider metadata |
 | Instrument Type | {rt.get('quote_type', 'N/A')} | Provider metadata; do not infer from symbol |
 | Current Price | {rt.get('price', 'N/A')}{price_unit} | |
 | **Volume Ratio** | **{rt.get('volume_ratio', 'N/A')}** | {rt.get('volume_ratio_desc', '')} |
@@ -5324,11 +5334,21 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 """
         elif 'realtime' in context:
             rt = context['realtime']
+            rt_quote_date = rt.get('quote_date') or rt.get('resolved_quote_date')
+            rt_stale = bool(rt.get('is_stale_for_session'))
+            rt_date_row = ""
+            if rt_quote_date or rt_stale:
+                rt_date_note = (
+                    "上一交易日历史回退报价，请勿与今日盘中价量混用"
+                    if rt_stale
+                    else "数据源行情交易日"
+                )
+                rt_date_row = f"| 报价日期 | {rt_quote_date or '未核实'} | {rt_date_note} |\n"
             prompt += f"""
 ### 实时行情增强数据
 | 指标 | 数值 | 解读 |
 |------|------|------|
-| 报价币种 | {rt.get('currency', 'N/A')} | 数据源元数据 |
+{rt_date_row}| 报价币种 | {rt.get('currency', 'N/A')} | 数据源元数据 |
 | 证券类型 | {rt.get('quote_type', 'N/A')} | 数据源元数据，不按代码猜测 |
 | 当前价格 | {rt.get('price', 'N/A')}{price_unit} | |
 | **量比** | **{rt.get('volume_ratio', 'N/A')}** | {rt.get('volume_ratio_desc', '')} |
@@ -6057,12 +6077,21 @@ Output the complete Decision Dashboard in JSON format."""
             "amount": self._format_amount(today.get('amount')),
         }
 
-        if realtime:
+        if realtime and not realtime.get('is_stale_for_session'):
             snapshot.update({
                 "price": self._format_price(realtime.get('price')),
                 "volume_ratio": realtime.get('volume_ratio', 'N/A'),
                 "turnover_rate": self._format_percent(realtime.get('turnover_rate')),
                 "source": getattr(realtime.get('source'), 'value', realtime.get('source', 'N/A')),
+            })
+        elif realtime and realtime.get('is_stale_for_session'):
+            trend_ctx = context.get('trend_analysis') if isinstance(context.get('trend_analysis'), dict) else {}
+            aligned_vr = trend_ctx.get('volume_ratio_5d')
+            snapshot.update({
+                "price": self._format_price(close),
+                "volume_ratio": round(float(aligned_vr), 2) if isinstance(aligned_vr, (int, float)) else 'N/A',
+                "turnover_rate": 'N/A',
+                "source": today.get('data_source', 'N/A'),
             })
 
         return snapshot

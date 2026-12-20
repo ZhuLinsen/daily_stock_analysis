@@ -482,48 +482,55 @@ def _handle_get_analysis_context(stock_code: str) -> dict:
     if context is None:
         return {"error": f"No analysis context in DB for {stock_code}"}
 
+    from datetime import date as _date
+    from src.core.intraday_volume import (
+        clamp_db_analysis_context_to_cutoff,
+        parse_iso_datetime,
+        sanitize_intraday_analysis_context,
+    )
     from src.services.history_loader import agent_intraday_volume_context, get_frozen_target_date
 
+    scoped_intraday_ctx = agent_intraday_volume_context(stock_code)
     frozen = get_frozen_target_date()
-    if (
-        frozen is not None
-        and agent_intraday_volume_context(stock_code) is None
-        and isinstance(context, dict)
-        and hasattr(db, "get_data_range")
-    ):
-        today_obj = context.get("today")
-        ctx_date = str(
-            (today_obj.get("date") if isinstance(today_obj, dict) else None)
-            or context.get("date")
-            or ""
-        )[:10]
-        if len(ctx_date) == 10 and ctx_date > frozen.isoformat():
+    today_obj = context.get("today") if isinstance(context, dict) else None
+    today_marked_unclosed = bool(
+        isinstance(today_obj, dict)
+        and (today_obj.get("is_partial_bar") is True or today_obj.get("isPartialBar") is True)
+    )
+    if scoped_intraday_ctx is None:
+        if frozen is not None or today_marked_unclosed:
+            context = clamp_db_analysis_context_to_cutoff(
+                db,
+                stock_code,
+                context,
+                max_closed_date=frozen if frozen is not None else _date.max,
+                allow_session_date=None,
+                enforce_strict=True,
+            )
+            if context is None:
+                return {"error": f"No closed analysis context in DB for {stock_code}"}
+    else:
+        allowed_session: Optional[_date] = None
+        raw_sd = scoped_intraday_ctx.get("session_date")
+        if isinstance(raw_sd, str) and len(raw_sd.strip()) >= 10:
             try:
-                from datetime import timedelta as _td
-
-                closed_rows = db.get_data_range(stock_code, frozen - _td(days=14), frozen)
-                if isinstance(closed_rows, list) and closed_rows:
-                    ordered = sorted(closed_rows, key=lambda r: getattr(r, "date", frozen))
-                    latest_bar = ordered[-1]
-                    prev_bar = ordered[-2] if len(ordered) > 1 else None
-                    rebuilt = {
-                        "code": stock_code,
-                        "date": latest_bar.date.isoformat(),
-                        "today": latest_bar.to_dict(),
-                    }
-                    if prev_bar is not None:
-                        rebuilt["yesterday"] = prev_bar.to_dict()
-                        if prev_bar.volume and prev_bar.volume > 0:
-                            rebuilt["volume_change_ratio"] = round(latest_bar.volume / prev_bar.volume, 2)
-                        if prev_bar.close and prev_bar.close > 0:
-                            rebuilt["price_change_ratio"] = round(
-                                (latest_bar.close - prev_bar.close) / prev_bar.close * 100, 2
-                            )
-                        if hasattr(db, "_analyze_ma_status"):
-                            rebuilt["ma_status"] = db._analyze_ma_status(latest_bar)
-                    context = rebuilt
-            except Exception:
-                logger.debug("get_analysis_context(%s): closed-bar clamp skipped", stock_code, exc_info=True)
+                allowed_session = _date.fromisoformat(raw_sd.strip()[:10])
+            except ValueError:
+                allowed_session = None
+        scoped_cutoff = parse_iso_datetime(scoped_intraday_ctx.get("cutoff_time"))
+        if frozen is not None:
+            context = clamp_db_analysis_context_to_cutoff(
+                db,
+                stock_code,
+                context,
+                max_closed_date=frozen,
+                allow_session_date=allowed_session,
+                max_updated_at=scoped_cutoff,
+                enforce_strict=True,
+            )
+            if context is None:
+                return {"error": f"No analysis context in DB for {stock_code}"}
+        context = sanitize_intraday_analysis_context(context, scoped_intraday_ctx)
 
     # Return safely serializable version (remove raw_data to save tokens)
     safe_context = {}

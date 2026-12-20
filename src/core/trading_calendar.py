@@ -963,3 +963,74 @@ def compute_effective_region(
     if len(open_selected) == 1:
         return open_selected[0]
     return ",".join(open_selected)
+
+
+def is_session_daily_bar_unclosed(
+    market: Optional[str],
+    *,
+    market_now: Optional[datetime] = None,
+    phase_context: Any = None,
+) -> bool:
+    """Return True unless the current session's daily bar is positively proven closed.
+
+    Decouples physical daily-bar completion from user-selected ``analysis_phase``
+    overrides (e.g. ``analysis_phase="postmarket"`` or ``"premarket"`` requested
+    during live US intraday trading) and fails closed to ``True`` whenever the
+    exchange calendar is unavailable or returns ``MarketPhase.UNKNOWN``.
+    """
+    ctx_map: Optional[Dict[str, Any]] = None
+    raw_local_time: Any = None
+    if isinstance(phase_context, MarketPhaseContext):
+        ctx_map = phase_context.to_dict()
+        raw_local_time = phase_context.market_local_time
+    elif isinstance(phase_context, dict):
+        ctx_map = phase_context
+        raw_local_time = ctx_map.get("market_local_time")
+
+    if ctx_map is not None:
+        if ctx_map.get("is_partial_bar") is True:
+            return True
+        if not market:
+            raw_mkt = ctx_map.get("market")
+            if isinstance(raw_mkt, str) and raw_mkt.strip():
+                market = raw_mkt.strip().lower()
+
+    if not market or market not in MARKET_EXCHANGE or market not in MARKET_TIMEZONE:
+        return True
+
+    tz_name = MARKET_TIMEZONE[market]
+    effective_dt: Optional[datetime] = None
+    if raw_local_time is not None:
+        effective_dt = _coerce_market_local_datetime(raw_local_time, tz_name)
+    if effective_dt is None and market_now is not None:
+        effective_dt = _coerce_market_local_datetime(market_now, tz_name)
+    if effective_dt is None:
+        effective_dt = get_market_now(market)
+
+    if ctx_map is not None:
+        warnings_raw = ctx_map.get("warnings")
+        if isinstance(warnings_raw, (list, tuple, set)) and (
+            set(warnings_raw) & {"unknown_market", "calendar_unavailable", "calendar_error"}
+        ):
+            return True
+        session_d = _coerce_calendar_date(ctx_map.get("session_date")) or effective_dt.date()
+        eff_bar_d = _coerce_calendar_date(ctx_map.get("effective_daily_bar_date"))
+        if eff_bar_d is not None and eff_bar_d < session_d and is_market_open(market, session_d):
+            return True
+        if ctx_map.get("is_partial_bar") is None and "is_partial_bar" in ctx_map:
+            return True
+
+    if not _XCALS_AVAILABLE:
+        return True
+
+    actual_phase = infer_market_phase(market, current_time=effective_dt)
+    if actual_phase == MarketPhase.UNKNOWN:
+        return True
+    if actual_phase in {
+        MarketPhase.PREMARKET,
+        MarketPhase.INTRADAY,
+        MarketPhase.LUNCH_BREAK,
+        MarketPhase.CLOSING_AUCTION,
+    }:
+        return True
+    return False

@@ -240,10 +240,15 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
                             pipeline._analyze_with_agent.call_args.kwargs["intraday_volume_context"]
                         )
                     else:
-                        trend_ctx = pipeline.analyzer.analyze.call_args.args[0]["trend_analysis"]
+                        enh_ctx = pipeline.analyzer.analyze.call_args.args[0]
+                        trend_ctx = enh_ctx["trend_analysis"]
                         self.assertNotIn("volume_ratio_basis", trend_ctx)
                         self.assertAlmostEqual(trend_ctx["bias_ma5"], expected_closed_trend.bias_ma5, places=4)
                         self.assertEqual(trend_ctx["signal_score"], expected_closed_trend.signal_score)
+                        # closed today & ma_status must not be overwritten by live_quote when realtime indicators are disabled.
+                        self.assertEqual(enh_ctx["today"]["close"], 100.0)
+                        if quote is not None:
+                            self.assertEqual(enh_ctx["realtime"]["price"], 130.0)
 
     def test_disable_realtime_quote_skips_cached_partial_bar_and_intraday_rvol(self):
         from datetime import timedelta
@@ -436,6 +441,64 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
         self.assertEqual(tool_ctx["date"], sessions[-2].isoformat())
         self.assertEqual(str(tool_ctx["today"]["date"]), sessions[-2].isoformat())
         self.assertEqual(tool_ctx["today"]["close"], baseline_bars[-1].close)
+
+        # 4. >14-day trading halt (26-day gap) still finds the latest closed bar without 14-day truncation,
+        # while an IPO-only DB (only today's unclosed bar) or DB error fails closed instead of leaking today's bar.
+        DatabaseManager.reset_instance()
+        halt_db = DatabaseManager("sqlite:///:memory:")
+        halt_closed_date = date(2026, 11, 20)
+        halt_df = pd.DataFrame(
+            [
+                {
+                    "code": "IPO",
+                    "date": halt_closed_date,
+                    "open": 88.0,
+                    "high": 90.0,
+                    "low": 87.0,
+                    "close": 89.5,
+                    "volume": 1_000,
+                    "amount": 89_500.0,
+                    "pct_chg": 1.0,
+                },
+                {
+                    "code": "IPO",
+                    "date": now.date(),
+                    "open": 105.0,
+                    "high": 132.0,
+                    "low": 104.0,
+                    "close": 130.0,
+                    "volume": 400,
+                    "amount": 52_000.0,
+                    "pct_chg": 45.25,
+                },
+            ]
+        )
+        halt_db.save_daily_data(halt_df, "IPO", "YfinanceFetcher")
+        sqlite_pipeline.db = halt_db
+        halt_clamped = sqlite_pipeline._clamp_analysis_context_to_closed_bar(
+            "IPO", halt_db.get_analysis_context("IPO"), phase_dict
+        )
+        self.assertIsNotNone(halt_clamped)
+        self.assertEqual(halt_clamped["date"], halt_closed_date.isoformat())
+        self.assertEqual(halt_clamped["today"]["close"], 89.5)
+
+        DatabaseManager.reset_instance()
+        ipo_only_db = DatabaseManager("sqlite:///:memory:")
+        ipo_only_db.save_daily_data(halt_df.iloc[1:], "NEWIPO", "YfinanceFetcher")
+        sqlite_pipeline.db = ipo_only_db
+        self.assertIsNone(
+            sqlite_pipeline._clamp_analysis_context_to_closed_bar(
+                "NEWIPO", ipo_only_db.get_analysis_context("NEWIPO"), phase_dict
+            )
+        )
+        token_ipo = set_frozen_target_date(sessions[-2])
+        try:
+            with patch("src.agent.tools.data_tools._get_db", return_value=ipo_only_db):
+                ipo_tool_ctx = _handle_get_analysis_context("NEWIPO")
+        finally:
+            reset_frozen_target_date(token_ipo)
+        self.assertIn("error", ipo_tool_ctx)
+        self.assertNotIn("today", ipo_tool_ctx)
 
     def test_jp_kr_analysis_context_uses_daily_fetcher_when_db_context_missing(self):
         pipeline = _make_pipeline()

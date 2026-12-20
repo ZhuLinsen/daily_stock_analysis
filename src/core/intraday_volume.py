@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -25,8 +26,28 @@ from src.core.trading_calendar import MARKET_TIMEZONE, get_session_open_close
 logger = logging.getLogger(__name__)
 
 _US_TZ = ZoneInfo(MARKET_TIMEZONE["us"])
+_COMPACT_TZ_OFFSET_RE = re.compile(r"([+-]\d{2})(\d{2})$")
 
 SessionWindowResolver = Callable[[date], Tuple[Optional[datetime], Optional[datetime]]]
+
+
+def parse_iso_datetime(raw_val: Any) -> Optional[datetime]:
+    """Parse a ``datetime`` or ISO-8601 string (including ``Z``/``z`` and compact ``+0800`` offsets on Python 3.10)."""
+    if isinstance(raw_val, datetime):
+        return raw_val
+    if not isinstance(raw_val, str):
+        return None
+    text = raw_val.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        iso_text = f"{text[:-1]}+00:00"
+    else:
+        iso_text = _COMPACT_TZ_OFFSET_RE.sub(r"\1:\2", text)
+    try:
+        return datetime.fromisoformat(iso_text)
+    except ValueError:
+        return None
 
 
 def extract_quote_session_date(quote: Any, *, market_tz: Any = None) -> Optional[str]:
@@ -54,14 +75,11 @@ def extract_quote_session_date(quote: Any, *, market_tz: Any = None) -> Optional
                 except ValueError:
                     parsed_date = None
             elif text:
-                iso_text = f"{text[:-1]}+00:00" if text.endswith("Z") else text
-                try:
-                    dt = datetime.fromisoformat(iso_text)
+                dt = parse_iso_datetime(text)
+                if dt is not None:
                     if dt.tzinfo is not None and market_tz is not None:
                         dt = dt.astimezone(market_tz)
                     parsed_date = dt.date().isoformat()
-                except ValueError:
-                    parsed_date = None
         if parsed_date is not None:
             return parsed_date
     return None
@@ -73,29 +91,314 @@ def aligned_quote_fields(
     *,
     market_tz: Any = None,
 ) -> Dict[str, Any]:
-    """Override a provider's full-day ratio only for a scoped partial session matching the quote date."""
+    """Override a provider's full-day ratio only when positive same-session-date proof matches."""
     basis = context.get("basis")
     if basis not in ("intraday_rvol_5d", "intraday_unavailable"):
         return {}
     tz = market_tz if market_tz is not None else _US_TZ
     quote_session_date = extract_quote_session_date(quote, market_tz=tz)
-    if quote_session_date is not None:
-        expected_session_date = extract_quote_session_date(
-            {"session_date": context.get("session_date")},
-            market_tz=tz,
-        )
-        if expected_session_date is None:
-            from src.core.trading_calendar import get_market_now
-
-            expected_session_date = get_market_now("us").date().isoformat()
-        if quote_session_date != expected_session_date:
-            return {}
+    expected_session_date = extract_quote_session_date(
+        {"session_date": context.get("session_date")},
+        market_tz=tz,
+    )
+    if (
+        quote_session_date is None
+        or expected_session_date is None
+        or quote_session_date != expected_session_date
+    ):
+        return {}
     ratio = context.get("ratio") if basis == "intraday_rvol_5d" else None
     return {
         "volume_ratio": round(ratio, 2) if ratio is not None else None,
         "volume_ratio_basis": basis,
         "volume_ratio_window": context.get("window_label"),
+        "volume_ratio_session_date": expected_session_date,
     }
+
+
+def normalize_daily_bar_dates(series: pd.Series) -> pd.Series:
+    """Normalize mixed daily bar ``date`` values to exchange-local naive midnight Timestamps.
+
+    Daily OHLCV bars carry exchange-local calendar dates (e.g. ``2026-12-16 00:00+09:00``
+    in ``Asia/Tokyo`` or ``datetime.date(2026, 12, 16)``). Converting tz-aware daily
+    timestamps to UTC would shift UTC+ markets back to the prior calendar day; instead
+    we preserve each entry's own local ``(year, month, day)``.
+    """
+    values = []
+    for raw in series:
+        if raw is None or (isinstance(raw, float) and math.isnan(raw)):
+            values.append(pd.NaT)
+            continue
+        if isinstance(raw, datetime):
+            values.append(pd.Timestamp(year=raw.year, month=raw.month, day=raw.day))
+            continue
+        if isinstance(raw, date):
+            values.append(pd.Timestamp(year=raw.year, month=raw.month, day=raw.day))
+            continue
+        try:
+            text = str(raw).strip()
+            if not text:
+                values.append(pd.NaT)
+                continue
+            if len(text) >= 10 and text[4:5] == "-" and text[7:8] == "-":
+                try:
+                    d = date.fromisoformat(text[:10])
+                    values.append(pd.Timestamp(year=d.year, month=d.month, day=d.day))
+                    continue
+                except ValueError:
+                    pass
+            ts = pd.Timestamp(raw)
+            if pd.isna(ts):
+                values.append(pd.NaT)
+            else:
+                values.append(pd.Timestamp(year=ts.year, month=ts.month, day=ts.day))
+        except Exception:
+            values.append(pd.NaT)
+    return pd.Series(values, index=series.index)
+
+
+def extract_latest_daily_bar_date(df: Optional[pd.DataFrame]) -> Optional[date]:
+    """Return the latest valid exchange-local calendar date in ``df['date']``, or ``None``."""
+    if df is None or getattr(df, "empty", True) or "date" not in df.columns:
+        return None
+    parsed = normalize_daily_bar_dates(df["date"]).dropna()
+    if parsed.empty:
+        return None
+    return parsed.max().date()
+
+
+def concat_aligned_daily_frames(base_df: pd.DataFrame, extra_df: pd.DataFrame) -> pd.DataFrame:
+    """Concatenate daily OHLCV DataFrames while keeping ``date`` column dtype homogeneous."""
+    work_base = base_df
+    work_extra = extra_df.copy()
+    if "date" in work_base.columns and "date" in work_extra.columns:
+        base_dates = work_base["date"]
+        extra_local = normalize_daily_bar_dates(work_extra["date"])
+        if pd.api.types.is_datetime64_any_dtype(base_dates):
+            tz = getattr(base_dates.dtype, "tz", None)
+            if tz is not None:
+                extra_local = extra_local.dt.tz_localize(tz)
+            work_extra["date"] = extra_local
+        else:
+            non_null = base_dates.dropna()
+            if not non_null.empty and any(isinstance(v, pd.Timestamp) for v in non_null):
+                work_base = work_base.copy()
+                work_base.attrs.update(base_df.attrs)
+                work_base["date"] = normalize_daily_bar_dates(work_base["date"])
+                work_extra["date"] = extra_local
+            elif not non_null.empty and isinstance(non_null.iloc[-1], str):
+                work_extra["date"] = extra_local.dt.strftime("%Y-%m-%d")
+            else:
+                work_extra["date"] = extra_local.dt.date
+    if not work_extra.empty:
+        keep_cols = [
+            col for col in work_extra.columns
+            if col == "date" or not bool(work_extra[col].isna().all())
+        ]
+        missing_all_na = [
+            col for col in work_extra.columns
+            if col not in keep_cols and col not in work_base.columns
+        ]
+        work_extra = work_extra[keep_cols]
+    else:
+        missing_all_na = []
+    combined = pd.concat([work_base, work_extra], ignore_index=True)
+    for col in missing_all_na:
+        combined[col] = None
+    combined.attrs.update(base_df.attrs)
+    return combined
+
+
+def sanitize_intraday_analysis_context(
+    context: Dict[str, Any],
+    intraday_volume_context: Optional[Mapping[str, Any]] = None,
+    *,
+    is_partial_bar: bool = False,
+) -> Dict[str, Any]:
+    """Strip unaligned full-day volume ratios from ``context`` and nested ``today`` during US intraday."""
+    if not isinstance(context, dict) or not context:
+        return context
+    ctx = dict(context)
+    basis = None
+    ratio_val: Optional[float] = None
+    window_label: Optional[str] = None
+    scoped_session: Optional[str] = None
+    if isinstance(intraday_volume_context, Mapping):
+        raw_basis = intraday_volume_context.get("basis")
+        if raw_basis in ("intraday_rvol_5d", "intraday_unavailable"):
+            basis = str(raw_basis)
+        raw_ratio = intraday_volume_context.get("ratio")
+        if (
+            basis == "intraday_rvol_5d"
+            and isinstance(raw_ratio, (int, float))
+            and not isinstance(raw_ratio, bool)
+            and math.isfinite(float(raw_ratio))
+            and float(raw_ratio) >= 0.0
+        ):
+            ratio_val = round(float(raw_ratio), 2)
+        raw_win = intraday_volume_context.get("window_label")
+        if isinstance(raw_win, str) and raw_win.strip():
+            window_label = raw_win.strip()
+        scoped_session = extract_quote_session_date(
+            {"session_date": intraday_volume_context.get("session_date")},
+            market_tz=_US_TZ,
+        )
+
+    today_raw = ctx.get("today")
+    today_dict = dict(today_raw) if isinstance(today_raw, dict) else None
+    today_date = (
+        extract_quote_session_date({"session_date": today_dict.get("date")}, market_tz=_US_TZ)
+        if today_dict is not None
+        else None
+    )
+    today_marked_partial = bool(
+        today_dict is not None
+        and (
+            today_dict.get("is_partial_bar") is True
+            or today_dict.get("isPartialBar") is True
+            or (scoped_session is not None and today_date == scoped_session)
+        )
+    )
+    active_partial = bool(basis is not None or is_partial_bar or today_marked_partial)
+    if not active_partial:
+        return ctx
+
+    if today_marked_partial or is_partial_bar:
+        ctx.pop("volume_change_ratio", None)
+
+    if today_dict is not None and (today_marked_partial or (is_partial_bar and scoped_session is None)):
+        today_dict.pop("volume_ratio", None)
+        today_dict.pop("volumeRatio", None)
+        if basis == "intraday_rvol_5d" and ratio_val is not None:
+            today_dict["volume_ratio"] = ratio_val
+            today_dict["volume_ratio_basis"] = "intraday_rvol_5d"
+            if window_label:
+                today_dict["volume_ratio_window"] = window_label
+        else:
+            today_dict["volume_ratio"] = None
+            today_dict["volume_ratio_basis"] = basis or "intraday_unavailable"
+            today_dict.pop("volume_ratio_window", None)
+        ctx["today"] = today_dict
+
+    if basis is not None and (today_marked_partial or today_dict is None):
+        ctx["volume_ratio_basis"] = basis
+        if basis == "intraday_rvol_5d" and window_label:
+            ctx["volume_ratio_window"] = window_label
+        else:
+            ctx.pop("volume_ratio_window", None)
+    return ctx
+
+
+def clamp_db_analysis_context_to_cutoff(
+    db: Any,
+    code: str,
+    context: Optional[Dict[str, Any]],
+    *,
+    max_closed_date: date,
+    allow_session_date: Optional[date] = None,
+    max_updated_at: Optional[datetime] = None,
+    enforce_strict: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Ensure ``context`` does not expose an unclosed intraday bar or future DB bar past cutoff.
+
+    Queries closed bars ``<= max_closed_date`` without an arbitrary 14-day window limit,
+    and fails closed (returns ``None``) rather than leaking a known-unclosed or future row
+    when no closed bar exists or the DB lookup fails.
+    """
+    if not isinstance(context, dict) or not context:
+        return context
+
+    today_obj = context.get("today")
+    today_dict = today_obj if isinstance(today_obj, dict) else {}
+    raw_ctx_date = today_dict.get("date") if today_dict.get("date") is not None else context.get("date")
+    parsed_ctx_date_str = extract_quote_session_date({"session_date": raw_ctx_date})
+    if parsed_ctx_date_str is None:
+        return context
+    try:
+        ctx_date = date.fromisoformat(parsed_ctx_date_str)
+    except ValueError:
+        return context
+
+    from src.core.candlestick_patterns import _is_explicitly_unclosed_row
+
+    today_explicitly_unclosed = (
+        _is_explicitly_unclosed_row(today_dict, tuple(today_dict.keys()))
+        if today_dict
+        else False
+    )
+
+    # Check if a same-day allowed session bar is valid and not from the future relative to max_updated_at.
+    if allow_session_date is not None and ctx_date == allow_session_date:
+        future_stamp = False
+        if max_updated_at is not None and hasattr(db, "get_data_range"):
+            try:
+                same_day_rows = db.get_data_range(code, allow_session_date, allow_session_date)
+                if isinstance(same_day_rows, list) and len(same_day_rows) == 1:
+                    stamp = getattr(same_day_rows[0], "updated_at", None)
+                    if not isinstance(stamp, datetime) or stamp.timestamp() > max_updated_at.timestamp():
+                        future_stamp = True
+            except Exception:
+                future_stamp = True
+        if not future_stamp:
+            return context
+    elif ctx_date <= max_closed_date and not today_explicitly_unclosed:
+        return context
+
+    if not enforce_strict:
+        return context
+
+    if not hasattr(db, "get_data_range"):
+        return None
+
+    try:
+        from src.services.history_loader import cached_daily_frame
+
+        candidate_rows = db.get_data_range(code, date(1970, 1, 1), max_closed_date)
+        if not isinstance(candidate_rows, list) or not candidate_rows:
+            return None
+        ordered = sorted(
+            [r for r in candidate_rows if getattr(r, "date", max_closed_date) <= max_closed_date],
+            key=lambda r: getattr(r, "date", max_closed_date),
+        )
+        if not ordered:
+            return None
+        # Exclude any older cached partial bars flagged by cached_daily_frame.
+        frame = cached_daily_frame(ordered)
+        if not frame.empty and "is_partial_bar" in frame.columns:
+            closed_mask = ~frame["is_partial_bar"].fillna(False).astype(bool)
+            ordered = [row for row, keep in zip(ordered, closed_mask.tolist()) if keep]
+        if not ordered:
+            return None
+        latest_bar = ordered[-1]
+        prev_bar = ordered[-2] if len(ordered) > 1 else None
+        latest_date = getattr(latest_bar, "date", max_closed_date)
+        rebuilt: Dict[str, Any] = {
+            "code": code,
+            "date": latest_date.isoformat() if hasattr(latest_date, "isoformat") else str(latest_date),
+            "today": latest_bar.to_dict() if hasattr(latest_bar, "to_dict") else dict(latest_bar),
+        }
+        if prev_bar is not None:
+            rebuilt["yesterday"] = (
+                prev_bar.to_dict() if hasattr(prev_bar, "to_dict") else dict(prev_bar)
+            )
+            prev_vol = getattr(prev_bar, "volume", None)
+            latest_vol = getattr(latest_bar, "volume", None)
+            if prev_vol and prev_vol > 0 and latest_vol is not None:
+                rebuilt["volume_change_ratio"] = round(float(latest_vol) / float(prev_vol), 2)
+            prev_close = getattr(prev_bar, "close", None)
+            latest_close = getattr(latest_bar, "close", None)
+            if prev_close and prev_close > 0 and latest_close is not None:
+                rebuilt["price_change_ratio"] = round(
+                    (float(latest_close) - float(prev_close)) / float(prev_close) * 100, 2
+                )
+            if hasattr(db, "_analyze_ma_status"):
+                rebuilt["ma_status"] = db._analyze_ma_status(latest_bar)
+        if context.get("stock_name"):
+            rebuilt["stock_name"] = context["stock_name"]
+        return rebuilt
+    except Exception:
+        logger.debug("[%s] Closed-bar context clamp failed closed", code, exc_info=True)
+        return None
 
 
 @dataclass
@@ -280,18 +583,22 @@ def compute_us_intraday_rvol(
     if session_bars.empty:
         return _unavailable("missing_today_intraday_bars", session_date=target_date)
 
-    latest_session_bar_start = session_bars.index.max().to_pydatetime()
-    # A trailing bar is confirmed complete only if a newer bar at/after
-    # clock_cutoff already arrived in the bar stream, or the effective cutoff
-    # lands on an exact bar boundary matching that slot's end. This also
-    # protects delayed 5m bar feeds when quote-level metadata carries a live
-    # regularMarketTime ahead of the delayed bar array.
-    exact_boundary_match = (
-        effective_now == clock_cutoff
-        and latest_session_bar_start == clock_cutoff - bar_step
+    grid_session_bars = session_bars[((session_bars.index - open_et) % bar_step) == timedelta(0)]
+    if grid_session_bars.empty:
+        return _unavailable("misaligned_today_intraday_bars", session_date=target_date)
+
+    latest_grid_bar_start = grid_session_bars.index.max().to_pydatetime()
+    # A grid slot [t, t + interval_minutes) during an active session is confirmed
+    # complete only when a strictly newer grid-aligned bar >= t + interval_minutes
+    # has arrived (or an explicit provider cutoff proves regular-session close).
+    # Non-grid standalone ticks cannot advance latest_grid_bar_start, and exact
+    # wall-clock/provider boundary timestamps without a successor bar are rejected
+    # because delayed 5m feeds still carry an accumulating trailing slot at boundary.
+    session_closed_by_provider = (
+        provider_cutoff_et is not None and provider_cutoff_et >= close_et
     )
-    if latest_session_bar_start < clock_cutoff and not exact_boundary_match:
-        clock_cutoff = min(clock_cutoff, latest_session_bar_start)
+    if not session_closed_by_provider and latest_grid_bar_start < clock_cutoff:
+        clock_cutoff = min(clock_cutoff, latest_grid_bar_start)
         if int((clock_cutoff - open_et).total_seconds() // 60) < interval_minutes:
             return _unavailable("opening_window_incomplete", session_date=target_date)
 

@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import date
 import math
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from enum import Enum
 
 import pandas as pd
@@ -186,9 +186,11 @@ class VolumeStatus(Enum):
     HEAVY_VOLUME_UP = "放量上涨"       # 量价齐升
     HEAVY_VOLUME_DOWN = "放量下跌"     # 放量杀跌
     HEAVY_VOLUME_FLAT = "放量平盘"     # 放量持平（无涨跌方向）
+    HEAVY_VOLUME = "显著放量"          # 放量但前收盘未核实（方向未知）
     SHRINK_VOLUME_UP = "缩量上涨"      # 无量上涨
     SHRINK_VOLUME_DOWN = "缩量回调"    # 缩量回调（好）
     SHRINK_VOLUME_FLAT = "缩量平盘"    # 缩量持平（无涨跌方向）
+    SHRINK_VOLUME = "显著缩量"         # 缩量但前收盘未核实（方向未知）
     NORMAL = "量能正常"
     UNAVAILABLE = "盘中量能无法判断"
 
@@ -386,32 +388,20 @@ class StockTrendAnalyzer:
             TrendAnalysisResult 分析结果
         """
         result = TrendAnalysisResult(code=code)
-        
+
+        if df is not None and not df.empty and "date" in df.columns:
+            from src.core.intraday_volume import normalize_daily_bar_dates
+
+            attrs_backup = dict(df.attrs)
+            df = df.sort_values("date", key=normalize_daily_bar_dates).reset_index(drop=True)
+            df.attrs.update(attrs_backup)
+
         if df is None or df.empty or len(df) < 20:
+            if df is not None and not df.empty:
+                self._apply_short_history_volume_context(df, result)
             logger.warning(f"{code} insufficient data for trend analysis")
             result.risk_factors.append(INSUFFICIENT_DATA_RISK_FACTOR)
             return result
-        
-        # 确保数据按日期排序（兼容混合 Timestamp / datetime.date / ISO 字符串）
-        def _sort_dates(col: pd.Series) -> pd.Series:
-            normalized = []
-            for raw in col:
-                if raw is None or (isinstance(raw, float) and math.isnan(raw)):
-                    normalized.append(pd.NaT)
-                    continue
-                try:
-                    ts = pd.Timestamp(raw)
-                    if pd.isna(ts):
-                        normalized.append(pd.NaT)
-                    elif ts.tzinfo is not None:
-                        normalized.append(ts.tz_convert("UTC").tz_localize(None))
-                    else:
-                        normalized.append(ts)
-                except Exception:
-                    normalized.append(pd.NaT)
-            return pd.Series(normalized, index=col.index)
-
-        df = df.sort_values('date', key=_sort_dates).reset_index(drop=True)
         
         # 计算均线
         df = self._calculate_mas(df)
@@ -648,58 +638,80 @@ class StockTrendAnalyzer:
         if result.ma20 > 0:
             result.bias_ma20 = (price - result.ma20) / result.ma20 * 100
     
-    def _analyze_volume(self, df: pd.DataFrame, result: TrendAnalysisResult) -> None:
-        """
-        分析量能
-        
-        偏好：缩量回调 > 放量上涨 > 缩量上涨 > 放量下跌
-        """
-        if len(df) < 5:
-            return
-        
-        if df.attrs.get("volume_unverified"):
-            result.volume_ratio_5d = None
-            result.volume_trend = "成交量数据无法核实"
-            return
-
+    @staticmethod
+    def _compute_verified_price_diff(df: pd.DataFrame) -> Tuple[Optional[float], bool]:
+        """Return ``(price_diff, latest_unclosed)`` using only verified closes or same-session ``pre_close``."""
+        unclosed_cols = ("is_partial", "is_partial_bar", "is_estimated", "is_synthetic", "realtime_augmented")
+        has_marker_cols = any(col in df.columns for col in unclosed_cols)
         latest = df.iloc[-1]
-        prev_row = df.iloc[-2]
-        prev_unclosed = False
-        if any(
-            col in df.columns
-            for col in ("is_partial", "is_partial_bar", "is_estimated", "is_synthetic", "realtime_augmented")
-        ):
+        latest_unclosed = False
+        if has_marker_cols:
             from src.core.candlestick_patterns import _is_explicitly_unclosed_row
 
-            prev_unclosed = _is_explicitly_unclosed_row(prev_row.to_dict(), df.columns)
-        prev_close = prev_row['close']
-        has_valid_closes = (
-            not prev_unclosed
-            and pd.notna(prev_close)
-            and pd.notna(latest['close'])
-            and math.isfinite(float(prev_close))
-            and math.isfinite(float(latest['close']))
-            and float(prev_close) > 0
-        )
-        price_diff = (float(latest['close']) - float(prev_close)) if has_valid_closes else 0.0
+            latest_unclosed = _is_explicitly_unclosed_row(latest.to_dict(), df.columns)
 
-        def _resolve_intraday_session_date(ctx_map: Mapping[str, Any]) -> Optional[str]:
+        latest_close = latest.get("close") if hasattr(latest, "get") else None
+        if latest_close is None or pd.isna(latest_close) or not math.isfinite(float(latest_close)):
+            return None, latest_unclosed
+
+        if len(df) >= 2:
+            prev_row = df.iloc[-2]
+            prev_unclosed = False
+            if has_marker_cols:
+                from src.core.candlestick_patterns import _is_explicitly_unclosed_row
+
+                prev_unclosed = _is_explicitly_unclosed_row(prev_row.to_dict(), df.columns)
+            prev_close = prev_row.get("close") if hasattr(prev_row, "get") else None
+            if (
+                not prev_unclosed
+                and prev_close is not None
+                and pd.notna(prev_close)
+                and math.isfinite(float(prev_close))
+                and float(prev_close) > 0
+            ):
+                return float(latest_close) - float(prev_close), latest_unclosed
+
+        raw_pre_close = latest.get("pre_close") if hasattr(latest, "get") else None
+        if (
+            raw_pre_close is not None
+            and pd.notna(raw_pre_close)
+            and math.isfinite(float(raw_pre_close))
+            and float(raw_pre_close) > 0
+        ):
+            return float(latest_close) - float(raw_pre_close), latest_unclosed
+
+        return None, latest_unclosed
+
+    @staticmethod
+    def _resolve_row_session_date(df: pd.DataFrame, latest: Any, ctx_map: Optional[Mapping[str, Any]] = None) -> Optional[str]:
+        if isinstance(ctx_map, Mapping):
             raw_sd = ctx_map.get("session_date")
             if isinstance(raw_sd, str) and len(raw_sd.strip()) >= 10:
                 return raw_sd.strip()[:10]
             if isinstance(raw_sd, date):
                 return raw_sd.isoformat()[:10]
-            if "date" in df.columns and pd.notna(latest.get("date")):
-                try:
-                    return pd.Timestamp(latest["date"]).date().isoformat()
-                except Exception:
-                    return None
-            return None
+        if "date" in df.columns and hasattr(latest, "get") and pd.notna(latest.get("date")):
+            from src.core.intraday_volume import normalize_daily_bar_dates
 
+            parsed = normalize_daily_bar_dates(pd.Series([latest.get("date")])).dropna()
+            if not parsed.empty:
+                return parsed.iloc[0].date().isoformat()
+        return None
+
+    def _apply_intraday_or_partial_volume(
+        self,
+        df: pd.DataFrame,
+        result: TrendAnalysisResult,
+        *,
+        price_diff: Optional[float],
+        latest_unclosed: bool,
+    ) -> bool:
+        """Apply intraday RVOL context or fail closed on an unaligned partial bar. Returns True if handled."""
+        latest = df.iloc[-1]
         intraday_ctx = df.attrs.get("intraday_volume_context")
         if isinstance(intraday_ctx, Mapping):
             basis = str(intraday_ctx.get("basis") or "").strip()
-            resolved_session_date = _resolve_intraday_session_date(intraday_ctx)
+            resolved_session_date = self._resolve_row_session_date(df, latest, intraday_ctx)
             if basis == "intraday_rvol_5d":
                 raw_rvol = intraday_ctx.get("ratio")
                 if (
@@ -719,7 +731,10 @@ class StockTrendAnalyzer:
                         else f"（盘中同期口径，相对过去5日同期均量 {result.volume_ratio_5d:.2f} 倍）"
                     )
                     if result.volume_ratio_5d >= self.VOLUME_HEAVY_RATIO:
-                        if price_diff > 0:
+                        if price_diff is None:
+                            result.volume_status = VolumeStatus.HEAVY_VOLUME
+                            result.volume_trend = f"盘中同期显著放量，前收盘价未核实{window_note}"
+                        elif price_diff > 0:
                             result.volume_status = VolumeStatus.HEAVY_VOLUME_UP
                             result.volume_trend = f"盘中同期放量上涨，多头力量强劲{window_note}"
                         elif price_diff < 0:
@@ -729,7 +744,10 @@ class StockTrendAnalyzer:
                             result.volume_status = VolumeStatus.HEAVY_VOLUME_FLAT
                             result.volume_trend = f"盘中同期放量平盘，多空分歧明显{window_note}"
                     elif result.volume_ratio_5d <= self.VOLUME_SHRINK_RATIO:
-                        if price_diff > 0:
+                        if price_diff is None:
+                            result.volume_status = VolumeStatus.SHRINK_VOLUME
+                            result.volume_trend = f"盘中同期显著缩量，前收盘价未核实{window_note}"
+                        elif price_diff > 0:
                             result.volume_status = VolumeStatus.SHRINK_VOLUME_UP
                             result.volume_trend = f"盘中同期缩量上涨，上攻动能不足{window_note}"
                         elif price_diff < 0:
@@ -741,7 +759,7 @@ class StockTrendAnalyzer:
                     else:
                         result.volume_status = VolumeStatus.NORMAL
                         result.volume_trend = f"盘中同期量能正常{window_note}"
-                    return
+                    return True
                 basis = "intraday_unavailable"
 
             if basis == "intraday_unavailable":
@@ -751,8 +769,57 @@ class StockTrendAnalyzer:
                 result.volume_ratio_session_date = resolved_session_date
                 result.volume_status = VolumeStatus.UNAVAILABLE
                 result.volume_trend = "盘中量能无法判断（当前为未完成日线且缺少可对齐的历史同期分钟数据）"
-                return
+                return True
 
+        if latest_unclosed:
+            result.volume_ratio_5d = None
+            result.volume_ratio_basis = "intraday_unavailable"
+            result.volume_ratio_window = None
+            result.volume_ratio_session_date = self._resolve_row_session_date(df, latest)
+            result.volume_status = VolumeStatus.UNAVAILABLE
+            result.volume_trend = "盘中量能无法判断（当前为未完成日线且缺少可对齐的历史同期分钟数据）"
+            return True
+
+        return False
+
+    def _apply_short_history_volume_context(self, df: pd.DataFrame, result: TrendAnalysisResult) -> None:
+        """Preserve intraday volume basis/guard on <20-bar histories so unaligned daily ratios never leak."""
+        if df.attrs.get("volume_unverified"):
+            result.volume_ratio_5d = None
+            result.volume_trend = "成交量数据无法核实"
+            return
+        price_diff, latest_unclosed = self._compute_verified_price_diff(df)
+        self._apply_intraday_or_partial_volume(
+            df,
+            result,
+            price_diff=price_diff,
+            latest_unclosed=latest_unclosed,
+        )
+
+    def _analyze_volume(self, df: pd.DataFrame, result: TrendAnalysisResult) -> None:
+        """
+        分析量能
+
+        偏好：缩量回调 > 放量上涨 > 缩量上涨 > 放量下跌
+        """
+        if df.attrs.get("volume_unverified"):
+            result.volume_ratio_5d = None
+            result.volume_trend = "成交量数据无法核实"
+            return
+
+        price_diff, latest_unclosed = self._compute_verified_price_diff(df)
+        if self._apply_intraday_or_partial_volume(
+            df,
+            result,
+            price_diff=price_diff,
+            latest_unclosed=latest_unclosed,
+        ):
+            return
+
+        if len(df) < 5:
+            return
+
+        latest = df.iloc[-1]
         prior_df = df.iloc[:-1]
         if any(
             col in prior_df.columns
@@ -784,7 +851,10 @@ class StockTrendAnalyzer:
         
         # 量能状态判断
         if result.volume_ratio_5d >= self.VOLUME_HEAVY_RATIO:
-            if price_diff > 0:
+            if price_diff is None:
+                result.volume_status = VolumeStatus.HEAVY_VOLUME
+                result.volume_trend = "显著放量，前收盘价未核实"
+            elif price_diff > 0:
                 result.volume_status = VolumeStatus.HEAVY_VOLUME_UP
                 result.volume_trend = "放量上涨，多头力量强劲"
             elif price_diff < 0:
@@ -794,7 +864,10 @@ class StockTrendAnalyzer:
                 result.volume_status = VolumeStatus.HEAVY_VOLUME_FLAT
                 result.volume_trend = "放量平盘，多空分歧明显"
         elif result.volume_ratio_5d <= self.VOLUME_SHRINK_RATIO:
-            if price_diff > 0:
+            if price_diff is None:
+                result.volume_status = VolumeStatus.SHRINK_VOLUME
+                result.volume_trend = "显著缩量，前收盘价未核实"
+            elif price_diff > 0:
                 result.volume_status = VolumeStatus.SHRINK_VOLUME_UP
                 result.volume_trend = "缩量上涨，上攻动能不足"
             elif price_diff < 0:
@@ -1037,6 +1110,8 @@ class StockTrendAnalyzer:
                 VolumeStatus.NORMAL: 10,
                 VolumeStatus.HEAVY_VOLUME_FLAT: 10,   # 平盘无涨跌方向，保持中性基础分
                 VolumeStatus.SHRINK_VOLUME_FLAT: 10,  # 平盘无涨跌方向，保持中性基础分
+                VolumeStatus.HEAVY_VOLUME: 10,        # 前收盘未核实，保持中性基础分
+                VolumeStatus.SHRINK_VOLUME: 10,       # 前收盘未核实，保持中性基础分
                 VolumeStatus.SHRINK_VOLUME_UP: 6,     # 无量上涨较差
                 VolumeStatus.HEAVY_VOLUME_DOWN: 0,    # 放量下跌最差
             }

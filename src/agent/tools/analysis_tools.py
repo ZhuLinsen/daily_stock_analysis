@@ -31,88 +31,49 @@ _ANALYSIS_READ_POLICY = ToolPolicy.declared(
 
 
 def _date_sort_key(series):
-    """Normalize mixed Timestamp/date/str series to comparable naive Timestamps for sorting."""
-    import pandas as pd
+    """Normalize mixed Timestamp/date/str series to exchange-local naive Timestamps for sorting."""
+    from src.core.intraday_volume import normalize_daily_bar_dates
 
-    values = []
-    for raw in series:
-        if raw is None or (isinstance(raw, float) and math.isnan(raw)):
-            values.append(pd.NaT)
-            continue
-        try:
-            ts = pd.Timestamp(raw)
-            if pd.isna(ts):
-                values.append(pd.NaT)
-            elif ts.tzinfo is not None:
-                values.append(ts.tz_convert("UTC").tz_localize(None))
-            else:
-                values.append(ts)
-        except Exception:
-            values.append(pd.NaT)
-    return pd.Series(values, index=series.index)
+    return normalize_daily_bar_dates(series)
 
 
 def _concat_aligned_partial_bar(df, partial: dict):
     """Append ``partial`` onto ``df`` while keeping ``date`` column dtype homogeneous."""
     import pandas as pd
+    from src.core.intraday_volume import concat_aligned_daily_frames
 
-    partial_df = pd.DataFrame([partial])
-    base_df = df
-    if "date" in base_df.columns and "date" in partial_df.columns:
-        base_dates = base_df["date"]
-        if pd.api.types.is_datetime64_any_dtype(base_dates):
-            tz = getattr(base_dates.dtype, "tz", None)
-            parsed = pd.to_datetime(partial_df["date"], errors="coerce")
-            if tz is not None:
-                parsed = (
-                    parsed.dt.tz_localize(tz)
-                    if getattr(parsed.dtype, "tz", None) is None
-                    else parsed.dt.tz_convert(tz)
-                )
-            partial_df["date"] = parsed
-        else:
-            non_null = base_dates.dropna()
-            if not non_null.empty and any(isinstance(v, pd.Timestamp) for v in non_null):
-                base_df = base_df.copy()
-                base_df.attrs.update(df.attrs)
-                base_df["date"] = pd.to_datetime(base_df["date"], errors="coerce")
-                partial_df["date"] = pd.to_datetime(partial_df["date"], errors="coerce")
-            elif not non_null.empty and isinstance(non_null.iloc[-1], str):
-                partial_df["date"] = pd.to_datetime(partial_df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
-            else:
-                partial_df["date"] = pd.to_datetime(partial_df["date"], errors="coerce").dt.date
-    if not partial_df.empty:
-        keep_cols = [c for c in partial_df.columns if c == "date" or not bool(partial_df[c].isna().all())]
-        missing_all_na = [c for c in partial_df.columns if c not in keep_cols and c not in base_df.columns]
-        partial_df = partial_df[keep_cols]
-    else:
-        missing_all_na = []
-    augmented = pd.concat([base_df, partial_df], ignore_index=True)
-    for col in missing_all_na:
-        augmented[col] = None
-    augmented.attrs.update(df.attrs)
-    return augmented
+    return concat_aligned_daily_frames(df, pd.DataFrame([partial]))
 
 
 def _extract_latest_bar_date(df) -> Optional[date]:
-    """Return the latest valid calendar date present in `df['date']`, or None."""
-    if df is None or getattr(df, "empty", True) or "date" not in df.columns:
-        return None
-    import pandas as pd
+    """Return the latest valid exchange-local calendar date present in `df['date']`, or None."""
+    from src.core.intraday_volume import extract_latest_daily_bar_date
 
-    parsed = _date_sort_key(df["date"]).dropna()
-    if parsed.empty:
-        return None
-    return parsed.max().date()
+    return extract_latest_daily_bar_date(df)
+
+
+def _strip_explicitly_unclosed_rows(df):
+    """Drop rows explicitly flagged as unclosed/partial while preserving DataFrame attrs."""
+    if df is None or getattr(df, "empty", True):
+        return df
+    unclosed_cols = ("is_partial", "is_partial_bar", "is_estimated", "is_synthetic", "realtime_augmented")
+    if not any(col in df.columns for col in unclosed_cols):
+        return df
+    keep = [not _is_explicitly_unclosed_row(row, df.columns) for row in df.to_dict(orient="records")]
+    if all(keep):
+        return df
+    filtered = df.loc[keep].reset_index(drop=True)
+    filtered.attrs.update(df.attrs)
+    return filtered
 
 
 def _with_scoped_intraday_volume(stock_code: str, df):
-    """Reuse the active session only on its matching history, never on stale rows."""
+    """Reuse the active session only on its matching history; strip unaligned partial bars otherwise."""
     from src.services.history_loader import agent_intraday_volume_context
 
     scoped_ctx = agent_intraday_volume_context(stock_code)
     if scoped_ctx is None:
-        return df, None
+        return _strip_explicitly_unclosed_rows(df), None
     latest_bar_date = _extract_latest_bar_date(df)
     scoped_session_raw = scoped_ctx.get("session_date")
     scoped_session_date = None
@@ -122,17 +83,22 @@ def _with_scoped_intraday_volume(stock_code: str, df):
         except ValueError:
             scoped_session_date = None
     if scoped_session_date is None or latest_bar_date is None:
-        return df, None
+        return _strip_explicitly_unclosed_rows(df), None
     if latest_bar_date == scoped_session_date:
         return df, scoped_ctx
+    clean_df = _strip_explicitly_unclosed_rows(df)
+    clean_latest_date = _extract_latest_bar_date(clean_df)
     partial = scoped_ctx.get("partial_bar")
-    if (latest_bar_date < scoped_session_date
-            and latest_bar_date.isoformat() == scoped_ctx.get("previous_date")
-            and isinstance(partial, dict)
-            and str(partial.get("date"))[:10] == scoped_session_date.isoformat()):
-        augmented = _concat_aligned_partial_bar(df, partial)
+    if (
+        clean_latest_date is not None
+        and clean_latest_date < scoped_session_date
+        and clean_latest_date.isoformat() == scoped_ctx.get("previous_date")
+        and isinstance(partial, dict)
+        and str(partial.get("date"))[:10] == scoped_session_date.isoformat()
+    ):
+        augmented = _concat_aligned_partial_bar(clean_df, partial)
         return augmented, scoped_ctx
-    return df, None
+    return clean_df, None
 
 
 def _fetch_trend_data(stock_code: str):
@@ -157,10 +123,10 @@ def _handle_analyze_trend(stock_code: str) -> dict:
     if df is None or df.empty:
         return {"error": f"No historical data available for trend analysis on {stock_code}"}
 
+    df, scoped_intraday_ctx = _with_scoped_intraday_volume(stock_code, df)
     if len(df) < 20:
         return {"error": f"Insufficient data for trend analysis on {stock_code} (need >= 20 days)"}
 
-    df, scoped_intraday_ctx = _with_scoped_intraday_volume(stock_code, df)
     if scoped_intraday_ctx is not None and "intraday_volume_context" not in df.attrs:
         df = df.copy()
         df.attrs["intraday_volume_context"] = scoped_intraday_ctx
@@ -205,6 +171,11 @@ def _handle_analyze_trend(stock_code: str) -> dict:
         **(
             {"volume_ratio_window": result.volume_ratio_window}
             if getattr(result, "volume_ratio_window", None)
+            else {}
+        ),
+        **(
+            {"volume_ratio_session_date": result.volume_ratio_session_date}
+            if getattr(result, "volume_ratio_session_date", None)
             else {}
         ),
         "support_ma5": result.support_ma5,
@@ -394,7 +365,13 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
 
     volume_ratio_basis: Optional[str] = None
     volume_ratio_window: Optional[str] = None
+    volume_ratio_session_date: Optional[str] = None
     if scoped_intraday_ctx is not None:
+        raw_sd = scoped_intraday_ctx.get("session_date")
+        if isinstance(raw_sd, str) and len(raw_sd.strip()) >= 10:
+            volume_ratio_session_date = raw_sd.strip()[:10]
+        elif isinstance(raw_sd, date):
+            volume_ratio_session_date = raw_sd.isoformat()[:10]
         basis = scoped_intraday_ctx.get("basis")
         if basis == "intraday_rvol_5d":
             raw_ratio = scoped_intraday_ctx.get("ratio")
@@ -483,6 +460,11 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
         **(
             {"volume_ratio_window": volume_ratio_window}
             if volume_ratio_window
+            else {}
+        ),
+        **(
+            {"volume_ratio_session_date": volume_ratio_session_date}
+            if volume_ratio_session_date
             else {}
         ),
         "avg_up_day_volume": round(avg_up_vol, 0),
