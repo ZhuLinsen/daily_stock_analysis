@@ -636,10 +636,11 @@ class NotificationService(
     def _resolve_share_image_report_language(
         self,
         *,
+        route_type: Optional[str],
         report_language: Optional[str] = None,
         structured_payload: Optional[Mapping[str, Any]] = None,
-    ) -> str:
-        """Resolve report language for image rendering without overriding payload language."""
+    ) -> Optional[str]:
+        """Leave plain, unrouted Markdown (e.g. Web chat exports) to the renderer."""
         if is_supported_report_language_value(report_language):
             return normalize_report_language(report_language)
         if isinstance(structured_payload, Mapping):
@@ -649,6 +650,8 @@ class NotificationService(
             )
             if is_supported_report_language_value(payload_language):
                 return normalize_report_language(payload_language)
+        if route_type is None and structured_payload is None:
+            return None
         return self._get_report_language()
 
     @staticmethod
@@ -3222,6 +3225,7 @@ class NotificationService(
         if channels_needing_image:
             from src.md2img import markdown_to_image
             resolved_report_language = self._resolve_share_image_report_language(
+                route_type=route_type,
                 report_language=report_language,
                 structured_payload=structured_payload,
             )

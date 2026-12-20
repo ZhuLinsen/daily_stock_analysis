@@ -1934,7 +1934,7 @@ External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can con
    pip install "mcp>=1.0.0,<2"
    ```
 
-2. Verify startup from the root of a full repository checkout (both `.env` and relative `DATABASE_PATH` resolve relative to the working directory):
+2. Start the server from the repository root. By default it loads `.env` from the root of the source tree. Use `ENV_FILE` to specify a different file. A relative `DATABASE_PATH` resolves against the process working directory.
 
    ```bash
    python -m src.mcp_server
@@ -1965,13 +1965,13 @@ External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can con
        "mcpServers": {
          "dsa": {
            "command": "/bin/sh",
-           "args": ["-c", "cd /path/to/daily_stock_analysis && exec python -m src.mcp_server"]
+           "args": ["-c", "cd \"/path/to/daily_stock_analysis\" && exec \"/path/to/venv/bin/python\" -m src.mcp_server"]
          }
        }
      }
      ```
 
-     On Windows, use `"command": "cmd"` and `"args": ["/c", "cd /d C:\\path\\to\\daily_stock_analysis && python -m src.mcp_server"]`.
+     On Windows, use `"command": "cmd"` and `"args": ["/c", "cd /d \"C:\\path\\to\\daily_stock_analysis\" && \"C:\\path\\to\\venv\\Scripts\\python.exe\" -m src.mcp_server"]`.
 
    - **Codex (`~/.codex/config.toml` or trusted `.codex/config.toml`)**:
 

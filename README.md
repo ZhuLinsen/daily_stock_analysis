@@ -23,11 +23,7 @@
 
 > 🤖 基于 AI 大模型的 A股/港股/美股/日股/韩股/台股/澳股自选股智能分析系统，每日自动分析并推送「决策仪表盘」到企业微信/飞书/Telegram/Discord/Slack/邮箱
 
-[**快速开始**](#-快速开始) &emsp; [**在线示例**](https://dsa.zhulinsen.tech) &emsp; [**下载桌面版**](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest)
-
-[预览](#-产品预览) &nbsp; [功能](#-功能特性) &nbsp; [推送效果](#-推送效果) &nbsp; [文档](docs/INDEX.md) &nbsp; [完整指南](docs/full-guide.md)
-
-<sub>简体中文 · <a href="docs/README_EN.md">English</a> · <a href="docs/README_CHT.md">繁體中文</a></sub>
+[**快速开始**](#-快速开始) · [示例](https://dsa.zhulinsen.tech) · [下载](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest) · [文档](docs/INDEX.md) · [EN](docs/README_EN.md) · [繁體](docs/README_CHT.md)
 
 </div>
 

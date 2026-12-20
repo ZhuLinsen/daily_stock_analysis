@@ -2523,5 +2523,3 @@ def test_pipeline_single_stock_notification_forwards_explicit_report_language(mo
     assert '<html lang="zh-CN">' in rendered_htmls[0]
     assert 'class="qr-card' in rendered_htmls[0]
     assert DEFAULT_XIAOHONGSHU_HANDLE in rendered_htmls[0]
-
-

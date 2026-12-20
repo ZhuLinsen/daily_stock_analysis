@@ -2153,7 +2153,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
    pip install "mcp>=1.0.0,<2"
    ```
 
-2. 先在完整仓库检出根目录验证可启动（`.env` 与相对 `DATABASE_PATH` 均相对于工作目录解析）：
+2. 在仓库根目录验证启动。默认从代码所在的仓库根目录读取 `.env`，可用 `ENV_FILE` 指定其他文件。相对路径的 `DATABASE_PATH` 以进程工作目录为准。
 
    ```bash
    python -m src.mcp_server
@@ -2184,13 +2184,13 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
        "mcpServers": {
          "dsa": {
            "command": "/bin/sh",
-           "args": ["-c", "cd /path/to/daily_stock_analysis && exec python -m src.mcp_server"]
+           "args": ["-c", "cd \"/path/to/daily_stock_analysis\" && exec \"/path/to/venv/bin/python\" -m src.mcp_server"]
          }
        }
      }
      ```
 
-     Windows 可改为 `"command": "cmd"`、`"args": ["/c", "cd /d C:\\path\\to\\daily_stock_analysis && python -m src.mcp_server"]`。
+     Windows 可改为 `"command": "cmd"`、`"args": ["/c", "cd /d \"C:\\path\\to\\daily_stock_analysis\" && \"C:\\path\\to\\venv\\Scripts\\python.exe\" -m src.mcp_server"]`。
 
    - **Codex（`~/.codex/config.toml` 或可信仓库 `.codex/config.toml`）**：
 

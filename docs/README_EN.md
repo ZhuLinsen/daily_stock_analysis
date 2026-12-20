@@ -25,11 +25,7 @@
 
 Analyze your watchlist daily -> generate a decision dashboard -> push to Telegram / Discord / Slack / Email / WeChat Work / Feishu.
 
-[**Quick&nbsp;start**](#-quick-start) &emsp; [**Live&nbsp;demo**](https://dsa.zhulinsen.tech) &emsp; [**Download**](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest)
-
-[Preview](#-product-preview) &nbsp; [Features](#-key-features) &nbsp; [Output](#-sample-output) &nbsp; [Docs](./INDEX_EN.md) &nbsp; [Guide](./full-guide_EN.md)
-
-<sub>English · <a href="../README.md">简体中文</a> · <a href="README_CHT.md">繁體中文</a></sub>
+[**Start**](#-quick-start) · [Demo](https://dsa.zhulinsen.tech) · [Download](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest) · [Docs](./INDEX_EN.md) · [简](../README.md) · [繁](README_CHT.md)
 
 </div>
 
