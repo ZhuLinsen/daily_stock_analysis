@@ -7806,7 +7806,7 @@ describe('HomePage', () => {
     ).toBeInTheDocument();
     unmountCanonicalHk();
 
-    // 3. Fallback index mode never silently renders a DIFFERENT index (`sh000300`) even when initial unfiltered list ALSO returns #10 (`sz399001`)
+    // 3. Fallback index mode never silently renders a DIFFERENT index (`sh000300`) even when initial unfiltered list auto-selects `sh000300 #9` before Effect C rejects reused-ID `#10` (`sz399001` -> `sh000300`)
     useStockPoolStore.getState().resetDashboardState();
     stockIndexItems = [];
     stockIndexFallback = true;
@@ -7816,22 +7816,41 @@ describe('HomePage', () => {
       if (params.reportType === 'market_review') {
         return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
       }
+      if (params.stockCode) {
+        return Promise.resolve({
+          total: 1,
+          page: 1,
+          limit: 1,
+          items: [{ ...historyItem, id: 10, stockCode: 'sz399001', stockName: '深证成指', assetType: 'index' }],
+        });
+      }
       return Promise.resolve({
-        total: 1,
+        total: 2,
         page: 1,
         limit: 20,
-        items: [{ ...historyItem, id: 10, stockCode: 'sz399001', stockName: '深证成指', assetType: 'index' }],
+        items: [
+          { ...historyItem, id: 9, stockCode: 'sh000300', stockName: '沪深300', assetType: 'index' },
+          { ...historyItem, id: 10, stockCode: 'sz399001', stockName: '深证成指', assetType: 'index' },
+        ],
       });
     });
-    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
-      recordId === 10
-        ? Promise.resolve({
-            ...csi300Report,
-            meta: { ...csi300Report.meta, id: 10 },
-            summary: { ...csi300Report.summary, analysisSummary: '主键复用后的异指数 sh000300（严禁被 sz399001.SZ 误展示）' },
-          })
-        : Promise.reject({ response: { status: 404 } })
-    ));
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 9) {
+        return Promise.resolve({
+          ...csi300Report,
+          meta: { ...csi300Report.meta, id: 9 },
+          summary: { ...csi300Report.summary, analysisSummary: '首页初始自动选中的异指数 sh000300 #9（候选 #10 校验失败后必须清空）' },
+        });
+      }
+      if (recordId === 10) {
+        return Promise.resolve({
+          ...csi300Report,
+          meta: { ...csi300Report.meta, id: 10 },
+          summary: { ...csi300Report.summary, analysisSummary: '主键复用后的异指数 sh000300（严禁被 sz399001.SZ 误展示）' },
+        });
+      }
+      return Promise.reject({ response: { status: 404 } });
+    });
 
     const { unmount: unmountFallbackIndexReuse } = render(
       <MemoryRouter initialEntries={['/?stock=sz399001.SZ']}>
@@ -7839,8 +7858,9 @@ describe('HomePage', () => {
       </MemoryRouter>,
     );
     await waitFor(() => expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(10));
+    await waitFor(() => expect(useStockPoolStore.getState().selectedReport).toBeNull());
+    expect(screen.queryByText('首页初始自动选中的异指数 sh000300 #9（候选 #10 校验失败后必须清空）')).not.toBeInTheDocument();
     expect(screen.queryByText('主键复用后的异指数 sh000300（严禁被 sz399001.SZ 误展示）')).not.toBeInTheDocument();
-    expect(useStockPoolStore.getState().selectedReport).toBeNull();
     unmountFallbackIndexReuse();
 
     // 3b. Single-item watchlist `sh000016` under `/stocks.index.json` fallback does NOT unpin or replace pinned stock `000016` (#301)

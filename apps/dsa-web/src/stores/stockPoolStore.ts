@@ -30,6 +30,7 @@ type FetchHistoryOptions = {
   silent?: boolean;
   selectLatestForStockCode?: string;
   selectLatestForStockAssetType?: AssetAwareAssetType | null;
+  onSuperseded?: () => void;
 };
 
 type SubmitAnalysisOptions = {
@@ -77,6 +78,8 @@ type DeferredCompletedPinTask = {
   task: TaskInfo;
   pinReportId: number;
   pinRevision: number;
+  preRefreshLatest?: Pick<HistoryItem, 'id' | 'queryId' | 'createdAt'>;
+  refreshSettled: boolean;
 };
 
 let reportRequestSeq = 0;
@@ -167,6 +170,17 @@ function unpinCurrentSnapshot(): void {
   pinnedSnapshotRevision += 1;
   pinnedSnapshotReportId = null;
   pendingUnpinByTaskId.clear();
+}
+
+function isSameHistoryItemSnapshot(
+  a: Pick<HistoryItem, 'id' | 'queryId' | 'createdAt'> | undefined,
+  b: Pick<HistoryItem, 'id' | 'queryId' | 'createdAt'> | undefined,
+): boolean {
+  if (!a || !b || a.id !== b.id) {
+    return false;
+  }
+  return (a.queryId ?? '').trim() === (b.queryId ?? '').trim()
+    && (a.createdAt ?? '').trim() === (b.createdAt ?? '').trim();
 }
 
 function isSameReportSnapshot(
@@ -282,7 +296,15 @@ async function unpinAndReplayForToken(
       && normalizeStockCodeKey(item.stockCode, item.assetType) === expectedStockKey
     ),
   );
-  if (latestItem && !isSameReportSnapshot(latestItem, token.reportAtSubmit)) {
+  const hasFreshSnapshotInHistory = Boolean(
+    latestItem
+    && !isSameReportSnapshot(latestItem, token.reportAtSubmit)
+    && (
+      matchedDeferred.refreshSettled
+      || !isSameHistoryItemSnapshot(latestItem, matchedDeferred.preRefreshLatest)
+    ),
+  );
+  if (latestItem && hasFreshSnapshotInHistory) {
     await get().selectHistoryItem(latestItem.id, {
       isUserInitiated: false,
       suppressError: true,
@@ -291,6 +313,14 @@ async function unpinAndReplayForToken(
         && normalizeStockCodeKey(report.meta.stockCode, report.meta.assetType) === expectedStockKey
       ),
     });
+    return;
+  }
+  if (!matchedDeferred.refreshSettled) {
+    queueCompletedTaskSelection(
+      matchedDeferred.task.stockCode,
+      get().selectedReport,
+      matchedDeferred.task.assetType ?? null,
+    );
   }
 }
 
@@ -897,6 +927,7 @@ async function fetchHistory(
     silent = false,
     selectLatestForStockCode,
     selectLatestForStockAssetType,
+    onSuperseded,
   } = options;
   const currentState = get();
   const page = reset ? 1 : currentState.currentPage + 1;
@@ -920,6 +951,7 @@ async function fetchHistory(
   try {
     const response = await historyApi.getList(buildHistoryParams(page));
     if (requestId !== historyRequestSeq) {
+      onSuperseded?.();
       return null;
     }
 
@@ -1014,6 +1046,7 @@ async function fetchHistory(
     return response;
   } catch (error) {
     if (requestId !== historyRequestSeq) {
+      onSuperseded?.();
       return null;
     }
     set({ error: getParsedApiError(error) });
@@ -1163,25 +1196,48 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
 
   refreshHistoryForCompletedTask: async (task) => {
     resolvePendingUnpinForTask(task, get().selectedReport);
+    let deferredEntry: DeferredCompletedPinTask | null = null;
+    if (
+      task.reportType !== 'market_review'
+      && pinnedSnapshotReportId !== null
+      && inFlightPinTokens.size > 0
+    ) {
+      const taskStockKey = normalizeStockCodeKey(task.stockCode, task.assetType ?? null);
+      const preRefreshLatest = taskStockKey
+        ? get().historyItems.find(
+          (item) => (
+            item.reportType !== 'market_review'
+            && normalizeStockCodeKey(item.stockCode, item.assetType) === taskStockKey
+          ),
+        )
+        : undefined;
+      const key = task.taskId ? `task:${task.taskId}` : `anon:${++deferredCompletedTaskSeq}`;
+      deferredEntry = {
+        key,
+        task,
+        pinReportId: pinnedSnapshotReportId,
+        pinRevision: pinnedSnapshotRevision,
+        preRefreshLatest,
+        refreshSettled: false,
+      };
+      completedTasksDuringPinSubmit.set(key, deferredEntry);
+    }
+    let wasSuperseded = false;
     const freshPage = await fetchHistory(get, set, {
       reset: true,
       silent: true,
       selectLatestForStockCode: task.reportType === 'market_review' ? undefined : task.stockCode,
       selectLatestForStockAssetType: task.reportType === 'market_review' ? null : (task.assetType ?? null),
+      onSuperseded: () => {
+        wasSuperseded = true;
+      },
     });
-    if (
-      freshPage !== null
-      && task.reportType !== 'market_review'
-      && pinnedSnapshotReportId !== null
-      && inFlightPinTokens.size > 0
-    ) {
-      const key = task.taskId ? `task:${task.taskId}` : `anon:${++deferredCompletedTaskSeq}`;
-      completedTasksDuringPinSubmit.set(key, {
-        key,
-        task,
-        pinReportId: pinnedSnapshotReportId,
-        pinRevision: pinnedSnapshotRevision,
-      });
+    if (deferredEntry) {
+      if (freshPage !== null) {
+        deferredEntry.refreshSettled = true;
+      } else if (!wasSuperseded) {
+        completedTasksDuringPinSubmit.delete(deferredEntry.key);
+      }
     }
   },
 

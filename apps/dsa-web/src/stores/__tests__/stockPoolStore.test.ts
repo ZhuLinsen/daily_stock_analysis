@@ -2601,5 +2601,142 @@ describe('stockPoolStore', () => {
 
     expect(useStockPoolStore.getState().historyItems[0]?.queryId).toBe('q-101-recreated');
     expect(useStockPoolStore.getState().selectedReport?.meta.queryId).toBe('q-101-recreated');
+
+    // 4. Concurrent SSE completion (600519 #206) whose fetchHistory is superseded by another task's refresh (AAPL #207) still selects #206 (both when superseding refresh finishes before and after analyzeAsync)
+    useStockPoolStore.getState().resetDashboardState();
+    useStockPoolStore.setState({
+      historyItems: [
+        { ...historyItem, id: 205, queryId: 'q-205', stockCode: '600519', createdAt: '2026-03-20T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101-old', stockCode: '600519', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 101) return Promise.resolve(report101Old);
+      if (recordId === 206) return Promise.resolve(report206Newest);
+      return Promise.resolve(report205Cached);
+    });
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    vi.mocked(historyApi.getDetail).mockClear();
+
+    // 4a. Superseding AAPL refresh resolves BEFORE 600519's delayed analyzeAsync settles
+    const delayedSubmitSupersededA = createDeferred<{ taskId: string; status: 'pending' }>();
+    const supersededRefresh600519A = createDeferred<{
+      total: number;
+      page: number;
+      limit: number;
+      items: typeof historyItem[];
+    }>();
+    const supersedingRefreshAaplA = createDeferred<{
+      total: number;
+      page: number;
+      limit: number;
+      items: typeof historyItem[];
+    }>();
+    vi.mocked(analysisApi.analyzeAsync).mockReturnValueOnce(delayedSubmitSupersededA.promise);
+    vi.mocked(historyApi.getList)
+      .mockReturnValueOnce(supersededRefresh600519A.promise)
+      .mockReturnValueOnce(supersedingRefreshAaplA.promise);
+
+    const submitPromiseA = useStockPoolStore.getState().submitAnalysis({
+      stockCode: '600519',
+      selectionSource: 'manual',
+    });
+    const refresh600519PromiseA = useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-superseded-600519-a',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    const refreshAaplPromiseA = useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-superseding-aapl-a',
+      stockCode: 'AAPL',
+      stockName: 'Apple',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    const combinedItems = [
+      { ...historyItem, id: 207, queryId: 'q-aapl-207', stockCode: 'AAPL', stockName: 'Apple', createdAt: '2026-03-26T10:01:00Z' },
+      { ...historyItem, id: 206, queryId: 'q-206', stockCode: '600519', createdAt: '2026-03-26T10:00:00Z' },
+      { ...historyItem, id: 205, queryId: 'q-205', stockCode: '600519', createdAt: '2026-03-20T10:00:00Z' },
+      { ...historyItem, id: 101, queryId: 'q-101-old', stockCode: '600519', createdAt: '2026-03-10T10:00:00Z' },
+    ];
+    supersedingRefreshAaplA.resolve({ total: 4, page: 1, limit: 20, items: combinedItems });
+    supersededRefresh600519A.resolve({ total: 3, page: 1, limit: 20, items: combinedItems.slice(1) });
+    await Promise.all([refresh600519PromiseA, refreshAaplPromiseA]);
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    delayedSubmitSupersededA.resolve({ taskId: 'task-superseded-600519-a', status: 'pending' });
+    await submitPromiseA;
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(205);
+
+    // 4b. Superseding AAPL refresh is STILL in-flight when 600519's delayed analyzeAsync settles
+    useStockPoolStore.getState().resetDashboardState();
+    useStockPoolStore.setState({
+      historyItems: [
+        { ...historyItem, id: 205, queryId: 'q-205', stockCode: '600519', createdAt: '2026-03-20T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101-old', stockCode: '600519', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    vi.mocked(historyApi.getDetail).mockClear();
+
+    const delayedSubmitSupersededB = createDeferred<{ taskId: string; status: 'pending' }>();
+    const supersededRefresh600519B = createDeferred<{
+      total: number;
+      page: number;
+      limit: number;
+      items: typeof historyItem[];
+    }>();
+    const supersedingRefreshAaplB = createDeferred<{
+      total: number;
+      page: number;
+      limit: number;
+      items: typeof historyItem[];
+    }>();
+    vi.mocked(analysisApi.analyzeAsync).mockReturnValueOnce(delayedSubmitSupersededB.promise);
+    vi.mocked(historyApi.getList)
+      .mockReturnValueOnce(supersededRefresh600519B.promise)
+      .mockReturnValueOnce(supersedingRefreshAaplB.promise);
+
+    const submitPromiseB = useStockPoolStore.getState().submitAnalysis({
+      stockCode: '600519',
+      selectionSource: 'manual',
+    });
+    const refresh600519PromiseB = useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-superseded-600519-b',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    const refreshAaplPromiseB = useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-superseding-aapl-b',
+      stockCode: 'AAPL',
+      stockName: 'Apple',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    // Superseded 600519 refresh finishes (returns null due to supersession) while superseding AAPL refresh is still in-flight
+    supersededRefresh600519B.resolve({ total: 3, page: 1, limit: 20, items: combinedItems.slice(1) });
+    await refresh600519PromiseB;
+
+    delayedSubmitSupersededB.resolve({ taskId: 'task-superseded-600519-b', status: 'pending' });
+    await submitPromiseB;
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(205);
+
+    supersedingRefreshAaplB.resolve({ total: 4, page: 1, limit: 20, items: combinedItems });
+    await refreshAaplPromiseB;
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(205);
   });
 });
