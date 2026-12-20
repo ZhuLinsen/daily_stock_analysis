@@ -353,22 +353,28 @@ def test_stream_keeps_stock_sections_and_heading_subsections_intact_across_pages
     assert "• 止损位：26.25" in single_pages[1]
 
     # 3. Setext H2 ('600016\n---') and Setext H1 ('600016\n===') stock headings stay bound
-    #    to their stop-loss table instead of leaving the heading at the end of page 1.
+    #    to their stop-loss table (with and without an inner '### 作战计划' ATX H3 subsection)
+    #    instead of leaving the Setext heading orphaned at the end of page 1.
     for underline in ("---", "==="):
-        setext_stock = (
-            f"600016\n{underline}\n\n"
-            "| 点位 | 价格 |\n"
-            "| --- | --- |\n"
-            "| 止损位 | 26.25 |"
-        )
-        setext_report = f"{'a' * 19975}\n\n{setext_stock}"
-        client_setext = DummyFeishuReplyClient(max_bytes=20000)
-        assert client_setext.send_to_chat("chat_1", setext_report)
-        setext_pages = [call["content"] for call in client_setext.calls]
-        assert len(setext_pages) == 2
-        assert "600016" not in setext_pages[0]
-        assert "600016" in setext_pages[1]
-        assert "• 止损位：26.25" in setext_pages[1]
+        for inner_h3 in ("", "### 作战计划\n\n"):
+            setext_stock = (
+                f"600016\n{underline}\n\n"
+                f"{inner_h3}"
+                "| 点位 | 价格 |\n"
+                "| --- | --- |\n"
+                "| 止损位 | 26.25 |"
+            )
+            prefix_len = 19950 if inner_h3 else 19975
+            setext_report = f"{'a' * prefix_len}\n\n{setext_stock}"
+            client_setext = DummyFeishuReplyClient(max_bytes=20000)
+            assert client_setext.send_to_chat("chat_1", setext_report)
+            setext_pages = [call["content"] for call in client_setext.calls]
+            assert len(setext_pages) == 2
+            assert "600016" not in setext_pages[0]
+            assert "600016" in setext_pages[1]
+            if inner_h3:
+                assert "**作战计划**" in setext_pages[1]
+            assert "• 止损位：26.25" in setext_pages[1]
 
     # 4. Near-budget composite stock section (19,995 B on 20,000 B budget) backs off to
     #    unmarked pagination instead of splitting the stock heading from its stop-loss.

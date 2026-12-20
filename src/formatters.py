@@ -1461,8 +1461,8 @@ def _format_feishu_markdown_tagged_entries_unprotected(
             and re.match(r"^ {0,3}={2,}\s*$", line)
             and len(tagged[first_para_tag_idx][0]) <= 200
         ):
-            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 7)
-            tagged.append((line, "setext_underline", 7))
+            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 2)
+            tagged.append((line, "setext_underline", 2))
             _reset_para()
             continue
         if (
@@ -1471,18 +1471,21 @@ def _format_feishu_markdown_tagged_entries_unprotected(
             and re.match(r"^ {0,3}-{3,}\s*$", line)
             and len(tagged[first_para_tag_idx][0]) <= 120
         ):
-            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 8)
+            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 4)
             underline_text = "────────" if stripped == "---" else line
-            tagged.append((underline_text, "setext_underline", 8))
+            tagged.append((underline_text, "setext_underline", 4))
             _reset_para()
             continue
 
         heading_match = re.match(r'^(#{1,6})\s+', line)
-        # 转换标题（# ## ### 等）
+        # 转换标题（# -> 1, ## -> 3, ### -> 5, #### -> 6, ##### -> 7, ###### -> 8;
+        # Setext === -> 2 and Setext --- -> 4 sit immediately below same-level ATX)
         if heading_match:
             title = line[heading_match.end():].strip()
             if title:
-                tagged.append((f"**{title}**", "heading", len(heading_match.group(1))))
+                raw_lvl = len(heading_match.group(1))
+                atx_rank = 1 if raw_lvl == 1 else (3 if raw_lvl == 2 else raw_lvl + 2)
+                tagged.append((f"**{title}**", "heading", atx_rank))
             else:
                 tagged.append(("", "leaf", 0))
             _reset_para()
@@ -1639,10 +1642,9 @@ def _partition_feishu_range(
     hi: int,
 ) -> List[Tuple[int, int]]:
     """Partition ``items[lo:hi]`` at the highest available structural boundary."""
-    # 1. Markdown headings (ATX #..###### = 1..6, Setext === / --- = 7..8) outrank horizontal
-    #    dividers so embedded '---' or 'text\n---' inside a stock's news/details never splits
-    #    an ATX stock section when the full stock section fits on a single card, while Setext
-    #    stock headings still bind their bodies and trailing '---' closes the preceding section.
+    # 1. Markdown headings (# -> 1, Setext === -> 2, ## -> 3, Setext --- -> 4, ###..###### -> 5..8)
+    #    preserve CommonMark H1 > H2 > H3..H6 hierarchy while letting ATX break same-level ties over
+    #    Setext (so ## 600016 outranks embedded 'text\n---', while '600016\n---' still owns '### 作战计划').
     for target_level in range(1, 9):
         heading_cuts = [
             k
