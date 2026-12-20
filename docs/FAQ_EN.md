@@ -349,7 +349,7 @@ Work through the following 5 checkpoints in order:
    ```
    Then run `docker-compose down` followed by `docker-compose up -d --force-recreate` to recreate the containers.
 
-2. **Switch to host networking**: If explicit DNS still fails, add `network_mode: host` to the `server` service and remove its `ports` mapping. In host mode `ports` is ignored and **the port is controlled by `--port` in `command`**. If the default port is already in use on the host, change it (for example `API_PORT=8080` in `.env`) and access `http://localhost:8080`.
+2. **Switch to host networking**: If explicit DNS still fails, add `network_mode: host` to the `server` service and remove its `ports` mapping. In host mode `ports` is ignored and **the port is controlled by `--port` in `command`**. If the default port is already in use on the host, change it (for example `API_PORT=8080` in `.env`; if `API_PORT` is unset, Compose also reads `WEBUI_PORT`, with `API_PORT` taking precedence when both are set) and access `http://localhost:8080`.
 
 > 📌 Related Issue: [#372](https://github.com/ZhuLinsen/daily_stock_analysis/issues/372)
 

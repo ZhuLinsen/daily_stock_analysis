@@ -57,6 +57,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const DESKTOP_UPDATE_BACKUP_DIR = '.dsa-desktop-update-backup';
 const DESKTOP_UPDATE_BACKUP_STAGING_PREFIX = `${DESKTOP_UPDATE_BACKUP_DIR}.staging-`;
 const DESKTOP_UPDATE_BACKUP_MANIFEST_FILE = 'runtime-state.json';
+const DESKTOP_PORTFOLIO_PREFERENCES_FILE = 'portfolio-preferences.json';
 const DESKTOP_BACKEND_DEFAULT_HOST = '127.0.0.1';
 const DESKTOP_SESSION_COOKIE_NAME = 'dsa_desktop_session';
 const DESKTOP_SESSION_ENV_VAR = 'DSA_DESKTOP_SESSION_TOKEN';
@@ -85,6 +86,7 @@ const MAC_DESKTOP_SYSTEM_PATH_ENTRIES = Object.freeze([
 const DESKTOP_BACKEND_PATH_DELIMITER = isWindows ? ';' : ':';
 const DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES = Object.freeze([
   '.env',
+  DESKTOP_PORTFOLIO_PREFERENCES_FILE,
   path.join('data', 'stock_analysis.db'),
   path.join('data', 'stock_analysis.db-wal'),
   path.join('data', 'stock_analysis.db-shm'),
@@ -3602,9 +3604,193 @@ ipcMain.handle('desktop:open-logs-dir', async (event) => {
   assertMainWindowSender(event, 'Open logs directory');
   return openDesktopLogsDir();
 });
+function sanitizePortfolioAccountFingerprint(raw) {
+  if (raw === 'all') {
+    return 'all';
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const accountId = Number(raw.accountId);
+  if (!Number.isSafeInteger(accountId) || accountId <= 0) {
+    return null;
+  }
+  const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 200) : '';
+  const market = typeof raw.market === 'string' ? raw.market.trim().slice(0, 32) : '';
+  const baseCurrency = typeof raw.baseCurrency === 'string' ? raw.baseCurrency.trim().slice(0, 16) : '';
+  const createdAt = typeof raw.createdAt === 'string' ? raw.createdAt.trim().slice(0, 64) : '';
+  const ledgerScope = typeof raw.ledgerScope === 'string' ? raw.ledgerScope.trim().slice(0, 128) : '';
+  const broker = typeof raw.broker === 'string'
+    ? (raw.broker.trim().slice(0, 200) || null)
+    : null;
+  if (!name || !market || !baseCurrency || !createdAt || !ledgerScope) {
+    return null;
+  }
+  return {
+    accountId,
+    name,
+    broker,
+    market,
+    baseCurrency,
+    createdAt,
+    ledgerScope,
+  };
+}
+
+function sanitizePortfolioCostMethod(raw) {
+  if (raw === 'fifo' || raw === 'avg') {
+    return raw;
+  }
+  return null;
+}
+
+function sanitizeDesktopPortfolioPreferences(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { selectedAccount: null, costMethod: null };
+  }
+  return {
+    selectedAccount: sanitizePortfolioAccountFingerprint(raw.selectedAccount),
+    costMethod: sanitizePortfolioCostMethod(raw.costMethod),
+  };
+}
+
+const desktopPortfolioPreferencesSessionOverrides = new Map();
+
+function resolveDesktopPortfolioPreferencesPath(appDir = resolveAppDir()) {
+  return path.join(appDir, DESKTOP_PORTFOLIO_PREFERENCES_FILE);
+}
+
+function readDesktopPortfolioPreferences({ appDir = resolveAppDir(), fsImpl = fs } = {}) {
+  const filePath = resolveDesktopPortfolioPreferencesPath(appDir);
+  const resolvedPath = path.resolve(filePath);
+  const sessionOverride = desktopPortfolioPreferencesSessionOverrides.get(resolvedPath);
+  if (sessionOverride) {
+    return {
+      selectedAccount: sessionOverride.preferences.selectedAccount,
+      costMethod: sessionOverride.preferences.costMethod,
+      writeFailed: true,
+      clearedStale: Boolean(sessionOverride.clearedStale),
+    };
+  }
+  try {
+    if (!fsImpl.existsSync(filePath)) {
+      return { selectedAccount: null, costMethod: null };
+    }
+    const content = fsImpl.readFileSync(filePath, 'utf-8');
+    return sanitizeDesktopPortfolioPreferences(JSON.parse(content));
+  } catch (_error) {
+    return { selectedAccount: null, costMethod: null };
+  }
+}
+
+function matchesDesktopExpectedPortfolioAccount(currentAccount, expectedAccount, rawAllowedScopes) {
+  if (JSON.stringify(currentAccount) === JSON.stringify(expectedAccount)) {
+    return true;
+  }
+  if (
+    !currentAccount
+    || currentAccount === 'all'
+    || !expectedAccount
+    || expectedAccount === 'all'
+    || !Array.isArray(rawAllowedScopes)
+  ) {
+    return false;
+  }
+  const allowedScopes = new Set(
+    rawAllowedScopes
+      .filter((item) => typeof item === 'string' && item.trim())
+      .map((item) => item.trim().slice(0, 128))
+  );
+  allowedScopes.add(expectedAccount.ledgerScope);
+  return (
+    currentAccount.accountId === expectedAccount.accountId
+    && currentAccount.name === expectedAccount.name
+    && currentAccount.broker === expectedAccount.broker
+    && currentAccount.market === expectedAccount.market
+    && currentAccount.baseCurrency === expectedAccount.baseCurrency
+    && currentAccount.createdAt === expectedAccount.createdAt
+    && allowedScopes.has(currentAccount.ledgerScope)
+  );
+}
+
+function writeDesktopPortfolioPreferences(payload, { appDir = resolveAppDir(), fsImpl = fs } = {}) {
+  const filePath = resolveDesktopPortfolioPreferencesPath(appDir);
+  const resolvedPath = path.resolve(filePath);
+  const current = readDesktopPortfolioPreferences({ appDir, fsImpl });
+  const currentPrefs = {
+    selectedAccount: current.selectedAccount,
+    costMethod: current.costMethod,
+  };
+  const input = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+
+  if (Object.prototype.hasOwnProperty.call(input, 'expectedSelectedAccount')) {
+    const expected = sanitizePortfolioAccountFingerprint(input.expectedSelectedAccount);
+    if (!matchesDesktopExpectedPortfolioAccount(currentPrefs.selectedAccount, expected, input.expectedLedgerScopes)) {
+      return { ok: true, skipped: true, clearedStale: false, preferences: currentPrefs };
+    }
+  }
+
+  const next = {
+    selectedAccount: Object.prototype.hasOwnProperty.call(input, 'selectedAccount')
+      ? sanitizePortfolioAccountFingerprint(input.selectedAccount)
+      : currentPrefs.selectedAccount,
+    costMethod: Object.prototype.hasOwnProperty.call(input, 'costMethod')
+      ? sanitizePortfolioCostMethod(input.costMethod)
+      : currentPrefs.costMethod,
+  };
+
+  const tempPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    ensureDirectory(appDir);
+    fsImpl.writeFileSync(tempPath, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
+    fsImpl.renameSync(tempPath, filePath);
+    desktopPortfolioPreferencesSessionOverrides.delete(resolvedPath);
+    return { ok: true, skipped: false, clearedStale: false, preferences: next };
+  } catch (error) {
+    try {
+      if (fsImpl.existsSync(tempPath)) {
+        fsImpl.unlinkSync(tempPath);
+      }
+    } catch (_cleanupError) {
+    }
+    let clearedStale = false;
+    try {
+      if (fsImpl.existsSync(filePath)) {
+        fsImpl.unlinkSync(filePath);
+      }
+      clearedStale = !fsImpl.existsSync(filePath);
+    } catch (_evictError) {
+      try {
+        clearedStale = !fsImpl.existsSync(filePath);
+      } catch (_statError) {
+        clearedStale = false;
+      }
+    }
+    desktopPortfolioPreferencesSessionOverrides.set(resolvedPath, {
+      preferences: next,
+      clearedStale,
+    });
+    return {
+      ok: false,
+      skipped: false,
+      clearedStale,
+      error: String(error),
+      preferences: next,
+    };
+  }
+}
+
 ipcMain.handle('desktop:copy-startup-diagnostics', (event) => {
   assertMainWindowSender(event, 'Copy startup diagnostics');
   return copyDesktopStartupDiagnostics();
+});
+ipcMain.handle('desktop:get-portfolio-preferences', (event) => {
+  assertMainWindowSender(event, 'Portfolio preferences read');
+  return readDesktopPortfolioPreferences();
+});
+ipcMain.handle('desktop:set-portfolio-preferences', (event, payload) => {
+  assertMainWindowSender(event, 'Portfolio preferences write');
+  return writeDesktopPortfolioPreferences(payload);
 });
 
 async function createWindow() {
@@ -3866,6 +4052,7 @@ module.exports = {
   openSafeExternalUrl,
   parseSemver,
   readEnvFileValue,
+  readDesktopPortfolioPreferences,
   redactDiagnosticText,
   resolveAppDir,
   resolveBackendBindHost,
@@ -3880,6 +4067,7 @@ module.exports = {
   stripDesktopSessionCookieHeader,
   verifyDesktopHealthProof,
   waitForHealth,
+  writeDesktopPortfolioPreferences,
   __getDesktopSessionTokenForTest() {
     return ensureDesktopSessionToken();
   },

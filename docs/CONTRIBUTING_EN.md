@@ -14,6 +14,13 @@ Thank you for your interest in contributing! All kinds of contributions are welc
 2. Create a new Issue using the **Feature Request** template.
 3. Describe your use case and expected behavior in detail.
 
+### Following up on inactive issues
+
+After 30 days without activity, an issue receives a reminder. It can close automatically 14 days later. Update the issue description, reply or edit a comment to keep it active.
+Issues labeled `bug`, `enhancement`, `help wanted`, `good first issue`, `security` or `pinned` are exempt, as are local issues referenced in an open PR title or body. Include a reference such as `Refs #123` in the PR.
+
+Manual runs of **Stale Issues & PRs** preview changes by default. Select `apply_changes` to write them. Daily scheduled runs apply changes automatically.
+
 ## 🔧 Submitting Code
 
 ### Setting Up the Development Environment
@@ -87,7 +94,7 @@ docs: update README deployment section
 - Write all runtime `logger.*` / `logging.*` messages in concise English; keep user-facing reports, notifications, and bot replies localized.
 - Add docstrings to functions and classes.
 - Add comments for non-obvious logic.
-- Update relevant documentation when adding new features.
+- Update module docs when changing user-visible contracts, config keys, or deployment steps; small bug fixes and non-contract tweaks do **not** need to append entries to `docs/full-guide.md` / `docs/full-guide_EN.md` (this avoids cross-PR merge conflicts and can be rolled up at release time).
 
 ### CI Checks
 
@@ -101,6 +108,7 @@ PRs that only change ordinary `docs/**`, non-governance Markdown, or `LICENSE` k
 | `docker-build` | Docker image build and key module import smoke test | ✅ |
 | `web-gate` | Path-based Web lint, build, tests and Playwright screenshots in the `web-ui-evidence-<head SHA>` artifact | ✅ (when triggered) |
 | `pr-review` | Automatic PR triggering is temporarily paused. Maintainers can still run it by PR number through `workflow_dispatch`; it reads PR metadata and diff through the GitHub API and never checks out or executes fork PR code. | ❌ (advisory) |
+| `pr-labeler` | Runs automatically via the GitHub API on PR open/update to apply path and size labels without checking out or executing fork PR code. | ❌ (advisory) |
 
 `./scripts/test.sh code` and `./scripts/test.sh yfinance` remain available and run the same pytest cases as offline CI. Install the test dependencies from `.github/requirements-ci.txt` first.
 
@@ -147,6 +155,6 @@ Priority areas (ordered by priority; see [README](../README.md) for core entry p
 
 Feel free to:
 - Open an Issue for discussion.
-- Browse existing Issues and Discussions.
+- Browse existing Issues.
 
 Thank you for contributing! 🎉

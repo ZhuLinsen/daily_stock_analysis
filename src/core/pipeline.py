@@ -28,6 +28,7 @@ from typing import List, Dict, Any, Optional, Tuple, Callable
 import pandas as pd
 
 from src.config import FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT, get_config, Config
+from src.analysis_memory_prompt import build_analysis_memory_section
 from src.storage import get_db
 from data_provider import DataFetcherManager
 from data_provider.base import is_bse_code, normalize_stock_code
@@ -1205,12 +1206,19 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "litellm_model", None),
                     call_type="analysis",
                 )
+                analysis_memory_section = build_analysis_memory_section(
+                    code,
+                    db=self.db,
+                    report_language=report_language,
+                    exclude_query_id=query_id,
+                )
                 result = self.analyzer.analyze(
                     enhanced_context,
                     news_context=news_context,
                     progress_callback=self._emit_progress,
                     stream_progress_callback=_on_llm_stream,
                     analysis_context_pack_summary=analysis_context_pack_summary,
+                    analysis_memory_section=analysis_memory_section or None,
                 )
                 if _is_current_stock_cancelled():
                     return None

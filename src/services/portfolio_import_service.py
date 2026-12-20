@@ -254,6 +254,8 @@ class PortfolioImportService:
                     trade_uid=trade_uid,
                     dedup_hash=dedup_hash_to_use,
                     note=(record.get("note") or "").strip() or f"csv_import:{broker_norm}",
+                    # Only the final response needs preference metadata, never individual rows.
+                    include_ledger_scope=False,
                 )
                 inserted_count += 1
             except PortfolioConflictError:
@@ -268,7 +270,7 @@ class PortfolioImportService:
                 failed_count += 1
                 errors.append(f"idx={i}: {exc}")
 
-        return {
+        result: Dict[str, Any] = {
             "account_id": account_id,
             "record_count": len(records),
             "inserted_count": inserted_count,
@@ -277,6 +279,13 @@ class PortfolioImportService:
             "dry_run": bool(dry_run),
             "errors": errors[:20],
         }
+        if not dry_run:
+            scope_getter = getattr(self.portfolio_service, "get_ledger_scope", None)
+            if callable(scope_getter):
+                ledger_scope = scope_getter()
+                if isinstance(ledger_scope, str) and ledger_scope.strip():
+                    result["ledger_scope"] = ledger_scope.strip()
+        return result
 
     def _normalize_broker(self, value: str) -> str:
         broker = (value or "").strip().lower()
