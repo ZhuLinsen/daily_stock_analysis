@@ -59,13 +59,13 @@ _PROTO_REL_URL_RE = re.compile(
     r"(?<![A-Za-z0-9_:])//[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s,;)\]}\"'<>]*)?"
 )
 _SENSITIVE_KEY_PREFIX_RE = re.compile(
-    r"""(?i)(?:\\*["'`])?\b(?:api[_-]?key|apikey|api[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|"""
+    r"""(?i)\b(?:api[_-]?key|apikey|api[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|"""
     r"""session[_-]?token|license[_-]?key|private[_-]?key|secret[_-]?key|read[_-]?key|readkey|client[_-]?secret|"""
     r"""token|secret|password|passwd|pwd|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie|"""
-    r"""send[_-]?key|sendkey|webhook[_-]?url|webhook)\b(?:\\*["'`])?\s*[:=]\s*"""
+    r"""send[_-]?key|sendkey|webhook[_-]?url|webhook)\b(?:\\{0,16}["'`])?\s*[:=]\s*"""
 )
 _UNQUOTED_SENSITIVE_VAL_RE = re.compile(
-    r"""(?i)(?:\\*["'`])?(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s,;}{\]]+"""
+    r"""(?i)(?:\\{0,16}["'`])?(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s,;}{\]]+"""
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _COMPACT_TZ_OFFSET_RE = re.compile(r"([+-]\d{2})(\d{2})$")
@@ -1203,6 +1203,8 @@ def _find_balanced_close(text: str, open_idx: int, open_ch: str, close_ch: str) 
 
 def _strip_markdown_images_and_links(text: str) -> str:
     """Strip Markdown images and links (including nested brackets and // URLs) in O(N) time."""
+    if "[" not in text:
+        return text
     out: List[str] = []
     i = 0
     n = len(text)
@@ -1250,7 +1252,12 @@ def _redact_sensitive_kv(text: str) -> str:
         if not m:
             out.append(text[pos:])
             break
-        out.append(text[pos : m.start()])
+        kstart = m.start()
+        if kstart > pos and text[kstart - 1] in ('"', "'", "`"):
+            kstart -= 1
+            while kstart > pos and text[kstart - 1] == "\\":
+                kstart -= 1
+        out.append(text[pos:kstart])
         vstart = m.end()
         k = 0
         while vstart + k < n and text[vstart + k] == "\\":
@@ -1278,7 +1285,7 @@ def _redact_sensitive_kv(text: str) -> str:
             out.append("[REDACTED]")
             pos = end_pos
         else:
-            out.append(text[m.start() : m.end()])
+            out.append(text[kstart : m.end()])
             pos = m.end()
     return "".join(out)
 

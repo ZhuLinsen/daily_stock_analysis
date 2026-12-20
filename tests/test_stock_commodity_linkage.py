@@ -2230,6 +2230,13 @@ class TestCodexRound2Regressions:
             assert "FAKE_DEMO_TOKEN" not in surface, label
             assert "DOUBLE_SPACE_SECRET_999" not in surface, label
 
+        import time as _time
+        from src.services.stock_commodity_linkage import sanitize_linkage_text
+
+        t0 = _time.perf_counter()
+        sanitize_linkage_text("\\" * 50000 + "x")
+        assert (_time.perf_counter() - t0) < 0.5
+
         # 2. Anonymous/undated business_profile must NOT borrow quote/earnings source_chain or earnings report_date
         mixed_fund = {
             "source_chain": ["realtime_quote:efinance", "earnings:akshare"],
