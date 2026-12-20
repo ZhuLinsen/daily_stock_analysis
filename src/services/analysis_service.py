@@ -13,6 +13,7 @@
 import logging
 import copy
 import uuid
+from datetime import datetime
 from typing import Optional, Dict, Any, Callable, List
 
 from src.repositories.analysis_repo import AnalysisRepository
@@ -25,6 +26,7 @@ from src.report_language import (
 )
 from src.market_phase_summary import extract_market_phase_summary
 from src.schemas.decision_action import build_action_fields
+from src.schemas.decision_scale import extract_decision_guardrail_reason
 from src.services.run_diagnostics import (
     activate_run_diagnostic_context,
     build_run_diagnostic_summary,
@@ -89,6 +91,7 @@ class AnalysisService:
         portfolio_context: Optional[Dict[str, Any]] = None,
         report_language: Optional[str] = None,
         analysis_target: Optional[Any] = None,
+        cross_asset_reference_time: Optional[datetime] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         执行股票分析
@@ -152,14 +155,17 @@ class AnalysisService:
             rt = ReportType.from_str(report_type)
             
             # 执行分析
-            result = pipeline.process_single_stock(
-                code=stock_code,
-                skip_analysis=False,
-                single_stock_notify=send_notification,
-                report_type=rt,
-                force_refresh=force_refresh,
-                analysis_target=analysis_target,
-            )
+            process_kwargs: Dict[str, Any] = {
+                "code": stock_code,
+                "skip_analysis": False,
+                "single_stock_notify": send_notification,
+                "report_type": rt,
+                "force_refresh": force_refresh,
+                "analysis_target": analysis_target,
+            }
+            if cross_asset_reference_time is not None:
+                process_kwargs["cross_asset_cutoff_at"] = cross_asset_reference_time
+            result = pipeline.process_single_stock(**process_kwargs)
             
             if result is None:
                 logger.warning(f"Stock analysis for {stock_code} returned empty result")
@@ -212,13 +218,22 @@ class AnalysisService:
         report_language = normalize_report_language(getattr(result, "report_language", "zh"))
         sentiment_label = get_sentiment_label(result.sentiment_score, report_language)
         stock_name = get_localized_stock_name(getattr(result, "name", None), result.code, report_language)
+        guardrail_reason = extract_decision_guardrail_reason(
+            {
+                "guardrail_reason": getattr(result, "guardrail_reason", None),
+                "downgrade_reason": getattr(result, "downgrade_reason", None),
+                "decision_score_guardrail_reason": getattr(result, "decision_score_guardrail_reason", None),
+                "dashboard": getattr(result, "dashboard", None),
+                "metadata": getattr(result, "metadata", None),
+            }
+        )
         action_fields = build_action_fields(
             operation_advice=getattr(result, "operation_advice", None),
             explicit_action=getattr(result, "action", None),
             report_type=report_type,
             report_language=report_language,
             sentiment_score=getattr(result, "sentiment_score", None),
-            guardrail_reason=getattr(result, "guardrail_reason", None),
+            guardrail_reason=guardrail_reason,
             align_with_score=True,
         )
         diagnostic_context = get_current_diagnostic_context()
@@ -284,6 +299,13 @@ class AnalysisService:
             raw_result_payload = result.to_dict()
             if isinstance(raw_result_payload, dict):
                 report["details"]["raw_result"] = raw_result_payload
+        from src.services.candlestick_evidence import normalize_candlestick_patterns
+
+        normalized_patterns = normalize_candlestick_patterns(
+            getattr(result, "candlestick_patterns", None)
+        )
+        if normalized_patterns:
+            report["details"]["candlestick_patterns"] = normalized_patterns
 
         return {
             "query_id": query_id,

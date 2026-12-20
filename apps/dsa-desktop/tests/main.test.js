@@ -1015,6 +1015,7 @@ test('desktop update backup list includes WAL and SHM artifacts', (t) => {
   const mainModule = loadMainModule(t);
   const files = mainModule.DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES || [];
   assert.equal(Array.isArray(files), true);
+  assert.ok(files.includes('portfolio-preferences.json'));
   assert.ok(files.includes(path.join('data', 'stock_analysis.db')));
   assert.ok(files.includes(path.join('data', 'stock_analysis.db-wal')));
   assert.ok(files.includes(path.join('data', 'stock_analysis.db-shm')));
@@ -4411,4 +4412,316 @@ test('will-redirect guard and same-host cross-port cookie isolation protect desk
     `dsa_desktop_session=${spawnedToken}`
   );
   assert.equal('Cookie' in crossPortOnlyDesktopCookie, false);
+});
+
+test('desktop portfolio preferences persist in appDir across port changes with strict sanitization and CAS', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-portfolio-prefs-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const mainModule = loadMainModule(t, { platform: 'darwin' });
+
+  // Empty dir returns clean null defaults.
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: null,
+    costMethod: null,
+  });
+
+  // Valid fingerprint (with ledgerScope) + costMethod persist atomically.
+  const fingerprint = {
+    accountId: 2,
+    name: 'US Margin',
+    broker: 'IBKR',
+    market: 'us',
+    baseCurrency: 'USD',
+    createdAt: '2026-03-19T00:00:00Z',
+    ledgerScope: 'db-scope-a',
+  };
+  const writeResult = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: fingerprint, costMethod: 'avg' },
+    { appDir: tempRoot }
+  );
+  assert.equal(writeResult.ok, true);
+  assert.equal(writeResult.skipped, false);
+  assert.equal(writeResult.clearedStale, false);
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: fingerprint,
+    costMethod: 'avg',
+  });
+
+  // Fingerprint missing ledgerScope is rejected to null.
+  const unscopedFingerprint = { ...fingerprint };
+  delete unscopedFingerprint.ledgerScope;
+  mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: unscopedFingerprint },
+    { appDir: tempRoot }
+  );
+  assert.equal(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }).selectedAccount, null);
+
+  // Restore valid fingerprint before testing CAS.
+  mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: fingerprint, costMethod: 'avg' },
+    { appDir: tempRoot }
+  );
+
+  // CAS write skips when expectedSelectedAccount does not match current persisted value.
+  const casSkipped = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 'all', expectedSelectedAccount: { ...fingerprint, accountId: 99 } },
+    { appDir: tempRoot }
+  );
+  assert.equal(casSkipped.ok, true);
+  assert.equal(casSkipped.skipped, true);
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }).selectedAccount, fingerprint);
+
+  // Bare numeric accountId without fingerprint is rejected to null; invalid costMethod rejected.
+  mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 2, costMethod: 'invalid' },
+    { appDir: tempRoot }
+  );
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: null,
+    costMethod: null,
+  });
+
+  // Corrupted JSON degrades cleanly to null defaults.
+  fs.writeFileSync(path.join(tempRoot, 'portfolio-preferences.json'), '{not-valid-json', 'utf-8');
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: null,
+    costMethod: null,
+  });
+});
+
+test('desktop portfolio preference write failure prevents stale disk file from reviving in session (OR-COR-3b8afb01)', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-portfolio-prefs-fail-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const mainModule = loadMainModule(t, { platform: 'darwin' });
+  const fingerprint = {
+    accountId: 2,
+    name: 'US Margin',
+    broker: 'IBKR',
+    market: 'us',
+    baseCurrency: 'USD',
+    createdAt: '2026-03-19T00:00:00Z',
+    ledgerScope: 'db-scope-a',
+  };
+
+  assert.equal(
+    mainModule.writeDesktopPortfolioPreferences(
+      { selectedAccount: fingerprint, costMethod: 'avg' },
+      { appDir: tempRoot }
+    ).ok,
+    true
+  );
+
+  // Case 1: renameSync AND unlinkSync fail (read-only dir) — stale disk file remains,
+  // yet same-session reads return the user's newer 'all' + 'fifo' with writeFailed=true.
+  const readOnlyFs = {
+    existsSync: (...args) => fs.existsSync(...args),
+    readFileSync: (...args) => fs.readFileSync(...args),
+    writeFileSync: (...args) => fs.writeFileSync(...args),
+    renameSync: () => { throw new Error('EACCES: permission denied'); },
+    unlinkSync: (targetPath) => {
+      if (String(targetPath).endsWith('.tmp')) {
+        return fs.unlinkSync(targetPath);
+      }
+      throw new Error('EACCES: unlink denied');
+    },
+  };
+
+  const failAccount = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 'all' },
+    { appDir: tempRoot, fsImpl: readOnlyFs }
+  );
+  assert.equal(failAccount.ok, false);
+  assert.equal(failAccount.clearedStale, false);
+
+  const failCost = mainModule.writeDesktopPortfolioPreferences(
+    { costMethod: 'fifo' },
+    { appDir: tempRoot, fsImpl: readOnlyFs }
+  );
+  assert.equal(failCost.ok, false);
+  assert.equal(failCost.clearedStale, false);
+
+  // Same-session read returns updated preferences instead of stale #2 + avg on disk.
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: 'all',
+    costMethod: 'fifo',
+    writeFailed: true,
+    clearedStale: false,
+  });
+
+  // Subsequent successful write flushes to disk and clears the session override.
+  const recovered = mainModule.writeDesktopPortfolioPreferences(
+    { costMethod: 'fifo' },
+    { appDir: tempRoot }
+  );
+  assert.equal(recovered.ok, true);
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: 'all',
+    costMethod: 'fifo',
+  });
+
+  // Case 2: renameSync fails while unlinkSync succeeds -> stale disk file is evicted.
+  assert.equal(
+    mainModule.writeDesktopPortfolioPreferences(
+      { selectedAccount: fingerprint, costMethod: 'avg' },
+      { appDir: tempRoot }
+    ).ok,
+    true
+  );
+  const evictableFs = {
+    existsSync: (...args) => fs.existsSync(...args),
+    readFileSync: (...args) => fs.readFileSync(...args),
+    writeFileSync: (...args) => fs.writeFileSync(...args),
+    renameSync: () => { throw new Error('ENOSPC: no space left'); },
+    unlinkSync: (...args) => fs.unlinkSync(...args),
+  };
+  const evictedWrite = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 'all' },
+    { appDir: tempRoot, fsImpl: evictableFs }
+  );
+  assert.equal(evictedWrite.ok, false);
+  assert.equal(evictedWrite.clearedStale, true);
+  assert.equal(fs.existsSync(path.join(tempRoot, 'portfolio-preferences.json')), false);
+});
+
+test('Windows NSIS auto-upgrade backs up and restores portfolio-preferences.json alongside SQLite ledger across inode replacement (OR-COM-61bf8754)', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-portfolio-upgrade-'));
+  const appDir = path.join(tempRoot, 'app');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const appDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+  const prefsPath = path.join(appDir, 'portfolio-preferences.json');
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.dirname(appDbPath), { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+
+  // Seed a real SQLite ledger with database_instance_meta + portfolio_accounts (#2) + WAL trade
+  // matching the backend's path-bound (inode-invariant) ledger_scope contract.
+  const seededScope = runPythonSqliteHelper(`
+import hashlib, json, os, sqlite3, sys
+
+db_path = sys.argv[1]
+real_path = os.path.normcase(os.path.realpath(db_path))
+target_hash = hashlib.sha256(f"sqlite-file:{real_path}".encode("utf-8")).hexdigest()
+instance_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+conn = sqlite3.connect(db_path)
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("""
+CREATE TABLE database_instance_meta (
+  meta_key VARCHAR(64) PRIMARY KEY,
+  instance_id VARCHAR(64) NOT NULL,
+  bound_target_hash VARCHAR(64) NOT NULL,
+  ledger_digest VARCHAR(64),
+  previous_scopes_json TEXT
+)
+""")
+conn.execute("""
+CREATE TABLE portfolio_accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(64) NOT NULL,
+  broker VARCHAR(64),
+  market VARCHAR(8) NOT NULL,
+  base_currency VARCHAR(8) NOT NULL,
+  is_active BOOLEAN NOT NULL,
+  created_at VARCHAR(64) NOT NULL
+)
+""")
+conn.execute(
+  "INSERT INTO portfolio_accounts (id, name, broker, market, base_currency, is_active, created_at) VALUES (2, 'US Margin', 'IBKR', 'us', 'USD', 1, '2026-03-19T00:00:00Z')"
+)
+ledger_digest = hashlib.sha256(b"seeded-ledger-digest").hexdigest()
+ledger_scope = hashlib.sha256(f"{instance_id}:{target_hash}:{ledger_digest}".encode("utf-8")).hexdigest()
+conn.execute(
+  "INSERT INTO database_instance_meta VALUES ('primary', ?, ?, ?, '[]')",
+  (instance_id, target_hash, ledger_digest),
+)
+conn.commit()
+conn.close()
+print(ledger_scope)
+`, [appDbPath]).trim();
+
+  let currentVersion = '3.36.0';
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+      getVersion: () => currentVersion,
+    },
+  });
+
+  const savedFingerprint = {
+    accountId: 2,
+    name: 'US Margin',
+    broker: 'IBKR',
+    market: 'us',
+    baseCurrency: 'USD',
+    createdAt: '2026-03-19T00:00:00Z',
+    ledgerScope: seededScope,
+  };
+  assert.equal(
+    mainModule.writeDesktopPortfolioPreferences(
+      { selectedAccount: savedFingerprint, costMethod: 'avg' },
+      { appDir }
+    ).ok,
+    true
+  );
+
+  // Also verify CAS accepts ancestor scopes when expectedLedgerScopes is provided.
+  const advancedFingerprint = { ...savedFingerprint, ledgerScope: 'post-trade-scope' };
+  const casAdvance = mainModule.writeDesktopPortfolioPreferences(
+    {
+      selectedAccount: advancedFingerprint,
+      expectedSelectedAccount: { ...savedFingerprint, ledgerScope: 'post-trade-scope' },
+      expectedLedgerScopes: [seededScope],
+    },
+    { appDir }
+  );
+  assert.equal(casAdvance.ok, true);
+  assert.equal(casAdvance.skipped, false);
+  // Restore back to seededScope before testing Windows NSIS upgrade backup/restore.
+  mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: savedFingerprint, costMethod: 'avg' },
+    { appDir }
+  );
+
+  const inoBeforeUpgrade = fs.statSync(appDbPath).ino;
+  mainModule.backupPackagedRuntimeState();
+
+  // Simulate NSIS installer wiping runtime files during upgrade before new version boots.
+  fs.rmSync(prefsPath, { force: true });
+  currentVersion = '3.37.0';
+
+  const restoreResult = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.deepEqual(restoreResult.failed, []);
+  assert.ok(restoreResult.restored.includes('portfolio-preferences.json'));
+  assert.ok(restoreResult.restored.includes(path.join('data', 'stock_analysis.db')));
+
+  const inoAfterUpgrade = fs.statSync(appDbPath).ino;
+  assert.notEqual(inoAfterUpgrade, inoBeforeUpgrade);
+
+  // Preference file and DB metadata both survive atomic inode replacement with matching ledgerScope.
+  const restoredPrefs = mainModule.readDesktopPortfolioPreferences({ appDir });
+  assert.deepEqual(restoredPrefs, {
+    selectedAccount: savedFingerprint,
+    costMethod: 'avg',
+  });
+
+  const postUpgradeScope = runPythonSqliteHelper(`
+import hashlib, os, sqlite3, sys
+
+db_path = sys.argv[1]
+real_path = os.path.normcase(os.path.realpath(db_path))
+target_hash = hashlib.sha256(f"sqlite-file:{real_path}".encode("utf-8")).hexdigest()
+conn = sqlite3.connect(db_path)
+row = conn.execute("SELECT instance_id, bound_target_hash, ledger_digest FROM database_instance_meta WHERE meta_key='primary'").fetchone()
+conn.close()
+assert row is not None and row[1] == target_hash, f"bound_target_hash mismatch: {row} vs {target_hash}"
+print(hashlib.sha256(f"{row[0]}:{target_hash}:{row[2]}".encode("utf-8")).hexdigest())
+`, [appDbPath]).trim();
+
+  assert.equal(postUpgradeScope, restoredPrefs.selectedAccount.ledgerScope);
 });

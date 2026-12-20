@@ -49,6 +49,7 @@ def apply_dsa_provider_context(
             pick.dsa_context = normalized["context"]
             pick.dsa_news = normalized["news"]
             pick.dsa_analysis_summary = normalized["summary"]
+            promote_dsa_pick_metadata(pick, pick.dsa_context)
             if _is_enriched_context(pick.dsa_context, pick.dsa_news):
                 enriched_count += 1
         except Exception as exc:  # noqa: BLE001 - external DSA providers are optional.
@@ -201,6 +202,96 @@ def is_fundamental_block_covered(
         if "data" in block_payload:
             return _has_meaningful_block_data(block_payload.get("data"))
     return True
+
+
+def is_placeholder_stock_name(name: Any, code: Any) -> bool:
+    """Return True when ``name`` is empty or merely repeats ``code``."""
+    name_text = str(name or "").strip()
+    if not name_text:
+        return True
+    code_text = str(code or "").strip()
+    if not code_text:
+        return False
+    upper_name = name_text.upper()
+    upper_code = code_text.upper()
+    if upper_name == upper_code:
+        return True
+    from data_provider.us_index_mapping import normalize_us_hyphen_symbol
+
+    name_alias = normalize_us_hyphen_symbol(upper_name) or upper_name
+    code_alias = normalize_us_hyphen_symbol(upper_code) or upper_code
+    return name_alias == code_alias
+
+
+def extract_dsa_board_industry(fundamentals: Any) -> str:
+    """Extract a readable industry/sector label from DSA fundamentals boards.
+
+    Handles both English board types (``industry`` / ``sector``) and Chinese
+    DSA board types (``行业`` / ``概念``). Yahoo's fundamental adapter encodes
+    sector as ``行业`` and sub-industry as ``概念`` (tagged via
+    ``belong_boards:yfinance.info`` in ``source_chain``), whereas CN concept
+    tags should never be promoted as a stock's industry when no industry label
+    exists.
+    """
+    if not isinstance(fundamentals, dict):
+        return ""
+    boards_block = fundamentals.get("boards")
+    if not isinstance(boards_block, dict):
+        return ""
+    data = boards_block.get("data") if isinstance(boards_block.get("data"), dict) else boards_block
+    raw_boards = data.get("boards") if isinstance(data, dict) else None
+    if not isinstance(raw_boards, list):
+        return ""
+
+    source_chain_raw = fundamentals.get("source_chain")
+    if not isinstance(source_chain_raw, list):
+        source_chain_raw = boards_block.get("source_chain") if isinstance(boards_block.get("source_chain"), list) else []
+    is_yfinance_boards = any(
+        "yfinance" in str(entry or "").lower()
+        for entry in source_chain_raw
+    )
+
+    preferred: list[tuple[int, str]] = []
+    for entry in raw_boards:
+        if isinstance(entry, dict):
+            label = str(entry.get("name") or "").strip()
+            kind = str(entry.get("type") or "").strip().lower()
+            if not label:
+                continue
+            if kind == "industry":
+                preferred.append((0, label))
+            elif kind == "行业":
+                # Yahoo puts sector under "行业" and more specific industry under "概念".
+                preferred.append((2 if is_yfinance_boards else 0, label))
+            elif kind == "sector":
+                preferred.append((2, label))
+            elif kind == "概念":
+                if is_yfinance_boards:
+                    preferred.append((1, label))
+            elif kind in {"concept", "theme", "题材"}:
+                continue
+            elif not kind:
+                preferred.append((3, label))
+        elif isinstance(entry, str) and entry.strip():
+            preferred.append((3, entry.strip()))
+    if not preferred:
+        return ""
+    preferred.sort(key=lambda item: item[0])
+    return preferred[0][1]
+
+
+def promote_dsa_pick_metadata(pick: Pick, context: dict[str, Any]) -> None:
+    """Promote meaningful quote name and board industry onto a Pick without touching prices."""
+    if not isinstance(context, dict):
+        return
+    quote = context.get("quote") if isinstance(context.get("quote"), dict) else {}
+    quote_name = str(quote.get("name") or "").strip()
+    if quote_name and is_placeholder_stock_name(pick.name, pick.code) and not is_placeholder_stock_name(quote_name, pick.code):
+        pick.name = quote_name
+    if not str(pick.industry or "").strip():
+        industry = extract_dsa_board_industry(context.get("fundamentals"))
+        if industry:
+            pick.industry = industry
 
 
 def _build_dsa_summary(pick: Pick, context: dict[str, Any], news: list[dict[str, Any]]) -> str:

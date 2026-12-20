@@ -7,34 +7,58 @@ import uuid
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from api.deps import get_config_dep, get_database_manager, get_system_config_service
 from api.v1.errors import api_error
 from src.config import Config
 from src.services.screening.config import Config as ScreeningRuntimeConfig
-from src.services.screening.filter import check_hard_filters, validate_check_snapshot
+from src.services.screening.filter import check_hard_filters, filters_for_market, validate_check_snapshot
 from src.services.screening.strategy import load_all_strategies
 from src.services.screening_service import ScreeningService, _ensure_screening_enabled
 from src.services.system_config_service import ConfigConflictError, SystemConfigService
 from src.services.task_queue import TaskStatus as QueueTaskStatus
 from src.services.task_queue import get_task_queue
 from src.storage import DatabaseManager
+from src.utils.sanitize import sanitize_diagnostic_text
 
 router = APIRouter()
 
 
+_DEFAULT_STRATEGY_BY_MARKET: Dict[str, str] = {
+    "cn": "dual_low",
+    "us": "us_momentum_quality",
+}
+
+
+def _default_strategy_for_market(market: str) -> str:
+    return _DEFAULT_STRATEGY_BY_MARKET.get(str(market or "cn").strip().lower(), "dual_low")
+
+
 class ScreeningScreenRequest(BaseModel):
     market: str = Field("cn", min_length=1, max_length=16)
-    strategy: str = Field("dual_low", min_length=1, max_length=64)
+    strategy: Optional[str] = Field(None, max_length=64)
     max_results: int = Field(20, ge=1, le=100)
     variant_seed: str = Field("", max_length=128)
+
+    @model_validator(mode="after")
+    def resolve_defaults(self) -> "ScreeningScreenRequest":
+        self.market = str(self.market or "cn").strip().lower() or "cn"
+        raw_strategy = str(self.strategy or "").strip()
+        self.strategy = raw_strategy or _default_strategy_for_market(self.market)
+        return self
 
 
 class ScreeningCheckRequest(BaseModel):
     market: Literal["cn", "us"] = "cn"
-    strategy: str = Field("dual_low", min_length=1, max_length=64)
+    strategy: Optional[str] = Field(None, max_length=64)
     snapshot: Dict[str, Any] = Field(description="One supplied row; no live data is fetched")
+
+    @model_validator(mode="after")
+    def resolve_defaults(self) -> "ScreeningCheckRequest":
+        raw_strategy = str(self.strategy or "").strip()
+        self.strategy = raw_strategy or _default_strategy_for_market(self.market)
+        return self
 
     @field_validator("snapshot", mode="before")
     @classmethod
@@ -186,7 +210,10 @@ def screening_check(
         raise api_error(422, "screening_invalid_strategy", "Unknown or disabled screening strategy.")
     if request.market not in strategy.screening.market_scope:
         raise api_error(422, "screening_invalid_market", "Strategy does not support this market.")
-    checks = check_hard_filters(request.snapshot, strategy.screening.hard_filters)
+    checks = check_hard_filters(
+        request.snapshot,
+        filters_for_market(strategy.screening.hard_filters, request.market),
+    )
     return ScreeningCheckResponse(
         strategy=strategy.name,
         strategy_version=strategy.version,
@@ -203,6 +230,14 @@ def screening_start_screen_task(
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> ScreeningScreenAccepted:
+    _ensure_screening_enabled(config)
+    strategies = load_all_strategies(ScreeningRuntimeConfig.from_env().strategies_dir)
+    selected_strategy = strategies.get(request.strategy or "")
+    if selected_strategy is None:
+        raise api_error(422, "screening_invalid_strategy", "Unknown or disabled screening strategy.")
+    if request.market not in selected_strategy.screening.market_scope:
+        raise api_error(422, "screening_invalid_market", "Strategy does not support this market.")
+
     task_id = uuid.uuid4().hex
     task_queue = get_task_queue()
 
@@ -263,7 +298,7 @@ def screening_screen_task_status(task_id: str) -> ScreeningScreenTaskStatus:
         status=task.status.value if isinstance(task.status, QueueTaskStatus) else str(task.status),
         progress=task.progress,
         message=task.message,
-        error=task.error,
+        error=sanitize_diagnostic_text(task.error) if task.error else None,
         result=result,
     )
 

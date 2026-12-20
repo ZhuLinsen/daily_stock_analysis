@@ -48,6 +48,39 @@ class TestSerpAPISearchProvider(unittest.TestCase):
         _FakeGoogleSearch.response_payload = payload
         return patch.dict(sys.modules, {"serpapi": _fake_serpapi_module()})
 
+    def test_provider_distinguishes_errors_from_empty_success(self) -> None:
+        provider = SerpAPISearchProvider(["dummy_key"])
+        for payload, success in [
+            ({"error": "private provider detail"}, False),
+            ({"search_metadata": {"status": "Error"}}, False),
+            ({"search_metadata": {"status": "Success"}, "organic_results": []}, True),
+        ]:
+            with self.subTest(payload=payload), self._patch_serpapi(payload):
+                response = provider._do_search("fixture", "dummy_key", max_results=1)
+                self.assertIs(response.success, success)
+                self.assertEqual(response.results, [])
+                self.assertNotIn("private provider detail", str(response.error_message))
+
+    def test_successful_zero_hit_with_error_does_not_penalize_key(self) -> None:
+        provider = SerpAPISearchProvider(["dummy_key"])
+        payload = {
+            "search_metadata": {"status": "Success"},
+            "error": "No matches found for this query",
+            "organic_results": [],
+        }
+        with self._patch_serpapi(payload):
+            result = provider.search("fixture")
+        self.assertTrue(result.success)
+        self.assertEqual(result.results, [])
+        self.assertEqual(provider._key_errors["dummy_key"], 0)
+
+    def test_no_completed_serpapi_response_is_not_a_zero_hit(self) -> None:
+        for payload in [{}, {"search_metadata": {"status": "Processing"}}]:
+            with self.subTest(payload=payload), self._patch_serpapi(payload):
+                result = SerpAPISearchProvider(["dummy_key"]).search("fixture")
+                self.assertFalse(result.success)
+                self.assertEqual(result.results, [])
+
     def test_provider_skips_body_fetch_when_snippet_is_sufficient(self) -> None:
         provider = SerpAPISearchProvider(["dummy_key"])
         long_snippet = "这是一段已经足够长的摘要。 " * 12

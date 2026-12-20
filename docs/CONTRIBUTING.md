@@ -14,6 +14,13 @@
 2. 使用 Feature Request 模板创建新 Issue
 3. 详细描述你的使用场景和期望功能
 
+### Issue 跟进与自动清理
+
+普通 Issue 连续 30 天无活动后会收到提醒，再过 14 天仍无进展才会自动关闭。补充正文、回复或更新评论均可继续跟进。
+带有 `bug`、`enhancement`、`help wanted`、`good first issue`、`security` 或 `pinned` 标签的 Issue，以及开放 PR 在标题或正文中引用的同仓 Issue，均豁免。请在 PR 中写明关联编号，例如 `Refs #123`。
+
+维护者手动运行 **Stale Issues & PRs** 时默认只预览。选中 `apply_changes` 才会写入。每日定时任务会实际执行。
+
 ## 🔧 提交代码
 
 ### 开发环境
@@ -85,7 +92,7 @@ docs: 更新 README 部署说明
 - 运行日志（`logger.*` / `logging.*`）统一使用简洁英文；用户可见报告、推送通知与机器人回复保留多语言配置
 - 函数和类需要添加 docstring
 - 重要逻辑添加注释
-- 新功能需要更新相关文档
+- 涉及用户可见契约、配置项或部署步骤的新功能/变更需更新对应模块文档；常规小 bugfix 与非契约改动无需往 `docs/full-guide.md` / `docs/full-guide_EN.md` 追加说明（避免多 PR 冲突，可在发布时汇总）
 
 ### CI 自动检查
 
@@ -99,6 +106,7 @@ docs: 更新 README 部署说明
 | docker-build | Docker 镜像构建与关键模块导入 smoke | ✅ |
 | web-gate | 按路径执行前端 lint、构建、测试与 Playwright 截图，产物名为 `web-ui-evidence-<head SHA>` | ✅（触发时） |
 | pr-review | 暂停 PR 自动触发，仅保留维护者通过 `workflow_dispatch` 按 PR 编号手动运行；通过 GitHub API 读取 PR 元数据和 diff，不检出或执行 fork PR 代码 | ❌（辅助项） |
+| pr-labeler | 通过 GitHub API 在 PR 创建/更新时自动按路径与变更规模打标（不检出或执行 fork PR 代码） | ❌（辅助项） |
 | network-smoke | 定时/手动执行 `pytest -m network` + `scripts/test.sh quick`（非阻断） | ❌（观测项） |
 
 `./scripts/test.sh code` 和 `./scripts/test.sh yfinance` 仍可单独运行，与离线 CI 使用同一套 pytest 用例；请先安装 `.github/requirements-ci.txt` 中的测试依赖。
@@ -140,6 +148,6 @@ npm run build
 
 如有任何问题，欢迎：
 - 创建 Issue 讨论
-- 查看已有 Issue 和 Discussion
+- 查看已有 Issue
 
 再次感谢你的贡献！ 🎉
