@@ -385,7 +385,72 @@ def test_stock_scope_spans_allow_sentence_period_and_exclude_english_compare_noi
     assert extract_stock_code_tokens("If I compare AAPL vs NVDA, what happens?") == ["AAPL", "NVDA"]
     assert extract_stock_code_tokens("Please analyze AAPL vs. TSLA in depth") == ["AAPL", "TSLA"]
     assert extract_stock_code_tokens("Please analyze aapl vs. tsla in depth") == ["aapl", "tsla"]
+    assert extract_stock_code_tokens("Please analyze aapl VS. TSLA in depth") == ["aapl", "TSLA"]
     assert extract_stock_code_tokens("Please analyze VS in depth") == ["VS"]
+    assert extract_stock_code_tokens("请分析 VS 的走势") == ["VS"]
+    assert extract_stock_code_tokens("Compare GDP growth and CPI inflation") == []
     assert [tok for _s, _e, tok in extract_stock_code_spans("Analyze AAPL. Analyze Alphabet(GOOGL) in depth")] == [
         "AAPL", "GOOGL",
     ]
+
+
+@pytest.mark.parametrize(("message", "kind", "code", "participants"), [
+    # 1) Adjacent ASCII single quotes before action
+    ("'分析600519'是什么意思？", "clarify", None, ()),
+    ("What does 'Compare AAPL and TSLA' mean?", "clarify", None, ()),
+    # 2) Shared denial across coordinated verbs & degree-adverb "比较热门"
+    ("不要看600519或分析000858", "maintain", None, ()),
+    ("不要分析或比较600519和000858", "maintain", None, ()),
+    ("不要分析、比较或研究600519和000858", "maintain", None, ()),
+    ("不要分析比较热门的600519", "maintain", None, ()),
+    ("Do not analyze or compare AAPL and NVDA", "maintain", None, ()),
+    ("不要看600519或分析000858，只分析600809", "confirm", "600809", ()),
+    ("比较大华股份和贵州茅台", "compare", None, ("002236", "600519")),
+    # 3) English compare trailing conditional & curly apostrophe \u2019
+    ("Compare AAPL and NVDA only if there is no active stock", "clarify", None, ()),
+    ("Compare AAPL vs NVDA unless there is an active stock", "clarify", None, ()),
+    ("Don\u2019t compare AAPL and NVDA", "maintain", None, ()),
+    ("Don\u2019t compare AAPL vs NVDA", "maintain", None, ()),
+    ("He said \u2018Compare AAPL and NVDA\u2019", "clarify", None, ()),
+    # 4) Mixed EN+CJK label for unindexed ETF code
+    ("Please analyze only if 空仓(510300) in depth", "maintain", None, ()),
+    ("Please analyze when empty 空仓(510300) in depth", "maintain", None, ()),
+    ("Please analyze 仅在上涨时(510300) in depth", "maintain", None, ()),
+    ("Please analyze 沪深300ETF(510300) in depth", "confirm", "510300", ()),
+    # 5) Pseudo-tickers in English compare (aapl VS. TSLA, GDP/CPI)
+    ("Please analyze aapl VS. TSLA in depth", "compare", None, ("AAPL", "TSLA")),
+    ("Please analyze aapl VS TSLA in depth", "compare", None, ("AAPL", "TSLA")),
+    ("Compare GDP growth and CPI inflation", "maintain", None, ()),
+    ("Compare AI growth and GPU supply", "maintain", None, ()),
+    ("Compare AAPL growth and NVDA margin", "compare", None, ("AAPL", "NVDA")),
+    # 6) Valid STOCK_NAME_MAP Chinese names & uppercase APPLE, Inc.(AAPL)
+    ("Please analyze 苹果(AAPL) in depth", "confirm", "AAPL", ()),
+    ("Please analyze 英伟达(NVDA) in depth", "confirm", "NVDA", ()),
+    ("Please analyze 特斯拉(TSLA) in depth", "confirm", "TSLA", ()),
+    ("Please analyze 微软(MSFT) in depth", "confirm", "MSFT", ()),
+    ("Please analyze APPLE, Inc.(AAPL) in depth", "confirm", "AAPL", ()),
+    ("Please analyze 苹果(TSLA) in depth", "clarify", None, ()),
+    ("Please analyze APPLE, Inc.(TSLA) in depth", "clarify", None, ()),
+    # 7) "值得买" predicate vs explicit stock target
+    ("请分析一下值得买？", "confirm", "300785", ()),
+    ("比较五粮液和值得买？", "compare", None, ("000858", "300785")),
+    ("600519与000858哪只股票值得买", "compare", None, ("600519", "000858")),
+    ("600519与000858哪只标的更值得买", "compare", None, ("600519", "000858")),
+    # 8) Real stock "VS" in Chinese queries
+    ("请分析 VS 的走势", "confirm", "VS", ()),
+    ("看看 VS 怎么样", "confirm", "VS", ()),
+    # 9) Explicit second question prefixed by 顺便请问 / 另外想问 vs passive 顺带提到
+    ("600519现在能买吗？顺便请问000858现在能买吗？", "clarify", None, ()),
+    ("分析000858，另外想问600519现在能买吗？", "clarify", None, ()),
+    ("分析000858，顺便问一下600519现在能买吗？", "clarify", None, ()),
+    ("不要分析600519，顺便请问000858现在能买吗？", "confirm", "000858", ()),
+    ("风险呢，顺带提到宁德时代", "maintain", None, ()),
+    ("分析600519，顺带提到宁德时代", "confirm", "600519", ()),
+])
+def test_pr2859_round3_adversarial_regressions(message, kind, code, participants):
+    registry, lookup = _stock_lookup()
+    current = decide_chat_object("分析 MSFT", None, registry, lookup).target.identity
+    result = decide_chat_object(message, current, registry, lookup)
+    assert result.kind == kind
+    assert (result.target.identity.stock_code if result.target else None) == code
+    assert tuple(item.stock_code for item in result.participants) == participants

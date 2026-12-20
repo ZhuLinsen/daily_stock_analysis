@@ -74,7 +74,31 @@ _VS_OPERAND_PATTERN = re.compile(
     r"(?:[ \t]+(?P<right>[a-z]{2,5}(?:\.[a-z]{1,2})?)(?![a-zA-Z0-9_])(?!\.[a-zA-Z0-9_]))?"
 )
 _EXCHANGE_TOKEN_CANDIDATES = {"SH", "SZ", "BJ", "HK", "SS"}
-_ENGLISH_PROSE_DENIED_TOKENS = {"I", "VERSUS", "DEPTH"}
+_ENGLISH_PROSE_DENIED_TOKENS = {
+    "I", "VERSUS", "DEPTH",
+    # Non-stock macro, financial-metric, currency, and regulator acronyms
+    "GDP", "CPI", "PPI", "PCE", "NFP", "GNP", "FED", "FOMC", "ECB", "BOJ",
+    "PBOC", "IMF", "OPEC", "SEC", "ROI", "NPV", "IRR", "GAAP", "IFRS", "ESG",
+    "ADX", "OBV", "MOM", "WTD", "LLM", "GPU", "CPU", "SDK", "SAAS", "SPAC",
+    "REIT", "ADR", "CFD", "FX", "JPY", "KRW", "TWD", "AUD", "CAD", "CHF",
+    "RMB", "NYSE", "HKEX", "CFTC", "FDIC", "OECD", "APR", "APY", "BPS",
+}
+_VS_LEFT_PROSE_WORDS = frozenset({
+    "analyze", "please", "compare", "about", "check", "see", "buy", "sell",
+    "hold", "stock", "ticker", "for", "of", "on", "at", "to", "in", "is",
+    "the", "a", "an", "my", "our", "your", "not", "do", "never", "if",
+})
+_VS_RIGHT_PROSE_WORDS = frozenset({
+    "in", "of", "to", "on", "at", "for", "with", "from", "and", "or", "the",
+    "a", "an", "is", "are", "was", "were", "stock", "price", "chart", "trend",
+    "depth", "today", "now", "only", "if",
+})
+_VS_LEFT_CN_VERB_SUFFIX = re.compile(
+    r"(?:分析|看看|研究|诊断|改看|换成|切换到|查看|关注|聊聊|评估|请问|帮我|我想|关于|看|买|卖|是|把|对|给|请)$"
+)
+_VS_RIGHT_CN_PROSE_PREFIX = re.compile(
+    r"^(?:的|走势|行情|股价|估值|风险|基本面|技术面|财报|怎么样|如何|能买|可以买|值得买|适合买|吗|呢|吧|啊|股票|表现|前景)"
+)
 _CONTEXTUAL_INDICATOR_TOKENS = {"MA"}
 _INDICATOR_CONTEXT_PATTERN = re.compile(
     r"指标|均线|移动平均|排列|多头|空头|金叉|死叉|支撑|压力|MA\d|SMA|EMA",
@@ -90,10 +114,44 @@ def _is_vs_connector_span(text: str, start: int, end: int, raw: str) -> bool:
         return True
     before = text[:start]
     after = text[end:]
-    return bool(
-        re.search(r"[A-Z0-9\u4e00-\u9fff][ \t]+$", before)
-        and re.match(r"\.?[ \t]+(?:[A-Z0-9\u4e00-\u9fff]|(?:[sS][hHzZ]|[bB][jJ]|[hH][kK])\d)", after)
+    # "VS." followed by whitespace and another token is always the abbreviation
+    # "versus" (e.g. "aapl VS. TSLA"), never a sentence-ending ticker ("Analyze VS.").
+    if re.match(r"\.[ \t]+\S", after):
+        return True
+    left_m = re.search(
+        r"(?:(?<![A-Za-z0-9_.])(?P<code>(?:sh|sz|bj|hk|csi)\d{4,6}|\d{5,6}(?:\.[A-Za-z]{2,3})?|[A-Za-z]{2,5}(?:\.[A-Za-z]{1,2})?)"
+        r"|(?P<cjk>[\u4e00-\u9fff]+))[ \t]+$",
+        before,
+        re.IGNORECASE,
     )
+    right_m = re.match(
+        r"\.?[ \t]+(?:(?P<code>(?:sh|sz|bj|hk|csi)\d{4,6}|\d{5,6}(?:\.[A-Za-z]{2,3})?|[A-Za-z]{2,5}(?:\.[A-Za-z]{1,2})?)(?![A-Za-z0-9_])"
+        r"|(?P<cjk>[\u4e00-\u9fff]+))",
+        after,
+        re.IGNORECASE,
+    )
+    if not left_m or not right_m:
+        return False
+    if left_m.group("code") and left_m.group("code").casefold() in _VS_LEFT_PROSE_WORDS:
+        return False
+    if right_m.group("code") and right_m.group("code").casefold() in _VS_RIGHT_PROSE_WORDS:
+        return False
+    if left_m.group("cjk") and _VS_LEFT_CN_VERB_SUFFIX.search(left_m.group("cjk")):
+        return False
+    if right_m.group("cjk") and _VS_RIGHT_CN_PROSE_PREFIX.match(right_m.group("cjk")):
+        return False
+    return True
+
+
+def _is_strong_compare_match(text: str, match: re.Match) -> bool:
+    """Reject 'VS' matches that represent ticker VS rather than a compare connector."""
+    if match.group().upper() == "VS":
+        return _is_vs_connector_span(text, match.start(), match.end(), match.group())
+    return True
+
+
+def _has_strong_compare(text: str) -> bool:
+    return any(_is_strong_compare_match(text, m) for m in _STRONG_COMPARE_PATTERN.finditer(text or ""))
 
 def _has_ascii_token_boundaries(text: str, start: int, end: int) -> bool:
     def _is_word_char(char: str) -> bool:
@@ -288,7 +346,7 @@ def extract_stock_codes(text: str, registry: Optional[Any] = None) -> List[str]:
             raw = match.group(1)
             if not _is_vs_connector_span(text, match.start(1), match.end(1), raw):
                 _append_candidate(candidates, raw, text, registry)
-    elif _STRONG_COMPARE_PATTERN.search(text):
+    elif _has_strong_compare(text):
         for match in _VS_OPERAND_PATTERN.finditer(text):
             for group_name in ("left", "right"):
                 raw = match.group(group_name)
@@ -322,7 +380,7 @@ def extract_stock_code_spans(text: str) -> List[tuple[int, int, str]]:
             if (_has_ascii_token_boundaries(source, *match.span(1))
                     and not any(start <= match.start(1) and match.end(1) <= end for start, end, _token in matches)):
                 matches.append((match.start(1), match.end(1), match.group(1)))
-    elif _STRONG_COMPARE_PATTERN.search(source):
+    elif _has_strong_compare(source):
         for match in _VS_OPERAND_PATTERN.finditer(source):
             for group_name in ("left", "right"):
                 raw = match.group(group_name)
@@ -351,7 +409,7 @@ def _is_compare_message(
     current_code: str,
     registry: Optional[Any] = None,
 ) -> bool:
-    if _STRONG_COMPARE_PATTERN.search(message):
+    if _has_strong_compare(message):
         return True
     new_candidates = {code for code in candidates if code != current_code}
     if len(new_candidates) >= 2:

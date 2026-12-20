@@ -14,7 +14,12 @@ from typing import Any, Mapping, Optional
 from src.agent.stock_scope import (
     StockIdentity, _has_ascii_token_boundaries, extract_stock_code_spans,
     _STRONG_COMPARE_PATTERN, _WEAK_COMPARE_HINT_PATTERN, _CHOICE_COMPARE_PATTERN,
-    _is_compare_message,
+    _has_strong_compare, _is_compare_message, _is_strong_compare_match,
+)
+from src.data.stock_mapping import (
+    STOCK_ENGLISH_NAME_MAP,
+    STOCK_NAME_MAP,
+    lookup_static_stock_name,
 )
 from src.services.stock_list_parser import IndexRegistry
 
@@ -179,8 +184,34 @@ _ATTRIBUTION_MARKER = re.compile(
 _DIRECT_DENIAL_PREFIX = re.compile(
     r"(?:不要|别|不想|不必|不用|无需|不需要|没必要|无须|禁止|不打算|不准备|不考虑|不可能|不应该|不该|暂不|不再)"
     r"[^，。！？!?；;,\n]*$"
-    r"|(?<![A-Za-z0-9_])(?:do[ \t]+not|don't|dont|never|stop|avoid|no[ \t]+longer|not[ \t]+to|not)"
+    r"|(?<![A-Za-z0-9_])(?:do[ \t]+not|don't|dont|doesn't|didn't|didnt|won't|wont|"
+    r"can't|cant|cannot|shouldn't|wouldn't|couldn't|never|stop|avoid|no[ \t]+longer|not[ \t]+to|not)"
     r"(?![A-Za-z0-9_])[^，。！？!?；;,\n]*$",
+    re.IGNORECASE,
+)
+_COORD_CONJ_SUFFIX = re.compile(
+    r"(?:(?:或者|或|及|以及|、|和|与|并|并且|还是)"
+    r"|(?<![A-Za-z0-9_])(?:or|and|nor)(?![A-Za-z0-9_]))\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_EN_CONDITIONAL = re.compile(
+    r"(?<![A-Za-z0-9_])(?:only[ \t]+)?(?:if|unless|whether|assuming|suppose|supposing|provided[ \t]+that)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_DEGREE_ADVERB_BIJIAO_FOLLOW = re.compile(
+    r"^(?:[\u4e00-\u9fff]{1,4}的|"
+    r"(?:热门|火热|稳健|安全|危险|便宜|划算|合理|看好|关注|推荐|乐观|悲观|谨慎|"
+    r"明显|常见|重要|偏高|偏低|适合|值得|容易|困难|突出|强劲|疲软|低迷|活跃|"
+    r"温和|均衡|极端|保守|激进|贵|高|低|好|差|强|弱|大|小|多|少|稳))"
+)
+_EN_NON_STOCK_NOUN_FOLLOW = re.compile(
+    r"^[ \t]+(?:growth|inflation|rate|rates|data|numbers|report|policy|index|"
+    r"yield|yields|demand|supply|spending|output|deficit|surplus|jobs|wages|"
+    r"sales|margin|margins|cycle|cycles|risk|risks|trend|trends|level|levels|"
+    r"target|targets|forecast|forecasts|surprise|print|prints|release|releases|metrics)\b"
+)
+_EN_COMPARE_SINGLE_PREPOSITION = re.compile(
+    r"(?<![A-Za-z0-9_])(?:with|to|against|vs\.?|versus)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _DOUBLE_NEGATION_OR_SUGGESTION = re.compile(
@@ -227,13 +258,24 @@ _CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
 _CJK_CLAUSE_CHARS = re.compile(r"[仅只在时当若如否不没无别吗呢的了后前请先再才就也都还把被给和与或但而因为所，。：；？！]")
 _ENGLISH_NAME_CONNECTORS = frozenset({"&", "of", "and", "for", "de", "la", "van", "von", "the"})
 _OBJECT_QUESTION = re.compile(r"\s*(?:现在|目前|当前)?(?:还)?(?:(?:能|可以|适合|值得)(?:买|卖|持有|投资)|(?:有)?什么|怎么样|如何)")
-_SUBJECT_QUESTION_PREFIX = re.compile(r"\s*(?:(?:另外|还有|并且|以及)\s*)?(?:请问\s*)?")
-_PREDICATE_WORTH_PATTERN = re.compile(
-    r"(?:(?:哪个|哪只|哪一个|谁|现在|目前|当前|它|这只|这个|这支|该股)\s*)?"
-    r"(?:(?:还|更|最|不|值不|是否|到底|究竟)\s*)+值得(?:买|卖|持有|投资)"
-    r"|(?:哪个|哪只|哪一个|谁|现在|目前|当前|它|这只|这个|这支|该股)\s*值得(?:买|卖|持有|投资)"
-    r"|(?<![分析看查问换])值得(?:买|卖|持有|投资)[吗呢？?]"
+_SUBJECT_QUESTION_PREFIX = re.compile(
+    r"\s*(?:(?:另外|还有|并且|以及|顺便|顺带)\s*)?"
+    r"(?:(?:请问|想问|问一下|问下|咨询一下|请教一下|再问一下|再问)\s*)?"
 )
+_PREDICATE_WORTH_PATTERN = re.compile(
+    r"(?:哪个|哪只|哪一只|哪一个|哪家|谁)[\u4e00-\u9fff]{0,4}(?:还|更|最|不|值不|是否|到底|究竟)?\s*值得(?:买|卖|持有|投资)"
+    r"|(?:现在|目前|当前|它|这只|这个|这支|该股)\s*(?:股票|标的)?\s*(?:还|更|最|不|值不|是否|到底|究竟)?\s*值得(?:买|卖|持有|投资)"
+    r"|(?:还|更|最|最不|不|值不|是否|到底|究竟|还值不)\s*值得(?:买|卖|持有|投资)"
+)
+_WORTH_MA_PATTERN = re.compile(r"值得(?:买|卖|持有|投资)吗")
+_EXPLICIT_TARGET_BEFORE_WORTH = re.compile(
+    r"(?:(?:分析|看看|看|研究|诊断|改看|换成|切换到|比较|对比)(?:一下子|一下|下)?|[和与跟同、])\s*$"
+)
+_STATIC_NAME_TO_CODES: dict[str, tuple[str, ...]] = {}
+for _static_code, _static_name in STOCK_NAME_MAP.items():
+    _norm_static_name = unicodedata.normalize("NFKC", _static_name).strip().casefold()
+    if _norm_static_name:
+        _STATIC_NAME_TO_CODES[_norm_static_name] = _STATIC_NAME_TO_CODES.get(_norm_static_name, ()) + (_static_code,)
 
 
 def _sentence_start(text: str, pos: int) -> int:
@@ -244,6 +286,32 @@ def _sentence_start(text: str, pos: int) -> int:
                 continue
         return match.end()
     return 0
+
+
+def _sentence_end(text: str, pos: int) -> int:
+    for match in _SENTENCE_BREAK.finditer(text, pos):
+        if match.group() == "\n":
+            before = text[:match.start()].rstrip(" \t")
+            if before.endswith(("，", ",", ":", "：")):
+                continue
+        return match.start()
+    return len(text)
+
+
+def _is_degree_adverb_bijiao(text: str, match: re.Match, mentions: tuple[ObjectMention, ...]) -> bool:
+    """Return True when '比较' is a degree adverb (e.g. '比较热门的'), not a compare verb."""
+    if match.group() != "比较":
+        return False
+    end = match.end()
+    if any(m.start == end for m in mentions):
+        return False
+    follow = _DEGREE_ADVERB_BIJIAO_FOLLOW.match(text[end:])
+    if not follow:
+        return False
+    follow_end = end + follow.end()
+    if any(end <= m.start < follow_end for m in mentions):
+        return False
+    return True
 
 
 def _mask_spans(text: str, start: int, end: int, spans: tuple[tuple[int, int], ...]) -> str:
@@ -261,17 +329,17 @@ def _mask_spans(text: str, start: int, end: int, spans: tuple[tuple[int, int], .
 
 
 def _has_open_ascii_quote(text: str, pos: int) -> bool:
-    segment = text[:pos]
-    if segment.count('"') % 2:
+    if text[:pos].count('"') % 2:
         return True
-    # Track single-quoted spans message-wide while ignoring contractions and
-    # possessives such as Apple's, don't, or investors'.
+    # Track single-quoted spans message-wide while inspecting full text for
+    # next_ch so opening quotes directly adjacent to pos (e.g. "'分析600519'")
+    # stay open, and contractions/possessives (Apple's, don't, investors') are ignored.
     in_single = False
-    for idx, ch in enumerate(segment):
-        if ch != "'":
+    for idx in range(pos):
+        if text[idx] != "'":
             continue
-        prev_ch = segment[idx - 1] if idx > 0 else ""
-        next_ch = segment[idx + 1] if idx + 1 < len(segment) else ""
+        prev_ch = text[idx - 1] if idx > 0 else ""
+        next_ch = text[idx + 1] if idx + 1 < len(text) else ""
         prev_alnum = prev_ch.isascii() and prev_ch.isalnum()
         next_alnum = next_ch.isascii() and next_ch.isalnum()
         if not in_single:
@@ -286,13 +354,19 @@ def _has_open_ascii_quote(text: str, pos: int) -> bool:
 def _qualification(text: str, operation, name_spans: tuple[tuple[int, int], ...] = ()) -> tuple[str, str]:
     pos = operation.start() if callable(getattr(operation, "start", None)) else operation.start
     sentence_start = _sentence_start(text, pos)
+    sentence_end = _sentence_end(text, pos)
     masked_sentence_prefix = _mask_spans(text, sentence_start, pos, name_spans)
+    masked_sentence_suffix = _mask_spans(text, pos, sentence_end, name_spans)
 
     boundaries = list(_CLAUSE.finditer(text[:pos]))
     left = boundaries[-1].end() if boundaries else 0
     prefix = text[left:pos]
+    next_clause = _CLAUSE.search(text, pos)
+    clause_end = next_clause.start() if next_clause else len(text)
+    masked_clause_suffix = _mask_spans(text, pos, clause_end, name_spans)
 
-    # Quotation marks, conditionals, outer attribution, and outer modal/question
+    # Quotation marks, conditionals (leading, same-clause trailing, or trailing
+    # English conditional clauses), outer attribution, and outer modal/question
     # scope govern the whole sentence across commas, "而是", "但", and "不过".
     if (
         any(text.rfind(opening, 0, pos) > text.rfind(closing, 0, pos)
@@ -302,25 +376,31 @@ def _qualification(text: str, operation, name_spans: tuple[tuple[int, int], ...]
         return "uncertain", prefix
     if (
         _CONDITIONAL_MARKER.search(masked_sentence_prefix)
+        or _CONDITIONAL_MARKER.search(masked_clause_suffix)
+        or _TRAILING_EN_CONDITIONAL.search(masked_sentence_suffix)
         or _UNCERTAIN_MODAL_MARKER.search(masked_sentence_prefix)
         or _ATTRIBUTION_MARKER.search(masked_sentence_prefix)
     ):
         return "uncertain", prefix
 
-    # Scope local denial prefixes to the slice after any earlier operation verb
-    # in the same clause so "别看600519只分析000858" or "不要比较X直接比较Y"
-    # keeps the second operation affirmative.
+    # Scope local denial prefixes to the slice after any earlier non-coordinated
+    # operation verb in the same clause so "别看600519只分析000858" keeps the
+    # second op affirmative while coordinated verbs ("不要看600519或分析000858",
+    # "Do not analyze or compare AAPL and NVDA") inherit the shared denial.
     local_start = left
     for prior in _PRIOR_OP_BOUNDARY.finditer(text, left, pos):
-        if not any(s <= prior.start() and prior.end() <= e for s, e in name_spans):
-            local_start = prior.end()
+        if any(s <= prior.start() and prior.end() <= e for s, e in name_spans):
+            continue
+        if _COORD_CONJ_SUFFIX.search(text[prior.end():pos]):
+            continue
+        local_start = prior.end()
     local_prefix = text[local_start:pos]
 
     if _DIRECT_DENIAL_PREFIX.search(local_prefix) and not _DOUBLE_NEGATION_OR_SUGGESTION.search(local_prefix):
         return "denied", prefix
     if re.search(r"不(?:再)?\s*$", local_prefix) and not _DOUBLE_NEGATION_OR_SUGGESTION.search(local_prefix):
         return "denied", prefix
-    if _STRONG_COMPARE_PATTERN.search(local_prefix):
+    if _has_strong_compare(local_prefix):
         return "comparison", prefix
     return "affirmative", prefix
 
@@ -384,16 +464,40 @@ def _registered_labels_for_code(code: ObjectMention, lookup: dict) -> list[str]:
     if identity is None:
         return []
     seen: list[str] = []
-    keys = {
+    keys = [
         code.raw.upper(),
         identity.stock_code.upper(),
         identity.canonical_id.upper(),
-    }
-    for key in keys:
+    ]
+    for key in dict.fromkeys(keys):
         for _raw, reg_label, kind in lookup["codes"].get(key, ()):
             if kind == identity.asset_type and reg_label and reg_label not in seen:
                 seen.append(reg_label)
+        static_name = lookup_static_stock_name(key)
+        if static_name and static_name not in seen:
+            seen.append(static_name)
+        for en_alias in STOCK_ENGLISH_NAME_MAP.get(key, ()):
+            if en_alias and en_alias not in seen:
+                seen.append(en_alias)
     return seen
+
+
+def _static_name_conflicts_code(
+    label: str,
+    code_identity: StockIdentity,
+    registry: IndexRegistry,
+    lookup: dict,
+) -> bool:
+    static_codes = _STATIC_NAME_TO_CODES.get(label.casefold(), ())
+    if not static_codes:
+        return False
+    for static_code in static_codes:
+        try:
+            if validate_chat_identity(static_code, registry, lookup) == code_identity:
+                return False
+        except ValueError:
+            continue
+    return True
 
 
 def _is_valid_ascii_display_name(core: str) -> bool:
@@ -444,19 +548,13 @@ def _english_request(text: str, mentions, registry: IndexRegistry, lookup: dict)
         if exact_match is not None:
             return ObjectDecision("confirm", target=code, changes_target=True) if exact_match else ObjectDecision("clarify")
 
-        # 2) Any conflicting explicit code mention inside the label is ambiguous
-        #    (e.g. "MSFT Corp(AAPL)" or "AAPL. Analyze Alphabet(GOOGL)").
+        # 2) Strip corporate suffixes first so uppercase display names like
+        #    "APPLE, Inc.(AAPL)" or static aliases like "苹果(AAPL)" / "英伟达(NVDA)"
+        #    match before partial code/name conflict checks.
         label_start, label_end = request.span("label")
         label_mentions = [
             m for m in mentions if label_start <= m.start and m.end <= label_end
         ]
-        if any(m.kind == "code" and m.identity != code.identity for m in label_mentions):
-            return ObjectDecision("clarify")
-
-        # 3) Check corporate-suffix-stripped label against lookup["names"] and
-        #    this code's own registered names (e.g. "Apple, Inc.", "Meta
-        #    Platforms, Inc.", "The Walt Disney Company", "Berkshire Hathaway",
-        #    "JPMorgan Chase & Co.").
         core = _strip_corporate_suffixes(label)
         core_no_article = _strip_leading_article(core)
         for candidate in dict.fromkeys((core, core_no_article)):
@@ -482,11 +580,24 @@ def _english_request(text: str, mentions, registry: IndexRegistry, lookup: dict)
         ):
             return ObjectDecision("confirm", target=code, changes_target=True)
 
-        # 4) Conflicting embedded name mentions in an unindexed label remain ambiguous.
-        if any(m.identity != code.identity for m in label_mentions):
+        # 3) Any conflicting code/name mention or conflicting STOCK_NAME_MAP
+        #    alias inside an unindexed label is ambiguous.
+        if (
+            any(m.identity != code.identity for m in label_mentions)
+            or _static_name_conflicts_code(label, code.identity, registry, lookup)
+            or _static_name_conflicts_code(core_no_article, code.identity, registry, lookup)
+        ):
             return ObjectDecision("clarify")
 
-        # 4) Truly unindexed label: reject prose/conditionals strictly.
+        # 4) Truly unindexed label: reject punctuation, sentence breaks, and
+        #    conditional/prose keywords across BOTH CJK and ASCII labels.
+        if (
+            _ENGLISH_LABEL_DISALLOWED_PUNCT.search(core)
+            or re.search(r"\.(?:\s|$)", core)
+            or _ENGLISH_LABEL_CLAUSE_WORDS.search(label)
+        ):
+            return None
+
         same_mentions = [m for m in label_mentions if m.identity == code.identity]
         if same_mentions:
             before_match = text[label_start:same_mentions[0].start].strip()
@@ -497,8 +608,11 @@ def _english_request(text: str, mentions, registry: IndexRegistry, lookup: dict)
                 return None
 
         if _CJK_CHAR.search(label):
-            # Unindexed CJK text before "(CODE)" is only plausible when the code
-            # has no conflicting registered name and the label has no clause words.
+            # Unindexed CJK (or mixed EN+CJK) text before "(CODE)" must not
+            # contain lowercase English prose words or CJK clause characters.
+            ascii_words = re.findall(r"[A-Za-z]+", core)
+            if any(word[0].islower() and not any(ch.isupper() for ch in word[1:]) for word in ascii_words):
+                return None
             if registered_labels or _CJK_CLAUSE_CHARS.search(label) or len(label) > 12:
                 return None
         else:
@@ -536,6 +650,9 @@ def _filter_predicate_name_mentions(text: str, mentions: tuple[ObjectMention, ..
             predicate_spans.append((mention.end, question.end()))
     for match in _PREDICATE_WORTH_PATTERN.finditer(text):
         predicate_spans.append((match.start(), match.end()))
+    for match in _WORTH_MA_PATTERN.finditer(text):
+        if not _EXPLICIT_TARGET_BEFORE_WORTH.search(text[:match.start()]):
+            predicate_spans.append((match.start(), match.end()))
     if not predicate_spans:
         return mentions
     return tuple(
@@ -549,6 +666,9 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
                        lookup: dict) -> ObjectDecision:
     """One mutually exclusive decision; callers apply live/history fact eligibility."""
     text = unicodedata.normalize("NFKC", message).replace("\r\n", "\n").replace("\r", "\n")
+    # Normalize typographic apostrophes inside ASCII contractions/possessives
+    # (e.g. "Don’t", "Apple’s") without altering standalone curly quotes (‘...’).
+    text = re.sub(r"(?<=[A-Za-z])[\u2018\u2019\u02bc](?=[A-Za-z])", "'", text)
     mentions = _filter_predicate_name_mentions(text, object_mentions(text, registry, lookup))
     english = _english_request(text, mentions, registry, lookup)
     if english:
@@ -565,6 +685,7 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
     compare_op_matches = [
         op for op in _COMPARE_OPS.finditer(text)
         if not (op.start() > 0 and text[op.start() - 1] in ("的", "之"))
+        and not _is_degree_adverb_bijiao(text, op, mentions)
         and not any(s <= op.start() and op.end() <= e for s, e in name_spans)
     ]
     english_denied_ops = []
@@ -666,12 +787,39 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
                         seg_end = next_comp_start
                 compare_clause = text[seg_start:seg_end]
                 compare_local = [item for item in local if seg_start <= item.start and item.end <= seg_end]
+                if comp_op.group().casefold() == "compare":
+                    # Filter unindexed macro/prose uppercase acronyms in English
+                    # compare clauses (e.g. "Compare GDP growth and CPI inflation").
+                    has_full_index = len(lookup["codes"]) > 1000
+                    filtered_compare = []
+                    for item in compare_local:
+                        if item.kind == "code" and item.raw.isascii() and item.raw.isalpha():
+                            in_index = bool(
+                                item.identity and (
+                                    item.raw.upper() in lookup["codes"]
+                                    or item.identity.stock_code.upper() in lookup["codes"]
+                                )
+                            )
+                            if not in_index and (
+                                has_full_index
+                                or _EN_NON_STOCK_NOUN_FOLLOW.match(text[item.end:]) is not None
+                            ):
+                                continue
+                        filtered_compare.append(item)
+                    compare_local = filtered_compare
                 relevant.extend(compare_local)
                 codes = [item.identity.stock_code for item in compare_local if item.identity]
-                is_explicit_compare = bool(compare_local) and (
-                    _is_compare_message(compare_clause, codes, current.stock_code if current else "", registry)
-                    or comp_op.group().casefold() == "compare"
-                )
+                if comp_op.group().casefold() == "compare":
+                    distinct_identities = {item.identity for item in compare_local if item.identity}
+                    is_explicit_compare = bool(compare_local) and (
+                        len(distinct_identities) >= 2
+                        or any(item.identity is None for item in compare_local)
+                        or _EN_COMPARE_SINGLE_PREPOSITION.search(compare_clause) is not None
+                    )
+                else:
+                    is_explicit_compare = bool(compare_local) and _is_compare_message(
+                        compare_clause, codes, current.stock_code if current else "", registry
+                    )
                 if is_explicit_compare:
                     if any(item.identity is None for item in compare_local):
                         return ObjectDecision("clarify")
@@ -679,13 +827,15 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
             continue
 
         # Implicit / connector-based comparison ("AAPL vs. TSLA", "X和Y哪个好", "X与Y的差异")
-        # only applies outside denied spans.
+        # only applies outside denied spans and excludes degree-adverb "比较".
         comparison = min(
             (
                 match
                 for pattern in (_STRONG_COMPARE_PATTERN, _WEAK_COMPARE_HINT_PATTERN, _CHOICE_COMPARE_PATTERN)
                 for match in pattern.finditer(text, offset, end)
-                if not any(span_start <= match.start() and match.end() <= span_end for span_start, span_end in denied_spans)
+                if not _is_degree_adverb_bijiao(text, match, mentions)
+                and (pattern is not _STRONG_COMPARE_PATTERN or _is_strong_compare_match(text, match))
+                and not any(span_start <= match.start() and match.end() <= span_end for span_start, span_end in denied_spans)
             ),
             key=lambda match: match.start(),
             default=None,
@@ -701,8 +851,15 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
                     and _SUBJECT_QUESTION_PREFIX.fullmatch(text[offset:item.start]) is not None
                     and _OBJECT_QUESTION.match(text, item.end) is not None
                 ]
-            if not re.match(r"\s*(?:顺带|顺便)", clause):
-                relevant.extend(local)
+            if re.match(r"\s*(?:顺带|顺便)", clause):
+                # Keep explicit subject questions ("顺便请问000858现在能买吗？")
+                # while still discarding passive background asides ("顺带提到宁德时代").
+                local = [
+                    item for item in local
+                    if _SUBJECT_QUESTION_PREFIX.fullmatch(text[offset:item.start]) is not None
+                    and _OBJECT_QUESTION.match(text, item.end) is not None
+                ]
+            relevant.extend(local)
             continue
 
         comparison_qualification, _prefix = _qualification(text, comparison, name_spans)
