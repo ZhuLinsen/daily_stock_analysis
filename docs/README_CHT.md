@@ -25,9 +25,11 @@
 
 每日自動分析自選股 -> 生成決策儀表盤 -> 推送到 Telegram / Discord / Slack / 郵件 / 企業微信 / 飛書。
 
-[**線上官網與範例**](https://dsa.zhulinsen.tech) · [**下載桌面端（Win/macOS）**](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest) · [**產品預覽**](#-產品預覽) · [**功能特性**](#-功能特性) · [**快速開始**](#-快速開始) · [**推送效果**](#-推送效果) · [**文檔中心**](./INDEX.md) · [**完整指南**](./full-guide.md)
+[**快速開始**](#-快速開始) &emsp; [**線上範例**](https://dsa.zhulinsen.tech) &emsp; [**下載桌面版**](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest)
 
-繁體中文 | [English](README_EN.md) | [简体中文](../README.md)
+[預覽](#-產品預覽) &nbsp; [功能](#-功能特性) &nbsp; [推送效果](#-推送效果) &nbsp; [文檔](./INDEX.md) &nbsp; [完整指南](./full-guide.md)
+
+<sub>繁體中文 · <a href="README_EN.md">English</a> · <a href="../README.md">简体中文</a></sub>
 
 </div>
 
