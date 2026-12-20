@@ -135,27 +135,41 @@ jobs:
             `;
             // Native GitHub pins are independent of a label named "pinned".
             // Refresh pins together with PR links before any final close decision.
-            const collectProtectedIssues = async () => {
-              const pinned = new Set();
-              const linked = new Set();
+            const collectProtectedIssues = async (previous = null) => {
+              const pinned = new Set(previous?.pinned);
+              const linked = new Set(previous?.linked);
+              const seenPrCursors = new Set();
               let cursor = null;
               let hasNextPage = true;
               while (hasNextPage) {
                 const res = await github.graphql(prQuery, { owner, repo, cursor });
-                const { pinnedIssues, pullRequests: prs } = res.repository;
-                if (pinnedIssues.pageInfo.hasNextPage) throw new Error('Incomplete pinned issue list');
-                for (const pin of pinnedIssues.nodes ?? []) {
-                  if (pin?.issue) pinned.add(pin.issue.number);
+                const repository = res?.repository;
+                if (!repository) throw new Error('Unable to load repository protection data');
+                const { pinnedIssues, pullRequests: prs } = repository;
+                if (pinnedIssues?.pageInfo?.hasNextPage) throw new Error('Incomplete pinned issue list');
+                for (const pin of pinnedIssues?.nodes ?? []) {
+                  if (Number.isInteger(pin?.issue?.number)) pinned.add(pin.issue.number);
                 }
-                for (const pr of prs.nodes ?? []) {
+                for (const pr of prs?.nodes ?? []) {
                   if (!pr) continue;
                   // GitHub can omit closing links even for a PR whose body references issues.
                   let refs = pr.closingIssuesReferences;
+                  const seenRefCursors = new Set();
                   while (refs) {
                     for (const ref of refs.nodes ?? []) {
-                      if (ref?.repository?.nameWithOwner?.toLowerCase() === fullName) linked.add(ref.number);
+                      if (
+                        ref?.repository?.nameWithOwner?.toLowerCase() === fullName &&
+                        Number.isInteger(ref.number)
+                      ) {
+                        linked.add(ref.number);
+                      }
                     }
-                    if (!refs.pageInfo.hasNextPage) break;
+                    if (!refs.pageInfo?.hasNextPage) break;
+                    const refCursor = refs.pageInfo.endCursor;
+                    if (!refCursor || seenRefCursors.has(refCursor) || !Number.isInteger(pr.number)) {
+                      throw new Error('Incomplete closing issue references list');
+                    }
+                    seenRefCursors.add(refCursor);
                     const next = await github.graphql(`
                       query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
                         repository(owner: $owner, name: $repo) {
@@ -167,7 +181,8 @@ jobs:
                           }
                         }
                       }
-                    `, { owner, repo, number: pr.number, after: refs.pageInfo.endCursor });
+                    `, { owner, repo, number: pr.number, after: refCursor });
+                    if (!next?.repository) throw new Error('Unable to load repository protection data');
                     refs = next.repository.pullRequest?.closingIssuesReferences;
                   }
                   const text = `${pr.title || ''}\n${pr.body || ''}`;
@@ -177,8 +192,14 @@ jobs:
                     }
                   }
                 }
-                hasNextPage = prs.pageInfo.hasNextPage;
-                cursor = prs.pageInfo.endCursor;
+                hasNextPage = Boolean(prs?.pageInfo?.hasNextPage);
+                cursor = prs?.pageInfo?.endCursor ?? null;
+                if (hasNextPage) {
+                  if (!cursor || seenPrCursors.has(cursor)) {
+                    throw new Error('Incomplete open pull request list');
+                  }
+                  seenPrCursors.add(cursor);
+                }
               }
               return { pinned, linked };
             };
@@ -230,14 +251,14 @@ jobs:
             // updated_at also advances on bot comments and label changes. Body
             // edits have their own timestamp and need not produce timeline events.
             const bodyEditedSince = async (number, staleAddedAt) => {
-              const { repository } = await github.graphql(`
+              const res = await github.graphql(`
                 query($owner: String!, $repo: String!, $number: Int!) {
                   repository(owner: $owner, name: $repo) {
                     issue(number: $number) { lastEditedAt }
                   }
                 }
               `, { owner, repo, number });
-              const lastEdit = repository?.issue?.lastEditedAt;
+              const lastEdit = res?.repository?.issue?.lastEditedAt;
               if (lastEdit === null) return false;
               const timestamp = Date.parse(lastEdit);
               if (!Number.isFinite(timestamp)) {
@@ -389,7 +410,7 @@ jobs:
                   if (now - staleAddedAt >= DAYS_BEFORE_CLOSE * DAY_MS) {
                     // Refresh open PR links BEFORE final live verification so replies/events arriving
                     // during the GraphQL scan are never missed before closing.
-                    protection = await collectProtectedIssues();
+                    protection = await collectProtectedIssues(protection);
                     if (isExemptIssue(liveIssue.number, liveLabels)) {
                       await removeStale(liveIssue.number, 'pinned, exempt label or linked open PR');
                       continue;
