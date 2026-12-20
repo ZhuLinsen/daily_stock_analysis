@@ -2418,9 +2418,10 @@ def test_archive_preserves_downloads_inside_open_details_containers_across_blank
         [
             "### Highlights",
             "- Added `<details>` collapsible sections and `` `<details open>` `` support",
+            r"- Escape \`` here and \`` <details>` inline span",
             "<!-- <details> commented out tag must not open container -->",
             r"- Escaped \<details> literal and <details-badge>inline</details-badge>",
-            '<div class="spacer" />',
+            '<div class="spacer"></div><br />',
             "",
             "```html",
             "<details>",
@@ -2474,6 +2475,7 @@ def test_archive_preserves_downloads_inside_open_details_containers_across_blank
     )
     split_equals_and_html_containers_124 = "\n\n".join(
         [
+            "<details data-url=https://example.org/>\n\n" + unmarked_124 + "\n\n</details>",
             '<details\n title=\n "a>b">\n\n' + unmarked_124 + "\n\n</details>",
             '<div align="center">\n\n' + unmarked_124 + "\n\n</div>",
             "<section>\n\n" + unmarked_124 + "\n\n</section>",
@@ -2529,10 +2531,17 @@ def test_archive_preserves_downloads_inside_open_details_containers_across_blank
     assert module._section_for(archived, "1.2.3") == multiline_comment_and_attrs_details_123
     assert module._section_for(archived, "1.2.4") == split_equals_and_html_containers_124
 
+    assert module._strip_downloads_section(
+        f"Escape \\`` here.\n\n{unmarked_120}",
+        tag="v1.2.0",
+        repo="owner/project",
+    ) == "Escape \\`` here."
+
     long_attr = "post-restore-reinstallation-" * 200
     redos_probe = (
         f"<details\n  id={long_attr}\n  open>\n\n{unmarked_120}\n\n</details>"
     )
+    mismatched_probe = ("<div>" * 4000) + ("</section>" * 4000) + f"\n\n{unmarked_120}\n\n" + ("</div>" * 4000)
     t0 = time.perf_counter()
     assert (
         module._strip_downloads_section(
@@ -2541,5 +2550,13 @@ def test_archive_preserves_downloads_inside_open_details_containers_across_blank
             repo="owner/project",
         )
         == redos_probe
+    )
+    assert (
+        module._strip_downloads_section(
+            mismatched_probe,
+            tag="v1.2.0",
+            repo="owner/project",
+        )
+        == mismatched_probe
     )
     assert (time.perf_counter() - t0) < 0.2

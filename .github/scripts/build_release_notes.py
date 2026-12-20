@@ -541,6 +541,7 @@ def _is_ascii_alnum_or_hyphen(ch: str) -> bool:
 class _HtmlContainerScanner:
     def __init__(self) -> None:
         self.stack: list[tuple[str, int]] = []
+        self.tag_counts: dict[str, int] = {}
         self.in_comment = False
         self.comment_depth = 0
         self.pending_tag: str | None = None
@@ -548,13 +549,17 @@ class _HtmlContainerScanner:
         self.pending_depth = 0
         self.quote_char: str | None = None
         self._after_equals = False
-        self._last_non_ws_in_tag = ""
 
     def in_container(self) -> bool:
         return bool(self.stack) or (self.pending_tag in _PROTECTED_HTML_CONTAINERS)
 
     def trim_to_container_depth(self, depth: int) -> None:
-        self.stack = [(tag, d) for tag, d in self.stack if d <= depth]
+        if any(d > depth for _, d in self.stack):
+            self.stack = [(tag, d) for tag, d in self.stack if d <= depth]
+            counts: dict[str, int] = {}
+            for tag, _ in self.stack:
+                counts[tag] = counts.get(tag, 0) + 1
+            self.tag_counts = counts
         if self.in_comment and self.comment_depth > depth:
             self.in_comment = False
         if self.pending_tag is not None and self.pending_depth > depth:
@@ -568,7 +573,6 @@ class _HtmlContainerScanner:
         self.pending_is_close = False
         self.quote_char = None
         self._after_equals = False
-        self._last_non_ws_in_tag = ""
 
     def scan_line(
         self,
@@ -614,35 +618,34 @@ class _HtmlContainerScanner:
                     if ch == self.quote_char:
                         self.quote_char = None
                         self._after_equals = False
-                        self._last_non_ws_in_tag = ch
                     idx += 1
                     continue
                 if ch == "=" and not self.pending_is_close:
                     self._after_equals = True
-                    self._last_non_ws_in_tag = "="
                     idx += 1
                     continue
                 if ch in ('"', "'") and self._after_equals and not self.pending_is_close:
                     self.quote_char = ch
                     self._after_equals = False
-                    self._last_non_ws_in_tag = ch
                     idx += 1
                     continue
                 if ch == ">":
                     tag_name = self.pending_tag
                     is_close = self.pending_is_close
                     tag_depth = self.pending_depth
-                    is_self_closing = (not is_close) and (self._last_non_ws_in_tag == "/")
                     self._clear_pending_tag()
                     if tag_name in _PROTECTED_HTML_CONTAINERS:
                         container_touched = True
                         if is_close:
-                            for pos in range(len(self.stack) - 1, -1, -1):
-                                if self.stack[pos][0] == tag_name:
-                                    del self.stack[pos:]
-                                    break
-                        elif not is_self_closing:
+                            if self.tag_counts.get(tag_name, 0) > 0:
+                                while self.stack:
+                                    popped_tag, _ = self.stack.pop()
+                                    self.tag_counts[popped_tag] -= 1
+                                    if popped_tag == tag_name:
+                                        break
+                        else:
                             self.stack.append((tag_name, tag_depth))
+                            self.tag_counts[tag_name] = self.tag_counts.get(tag_name, 0) + 1
                     idx += 1
                     continue
                 if ch == "<" or (self.pending_is_close and ch not in (" ", "\t")):
@@ -650,7 +653,6 @@ class _HtmlContainerScanner:
                     continue
                 if ch not in (" ", "\t"):
                     self._after_equals = False
-                    self._last_non_ws_in_tag = ch
                 idx += 1
                 continue
 
@@ -663,16 +665,19 @@ class _HtmlContainerScanner:
                 while tick_end < length and text[tick_end] == "`":
                     tick_end += 1
                 r_len = tick_end - idx
-                positions = runs_by_len[r_len]
-                ptr = ptr_by_len[r_len]
-                while ptr < len(positions) and positions[ptr] <= idx:
-                    ptr += 1
-                if ptr < len(positions):
-                    close_pos = positions[ptr]
-                    ptr_by_len[r_len] = ptr + 1
-                    idx = close_pos + r_len
+                positions = runs_by_len.get(r_len)
+                if positions is not None:
+                    ptr = ptr_by_len[r_len]
+                    while ptr < len(positions) and positions[ptr] < tick_end:
+                        ptr += 1
+                    if ptr < len(positions):
+                        close_pos = positions[ptr]
+                        ptr_by_len[r_len] = ptr + 1
+                        idx = close_pos + r_len
+                    else:
+                        ptr_by_len[r_len] = ptr
+                        idx = tick_end
                 else:
-                    ptr_by_len[r_len] = ptr
                     idx = tick_end
                 continue
             if text.startswith("<!--", idx):
@@ -700,7 +705,6 @@ class _HtmlContainerScanner:
                         self.pending_depth = container_depth
                         self.quote_char = None
                         self._after_equals = False
-                        self._last_non_ws_in_tag = ""
                         if tag_name in _PROTECTED_HTML_CONTAINERS and not is_close:
                             container_touched = True
                         idx = name_end
