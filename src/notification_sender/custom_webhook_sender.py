@@ -11,7 +11,7 @@ import re
 import time
 from string import Template
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import requests
 
@@ -38,8 +38,13 @@ BARK_TRUNCATION_SUFFIX = "..."
 # unquoted credential values; all boundary scanning runs in O(n) without regex
 # quantifier backtracking.
 _CREDENTIAL_KEY_RE = re.compile(
-    r"(?i)(?:access_token|token|secret|password|sign|sendkey|api_key)"
+    r"(?i)(?:access_token|token|secret|password|sign|sendkey|api_key|device_key)"
 )
+_GENERIC_PATH_SEGMENTS = frozenset({
+    "webhook", "webhooks", "notify", "message", "messages", "services",
+    "connect", "connection", "timeout", "retries", "failed", "https",
+    "error", "errors",
+})
 _UNQUOTED_VALUE_STOP_CHARS = frozenset(" \t\r\n\f\v,;&\"')]}")
 
 
@@ -349,20 +354,25 @@ class CustomWebhookSender:
     def _mask_url_for_log(raw_url: str) -> str:
         """Strip query secret values and userinfo from URLs before logging or returning diagnostics."""
         try:
-            parsed = urlparse(raw_url)
+            parsed = urlparse((raw_url or "").strip())
         except ValueError:
             return "[REDACTED_URL]"
         if not parsed.scheme or not parsed.netloc:
             return "[REDACTED_URL]"
         host = parsed.netloc.rsplit("@", 1)[-1]
+        is_bark_host = (parsed.hostname or "").lower() == "api.day.app"
         safe_segments: List[str] = []
+        seen_non_empty = False
         for segment in parsed.path.split("/"):
             if not segment:
                 safe_segments.append(segment)
                 continue
+            is_first_segment = not seen_non_empty
+            seen_non_empty = True
             lower = segment.lower()
             if (
-                len(segment) >= 16
+                (is_bark_host and is_first_segment)
+                or len(segment) >= 16
                 or lower.startswith("bot")
                 or "token" in lower
                 or "secret" in lower
@@ -402,28 +412,58 @@ class CustomWebhookSender:
         )
         return sanitized[:max_len]
 
-    def _sanitize_exception_for_log(self, url: str, exc: Exception) -> str:
-        """Redact target webhook URL path/query and bearer token from exception text before logging."""
-        text = str(exc or "")
+    def _sanitize_text_for_url(self, url: str, raw_text: Any, *, max_len: int = 300) -> str:
+        """Redact target webhook URL path/query/userinfo and bearer token from log text."""
+        text = str(raw_text or "")
         if self._custom_webhook_bearer_token:
             text = text.replace(self._custom_webhook_bearer_token, "[REDACTED]")
-        if url:
-            text = text.replace(url, self._mask_url_for_log(url))
+        cleaned_url = (url or "").strip()
+        if cleaned_url:
+            url_variants = [cleaned_url]
             try:
-                parsed = urlparse(url)
-                raw_target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-                if raw_target and raw_target != "/":
-                    text = text.replace(raw_target, "/[REDACTED]")
-                if parsed.path and parsed.path != "/":
-                    text = text.replace(parsed.path, "/[REDACTED]")
-                if parsed.query:
-                    text = text.replace(parsed.query, "[REDACTED]")
-                for segment in parsed.path.split("/"):
-                    if segment and len(segment) >= 6:
-                        text = text.replace(segment, "[REDACTED]")
-            except ValueError:
+                prepared = requests.models.PreparedRequest()
+                prepared.prepare_url(cleaned_url, None)
+                if prepared.url and prepared.url not in url_variants:
+                    url_variants.append(prepared.url)
+            except Exception:
                 pass
-        return self._sanitize_error_text(text, max_len=300)
+
+            for variant in url_variants:
+                text = text.replace(variant, self._mask_url_for_log(variant))
+
+            for variant in url_variants:
+                try:
+                    parsed = urlparse(variant)
+                except ValueError:
+                    continue
+                if parsed.password:
+                    for pwd in {parsed.password, unquote(parsed.password)}:
+                        if pwd:
+                            text = text.replace(pwd, "[REDACTED]")
+                raw_target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+                for target in {raw_target, unquote(raw_target)} if raw_target else ():
+                    if target and target != "/":
+                        text = text.replace(target, "/[REDACTED]")
+                for path in {parsed.path, unquote(parsed.path)} if parsed.path else ():
+                    if path and path != "/":
+                        text = text.replace(path, "/[REDACTED]")
+                if parsed.query:
+                    for query in {parsed.query, unquote(parsed.query)}:
+                        if query:
+                            text = text.replace(query, "[REDACTED]")
+                for raw_segment in parsed.path.split("/"):
+                    for segment in {raw_segment, unquote(raw_segment)} if raw_segment else ():
+                        if (
+                            segment
+                            and len(segment) >= 6
+                            and segment.lower() not in _GENERIC_PATH_SEGMENTS
+                        ):
+                            text = text.replace(segment, "[REDACTED]")
+        return self._sanitize_error_text(text, max_len=max_len)
+
+    def _sanitize_exception_for_log(self, url: str, exc: Exception) -> str:
+        """Redact target webhook URL path/query and bearer token from exception text before logging."""
+        return self._sanitize_text_for_url(url, exc, max_len=300)
 
     @classmethod
     def _inspect_dingtalk_response(cls, url: str, response: Any) -> Optional[Dict[str, Any]]:
@@ -497,7 +537,7 @@ class CustomWebhookSender:
                 return False, bool(dingtalk_info["allow_chunk_fallback"]), bool(dingtalk_info["rate_limited"])
             return True, False, False
         logger.error(f"Custom Webhook send failed: HTTP {response.status_code}")
-        logger.debug("Response body: %s", self._sanitize_error_text(getattr(response, "text", "")))
+        logger.debug("Response body: %s", self._sanitize_text_for_url(url, getattr(response, "text", ""), max_len=200))
         return False, response.status_code != 429, response.status_code == 429
 
     def _post_custom_webhook(self, url: str, payload: dict, timeout: int = 30) -> bool:

@@ -1469,7 +1469,7 @@ Log file locations:
 - Regular logs: `logs/stock_analysis_YYYYMMDD.log` (the built-in Web / API / Docker scheduled worker writes to `logs/stock_analysis_worker_<id>_YYYYMMDD.log`, so both match `logs/stock_analysis_*.log`)
 - Debug logs: `logs/stock_analysis_debug_YYYYMMDD.log` (the scheduled worker writes to `logs/stock_analysis_worker_<id>_debug_YYYYMMDD.log`)
 
-Worker logs appear on the first scheduled run. Each scheduler instance has its own ID. Refresh the file glob after a service restart. The worker masks token and API key query parameters. If opening, writing or rotating the file fails, the parent warns about permissions and disk space and the worker uses an available console stream.
+Worker logs appear on the first scheduled run. Each scheduler instance has its own ID. Refresh the file glob after a service restart. The worker masks query-string secrets, common Webhook/Bark/Bot path credentials, and Bearer tokens. If opening, writing, or rotating the file fails, the parent warns about permissions and disk space, surfaces the warning in Scheduler Settings and the in-memory `last_warning` field of `GET /api/v1/system/scheduler/status` (cleared on the next worker start), and the worker continues writing to an available console stream.
 
 For stalled runs, filter a worker log by stock code or `[batch]` for prefetch. Calls such as history, realtime quotes, news, LLM and Agent execution log `stage` and `event=start` before they run and `event=end elapsed_ms=…` when they exit. Check which calls were still open at timeout. An end record includes failed calls, so check the subsequent analysis result for success.
 

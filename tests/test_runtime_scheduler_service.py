@@ -2014,6 +2014,23 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         self.assertIn("could not open or write log files", status["last_warning"])
         self.assertIn("LOG_DIR", status["last_warning"])
 
+        # A subsequent healthy worker start clears the in-memory last_warning.
+        class _HealthyProcess(_FakeProcess):
+            def start(self):
+                self._queue.put({"success": True, "error": None, "skipped": None, "pending_wecom_reports": []})
+
+        class _HealthyContext(_FakeContext):
+            def Process(self, target, args, name):
+                return _HealthyProcess(target, args, name)
+
+        service._run_lock.acquire()
+        with patch("multiprocessing.get_context", return_value=_HealthyContext()):
+            service._run_analysis_with_watchdog(lock_held=True, generation=0)
+
+        next_status = service.status()
+        self.assertIsNone(next_status["last_error"])
+        self.assertIsNone(next_status["last_warning"])
+
     def test_console_handler_broken_pipe_never_leaks_telegram_token_to_stderr(self) -> None:
         import io
         from queue import Queue
@@ -2206,7 +2223,8 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
 
     def test_worker_logging_redacts_bark_and_custom_webhook_path_credentials(self) -> None:
         import io
-        import urllib3
+        import socket
+        from urllib.parse import quote
 
         from src.notification_sender.custom_webhook_sender import CustomWebhookSender
         from src.services.runtime_scheduler import (
@@ -2216,16 +2234,33 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         )
 
         bark_key = "BarkDeviceSecretKey_987654321"
+        short_bark_key = "ShortBark99"
+        query_bark_key = "QueryBarkSecret_777"
+        utf8_self_key = "密钥SelfKey_AbCd123"
+        encoded_utf8_self_key = quote(utf8_self_key, safe="")
         self_hosted_key = "SelfHostedBarkKey_AbCdEf123"
+        userinfo_pass = "BasicPass_999"
         bearer_secret = "CustomBearerSecret_XyZ456"
 
-        # Verify direct sanitizer masks Bark pool errors even outside CustomWebhookSender.
+        # Verify direct sanitizer masks Bark pool/URL/query/userinfo errors even outside CustomWebhookSender.
         bark_err = (
             "HTTPSConnectionPool(host='api.day.app', port=443): "
             f"Max retries exceeded with url: /{bark_key} (Caused by NewConnectionError)"
         )
         self.assertNotIn(bark_key, _sanitize_worker_text(bark_err))
         self.assertIn("url: /***", _sanitize_worker_text(bark_err))
+        self.assertNotIn(
+            short_bark_key,
+            _sanitize_worker_text(f"POST https://api.day.app:443/{short_bark_key}?group=stock failed"),
+        )
+        self.assertNotIn(
+            query_bark_key,
+            _sanitize_worker_text(f"GET https://api.day.app/push?device_key={query_bark_key} failed"),
+        )
+        self.assertNotIn(
+            userinfo_pass,
+            _sanitize_worker_text(f"POST https://user:{userinfo_pass}@bark.private.example/push failed"),
+        )
 
         root = logging.getLogger()
         saved_handlers = list(root.handlers)
@@ -2243,7 +2278,10 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                         SimpleNamespace(
                             custom_webhook_urls=[
                                 f"https://api.day.app/{bark_key}",
-                                f"https://bark.private.example/{self_hosted_key}/push",
+                                f"https://api.day.app:443/{short_bark_key}?group=stock",
+                                f"https://api.day.app/push?device_key={query_bark_key}",
+                                f"https://bark.private.example/{utf8_self_key}/push",
+                                f"https://user:{userinfo_pass}@bark.private.example/{self_hosted_key}/push",
                             ],
                             custom_webhook_bearer_token=bearer_secret,
                             custom_webhook_body_template=None,
@@ -2251,27 +2289,63 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                         )
                     )
 
-                    def _fail_urlopen(pool, method, url, *args, **kwargs):
-                        raise urllib3.exceptions.MaxRetryError(
-                            pool,
-                            url,
-                            reason=urllib3.exceptions.NewConnectionError(pool, "dns failed"),
-                        )
-
-                    with patch("urllib3.connectionpool.HTTPConnectionPool.urlopen", new=_fail_urlopen):
+                    # Inject real socket DNS failure at urllib3's connection layer so requests +
+                    # urllib3 construct genuine PreparedRequest / MaxRetryError / NewConnectionError text.
+                    with patch(
+                        "urllib3.util.connection.create_connection",
+                        side_effect=socket.gaierror(-2, "Name or service not known"),
+                    ):
                         self.assertFalse(sender.send_to_custom("Daily report"))
 
-                outputs = [console_buf.getvalue()]
-                log_files = list(Path(tmp_dir).glob(f"{SCHEDULED_WORKER_LOG_PREFIX}_bark_redact_test*.log"))
-                self.assertGreaterEqual(len(log_files), 2)
-                for log_file in log_files:
-                    outputs.append(log_file.read_text(encoding="utf-8"))
+                    # Also verify HTTP error response bodies echoing a short (<16 char) Bark key
+                    # are redacted before hitting the worker debug log file.
+                    http_400 = SimpleNamespace(
+                        status_code=400,
+                        text=f'{{"code":400,"message":"invalid url https://api.day.app/{short_bark_key} ({short_bark_key})"}}',
+                    )
+                    with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=http_400):
+                        short_sender = CustomWebhookSender(
+                            SimpleNamespace(
+                                custom_webhook_urls=[f"https://api.day.app/{short_bark_key}"],
+                                custom_webhook_bearer_token=None,
+                                custom_webhook_body_template=None,
+                                webhook_verify_ssl=True,
+                            )
+                        )
+                        self.assertFalse(short_sender.send_to_custom("Daily report"))
 
-                for text in outputs:
-                    for secret in (bark_key, self_hosted_key, bearer_secret):
-                        self.assertNotIn(secret, text)
-                    self.assertIn("Custom Webhook 1 send exception", text)
-                    self.assertIn("Custom Webhook 2 send exception", text)
+                for handler in list(root.handlers):
+                    handler.flush()
+
+                log_files = sorted(Path(tmp_dir).glob(f"{SCHEDULED_WORKER_LOG_PREFIX}_bark_redact_test*.log"))
+                regular_logs = [p for p in log_files if "_debug_" not in p.name]
+                debug_logs = [p for p in log_files if "_debug_" in p.name]
+                self.assertEqual(len(regular_logs), 1)
+                self.assertEqual(len(debug_logs), 1)
+
+                outputs = [
+                    ("console", console_buf.getvalue()),
+                    ("regular_log", regular_logs[0].read_text(encoding="utf-8")),
+                    ("debug_log", debug_logs[0].read_text(encoding="utf-8")),
+                ]
+
+                all_secrets = (
+                    bark_key,
+                    short_bark_key,
+                    query_bark_key,
+                    utf8_self_key,
+                    encoded_utf8_self_key,
+                    self_hosted_key,
+                    userinfo_pass,
+                    bearer_secret,
+                )
+                for label, text in outputs:
+                    for secret in all_secrets:
+                        self.assertNotIn(secret, text, msg=f"{label} leaked {secret}")
+                    for idx in range(1, 6):
+                        self.assertIn(f"Custom Webhook {idx} send exception", text, msg=label)
+                self.assertIn("Response body:", outputs[2][1])
+                self.assertIn("[REDACTED]", outputs[2][1])
         finally:
             for handler in list(root.handlers):
                 root.removeHandler(handler)

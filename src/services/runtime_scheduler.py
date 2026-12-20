@@ -189,7 +189,11 @@ def _worker_console() -> Any:
 
 
 _WORKER_QUERY_SECRET = re.compile(
-    r"([?&](?:token|api_?key|access_token|key|secret|sign)=)[^&#\s'\"\)\]]+",
+    r"([?&](?:token|api_?key|access_token|device_key|key|secret|sign)=)[^&#\s'\"\)\]]+",
+    re.IGNORECASE,
+)
+_WORKER_URL_USERINFO_SECRET = re.compile(
+    r"(https?://)([^/\s:@]+:[^/\s@]+)(@)",
     re.IGNORECASE,
 )
 _WORKER_TELEGRAM_BOT_PATH_SECRET = re.compile(
@@ -208,7 +212,7 @@ _WORKER_SLACK_WEBHOOK_SECRET = re.compile(
     r"(/services/)(T[A-Za-z0-9]+)/(B[A-Za-z0-9]+)/([^/\s?#'\"\)\]]+)",
 )
 _WORKER_SLACK_HOST_WEBHOOK_SECRET = re.compile(
-    r"(hooks\.slack(?:-gov)?\.com[^\n]*?/services/)([^/\s?#'\"\)\]]+)/([^/\s?#'\"\)\]]+)/([^/\s?#'\"\)\]]+)",
+    r"(hooks\.slack(?:-gov)?\.com[^\n]{0,120}?/services/)([^/\s?#'\"\)\]]+)/([^/\s?#'\"\)\]]+)/([^/\s?#'\"\)\]]+)",
     re.IGNORECASE,
 )
 _WORKER_SERVERCHAN_PATH_SECRET = re.compile(
@@ -216,11 +220,11 @@ _WORKER_SERVERCHAN_PATH_SECRET = re.compile(
     re.IGNORECASE,
 )
 _WORKER_BARK_URL_SECRET = re.compile(
-    r"(https?://api\.day\.app/)([^/\s?#'\"\)\]]+)",
+    r"(https?://(?:[^/\s@]+@)?api\.day\.app(?::\d+)?/)([^/\s?#'\"\)\]]+)",
     re.IGNORECASE,
 )
 _WORKER_BARK_POOL_SECRET = re.compile(
-    r"(api\.day\.app[^\n]*?url:\s*/)([^/\s?#'\"\)\]]+)",
+    r"(api\.day\.app[^\n]{0,120}?url:\s*/)([^/\s?#'\"\)\]]+)",
     re.IGNORECASE,
 )
 _WORKER_AUTH_HEADER_SECRET = re.compile(
@@ -231,6 +235,7 @@ _WORKER_AUTH_HEADER_SECRET = re.compile(
 
 def _sanitize_worker_text(text: str) -> str:
     redacted = _WORKER_QUERY_SECRET.sub(r"\1***", text)
+    redacted = _WORKER_URL_USERINFO_SECRET.sub(r"\1***\3", redacted)
     redacted = _WORKER_TELEGRAM_BOT_PATH_SECRET.sub(r"\1***", redacted)
     redacted = _WORKER_FEISHU_WEBHOOK_SECRET.sub(r"\1***", redacted)
     redacted = _WORKER_DISCORD_WEBHOOK_SECRET.sub(r"\1***/***", redacted)
