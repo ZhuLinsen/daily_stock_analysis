@@ -4074,7 +4074,7 @@ class StockAnalysisPipeline:
     ) -> PipelineAnalysisArtifacts:
         artifact_metadata: Dict[str, Any] = {
             "query_id": query_id,
-            "trigger_source": self.query_source,
+            "trigger_source": getattr(self, "query_source", None),
         }
         if self._is_chip_structurally_not_supported(
             code=code,
@@ -4132,7 +4132,7 @@ class StockAnalysisPipeline:
 
         artifact_metadata: Dict[str, Any] = {
             "query_id": query_id,
-            "trigger_source": self.query_source,
+            "trigger_source": getattr(self, "query_source", None),
         }
         if self._is_chip_structurally_not_supported(
             code=code,
@@ -4169,9 +4169,10 @@ class StockAnalysisPipeline:
         try:
             effective_artifacts = artifacts
             extra_meta: Dict[str, Any] = {}
-            if not bool(getattr(self.config, "enable_realtime_quote", True)):
+            pipeline_cfg = getattr(self, "config", None)
+            if not bool(getattr(pipeline_cfg, "enable_realtime_quote", True)):
                 extra_meta["quote_disabled"] = True
-            if not bool(getattr(self.config, "enable_chip_distribution", True)):
+            if not bool(getattr(pipeline_cfg, "enable_chip_distribution", True)):
                 extra_meta["chip_disabled"] = True
             if extra_meta:
                 merged_meta = dict(artifacts.metadata or {})

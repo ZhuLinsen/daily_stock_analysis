@@ -4228,7 +4228,9 @@ class DataFetcherManager:
 
         def _use_yfinance() -> Tuple[Dict[str, Any], Optional[str], int, str]:
             payload, err, ms = self._run_with_retry(
-                lambda: self._yfinance_fundamental_adapter.get_fundamental_bundle(stock_code),
+                lambda: (
+                    getattr(self, "_yfinance_fundamental_adapter", None) or YfinanceFundamentalAdapter()
+                ).get_fundamental_bundle(stock_code),
                 bundle_timeout,
                 "fundamental_bundle_yfinance",
             )
@@ -4431,7 +4433,9 @@ class DataFetcherManager:
                 remaining_timeout = max(bundle_timeout - futu_ms / 1000.0, 0.0)
                 if gaps and remaining_timeout > 0:
                     yfinance_payload, yfinance_err, yfinance_ms = self._run_with_retry(
-                        lambda: self._yfinance_fundamental_adapter.get_fundamental_bundle(stock_code),
+                        lambda: (
+                            getattr(self, "_yfinance_fundamental_adapter", None) or YfinanceFundamentalAdapter()
+                        ).get_fundamental_bundle(stock_code),
                         remaining_timeout,
                         "fundamental_bundle_yfinance",
                     )
@@ -5377,16 +5381,27 @@ class DataFetcherManager:
         ]
         has_capital_flow_supplement = bool(cn_capital_flow_supplement_fetchers)
         adapter_budget = timeout * 0.6 if (timeout > 0 and has_capital_flow_supplement) else timeout
-        adapter_get_cf = self._fundamental_adapter.get_capital_flow
+        fundamental_adapter = getattr(self, "_fundamental_adapter", None)
+        adapter_get_cf = getattr(fundamental_adapter, "get_capital_flow", None)
         supports_stage_sink = False
-        try:
-            supports_stage_sink = "_stage_sink" in inspect.signature(adapter_get_cf).parameters
-        except (TypeError, ValueError):
-            supports_stage_sink = False
+        if callable(adapter_get_cf):
+            try:
+                supports_stage_sink = "_stage_sink" in inspect.signature(adapter_get_cf).parameters
+            except (TypeError, ValueError):
+                supports_stage_sink = False
         attempt_sinks: List[Dict[str, Any]] = []
 
         def _invoke_capital_flow(sink: Optional[Dict[str, Any]] = None):
-            if supports_stage_sink:
+            getter = adapter_get_cf
+            use_sink = supports_stage_sink
+            if not callable(getter):
+                lazy_adapter = getattr(self, "_fundamental_adapter", None) or AkshareFundamentalAdapter()
+                getter = lazy_adapter.get_capital_flow
+                try:
+                    use_sink = "_stage_sink" in inspect.signature(getter).parameters
+                except (TypeError, ValueError):
+                    use_sink = False
+            if use_sink:
                 active_sink = sink
                 if active_sink is None:
                     active_sink = {
@@ -5396,8 +5411,8 @@ class DataFetcherManager:
                     }
                     with self._fundamental_timeout_lock:
                         attempt_sinks.append(active_sink)
-                return adapter_get_cf(stock_code, _stage_sink=active_sink)
-            return adapter_get_cf(stock_code)
+                return getter(stock_code, _stage_sink=active_sink)
+            return getter(stock_code)
 
         cf_retry_kwargs: Dict[str, Any] = {"quarantine_key": ("akshare", "capital_flow")}
         try:

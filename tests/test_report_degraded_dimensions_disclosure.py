@@ -4077,3 +4077,20 @@ def test_codex_round3_surgical_edge_cases():
     assert format_non_news_degraded_dimensions_line(ov_ocf, report_language="zh") == (
         "⚠️ 部分数据维度受限：基本面（超时），以下结论仅基于已获取数据。"
     )
+
+    # 20. Bare DataFetcherManager.__new__ stub lacking _fundamental_adapter does not raise AttributeError
+    bare_mgr = DataFetcherManager.__new__(DataFetcherManager)
+    bare_mgr._fetchers = []
+    bare_mgr._fetchers_lock = threading.RLock()
+    bare_mgr._run_with_retry = lambda task, timeout_seconds, task_name, **kw: (
+        {
+            "stock_flow": {},
+            "sector_rankings": {"top": [], "bottom": []},
+            "source_chain": [],
+            "errors": [],
+            "status": "not_supported",
+        },
+        None,
+        5,
+    )
+    assert bare_mgr.get_capital_flow_context("001205", budget_seconds=10.0)["status"] == "not_supported"
