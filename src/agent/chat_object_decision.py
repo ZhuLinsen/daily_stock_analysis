@@ -172,7 +172,8 @@ _SENTENCE_BREAK = re.compile(r"[。！？!?；;\n]|\.(?=\s|$)")
 _CLAUSE = re.compile(r"[，。！？!?；;,\n]|\.(?=\s|$)|而是|但是|但|不过")
 _ABBREV_BEFORE_DOT = re.compile(r"(?<![A-Za-z0-9_])(?:vs|inc|corp|ltd|co|st|mr|mrs|ms|dr|jr|sr|no|approx|etc|e\.g|i\.e)$", re.IGNORECASE)
 _ENGLISH_EXCLUSION_MARKER = re.compile(
-    r"(?<![A-Za-z0-9_])(?:(?:but|and)[ \t]+not|except(?:[ \t]+for)?|excluding|without|rather[ \t]+than|instead[ \t]+of|not)(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_])(?:(?:but|and)[ \t]+not(?![ \t]+only\b)|except(?:[ \t]+for)?|"
+    r"excluding|without|rather[ \t]+than|instead[ \t]+of|not(?![ \t]+only\b))(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _ASIDE = re.compile(_CLAUSE.pattern + r"|顺带|顺便|另外|然后|并(?:且)?(?:比较|对比)")
@@ -210,14 +211,15 @@ _DEGREE_ADVERB_BIJIAO_FOLLOW = re.compile(
     r"温和|均衡|极端|保守|激进|贵|高|低|好|差|强|弱|大|小|多|少|稳))"
 )
 _CONTEXTUAL_MACRO_OR_TECH_TICKERS = frozenset({
-    "AI", "API", "PMI", "ROIC", "WACC", "EMA", "SMA", "ATR", "MTD", "WOW", "CNH", "ETN",
+    "AI", "API", "EV", "PMI", "ROIC", "WACC", "EMA", "SMA", "ATR", "MTD", "WOW", "CNH", "ETN",
 })
 _EN_NON_STOCK_NOUN_FOLLOW = re.compile(
     r"^[ \t]+(?:growth|inflation|rate|rates|data|numbers|report|policy|index|"
     r"yield|yields|demand|supply|spending|output|deficit|surplus|jobs|wages|"
     r"sales|margin|margins|cycle|cycles|risk|risks|trend|trends|level|levels|"
     r"target|targets|forecast|forecasts|surprise|print|prints|release|releases|"
-    r"metrics|adoption|capex|infrastructure|sector|industry|bubble|usage|calls|latency|traffic)\b"
+    r"metrics|multiples?|ratios?|valuation|adoption|capex|infrastructure|"
+    r"sector|industry|bubble|usage|calls|latency|traffic)\b"
 )
 _EN_COMPARE_SINGLE_PREPOSITION = re.compile(
     r"(?<![A-Za-z0-9_])(?:with|to|against|vs\.?|versus)(?![A-Za-z0-9_])",
@@ -832,7 +834,8 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
             next_stop = next((pos for pos in clause_non_denied_starts if op.end() <= pos < end), end)
             denied_spans.append((op.start(), next_stop))
         # Exclude trailing English exclusion clauses ("but not NVDA", "except NVDA",
-        # "excluding NVDA", ", not NVDA") from authorizing excluded stocks.
+        # "excluding NVDA", ", not NVDA") from authorizing excluded stocks, while
+        # keeping "not only ... but also" and non-stock modifiers ("without dividends to TSLA").
         for excl in _ENGLISH_EXCLUSION_MARKER.finditer(text, offset, end):
             if any(span_start <= excl.start() < span_end for span_start, span_end in denied_spans):
                 continue
@@ -841,6 +844,13 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
             next_stop = next((pos for pos in clause_non_denied_starts if excl.end() <= pos < end), end)
             if any(op.start() >= excl.end() and op.start() < next_stop for op in clause_denied_ops):
                 continue
+            if excl.group().casefold() == "without":
+                prep = _EN_COMPARE_SINGLE_PREPOSITION.search(text, excl.end(), next_stop)
+                if prep is not None:
+                    next_stop = prep.start()
+                excl_mentions = [m for m in mentions if excl.end() <= m.start and m.end <= next_stop]
+                if not excl_mentions or not re.fullmatch(r"[ \t]*(?:the[ \t]+)?", text[excl.end():excl_mentions[0].start], re.IGNORECASE):
+                    continue
             denied_spans.append((excl.start(), next_stop))
 
         local = [
@@ -856,7 +866,13 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
                 if comp_qual == "uncertain":
                     uncertain = True
                     continue
-                seg_start = comp_op.start() if comp_op.group().casefold() == "compare" else offset
+                if (
+                    comp_op.group().casefold() == "compare"
+                    and re.search(r"(?<![A-Za-z0-9_])and[ \t]+$", text[offset:comp_op.start()], re.IGNORECASE)
+                ):
+                    seg_start = comp_op.start()
+                else:
+                    seg_start = offset
                 for _span_start, span_end in denied_spans:
                     if span_end <= comp_op.start() and span_end > seg_start:
                         seg_start = span_end

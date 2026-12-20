@@ -106,6 +106,19 @@ _INDICATOR_CONTEXT_PATTERN = re.compile(
 )
 
 
+_VALUATION_RATIO_FOLLOW_PATTERN = re.compile(
+    r"^/(?:ebitda|ebit|sales|rev|revenue|fcf|cf|nav|book|earnings|e|b|s)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _is_valuation_ratio_prefix_span(text: str, end: int, raw: str) -> bool:
+    """Return True when a short acronym prefixes a valuation ratio like EV/EBITDA or P/E."""
+    return raw.upper() in {"EV", "P", "D", "B", "S", "E"} and bool(
+        _VALUATION_RATIO_FOLLOW_PATTERN.match(text[end:])
+    )
+
+
 def _is_vs_connector_span(text: str, start: int, end: int, raw: str) -> bool:
     """Return True when 'vs'/'VS' acts as a comparison connector, not ticker VS."""
     if raw.upper() != "VS":
@@ -393,6 +406,7 @@ def extract_stock_code_spans(text: str) -> List[tuple[int, int, str]]:
         for start, end, token in sorted(matches)
         if not _is_denied_candidate(token, source)
         and not _is_vs_connector_span(source, start, end, token)
+        and not _is_valuation_ratio_prefix_span(source, end, token)
     ]
 
 
