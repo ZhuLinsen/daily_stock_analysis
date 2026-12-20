@@ -6,7 +6,9 @@ import {
   findMatchingStockCode,
   includesStockCode,
   normalizeStockCode,
+  normalizeStockNameForMatch,
   resolveRegisteredIndexCanonical,
+  resolveStockNameFromIndex,
   resolveUnambiguousBareJpKrStockCode,
   toAssetAwareCodeKey,
 } from '../stockCode';
@@ -221,6 +223,61 @@ describe('asset-aware identity keys (PR #2312)', () => {
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, '000300')).toBeNull();
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, '000016')).toBeNull();
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'csi000300')).toBeNull();
+  });
+
+  it('resolves mixed prefix+suffix index aliases aligned with backend parse_analysis_target while rejecting malformed/stock shapes (OR-COM-7c1034cc)', () => {
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sz399001.SZ')).toBe('sz399001');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SZ399001.SZ')).toBe('sz399001');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sz399001.sz')).toBe('sz399001');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sz399006.SZ')).toBe('sz399006');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sz399300.SZ')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SZ399300.SZ')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000300.SH')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SH000300.SH')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'ss000300.SS')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SS000300.SS')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000016.SH')).toBe('sh000016');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'ss000016.SS')).toBe('sh000016');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SS.000300')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SH.000300')).toBe('sh000300');
+
+    // Unsupported or stock-degraded forms on backend must return null
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000300.SS')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'ss000300.SH')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000300.SZ')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sz399001.SH')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh.000300.SH')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sz.399001.SZ')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh0x00300.SH')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SS000300')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'CSI.930955')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'csi930955.CSI')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, '399001')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh600519.SH')).toBeNull();
+  });
+
+  it('normalizes stock names with NFKC/whitespace folding and distinguishes unique vs multi-market ambiguous names (OR-COR-f8fac834)', () => {
+    const sampleIndex = [
+      { canonicalCode: '600519.SH', displayCode: '600519', nameZh: '贵州茅台', market: 'CN', assetType: 'stock', active: true },
+      { canonicalCode: '000725.SZ', displayCode: '000725', nameZh: '京东方A', market: 'CN', assetType: 'stock', active: true },
+      { canonicalCode: '002594.SZ', displayCode: '002594', nameZh: '比亚迪', market: 'CN', assetType: 'stock', active: true },
+      { canonicalCode: '01211.HK', displayCode: '01211', nameZh: '比亚迪', market: 'HK', assetType: 'stock', active: true },
+      { canonicalCode: 'sh000016', displayCode: 'sh000016', nameZh: '上证50', market: 'CN', assetType: 'index', active: true },
+    ];
+
+    expect(normalizeStockNameForMatch(' 贵州 茅台 ')).toBe('贵州茅台');
+    expect(normalizeStockNameForMatch('京东方Ａ')).toBe('京东方a');
+    expect(resolveStockNameFromIndex(sampleIndex, '贵州茅台')).toEqual({
+      status: 'unique',
+      canonicalCode: '600519.SH',
+    });
+    expect(resolveStockNameFromIndex(sampleIndex, '京东方Ａ')).toEqual({
+      status: 'unique',
+      canonicalCode: '000725.SZ',
+    });
+    expect(resolveStockNameFromIndex(sampleIndex, '比亚迪')).toEqual({ status: 'ambiguous' });
+    expect(resolveStockNameFromIndex(sampleIndex, '上证50')).toEqual({ status: 'none' });
+    expect(resolveStockNameFromIndex(sampleIndex, '不存在的公司')).toEqual({ status: 'none' });
   });
 
   it('resolves unambiguous bare JP/KR stock codes against the loaded stock index while rejecting cross-market collisions (OR-COM-e2866dce)', () => {

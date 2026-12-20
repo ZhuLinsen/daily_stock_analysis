@@ -2025,4 +2025,182 @@ describe('stockPoolStore', () => {
     expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(90);
     expect(useStockPoolStore.getState().error).toBeNull();
   });
+
+  it('unpins backtest snapshot when same stock is submitted by stock name or fuzzy name while keeping pin on different/ambiguous stock names (OR-COR-f8fac834)', async () => {
+    const pinnedMoutai101 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 101,
+        queryId: 'q-101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+      summary: {
+        ...historyReport.summary,
+        analysisSummary: '回测锁定的茅台快照 #101',
+      },
+    };
+    const newerMoutai206 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 206,
+        queryId: 'q-206',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+      summary: {
+        ...historyReport.summary,
+        analysisSummary: '按名称提交分析后完成的茅台新报告 #206',
+      },
+    };
+
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 101 ? Promise.resolve(pinnedMoutai101) : Promise.resolve(newerMoutai206)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 206, queryId: 'q-206', stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-26T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101', stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+
+    // 1. Pin #101, submit a DIFFERENT stock name (`五粮液` -> 000858), and let a background 600519 task complete -> #101 MUST stay pinned!
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-name-wuliangye',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: '五粮液',
+      selectionSource: 'manual',
+    });
+
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'bg-task-600519',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(206);
+
+    // 2. Submit exact stock name `贵州茅台` -> unpins #101 so completed 600519 task auto-selects #206
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-name-moutai',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: '贵州茅台',
+      selectionSource: 'manual',
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-name-moutai',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+
+    // 3. Re-pin #101 and submit partial/fuzzy name (`茅台`, different from `report.meta.stockName`) -> unpins via taskId correlation when task completes
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-fuzzy-maotai',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: '茅台',
+      selectionSource: 'manual',
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-fuzzy-maotai',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+
+    // 4. Dual-listed A+H name (`比亚迪`, isAmbiguousName=true) resolving to CN 002594 must NOT unpin HK01211 when background HK01211 completes
+    const pinnedBydHk = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 501,
+        queryId: 'q-byd-hk-501',
+        stockCode: 'HK01211',
+        stockName: '比亚迪',
+        assetType: 'stock' as const,
+      },
+    };
+    const newerBydHk = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 502,
+        queryId: 'q-byd-hk-502',
+        stockCode: 'HK01211',
+        stockName: '比亚迪',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 501 ? Promise.resolve(pinnedBydHk) : Promise.resolve(newerBydHk)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 502, stockCode: 'HK01211', stockName: '比亚迪', createdAt: '2026-03-26T10:00:00Z' },
+        { ...historyItem, id: 501, stockCode: 'HK01211', stockName: '比亚迪', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    await useStockPoolStore.getState().selectHistoryItem(501, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-byd-cn',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: '比亚迪',
+      isAmbiguousName: true,
+      selectionSource: 'manual',
+    });
+    useStockPoolStore.getState().syncTaskCreated(createTask({
+      taskId: 'task-byd-cn',
+      stockCode: '002594',
+      stockName: '比亚迪',
+      status: 'pending',
+      progress: 0,
+    }));
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'bg-byd-hk',
+      stockCode: 'HK01211',
+      stockName: '比亚迪',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(501);
+  });
 });

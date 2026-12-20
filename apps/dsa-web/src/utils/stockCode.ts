@@ -144,6 +144,8 @@ export interface RegisteredIndexIdentity {
 export interface RegisteredStockCodeLookupItem extends RegisteredIndexIdentity {
   market?: string;
   active?: boolean;
+  nameZh?: string;
+  nameEn?: string;
 }
 
 /**
@@ -302,21 +304,23 @@ export function resolveRegisteredIndexCanonical(
   if (!trimmed) return null;
   const folded = trimmed.toLowerCase();
   const keys = new Set<string>([folded]);
-  const shanghaiDigits = /^(?:(?:sh|ss)\.?(\d{6})|(\d{6})\.(?:sh|ss))$/.exec(folded);
+  const shanghaiDigits = /^(?:sh\.?(\d{6})|ss\.(\d{6})|(\d{6})\.(?:sh|ss)|sh(\d{6})\.sh|ss(\d{6})\.ss)$/.exec(folded);
   if (shanghaiDigits) {
-    const digits = shanghaiDigits[1] ?? shanghaiDigits[2];
+    const digits = (
+      shanghaiDigits[1]
+      ?? shanghaiDigits[2]
+      ?? shanghaiDigits[3]
+      ?? shanghaiDigits[4]
+      ?? shanghaiDigits[5]
+    );
     keys.add(`sh${digits}`);
     keys.add(`${digits}.sh`);
   }
-  const shenzhenDigits = /^(?:sz\.?(\d{6})|(\d{6})\.sz)$/.exec(folded);
+  const shenzhenDigits = /^(?:sz\.?(\d{6})|(\d{6})\.sz|sz(\d{6})\.sz)$/.exec(folded);
   if (shenzhenDigits) {
-    const digits = shenzhenDigits[1] ?? shenzhenDigits[2];
+    const digits = shenzhenDigits[1] ?? shenzhenDigits[2] ?? shenzhenDigits[3];
     keys.add(`sz${digits}`);
     keys.add(`${digits}.sz`);
-  }
-  const csiDottedDigits = /^csi\.(\d{6})$/.exec(folded)?.[1];
-  if (csiDottedDigits) {
-    keys.add(`csi${csiDottedDigits}`);
   }
   for (const item of index) {
     if (!item || item.assetType !== 'index') continue;
@@ -434,6 +438,75 @@ export function resolveUnambiguousBareJpKrStockCode(
   const [candidate] = matches;
   const suffixMarket = detectIndexedStockMarket(candidate);
   return suffixMarket === 'jp' || suffixMarket === 'kr' ? candidate : null;
+}
+
+export function normalizeStockNameForMatch(name: string | null | undefined): string {
+  return (name ?? '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+}
+
+export type StockNameIndexLookupResult =
+  | { status: 'unique'; canonicalCode: string }
+  | { status: 'ambiguous' }
+  | { status: 'none' };
+
+type StockNameBucket = {
+  matchKeys: Set<string>;
+  canonicalCode: string;
+};
+
+const stockNameLookupCache = new WeakMap<
+  ReadonlyArray<RegisteredStockCodeLookupItem>,
+  Map<string, StockNameBucket>
+>();
+
+function getStockNameLookupMap(
+  index: ReadonlyArray<RegisteredStockCodeLookupItem>,
+): Map<string, StockNameBucket> {
+  const cached = stockNameLookupCache.get(index);
+  if (cached) return cached;
+
+  const lookup = new Map<string, StockNameBucket>();
+  const addNameEntry = (rawName: string | undefined, canonicalCode: string, matchKey: string) => {
+    const nameKey = normalizeStockNameForMatch(rawName);
+    if (!nameKey) return;
+    let bucket = lookup.get(nameKey);
+    if (!bucket) {
+      bucket = { matchKeys: new Set<string>(), canonicalCode };
+      lookup.set(nameKey, bucket);
+    }
+    bucket.matchKeys.add(matchKey);
+  };
+
+  for (const item of index) {
+    if (!item || item.active === false || item.assetType === 'index') continue;
+    const canonicalCode = (item.canonicalCode ?? '').trim();
+    if (!canonicalCode) continue;
+    const matchKey = stockCodeMatchKey(canonicalCode);
+    if (!matchKey) continue;
+    addNameEntry(item.nameZh, canonicalCode, matchKey);
+    addNameEntry(item.nameEn, canonicalCode, matchKey);
+  }
+
+  stockNameLookupCache.set(index, lookup);
+  return lookup;
+}
+
+export function resolveStockNameFromIndex(
+  index: ReadonlyArray<RegisteredStockCodeLookupItem>,
+  query: string | null | undefined,
+): StockNameIndexLookupResult {
+  const nameKey = normalizeStockNameForMatch(query);
+  if (!nameKey || index.length === 0) {
+    return { status: 'none' };
+  }
+  const bucket = getStockNameLookupMap(index).get(nameKey);
+  if (!bucket || bucket.matchKeys.size === 0) {
+    return { status: 'none' };
+  }
+  if (bucket.matchKeys.size === 1) {
+    return { status: 'unique', canonicalCode: bucket.canonicalCode };
+  }
+  return { status: 'ambiguous' };
 }
 
 /**
