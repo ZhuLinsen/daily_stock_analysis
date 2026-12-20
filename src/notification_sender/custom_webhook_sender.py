@@ -10,10 +10,11 @@ import json
 import re
 import time
 from string import Template
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote, unquote_plus, urlparse, urlsplit
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import unquote, unquote_plus, urljoin, urlparse, urlsplit
 
 import requests
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from src.config import Config
 from src.formatters import (
@@ -433,6 +434,11 @@ class CustomWebhookSender:
         )
         sanitized = redact_unquoted_credentials(sanitized)
         sanitized = re.sub(
+            r"(?i)(\bwith url:\s*)(?!/?\[REDACTED\]|/\*\*\*)([^\s'\"\)\]]+)",
+            r"\1/[REDACTED]",
+            sanitized,
+        )
+        sanitized = re.sub(
             r"https?://[^\s\"'\\<>\)\],;]+",
             lambda match: cls._mask_url_for_log(match.group(0)),
             sanitized,
@@ -479,14 +485,155 @@ class CustomWebhookSender:
                     variants.append(escaped)
         return variants
 
+    @staticmethod
+    def _collect_response_urls(initial_url: str, response: Any) -> List[str]:
+        """Collect initial, final, and redirect-chain URLs from a requests Response."""
+        urls: List[str] = []
+
+        def _add(candidate: Any, base: str = "") -> None:
+            if not isinstance(candidate, str):
+                return
+            cleaned = candidate.strip()
+            if not cleaned:
+                return
+            if base and "://" not in cleaned:
+                try:
+                    cleaned = urljoin(base, cleaned)
+                except ValueError:
+                    pass
+            if cleaned not in urls:
+                urls.append(cleaned)
+
+        _add(initial_url)
+        if response is None:
+            return urls
+
+        history = getattr(response, "history", None)
+        chain = list(history) if isinstance(history, (list, tuple)) else []
+        chain.append(response)
+        for item in chain:
+            item_url = getattr(item, "url", None)
+            _add(item_url)
+            req = getattr(item, "request", None)
+            req_url = getattr(req, "url", None) if req is not None else None
+            _add(req_url)
+            headers = getattr(item, "headers", None)
+            if headers is not None and hasattr(headers, "get"):
+                loc = headers.get("Location") or headers.get("location")
+                base = (
+                    item_url
+                    if isinstance(item_url, str) and item_url.strip()
+                    else (req_url if isinstance(req_url, str) and req_url.strip() else initial_url)
+                )
+                _add(loc, base=base)
+        return urls
+
     @classmethod
-    def _sanitize_error_text_for_url(cls, url: str, raw_text: Any, *, max_len: int = 300) -> str:
-        """Redact target webhook URL path/params/query/userinfo and echoed secrets from log text."""
+    def _collect_exception_urls(cls, initial_url: str, exc: BaseException) -> List[str]:
+        """Collect initial, redirected request/response, and urllib3 pool URLs from an exception chain."""
+        urls: List[str] = []
+
+        def _add_url(candidate: Any) -> None:
+            if isinstance(candidate, str):
+                cleaned = candidate.strip()
+                if cleaned and cleaned not in urls:
+                    urls.append(cleaned)
+
+        _add_url(initial_url)
+        queue: List[BaseException] = [exc]
+        seen: set[int] = set()
+        while queue and len(seen) < 16:
+            node = queue.pop(0)
+            node_id = id(node)
+            if node_id in seen:
+                continue
+            seen.add(node_id)
+
+            req = getattr(node, "request", None)
+            if req is not None:
+                _add_url(getattr(req, "url", None))
+            resp = getattr(node, "response", None)
+            if resp is not None:
+                for u in cls._collect_response_urls("", resp):
+                    _add_url(u)
+
+            node_url = getattr(node, "url", None)
+            if isinstance(node_url, str) and node_url.strip():
+                raw_node_url = node_url.strip()
+                if "://" in raw_node_url:
+                    _add_url(raw_node_url)
+                else:
+                    pool = getattr(node, "pool", None)
+                    scheme = getattr(pool, "scheme", None) or "https"
+                    host = getattr(pool, "host", None) or "redirect.invalid"
+                    path = raw_node_url if raw_node_url.startswith("/") else f"/{raw_node_url}"
+                    _add_url(f"{scheme}://{host}{path}")
+
+            for attr in ("__cause__", "__context__", "reason"):
+                child = getattr(node, attr, None)
+                if isinstance(child, BaseException) and id(child) not in seen:
+                    queue.append(child)
+            for arg in getattr(node, "args", ()):
+                if isinstance(arg, BaseException) and id(arg) not in seen:
+                    queue.append(arg)
+        return urls
+
+    @staticmethod
+    def _summarize_request_exception(exc: BaseException) -> str:
+        """Build a safe diagnostic summary for HTTP/network exceptions without raw request targets."""
+        parts = [type(exc).__name__]
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int) and not isinstance(status_code, bool):
+            parts.append(f"HTTP {status_code}")
+
+        leaf: Optional[BaseException] = None
+        current: Optional[BaseException] = exc
+        seen: set[int] = set()
+        while current is not None and id(current) not in seen and len(seen) < 16:
+            seen.add(id(current))
+            next_exc: Optional[BaseException] = None
+            for candidate in (
+                getattr(current, "reason", None),
+                getattr(current, "__cause__", None),
+                getattr(current, "__context__", None),
+                *(a for a in getattr(current, "args", ()) if isinstance(a, BaseException)),
+            ):
+                if isinstance(candidate, BaseException) and id(candidate) not in seen:
+                    next_exc = candidate
+                    break
+            if next_exc is None:
+                break
+            leaf = next_exc
+            current = next_exc
+
+        details: List[str] = []
+        if leaf is not None:
+            details.append(f"cause={type(leaf).__name__}")
+            if isinstance(leaf, OSError):
+                if isinstance(leaf.errno, int):
+                    details.append(f"errno={leaf.errno}")
+                if isinstance(leaf.strerror, str) and leaf.strerror.strip():
+                    details.append(leaf.strerror.strip())
+        elif isinstance(exc, requests.exceptions.TooManyRedirects):
+            details.append("too many redirects")
+
+        if details:
+            return f"{' '.join(parts)} ({', '.join(details)})"
+        return " ".join(parts)
+
+    @classmethod
+    def _sanitize_error_text_for_urls(cls, urls: Iterable[str], raw_text: Any, *, max_len: int = 300) -> str:
+        """Redact target/redirected webhook URL paths, params, queries, userinfo, and echoed secrets."""
         text = str(raw_text or "")
-        cleaned_url = (url or "").strip()
-        if cleaned_url:
-            url_variants = [cleaned_url]
-            path_targets: List[str] = []
+        url_variants: List[str] = []
+        path_targets: List[str] = []
+        for raw_url in urls:
+            cleaned_url = (raw_url or "").strip() if isinstance(raw_url, str) else ""
+            if not cleaned_url:
+                continue
+            if cleaned_url not in url_variants:
+                url_variants.append(cleaned_url)
             try:
                 prepared = requests.models.PreparedRequest()
                 prepared.prepare_url(cleaned_url, None)
@@ -500,6 +647,7 @@ class CustomWebhookSender:
             except Exception:
                 pass
 
+        if url_variants:
             for variant in url_variants:
                 text = text.replace(variant, cls._mask_url_for_log(variant))
 
@@ -568,17 +716,30 @@ class CustomWebhookSender:
                 text = _replace_secret_token(text, secret, "[REDACTED]")
         return cls._sanitize_error_text(text, max_len=max_len)
 
-    def _sanitize_text_for_url(self, url: str, raw_text: Any, *, max_len: int = 300) -> str:
-        """Redact bearer token and target webhook URL credentials from log text."""
+    @classmethod
+    def _sanitize_error_text_for_url(cls, url: str, raw_text: Any, *, max_len: int = 300) -> str:
+        """Redact target webhook URL path/params/query/userinfo and echoed secrets from log text."""
+        return cls._sanitize_error_text_for_urls((url,), raw_text, max_len=max_len)
+
+    def _sanitize_text_for_urls(self, urls: Iterable[str], raw_text: Any, *, max_len: int = 300) -> str:
+        """Redact bearer token and target/redirected webhook URL credentials from log text."""
         text = str(raw_text or "")
         if self._custom_webhook_bearer_token:
             for variant in self._expand_secret_variants(self._custom_webhook_bearer_token):
                 text = _replace_secret_token(text, variant, "[REDACTED]")
-        return self._sanitize_error_text_for_url(url, text, max_len=max_len)
+        return self._sanitize_error_text_for_urls(urls, text, max_len=max_len)
+
+    def _sanitize_text_for_url(self, url: str, raw_text: Any, *, max_len: int = 300) -> str:
+        """Redact bearer token and target webhook URL credentials from log text."""
+        return self._sanitize_text_for_urls((url,), raw_text, max_len=max_len)
 
     def _sanitize_exception_for_log(self, url: str, exc: Exception) -> str:
-        """Redact target webhook URL path/query and bearer token from exception text before logging."""
-        return self._sanitize_text_for_url(url, exc, max_len=300)
+        """Log safe exception type/status without raw request targets and redact related URL secrets."""
+        related_urls = self._collect_exception_urls(url, exc)
+        if isinstance(exc, (requests.exceptions.RequestException, Urllib3HTTPError)):
+            summary = self._summarize_request_exception(exc)
+            return self._sanitize_text_for_urls(related_urls, summary, max_len=300)
+        return self._sanitize_text_for_urls(related_urls, exc, max_len=300)
 
     @classmethod
     def _inspect_dingtalk_response(cls, url: str, response: Any) -> Optional[Dict[str, Any]]:
@@ -619,7 +780,14 @@ class CustomWebhookSender:
                 or ("size" in raw_lower and "exceed" in raw_lower)
             )
         )
-        safe_errmsg = cls._sanitize_error_text_for_url(url, raw_errmsg, max_len=200) or "unknown error"
+        safe_errmsg = (
+            cls._sanitize_error_text_for_urls(
+                cls._collect_response_urls(url, response),
+                raw_errmsg,
+                max_len=200,
+            )
+            or "unknown error"
+        )
         return {
             "errcode": errcode,
             "summary": f"errcode={errcode} ({safe_errmsg})",
@@ -652,7 +820,14 @@ class CustomWebhookSender:
                 return False, bool(dingtalk_info["allow_chunk_fallback"]), bool(dingtalk_info["rate_limited"])
             return True, False, False
         logger.error(f"Custom Webhook send failed: HTTP {response.status_code}")
-        logger.debug("Response body: %s", self._sanitize_text_for_url(url, getattr(response, "text", ""), max_len=200))
+        logger.debug(
+            "Response body: %s",
+            self._sanitize_text_for_urls(
+                self._collect_response_urls(url, response),
+                getattr(response, "text", ""),
+                max_len=200,
+            ),
+        )
         return False, response.status_code != 429, response.status_code == 429
 
     def _post_custom_webhook(self, url: str, payload: dict, timeout: int = 30) -> bool:

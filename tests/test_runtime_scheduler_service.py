@@ -2238,6 +2238,11 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         query_bark_key = "QueryBarkSecret_777"
         utf8_self_key = "密钥SelfKey_AbCd123"
         encoded_utf8_self_key = quote(utf8_self_key, safe="")
+        encoded_unreserved_raw = "Norm%41%62%63Key999"
+        encoded_unreserved_norm = "NormAbcKey999"
+        encoded_mixed_raw = "Norm%41%62%63%2FKey888"
+        encoded_mixed_norm = "NormAbc%2FKey888"
+        encoded_mixed_decoded = "NormAbc/Key888"
         self_hosted_key = "SelfHostedBarkKey_AbCdEf123"
         userinfo_pass = "BasicPass_999"
         bearer_secret = "CustomBearerSecret_XyZ456"
@@ -2282,6 +2287,8 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                                 f"https://api.day.app/push?device_key={query_bark_key}",
                                 f"https://bark.private.example/{utf8_self_key}/push",
                                 f"https://user:{userinfo_pass}@bark.private.example/{self_hosted_key}/push",
+                                f"https://bark.private.example/{encoded_unreserved_raw}/push",
+                                f"https://bark.private.example/{encoded_mixed_raw}/push",
                             ],
                             custom_webhook_bearer_token=bearer_secret,
                             custom_webhook_body_template=None,
@@ -2335,6 +2342,11 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                     query_bark_key,
                     utf8_self_key,
                     encoded_utf8_self_key,
+                    encoded_unreserved_raw,
+                    encoded_unreserved_norm,
+                    encoded_mixed_raw,
+                    encoded_mixed_norm,
+                    encoded_mixed_decoded,
                     self_hosted_key,
                     userinfo_pass,
                     bearer_secret,
@@ -2342,7 +2354,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 for label, text in outputs:
                     for secret in all_secrets:
                         self.assertNotIn(secret, text, msg=f"{label} leaked {secret}")
-                    for idx in range(1, 6):
+                    for idx in range(1, 8):
                         self.assertIn(f"Custom Webhook {idx} send exception", text, msg=label)
                 self.assertIn("Response body:", outputs[2][1])
                 self.assertIn("[REDACTED]", outputs[2][1])
@@ -2937,6 +2949,209 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 self.assertIn('invalid\\n[REDACTED]', outputs[2][1])
                 self.assertIn('"group":"analysis"', outputs[2][1])
         finally:
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+                if isinstance(handler, logging.FileHandler):
+                    handler.close()
+            for handler in saved_handlers:
+                root.addHandler(handler)
+            root.setLevel(saved_level)
+
+    def test_redirected_custom_webhook_secrets_never_leak_into_worker_logs(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import socket
+        import urllib3
+
+        from src.notification_sender.custom_webhook_sender import CustomWebhookSender
+        from src.services.runtime_scheduler import (
+            SCHEDULED_WORKER_LOG_PREFIX,
+            _extract_worker_secret_literals,
+            _initialize_child_worker_logging,
+            _sanitize_worker_text,
+        )
+
+        azure_dns_key = "AZURE_REDIR_KEY_98765"
+        azure_letters_key = "AbCdEfGhIjKlMnOpQrStUvWx"
+        redir_bark_key = "RedirBarkSecret777"
+        azure_403_key = "AZURE_403_KEY_54321"
+        azure_loop_key = "AZURE_LOOP_KEY_11111"
+
+        # Worker text sanitizer must redact Azure-style ?code= keys while preserving stock symbol queries.
+        self.assertNotIn(
+            azure_dns_key,
+            _sanitize_worker_text(f"GET https://func.example.org/api/notify?code={azure_dns_key} failed"),
+        )
+        self.assertNotIn(
+            azure_letters_key,
+            _sanitize_worker_text(f"GET https://func.example.org/api/notify?code={azure_letters_key} failed"),
+        )
+        for stock_url in (
+            "https://quote.example.org/api?code=600519",
+            "https://quote.example.org/api?code=sh600519",
+            "https://quote.example.org/api?code=AAPL",
+            "https://quote.example.org/api?code=00700.HK",
+            "https://quote.example.org/api?code=2330.TW",
+        ):
+            self.assertEqual(_sanitize_worker_text(stock_url), stock_url)
+
+        # Requests-normalized percent-encoded unreserved/mixed segments must also be extracted for worker filter.
+        norm_literals = _extract_worker_secret_literals(
+            SimpleNamespace(
+                custom_webhook_urls=[
+                    "https://bark.private.example/Norm%41%62%63Key999/push",
+                    "https://bark.private.example/Norm%41%62%63%2FKey888/push",
+                ]
+            )
+        )
+        self.assertIn("NormAbcKey999", norm_literals)
+        self.assertIn("NormAbc%2FKey888", norm_literals)
+
+        server_port_holder: list[int] = []
+
+        class _RedirectGatewayHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                port = server_port_holder[0]
+                if self.path == "/gateway-dns-fail":
+                    self.send_response(307)
+                    self.send_header(
+                        "Location",
+                        f"https://func.example.org/api/notify?code={azure_dns_key}",
+                    )
+                    self.end_headers()
+                    return
+                if self.path == "/gateway-bark-dns-fail":
+                    self.send_response(307)
+                    self.send_header(
+                        "Location",
+                        f"https://bark.private.example/{redir_bark_key}/push",
+                    )
+                    self.end_headers()
+                    return
+                if self.path == "/gateway-http-403":
+                    self.send_response(307)
+                    self.send_header(
+                        "Location",
+                        f"http://127.0.0.1:{port}/azure-fn?code={azure_403_key}",
+                    )
+                    self.end_headers()
+                    return
+                if self.path.startswith("/azure-fn"):
+                    payload = f'{{"error":"invalid function key {azure_403_key}"}}'.encode("utf-8")
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if self.path.startswith("/gateway-loop"):
+                    self.send_response(307)
+                    self.send_header(
+                        "Location",
+                        f"http://127.0.0.1:{port}/gateway-loop?code={azure_loop_key}",
+                    )
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, _format: str, *_args: Any) -> None:
+                return None
+
+        server = HTTPServer(("127.0.0.1", 0), _RedirectGatewayHandler)
+        server_port_holder.append(server.server_port)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+
+        orig_create_connection = urllib3.util.connection.create_connection
+
+        def _guarded_create_connection(address: tuple[str, int], *args: Any, **kwargs: Any):
+            host = address[0]
+            if host in ("127.0.0.1", "localhost"):
+                return orig_create_connection(address, *args, **kwargs)
+            raise socket.gaierror(-2, "Name or service not known")
+
+        root = logging.getLogger()
+        saved_handlers = list(root.handlers)
+        saved_level = root.level
+        console_buf = io.StringIO()
+        proxy_env = {
+            key: ""
+            for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+        }
+        proxy_env["NO_PROXY"] = "127.0.0.1,localhost"
+        proxy_env["no_proxy"] = "127.0.0.1,localhost"
+
+        try:
+            port = server.server_port
+            gateway_urls = [
+                f"http://127.0.0.1:{port}/gateway-dns-fail",
+                f"http://127.0.0.1:{port}/gateway-bark-dns-fail",
+                f"http://127.0.0.1:{port}/gateway-http-403",
+                f"http://127.0.0.1:{port}/gateway-loop",
+            ]
+            with tempfile.TemporaryDirectory() as tmp_dir, patch.dict(os.environ, proxy_env, clear=False):
+                # Note: configured gateway URLs hold ZERO secrets; every secret is injected only on HTTP 307 redirect.
+                cfg = SimpleNamespace(
+                    log_dir=tmp_dir,
+                    log_level="INFO",
+                    debug=False,
+                    custom_webhook_urls=gateway_urls,
+                )
+                with patch.object(sys, "stdout", console_buf):
+                    ok = _initialize_child_worker_logging(cfg, "redirect_redact_test")
+                    self.assertTrue(ok)
+
+                    sender = CustomWebhookSender(
+                        SimpleNamespace(
+                            custom_webhook_urls=gateway_urls,
+                            custom_webhook_bearer_token=None,
+                            custom_webhook_body_template=None,
+                            webhook_verify_ssl=True,
+                        )
+                    )
+                    with patch(
+                        "urllib3.util.connection.create_connection",
+                        side_effect=_guarded_create_connection,
+                    ):
+                        self.assertFalse(sender.send_to_custom("Daily report"))
+
+                for handler in list(root.handlers):
+                    handler.flush()
+
+                log_files = sorted(Path(tmp_dir).glob(f"{SCHEDULED_WORKER_LOG_PREFIX}_redirect_redact_test*.log"))
+                regular_logs = [p for p in log_files if "_debug_" not in p.name]
+                debug_logs = [p for p in log_files if "_debug_" in p.name]
+                self.assertEqual(len(regular_logs), 1)
+                self.assertEqual(len(debug_logs), 1)
+
+                outputs = [
+                    ("console", console_buf.getvalue()),
+                    ("regular_log", regular_logs[0].read_text(encoding="utf-8")),
+                    ("debug_log", debug_logs[0].read_text(encoding="utf-8")),
+                ]
+                for label, text in outputs:
+                    for leaked in (
+                        azure_dns_key,
+                        redir_bark_key,
+                        azure_403_key,
+                        azure_loop_key,
+                        "/api/notify",
+                        "/azure-fn",
+                    ):
+                        self.assertNotIn(leaked, text, msg=f"{label} leaked {leaked}")
+                    self.assertIn("Custom Webhook 1 send exception: ConnectionError", text, msg=label)
+                    self.assertIn("cause=gaierror", text, msg=label)
+                    self.assertIn("Custom Webhook 2 send exception: ConnectionError", text, msg=label)
+                    self.assertIn("Custom Webhook 3 send failed", text, msg=label)
+                    self.assertIn("Custom Webhook 4 send exception: TooManyRedirects", text, msg=label)
+                self.assertIn("Response body:", outputs[2][1])
+                self.assertIn("[REDACTED]", outputs[2][1])
+        finally:
+            server.shutdown()
+            server.server_close()
             for handler in list(root.handlers):
                 root.removeHandler(handler)
                 if isinstance(handler, logging.FileHandler):

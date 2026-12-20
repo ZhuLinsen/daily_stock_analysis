@@ -19,7 +19,7 @@ from functools import partial
 from queue import Empty
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
 from src.config import Config, get_config
 from src.scheduler import Scheduler, normalize_schedule_times
@@ -190,7 +190,15 @@ def _worker_console() -> Any:
 
 
 _WORKER_QUERY_SECRET = re.compile(
-    r"([?&](?:token|api_?key|access_token|device_key|auth|key|secret|sign)=)(?!\[REDACTED\])[^&#\s'\"\)\]]+",
+    r"([?&](?:token|api_?key|access_token|device_key|auth|key|secret|sign|signature|sig|pass|pwd)=)(?!\[REDACTED\])[^&#\s'\"\)\]]+",
+    re.IGNORECASE,
+)
+_WORKER_CODE_QUERY_PARAM = re.compile(
+    r"([?&]code=)(?!\[REDACTED\]|\*\*\*)([^&#\s'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_STOCK_CODE_VALUE_RE = re.compile(
+    r"^(?:\d{4,6}|[A-Za-z]{1,6}(?:\.[A-Za-z]{1,2})?|(?:sh|sz|bj|hk|us|csi)\.?\d{4,6}|\d{4,6}\.[A-Za-z]{1,4})$",
     re.IGNORECASE,
 )
 _WORKER_URL_USERINFO_SECRET = re.compile(
@@ -335,41 +343,80 @@ def _extract_worker_secret_literals(config: Any) -> Tuple[str, ...]:
             if isinstance(item, str) and item.strip():
                 url_entries.append((item.strip(), True))
 
+    import requests
+
     for raw_url, extract_path_tokens in url_entries:
+        url_variants = [raw_url]
         try:
-            parsed = urlsplit(raw_url)
-        except ValueError:
-            continue
-        if parsed.password:
-            _add_secret(parsed.password, min_len=2)
-            _add_secret(unquote(parsed.password), min_len=2)
-        if parsed.query:
-            for val in CustomWebhookSender._collect_query_secret_values(parsed.query):
-                _add_secret(val, min_len=2)
-        is_bark_host = (parsed.hostname or "").lower() == "api.day.app"
-        seen_non_empty = False
-        for raw_segment in parsed.path.split("/"):
-            if not raw_segment:
+            prepared = requests.models.PreparedRequest()
+            prepared.prepare_url(raw_url, None)
+            if prepared.url and prepared.url not in url_variants:
+                url_variants.append(prepared.url)
+        except Exception:
+            pass
+
+        for variant_url in url_variants:
+            try:
+                parsed = urlsplit(variant_url)
+            except ValueError:
                 continue
-            is_first = not seen_non_empty
-            seen_non_empty = True
-            seg_parts = raw_segment.split(";")
-            base_seg = seg_parts[0]
-            for param_part in seg_parts[1:]:
-                if "=" in param_part:
-                    for val in CustomWebhookSender._collect_query_secret_values(param_part):
-                        _add_secret(val, min_len=2)
-                elif len(param_part) >= 3:
-                    _add_secret(param_part, min_len=3)
-                    _add_secret(unquote(param_part), min_len=3)
-            if is_bark_host and is_first and base_seg.lower() not in _BARK_NON_KEY_SEGMENTS:
-                _add_secret(base_seg, min_len=2)
-                _add_secret(unquote(base_seg), min_len=2)
-            elif extract_path_tokens and len(base_seg) >= 3 and base_seg.lower() not in _GENERIC_PATH_SEGMENTS:
-                _add_secret(base_seg, min_len=3)
-                _add_secret(unquote(base_seg), min_len=3)
+            if parsed.password:
+                _add_secret(parsed.password, min_len=2)
+                _add_secret(unquote(parsed.password), min_len=2)
+            if parsed.query:
+                for val in CustomWebhookSender._collect_query_secret_values(parsed.query):
+                    _add_secret(val, min_len=2)
+            is_bark_host = (parsed.hostname or "").lower() == "api.day.app"
+            seen_non_empty = False
+            for raw_segment in parsed.path.split("/"):
+                if not raw_segment:
+                    continue
+                is_first = not seen_non_empty
+                seen_non_empty = True
+                seg_parts = raw_segment.split(";")
+                base_seg = seg_parts[0]
+                for param_part in seg_parts[1:]:
+                    if "=" in param_part:
+                        for val in CustomWebhookSender._collect_query_secret_values(param_part):
+                            _add_secret(val, min_len=2)
+                    elif len(param_part) >= 3:
+                        _add_secret(param_part, min_len=3)
+                        _add_secret(unquote(param_part), min_len=3)
+                if is_bark_host and is_first and base_seg.lower() not in _BARK_NON_KEY_SEGMENTS:
+                    _add_secret(base_seg, min_len=2)
+                    _add_secret(unquote(base_seg), min_len=2)
+                elif extract_path_tokens and len(base_seg) >= 3 and base_seg.lower() not in _GENERIC_PATH_SEGMENTS:
+                    _add_secret(base_seg, min_len=3)
+                    _add_secret(unquote(base_seg), min_len=3)
 
     return tuple(sorted(literals, key=len, reverse=True))
+
+
+def _redact_worker_code_query_param(match: re.Match) -> str:
+    """Redact Azure-style opaque ``?code=...`` secrets while preserving stock symbol queries."""
+    from src.notification_sender.custom_webhook_sender import CustomWebhookSender
+
+    raw_value = match.group(2)
+    for candidate in (raw_value, unquote(raw_value), unquote_plus(raw_value)):
+        cleaned = candidate.strip()
+        if not cleaned or _WORKER_STOCK_CODE_VALUE_RE.match(cleaned):
+            continue
+        if (
+            CustomWebhookSender._is_opaque_query_secret(cleaned)
+            or (
+                len(cleaned) >= 8
+                and any(ch.isdigit() for ch in cleaned)
+                and any(ch.isalpha() for ch in cleaned)
+            )
+            or (len(cleaned) >= 16 and not cleaned.isalpha())
+            or (
+                len(cleaned) >= 20
+                and any(ch.isupper() for ch in cleaned)
+                and any(ch.islower() for ch in cleaned)
+            )
+        ):
+            return f"{match.group(1)}***"
+    return match.group(0)
 
 
 def _sanitize_worker_text(
@@ -387,6 +434,7 @@ def _sanitize_worker_text(
         if secret and secret in redacted:
             redacted = _replace_secret_token(redacted, secret, "***")
     redacted = _WORKER_QUERY_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_CODE_QUERY_PARAM.sub(_redact_worker_code_query_param, redacted)
     redacted = _WORKER_URL_USERINFO_SECRET.sub(r"\1***\3", redacted)
     redacted = _WORKER_TELEGRAM_BOT_PATH_SECRET.sub(r"\1***", redacted)
     redacted = _WORKER_FEISHU_WEBHOOK_SECRET.sub(r"\1***", redacted)
