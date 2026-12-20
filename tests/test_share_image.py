@@ -2401,6 +2401,63 @@ def test_chinese_brief_with_korean_stock_name_keeps_bundled_branding_across_chan
         assert 'class="footer-brand full"' not in html
 
 
+def test_fixed_chinese_notifications_keep_their_own_poster_language(monkeypatch):
+    import pandas as pd
+    from bot.commands.market import MarketCommand
+    from src.config import Config
+    from src.notification import NotificationService
+    from src.services.etf_rotation_service import RotationParams, _deliver, build_report
+
+    config = Config(
+        stock_list=[], report_language="en", markdown_to_image_channels=["telegram"],
+        telegram_bot_token="test-token", telegram_chat_id="test-chat",
+    )
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    monkeypatch.setattr("src.notification.get_config", lambda: config)
+    monkeypatch.setattr(NotificationService, "save_report_to_file", lambda *args: None)
+    monkeypatch.setattr(NotificationService, "_send_telegram_photo", lambda *args: True)
+    monkeypatch.setattr(NotificationService, "send_to_telegram", lambda *args: False)
+    posters = []
+
+    def capture(html, output, options=None):
+        posters.append(html)
+        return b"png"
+
+    monkeypatch.setattr("imgkit.from_string", capture)
+    closes = pd.DataFrame({"A": range(100, 160)}, index=pd.bdate_range("2026-01-01", periods=60))
+    report = build_report(closes, ["A"], None, RotationParams(lookback_days=20), names={"A": "测试ETF"})
+    _deliver(report, send_notification=True, notifier=NotificationService())
+    command = MarketCommand()
+    monkeypatch.setattr(command, "_compute_market_review_override_region", lambda config: "")
+    command._run_market_review(message=None, config=config, lock_token=None)
+
+    assert len(posters) == 2
+    for html in posters:
+        assert '<html lang="zh-CN">' in html
+        assert DEFAULT_XIAOHONGSHU_HANDLE in html
+        assert 'class="qr-card' in html
+
+
+@pytest.mark.parametrize(
+    "title, expected",
+    [("Decision Brief", "en"), ("决策简报", "zh-CN")],
+)
+def test_markdown_brief_title_takes_precedence_over_foreign_names(title, expected):
+    html = build_share_image_html(f"# 2026-08-24 {title}\n\n**삼성전자(005930.KS)** 80\n")
+    assert f'<html lang="{expected}">' in html
+
+
+def test_generated_review_and_merged_push_declare_their_language():
+    from main import _report_send_kwargs
+    from src.notification import NotificationService
+
+    notifier = NotificationService.__new__(NotificationService)
+    config = SimpleNamespace(report_language="ko")
+    assert _report_send_kwargs(notifier, config)["report_language"] == "ko"
+    results = [SimpleNamespace(report_language="en")]
+    assert _report_send_kwargs(notifier, config, results)["report_language"] == "en"
+
+
 def test_notification_send_with_results_uses_config_and_preserves_payload_language(monkeypatch):
     from src.notification import NotificationChannel, NotificationService
 

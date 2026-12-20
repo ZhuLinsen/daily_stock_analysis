@@ -44,7 +44,6 @@ from src.report_language import (
     get_signal_level,
     get_chip_unavailable_reason,
     is_chip_structure_unavailable,
-    is_supported_report_language_value,
     localize_chip_health,
     localize_conflict_severity,
     localize_consensus_level,
@@ -632,27 +631,6 @@ class NotificationService(
     def _supports_viewmodel_kwarg(cls, fn: Any) -> bool:
         """Return True only when callable explicitly accepts a ``viewmodel`` parameter."""
         return cls._supports_explicit_kwarg(fn, "viewmodel")
-
-    def _resolve_share_image_report_language(
-        self,
-        *,
-        route_type: Optional[str],
-        report_language: Optional[str] = None,
-        structured_payload: Optional[Mapping[str, Any]] = None,
-    ) -> Optional[str]:
-        """Leave plain, unrouted Markdown (e.g. Web chat exports) to the renderer."""
-        if is_supported_report_language_value(report_language):
-            return normalize_report_language(report_language)
-        if isinstance(structured_payload, Mapping):
-            payload_language = (
-                structured_payload.get("report_language")
-                or structured_payload.get("language")
-            )
-            if is_supported_report_language_value(payload_language):
-                return normalize_report_language(payload_language)
-        if route_type is None and structured_payload is None:
-            return None
-        return self._get_report_language()
 
     @staticmethod
     def detect_configured_channels(config: Config) -> List[NotificationChannel]:
@@ -3224,16 +3202,13 @@ class NotificationService(
         }
         if channels_needing_image:
             from src.md2img import markdown_to_image
-            resolved_report_language = self._resolve_share_image_report_language(
-                route_type=route_type,
-                report_language=report_language,
-                structured_payload=structured_payload,
-            )
+            # Routing selects recipients, not the language of caller-supplied Markdown.
+            # The renderer resolves explicit language, payload, then document text.
             image_bytes = markdown_to_image(
                 content,
                 max_chars=self._markdown_to_image_max_chars,
                 structured_payload=structured_payload,
-                report_language=resolved_report_language,
+                report_language=report_language,
             )
             if image_bytes:
                 logger.info("Markdown converted to image, sending image to %s",
@@ -3523,7 +3498,7 @@ def send_daily_report(results: List[AnalysisResult]) -> bool:
     service.save_report_to_file(report)
 
     # 推送到配置的渠道（自动识别）
-    return service.send(report)
+    return service.send(report, report_language=service._get_report_language(results))
 
 
 if __name__ == "__main__":
@@ -3586,7 +3561,7 @@ if __name__ == "__main__":
     # 推送测试
     if service.is_available():
         print(f"\n=== 推送测试（{service.get_channel_names()}）===")
-        success = service.send(report)
+        success = service.send(report, report_language=service._get_report_language(test_results))
         print(f"推送结果: {'成功' if success else '失败'}")
     else:
         print("\n通知渠道未配置，跳过推送测试")

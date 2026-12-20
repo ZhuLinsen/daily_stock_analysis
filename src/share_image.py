@@ -387,6 +387,13 @@ def _poster_language(
         )
         if payload_language is not None:
             return payload_language
+    # A generated title is stronger evidence than foreign stock names in the body.
+    heading = (markdown_text or "").lstrip().partition("\n")[0]
+    if heading.startswith("#"):
+        if re.search(r"\b(?:decision (?:brief|dashboard)|stock analysis report|ask ai session)\b", heading, re.I):
+            return "en"
+        if re.search(r"决策简报|决策仪表盘|股票分析报告|问股会话", heading):
+            return "zh"
     if re.search(r"[\uac00-\ud7af]", markdown_text or ""):
         return "ko"
     if re.search(

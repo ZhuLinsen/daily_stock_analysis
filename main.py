@@ -940,17 +940,30 @@ def _prime_daily_market_context(
     return summary
 
 
-def _notifier_send_supports_viewmodel(notifier: Any) -> bool:
+def _notifier_send_supports_keyword(notifier: Any, keyword: str) -> bool:
     try:
         import inspect as _inspect
 
-        param = _inspect.signature(notifier.send).parameters.get("viewmodel")
+        param = _inspect.signature(notifier.send).parameters.get(keyword)
     except (AttributeError, TypeError, ValueError):
         return False
     return param is not None and param.kind in (
         _inspect.Parameter.POSITIONAL_OR_KEYWORD,
         _inspect.Parameter.KEYWORD_ONLY,
     )
+
+
+def _report_send_kwargs(notifier: Any, config: Config, results: Optional[List[Any]] = None) -> Dict[str, Any]:
+    """Carry the language used to generate a reused market review or a merged report."""
+    kwargs = {"email_send_to_all": True, "route_type": "report"}
+    if _notifier_send_supports_keyword(notifier, "report_language"):
+        language = getattr(config, "report_language", None)
+        resolve_language = getattr(notifier, "_get_report_language", None)
+        if results and callable(resolve_language):
+            language = resolve_language(results)
+        if language:
+            kwargs["report_language"] = language
+    return kwargs
 
 
 def _resolve_market_review_viewmodel(
@@ -1420,11 +1433,8 @@ def run_full_analysis(
                     and pipeline.notifier.is_available()
                 ):
                     reused_market_content = f"# 📈 大盘复盘\n\n{market_report}"
-                    reused_send_kwargs: Dict[str, Any] = {
-                        "email_send_to_all": True,
-                        "route_type": "report",
-                    }
-                    if _notifier_send_supports_viewmodel(pipeline.notifier):
+                    reused_send_kwargs = _report_send_kwargs(pipeline.notifier, config)
+                    if _notifier_send_supports_keyword(pipeline.notifier, "viewmodel"):
                         try:
                             reused_vm = _resolve_market_review_viewmodel(
                                 config,
@@ -1546,11 +1556,8 @@ def run_full_analysis(
             if parts:
                 combined_content = "\n\n---\n\n".join(parts)
                 if pipeline.notifier.is_available():
-                    merged_send_kwargs: Dict[str, Any] = {
-                        "email_send_to_all": True,
-                        "route_type": "report",
-                    }
-                    supports_vm = _notifier_send_supports_viewmodel(pipeline.notifier)
+                    merged_send_kwargs = _report_send_kwargs(pipeline.notifier, config, results)
+                    supports_vm = _notifier_send_supports_keyword(pipeline.notifier, "viewmodel")
                     if supports_vm:
                         market_review_vm = None
                         if market_report:
