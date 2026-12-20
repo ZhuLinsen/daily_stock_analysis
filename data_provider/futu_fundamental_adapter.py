@@ -212,12 +212,23 @@ class FutuFundamentalAdapter:
             period = futu.PeriodType.DAY
         except Exception:
             period = "DAY"
-        payload, error = self._ok_payload(
-            self._fetcher.get_capital_flow(code, period_type=period, start=None, end=None)
-        )
-        if error:
-            result["errors"].append(f"capital_flow:{error}")
-        elif isinstance(payload, pd.DataFrame) and not payload.empty:
+        raw = self._fetcher.get_capital_flow(code, period_type=period, start=None, end=None)
+        if (
+            type(self._fetcher).__module__.startswith("data_provider.futu_fetcher")
+            and callable(getattr(self._fetcher, "get_last_capital_flow_outcome", None))
+        ):
+            attempted, sdk_error = self._fetcher.get_last_capital_flow_outcome()
+            if raw is None:
+                if attempted:
+                    result["errors"].append(f"capital_flow:{sdk_error or 'empty Futu response'}")
+                return
+            payload = raw
+        else:
+            payload, error = self._ok_payload(raw)
+            if error:
+                result["errors"].append(f"capital_flow:{error}")
+                return
+        if isinstance(payload, pd.DataFrame) and not payload.empty:
             result["capital_flow"] = {
                 "rows": payload.to_dict(orient="records"),
                 "latest": payload.iloc[-1].to_dict(),

@@ -31,6 +31,7 @@ from src.agent.dashboard_payload import sanitize_agent_dashboard_payload
 from src.agent.data_evidence import (
     AgentDataEvidenceAccumulator,
     get_current_data_evidence,
+    reset_data_evidence_scope,
     set_data_evidence_accumulator,
 )
 from src.agent.news_evidence import (
@@ -1449,12 +1450,25 @@ def _execute_tools(
     # Fast path: a single eligible tool with no resolved timeout runs inline (no thread).
     if len(eligible_entries) == 1 and not (eligible_entries[0][3] and eligible_entries[0][3] > 0):
         leader_idx, tc, prepared, _ = eligible_entries[0]
+        parent_inline_data = get_current_data_evidence()
+        staged_inline_data: Optional[AgentDataEvidenceAccumulator] = None
+        inline_data_token = None
+        if parent_inline_data is not None:
+            staged_inline_data = AgentDataEvidenceAccumulator()
+            inline_data_token = set_data_evidence_accumulator(staged_inline_data)
+        try:
+            inline_obs = _exec_prepared(prepared)
+        finally:
+            if inline_data_token is not None:
+                reset_data_evidence_scope(inline_data_token)
         raw_str, model_str, ok = _commit_observation(
             tc,
             prepared,
             timed_out=False,
-            obs=_exec_prepared(prepared),
+            obs=inline_obs,
         )
+        if ok and parent_inline_data is not None and staged_inline_data is not None:
+            parent_inline_data.merge_from(staged_inline_data)
         _replay_followers(leader_idx, raw_str, model_str, ok)
         return results
 
@@ -1580,9 +1594,6 @@ def _execute_tools(
             staged_news = staged_news_of.get(fut_item)
             if parent_news_evidence is not None and staged_news is not None:
                 parent_news_evidence.merge_from(staged_news)
-            staged_data = staged_data_of.get(fut_item)
-            if parent_data_evidence is not None and staged_data is not None:
-                parent_data_evidence.merge_from(staged_data)
             leader_idx, tc_item, prep_item = futures[fut_item]
             raw_str, model_str, ok = _commit_observation(
                 tc_item,
@@ -1590,6 +1601,9 @@ def _execute_tools(
                 timed_out=False,
                 obs=obs_item,
             )
+            staged_data = staged_data_of.get(fut_item)
+            if ok and parent_data_evidence is not None and staged_data is not None:
+                parent_data_evidence.merge_from(staged_data)
             _replay_followers(leader_idx, raw_str, model_str, ok)
 
         while pending:

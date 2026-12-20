@@ -25,6 +25,7 @@ _QUOTE_DISABLED_REASON = "realtime_quote_disabled"
 _CHIP_DISABLED_REASON = "chip_distribution_disabled"
 _FUNDAMENTAL_FAILED_REASON = "fundamental_pipeline_failed"
 _FUNDAMENTAL_TIMEOUT_WARNING = "fundamental_timeout"
+_FUNDAMENTAL_SUBBLOCK_FAILED_WARNING = "fundamental_subblock_failed"
 _CAPITAL_FLOW_TIMEOUT_WARNING = "capital_flow_timeout"
 _CAPITAL_FLOW_ONLY_WARNING = "capital_flow_only_degraded"
 _STRUCTURAL_PARTIAL_ONLY_WARNING = "structural_partial_only"
@@ -444,9 +445,15 @@ def _build_fundamentals_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisC
         if (
             _CAPITAL_FLOW_ONLY_WARNING not in warnings
             and _STRUCTURAL_PARTIAL_ONLY_WARNING not in warnings
-            and _has_non_capital_flow_timeout_marker(context)
         ):
-            warnings.append(_FUNDAMENTAL_TIMEOUT_WARNING)
+            if coverage and any(
+                str(val or "").strip().lower() == "failed"
+                for key, val in coverage.items()
+                if key != "capital_flow"
+            ):
+                warnings.append(_FUNDAMENTAL_SUBBLOCK_FAILED_WARNING)
+            if _has_non_capital_flow_timeout_marker(context):
+                warnings.append(_FUNDAMENTAL_TIMEOUT_WARNING)
     metadata = {
         "status": raw_status or None,
         "coverage": coverage,
@@ -615,14 +622,24 @@ def _build_capital_flow_block(
 
     status = _fundamental_status(raw_cf_status)
     effective_raw_status = raw_cf_status
+    stock_cf_errors = (
+        [
+            err
+            for err in (cf_mapping.get("errors") or ())
+            if isinstance(err, str)
+            and err.strip()
+            and not err.strip().lower().startswith("stock_sector_fund_flow_rank:")
+        ]
+        if cf_mapping is not None and isinstance(cf_mapping.get("errors"), (list, tuple))
+        else []
+    )
     if (
         cf_mapping is not None
         and "data" in cf_mapping
         and status in {ContextFieldStatus.AVAILABLE, ContextFieldStatus.PARTIAL}
         and not _has_stock_level_capital_flow(cf_mapping.get("data"))
     ):
-        cf_errors = cf_mapping.get("errors")
-        if isinstance(cf_errors, (list, tuple)) and any(str(err).strip() for err in cf_errors):
+        if stock_cf_errors:
             status = ContextFieldStatus.FETCH_FAILED
             effective_raw_status = "failed"
         else:
@@ -633,8 +650,7 @@ def _build_capital_flow_block(
     warnings: List[str] = []
     if (
         status == ContextFieldStatus.FETCH_FAILED
-        and cf_mapping is not None
-        and _has_timeout_error_marker(cf_mapping.get("errors"))
+        and _has_timeout_error_marker(stock_cf_errors)
     ):
         warnings.append(_CAPITAL_FLOW_TIMEOUT_WARNING)
 

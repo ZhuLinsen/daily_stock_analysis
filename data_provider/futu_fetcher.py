@@ -10,7 +10,7 @@ import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import pandas as pd
 
@@ -189,6 +189,7 @@ class FutuFetcher(BaseFetcher):
         self._ctx_lock = threading.Lock()
         self._available: Optional[bool] = None
         self._retry_after = 0.0
+        self._local_state = threading.local()
         config = None
         try:
             from src.config import get_config
@@ -400,7 +401,24 @@ class FutuFetcher(BaseFetcher):
             logger.warning("[Futu] stock splits failed(%s): %s", symbol, exc)
             return None
 
+    def _set_capital_flow_outcome(self, *, attempted: bool, error: Optional[str]) -> None:
+        local_state = getattr(self, "_local_state", None)
+        if local_state is None:
+            local_state = threading.local()
+            self._local_state = local_state
+        local_state.capital_flow_outcome = (bool(attempted), error)
+
+    def get_last_capital_flow_outcome(self) -> Tuple[bool, Optional[str]]:
+        local_state = getattr(self, "_local_state", None)
+        if local_state is None:
+            return False, None
+        outcome = getattr(local_state, "capital_flow_outcome", None)
+        if isinstance(outcome, tuple) and len(outcome) == 2:
+            return bool(outcome[0]), outcome[1]
+        return False, None
+
     def get_capital_flow(self, stock_code: str, **kwargs):
+        self._set_capital_flow_outcome(attempted=False, error=None)
         symbol = _futu_symbol(stock_code)
         ctx = self._get_ctx()
         if not symbol or ctx is None:
@@ -408,8 +426,20 @@ class FutuFetcher(BaseFetcher):
         try:
             import futu as ft
             ret, data = ctx.get_capital_flow(symbol, **kwargs)
-            return data if ret == ft.RET_OK else None
+            if ret == ft.RET_OK:
+                self._set_capital_flow_outcome(attempted=True, error=None)
+                return data
+            err_detail = str(data).strip() if data is not None else ""
+            self._set_capital_flow_outcome(
+                attempted=True,
+                error=err_detail or f"ret={ret}",
+            )
+            return None
         except Exception as exc:
+            self._set_capital_flow_outcome(
+                attempted=True,
+                error=f"{type(exc).__name__}:{exc}",
+            )
             logger.warning("[Futu] capital flow failed(%s): %s", symbol, exc)
             return None
 

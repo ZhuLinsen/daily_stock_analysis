@@ -4462,14 +4462,31 @@ class DataFetcherManager:
         earnings_payload = bundle_payload.get("earnings", {}) if isinstance(bundle_payload.get("earnings"), dict) else {}
         belong_boards = bundle_payload.get("belong_boards") if isinstance(bundle_payload.get("belong_boards"), list) else []
 
-        growth_status = self._infer_block_status(growth_payload, str(bundle_payload.get("status", "not_supported")))
-        earnings_status = self._infer_block_status(earnings_payload, str(bundle_payload.get("status", "not_supported")))
-
+        _non_financial_futu_prefixes = (
+            "capital_flow:",
+            "owner_plate:",
+            "futu_adapter:owner_plate:",
+            "static_info:",
+            "company_profile:",
+            "futu_adapter:profile:",
+        )
         non_cf_adapter_errors = [
             err
             for err in adapter_errors
-            if not (isinstance(err, str) and err.startswith("capital_flow:"))
+            if not (isinstance(err, str) and err.startswith(_non_financial_futu_prefixes))
         ]
+        raw_bundle_status = str(bundle_payload.get("status", "not_supported"))
+        has_financial_bundle_failure = bool(bundle_err) or (
+            raw_bundle_status == "not_supported"
+            and any(
+                isinstance(err, str) and not err.startswith("import_yfinance:")
+                for err in non_cf_adapter_errors
+            )
+        )
+        effective_bundle_status = "failed" if has_financial_bundle_failure else raw_bundle_status
+        growth_status = self._infer_block_status(growth_payload, effective_bundle_status)
+        earnings_status = self._infer_block_status(earnings_payload, effective_bundle_status)
+
         result_ctx["growth"] = self._build_fundamental_block(
             growth_status,
             growth_payload,
@@ -4649,8 +4666,12 @@ class DataFetcherManager:
         status_values = list(active_statuses.values())
         if institution_status == "ok":
             status_values.append("ok")
-        if all(value == "not_supported" for value in status_values):
+        supported_statuses = [value for value in status_values if value != "not_supported"]
+        if not supported_statuses:
             result_ctx["status"] = "not_supported"
+            result_ctx["data_quality"] = "unavailable"
+        elif all(value == "failed" for value in supported_statuses):
+            result_ctx["status"] = "failed"
             result_ctx["data_quality"] = "unavailable"
         elif "failed" in status_values or "partial" in status_values:
             result_ctx["status"] = "partial"

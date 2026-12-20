@@ -95,6 +95,7 @@ from src.services.market_hotspot_service import MarketHotspotService
 from src.services.analysis_context_builder import (
     AnalysisContextBuilder,
     PipelineAnalysisArtifacts,
+    _has_stock_level_capital_flow,
 )
 from src.services.market_structure_service import MarketStructureService
 from src.services.run_diagnostics import (
@@ -2216,45 +2217,6 @@ class StockAnalysisPipeline:
                 reset_data_evidence_scope(data_evidence_token)
                 reset_news_evidence_scope(news_evidence_token)
 
-            if data_evidence is not None:
-                (
-                    realtime_quote,
-                    chip_data,
-                    trend_result,
-                    analysis_context,
-                    fundamental_context,
-                    data_refreshed,
-                ) = self._apply_captured_agent_data_evidence(
-                    captured_artifacts=data_evidence.captured_artifacts,
-                    code=code,
-                    market=market,
-                    analysis_target=analysis_target,
-                    initial_context=initial_context,
-                    realtime_quote=realtime_quote,
-                    chip_data=chip_data,
-                    trend_result=trend_result,
-                    analysis_context=analysis_context,
-                    fundamental_context=fundamental_context,
-                )
-                if data_refreshed:
-                    _, analysis_context_pack_overview = self._build_analysis_context_pack_outputs(
-                        self._build_agent_analysis_artifacts(
-                            code=code,
-                            stock_name=stock_name,
-                            market=market,
-                            phase=market_phase_context,
-                            initial_context=initial_context,
-                            fundamental_context=fundamental_context,
-                            query_id=query_id,
-                            base_context=analysis_context,
-                            portfolio_context=portfolio_context,
-                            analysis_target=analysis_target,
-                        ),
-                        report_language=report_language,
-                        code=code,
-                        query_id=query_id,
-                    )
-
             # 转换为 AnalysisResult
             if _is_current_stock_cancelled():
                 return None
@@ -2329,6 +2291,7 @@ class StockAnalysisPipeline:
                 normalize_chip_structure_availability(result, chip_data)
 
             # price_position fallback (same as non-agent path Step 7.7)
+            display_analysis_context_pack_overview = analysis_context_pack_overview
             if result:
                 pipeline_adjustments: list[PipelineActionAdjustment] = []
                 runtime_facts = getattr(agent_result, "runtime_facts", None)
@@ -2435,12 +2398,27 @@ class StockAnalysisPipeline:
                     )
                 else:
                     action_chain_valid = False
+                display_analysis_context_pack_overview = self._build_post_agent_overview_overlay(
+                    base_overview=analysis_context_pack_overview,
+                    captured_artifacts=data_evidence.captured_artifacts if data_evidence is not None else [],
+                    code=code,
+                    stock_name=stock_name,
+                    market=market,
+                    phase=market_phase_context,
+                    initial_context=initial_context,
+                    analysis_context=analysis_context,
+                    fundamental_context=fundamental_context,
+                    portfolio_context=portfolio_context,
+                    analysis_target=analysis_target,
+                    report_language=report_language,
+                    query_id=query_id,
+                )
                 if isinstance(fundamental_context, dict):
                     result.fundamental_context = fundamental_context
                 if isinstance(market_structure_context, dict):
                     result.market_structure_context = market_structure_context
                 result.market_phase_summary = market_phase_summary
-                result.analysis_context_pack_overview = analysis_context_pack_overview
+                result.analysis_context_pack_overview = display_analysis_context_pack_overview
                 final_action = normalize_decision_action(getattr(result, "action", None))
                 if isinstance(result.dashboard, dict):
                     result.dashboard.pop("agent_disagreement_explanation", None)
@@ -2576,7 +2554,7 @@ class StockAnalysisPipeline:
                         news_content=initial_context.get("news_context"),
                         realtime_quote=realtime_quote,
                         chip_data=chip_data,
-                        analysis_context_pack_overview=analysis_context_pack_overview,
+                        analysis_context_pack_overview=display_analysis_context_pack_overview,
                         market_phase_summary=market_phase_summary,
                     )
                     result.diagnostic_context_snapshot = agent_context_snapshot
@@ -4442,31 +4420,62 @@ class StockAnalysisPipeline:
             analysis_target=analysis_target,
         )
 
-    def _apply_captured_agent_data_evidence(
+    @staticmethod
+    def _cf_block_has_valid_stock_flow(cf_block: Any) -> bool:
+        if not isinstance(cf_block, dict) or not cf_block:
+            return False
+        cf_status = str(cf_block.get("status") or "").strip().lower()
+        if cf_status not in {"ok", "available"}:
+            return False
+        if "data" in cf_block:
+            return _has_stock_level_capital_flow(cf_block.get("data"))
+        return True
+
+    @staticmethod
+    def _recompute_fundamental_status_from_coverage(
+        fundamental_ctx: Dict[str, Any],
+        *,
+        code: str,
+    ) -> str:
+        cov = fundamental_ctx.get("coverage")
+        if not isinstance(cov, dict) or not cov:
+            return str(fundamental_ctx.get("status") or "partial")
+        values = [str(v or "").strip().lower() for v in cov.values() if str(v or "").strip()]
+        if not values or all(v == "not_supported" for v in values):
+            return "not_supported"
+        supported = [v for v in values if v != "not_supported"]
+        if supported and all(v == "failed" for v in supported):
+            return "failed"
+        if _is_etf_code(code) or any(v in {"failed", "partial", "missing"} for v in values):
+            return "partial"
+        return "ok"
+
+    def _build_post_agent_overview_overlay(
         self,
         *,
+        base_overview: Optional[Dict[str, Any]],
         captured_artifacts: List[CapturedDataArtifact],
         code: str,
+        stock_name: str,
         market: Optional[str],
-        analysis_target: Optional[AnalysisTarget],
+        phase: Optional[Dict[str, Any]],
         initial_context: Dict[str, Any],
-        realtime_quote: Any,
-        chip_data: Any,
-        trend_result: Any,
         analysis_context: Optional[Dict[str, Any]],
         fundamental_context: Optional[Dict[str, Any]],
-    ) -> Tuple[Any, Any, Any, Optional[Dict[str, Any]], Optional[Dict[str, Any]], bool]:
+        portfolio_context: Optional[Dict[str, Any]],
+        analysis_target: Optional[AnalysisTarget],
+        report_language: str,
+        query_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Derive a pure post-run display overview without mutating live decision inputs or P5 score."""
         if not captured_artifacts:
-            return (
-                realtime_quote,
-                chip_data,
-                trend_result,
-                analysis_context,
-                fundamental_context,
-                False,
-            )
+            return base_overview
 
+        overlay_initial = dict(initial_context)
+        overlay_daily = dict(analysis_context) if isinstance(analysis_context, dict) else None
+        overlay_fundamental = dict(fundamental_context) if isinstance(fundamental_context, dict) else None
         refreshed = False
+
         for captured in captured_artifacts:
             if not isinstance(captured, CapturedDataArtifact):
                 continue
@@ -4481,90 +4490,156 @@ class StockAnalysisPipeline:
 
             kind = captured.kind
             payload = captured.payload
-            if kind == "realtime_quote" and realtime_quote is None and payload is not None:
-                realtime_quote = payload
-                initial_context["realtime_quote"] = self._safe_to_dict(realtime_quote)
+            if kind == "realtime_quote" and not overlay_initial.get("realtime_quote") and payload is not None:
+                overlay_initial["realtime_quote"] = self._safe_to_dict(payload)
                 refreshed = True
-            elif kind == "chip_data" and chip_data is None and payload is not None:
-                chip_data = payload
-                initial_context["chip_distribution"] = self._safe_to_dict(chip_data)
+            elif kind == "chip_data" and not overlay_initial.get("chip_distribution") and payload is not None:
+                overlay_initial["chip_distribution"] = self._safe_to_dict(payload)
                 refreshed = True
             elif (
                 kind == "trend_result"
-                and not is_trend_result_populated(trend_result)
+                and not is_trend_result_populated(overlay_initial.get("trend_result"))
                 and is_trend_result_populated(payload)
             ):
-                trend_result = payload
-                initial_context["trend_result"] = self._safe_to_dict(trend_result)
+                overlay_initial["trend_result"] = self._safe_to_dict(payload)
                 refreshed = True
             elif (
                 kind == "daily_bars"
                 and isinstance(payload, dict)
                 and not payload.get("data_missing")
                 and (
-                    not isinstance(analysis_context, dict)
-                    or bool(analysis_context.get("data_missing"))
-                    or not analysis_context.get("today")
+                    not isinstance(overlay_daily, dict)
+                    or bool(overlay_daily.get("data_missing"))
+                    or not overlay_daily.get("today")
                 )
             ):
-                analysis_context = dict(payload)
+                overlay_daily = dict(payload)
                 refreshed = True
             elif kind == "fundamental_context" and isinstance(payload, dict):
                 prev_status = (
-                    str(fundamental_context.get("status") or "").strip().lower()
-                    if isinstance(fundamental_context, dict)
+                    str(overlay_fundamental.get("status") or "").strip().lower()
+                    if isinstance(overlay_fundamental, dict)
                     else ""
                 )
                 next_status = str(payload.get("status") or "").strip().lower()
                 if (
-                    not isinstance(fundamental_context, dict)
+                    not isinstance(overlay_fundamental, dict)
                     or not prev_status
                     or (prev_status == "failed" and next_status in {"ok", "partial"})
-                    or (prev_status != "ok" and next_status == "ok")
+                    or (prev_status == "partial" and next_status == "ok")
                 ):
-                    fundamental_context = dict(payload)
-                    initial_context["fundamental_context"] = fundamental_context
+                    merged_fund = dict(payload)
+                    if isinstance(overlay_fundamental, dict):
+                        prev_cf = overlay_fundamental.get("capital_flow")
+                        next_cf = merged_fund.get("capital_flow")
+                        prev_cf_status = (
+                            str(prev_cf.get("status") or "").strip().lower()
+                            if isinstance(prev_cf, dict)
+                            else ""
+                        )
+                        next_cf_status = (
+                            str(next_cf.get("status") or "").strip().lower()
+                            if isinstance(next_cf, dict)
+                            else ""
+                        )
+                        if (
+                            self._cf_block_has_valid_stock_flow(prev_cf)
+                            and not self._cf_block_has_valid_stock_flow(next_cf)
+                        ) or (prev_cf_status == "failed" and next_cf_status in {"", "not_supported"}):
+                            merged_fund["capital_flow"] = dict(prev_cf)
+                            cov = (
+                                dict(merged_fund.get("coverage"))
+                                if isinstance(merged_fund.get("coverage"), dict)
+                                else {}
+                            )
+                            if prev_cf_status:
+                                cov["capital_flow"] = prev_cf_status
+                            merged_fund["coverage"] = cov
+                            merged_fund["status"] = self._recompute_fundamental_status_from_coverage(
+                                merged_fund,
+                                code=code,
+                            )
+                    overlay_fundamental = merged_fund
+                    overlay_initial["fundamental_context"] = overlay_fundamental
                     refreshed = True
             elif kind == "capital_flow_block" and isinstance(payload, dict):
                 new_cf_status = str(payload.get("status") or "").strip().lower()
-                if isinstance(fundamental_context, dict):
+                if not new_cf_status or new_cf_status == "not_supported":
+                    continue
+                new_has_stock_flow = self._cf_block_has_valid_stock_flow(payload)
+                if isinstance(overlay_fundamental, dict):
                     existing_cf = (
-                        fundamental_context.get("capital_flow")
-                        if isinstance(fundamental_context.get("capital_flow"), dict)
+                        overlay_fundamental.get("capital_flow")
+                        if isinstance(overlay_fundamental.get("capital_flow"), dict)
                         else {}
                     )
-                    existing_cf_status = str(existing_cf.get("status") or "").strip().lower()
-                    if not existing_cf or existing_cf_status != "ok" or new_cf_status == "ok":
-                        fundamental_context = dict(fundamental_context)
-                        fundamental_context["capital_flow"] = dict(payload)
+                    if self._cf_block_has_valid_stock_flow(existing_cf):
+                        continue
+                    if not existing_cf or new_has_stock_flow:
+                        updated_fund = dict(overlay_fundamental)
+                        updated_fund["capital_flow"] = dict(payload)
                         cov = (
-                            dict(fundamental_context.get("coverage"))
-                            if isinstance(fundamental_context.get("coverage"), dict)
+                            dict(updated_fund.get("coverage"))
+                            if isinstance(updated_fund.get("coverage"), dict)
                             else {}
                         )
-                        if new_cf_status:
-                            cov["capital_flow"] = new_cf_status
-                        fundamental_context["coverage"] = cov
-                        initial_context["fundamental_context"] = fundamental_context
+                        effective_cf_cov = (
+                            "ok"
+                            if new_has_stock_flow
+                            else ("failed" if new_cf_status == "failed" else "partial")
+                        )
+                        cov["capital_flow"] = effective_cf_cov
+                        updated_fund["coverage"] = cov
+                        updated_fund["status"] = self._recompute_fundamental_status_from_coverage(
+                            updated_fund,
+                            code=code,
+                        )
+                        overlay_fundamental = updated_fund
+                        overlay_initial["fundamental_context"] = overlay_fundamental
                         refreshed = True
-                elif new_cf_status:
-                    fundamental_context = {
+                else:
+                    effective_cf_cov = (
+                        "ok"
+                        if new_has_stock_flow
+                        else ("failed" if new_cf_status == "failed" else "partial")
+                    )
+                    overlay_fundamental = {
                         "market": market or "cn",
-                        "status": "not_supported" if new_cf_status == "not_supported" else "partial",
-                        "coverage": {"capital_flow": new_cf_status},
+                        "status": "partial",
+                        "coverage": {"capital_flow": effective_cf_cov},
                         "capital_flow": dict(payload),
                     }
-                    initial_context["fundamental_context"] = fundamental_context
+                    overlay_initial["fundamental_context"] = overlay_fundamental
                     refreshed = True
 
-        return (
-            realtime_quote,
-            chip_data,
-            trend_result,
-            analysis_context,
-            fundamental_context,
-            refreshed,
+        if not refreshed:
+            return base_overview
+
+        _, rebuilt_overview = self._build_analysis_context_pack_outputs(
+            self._build_agent_analysis_artifacts(
+                code=code,
+                stock_name=stock_name,
+                market=market,
+                phase=phase,
+                initial_context=overlay_initial,
+                fundamental_context=overlay_fundamental,
+                query_id=query_id,
+                base_context=overlay_daily,
+                portfolio_context=portfolio_context,
+                analysis_target=analysis_target,
+            ),
+            report_language=report_language,
+            code=code,
+            query_id=query_id,
         )
+        if not isinstance(rebuilt_overview, dict):
+            return base_overview
+        if isinstance(base_overview, dict) and "data_quality" in base_overview:
+            rebuilt_overview = dict(rebuilt_overview)
+            rebuilt_overview["data_quality"] = base_overview["data_quality"]
+            if "warnings" in base_overview:
+                rebuilt_overview["warnings"] = base_overview["warnings"]
+        return rebuilt_overview
 
     @staticmethod
     def _portfolio_market_symbol_candidates(code: str, target_market: str) -> List[str]:

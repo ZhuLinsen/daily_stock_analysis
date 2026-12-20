@@ -381,19 +381,36 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
     if source == "db_cache" and records:
         response_code = records[-1].get("code") or response_code
 
-    if records:
-        latest_record = records[-1]
-        prev_record = records[-2] if len(records) >= 2 else {}
-        record_data_artifact(
-            "daily_bars",
-            {
-                "today": dict(latest_record),
-                "yesterday": dict(prev_record) if isinstance(prev_record, dict) else {},
-                "date": latest_record.get("date"),
-                "data_missing": False,
-            },
-            stock_code=stock_code,
-        )
+    try:
+        from src.services.history_loader import closed_agent_bars
+
+        closed_df = closed_agent_bars(stock_code, df)
+        closed_tail = closed_df.tail(effective_days) if closed_df is not None and not closed_df.empty else None
+        if closed_tail is not None and not closed_tail.empty:
+            closed_valid = closed_tail.notna() & ~closed_tail.isin([float("inf"), float("-inf")])
+            closed_records = [
+                rec
+                for rec in closed_tail.astype(object).where(closed_valid, None).to_dict(orient="records")
+                if not rec.get("is_partial_bar") and not rec.get("is_estimated")
+            ]
+            if closed_records:
+                for rec in closed_records:
+                    if "date" in rec:
+                        rec["date"] = str(rec["date"])
+                latest_closed = closed_records[-1]
+                prev_closed = closed_records[-2] if len(closed_records) >= 2 else {}
+                record_data_artifact(
+                    "daily_bars",
+                    {
+                        "today": dict(latest_closed),
+                        "yesterday": dict(prev_closed) if isinstance(prev_closed, dict) else {},
+                        "date": latest_closed.get("date"),
+                        "data_missing": False,
+                    },
+                    stock_code=stock_code,
+                )
+    except Exception:
+        pass
 
     return _append_history_metadata({
         "code": response_code,
@@ -539,8 +556,6 @@ def _handle_get_stock_info(stock_code: str) -> dict:
         logger.warning(f"get_stock_info via fundamental pipeline failed for {stock_code}: {e}")
         fundamental_context = manager.build_failed_fundamental_context(stock_code, str(e))
 
-    if isinstance(fundamental_context, dict):
-        record_data_artifact("fundamental_context", dict(fundamental_context), stock_code=stock_code)
     compact_context = _compact_fundamental_context(fundamental_context)
     valuation = compact_context.get("valuation", {}).get("data", {})
     sector_rankings = compact_context.get("boards", {}).get("data", {})
@@ -551,6 +566,9 @@ def _handle_get_stock_info(stock_code: str) -> dict:
         stock_name = manager.get_stock_name(stock_code, **({"analysis_target": target} if target is not None else {})) or stock_name
     except Exception:
         pass
+
+    if isinstance(fundamental_context, dict):
+        record_data_artifact("fundamental_context", dict(fundamental_context), stock_code=stock_code)
 
     return {
         "code": stock_code.upper(),
@@ -725,9 +743,9 @@ def _handle_get_capital_flow(stock_code: str) -> dict:
             "error": f"capital flow fetch failed: {exc}",
         }
 
-    if isinstance(ctx, dict):
-        record_data_artifact("capital_flow_block", dict(ctx), stock_code=stock_code)
     status = ctx.get("status", "not_supported")
+    if isinstance(ctx, dict) and str(status).strip().lower() != "not_supported":
+        record_data_artifact("capital_flow_block", dict(ctx), stock_code=stock_code)
     if status == "not_supported":
         return {
             "stock_code": stock_code,

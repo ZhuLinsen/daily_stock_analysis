@@ -124,7 +124,8 @@ def _handle_analyze_trend(stock_code: str) -> dict:
             f"Provider fallback unavailable; computed from cached bars as of {date_text} "
             f"(target date {effective_target.isoformat()})"
         )
-    record_data_artifact("trend_result", result, stock_code=stock_code)
+    if not is_stale:
+        record_data_artifact("trend_result", result, stock_code=stock_code)
     return payload
 
 
