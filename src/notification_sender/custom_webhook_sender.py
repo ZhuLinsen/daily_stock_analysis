@@ -11,7 +11,7 @@ import re
 import time
 from string import Template
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse, urlsplit
 
 import requests
 
@@ -38,12 +38,19 @@ BARK_TRUNCATION_SUFFIX = "..."
 # unquoted credential values; all boundary scanning runs in O(n) without regex
 # quantifier backtracking.
 _CREDENTIAL_KEY_RE = re.compile(
-    r"(?i)(?:access_token|token|secret|password|sign|sendkey|api_key|device_key)"
+    r"(?i)(?<![A-Za-z])(?:access_token|token|secret|password|sign|sendkey|api_key|device_key)"
 )
 _GENERIC_PATH_SEGMENTS = frozenset({
     "webhook", "webhooks", "notify", "message", "messages", "services",
     "connect", "connection", "timeout", "retries", "failed", "https",
     "error", "errors",
+})
+_BARK_NON_KEY_SEGMENTS = frozenset({"push", "ping"})
+_SECRET_QUERY_KEY_HINTS = (
+    "key", "secret", "token", "auth", "pass", "pwd", "sign", "sig", "credential", "device",
+)
+_GENERIC_QUERY_VALUES = frozenset({
+    "true", "false", "yes", "no", "null", "none", "stock", "utf-8", "json", "text",
 })
 _UNQUOTED_VALUE_STOP_CHARS = frozenset(" \t\r\n\f\v,;&\"')]}")
 
@@ -179,6 +186,11 @@ def redact_unquoted_credentials(text: str) -> str:
             val_start + 10 == n or text[val_start + 10] in _UNQUOTED_VALUE_STOP_CHARS
         ):
             search_pos = val_start + 10
+            continue
+        if text.startswith("***", val_start) and (
+            val_start + 3 == n or text[val_start + 3] in _UNQUOTED_VALUE_STOP_CHARS
+        ):
+            search_pos = val_start + 3
             continue
         end = val_start
         while end < n and text[end] not in _UNQUOTED_VALUE_STOP_CHARS:
@@ -354,7 +366,7 @@ class CustomWebhookSender:
     def _mask_url_for_log(raw_url: str) -> str:
         """Strip query secret values and userinfo from URLs before logging or returning diagnostics."""
         try:
-            parsed = urlparse((raw_url or "").strip())
+            parsed = urlsplit((raw_url or "").strip())
         except ValueError:
             return "[REDACTED_URL]"
         if not parsed.scheme or not parsed.netloc:
@@ -371,7 +383,8 @@ class CustomWebhookSender:
             seen_non_empty = True
             lower = segment.lower()
             if (
-                (is_bark_host and is_first_segment)
+                ";" in segment
+                or (is_bark_host and is_first_segment and lower not in _BARK_NON_KEY_SEGMENTS)
                 or len(segment) >= 16
                 or lower.startswith("bot")
                 or "token" in lower
@@ -412,54 +425,118 @@ class CustomWebhookSender:
         )
         return sanitized[:max_len]
 
-    def _sanitize_text_for_url(self, url: str, raw_text: Any, *, max_len: int = 300) -> str:
-        """Redact target webhook URL path/query/userinfo and bearer token from log text."""
+    @staticmethod
+    def _collect_query_secret_values(query: str) -> List[str]:
+        secrets_found: List[str] = []
+        for raw_key, raw_val in parse_qsl(query, keep_blank_values=False):
+            key_lower = raw_key.lower()
+            is_secret_key = any(hint in key_lower for hint in _SECRET_QUERY_KEY_HINTS)
+            for candidate in {raw_val, unquote(raw_val)}:
+                if not candidate:
+                    continue
+                if is_secret_key and len(candidate) >= 2:
+                    secrets_found.append(candidate)
+                elif (
+                    len(candidate) >= 4
+                    and not candidate.isdigit()
+                    and candidate.lower() not in _GENERIC_QUERY_VALUES
+                ):
+                    secrets_found.append(candidate)
+        return secrets_found
+
+    @classmethod
+    def _sanitize_error_text_for_url(cls, url: str, raw_text: Any, *, max_len: int = 300) -> str:
+        """Redact target webhook URL path/params/query/userinfo and echoed secrets from log text."""
         text = str(raw_text or "")
-        if self._custom_webhook_bearer_token:
-            text = text.replace(self._custom_webhook_bearer_token, "[REDACTED]")
         cleaned_url = (url or "").strip()
         if cleaned_url:
             url_variants = [cleaned_url]
+            path_targets: List[str] = []
             try:
                 prepared = requests.models.PreparedRequest()
                 prepared.prepare_url(cleaned_url, None)
                 if prepared.url and prepared.url not in url_variants:
                     url_variants.append(prepared.url)
+                if prepared.path_url:
+                    path_targets.append(prepared.path_url)
+                    decoded_path_url = unquote(prepared.path_url)
+                    if decoded_path_url != prepared.path_url:
+                        path_targets.append(decoded_path_url)
             except Exception:
                 pass
 
             for variant in url_variants:
-                text = text.replace(variant, self._mask_url_for_log(variant))
+                text = text.replace(variant, cls._mask_url_for_log(variant))
 
+            standalone_secrets: set[str] = set()
             for variant in url_variants:
                 try:
-                    parsed = urlparse(variant)
+                    parsed = urlsplit(variant)
                 except ValueError:
                     continue
                 if parsed.password:
                     for pwd in {parsed.password, unquote(parsed.password)}:
                         if pwd:
-                            text = text.replace(pwd, "[REDACTED]")
+                            standalone_secrets.add(pwd)
+
                 raw_target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-                for target in {raw_target, unquote(raw_target)} if raw_target else ():
-                    if target and target != "/":
-                        text = text.replace(target, "/[REDACTED]")
-                for path in {parsed.path, unquote(parsed.path)} if parsed.path else ():
-                    if path and path != "/":
-                        text = text.replace(path, "/[REDACTED]")
+                if raw_target and raw_target != "/":
+                    path_targets.append(raw_target)
+                    decoded_target = unquote(raw_target)
+                    if decoded_target != raw_target:
+                        path_targets.append(decoded_target)
+                if parsed.path and parsed.path != "/":
+                    path_targets.append(parsed.path)
+                    decoded_path = unquote(parsed.path)
+                    if decoded_path != parsed.path:
+                        path_targets.append(decoded_path)
+
                 if parsed.query:
                     for query in {parsed.query, unquote(parsed.query)}:
                         if query:
-                            text = text.replace(query, "[REDACTED]")
+                            standalone_secrets.add(query)
+                    standalone_secrets.update(cls._collect_query_secret_values(parsed.query))
+
+                is_bark_host = (parsed.hostname or "").lower() == "api.day.app"
+                seen_non_empty = False
                 for raw_segment in parsed.path.split("/"):
-                    for segment in {raw_segment, unquote(raw_segment)} if raw_segment else ():
-                        if (
-                            segment
-                            and len(segment) >= 6
-                            and segment.lower() not in _GENERIC_PATH_SEGMENTS
-                        ):
-                            text = text.replace(segment, "[REDACTED]")
-        return self._sanitize_error_text(text, max_len=max_len)
+                    if not raw_segment:
+                        continue
+                    is_first_segment = not seen_non_empty
+                    seen_non_empty = True
+                    # Split RFC 3986 path parameters (e.g. /push;key=SECRET) so semicolon
+                    # parameter values are also extracted and redacted when echoed standalone.
+                    seg_parts = raw_segment.split(";")
+                    base_segment = seg_parts[0]
+                    for param_part in seg_parts[1:]:
+                        if "=" in param_part:
+                            standalone_secrets.update(cls._collect_query_secret_values(param_part))
+                        elif len(param_part) >= 4:
+                            for val in {param_part, unquote(param_part)}:
+                                if val:
+                                    standalone_secrets.add(val)
+
+                    for segment in {base_segment, unquote(base_segment)} if base_segment else ():
+                        if not segment:
+                            continue
+                        if is_bark_host and is_first_segment and segment.lower() not in _BARK_NON_KEY_SEGMENTS:
+                            standalone_secrets.add(segment)
+                        elif len(segment) >= 6 and segment.lower() not in _GENERIC_PATH_SEGMENTS:
+                            standalone_secrets.add(segment)
+
+            # Replace longer full path/query targets first before individual tokens.
+            for target in sorted({t for t in path_targets if t and t != "/"}, key=len, reverse=True):
+                text = text.replace(target, "/[REDACTED]")
+            for secret in sorted(standalone_secrets, key=len, reverse=True):
+                text = text.replace(secret, "[REDACTED]")
+        return cls._sanitize_error_text(text, max_len=max_len)
+
+    def _sanitize_text_for_url(self, url: str, raw_text: Any, *, max_len: int = 300) -> str:
+        """Redact bearer token and target webhook URL credentials from log text."""
+        text = str(raw_text or "")
+        if self._custom_webhook_bearer_token:
+            text = text.replace(self._custom_webhook_bearer_token, "[REDACTED]")
+        return self._sanitize_error_text_for_url(url, text, max_len=max_len)
 
     def _sanitize_exception_for_log(self, url: str, exc: Exception) -> str:
         """Redact target webhook URL path/query and bearer token from exception text before logging."""
@@ -504,7 +581,7 @@ class CustomWebhookSender:
                 or ("size" in raw_lower and "exceed" in raw_lower)
             )
         )
-        safe_errmsg = cls._sanitize_error_text(raw_errmsg) or "unknown error"
+        safe_errmsg = cls._sanitize_error_text_for_url(url, raw_errmsg, max_len=200) or "unknown error"
         return {
             "errcode": errcode,
             "summary": f"errcode={errcode} ({safe_errmsg})",

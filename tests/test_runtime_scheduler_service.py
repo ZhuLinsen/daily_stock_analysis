@@ -2355,6 +2355,342 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 root.addHandler(handler)
             root.setLevel(saved_level)
 
+    def test_unwritable_log_dir_debug_level_suppresses_urllib3_and_redacts_bark_200(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import io
+        import urllib3
+
+        from src.notification_sender.custom_webhook_sender import CustomWebhookSender
+        from src.services.runtime_scheduler import (
+            _initialize_child_worker_logging,
+            _sanitize_worker_text,
+        )
+
+        day_key = "CANARYday"
+        self_key = "CANARYself"
+        root = logging.getLogger()
+        urllib3_logger = logging.getLogger("urllib3")
+        saved_handlers = list(root.handlers)
+        saved_level = root.level
+        saved_urllib3_level = urllib3_logger.level
+        console_buf = io.StringIO()
+
+        class _OkHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+        server = HTTPServer(("127.0.0.1", 0), _OkHandler)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        local_bark_url = f"http://127.0.0.1:{server.server_port}/{self_key}"
+
+        try:
+            urllib3_logger.setLevel(logging.NOTSET)
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                # Point log_dir at an existing file so setup_logging raises OSError on mkdir.
+                blocked_path = Path(tmp_dir) / "not_a_dir"
+                blocked_path.write_text("x", encoding="utf-8")
+                cfg = SimpleNamespace(
+                    log_dir=str(blocked_path),
+                    log_level="DEBUG",
+                    debug=True,
+                    custom_webhook_urls=[
+                        local_bark_url,
+                        f"http://api.day.app/{day_key}",
+                    ],
+                )
+                with patch.object(sys, "stdout", console_buf):
+                    ok = _initialize_child_worker_logging(cfg, "unwritable_debug_test")
+                    self.assertFalse(ok)
+                    self.assertEqual(urllib3_logger.level, logging.WARNING)
+
+                    # 1. Real localhost HTTP 200 through real requests + real urllib3.connectionpool.
+                    local_sender = CustomWebhookSender(
+                        SimpleNamespace(
+                            custom_webhook_urls=[local_bark_url],
+                            custom_webhook_bearer_token=None,
+                            custom_webhook_body_template=None,
+                            webhook_verify_ssl=True,
+                        )
+                    )
+                    self.assertTrue(local_sender.send_to_custom("Daily report"))
+
+                    # 2. Official api.day.app HTTP 200 routed over real urllib3 to our local server
+                    #    so real urllib3.connectionpool._make_request executes its DEBUG log path.
+                    day_sender = CustomWebhookSender(
+                        SimpleNamespace(
+                            custom_webhook_urls=[f"http://api.day.app/{day_key}"],
+                            custom_webhook_bearer_token=None,
+                            custom_webhook_body_template=None,
+                            webhook_verify_ssl=True,
+                        )
+                    )
+                    real_create_connection = urllib3.util.connection.create_connection
+
+                    def _route_api_day_to_local(address, *args, **kwargs):
+                        host, _port = address
+                        if host == "api.day.app":
+                            return real_create_connection(("127.0.0.1", server.server_port), *args, **kwargs)
+                        return real_create_connection(address, *args, **kwargs)
+
+                    with patch("urllib3.util.connection.create_connection", side_effect=_route_api_day_to_local):
+                        self.assertTrue(day_sender.send_to_custom("Daily report"))
+
+                console_out = console_buf.getvalue()
+                self.assertNotIn(day_key, console_out)
+                self.assertNotIn(self_key, console_out)
+
+                # Even if a caller directly passes a urllib3 DEBUG HTTP line to _sanitize_worker_text,
+                # api.day.app's path token is still redacted.
+                debug_line = f'http://api.day.app:80 "POST /{day_key} HTTP/1.1" 200 2'
+                self.assertNotIn(day_key, _sanitize_worker_text(debug_line))
+                self.assertIn('"POST /*** HTTP/1.1"', _sanitize_worker_text(debug_line))
+        finally:
+            server.shutdown()
+            server.server_close()
+            urllib3_logger.setLevel(saved_urllib3_level)
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+                if isinstance(handler, logging.FileHandler):
+                    handler.close()
+            for handler in saved_handlers:
+                root.addHandler(handler)
+            root.setLevel(saved_level)
+
+    def test_worker_logging_redacts_semicolon_params_short_bark_keys_query_echoes_and_dingtalk_errmsg(self) -> None:
+        import io
+        import socket
+
+        from src.notification_sender.custom_webhook_sender import CustomWebhookSender
+        from src.services.runtime_scheduler import (
+            SCHEDULED_WORKER_LOG_PREFIX,
+            _initialize_child_worker_logging,
+        )
+
+        semi_canary = "CANARYdevice999"
+        short_bark_canary = "Ab12Z"
+        query_key_canary = "CANARYq"
+        auth_query_canary = "CANARYauth"
+        ding_canary = "CANARYding"
+
+        root = logging.getLogger()
+        saved_handlers = list(root.handlers)
+        saved_level = root.level
+        console_buf = io.StringIO()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                cfg = SimpleNamespace(log_dir=tmp_dir, log_level="INFO", debug=False)
+                with patch.object(sys, "stdout", console_buf):
+                    ok = _initialize_child_worker_logging(cfg, "edge_redact_test")
+                    self.assertTrue(ok)
+
+                    # 1. Semicolon URL params via real urllib3 DNS error.
+                    semi_sender = CustomWebhookSender(
+                        SimpleNamespace(
+                            custom_webhook_urls=[f"https://example.org/push;key={semi_canary}"],
+                            custom_webhook_bearer_token=None,
+                            custom_webhook_body_template=None,
+                            webhook_verify_ssl=True,
+                        )
+                    )
+                    with patch(
+                        "urllib3.util.connection.create_connection",
+                        side_effect=socket.gaierror(-2, "Name or service not known"),
+                    ):
+                        self.assertFalse(semi_sender.send_to_custom("Daily report"))
+
+                    # 2. <6-char Bark key, standalone ?device_key=, and ?auth= echoed in HTTP 400 body.
+                    echo_cases = [
+                        (f"https://api.day.app/{short_bark_canary}", f'{{"message":"invalid {short_bark_canary}"}}'),
+                        (f"https://api.day.app/push?device_key={query_key_canary}", f'{{"message":"invalid {query_key_canary}"}}'),
+                        (f"https://hooks.example.org/notify?auth={auth_query_canary}", f'{{"message":"invalid {auth_query_canary}"}}'),
+                    ]
+                    for target_url, body in echo_cases:
+                        resp = SimpleNamespace(status_code=400, text=body)
+                        with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=resp):
+                            echo_sender = CustomWebhookSender(
+                                SimpleNamespace(
+                                    custom_webhook_urls=[target_url],
+                                    custom_webhook_bearer_token=None,
+                                    custom_webhook_body_template=None,
+                                    webhook_verify_ssl=True,
+                                )
+                            )
+                            self.assertFalse(echo_sender.send_to_custom("Daily report"))
+
+                    # 3. DingTalk HTTP 200 API error echoing ?access_token= in errmsg.
+                    ding_resp = MagicMock(status_code=200)
+                    ding_resp.json.return_value = {"errcode": 400, "errmsg": f"invalid {ding_canary}"}
+                    with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=ding_resp):
+                        ding_sender = CustomWebhookSender(
+                            SimpleNamespace(
+                                custom_webhook_urls=[
+                                    f"https://oapi.dingtalk.com/robot/send?access_token={ding_canary}"
+                                ],
+                                custom_webhook_bearer_token=None,
+                                custom_webhook_body_template=None,
+                                webhook_verify_ssl=True,
+                            )
+                        )
+                        self.assertFalse(ding_sender.send_to_custom("Daily report"))
+
+                for handler in list(root.handlers):
+                    handler.flush()
+
+                log_files = sorted(Path(tmp_dir).glob(f"{SCHEDULED_WORKER_LOG_PREFIX}_edge_redact_test*.log"))
+                regular_logs = [p for p in log_files if "_debug_" not in p.name]
+                debug_logs = [p for p in log_files if "_debug_" in p.name]
+                self.assertEqual(len(regular_logs), 1)
+                self.assertEqual(len(debug_logs), 1)
+
+                outputs = [
+                    ("console", console_buf.getvalue()),
+                    ("regular_log", regular_logs[0].read_text(encoding="utf-8")),
+                    ("debug_log", debug_logs[0].read_text(encoding="utf-8")),
+                ]
+                for label, text in outputs:
+                    for secret in (semi_canary, short_bark_canary, query_key_canary, auth_query_canary, ding_canary):
+                        self.assertNotIn(secret, text, msg=f"{label} leaked {secret}")
+                    self.assertIn("Custom Webhook 1 send exception", text, msg=label)
+                    self.assertIn("Custom Webhook DingTalk API error", text, msg=label)
+        finally:
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+                if isinstance(handler, logging.FileHandler):
+                    handler.close()
+            for handler in saved_handlers:
+                root.addHandler(handler)
+            root.setLevel(saved_level)
+
+    def test_worker_logging_redacts_gotify_ntfy_and_pushplus_echoed_credentials(self) -> None:
+        import io
+
+        from src.notification_sender.gotify_sender import GotifySender
+        from src.notification_sender.ntfy_sender import NtfySender
+        from src.notification_sender.pushplus_sender import PushplusSender
+        from src.services.runtime_scheduler import (
+            SCHEDULED_WORKER_LOG_PREFIX,
+            _initialize_child_worker_logging,
+        )
+
+        gotify_canary = "CANARYgotify"
+        gotify_bare = "CANARYgotifyBare"
+        ntfy_canary = "CANARYntfy"
+        ntfy_bare = "CANARYntfyBare"
+        pushplus_canary = "CANARYpush"
+        pushplus_bare = "CANARYpushBare"
+
+        root = logging.getLogger()
+        saved_handlers = list(root.handlers)
+        saved_level = root.level
+        console_buf = io.StringIO()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                # Seed only the "bare" secrets in config so the labeled canaries prove structural
+                # redaction works even without config seeding, while bare secrets prove config-seeded redaction.
+                cfg = SimpleNamespace(
+                    log_dir=tmp_dir,
+                    log_level="INFO",
+                    debug=False,
+                    gotify_token=gotify_bare,
+                    ntfy_token=ntfy_bare,
+                    pushplus_token=pushplus_bare,
+                )
+                with patch.object(sys, "stdout", console_buf):
+                    ok = _initialize_child_worker_logging(cfg, "other_senders_redact_test")
+                    self.assertTrue(ok)
+
+                    gotify_sender = GotifySender(
+                        SimpleNamespace(
+                            gotify_url="https://gotify.example",
+                            gotify_token=gotify_canary,
+                            webhook_verify_ssl=True,
+                        )
+                    )
+                    gotify_resp = SimpleNamespace(
+                        status_code=401,
+                        text=f"unauthorized X-Gotify-Key: {gotify_canary} ({gotify_bare})",
+                    )
+                    with patch("src.notification_sender.gotify_sender.requests.post", return_value=gotify_resp):
+                        self.assertFalse(gotify_sender.send_to_gotify("Daily report"))
+
+                    ntfy_sender = NtfySender(
+                        SimpleNamespace(
+                            ntfy_url="https://ntfy.example/topic1",
+                            ntfy_token=ntfy_canary,
+                            webhook_verify_ssl=True,
+                        )
+                    )
+                    ntfy_resp = SimpleNamespace(
+                        status_code=403,
+                        text=f'{{"token":"{ntfy_canary}","detail":"rejected {ntfy_bare}"}}',
+                    )
+                    with patch("src.notification_sender.ntfy_sender.requests.post", return_value=ntfy_resp):
+                        self.assertFalse(ntfy_sender.send_to_ntfy("Daily report"))
+
+                    pushplus_sender = PushplusSender(
+                        SimpleNamespace(
+                            pushplus_token=pushplus_canary,
+                            pushplus_topic=None,
+                            webhook_verify_ssl=True,
+                        )
+                    )
+                    pushplus_resp = MagicMock(status_code=200)
+                    pushplus_resp.json.return_value = {
+                        "code": 999,
+                        "msg": f"invalid token: {pushplus_canary} ({pushplus_bare})",
+                    }
+                    with patch("src.notification_sender.pushplus_sender.requests.post", return_value=pushplus_resp):
+                        self.assertFalse(pushplus_sender.send_to_pushplus("Daily report"))
+
+                for handler in list(root.handlers):
+                    handler.flush()
+
+                log_files = sorted(Path(tmp_dir).glob(f"{SCHEDULED_WORKER_LOG_PREFIX}_other_senders_redact_test*.log"))
+                regular_logs = [p for p in log_files if "_debug_" not in p.name]
+                debug_logs = [p for p in log_files if "_debug_" in p.name]
+                self.assertEqual(len(regular_logs), 1)
+                self.assertEqual(len(debug_logs), 1)
+
+                outputs = [
+                    ("console", console_buf.getvalue()),
+                    ("regular_log", regular_logs[0].read_text(encoding="utf-8")),
+                    ("debug_log", debug_logs[0].read_text(encoding="utf-8")),
+                ]
+                for label, text in outputs:
+                    for secret in (
+                        gotify_canary,
+                        gotify_bare,
+                        ntfy_canary,
+                        ntfy_bare,
+                        pushplus_canary,
+                        pushplus_bare,
+                    ):
+                        self.assertNotIn(secret, text, msg=f"{label} leaked {secret}")
+                self.assertIn("Gotify response body:", outputs[2][1])
+                self.assertIn("ntfy response body:", outputs[2][1])
+                self.assertIn("PushPlus returned error:", outputs[1][1])
+        finally:
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+                if isinstance(handler, logging.FileHandler):
+                    handler.close()
+            for handler in saved_handlers:
+                root.addHandler(handler)
+            root.setLevel(saved_level)
+
 
 if __name__ == "__main__":
     unittest.main()
