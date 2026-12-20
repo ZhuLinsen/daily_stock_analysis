@@ -75,10 +75,25 @@ const DESKTOP_QUIT_SIGKILL_AFTER_MS = 2000;
 const DESKTOP_PORT_PROBE_TIMEOUT_MS = 150;
 const DESKTOP_STARTUP_PORT_RETRY_LIMIT = 5;
 const LOOPBACK_PROBE_HOSTS = Object.freeze(new Set(['127.0.0.1', '::1', 'localhost']));
+const DESKTOP_FATAL_BIND_HOST_ERROR_CODES = Object.freeze(
+  new Set([
+    'EADDRNOTAVAIL',
+    'EAFNOSUPPORT',
+    'EAI_AGAIN',
+    'EAI_FAIL',
+    'EAI_NODATA',
+    'EAI_NONAME',
+    'EINVAL',
+    'ENOTFOUND',
+  ])
+);
+const DESKTOP_BACKEND_NON_CONFLICT_BIND_PATTERN =
+  /\b(?:gaierror|getaddrinfo\s+failed|name or service not known|nodename nor servname provided|temporary failure in name resolution|address family for hostname not supported|cannot assign requested address|eaddrnotavail)\b|(?:winerror|errno)\s*(?:49|99|10049|11001|11002|11004|-2|-3|-5|-8|-9)\b/i;
 const DESKTOP_BACKEND_PORT_CONFLICT_PATTERNS = Object.freeze([
   /FastAPI port is not available:/i,
-  /error while attempting to bind on address[^\r\n]*(?:address already in use|winerror\s*10048|errno\s*(?:48|98)\b|eaddrinuse|only one usage of each socket address|通常每个套接字地址)/i,
-  /\[(?:errno\s*(?:48|98)|winerror\s*10048)\][^\r\n]*(?:address already in use|only one usage of each socket address|通常每个套接字地址)/i,
+  /\[(?:errno|winerror)\s*(?:48|98|10048)\b\][^\r\n]*error while attempting to bind on address/i,
+  /error while attempting to bind on address[^\r\n]*(?:address already in use|(?:winerror|errno)\s*(?:48|98|10048)\b|eaddrinuse|only one usage of each socket address|通常每个套接字地址)/i,
+  /\[(?:errno\s*(?:48|98)|(?:errno|winerror)\s*10048)\b\][^\r\n]*(?:address already in use|eaddrinuse|only one usage of each socket address|通常每个套接字地址)/i,
 ]);
 const DESKTOP_SHARE_IMAGE_WIDTH = 1080;
 const DESKTOP_SHARE_IMAGE_INITIAL_HEIGHT = 720;
@@ -2211,7 +2226,13 @@ function hasBackendPortConflictOutput(text) {
   if (!text) {
     return false;
   }
-  return DESKTOP_BACKEND_PORT_CONFLICT_PATTERNS.some((pattern) => pattern.test(text));
+  const lines = String(text).split(/\r?\n/);
+  return lines.some(
+    (line) =>
+      Boolean(line) &&
+      !DESKTOP_BACKEND_NON_CONFLICT_BIND_PATTERN.test(line) &&
+      DESKTOP_BACKEND_PORT_CONFLICT_PATTERNS.some((pattern) => pattern.test(line))
+  );
 }
 
 function resolvePortProbeHosts(bindHost) {
@@ -2282,17 +2303,30 @@ function isPortAcceptingConnection(port, probeHost, timeoutMs = DESKTOP_PORT_PRO
 
 function canBindPort(port, bindHost) {
   const listenHost = stripIpv6Brackets(bindHost) || DESKTOP_BACKEND_DEFAULT_HOST;
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const server = net.createServer();
     let settled = false;
-    const finish = (available) => {
+    const finish = (available, fatalError = null) => {
       if (settled) {
         return;
       }
       settled = true;
+      if (fatalError) {
+        reject(fatalError);
+        return;
+      }
       resolve(available);
     };
-    server.once('error', () => {
+    server.once('error', (error) => {
+      const code = error && typeof error.code === 'string' ? error.code : '';
+      if (code && DESKTOP_FATAL_BIND_HOST_ERROR_CODES.has(code)) {
+        const hostError = new Error(
+          `Cannot bind backend host ${listenHost}: ${error.message || code}`
+        );
+        hostError.code = code;
+        finish(false, hostError);
+        return;
+      }
       finish(false);
     });
     server.once('listening', () => {
@@ -2300,23 +2334,47 @@ function canBindPort(port, bindHost) {
     });
     try {
       server.listen(port, listenHost);
-    } catch (_error) {
+    } catch (error) {
+      const code = error && typeof error.code === 'string' ? error.code : '';
+      if (code && DESKTOP_FATAL_BIND_HOST_ERROR_CODES.has(code)) {
+        const hostError = new Error(
+          `Cannot bind backend host ${listenHost}: ${error.message || code}`
+        );
+        hostError.code = code;
+        finish(false, hostError);
+        return;
+      }
       finish(false);
     }
   });
 }
 
-async function findAvailablePort(startPort = 8000, endPort = 8100, host = DESKTOP_BACKEND_DEFAULT_HOST) {
+async function findAvailablePort(
+  startPort = 8000,
+  endPort = 8100,
+  host = DESKTOP_BACKEND_DEFAULT_HOST,
+  { shouldAbort = null } = {}
+) {
   const bindHost = normalizeBackendBindHost(host, DESKTOP_BACKEND_DEFAULT_HOST);
   const probeHosts = resolvePortProbeHosts(bindHost);
+  const isAborted = () => typeof shouldAbort === 'function' && Boolean(shouldAbort());
 
   for (let port = startPort; port <= endPort; port += 1) {
+    if (isAborted()) {
+      return null;
+    }
     let occupied = false;
     for (const probeHost of probeHosts) {
+      if (isAborted()) {
+        return null;
+      }
       if (await isPortAcceptingConnection(port, probeHost)) {
         occupied = true;
         break;
       }
+    }
+    if (isAborted()) {
+      return null;
     }
     if (occupied) {
       continue;
@@ -2326,6 +2384,9 @@ async function findAvailablePort(startPort = 8000, endPort = 8100, host = DESKTO
     }
   }
 
+  if (isAborted()) {
+    return null;
+  }
   throw new Error('No available port');
 }
 
@@ -3648,9 +3709,14 @@ async function runDesktopStartupSequence({
       const portFindStartedAt = Date.now();
       desktopBackendOrigin = '';
       desktopSessionToken = '';
-      port = await findAvailablePort(nextStartPort, startPortMax, backendBindHost);
+      port = await findAvailablePort(nextStartPort, startPortMax, backendBindHost, {
+        shouldAbort: isStartupAborted,
+      });
       if (isStartupAborted()) {
         return desktopStartupState;
+      }
+      if (!Number.isInteger(port)) {
+        throw new Error('No available port');
       }
       logStartup(`Using port ${port} (selected in ${Date.now() - portFindStartedAt}ms)`);
 
