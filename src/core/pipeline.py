@@ -640,10 +640,8 @@ class StockAnalysisPipeline:
             if not enable_rt_tech:
                 from src.core.trading_calendar import is_session_daily_bar_unclosed
 
-                _fetch_mkt = (
-                    "cn"
-                    if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX
-                    else get_market_for_stock(normalize_stock_code(code))
+                _fetch_mkt = self._resolve_stock_market(
+                    code, analysis_target=analysis_target
                 )
                 _fetch_now = get_market_now(_fetch_mkt, current_time=current_time)
                 if is_session_daily_bar_unclosed(_fetch_mkt, market_now=_fetch_now):
@@ -736,10 +734,8 @@ class StockAnalysisPipeline:
                 analysis_target is not None
                 and analysis_target.asset_type == ParseStatus.INDEX
             )
-            market = (
-                "cn"
-                if is_index
-                else get_market_for_stock(normalize_stock_code(code))
+            market = self._resolve_stock_market(
+                code, analysis_target=analysis_target
             )
             market_phase_context = build_market_phase_context(
                 market=market,
@@ -958,7 +954,13 @@ class StockAnalysisPipeline:
                     resolve_pattern_closed_through,
                 )
                 from src.services.history_loader import get_frozen_target_date
-                _mkt = market if market else get_market_for_stock(normalize_stock_code(code))
+                _mkt = (
+                    market
+                    if market
+                    else self._resolve_stock_market(
+                        code, analysis_target=analysis_target, quote=realtime_quote
+                    )
+                )
                 frozen = get_frozen_target_date()
                 enable_realtime_tech = bool(
                     getattr(self.config, "enable_realtime_quote", True)
@@ -1187,7 +1189,9 @@ class StockAnalysisPipeline:
                     else None
                 )
                 _mkt_date = _eff_missing_date or get_market_now(
-                    get_market_for_stock(normalize_stock_code(code))
+                    self._resolve_stock_market(
+                        code, analysis_target=analysis_target, quote=realtime_quote
+                    )
                 ).date()
                 context = {
                     'code': code,
@@ -1342,9 +1346,24 @@ class StockAnalysisPipeline:
                     or realtime_data.get('is_unverified_for_session')
                 )
                 if quote_ineligible_for_session:
+                    from src.core.trading_calendar import is_session_daily_bar_unclosed
+
                     today_ctx = enhanced_context.get('today') if isinstance(enhanced_context.get('today'), dict) else {}
+                    phase_unclosed = (
+                        is_session_daily_bar_unclosed(market, phase_context=market_phase_context_dict)
+                        if market
+                        else True
+                    )
                     active_sd = str(
-                        (market_phase_context_dict or {}).get('session_date') or ''
+                        (
+                            (market_phase_context_dict or {}).get('session_date')
+                            if phase_unclosed
+                            else (
+                                (market_phase_context_dict or {}).get('effective_daily_bar_date')
+                                or (market_phase_context_dict or {}).get('session_date')
+                            )
+                        )
+                        or ''
                     )[:10]
                     today_sd = str(today_ctx.get('date') or '')[:10]
                     if active_sd and today_sd == active_sd and today_ctx.get('close') is not None:
@@ -1513,7 +1532,7 @@ class StockAnalysisPipeline:
         # including when no live quote arrived to replace today's partial bar.
         if (isinstance(market_phase_context, dict)
                 and market_phase_context.get("is_partial_bar") is True
-                and get_market_for_stock(normalize_stock_code(context.get("code", ""))) == "us"):
+                and self._resolve_stock_market(context.get("code", ""), quote=realtime_quote) == "us"):
             enhanced.pop("volume_change_ratio", None)
         enhanced["report_language"] = normalize_report_language(getattr(self.config, "report_language", "zh"))
         
@@ -1532,8 +1551,8 @@ class StockAnalysisPipeline:
         from src.core.intraday_volume import sanitize_intraday_analysis_context
         from src.core.trading_calendar import is_session_daily_bar_unclosed
 
-        ctx_market_code = get_market_for_stock(
-            normalize_stock_code(enhanced.get('code', ''))
+        ctx_market_code = self._resolve_stock_market(
+            enhanced.get('code', ''), quote=realtime_quote
         )
         ctx_market_now = get_market_now(ctx_market_code)
         ctx_phase_dict = market_phase_context if isinstance(market_phase_context, dict) else {}
@@ -1599,6 +1618,17 @@ class StockAnalysisPipeline:
                     is_unverified_for_session = True
                     if volume_ratio is not None:
                         volume_ratio_desc = f"报价日期未核实（原始行情源口径），{orig_vr_desc}"
+            elif ctx_market_code == 'us' and rt_quote_date is not None:
+                raw_eff_us = ctx_phase_dict.get('effective_daily_bar_date')
+                eff_us_sd = (
+                    str(raw_eff_us)[:10]
+                    if raw_eff_us is not None
+                    else get_effective_trading_date('us', current_time=ctx_market_now).isoformat()
+                )
+                if len(eff_us_sd) == 10 and rt_quote_date < eff_us_sd:
+                    is_stale_for_session = True
+                    rt_target_session = eff_us_sd
+                    volume_ratio_desc = f"历史回退报价({rt_quote_date}，非当前交易日 {eff_us_sd})，{orig_vr_desc}"
 
             quote_source = getattr(realtime_quote, 'source', None)
             quote_source_name = getattr(quote_source, 'value', quote_source)
@@ -2434,7 +2464,12 @@ class StockAnalysisPipeline:
             persisted_intelligence_context = self._load_persisted_intelligence_context(
                 code=code,
                 stock_name=stock_name,
-                market=("cn" if is_index else get_market_for_stock(normalize_stock_code(code)) or "cn"),
+                market=(
+                    self._resolve_stock_market(
+                        code, analysis_target=analysis_target, quote=realtime_quote
+                    )
+                    or "cn"
+                ),
             )
             if persisted_intelligence_context:
                 existing = initial_context.get("news_context")
@@ -2454,7 +2489,9 @@ class StockAnalysisPipeline:
                     is True
                 )
 
-            market = "cn" if is_index else get_market_for_stock(normalize_stock_code(code))
+            market = self._resolve_stock_market(
+                code, analysis_target=analysis_target, quote=realtime_quote
+            )
             if history_backfilled:
                 try:
                     from src.core.trading_calendar import (
@@ -2586,13 +2623,14 @@ class StockAnalysisPipeline:
                 and is_session_daily_bar_unclosed("us", phase_context=market_phase_context)
             )
             if isinstance(initial_context.get("realtime_quote"), dict) and (
-                intraday_volume_context is not None or agent_us_unclosed
+                intraday_volume_context is not None or market == "us"
             ):
                 from src.core.intraday_volume import (
                     _US_TZ,
                     aligned_quote_fields,
                     extract_quote_session_date,
                     isolate_ineligible_us_quote_dict,
+                    parse_iso_datetime,
                 )
 
                 rt_dict = dict(initial_context["realtime_quote"])
@@ -2645,6 +2683,35 @@ class StockAnalysisPipeline:
                             resolved_quote_date=None,
                             is_stale_for_session=False,
                             is_unverified_for_session=True,
+                        )
+                elif market == "us":
+                    raw_eff_sd = (
+                        market_phase_context.get("effective_daily_bar_date")
+                        if isinstance(market_phase_context, dict)
+                        else None
+                    )
+                    eff_sd = (
+                        extract_quote_session_date({"session_date": raw_eff_sd}, market_tz=_US_TZ)
+                        if raw_eff_sd is not None
+                        else None
+                    )
+                    if not eff_sd:
+                        phase_local_dt = (
+                            parse_iso_datetime(market_phase_context.get("market_local_time"))
+                            if isinstance(market_phase_context, dict)
+                            else None
+                        )
+                        eff_sd = get_effective_trading_date(
+                            "us",
+                            current_time=phase_local_dt or get_market_now("us"),
+                        ).isoformat()
+                    if rt_q_date is not None and rt_q_date < eff_sd:
+                        rt_dict = isolate_ineligible_us_quote_dict(
+                            rt_dict,
+                            target_session_date=eff_sd,
+                            resolved_quote_date=rt_q_date,
+                            is_stale_for_session=True,
+                            is_unverified_for_session=False,
                         )
                 initial_context["realtime_quote"] = rt_dict
 
@@ -3197,7 +3264,7 @@ class StockAnalysisPipeline:
         phase_ctx = market_phase_context if isinstance(market_phase_context, dict) else {}
         mkt = (
             str(phase_ctx.get("market") or "").strip().lower()
-            or get_market_for_stock(normalize_stock_code(code))
+            or self._resolve_stock_market(code)
         )
         eff_date = self._coerce_daily_market_context_date(phase_ctx.get("effective_daily_bar_date"))
         frozen = get_frozen_target_date()
@@ -4290,7 +4357,7 @@ class StockAnalysisPipeline:
             and getattr(cfg, "enable_realtime_technical_indicators", True)
         ):
             return df
-        resolved_market = market if market else get_market_for_stock(normalize_stock_code(code))
+        resolved_market = market if market else self._resolve_stock_market(code)
         if resolved_market != "us":
             return df
         if "intraday_volume_context" in df.attrs:
@@ -4441,7 +4508,7 @@ class StockAnalysisPipeline:
         if not enable_realtime_tech:
             return df
         if market is None:
-            market = get_market_for_stock(code)
+            market = get_market_for_stock(code) or self._resolve_stock_market(code, quote=realtime_quote)
         market_now = get_market_now(market)
         market_today = market_now.date()
         if market and not is_market_open(market, market_today):
@@ -4991,6 +5058,23 @@ class StockAnalysisPipeline:
     _without_market_phase_context = _without_runtime_prompt_context
 
     @staticmethod
+    def _resolve_stock_market(
+        code: str,
+        *,
+        analysis_target: Optional[AnalysisTarget] = None,
+        quote: Any = None,
+    ) -> Optional[str]:
+        if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX:
+            exch = str(getattr(analysis_target, "exchange", "") or "").strip().upper()
+            return "us" if exch == "US" else "cn"
+        market = get_market_for_stock(normalize_stock_code(code))
+        if market:
+            return market
+        from src.core.intraday_volume import resolve_agent_tool_market
+
+        return resolve_agent_tool_market(code, analysis_target=analysis_target, quote=quote)
+
+    @staticmethod
     def _resolve_resume_target_date(
         code: str, current_time: Optional[datetime] = None,
         analysis_target: Optional[AnalysisTarget] = None,
@@ -5002,10 +5086,7 @@ class StockAnalysisPipeline:
         (``market=cn``) rather than from ``get_market_for_stock`` on the
         canonical code, which would return ``None`` for CSI indices.
         """
-        if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX:
-            market = "cn"
-        else:
-            market = get_market_for_stock(normalize_stock_code(code))
+        market = StockAnalysisPipeline._resolve_stock_market(code, analysis_target=analysis_target)
         return get_effective_trading_date(market, current_time=current_time)
 
     @staticmethod
@@ -5483,10 +5564,8 @@ class StockAnalysisPipeline:
         if not enable_rt_tech:
             from src.core.trading_calendar import is_session_daily_bar_unclosed
 
-            _proc_mkt = (
-                "cn"
-                if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX
-                else get_market_for_stock(normalize_stock_code(code))
+            _proc_mkt = self._resolve_stock_market(
+                code, analysis_target=analysis_target
             )
             _proc_now = get_market_now(_proc_mkt, current_time=current_time)
             if is_session_daily_bar_unclosed(_proc_mkt, market_now=_proc_now):

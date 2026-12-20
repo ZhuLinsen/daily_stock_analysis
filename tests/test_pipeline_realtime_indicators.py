@@ -3899,6 +3899,8 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
 
         # 5. Pipeline _analyze_with_agent prefetched realtime_quote prompt block also strips stale/unverified values.
         agent_pipe = _make_pipeline(agent_mode=True, save_context_snapshot=True)
+        agent_pipe.config.enable_realtime_quote = True
+        agent_pipe.config.enable_realtime_technical_indicators = True
         captured_contexts = []
 
         def _capture_run(msg, context=None):
@@ -3953,6 +3955,177 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
         self.assertIn("is_stale_for_session", prompt_text)
         self.assertNotIn('"price": 100.0', prompt_text)
         self.assertNotIn('"volume_ratio": 1.0', prompt_text)
+
+        # 6. `SHOP.US`, `CSIQ.US`, `SZLS.US`, `.INX` must resolve to `"us"` (never misclassified as `"cn"` by `sh`/`sz`/`csi`
+        # prefixes), while `sh000001`, `sz399001`, `csi930955` remain `"cn"`.
+        from src.agent.tools.analysis_tools import _handle_analyze_trend, _handle_get_volume_analysis
+        from src.core.intraday_volume import resolve_agent_tool_market
+        from src.storage import DatabaseManager
+
+        for us_sym in ("SHOP.US", "CSIQ.US", "SZLS.US", "MU.US", "usSHOP", "usCSIQ", ".INX"):
+            self.assertEqual(resolve_agent_tool_market(us_sym), "us", us_sym)
+        for cn_sym in ("sh000001", "sz399001", "csi930955", "600519", "000001"):
+            self.assertEqual(resolve_agent_tool_market(cn_sym), "cn", cn_sym)
+
+        DatabaseManager.reset_instance()
+        alias_cold_db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            b25 = list(pd.bdate_range(end="2026-12-15", periods=25))
+            alias_net_df = pd.DataFrame(
+                {
+                    "date": [ts.date() for ts in b25] + [date(2026, 12, 16)],
+                    "open": [100.0] * 25 + [105.0],
+                    "high": [101.0] * 25 + [111.0],
+                    "low": [99.0] * 25 + [104.0],
+                    "close": [100.0 + i * 0.1 for i in range(25)] + [110.0],
+                    "volume": [1000] * 25 + [400],
+                }
+            )
+            alias_mgr = MagicMock()
+            alias_mgr.get_daily_data.return_value = (alias_net_df.copy(), "YfinanceFetcher")
+            for tricky_us in ("SHOP.US", "CSIQ.US"):
+                alias_mgr.get_realtime_quote.return_value = UnifiedRealtimeQuote(
+                    code=tricky_us,
+                    name=tricky_us,
+                    source=RealtimeSource.FUTU,
+                    price=100.0,
+                    change_pct=-1.0,
+                    volume_ratio=1.0,
+                    quote_date=None,
+                    provider_timestamp=None,
+                )
+                with patch("src.storage.get_db", return_value=alias_cold_db), \
+                     patch("src.services.history_loader._get_fetcher_manager", return_value=alias_mgr), \
+                     patch("src.agent.tools.data_tools._get_fetcher_manager", return_value=alias_mgr), \
+                     patch("src.core.trading_calendar.get_market_now", return_value=now_intraday):
+                    tr = _handle_analyze_trend(tricky_us)
+                    vol = _handle_get_volume_analysis(tricky_us, days=10)
+                    rt_out = _handle_get_realtime_quote(tricky_us)
+                self.assertEqual(tr["data_date"], "2026-12-15")
+                self.assertAlmostEqual(tr["volume_ratio_5d"], 1.0, places=2)
+                self.assertNotEqual(tr["volume_status"], VolumeStatus.SHRINK_VOLUME_UP.value)
+                self.assertAlmostEqual(vol["volume_ratio_vs_5d"], 1.0, places=2)
+                self.assertTrue(rt_out["is_unverified_for_session"])
+                self.assertIsNone(rt_out["price"])
+                self.assertIsNone(rt_out["volume_ratio"])
+        finally:
+            DatabaseManager.reset_instance()
+
+        # 7. Pipeline `analyze_stock` (Agent mode) with US aliases (`MU.US`, `SHOP.US`, `CSIQ.US`, `.INX`) during 11:15 ET
+        # intraday AND with `MU` across post-close (`Dec 16 17:15 ET` + `Dec 15`), weekend (`Sat Dec 19` + `Dec 17`),
+        # and holiday (`Christmas Dec 25` + `Dec 23`) must isolate obsolete/dateless quotes identically to `get_realtime_quote`.
+        for alias_code in ("MU.US", "SHOP.US", "CSIQ.US", ".INX"):
+            for bad_q in (
+                UnifiedRealtimeQuote(
+                    code=alias_code,
+                    name=alias_code,
+                    source=RealtimeSource.FUTU,
+                    price=100.0,
+                    change_pct=-1.0,
+                    volume_ratio=1.0,
+                    quote_date="2026-12-15",
+                ),
+                UnifiedRealtimeQuote(
+                    code=alias_code,
+                    name=alias_code,
+                    source=RealtimeSource.FUTU,
+                    price=100.0,
+                    change_pct=-1.0,
+                    volume_ratio=1.0,
+                    quote_date=None,
+                ),
+            ):
+                captured_contexts.clear()
+                agent_pipe.fetcher_manager.get_realtime_quote.return_value = bad_q
+                agent_pipe.fetcher_manager.get_stock_name.return_value = alias_code
+                agent_pipe.db.get_analysis_context.return_value = None
+                agent_pipe.db.get_latest_data.return_value = []
+                with patch("src.agent.factory.build_agent_executor") as mock_exec_factory, \
+                     patch.object(agent_pipe, "_ensure_agent_history", return_value=False), \
+                     patch.object(agent_pipe, "_load_persisted_intelligence_context", return_value=None), \
+                     patch("src.core.pipeline.get_market_now", return_value=now_intraday), \
+                     patch("src.core.trading_calendar.get_market_now", return_value=now_intraday):
+                    mock_exec_factory.return_value.run.side_effect = _capture_run
+                    alias_res = agent_pipe.analyze_stock(
+                        alias_code,
+                        report_type=ReportType.SIMPLE,
+                        query_id=f"q-alias-{alias_code}",
+                    )
+                self.assertIsNotNone(alias_res)
+                self.assertIsNone(alias_res.current_price)
+                self.assertIsNone(alias_res.change_pct)
+                self.assertNotIn("price", captured_contexts[-1]["realtime_quote"])
+
+        closed_session_cases = [
+            (datetime(2026, 12, 16, 17, 15, tzinfo=ny_tz), "2026-12-15", "2026-12-16"),
+            (datetime(2026, 12, 19, 12, 0, tzinfo=ny_tz), "2026-12-17", "2026-12-18"),
+            (datetime(2026, 12, 25, 12, 0, tzinfo=ny_tz), "2026-12-23", "2026-12-24"),
+        ]
+        for closed_now, obsolete_qd, valid_qd in closed_session_cases:
+            obsolete_q = UnifiedRealtimeQuote(
+                code="MU",
+                name="Micron Technology",
+                source=RealtimeSource.STOOQ,
+                price=100.0,
+                change_pct=-1.0,
+                volume_ratio=1.0,
+                quote_date=obsolete_qd,
+            )
+            valid_closed_q = UnifiedRealtimeQuote(
+                code="MU",
+                name="Micron Technology",
+                source=RealtimeSource.LONGBRIDGE,
+                price=115.0,
+                change_pct=3.5,
+                volume_ratio=1.25,
+                quote_date=valid_qd,
+            )
+            captured_contexts.clear()
+            agent_pipe.fetcher_manager.get_realtime_quote.return_value = obsolete_q
+            agent_pipe.fetcher_manager.get_stock_name.return_value = "Micron Technology"
+            agent_pipe.db.get_analysis_context.return_value = None
+            agent_pipe.db.get_latest_data.return_value = []
+            with patch("src.agent.factory.build_agent_executor") as mock_exec_factory, \
+                 patch.object(agent_pipe, "_ensure_agent_history", return_value=False), \
+                 patch.object(agent_pipe, "_load_persisted_intelligence_context", return_value=None), \
+                 patch("src.core.pipeline.get_market_now", return_value=closed_now), \
+                 patch("src.core.trading_calendar.get_market_now", return_value=closed_now):
+                mock_exec_factory.return_value.run.side_effect = _capture_run
+                obs_res = agent_pipe.analyze_stock(
+                    "MU",
+                    report_type=ReportType.SIMPLE,
+                    query_id=f"q-closed-obs-{obsolete_qd}",
+                )
+            self.assertIsNotNone(obs_res)
+            self.assertIsNone(obs_res.current_price)
+            self.assertIsNone(obs_res.change_pct)
+            self.assertTrue(captured_contexts[-1]["realtime_quote"]["is_stale_for_session"])
+            self.assertNotIn("price", captured_contexts[-1]["realtime_quote"])
+            obs_prompt = AgentExecutor.__new__(AgentExecutor)._build_user_message(
+                "请分析股票 MU",
+                context=captured_contexts[-1],
+            )
+            self.assertNotIn('"price": 100.0', obs_prompt)
+
+            # Valid latest-session quote on the same closed/weekend/holiday timestamp remains accepted.
+            captured_contexts.clear()
+            agent_pipe.fetcher_manager.get_realtime_quote.return_value = valid_closed_q
+            with patch("src.agent.factory.build_agent_executor") as mock_exec_factory, \
+                 patch.object(agent_pipe, "_ensure_agent_history", return_value=False), \
+                 patch.object(agent_pipe, "_load_persisted_intelligence_context", return_value=None), \
+                 patch("src.core.pipeline.get_market_now", return_value=closed_now), \
+                 patch("src.core.trading_calendar.get_market_now", return_value=closed_now):
+                mock_exec_factory.return_value.run.side_effect = _capture_run
+                ok_res = agent_pipe.analyze_stock(
+                    "MU",
+                    report_type=ReportType.SIMPLE,
+                    query_id=f"q-closed-ok-{valid_qd}",
+                )
+            self.assertIsNotNone(ok_res)
+            self.assertEqual(ok_res.current_price, 115.0)
+            self.assertEqual(ok_res.change_pct, 3.5)
+            self.assertEqual(captured_contexts[-1]["realtime_quote"]["price"], 115.0)
+            self.assertEqual(captured_contexts[-1]["realtime_quote"]["volume_ratio"], 1.25)
 
 
 if __name__ == "__main__":

@@ -263,8 +263,17 @@ def extract_realtime_detail_fields(context_snapshot: Any) -> Dict[str, Any]:
             phase_ctx = enhanced.get("market_phase_context")
             phase_summary = snapshot_obj.get("market_phase_summary")
             trend_ctx = enhanced.get("trend_analysis") or enhanced.get("trend_result")
+            phase_is_closed = (
+                (isinstance(phase_ctx, dict) and phase_ctx.get("is_partial_bar") is False)
+                or (isinstance(phase_summary, dict) and phase_summary.get("is_partial_bar") is False)
+            )
+            closed_eff_sd = (
+                (phase_ctx.get("effective_daily_bar_date") if isinstance(phase_ctx, dict) else None)
+                or (phase_summary.get("effective_daily_bar_date") if isinstance(phase_summary, dict) else None)
+            ) if phase_is_closed else None
             expected_sd = str(
-                (phase_ctx.get("session_date") if isinstance(phase_ctx, dict) else None)
+                closed_eff_sd
+                or (phase_ctx.get("session_date") if isinstance(phase_ctx, dict) else None)
                 or (phase_summary.get("session_date") if isinstance(phase_summary, dict) else None)
                 or (trend_ctx.get("volume_ratio_session_date") if isinstance(trend_ctx, dict) else None)
                 or ""

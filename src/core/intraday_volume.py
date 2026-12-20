@@ -140,6 +140,18 @@ _INELIGIBLE_QUOTE_METRIC_KEYS = (
 )
 
 
+_CN_NUMERIC_PREFIX_RE = re.compile(r"^(?:sh|sz|csi)\.?\d{5,6}(?:\.(?:sh|sz|csi))?$", re.IGNORECASE)
+_EXCHANGE_TO_MARKET = {
+    "US": "us",
+    "SH": "cn",
+    "SZ": "cn",
+    "BJ": "cn",
+    "CSI": "cn",
+    "HK": "hk",
+    "T": "jp",
+}
+
+
 def resolve_agent_tool_market(
     stock_code: str,
     *,
@@ -158,12 +170,13 @@ def resolve_agent_tool_market(
     raw = str(stock_code or "").strip()
     normalized = normalize_stock_code(raw)
     market = get_market_for_stock(normalized) or get_market_for_stock(raw)
-    if not market and raw.lower().startswith(("sh", "sz", "csi")):
-        market = "cn"
     if not market:
         parsed = analysis_target if analysis_target is not None else (parse_analysis_target(raw) if raw else None)
-        if parsed is not None and str(getattr(parsed, "exchange", "") or "").strip().upper() == "US":
-            market = "us"
+        if parsed is not None:
+            exch = str(getattr(parsed, "exchange", "") or "").strip().upper()
+            market = _EXCHANGE_TO_MARKET.get(exch)
+    if not market and _CN_NUMERIC_PREFIX_RE.match(raw):
+        market = "cn"
     if not market and quote is not None:
         market = get_market_for_stock(str(getattr(quote, "code", "") or "").strip())
         if not market:
