@@ -1898,4 +1898,131 @@ describe('stockPoolStore', () => {
     }));
     expect(useStockPoolStore.getState().selectedReport).toBeNull();
   });
+
+  it('preserves monotonic sequence isolation across resetDashboardState, protects ticker B from lowercase usb, guards autoSelectFirst, and validates SSE detail matches', async () => {
+    // 1. Pre-reset delayed request (requestId N) must NOT collide with post-reset selection
+    const preResetTslaDetail = createDeferred<typeof historyReport>();
+    vi.mocked(historyApi.getDetail).mockReturnValueOnce(preResetTslaDetail.promise);
+    const stalePreResetPromise = useStockPoolStore.getState().selectHistoryItem(99);
+
+    useStockPoolStore.getState().resetDashboardState();
+
+    const pinnedBReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 1,
+        queryId: 'q-b-1',
+        stockCode: 'B',
+        stockName: 'Barnes Group',
+        assetType: 'stock' as const,
+      },
+    };
+    const tslaReuseReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 91,
+        queryId: 'q-tsla-91',
+        stockCode: 'TSLA',
+        stockName: 'Tesla',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockResolvedValueOnce(pinnedBReport);
+    await useStockPoolStore.getState().selectHistoryItem(1, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    expect(useStockPoolStore.getState().selectedReport?.meta.stockCode).toBe('B');
+
+    preResetTslaDetail.resolve(tslaReuseReport);
+    const staleOutcome = await stalePreResetPromise;
+    expect(staleOutcome.status).toBe('stale');
+    expect(useStockPoolStore.getState().selectedReport?.meta.stockCode).toBe('B');
+
+    // 2. Submitting lowercase `usb` (U.S. Bancorp) must NOT unpin ticker `B`!
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-usb',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: 'usb',
+      stockName: 'U.S. Bancorp',
+      assetType: 'stock',
+    });
+    vi.mocked(historyApi.getList).mockResolvedValueOnce({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 2, stockCode: 'B', stockName: 'Barnes Group' },
+        { ...historyItem, id: 1, stockCode: 'B', stockName: 'Barnes Group' },
+      ],
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: 'B',
+      stockName: 'Barnes Group',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(1);
+
+    // 3. lockEmptyReportScope blocks delayed loadInitialHistory (autoSelectFirst)
+    useStockPoolStore.getState().resetDashboardState();
+    const delayedInitialList = createDeferred<{
+      total: number;
+      page: number;
+      limit: number;
+      items: typeof historyItem[];
+    }>();
+    vi.mocked(historyApi.getList).mockReturnValueOnce(delayedInitialList.promise);
+    const initialLoadPromise = useStockPoolStore.getState().loadInitialHistory();
+    useStockPoolStore.getState().lockEmptyReportScope();
+    delayedInitialList.resolve({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{ ...historyItem, id: 50, stockCode: 'TSLA', stockName: 'Tesla' }],
+    });
+    await initialLoadPromise;
+    expect(useStockPoolStore.getState().selectedReport).toBeNull();
+
+    // 4. Same-stock SSE auto-selection validates meta.id & stockCode so reused-PK TSLA detail on #91 is rejected
+    const fallbackMoutai90 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 90,
+        queryId: 'q-90',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 90 ? Promise.resolve(fallbackMoutai90) : Promise.resolve(tslaReuseReport)
+    ));
+    await useStockPoolStore.getState().selectHistoryItem(90, { isUserInitiated: true });
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(90);
+
+    vi.mocked(historyApi.getList).mockResolvedValueOnce({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 91, stockCode: '600519', stockName: '贵州茅台' },
+        { ...historyItem, id: 90, stockCode: '600519', stockName: '贵州茅台' },
+      ],
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    // #91 detail returned TSLA -> rejected cleanly, keeping 600519 #90 selected and error null!
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(90);
+    expect(useStockPoolStore.getState().error).toBeNull();
+  });
 });

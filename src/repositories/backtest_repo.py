@@ -190,84 +190,89 @@ class BacktestRepository:
         if not results:
             return 0
 
-        with self.db.get_session() as session:
-            try:
-                candidate_ids = sorted(
-                    {int(r.analysis_history_id) for r in results if r.analysis_history_id is not None}
-                )
-                live_rows = (
-                    session.execute(
-                        select(
-                            AnalysisHistory.id,
-                            AnalysisHistory.code,
-                            AnalysisHistory.query_id,
-                            AnalysisHistory.created_at,
-                        ).where(AnalysisHistory.id.in_(candidate_ids))
-                    ).all()
-                    if candidate_ids
-                    else []
-                )
-                live_snapshots: Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]] = {
-                    int(row_id): (row_code, row_query_id, row_created_at)
-                    for row_id, row_code, row_query_id, row_created_at in live_rows
-                }
+        def _write(session) -> int:
+            candidate_ids = sorted(
+                {int(r.analysis_history_id) for r in results if r.analysis_history_id is not None}
+            )
+            live_rows = (
+                session.execute(
+                    select(
+                        AnalysisHistory.id,
+                        AnalysisHistory.code,
+                        AnalysisHistory.query_id,
+                        AnalysisHistory.created_at,
+                    ).where(AnalysisHistory.id.in_(candidate_ids))
+                ).all()
+                if candidate_ids
+                else []
+            )
+            live_snapshots: Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]] = {
+                int(row_id): (row_code, row_query_id, row_created_at)
+                for row_id, row_code, row_query_id, row_created_at in live_rows
+            }
 
-                valid_results: List[BacktestResult] = []
-                for result in results:
-                    history_id = result.analysis_history_id
-                    if history_id is None:
-                        continue
-                    live_snapshot = live_snapshots.get(int(history_id))
-                    if live_snapshot is None:
-                        logger.warning(
-                            "Skipping backtest result for deleted analysis_history_id=%s",
-                            history_id,
-                        )
-                        continue
-                    expected_snapshot = (
-                        expected_snapshots.get(int(history_id))
-                        if expected_snapshots is not None
-                        else None
+            valid_results: List[BacktestResult] = []
+            for result in results:
+                history_id = result.analysis_history_id
+                if history_id is None:
+                    continue
+                live_snapshot = live_snapshots.get(int(history_id))
+                if live_snapshot is None:
+                    logger.warning(
+                        "Skipping backtest result for deleted analysis_history_id=%s",
+                        history_id,
                     )
-                    if expected_snapshot is not None and not self._matches_expected_snapshot(
-                        expected_snapshot,
-                        live_snapshot,
-                    ):
-                        logger.warning(
-                            "Skipping backtest result for replaced analysis_history_id=%s",
-                            history_id,
-                        )
-                        continue
-                    valid_results.append(result)
-
-                if not valid_results:
-                    return 0
-
-                if replace_existing:
-                    analysis_ids = sorted(
-                        {int(r.analysis_history_id) for r in valid_results if r.analysis_history_id is not None}
+                    continue
+                expected_snapshot = (
+                    expected_snapshots.get(int(history_id))
+                    if expected_snapshots is not None
+                    else None
+                )
+                if expected_snapshot is not None and not self._matches_expected_snapshot(
+                    expected_snapshot,
+                    live_snapshot,
+                ):
+                    logger.warning(
+                        "Skipping backtest result for replaced analysis_history_id=%s",
+                        history_id,
                     )
-                    key_pairs = sorted({(r.eval_window_days, r.engine_version) for r in valid_results})
+                    continue
+                valid_results.append(result)
 
-                    if analysis_ids and key_pairs:
-                        for window_days, engine_version in key_pairs:
-                            session.execute(
-                                delete(BacktestResult).where(
-                                    and_(
-                                        BacktestResult.analysis_history_id.in_(analysis_ids),
-                                        BacktestResult.eval_window_days == window_days,
-                                        BacktestResult.engine_version == engine_version,
-                                    )
+            if not valid_results:
+                return 0
+
+            if replace_existing:
+                analysis_ids = sorted(
+                    {int(r.analysis_history_id) for r in valid_results if r.analysis_history_id is not None}
+                )
+                key_pairs = sorted({(r.eval_window_days, r.engine_version) for r in valid_results})
+
+                if analysis_ids and key_pairs:
+                    for window_days, engine_version in key_pairs:
+                        session.execute(
+                            delete(BacktestResult).where(
+                                and_(
+                                    BacktestResult.analysis_history_id.in_(analysis_ids),
+                                    BacktestResult.eval_window_days == window_days,
+                                    BacktestResult.engine_version == engine_version,
                                 )
                             )
+                        )
 
-                session.add_all(valid_results)
+            session.add_all(valid_results)
+            return len(valid_results)
+
+        try:
+            if hasattr(self.db, "_run_write_transaction"):
+                return int(self.db._run_write_transaction("save_backtest_results_batch", _write))
+            with self.db.get_session() as session:
+                saved_count = _write(session)
                 session.commit()
-                return len(valid_results)
-            except Exception as exc:
-                session.rollback()
-                logger.error(f"Failed to batch save backtest results: {exc}")
-                raise
+                return saved_count
+        except Exception as exc:
+            logger.error(f"Failed to batch save backtest results: {exc}")
+            raise
 
     def get_results_paginated(
         self,

@@ -6967,4 +6967,250 @@ describe('HomePage', () => {
     });
     expect(screen.queryByText('已取消的迟到腾讯报告 #4')).not.toBeInTheDocument();
   });
+
+  it('rejects ticker B for lowercase usb, preserves empty-scope lock on typing, guards pre-index-ready SSE completions, and detaches stock-only detail fetch from stock-bar refreshes', async () => {
+    const tickerBReport = {
+      meta: {
+        id: 1,
+        queryId: 'q-b-1',
+        stockCode: 'B',
+        stockName: 'Barnes Group',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-25T10:00:00Z',
+      },
+      summary: {
+        analysisSummary: '绝不应被小写 usb 误当成 us 前缀匹配的 B 报告',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 80,
+      },
+    };
+    const tslaReport = {
+      meta: {
+        id: 777,
+        queryId: 'q-tsla-777',
+        stockCode: 'TSLA',
+        stockName: 'Tesla',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-26T10:00:00Z',
+      },
+      summary: {
+        analysisSummary: '输入字符或索引未就绪时绝不应自动抢选的特斯拉报告 #777',
+        operationAdvice: '卖出',
+        trendPrediction: '看空',
+        sentimentScore: 30,
+      },
+    };
+
+    // 1. /?stock=usb&recordId=1 rejects ticker B -> enters empty fallback -> typing in search input keeps empty-scope lock against TSLA SSE
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string; stockCode?: string } = {}) => {
+      if (params.reportType === 'market_review' || params.stockCode === 'USB' || params.stockCode === 'usb') {
+        return Promise.resolve({ total: 0, page: 1, limit: 20, items: [] });
+      }
+      return Promise.resolve({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [{ ...historyItem, id: 777, stockCode: 'TSLA', stockName: 'Tesla' }],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 1 ? Promise.resolve(tickerBReport) : Promise.resolve(tslaReport)
+    ));
+
+    const { unmount: unmountUsb } = render(
+      <MemoryRouter initialEntries={['/?stock=usb&recordId=1']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText('历史报告 #1 的标的与 usb 不匹配（已拦截），且当前暂无 usb 的可用历史报告。'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('绝不应被小写 usb 误当成 us 前缀匹配的 B 报告')).not.toBeInTheDocument();
+
+    // User types a character without submitting -> must NOT unlock empty scope!
+    const input = screen.getByRole('combobox');
+    fireEvent.change(input, { target: { value: 'NVDA' } });
+
+    const taskStreamOptions = vi.mocked(useTaskStream).mock.calls.at(-1)?.[0];
+    await act(async () => {
+      taskStreamOptions?.onTaskCompleted?.({
+        taskId: 'bg-tsla-typing',
+        stockCode: 'TSLA',
+        stockName: 'Tesla',
+        status: 'completed',
+        progress: 100,
+        reportType: 'detailed',
+        createdAt: '2026-03-26T10:00:00Z',
+      });
+    });
+    expect(screen.queryByText('输入字符或索引未就绪时绝不应自动抢选的特斯拉报告 #777')).not.toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).not.toHaveBeenCalledWith(777);
+    unmountUsb();
+
+    // 2. Pre-isStockIndexReady SSE completion must NOT render TSLA before exact recordId validation runs
+    useStockPoolStore.getState().resetDashboardState();
+    stockIndexLoading = true;
+    stockIndexLoaded = false;
+    stockIndexFallback = false;
+
+    const moutaiExact = {
+      meta: {
+        id: 101,
+        queryId: 'q-101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-10T10:00:00Z',
+      },
+      summary: {
+        analysisSummary: '索引就绪后才开始校验的茅台精确快照 #101',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 88,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 101 ? Promise.resolve(moutaiExact) : Promise.resolve(tslaReport)
+    ));
+
+    const { rerender: rerenderPreIndex, unmount: unmountPreIndex } = render(
+      <MemoryRouter initialEntries={['/?stock=600519&recordId=101']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    const preIndexStreamOptions = vi.mocked(useTaskStream).mock.calls.at(-1)?.[0];
+    await act(async () => {
+      preIndexStreamOptions?.onTaskCompleted?.({
+        taskId: 'bg-tsla-pre-index',
+        stockCode: 'TSLA',
+        stockName: 'Tesla',
+        status: 'completed',
+        progress: 100,
+        reportType: 'detailed',
+        createdAt: '2026-03-26T10:00:00Z',
+      });
+    });
+    expect(vi.mocked(historyApi.getDetail)).not.toHaveBeenCalledWith(777);
+
+    stockIndexLoading = false;
+    stockIndexLoaded = true;
+    rerenderPreIndex(
+      <MemoryRouter initialEntries={['/?stock=600519&recordId=101']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('索引就绪后才开始校验的茅台精确快照 #101')).toBeInTheDocument();
+    unmountPreIndex();
+
+    // 3. Stock-only deep link (`/?stock=AAPL&recordId=01`) does NOT restart detail #2 on stock-bar refresh
+    useStockPoolStore.getState().resetDashboardState();
+    vi.mocked(historyApi.getDetail).mockClear();
+    let resolveSlowAapl!: (value: typeof aaplReport2) => void;
+    const defaultMoutai1 = {
+      meta: {
+        id: 1,
+        queryId: 'q-moutai-1',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-26T12:00:00Z',
+      },
+      summary: {
+        analysisSummary: '初始列表首条茅台报告 #1',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 85,
+      },
+    };
+    const aaplReport2 = {
+      meta: {
+        id: 2,
+        queryId: 'q-aapl-2',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-26T11:00:00Z',
+      },
+      summary: {
+        analysisSummary: '不受侧栏刷新重复打断的苹果最新报告 #2',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 84,
+      },
+    };
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 2,
+      items: [
+        {
+          id: 1,
+          stockCode: '600519',
+          stockName: '贵州茅台',
+          reportType: 'detailed',
+          sentimentScore: 85,
+          operationAdvice: '买入',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-26T12:00:00Z',
+        },
+        {
+          id: 2,
+          stockCode: 'AAPL',
+          stockName: 'Apple',
+          reportType: 'detailed',
+          sentimentScore: 84,
+          operationAdvice: '买入',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-26T11:00:00Z',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 1, stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-26T12:00:00Z' },
+        { ...historyItem, id: 2, stockCode: 'AAPL', stockName: 'Apple', createdAt: '2026-03-26T11:00:00Z' },
+      ],
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 2) {
+        return new Promise((resolve) => {
+          resolveSlowAapl = resolve;
+        });
+      }
+      return Promise.resolve(defaultMoutai1);
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/?stock=AAPL&recordId=01']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(vi.mocked(historyApi.getDetail).mock.calls.filter(([id]) => id === 2)).toHaveLength(1);
+    });
+
+    await act(async () => {
+      await useStockPoolStore.getState().refreshStockBar();
+      await useStockPoolStore.getState().refreshHistory(true);
+    });
+
+    // Must NOT restart getDetail(2) on background stock-bar / history refresh!
+    expect(vi.mocked(historyApi.getDetail).mock.calls.filter(([id]) => id === 2)).toHaveLength(1);
+
+    await act(async () => {
+      resolveSlowAapl(aaplReport2);
+    });
+    expect(await screen.findByText('不受侧栏刷新重复打断的苹果最新报告 #2')).toBeInTheDocument();
+  });
 });

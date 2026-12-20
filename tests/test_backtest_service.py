@@ -3984,6 +3984,106 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertEqual(recent["total"], 0)
         self.assertEqual(recent["items"], [])
 
+    def test_save_results_batch_acquires_write_lock_before_verifying_snapshot_across_connections(self) -> None:
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from src.repositories.backtest_repo import BacktestRepository
+        from src.storage import BacktestResult, DatabaseManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "two_conn_backtest.db")
+            file_db = DatabaseManager(db_url=f"sqlite:///{db_path}")
+            try:
+                created_v1 = datetime(2024, 2, 1, 15, 0, 0)
+                with file_db.get_session() as session:
+                    row_v1 = AnalysisHistory(
+                        query_id="q_conn1_buy",
+                        code="601318",
+                        name="中国平安",
+                        report_type="detailed",
+                        sentiment_score=88,
+                        operation_advice="买入",
+                        trend_prediction="看多",
+                        created_at=created_v1,
+                    )
+                    session.add(row_v1)
+                    session.commit()
+                    target_id = row_v1.id
+
+                repo = BacktestRepository(file_db)
+                real_matches = repo._matches_expected_snapshot
+                lock_held_during_verify: list[bool] = []
+
+                def verify_under_sqlite_write_lock(expected, live):
+                    other_conn = sqlite3.connect(db_path, timeout=0.05)
+                    try:
+                        try:
+                            other_conn.execute("BEGIN IMMEDIATE")
+                            other_conn.rollback()
+                            lock_held_during_verify.append(False)
+                        except sqlite3.OperationalError:
+                            # Expected: connection 1 already holds BEGIN IMMEDIATE!
+                            lock_held_during_verify.append(True)
+                    finally:
+                        other_conn.close()
+                    return real_matches(expected, live)
+
+                from unittest.mock import patch
+                pending_result = BacktestResult(
+                    analysis_history_id=target_id,
+                    code="601318",
+                    analysis_date=date(2024, 2, 1),
+                    eval_window_days=1,
+                    engine_version="v1.2",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 2, 10, 10, 0, 0),
+                    operation_advice="买入",
+                )
+                with patch.object(repo, "_matches_expected_snapshot", side_effect=verify_under_sqlite_write_lock):
+                    saved = repo.save_results_batch(
+                        [pending_result],
+                        replace_existing=True,
+                        expected_snapshots={target_id: ("601318", "q_conn1_buy", created_v1)},
+                    )
+
+                self.assertEqual(saved, 1)
+                self.assertEqual(lock_held_during_verify, [True])
+
+                # If a second connection replaces the row BEFORE save_results_batch acquires BEGIN IMMEDIATE, save skips it
+                other_conn = sqlite3.connect(db_path)
+                try:
+                    other_conn.execute("DELETE FROM backtest_results WHERE analysis_history_id = ?", (target_id,))
+                    other_conn.execute("DELETE FROM analysis_history WHERE id = ?", (target_id,))
+                    other_conn.execute(
+                        "INSERT INTO analysis_history (id, query_id, code, name, report_type, operation_advice, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (target_id, "q_conn2_sell", "601318", "中国平安", "detailed", "卖出", "2024-02-02 15:00:00"),
+                    )
+                    other_conn.commit()
+                finally:
+                    other_conn.close()
+
+                saved_after_replace = repo.save_results_batch(
+                    [
+                        BacktestResult(
+                            analysis_history_id=target_id,
+                            code="601318",
+                            analysis_date=date(2024, 2, 1),
+                            eval_window_days=1,
+                            engine_version="v1.2",
+                            eval_status="completed",
+                            evaluated_at=datetime(2024, 2, 10, 10, 5, 0),
+                            operation_advice="买入",
+                        )
+                    ],
+                    replace_existing=True,
+                    expected_snapshots={target_id: ("601318", "q_conn1_buy", created_v1)},
+                )
+                self.assertEqual(saved_after_replace, 0)
+            finally:
+                file_db._engine.dispose()
+
 
 if __name__ == "__main__":
     unittest.main()
