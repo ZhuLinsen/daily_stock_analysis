@@ -1670,6 +1670,9 @@ class AgentOrchestrator:
             analysis_context_pack_summary = context.get("analysis_context_pack_summary")
             if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
                 ctx.meta["analysis_context_pack_summary"] = analysis_context_pack_summary
+            analysis_memory_section = context.get("analysis_memory_section")
+            if isinstance(analysis_memory_section, str) and analysis_memory_section.strip():
+                ctx.meta["analysis_memory_section"] = analysis_memory_section
 
             # Pre-populate data fields that the caller already has
             for data_key in (

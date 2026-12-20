@@ -2178,6 +2178,14 @@ class StockAnalysisPipeline:
             )
             if analysis_context_pack_summary:
                 initial_context["analysis_context_pack_summary"] = analysis_context_pack_summary
+            analysis_memory_section = build_analysis_memory_section(
+                code,
+                db=self.db,
+                report_language=report_language,
+                exclude_query_id=query_id,
+            )
+            if analysis_memory_section:
+                initial_context["analysis_memory_section"] = analysis_memory_section
 
             # 运行 Agent
             if report_language in ("en", "ko"):
