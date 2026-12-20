@@ -225,7 +225,12 @@ class _StopGuardedSDKLoop:
         return getattr(self._loop, name)
 
 from bot.models import BotMessage, BotResponse, ChatType
-from src.formatters import PAGE_MARKER_PREFIX, format_feishu_markdown_blocks
+from src.formatters import (
+    FeishuMarkdownNode,
+    PAGE_MARKER_PREFIX,
+    format_feishu_markdown_blocks,
+    format_feishu_markdown_tree,
+)
 from src.config import get_config
 
 
@@ -614,10 +619,70 @@ class FeishuReplyClient:
             start = lo
         return parts
 
+    @staticmethod
+    def _join_stack_prefix(
+        stack: list[FeishuMarkdownNode],
+        count: int,
+        *,
+        include_first_sep: bool,
+    ) -> str:
+        top_idx = len(stack) - 1
+        first = stack[top_idx]
+        parts = [f"{first.sep}{first.text}" if include_first_sep else first.text]
+        for offset in range(1, count):
+            node = stack[top_idx - offset]
+            parts.append(node.sep)
+            parts.append(node.text)
+        return "".join(parts)
+
+    @staticmethod
+    def _split_leaf_lines(block: str, first_sep: str = "") -> list[FeishuMarkdownNode]:
+        line_nodes: list[FeishuMarkdownNode] = []
+        pending_sep = ""
+        for sub_line in block.split("\n"):
+            if not sub_line.strip():
+                if line_nodes:
+                    pending_sep += "\n"
+                continue
+            sep = (pending_sep + "\n") if line_nodes else first_sep
+            line_nodes.append(FeishuMarkdownNode(sep=sep, text=sub_line, children=()))
+            pending_sep = ""
+        return line_nodes
+
     @classmethod
-    def _pack_items(
+    def _max_fitting_prefix_count(
         cls,
-        items: list[tuple[str, str]],
+        stack: list[FeishuMarkdownNode],
+        page_num: int,
+        fits_for_page: Callable[[str, int], bool],
+        *,
+        prefix_text: Optional[str] = None,
+    ) -> int:
+        total = len(stack)
+        include_first_sep = prefix_text is not None
+
+        def _candidate(count: int) -> str:
+            joined = cls._join_stack_prefix(stack, count, include_first_sep=include_first_sep)
+            return f"{prefix_text}{joined}" if prefix_text is not None else joined
+
+        lo = 1
+        step = 1
+        while lo + step <= total and fits_for_page(_candidate(lo + step), page_num):
+            lo += step
+            step *= 2
+        hi = min(total, lo + step - 1) if lo + step <= total else total
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits_for_page(_candidate(mid), page_num):
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    @classmethod
+    def _pack_nodes(
+        cls,
+        nodes: list[FeishuMarkdownNode],
         fits_for_page: Callable[[str, int], bool],
         max_step: int,
         *,
@@ -625,30 +690,37 @@ class FeishuReplyClient:
         base_fits: Optional[Callable[[str], bool]] = None,
     ) -> Optional[list[str]]:
         chunks: list[str] = []
-        idx = 0
-        total = len(items)
-        while idx < total:
+        stack: list[FeishuMarkdownNode] = list(reversed(nodes))
+        cur_text: Optional[str] = None
+
+        while stack:
             page_num = start_page + len(chunks)
-            block = items[idx][1]
-            if not fits_for_page(block, page_num):
-                # Never split an intact atomic block or line just to make room for page numbers.
-                if base_fits is not None and base_fits(block):
+            head = stack[-1]
+
+            if cur_text is None:
+                if fits_for_page(head.text, page_num):
+                    count = cls._max_fitting_prefix_count(stack, page_num, fits_for_page)
+                    cur_text = cls._join_stack_prefix(stack, count, include_first_sep=False)
+                    del stack[len(stack) - count :]
+                    continue
+
+                if head.children:
+                    stack.pop()
+                    stack.extend(reversed(head.children))
+                    continue
+
+                # Never split an intact atomic leaf (wide-table record, closed fence, or line)
+                # just to make room for page numbers.
+                if base_fits is not None and base_fits(head.text):
                     return None
-                # Atomic block itself exceeds one page: fall back to splitting by line,
-                # and only split at character boundaries for lines that still exceed budget.
-                if "\n" in block:
-                    sub_items: list[tuple[str, str]] = []
-                    pending_sep = ""
-                    for sub_line in block.split("\n"):
-                        if not sub_line.strip():
-                            if sub_items:
-                                pending_sep += "\n"
-                            continue
-                        sep = (pending_sep + "\n") if sub_items else ""
-                        sub_items.append((sep, sub_line))
-                        pending_sep = ""
-                    sub_chunks = cls._pack_items(
-                        sub_items,
+
+                stack.pop()
+                if "\n" in head.text:
+                    sub_nodes = cls._split_leaf_lines(head.text)
+                    if not sub_nodes:
+                        continue
+                    sub_chunks = cls._pack_nodes(
+                        sub_nodes,
                         fits_for_page,
                         max_step,
                         start_page=page_num,
@@ -659,41 +731,65 @@ class FeishuReplyClient:
                     chunks.extend(sub_chunks)
                 else:
                     line_chunks = cls._split_oversized_line(
-                        block, page_num, fits_for_page, max_step,
+                        head.text, page_num, fits_for_page, max_step,
                     )
                     if line_chunks is None:
                         return None
                     chunks.extend(line_chunks)
-                idx += 1
                 continue
 
-            lo = idx + 1
-            step = 1
-            while lo + step <= total and fits_for_page(
-                cls._join_blocks(items, idx, lo + step), page_num,
-            ):
-                lo += step
-                step *= 2
-            hi = min(total, lo + step - 1) if lo + step <= total else total
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if fits_for_page(cls._join_blocks(items, idx, mid), page_num):
-                    lo = mid
-                else:
-                    hi = mid - 1
-            chunks.append(cls._join_blocks(items, idx, lo))
-            idx = lo
+            if fits_for_page(f"{cur_text}{head.sep}{head.text}", page_num):
+                count = cls._max_fitting_prefix_count(
+                    stack, page_num, fits_for_page, prefix_text=cur_text,
+                )
+                added = cls._join_stack_prefix(stack, count, include_first_sep=True)
+                cur_text = f"{cur_text}{added}"
+                del stack[len(stack) - count :]
+                continue
+
+            head_fits_next_page = fits_for_page(head.text, page_num + 1) or (
+                base_fits is not None and not head.children and base_fits(head.text)
+            )
+            if not head_fits_next_page and head.children:
+                stack.pop()
+                stack.extend(reversed(head.children))
+                continue
+
+            chunks.append(cur_text)
+            cur_text = None
+
+        if cur_text is not None:
+            chunks.append(cur_text)
         return chunks
+
+    @classmethod
+    def _pack_items(
+        cls,
+        items: list[tuple[str, str]],
+        fits_for_page: Callable[[str, int], bool],
+        max_step: int,
+        *,
+        start_page: int = 1,
+        base_fits: Optional[Callable[[str], bool]] = None,
+    ) -> Optional[list[str]]:
+        leaf_nodes = [FeishuMarkdownNode(sep=sep, text=block, children=()) for sep, block in items]
+        return cls._pack_nodes(
+            leaf_nodes,
+            fits_for_page,
+            max_step,
+            start_page=start_page,
+            base_fits=base_fits,
+        )
 
     def _send_text_pages(
         self, text: str, send_func: Callable[[str], bool], *,
         chat_id: str = "", at_user: bool = False, user_id: Optional[str] = None,
     ) -> bool:
-        """先转换整张表，按完整微卡片记录与行分页。发送前同时检查正文预算与转义后的请求体。"""
-        items = format_feishu_markdown_blocks(text)
-        if not items:
+        """先转换整张表，再按分隔线/标题层级/微卡片记录与行分页，同时校验正文与转义后的请求体。"""
+        nodes = format_feishu_markdown_tree(text)
+        if not nodes:
             return False
-        content = "".join(f"{sep}{block}" for sep, block in items)
+        content = nodes[0].text + "".join(f"{node.sep}{node.text}" for node in nodes[1:])
 
         def fits(chunk: str) -> bool:
             if len(chunk.encode("utf-8")) > self._max_bytes:
@@ -717,8 +813,8 @@ class FeishuReplyClient:
             ) -> bool:
                 return fits(f"{chunk}{PAGE_MARKER_PREFIX} {page_num}/{placeholder}")
 
-            candidate_chunks = self._pack_items(
-                items,
+            candidate_chunks = self._pack_nodes(
+                nodes,
                 fits_marked,
                 max_step,
                 base_fits=fits,
@@ -740,8 +836,8 @@ class FeishuReplyClient:
             total_digits = needed_digits
 
         if chunks is None:
-            chunks = self._pack_items(
-                items,
+            chunks = self._pack_nodes(
+                nodes,
                 lambda chunk, _page_num: fits(chunk),
                 max_step,
             )

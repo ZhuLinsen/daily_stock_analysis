@@ -501,6 +501,34 @@ class TestNotificationMarkdownFormatters(unittest.TestCase):
         )
         self.assertEqual(format_feishu_markdown(literal_marker), literal_marker)
 
+    def test_format_feishu_markdown_tree_preserves_text_and_ignores_dividers_inside_fences(self):
+        from src.formatters import format_feishu_markdown_tree
+
+        sample = (
+            "# 日报标题\n\n"
+            "---\n\n"
+            "## 🟢 民生银行 (600016)\n\n"
+            "~~~yaml\n"
+            "---\n"
+            "# fence comment must not split section\n"
+            "stop_loss: 26.25\n"
+            "~~~\n\n"
+            "| 点位 | 价格 |\n"
+            "|---|---|\n"
+            "| 止损位 | 26.25 |\n\n"
+            "---\n\n"
+            "## 🟢 日照港 (600017)\n\n"
+            "• 观望"
+        )
+        nodes = format_feishu_markdown_tree(sample)
+        # Exactly 3 divider-separated top-level sections: Header, 600016 (incl. fenced ---), and 600017.
+        self.assertEqual(len(nodes), 3)
+        reconstructed = nodes[0].text + "".join(f"{n.sep}{n.text}" for n in nodes[1:])
+        self.assertEqual(reconstructed, format_feishu_markdown(sample))
+        self.assertIn("**🟢 民生银行 (600016)**", nodes[1].text)
+        self.assertIn("• 止损位：26.25", nodes[1].text)
+        self.assertNotIn("600017", nodes[1].text)
+
     def test_feishu_formatter_preserves_empty_table_cells(self):
         text = (
             "| Header1 | Header2 | Header3 |\n"

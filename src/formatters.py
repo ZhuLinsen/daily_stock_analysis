@@ -7,6 +7,7 @@
 提供各种内容格式化工具函数，用于将通用格式转换为平台特定格式。
 """
 
+from dataclasses import dataclass
 import html as _html
 from html.parser import HTMLParser
 import re
@@ -1396,13 +1397,34 @@ def _parse_commonmark_fence_line(line: str) -> Tuple[str, int, bool]:
     return ch, fence_len, is_closing
 
 
-def _format_feishu_markdown_entries_unprotected(
+@dataclass(frozen=True)
+class FeishuMarkdownNode:
+    """Hierarchical section/block node over formatted Feishu Markdown."""
+
+    sep: str
+    text: str
+    children: Tuple["FeishuMarkdownNode", ...] = ()
+
+
+def _format_feishu_markdown_tagged_entries_unprotected(
     raw_lines: List[str],
     *,
     group_wide_rows: bool = False,
-) -> List[str]:
-    entries: List[str] = []
+) -> List[Tuple[str, str, int]]:
+    tagged: List[Tuple[str, str, int]] = []
     table_buffer: List[str] = []
+
+    def _flush_table() -> None:
+        nonlocal table_buffer
+        if not table_buffer:
+            return
+        table_entries: List[str] = []
+        _flush_table_as_key_value_rows(
+            table_buffer, table_entries, bullet="•", group_wide_rows=group_wide_rows,
+        )
+        for item in table_entries:
+            tagged.append((item, "leaf", 0))
+        table_buffer = []
 
     for raw_line in raw_lines:
         line = raw_line.rstrip()
@@ -1413,51 +1435,59 @@ def _format_feishu_markdown_entries_unprotected(
             continue
 
         # 刷新表格缓冲区
-        if table_buffer:
-            _flush_table_as_key_value_rows(
-                table_buffer, entries, bullet="•", group_wide_rows=group_wide_rows,
-            )
-            table_buffer = []
+        _flush_table()
 
+        kind = "leaf"
+        heading_level = 0
+        heading_match = re.match(r'^(#{1,6})\s+', line)
         # 转换标题（# ## ### 等）
-        if re.match(r'^#{1,6}\s+', line):
-            title = re.sub(r'^#{1,6}\s+', '', line).strip()
-            line = f"**{title}**" if title else ""
+        if heading_match:
+            title = line[heading_match.end():].strip()
+            if title:
+                line = f"**{title}**"
+                kind = "heading"
+                heading_level = len(heading_match.group(1))
+            else:
+                line = ""
         # 转换引用块
         elif line.startswith('> '):
             quote = line[2:].strip()
             line = f"💬 {quote}" if quote else ""
         # 转换分隔线
-        elif line.strip() == '---':
+        elif line.strip() in ('---', '────────'):
             line = '────────'
+            kind = "divider"
         # 转换列表项
         elif line.startswith('- '):
             line = f"• {line[2:].strip()}"
 
-        entries.append(line)
+        tagged.append((line, kind, heading_level))
 
     # 处理末尾的表格
-    if table_buffer:
-        _flush_table_as_key_value_rows(
-            table_buffer, entries, bullet="•", group_wide_rows=group_wide_rows,
-        )
+    _flush_table()
 
-    return entries
+    return tagged
+
+
+def _format_feishu_markdown_entries_unprotected(
+    raw_lines: List[str],
+    *,
+    group_wide_rows: bool = False,
+) -> List[str]:
+    return [
+        entry
+        for entry, _kind, _lvl in _format_feishu_markdown_tagged_entries_unprotected(
+            raw_lines, group_wide_rows=group_wide_rows,
+        )
+    ]
 
 
 def _format_feishu_markdown_unprotected(content: str) -> str:
     return "\n".join(_format_feishu_markdown_entries_unprotected(content.splitlines())).strip()
 
 
-def format_feishu_markdown_blocks(content: str) -> List[Tuple[str, str]]:
-    """Format Feishu Markdown and return atomic ``(separator, block)`` units.
-
-    Uses a single-pass O(n) CommonMark fence scanner (no regex backtracking or
-    placeholder substitution) and formatter-native wide-table grouping so each
-    wide-table micro-card record and each closed fenced code block is emitted
-    as one atomic block. Joining ``sep + block`` matches
-    ``format_feishu_markdown(content)`` verbatim.
-    """
+def _format_feishu_markdown_tagged_blocks(content: str) -> List[Tuple[str, str, str, int]]:
+    """Format Feishu Markdown into ``(sep, block, kind, heading_level)`` items."""
     raw_lines = content.splitlines()
     n = len(raw_lines)
     if n == 0:
@@ -1476,7 +1506,7 @@ def format_feishu_markdown_blocks(content: str) -> List[Tuple[str, str]]:
             max_close_tilde[idx + 1], fence_len if is_closing and ch == "~" else 0
         )
 
-    entries: List[str] = []
+    entries: List[Tuple[str, str, int]] = []
     plain_lines: List[str] = []
     idx = 0
     while idx < n:
@@ -1492,12 +1522,12 @@ def format_feishu_markdown_blocks(content: str) -> List[Tuple[str, str]]:
                     close_idx += 1
                 if plain_lines:
                     entries.extend(
-                        _format_feishu_markdown_entries_unprotected(
+                        _format_feishu_markdown_tagged_entries_unprotected(
                             plain_lines, group_wide_rows=True,
                         )
                     )
                     plain_lines = []
-                entries.append("\n".join(raw_lines[idx : close_idx + 1]))
+                entries.append(("\n".join(raw_lines[idx : close_idx + 1]), "leaf", 0))
                 idx = close_idx + 1
                 continue
         plain_lines.append(raw_lines[idx])
@@ -1505,34 +1535,115 @@ def format_feishu_markdown_blocks(content: str) -> List[Tuple[str, str]]:
 
     if plain_lines:
         entries.extend(
-            _format_feishu_markdown_entries_unprotected(plain_lines, group_wide_rows=True)
+            _format_feishu_markdown_tagged_entries_unprotected(plain_lines, group_wide_rows=True)
         )
 
     # Trim outer whitespace identically to format_feishu_markdown().strip().
     start = 0
     end = len(entries)
-    while start < end and not entries[start].strip():
+    while start < end and not entries[start][0].strip():
         start += 1
-    while end > start and not entries[end - 1].strip():
+    while end > start and not entries[end - 1][0].strip():
         end -= 1
     if start >= end:
         return []
 
-    trimmed = entries[start:end]
-    trimmed[0] = trimmed[0].lstrip()
-    trimmed[-1] = trimmed[-1].rstrip()
+    trimmed = list(entries[start:end])
+    trimmed[0] = (trimmed[0][0].lstrip(), trimmed[0][1], trimmed[0][2])
+    trimmed[-1] = (trimmed[-1][0].rstrip(), trimmed[-1][1], trimmed[-1][2])
 
-    items: List[Tuple[str, str]] = []
+    items: List[Tuple[str, str, str, int]] = []
     pending_sep = ""
-    for entry in trimmed:
+    for entry, kind, lvl in trimmed:
         if not entry:
             if items:
                 pending_sep += "\n"
             continue
         sep = (pending_sep + "\n") if items else ""
-        items.append((sep, entry))
+        items.append((sep, entry, kind, lvl))
         pending_sep = ""
     return items
+
+
+def format_feishu_markdown_blocks(content: str) -> List[Tuple[str, str]]:
+    """Format Feishu Markdown and return atomic ``(separator, block)`` units.
+
+    Uses a single-pass O(n) CommonMark fence scanner (no regex backtracking or
+    placeholder substitution) and formatter-native wide-table grouping so each
+    wide-table micro-card record and each closed fenced code block is emitted
+    as one atomic block. Joining ``sep + block`` matches
+    ``format_feishu_markdown(content)`` verbatim.
+    """
+    return [
+        (sep, block)
+        for sep, block, _kind, _lvl in _format_feishu_markdown_tagged_blocks(content)
+    ]
+
+
+def _partition_feishu_range(
+    items: List[Tuple[str, str, str, int]],
+    lo: int,
+    hi: int,
+) -> List[Tuple[int, int]]:
+    """Partition ``items[lo:hi]`` at the highest available structural boundary."""
+    # 1. Horizontal dividers ('---' -> '────────') keep per-stock / per-section blocks intact
+    #    while attaching each divider to the end of the section it closes.
+    divider_cuts = [k + 1 for k in range(lo, hi - 1) if items[k][2] == "divider"]
+    if divider_cuts:
+        bounds = [lo, *divider_cuts, hi]
+        return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+
+    # 2. Markdown headings (# -> ## -> ### -> #### -> ##### -> ######) keep each stock
+    #    or subsection (e.g. '## Stock (code)' or '### 作战计划') together with its details.
+    for target_level in range(1, 7):
+        heading_cuts = [
+            k
+            for k in range(lo + 1, hi)
+            if items[k][2] == "heading" and 0 < items[k][3] <= target_level
+        ]
+        if heading_cuts:
+            bounds = [lo, *heading_cuts, hi]
+            return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+
+    # 3. Blank-line paragraph boundaries ("\n\n"), keeping any trailing divider attached.
+    para_cuts = [
+        k
+        for k in range(lo + 1, hi)
+        if "\n\n" in items[k][0] and not (k == hi - 1 and items[k][2] == "divider")
+    ]
+    if para_cuts:
+        bounds = [lo, *para_cuts, hi]
+        return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+
+    # 4. Individual atomic leaf blocks (wide-table micro-card, closed fenced code block, or line).
+    return [(k, k + 1) for k in range(lo, hi)]
+
+
+def format_feishu_markdown_tree(content: str) -> List[FeishuMarkdownNode]:
+    """Format Feishu Markdown as a section-aware tree of ``FeishuMarkdownNode`` units.
+
+    Formats all tables and CommonMark fenced code blocks across the full document
+    first, then groups atomic blocks by horizontal divider (``---``), heading level
+    (``#``..``######``), paragraph, and leaf block so pagination keeps each stock
+    section or wide-table micro-card record intact whenever it fits on one card.
+    """
+    items = _format_feishu_markdown_tagged_blocks(content)
+    if not items:
+        return []
+
+    def _build_node(lo: int, hi: int) -> FeishuMarkdownNode:
+        if hi - lo == 1:
+            sep, block, _kind, _lvl = items[lo]
+            return FeishuMarkdownNode(sep=sep, text=block, children=())
+        sub_ranges = _partition_feishu_range(items, lo, hi)
+        children = tuple(_build_node(a, b) for a, b in sub_ranges)
+        text = children[0].text + "".join(f"{c.sep}{c.text}" for c in children[1:])
+        return FeishuMarkdownNode(sep=children[0].sep, text=text, children=children)
+
+    if len(items) == 1:
+        return [_build_node(0, 1)]
+    top_ranges = _partition_feishu_range(items, 0, len(items))
+    return [_build_node(a, b) for a, b in top_ranges]
 
 
 def format_feishu_markdown(content: str) -> str:

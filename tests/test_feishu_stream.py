@@ -221,7 +221,7 @@ def test_stream_tiny_budget_never_splits_a_unicode_character(monkeypatch):
 
 
 def test_stream_keeps_wide_table_micro_card_record_intact_across_pages(monkeypatch):
-    """OR-COR-6a23c2c3: keep a wide-table micro-card record (title + all metrics) intact on page 2."""
+    """OR-COR-6a23c2c3: keep wide-table sections and individual micro-card records intact across pages."""
     monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
     indices_md = (
         "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
@@ -236,22 +236,22 @@ def test_stream_keeps_wide_table_micro_card_record_intact_across_pages(monkeypat
     assert sz_record.startswith("• **深证成指**\n  ")
     assert len(sz_record.encode("utf-8")) == 157
 
-    # Construct a ~19,710-byte prefix followed by separator and the 2-index wide table
-    # so naive line splitting would cut inside the 深证成指 record (19,992 + 58 bytes).
+    # Subcase A: ~19,710-byte prefix followed by '---' divider and the 2-index wide table.
+    # Because the post-divider section (313 bytes) fits intact on page 2, the entire 2-index
+    # table moves cleanly to page 2 (matching baseline section pagination).
     prefix_lines = ["行情复盘：" + ("a" * 84) for _ in range(197)]
     prefix = "\n".join(prefix_lines)
-    # Fine-tune prefix length to exactly 19,710 UTF-8 bytes
     prefix += "x" * (19710 - len(prefix.encode("utf-8")))
     assert len(prefix.encode("utf-8")) == 19710
 
-    report = f"{prefix}\n---\n{indices_md}"
+    divider_report = f"{prefix}\n---\n{indices_md}"
 
     for mode in ("send_to_chat", "reply_text"):
         client = DummyFeishuReplyClient(max_bytes=20000)
         if mode == "send_to_chat":
-            assert client.send_to_chat("chat_1", report)
+            assert client.send_to_chat("chat_1", divider_report)
         else:
-            assert client.reply_text("msg_1", report, at_user=True, user_id="ou_user_1")
+            assert client.reply_text("msg_1", divider_report, at_user=True, user_id="ou_user_1")
 
         pages = [call["content"] for call in client.calls]
         assert len(pages) == 2
@@ -264,11 +264,93 @@ def test_stream_keeps_wide_table_micro_card_record_intact_across_pages(monkeypat
             card = client._interactive_card_json(page, call["at_user"], call["user_id"])
             assert client._app_card_wire_bytes(card, call["chat_id"] or "") <= 30000
 
-        # First record stays intact on page 1; second record (title + ALL metric lines) stays intact on page 2.
+        assert "上证指数" not in pages[0]
+        assert "深证成指" not in pages[0]
+        assert sh_record in pages[1]
+        assert sz_record in pages[1]
+        assert pages[1].startswith(sh_record)
+
+    # Subcase B: Within a single oversized section (no '---' divider), the first record fits on
+    # page 1 while the second record (title + ALL metric lines) moves intact to page 2.
+    same_section_report = f"{prefix}y{'z' * 40}\n{indices_md}"
+    for mode in ("send_to_chat", "reply_text"):
+        client = DummyFeishuReplyClient(max_bytes=20000)
+        if mode == "send_to_chat":
+            assert client.send_to_chat("chat_1", same_section_report)
+        else:
+            assert client.reply_text("msg_1", same_section_report, at_user=True, user_id="ou_user_1")
+
+        pages = [call["content"] for call in client.calls]
+        assert len(pages) == 2
+        assert pages[0].endswith("\n\n📄 1/2")
+        assert pages[1].endswith("\n\n📄 2/2")
         assert sh_record in pages[0]
         assert "深证成指" not in pages[0]
         assert sz_record in pages[1]
         assert pages[1].startswith(sz_record)
+
+
+def test_stream_keeps_stock_sections_and_heading_subsections_intact_across_pages(monkeypatch):
+    """OR-COR-1bf74939: divider-less multi-stock H2/H3 reports and oversized single-stock
+    reports must keep each fitting stock section (or H3 battle plan) together with its stop-loss.
+    """
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+
+    # 1. Multi-stock report using ## headings WITHOUT '---' dividers
+    stock_blocks = ["# 🎯 组合跟踪"]
+    for idx in range(18):
+        code = f"6000{idx:02d}"
+        stop_val = "26.25" if code == "600016" else f"{18.0 + idx:.2f}"
+        stock_blocks.append(
+            f"## 🟢 测试标的{idx:02d} ({code})\n\n"
+            f"### 📌 核心结论\n\n"
+            f"> **一句话决策**: {'趋势稳健回踩布局，量价配合良好。' * 28}\n\n"
+            f"### 🎯 作战计划\n\n"
+            f"| 点位 | 价格 |\n"
+            f"|---|---|\n"
+            f"| 理想买入 | 27.00 |\n"
+            f"| 止损位 | {stop_val} |\n"
+            f"| 目标位 | 29.80 |"
+        )
+    dividerless_report = "\n\n".join(stock_blocks)
+
+    client = DummyFeishuReplyClient(max_bytes=20000)
+    assert client.send_to_chat("chat_1", dividerless_report)
+    pages = [call["content"] for call in client.calls]
+    assert len(pages) >= 2
+    for page in pages:
+        assert len(page.encode("utf-8")) <= 20000
+        first_non_empty = next(ln for ln in page.splitlines() if ln.strip())
+        assert not first_non_empty.startswith("• 止损位")
+        assert not first_non_empty.startswith("• 目标位")
+
+    for idx in range(18):
+        code = f"6000{idx:02d}"
+        stop_val = "26.25" if code == "600016" else f"{18.0 + idx:.2f}"
+        header_pages = [i for i, p in enumerate(pages) if f"**🟢 测试标的{idx:02d} ({code})**" in p]
+        stop_pages = [i for i, p in enumerate(pages) if f"• 止损位：{stop_val}" in p]
+        assert len(header_pages) == 1
+        assert header_pages == stop_pages
+
+    # 2. Single oversized stock (> 20,000 bytes) still keeps its ### 🎯 作战计划 subsection intact
+    oversized_single_stock = (
+        "## 🟢 超长单股 (600016)\n\n"
+        f"### 📰 重要信息\n\n{'深度纪要内容。' * 947}\n\n"
+        "### 🎯 作战计划\n\n"
+        "**📍 操作点位**\n\n"
+        "| 点位 | 价格 |\n"
+        "|---|---|\n"
+        "| 理想买入 | 27.00 |\n"
+        "| 止损位 | 26.25 |\n"
+        "| 目标位 | 29.80 |"
+    )
+    client_single = DummyFeishuReplyClient(max_bytes=20000)
+    assert client_single.send_to_chat("chat_1", oversized_single_stock)
+    single_pages = [call["content"] for call in client_single.calls]
+    assert len(single_pages) == 2
+    assert "**🎯 作战计划**" in single_pages[1]
+    assert "• 理想买入：27.00" in single_pages[1]
+    assert "• 止损位：26.25" in single_pages[1]
 
 
 def test_stream_preserves_page_footers_near_budget_boundary_without_splitting_records(monkeypatch):
