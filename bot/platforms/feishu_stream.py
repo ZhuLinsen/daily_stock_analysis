@@ -225,7 +225,12 @@ class _StopGuardedSDKLoop:
         return getattr(self._loop, name)
 
 from bot.models import BotMessage, BotResponse, ChatType
-from src.formatters import PAGE_MARKER_PREFIX, format_feishu_markdown
+from src.formatters import (
+    MIN_MAX_BYTES,
+    PAGE_MARKER_PREFIX,
+    PAGE_MARKER_SAFE_BYTES,
+    format_feishu_markdown,
+)
 from src.config import get_config
 
 
@@ -577,11 +582,190 @@ class FeishuReplyClient:
             ), chat_id=chat_id,
         )
 
+    @staticmethod
+    def _split_atomic_blocks(content: str) -> list[tuple[str, str]]:
+        """Group formatted Feishu Markdown into atomic pagination blocks.
+
+        Keeps wide-table micro-card records (a ``• `` header/bullet line and its
+        two-space indented metric continuation lines) and closed fenced code blocks
+        together so pagination moves them whole to the next page whenever they fit.
+        Returns ``(separator, block)`` pairs preserving original newlines between
+        adjacent blocks on the same page.
+        """
+        lines = content.split("\n")
+        items: list[tuple[str, str]] = []
+        pending_sep = ""
+        i = 0
+        total = len(lines)
+
+        while i < total:
+            line = lines[i]
+            if not line:
+                if items:
+                    pending_sep += "\n"
+                i += 1
+                continue
+
+            if line.startswith("```"):
+                fence_len = len(line) - len(line.lstrip("`"))
+                if "`" not in line[fence_len:]:
+                    close_idx = -1
+                    fence_prefix = "`" * fence_len
+                    for j in range(i + 1, total):
+                        if (
+                            lines[j].startswith(fence_prefix)
+                            and not lines[j].lstrip("`").strip()
+                        ):
+                            close_idx = j
+                            break
+                    if close_idx > i:
+                        block = "\n".join(lines[i : close_idx + 1])
+                        sep = (pending_sep + "\n") if items else ""
+                        items.append((sep, block))
+                        pending_sep = ""
+                        i = close_idx + 1
+                        continue
+
+            if line.startswith("• "):
+                end = i + 1
+                while end < total and lines[end].startswith("  ") and lines[end].strip():
+                    end += 1
+                block = "\n".join(lines[i:end])
+                sep = (pending_sep + "\n") if items else ""
+                items.append((sep, block))
+                pending_sep = ""
+                i = end
+                continue
+
+            sep = (pending_sep + "\n") if items else ""
+            items.append((sep, line))
+            pending_sep = ""
+            i += 1
+
+        return items
+
+    @staticmethod
+    def _join_blocks(items: list[tuple[str, str]], start: int, end: int) -> str:
+        parts = [items[start][1]]
+        for idx in range(start + 1, end):
+            sep, block = items[idx]
+            parts.append(sep)
+            parts.append(block)
+        return "".join(parts)
+
+    @staticmethod
+    def _split_oversized_line(
+        line: str,
+        fits_page: Callable[[str], bool],
+        max_step: int,
+    ) -> Optional[list[str]]:
+        parts: list[str] = []
+        start = 0
+        total = len(line)
+        while start < total:
+            lo, hi = start, min(total, start + max_step)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if fits_page(line[start:mid]):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo <= start:
+                return None
+            parts.append(line[start:lo])
+            start = lo
+        return parts
+
+    @classmethod
+    def _pack_items(
+        cls,
+        items: list[tuple[str, str]],
+        fits_page: Callable[[str], bool],
+        max_step: int,
+    ) -> Optional[list[str]]:
+        chunks: list[str] = []
+        idx = 0
+        total = len(items)
+        while idx < total:
+            block = items[idx][1]
+            if not fits_page(block):
+                # Atomic block itself exceeds one page: fall back to splitting by line,
+                # and only split at character boundaries for lines that still exceed budget.
+                if "\n" in block:
+                    sub_items: list[tuple[str, str]] = []
+                    pending_sep = ""
+                    for sub_line in block.split("\n"):
+                        if not sub_line:
+                            if sub_items:
+                                pending_sep += "\n"
+                            continue
+                        sep = (pending_sep + "\n") if sub_items else ""
+                        sub_items.append((sep, sub_line))
+                        pending_sep = ""
+                    sub_chunks = cls._pack_items(sub_items, fits_page, max_step)
+                    if not sub_chunks:
+                        return None
+                    chunks.extend(sub_chunks)
+                else:
+                    line_chunks = cls._split_oversized_line(block, fits_page, max_step)
+                    if not line_chunks:
+                        return None
+                    chunks.extend(line_chunks)
+                idx += 1
+                continue
+
+            lo = idx + 1
+            step = 1
+            while lo + step <= total and fits_page(cls._join_blocks(items, idx, lo + step)):
+                lo += step
+                step *= 2
+            hi = min(total, lo + step - 1) if lo + step <= total else total
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if fits_page(cls._join_blocks(items, idx, mid)):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            chunks.append(cls._join_blocks(items, idx, lo))
+            idx = lo
+        return chunks
+
+    @staticmethod
+    def _can_use_page_markers(
+        items: list[tuple[str, str]],
+        fits: Callable[[str], bool],
+        fits_marked: Callable[[str], bool],
+    ) -> bool:
+        has_oversized_line = False
+        for _, block in items:
+            if fits(block):
+                # Never split an intact atomic block just to make room for page numbers.
+                if not fits_marked(block):
+                    return False
+                continue
+            if "\n" in block:
+                for sub_line in block.split("\n"):
+                    if not sub_line:
+                        continue
+                    if fits(sub_line):
+                        if not fits_marked(sub_line):
+                            return False
+                    else:
+                        has_oversized_line = True
+            else:
+                has_oversized_line = True
+
+        if has_oversized_line:
+            min_payload = "a" * max(1, MIN_MAX_BYTES - PAGE_MARKER_SAFE_BYTES)
+            if not fits_marked(min_payload):
+                return False
+        return True
+
     def _send_text_pages(
         self, text: str, send_func: Callable[[str], bool], *,
         chat_id: str = "", at_user: bool = False, user_id: Optional[str] = None,
     ) -> bool:
-        """先转换整张表，按行分页。发送前同时检查正文预算与转义后的请求体。"""
+        """先转换整张表，按完整微卡片记录与行分页。发送前同时检查正文预算与转义后的请求体。"""
         content = format_feishu_markdown(text)
 
         def fits(chunk: str) -> bool:
@@ -595,36 +779,53 @@ class FeishuReplyClient:
         if fits(content):
             return send_func(content)
 
-        chunks = []
-        start = 0
-        while start < len(content):
-            if content[start] == "\n":
-                start += 1
-                continue
-            # 二分查找能放进一张卡的最长前缀。按 Python 字符切片，避免拆开 UTF-8 编码。
-            lo, hi = start, min(len(content), start + self._max_bytes, start + _APP_MAX_REQUEST_BYTES)
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if fits(content[start:mid]):
-                    lo = mid
+        items = self._split_atomic_blocks(content)
+        if not items:
+            return False
+
+        max_step = min(self._max_bytes, _APP_MAX_REQUEST_BYTES)
+        chunks: Optional[list[str]] = None
+        digits = 1
+        for _ in range(4):
+            sample_num = "9" * digits
+            sample_marker = f"{PAGE_MARKER_PREFIX} {sample_num}/{sample_num}"
+
+            def fits_marked(chunk: str, marker: str = sample_marker) -> bool:
+                return fits(f"{chunk}{marker}")
+
+            if not self._can_use_page_markers(items, fits, fits_marked):
+                chunks = None
+                break
+            candidate_chunks = self._pack_items(items, fits_marked, max_step)
+            if not candidate_chunks:
+                chunks = None
+                break
+            needed_digits = len(str(len(candidate_chunks)))
+            if needed_digits <= digits:
+                marked = [
+                    f"{chunk}{PAGE_MARKER_PREFIX} {i}/{len(candidate_chunks)}"
+                    for i, chunk in enumerate(candidate_chunks, 1)
+                ]
+                if len(candidate_chunks) > 1 and all(fits(page) for page in marked):
+                    chunks = marked
                 else:
-                    hi = mid - 1
-            if lo <= start:
+                    chunks = candidate_chunks
+                break
+            digits = needed_digits
+
+        if chunks is None:
+            chunks = self._pack_items(items, fits, max_step)
+            if not chunks:
                 logger.error("[Feishu Stream] Card budget cannot fit one character")
                 return False
-            # 只在单行本身超限时才切行。分页边界取代换行，避免产生单独的空卡。
-            cut = content.rfind("\n", start, lo + 1) if lo < len(content) else -1
-            if cut > start:
-                chunks.append(content[start:cut])
-                start = cut + 1
-            else:
-                chunks.append(content[start:lo])
-                start = lo
+            if len(chunks) > 1:
+                marked = [
+                    f"{chunk}{PAGE_MARKER_PREFIX} {i}/{len(chunks)}"
+                    for i, chunk in enumerate(chunks, 1)
+                ]
+                if all(fits(page) for page in marked):
+                    chunks = marked
 
-        # 小预算下优先保留完整股票行和链接，不能为了页码拆行。
-        marked = [f"{chunk}{PAGE_MARKER_PREFIX} {i}/{len(chunks)}" for i, chunk in enumerate(chunks, 1)]
-        if all(fits(page) for page in marked):
-            chunks = marked
         success_count = 0
         for i, chunk in enumerate(chunks):
             if send_func(chunk):

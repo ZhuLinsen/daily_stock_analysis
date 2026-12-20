@@ -1169,11 +1169,11 @@ class NotificationService(
             # 创建回复客户端
             reply_client = FeishuReplyClient(app_id, app_secret)
 
+            # 整表交给回复客户端，转换成带列名的文本后再按卡片大小分页。
+            content = strip_hidden_markdown_metadata(content).strip()
             if viewmodel is not None and self._supports_viewmodel_kwarg(reply_client.send_to_chat):
                 return reply_client.send_to_chat(chat_id, content, viewmodel=viewmodel)
 
-            # 整表交给回复客户端，转换成带列名的文本后再按卡片大小分页。
-            content = strip_hidden_markdown_metadata(content).strip()
             return reply_client.send_to_chat(chat_id, content)
 
         except ImportError as e:

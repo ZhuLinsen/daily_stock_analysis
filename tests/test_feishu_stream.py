@@ -220,6 +220,159 @@ def test_stream_tiny_budget_never_splits_a_unicode_character(monkeypatch):
     assert not client.calls
 
 
+def test_stream_keeps_wide_table_micro_card_record_intact_across_pages(monkeypatch):
+    """OR-COR-6a23c2c3: keep a wide-table micro-card record (title + all metrics) intact on page 2."""
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    indices_md = (
+        "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+        "|------|------|--------|------|------|------|------|-----------|\n"
+        "| 上证指数 | 3000.62 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |\n"
+        "| 深证成指 | 9500.18 | 🔴 +1.68% | 9410.00 | 9540.20 | 9395.50 | 1.54% | 5810.45 |"
+    )
+    formatted_indices = format_feishu_markdown(indices_md)
+    idx_lines = formatted_indices.splitlines()
+    sh_record = "\n".join(idx_lines[:3])
+    sz_record = "\n".join(idx_lines[3:])
+    assert sz_record.startswith("• **深证成指**\n  ")
+    assert len(sz_record.encode("utf-8")) == 157
+
+    # Construct a ~19,710-byte prefix followed by separator and the 2-index wide table
+    # so naive line splitting would cut inside the 深证成指 record (19,992 + 58 bytes).
+    prefix_lines = ["行情复盘：" + ("a" * 84) for _ in range(197)]
+    prefix = "\n".join(prefix_lines)
+    # Fine-tune prefix length to exactly 19,710 UTF-8 bytes
+    prefix += "x" * (19710 - len(prefix.encode("utf-8")))
+    assert len(prefix.encode("utf-8")) == 19710
+
+    report = f"{prefix}\n---\n{indices_md}"
+
+    for mode in ("send_to_chat", "reply_text"):
+        client = DummyFeishuReplyClient(max_bytes=20000)
+        if mode == "send_to_chat":
+            assert client.send_to_chat("chat_1", report)
+        else:
+            assert client.reply_text("msg_1", report, at_user=True, user_id="ou_user_1")
+
+        pages = [call["content"] for call in client.calls]
+        assert len(pages) == 2
+        assert pages[0].endswith("\n\n📄 1/2")
+        assert pages[1].endswith("\n\n📄 2/2")
+
+        for call in client.calls:
+            page = call["content"]
+            assert len(page.encode("utf-8")) <= 20000
+            card = client._interactive_card_json(page, call["at_user"], call["user_id"])
+            assert client._app_card_wire_bytes(card, call["chat_id"] or "") <= 30000
+
+        # First record stays intact on page 1; second record (title + ALL metric lines) stays intact on page 2.
+        assert sh_record in pages[0]
+        assert "深证成指" not in pages[0]
+        assert sz_record in pages[1]
+        assert pages[1].startswith(sz_record)
+
+
+def test_stream_preserves_page_footers_near_budget_boundary_without_splitting_records(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    indices_md = (
+        "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+        "|------|------|--------|------|------|------|------|-----------|\n"
+        "| 上证指数 | 3000.62 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |\n"
+        "| 深证成指 | 9500.18 | 🔴 +1.68% | 9410.00 | 9540.20 | 9395.50 | 1.54% | 5810.45 |"
+    )
+    formatted_indices = format_feishu_markdown(indices_md)
+    idx_lines = formatted_indices.splitlines()
+    sh_record = "\n".join(idx_lines[:3])
+    sz_record = "\n".join(idx_lines[3:])
+
+    # Prefix + 上证指数 = 19,996 bytes (> 20,000 once "\n\n📄 1/2" is added).
+    # Marker-aware pagination should move 上证指数 cleanly to page 2 so both records stay intact with footers.
+    prefix_lines = ["a" * 99 for _ in range(198)]
+    prefix = "\n".join(prefix_lines)
+    target_prefix_bytes = 20000 - len(sh_record.encode("utf-8")) - 1 - 4
+    prefix += "b" * (target_prefix_bytes - len(prefix.encode("utf-8")))
+    report = f"{prefix}\n{indices_md}"
+
+    client = DummyFeishuReplyClient(max_bytes=20000)
+    assert client.send_to_chat("chat_1", report)
+    pages = [call["content"] for call in client.calls]
+    assert len(pages) == 2
+    assert pages[0].endswith("\n\n📄 1/2")
+    assert pages[1].endswith("\n\n📄 2/2")
+    assert all(len(page.encode("utf-8")) <= 20000 for page in pages)
+    assert sh_record in pages[1]
+    assert sz_record in pages[1]
+
+
+def test_stream_keeps_headerless_wide_table_micro_card_intact(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    snapshot_md = (
+        "| 收盘价 | 昨收 | 开盘 | 最高 | 最低 | 涨跌幅 |\n"
+        "|------|------|------|------|------|------|\n"
+        "| 23.50 | 23.10 | 23.20 | 24.10 | 23.00 | +1.73% |"
+    )
+    formatted_snapshot = format_feishu_markdown(snapshot_md)
+    assert "\n  " in formatted_snapshot
+
+    # Prefix leaves room for line 1 of the snapshot but not the full 2-line record.
+    prefix = "x" * 160
+    client = DummyFeishuReplyClient(max_bytes=240)
+    assert client.send_to_chat("chat_1", f"{prefix}\n{snapshot_md}")
+    pages = [call["content"] for call in client.calls]
+    assert len(pages) == 2
+    assert pages[0].endswith("\n\n📄 1/2")
+    assert pages[1].endswith("\n\n📄 2/2")
+    assert all(len(page.encode("utf-8")) <= 240 for page in pages)
+    assert formatted_snapshot in pages[1]
+
+
+def test_stream_falls_back_when_single_wide_table_record_exceeds_budget(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    indices_md = (
+        "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+        "|------|------|--------|------|------|------|------|-----------|\n"
+        "| 上证指数 | 3000.62 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |\n"
+        "| 深证成指 | 9500.18 | 🔴 +1.68% | 9410.00 | 9540.20 | 9395.50 | 1.54% | 5810.45 |"
+    )
+    formatted_lines = format_feishu_markdown(indices_md).splitlines()
+
+    # Subcase A: single 157-byte record exceeds 120-byte budget, but each line fits with page markers.
+    client_line = DummyFeishuReplyClient(max_bytes=120)
+    assert client_line.send_to_chat("chat_1", indices_md)
+    pages_line = [call["content"] for call in client_line.calls]
+    assert len(pages_line) > 2
+    assert all(len(page.encode("utf-8")) <= 120 for page in pages_line)
+    assert all(page.endswith(f"\n\n📄 {i}/{len(pages_line)}") for i, page in enumerate(pages_line, 1))
+    reconstructed = [
+        line
+        for page in pages_line
+        for line in page.split("\n\n📄")[0].splitlines()
+    ]
+    assert reconstructed == formatted_lines
+
+    # Subcase B: even an individual metric line (77 bytes) exceeds a 55-byte budget -> char fallback.
+    client_char = DummyFeishuReplyClient(max_bytes=55)
+    assert client_char.send_to_chat("chat_1", indices_md)
+    pages_char = [call["content"] for call in client_char.calls]
+    assert len(pages_char) > 4
+    assert all(len(page.encode("utf-8")) <= 55 for page in pages_char)
+    joined = "".join(page.split("\n\n📄")[0].replace("\n", "") for page in pages_char)
+    assert joined == "".join(formatted_lines)
+
+
+def test_stream_keeps_closed_fenced_code_block_intact_when_it_fits(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    code_block = "```python\nprice = 100.0\nvolume = 2000\n```"
+    report = f"{'a' * 140}\n\n{code_block}"
+    client = DummyFeishuReplyClient(max_bytes=170)
+    assert client.send_to_chat("chat_1", report)
+    pages = [call["content"] for call in client.calls]
+    assert len(pages) == 2
+    assert pages[0].endswith("\n\n📄 1/2")
+    assert pages[1].endswith("\n\n📄 2/2")
+    assert all(len(page.encode("utf-8")) <= 170 for page in pages)
+    assert code_block in pages[1]
+
+
 def test_send_to_chat_uses_legacy_feishu_markdown_formatter():
     client = DummyFeishuReplyClient(max_bytes=1000)
     text = "# 日报\n\n[详情](https://example.com/report)"
