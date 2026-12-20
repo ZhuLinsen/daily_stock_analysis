@@ -53,13 +53,17 @@ _MAX_SOURCE_LEN = 64
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
 _HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
-_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
-_MD_REF_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\[[^\]]*\]")
-_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _AUTOLINK_RE = re.compile(r"<(?:https?|ftp|javascript|data|mailto):[^>]*>", re.IGNORECASE)
-_RAW_URL_RE = re.compile(r"https?://[^\s,;)\]}]+", re.IGNORECASE)
+_RAW_URL_RE = re.compile(r"https?://[^\s,;)\]}\"'<>]+", re.IGNORECASE)
+_PROTO_REL_URL_RE = re.compile(
+    r"(?<![A-Za-z0-9_:])//[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s,;)\]}\"'<>]*)?"
+)
 _SENSITIVE_KV_RE = re.compile(
-    r"(?i)\b(?:api[_-]?key|access[_-]?token|token|secret|password|authorization|cookie|sendkey|webhook[_-]?url)\s*[:=]\s*\S+"
+    r"""(?i)(?:\\?["'`])?\b(?:api[_-]?key|apikey|api[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|"""
+    r"""session[_-]?token|license[_-]?key|private[_-]?key|secret[_-]?key|read[_-]?key|readkey|client[_-]?secret|"""
+    r"""token|secret|password|passwd|pwd|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie|"""
+    r"""send[_-]?key|sendkey|webhook[_-]?url|webhook)\b(?:\\?["'`])?\s*[:=]\s*"""
+    r"""(?:\\?["'`](?:(?:Bearer|Basic|Token|Digest)\s+)?[^"'`]+\\?["'`]|(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s,;}{\]]+)"""
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SENTINELS = (
@@ -204,6 +208,7 @@ class _ResolvedCandidate:
     traceable: bool = True
     unverified_provenance: bool = False
     conflicting_roles: bool = False
+    matched_stages: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -358,7 +363,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         ),
         evidence_source="curated_10k_2025",
         evidence_date="2025-12-31",
-        published_date="2026-02-28",
+        published_date="2026-02-13",
         diversified=True,
     ),
     ("us", "SCCO"): _CuratedCompanyProfile(
@@ -1082,15 +1087,25 @@ _NON_COMMODITY_DIVERSIFICATION_RE = re.compile(
     r"(?i)(?:锂电池|储能系统|软件服务|房地产|医药|白酒|光伏组件|风电整机|汽车整车|消费电子|智慧机场|"
     r"lithium\s+battery|energy\s+storage|software|real\s+estate|pharmaceutical|ev\s+manufacturing)"
 )
-_CLAUSE_SPLIT_RE = re.compile(r"[，,。；;！!？?\n\r]+|(?i:\b(?:but|whereas|while)\b)")
-_NEGATION_PREFIX_RE = re.compile(
-    r"(?i)(?:不从事|未从事|不再从事|不涉及|未涉及|不开展|未开展|不生产|不经营|已剥离|剥离了?|已退出|退出|已出售|已转让|"
-    r"无自产|非自产|不含|不包括|并非|不是|"
-    r"does\s+not|do\s+not|did\s+not|not\s+engage|not\s+involved|no\s+longer|without|exclud(?:ing|es)|divested|exited)"
+_STATEMENT_SPLIT_RE = re.compile(r"[；;。！!？?\n\r]+")
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[，,]+|(?i:\b(?:but|whereas|while)\b)"
+    r"|(?=\s*[（(]?\s*(?:不含|不包括|但排除|除外))"
+    r"|(?i:(?=\s*[（(]?\s*\b(?:excluding|without)\b))"
+)
+_CLAUSE_NEGATION_RE = re.compile(
+    r"(?i)(?:不从事|未从事|不再从事|不涉及|未涉及|不开展|未开展|不生产|不经营|不拥有|无自产|无矿山|无自有|"
+    r"非自产|非铜|非金|非银|非油|不含|不包括|并非|不是|"
+    r"已剥离|剥离了?|拟剥离|已退出|退出了?|已出售|已转让|已关停|已停产|停产|终止经营|不再保留|"
+    r"^无|(?<![A-Za-z0-9])无(?=自产|自有|矿产|铜矿|金矿|银矿|油气|原油)|"
+    r"\b(?:does\s+not|do\s+not|did\s+not|not\s+engage|not\s+involved|no\s+longer|no\s+self[- ]?mined|no\s+mined|"
+    r"without|exclud(?:ing|ed|es)|divested|disposed|exited|ceased|discontinued|shut\s+down|non-operating)\b)"
 )
 _NON_OPERATING_SERVICE_CLAUSE_RE = re.compile(
     r"(?i)(?:软件|信息化|系统集成|SaaS|云平台|管理咨询|技术咨询|咨询服务|设计院|认证服务|培训服务|广告|猎头|招聘|证券研究|财经媒体|ERP|"
-    r"software|it\s+services?|consulting|cloud\s+platform|information\s+technology)"
+    r"设备|装备|机械|维护|维修|检修|运维|工程承包|工程施工|工程设计|勘察设计|选矿药剂|爆破服务|监理|"
+    r"\b(?:software|it\s+services?|consulting|cloud\s+platform|information\s+technology|"
+    r"equipment|machinery|maintenance|repair|epc\s+contractor|engineering\s+services?)\b)"
 )
 _HEDGING_NEGATED_RE = re.compile(
     r"(?i)(?:未披露套保|套保比例不明|套保比例未披露|无套保披露|hedg(?:e|ing)\s+ratio\s+(?:undisclosed|unknown|not\s+disclosed))"
@@ -1104,6 +1119,23 @@ _HEDGING_DISCLOSED_RE = re.compile(
 _PRICING_CYCLE_DISCLOSED_RE = re.compile(
     r"(?i)(?:调价周期\s*[:：约为]?\s*\d|月度均价结算|点价周期\s*[:：约为]?\s*\d|(?:order\s+)?repricing\s+cycle\s*(?:of|is|[:=])?\s*\d)"
 )
+_ASSET_MENTION_PATTERNS: Dict[str, re.Pattern[str]] = {
+    "COPPER": re.compile(r"(?i)(?:铜|\bcopper\b)"),
+    "GOLD": re.compile(r"(?i)(?:黄金|金矿|金价|\bgold\b)"),
+    "SILVER": re.compile(r"(?i)(?:白银|银粉|银浆|银价|\bsilver\b)"),
+    "CRUDE_OIL": re.compile(r"(?i)(?:原油|航油|燃油|成品油|油气|\bcrude\b|\bjet\s+fuel\b|\bbunker\b)"),
+}
+_ROLE_STAGE_MAP: Dict[CommodityLinkRole, str] = {
+    "upstream_miner": "upstream",
+    "upstream_producer": "upstream",
+    "midstream_smelter": "midstream",
+    "midstream_refiner": "midstream",
+    "downstream_cable_fabricator": "downstream",
+    "downstream_processor": "downstream",
+    "downstream_consumer": "downstream",
+    "integrated_producer_processor": "integrated",
+    "industry_only": "unknown",
+}
 
 _PROFILE_BUSINESS_KEYS = frozenset(
     {
@@ -1147,19 +1179,78 @@ _DATE_META_KEYS: Tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 # Sanitization and canonicalization helpers
 # ---------------------------------------------------------------------------
+def _find_balanced_close(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _strip_markdown_images_and_links(text: str) -> str:
+    """Strip Markdown images and links (including nested brackets and // URLs) in O(N) time."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        is_img = text[i] == "!" and (i + 1 < n) and text[i + 1] == "["
+        is_lnk = text[i] == "["
+        if is_img or is_lnk:
+            bracket_start = i + 1 if is_img else i
+            bracket_end = _find_balanced_close(text, bracket_start, "[", "]")
+            if bracket_end != -1:
+                inner_label = text[bracket_start + 1 : bracket_end]
+                next_idx = bracket_end + 1
+                if next_idx < n and text[next_idx] == "(":
+                    paren_end = _find_balanced_close(text, next_idx, "(", ")")
+                    if paren_end != -1:
+                        cleaned_inner = _strip_markdown_images_and_links(inner_label).strip()
+                        if cleaned_inner:
+                            out.append(cleaned_inner)
+                        i = paren_end + 1
+                        continue
+                elif next_idx < n and text[next_idx] == "[":
+                    ref_end = _find_balanced_close(text, next_idx, "[", "]")
+                    if ref_end != -1:
+                        cleaned_inner = _strip_markdown_images_and_links(inner_label).strip()
+                        if cleaned_inner:
+                            out.append(cleaned_inner)
+                        i = ref_end + 1
+                        continue
+            if is_img:
+                out.append("[")
+                i += 2
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
 def sanitize_linkage_text(value: Any, *, max_len: int = _MAX_TEXT_LEN) -> str:
     """Sanitize untrusted external text: strip control chars, images/links/HTML, secrets, sentinels, and bound length."""
     text = _CONTROL_CHARS_RE.sub(" ", str(value or "")).strip()
     if not text:
         return ""
-    text = _MD_IMAGE_RE.sub(r"\1", text)
-    text = _MD_REF_IMAGE_RE.sub(r"\1", text)
-    text = _MD_LINK_RE.sub(r"\1", text)
+    text = _strip_markdown_images_and_links(text)
     text = _AUTOLINK_RE.sub(" ", text)
     text = _HTML_TAG_RE.sub(" ", text)
+    text = _SENSITIVE_KV_RE.sub("[REDACTED]", text)
     text = sanitize_decision_signal_text(text)
     text = _RAW_URL_RE.sub("[REDACTED_URL]", text)
+    text = _PROTO_REL_URL_RE.sub("[REDACTED_URL]", text)
     text = _SENSITIVE_KV_RE.sub("[REDACTED]", text)
+    text = text.replace("![", "[")
     for sentinel in _SENTINELS:
         text = text.replace(sentinel, sentinel.replace("_", r"\_"))
     text = re.sub(r"\s{2,}", " ", text).strip()
@@ -1210,32 +1301,72 @@ def _parse_iso_date_obj(value: Any) -> Optional[date]:
         return None
 
 
-def _resolve_reference_date(
+def _parse_timestamp_utc(value: Any, *, market: str = "cn") -> Optional[datetime]:
+    """Parse an ISO timestamp carrying a time component to UTC (interpreting naive timestamps in market tz)."""
+    if isinstance(value, datetime):
+        dt_obj = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if len(text) <= 10 or ("T" not in text and "t" not in text and ":" not in text):
+            return None
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            dt_obj = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+
+    if dt_obj.tzinfo is None or dt_obj.utcoffset() is None:
+        tz_name = _MARKET_TIMEZONES.get(market, "UTC")
+        try:
+            dt_obj = dt_obj.replace(tzinfo=ZoneInfo(tz_name))
+        except Exception:
+            dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+    try:
+        return dt_obj.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _resolve_reference_cutoff(
     market_context: CrossAssetContext,
     stock_as_of: Optional[str],
-) -> Optional[date]:
-    """Determine point-in-time reference date so future filings/disclosures are rejected."""
+) -> Tuple[Optional[date], Optional[datetime]]:
+    """Determine point-in-time reference (date, cutoff_utc) so future filings/timestamps are rejected."""
     market = str(market_context.market or "cn").strip().lower() or "cn"
     trade_dt = _parse_iso_date_obj(market_context.trade_date)
     cutoff_dt: Optional[date] = None
+    cutoff_utc: Optional[datetime] = None
     raw_cutoff = getattr(market_context, "cutoff_at", None)
     if isinstance(raw_cutoff, datetime) and raw_cutoff.tzinfo is not None and raw_cutoff.utcoffset() is not None:
+        cutoff_utc = raw_cutoff.astimezone(timezone.utc)
         tz_name = _MARKET_TIMEZONES.get(market, "UTC")
         try:
             cutoff_dt = raw_cutoff.astimezone(ZoneInfo(tz_name)).date()
         except Exception:
-            cutoff_dt = raw_cutoff.astimezone(timezone.utc).date()
+            cutoff_dt = cutoff_utc.date()
     elif isinstance(raw_cutoff, str) and raw_cutoff.strip():
-        cutoff_dt = _parse_iso_date_obj(raw_cutoff)
+        cutoff_utc = _parse_timestamp_utc(raw_cutoff, market=market)
+        if cutoff_utc is not None:
+            tz_name = _MARKET_TIMEZONES.get(market, "UTC")
+            try:
+                cutoff_dt = cutoff_utc.astimezone(ZoneInfo(tz_name)).date()
+            except Exception:
+                cutoff_dt = cutoff_utc.date()
+        else:
+            cutoff_dt = _parse_iso_date_obj(raw_cutoff)
 
     anchors = [d for d in (trade_dt, cutoff_dt) if d is not None]
-    if anchors:
-        return min(anchors)
-    return _parse_iso_date_obj(stock_as_of)
+    ref_date = min(anchors) if anchors else _parse_iso_date_obj(stock_as_of)
+    return ref_date, cutoff_utc
 
 
 def _clean_source_token(value: Any, default: str) -> str:
     cleaned = sanitize_linkage_text(value, max_len=_MAX_SOURCE_LEN)
+    cleaned = cleaned.replace("[REDACTED_URL]", "").replace("![", "").replace("](", " ").strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     return cleaned if cleaned else default
 
 
@@ -1260,14 +1391,35 @@ def canonicalize_stock_identity(market: Any, stock_code: Any) -> Tuple[str, str]
         return "us", upper[:-3]
 
     has_cn_qualifier = (
-        (upper.startswith(("SH.", "SZ.", "SS.", "BJ.")) and upper[3:].isdigit())
+        (upper.startswith(("SH.", "SZ.", "SS.", "BJ.")) and upper[3:].isdigit() and len(upper[3:]) == 6)
         or (
             upper.startswith(("SH", "SZ", "SS", "BJ"))
             and not upper.startswith(("SH.", "SZ.", "SS.", "BJ."))
             and upper[2:].isdigit()
+            and len(upper[2:]) == 6
         )
-        or (upper.endswith((".SH", ".SZ", ".SS", ".BJ")) and upper.rsplit(".", 1)[0].isdigit())
+        or (
+            upper.endswith((".SH", ".SZ", ".SS", ".BJ"))
+            and upper.rsplit(".", 1)[0].isdigit()
+            and len(upper.rsplit(".", 1)[0]) == 6
+        )
     )
+
+    if (
+        (upper.startswith(("SH.", "SZ.", "SS.", "BJ.")) and upper[3:].isdigit() and len(upper[3:]) != 6)
+        or (
+            upper.startswith(("SH", "SZ", "SS", "BJ"))
+            and not upper.startswith(("SH.", "SZ.", "SS.", "BJ."))
+            and upper[2:].isdigit()
+            and len(upper[2:]) != 6
+        )
+        or (
+            upper.endswith((".SH", ".SZ", ".SS", ".BJ"))
+            and upper.rsplit(".", 1)[0].isdigit()
+            and len(upper.rsplit(".", 1)[0]) != 6
+        )
+    ):
+        return norm_market, f"INVALID_CN_LEN:{upper}"
 
     normalized = upper
     try:
@@ -1287,13 +1439,13 @@ def canonicalize_stock_identity(market: Any, stock_code: Any) -> Tuple[str, str]
         return "tw", normalized
     if normalized.endswith(".AX"):
         return "au", normalized
-    if has_cn_qualifier and normalized.isdigit():
-        return "cn", normalized.zfill(6) if len(normalized) <= 6 else normalized
+    if has_cn_qualifier and normalized.isdigit() and len(normalized) == 6:
+        return "cn", normalized
 
     if norm_market == "hk" and normalized.isdigit() and 1 <= len(normalized) <= 5:
         return "hk", normalized.zfill(5)
     if norm_market == "cn" and normalized.isdigit():
-        return "cn", normalized.zfill(6) if len(normalized) <= 6 else normalized
+        return "cn", normalized if len(normalized) == 6 else f"INVALID_CN_LEN:{normalized}"
     if norm_market == "us" and re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", normalized):
         return "us", normalized
     if normalized.isalpha() and norm_market not in {"hk", "jp", "kr", "tw", "au"}:
@@ -1340,7 +1492,19 @@ def _extract_primary_iso_date(mapping: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
-def _is_future_dated_mapping(mapping: Mapping[str, Any], ref_date: Optional[date]) -> bool:
+def _is_future_dated_mapping(
+    mapping: Mapping[str, Any],
+    ref_date: Optional[date],
+    *,
+    cutoff_utc: Optional[datetime] = None,
+    market: str = "cn",
+) -> bool:
+    if cutoff_utc is not None:
+        for k in _DATE_META_KEYS:
+            if k in mapping:
+                ts_utc = _parse_timestamp_utc(mapping.get(k), market=market)
+                if ts_utc is not None and ts_utc > cutoff_utc:
+                    return True
     if ref_date is None:
         return False
     return any(dt > ref_date for dt in _extract_mapping_dates(mapping))
@@ -1376,7 +1540,8 @@ def _extract_source_from_chain(source_chain: Any) -> Optional[str]:
     return preferred or fallback
 
 
-def _parse_segment_weight(seg: Mapping[str, Any]) -> Tuple[float, bool]:
+def _parse_segment_weight(seg: Mapping[str, Any]) -> Tuple[float, bool, bool]:
+    """Return ``(weight, has_explicit_weight, skip_non_positive)``."""
     for key in ("revenue_ratio", "ratio", "weight", "revenue_share", "share_pct", "revenue_pct"):
         raw_val = seg.get(key)
         if raw_val is None or isinstance(raw_val, bool):
@@ -1397,14 +1562,20 @@ def _parse_segment_weight(seg: Mapping[str, Any]) -> Tuple[float, bool]:
                 num = num / 100.0
         else:
             continue
-        if math.isfinite(num) and num > 0.0:
-            return max(0.001, min(1.0, num)), True
-    return 1.0, False
+        if not math.isfinite(num):
+            continue
+        if num <= 0.0:
+            return 0.0, True, True
+        return max(0.001, min(1.0, num)), True, False
+    return 1.0, False, False
 
 
 def _extract_earnings_report_date(
     fundamental_context: Optional[Mapping[str, Any]],
     ref_date: Optional[date],
+    *,
+    cutoff_utc: Optional[datetime] = None,
+    market: str = "cn",
 ) -> Optional[str]:
     if not isinstance(fundamental_context, Mapping):
         return None
@@ -1416,10 +1587,36 @@ def _extract_earnings_report_date(
         return None
     fin_rep = data.get("financial_report")
     if isinstance(fin_rep, Mapping):
-        if _is_future_dated_mapping(fin_rep, ref_date):
+        if _is_future_dated_mapping(fin_rep, ref_date, cutoff_utc=cutoff_utc, market=market):
             return None
         return _extract_primary_iso_date(fin_rep)
     return None
+
+
+def _select_role_provenance(
+    records: Sequence[Tuple[float, bool, bool, str, Optional[str], str]],
+    default_source: str,
+) -> Tuple[str, Optional[str], bool]:
+    """Order-invariant provenance selection strictly within a role's matched records."""
+    if not records:
+        return default_source, None, False
+    ranked = sorted(
+        records,
+        key=lambda rec: (
+            -int(rec[1]),
+            -float(rec[0]),
+            rec[4] or "",
+            rec[3] if rec[2] else "",
+            rec[5],
+        ),
+    )
+    best = ranked[0]
+    total_w = sum(float(r[0]) for r in records)
+    traceable_w = sum(float(r[0]) for r in records if r[1])
+    is_traceable = bool(best[1]) and (total_w <= 0.0 or (traceable_w / total_w) > 0.50)
+    chosen_src = best[3] if best[2] else default_source
+    chosen_dt = best[4]
+    return chosen_src, chosen_dt, is_traceable
 
 
 def _extract_tier1_business_candidates(
@@ -1427,6 +1624,8 @@ def _extract_tier1_business_candidates(
     business_profile: Any,
     *,
     ref_date: Optional[date] = None,
+    cutoff_utc: Optional[datetime] = None,
+    market: str = "cn",
 ) -> List[_ResolvedCandidate]:
     """Tier 1: Extract traceable company role from main-business segments or disclosures."""
     default_source = "company_business_disclosure"
@@ -1434,7 +1633,7 @@ def _extract_tier1_business_candidates(
     top_date: Optional[str] = None
 
     if isinstance(fundamental_context, Mapping):
-        if _is_future_dated_mapping(fundamental_context, ref_date):
+        if _is_future_dated_mapping(fundamental_context, ref_date, cutoff_utc=cutoff_utc, market=market):
             return []
         top_explicit_source = (
             _clean_source_token(
@@ -1445,10 +1644,12 @@ def _extract_tier1_business_candidates(
             or None
         )
         top_date = _extract_primary_iso_date(fundamental_context) or _extract_earnings_report_date(
-            fundamental_context, ref_date
+            fundamental_context,
+            ref_date,
+            cutoff_utc=cutoff_utc,
+            market=market,
         )
 
-    # Collect (container, inherited_explicit_source, inherited_date) across top-level & production block paths.
     disclosure_keys = (
         "business_profile",
         "revenue_breakdown",
@@ -1467,14 +1668,11 @@ def _extract_tier1_business_candidates(
             if val is not None:
                 containers.append((val, top_explicit_source, top_date))
 
-        # Production DataFetcherManager._build_fundamental_block() & adapter bundles:
-        # e.g. fundamental_context["institution"]["data"]["company_profile"]
-        # and fundamental_context["institution"]["company_profile"].
         for block_name in ("institution", "earnings", "growth", "valuation"):
             block = fundamental_context.get(block_name)
             if not isinstance(block, Mapping):
                 continue
-            if _is_future_dated_mapping(block, ref_date):
+            if _is_future_dated_mapping(block, ref_date, cutoff_utc=cutoff_utc, market=market):
                 continue
             block_src = (
                 _clean_source_token(block.get("source") or block.get("provider"), "")
@@ -1488,7 +1686,7 @@ def _extract_tier1_business_candidates(
                 nested_targets.append(block_data)
             nested_targets.append(block)
             for target_map in nested_targets:
-                if _is_future_dated_mapping(target_map, ref_date):
+                if _is_future_dated_mapping(target_map, ref_date, cutoff_utc=cutoff_utc, market=market):
                     continue
                 t_dt = _extract_primary_iso_date(target_map) or block_dt
                 for key in disclosure_keys:
@@ -1499,7 +1697,6 @@ def _extract_tier1_business_candidates(
     if not containers:
         return []
 
-    # Each parsed segment: (text, weight, has_explicit_weight, src, has_explicit_src, dt, seg_hedge_bool, seg_price_bool)
     segments: List[Tuple[str, float, bool, str, bool, Optional[str], bool, bool]] = []
     total_segment_count = 0
     explicit_diversified = False
@@ -1511,7 +1708,7 @@ def _extract_tier1_business_candidates(
                 src_val = inh_src or default_source
                 segments.append((cleaned, 1.0, False, src_val, bool(inh_src), inh_dt, False, False))
         elif isinstance(container, Mapping):
-            if _is_future_dated_mapping(container, ref_date):
+            if _is_future_dated_mapping(container, ref_date, cutoff_utc=cutoff_utc, market=market):
                 continue
             own_src = _clean_source_token(container.get("source") or container.get("provider"), "")
             eff_explicit_src = own_src or inh_src
@@ -1526,7 +1723,10 @@ def _extract_tier1_business_candidates(
             if isinstance(seg_list, list):
                 for seg in seg_list:
                     if isinstance(seg, Mapping):
-                        if _is_future_dated_mapping(seg, ref_date):
+                        if _is_future_dated_mapping(seg, ref_date, cutoff_utc=cutoff_utc, market=market):
+                            continue
+                        weight, has_exp_w, skip_zero = _parse_segment_weight(seg)
+                        if skip_zero:
                             continue
                         total_segment_count += 1
                         seg_text = sanitize_linkage_text(
@@ -1536,7 +1736,6 @@ def _extract_tier1_business_candidates(
                             ),
                             max_len=280,
                         )
-                        weight, has_exp_w = _parse_segment_weight(seg)
                         if has_exp_w and weight < 0.70:
                             explicit_diversified = True
                         seg_dt = _extract_primary_iso_date(seg) or dt
@@ -1565,7 +1764,10 @@ def _extract_tier1_business_candidates(
         elif isinstance(container, list):
             for seg in container:
                 if isinstance(seg, Mapping):
-                    if _is_future_dated_mapping(seg, ref_date):
+                    if _is_future_dated_mapping(seg, ref_date, cutoff_utc=cutoff_utc, market=market):
+                        continue
+                    weight, has_exp_w, skip_zero = _parse_segment_weight(seg)
+                    if skip_zero:
                         continue
                     total_segment_count += 1
                     seg_text = sanitize_linkage_text(
@@ -1575,7 +1777,6 @@ def _extract_tier1_business_candidates(
                         ),
                         max_len=280,
                     )
-                    weight, has_exp_w = _parse_segment_weight(seg)
                     if has_exp_w and weight < 0.70:
                         explicit_diversified = True
                     seg_dt = _extract_primary_iso_date(seg) or inh_dt
@@ -1599,38 +1800,65 @@ def _extract_tier1_business_candidates(
         if _NON_COMMODITY_DIVERSIFICATION_RE.search(raw_text):
             has_non_commodity_segment = True
 
-        seg_has_hedge = seg_hedge_flag or (
-            bool(_HEDGING_DISCLOSED_RE.search(raw_text)) and not bool(_HEDGING_NEGATED_RE.search(raw_text))
-        )
-        seg_has_pricing = seg_price_flag or (
-            bool(_PRICING_CYCLE_DISCLOSED_RE.search(raw_text)) and not bool(_PRICING_NEGATED_RE.search(raw_text))
-        )
-
-        clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(raw_text) if c and c.strip()]
+        statements = [s.strip() for s in _STATEMENT_SPLIT_RE.split(raw_text) if s and s.strip()]
         matched_assets_in_seg: Dict[str, Tuple[set[CommodityLinkRole], Dict[CommodityLinkRole, str]]] = {}
+        hedge_assets_in_seg: set[str] = set()
+        pricing_assets_in_seg: set[str] = set()
 
-        for clause in clauses:
-            if _NON_OPERATING_SERVICE_CLAUSE_RE.search(clause):
-                has_non_commodity_segment = True
-                continue
-            scrubbed = _PLACE_OR_FALSE_NOISE_RE.sub(" ", clause)
-            for asset, role, pattern in _DISCLOSURE_PATTERNS:
-                m = pattern.search(scrubbed)
-                if not m:
+        for stmt in statements:
+            stmt_has_hedge = bool(_HEDGING_DISCLOSED_RE.search(stmt)) and not bool(_HEDGING_NEGATED_RE.search(stmt))
+            stmt_has_pricing = bool(_PRICING_CYCLE_DISCLOSED_RE.search(stmt)) and not bool(_PRICING_NEGATED_RE.search(stmt))
+            clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(stmt) if c and c.strip()]
+            stmt_assets: set[str] = set()
+            hedge_named_assets: set[str] = set()
+            pricing_named_assets: set[str] = set()
+
+            for clause in clauses:
+                c_hedge = bool(_HEDGING_DISCLOSED_RE.search(clause)) and not bool(_HEDGING_NEGATED_RE.search(clause))
+                c_pricing = bool(_PRICING_CYCLE_DISCLOSED_RE.search(clause)) and not bool(_PRICING_NEGATED_RE.search(clause))
+                if c_hedge:
+                    for a_key, a_pat in _ASSET_MENTION_PATTERNS.items():
+                        if a_pat.search(clause):
+                            hedge_named_assets.add(a_key)
+                if c_pricing:
+                    for a_key, a_pat in _ASSET_MENTION_PATTERNS.items():
+                        if a_pat.search(clause):
+                            pricing_named_assets.add(a_key)
+
+                if _NON_OPERATING_SERVICE_CLAUSE_RE.search(clause):
+                    has_non_commodity_segment = True
                     continue
-                prefix = scrubbed[: m.start()]
-                if _NEGATION_PREFIX_RE.search(prefix):
+                if _CLAUSE_NEGATION_RE.search(clause):
                     continue
-                roles_set, role_snips = matched_assets_in_seg.setdefault(asset, (set(), {}))
-                roles_set.add(role)
-                if role not in role_snips:
-                    role_snips[role] = sanitize_linkage_text(clause, max_len=96)
+                scrubbed = _PLACE_OR_FALSE_NOISE_RE.sub(" ", clause)
+                for asset, role, pattern in _DISCLOSURE_PATTERNS:
+                    if not pattern.search(scrubbed):
+                        continue
+                    stmt_assets.add(asset)
+                    roles_set, role_snips = matched_assets_in_seg.setdefault(asset, (set(), {}))
+                    roles_set.add(role)
+                    snip = sanitize_linkage_text(clause, max_len=96)
+                    if role not in role_snips or snip < role_snips[role]:
+                        role_snips[role] = snip
+
+            if stmt_has_hedge and stmt_assets:
+                target_h = (stmt_assets & hedge_named_assets) if hedge_named_assets else (stmt_assets if len(stmt_assets) == 1 else set())
+                hedge_assets_in_seg.update(target_h)
+            if stmt_has_pricing and stmt_assets:
+                target_p = (stmt_assets & pricing_named_assets) if pricing_named_assets else (stmt_assets if len(stmt_assets) == 1 else set())
+                pricing_assets_in_seg.update(target_p)
 
         if not matched_assets_in_seg:
             if total_segment_count >= 2:
                 has_non_commodity_segment = True
             continue
 
+        if seg_hedge_flag and len(matched_assets_in_seg) == 1:
+            hedge_assets_in_seg.update(matched_assets_in_seg.keys())
+        if seg_price_flag and len(matched_assets_in_seg) == 1:
+            pricing_assets_in_seg.update(matched_assets_in_seg.keys())
+
+        full_seg_traceable = bool(has_exp_src and dt)
         for asset, (roles_set, role_snips) in matched_assets_in_seg.items():
             entry = by_asset.get(asset)
             if entry is None:
@@ -1638,10 +1866,7 @@ def _extract_tier1_business_candidates(
                     "role_weights": {},
                     "role_explicit_weights": {},
                     "all_explicit_weights": True,
-                    "role_snippets": {},
-                    "source": src,
-                    "date": dt,
-                    "traceable": bool(has_exp_src or dt),
+                    "role_records": {},
                     "hedging_disclosed": False,
                     "pricing_disclosed": False,
                 }
@@ -1654,27 +1879,32 @@ def _extract_tier1_business_candidates(
                 entry["role_weights"][r] = entry["role_weights"].get(r, 0.0) + per_role_w
                 if has_exp_w and len(roles_set) == 1:
                     entry["role_explicit_weights"][r] = entry["role_explicit_weights"].get(r, 0.0) + weight
-                if r not in entry["role_snippets"] and r in role_snips:
-                    entry["role_snippets"][r] = role_snips[r]
+                entry["role_records"].setdefault(r, []).append(
+                    (
+                        per_role_w,
+                        full_seg_traceable,
+                        bool(has_exp_src),
+                        src,
+                        dt,
+                        role_snips.get(r, ""),
+                    )
+                )
 
-            if entry["source"] == default_source and has_exp_src:
-                entry["source"] = src
-            if not entry["date"] and dt:
-                entry["date"] = dt
-            if has_exp_src or dt:
-                entry["traceable"] = True
-            if seg_has_hedge:
+            if asset in hedge_assets_in_seg:
                 entry["hedging_disclosed"] = True
-            if seg_has_pricing:
+            if asset in pricing_assets_in_seg:
                 entry["pricing_disclosed"] = True
 
     if not by_asset:
         return []
 
-    resolved_entries: List[Tuple[str, CommodityLinkRole, float, str, Dict[str, Any], bool, bool]] = []
+    resolved_entries: List[
+        Tuple[str, CommodityLinkRole, float, str, str, Optional[str], bool, Dict[str, Any], bool, bool, Tuple[str, ...]]
+    ] = []
     for asset, info in by_asset.items():
         r_weights: Dict[CommodityLinkRole, float] = info["role_weights"]
         r_exp_weights: Dict[CommodityLinkRole, float] = info["role_explicit_weights"]
+        r_records: Dict[CommodityLinkRole, List[Tuple[float, bool, bool, str, Optional[str], str]]] = info["role_records"]
         sorted_roles = sorted(
             r_weights.keys(),
             key=lambda r: (-float(r_weights[r]), _ROLE_TIEBREAK_ORDER.index(r)),
@@ -1686,43 +1916,98 @@ def _extract_tier1_business_candidates(
 
         if len(sorted_roles) == 1:
             chosen_role = top_role
-            snippet = info["role_snippets"].get(chosen_role, "")
+            chosen_src, chosen_dt, is_traceable = _select_role_provenance(r_records.get(chosen_role, ()), default_source)
+            ranked_snips = sorted(r_records.get(chosen_role, ()), key=lambda rec: (-int(rec[1]), -float(rec[0]), rec[5]))
+            snippet = ranked_snips[0][5] if ranked_snips else ""
+            stages = (_ROLE_STAGE_MAP.get(chosen_role, "unknown"),)
         else:
             total_exp = sum(r_exp_weights.values())
             top_exp = r_exp_weights.get(top_role, 0.0)
             if info["all_explicit_weights"] and total_exp > 0.0 and (top_exp / total_exp) >= 0.80:
                 chosen_role = top_role
-                snippet = info["role_snippets"].get(chosen_role, "")
+                chosen_src, chosen_dt, is_traceable = _select_role_provenance(
+                    r_records.get(chosen_role, ()),
+                    default_source,
+                )
+                ranked_snips = sorted(r_records.get(chosen_role, ()), key=lambda rec: (-int(rec[1]), -float(rec[0]), rec[5]))
+                snippet = ranked_snips[0][5] if ranked_snips else ""
                 asset_diversified = True
+                stages = (_ROLE_STAGE_MAP.get(chosen_role, "unknown"),)
             else:
                 chosen_role = "integrated_producer_processor"
                 asset_diversified = True
                 conflicting_roles = True
-                combined_snips = [info["role_snippets"][r] for r in sorted_roles if r in info["role_snippets"]]
+                all_recs: List[Tuple[float, bool, bool, str, Optional[str], str]] = []
+                combined_snips: List[str] = []
+                stage_list: List[str] = []
+                each_role_traceable = True
+                for r in sorted_roles:
+                    recs_for_r = r_records.get(r, [])
+                    all_recs.extend(recs_for_r)
+                    _rs, _rd, r_ok = _select_role_provenance(recs_for_r, default_source)
+                    if not r_ok:
+                        each_role_traceable = False
+                    if recs_for_r:
+                        best_snip = sorted(recs_for_r, key=lambda rec: (-int(rec[1]), -float(rec[0]), rec[5]))[0][5]
+                        if best_snip and best_snip not in combined_snips:
+                            combined_snips.append(best_snip)
+                    st = _ROLE_STAGE_MAP.get(r, "unknown")
+                    if st not in stage_list:
+                        stage_list.append(st)
+                chosen_src, chosen_dt, merged_ok = _select_role_provenance(all_recs, default_source)
+                is_traceable = each_role_traceable and merged_ok
                 snippet = sanitize_linkage_text("；".join(combined_snips), max_len=96)
+                stages = tuple(stage_list)
 
-        resolved_entries.append((asset, chosen_role, min(1.0, total_w), snippet, info, asset_diversified, conflicting_roles))
+        resolved_entries.append(
+            (
+                asset,
+                chosen_role,
+                min(1.0, total_w),
+                snippet,
+                chosen_src,
+                chosen_dt,
+                is_traceable,
+                info,
+                asset_diversified,
+                conflicting_roles,
+                stages,
+            )
+        )
 
     base_diversified = explicit_diversified or has_non_commodity_segment or len(resolved_entries) >= 2
     resolved_entries.sort(key=lambda item: (-item[2], SUPPORTED_COMMODITIES.index(item[0])))
 
     results: List[_ResolvedCandidate] = []
-    for asset, chosen_role, total_w, snippet, info, asset_div, conflicting in resolved_entries[:_MAX_LINKS_PER_STOCK]:
+    for (
+        asset,
+        chosen_role,
+        total_w,
+        snippet,
+        chosen_src,
+        chosen_dt,
+        is_traceable,
+        info,
+        asset_div,
+        conflicting,
+        stages,
+    ) in resolved_entries[:_MAX_LINKS_PER_STOCK]:
         results.append(
             _ResolvedCandidate(
                 asset=asset,
                 role=chosen_role,
                 evidence_tier="business_disclosure",
-                evidence_source=info["source"],
-                evidence_date=info["date"],
+                evidence_source=chosen_src,
+                evidence_date=chosen_dt,
                 basis_note_zh=f"业务/分部披露（{snippet}）",
                 basis_note_en=f"Business/segment disclosure ({snippet})",
                 weight=float(total_w),
                 diversified=base_diversified or asset_div,
                 hedging_disclosed=bool(info["hedging_disclosed"]),
                 pricing_cycle_disclosed=bool(info["pricing_disclosed"]),
-                traceable=bool(info["traceable"]),
+                traceable=bool(is_traceable),
                 conflicting_roles=conflicting,
+                matched_stages=stages,
             )
         )
     return results
@@ -2300,18 +2585,48 @@ def _build_role_transmission(
 
     # 4. Integrated or conflicting multi-stage exposure (directional inference disabled!)
     elif role == "integrated_producer_processor":
-        if zh:
-            company_linkage = (
-                f"{basis}；公司兼具{cname}产业链多环节敞口（上游自产与中下游冶炼/加工并存），价格波动在内部各板块间存在对冲或分化，暂停单边方向推断。{div_note_zh}"
-            ).strip()
-            default_pending = "各业务环节营收与毛利占比、自产资源自给率、加工费/裂解价差、库存成本及集团套保头寸尚待确认，需拆分板块核对。"
-            counter = "若外购加工或下游耗材体量远大于自产资源且加工价差恶化（或集团高比例套保），整体业绩弹性将显著偏离上游纯资源企业。"
+        stages_set = set(candidate.matched_stages)
+        has_upstream_stage = (not stages_set) or ("upstream" in stages_set) or ("integrated" in stages_set)
+        has_midstream_stage = (not stages_set) or ("midstream" in stages_set) or ("integrated" in stages_set)
+        if not has_upstream_stage:
+            if zh:
+                company_linkage = (
+                    f"{basis}；公司同时涉及{cname}中游冶炼/炼化加工与下游制造用料环节（未见自产矿山/油气上游披露），价格波动在加工价差与原料采购成本间传导机制不同，暂停单边方向推断。{div_note_zh}"
+                ).strip()
+                default_pending = "中游加工与下游制造各自的营收毛利占比、加工费/裂解价差、下游订单顺价周期、库存成本及套保比例尚待确认，需拆分板块核对。"
+                counter = "若中游加工费收窄与下游原料成本未能顺畅转嫁同步发生（或未套保高价库存跌价），综合毛利可能双向承压，不可按上游资源企业外推。"
+            else:
+                company_linkage = (
+                    f"{basis}; operations span midstream smelting/refining and downstream fabrication/consumption (with no upstream self-produced resource disclosed), creating distinct spread vs input-cost dynamics and suspending one-sided directional inference.{div_note_en}"
+                ).strip()
+                default_pending = "Segment revenue/gross-profit split between midstream processing and downstream fabrication, processing spreads, order pass-through lag, inventory cost accounting, and hedging remain to be verified."
+                counter = "Concurrent midstream spread compression and incomplete downstream cost pass-through (or unhedged inventory write-downs) can pressure margins from both ends."
+        elif not has_midstream_stage and "downstream" in stages_set:
+            if zh:
+                company_linkage = (
+                    f"{basis}；公司同时涉及{cname}上游自产资源与下游制造耗材环节，价格波动在资源销售收入与下游原料成本间存在内部对冲，暂停单边方向推断。{div_note_zh}"
+                ).strip()
+                default_pending = "上游自产对外销售与内部自用/下游外购占比、下游顺价周期、库存成本及套保头寸尚待确认，需拆分板块核对。"
+                counter = "若下游耗用原料体量远大于上游自产资源且终端顺价受阻（或高比例套保），整体业绩弹性将显著偏离纯上游资源企业。"
+            else:
+                company_linkage = (
+                    f"{basis}; operations span upstream self-produced resources and downstream manufacturing consumption, creating internal revenue-vs-cost offset when {cname} moves and suspending one-sided directional inference.{div_note_en}"
+                ).strip()
+                default_pending = "Upstream external sales vs downstream feedstock consumption ratio, order pass-through lag, inventory cost accounting, and hedging remain to be verified."
+                counter = "If downstream input consumption exceeds self-produced output while pass-through lags, net earnings sensitivity will diverge from pure upstream producers."
         else:
-            company_linkage = (
-                f"{basis}; multi-stage exposure across upstream production and midstream/downstream processing creates internal offset when {cname} moves, suspending one-sided directional inference.{div_note_en}"
-            ).strip()
-            default_pending = "Segment revenue/gross-profit mix, self-sufficiency ratio, processing/crack spreads, inventory cost accounting, and group hedging remain to be verified."
-            counter = "Compression in midstream/downstream processing spreads or high group hedging can offset upstream realization gains."
+            if zh:
+                company_linkage = (
+                    f"{basis}；公司兼具{cname}上游自产资源与中下游冶炼/炼化加工敞口，价格波动在内部各板块间存在对冲或分化，暂停单边方向推断。{div_note_zh}"
+                ).strip()
+                default_pending = "各业务环节营收与毛利占比、自产资源自给率、加工费/裂解价差、库存成本及集团套保头寸尚待确认，需拆分板块核对。"
+                counter = "若外购加工或下游耗材体量远大于自产资源且加工价差恶化（或集团高比例套保），整体业绩弹性将显著偏离上游纯资源企业。"
+            else:
+                company_linkage = (
+                    f"{basis}; multi-stage exposure across upstream production and midstream/downstream processing creates internal offset when {cname} moves, suspending one-sided directional inference.{div_note_en}"
+                ).strip()
+                default_pending = "Segment revenue/gross-profit mix, self-sufficiency ratio, processing/crack spreads, inventory cost accounting, and group hedging remain to be verified."
+                counter = "Compression in midstream/downstream processing spreads or high group hedging can offset upstream realization gains."
 
     # 5. Downstream cable / copper fabricator / gold jewelry / silver paste / airline fuel consumer
     else:
@@ -2524,13 +2839,15 @@ def resolve_stock_commodity_links(
         lang = normalize_report_language(report_language)
         zh = lang not in ("en", "ko")
         market = str(market_context.market or "cn").strip().lower() or "cn"
-        ref_date = _resolve_reference_date(market_context, stock_as_of)
+        ref_date, cutoff_utc = _resolve_reference_cutoff(market_context, stock_as_of)
 
         # Priority: Tier 1 (traceable business disclosure) -> Tier 2 (curated mapping) -> Tier 3 (industry label only)
         tier1 = _extract_tier1_business_candidates(
             fundamental_context,
             business_profile,
             ref_date=ref_date,
+            cutoff_utc=cutoff_utc,
+            market=market,
         )
         tier2 = _extract_tier2_curated_candidates(market, stock_code, ref_date=ref_date)
         candidates: List[_ResolvedCandidate] = []

@@ -1370,7 +1370,7 @@ class TestCodexRound2Regressions:
                     "报告期": "2026-06-30",
                 }
             },
-            [{"provider": "futu.company_profile", "result": "ok", "duration_ms": 9}],
+            [{"provider": "cninfo.company_profile", "result": "ok", "duration_ms": 9}],
         )
         prod_fundamental_ctx = {
             "status": "partial",
@@ -1394,7 +1394,7 @@ class TestCodexRound2Regressions:
         assert result is not None and len(result.commodity_links) == 1
         link = result.commodity_links[0]
         assert link["evidence_tier"] == "business_disclosure"
-        assert link["evidence_source"] == "futu.company_profile"
+        assert link["evidence_source"] == "cninfo.company_profile"
         assert link["evidence_date"] == "2026-06-30"
         assert link["role"] == "downstream_cable_fabricator"
 
@@ -1409,7 +1409,7 @@ class TestCodexRound2Regressions:
                     "报告期": "2026-06-30",
                 }
             },
-            [{"provider": "futu.company_profile", "result": "ok", "duration_ms": 5}],
+            [{"provider": "cninfo.company_profile", "result": "ok", "duration_ms": 5}],
         )
         assert (
             resolve_stock_commodity_links(
@@ -1896,3 +1896,280 @@ class TestCodexRound2Regressions:
         assert "收盘" not in neutral_zh.market_fact and "结算" not in neutral_zh.market_fact
         assert "price 4.5200" in neutral_en.market_fact
         assert "close 4.5200" not in neutral_en.market_fact and "settle 4.5200" not in neutral_en.market_fact
+
+    def test_trailing_overlapping_negation_and_equipment_suppliers_rejected(self):
+        """#75 P0 #1: Overlapping prefix ('无自产铜'), trailing negation ('铜矿开采业务已剥离'),
+        and equipment/maintenance suppliers ('为铜矿开采企业提供设备维护服务',
+        'Copper mining equipment sales') must never resolve as upstream_miner.
+        """
+        shared_ctx = _build_shared_context(copper_5d=3.40)
+        for text in (
+            "无自产铜",
+            "铜矿开采业务已剥离",
+            "为铜矿开采企业提供设备维护服务",
+            "Copper mining equipment sales",
+        ):
+            fund = {
+                "business_profile": {
+                    "main_business": text,
+                    "source": "cninfo_2026_interim",
+                    "as_of": "2026-06-30",
+                }
+            }
+            assert resolve_stock_commodity_links(shared_ctx, stock_code="609501", fundamental_context=fund) == [], text
+            curated = resolve_stock_commodity_links(shared_ctx, stock_code="603606", fundamental_context=fund)
+            assert curated[0].evidence_tier == "curated_mapping" and curated[0].role == "downstream_cable_fabricator"
+
+    def test_incomplete_provenance_source_only_or_date_only_cannot_override_curated_or_infer_direction(self):
+        """#75 P0 #2: Both a real non-synthetic source AND a valid evidence date are
+        required to override curated mappings or emit directional Tier-1 inference.
+        """
+        shared_ctx = _build_shared_context(copper_5d=3.40)
+        for partial_fund in (
+            {"business_profile": {"main_business": "铜矿开采", "source": "feed"}},
+            {"business_profile": {"main_business": "铜矿开采", "as_of": "2026-06-30"}},
+        ):
+            curated = resolve_stock_commodity_links(shared_ctx, stock_code="603606", fundamental_context=partial_fund)
+            assert curated[0].evidence_tier == "curated_mapping"
+            assert curated[0].role == "downstream_cable_fabricator"
+
+            uncurated = resolve_stock_commodity_links(shared_ctx, stock_code="609502", fundamental_context=partial_fund)
+            assert uncurated[0].role == "industry_only"
+            assert uncurated[0].directional_inference_allowed is False
+            assert "unverified_disclosure_provenance" in uncurated[0].limitations
+
+    def test_zero_ratio_excluded_and_role_provenance_never_leaks_across_roles_or_order(self):
+        """#75 P0 #3: Explicit ratio <= 0 segments are skipped before classification;
+        provenance is tracked per (asset, role) so a 98% anonymous mining segment never
+        borrows provenance from a 2% dated cable segment, and segment order never swaps
+        winning provenance.
+        """
+        shared_ctx = _build_shared_context(copper_5d=3.40)
+        for zero_seg in (
+            {"name": "铜矿开采", "ratio": 0, "source": "cninfo_2026", "as_of": "2026-06-30"},
+            {"name": "铜矿开采", "revenue_ratio": 0.0, "source": "cninfo_2026", "as_of": "2026-06-30"},
+            {"name": "铜矿开采", "share_pct": "0%", "source": "cninfo_2026", "as_of": "2026-06-30"},
+            {"name": "铜矿开采", "ratio": -0.05, "source": "cninfo_2026", "as_of": "2026-06-30"},
+        ):
+            assert (
+                resolve_stock_commodity_links(
+                    shared_ctx,
+                    stock_code="609503",
+                    fundamental_context={"business_segments": [zero_seg]},
+                )
+                == []
+            )
+
+        # 98% anonymous mining + 2% dated cable_report must NEVER attribute upstream_miner to cable_report!
+        mixed_prov_segs = [
+            {"name": "铜矿开采", "ratio": 0.98},
+            {"name": "电力电缆", "ratio": 0.02, "source": "cable_report", "as_of": "2026-06-30"},
+        ]
+        for seg_order in (mixed_prov_segs, list(reversed(mixed_prov_segs))):
+            curated_check = resolve_stock_commodity_links(
+                shared_ctx,
+                stock_code="603606",
+                fundamental_context={"business_segments": seg_order},
+            )
+            assert curated_check[0].evidence_tier == "curated_mapping"
+            assert curated_check[0].role == "downstream_cable_fabricator"
+
+            uncurated_check = resolve_stock_commodity_links(
+                shared_ctx,
+                stock_code="609504",
+                fundamental_context={"business_segments": seg_order},
+            )
+            assert uncurated_check[0].role == "industry_only"
+            assert uncurated_check[0].directional_inference_allowed is False
+            assert uncurated_check[0].evidence_source != "cable_report"
+            assert uncurated_check[0].evidence_date is None
+
+        # Order-invariant provenance when both conflicting segments are traceable
+        dated_conflict = [
+            {"name": "自产铜矿", "ratio": 0.50, "source": "miner_seg_2026", "as_of": "2026-06-30"},
+            {"name": "电力电缆", "ratio": 0.50, "source": "cable_seg_2026", "as_of": "2026-06-30"},
+        ]
+        res_a = resolve_stock_commodity_links(
+            shared_ctx,
+            stock_code="609505",
+            fundamental_context={"business_segments": dated_conflict},
+        )[0]
+        res_b = resolve_stock_commodity_links(
+            shared_ctx,
+            stock_code="609505",
+            fundamental_context={"business_segments": list(reversed(dated_conflict))},
+        )[0]
+        assert (res_a.role, res_a.evidence_source, res_a.evidence_date, res_a.company_linkage) == (
+            res_b.role,
+            res_b.evidence_source,
+            res_b.evidence_date,
+            res_b.company_linkage,
+        )
+
+    def test_quoted_json_secrets_and_nested_bracket_protocol_relative_images_sanitized(self):
+        """#75 P0 #4: Quoted JSON secrets ('{"api_key":"TEST_SECRET_123"}') and
+        nested-bracket protocol-relative Markdown images ('feed ![图[1]](//example.com/image.png)')
+        must be scrubbed across Prompt, to_dict(), and History Markdown.
+        """
+        import json as _json
+
+        shared_ctx = _build_shared_context(copper_5d=3.40)
+        resolved = resolve_stock_commodity_context(
+            shared_ctx,
+            stock_code="609506",
+            fundamental_context={
+                "business_profile": {
+                    "main_business": (
+                        '电力电缆制造采购电解铜 {"api_key":"TEST_SECRET_123"} '
+                        '{"Authorization": "Bearer JSON_BEARER_999"} '
+                        "![图[1]](//example.com/image.png)"
+                    ),
+                    "source": "feed ![图[1]](//example.com/image.png)",
+                    "as_of": "2026-06-30",
+                }
+            },
+        )
+        assert resolved is not None and len(resolved.sector_links) == 1
+        prompt_text = format_cross_asset_context_prompt_section(resolved, report_language="zh")
+        res_obj = AnalysisResult(
+            code="609506",
+            name="测试线缆",
+            sentiment_score=60,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            analysis_summary="摘要",
+            commodity_links=[l.to_safe_dict() for l in resolved.sector_links],
+        )
+        dict_json = _json.dumps(res_obj.to_dict(), ensure_ascii=False)
+        md_text = "\n".join(format_commodity_linkage_markdown_lines(res_obj.commodity_links, report_language="zh"))
+
+        for label, surface in (("prompt", prompt_text), ("to_dict", dict_json), ("markdown", md_text)):
+            assert "TEST_SECRET_123" not in surface, label
+            assert "JSON_BEARER_999" not in surface, label
+            assert "example.com" not in surface, label
+            assert "image.png" not in surface, label
+            assert "![" not in surface, label
+
+    def test_same_day_future_timestamp_rejected_by_point_in_time_gate(self):
+        """#75 P0 #5: published_at='2026-10-22T20:00:00+08:00' must be rejected when
+        cutoff_at is 2026-10-22T12:00:00+08:00 on the same calendar day.
+        """
+        midday_ctx = build_cross_asset_context(
+            market="cn",
+            trade_date=TRADE_DATE,
+            snapshot=_shared_four_commodity_snapshot(),
+            cutoff_at=datetime(2026, 10, 22, 4, 0, tzinfo=timezone.utc),  # 12:00:00+08:00
+        )
+        future_same_day = {
+            "business_profile": {
+                "main_business": "自产铜矿采选销售",
+                "source": "cninfo_evening_filing",
+                "as_of": "2026-06-30",
+                "published_at": "2026-10-22T20:00:00+08:00",
+            }
+        }
+        assert resolve_stock_commodity_links(midday_ctx, stock_code="609507", fundamental_context=future_same_day) == []
+
+        past_same_day = {
+            "business_profile": {
+                "main_business": "自产铜矿采选销售",
+                "source": "cninfo_morning_filing",
+                "as_of": "2026-06-30",
+                "published_at": "2026-10-22T08:30:00+08:00",
+            }
+        }
+        past_links = resolve_stock_commodity_links(midday_ctx, stock_code="609507", fundamental_context=past_same_day)
+        assert len(past_links) == 1 and past_links[0].role == "upstream_miner"
+
+    def test_disabled_switch_adds_zero_fields_to_enhanced_trend_analysis_and_p1_edge_cases(self):
+        """#75 P1 #6-#10:
+        - #6: CROSS_ASSET_CONTEXT_ENABLED=false adds zero 'as_of' key to enhanced['trend_analysis'];
+        - #7: Single profile '电力电缆制造，套保比例80%，调价周期30天；金矿采选销售' keeps GOLD hedge unverified;
+        - #8: '外购铜精矿冶炼，电力电缆制造' never fabricates upstream self-mining;
+        - #9: Bare 5-digit HK codes ('00878','00630','00603','02276') never zero-pad into CN profiles;
+        - #10: FCX FY2025 10-K (filed 2026-02-13) is visible on 2026-02-14 and hidden on 2026-02-12.
+        """
+        import pandas as pd
+        from src.stock_analyzer import StockTrendAnalyzer
+
+        # #6: Switch OFF -> zero added fields in enhanced_context['trend_analysis']
+        pipeline_off = _make_pipeline(enabled=False, code="603606", name="东方电缆")
+        pipeline_off.trend_analyzer = StockTrendAnalyzer()
+        bars_25 = [
+            SimpleNamespace(
+                date=date(2026, 9, 10) + timedelta(days=i),
+                open=40.0 + i * 0.3,
+                high=40.5 + i * 0.3,
+                low=39.8 + i * 0.3,
+                close=40.2 + i * 0.3,
+                volume=800_000.0,
+                amount=32_000_000.0,
+                pct_chg=0.7,
+            )
+            for i in range(25)
+        ]
+        df_25 = pd.DataFrame([b.__dict__ for b in bars_25])
+        pipeline_off.db.get_data_range.return_value = bars_25
+        with patch("src.core.pipeline.build_market_phase_context", return_value=_phase_stub()), patch(
+            "src.services.history_loader.cached_daily_frame",
+            return_value=df_25,
+        ):
+            res_off = pipeline_off.analyze_stock("603606", ReportType.SIMPLE, "q-off-zero-diff")
+        assert res_off is not None
+        ctx_off = pipeline_off.analyzer.analyze.call_args[0][0]
+        assert "as_of" not in ctx_off["trend_analysis"]
+        assert "cross_asset_context" not in ctx_off
+
+        # #7: Per-statement hedge/pricing attribution inside one main_business string
+        shared_ctx = _build_shared_context(copper_5d=3.40, gold_5d=2.10)
+        one_str_links = resolve_stock_commodity_links(
+            shared_ctx,
+            stock_code="609508",
+            fundamental_context={
+                "business_profile": {
+                    "main_business": "电力电缆制造，套保比例80%，调价周期30天；金矿采选销售",
+                    "source": "cninfo_2026_interim",
+                    "as_of": "2026-06-30",
+                }
+            },
+        )
+        by_key = {l.asset: l for l in one_str_links}
+        assert "undisclosed_hedging_and_pricing_cycle" not in by_key["COPPER"].limitations
+        assert "undisclosed_hedging_and_pricing_cycle" in by_key["GOLD"].limitations
+
+        # #8: Midstream + downstream conflict never fabricates upstream self-mining
+        mid_down = resolve_stock_commodity_links(
+            shared_ctx,
+            stock_code="609509",
+            fundamental_context={
+                "business_profile": {
+                    "main_business": "外购铜精矿冶炼，电力电缆制造",
+                    "source": "cninfo_2026_interim",
+                    "as_of": "2026-06-30",
+                }
+            },
+        )[0]
+        assert mid_down.role == "integrated_producer_processor"
+        assert mid_down.directional_inference_allowed is False
+        assert "未见自产矿山" in mid_down.company_linkage
+        assert "上游自产与" not in mid_down.company_linkage
+
+        # #9: Bare 5-digit HK codes under CN market never zero-pad into CN 6-digit profiles
+        for hk_5digit in ("00878", "00630", "00603", "02276", "SH00878", "00878.SZ"):
+            assert resolve_stock_commodity_links(shared_ctx, stock_code=hk_5digit) == [], hk_5digit
+
+        # #10: FCX published_date='2026-02-13' visible on 2026-02-14, hidden on 2026-02-12
+        fcx_before = build_cross_asset_context(
+            market="us",
+            trade_date=date(2026, 2, 12),
+            snapshot=_shared_four_commodity_snapshot(),
+            cutoff_at=datetime(2026, 2, 12, 22, 0, tzinfo=timezone.utc),
+        )
+        fcx_after = build_cross_asset_context(
+            market="us",
+            trade_date=date(2026, 2, 14),
+            snapshot=_shared_four_commodity_snapshot(),
+            cutoff_at=datetime(2026, 2, 14, 22, 0, tzinfo=timezone.utc),
+        )
+        assert resolve_stock_commodity_links(fcx_before, stock_code="FCX") == []
+        assert len(resolve_stock_commodity_links(fcx_after, stock_code="FCX")) == 2

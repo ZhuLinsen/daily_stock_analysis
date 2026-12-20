@@ -1139,7 +1139,6 @@ class StockAnalysisPipeline:
                 fundamental_context,
                 market_phase_context=market_phase_context_dict,
                 portfolio_context=portfolio_context,
-                trend_bar_date=trend_bar_date,
             )
             enhanced_context["market_phase_context"] = market_phase_context_dict
             self._attach_daily_market_context(
@@ -1403,7 +1402,6 @@ class StockAnalysisPipeline:
         fundamental_context: Optional[Dict[str, Any]] = None,
         market_phase_context: Optional[Dict[str, Any]] = None,
         portfolio_context: Optional[Dict[str, Any]] = None,
-        trend_bar_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         增强分析上下文
@@ -1498,8 +1496,6 @@ class StockAnalysisPipeline:
                 'signal_reasons': trend_result.signal_reasons,
                 'risk_factors': trend_result.risk_factors,
             }
-            if trend_bar_date:
-                enhanced['trend_analysis']['as_of'] = trend_bar_date
             if getattr(trend_result, 'quant_factors', None):
                 enhanced['trend_analysis']['quant_factors'] = trend_result.quant_factors
             from src.services.candlestick_evidence import normalize_candlestick_patterns
