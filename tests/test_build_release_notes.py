@@ -8,6 +8,7 @@ import urllib.error
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -316,10 +317,12 @@ def test_archive_matches_tagged_bullets_without_stripping_markdown_whitespace(mo
 def test_build_includes_download_matrix_matching_release_workflow_contract(monkeypatch, tmp_path) -> None:
     module = _load_release_notes_module()
     workflow_text = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+    workflow = yaml.safe_load(workflow_text)
+    macos_matrix = workflow["jobs"]["desktop-macos"]["strategy"]["matrix"]["include"]
+    assert {entry["arch"] for entry in macos_matrix} == {"arm64", "x64"}
     assert 'daily-stock-analysis-windows-installer-$env:RELEASE_TAG.exe' in workflow_text
     assert 'daily-stock-analysis-windows-noinstall-$env:RELEASE_TAG.zip' in workflow_text
     assert 'daily-stock-analysis-macos-${{ matrix.arch }}-${RELEASE_TAG}.dmg' in workflow_text
-    assert "arch: arm64" in workflow_text and "arch: x64" in workflow_text
     assert "sha256sum * > SHA256SUMS.txt" in workflow_text
 
     changelog = tmp_path / "CHANGELOG.md"
@@ -355,7 +358,7 @@ def test_build_includes_download_matrix_matching_release_workflow_contract(monke
     assert body.index("### Highlights") < body.index("## What's Changed") < body.index("### Contributors")
 
 
-@pytest.mark.parametrize("raw_repo", [None, "", "   ", "../bad", "invalid-repo-name"])
+@pytest.mark.parametrize("raw_repo", [None, "", "   ", "../bad", "bad repo/name", "invalid-repo-name"])
 def test_build_download_matrix_falls_back_to_plain_filenames_without_valid_repo(
     monkeypatch,
     tmp_path,
@@ -365,8 +368,23 @@ def test_build_download_matrix_falls_back_to_plain_filenames_without_valid_repo(
     changelog = tmp_path / "CHANGELOG.md"
     changelog.write_text("## [Unreleased]\n", encoding="utf-8")
     monkeypatch.setattr(module, "CHANGELOG", changelog)
-    monkeypatch.setattr(module, "_run_git", lambda *args: "v1.2.0\nv1.1.0")
-    monkeypatch.setattr(module, "_contributors", lambda previous, tag: [])
+
+    def fake_git(*args: str) -> str:
+        if args == ("tag", "--merged", "v1.2.0", "--sort=-v:refname"):
+            return "v1.2.0\nv1.1.0"
+        if args == ("log", "--format=%s", "v1.1.0..v1.2.0"):
+            return "feat: add release matrix (#2873)"
+        if args == ("log", "--format=%an <%ae>", "v1.1.0..v1.2.0"):
+            return "octocat <1+octocat@users.noreply.github.com>"
+        raise AssertionError(f"unexpected git args: {args}")
+
+    monkeypatch.setattr(module, "_run_git", fake_git)
+    monkeypatch.setattr(
+        module.urllib.request,
+        "urlopen",
+        lambda *args, **kwargs: pytest.fail("urlopen must not be called with unset/invalid GITHUB_REPOSITORY"),
+    )
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
     monkeypatch.setattr(
         module.subprocess,
         "check_output",
@@ -380,6 +398,7 @@ def test_build_download_matrix_falls_back_to_plain_filenames_without_valid_repo(
     body = module.build("v1.2.0")
 
     assert "### Downloads" in body
+    assert "@octocat" in body
     assert "/releases/download/" not in body
     for asset in (
         "daily-stock-analysis-windows-installer-v1.2.0.exe",
@@ -391,6 +410,8 @@ def test_build_download_matrix_falls_back_to_plain_filenames_without_valid_repo(
         assert f"| `{asset}` |" in body
     assert "latest.yml" not in body
     assert ".blockmap" not in body
+    with pytest.raises(ValueError, match="Unsupported release tag"):
+        module._version("v١.٢.٣")
 
 
 def test_archive_strips_generated_downloads_section_and_preserves_other_sections(
@@ -472,24 +493,19 @@ def test_archive_strips_markerless_or_relocated_downloads_without_touching_unrel
     module = _load_release_notes_module()
 
     markerless = (
-        "### Downloads\n\n"
-        "| Platform | Architecture | Package | Download | Notes |\n"
-        "| --- | --- | --- | --- | --- |\n"
-        "| Windows | x64 | Installer (`.exe`) | `daily-stock-analysis-windows-installer-v1.2.0.exe` | Recommended |\n\n"
-        "## What's Changed\n"
-        "* Preserved level-2 heading (#2873)"
+        "\n".join(module._downloads_section("v1.2.0", repo="owner/project")[1:-1])
+        + "\n\n## What's Changed\n* Preserved level-2 heading (#2873)"
     )
-    assert module._strip_downloads_section(markerless) == "## What's Changed\n* Preserved level-2 heading (#2873)"
+    assert module._strip_downloads_section(markerless, tag="v1.2.0") == (
+        "## What's Changed\n* Preserved level-2 heading (#2873)"
+    )
 
     relocated_with_trailing_spaces = (
         "### Highlights\n"
         "- Hard break preserved  \n\n"
-        f"{module.DOWNLOADS_START_MARKER}\n"
-        "### Downloads\n\n"
-        "| Platform | Architecture | Package | Download | Notes |\n"
-        f"{module.DOWNLOADS_END_MARKER}"
+        + "\n".join(module._downloads_section("v1.2.0", repo="owner/project"))
     )
-    assert module._strip_downloads_section(relocated_with_trailing_spaces) == (
+    assert module._strip_downloads_section(relocated_with_trailing_spaces, tag="v1.2.0", repo="owner/project") == (
         "### Highlights\n- Hard break preserved  "
     )
 
@@ -650,3 +666,309 @@ def test_archive_preserves_historical_handwritten_downloads_mentioning_sha256sum
         "## What's Changed\n"
         "* Legacy release notes (#2500)"
     )
+
+
+def test_archive_markerless_matrix_preserves_separate_rollback_table_with_backup_notes(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    markerless_v120_downloads = "\n".join(module._downloads_section("v1.2.0", repo="owner/project")[1:-1])
+    rollback_table = "\n".join(
+        [
+            "### Rollback",
+            "",
+            "| Platform | Architecture | Package | Download | Notes |",
+            "| --- | --- | --- | --- | --- |",
+            (
+                "| Windows | x64 | Installer (`.exe`) | "
+                "[`daily-stock-analysis-windows-installer-v1.1.9.exe`]"
+                "(https://github.com/owner/project/releases/download/v1.1.9/"
+                "daily-stock-analysis-windows-installer-v1.1.9.exe) | "
+                "Back up `.env` and `stock_analysis.db` before rolling back |"
+            ),
+        ]
+    )
+    release_body = "\n".join(
+        [
+            "## v1.2.0",
+            "",
+            markerless_v120_downloads,
+            "",
+            "## What's Changed",
+            "* Release pipeline hardening (#2876)",
+            "",
+            rollback_table,
+        ]
+    )
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *a, **kw: json.dumps(
+            {
+                "isDraft": False,
+                "publishedAt": "2026-12-20T01:00:00Z",
+                "body": release_body,
+                "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+            }
+        ),
+    )
+
+    module.archive_release("v1.2.0")
+
+    archived = changelog.read_text(encoding="utf-8")
+    section = module._section_for(archived, "1.2.0")
+    assert "### Downloads" not in section
+    assert "daily-stock-analysis-windows-installer-v1.2.0.exe" not in section
+    assert section == f"## What's Changed\n* Release pipeline hardening (#2876)\n\n{rollback_table}"
+
+
+def test_archive_preserves_handwritten_or_customized_downloads_tables(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    historical_table_section = "\n".join(
+        [
+            "### Downloads",
+            "",
+            "| Platform | Architecture | Package | Download | Notes |",
+            "| --- | --- | --- | --- | --- |",
+            (
+                "| Windows | x64 | Installer (`.exe`) | "
+                "`daily-stock-analysis-windows-installer-v1.0.8.exe` | "
+                "Back up `.env` and `stock_analysis.db` before installing |"
+            ),
+            "",
+            "## What's Changed",
+            "* Historical desktop build (#2600)",
+        ]
+    )
+    customized_notes_section = (
+        "\n".join(module._downloads_section("v1.2.1", repo="owner/project")[1:-1]).replace(
+            "Recommended, auto-update supported",
+            "Recommended; back up `.env` and `stock_analysis.db` before upgrading",
+        )
+        + "\n\n## What's Changed\n* Custom download warning (#2876)"
+    )
+
+    payloads = {
+        "v1.0.8": {
+            "isDraft": False,
+            "publishedAt": "2026-10-15T00:00:00Z",
+            "body": f"## v1.0.8\n\n{historical_table_section}",
+            "url": "https://github.com/owner/project/releases/tag/v1.0.8",
+        },
+        "v1.2.1": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T02:00:00Z",
+            "body": f"## v1.2.1\n\n{customized_notes_section}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.1",
+        },
+    }
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, **kw: json.dumps(payloads[command[3]]),
+    )
+
+    module.archive_release("v1.0.8")
+    module.archive_release("v1.2.1")
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.0.8") == historical_table_section
+    assert module._section_for(archived, "1.2.1") == customized_notes_section
+
+
+def test_archive_preserves_maintainer_edits_and_prose_inside_markers(monkeypatch, tmp_path) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    marked_custom_cell = "\n".join(module._downloads_section("v1.2.0", repo="owner/project")).replace(
+        "Recommended, auto-update supported",
+        "Recommended; back up `.env` and `stock_analysis.db` first",
+    )
+    marked_with_prose = "\n".join(
+        [
+            *module._downloads_section("v1.2.1", repo="owner/project")[:-1],
+            "",
+            "> Upgrade reminder: back up `.env` before installing v1.2.1.",
+            module.DOWNLOADS_END_MARKER,
+        ]
+    )
+    payloads = {
+        "v1.2.0": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T03:00:00Z",
+            "body": f"## v1.2.0\n\n{marked_custom_cell}\n\n## What's Changed\n* Marked cell edit (#2876)",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+        },
+        "v1.2.1": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T04:00:00Z",
+            "body": f"## v1.2.1\n\n{marked_with_prose}\n\n## What's Changed\n* Marked prose edit (#2876)",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.1",
+        },
+    }
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, **kw: json.dumps(payloads[command[3]]),
+    )
+
+    module.archive_release("v1.2.0")
+    module.archive_release("v1.2.1")
+
+    archived = changelog.read_text(encoding="utf-8")
+    section_120 = module._section_for(archived, "1.2.0")
+    assert "release-downloads:" not in section_120
+    assert "Recommended; back up `.env` and `stock_analysis.db` first" in section_120
+    assert "## What's Changed\n* Marked cell edit (#2876)" in section_120
+
+    section_121 = module._section_for(archived, "1.2.1")
+    assert "release-downloads:" not in section_121
+    assert "| Platform | Architecture | Package | Download | Notes |" not in section_121
+    assert section_121 == (
+        "### Downloads\n\n"
+        "> Upgrade reminder: back up `.env` before installing v1.2.1.\n\n"
+        "## What's Changed\n"
+        "* Marked prose edit (#2876)"
+    )
+
+
+def test_archive_handles_malformed_nested_markers_and_fenced_code_examples(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    fenced_example = "\n".join(
+        [
+            "```markdown",
+            *module._downloads_section("v1.2.0", repo="owner/project"),
+            "```",
+        ]
+    )
+    tilde_example = "\n".join(
+        [
+            "~~~md",
+            *module._downloads_section("v1.2.0"),
+            "~~~",
+        ]
+    )
+    release_body = "\n".join(
+        [
+            "## v1.2.0",
+            "",
+            module.DOWNLOADS_START_MARKER,
+            f"{module.DOWNLOADS_END_MARKER} Inline text next to marker must stay.",
+            "",
+            "### Rollback",
+            "Keep rollback instructions between unmatched start marker and real downloads block.",
+            "",
+            *module._downloads_section("v1.2.0", repo="owner/project"),
+            "",
+            "## What's Changed",
+            "* Release format example:",
+            "",
+            fenced_example,
+            "",
+            tilde_example,
+        ]
+    )
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *a, **kw: json.dumps(
+            {
+                "isDraft": False,
+                "publishedAt": "2026-12-20T05:00:00Z",
+                "body": release_body,
+                "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+            }
+        ),
+    )
+
+    module.archive_release("v1.2.0")
+
+    archived = changelog.read_text(encoding="utf-8")
+    section = module._section_for(archived, "1.2.0")
+    assert f"{module.DOWNLOADS_END_MARKER} Inline text next to marker must stay." in section
+    assert "### Rollback\nKeep rollback instructions between unmatched start marker and real downloads block." in section
+    assert fenced_example in section
+    assert tilde_example in section
+
+
+def test_archive_preserves_custom_mirror_mixed_links_and_pipeless_extended_rows(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    mirror_section = "\n".join(module._downloads_section("v1.2.0", repo="owner/project")[1:-1]).replace(
+        "https://github.com/owner/project/releases/download/v1.2.0/SHA256SUMS.txt",
+        "https://github.com/owner/emergency-mirror/releases/download/v1.2.0/SHA256SUMS.txt",
+    )
+    mixed_lines = module._downloads_section("v1.2.1", repo="owner/project")[1:-1]
+    mixed_lines[-1] = mixed_lines[-1].replace(
+        "[`SHA256SUMS.txt`](https://github.com/owner/project/releases/download/v1.2.1/SHA256SUMS.txt)",
+        "`SHA256SUMS.txt`",
+    )
+    mixed_section = "\n".join(mixed_lines)
+    pipeless_sixth_row_section = "\n".join(
+        [
+            *module._downloads_section("v1.2.2", repo="owner/project")[1:-1],
+            "Windows | x64 | Emergency Backup | `backup.zip` | Back up `.env` first",
+        ]
+    )
+
+    payloads = {
+        "v1.2.0": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T06:00:00Z",
+            "body": f"## v1.2.0\n\n{mirror_section}\n\n## What's Changed\n* Mirror link (#2876)",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+        },
+        "v1.2.1": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T07:00:00Z",
+            "body": f"## v1.2.1\n\n{mixed_section}\n\n## What's Changed\n* Mixed link (#2876)",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.1",
+        },
+        "v1.2.2": {
+            "isDraft": False,
+            "publishedAt": "2026-12-20T08:00:00Z",
+            "body": f"## v1.2.2\n\n{pipeless_sixth_row_section}\n\n## What's Changed\n* Extended row (#2876)",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.2",
+        },
+    }
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, **kw: json.dumps(payloads[command[3]]),
+    )
+
+    module.archive_release("v1.2.0")
+    module.archive_release("v1.2.1")
+    module.archive_release("v1.2.2")
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert mirror_section in module._section_for(archived, "1.2.0")
+    assert mixed_section in module._section_for(archived, "1.2.1")
+    assert pipeless_sixth_row_section in module._section_for(archived, "1.2.2")

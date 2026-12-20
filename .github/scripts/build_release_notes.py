@@ -23,39 +23,64 @@ KNOWN_AUTHOR_LOGINS = {
 DOWNLOADS_START_MARKER = "<!-- release-downloads:start -->"
 DOWNLOADS_END_MARKER = "<!-- release-downloads:end -->"
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_DOWNLOADS_MARKER_BLOCK_RE = re.compile(
-    rf"(?:^\n+|\n+)?^[ \t]*{re.escape(DOWNLOADS_START_MARKER)}[ \t]*\n.*?"
-    rf"^[ \t]*{re.escape(DOWNLOADS_END_MARKER)}[ \t]*(?:\n+|\Z)",
-    re.MULTILINE | re.DOTALL,
+_RELEASE_URL_REPO_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/releases/tag/[^/?#]+/?$"
 )
-_GENERATED_MATRIX_ROW_PATTERN = (
-    r"[ \t]*\|[ \t]*(?:Windows|macOS|Checksums)[ \t]*\|"
-    r"[^\n|]*\|"
-    r"[^\n|]*\|"
-    r"[^\n|]*(?:"
-    r"daily-stock-analysis-(?:windows-(?:installer|noinstall)|macos-(?:arm64|x64))-v\d+\.\d+\.\d+\.(?:exe|zip|dmg)"
-    r"|SHA256SUMS\.txt"
-    r")[^\n|]*\|"
-    r"[^\n]*\|[ \t]*"
+_SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+_RELEASE_DOWNLOAD_SPECS: tuple[tuple[str, str, str, str, str], ...] = (
+    (
+        "Windows",
+        "x64",
+        "Installer (`.exe`)",
+        "daily-stock-analysis-windows-installer-{tag}.exe",
+        "Recommended, auto-update supported",
+    ),
+    (
+        "Windows",
+        "x64",
+        "Portable (`.zip`)",
+        "daily-stock-analysis-windows-noinstall-{tag}.zip",
+        "Extract and run",
+    ),
+    (
+        "macOS",
+        "Apple Silicon (`arm64`)",
+        "Disk Image (`.dmg`)",
+        "daily-stock-analysis-macos-arm64-{tag}.dmg",
+        "M1/M2/M3/M4+",
+    ),
+    (
+        "macOS",
+        "Intel (`x64`)",
+        "Disk Image (`.dmg`)",
+        "daily-stock-analysis-macos-x64-{tag}.dmg",
+        "Intel Macs",
+    ),
+    (
+        "Checksums",
+        "All",
+        "`SHA256SUMS.txt`",
+        "SHA256SUMS.txt",
+        "Compare with `Get-FileHash -Algorithm SHA256` (Windows) or `shasum -a 256` (macOS)",
+    ),
 )
-_GENERATED_MATRIX_CORE_PATTERN = (
-    r"[ \t]*\|[ \t]*Platform[ \t]*\|[ \t]*Architecture[ \t]*\|[ \t]*Package[ \t]*\|"
-    r"[ \t]*Download[ \t]*\|[ \t]*Notes[ \t]*\|[ \t]*\n"
-    r"[ \t]*\|(?:[ \t]*:?-{3,}:?[ \t]*\|){5}[ \t]*"
-    rf"(?:\n{_GENERATED_MATRIX_ROW_PATTERN})+"
+_FENCE_OPEN_BACKTICK_RE = re.compile(r"^ {0,3}(`{3,})[^`]*$")
+_FENCE_OPEN_TILDE_RE = re.compile(r"^ {0,3}(~{3,}).*$")
+_START_MARKER_LINE_RE = re.compile(rf"^ {{0,3}}{re.escape(DOWNLOADS_START_MARKER)}[ \t]*$")
+_END_MARKER_LINE_RE = re.compile(rf"^ {{0,3}}{re.escape(DOWNLOADS_END_MARKER)}[ \t]*$")
+_DOWNLOADS_HEADING_LINE_RE = re.compile(r"^ {0,3}#{2,3}[ \t]+Downloads[ \t]*$")
+_SECTION_BOUNDARY_HEADING_RE = re.compile(r"^ {0,3}#{1,3}(?:[ \t]+|$)")
+_ANY_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)")
+_BLOCKQUOTE_LINE_RE = re.compile(r"^ {0,3}>")
+_LIST_ITEM_LINE_RE = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]+")
+_INDENTED_CODE_LINE_RE = re.compile(r"^(?: {4,}|\t)")
+_MATRIX_HEADER_LINE_RE = re.compile(
+    r"^ {0,3}\|[ \t]*Platform[ \t]*\|[ \t]*Architecture[ \t]*\|[ \t]*Package[ \t]*\|"
+    r"[ \t]*Download[ \t]*\|[ \t]*Notes[ \t]*\|[ \t]*$"
 )
-_EMPTY_AFTER_TABLE_DOWNLOADS_SECTION_RE = re.compile(
-    rf"(?:^\n+|\n+)?^#{{2,3}}[ \t]+Downloads[ \t]*\n(?:[ \t]*\n)*{_GENERATED_MATRIX_CORE_PATTERN}"
-    r"(?:(?:[ \t]*\n)+(?=^#{1,6}[ \t]+)|(?:[ \t]*\n)*[ \t]*\Z)",
-    re.MULTILINE,
-)
-_STANDALONE_GENERATED_MATRIX_RE = re.compile(
-    rf"(?:^\n+|\n+)?^{_GENERATED_MATRIX_CORE_PATTERN}[ \t]*(?:\n+|\Z)",
-    re.MULTILINE,
-)
-_DOWNLOADS_ORPHAN_MARKER_RE = re.compile(
-    rf"^[ \t]*(?:{re.escape(DOWNLOADS_START_MARKER)}|{re.escape(DOWNLOADS_END_MARKER)})[ \t]*(?:\n+|\Z)",
-    re.MULTILINE,
+_MATRIX_SEPARATOR_LINE_RE = re.compile(r"^ {0,3}\|(?:[ \t]*:?-{3,}:?[ \t]*\|){5}[ \t]*$")
+_INSTALLER_TAG_CANDIDATE_RE = re.compile(
+    r"daily-stock-analysis-windows-installer-(v[0-9]+\.[0-9]+\.[0-9]+)\.exe"
 )
 
 
@@ -97,7 +122,7 @@ def _highlights(section: str) -> list[str]:
 
 
 def _version(tag: str) -> tuple[int, ...]:
-    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+    if not _SEMVER_TAG_RE.fullmatch(tag):
         raise ValueError(f"Unsupported release tag: {tag}")
     return tuple(map(int, tag[1:].split(".")))
 
@@ -105,7 +130,7 @@ def _version(tag: str) -> tuple[int, ...]:
 def _previous_tag(tag: str) -> str:
     version = _version(tag)
     for candidate in _run_git("tag", "--merged", tag, "--sort=-v:refname").splitlines():
-        if re.fullmatch(r"v\d+\.\d+\.\d+", candidate) and _version(candidate) < version:
+        if _SEMVER_TAG_RE.fullmatch(candidate) and _version(candidate) < version:
             return candidate
     return ""
 
@@ -123,11 +148,12 @@ def _commit_authors(previous_tag: str, tag: str) -> list[str]:
 
 
 def _github_login_from_pr(repo: str, token: str, pr_number: str) -> str | None:
-    if not token:
+    normalized_repo = _normalized_github_repo(repo)
+    if not token or not normalized_repo:
         return None
 
     request = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/pulls/{pr_number}",
+        f"https://api.github.com/repos/{normalized_repo}/pulls/{pr_number}",
         headers={
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {token}",
@@ -188,12 +214,12 @@ def _fallback_login(author: str) -> str | None:
 
 
 def _contributors(previous_tag: str, tag: str) -> list[str]:
-    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    repo = _normalized_github_repo()
     token = os.environ.get("GITHUB_TOKEN", "")
     logins: list[str] = []
 
     for subject in _commit_subjects(previous_tag, tag):
-        pr_numbers = re.findall(r"\(#(\d+)\)", subject)
+        pr_numbers = re.findall(r"\(#([0-9]+)\)", subject)
         for pr_number in pr_numbers:
             login = _github_login_from_pr(repo, token, pr_number) if repo else None
             if login and login not in logins:
@@ -229,41 +255,8 @@ def _normalized_github_repo(raw_repo: str | None = None) -> str:
 def _release_download_rows(tag: str) -> list[tuple[str, str, str, str, str]]:
     _version(tag)
     return [
-        (
-            "Windows",
-            "x64",
-            "Installer (`.exe`)",
-            f"daily-stock-analysis-windows-installer-{tag}.exe",
-            "Recommended, auto-update supported",
-        ),
-        (
-            "Windows",
-            "x64",
-            "Portable (`.zip`)",
-            f"daily-stock-analysis-windows-noinstall-{tag}.zip",
-            "Extract and run",
-        ),
-        (
-            "macOS",
-            "Apple Silicon (`arm64`)",
-            "Disk Image (`.dmg`)",
-            f"daily-stock-analysis-macos-arm64-{tag}.dmg",
-            "M1/M2/M3/M4+",
-        ),
-        (
-            "macOS",
-            "Intel (`x64`)",
-            "Disk Image (`.dmg`)",
-            f"daily-stock-analysis-macos-x64-{tag}.dmg",
-            "Intel Macs",
-        ),
-        (
-            "Checksums",
-            "All",
-            "`SHA256SUMS.txt`",
-            "SHA256SUMS.txt",
-            "Compare with `Get-FileHash -Algorithm SHA256` (Windows) or `shasum -a 256` (macOS)",
-        ),
+        (platform, arch, package, filename_template.format(tag=tag), note)
+        for platform, arch, package, filename_template, note in _RELEASE_DOWNLOAD_SPECS
     ]
 
 
@@ -289,24 +282,294 @@ def _downloads_section(tag: str, repo: str | None = None) -> list[str]:
     return lines
 
 
-def _replace_stripped_block(match: re.Match[str]) -> str:
-    source = match.string
-    if match.start() == 0 or match.end() == len(source):
+def _repo_from_release_url(url: object) -> str:
+    if not isinstance(url, str):
         return ""
-    return "\n\n"
+    match = _RELEASE_URL_REPO_RE.fullmatch(url.strip())
+    if not match:
+        return ""
+    return _normalized_github_repo(match.group(1))
 
 
-def _strip_downloads_section(body: str) -> str:
-    cleaned = body.replace("\r\n", "\n")
-    if _DOWNLOADS_MARKER_BLOCK_RE.search(cleaned):
-        cleaned = _DOWNLOADS_MARKER_BLOCK_RE.sub(_replace_stripped_block, cleaned)
+def _fenced_line_mask(lines: list[str]) -> list[bool]:
+    mask = [False] * len(lines)
+    fence_char = ""
+    fence_len = 0
+    for idx, line in enumerate(lines):
+        if not fence_char:
+            open_match = _FENCE_OPEN_BACKTICK_RE.match(line) or _FENCE_OPEN_TILDE_RE.match(line)
+            if open_match:
+                fence_char = open_match.group(1)[0]
+                fence_len = len(open_match.group(1))
+                mask[idx] = True
+        else:
+            mask[idx] = True
+            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                fence_char = ""
+                fence_len = 0
+    return mask
+
+
+def _split_gfm_five_col_row(line: str) -> list[str] | None:
+    if not re.match(r"^ {0,3}\|", line):
+        return None
+    trimmed = line.strip(" \t")
+    if not (trimmed.startswith("|") and trimmed.endswith("|")):
+        return None
+    cells = [cell.strip(" \t") for cell in trimmed[1:-1].split("|")]
+    return cells if len(cells) == 5 else None
+
+
+def _parse_download_cell(cell: str, tag: str, filename: str) -> tuple[str, str] | None:
+    if cell == f"`{filename}`":
+        return ("plain", "")
+    prefix = f"[`{filename}`](https://github.com/"
+    suffix = f"/releases/download/{tag}/{filename})"
+    if cell.startswith(prefix) and cell.endswith(suffix):
+        raw_repo = cell[len(prefix) : len(cell) - len(suffix)]
+        normalized = _normalized_github_repo(raw_repo)
+        if normalized and normalized == raw_repo:
+            return ("linked", normalized)
+    return None
+
+
+def _is_exact_generated_matrix_at(
+    lines: list[str],
+    in_fence: list[bool],
+    start_idx: int,
+    tag: str | None,
+    repo: str | None,
+) -> bool:
+    if start_idx < 0 or start_idx + 7 > len(lines):
+        return False
+    if any(in_fence[idx] for idx in range(start_idx, start_idx + 7)):
+        return False
+    if not _MATRIX_HEADER_LINE_RE.match(lines[start_idx]):
+        return False
+    if not _MATRIX_SEPARATOR_LINE_RE.match(lines[start_idx + 1]):
+        return False
+
+    if start_idx > 0 and lines[start_idx - 1].strip() and not in_fence[start_idx - 1]:
+        prev = lines[start_idx - 1]
+        if (
+            not _DOWNLOADS_HEADING_LINE_RE.match(prev)
+            and not _START_MARKER_LINE_RE.match(prev)
+            and not _INDENTED_CODE_LINE_RE.match(prev)
+            and "|" in prev
+        ):
+            return False
+
+    if start_idx + 7 < len(lines) and lines[start_idx + 7].strip() and not in_fence[start_idx + 7]:
+        nxt = lines[start_idx + 7]
+        if (
+            not _END_MARKER_LINE_RE.match(nxt)
+            and not _ANY_ATX_HEADING_RE.match(nxt)
+            and not _BLOCKQUOTE_LINE_RE.match(nxt)
+            and not _LIST_ITEM_LINE_RE.match(nxt)
+            and "|" in nxt
+        ):
+            return False
+
+    if tag is not None:
+        _version(tag)
+        effective_tag = tag
     else:
-        cleaned = _DOWNLOADS_ORPHAN_MARKER_RE.sub("", cleaned)
-        cleaned = _EMPTY_AFTER_TABLE_DOWNLOADS_SECTION_RE.sub(_replace_stripped_block, cleaned)
-        cleaned = _STANDALONE_GENERATED_MATRIX_RE.sub(_replace_stripped_block, cleaned)
-    if not cleaned.strip():
+        tag_match = _INSTALLER_TAG_CANDIDATE_RE.search(lines[start_idx + 2])
+        if not tag_match:
+            return False
+        effective_tag = tag_match.group(1)
+
+    expected_repo = None if repo is None else _normalized_github_repo(repo)
+    modes: set[str] = set()
+    repos: set[str] = set()
+    for offset, (platform, arch, package, filename, note) in enumerate(_release_download_rows(effective_tag)):
+        cells = _split_gfm_five_col_row(lines[start_idx + 2 + offset])
+        if cells is None:
+            return False
+        row_platform, row_arch, row_package, row_download, row_note = cells
+        if (row_platform, row_arch, row_package, row_note) != (platform, arch, package, note):
+            return False
+        parsed = _parse_download_cell(row_download, effective_tag, filename)
+        if parsed is None:
+            return False
+        mode, row_repo = parsed
+        modes.add(mode)
+        if mode == "linked":
+            repos.add(row_repo)
+
+    if len(modes) != 1:
+        return False
+    if "linked" in modes:
+        lowered_repos = {item.lower() for item in repos}
+        if len(lowered_repos) != 1:
+            return False
+        if expected_repo is not None and (
+            not expected_repo or lowered_repos != {expected_repo.lower()}
+        ):
+            return False
+    return True
+
+
+def _strip_matrices_in_downloads_sections(
+    lines: list[str],
+    in_fence: list[bool],
+    removed: list[bool],
+    region_start: int,
+    region_end: int,
+    tag: str | None,
+    repo: str | None,
+) -> bool:
+    matched_any = False
+    idx = region_start
+    while idx < region_end:
+        if not in_fence[idx] and _DOWNLOADS_HEADING_LINE_RE.match(lines[idx]):
+            sec_end = idx + 1
+            while sec_end < region_end:
+                if not in_fence[sec_end] and _SECTION_BOUNDARY_HEADING_RE.match(lines[sec_end]):
+                    break
+                sec_end += 1
+            matched_in_section = False
+            cursor = idx + 1
+            while cursor + 7 <= sec_end:
+                if not removed[cursor] and _is_exact_generated_matrix_at(
+                    lines, in_fence, cursor, tag, repo
+                ):
+                    for k in range(cursor, cursor + 7):
+                        removed[k] = True
+                    matched_in_section = True
+                    matched_any = True
+                    cursor += 7
+                else:
+                    cursor += 1
+            if matched_in_section and all(
+                not lines[k].strip() for k in range(idx + 1, sec_end) if not removed[k]
+            ):
+                removed[idx] = True
+            idx = sec_end
+        else:
+            idx += 1
+    return matched_any
+
+
+def _splice_removed_lines(lines: list[str], in_fence: list[bool], removed: list[bool]) -> str:
+    if not any(removed):
+        if not any(line.strip() for line in lines):
+            return ""
+        return "\n".join(lines).strip("\n")
+
+    raw_ranges: list[tuple[int, int]] = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        if removed[idx]:
+            end = idx
+            while end + 1 < total and removed[end + 1]:
+                end += 1
+            raw_ranges.append((idx, end))
+            idx = end + 1
+        else:
+            idx += 1
+
+    expanded: list[tuple[int, int]] = []
+    for start, end in raw_ranges:
+        while start > 0 and not in_fence[start - 1] and not lines[start - 1].strip():
+            start -= 1
+        while end + 1 < total and not in_fence[end + 1] and not lines[end + 1].strip():
+            end += 1
+        if expanded and start <= expanded[-1][1] + 1:
+            expanded[-1] = (expanded[-1][0], max(expanded[-1][1], end))
+        else:
+            expanded.append((start, end))
+
+    out: list[str] = []
+    cursor = 0
+    for start, end in expanded:
+        out.extend(lines[cursor:start])
+        if start > 0 and end < total - 1:
+            out.append("")
+        cursor = end + 1
+    out.extend(lines[cursor:])
+
+    result = "\n".join(out)
+    if not result.strip():
         return ""
-    return cleaned.strip("\n")
+    return result.strip("\n")
+
+
+def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None = None) -> str:
+    if tag is not None:
+        _version(tag)
+    cleaned = body.replace("\r\n", "\n")
+    lines = cleaned.split("\n")
+    in_fence = _fenced_line_mask(lines)
+    removed = [False] * len(lines)
+
+    pairs: list[tuple[int, int]] = []
+    open_start: int | None = None
+    for idx, line in enumerate(lines):
+        if in_fence[idx]:
+            continue
+        if _START_MARKER_LINE_RE.match(line):
+            # Never cross a nested/second start marker; abandon any unclosed earlier start.
+            open_start = idx
+        elif _END_MARKER_LINE_RE.match(line) and open_start is not None:
+            pairs.append((open_start, idx))
+            open_start = None
+
+    matched_marked_matrix = False
+    for start_idx, end_idx in pairs:
+        matched_in_pair = _strip_matrices_in_downloads_sections(
+            lines, in_fence, removed, start_idx + 1, end_idx, tag, repo
+        )
+        cursor = start_idx + 1
+        while cursor + 7 <= end_idx:
+            if not removed[cursor] and _is_exact_generated_matrix_at(
+                lines, in_fence, cursor, tag, repo
+            ):
+                for k in range(cursor, cursor + 7):
+                    removed[k] = True
+                matched_in_pair = True
+                cursor += 7
+            else:
+                cursor += 1
+        encloses_downloads_heading = any(
+            not in_fence[k] and _DOWNLOADS_HEADING_LINE_RE.match(lines[k])
+            for k in range(start_idx + 1, end_idx)
+        ) and not any(
+            not in_fence[k]
+            and _SECTION_BOUNDARY_HEADING_RE.match(lines[k])
+            and not _DOWNLOADS_HEADING_LINE_RE.match(lines[k])
+            for k in range(start_idx + 1, end_idx)
+        )
+        if matched_in_pair or encloses_downloads_heading:
+            removed[start_idx] = True
+            removed[end_idx] = True
+        if matched_in_pair:
+            matched_marked_matrix = True
+
+    if not matched_marked_matrix:
+        if _strip_matrices_in_downloads_sections(
+            lines, in_fence, removed, 0, len(lines), tag, repo
+        ):
+            for idx, line in enumerate(lines):
+                if removed[idx] or in_fence[idx]:
+                    continue
+                if not (_START_MARKER_LINE_RE.match(line) or _END_MARKER_LINE_RE.match(line)):
+                    continue
+                prev_nonblank = next(
+                    (k for k in range(idx - 1, -1, -1) if lines[k].strip()),
+                    None,
+                )
+                next_nonblank = next(
+                    (k for k in range(idx + 1, len(lines)) if lines[k].strip()),
+                    None,
+                )
+                if (prev_nonblank is not None and removed[prev_nonblank]) or (
+                    next_nonblank is not None and removed[next_nonblank]
+                ):
+                    removed[idx] = True
+
+    return _splice_removed_lines(lines, in_fence, removed)
 
 
 def build(tag: str) -> str:
@@ -347,7 +610,7 @@ def build(tag: str) -> str:
 def archive_release(tag: str) -> None:
     version = _version(tag)
     text = CHANGELOG.read_text(encoding="utf-8")
-    headers = list(re.finditer(r"^## \[(\d+\.\d+\.\d+)\].*$", text, re.MULTILINE))
+    headers = list(re.finditer(r"^## \[([0-9]+\.[0-9]+\.[0-9]+)\].*$", text, re.MULTILINE))
     if any(match.group(1) == tag[1:] for match in headers):
         print(f"{tag} is already archived")
         return
@@ -358,8 +621,9 @@ def archive_release(tag: str) -> None:
     if release["isDraft"] or not release["publishedAt"] or not body:
         raise ValueError(f"{tag} needs published release notes before it can be archived")
     date = release["publishedAt"][:10]
+    expected_repo = _repo_from_release_url(release.get("url"))
     body = re.sub(rf"^## {re.escape(tag)}[ \t]*(?:\n+|\Z)", "", body)
-    body = _strip_downloads_section(body)
+    body = _strip_downloads_section(body, tag=tag, repo=expected_repo or None)
     if not body:
         raise ValueError(f"{tag} needs published release notes before it can be archived")
     entry = f"## [{tag[1:]}] - {date}\n\n{body}\n\n"
