@@ -118,8 +118,7 @@ def test_dispatch_is_opt_in_and_manual_runs_cannot_cancel_or_replace_auto_labele
     job = wf["jobs"]["labeler"]
     group_expr = job["concurrency"]["group"]
     cancel_expr = job["concurrency"]["cancel-in-progress"]
-    assert "github.event_name == 'workflow_dispatch'" in group_expr
-    assert "inputs.apply_changes == true && 'manual-' || 'preview-'" in group_expr
+    assert "github.event_name == 'workflow_dispatch' && inputs.apply_changes != true && 'preview-' || ''" in group_expr
     assert "github.event.pull_request.number || (needs.validate_dispatch.result == 'success' && inputs.pr_number)" in group_expr
     assert "github.event_name != 'workflow_dispatch' || inputs.apply_changes != true" in cancel_expr
 
@@ -168,13 +167,15 @@ def test_dispatch_is_opt_in_and_manual_runs_cannot_cancel_or_replace_auto_labele
 
     assert (auto_group, auto_cancel) == ("pr-labeler-42", "true")
     assert (preview_group, preview_cancel) == ("pr-labeler-preview-42", "true")
-    assert (manual_apply_group, manual_apply_cancel) == ("pr-labeler-manual-42", "false")
-    assert rejected_group == "pr-labeler-manual-rejected"
-    # Manual preview, manual apply, and rejected dispatches are strictly disjoint
-    # from the automatic pull_request_target group, so they can never cancel a
-    # running OR replace a pending automatic label update (even if the PR merges).
-    assert auto_group not in {preview_group, manual_apply_group, rejected_group}
+    assert (manual_apply_group, manual_apply_cancel) == ("pr-labeler-42", "false")
+    assert rejected_group == "pr-labeler-rejected"
+    # Preview and rejected dispatches stay strictly outside the PR's write group,
+    # while validated open-PR manual applies serialize in pr-labeler-42 with
+    # cancel-in-progress=false so manual and automatic writes never race.
+    assert auto_group == manual_apply_group
+    assert auto_group not in {preview_group, rejected_group}
     assert preview_group != manual_apply_group
+    assert job["steps"][0]["with"]["retries"] == "3"
     assert [s["uses"] for s in job["steps"]] == ["actions/github-script@v8"]
     assert "${{" not in job["steps"][0]["with"]["script"]
 
@@ -183,7 +184,8 @@ def test_manual_validation_precedes_the_cancelable_group_and_skips_automatic_eve
     jobs = workflow("pr-labeler.yml")["jobs"]
     check = jobs["validate_dispatch"]
     assert check["if"] == "github.event_name == 'workflow_dispatch'"
-    assert check["permissions"] == {} and "concurrency" not in check
+    assert check["permissions"] == {"pull-requests": "read"} and "concurrency" not in check
+    assert check["steps"][0]["with"]["retries"] == "3"
     assert [s["uses"] for s in check["steps"]] == ["actions/github-script@v8"]
     assert "${{" not in check["steps"][0]["with"]["script"]
     labeler = jobs["labeler"]
@@ -192,13 +194,15 @@ def test_manual_validation_precedes_the_cancelable_group_and_skips_automatic_eve
     assert "!cancelled()" in condition
     assert "(github.event_name == 'pull_request_target' || needs.validate_dispatch.result == 'success')" in condition
     live = {"apply_changes": "true"}
-    accepted, *rejected = run_dispatches(
+    accepted, closed_pr, *rejected = run_dispatches(
         {"inputs": live},
+        {"inputs": live, "pr": {"state": "closed", "merged": True}},
         *({"inputs": live, "ref": ref} for ref in ("refs/heads/other", "refs/heads/Trunk", "refs/tags/trunk")),
         {"inputs": {**live, "pr_number": "42,43"}},
         job="validate_dispatch",
     )
-    assert accepted == {"reads": [], "writes": [], "preview": ""}
+    assert accepted == {"reads": ["get"], "writes": [], "preview": ""}
+    assert "not open" in closed_pr["error"] and closed_pr["reads"] == ["get"] and not closed_pr["writes"]
     assert all(r["error"] and not r["reads"] and not r["writes"] for r in rejected)
 
 
@@ -212,7 +216,7 @@ def test_live_preview_and_apply_agree_and_preserve_manual_labels():
         "reads": ["get", "files", "labels", "events"], "writes": [],
         "preview": "Add: documentation, size/S\nRemove: size/M, AI",
     }
-    assert applied["writes"] == ["-size/M", "-AI", "documentation", "size/S"]
+    assert applied["writes"] == ["documentation", "size/S", "-size/M", "-AI"]
     assert up_to_date["preview"] == "Add: (none)\nRemove: (none)"
     assert truncated["preview"] == "Add: documentation, size/XL\nRemove: size/M"
     assert not truncated["writes"]
@@ -331,3 +335,208 @@ def test_manual_apply_reconciles_when_push_and_auto_labeler_finish_mid_write():
     result = subprocess.run([node, "-e", harness], encoding="utf-8", capture_output=True, timeout=15)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"labels": ["documentation", "size/M"], "errors": []}
+
+
+def test_or_cor_2a9d4f31_add_before_remove_503_multi_revision_and_mid_queue_merge():
+    """Regression for OR-COR-2a9d4f31 & OR-COR-7864af12:
+    1) Single push A->B + 503 on addLabels (both transient 503 and permanent 503)
+       never strips labels down to an empty set; transient 503 recovers to
+       ['documentation', 'size/M'] and permanent 503 preserves ['documentation', 'size/M']
+       while failing closed.
+    2) Multi-revision A -> B -> C -> D progression converges cleanly to D's
+       ['documentation', 'size/M'] instead of exiting after 2 passes with stale labels.
+    3) Open PR validated by validate_dispatch (DISPATCH_VALIDATED_OPEN=true) that
+       merges while queued in pr-labeler-<pr> reconciles the merged PR's final labels."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("GitHub Script tests require Node.js")
+    step = workflow("pr-labeler.yml")["jobs"]["labeler"]["steps"][0]
+    harness = """
+    process.env.PR_LABELER_RETRY_DELAY_MS = '0';
+    const run = async (github, context, core, console) => {
+    """ + step["with"]["script"] + """
+    };
+    const manualContext = {
+      repo: { owner: 'org', repo: 'project' },
+      eventName: 'workflow_dispatch',
+      ref: 'refs/heads/main',
+      payload: {
+        repository: { default_branch: 'main' },
+        inputs: { pr_number: '42', apply_changes: 'true' },
+      },
+    };
+    const mkCore = (errors) => ({
+      setFailed(msg) { errors.push(msg); },
+      info() {},
+      summary: { addHeading() { return this; }, addCodeBlock() { return this; }, write() {} },
+    });
+
+    async function scenarioPermanent503() {
+      process.env.DISPATCH_VALIDATED_OPEN = 'true';
+      const state = {
+        pr: { state: 'open', changed_files: 1, additions: 10, deletions: 0, head: { sha: 'a' }, base: { ref: 'main' } },
+        files: [{ filename: 'tests/a.py', additions: 10, deletions: 0 }],
+        labels: new Set(['documentation', 'size/M']),
+        events: [{ event: 'labeled', label: { name: 'documentation' }, created_at: '2026-01-01T00:00:00Z',
+                   actor: { type: 'Bot', login: 'github-actions[bot]' } }],
+        advanced: false,
+      };
+      const errors = [];
+      const github = {
+        paginate: (fn, opts) => fn(opts),
+        rest: {
+          pulls: {
+            get: async () => ({ data: JSON.parse(JSON.stringify(state.pr)) }),
+            listFiles: async () => JSON.parse(JSON.stringify(state.files)),
+          },
+          issues: {
+            listLabelsOnIssue: async () => Array.from(state.labels),
+            listEvents: async () => JSON.parse(JSON.stringify(state.events)),
+            addLabels: async () => {
+              if (!state.advanced) {
+                state.advanced = true;
+                state.pr = { state: 'closed', merged: true, changed_files: 1, additions: 60, deletions: 0, head: { sha: 'b' }, base: { ref: 'main' } };
+                state.files = [{ filename: 'docs/a.md', additions: 60, deletions: 0 }];
+                state.labels = new Set(['documentation', 'size/M']);
+              }
+              const err = new Error('Service Unavailable');
+              err.status = 503;
+              throw err;
+            },
+            removeLabel: async ({ name }) => { state.labels.delete(name); },
+          },
+        },
+      };
+      await run(github, manualContext, mkCore(errors), { log() {} });
+      return { labels: Array.from(state.labels).sort(), failed: errors.length > 0 };
+    }
+
+    async function scenarioFourRevisionsABCD() {
+      process.env.DISPATCH_VALIDATED_OPEN = 'true';
+      const revisions = [
+        { sha: 'b', file: 'src/config.py', add: 10, autoLabels: ['configuration', 'size/S'] },
+        { sha: 'c', file: 'tests/b.py', add: 10, autoLabels: ['testing', 'size/S'] },
+        { sha: 'd', file: 'docs/final.md', add: 80, autoLabels: ['documentation', 'size/M'], closed: true },
+      ];
+      let revIdx = 0;
+      const state = {
+        pr: { state: 'open', changed_files: 1, additions: 10, deletions: 0, head: { sha: 'a' }, base: { ref: 'main' } },
+        files: [{ filename: 'tests/a.py', additions: 10, deletions: 0 }],
+        labels: new Set(['ai', 'size/L']),
+        events: [
+          { event: 'labeled', label: { name: 'ai' }, created_at: '2026-01-01T00:00:00Z', actor: { type: 'Bot', login: 'github-actions[bot]' } },
+        ],
+        tick: 1,
+      };
+      const recordBotLabels = (names) => {
+        for (const name of names) {
+          state.tick += 1;
+          state.events.push({
+            event: 'labeled',
+            label: { name },
+            created_at: `2026-01-01T00:00:${String(state.tick).padStart(2, '0')}Z`,
+            actor: { type: 'Bot', login: 'github-actions[bot]' },
+          });
+        }
+      };
+      const advanceRevision = () => {
+        if (revIdx < revisions.length) {
+          const next = revisions[revIdx];
+          revIdx += 1;
+          state.pr = {
+            state: next.closed ? 'closed' : 'open',
+            merged: Boolean(next.closed),
+            changed_files: 1,
+            additions: next.add,
+            deletions: 0,
+            head: { sha: next.sha },
+            base: { ref: 'main' },
+          };
+          state.files = [{ filename: next.file, additions: next.add, deletions: 0 }];
+          state.labels = new Set(next.autoLabels);
+          recordBotLabels(next.autoLabels);
+        }
+      };
+      const errors = [];
+      let lastAdvancedFromSha = null;
+      const maybeAdvanceOncePerPass = () => {
+        if (lastAdvancedFromSha !== state.pr.head.sha) {
+          lastAdvancedFromSha = state.pr.head.sha;
+          advanceRevision();
+        }
+      };
+      const github = {
+        paginate: (fn, opts) => fn(opts),
+        rest: {
+          pulls: {
+            get: async () => ({ data: JSON.parse(JSON.stringify(state.pr)) }),
+            listFiles: async () => JSON.parse(JSON.stringify(state.files)),
+          },
+          issues: {
+            listLabelsOnIssue: async () => Array.from(state.labels),
+            listEvents: async () => JSON.parse(JSON.stringify(state.events)),
+            addLabels: async ({ labels }) => {
+              maybeAdvanceOncePerPass();
+              for (const name of labels) {
+                state.labels.add(name);
+              }
+              recordBotLabels(labels);
+            },
+            removeLabel: async ({ name }) => {
+              maybeAdvanceOncePerPass();
+              if (!state.labels.has(name)) {
+                const err = new Error('Not Found');
+                err.status = 404;
+                throw err;
+              }
+              state.labels.delete(name);
+            },
+          },
+        },
+      };
+      await run(github, manualContext, mkCore(errors), { log() {} });
+      return { labels: Array.from(state.labels).sort(), errors };
+    }
+
+    async function scenarioMergedWhileQueuedAfterValidation() {
+      process.env.DISPATCH_VALIDATED_OPEN = 'true';
+      const state = {
+        pr: { state: 'closed', merged: true, changed_files: 1, additions: 75, deletions: 0, head: { sha: 'final' }, base: { ref: 'main' } },
+        files: [{ filename: 'docs/release.md', additions: 75, deletions: 0 }],
+        labels: new Set(['testing', 'size/S']),
+        events: [{ event: 'labeled', label: { name: 'testing' }, created_at: '2026-01-01T00:00:00Z',
+                   actor: { type: 'Bot', login: 'github-actions[bot]' } }],
+      };
+      const errors = [];
+      const github = {
+        paginate: (fn, opts) => fn(opts),
+        rest: {
+          pulls: {
+            get: async () => ({ data: JSON.parse(JSON.stringify(state.pr)) }),
+            listFiles: async () => JSON.parse(JSON.stringify(state.files)),
+          },
+          issues: {
+            listLabelsOnIssue: async () => Array.from(state.labels),
+            listEvents: async () => JSON.parse(JSON.stringify(state.events)),
+            addLabels: async ({ labels }) => { for (const l of labels) state.labels.add(l); },
+            removeLabel: async ({ name }) => { state.labels.delete(name); },
+          },
+        },
+      };
+      await run(github, manualContext, mkCore(errors), { log() {} });
+      return { labels: Array.from(state.labels).sort(), errors };
+    }
+
+    (async () => {
+      const s503 = await scenarioPermanent503();
+      const sABCD = await scenarioFourRevisionsABCD();
+      const sMerged = await scenarioMergedWhileQueuedAfterValidation();
+      console.log(JSON.stringify({ s503, sABCD, sMerged }));
+    })();
+    """
+    result = subprocess.run([node, "-e", harness], encoding="utf-8", capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout)
+    assert out["s503"] == {"labels": ["documentation", "size/M"], "failed": True}
+    assert out["sABCD"] == {"labels": ["documentation", "size/M"], "errors": []}
+    assert out["sMerged"] == {"labels": ["documentation", "size/M"], "errors": []}

@@ -21,24 +21,40 @@ permissions:
   issues: write
 
 jobs:
-  # Check manual runs before they can cancel an automatic update. Actions
-  # expressions compare strings case-insensitively, unlike Git branch names.
+  # Check manual runs before they can enter the per-PR write concurrency group.
+  # Actions expressions compare strings case-insensitively, unlike Git branch names.
   validate_dispatch:
     if: github.event_name == 'workflow_dispatch'
-    permissions: {}
+    permissions:
+      pull-requests: read
     runs-on: ubuntu-latest
+    outputs:
+      validated_open: ${{ steps.validate.outputs.validated_open }}
     steps:
-      - name: 校验手动运行的分支与 PR 编号
+      - name: 校验手动运行的分支、PR 编号与开放状态
+        id: validate
         uses: actions/github-script@v8
         with:
+          retries: 3
           script: |
             const branch = context.payload.repository?.default_branch;
             const number = context.payload.inputs?.pr_number;
+            const pullNumber = Number(number);
             if (!branch || context.ref !== `refs/heads/${branch}`) {
               core.setFailed('Run PR Labeler from the default branch only.');
-            } else if (!/^[1-9]\d*$/.test(String(number)) || !Number.isSafeInteger(Number(number))) {
-              core.setFailed('A valid PR number is required.');
+              return;
             }
+            if (!/^[1-9]\d*$/.test(String(number)) || !Number.isSafeInteger(pullNumber)) {
+              core.setFailed('A valid PR number is required.');
+              return;
+            }
+            const { owner, repo } = context.repo;
+            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: pullNumber })).data;
+            if (pr.state !== 'open') {
+              core.setFailed(`PR #${pullNumber} is not open.`);
+              return;
+            }
+            core.setOutput?.('validated_open', 'true');
 
   labeler:
     needs: validate_dispatch
@@ -48,10 +64,12 @@ jobs:
           (github.event_name == 'pull_request_target' || needs.validate_dispatch.result == 'success') &&
           (github.event.action != 'edited' || github.event.changes.base != null) }}
     concurrency:
-      # Manual dispatches (preview or apply) must never cancel or replace a
-      # running or pending automatic pull_request_target label update.
+      # Read-only previews use an isolated group. Validated manual applies share
+      # the per-PR write group with pull_request_target (with cancel-in-progress
+      # disabled for manual applies) so manual and automatic writes never race
+      # while rejected dispatches never enter the PR's group.
       group: >-
-        pr-labeler-${{ github.event_name == 'workflow_dispatch' && (inputs.apply_changes == true && 'manual-' || 'preview-') || '' }}${{
+        pr-labeler-${{ github.event_name == 'workflow_dispatch' && inputs.apply_changes != true && 'preview-' || '' }}${{
           github.event.pull_request.number || (needs.validate_dispatch.result == 'success' && inputs.pr_number) || 'rejected' }}
       cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_changes != true }}
     name: 🏷️ 自动标签
@@ -59,7 +77,10 @@ jobs:
     steps:
       - name: 🏷️ 按改动路径与规模更新标签
         uses: actions/github-script@v8
+        env:
+          DISPATCH_VALIDATED_OPEN: ${{ needs.validate_dispatch.outputs.validated_open }}
         with:
+          retries: 3
           script: |
             const manual = context.eventName === 'workflow_dispatch';
             const defaultBranch = context.payload.repository?.default_branch;
@@ -68,6 +89,9 @@ jobs:
               return;
             }
             const inputs = context.payload.inputs || {};
+            const applyChanges = inputs.apply_changes === 'true';
+            const validatedOpenAtDispatch =
+              typeof process !== 'undefined' && process?.env?.DISPATCH_VALIDATED_OPEN === 'true';
             const rawNumber = manual ? inputs.pr_number : context.payload.pull_request?.number;
             const pullNumber = Number(rawNumber);
             if (!/^[1-9]\d*$/.test(String(rawNumber)) || !Number.isSafeInteger(pullNumber)) {
@@ -75,12 +99,37 @@ jobs:
               return;
             }
 
+            const isTransientStatus = (status) =>
+              status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+            const retryDelayMs = Number(
+              (typeof process !== 'undefined' && process?.env?.PR_LABELER_RETRY_DELAY_MS) ?? 200
+            );
+            const withRetry = async (op) => {
+              let lastErr;
+              for (let attempt = 0; attempt < 3; attempt += 1) {
+                try {
+                  return await op();
+                } catch (err) {
+                  lastErr = err;
+                  if (!isTransientStatus(err?.status) || attempt === 2) {
+                    throw err;
+                  }
+                  if (retryDelayMs > 0) {
+                    await new Promise((resolve) => setTimeout(resolve, retryDelayMs * (attempt + 1)));
+                  }
+                }
+              }
+              throw lastErr;
+            };
+
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const pr = manual
-              ? (await github.rest.pulls.get({ owner, repo, pull_number: pullNumber })).data
+              ? (await withRetry(() => github.rest.pulls.get({ owner, repo, pull_number: pullNumber }))).data
               : context.payload.pull_request;
-            if (manual && pr.state !== 'open') {
+            const allowMergedPostValidation =
+              manual && applyChanges && validatedOpenAtDispatch && Boolean(pr.merged || pr.merged_at);
+            if (manual && pr.state !== 'open' && !allowMergedPostValidation) {
               core.setFailed(`PR #${pullNumber} is not open.`);
               return;
             }
@@ -103,12 +152,14 @@ jobs:
             );
 
             const computeLabelPlan = async (targetPr) => {
-              const files = await github.paginate(github.rest.pulls.listFiles, {
-                owner,
-                repo,
-                pull_number: pullNumber,
-                per_page: 100,
-              });
+              const files = await withRetry(() =>
+                github.paginate(github.rest.pulls.listFiles, {
+                  owner,
+                  repo,
+                  pull_number: pullNumber,
+                  per_page: 100,
+                })
+              );
 
               const desiredLabels = new Set();
               for (const file of files) {
@@ -144,12 +195,14 @@ jobs:
               if (sizeKnown) desiredLabels.add(sizeLabel);
 
               const existingLabels = (
-                await github.paginate(github.rest.issues.listLabelsOnIssue, {
-                  owner,
-                  repo,
-                  issue_number: pullNumber,
-                  per_page: 100,
-                })
+                await withRetry(() =>
+                  github.paginate(github.rest.issues.listLabelsOnIssue, {
+                    owner,
+                    repo,
+                    issue_number: pullNumber,
+                    per_page: 100,
+                  })
+                )
               ).map((label) => (typeof label === 'string' ? label : label.name));
               const existingLower = new Set(existingLabels.map((label) => label.toLowerCase()));
               const desiredLower = new Set(Array.from(desiredLabels, (label) => label.toLowerCase()));
@@ -169,12 +222,14 @@ jobs:
               const preservedManualLabels = [];
               const botOwnedTopicLabels = [];
               if (candidateTopicLabels.length > 0) {
-                const events = await github.paginate(github.rest.issues.listEvents, {
-                  owner,
-                  repo,
-                  issue_number: pullNumber,
-                  per_page: 100,
-                });
+                const events = await withRetry(() =>
+                  github.paginate(github.rest.issues.listEvents, {
+                    owner,
+                    repo,
+                    issue_number: pullNumber,
+                    per_page: 100,
+                  })
+                );
                 const latestLabelActor = new Map();
                 const ambiguousLabels = new Set();
                 for (let idx = 0; idx < events.length; idx += 1) {
@@ -215,49 +270,64 @@ jobs:
               return { labelsToRemove, missingLabels, preservedManualLabels };
             };
 
-            const applyLabelPlan = async (plan) => {
-              const removedLabels = [];
-              for (const label of plan.labelsToRemove) {
-                try {
-                  await github.rest.issues.removeLabel({
+            const applyLabelPlan = async (plan, expectedPr = null) => {
+              // Add missing labels before removing obsolete ones so a mid-apply
+              // transient API failure never strips a PR down to an empty label set.
+              if (plan.missingLabels.length > 0) {
+                await withRetry(() =>
+                  github.rest.issues.addLabels({
                     owner,
                     repo,
                     issue_number: pullNumber,
-                    name: label,
-                  });
+                    labels: plan.missingLabels,
+                  })
+                );
+              }
+
+              const removedLabels = [];
+              for (const label of plan.labelsToRemove) {
+                if (manual && expectedPr) {
+                  const livePr = (
+                    await withRetry(() => github.rest.pulls.get({ owner, repo, pull_number: pullNumber }))
+                  ).data;
+                  if (prRevisionChanged(expectedPr, livePr)) {
+                    return { abortedForRevisionChange: true, livePr };
+                  }
+                }
+                try {
+                  await withRetry(() =>
+                    github.rest.issues.removeLabel({
+                      owner,
+                      repo,
+                      issue_number: pullNumber,
+                      name: label,
+                    })
+                  );
                   removedLabels.push(label);
                 } catch (err) {
                   if (err.status !== 404) throw err;
                 }
               }
 
-              if (plan.missingLabels.length > 0) {
-                await github.rest.issues.addLabels({
-                  owner,
-                  repo,
-                  issue_number: pullNumber,
-                  labels: plan.missingLabels,
-                });
-              }
-
               if (plan.preservedManualLabels.length > 0) {
                 console.log(`Preserved non-bot topic labels: ${plan.preservedManualLabels.join(', ')}`);
-              }
-              if (removedLabels.length > 0) {
-                console.log(`Removed labels: ${removedLabels.join(', ')}`);
               }
               if (plan.missingLabels.length > 0) {
                 console.log(`Added labels: ${plan.missingLabels.join(', ')}`);
               }
+              if (removedLabels.length > 0) {
+                console.log(`Removed labels: ${removedLabels.join(', ')}`);
+              }
               if (removedLabels.length === 0 && plan.missingLabels.length === 0) {
                 console.log('Labels already up to date.');
               }
+              return { abortedForRevisionChange: false, livePr: null };
             };
 
             let currentPr = pr;
             let plan = await computeLabelPlan(currentPr);
             // GitHub's event payload represents workflow_dispatch booleans as strings.
-            if (manual && inputs.apply_changes !== 'true') {
+            if (manual && !applyChanges) {
               const summary = [
                 `Add: ${plan.missingLabels.join(', ') || '(none)'}`,
                 `Remove: ${plan.labelsToRemove.join(', ') || '(none)'}`,
@@ -267,35 +337,73 @@ jobs:
               return;
             }
 
-            if (manual && (plan.labelsToRemove.length > 0 || plan.missingLabels.length > 0)) {
-              const latestPr = (await github.rest.pulls.get({ owner, repo, pull_number: pullNumber })).data;
-              if (latestPr.state !== 'open') {
-                core.setFailed(`PR #${pullNumber} is not open.`);
-                return;
-              }
-              if (prRevisionChanged(currentPr, latestPr)) {
+            if (!manual) {
+              await applyLabelPlan(plan);
+              return;
+            }
+
+            if (plan.labelsToRemove.length === 0 && plan.missingLabels.length === 0) {
+              console.log('Labels already up to date.');
+              return;
+            }
+
+            const latestPr = (
+              await withRetry(() => github.rest.pulls.get({ owner, repo, pull_number: pullNumber }))
+            ).data;
+            const latestMergedAfterValidation =
+              validatedOpenAtDispatch && Boolean(latestPr.merged || latestPr.merged_at);
+            if (latestPr.state !== 'open' && !latestMergedAfterValidation) {
+              core.setFailed(`PR #${pullNumber} is not open.`);
+              return;
+            }
+            if (prRevisionChanged(currentPr, latestPr)) {
+              if (!latestMergedAfterValidation) {
                 core.setFailed(`PR #${pullNumber} changed while applying labels; automatic labeling will update it.`);
                 return;
               }
+              currentPr = latestPr;
+              plan = await computeLabelPlan(currentPr);
             }
 
-            await applyLabelPlan(plan);
-
-            // Because manual apply runs in a separate concurrency group from automatic
-            // pull_request_target updates, re-check the PR revision after mutating and
-            // reconcile up to 2 passes if a newer push/base change landed mid-write.
-            if (manual && (plan.labelsToRemove.length > 0 || plan.missingLabels.length > 0)) {
-              for (let pass = 0; pass < 2; pass += 1) {
-                const afterPr = (await github.rest.pulls.get({ owner, repo, pull_number: pullNumber })).data;
-                if (!prRevisionChanged(currentPr, afterPr)) {
-                  break;
-                }
-                core.info(`PR #${pullNumber} changed during manual label write; reconciling against latest PR revision.`);
-                currentPr = afterPr;
-                plan = await computeLabelPlan(currentPr);
-                await applyLabelPlan(plan);
-                if (plan.labelsToRemove.length === 0 && plan.missingLabels.length === 0) {
-                  break;
+            const MAX_RECONCILE_PASSES = 10;
+            let converged = false;
+            for (let pass = 0; pass <= MAX_RECONCILE_PASSES; pass += 1) {
+              let outcome = { abortedForRevisionChange: false, livePr: null };
+              if (plan.labelsToRemove.length > 0 || plan.missingLabels.length > 0) {
+                try {
+                  outcome = await applyLabelPlan(plan, currentPr);
+                } catch (writeErr) {
+                  try {
+                    const recoveryPr = (
+                      await withRetry(() => github.rest.pulls.get({ owner, repo, pull_number: pullNumber }))
+                    ).data;
+                    if (prRevisionChanged(currentPr, recoveryPr)) {
+                      const recoveryPlan = await computeLabelPlan(recoveryPr);
+                      await applyLabelPlan(recoveryPlan, recoveryPr);
+                    }
+                  } catch (_) {
+                    // Preserve original writeErr below.
+                  }
+                  core.setFailed(`Failed to apply labels on PR #${pullNumber}: ${writeErr?.message || writeErr}`);
+                  return;
                 }
               }
+
+              const afterPr =
+                outcome.livePr ||
+                (await withRetry(() => github.rest.pulls.get({ owner, repo, pull_number: pullNumber }))).data;
+              if (!prRevisionChanged(currentPr, afterPr)) {
+                converged = true;
+                break;
+              }
+              if (pass === MAX_RECONCILE_PASSES) {
+                break;
+              }
+              core.info(`PR #${pullNumber} changed during manual label write; reconciling against latest PR revision.`);
+              currentPr = afterPr;
+              plan = await computeLabelPlan(currentPr);
+            }
+
+            if (!converged) {
+              core.setFailed(`PR #${pullNumber} kept changing during manual label reconciliation.`);
             }

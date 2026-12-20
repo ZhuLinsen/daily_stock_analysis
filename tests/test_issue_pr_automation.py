@@ -133,7 +133,7 @@ def test_label_tokens_and_provenance():
     small = ["size/S"]
     assert run_script(step, cases) == [
         small, small, small, small, ["ai", *small], ["ai", "testing", *small],
-        ["ai", "testing", *small], ["-ai", *small], small, [],
+        ["ai", "testing", *small], [*small, "-ai"], small, [],
     ]
 
 
