@@ -2396,6 +2396,9 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
 
         try:
             urllib3_logger.setLevel(logging.NOTSET)
+            requests_logger = logging.getLogger("requests")
+            saved_requests_level = requests_logger.level
+            requests_logger.setLevel(logging.NOTSET)
             with tempfile.TemporaryDirectory() as tmp_dir:
                 # Point log_dir at an existing file so setup_logging raises OSError on mkdir.
                 blocked_path = Path(tmp_dir) / "not_a_dir"
@@ -2409,10 +2412,21 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                         f"http://api.day.app/{day_key}",
                     ],
                 )
-                with patch.object(sys, "stdout", console_buf):
+                no_proxy_env = {
+                    "HTTP_PROXY": "",
+                    "HTTPS_PROXY": "",
+                    "ALL_PROXY": "",
+                    "http_proxy": "",
+                    "https_proxy": "",
+                    "all_proxy": "",
+                    "NO_PROXY": "*",
+                    "no_proxy": "*",
+                }
+                with patch.dict(os.environ, no_proxy_env), patch.object(sys, "stdout", console_buf):
                     ok = _initialize_child_worker_logging(cfg, "unwritable_debug_test")
                     self.assertFalse(ok)
                     self.assertEqual(urllib3_logger.level, logging.WARNING)
+                    self.assertEqual(requests_logger.level, logging.WARNING)
 
                     # 1. Real localhost HTTP 200 through real requests + real urllib3.connectionpool.
                     local_sender = CustomWebhookSender(
@@ -2459,6 +2473,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
             server.shutdown()
             server.server_close()
             urllib3_logger.setLevel(saved_urllib3_level)
+            logging.getLogger("requests").setLevel(saved_requests_level)
             for handler in list(root.handlers):
                 root.removeHandler(handler)
                 if isinstance(handler, logging.FileHandler):
@@ -2682,6 +2697,190 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 self.assertIn("Gotify response body:", outputs[2][1])
                 self.assertIn("ntfy response body:", outputs[2][1])
                 self.assertIn("PushPlus returned error:", outputs[1][1])
+        finally:
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+                if isinstance(handler, logging.FileHandler):
+                    handler.close()
+            for handler in saved_handlers:
+                root.addHandler(handler)
+            root.setLevel(saved_level)
+
+    def test_worker_logging_redacts_camelcase_plus_short_self_hosted_dedicated_webhooks_and_preserves_normal_logs(self) -> None:
+        import io
+        import json
+
+        from src.notification_sender.custom_webhook_sender import CustomWebhookSender
+        from src.notification_sender.discord_sender import DiscordSender
+        from src.notification_sender.ntfy_sender import NtfySender
+        from src.notification_sender.pushplus_sender import PushplusSender
+        from src.services.runtime_scheduler import (
+            SCHEDULED_WORKER_LOG_PREFIX,
+            _initialize_child_worker_logging,
+            _sanitize_worker_text,
+        )
+
+        # 1. camelCase credential masking must remain intact across both sanitizers.
+        camel_payload = '{"accessToken":"CANARYaccess","clientSecret":"CANARYclient"} refreshToken=CANARYabc'
+        for redacted in (
+            CustomWebhookSender._sanitize_error_text(camel_payload),
+            _sanitize_worker_text(camel_payload),
+        ):
+            for secret in ("CANARYaccess", "CANARYclient", "CANARYabc"):
+                self.assertNotIn(secret, redacted)
+
+        plus_ding = "CANARY+ding"
+        short_self_bark = "Ac78X"
+        discord_token = "CANARYdiscord_xyz_123456"
+        short_pushplus = "xyZ"
+        escaped_ntfy = 'ntfy"esc\\tok'
+        escaped_ntfy_json = json.dumps(escaped_ntfy)[1:-1]
+
+        root = logging.getLogger()
+        saved_handlers = list(root.handlers)
+        saved_level = root.level
+        console_buf = io.StringIO()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                cfg = SimpleNamespace(
+                    log_dir=tmp_dir,
+                    log_level="INFO",
+                    debug=False,
+                    discord_webhook_url=f"https://discord.com/api/webhooks/123456789012345678/{discord_token}",
+                    pushplus_token=short_pushplus,
+                    ntfy_token=escaped_ntfy,
+                    custom_webhook_urls=[
+                        "https://hooks.example.org/notify?auth=st&group=analysis",
+                        f"https://bark.private.example/{short_self_bark}",
+                        f"https://oapi.dingtalk.com/robot/send?access_token={plus_ding}",
+                    ],
+                )
+                with patch.object(sys, "stdout", console_buf):
+                    ok = _initialize_child_worker_logging(cfg, "round2_redact_test")
+                    self.assertTrue(ok)
+
+                    # Emit normal troubleshooting logs: ?auth=st and ?group=analysis must NOT corrupt them.
+                    logging.getLogger("src.core.pipeline").info("[600519] stage=history event=start")
+                    logging.getLogger("src.services.runtime_scheduler").info(
+                        "Custom Webhook stock_analysis_worker analysis ok"
+                    )
+
+                    # 2. DingTalk HTTP 200 echoing literal '+' token.
+                    ding_resp = MagicMock(status_code=200)
+                    ding_resp.json.return_value = {"errcode": 400, "errmsg": f"invalid {plus_ding}"}
+                    with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=ding_resp):
+                        ding_sender = CustomWebhookSender(
+                            SimpleNamespace(
+                                custom_webhook_urls=[f"https://oapi.dingtalk.com/robot/send?access_token={plus_ding}"],
+                                custom_webhook_bearer_token=None,
+                                custom_webhook_body_template=None,
+                                webhook_verify_ssl=True,
+                            )
+                        )
+                        self.assertFalse(ding_sender.send_to_custom("Daily report"))
+
+                    # 3. 5-char self-hosted Bark key echoed in HTTP 400 debug body.
+                    bark_resp = SimpleNamespace(status_code=400, text=f'{{"message":"invalid {short_self_bark}"}}')
+                    with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=bark_resp):
+                        bark_sender = CustomWebhookSender(
+                            SimpleNamespace(
+                                custom_webhook_urls=[f"https://bark.private.example/{short_self_bark}"],
+                                custom_webhook_bearer_token=None,
+                                custom_webhook_body_template=None,
+                                webhook_verify_ssl=True,
+                            )
+                        )
+                        self.assertFalse(bark_sender.send_to_custom("Daily report"))
+
+                    # 4. Short ?auth=st echoed standalone must still redact without corrupting 'stage'/'Custom'.
+                    auth_resp = SimpleNamespace(status_code=401, text='{"message":"invalid st"}')
+                    with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=auth_resp):
+                        auth_sender = CustomWebhookSender(
+                            SimpleNamespace(
+                                custom_webhook_urls=["https://hooks.example.org/notify?auth=st&group=analysis"],
+                                custom_webhook_bearer_token=None,
+                                custom_webhook_body_template=None,
+                                webhook_verify_ssl=True,
+                            )
+                        )
+                        self.assertFalse(auth_sender.send_to_custom("Daily report"))
+
+                    # 5. Dedicated DiscordSender HTTP 401 echoing webhook token.
+                    discord_resp = SimpleNamespace(
+                        status_code=401,
+                        text=f'{{"message":"invalid {discord_token}"}}',
+                        headers={},
+                    )
+                    with patch("src.notification_sender.discord_sender.requests.post", return_value=discord_resp):
+                        discord_sender = DiscordSender(
+                            SimpleNamespace(
+                                discord_bot_token=None,
+                                discord_main_channel_id=None,
+                                discord_webhook_url=cfg.discord_webhook_url,
+                                discord_max_words=2000,
+                                discord_bot_status=None,
+                                webhook_verify_ssl=True,
+                            )
+                        )
+                        self.assertFalse(discord_sender._send_discord_webhook("hi"))
+
+                    # 6. 3-char PushPlus token echoed without 'token:' label.
+                    pp_resp = MagicMock(status_code=200)
+                    pp_resp.json.return_value = {"code": 999, "msg": f"rejected {short_pushplus}"}
+                    with patch("src.notification_sender.pushplus_sender.requests.post", return_value=pp_resp):
+                        pp_sender = PushplusSender(
+                            SimpleNamespace(
+                                pushplus_token=short_pushplus,
+                                pushplus_topic=None,
+                                webhook_verify_ssl=True,
+                            )
+                        )
+                        self.assertFalse(pp_sender.send_to_pushplus("hi"))
+
+                    # 7. JSON-escaped ntfy token echoed in detail field.
+                    ntfy_resp = SimpleNamespace(
+                        status_code=403,
+                        text=json.dumps({"detail": f"bad cred {escaped_ntfy}"}),
+                    )
+                    with patch("src.notification_sender.ntfy_sender.requests.post", return_value=ntfy_resp):
+                        ntfy_sender = NtfySender(
+                            SimpleNamespace(
+                                ntfy_url="https://ntfy.example/topic1",
+                                ntfy_token=escaped_ntfy,
+                                webhook_verify_ssl=True,
+                            )
+                        )
+                        self.assertFalse(ntfy_sender.send_to_ntfy("hi"))
+
+                for handler in list(root.handlers):
+                    handler.flush()
+
+                log_files = sorted(Path(tmp_dir).glob(f"{SCHEDULED_WORKER_LOG_PREFIX}_round2_redact_test*.log"))
+                regular_logs = [p for p in log_files if "_debug_" not in p.name]
+                debug_logs = [p for p in log_files if "_debug_" in p.name]
+                self.assertEqual(len(regular_logs), 1)
+                self.assertEqual(len(debug_logs), 1)
+
+                outputs = [
+                    ("console", console_buf.getvalue()),
+                    ("regular_log", regular_logs[0].read_text(encoding="utf-8")),
+                    ("debug_log", debug_logs[0].read_text(encoding="utf-8")),
+                ]
+                for label, text in outputs:
+                    for secret in (
+                        plus_ding,
+                        short_self_bark,
+                        discord_token,
+                        short_pushplus,
+                        escaped_ntfy,
+                        escaped_ntfy_json,
+                    ):
+                        self.assertNotIn(secret, text, msg=f"{label} leaked {secret}")
+                    self.assertIn("[600519] stage=history event=start", text, msg=label)
+                    self.assertIn("Custom Webhook stock_analysis_worker analysis ok", text, msg=label)
+                self.assertNotIn('"invalid st"', outputs[2][1])
+                self.assertIn("invalid [REDACTED]", outputs[2][1])
         finally:
             for handler in list(root.handlers):
                 root.removeHandler(handler)

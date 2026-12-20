@@ -284,6 +284,11 @@ _WORKER_URL_SECRET_ATTRS = (
     "gotify_url",
     "astrbot_url",
 )
+_WORKER_WEBHOOK_PATH_URL_ATTRS = frozenset({
+    "feishu_webhook_url",
+    "discord_webhook_url",
+    "slack_webhook_url",
+})
 
 
 def _extract_worker_secret_literals(config: Any) -> Tuple[str, ...]:
@@ -298,13 +303,15 @@ def _extract_worker_secret_literals(config: Any) -> Tuple[str, ...]:
 
     literals: Set[str] = set()
 
-    def _add_secret(value: Any, *, min_len: int = 4) -> None:
+    def _add_secret(value: Any, *, min_len: int = 3) -> None:
         if not isinstance(value, str):
             return
         cleaned = value.strip()
         if len(cleaned) < min_len:
             return
-        literals.add(cleaned)
+        for variant in CustomWebhookSender._expand_secret_variants(cleaned):
+            if len(variant) >= min_len:
+                literals.add(variant)
         encoded = quote(cleaned, safe="")
         if encoded != cleaned and len(encoded) >= min_len:
             literals.add(encoded)
@@ -321,14 +328,14 @@ def _extract_worker_secret_literals(config: Any) -> Tuple[str, ...]:
     for attr in _WORKER_URL_SECRET_ATTRS:
         raw_url = getattr(config, attr, None)
         if isinstance(raw_url, str) and raw_url.strip():
-            url_entries.append((raw_url.strip(), False))
+            url_entries.append((raw_url.strip(), attr in _WORKER_WEBHOOK_PATH_URL_ATTRS))
     custom_urls = getattr(config, "custom_webhook_urls", None)
     if isinstance(custom_urls, (list, tuple, set)):
         for item in custom_urls:
             if isinstance(item, str) and item.strip():
                 url_entries.append((item.strip(), True))
 
-    for raw_url, is_custom in url_entries:
+    for raw_url, extract_path_tokens in url_entries:
         try:
             parsed = urlsplit(raw_url)
         except ValueError:
@@ -352,15 +359,15 @@ def _extract_worker_secret_literals(config: Any) -> Tuple[str, ...]:
                 if "=" in param_part:
                     for val in CustomWebhookSender._collect_query_secret_values(param_part):
                         _add_secret(val, min_len=2)
-                elif len(param_part) >= 4:
-                    _add_secret(param_part, min_len=4)
-                    _add_secret(unquote(param_part), min_len=4)
+                elif len(param_part) >= 3:
+                    _add_secret(param_part, min_len=3)
+                    _add_secret(unquote(param_part), min_len=3)
             if is_bark_host and is_first and base_seg.lower() not in _BARK_NON_KEY_SEGMENTS:
                 _add_secret(base_seg, min_len=2)
                 _add_secret(unquote(base_seg), min_len=2)
-            elif is_custom and len(base_seg) >= 6 and base_seg.lower() not in _GENERIC_PATH_SEGMENTS:
-                _add_secret(base_seg, min_len=6)
-                _add_secret(unquote(base_seg), min_len=6)
+            elif extract_path_tokens and len(base_seg) >= 3 and base_seg.lower() not in _GENERIC_PATH_SEGMENTS:
+                _add_secret(base_seg, min_len=3)
+                _add_secret(unquote(base_seg), min_len=3)
 
     return tuple(sorted(literals, key=len, reverse=True))
 
@@ -370,6 +377,7 @@ def _sanitize_worker_text(
     secret_literals: Iterable[str] = (),
 ) -> str:
     from src.notification_sender.custom_webhook_sender import (
+        _replace_secret_token,
         redact_quoted_credentials,
         redact_unquoted_credentials,
     )
@@ -377,7 +385,7 @@ def _sanitize_worker_text(
     redacted = text
     for secret in secret_literals:
         if secret and secret in redacted:
-            redacted = redacted.replace(secret, "***")
+            redacted = _replace_secret_token(redacted, secret, "***")
     redacted = _WORKER_QUERY_SECRET.sub(r"\1***", redacted)
     redacted = _WORKER_URL_USERINFO_SECRET.sub(r"\1***\3", redacted)
     redacted = _WORKER_TELEGRAM_BOT_PATH_SECRET.sub(r"\1***", redacted)

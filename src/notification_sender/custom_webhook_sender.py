@@ -11,7 +11,7 @@ import re
 import time
 from string import Template
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qsl, unquote, urlparse, urlsplit
+from urllib.parse import unquote, unquote_plus, urlparse, urlsplit
 
 import requests
 
@@ -38,20 +38,30 @@ BARK_TRUNCATION_SUFFIX = "..."
 # unquoted credential values; all boundary scanning runs in O(n) without regex
 # quantifier backtracking.
 _CREDENTIAL_KEY_RE = re.compile(
-    r"(?i)(?<![A-Za-z])(?:access_token|token|secret|password|sign|sendkey|api_key|device_key)"
+    r"(?i)(?:access_token|token|secret|password|sendkey|api_?key|device_?key|(?<![A-Za-z])sign)"
 )
 _GENERIC_PATH_SEGMENTS = frozenset({
-    "webhook", "webhooks", "notify", "message", "messages", "services",
-    "connect", "connection", "timeout", "retries", "failed", "https",
-    "error", "errors",
+    "api", "v1", "v2", "v3", "bot", "hook", "hooks", "open-apis", "robot",
+    "send", "push", "ping", "post", "chat", "data", "json", "text", "status",
+    "health", "test", "webhook", "webhooks", "notify", "message", "messages",
+    "services", "connect", "connection", "timeout", "retries", "failed",
+    "https", "error", "errors",
 })
 _BARK_NON_KEY_SEGMENTS = frozenset({"push", "ping"})
 _SECRET_QUERY_KEY_HINTS = (
     "key", "secret", "token", "auth", "pass", "pwd", "sign", "sig", "credential", "device",
 )
-_GENERIC_QUERY_VALUES = frozenset({
-    "true", "false", "yes", "no", "null", "none", "stock", "utf-8", "json", "text",
-})
+
+
+def _replace_secret_token(text: str, secret: str, replacement: str) -> str:
+    """Replace ``secret`` in ``text``, using token boundaries for short (<8-char) tokens."""
+    if not secret or not text:
+        return text
+    if len(secret) >= 8:
+        return text.replace(secret, replacement)
+    prefix = r"(?<![A-Za-z0-9_])" if (secret[0].isalnum() or secret[0] == "_") else ""
+    suffix = r"(?![A-Za-z0-9_])" if (secret[-1].isalnum() or secret[-1] == "_") else ""
+    return re.sub(f"{prefix}{re.escape(secret)}{suffix}", lambda _m: replacement, text)
 _UNQUOTED_VALUE_STOP_CHARS = frozenset(" \t\r\n\f\v,;&\"')]}")
 
 
@@ -427,22 +437,30 @@ class CustomWebhookSender:
 
     @staticmethod
     def _collect_query_secret_values(query: str) -> List[str]:
+        """Extract credential-named query parameter values while preserving literal '+'."""
         secrets_found: List[str] = []
-        for raw_key, raw_val in parse_qsl(query, keep_blank_values=False):
-            key_lower = raw_key.lower()
-            is_secret_key = any(hint in key_lower for hint in _SECRET_QUERY_KEY_HINTS)
-            for candidate in {raw_val, unquote(raw_val)}:
-                if not candidate:
-                    continue
-                if is_secret_key and len(candidate) >= 2:
-                    secrets_found.append(candidate)
-                elif (
-                    len(candidate) >= 4
-                    and not candidate.isdigit()
-                    and candidate.lower() not in _GENERIC_QUERY_VALUES
-                ):
-                    secrets_found.append(candidate)
+        for part in query.split("&"):
+            if not part or "=" not in part:
+                continue
+            raw_key, raw_val = part.split("=", 1)
+            key_lower = unquote_plus(raw_key).strip().lower()
+            if not any(hint in key_lower for hint in _SECRET_QUERY_KEY_HINTS):
+                continue
+            for candidate in (raw_val, unquote(raw_val), unquote_plus(raw_val)):
+                cleaned = candidate.strip()
+                if len(cleaned) >= 2:
+                    secrets_found.append(cleaned)
         return secrets_found
+
+    @staticmethod
+    def _expand_secret_variants(secret: str) -> List[str]:
+        variants = [secret]
+        if '"' in secret or "\\" in secret:
+            for ensure_ascii in (False, True):
+                escaped = json.dumps(secret, ensure_ascii=ensure_ascii)[1:-1]
+                if escaped and escaped not in variants:
+                    variants.append(escaped)
+        return variants
 
     @classmethod
     def _sanitize_error_text_for_url(cls, url: str, raw_text: Any, *, max_len: int = 300) -> str:
@@ -477,7 +495,7 @@ class CustomWebhookSender:
                 if parsed.password:
                     for pwd in {parsed.password, unquote(parsed.password)}:
                         if pwd:
-                            standalone_secrets.add(pwd)
+                            standalone_secrets.update(cls._expand_secret_variants(pwd))
 
                 raw_target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
                 if raw_target and raw_target != "/":
@@ -495,7 +513,8 @@ class CustomWebhookSender:
                     for query in {parsed.query, unquote(parsed.query)}:
                         if query:
                             standalone_secrets.add(query)
-                    standalone_secrets.update(cls._collect_query_secret_values(parsed.query))
+                    for val in cls._collect_query_secret_values(parsed.query):
+                        standalone_secrets.update(cls._expand_secret_variants(val))
 
                 is_bark_host = (parsed.hostname or "").lower() == "api.day.app"
                 seen_non_empty = False
@@ -510,32 +529,34 @@ class CustomWebhookSender:
                     base_segment = seg_parts[0]
                     for param_part in seg_parts[1:]:
                         if "=" in param_part:
-                            standalone_secrets.update(cls._collect_query_secret_values(param_part))
-                        elif len(param_part) >= 4:
+                            for val in cls._collect_query_secret_values(param_part):
+                                standalone_secrets.update(cls._expand_secret_variants(val))
+                        elif len(param_part) >= 3:
                             for val in {param_part, unquote(param_part)}:
                                 if val:
-                                    standalone_secrets.add(val)
+                                    standalone_secrets.update(cls._expand_secret_variants(val))
 
                     for segment in {base_segment, unquote(base_segment)} if base_segment else ():
                         if not segment:
                             continue
                         if is_bark_host and is_first_segment and segment.lower() not in _BARK_NON_KEY_SEGMENTS:
-                            standalone_secrets.add(segment)
-                        elif len(segment) >= 6 and segment.lower() not in _GENERIC_PATH_SEGMENTS:
-                            standalone_secrets.add(segment)
+                            standalone_secrets.update(cls._expand_secret_variants(segment))
+                        elif len(segment) >= 3 and segment.lower() not in _GENERIC_PATH_SEGMENTS:
+                            standalone_secrets.update(cls._expand_secret_variants(segment))
 
             # Replace longer full path/query targets first before individual tokens.
             for target in sorted({t for t in path_targets if t and t != "/"}, key=len, reverse=True):
                 text = text.replace(target, "/[REDACTED]")
             for secret in sorted(standalone_secrets, key=len, reverse=True):
-                text = text.replace(secret, "[REDACTED]")
+                text = _replace_secret_token(text, secret, "[REDACTED]")
         return cls._sanitize_error_text(text, max_len=max_len)
 
     def _sanitize_text_for_url(self, url: str, raw_text: Any, *, max_len: int = 300) -> str:
         """Redact bearer token and target webhook URL credentials from log text."""
         text = str(raw_text or "")
         if self._custom_webhook_bearer_token:
-            text = text.replace(self._custom_webhook_bearer_token, "[REDACTED]")
+            for variant in self._expand_secret_variants(self._custom_webhook_bearer_token):
+                text = _replace_secret_token(text, variant, "[REDACTED]")
         return self._sanitize_error_text_for_url(url, text, max_len=max_len)
 
     def _sanitize_exception_for_log(self, url: str, exc: Exception) -> str:
