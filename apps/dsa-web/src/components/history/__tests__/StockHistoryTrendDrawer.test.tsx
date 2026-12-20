@@ -1319,4 +1319,105 @@ describe('StockHistoryTrendDrawer', () => {
       expect(strip).not.toHaveTextContent('+30');
     }
   });
+
+  it('matches US index aliases (DJI / DJIA / ^DJI) and lowercase persisted aliases while isolating bare 80700 from HK80700', () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    const djiHistory: HistoryItem[] = [
+      { id: 43, queryId: 'dji-3', stockCode: '^DJI', sentimentScore: 70, action: 'buy', createdAt: '2026-05-17T08:00:00Z' },
+      { id: 42, queryId: 'dji-2', stockCode: 'DJIA', assetType: 'stock', sentimentScore: 62, action: 'hold', createdAt: '2026-05-16T08:00:00Z' },
+      { id: 41, queryId: 'dji-1', stockCode: 'DJI', assetType: 'stock', sentimentScore: 40, action: 'watch', createdAt: '2026-05-15T08:00:00Z' },
+    ];
+
+    const { rerender } = render(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 43, stockCode: 'DJI', assetType: 'stock', createdAt: '2026-05-17T08:00:00Z' },
+          }}
+          items={djiHistory}
+          deltaItems={djiHistory}
+          total={3}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    let strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('间隔 1 天');
+
+    const lowercaseUsHistory: HistoryItem[] = [
+      { id: 53, queryId: 'lc-3', stockCode: 'AAPL', assetType: 'stock', sentimentScore: 70, action: 'buy', createdAt: '2026-05-17T08:00:00Z' },
+      { id: 52, queryId: 'lc-2', stockCode: 'aapl.us', assetType: 'stock', sentimentScore: 62, action: 'hold', createdAt: '2026-05-16T08:00:00Z' },
+      { id: 51, queryId: 'lc-1', stockCode: 'AAPL', assetType: 'stock', sentimentScore: 40, action: 'watch', createdAt: '2026-05-15T08:00:00Z' },
+    ];
+
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 53, stockCode: 'AAPL', assetType: 'stock', createdAt: '2026-05-17T08:00:00Z' },
+          }}
+          items={lowercaseUsHistory}
+          deltaItems={lowercaseUsHistory}
+          total={3}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('间隔 1 天');
+
+    // Non-HK 5-digit bare 80700 must not fold into HK80700
+    const mixed80700: HistoryItem[] = [
+      { id: 62, queryId: 'hk-80700', stockCode: 'HK80700', assetType: 'stock', sentimentScore: 70, action: 'buy', createdAt: '2026-05-17T08:00:00Z' },
+      { id: 61, queryId: 'bare-80700', stockCode: '80700', assetType: 'stock', sentimentScore: 62, action: 'hold', createdAt: '2026-05-16T08:00:00Z' },
+    ];
+
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 62, stockCode: 'HK80700', assetType: 'stock', createdAt: '2026-05-17T08:00:00Z' },
+          }}
+          items={mixed80700}
+          deltaItems={mixed80700}
+          total={2}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+  });
 });

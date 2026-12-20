@@ -580,9 +580,11 @@ async function fetchStockHistory(
       stockHistoryPage1Items: reset ? dedupeHistoryItems(response.items) : get().stockHistoryPage1Items,
       stockHistoryTotal: nextTotal,
       stockHistoryPage: page,
-      stockHistoryHasMore: nextInjectedReportId !== null
-        ? response.items.length > 0 && loadedServerCount < response.total
-        : nextItems.length < nextTotal,
+      stockHistoryHasMore: response.items.length > 0 && (
+        nextInjectedReportId !== null
+          ? loadedServerCount < response.total
+          : nextItems.length < nextTotal
+      ),
       stockHistoryInjectedReportId: nextInjectedReportId,
     });
     return response;

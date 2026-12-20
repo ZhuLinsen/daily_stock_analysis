@@ -163,12 +163,31 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
             "000016.sh",
             "SH.000016",
             "sh.000016",
+            "SH000016.SH",
+            "SH000016.sh",
+            "sh000016.SH",
+            "sh000016.sh",
             "SS.000016",
             "ss.000016",
             "000016.SS",
             "000016.ss",
+            "SS000016.SS",
+            "SS000016.ss",
+            "ss000016.SS",
+            "ss000016.ss",
         }
-        for code in ("sh000016", "SH000016", "000016.SH", "SH.000016", "sh.000016", "SS.000016", "000016.SS", "  sh000016  "):
+        for code in (
+            "sh000016",
+            "SH000016",
+            "000016.SH",
+            "SH.000016",
+            "sh.000016",
+            "SH000016.SH",
+            "SS.000016",
+            "000016.SS",
+            "SS000016.SS",
+            "  sh000016  ",
+        ):
             candidates = HistoryService._history_code_filter_candidates(code)
             self.assertEqual(set(candidates), expected)
             self.assertEqual(len(candidates), len(set(candidates)))
@@ -182,8 +201,12 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
             "399001.sz",
             "SZ.399001",
             "sz.399001",
+            "SZ399001.SZ",
+            "SZ399001.sz",
+            "sz399001.SZ",
+            "sz399001.sz",
         }
-        for code in ("sz399001", "SZ399001", "399001.SZ", "SZ.399001", "sz.399001"):
+        for code in ("sz399001", "SZ399001", "399001.SZ", "SZ.399001", "sz.399001", "SZ399001.SZ", "sz399001.SZ"):
             candidates = HistoryService._history_code_filter_candidates(code)
             self.assertEqual(set(candidates), expected)
             self.assertEqual(len(candidates), len(set(candidates)))
@@ -202,16 +225,40 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
             "000300.CSI",
             "SH.000300",
             "sh.000300",
+            "SH000300.SH",
+            "SH000300.sh",
+            "sh000300.SH",
+            "sh000300.sh",
             "SS.000300",
             "ss.000300",
             "000300.SS",
             "000300.ss",
+            "SS000300.SS",
+            "SS000300.ss",
+            "ss000300.SS",
+            "ss000300.ss",
             "SZ.399300",
             "sz.399300",
             "399300.SZ",
             "399300.sz",
+            "SZ399300.SZ",
+            "SZ399300.sz",
+            "sz399300.SZ",
+            "sz399300.sz",
         }
-        for code in ("sh000300", "sz399300", "SZ399300", "SZ.399300", "399300.SZ", "000300.SH", "SH.000300", "SS.000300", "000300.CSI"):
+        for code in (
+            "sh000300",
+            "sz399300",
+            "SZ399300",
+            "SZ.399300",
+            "399300.SZ",
+            "SZ399300.SZ",
+            "000300.SH",
+            "SH.000300",
+            "SH000300.SH",
+            "SS.000300",
+            "000300.CSI",
+        ):
             candidates = HistoryService._history_code_filter_candidates(code)
             self.assertEqual(set(candidates), expected)
             self.assertEqual(len(candidates), len(set(candidates)))
@@ -357,11 +404,34 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
                 msg=f"HK 1-digit candidate mismatch for {hk_code}",
             )
 
-        # A 5-digit token that does not parse as HK must not pick up bare non-HK digits via HK prefix.
-        self.assertNotIn("99999", HistoryService._history_code_filter_candidates("HK99999"))
+        # A 5-digit token that does not parse as HK must stay symmetrically isolated from HK-prefixed aliases.
+        self.assertEqual(HistoryService._history_code_filter_candidates("99999"), ["99999"])
+        self.assertEqual(
+            set(HistoryService._history_code_filter_candidates("HK99999")),
+            {"HK99999", "99999.HK", "HK.99999"},
+        )
+        self.assertEqual(HistoryService._history_code_filter_candidates("80700"), ["80700"])
         self.assertEqual(
             set(HistoryService._history_code_filter_candidates("HK80700")),
             {"HK80700", "80700.HK", "HK.80700"},
+        )
+        self.assertNotIn(
+            "80700",
+            HistoryService._history_code_filter_candidates("HK80700", market_hint="hk"),
+        )
+
+        # market_hint="cn" must also preserve stock/index isolation on 399001 and 000001.
+        self.assertEqual(
+            HistoryService._history_code_filter_candidates("399001", market_hint="cn"),
+            ["399001"],
+        )
+        self.assertNotIn(
+            "399001",
+            HistoryService._history_code_filter_candidates("sz399001", market_hint="cn"),
+        )
+        self.assertNotIn(
+            "000001",
+            HistoryService._history_code_filter_candidates("SH000001", market_hint="cn"),
         )
 
         # US bare ticker and .US suffix symmetry without affecting MARKET or ASX.
@@ -372,6 +442,283 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
             )
         self.assertEqual(HistoryService._history_code_filter_candidates("MARKET"), ["MARKET"])
         self.assertEqual(HistoryService._history_code_filter_candidates("BHP.AX"), ["BHP.AX"])
+
+    def test_in_memory_sqlite_five_digit_bare_non_hk_delete_and_list_isolation(self):
+        """Bare non-HK 5-digit codes (``80700``, ``99999``) must never match or
+        delete ``HK80700`` / ``HK99999`` in either direction."""
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            for code, score, qid in (
+                ("80700", 41, "q-bare-80700"),
+                ("HK80700", 72, "q-hk-80700"),
+                ("99999", 35, "q-bare-99999"),
+                ("HK99999", 68, "q-hk-99999"),
+            ):
+                db.save_analysis_history(
+                    result=AnalysisResult(
+                        code=code,
+                        name=f"Name-{code}",
+                        sentiment_score=score,
+                        trend_prediction="看多",
+                        operation_advice="买入",
+                        analysis_summary="test",
+                    ),
+                    query_id=qid,
+                    report_type="detailed",
+                    news_content="",
+                )
+
+            service = HistoryService(db)
+            self.assertEqual(
+                [item["query_id"] for item in service.get_history_list(stock_code="80700")["items"]],
+                ["q-bare-80700"],
+            )
+            self.assertEqual(
+                [item["query_id"] for item in service.get_history_list(stock_code="HK80700")["items"]],
+                ["q-hk-80700"],
+            )
+            if delete_history_by_code is not None:
+                self.assertEqual(delete_history_by_code("80700", db_manager=db).deleted, 1)
+                self.assertEqual(service.get_history_list(stock_code="HK80700")["total"], 1)
+                self.assertEqual(delete_history_by_code("HK99999", db_manager=db).deleted, 1)
+                self.assertEqual(service.get_history_list(stock_code="99999")["total"], 1)
+        finally:
+            DatabaseManager.reset_instance()
+
+    def test_in_memory_sqlite_kr_and_sz_bidirectional_delete_and_list_isolation(self):
+        """Explicit SZ A-share codes (``000660.SZ`` / ``SZ.000660``, ``005930.SZ`` /
+        ``SZ.005930``) and KR equities (``000660.KS`` / ``000660``, ``005930`` /
+        ``005930.KS``) must never cross-match or cross-delete in either direction."""
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            for code, score, qid in (
+                ("000660.SZ", 61, "q-sz-000660-1"),
+                ("SZ.000660", 62, "q-sz-000660-2"),
+                ("000660.KS", 81, "q-kr-000660-1"),
+                ("000660", 82, "q-kr-000660-2"),
+                ("005930.SZ", 51, "q-sz-005930-1"),
+                ("SZ.005930", 52, "q-sz-005930-2"),
+                ("005930.KS", 91, "q-kr-005930-1"),
+                ("005930", 92, "q-kr-005930-2"),
+            ):
+                db.save_analysis_history(
+                    result=AnalysisResult(
+                        code=code,
+                        name=f"Name-{code}",
+                        sentiment_score=score,
+                        trend_prediction="Bullish",
+                        operation_advice="Buy",
+                        analysis_summary="test",
+                    ),
+                    query_id=qid,
+                    report_type="detailed",
+                    news_content="",
+                )
+
+            service = HistoryService(db)
+            self.assertEqual(
+                {item["query_id"] for item in service.get_history_list(stock_code="000660.SZ")["items"]},
+                {"q-sz-000660-1", "q-sz-000660-2"},
+            )
+            self.assertEqual(
+                {item["query_id"] for item in service.get_history_list(stock_code="000660.KS")["items"]},
+                {"q-kr-000660-1", "q-kr-000660-2"},
+            )
+            self.assertEqual(
+                {item["query_id"] for item in service.get_history_list(stock_code="005930")["items"]},
+                {"q-kr-005930-1", "q-kr-005930-2"},
+            )
+            self.assertEqual(
+                {item["query_id"] for item in service.get_history_list(stock_code="005930.SZ")["items"]},
+                {"q-sz-005930-1", "q-sz-005930-2"},
+            )
+
+            if delete_history_by_code is not None:
+                # Deleting 000660.SZ must NOT touch 000660.KS or bare 000660.
+                self.assertEqual(delete_history_by_code("000660.SZ", db_manager=db).deleted, 2)
+                self.assertEqual(service.get_history_list(stock_code="000660.KS")["total"], 2)
+                # Deleting bare 005930 (Samsung) must NOT touch 005930.SZ or SZ.005930.
+                self.assertEqual(delete_history_by_code("005930", db_manager=db).deleted, 2)
+                self.assertEqual(service.get_history_list(stock_code="005930.SZ")["total"], 2)
+        finally:
+            DatabaseManager.reset_instance()
+
+    def test_in_memory_sqlite_degraded_index_registry_preserves_delete_isolation(self):
+        """When the index registry is unavailable, bare-code and prefixed-code
+        deletes/queries must degrade to exact matches rather than deleting across
+        stock/index boundaries (``399001`` vs ``SZ.399001``; ``SH000001`` vs ``000001``)."""
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            for code, score, qid in (
+                ("399001", 45, "q-bare-399001"),
+                ("sz399001", 60, "q-idx-sz399001"),
+                ("SZ399001", 61, "q-idx-SZ399001"),
+                ("399001.SZ", 62, "q-idx-399001-sz"),
+                ("SZ.399001", 63, "q-idx-SZ-dot-399001"),
+                ("000001", 75, "q-pingan-000001"),
+                ("SH000001", 55, "q-sse-SH000001"),
+            ):
+                db.save_analysis_history(
+                    result=AnalysisResult(
+                        code=code,
+                        name=f"Name-{code}",
+                        sentiment_score=score,
+                        trend_prediction="看多",
+                        operation_advice="买入",
+                        analysis_summary="test",
+                    ),
+                    query_id=qid,
+                    report_type="detailed",
+                    news_content="",
+                )
+
+            service = HistoryService(db)
+            with patch("src.data.stock_index_loader._load_active_index_rows", return_value=[]):
+                if get_stock_bar is not None:
+                    bar = get_stock_bar(start_date=None, end_date=None, limit=20, db_manager=db)
+                    bar_codes = {item.stock_code for item in bar.items}
+                    self.assertIn("000001", bar_codes)
+                    self.assertIn("SH000001", bar_codes)
+
+                if delete_history_by_code is not None:
+                    self.assertEqual(delete_history_by_code("399001", db_manager=db).deleted, 1)
+                    self.assertEqual(delete_history_by_code("SH000001", db_manager=db).deleted, 1)
+
+            # Once the registry recovers, all 4 sz399001 index records and Ping An 000001 remain intact.
+            self.assertEqual(service.get_history_list(stock_code="sz399001")["total"], 4)
+            self.assertEqual(service.get_history_list(stock_code="000001")["total"], 1)
+        finally:
+            DatabaseManager.reset_instance()
+
+    def test_in_memory_sqlite_lowercase_persisted_aliases_match_list_bar_and_delete(self):
+        """Lowercase persisted aliases (``hk.01810``, ``0700.hk``, ``aapl.us``)
+        must match case-insensitively across list, stock-bar counts, and delete."""
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            for idx, (code, score, ts, qid) in enumerate(
+                (
+                    ("HK01810", 40, datetime(2026, 5, 15, 8, 0, 0), "q-lc-hk-1"),
+                    ("hk.01810", 62, datetime(2026, 5, 16, 8, 0, 0), "q-lc-hk-2"),
+                    ("HK01810", 70, datetime(2026, 5, 17, 8, 0, 0), "q-lc-hk-3"),
+                    ("AAPL", 40, datetime(2026, 5, 15, 9, 0, 0), "q-lc-us-1"),
+                    ("aapl.us", 62, datetime(2026, 5, 16, 9, 0, 0), "q-lc-us-2"),
+                    ("AAPL", 70, datetime(2026, 5, 17, 9, 0, 0), "q-lc-us-3"),
+                )
+            ):
+                record_id = db.save_analysis_history(
+                    result=AnalysisResult(
+                        code=code,
+                        name=f"Name-{idx}",
+                        sentiment_score=score,
+                        trend_prediction="Bullish",
+                        operation_advice="Buy",
+                        analysis_summary="test",
+                    ),
+                    query_id=qid,
+                    report_type="detailed",
+                    news_content="",
+                )
+                with db.get_session() as session:
+                    row = session.get(AnalysisHistory, record_id)
+                    row.created_at = ts
+                    session.commit()
+
+            service = HistoryService(db)
+            for entry_code in ("HK01810", "hk.01810", "01810.hk"):
+                listing = service.get_history_list(stock_code=entry_code, page=1, limit=20)
+                self.assertEqual([item["sentiment_score"] for item in listing["items"]], [70, 62, 40])
+            for entry_code in ("AAPL", "aapl.us", "AAPL.US"):
+                listing = service.get_history_list(stock_code=entry_code, page=1, limit=20)
+                self.assertEqual([item["sentiment_score"] for item in listing["items"]], [70, 62, 40])
+
+            if get_stock_bar is not None:
+                bar = get_stock_bar(start_date=None, end_date=None, limit=10, db_manager=db)
+                self.assertEqual(len(bar.items), 2)
+                self.assertEqual(sorted(item.analysis_count for item in bar.items), [3, 3])
+
+            if delete_history_by_code is not None:
+                self.assertEqual(delete_history_by_code("HK01810", db_manager=db).deleted, 3)
+                self.assertEqual(delete_history_by_code("AAPL", db_manager=db).deleted, 3)
+                self.assertEqual(service.get_history_list(page=1, limit=20)["total"], 0)
+        finally:
+            DatabaseManager.reset_instance()
+
+    def test_in_memory_sqlite_us_index_aliases_and_same_timestamp_tie_breaker(self):
+        """US index aliases (``DJI`` / ``DJIA`` / ``^DJI``) must converge without
+        ``.US`` expansion, and >20 same-timestamp rows must deterministically
+        return the highest IDs first on page 1."""
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            for code, score, ts, qid in (
+                ("DJI", 40, datetime(2026, 5, 15, 8, 0, 0), "q-dji-1"),
+                ("DJIA", 62, datetime(2026, 5, 16, 8, 0, 0), "q-dji-2"),
+                ("^DJI", 70, datetime(2026, 5, 17, 8, 0, 0), "q-dji-3"),
+            ):
+                record_id = db.save_analysis_history(
+                    result=AnalysisResult(
+                        code=code,
+                        name="Dow Jones",
+                        sentiment_score=score,
+                        trend_prediction="Bullish",
+                        operation_advice="Buy",
+                        analysis_summary="test",
+                    ),
+                    query_id=qid,
+                    report_type="detailed",
+                    news_content="",
+                )
+                with db.get_session() as session:
+                    row = session.get(AnalysisHistory, record_id)
+                    row.created_at = ts
+                    session.commit()
+
+            service = HistoryService(db)
+            for entry_code in ("DJI", "DJIA", "^DJI"):
+                self.assertNotIn("DJI.US", HistoryService._history_code_filter_candidates(entry_code))
+                listing = service.get_history_list(stock_code=entry_code, page=1, limit=20)
+                self.assertEqual([item["sentiment_score"] for item in listing["items"]], [70, 62, 40])
+
+            if get_stock_bar is not None:
+                bar = get_stock_bar(start_date=None, end_date=None, limit=10, db_manager=db)
+                self.assertEqual(len(bar.items), 1)
+                self.assertEqual(bar.items[0].analysis_count, 3)
+
+            same_ts = datetime(2026, 5, 20, 8, 0, 0)
+            inserted_ids = []
+            for idx in range(25):
+                rec_id = db.save_analysis_history(
+                    result=AnalysisResult(
+                        code="600519",
+                        name="贵州茅台",
+                        sentiment_score=40 + idx,
+                        trend_prediction="看多",
+                        operation_advice="买入",
+                        analysis_summary="tie-break",
+                    ),
+                    query_id=f"q-tie-{idx}",
+                    report_type="detailed",
+                    news_content="",
+                )
+                with db.get_session() as session:
+                    row = session.get(AnalysisHistory, rec_id)
+                    row.created_at = same_ts
+                    session.commit()
+                inserted_ids.append(rec_id)
+
+            page1 = service.get_history_list(stock_code="600519", page=1, limit=20)
+            self.assertEqual(page1["total"], 25)
+            self.assertEqual(
+                [item["id"] for item in page1["items"]],
+                list(reversed(inserted_ids[-20:])),
+            )
+            self.assertEqual([item["sentiment_score"] for item in page1["items"][:2]], [64, 63])
+        finally:
+            DatabaseManager.reset_instance()
 
     def test_in_memory_sqlite_hk_dotted_prefix_neighbors_match_canonical(self):
         """Regression for OR-COM-08bf9e35: reports saved sequentially as

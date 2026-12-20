@@ -313,6 +313,13 @@ describe('stockPoolStore', () => {
         limit: 20,
         items: [page2StaleSelected],
       })
+      // If a subsequent page returns empty despite stale/higher total, stop offering Load More.
+      .mockResolvedValueOnce({
+        total: 3,
+        page: 3,
+        limit: 20,
+        items: [],
+      })
       .mockResolvedValueOnce({
         total: 2,
         page: 1,
@@ -329,6 +336,11 @@ describe('stockPoolStore', () => {
     // Stale total=3 with only 2 distinct loaded items ([1, 20]) keeps hasMore=true,
     // and page-1 snapshot must NOT absorb the shifted page-2 record (id 1).
     expect(state.stockHistoryHasMore).toBe(true);
+    expect(state.stockHistoryPage1Items.map((item) => item.id)).toEqual([20]);
+
+    await useStockPoolStore.getState().loadMoreStockHistory();
+    state = useStockPoolStore.getState();
+    expect(state.stockHistoryHasMore).toBe(false);
     expect(state.stockHistoryPage1Items.map((item) => item.id)).toEqual([20]);
 
     await useStockPoolStore.getState().openHistoryTrend();

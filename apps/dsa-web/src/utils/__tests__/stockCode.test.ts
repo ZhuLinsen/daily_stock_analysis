@@ -46,9 +46,14 @@ describe('normalizeStockCode', () => {
     expect(normalizeStockCode('hk1810')).toBe('HK01810');
   });
 
-  it('normalizes pure 5-digit HK codes to canonical prefix form', () => {
+  it('normalizes pure 5-digit HK codes (0xxxx / 2xxxx) while keeping non-HK 5-digit codes isolated', () => {
     expect(normalizeStockCode('00700')).toBe('HK00700');
     expect(normalizeStockCode('01810')).toBe('HK01810');
+    expect(normalizeStockCode('20000')).toBe('HK20000');
+    expect(normalizeStockCode('80700')).toBe('80700');
+    expect(normalizeStockCode('99999')).toBe('99999');
+    expect(areStockCodesEquivalent('80700', 'HK80700')).toBe(false);
+    expect(areStockCodesEquivalent('99999', 'HK99999')).toBe(false);
   });
 
   it('normalizes HK suffix to canonical prefix form', () => {
@@ -71,6 +76,15 @@ describe('normalizeStockCode', () => {
     expect(normalizeStockCode('BHP.AX')).toBe('BHP.AX');
     expect(areStockCodesEquivalent('AAPL', 'AAPL.US')).toBe(true);
     expect(areStockCodesEquivalent('HK01810', 'HK.01810')).toBe(true);
+    expect(areStockCodesEquivalent('DJI', 'DJIA')).toBe(true);
+    expect(areStockCodesEquivalent('DJI', '^DJI')).toBe(true);
+    expect(areStockCodesEquivalent('DJIA', '^DJI')).toBe(true);
+    expect(areStockCodesEquivalent('SPX', 'GSPC')).toBe(true);
+    expect(areStockCodesEquivalent('SPX', '^GSPC')).toBe(true);
+    expect(areStockCodesEquivalent('IXIC', 'NASDAQ')).toBe(true);
+    expect(areStockCodesEquivalent('IXIC', '^IXIC')).toBe(true);
+    expect(areStockCodesEquivalent('DJI', 'DJI.US')).toBe(false);
+    expect(areAssetAwareCodesEquivalent('DJI', 'stock', '^DJI', undefined)).toBe(true);
   });
 
   it('keeps JP/KR Yahoo suffix codes in canonical uppercase suffix form', () => {
@@ -184,9 +198,12 @@ describe('asset-aware identity keys (PR #2312)', () => {
     expect(resolveRegisteredIndexCanonical(indexRows, 'SS.000016')).toBe('sh000016');
     expect(resolveRegisteredIndexCanonical(indexRows, '000016.SH')).toBe('sh000016');
     expect(resolveRegisteredIndexCanonical(indexRows, '000016.ss')).toBe('sh000016');
+    expect(resolveRegisteredIndexCanonical(indexRows, 'SH000016.SH')).toBe('sh000016');
+    expect(resolveRegisteredIndexCanonical(indexRows, 'SS000016.SS')).toBe('sh000016');
     expect(resolveRegisteredIndexCanonical(indexRows, 'sz399300')).toBe('sh000300');
     expect(resolveRegisteredIndexCanonical(indexRows, 'SZ.399300')).toBe('sh000300');
     expect(resolveRegisteredIndexCanonical(indexRows, '399300.SZ')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(indexRows, 'SZ399300.SZ')).toBe('sh000300');
     expect(resolveRegisteredIndexCanonical(indexRows, '000300.CSI')).toBe('sh000300');
     expect(resolveRegisteredIndexCanonical(indexRows, '000300.SH')).toBe('sh000300');
     expect(resolveRegisteredIndexCanonical(indexRows, 'csi000300')).toBeNull();
