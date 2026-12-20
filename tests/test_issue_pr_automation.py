@@ -54,8 +54,16 @@ def run_script(step, scenarios):
             const lastEditedAt = scans > 1 && c.lateEdit ? stamp : c.lastEditedAt ?? null;
             return {repository:{issue:{lastEditedAt}}};
           }
-          return {repository:{pullRequests:{pageInfo:{hasNextPage:false},
-            nodes:[{body:++scans > 1 ? c.lateRef : c.ref}]}}};
+          const pageInfo = {hasNextPage:false};
+          if (vars.after === 'first-page' && vars.number === 1 && query.includes('closingIssuesReferences')) {
+            const nodes = [{number:42,repository:{nameWithOwner:c.nextRepo}}];
+            return {repository:{pullRequest:{closingIssuesReferences:{pageInfo,nodes}}}};
+          }
+          scans++;
+          const nodes = c.pinned || (scans > 1 && c.latePin) ? [{issue:{number:42}}] : [];
+          const refs = {nodes:[],pageInfo:c.nextRepo ? {hasNextPage:true,endCursor:'first-page'} : pageInfo};
+          return {repository:{pinnedIssues:{nodes,pageInfo},pullRequests:{pageInfo,
+            nodes:[{number:1,body:scans > 1 ? c.lateRef : c.ref,closingIssuesReferences:refs}]}}};
         },
       };
       const context = {repo:{owner:'org',repo:'project'},payload:{pull_request:{number:1,...c.pr}}};
@@ -114,6 +122,22 @@ def test_stale_preview_link_scope_and_late_activity():
     close = ["closed", "comment"]
     assert run_script(job["steps"][1], cases) == [
         [], [], *[["-stale"]] * 6, close, close, ["comment", "stale"],
+    ]
+
+
+def test_native_pins_and_paginated_closing_references():
+    step = workflow("stale.yml")["jobs"]["stale"]["steps"][1]
+    live = {"write": "true"}
+    cases = [
+        {**live, "pinned": True, "issue": {"labels": []}},
+        {**live, "pinned": True},
+        {**live, "latePin": True},  # pinned while the close was being checked
+        {**live, "nextRepo": "ORG/Project"},
+        {**live, "nextRepo": "other/project"},
+        {"pinned": True},  # preview cannot remove the label
+    ]
+    assert run_script(step, cases) == [
+        [], ["-stale"], ["-stale"], ["-stale"], ["closed", "comment"], [],
     ]
 
 

@@ -17,9 +17,11 @@ Thank you for your interest in contributing! All kinds of contributions are welc
 ### Following up on inactive issues
 
 After 30 days without activity, an issue receives a reminder. It can close automatically 14 days later. Update the issue description, reply or edit a comment to keep it active.
-Issues labeled `bug`, `enhancement`, `help wanted`, `good first issue`, `security` or `pinned` are exempt, as are local issues referenced in an open PR title or body. Include a reference such as `Refs #123` in the PR.
+Issues pinned on GitHub and issues labeled `bug`, `enhancement`, `help wanted`, `good first issue`, `security` or `pinned` are exempt, as are local issues referenced in an open PR title or body. Include a reference such as `Refs #123` in the PR.
 
-Manual runs of **Stale Issues & PRs** preview changes by default. Select `apply_changes` to write them. Daily scheduled runs apply changes automatically.
+Manual runs of **Stale Issues & PRs** preview changes by default. Select `apply_changes` to write them. Daily scheduled runs apply changes automatically. Logs show pinned issues, issues linked to open PRs and issues subject to inactivity checks.
+
+To check a PR opened before automatic labeling was enabled, run **PR Labeler** on the default branch with a single `pr_number`. Review the proposed additions and removals in the run summary. Enable `apply_changes` to recalculate and apply them. The four managed sizes are `size/S`, `size/M`, `size/L` and `size/XL`. Custom size labels are preserved.
 
 ## 🔧 Submitting Code
 

@@ -4,6 +4,16 @@ name: PR Labeler
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, ready_for_review, edited]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 要检查的开放 PR 编号（仅限默认分支运行）
+        required: true
+        type: string
+      apply_changes:
+        description: 实际更新标签（默认仅预览）
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,7 +24,8 @@ jobs:
   labeler:
     if: github.event.action != 'edited' || github.event.changes.base != null
     concurrency:
-      group: pr-labeler-${{ github.event.pull_request.number }}
+      # Previews must never cancel a running or pending label update.
+      group: pr-labeler-${{ github.event_name == 'workflow_dispatch' && !inputs.apply_changes && 'preview-' || '' }}${{ github.event.pull_request.number || inputs.pr_number }}
       cancel-in-progress: true
     name: 🏷️ 自动标签
     runs-on: ubuntu-latest
@@ -23,14 +34,29 @@ jobs:
         uses: actions/github-script@v8
         with:
           script: |
-            const pullNumber = context.payload.pull_request?.number;
-            if (!Number.isInteger(pullNumber) || pullNumber <= 0) {
+            const manual = context.eventName === 'workflow_dispatch';
+            const defaultBranch = context.payload.repository?.default_branch;
+            if (manual && (!defaultBranch || context.ref !== `refs/heads/${defaultBranch}`)) {
+              core.setFailed('Run PR Labeler from the default branch only.');
+              return;
+            }
+            const inputs = context.payload.inputs || {};
+            const rawNumber = manual ? inputs.pr_number : context.payload.pull_request?.number;
+            const pullNumber = Number(rawNumber);
+            if (!/^[1-9]\d*$/.test(String(rawNumber)) || !Number.isSafeInteger(pullNumber)) {
               core.setFailed('A valid PR number is required.');
               return;
             }
 
             const owner = context.repo.owner;
             const repo = context.repo.repo;
+            const pr = manual
+              ? (await github.rest.pulls.get({ owner, repo, pull_number: pullNumber })).data
+              : context.payload.pull_request;
+            if (manual && pr.state !== 'open') {
+              core.setFailed(`PR #${pullNumber} is not open.`);
+              return;
+            }
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner,
               repo,
@@ -70,7 +96,6 @@ jobs:
               if (has('test', 'tests', 'spec', 'pytest', 'vitest')) desiredLabels.add('testing');
             }
 
-            const pr = context.payload.pull_request;
             const fileListTruncated = files.length >= 3000 || files.length < pr.changed_files;
             const totalChanges = fileListTruncated ? pr.additions + pr.deletions : files.reduce(
               (sum, file) => sum + (file.additions || 0) + (file.deletions || 0),
@@ -100,7 +125,7 @@ jobs:
 
             const staleSizeLabels = existingLabels.filter((label) => {
               const lower = label.toLowerCase();
-              return sizeKnown && lower.startsWith('size/') && lower !== sizeLabel.toLowerCase();
+              return sizeKnown && /^size\/(s|m|l|xl)$/.test(lower) && lower !== sizeLabel.toLowerCase();
             });
             const candidateTopicLabels = fileListTruncated
               ? []
@@ -153,6 +178,19 @@ jobs:
             }
 
             const labelsToRemove = [...staleSizeLabels, ...botOwnedTopicLabels];
+            const missingLabels = Array.from(desiredLabels).filter(
+              (label) => !existingLower.has(label.toLowerCase())
+            );
+            // GitHub's event payload represents workflow_dispatch booleans as strings.
+            if (manual && inputs.apply_changes !== 'true') {
+              const plan = [
+                `Add: ${missingLabels.join(', ') || '(none)'}`,
+                `Remove: ${labelsToRemove.join(', ') || '(none)'}`,
+              ].join('\n');
+              core.info(plan);
+              await core.summary.addHeading(`PR #${pullNumber} label preview`).addCodeBlock(plan).write();
+              return;
+            }
 
             const removedLabels = [];
             for (const label of labelsToRemove) {
@@ -169,9 +207,6 @@ jobs:
               }
             }
 
-            const missingLabels = Array.from(desiredLabels).filter(
-              (label) => !existingLower.has(label.toLowerCase())
-            );
             if (missingLabels.length > 0) {
               await github.rest.issues.addLabels({
                 owner,
