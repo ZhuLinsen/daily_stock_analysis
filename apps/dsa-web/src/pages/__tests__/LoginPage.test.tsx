@@ -114,4 +114,47 @@ describe('LoginPage', () => {
       consoleErrorSpy.mockRestore();
     }
   });
+
+  it('updates CSS parallax variables on mousemove and disables listener for reduced motion', () => {
+    useAuthMock.mockReturnValue({
+      login: vi.fn(),
+      passwordSet: true,
+      setupState: 'enabled',
+    });
+
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1000 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+
+    try {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: vi.fn().mockReturnValue({ matches: false }),
+      });
+
+      const { container, unmount } = render(<LoginPage />);
+      const pageRoot = container.firstElementChild as HTMLElement;
+
+      fireEvent.mouseMove(window, { clientX: 750, clientY: 200 });
+      expect(pageRoot.style.getPropertyValue('--login-px')).toBe('0.2500');
+      expect(pageRoot.style.getPropertyValue('--login-py')).toBe('-0.2500');
+      unmount();
+
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: vi.fn().mockReturnValue({ matches: true }),
+      });
+
+      const reduced = render(<LoginPage />);
+      const reducedRoot = reduced.container.firstElementChild as HTMLElement;
+      fireEvent.mouseMove(window, { clientX: 900, clientY: 700 });
+      expect(reducedRoot.style.getPropertyValue('--login-px')).toBe('');
+      expect(reducedRoot.style.getPropertyValue('--login-py')).toBe('');
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: originalMatchMedia,
+      });
+    }
+  });
 });
