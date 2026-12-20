@@ -86,12 +86,12 @@ _ENGLISH_PROSE_DENIED_TOKENS = {
 _VS_LEFT_PROSE_WORDS = frozenset({
     "analyze", "please", "compare", "about", "check", "see", "buy", "sell",
     "hold", "stock", "ticker", "for", "of", "on", "at", "to", "in", "is",
-    "the", "a", "an", "my", "our", "your", "not", "do", "never", "if",
+    "the", "a", "an", "i", "my", "our", "your", "not", "do", "never", "if",
 })
 _VS_RIGHT_PROSE_WORDS = frozenset({
     "in", "of", "to", "on", "at", "for", "with", "from", "and", "or", "the",
-    "a", "an", "is", "are", "was", "were", "stock", "price", "chart", "trend",
-    "depth", "today", "now", "only", "if",
+    "a", "an", "i", "is", "are", "was", "were", "stock", "price", "chart",
+    "trend", "depth", "today", "now", "only", "if",
 })
 _VS_LEFT_CN_VERB_SUFFIX = re.compile(
     r"(?:分析|看看|研究|诊断|改看|换成|切换到|查看|关注|聊聊|评估|请问|帮我|我想|关于|看|买|卖|是|把|对|给|请)$"
@@ -119,16 +119,14 @@ def _is_vs_connector_span(text: str, start: int, end: int, raw: str) -> bool:
     if re.match(r"\.[ \t]+\S", after):
         return True
     left_m = re.search(
-        r"(?:(?<![A-Za-z0-9_.])(?P<code>(?:sh|sz|bj|hk|csi)\d{4,6}|\d{5,6}(?:\.[A-Za-z]{2,3})?|[A-Za-z]{2,5}(?:\.[A-Za-z]{1,2})?)"
+        r"(?:(?<![A-Za-z0-9_.])(?P<code>(?:(?i:sh|sz|bj|hk|csi)\d{4,6}|\d{1,6}\.[A-Za-z]{1,3}|\d{5,6}|[A-Za-z]{2,5}(?:\.[A-Za-z]{1,2})?|[A-Z]))"
         r"|(?P<cjk>[\u4e00-\u9fff]+))[ \t]+$",
         before,
-        re.IGNORECASE,
     )
     right_m = re.match(
-        r"\.?[ \t]+(?:(?P<code>(?:sh|sz|bj|hk|csi)\d{4,6}|\d{5,6}(?:\.[A-Za-z]{2,3})?|[A-Za-z]{2,5}(?:\.[A-Za-z]{1,2})?)(?![A-Za-z0-9_])"
+        r"\.?[ \t]+(?:(?P<code>(?:(?i:sh|sz|bj|hk|csi)\d{4,6}|\d{1,6}\.[A-Za-z]{1,3}|\d{5,6}|[A-Za-z]{2,5}(?:\.[A-Za-z]{1,2})?|[A-Z]))(?![A-Za-z0-9_])"
         r"|(?P<cjk>[\u4e00-\u9fff]+))",
         after,
-        re.IGNORECASE,
     )
     if not left_m or not right_m:
         return False

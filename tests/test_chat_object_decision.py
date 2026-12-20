@@ -386,6 +386,8 @@ def test_stock_scope_spans_allow_sentence_period_and_exclude_english_compare_noi
     assert extract_stock_code_tokens("Please analyze AAPL vs. TSLA in depth") == ["AAPL", "TSLA"]
     assert extract_stock_code_tokens("Please analyze aapl vs. tsla in depth") == ["aapl", "tsla"]
     assert extract_stock_code_tokens("Please analyze aapl VS. TSLA in depth") == ["aapl", "TSLA"]
+    assert extract_stock_code_tokens("Compare AAPL VS F") == ["AAPL", "F"]
+    assert extract_stock_code_tokens("Compare AAPL VS 0700.HK") == ["AAPL", "0700.HK"]
     assert extract_stock_code_tokens("Please analyze VS in depth") == ["VS"]
     assert extract_stock_code_tokens("请分析 VS 的走势") == ["VS"]
     assert extract_stock_code_tokens("Compare GDP growth and CPI inflation") == []
@@ -395,15 +397,24 @@ def test_stock_scope_spans_allow_sentence_period_and_exclude_english_compare_noi
 
 
 @pytest.mark.parametrize(("message", "kind", "code", "participants"), [
-    # 1) Adjacent ASCII single quotes before action
+    # 1) Adjacent & inner-whitespace ASCII single quotes before action
     ("'分析600519'是什么意思？", "clarify", None, ()),
+    ("' 分析600519 '是什么意思？", "clarify", None, ()),
     ("What does 'Compare AAPL and TSLA' mean?", "clarify", None, ()),
-    # 2) Shared denial across coordinated verbs & degree-adverb "比较热门"
+    ("What does ' Compare AAPL and TSLA ' mean?", "clarify", None, ()),
+    ("investors' view, 分析AAPL", "confirm", "AAPL", ()),
+    ("Apple's view, 分析AAPL", "confirm", "AAPL", ()),
+    # 2) Shared denial across coordinated verbs (including bare 不 & adverbs) & degree-adverb "比较热门"
     ("不要看600519或分析000858", "maintain", None, ()),
+    ("不看600519或分析000858", "maintain", None, ()),
     ("不要分析或比较600519和000858", "maintain", None, ()),
+    ("不分析或比较600519和000858", "maintain", None, ()),
+    ("不要看600519或者再分析000858", "maintain", None, ()),
     ("不要分析、比较或研究600519和000858", "maintain", None, ()),
+    ("不分析600519、比较000858或再研究600809", "maintain", None, ()),
     ("不要分析比较热门的600519", "maintain", None, ()),
     ("Do not analyze or compare AAPL and NVDA", "maintain", None, ()),
+    ("Don't analyze or even compare AAPL and TSLA", "maintain", None, ()),
     ("不要看600519或分析000858，只分析600809", "confirm", "600809", ()),
     ("比较大华股份和贵州茅台", "compare", None, ("002236", "600519")),
     # 3) English compare trailing conditional & curly apostrophe \u2019
@@ -417,31 +428,58 @@ def test_stock_scope_spans_allow_sentence_period_and_exclude_english_compare_noi
     ("Please analyze when empty 空仓(510300) in depth", "maintain", None, ()),
     ("Please analyze 仅在上涨时(510300) in depth", "maintain", None, ()),
     ("Please analyze 沪深300ETF(510300) in depth", "confirm", "510300", ()),
-    # 5) Pseudo-tickers in English compare (aapl VS. TSLA, GDP/CPI)
+    # 5) English compare operands, exclusions, prior sentences, ETFs, and macro-prose filtering
     ("Please analyze aapl VS. TSLA in depth", "compare", None, ("AAPL", "TSLA")),
     ("Please analyze aapl VS TSLA in depth", "compare", None, ("AAPL", "TSLA")),
+    ("Compare AAPL VS F", "compare", None, ("AAPL", "F")),
+    ("Compare F VS GM", "compare", None, ("F", "GM")),
+    ("Compare AAPL VS 0700.HK", "compare", None, ("AAPL", "HK00700")),
+    ("Compare AAPL and TSLA but not NVDA", "compare", None, ("AAPL", "TSLA")),
+    ("Compare AAPL and TSLA. Never include NVDA.", "compare", None, ("AAPL", "TSLA")),
+    ("I own AAPL. Compare TSLA and NVDA.", "compare", None, ("TSLA", "NVDA")),
+    ("I own AAPL and compare TSLA vs NVDA", "compare", None, ("TSLA", "NVDA")),
+    ("Compare AAPL and TSLA except NVDA", "compare", None, ("AAPL", "TSLA")),
+    ("Compare AAPL and TSLA, not NVDA", "compare", None, ("AAPL", "TSLA")),
+    ("Do not analyze AAPL. Compare TSLA and NVDA.", "compare", None, ("TSLA", "NVDA")),
+    ("Compare AAPL vs SPY", "compare", None, ("AAPL", "SPY")),
+    ("Compare QQQ vs SPY", "compare", None, ("QQQ", "SPY")),
+    ("Compare AAPL and QQQ", "compare", None, ("AAPL", "QQQ")),
     ("Compare GDP growth and CPI inflation", "maintain", None, ()),
     ("Compare AI growth and GPU supply", "maintain", None, ()),
+    ("Compare AI growth with GPU supply", "maintain", None, ()),
+    ("Compare AI growth vs GPU supply", "maintain", None, ()),
+    ("AI growth vs GPU supply", "maintain", None, ()),
+    ("Compare AI and NVDA", "compare", None, ("AI", "NVDA")),
     ("Compare AAPL growth and NVDA margin", "compare", None, ("AAPL", "NVDA")),
-    # 6) Valid STOCK_NAME_MAP Chinese names & uppercase APPLE, Inc.(AAPL)
+    # 6) Valid STOCK_NAME_MAP & STOCK_ENGLISH_NAME_MAP display names + conflict checks
     ("Please analyze 苹果(AAPL) in depth", "confirm", "AAPL", ()),
     ("Please analyze 英伟达(NVDA) in depth", "confirm", "NVDA", ()),
     ("Please analyze 特斯拉(TSLA) in depth", "confirm", "TSLA", ()),
     ("Please analyze 微软(MSFT) in depth", "confirm", "MSFT", ()),
+    ("Please analyze Google(GOOGL) in depth", "confirm", "GOOGL", ()),
+    ("Please analyze Google(GOOG) in depth", "confirm", "GOOG", ()),
+    ("Please analyze Amazon(AMZN) in depth", "confirm", "AMZN", ()),
     ("Please analyze APPLE, Inc.(AAPL) in depth", "confirm", "AAPL", ()),
+    ("分析 JP MORGAN CHASE & CO.", "confirm", "JPM", ()),
     ("Please analyze 苹果(TSLA) in depth", "clarify", None, ()),
+    ("Please analyze Google(600519) in depth", "clarify", None, ()),
+    ("Please analyze Amazon(600519) in depth", "clarify", None, ()),
+    ("Please analyze Alphabet(600519) in depth", "clarify", None, ()),
     ("Please analyze APPLE, Inc.(TSLA) in depth", "clarify", None, ()),
     # 7) "值得买" predicate vs explicit stock target
     ("请分析一下值得买？", "confirm", "300785", ()),
     ("比较五粮液和值得买？", "compare", None, ("000858", "300785")),
     ("600519与000858哪只股票值得买", "compare", None, ("600519", "000858")),
     ("600519与000858哪只标的更值得买", "compare", None, ("600519", "000858")),
+    ("比较一下600519和000858哪支股票值得买？", "compare", None, ("600519", "000858")),
     # 8) Real stock "VS" in Chinese queries
     ("请分析 VS 的走势", "confirm", "VS", ()),
     ("看看 VS 怎么样", "confirm", "VS", ()),
-    # 9) Explicit second question prefixed by 顺便请问 / 另外想问 vs passive 顺带提到
+    # 9) Explicit second question prefixed by 顺便请问(一下) / 另外想问(一下) vs passive 顺带提到
     ("600519现在能买吗？顺便请问000858现在能买吗？", "clarify", None, ()),
+    ("600519现在能买吗？顺便请问一下000858现在能买吗？", "clarify", None, ()),
     ("分析000858，另外想问600519现在能买吗？", "clarify", None, ()),
+    ("分析600519，另外想问一下000858现在能买吗？", "clarify", None, ()),
     ("分析000858，顺便问一下600519现在能买吗？", "clarify", None, ()),
     ("不要分析600519，顺便请问000858现在能买吗？", "confirm", "000858", ()),
     ("风险呢，顺带提到宁德时代", "maintain", None, ()),
