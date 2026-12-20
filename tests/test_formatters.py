@@ -521,7 +521,7 @@ class TestNotificationMarkdownFormatters(unittest.TestCase):
             "• 观望"
         )
         nodes = format_feishu_markdown_tree(sample)
-        # Exactly 3 divider-separated top-level sections: Header, 600016 (incl. fenced ---), and 600017.
+        # Heading sections (# -> ##) outrank horizontal dividers: Header, 600016 (incl. fenced ---), and 600017.
         self.assertEqual(len(nodes), 3)
         reconstructed = nodes[0].text + "".join(f"{n.sep}{n.text}" for n in nodes[1:])
         self.assertEqual(reconstructed, format_feishu_markdown(sample))

@@ -704,15 +704,15 @@ class FeishuReplyClient:
                     del stack[len(stack) - count :]
                     continue
 
+                # Never split a section, wide-table record, closed fence, or line that fits
+                # intact on a single card without page markers — back off to unmarked pages.
+                if base_fits is not None and base_fits(head.text):
+                    return None
+
                 if head.children:
                     stack.pop()
                     stack.extend(reversed(head.children))
                     continue
-
-                # Never split an intact atomic leaf (wide-table record, closed fence, or line)
-                # just to make room for page numbers.
-                if base_fits is not None and base_fits(head.text):
-                    return None
 
                 stack.pop()
                 if "\n" in head.text:
@@ -748,7 +748,7 @@ class FeishuReplyClient:
                 continue
 
             head_fits_next_page = fits_for_page(head.text, page_num + 1) or (
-                base_fits is not None and not head.children and base_fits(head.text)
+                base_fits is not None and base_fits(head.text)
             )
             if not head_fits_next_page and head.children:
                 stack.pop()

@@ -419,7 +419,10 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
                             "earnings_outlook": "主营业务订单稳健增长，盈利能力持续改善。" * 4,
                             "risk_alerts": ["原材料价格波动风险", "下游需求复苏节奏不及预期"],
                             "positive_catalysts": ["新产线投产释放增量", "行业景气度回升"],
-                            "latest_news": "公司披露最新经营简报，核心产品产销两旺，在手订单充裕。" * 6,
+                            "latest_news": (
+                                "公司披露最新经营简报，核心产品产销两旺，在手订单充裕。" * 6
+                                + ("\n\n---\n\n公司公告：" + "重点事项。" * 40 if code == "600016" else "")
+                            ),
                         },
                         "core_conclusion": {
                             "one_sentence": "回踩5日线企稳后可分批参与，严格执行止损纪律。",
@@ -500,6 +503,36 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
             self.assertEqual(heading_cards, stop_cards, code)
             card_text = pages[heading_cards[0]]
             self.assertLess(card_text.index(detail_heading), card_text.index(stop_line), code)
+
+        # Exact-budget backoff check: when feishu_max_bytes equals the exact byte size of one
+        # formatted stock section, unmarked backoff keeps 600016's heading + stop-loss on 1 card.
+        from src.formatters import format_feishu_markdown_tree
+
+        root_nodes = format_feishu_markdown_tree(report)
+        stock_nodes = root_nodes[0].children if len(root_nodes) == 1 and root_nodes[0].children else root_nodes
+        node_600016 = next(n for n in stock_nodes if "**🟢 测试股票16 (600016)**" in n.text)
+        exact_stock_bytes = len(node_600016.text.encode("utf-8"))
+        cfg_exact = _make_config(
+            feishu_app_id="cli_test",
+            feishu_app_secret="test",
+            feishu_max_bytes=exact_stock_bytes,
+        )
+        mock_get_config.return_value = cfg_exact
+        exact_client = object.__new__(FeishuReplyClient)
+        exact_client._max_bytes = exact_stock_bytes
+        exact_client._send_interactive_card = mock.Mock(return_value=True)
+        with mock.patch("bot.platforms.feishu_stream.FEISHU_SDK_AVAILABLE", True), \
+             mock.patch("src.config.get_config", return_value=cfg_exact), \
+             mock.patch("bot.platforms.feishu_stream.FeishuReplyClient", return_value=exact_client), \
+             mock.patch("time.sleep"):
+            exact_res = service.send_with_results(report, route_type="report")
+        self.assertTrue(exact_res.success)
+        exact_pages = [c.args[0] for c in exact_client._send_interactive_card.call_args_list]
+        self.assertTrue(all(len(p.encode("utf-8")) <= exact_stock_bytes for p in exact_pages))
+        cards_h16 = [i for i, p in enumerate(exact_pages) if "**🟢 测试股票16 (600016)**" in p]
+        cards_s16 = [i for i, p in enumerate(exact_pages) if "• 止损位：26.25" in p]
+        self.assertEqual(len(cards_h16), 1)
+        self.assertEqual(cards_h16, cards_s16)
 
     @mock.patch("src.notification.get_config")
     def test_send_feishu_stream_reply_strips_hidden_metadata_before_chunking(

@@ -1413,6 +1413,13 @@ def _format_feishu_markdown_tagged_entries_unprotected(
 ) -> List[Tuple[str, str, int]]:
     tagged: List[Tuple[str, str, int]] = []
     table_buffer: List[str] = []
+    para_line_count = 0
+    first_para_tag_idx: Optional[int] = None
+
+    def _reset_para() -> None:
+        nonlocal para_line_count, first_para_tag_idx
+        para_line_count = 0
+        first_para_tag_idx = None
 
     def _flush_table() -> None:
         nonlocal table_buffer
@@ -1425,43 +1432,89 @@ def _format_feishu_markdown_tagged_entries_unprotected(
         for item in table_entries:
             tagged.append((item, "leaf", 0))
         table_buffer = []
+        _reset_para()
 
     for raw_line in raw_lines:
         line = raw_line.rstrip()
+        stripped = line.strip()
 
         # 处理表格行
-        if line.strip().startswith('|'):
+        if stripped.startswith('|'):
             table_buffer.append(line)
+            _reset_para()
             continue
 
         # 刷新表格缓冲区
         _flush_table()
 
-        kind = "leaf"
-        heading_level = 0
+        if not stripped:
+            tagged.append(("", "leaf", 0))
+            _reset_para()
+            continue
+
+        # Setext H1 ('===') and Setext H2 ('---' directly underlining a single-line title)
+        # bind the title + underline as a heading node in format_feishu_markdown_tree()
+        # while keeping format_feishu_markdown() text output byte-for-byte unchanged.
+        if (
+            first_para_tag_idx is not None
+            and para_line_count >= 1
+            and re.match(r"^ {0,3}={2,}\s*$", line)
+            and len(tagged[first_para_tag_idx][0]) <= 200
+        ):
+            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 1)
+            tagged.append((line, "setext_underline", 1))
+            _reset_para()
+            continue
+        if (
+            first_para_tag_idx is not None
+            and para_line_count == 1
+            and re.match(r"^ {0,3}-{3,}\s*$", line)
+            and len(tagged[first_para_tag_idx][0]) <= 120
+        ):
+            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 2)
+            underline_text = "────────" if stripped == "---" else line
+            tagged.append((underline_text, "setext_underline", 2))
+            _reset_para()
+            continue
+
         heading_match = re.match(r'^(#{1,6})\s+', line)
         # 转换标题（# ## ### 等）
         if heading_match:
             title = line[heading_match.end():].strip()
             if title:
-                line = f"**{title}**"
-                kind = "heading"
-                heading_level = len(heading_match.group(1))
+                tagged.append((f"**{title}**", "heading", len(heading_match.group(1))))
             else:
-                line = ""
+                tagged.append(("", "leaf", 0))
+            _reset_para()
         # 转换引用块
         elif line.startswith('> '):
             quote = line[2:].strip()
-            line = f"💬 {quote}" if quote else ""
+            tagged.append((f"💬 {quote}" if quote else "", "leaf", 0))
+            _reset_para()
+        elif stripped.startswith('>'):
+            tagged.append((line, "leaf", 0))
+            _reset_para()
         # 转换分隔线
-        elif line.strip() in ('---', '────────'):
-            line = '────────'
-            kind = "divider"
+        elif stripped in ('---', '────────'):
+            tagged.append(('────────', "divider", 0))
+            _reset_para()
         # 转换列表项
         elif line.startswith('- '):
-            line = f"• {line[2:].strip()}"
-
-        tagged.append((line, kind, heading_level))
+            tagged.append((f"• {line[2:].strip()}", "leaf", 0))
+            _reset_para()
+        elif (
+            re.match(r"^ {0,3}(?:[*+]\s|\d+[.)]\s)", line)
+            or (len(line) - len(line.lstrip(" ")) >= 4)
+            or line.startswith("\t")
+            or re.match(r"^\*[^*].*\*$", stripped)
+        ):
+            tagged.append((line, "leaf", 0))
+            _reset_para()
+        else:
+            para_line_count += 1
+            if para_line_count == 1:
+                first_para_tag_idx = len(tagged)
+            tagged.append((line, "leaf", 0))
 
     # 处理末尾的表格
     _flush_table()
@@ -1586,15 +1639,10 @@ def _partition_feishu_range(
     hi: int,
 ) -> List[Tuple[int, int]]:
     """Partition ``items[lo:hi]`` at the highest available structural boundary."""
-    # 1. Horizontal dividers ('---' -> '────────') keep per-stock / per-section blocks intact
-    #    while attaching each divider to the end of the section it closes.
-    divider_cuts = [k + 1 for k in range(lo, hi - 1) if items[k][2] == "divider"]
-    if divider_cuts:
-        bounds = [lo, *divider_cuts, hi]
-        return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
-
-    # 2. Markdown headings (# -> ## -> ### -> #### -> ##### -> ######) keep each stock
-    #    or subsection (e.g. '## Stock (code)' or '### 作战计划') together with its details.
+    # 1. Markdown headings (#..###### and Setext === / ---) outrank horizontal dividers so
+    #    an embedded '---' inside a stock's news/details never splits the stock section
+    #    when the full stock section fits on a single card, while any trailing inter-section
+    #    '---' naturally stays attached to the end of the preceding section.
     for target_level in range(1, 7):
         heading_cuts = [
             k
@@ -1605,11 +1653,20 @@ def _partition_feishu_range(
             bounds = [lo, *heading_cuts, hi]
             return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
 
-    # 3. Blank-line paragraph boundaries ("\n\n"), keeping any trailing divider attached.
+    # 2. Horizontal dividers ('---' -> '────────') separate heading-less sections or split
+    #    an oversized single heading section at internal thematic breaks before paragraph splits.
+    divider_cuts = [k + 1 for k in range(lo, hi - 1) if items[k][2] == "divider"]
+    if divider_cuts:
+        bounds = [lo, *divider_cuts, hi]
+        return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+
+    # 3. Blank-line paragraph boundaries ("\n\n"), keeping any trailing divider or Setext underline attached.
     para_cuts = [
         k
         for k in range(lo + 1, hi)
-        if "\n\n" in items[k][0] and not (k == hi - 1 and items[k][2] == "divider")
+        if "\n\n" in items[k][0]
+        and items[k][2] != "setext_underline"
+        and not (k == hi - 1 and items[k][2] == "divider")
     ]
     if para_cuts:
         bounds = [lo, *para_cuts, hi]

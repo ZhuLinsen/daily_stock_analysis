@@ -352,6 +352,41 @@ def test_stream_keeps_stock_sections_and_heading_subsections_intact_across_pages
     assert "• 理想买入：27.00" in single_pages[1]
     assert "• 止损位：26.25" in single_pages[1]
 
+    # 3. Setext H2 ('600016\n---') and Setext H1 ('600016\n===') stock headings stay bound
+    #    to their stop-loss table instead of leaving the heading at the end of page 1.
+    for underline in ("---", "==="):
+        setext_stock = (
+            f"600016\n{underline}\n\n"
+            "| 点位 | 价格 |\n"
+            "| --- | --- |\n"
+            "| 止损位 | 26.25 |"
+        )
+        setext_report = f"{'a' * 19975}\n\n{setext_stock}"
+        client_setext = DummyFeishuReplyClient(max_bytes=20000)
+        assert client_setext.send_to_chat("chat_1", setext_report)
+        setext_pages = [call["content"] for call in client_setext.calls]
+        assert len(setext_pages) == 2
+        assert "600016" not in setext_pages[0]
+        assert "600016" in setext_pages[1]
+        assert "• 止损位：26.25" in setext_pages[1]
+
+    # 4. Near-budget composite stock section (19,995 B on 20,000 B budget) backs off to
+    #    unmarked pagination instead of splitting the stock heading from its stop-loss.
+    near_header = "## 🟢 临界单股 (600016)\n\n"
+    near_tail = "\n\n| 点位 | 价格 |\n| --- | --- |\n| 止损位 | 26.25 |"
+    formatted_shell = format_feishu_markdown(f"{near_header}X{near_tail}")
+    pad_len = 19995 - (len(formatted_shell.encode("utf-8")) - 1)
+    near_stock = f"{near_header}{'b' * pad_len}{near_tail}"
+    assert len(format_feishu_markdown(near_stock).encode("utf-8")) == 19995
+    near_report = f"# 组合报告\n\n## 🟢 前置股 (600000)\n\n• 止损位：18.00\n\n{near_stock}"
+    client_near = DummyFeishuReplyClient(max_bytes=20000)
+    assert client_near.send_to_chat("chat_1", near_report)
+    near_pages = [call["content"] for call in client_near.calls]
+    assert len(near_pages) == 2
+    assert all(len(p.encode("utf-8")) <= 20000 for p in near_pages)
+    assert "**🟢 临界单股 (600016)**" in near_pages[1]
+    assert "• 止损位：26.25" in near_pages[1]
+
 
 def test_stream_preserves_page_footers_near_budget_boundary_without_splitting_records(monkeypatch):
     monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
