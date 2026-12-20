@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Router } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -5744,7 +5745,7 @@ describe('HomePage', () => {
 
       expect(
         await screen.findByText(
-          'Could not load historical report #999 (it may have been deleted). Falling back to the latest report for 600519.',
+          'Could not load historical report #999 (it may have been deleted), and no valid historical report was found for 600519.',
         ),
       ).toBeInTheDocument();
       await waitFor(() => {
@@ -5944,7 +5945,7 @@ describe('HomePage', () => {
       </MemoryRouter>,
     );
     expect(
-      await screen.findByText('历史报告 #41 的标的与 sh000016 不匹配，已拦截并回退至 sh000016 的最新报告。'),
+      await screen.findByText('历史报告 #41 的标的与 sh000016 不匹配（已拦截），且当前暂无 sh000016 的可用历史报告。'),
     ).toBeInTheDocument();
     expect(screen.queryByText('同数字个股 000016 报告（严禁被指数 sh000016 深链打开）')).not.toBeInTheDocument();
     expect(screen.getByText('开始分析')).toBeInTheDocument();
@@ -6627,5 +6628,343 @@ describe('HomePage', () => {
     );
     expect(await screen.findByText('Samsung bare-code snapshot #594 under stock index fallback')).toBeInTheDocument();
     expect(screen.queryByTestId('deep-link-fallback-notice')).not.toBeInTheDocument();
+  });
+
+  it('loads exact deep-linked snapshot cleanly on first mount under React <StrictMode> and rejects invalid rollover timestamps', async () => {
+    const strictReport = {
+      meta: {
+        id: 101,
+        queryId: 'q-strict-101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-02T10:00:00Z',
+      },
+      summary: {
+        analysisSummary: 'StrictMode 下首次挂载成功打开的精确快照 #101',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 88,
+      },
+    };
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(historyApi.getDetail).mockResolvedValue(strictReport);
+
+    const { unmount } = render(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/?stock=600519&recordId=101&queryId=q-strict-101&createdAt=2026-03-02T18%3A00%3A00%2B08%3A00']}>
+          <HomePage />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText('StrictMode 下首次挂载成功打开的精确快照 #101')).toBeInTheDocument();
+    expect(screen.queryByTestId('deep-link-fallback-notice')).not.toBeInTheDocument();
+    unmount();
+
+    // Invalid calendar rollover date 2026-02-30T10:00:00Z must NOT match 2026-03-02T10:00:00Z
+    useStockPoolStore.getState().resetDashboardState();
+    render(
+      <MemoryRouter initialEntries={['/?stock=600519&recordId=101&createdAt=2026-02-30T10%3A00%3A00Z']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(
+      await screen.findByText('历史报告 #101 的原始回测快照已不存在（主键已被新报告复用），且当前暂无 600519 的可用历史报告。'),
+    ).toBeInTheDocument();
+  });
+
+  it('rejects backend query_id fallback when report.meta.id !== recordId, preserves backend created_at DESC fallback order, and blocks unrelated SSE hijacks on empty fallback', async () => {
+    const queryIdCollisionReport = {
+      meta: {
+        id: 1,
+        queryId: '101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-25T10:00:00Z',
+      },
+      summary: {
+        analysisSummary: '按后端 created_at 倒序排在首位的茅台三月最新报告 #1',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 86,
+      },
+    };
+    const olderHigherIdReport = {
+      meta: {
+        id: 2,
+        queryId: 'q-jan-2',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-01-10T10:00:00Z',
+      },
+      summary: {
+        analysisSummary: '主键更大但创建时间更早的一月旧报告 #2（回退不应优先选它）',
+        operationAdvice: '观望',
+        trendPrediction: '震荡',
+        sentimentScore: 55,
+      },
+    };
+    const unrelatedTslaReport = {
+      meta: {
+        id: 777,
+        queryId: 'q-tsla-777',
+        stockCode: 'TSLA',
+        stockName: 'Tesla',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-26T12:00:00Z',
+      },
+      summary: {
+        analysisSummary: '绝不应在茅台空回退横幅下自动抢选的特斯拉报告 #777',
+        operationAdvice: '卖出',
+        trendPrediction: '看空',
+        sentimentScore: 30,
+      },
+    };
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string; stockCode?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      if (params.stockCode === '600519') {
+        // Backend returns created_at DESC: #1 (March) BEFORE #2 (January)
+        return Promise.resolve({
+          total: 2,
+          page: 1,
+          limit: 20,
+          items: [
+            { ...historyItem, id: 1, queryId: '101', stockCode: '600519', createdAt: '2026-03-25T10:00:00Z' },
+            { ...historyItem, id: 2, queryId: 'q-jan-2', stockCode: '600519', createdAt: '2026-01-10T10:00:00Z' },
+          ],
+        });
+      }
+      return Promise.resolve({ total: 0, page: 1, limit: 20, items: [] });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      // Backend _resolve_record(101) falls back to query_id="101" and returns meta.id = 1!
+      if (recordId === 101 || recordId === 1) return Promise.resolve(queryIdCollisionReport);
+      if (recordId === 2) return Promise.resolve(olderHigherIdReport);
+      return Promise.resolve(unrelatedTslaReport);
+    });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/?stock=SS600519&recordId=101']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    // Must NOT accept meta.id=1 silently as #101; must show #101 unavailable notice and pick #1 (March, first in backend order) over #2 (January) via normalized lookupCode '600519'
+    expect(
+      await screen.findByText('无法加载历史报告 #101（可能已被删除），已回退至 SS600519 的最新报告。'),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText('按后端 created_at 倒序排在首位的茅台三月最新报告 #1'),
+    ).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getList)).toHaveBeenCalledWith(
+      { stockCode: '600519', limit: 20 },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(vi.mocked(historyApi.getDetail)).not.toHaveBeenCalledWith(2);
+    unmount();
+
+    // Empty fallback scope with legacy alias AAPL.US: normalizes lookupCode to 'AAPL' and blocks unrelated TSLA SSE completion
+    useStockPoolStore.getState().resetDashboardState();
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string; stockCode?: string } = {}) => {
+      if (params.reportType === 'market_review' || params.stockCode === 'AAPL') {
+        return Promise.resolve({ total: 0, page: 1, limit: 20, items: [] });
+      }
+      return Promise.resolve({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [{ ...historyItem, id: 777, stockCode: 'TSLA', stockName: 'Tesla' }],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 777
+        ? Promise.resolve(unrelatedTslaReport)
+        : Promise.reject({ response: { status: 404, data: { message: 'Not found' } } })
+    ));
+
+    render(
+      <MemoryRouter initialEntries={['/?stock=AAPL.US&recordId=888']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText('无法加载历史报告 #888（可能已被删除），且当前暂无 AAPL.US 的可用历史报告。'),
+    ).toBeInTheDocument();
+    expect(vi.mocked(historyApi.getList)).toHaveBeenCalledWith(
+      { stockCode: 'AAPL', limit: 20 },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
+    const taskStreamOptions = vi.mocked(useTaskStream).mock.calls.at(-1)?.[0];
+    await act(async () => {
+      taskStreamOptions?.onTaskCompleted?.({
+        taskId: 'bg-tsla-777',
+        stockCode: 'TSLA',
+        stockName: 'Tesla',
+        status: 'completed',
+        progress: 100,
+        reportType: 'detailed',
+        createdAt: '2026-03-26T12:00:00Z',
+      });
+    });
+    expect(screen.queryByText('绝不应在茅台空回退横幅下自动抢选的特斯拉报告 #777')).not.toBeInTheDocument();
+    expect(vi.mocked(historyApi.getDetail)).not.toHaveBeenCalledWith(777);
+  });
+
+  it('keeps active fetch cancellation intact when stale request A settles during request B and does not restart fallback on background refresh', async () => {
+    let resolveStaleA!: (value: typeof defaultHomeReport) => void;
+    let resolvePendingB!: (value: typeof defaultHomeReport) => void;
+    const defaultHomeReport = {
+      meta: {
+        id: 50,
+        queryId: 'q-50',
+        stockCode: 'MSFT',
+        stockName: 'Microsoft',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-26T09:00:00Z',
+      },
+      summary: {
+        analysisSummary: '卸载回退请求后重新进入普通首页自动选中的首条微软报告 #50',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 83,
+      },
+    };
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string; stockCode?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      if (params.stockCode === 'HK00700') {
+        return Promise.resolve({
+          total: 2,
+          page: 1,
+          limit: 20,
+          items: [
+            { ...historyItem, id: 5, stockCode: 'HK00700', stockName: '腾讯控股' },
+            { ...historyItem, id: 4, stockCode: 'HK00700', stockName: '腾讯控股' },
+          ],
+        });
+      }
+      return Promise.resolve({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [{ ...historyItem, id: 50, stockCode: 'MSFT', stockName: 'Microsoft' }],
+      });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 10) {
+        return new Promise((resolve) => {
+          resolveStaleA = resolve;
+        });
+      }
+      if (recordId === 101) {
+        return Promise.reject({ response: { status: 404, data: { message: 'Deleted' } } });
+      }
+      if (recordId === 5) {
+        return Promise.reject({ response: { status: 404, data: { message: 'Candidate 5 deleted' } } });
+      }
+      if (recordId === 4) {
+        return new Promise((resolve) => {
+          resolvePendingB = resolve;
+        });
+      }
+      return Promise.resolve(defaultHomeReport);
+    });
+
+    const history = {
+      index: 0,
+      entries: ['/?stock=MSFT&recordId=10', '/?stock=HK.00700&recordId=101'],
+    };
+    const { rerender, unmount } = render(
+      <Router
+        location={history.entries[0]}
+        navigator={{
+          createHref: (to) => (typeof to === 'string' ? to : `${to.pathname ?? ''}${to.search ?? ''}`),
+          push: vi.fn(),
+          replace: vi.fn(),
+          go: vi.fn(),
+        }}
+      >
+        <HomePage />
+      </Router>,
+    );
+
+    await waitFor(() => {
+      expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(10);
+    });
+
+    // Navigate to request B (`/?stock=HK.00700&recordId=101`), which 404s -> tries #5 (404) -> waits on #4
+    rerender(
+      <Router
+        location={history.entries[1]}
+        navigator={{
+          createHref: (to) => (typeof to === 'string' ? to : `${to.pathname ?? ''}${to.search ?? ''}`),
+          push: vi.fn(),
+          replace: vi.fn(),
+          go: vi.fn(),
+        }}
+      >
+        <HomePage />
+      </Router>,
+    );
+
+    await waitFor(() => {
+      expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(4);
+    });
+    expect(vi.mocked(historyApi.getList)).toHaveBeenCalledWith(
+      { stockCode: 'HK00700', limit: 20 },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
+    // Stale request A (#10) settles while B (#4) is still pending, AND a background refresh runs
+    await act(async () => {
+      resolveStaleA(defaultHomeReport);
+      await useStockPoolStore.getState().refreshHistory(true);
+    });
+
+    // Candidate #5 must NOT be retried after background refresh
+    expect(vi.mocked(historyApi.getDetail).mock.calls.filter(([id]) => id === 5)).toHaveLength(1);
+    expect(vi.mocked(historyApi.getDetail).mock.calls.filter(([id]) => id === 4)).toHaveLength(1);
+
+    // Unmount HomePage while #4 is still in-flight -> must clear manualSelectionRequestId so plain `/` auto-selects #50!
+    unmount();
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText('卸载回退请求后重新进入普通首页自动选中的首条微软报告 #50'),
+    ).toBeInTheDocument();
+
+    // Even if orphaned #4 resolves afterward, it never overwrites #50
+    await act(async () => {
+      resolvePendingB({
+        ...defaultHomeReport,
+        meta: { ...defaultHomeReport.meta, id: 4, stockCode: 'HK00700' },
+        summary: { ...defaultHomeReport.summary, analysisSummary: '已取消的迟到腾讯报告 #4' },
+      });
+    });
+    expect(screen.queryByText('已取消的迟到腾讯报告 #4')).not.toBeInTheDocument();
   });
 });

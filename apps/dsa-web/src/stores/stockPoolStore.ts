@@ -9,6 +9,7 @@ import { getRecentStartDate, getTodayInShanghai, resolveActiveUiLanguage } from 
 import {
   areStockCodesEquivalent,
   FALLBACK_REGISTERED_INDICES,
+  FALLBACK_UNAMBIGUOUS_BARE_JPKR_CODES,
   resolveRegisteredIndexCanonical,
   toAssetAwareCodeKey,
   type AssetAwareAssetType,
@@ -33,6 +34,7 @@ type FetchHistoryOptions = {
 type SubmitAnalysisOptions = {
   stockCode?: string;
   stockName?: string;
+  assetType?: AssetAwareAssetType | null;
   originalQuery?: string;
   selectionSource?: SelectionSource;
   notify?: boolean;
@@ -57,6 +59,9 @@ let activeTaskLocalRevision = 0;
 let manualSelectionRequestSeq = 0;
 let manualSelectionRequestId = 0;
 let pinnedSnapshotReportId: number | null = null;
+let pinnedSnapshotRevision = 0;
+let pinnedEmptyScopeLocked = false;
+let pinnedEmptyScopeRevision = 0;
 const dismissedTaskIds = new Set<string>();
 const activeTaskRevisions = new Map<string, number>();
 const pendingCompletedTaskSelectionKeys = new Map<string, CompletedTaskSelectionIntent>();
@@ -257,7 +262,8 @@ export interface StockPoolState {
     options?: boolean | SelectHistoryItemOptions,
   ) => Promise<SelectHistoryItemOutcome>;
   cancelPendingReportSelection: () => void;
-  clearSelectedReport: () => void;
+  clearSelectedReport: (options?: { lockEmptyScope?: boolean }) => void;
+  unlockEmptyReportScope: () => void;
   toggleHistorySelection: (recordId: number) => void;
   toggleSelectAllVisible: () => void;
   deleteSelectedHistory: () => Promise<void>;
@@ -437,6 +443,10 @@ function consumeCompletedTaskSelection(items: HistoryItem[], selectedReport: Ana
     return undefined;
   }
   if (pinnedSnapshotReportId !== null && selectedReport?.meta.id === pinnedSnapshotReportId) {
+    pendingCompletedTaskSelectionKeys.clear();
+    return undefined;
+  }
+  if (!selectedReport && pinnedEmptyScopeLocked) {
     pendingCompletedTaskSelectionKeys.clear();
     return undefined;
   }
@@ -896,7 +906,17 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
         return { status: 'rejected', report };
       }
 
-      pinnedSnapshotReportId = options.pinSnapshot ? (report.meta.id ?? recordId) : null;
+      if (options.pinSnapshot) {
+        pinnedSnapshotRevision += 1;
+        pinnedSnapshotReportId = report.meta.id ?? recordId;
+      } else if (isUserInitiated) {
+        pinnedSnapshotRevision += 1;
+        pinnedSnapshotReportId = null;
+      }
+      if (pinnedEmptyScopeLocked) {
+        pinnedEmptyScopeLocked = false;
+        pinnedEmptyScopeRevision += 1;
+      }
       set({
         selectedReport: report,
         error: null,
@@ -943,11 +963,14 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     }
   },
 
-  clearSelectedReport: () => {
+  clearSelectedReport: (options) => {
     reportRequestSeq += 1;
     manualSelectionRequestSeq += 1;
     manualSelectionRequestId = 0;
+    pinnedSnapshotRevision += 1;
     pinnedSnapshotReportId = null;
+    pinnedEmptyScopeRevision += 1;
+    pinnedEmptyScopeLocked = Boolean(options?.lockEmptyScope);
     stockHistoryRequestSeq += 1;
     resetStockHistoryState(set);
     set({
@@ -955,6 +978,13 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
       isLoadingReport: false,
       isHistoryTrendOpen: false,
     });
+  },
+
+  unlockEmptyReportScope: () => {
+    if (pinnedEmptyScopeLocked) {
+      pinnedEmptyScopeLocked = false;
+      pinnedEmptyScopeRevision += 1;
+    }
   },
 
   toggleHistorySelection: (recordId) => {
@@ -1001,6 +1031,7 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
       const freshPage = await fetchHistory(get, set, { reset: true });
 
       if (selectedWasDeleted) {
+        pinnedSnapshotRevision += 1;
         pinnedSnapshotReportId = null;
         const nextItem = freshPage?.items?.[0];
         if (nextItem) {
@@ -1066,6 +1097,7 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
       const freshPage = await fetchMarketReviewHistory(get, set, { reset: true });
 
       if (selectedWasDeleted) {
+        pinnedSnapshotRevision += 1;
         pinnedSnapshotReportId = null;
         const nextItem = freshPage?.items?.[0];
         if (nextItem) {
@@ -1130,6 +1162,11 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
       isAnalyzing: true,
     });
 
+    const pinAtSubmitId = pinnedSnapshotReportId;
+    const pinAtSubmitRevision = pinnedSnapshotRevision;
+    const reportAtSubmit = state.selectedReport;
+    const emptyLockAtSubmit = pinnedEmptyScopeLocked;
+    const emptyLockRevisionAtSubmit = pinnedEmptyScopeRevision;
     const requestId = ++analyzeRequestSeq;
     try {
       await analysisApi.analyzeAsync({
@@ -1148,19 +1185,59 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
         return;
       }
 
-      if (pinnedSnapshotReportId !== null) {
-        const currentReport = get().selectedReport;
-        if (currentReport?.meta.id === pinnedSnapshotReportId) {
-          const currentStockCode = (currentReport.meta.stockCode ?? '').trim();
-          const matchesPinnedIndex = currentReport.meta.assetType === 'index' && (
-            currentStockCode.toLowerCase() === stockCodeInput.toLowerCase()
-            || resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, stockCodeInput) === currentStockCode.toLowerCase()
+      if (
+        emptyLockAtSubmit
+        && pinnedEmptyScopeLocked
+        && pinnedEmptyScopeRevision === emptyLockRevisionAtSubmit
+      ) {
+        pinnedEmptyScopeLocked = false;
+        pinnedEmptyScopeRevision += 1;
+      }
+
+      if (
+        pinAtSubmitId !== null
+        && pinnedSnapshotReportId === pinAtSubmitId
+        && pinnedSnapshotRevision === pinAtSubmitRevision
+        && reportAtSubmit?.meta.id === pinAtSubmitId
+      ) {
+        const currentStockCode = (reportAtSubmit.meta.stockCode ?? '').trim();
+        const submittedIndexCanonical = resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, stockCodeInput);
+        const submittedIsIndex = options?.assetType === 'index'
+          || (options?.assetType == null && (
+            Boolean(submittedIndexCanonical)
+            || /^(?:csi\.?\d{6}|\d{6}\.csi)$/i.test(stockCodeInput)
+          ));
+        const pinnedIndexCanonical = resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, currentStockCode);
+        const pinnedIsIndex = reportAtSubmit.meta.assetType === 'index'
+          || (reportAtSubmit.meta.assetType == null && Boolean(pinnedIndexCanonical));
+
+        let matchesPinnedTarget = false;
+        if (pinnedIsIndex && submittedIsIndex) {
+          matchesPinnedTarget = (pinnedIndexCanonical ?? currentStockCode.toLowerCase())
+            === (submittedIndexCanonical ?? stockCodeInput.toLowerCase());
+        } else if (!pinnedIsIndex && !submittedIsIndex) {
+          const normalizeStockForPinMatch = (value: string): string => {
+            const trimmed = value.trim();
+            const ssMatch = /^ss\.?(\d{5,6})$/i.exec(trimmed);
+            if (ssMatch) return ssMatch[1];
+            const hkDotMatch = /^hk\.(\d{1,5})$/i.exec(trimmed);
+            if (hkDotMatch) return `HK${hkDotMatch[1].padStart(5, '0')}`;
+            const usSuffixMatch = /^([a-z]{1,5}(?:[.-][a-z]{1,2})?)\.us$/i.exec(trimmed);
+            if (usSuffixMatch) return usSuffixMatch[1].toUpperCase();
+            const usPrefixMatch = /^(?:us([A-Za-z]{1,5}(?:[.-][A-Za-z]{1,2})?)|US\.([A-Za-z]{1,5}(?:[.-][A-Za-z]{1,2})?))$/.exec(trimmed);
+            if (usPrefixMatch && (trimmed.startsWith('us') || /^US\./i.test(trimmed))) {
+              return (usPrefixMatch[1] ?? usPrefixMatch[2]).toUpperCase();
+            }
+            return FALLBACK_UNAMBIGUOUS_BARE_JPKR_CODES[trimmed.toUpperCase()] ?? trimmed;
+          };
+          matchesPinnedTarget = areStockCodesEquivalent(
+            normalizeStockForPinMatch(currentStockCode),
+            normalizeStockForPinMatch(stockCodeInput),
           );
-          const matchesPinnedStock = currentReport.meta.assetType !== 'index'
-            && areStockCodesEquivalent(currentStockCode, normalizedStockCode);
-          if (matchesPinnedIndex || matchesPinnedStock) {
-            pinnedSnapshotReportId = null;
-          }
+        }
+        if (matchesPinnedTarget) {
+          pinnedSnapshotRevision += 1;
+          pinnedSnapshotReportId = null;
         }
       }
       set({
@@ -1313,6 +1390,9 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     manualSelectionRequestSeq = 0;
     manualSelectionRequestId = 0;
     pinnedSnapshotReportId = null;
+    pinnedSnapshotRevision = 0;
+    pinnedEmptyScopeLocked = false;
+    pinnedEmptyScopeRevision = 0;
     stockBarRequestSeq += 1;
     activeTaskRequestSeq += 1;
     activeTaskLocalRevision += 1;

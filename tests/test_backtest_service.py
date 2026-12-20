@@ -3917,6 +3917,73 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertNotEqual(detail_v2["query_id"], matched_unfiltered["analysis_query_id"])
         self.assertNotEqual(detail_v2["created_at"], matched_unfiltered["analysis_created_at"])
 
+    def test_run_backtest_skips_saving_when_candidate_pk_is_reused_mid_evaluation(self) -> None:
+        from unittest.mock import patch
+        from src.core.backtest_engine import BacktestEngine
+
+        with self.db.get_session() as session:
+            history_buy = AnalysisHistory(
+                query_id="q_mid_run_buy",
+                code="601318",
+                name="中国平安",
+                report_type="detailed",
+                sentiment_score=88,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="original buy report evaluated by backtest",
+                created_at=datetime(2024, 2, 1, 15, 0, 0),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 2, 1),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 2, 1),
+                ),
+            )
+            session.add(history_buy)
+            session.add_all([
+                StockDaily(code="601318", date=date(2024, 2, 1), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="601318", date=date(2024, 2, 2), open=102.0, high=106.0, low=101.0, close=105.0),
+            ])
+            session.commit()
+            original_id = history_buy.id
+
+        service = BacktestService(self.db)
+        real_evaluate_single = BacktestEngine.evaluate_single
+
+        def replace_candidate_during_eval(*args, **kwargs):
+            result = real_evaluate_single(*args, **kwargs)
+            self.db.delete_analysis_history_records([original_id])
+            with self.db.get_session() as session:
+                replacement_sell = AnalysisHistory(
+                    query_id="q_mid_run_sell_replacement",
+                    code="601318",
+                    name="中国平安",
+                    report_type="detailed",
+                    sentiment_score=25,
+                    operation_advice="卖出",
+                    trend_prediction="看空",
+                    analysis_summary="replacement sell report reusing same SQLite PK",
+                    created_at=datetime(2024, 2, 5, 15, 0, 0),
+                )
+                session.add(replacement_sell)
+                session.commit()
+                self.assertEqual(replacement_sell.id, original_id)
+            return result
+
+        with patch.object(BacktestEngine, "evaluate_single", side_effect=replace_candidate_during_eval):
+            stats = service.run_backtest(
+                code="601318",
+                force=True,
+                eval_window_days=1,
+                min_age_days=0,
+                limit=10,
+            )
+
+        self.assertEqual(stats["saved"], 0)
+        recent = service.get_recent_evaluations(code="601318", eval_window_days=1, page=1, limit=20)
+        self.assertEqual(recent["total"], 0)
+        self.assertEqual(recent["items"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

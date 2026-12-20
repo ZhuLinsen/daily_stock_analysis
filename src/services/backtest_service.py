@@ -113,9 +113,16 @@ class BacktestService:
         touched_codes: set[str] = set()
 
         results_to_save: List[BacktestResult] = []
+        expected_snapshots: Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]] = {}
 
         for analysis in candidates:
             processed += 1
+            if getattr(analysis, "id", None) is not None:
+                expected_snapshots[int(analysis.id)] = (
+                    getattr(analysis, "code", None),
+                    getattr(analysis, "query_id", None),
+                    getattr(analysis, "created_at", None),
+                )
             normalized_code = self._normalize_summary_code(analysis.code)
             if normalized_code:
                 touched_codes.add(normalized_code)
@@ -264,7 +271,11 @@ class BacktestService:
 
         saved = 0
         if results_to_save:
-            saved = self.repo.save_results_batch(results_to_save, replace_existing=force)
+            saved = self.repo.save_results_batch(
+                results_to_save,
+                replace_existing=force,
+                expected_snapshots=expected_snapshots,
+            )
 
         has_matching_analysis = False
         aligned_existing_result_dates = 0

@@ -153,13 +153,13 @@ export interface RegisteredStockCodeLookupItem extends RegisteredIndexIdentity {
  * resolve deterministically without fabricating unregistered canonicals).
  */
 export const FALLBACK_REGISTERED_INDICES: ReadonlyArray<RegisteredIndexIdentity> = [
-  { canonicalCode: 'csi930606', displayCode: '930606.CSI', aliases: ['930606.CSI'], assetType: 'index' },
-  { canonicalCode: 'csi930955', displayCode: '930955.CSI', aliases: ['930955.CSI'], assetType: 'index' },
-  { canonicalCode: 'csi931052', displayCode: '931052.CSI', aliases: ['931052.CSI'], assetType: 'index' },
-  { canonicalCode: 'csi931446', displayCode: '931446.CSI', aliases: ['931446.CSI'], assetType: 'index' },
-  { canonicalCode: 'csi931643', displayCode: '931643.CSI', aliases: ['931643.CSI'], assetType: 'index' },
-  { canonicalCode: 'csi932365', displayCode: '932365.CSI', aliases: ['932365.CSI'], assetType: 'index' },
-  { canonicalCode: 'csi932366', displayCode: '932366.CSI', aliases: ['932366.CSI'], assetType: 'index' },
+  { canonicalCode: 'csi930606', displayCode: '930606.CSI', aliases: [], assetType: 'index' },
+  { canonicalCode: 'csi930955', displayCode: '930955.CSI', aliases: [], assetType: 'index' },
+  { canonicalCode: 'csi931052', displayCode: '931052.CSI', aliases: [], assetType: 'index' },
+  { canonicalCode: 'csi931446', displayCode: '931446.CSI', aliases: [], assetType: 'index' },
+  { canonicalCode: 'csi931643', displayCode: '931643.CSI', aliases: [], assetType: 'index' },
+  { canonicalCode: 'csi932365', displayCode: '932365.CSI', aliases: [], assetType: 'index' },
+  { canonicalCode: 'csi932366', displayCode: '932366.CSI', aliases: [], assetType: 'index' },
   { canonicalCode: 'sh000001', displayCode: 'sh000001', aliases: ['000001.SH'], assetType: 'index' },
   { canonicalCode: 'sh000009', displayCode: 'sh000009', aliases: ['000009.SH'], assetType: 'index' },
   { canonicalCode: 'sh000010', displayCode: 'sh000010', aliases: ['000010.SH'], assetType: 'index' },

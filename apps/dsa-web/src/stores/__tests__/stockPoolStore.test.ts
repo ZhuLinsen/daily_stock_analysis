@@ -1760,4 +1760,142 @@ describe('stockPoolStore', () => {
 
     expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
   });
+
+  it('does not unpin snapshot when a pre-pin in-flight analyzeAsync resolves or when submitting same-digits index sh000016 against stock 000016', async () => {
+    const delayedAnalyze = createDeferred<{ taskId: string; status: 'pending' }>();
+    vi.mocked(analysisApi.analyzeAsync).mockReturnValueOnce(delayedAnalyze.promise);
+
+    // 1. User initiates Moutai analysis BEFORE navigating to backtest snapshot #101
+    const inFlightSubmit = useStockPoolStore.getState().submitAnalysis({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+    });
+
+    const pinnedMoutai = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 101,
+        queryId: 'q-101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+    };
+    const newerMoutai = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 206,
+        queryId: 'q-206',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 101 ? Promise.resolve(pinnedMoutai) : Promise.resolve(newerMoutai)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 206, queryId: 'q-206', createdAt: '2026-03-25T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    // Pre-pin analyzeAsync now resolves AFTER #101 was pinned — must NOT unpin #101!
+    delayedAnalyze.resolve({ taskId: 'task-pre-pin-600519', status: 'pending' });
+    await inFlightSubmit;
+
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-pre-pin-600519',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    // 2. Pin bare stock 000016 (#301) and submit index sh000016 — must NOT unpin stock 000016!
+    const pinnedStock000016 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 301,
+        queryId: 'q-301',
+        stockCode: '000016',
+        stockName: '*ST康佳A',
+        assetType: 'stock' as const,
+      },
+    };
+    const newerStock000016 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 302,
+        queryId: 'q-302',
+        stockCode: '000016',
+        stockName: '*ST康佳A',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 301 ? Promise.resolve(pinnedStock000016) : Promise.resolve(newerStock000016)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 302, stockCode: '000016', assetType: 'stock', createdAt: '2026-03-26T10:00:00Z' },
+        { ...historyItem, id: 301, stockCode: '000016', assetType: 'stock', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    await useStockPoolStore.getState().selectHistoryItem(301, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-index-sh000016',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: 'sh000016',
+      stockName: '上证50',
+      assetType: 'index',
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: '000016',
+      stockName: '*ST康佳A',
+      assetType: 'stock',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(301);
+
+    // 3. Locked empty deep-link scope blocks unrelated SSE auto-selection while selectedReport is null
+    useStockPoolStore.getState().clearSelectedReport({ lockEmptyScope: true });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{ ...historyItem, id: 404, stockCode: 'TSLA', stockName: 'Tesla' }],
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: 'TSLA',
+      stockName: 'Tesla',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport).toBeNull();
+  });
 });

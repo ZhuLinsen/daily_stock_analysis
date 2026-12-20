@@ -56,6 +56,7 @@ export function useHomeDashboardState() {
       selectHistoryItem: state.selectHistoryItem,
       cancelPendingReportSelection: state.cancelPendingReportSelection,
       clearSelectedReport: state.clearSelectedReport,
+      unlockEmptyReportScope: state.unlockEmptyReportScope,
       toggleHistorySelection: state.toggleHistorySelection,
       toggleSelectAllVisible: state.toggleSelectAllVisible,
       deleteSelectedHistory: state.deleteSelectedHistory,
