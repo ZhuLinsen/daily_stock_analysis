@@ -298,13 +298,15 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
 
     def test_unregistered_prefixed_index_form_stays_stock(self):
         """An unregistered ``sh``-prefixed token parses as a stock and must
-        keep the legacy stock candidate path untouched — no lowercase index
-        canonical (``sh900999``) and no registry alias are invented."""
+        keep the stock candidate path (including bare ``900999`` and safe
+        lowercase stock prefix/suffix forms) without inventing ``.CSI``
+        registry aliases."""
         candidates = HistoryService._history_code_filter_candidates("sh900999")
         self.assertEqual(
             set(candidates),
             {
                 "SH900999",
+                "sh900999",
                 "SH.900999",
                 "sh.900999",
                 "900999",
@@ -313,11 +315,12 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
                 "900999.SS",
                 "900999.ss",
                 "SS900999",
+                "ss900999",
                 "SS.900999",
                 "ss.900999",
             },
         )
-        self.assertNotIn("sh900999", candidates)
+        self.assertNotIn("900999.CSI", candidates)
 
     def test_dotted_legacy_shanghai_prefix_matches_canonical_code(self):
         """``SS.600519`` and ``SH.600519`` must converge with ``600519`` in
@@ -353,7 +356,6 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
             "HK.00700",
             "hk.00700",
             "00700",
-            "0700",
             "HK0700",
             "hk0700",
             "0700.HK",
@@ -370,7 +372,6 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
         for hk_code in (
             "HK00700",
             "00700",
-            "0700",
             "00700.HK",
             "0700.HK",
             "700.HK",
@@ -397,7 +398,6 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
             "HK.00001",
             "hk.00001",
             "00001",
-            "0001",
             "HK0001",
             "hk0001",
             "0001.HK",
@@ -426,7 +426,6 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
         for hk_code in (
             "HK00001",
             "00001",
-            "0001",
             "00001.HK",
             "0001.HK",
             "001.HK",
@@ -443,6 +442,8 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
                 expected_hk1,
                 msg=f"HK 1-digit candidate mismatch for {hk_code}",
             )
+        self.assertNotIn("2330", HistoryService._history_code_filter_candidates("HK02330"))
+        self.assertEqual(HistoryService._history_code_filter_candidates("2330"), ["2330"])
 
         # A 5-digit token that does not parse as HK must stay symmetrically isolated from HK-prefixed aliases.
         self.assertEqual(HistoryService._history_code_filter_candidates("99999"), ["99999"])
@@ -489,7 +490,7 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
         for us_code in ("AAPL", "aapl", "AAPL.US", "aapl.us", "usAAPL"):
             self.assertEqual(
                 set(HistoryService._history_code_filter_candidates(us_code)),
-                {"AAPL", "AAPL.US", "aapl.us", "AAPL.us", "usAAPL"},
+                {"AAPL", "aapl", "AAPL.US", "aapl.us", "AAPL.us", "usAAPL"},
             )
         self.assertEqual(HistoryService._history_code_filter_candidates("MARKET"), ["MARKET"])
         self.assertEqual(
@@ -785,10 +786,11 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
 
     def test_in_memory_sqlite_unregistered_offshore_suffix_and_us_case_prefix_delete_isolation(self):
         """Unregistered offshore suffixed codes (``00700.T``, ``000660.KQ``,
-        ``399001.KS``) must never cross-delete bare HK/KR/CN records; case-sensitive
-        ``usO`` (``O``) vs ``USO`` and ``usFD`` (``FD``) vs ``USFD`` must remain
-        strictly isolated while using the SQLite ``ix_analysis_code_time`` index;
-        and unambiguous 4-digit HK bare codes (``2800`` <-> ``HK02800``) converge."""
+        ``399001.KS``) and ``HK02330`` must never cross-delete bare HK/KR/CN/TW
+        records (``2330`` / ``2330.TW``); case-sensitive ``usO`` (``O``) vs
+        ``USO``/``uso`` and ``usFD`` (``FD``) vs ``USFD`` must remain strictly
+        isolated while using the SQLite ``ix_analysis_code_time`` index; and
+        persisted lowercase ``aapl`` and ``sh600519`` remain queryable."""
         from sqlalchemy import text
 
         DatabaseManager.reset_instance()
@@ -803,11 +805,14 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
                 ("399001.KS", 72, datetime(2026, 5, 12, 9, 0, 0), "q-kr-399001-ks"),
                 ("usO", 81, datetime(2026, 5, 13, 8, 0, 0), "q-us-realty-income"),
                 ("USO", 82, datetime(2026, 5, 13, 9, 0, 0), "q-us-oil-fund"),
+                ("uso", 85, datetime(2026, 5, 13, 10, 0, 0), "q-us-oil-fund-lower"),
                 ("usFD", 83, datetime(2026, 5, 14, 8, 0, 0), "q-us-fd"),
                 ("USFD", 84, datetime(2026, 5, 14, 9, 0, 0), "q-us-foods"),
-                ("HK02800", 40, datetime(2026, 5, 15, 8, 0, 0), "q-hk-2800-1"),
-                ("2800", 62, datetime(2026, 5, 16, 8, 0, 0), "q-hk-2800-2"),
-                ("HK02800", 70, datetime(2026, 5, 17, 8, 0, 0), "q-hk-2800-3"),
+                ("HK02330", 41, datetime(2026, 5, 15, 8, 0, 0), "q-hk-02330"),
+                ("2330", 42, datetime(2026, 5, 15, 9, 0, 0), "q-tw-bare-2330"),
+                ("2330.TW", 43, datetime(2026, 5, 15, 10, 0, 0), "q-tw-2330-tw"),
+                ("aapl", 66, datetime(2026, 5, 16, 8, 0, 0), "q-us-lower-aapl"),
+                ("sh600519", 77, datetime(2026, 5, 17, 8, 0, 0), "q-cn-lower-sh600519"),
             ):
                 rec_id = db.save_analysis_history(
                     result=AnalysisResult(
@@ -834,7 +839,7 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
                 plan = session.execute(
                     text(
                         "EXPLAIN QUERY PLAN SELECT id FROM analysis_history "
-                        "WHERE code IN ('USO', 'USO.US', 'uso.us') "
+                        "WHERE code IN ('USO', 'uso', 'USO.US', 'uso.us') "
                         "ORDER BY created_at DESC, id DESC LIMIT 20"
                     )
                 ).fetchall()
@@ -844,11 +849,22 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
                 )
 
             service = HistoryService(db)
-            for hk_2800_entry in ("HK02800", "2800", "02800", "2800.HK"):
-                listing_2800 = service.get_history_list(stock_code=hk_2800_entry, page=1, limit=20)
-                self.assertEqual([item["sentiment_score"] for item in listing_2800["items"]], [70, 62, 40])
+            for aapl_entry in ("aapl", "AAPL", "AAPL.US", "aapl.us"):
+                self.assertEqual(
+                    [item["query_id"] for item in service.get_history_list(stock_code=aapl_entry)["items"]],
+                    ["q-us-lower-aapl"],
+                )
+            for mt_entry in ("sh600519", "600519", "SH600519", "600519.SH"):
+                self.assertEqual(
+                    [item["query_id"] for item in service.get_history_list(stock_code=mt_entry)["items"]],
+                    ["q-cn-lower-sh600519"],
+                )
 
             if delete_history_by_code is not None:
+                self.assertEqual(delete_history_by_code("HK02330", db_manager=db).deleted, 1)
+                self.assertEqual(service.get_history_list(stock_code="2330")["total"], 1)
+                self.assertEqual(service.get_history_list(stock_code="2330.TW")["total"], 1)
+
                 self.assertEqual(delete_history_by_code("00700.T", db_manager=db).deleted, 1)
                 self.assertEqual(service.get_history_list(stock_code="00700")["total"], 1)
 
@@ -858,7 +874,7 @@ class TestHistoryIndexCanonicalCandidates(unittest.TestCase):
                 self.assertEqual(delete_history_by_code("399001.KS", db_manager=db).deleted, 1)
                 self.assertEqual(service.get_history_list(stock_code="399001")["total"], 1)
 
-                self.assertEqual(delete_history_by_code("USO", db_manager=db).deleted, 1)
+                self.assertEqual(delete_history_by_code("USO", db_manager=db).deleted, 2)
                 self.assertEqual(
                     [item["query_id"] for item in service.get_history_list(stock_code="usO")["items"]],
                     ["q-us-realty-income"],

@@ -194,23 +194,22 @@ class HistoryService:
             return False
 
         def is_bare_hk_stock_digits(digits_str: str) -> bool:
+            # Only 5-digit bare HK codes (0xxxx / 2xxxx) are unambiguous without
+            # market_hint; 4-digit bare codes collide with unindexed TW (e.g. 2330 TSMC,
+            # 0050 ETF) and JP tickers and must not cross-expand or cross-delete.
             if (
-                len(digits_str) not in (4, 5)
+                len(digits_str) != 5
                 or not digits_str.isdigit()
                 or parse_analysis_target is None
                 or ParseStatus is None
             ):
                 return False
             bare_target = parse_analysis_target(digits_str, registry=registry)
-            if bare_target.asset_type == ParseStatus.INDEX or bare_target.exchange != "HK":
-                return False
-            if has_non_market_index_collision(digits_str, "hk"):
-                return False
-            if len(digits_str) == 4:
-                unhinted = resolve_daily_stock_identity(digits_str)
-                if unhinted is None or unhinted.market != "hk":
-                    return False
-            return True
+            return (
+                bare_target.asset_type != ParseStatus.INDEX
+                and bare_target.exchange == "HK"
+                and not has_non_market_index_collision(digits_str, "hk")
+            )
 
         def add_hk_explicit_forms(padded_digits: str) -> None:
             add_exact(f"HK{padded_digits}")
@@ -225,6 +224,7 @@ class HistoryService:
             if not re.fullmatch(r"[A-Z]{1,5}", us_upper) or is_us_index_code(us_upper):
                 return
             add_exact(us_upper)
+            add_exact(us_upper.lower())
             add_exact(f"{us_upper}.US")
             add_exact(f"{us_upper.lower()}.us")
             add_exact(f"{us_upper}.us")
@@ -353,7 +353,9 @@ class HistoryService:
                         or split_explicit_cn_or_hk(raw_upper)[0] in {"SH", "SS", "SZ", "BJ"}
                     )
                     if is_cn_token:
+                        add_exact(raw_code)
                         add_exact(raw_upper)
+                        add_exact(raw_upper.lower())
                         return candidates
                     return []
             if trusted_market == "us" and is_us_index_code(raw_upper):
@@ -398,7 +400,19 @@ class HistoryService:
                     if unhinted_identity is None or unhinted_identity.market != trusted_market:
                         continue
                 add(candidate)
-                if trusted_market == "hk" and not candidate_text.isdigit():
+                if trusted_market == "cn" and not candidate_text.isdigit():
+                    exch_cn, cn_digits = split_explicit_cn_or_hk(candidate_text.upper())
+                    if exch_cn in {"SH", "SS", "SZ", "BJ"} and len(cn_digits) == 6:
+                        for pfx_cn in (("SH", "SS") if exch_cn in {"SH", "SS"} else (exch_cn,)):
+                            for low_alias in (
+                                f"{cn_digits}.{pfx_cn.lower()}",
+                                f"{pfx_cn.lower()}{cn_digits}",
+                                f"{pfx_cn.lower()}.{cn_digits}",
+                            ):
+                                if not raw_is_index and is_index_candidate(low_alias):
+                                    continue
+                                add_exact(low_alias)
+                elif trusted_market == "hk" and not candidate_text.isdigit():
                     exch_hk, hk_digits = split_explicit_cn_or_hk(candidate_text.upper())
                     if exch_hk == "HK" and hk_digits:
                         add_hk_explicit_forms(hk_digits)
@@ -451,12 +465,10 @@ class HistoryService:
 
             normalized_digits = digits.zfill(5)
             add_hk_explicit_forms(normalized_digits)
-            # Keep 5-digit and unambiguous 4-digit bare legacy HK codes symmetric
-            # only when the bare token itself unambiguously parses as an HK stock.
+            # Keep 5-digit bare legacy HK codes symmetric only when the bare
+            # token itself unambiguously parses as an HK stock (0xxxx / 2xxxx).
             if is_bare_hk_stock_digits(normalized_digits):
                 add_exact(normalized_digits)
-            if normalized_digits.startswith("0") and is_bare_hk_stock_digits(normalized_digits[1:]):
-                add_exact(normalized_digits[1:])
 
             unpadded_digits = normalized_digits.lstrip("0")
             if unpadded_digits:
@@ -478,6 +490,7 @@ class HistoryService:
                 add_stock_alias(f"{digits_6}.{pfx}")
                 add_stock_alias(f"{digits_6}.{pfx_lower}")
                 add_stock_alias(f"{pfx}{digits_6}")
+                add_stock_alias(f"{pfx_lower}{digits_6}")
                 add_stock_alias(f"{pfx}.{digits_6}")
                 add_stock_alias(f"{pfx_lower}.{digits_6}")
 
@@ -508,7 +521,9 @@ class HistoryService:
                         and not explicit_digits.startswith(("399", "980"))
                     )
             if not valid_cn_stock:
+                add_exact(raw_code)
                 add(raw_canonical)
+                add_exact(raw_canonical.lower())
                 return candidates
 
             add(raw_canonical)
@@ -586,7 +601,7 @@ class HistoryService:
         elif re.fullmatch(r"[A-Z]{1,5}", normalized):
             add_us_stock_aliases(normalized)
 
-        if normalized.isdigit() and len(normalized) in (4, 5):
+        if normalized.isdigit() and len(normalized) == 5:
             if is_bare_hk_stock_digits(normalized):
                 add_hk_variants(normalized)
         elif normalized.isdigit() and len(normalized) == 6:
@@ -776,8 +791,8 @@ class HistoryService:
 
     _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
-    # parser 的港股股票 canonical（``hk00700`` / ``hk2800``，OR-COR-22ed4583）
-    _HK_STOCK_CANONICAL_RE = re.compile(r"^hk\d{4,5}$")
+    # parser 的港股股票 canonical（``hk00700``，OR-COR-22ed4583）
+    _HK_STOCK_CANONICAL_RE = re.compile(r"^hk\d{5}$")
 
     # 美股类别股拼写：字母-分隔符-字母（``BRK-B``/``BRK.B``/``BAC-PL``，
     # OR-COR-e330eb05）。两侧都必须是字母——带数字的 A 股市场标记（``002460.SZ``）
@@ -866,11 +881,7 @@ class HistoryService:
                     target.asset_type == ParseStatus.STOCK
                     and HistoryService._HK_STOCK_CANONICAL_RE.match(canonical)
                 ):
-                    if code.isdigit() and len(code) == 4:
-                        unhinted_hk = resolve_daily_stock_identity(code)
-                        if unhinted_hk is None or unhinted_hk.market != "hk":
-                            return normalized_stock_fallback if (normalized_stock_fallback := normalize_stock_code(display_code or "")) else code
-                    return f"hk{canonical[2:].zfill(5)}"
+                    return canonical
                 if (
                     target.asset_type == ParseStatus.STOCK
                     and target.exchange == "US"

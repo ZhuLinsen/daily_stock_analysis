@@ -123,12 +123,6 @@ export function normalizeStockCode(stockCode: string): string {
   return code;
 }
 
-const NON_HK_FOUR_DIGIT_BASE_CODES: ReadonlySet<string> = new Set([
-  '2914', '3382', '4063', '4452', '4502', '4568', '6098', '6367', '6501', '6758',
-  '6861', '6902', '6954', '7203', '7267', '7741', '7974', '8001', '8031', '8035',
-  '8058', '8306', '8316', '8411', '8766', '9432', '9433', '9434', '9983', '9984',
-]);
-
 function stockCodeMatchKey(stockCode: string): string {
   const trimmed = stockCode.trim();
   const trimmedUpper = trimmed.toUpperCase();
@@ -145,9 +139,6 @@ function stockCodeMatchKey(stockCode: string): string {
     const usRest = trimmed.slice(2);
     const withoutUs = /^[A-Z]{1,5}\.US$/.test(usRest) ? usRest.slice(0, -3) : usRest;
     return /^[A-Z]{1,5}-[A-Z]$/.test(withoutUs) ? withoutUs.replace('-', '.') : withoutUs;
-  }
-  if (/^\d{4}$/.test(trimmedUpper) && !NON_HK_FOUR_DIGIT_BASE_CODES.has(trimmedUpper)) {
-    return `HK0${trimmedUpper}`;
   }
   const key = normalizeStockCode(stockCode).toUpperCase();
   return /^[A-Z]{1,5}-[A-Z]$/.test(key) ? key.replace('-', '.') : key;

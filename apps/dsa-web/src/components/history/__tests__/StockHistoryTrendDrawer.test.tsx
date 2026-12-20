@@ -1420,10 +1420,10 @@ describe('StockHistoryTrendDrawer', () => {
 
     expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
 
-    // Unambiguous 4-digit bare HK 2800 matches HK02800, and sub-millisecond ISO microseconds order deterministically
+    // 5-digit bare HK 02800 matches HK02800 while 4-digit bare 2330 stays isolated from HK02330, and sub-ms ISO microseconds order deterministically
     const hk2800Micros: HistoryItem[] = [
       { id: 71, queryId: 'hk2800-old', stockCode: 'HK02800', assetType: 'stock', sentimentScore: 40, action: 'watch', createdAt: '2026-05-15T08:00:00.123100+08:00' },
-      { id: 73, queryId: 'hk2800-mid', stockCode: '2800', assetType: 'stock', sentimentScore: 62, action: 'hold', createdAt: '2026-05-16T08:00:00.123100+08:00' },
+      { id: 73, queryId: 'hk2800-mid', stockCode: '02800', assetType: 'stock', sentimentScore: 62, action: 'hold', createdAt: '2026-05-16T08:00:00.123100+08:00' },
       { id: 72, queryId: 'hk2800-new', stockCode: 'HK02800', assetType: 'stock', sentimentScore: 70, action: 'buy', createdAt: '2026-05-16T08:00:00.123900+08:00' },
     ];
 

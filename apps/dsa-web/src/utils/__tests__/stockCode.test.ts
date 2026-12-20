@@ -54,13 +54,15 @@ describe('normalizeStockCode', () => {
     expect(normalizeStockCode('99999')).toBe('99999');
     expect(areStockCodesEquivalent('80700', 'HK80700')).toBe(false);
     expect(areStockCodesEquivalent('99999', 'HK99999')).toBe(false);
-    expect(areStockCodesEquivalent('2800', 'HK02800')).toBe(true);
-    expect(areStockCodesEquivalent('0700', 'HK00700')).toBe(true);
+    expect(areStockCodesEquivalent('2330', 'HK02330')).toBe(false);
+    expect(areStockCodesEquivalent('02800', 'HK02800')).toBe(true);
+    expect(areStockCodesEquivalent('2800.HK', 'HK02800')).toBe(true);
     expect(areStockCodesEquivalent('8035', 'HK08035')).toBe(false);
     expect(areStockCodesEquivalent('7203', 'HK07203')).toBe(false);
     expect(areStockCodesEquivalent('usO', 'O')).toBe(true);
     expect(areStockCodesEquivalent('usO', 'USO')).toBe(false);
     expect(areStockCodesEquivalent('usFD', 'USFD')).toBe(false);
+    expect(areStockCodesEquivalent('usb', 'B')).toBe(false);
   });
 
   it('normalizes HK suffix to canonical prefix form', () => {
