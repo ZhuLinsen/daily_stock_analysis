@@ -14,6 +14,7 @@ import requests
 from src.config import Config
 from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
 from src.services.email_card_renderer import render_email_card_html
+from src.utils.sanitize import sanitize_notification_error
 
 
 logger = logging.getLogger(__name__)
@@ -135,7 +136,7 @@ class PushplusSender:
                 timeout_seconds=timeout_seconds,
             )
         except Exception as e:
-            logger.error(f"Failed to send PushPlus message: {e}")
+            logger.error("Failed to send PushPlus message: %s", sanitize_notification_error(e, self._pushplus_token))
             return False
 
     def _send_pushplus_message(
@@ -173,7 +174,7 @@ class PushplusSender:
             logger.error(f"PushPlus request failed: HTTP {response.status_code}")
             return False
         except Exception as e:
-            logger.error("Failed to send PushPlus message: %s", e)
+            logger.error("Failed to send PushPlus message: %s", sanitize_notification_error(e, self._pushplus_token))
             return False
 
     def _send_pushplus_chunked(

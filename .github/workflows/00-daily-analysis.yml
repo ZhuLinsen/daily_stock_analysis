@@ -121,7 +121,7 @@ jobs:
           GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || secrets.GEMINI_MODEL }}
           GEMINI_MODEL_FALLBACK: ${{ vars.GEMINI_MODEL_FALLBACK || secrets.GEMINI_MODEL_FALLBACK }}
-          GEMINI_REQUEST_DELAY: '3.0'
+          GEMINI_REQUEST_DELAY: ${{ vars.GEMINI_REQUEST_DELAY || secrets.GEMINI_REQUEST_DELAY }}
           
           # AIHubMix（优先于 OPENAI_API_KEY，自动适配 base_url，推荐国内用户）
           AIHUBMIX_KEY: ${{ secrets.AIHUBMIX_KEY }}
@@ -331,6 +331,8 @@ jobs:
           TICKFLOW_KLINE_ADJUST: ${{ vars.TICKFLOW_KLINE_ADJUST || secrets.TICKFLOW_KLINE_ADJUST }}
           TICKFLOW_BATCH_DAILY_ENABLED: ${{ vars.TICKFLOW_BATCH_DAILY_ENABLED || secrets.TICKFLOW_BATCH_DAILY_ENABLED }}
           TICKFLOW_BATCH_SIZE: ${{ vars.TICKFLOW_BATCH_SIZE || secrets.TICKFLOW_BATCH_SIZE }}
+          # HiThink（可选；只在现有日线源失败后补普通 A 股股票日 K，无其他开关）
+          HITHINK_FINANCE_API_KEY: ${{ secrets.HITHINK_FINANCE_API_KEY }}
           # Longbridge OpenAPI（美股/港股实时行情字段补充；不设则仅 YFinance/AkShare，无 [Longbridge] 调用）
           LONGBRIDGE_OAUTH_CLIENT_ID: ${{ vars.LONGBRIDGE_OAUTH_CLIENT_ID || secrets.LONGBRIDGE_OAUTH_CLIENT_ID }}
           LONGBRIDGE_OAUTH_TOKEN_CACHE_B64: ${{ secrets.LONGBRIDGE_OAUTH_TOKEN_CACHE_B64 }}
@@ -496,15 +498,19 @@ jobs:
             printf '%s\n' "$DSA_ENV_FILE" > .env
             unset DSA_ENV_FILE
             pairs="$(mktemp)"
-            trap 'rm -f -- "$pairs"' EXIT
-            python - <<'PY' > "$pairs"
+            masks="$(mktemp)"
+            trap 'rm -f -- "$pairs" "$masks"' EXIT
+            python - "$masks" <<'PY' > "$pairs"
           import os
           import re
           import sys
+          from pathlib import Path
           from dotenv import dotenv_values
           from src.core.config_manager import unescape_compose_sensitive_env_value
           from src.core.desktop_runtime import RESERVED_RUNTIME_ENV_KEYS, resolve_dotenv_variables
+          from src.utils.sanitize import collect_actions_env_mask_values
 
+          masks_path = Path(sys.argv[1])
           raw = dotenv_values(".env", interpolate=False)
           # 未配置的 Actions 映射是空串，不能盖掉文件中更早定义的引用值。
           mapped = set(os.environ) | {"STOCK_LIST"}
@@ -515,6 +521,15 @@ jobs:
           template = "CUSTOM_WEBHOOK_BODY_TEMPLATE"
           if raw.get(template):
               values[template] = unescape_compose_sensitive_env_value(template, raw[template])
+          combined_for_masking = {
+              k: v for k, v in {**raw, **values}.items()
+              if k and k not in RESERVED_RUNTIME_ENV_KEYS and v
+          }
+          mask_lines = [
+              item.replace("%", "%25")
+              for item in collect_actions_env_mask_values(combined_for_masking)
+          ]
+          masks_path.write_text("\n".join(mask_lines) + ("\n" if mask_lines else ""), encoding="utf-8")
           for key, value in values.items():
               # 只补全 Actions 显式映射的空值和 STOCK_LIST。额外的渠道由应用读取 .env。
               if key not in mapped:
@@ -523,6 +538,10 @@ jobs:
                   continue
               sys.stdout.buffer.write(f"{key}\0{value}\0".encode())
           PY
+            while IFS= read -r mask_line; do
+              [ -n "$mask_line" ] && printf '::add-mask::%s\n' "$mask_line"
+            done < "$masks"
+            rm -f -- "$masks"
             while IFS= read -r -d '' key && IFS= read -r -d '' value; do
               export "$key=$value"
             done < "$pairs"
@@ -532,6 +551,7 @@ jobs:
           export GENERATION_FALLBACK_BACKEND="${GENERATION_FALLBACK_BACKEND:-litellm}"
           export GEMINI_MODEL="${GEMINI_MODEL:-gemini-4-hydrogen}"
           export GEMINI_MODEL_FALLBACK="${GEMINI_MODEL_FALLBACK:-gemini-3.5-flash-lite}"
+          export GEMINI_REQUEST_DELAY="${GEMINI_REQUEST_DELAY:-3.0}"
           export ANTHROPIC_MODEL="${ANTHROPIC_MODEL:-claude-sonnet-5-5}"
           export WECHAT_MSG_TYPE="${WECHAT_MSG_TYPE:-markdown}"
           export EMAIL_SENDER_NAME="${EMAIL_SENDER_NAME:-daily_stock_analysis股票分析助手}"
@@ -612,6 +632,7 @@ jobs:
           echo "  Tushare Token: $([ -n "$TUSHARE_TOKEN" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
           echo "  TickPlus (recommended): $([ -n "$TICKPLUS_API_KEY" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
           echo "  TickFlow:      $([ -n "$TICKFLOW_API_KEY" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
+          echo "  HiThink:       $([ -n "$HITHINK_FINANCE_API_KEY" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
           echo "  FXMacroData:   $([ -n "$FXMACRODATA_API_KEY" ] && echo '✅ 已配置' || echo '⚪ 未配置（仅公开 USD 数据）')"
           echo "  Finnhub:       $([ -n "$FINNHUB_API_KEY" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
           if [ -n "$LONGBRIDGE_APP_KEY" ] && [ -n "$LONGBRIDGE_APP_SECRET" ] && [ -n "$LONGBRIDGE_ACCESS_TOKEN" ]; then

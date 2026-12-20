@@ -18,6 +18,7 @@ from src.formatters import (
     format_slack_mrkdwn,
     strip_hidden_markdown_metadata,
 )
+from src.utils.sanitize import sanitize_notification_error
 
 logger = logging.getLogger(__name__)
 
@@ -171,10 +172,17 @@ class SlackSender:
             if response.status_code == 200 and response.text == "ok":
                 logger.info("Slack Webhook message sent successfully")
                 return True
-            logger.error(f"Slack Webhook send failed: HTTP {response.status_code} {response.text[:200]}")
+            logger.error(
+                "Slack Webhook send failed: HTTP %s %s",
+                response.status_code,
+                sanitize_notification_error(response.text[:200], self._slack_webhook_url, max_length=200),
+            )
             return False
         except Exception as e:
-            logger.error(f"Slack Webhook send error: {e}")
+            logger.error(
+                "Slack Webhook send error: %s",
+                sanitize_notification_error(e, self._slack_webhook_url),
+            )
             return False
 
     def _send_slack_bot(
@@ -217,7 +225,7 @@ class SlackSender:
             logger.error(f"Slack Bot send failed: {result.get('error', 'unknown')}")
             return False
         except Exception as e:
-            logger.error(f"Slack Bot send error: {e}")
+            logger.error("Slack Bot send error: %s", sanitize_notification_error(e, self._slack_bot_token))
             return False
 
     def _send_slack_image(self, image_bytes: bytes, fallback_content: str = "") -> bool:
@@ -283,7 +291,10 @@ class SlackSender:
                     return True
                 logger.error("Slack failed to complete upload: %s", result3.get('error', 'unknown'))
             except Exception as e:
-                logger.error("Slack Bot image send error: %s", e)
+                logger.error(
+                    "Slack Bot image send error: %s",
+                    sanitize_notification_error(e, self._slack_bot_token),
+                )
 
         # Webhook 模式或 Bot 上传失败：回退为文本
         if fallback_content:

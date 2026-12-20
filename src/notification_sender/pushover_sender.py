@@ -12,6 +12,7 @@ import requests
 
 from src.config import Config
 from src.formatters import chunk_content_by_max_words, markdown_to_plain_text
+from src.utils.sanitize import sanitize_notification_error
 
 
 logger = logging.getLogger(__name__)
@@ -151,7 +152,14 @@ class PushoverSender:
                 return False
                 
         except Exception as e:
-            logger.error(f"Failed to send Pushover message: {e}")
+            logger.error(
+                "Failed to send Pushover message: %s",
+                sanitize_notification_error(
+                    e,
+                    self._pushover_config.get('api_token'),
+                    self._pushover_config.get('user_key'),
+                ),
+            )
             return False
     
     def _send_pushover_chunked(

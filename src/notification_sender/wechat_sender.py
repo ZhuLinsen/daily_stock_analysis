@@ -23,6 +23,7 @@ from src.services.wecom_markdown_renderer import (
     WECOM_MARKDOWN_MAX_BYTES,
     render_wecom_markdown_chunks,
 )
+from src.utils.sanitize import sanitize_notification_error
 
 
 logger = logging.getLogger(__name__)
@@ -108,7 +109,12 @@ class WechatSender:
                         ):
                             all_ok = False
                     except Exception as e:
-                        logger.error(f"Failed to send WeChat Work semantic chunk {i + 1}/{len(vm_chunks)}: {e}")
+                        logger.error(
+                            "Failed to send WeChat Work semantic chunk %d/%d: %s",
+                            i + 1,
+                            len(vm_chunks),
+                            sanitize_notification_error(e, self._wechat_url),
+                        )
                         all_ok = False
                     if i < len(vm_chunks) - 1:
                         time.sleep(1)
@@ -140,7 +146,7 @@ class WechatSender:
                 already_formatted=True,
             )
         except Exception as e:
-            logger.error(f"Failed to send WeChat Work message: {e}")
+            logger.error("Failed to send WeChat Work message: %s", sanitize_notification_error(e, self._wechat_url))
             return False
 
     def _send_wechat_image(self, image_bytes: bytes) -> bool:
@@ -173,7 +179,7 @@ class WechatSender:
                 logger.error("WeChat Work request failed: HTTP %s", response.status_code)
             return False
         except Exception as e:
-            logger.error("WeChat Work image send error: %s", e)
+            logger.error("WeChat Work image send error: %s", sanitize_notification_error(e, self._wechat_url))
             return False
     
     def _send_wechat_message(

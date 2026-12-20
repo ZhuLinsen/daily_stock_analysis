@@ -15,6 +15,7 @@ import requests
 
 from src.config import Config
 from src.formatters import markdown_to_html_document, strip_hidden_markdown_metadata
+from src.utils.sanitize import sanitize_notification_error
 
 
 logger = logging.getLogger(__name__)
@@ -104,8 +105,24 @@ class AstrbotSender:
                 logger.info("AstrBot message sent successfully")
                 return True
             else:
-                logger.error(f"AstrBot send failed: {response.status_code} {response.text}")
+                logger.error(
+                    "AstrBot send failed: %s %s",
+                    response.status_code,
+                    sanitize_notification_error(
+                        response.text[:200],
+                        self._astrbot_config.get('astrbot_url'),
+                        self._astrbot_config.get('astrbot_token'),
+                        max_length=200,
+                    ),
+                )
                 return False
         except Exception as e:
-            logger.error(f"AstrBot send error: {e}")
+            logger.error(
+                "AstrBot send error: %s",
+                sanitize_notification_error(
+                    e,
+                    self._astrbot_config.get('astrbot_url'),
+                    self._astrbot_config.get('astrbot_token'),
+                ),
+            )
             return False

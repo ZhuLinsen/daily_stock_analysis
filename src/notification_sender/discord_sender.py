@@ -18,6 +18,7 @@ from src.formatters import (
     markdown_tables_to_key_value_rows,
     strip_hidden_markdown_metadata,
 )
+from src.utils.sanitize import sanitize_notification_error
 
 
 logger = logging.getLogger(__name__)
@@ -228,6 +229,12 @@ class DiscordSender:
             try:
                 response = requests.post(url, **request_kwargs)
             except requests.exceptions.RequestException as e:
+                safe_err = sanitize_notification_error(
+                    e,
+                    url,
+                    self._discord_config.get('webhook_url'),
+                    self._discord_config.get('bot_token'),
+                )
                 if attempt < DISCORD_MAX_RETRIES:
                     delay = 2 ** attempt
                     logger.warning(
@@ -235,12 +242,12 @@ class DiscordSender:
                         channel_name,
                         attempt,
                         DISCORD_MAX_RETRIES,
-                        e,
+                        safe_err,
                         delay,
                     )
                     time.sleep(delay)
                     continue
-                logger.error("Discord %s request failed after retries: %s", channel_name, e)
+                logger.error("Discord %s request failed after retries: %s", channel_name, safe_err)
                 return False
 
             if response.status_code in success_statuses:

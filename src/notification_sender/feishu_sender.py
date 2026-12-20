@@ -39,6 +39,7 @@ from src.services.feishu_card_builder import (
     build_feishu_cards_v2,
     extract_card_v2_fallback_markdown,
 )
+from src.utils.sanitize import sanitize_notification_error
 
 logger = logging.getLogger(__name__)
 
@@ -273,6 +274,15 @@ class FeishuSender:
     # Shared helpers
     # ------------------------------------------------------------------
 
+    def _sanitize_error(self, error: Any, *, max_length: int = 300) -> str:
+        return sanitize_notification_error(
+            error,
+            self._feishu_url,
+            self._feishu_secret,
+            self._feishu_app_secret,
+            max_length=max_length,
+        )
+
     @staticmethod
     def _is_web_url(value: str) -> bool:
         try:
@@ -488,7 +498,7 @@ class FeishuSender:
                 )
                 logger.info("Feishu App Bot client initialized (domain=%s)", self._feishu_domain)
             except Exception as e:
-                logger.error("Feishu App Bot client initialization failed: %s", e)
+                logger.error("Feishu App Bot client initialization failed: %s", self._sanitize_error(e))
                 self._app_client = None
             return self._app_client
 
@@ -675,7 +685,7 @@ class FeishuSender:
             except Exception as e:
                 logger.warning(
                     "App Bot send exception (attempt=%d/%d): %s: %s",
-                    attempt + 1, _APP_SEND_RETRIES, type(e).__name__, e,
+                    attempt + 1, _APP_SEND_RETRIES, type(e).__name__, self._sanitize_error(e),
                 )
                 if attempt < _APP_SEND_RETRIES - 1:
                     time.sleep(
@@ -868,7 +878,7 @@ class FeishuSender:
                 )
                 resp = client.im.v1.file.create(req)
         except Exception as e:
-            logger.error("App Bot file upload exception: %s: %s", type(e).__name__, e)
+            logger.error("App Bot file upload exception: %s: %s", type(e).__name__, self._sanitize_error(e))
             return False
 
         if not resp.success():
@@ -940,13 +950,16 @@ class FeishuSender:
             requests.exceptions.Timeout,
             requests.exceptions.RequestException,
         ) as e:
-            logger.error("Feishu Webhook network request exception: %s", e)
+            logger.error("Feishu Webhook network request exception: %s", self._sanitize_error(e))
             return "ambiguous"
         if response.status_code == 200:
             try:
                 result = response.json()
             except (ValueError, AttributeError):
-                logger.error("Feishu Webhook returned non-JSON response: %s", response.text[:200])
+                logger.error(
+                    "Feishu Webhook returned non-JSON response: %s",
+                    self._sanitize_error(response.text[:200], max_length=200),
+                )
                 return "ambiguous"
             if not isinstance(result, dict):
                 logger.error("Feishu Webhook returned unexpected format: %s", type(result).__name__)
@@ -1121,7 +1134,7 @@ class FeishuSender:
                 else:
                     logger.error("Feishu chunk %d/%d send failed", i + 1, total_chunks)
             except Exception as e:
-                logger.error("Feishu chunk %d/%d send exception: %s", i + 1, total_chunks, e)
+                logger.error("Feishu chunk %d/%d send exception: %s", i + 1, total_chunks, self._sanitize_error(e))
             if i < total_chunks - 1:
                 time.sleep(1)
         return success_count == total_chunks

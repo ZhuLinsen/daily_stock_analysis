@@ -111,6 +111,21 @@ If you explicitly set `--user` / Compose `user:`, or use read-only mounts, rootl
 
 ---
 
+### Deploy the published container image on Railway
+
+If a source build fails because a cache mount lacks an ID or the builder rejects `VOLUME` (#2835), deploy the published image to skip Dockerfile parsing. This path does not include unreleased source changes.
+
+1. Choose Docker Image when creating a [Railway service](https://docs.railway.com/services). Enter `ghcr.io/zhulinsen/daily_stock_analysis:latest`. Pin a verified image digest for production. Keep the service private during setup.
+2. Mount a [Railway Volume](https://docs.railway.com/volumes/reference) at `/app/data`. Set `DATABASE_PATH=/app/data/stock_analysis.db` and `ENV_FILE=/app/data/runtime.env`. Use one replica and start with `MAX_WORKERS=1` on small instances. Set `SCHEDULE_ENABLED=true` in the same service for scheduled runs to avoid multiple services writing to the same SQLite file.
+3. Set the health check path to `/health`. Railway's [custom start command](https://docs.railway.com/deployments/start-command) overrides the image entrypoint. This command expands the platform port and keeps the image's directory permission checks and privilege drop.
+
+   ```sh
+   /bin/sh -c 'exec /usr/local/bin/docker-entrypoint.sh python main.py --serve-only --host 0.0.0.0 --port "$PORT"'
+   ```
+
+4. Before enabling public access, use a private shell as the container's `dsa` user to edit `/app/data/runtime.env` on the volume. Preserve existing settings and ensure the file contains `ADMIN_AUTH_ENABLED=true`. Authentication reads this file directly. The platform variable alone has no effect. Restart the service and run `python -m src.auth reset_password` interactively as the same user. Verify that protected endpoints require authentication before adding a public domain.
+5. Check `/health`, sign in, and verify that history survives a restart. Before upgrading, back up the volume and record the image digest so that you can restore the matching data and image.
+
 ## Option 2: Direct Deployment
 
 ### 1. Install Python Environment

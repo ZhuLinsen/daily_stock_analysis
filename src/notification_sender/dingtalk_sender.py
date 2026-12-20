@@ -15,6 +15,7 @@ from src.formatters import (
     markdown_tables_to_key_value_rows,
     strip_hidden_markdown_metadata,
 )
+from src.utils.sanitize import sanitize_notification_error
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +182,11 @@ class DingtalkSender:
                     logger.error(f"DingTalk message chunk {index + 1} send failed (DingTalk API error): {result}")
                     all_success = False
             except Exception as e:
-                logger.error(f"Failed to send DingTalk notification chunk {index + 1}: {e}")
+                logger.error(
+                    "Failed to send DingTalk notification chunk %d: %s",
+                    index + 1,
+                    sanitize_notification_error(e, url, self.webhook_url, self.secret),
+                )
                 all_success = False
 
             if len(chunks) > 1 and index < len(chunks) - 1:

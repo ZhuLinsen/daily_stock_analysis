@@ -37,7 +37,7 @@ x-common: &common
 
     # Web/API service bind address (must be 0.0.0.0 inside container)
     - WEBUI_HOST=0.0.0.0
-    # 保留已有部署的 API_PORT 优先级，未配置时使用 WEBUI_PORT
+    # 端口优先级：API_PORT（兼容既有 Compose 部署与文档）> WEBUI_PORT（.env.example 默认）> 8000，无需在此硬编码
 
     # 代理设置（如果需要）
     # - http_proxy=http://host.docker.internal:10809

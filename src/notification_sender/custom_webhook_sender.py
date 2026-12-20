@@ -23,6 +23,7 @@ from src.formatters import (
     markdown_to_plain_text,
     strip_hidden_markdown_metadata,
 )
+from src.utils.sanitize import sanitize_notification_error
 
 
 logger = logging.getLogger(__name__)
@@ -281,7 +282,11 @@ class CustomWebhookSender:
                     logger.error(f"Custom Webhook {i+1} send failed")
                     
             except Exception as e:
-                logger.error(f"Custom Webhook {i+1} send exception: {e}")
+                logger.error(
+                    "Custom Webhook %d send exception: %s",
+                    i + 1,
+                    sanitize_notification_error(e, url, self._custom_webhook_bearer_token),
+                )
         
         logger.info(f"Custom Webhook dispatch completed: {success_count}/{len(self._custom_webhook_urls)} succeeded")
         return success_count > 0
@@ -330,7 +335,11 @@ class CustomWebhookSender:
                             i + 1,
                         )
             except Exception as e:
-                logger.error("Custom Webhook %d image send exception: %s", i + 1, e)
+                logger.error(
+                    "Custom Webhook %d image send exception: %s",
+                    i + 1,
+                    sanitize_notification_error(e, url, self._custom_webhook_bearer_token),
+                )
         return success_count > 0
 
     _DINGTALK_RATE_LIMIT_ERRCODES = frozenset({88, 130101, 410100})
@@ -488,10 +497,11 @@ class CustomWebhookSender:
                     )
                 )
             except Exception as exc:
+                safe_exc = sanitize_notification_error(exc, url, self._custom_webhook_bearer_token)
                 attempts.append({
                     "channel": "custom",
                     "success": False,
-                    "message": f"自定义 Webhook {index + 1} 测试异常: {exc}",
+                    "message": f"自定义 Webhook {index + 1} 测试异常: {safe_exc}",
                     "target": url,
                     "error_code": self._classify_custom_webhook_exception(exc)[0],
                     "stage": "notification_send",
@@ -528,10 +538,11 @@ class CustomWebhookSender:
             )
         except Exception as exc:
             error_code, retryable = self._classify_custom_webhook_exception(exc)
+            safe_exc = sanitize_notification_error(exc, url, self._custom_webhook_bearer_token)
             return {
                 "channel": "custom",
                 "success": False,
-                "message": f"自定义 Webhook {index + 1} 测试失败: {exc}",
+                "message": f"自定义 Webhook {index + 1} 测试失败: {safe_exc}",
                 "target": url,
                 "error_code": error_code,
                 "stage": "notification_send",
@@ -758,7 +769,12 @@ class CustomWebhookSender:
                 else:
                     logger.error("Custom Webhook Discord chunk %d/%d send failed", idx + 1, total)
             except Exception as exc:
-                logger.error("Custom Webhook Discord chunk %d/%d exception: %s", idx + 1, total, exc)
+                logger.error(
+                    "Custom Webhook Discord chunk %d/%d exception: %s",
+                    idx + 1,
+                    total,
+                    sanitize_notification_error(exc, url, self._custom_webhook_bearer_token),
+                )
             if idx < total - 1:
                 time.sleep(1)
         return ok == total
@@ -807,7 +823,12 @@ class CustomWebhookSender:
                 else:
                     logger.error(f"DingTalk chunked send failed: chunk {idx+1}/{total}")
             except Exception as exc:
-                logger.error("DingTalk chunked send exception: chunk %d/%d: %s", idx + 1, total, exc)
+                logger.error(
+                    "DingTalk chunked send exception: chunk %d/%d: %s",
+                    idx + 1,
+                    total,
+                    sanitize_notification_error(exc, url, self._custom_webhook_bearer_token),
+                )
 
             if idx < total - 1:
                 _time.sleep(1)

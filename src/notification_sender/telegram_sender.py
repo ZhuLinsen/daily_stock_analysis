@@ -24,6 +24,7 @@ from src.services.telegram_html_renderer import (
     render_telegram_html_chunks,
     strip_telegram_html_tags,
 )
+from src.utils.sanitize import sanitize_notification_error
 
 
 logger = logging.getLogger(__name__)
@@ -151,9 +152,10 @@ class TelegramSender:
                 )
 
         except Exception as e:
-            logger.error(f"Failed to send Telegram message: {e}")
+            bot_token = self._telegram_config.get('bot_token')
+            logger.error("Failed to send Telegram message: %s", sanitize_notification_error(e, bot_token))
             import traceback
-            logger.debug(traceback.format_exc())
+            logger.debug(sanitize_notification_error(traceback.format_exc(), bot_token, max_length=1000))
             return False
 
     def _send_telegram_message(
@@ -192,14 +194,20 @@ class TelegramSender:
             try:
                 response = requests.post(api_url, json=payload, timeout=timeout_seconds or 10)
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+                safe_err = sanitize_notification_error(e, api_url, self._telegram_config.get('bot_token'))
                 if attempt < max_retries:
                     delay = 2 ** attempt  # 2s, 4s
-                    logger.warning(f"Telegram request failed (attempt {attempt}/{max_retries}): {e}, "
-                                   f"retrying in {delay}s...")
+                    logger.warning(
+                        "Telegram request failed (attempt %d/%d): %s, retrying in %ds...",
+                        attempt,
+                        max_retries,
+                        safe_err,
+                        delay,
+                    )
                     time.sleep(delay)
                     continue
                 else:
-                    logger.error(f"Telegram request failed after {max_retries} attempts: {e}")
+                    logger.error("Telegram request failed after %d attempts: %s", max_retries, safe_err)
                     return False
 
             if response.status_code == 200:
@@ -297,7 +305,10 @@ class TelegramSender:
         try:
             response = requests.post(api_url, json=plain_payload, timeout=timeout_seconds or 10)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-            logger.error(f"Telegram plain-text fallback failed: {e}")
+            logger.error(
+                "Telegram plain-text fallback failed: %s",
+                sanitize_notification_error(e, api_url, self._telegram_config.get('bot_token')),
+            )
             return False
 
         if response.status_code == 200:
@@ -429,7 +440,7 @@ class TelegramSender:
             logger.error("Telegram image send failed: %s", response.text[:200])
             return False
         except Exception as e:
-            logger.error("Telegram image send exception: %s", e)
+            logger.error("Telegram image send exception: %s", sanitize_notification_error(e, api_url, bot_token))
             return False
 
     def _convert_to_telegram_markdown(self, text: str) -> str:

@@ -25,8 +25,16 @@ def test_slim_env_example_and_full_reference_exist() -> None:
     assert len(env_example.splitlines()) <= 150
     assert "STOCK_LIST=" in env_example
     assert "docs/env-reference.md" in env_example
+    assert "gpt-6.2-sol" in env_example
+    assert "gemini/gemini-4-hydrogen" in env_example
+    for deprecated_model in ("gpt-4o-mini", "gemini-2.5-flash", "deepseek-chat"):
+        assert deprecated_model not in env_example
+    assert "\n```dotenv\n" in env_reference
+    assert env_reference.rstrip().endswith("\n```")
     assert "LLM_CHANNELS=" in env_reference
     assert "SEARXNG_BASE_URLS" in env_reference
+    assert "HITHINK_FINANCE_API_KEY=" in env_reference
+    assert "MARKET_SENTIMENT_NARRATIVE_ENABLED=false" in env_reference
 
 
 def test_dead_config_fields_removed_from_dataclass() -> None:
@@ -112,14 +120,14 @@ def test_daily_analysis_workflow_supports_dsa_env_file() -> None:
     )
     env = analyze_step["env"]
     assert env["DSA_ENV_FILE"] == "${{ secrets.DSA_ENV_FILE || vars.DSA_ENV_FILE }}"
+    assert env["GEMINI_REQUEST_DELAY"] == "${{ vars.GEMINI_REQUEST_DELAY || secrets.GEMINI_REQUEST_DELAY }}"
     assert "vars.LOG_LEVEL" in env["LOG_LEVEL"]
     assert "DSA_ENV_FILE" in analyze_step["run"]
 
 
-def test_actions_env_file_precedes_defaults_without_executing_dotenv(tmp_path):
-    import json
+def _prepare_actions_bash_and_env(tmp_path: Path, step_env: dict[str, str]):
     import shutil
-    import subprocess
+    import sys
 
     import pytest
 
@@ -130,8 +138,36 @@ def test_actions_env_file_precedes_defaults_without_executing_dotenv(tmp_path):
         bash = str(git_bash) if git_bash and git_bash.is_file() else None
     if not bash:
         pytest.skip("Bash is required to exercise the Actions step")
+
+    step_env_defaults = {
+        k: ("" if "${{" in str(v) else str(v))
+        for k, v in step_env.items()
+    }
+    env = {**os.environ, **step_env_defaults, "PYTHONUTF8": "1", "PYTHONPATH": str(ROOT_DIR)}
+    env.pop("STOCK_LIST", None)
+    if not shutil.which("python", path=env.get("PATH")):
+        shim_dir = tmp_path / ".python_shim"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        shim_path = shim_dir / "python"
+        if not shim_path.exists():
+            try:
+                shim_path.symlink_to(sys.executable)
+            except OSError:
+                shim_path.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+                shim_path.chmod(0o755)
+        env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
+    work_dir = tmp_path / "workspace"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    return bash, env, work_dir
+
+
+def test_actions_env_file_precedes_defaults_without_executing_dotenv(tmp_path):
+    import json
+    import subprocess
+
     workflow = yaml.safe_load((ROOT_DIR / ".github/workflows/00-daily-analysis.yml").read_text(encoding="utf-8"))
     step = next(s for s in workflow["jobs"]["analyze"]["steps"] if s["name"] == "执行股票分析")
+    bash, env, work_dir = _prepare_actions_bash_and_env(tmp_path, step["env"])
     setup = step["run"].split("# 判断运行模式", 1)[0]
     assert "python main.py" not in setup
     script = setup + """
@@ -140,52 +176,249 @@ import json, os
 keys = (
     "STOCK_LIST", "MAX_WORKERS", "REPORT_TYPE", "LOG_LEVEL", "GEMINI_MODEL",
     "CUSTOM_WEBHOOK_BODY_TEMPLATE", "REALTIME_SOURCE_PRIORITY", "NOTIFICATION_COOLDOWN_SECONDS",
+    "GEMINI_REQUEST_DELAY",
 )
 print(json.dumps([os.environ.get(k, "") for k in keys]))
 PY
 """
     file_config = (
         'STOCK_LIST=AAPL\nMAX_WORKERS=4\nREPORT_TYPE=full\nLOG_LEVEL=DEBUG\n'
-        'GEMINI_MODEL="sample model"\nLITELLM_CONFIG=conf/routes.yaml\n'
+        'GEMINI_MODEL="sample model"\nGEMINI_REQUEST_DELAY=5\nLITELLM_CONFIG=conf/routes.yaml\n'
         'LITELLM_CONFIG_YAML=\'model_list:\n  - model_name: example\'\n'
         'REALTIME_SOURCE_PRIORITY=tushare,tencent\nNOTIFICATION_COOLDOWN_SECONDS=45\n'
         'OPENAI_API_KEY=$(touch unexpected)\n'
     )
-    env = {**os.environ, **dict.fromkeys(step["env"], ""), "PYTHONUTF8": "1"}
-    env["PYTHONPATH"] = str(ROOT_DIR)
-    env.pop("STOCK_LIST", None)
 
     def resolve(**overrides):
         completed = subprocess.run(
-            [bash, "-e", "-c", script], check=True, cwd=tmp_path, env={**env, **overrides},
+            [bash, "-e", "-c", script], check=True, cwd=work_dir, env={**env, **overrides},
             capture_output=True, encoding="utf-8", timeout=20,
         )
-        assert not (tmp_path / "unexpected").exists()
-        return json.loads(completed.stdout.splitlines()[-1])
+        assert not (work_dir / "unexpected").exists()
+        return json.loads(completed.stdout.splitlines()[-1]), completed.stdout.splitlines()
 
-    defaults = resolve()
+    defaults, default_lines = resolve()
+    assert not any(line.startswith("::add-mask::") for line in default_lines)
     assert defaults[:4] == ["600519", "1", "simple", "INFO"]
-    assert defaults[6:] == ["", "0"]
-    from_file = resolve(DSA_ENV_FILE=file_config)
+    assert defaults[6:] == ["", "0", "3.0"]
+    from_file, _ = resolve(DSA_ENV_FILE=file_config)
     assert from_file[:5] == ["AAPL", "4", "full", "DEBUG", "sample model"]
-    assert from_file[6:] == ["tushare,tencent", "45"]
-    assert yaml.safe_load((tmp_path / "conf/routes.yaml").read_text(encoding="utf-8")) == {
+    assert from_file[6:] == ["tushare,tencent", "45", "5"]
+    assert yaml.safe_load((work_dir / "conf/routes.yaml").read_text(encoding="utf-8")) == {
         "model_list": [{"model_name": "example"}],
     }
     references = (
         'REPORT_TYPE=full\nGEMINI_MODEL=${REPORT_TYPE}-sample\n'
         'CUSTOM_WEBHOOK_BODY_TEMPLATE={"content":$${content_json}}\n'
     )
-    assert resolve(DSA_ENV_FILE=references)[4:6] == ["full-sample", '{"content":${content_json}}']
-    assert resolve(DSA_ENV_FILE=references, REPORT_TYPE="simple")[4] == "simple-sample"
-    assert resolve(DSA_ENV_FILE=file_config, STOCK_LIST="MSFT")[0] == "MSFT"
-    explicit = resolve(
+    ref_values, _ = resolve(DSA_ENV_FILE=references)
+    assert ref_values[4:6] == ["full-sample", '{"content":${content_json}}']
+    ref_override, _ = resolve(DSA_ENV_FILE=references, REPORT_TYPE="simple")
+    assert ref_override[4] == "simple-sample"
+    stock_override, _ = resolve(DSA_ENV_FILE=file_config, STOCK_LIST="MSFT")
+    assert stock_override[0] == "MSFT"
+    explicit, _ = resolve(
         DSA_ENV_FILE=file_config, STOCK_LIST="MSFT", STOCK_LIST_CONFIG="TSLA",
         MAX_WORKERS="2", LOG_LEVEL="ERROR",
         REALTIME_SOURCE_PRIORITY="tencent", NOTIFICATION_COOLDOWN_SECONDS="0",
+        GEMINI_REQUEST_DELAY="1.5",
     )
     assert explicit[:4] == ["TSLA", "2", "full", "ERROR"]
-    assert explicit[6:] == ["tencent", "0"]
+    assert explicit[6:] == ["tencent", "0", "1.5"]
+
+
+def test_actions_env_file_masks_migrated_webhooks_and_credentials(tmp_path):
+    import subprocess
+
+    workflow = yaml.safe_load((ROOT_DIR / ".github/workflows/00-daily-analysis.yml").read_text(encoding="utf-8"))
+    step = next(s for s in workflow["jobs"]["analyze"]["steps"] if s["name"] == "执行股票分析")
+    bash, env, work_dir = _prepare_actions_bash_and_env(tmp_path, step["env"])
+    setup = step["run"].split("# 判断运行模式", 1)[0]
+
+    feishu_url = "https://open.feishu.cn/open-apis/bot/v2/hook/feishu_secret_hook_token_12345"
+    wechat_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=wecom_secret_key_67890"
+    dsa_env = "\n".join([
+        "STOCK_LIST=600519,AAPL",
+        "GEMINI_REQUEST_DELAY=5",
+        "REPORT_TYPE=full",
+        "GEMINI_API_KEY=AIzaSyMigratedGeminiKey98765",
+        "OPENAI_API_KEYS=sk-proj-firstKey1234567890,sk-proj-secondKey0987654321",
+        f"FEISHU_WEBHOOK_URL={feishu_url}",
+        f"WECHAT_WEBHOOK_URL={wechat_url}",
+        "LLM_MYRELAY_API_KEY=custom_relay_unmapped_secret_54321",
+        "ENCODED_WEBHOOK_URL=https://hooks.example.com/services/T11111111/B22222222/tok%2Bencoded999",
+    ])
+    completed = subprocess.run(
+        [bash, "-e", "-c", setup],
+        check=True,
+        cwd=work_dir,
+        env={**env, "DSA_ENV_FILE": dsa_env},
+        capture_output=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    mask_commands = {
+        line[len("::add-mask::"):]
+        for line in completed.stdout.splitlines()
+        if line.startswith("::add-mask::")
+    }
+
+    for expected_mask in (
+        feishu_url,
+        "/open-apis/bot/v2/hook/feishu_secret_hook_token_12345",
+        "feishu_secret_hook_token_12345",
+        wechat_url,
+        "/cgi-bin/webhook/send?key=wecom_secret_key_67890",
+        "wecom_secret_key_67890",
+        "AIzaSyMigratedGeminiKey98765",
+        "sk-proj-firstKey1234567890",
+        "sk-proj-secondKey0987654321",
+        "custom_relay_unmapped_secret_54321",
+        "tok%252Bencoded999",
+    ):
+        assert expected_mask in mask_commands
+
+    for non_secret in ("600519", "AAPL", "600519,AAPL", "5", "full", "simple", "INFO", "true", "false"):
+        assert non_secret not in mask_commands
+
+
+def test_notification_senders_redact_webhook_credentials_in_console_and_file_logs(tmp_path):
+    import logging
+    from types import SimpleNamespace
+
+    import requests
+
+    from src.notification_sender.dingtalk_sender import DingtalkSender
+    from src.notification_sender.discord_sender import DiscordSender
+    from src.notification_sender.feishu_sender import FeishuSender
+    from src.notification_sender.slack_sender import SlackSender
+    from src.notification_sender.telegram_sender import TelegramSender
+    from src.notification_sender.wechat_sender import WechatSender
+
+    log_file = tmp_path / "uploaded_artifact.log"
+    handler = logging.FileHandler(log_file, encoding="utf-8")
+    notif_logger = logging.getLogger("src.notification_sender")
+    old_level = notif_logger.level
+    notif_logger.setLevel(logging.DEBUG)
+    notif_logger.addHandler(handler)
+    try:
+        feishu_token = "feishu_hook_secret_token_abc987"
+        feishu_path = f"/open-apis/bot/v2/hook/{feishu_token}"
+        feishu_url = f"https://open.feishu.cn{feishu_path}"
+        feishu_sender = FeishuSender(SimpleNamespace(
+            feishu_webhook_url=feishu_url,
+            feishu_webhook_secret="feishu_sign_secret_xyz",
+            feishu_webhook_keyword="",
+            feishu_max_bytes=20000,
+            webhook_verify_ssl=True,
+        ))
+        urllib3_like_err = requests.exceptions.ConnectionError(
+            f"HTTPSConnectionPool(host='open.feishu.cn', port=443): "
+            f"Max retries exceeded with url: {feishu_path} (Caused by NewConnectionError('failed'))"
+        )
+        with patch("src.notification_sender.feishu_sender.requests.post", side_effect=urllib3_like_err):
+            assert feishu_sender._post_webhook_payload_status({"msg_type": "text"}, 5) == "ambiguous"
+
+        non_json_resp = SimpleNamespace(
+            status_code=200,
+            text=f"<html>Proxy error for {feishu_url}</html>",
+            json=lambda: (_ for _ in ()).throw(ValueError("not json")),
+        )
+        with patch("src.notification_sender.feishu_sender.requests.post", return_value=non_json_resp):
+            assert feishu_sender._post_webhook_payload_status({"msg_type": "text"}, 5) == "ambiguous"
+
+        wecom_key = "wecom_hook_secret_key_456789"
+        wecom_sender = WechatSender(SimpleNamespace(
+            wechat_webhook_url=f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={wecom_key}",
+            wechat_max_bytes=4000,
+            wechat_msg_type="markdown",
+            webhook_verify_ssl=True,
+        ))
+        with patch(
+            "src.notification_sender.wechat_sender.requests.post",
+            side_effect=requests.exceptions.ConnectionError(
+                f"Max retries exceeded with url: /cgi-bin/webhook/send?key={wecom_key}"
+            ),
+        ):
+            assert wecom_sender.send_to_wechat("hello") is False
+
+        ding_token = "dingtalk_secret_token_333444"
+        ding_sender = DingtalkSender(SimpleNamespace(
+            dingtalk_webhook_url=f"https://oapi.dingtalk.com/robot/send?access_token={ding_token}",
+            dingtalk_secret="dingtalk_sign_secret_555666",
+        ))
+        with patch(
+            "src.notification_sender.dingtalk_sender.requests.post",
+            side_effect=requests.exceptions.ConnectionError(
+                f"Max retries exceeded with url: /robot/send?access_token={ding_token}&sign= leaked_sig_999"
+            ),
+        ):
+            assert ding_sender.send_to_dingtalk("hello") is False
+
+        discord_tok = "discord_webhook_secret_777888"
+        discord_sender = DiscordSender(SimpleNamespace(
+            discord_webhook_url=f"https://discord.com/api/webhooks/123456789/{discord_tok}",
+            discord_bot_token=None,
+            discord_main_channel_id=None,
+            discord_max_words=2000,
+            webhook_verify_ssl=True,
+        ))
+        with patch("src.notification_sender.discord_sender.time.sleep"), patch(
+            "src.notification_sender.discord_sender.requests.post",
+            side_effect=requests.exceptions.ConnectionError(
+                f"Max retries exceeded with url: /api/webhooks/123456789/{discord_tok}"
+            ),
+        ):
+            assert discord_sender.send_to_discord("hello") is False
+
+        slack_tok = "slack_secret_hook_tail_999000"
+        slack_sender = SlackSender(SimpleNamespace(
+            slack_webhook_url=f"https://hooks.slack.com/services/T11111111/B22222222/{slack_tok}",
+            slack_bot_token=None,
+            slack_channel_id=None,
+            webhook_verify_ssl=True,
+        ))
+        with patch(
+            "src.notification_sender.slack_sender.requests.post",
+            side_effect=requests.exceptions.ConnectionError(
+                f"Max retries exceeded with url: /services/T11111111/B22222222/{slack_tok}"
+            ),
+        ):
+            assert slack_sender.send_to_slack("hello") is False
+
+        tg_tok = "123456789:ABCDEF_secret_telegram_bot_token"
+        tg_sender = TelegramSender(SimpleNamespace(
+            telegram_bot_token=tg_tok,
+            telegram_chat_id="987654",
+            telegram_message_thread_id=None,
+        ))
+        with patch("src.notification_sender.telegram_sender.time.sleep"), patch(
+            "src.notification_sender.telegram_sender.requests.post",
+            side_effect=requests.exceptions.ConnectionError(
+                f"Max retries exceeded with url: /bot{tg_tok}/sendMessage"
+            ),
+        ):
+            assert tg_sender.send_to_telegram("hello") is False
+    finally:
+        handler.flush()
+        notif_logger.removeHandler(handler)
+        handler.close()
+        notif_logger.setLevel(old_level)
+
+    archived_log = log_file.read_text(encoding="utf-8")
+    assert "Feishu Webhook network request exception" in archived_log
+    for secret in (
+        feishu_token,
+        feishu_path,
+        feishu_url,
+        wecom_key,
+        ding_token,
+        "dingtalk_sign_secret_555666",
+        discord_tok,
+        slack_tok,
+        tg_tok,
+    ):
+        assert secret not in archived_log
 
 
 def test_cli_debug_overrides_configured_console_level():
