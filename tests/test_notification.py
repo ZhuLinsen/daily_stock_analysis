@@ -420,8 +420,12 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
                             "risk_alerts": ["原材料价格波动风险", "下游需求复苏节奏不及预期"],
                             "positive_catalysts": ["新产线投产释放增量", "行业景气度回升"],
                             "latest_news": (
-                                "公司披露最新经营简报，核心产品产销两旺，在手订单充裕。" * 6
-                                + ("\n\n---\n\n公司公告：" + "重点事项。" * 40 if code == "600016" else "")
+                                ("简报\n---\n公司公告：" + "重点事项。" * 60)
+                                if code == "600016"
+                                else (
+                                    "公司披露最新经营简报，核心产品产销两旺，在手订单充裕。" * 6
+                                    + ("\n\n---\n\n公司公告：" + "重点事项。" * 40 if code == "600015" else "")
+                                )
                             ),
                         },
                         "core_conclusion": {

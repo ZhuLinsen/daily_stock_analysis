@@ -1461,8 +1461,8 @@ def _format_feishu_markdown_tagged_entries_unprotected(
             and re.match(r"^ {0,3}={2,}\s*$", line)
             and len(tagged[first_para_tag_idx][0]) <= 200
         ):
-            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 1)
-            tagged.append((line, "setext_underline", 1))
+            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 7)
+            tagged.append((line, "setext_underline", 7))
             _reset_para()
             continue
         if (
@@ -1471,9 +1471,9 @@ def _format_feishu_markdown_tagged_entries_unprotected(
             and re.match(r"^ {0,3}-{3,}\s*$", line)
             and len(tagged[first_para_tag_idx][0]) <= 120
         ):
-            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 2)
+            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 8)
             underline_text = "────────" if stripped == "---" else line
-            tagged.append((underline_text, "setext_underline", 2))
+            tagged.append((underline_text, "setext_underline", 8))
             _reset_para()
             continue
 
@@ -1503,7 +1503,7 @@ def _format_feishu_markdown_tagged_entries_unprotected(
             tagged.append((f"• {line[2:].strip()}", "leaf", 0))
             _reset_para()
         elif (
-            re.match(r"^ {0,3}(?:[*+]\s|\d+[.)]\s)", line)
+            re.match(r"^ {0,3}(?:[*+•]\s|\d+[.)]\s)", line)
             or (len(line) - len(line.lstrip(" ")) >= 4)
             or line.startswith("\t")
             or re.match(r"^\*[^*].*\*$", stripped)
@@ -1639,11 +1639,11 @@ def _partition_feishu_range(
     hi: int,
 ) -> List[Tuple[int, int]]:
     """Partition ``items[lo:hi]`` at the highest available structural boundary."""
-    # 1. Markdown headings (#..###### and Setext === / ---) outrank horizontal dividers so
-    #    an embedded '---' inside a stock's news/details never splits the stock section
-    #    when the full stock section fits on a single card, while any trailing inter-section
-    #    '---' naturally stays attached to the end of the preceding section.
-    for target_level in range(1, 7):
+    # 1. Markdown headings (ATX #..###### = 1..6, Setext === / --- = 7..8) outrank horizontal
+    #    dividers so embedded '---' or 'text\n---' inside a stock's news/details never splits
+    #    an ATX stock section when the full stock section fits on a single card, while Setext
+    #    stock headings still bind their bodies and trailing '---' closes the preceding section.
+    for target_level in range(1, 9):
         heading_cuts = [
             k
             for k in range(lo + 1, hi)
