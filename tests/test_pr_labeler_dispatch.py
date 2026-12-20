@@ -527,16 +527,89 @@ def test_or_cor_2a9d4f31_add_before_remove_503_multi_revision_and_mid_queue_merg
       return { labels: Array.from(state.labels).sort(), errors };
     }
 
+    async function scenarioRecoveryAdvancesBToC() {
+      process.env.DISPATCH_VALIDATED_OPEN = 'true';
+      const state = {
+        pr: { state: 'open', changed_files: 1, additions: 10, deletions: 0, head: { sha: 'a' }, base: { ref: 'main' } },
+        files: [{ filename: 'tests/a.py', additions: 10, deletions: 0 }],
+        labels: new Set(['ai', 'size/L']),
+        events: [
+          { event: 'labeled', label: { name: 'ai' }, created_at: '2026-01-01T00:00:00Z', actor: { type: 'Bot', login: 'github-actions[bot]' } },
+        ],
+        tick: 1,
+        failAttemptsLeft: 3,
+        advancedToC: false,
+      };
+      const recordBot = (names) => {
+        for (const name of names) {
+          state.tick += 1;
+          state.events.push({
+            event: 'labeled',
+            label: { name },
+            created_at: `2026-01-01T00:00:${String(state.tick).padStart(2, '0')}Z`,
+            actor: { type: 'Bot', login: 'github-actions[bot]' },
+          });
+        }
+      };
+      const errors = [];
+      const github = {
+        paginate: (fn, opts) => fn(opts),
+        rest: {
+          pulls: {
+            get: async () => ({ data: JSON.parse(JSON.stringify(state.pr)) }),
+            listFiles: async () => JSON.parse(JSON.stringify(state.files)),
+          },
+          issues: {
+            listLabelsOnIssue: async () => Array.from(state.labels),
+            listEvents: async () => JSON.parse(JSON.stringify(state.events)),
+            addLabels: async ({ labels }) => {
+              if (state.failAttemptsLeft > 0) {
+                state.failAttemptsLeft -= 1;
+                if (state.pr.head.sha === 'a') {
+                  // Advance A -> B while persistent 503 fails pass 0's addLabels.
+                  state.pr = { state: 'open', changed_files: 1, additions: 10, deletions: 0, head: { sha: 'b' }, base: { ref: 'main' } };
+                  state.files = [{ filename: 'src/config.py', additions: 10, deletions: 0 }];
+                }
+                const err = new Error('Service Unavailable');
+                err.status = 503;
+                throw err;
+              }
+              for (const l of labels) state.labels.add(l);
+              recordBot(labels);
+              if (state.pr.head.sha === 'b' && !state.advancedToC) {
+                // During recovery on B, right after addLabels adds configuration + size/S, advance B -> C and merge!
+                state.advancedToC = true;
+                state.pr = { state: 'closed', merged: true, changed_files: 1, additions: 80, deletions: 0, head: { sha: 'c' }, base: { ref: 'main' } };
+                state.files = [{ filename: 'docs/file.md', additions: 80, deletions: 0 }];
+              }
+            },
+            removeLabel: async ({ name }) => {
+              if (!state.labels.has(name)) {
+                const err = new Error('Not Found');
+                err.status = 404;
+                throw err;
+              }
+              state.labels.delete(name);
+            },
+          },
+        },
+      };
+      await run(github, manualContext, mkCore(errors), { log() {} });
+      return { labels: Array.from(state.labels).sort(), failed: errors.length > 0 };
+    }
+
     (async () => {
       const s503 = await scenarioPermanent503();
+      const sRecoveryBC = await scenarioRecoveryAdvancesBToC();
       const sABCD = await scenarioFourRevisionsABCD();
       const sMerged = await scenarioMergedWhileQueuedAfterValidation();
-      console.log(JSON.stringify({ s503, sABCD, sMerged }));
+      console.log(JSON.stringify({ s503, sRecoveryBC, sABCD, sMerged }));
     })();
     """
     result = subprocess.run([node, "-e", harness], encoding="utf-8", capture_output=True, timeout=15)
     assert result.returncode == 0, result.stderr
     out = json.loads(result.stdout)
     assert out["s503"] == {"labels": ["documentation", "size/M"], "failed": True}
+    assert out["sRecoveryBC"] == {"labels": ["documentation", "size/M"], "failed": True}
     assert out["sABCD"] == {"labels": ["documentation", "size/M"], "errors": []}
     assert out["sMerged"] == {"labels": ["documentation", "size/M"], "errors": []}

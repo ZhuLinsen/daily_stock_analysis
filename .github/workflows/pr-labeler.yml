@@ -367,25 +367,35 @@ jobs:
 
             const MAX_RECONCILE_PASSES = 10;
             let converged = false;
+            let firstWriteError = null;
             for (let pass = 0; pass <= MAX_RECONCILE_PASSES; pass += 1) {
               let outcome = { abortedForRevisionChange: false, livePr: null };
               if (plan.labelsToRemove.length > 0 || plan.missingLabels.length > 0) {
                 try {
                   outcome = await applyLabelPlan(plan, currentPr);
                 } catch (writeErr) {
+                  if (!firstWriteError) {
+                    firstWriteError = writeErr;
+                  }
+                  let afterErrPr = null;
                   try {
-                    const recoveryPr = (
+                    afterErrPr = (
                       await withRetry(() => github.rest.pulls.get({ owner, repo, pull_number: pullNumber }))
                     ).data;
-                    if (prRevisionChanged(currentPr, recoveryPr)) {
-                      const recoveryPlan = await computeLabelPlan(recoveryPr);
-                      await applyLabelPlan(recoveryPlan, recoveryPr);
-                    }
                   } catch (_) {
-                    // Preserve original writeErr below.
+                    break;
                   }
-                  core.setFailed(`Failed to apply labels on PR #${pullNumber}: ${writeErr?.message || writeErr}`);
-                  return;
+                  if (!afterErrPr || !prRevisionChanged(currentPr, afterErrPr) || pass === MAX_RECONCILE_PASSES) {
+                    break;
+                  }
+                  core.info(`PR #${pullNumber} changed after write error; reconciling against latest PR revision.`);
+                  currentPr = afterErrPr;
+                  try {
+                    plan = await computeLabelPlan(currentPr);
+                  } catch (_) {
+                    break;
+                  }
+                  continue;
                 }
               }
 
@@ -404,6 +414,8 @@ jobs:
               plan = await computeLabelPlan(currentPr);
             }
 
-            if (!converged) {
+            if (firstWriteError) {
+              core.setFailed(`Failed to apply labels on PR #${pullNumber}: ${firstWriteError?.message || firstWriteError}`);
+            } else if (!converged) {
               core.setFailed(`PR #${pullNumber} kept changing during manual label reconciliation.`);
             }
