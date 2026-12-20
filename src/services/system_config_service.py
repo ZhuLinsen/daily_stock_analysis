@@ -7012,7 +7012,9 @@ class SystemConfigService:
             api_key_value=api_key_value,
             model_values=model_values,
             field_prefix=field_prefix,
-            require_base_url=False,
+            require_base_url=field_prefix == "test_channel" and any(
+                model.partition("/")[0].lower() in BEDROCK_PROVIDERS for model in model_values
+            ),
         )
         models_key = f"{field_prefix}_MODELS" if field_prefix != "test_channel" else "models"
         api_surface_key = (

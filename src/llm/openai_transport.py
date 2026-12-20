@@ -834,6 +834,7 @@ def parse_chat_completion_response(
             content=msg_raw.get("content") if isinstance(msg_raw, Mapping) else None,
             tool_calls=tool_calls,
             reasoning_content=reasoning,
+            provider_blocks=msg_raw.get("provider_blocks") if provider in BEDROCK_PROVIDERS else None,
             content_blocks=msg_content_blocks,
         )
         choices.append(
@@ -900,6 +901,7 @@ def parse_chat_completion_stream_chunk(
             content=raw_delta.get("content") if isinstance(raw_delta, Mapping) else None,
             tool_calls=tool_calls,
             reasoning_content=reasoning,
+            provider_blocks=raw_delta.get("provider_blocks") if provider in BEDROCK_PROVIDERS else None,
         )
         choices.append(
             NativeChoice(
@@ -2445,6 +2447,9 @@ def prepare_openai_request(
             # The native Responses adapter already owns the payload and both decoders.
             payload.update(model=route.model, store=False)
         else:
+            if route.uses_anthropic_messages:
+                # The Chat sanitizer strips the signed blocks required on tool continuation.
+                payload["messages"] = messages
             payload = route.payload(payload)
             token = None
             if route.api == "messages":

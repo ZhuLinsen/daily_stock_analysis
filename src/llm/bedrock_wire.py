@@ -16,6 +16,7 @@ from urllib.parse import quote
 from src.llm.native_types import (
     NativeBadRequestError,
     NativeConfigError,
+    NativeContentFilterError,
     NativeIncompleteStreamError,
     check_in_band_json_error,
     classify_http_error,
@@ -63,6 +64,11 @@ class Route:
             raise ValueError("Enter a Bedrock model ID")
         if mantle and self.api in {"invoke", "converse"}:
             raise ValueError("InvokeModel and Converse require Bedrock Runtime")
+        if runtime and self.api == "responses" and self.model.startswith("openai.gpt-oss-"):
+            raise ValueError(
+                "GPT-OSS does not support Runtime Responses. Use Runtime Chat Completions "
+                "or select a Mantle GPT-OSS model for Responses."
+            )
         self.nova = False
         if self.api == "invoke":
             # Invoke needs a model-specific body. An opaque profile cannot select one.
@@ -136,7 +142,7 @@ class Route:
                 body.pop("max_tokens", None)
                 body["max_completion_tokens"] = budget
             return body
-        if self.api == "messages" or (self.api == "invoke" and not self.nova):
+        if self.uses_anthropic_messages:
             from src.llm.anthropic_transport import build_anthropic_payload
 
             params = {k: v for k, v in chat.items() if k != "model"}
@@ -179,6 +185,10 @@ class Route:
         return body
 
     @property
+    def uses_anthropic_messages(self) -> bool:
+        return self.api == "messages" or (self.api == "invoke" and not self.nova)
+
+    @property
     def wraps_reasoning(self) -> bool:
         return self.service == "bedrock" and self.api == "chat" and self.model.startswith("openai.gpt-oss-")
 
@@ -191,19 +201,23 @@ class Route:
                     if isinstance(text, str) and text.lstrip().lower().startswith("<reasoning>"):
                         message["content"] = strip_leading_think_wrapper(text)
             return response
-        if self.api == "converse" or self.nova:
-            parts = response["output"]["message"]["content"]
-            reason = response["stopReason"]
-        else:
-            parts = response["content"]
-            reason = response["stop_reason"]
+        if self.uses_anthropic_messages:
+            from src.llm.anthropic_transport import parse_anthropic_response
+
+            reason = _finish(response["stop_reason"], self.service)
+            parsed = parse_anthropic_response(response, default_model=self.model, provider=self.service)
+            choice = parsed.choices[0]
+            choice.finish_reason = reason
+            if choice.message and reason != "tool_calls":
+                choice.message.tool_calls = None
+            return {**parsed.model_dump(), "usage": _usage(response.get("usage") or {})}
+
+        reason = _finish(response["stopReason"], self.service)
+        parts = response["output"]["message"]["content"]
         texts: list[str] = []
         calls: list[dict[str, Any]] = []
         for part in parts:
-            kind = part.get("type")
-            if kind == "tool_use":
-                calls.append(_tool(part["id"], part["name"], json.dumps(part["input"])))
-            elif "toolUse" in part:
+            if "toolUse" in part and reason == "tool_calls":
                 call = part["toolUse"]
                 calls.append(
                     _tool(call["toolUseId"], call["name"], json.dumps(call["input"]))
@@ -223,7 +237,7 @@ class Route:
                 {
                     "index": 0,
                     "message": msg,
-                    "finish_reason": _finish(reason, bool(calls)),
+                    "finish_reason": reason,
                 }
             ],
         }
@@ -326,8 +340,9 @@ def _usage(data: dict[str, Any]) -> dict[str, Any]:
     return usage
 
 
-def _finish(reason: str, tools: bool) -> str:
-    if reason == "tool_calls":
+def _finish(reason: str, provider: str) -> str:
+    # Only an explicit tool stop authorizes delivery of calls to the Agent.
+    if reason in {"tool_calls", "tool_use"}:
         return "tool_calls"
     if reason in {
         "length",
@@ -342,8 +357,14 @@ def _finish(reason: str, tools: bool) -> str:
         "content_filtered",
         "refusal",
     }:
-        return "content_filter"
-    return "tool_calls" if tools else "stop"
+        raise NativeContentFilterError(
+            f"Bedrock blocked generation: {reason}", provider=provider, error_code=reason,
+        )
+    if reason in {"malformed_model_output", "malformed_tool_use"}:
+        raise NativeBadRequestError(
+            f"Bedrock rejected model output: {reason}", provider=provider, error_code=reason,
+        )
+    return "stop"
 
 
 class Stream:
@@ -352,6 +373,7 @@ class Stream:
     def __init__(self, route: Route):
         self.route = route
         self.calls: dict[int, dict[str, Any]] = {}
+        self.blocks: dict[int, dict[str, Any]] = {}
         self.counts: dict[str, Any] = {}
         self.reason = "stop"
         self.finished = False
@@ -434,12 +456,21 @@ class Stream:
         index = event.get("index", event.get("contentBlockIndex", 0))
         if kind in {"contentBlockDelta", "content_block_delta"}:
             if "text" in delta:
+                if index in self.blocks:
+                    self.blocks[index]["text"] += delta["text"]
                 return {"content": delta["text"]}
+            if kind == "content_block_delta":
+                for field in ("thinking", "signature"):
+                    if field in delta:
+                        block = self.blocks[index]
+                        block[field] = block.get(field, "") + delta[field]
             args = delta.get("partial_json", delta.get("toolUse", {}).get("input"))
             if args is not None:
                 self.calls[index]["function"]["arguments"] += args
         if kind in {"contentBlockStart", "content_block_start"}:
             block = event.get("content_block") or event.get("start", {}).get("toolUse")
+            if kind == "content_block_start" and block:
+                self.blocks[index] = dict(block)
             if block and (kind == "contentBlockStart" or block.get("type") == "tool_use"):
                 args = json.dumps(block["input"]) if block.get("input") else ""
                 self.calls[index] = _tool(block.get("toolUseId") or block["id"], block["name"], args)
@@ -477,7 +508,7 @@ class Stream:
                 )
             if self.prefix:
                 yield self._chunk({"content": self.prefix})
-            reason = _finish(self.reason, bool(self.calls))
+            reason = _finish(self.reason, self.route.service)
             # Never expose an executable partial tool call, even if [DONE] follows it.
             if self.calls and reason == "tool_calls":
                 calls = []
@@ -485,10 +516,16 @@ class Stream:
                     call = self.calls[index]
                     fn = call["function"]
                     fn["arguments"] = fn["arguments"] or "{}"
-                    if not call["id"] or not fn["name"] or not isinstance(json.loads(fn["arguments"]), dict):
+                    arguments = json.loads(fn["arguments"])
+                    if not call["id"] or not fn["name"] or not isinstance(arguments, dict):
                         raise ValueError("Invalid Bedrock tool call")
+                    if index in self.blocks:
+                        self.blocks[index]["input"] = arguments
                     calls.append({**call, "index": len(calls)})
-                yield self._chunk({"tool_calls": calls})
+                delta = {"tool_calls": calls}
+                if self.blocks:
+                    delta["provider_blocks"] = [self.blocks[i] for i in sorted(self.blocks)]
+                yield self._chunk(delta)
             yield self._chunk({}, reason)
         except (KeyError, ValueError, TypeError) as exc:
             raise NativeIncompleteStreamError(

@@ -10,9 +10,12 @@ import pytest
 import requests
 
 from src.agent.litellm_route_resolution import can_auto_enable_agent_for_config
+from src.agent.llm_adapter import LLMToolAdapter
+from src.agent.runner import run_agent_loop
+from src.agent.tools.registry import ToolDefinition, ToolRegistry
 from src.config import Config
 from src.core.config_manager import ConfigManager
-from src.llm.native_types import NativeConfigError
+from src.llm.native_types import NativeAPIError, NativeConfigError
 from src.llm.transport import NativeUnifiedRouter, NativeUnifiedTransport, use_transport
 from src.llm.usage import normalize_litellm_usage
 from src.services.system_config_service import SystemConfigService
@@ -240,6 +243,168 @@ def test_empty_channel_does_not_fall_back_to_direct_iam(service):
     )
     with pytest.raises(NativeConfigError, match="channel key"):
         router.completion(model=GPT, messages=MESSAGES)
+
+
+@pytest.mark.parametrize("problem", ["incompatible", "conflict", "invalid_surface", "missing_key"])
+@pytest.mark.parametrize("ambient_key", ["ambient", ""])
+def test_rejected_channel_never_becomes_a_direct_agent_request(service, problem, ambient_key):
+    os.environ.update(
+        AWS_REGION="us-east-1", AWS_BEARER_TOKEN_BEDROCK=ambient_key, BEDROCK_USE_AWS_CREDENTIALS="true",
+        AWS_ACCESS_KEY_ID="synthetic", AWS_SECRET_ACCESS_KEY="synthetic",
+        LITELLM_MODEL=OSS, LLM_CHANNELS="custom", LLM_CUSTOM_PROTOCOL="openai",
+        LLM_CUSTOM_MODELS=OSS, LLM_CUSTOM_API_SURFACE="responses", LLM_CUSTOM_API_KEY="channel",
+        LLM_CUSTOM_BASE_URL="https://bedrock-mantle.us-west-2.api.aws/v1",
+    )
+    if problem == "incompatible":
+        os.environ["LLM_CUSTOM_MODELS"] += ",bedrock_mantle/messages/anthropic.claude-haiku-4-5"
+    elif problem == "conflict":
+        os.environ.update(
+            LLM_CHANNELS="custom,other", LLM_OTHER_MODELS=OSS, LLM_OTHER_PROTOCOL="openai",
+            LLM_OTHER_BASE_URL=MANTLE + "/v1", LLM_OTHER_API_KEY="other", LLM_OTHER_API_SURFACE="chat_completions",
+        )
+    elif problem == "invalid_surface":
+        os.environ["LLM_CUSTOM_API_SURFACE"] = "unknown"
+    else:
+        del os.environ["LLM_CUSTOM_API_KEY"]
+
+    cfg = Config._load_from_env()
+    assert cfg.llm_channel_config_issues
+    http = httpx.MockTransport(lambda _: pytest.fail("rejected alias reached AWS"))
+    with use_transport(NativeUnifiedTransport(http_transport=http)):
+        assert LLMToolAdapter(config=cfg).call_completion(MESSAGES).provider == "error"
+    assert not service.get_generation_backend_status()["primary"]["available"]
+
+
+def test_rejected_channel_keeps_independent_agent_fallback():
+    os.environ.update(
+        AWS_REGION="us-east-1", AWS_BEARER_TOKEN_BEDROCK="ambient", LITELLM_MODEL=OSS,
+        LITELLM_FALLBACK_MODELS=GPT, LLM_CHANNELS="custom", LLM_CUSTOM_PROTOCOL="openai",
+        LLM_CUSTOM_MODELS=OSS, LLM_CUSTOM_API_SURFACE="invalid", LLM_CUSTOM_API_KEY="channel",
+        LLM_CUSTOM_BASE_URL="https://bedrock-mantle.us-west-2.api.aws/v1",
+    )
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content)["model"])
+        return _chat()
+
+    with use_transport(NativeUnifiedTransport(http_transport=httpx.MockTransport(handler))):
+        assert LLMToolAdapter(config=Config._load_from_env()).call_completion(MESSAGES).content == "OK"
+    assert calls == ["openai.gpt-5.4"]
+
+
+@pytest.mark.parametrize("model", [OSS, "bedrock/openai.gpt-oss-20b-1:0"])
+def test_draft_channel_key_requires_explicit_region_endpoint(service, model):
+    os.environ.update(AWS_REGION="us-east-1", AWS_BEARER_TOKEN_BEDROCK="ambient")
+    http = httpx.MockTransport(lambda _: pytest.fail("draft inherited the host region"))
+    with use_transport(NativeUnifiedTransport(http_transport=http)):
+        result = service.test_llm_channel(
+            name="custom", protocol="openai", base_url="", models=[model], api_key="draft",
+        )
+    assert not result["success"]
+    assert result["details"]["issue_code"] == "missing_base_url"
+
+
+@pytest.mark.parametrize("size", ["20b", "120b"])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_runtime_gpt_oss_responses_rejected_at_every_entry(service, size, explicit):
+    target = f"openai.gpt-oss-{size}-1:0"
+    model = "bedrock/" + ("" if explicit else "responses/") + target
+    surface = "responses" if explicit else "chat_completions"
+    env = dict(
+        LITELLM_MODEL=model, LLM_CHANNELS="custom", LLM_CUSTOM_MODELS=model, LLM_CUSTOM_PROTOCOL="openai",
+        LLM_CUSTOM_BASE_URL=RUNTIME, LLM_CUSTOM_API_SURFACE=surface, LLM_CUSTOM_API_KEY="channel",
+    )
+    os.environ.update(AWS_REGION="us-east-1", AWS_BEARER_TOKEN_BEDROCK="ambient")
+    assert not service.validate(items=_items(**env))["valid"]
+    if not explicit:
+        assert not service.validate(items=_items(LITELLM_MODEL=model))["valid"]
+    os.environ.update(env)
+    assert not service.get_generation_backend_status()["primary"]["available"]
+    http = httpx.MockTransport(lambda _: pytest.fail("unsupported Runtime Responses request sent"))
+    with use_transport(NativeUnifiedTransport(http_transport=http)):
+        probe = service.test_llm_channel(
+            name="custom", protocol="openai", base_url=RUNTIME, api_surface=surface, models=[model], api_key="key",
+        )
+        assert not probe["success"] and "Mantle" in probe["error"]
+        router = NativeUnifiedRouter(model_list=Config._load_from_env().llm_model_list, http_transport=http)
+        for stream in (False, True):
+            with pytest.raises(NativeConfigError, match="Mantle"):
+                reply = router.completion(model=model, messages=MESSAGES, stream=stream)
+                if stream:
+                    list(reply)
+
+
+@pytest.mark.parametrize("reason", [
+    "malformed_tool_use", "malformed_model_output", "guardrail_intervened", "content_filtered", "refusal",
+])
+def test_converse_failure_cannot_execute_agent_tool(reason):
+    model = "bedrock/converse/us.amazon.nova-lite-v1:0"
+    os.environ.update(AWS_REGION="us-east-1", AWS_BEARER_TOKEN_BEDROCK="key", LITELLM_MODEL=model)
+    calls = []
+    registry = ToolRegistry()
+    registry.register(ToolDefinition("ping", "Ping", [], lambda: calls.append("ping") or "done"))
+
+    def handler(_request):
+        tool = {"toolUse": {"name": "ping", "toolUseId": "t1", "input": {}}}
+        return httpx.Response(200, json={
+            "stopReason": reason, "output": {"message": {"role": "assistant", "content": [tool]}},
+        })
+
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(handler))
+    with use_transport(transport):
+        result = run_agent_loop(
+            messages=list(MESSAGES), tool_registry=registry,
+            llm_adapter=LLMToolAdapter(config=Config._load_from_env()), max_steps=1,
+        )
+    assert not calls and not result.success
+    with pytest.raises(NativeAPIError) as caught:
+        transport.completion(model=model, messages=MESSAGES)
+    assert caught.value.error_code == reason
+
+
+@pytest.mark.parametrize("model", [
+    "bedrock/messages/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+    "bedrock/invoke/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+    "bedrock_mantle/messages/anthropic.claude-haiku-4-5",
+])
+def test_claude_thinking_tool_turn_preserves_order_and_signature(model):
+    os.environ.update(AWS_REGION="us-east-1", AWS_BEARER_TOKEN_BEDROCK="key", LITELLM_MODEL=model)
+    blocks = [
+        {"type": "thinking", "thinking": "fixture", "signature": "signed"},
+        {"type": "redacted_thinking", "data": "opaque"},
+        {"type": "tool_use", "id": "t1", "name": "ping", "input": {}},
+        {"type": "text", "text": "Checking"},
+    ]
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            return httpx.Response(200, json={"stop_reason": "tool_use", "content": blocks})
+        return httpx.Response(200, json={"stop_reason": "end_turn", "content": [{"type": "text", "text": "OK"}]})
+
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(handler))
+    tools = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]
+    params = dict(model=model, tools=tools, max_tokens=2048, reasoning_effort="low")
+    with use_transport(transport):
+        reply = transport.completion(messages=MESSAGES, **params)
+        message = reply.choices[0].message
+        assert message.content == "Checking" and message.provider_blocks == blocks
+        result = {"role": "tool", "tool_call_id": "t1", "content": "done"}
+        transport.completion(messages=[*MESSAGES, message.model_dump(), result], **params)
+        adapter = LLMToolAdapter(config=Config._load_from_env())
+        history = [*MESSAGES, {
+            "role": "assistant", "content": message.content, "provider_blocks": message.provider_blocks,
+            "tool_calls": [{"id": "t1", "name": "ping", "arguments": {}}],
+            "_trace_provider": model.partition("/")[0], "_trace_model": model,
+        }, result]
+        assert adapter.call_completion(history, tools=tools).content == "OK"
+    assert bodies[0]["thinking"]["type"] == "enabled"
+    assert len(bodies) == 3
+    for body in bodies[1:]:
+        assert body["messages"][1]["content"] == blocks
+        assert body["messages"][2]["content"][0]["tool_use_id"] == "t1"
 
 
 @pytest.mark.parametrize("explicit", [False, True])

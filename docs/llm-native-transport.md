@@ -26,6 +26,8 @@ There is **zero** `litellm`, `openai`, or `orjson` SDK dependency in `requiremen
 
 1. **Gateway-only providers (`sagemaker*`) & unsupported text-only endpoints (`azure_text`)**: fail closed with actionable `NativeConfigError` (`unsupported_provider_requires_gateway` / `unsupported_text_completions`).
 2. **Native cloud providers**: `vertex_ai` / `vertex_ai_beta` (Express API key or GCP ADC), `azure` / `azure_ai` (classic deployment, `/openai/v1`, Foundry `/models`), `cohere` / `cohere_chat` and `bedrock` / `bedrock_mantle` (regional endpoint or `AWS_REGION` / `AWS_DEFAULT_REGION`).
+   - Bedrock channel probes require an explicit endpoint and channel key. A rejected enabled channel still owns its native aliases, so implicit direct resolution cannot substitute host credentials. Runtime GPT-OSS rejects Responses before dispatch.
+   - Converse checks the stop reason before releasing tool calls. Claude Messages and Claude InvokeModel retain signed thinking blocks in the assistant history for tool continuation. See [Bedrock API selection](LLM_CONFIG_GUIDE_EN.md#bedrock-api-selection).
 3. **Explicit `wire_protocol`**: `openai_chat`, `openai_responses`, `anthropic`, `gemini`.
 4. **Explicit API surface**: `model_info.dsa_api_surface` / `api_surface` (`chat_completions` → `openai_chat`; `responses` → `openai_responses`).
 5. **Responses encoding or path**: `responses/<model>`, `openai/responses/<model>`, or `api_base` ending in `/responses` → `openai_responses`.

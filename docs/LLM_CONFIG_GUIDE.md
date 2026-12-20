@@ -118,6 +118,8 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
 
   使用 IAM 时请直接设置 `LITELLM_MODEL`。启用的 Bedrock 渠道需要单独填写渠道密钥。配置接口会隐藏已保存的 `AWS_BEARER_TOKEN_BEDROCK`。生成后端测试会使用草稿中的密钥和区域，不会保存草稿，也不能通过草稿授予使用服务器 IAM 身份的权限。
 
+  测试未保存的 Bedrock 渠道时，请填写区域地址和渠道密钥。测试不会继承服务器的区域。如果已启用的渠道配置被拒绝（例如在 Responses 渠道加入 Messages 模型），其原生模型别名不会自动改用服务器的区域、密钥或 IAM 角色。要直连这些模型，请先修正或停用该渠道。Agent 仍可使用独立配置的备选模型。
+
 ### 选择 Bedrock 接口
 
 `LITELLM_MODEL` 由服务、接口和模型 ID 组成。省略接口时默认使用 Chat Completions。下表适用于 `us-east-1` 区域。
@@ -139,11 +141,15 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
 
 使用 Chat Completions 或 Responses 时，可以在同一个 Mantle 渠道中配置托管的 GPT 模型和 GPT-OSS。无论渠道地址以 `/v1` 还是 `/openai/v1` 结尾，客户端都会按每次请求的模型选择路径。托管的 GPT-5 和 GPT-6 使用 `/openai/v1`，GPT-OSS 使用 `/v1`。
 
+GPT-OSS 20B 和 [120B](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-oss-120b.html) 可使用 Runtime Chat Completions 或 Mantle Responses。在 Runtime 上，无论使用 `responses/` 前缀还是渠道设置 `API_SURFACE=responses`，客户端都会在发送请求前拒绝这两个模型。例如，要使用 Responses，可将 `bedrock/openai.gpt-oss-20b-1:0` 改为 `bedrock_mantle/responses/openai.gpt-oss-20b`。
+
 发送图片时，Runtime 可选 `us.openai.gpt-5.4`，Mantle 可选 `openai.gpt-5.4`。GPT-OSS 仅支持文本。请查阅 AWS 的 [GPT-5.4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.html) 和 [GPT-OSS 20B](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-oss-20b.html) 模型卡，核对可用区域、模型 ID 和接口路径。
 
 `bedrock/invoke/` 只接受能识别出 Claude 或 Nova 的模型 ID、基础模型 ARN 或系统定义的推理配置文件 ARN。客户端会在发送请求前拒绝其他目标。若使用其他模型，或应用推理配置文件的 ID 无法表明模型系列，可在模型支持 Converse 时将 `bedrock/converse/` 加在模型 ID 或 ARN 前。
 
 请按工具调用和图像输入的需要选择模型。八种接口均支持普通和流式生成。Responses 请求设置 `store=false`。用量统计会保留 Claude 或 Converse 返回的缓存读取和写入数量。
+
+Converse 仅在模型明确要求调用工具时将请求交给 Agent 执行。若模型输出或工具调用格式错误、内容被过滤、模型拒答或护栏介入，客户端会报告服务返回的停止原因并丢弃待执行的工具调用。启用 [Claude 扩展思考](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-extended-thinking.html) 时，Messages 和 Claude InvokeModel 会在向同一模型回传工具结果时按原顺序保留签名和脱敏思考块，普通和流式回复均适用。
 
 两种 Responses 配置方式共用同一套请求和响应处理逻辑，保留调用方的输出上限，并在工具调用历史中保留推理项。支持[结构化输出](https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html)的 Claude 或 Converse 路由可使用 `response_format.type=json_schema` 并提供明确的 JSON Schema。这些路由不接受普通 `json_object` 模式。Nova InvokeModel 不接受结构化输出。选股排序器可回退到提示词中的 JSON 输出要求。
 

@@ -6,15 +6,18 @@ import struct
 import sys
 from zlib import crc32
 
+import httpx
 import pytest
 
 from src.llm.bedrock_wire import Route, Stream
 from src.llm.native_types import (
+    NativeAPIError,
     NativeBadRequestError,
     NativeConfigError,
     NativeIncompleteStreamError,
     NativeRateLimitError,
 )
+from src.llm.transport import NativeUnifiedTransport
 
 RUNTIME = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
 MANTLE = "https://bedrock-mantle.us-east-1.api.aws/v1"
@@ -237,6 +240,62 @@ def test_stream_handles_arbitrary_network_boundaries(api):
 
 def _sse(*events):
     return [f"data: {json.dumps(event)}\n\n".encode() for event in events]
+
+
+@pytest.mark.parametrize("reason", [
+    "malformed_tool_use", "malformed_model_output", "guardrail_intervened", "content_filtered", "refusal",
+])
+def test_converse_stream_rejects_abnormal_stop_before_tool_emission(reason):
+    pytest.importorskip("botocore.eventstream")
+    route = Route(RUNTIME, "converse/us.amazon.nova-lite-v1:0")
+    frames = [
+        _frame("contentBlockStart", {"start": {"toolUse": {"toolUseId": "t1", "name": "ping"}}}),
+        _frame("contentBlockDelta", {"delta": {"toolUse": {"input": "{}"}}}),
+        _frame("messageStop", {"stopReason": reason}),
+    ]
+    with pytest.raises(NativeAPIError) as caught:
+        for chunk in Stream(route).decode(frames):
+            assert not chunk["choices"][0]["delta"].get("tool_calls")
+    assert caught.value.error_code == reason
+
+
+@pytest.mark.parametrize("api", ["messages", "invoke"])
+def test_claude_stream_replays_signed_blocks_after_tool_stop(api, monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    model = f"bedrock/{api}/us.anthropic.claude-haiku-4-5-20251001-v1:0"
+    blocks = [
+        {"type": "thinking", "thinking": "fixture", "signature": "signed"},
+        {"type": "redacted_thinking", "data": "opaque"},
+        {"type": "tool_use", "id": "t1", "name": "ping", "input": {"n": 7}},
+    ]
+    events = [
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "fixture"}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig"}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "ned"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": blocks[1]},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2, "content_block": {**blocks[2], "input": {}}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": '{"n":7}'}},
+        {"type": "content_block_stop", "index": 2},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+        {"type": "message_stop"},
+    ]
+    if api == "invoke":
+        pytest.importorskip("botocore.eventstream")
+        data = b"".join(_frame("chunk", {"bytes": base64.b64encode(json.dumps(e).encode()).decode()}) for e in events)
+    else:
+        data = b"".join(_sse(*events))
+    http = httpx.MockTransport(lambda _: httpx.Response(200, content=data))
+    stream = NativeUnifiedTransport(http_transport=http).completion(
+        model=model, api_key="fixture", messages=[{"role": "user", "content": "Hi"}], stream=True,
+    )
+    choices = [chunk.choices[0] for chunk in stream if chunk.choices]
+    assert choices[-1].finish_reason == "tool_calls"
+    assert [b for c in choices for b in c.delta.provider_blocks or []] == blocks
+    assert not any(c.delta.content for c in choices)
+    assert len([t for c in choices for t in c.delta.tool_calls or []]) == 1
 
 
 @pytest.mark.parametrize("answer,expected,finish", [

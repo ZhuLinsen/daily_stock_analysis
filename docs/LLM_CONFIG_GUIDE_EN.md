@@ -120,6 +120,8 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
 
   Use a direct `LITELLM_MODEL` for IAM. An enabled Bedrock channel needs its own key even if the host has credentials. The configuration API masks the saved `AWS_BEARER_TOKEN_BEDROCK`. A generation-backend test uses the draft key and region without saving them. A draft cannot grant access to host IAM.
 
+  When testing an unsaved Bedrock channel, enter its regional URL and key. The test does not inherit the server's region. If an enabled channel is rejected (for example, a Messages model was added to a Responses channel), its native aliases cannot silently switch to the host's region, API key or IAM role. Correct the channel or disable it before using those aliases directly. Independently configured fallback models remain available to the Agent.
+
 ### Bedrock API selection
 
 Set `LITELLM_MODEL` to the service, API prefix and model ID. Without an API prefix the adapter uses Chat Completions. These examples use `us-east-1`.
@@ -141,11 +143,15 @@ For a third-party OpenAI-compatible gateway, enter the full ID returned by the g
 
 For Chat Completions and Responses, a single Mantle channel can serve both hosted GPT and GPT-OSS models. Whether the channel URL ends in `/v1` or `/openai/v1`, the client selects `/openai/v1` for hosted GPT-5 and GPT-6 models and `/v1` for GPT-OSS on each request.
 
+For GPT-OSS 20B and [120B](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-oss-120b.html), use Runtime Chat Completions or Mantle Responses. On Runtime, the client rejects both the `responses/` prefix and the channel setting `API_SURFACE=responses` for these models before sending a request. For example, switch from `bedrock/openai.gpt-oss-20b-1:0` to `bedrock_mantle/responses/openai.gpt-oss-20b` to use Responses.
+
 For image input, try `us.openai.gpt-5.4` on Runtime or `openai.gpt-5.4` on Mantle. GPT-OSS accepts text only. Check the AWS model cards for [GPT-5.4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.html) and [GPT-OSS 20B](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-oss-20b.html) for supported regions, model IDs and API paths.
 
 `bedrock/invoke/` accepts model IDs, foundation model ARNs and system-defined inference profile ARNs that identify Claude or Nova. The client rejects other targets before sending a request. For other model families or application profiles with opaque IDs, use `bedrock/converse/` followed by the model ID or ARN if the model supports Converse.
 
 Use a model that supports the requested tools and image inputs. All eight APIs support regular or streamed generation. Responses requests set `store=false`. Usage telemetry preserves cache reads and writes when reported by Claude or Converse.
+
+Converse delivers tool calls to the Agent only on a tool-use stop. Malformed output, malformed tool use, filtering, refusal and guardrail intervention report the service's stop reason and discard pending calls. With [Claude extended thinking](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-extended-thinking.html), Messages and Claude InvokeModel preserve the signed and redacted blocks in order when returning tool results to the same model, including after a streamed reply.
 
 Both Responses configuration styles use the same serializer, preserve caller token limits and replay reasoning items with tool history. For [structured output](https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html) on compatible Claude or Converse routes, use `response_format.type=json_schema` with an explicit schema. These routes reject plain `json_object` mode. Nova InvokeModel rejects structured output. The screening ranker can fall back to its prompt-based JSON instructions.
 

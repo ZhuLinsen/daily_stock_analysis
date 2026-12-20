@@ -1151,6 +1151,24 @@ def _detect_protocol_from_api_base(api_base: str) -> Optional[str]:
     return "openai_chat"
 
 
+def _bedrock_channel_declares(model: str) -> bool:
+    """A skipped channel still owns its native aliases, even with no deployments."""
+    from src.config import normalize_llm_channel_model, parse_env_bool
+
+    for name in _get_env("LLM_CHANNELS").split(","):
+        prefix = f"LLM_{name.strip().upper()}"
+        if not name.strip() or not parse_env_bool(_get_env(f"{prefix}_ENABLED"), default=True):
+            continue
+        if model not in (m.strip() for m in _get_env(f"{prefix}_MODELS").split(",")):
+            continue
+        # A relay's bedrock/... wire ID belongs to a different local alias.
+        if normalize_llm_channel_model(
+            model, _get_env(f"{prefix}_PROTOCOL"), _get_env(f"{prefix}_BASE_URL"),
+        ) == model:
+            return True
+    return False
+
+
 def _bedrock_region_base(provider: str) -> str:
     region = _get_env("AWS_REGION").strip() or _get_env("AWS_DEFAULT_REGION").strip()
     if not re.fullmatch(r"[a-z]{2}(?:-[a-z]+)+-\d+", region):
@@ -1574,6 +1592,18 @@ def resolve_deployment(
                 model=raw_model,
             )
         if candidate_prov in BEDROCK_PROVIDERS:
+            if (
+                not explicit_api_base
+                and raw_params.get("api_key") is None
+                and _bedrock_channel_declares(raw_model)
+            ):
+                return Unsupported(
+                    reason="invalid_deployment_param",
+                    provider=candidate_prov,
+                    detail="Fix the enabled Bedrock channel before using this alias. "
+                    "Its region, API and credentials cannot be inherited from the host.",
+                    model=raw_model,
+                )
             base = explicit_api_base or _bedrock_region_base(candidate_prov)
             if _bedrock_base_matches(candidate_prov, base):
                 continue
@@ -2635,10 +2665,14 @@ def _infer_entry_wire_protocol(
     fallback_model: str,
 ) -> str:
     """Resolve the effective wire protocol for one deployment entry or bare model string."""
+    resolved = resolve_deployment(dict(entry) if entry is not None else fallback_model)
+    if isinstance(resolved, DeploymentSpec):
+        # Agent history must retain signed Claude blocks until the AWS serializer runs.
+        if resolved.provider in BEDROCK_PROVIDERS and resolved.protocol == "openai_chat":
+            if BedrockRoute(resolved.api_base, resolved.wire_model).uses_anthropic_messages:
+                return "anthropic"
+        return resolved.protocol
     if entry is not None:
-        resolved = resolve_deployment(dict(entry))
-        if isinstance(resolved, DeploymentSpec):
-            return resolved.protocol
         raw_params = (
             dict(entry.get("litellm_params") or {})
             if isinstance(entry.get("litellm_params"), Mapping)
@@ -2651,9 +2685,6 @@ def _infer_entry_wire_protocol(
         )
         raw_model = str(raw_params.get("model") or fallback_model).strip()
     else:
-        resolved = resolve_deployment(fallback_model)
-        if isinstance(resolved, DeploymentSpec):
-            return resolved.protocol
         raw_params = {}
         raw_info = {}
         raw_model = fallback_model
