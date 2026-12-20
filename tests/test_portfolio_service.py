@@ -2069,6 +2069,71 @@ class PortfolioServiceTestCase(unittest.TestCase):
             self.assertAlmostEqual(by_currency["CNY"]["quantity"], 20.0, places=4)
             self.assertAlmostEqual(by_currency["KRW"]["quantity"], 20.0, places=4)
 
+    def test_sqlite_ledger_hot_path_advances_lineage_without_full_scans(self) -> None:
+        # An accidental scan on any of the read, pre-write or post-write paths
+        # makes recording a single trade linear in all historical events.
+        with patch.object(DatabaseManager, "_compute_portfolio_ledger_digest",
+                          side_effect=AssertionError("unexpected full scan")):
+            account = self.service.create_account(name="Tracked", broker=None, market="us", base_currency="USD")
+            aid = account["id"]
+            day = date(2026, 1, 2)
+            trade = self.service.record_trade(
+                account_id=aid, symbol="AAPL", trade_date=day, side="buy", quantity=1, price=180,
+            )
+            cash = self.service.record_cash_ledger(account_id=aid, event_date=day, direction="in", amount=200)
+            split = self.service.record_corporate_action(
+                account_id=aid, symbol="AAPL", effective_date=day, action_type="split_adjustment", split_ratio=2,
+            )
+            self.assertTrue(self.service.delete_corporate_action_event(split["id"]))
+            after_split = self.db.get_database_fingerprint()
+            self.assertTrue(self.service.delete_cash_ledger_event(cash["id"]))
+            after_cash = self.db.get_database_fingerprint()
+            self.assertTrue(self.service.delete_trade_event(trade["id"]))
+            expected = [x["ledger_scope"] for x in (account, trade, cash, split)] + [after_split, after_cash]
+            current = self.service.list_accounts()[0]
+            self.assertEqual(len(set(expected + [current["ledger_scope"]])), 7)
+            self.assertEqual(current["previous_ledger_scopes"][-6:], expected)
+            DatabaseManager.reset_instance()
+            self.assertEqual(PortfolioService().list_accounts()[0], current)
+
+    def test_external_sqlite_edits_break_lineage_but_rollback_does_not(self) -> None:
+        account = self.service.create_account(name="Primary", broker=None, market="us", base_currency="USD")
+        trade = self.service.record_trade(
+            account_id=account["id"], symbol="AAPL", trade_date=date(2026, 1, 2),
+            side="buy", quantity=10, price=180,
+        )
+        before = self.db.get_ledger_scope_info()
+        with self.assertRaisesRegex(ValueError, "abort"):
+            with self.service.portfolio_write_session() as session:
+                session.connection().exec_driver_sql("UPDATE portfolio_trades SET price = 181")
+                raise ValueError("abort")
+        self.assertEqual(self.db.get_ledger_scope_info(), before)
+
+        # Row counts, keys and metadata stay the same. Only the trade price changes.
+        with closing(sqlite3.connect(self.db_path)) as external:
+            external.execute("UPDATE portfolio_trades SET price = 181")
+            external.commit()
+        current, previous = self.db.get_ledger_scope_info()
+        self.assertNotEqual(current, trade["ledger_scope"])
+        self.assertEqual(previous, [])
+
+    def test_missing_tracking_trigger_fails_closed_and_repairs_on_reopen(self) -> None:
+        account = self.service.create_account(name="Primary", broker=None, market="us", base_currency="USD")
+        with closing(sqlite3.connect(self.db_path)) as external:
+            external.execute("DROP TRIGGER dsa_ledger_portfolio_accounts_update")
+            external.execute("UPDATE portfolio_accounts SET owner_id = 'different'")
+            external.commit()
+        current, previous = self.db.get_ledger_scope_info()
+        self.assertNotEqual(current, account["ledger_scope"])
+        self.assertEqual(previous, [])
+
+        # The full digest computed without a tracker is the legacy storage format.
+        # Installing triggers must seed that exact value and preserve the scope.
+        DatabaseManager.reset_instance()
+        reopened = DatabaseManager.get_instance()
+        with patch.object(reopened, "_compute_portfolio_ledger_digest", side_effect=AssertionError("not repaired")):
+            self.assertEqual(reopened.get_ledger_scope_info(), (current, []))
+
     def test_account_ledger_scope_distinguishes_backup_clones_and_in_memory_dbs(self) -> None:
         account_a = self.service.create_account(
             name="US Margin",

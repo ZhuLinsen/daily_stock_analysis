@@ -656,6 +656,33 @@ class PortfolioCorporateAction(Base):
     )
 
 
+def _sqlite_ledger_triggers() -> Dict[str, str]:
+    """Track ledger changes even when written by older clients or raw SQLite."""
+    triggers = {}
+    for model in (PortfolioAccount, PortfolioTrade, PortfolioCashLedger, PortfolioCorporateAction):
+        table = model.__tablename__
+        # Preserve the existing digest contract: a name/broker edit does not
+        # change the account's identity. Updated timestamps alone do not count.
+        fields = [column.name for column in model.__table__.columns
+                  if column.name not in ("name", "broker", "updated_at")]
+        for action in ("INSERT", "UPDATE", "DELETE"):
+            name = f"dsa_ledger_{table}_{action.lower()}"
+            when = ""
+            if action == "UPDATE":
+                when = " WHEN " + " OR ".join(f"OLD.{field} IS NOT NEW.{field}" for field in fields)
+            # Independent branches of a copied DB can have the same write count.
+            # A fresh token distinguishes them and participates in rollback.
+            triggers[name] = (
+                f"CREATE TRIGGER {name} AFTER {action} ON {table}{when} "
+                "BEGIN UPDATE portfolio_ledger_revision SET token = lower(hex(randomblob(32))) "
+                "WHERE id = 1; END"
+            )
+    return triggers
+
+
+_SQLITE_LEDGER_TRIGGERS = _sqlite_ledger_triggers()
+
+
 class PortfolioPosition(Base):
     """Latest replayed position snapshot for each symbol in one account."""
 
@@ -1506,6 +1533,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_intelligence_items_unique_index()
             self._ensure_chat_session_schema()
             self._ensure_database_instance_meta_schema()
+            self._ensure_sqlite_ledger_revision()
             self._ensure_database_instance_identity()
 
             self._initialized = True
@@ -1757,12 +1785,63 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 if not self._is_sqlite_duplicate_column_error(exc, col_name):
                     raise
 
+    @staticmethod
+    def _sqlite_ledger_revision(session: Session) -> Optional[str]:
+        """Trust a revision only while the complete set of tracking triggers is installed."""
+        connection = session.connection()
+        schema = dict(connection.exec_driver_sql(
+            "SELECT name, sql FROM sqlite_master WHERE name = 'portfolio_ledger_revision' "
+            "OR (type = 'trigger' AND name GLOB 'dsa_ledger_*')"
+        ).all())
+        if "portfolio_ledger_revision" not in schema or any(
+            schema.get(name) != ddl for name, ddl in _SQLITE_LEDGER_TRIGGERS.items()
+        ):
+            return None
+        return connection.exec_driver_sql(
+            "SELECT token FROM portfolio_ledger_revision WHERE id = 1"
+        ).scalar()
+
+    def _ensure_sqlite_ledger_revision(self) -> None:
+        """Seed the revision once from the legacy digest under the SQLite writer lock."""
+        if not self._is_sqlite_engine:
+            return
+        with self._SessionLocal() as session:
+            if self._sqlite_ledger_revision(session):
+                return
+            session.rollback()
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            if self._sqlite_ledger_revision(session):
+                return
+            # Preserve an existing, matching legacy ledger scope on upgrade.
+            # Missing triggers require a fresh full check, never reuse a stale token.
+            digest = self._compute_portfolio_ledger_digest(session)
+            connection.exec_driver_sql(
+                "CREATE TABLE IF NOT EXISTS portfolio_ledger_revision "
+                "(id INTEGER PRIMARY KEY CHECK(id = 1), token TEXT NOT NULL)"
+            )
+            connection.exec_driver_sql(
+                "INSERT OR REPLACE INTO portfolio_ledger_revision (id, token) VALUES (1, ?)", (digest,)
+            )
+            for name, ddl in _SQLITE_LEDGER_TRIGGERS.items():
+                connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS {name}")
+                connection.exec_driver_sql(ddl)
+            session.commit()
+
+    def _portfolio_ledger_revision(self, session: Session) -> str:
+        """Use the transactional revision on SQLite, with the original full check as fallback."""
+        if self._is_sqlite_engine:
+            token = self._sqlite_ledger_revision(session)
+            if token:
+                return token
+        return self._compute_portfolio_ledger_digest(session)
+
     def begin_portfolio_ledger_mutation_in_session(
         self, session: Session
     ) -> Tuple[Optional[str], List[str], str]:
         """Verify pre-mutation ledger lineage inside an active write transaction."""
         target_hash = self._compute_storage_target_hash()
-        pre_digest = self._compute_portfolio_ledger_digest(session)
+        pre_digest = self._portfolio_ledger_revision(session)
         row = session.get(DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY)
         if (
             row is not None
@@ -1783,7 +1862,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         """Advance or rotate ledger lineage after portfolio rows are flushed in session."""
         prior_scope, ancestors, pre_digest = pre_state
         target_hash = self._compute_storage_target_hash()
-        post_digest = self._compute_portfolio_ledger_digest(session)
+        post_digest = self._portfolio_ledger_revision(session)
         row = session.get(DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY)
 
         if prior_scope is None or row is None:
@@ -1828,7 +1907,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         target_hash = self._compute_storage_target_hash()
 
         with self._SessionLocal() as read_session:
-            actual_digest = self._compute_portfolio_ledger_digest(read_session)
+            if self._is_sqlite_engine:
+                # The token and metadata must come from one consistent SQLite snapshot.
+                read_session.connection().exec_driver_sql("BEGIN")
+            actual_digest = self._portfolio_ledger_revision(read_session)
             row = read_session.get(DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY)
             if (
                 row is not None
@@ -1850,7 +1932,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         try:
             if self._is_sqlite_engine:
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            actual_digest = self._compute_portfolio_ledger_digest(session)
+            actual_digest = self._portfolio_ledger_revision(session)
             row = session.get(DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY)
             if row is None:
                 new_id = uuid.uuid4().hex
@@ -1887,7 +1969,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         except IntegrityError:
             session.rollback()
             with self._SessionLocal() as verify_session:
-                actual_digest = self._compute_portfolio_ledger_digest(verify_session)
+                actual_digest = self._portfolio_ledger_revision(verify_session)
                 existing = verify_session.get(
                     DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY
                 )
@@ -1910,7 +1992,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
             if not actual_digest:
                 with self._SessionLocal() as ro_session:
-                    actual_digest = self._compute_portfolio_ledger_digest(ro_session)
+                    actual_digest = self._portfolio_ledger_revision(ro_session)
             instance_id = self._runtime_instance_id
             ancestors = []
         except Exception:
