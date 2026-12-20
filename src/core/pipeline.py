@@ -4460,29 +4460,54 @@ class StockAnalysisPipeline:
             return "partial"
         return "ok"
 
-    @staticmethod
+    _SUBBLOCK_METADATA_KEYS = frozenset({
+        "currency",
+        "report_date",
+        "period",
+        "as_of",
+        "source",
+        "coverage",
+        "unit",
+        "date",
+        "code",
+        "market",
+    })
+
+    @classmethod
+    def _has_non_metadata_payload(cls, data: Any) -> bool:
+        if isinstance(data, dict):
+            return any(
+                k not in cls._SUBBLOCK_METADATA_KEYS and cls._has_non_metadata_payload(v)
+                for k, v in data.items()
+            )
+        return DataFetcherManager._has_meaningful_payload(data)
+
+    @classmethod
     def _subblock_adds_meaningful_data(
+        cls,
         prev_b: Optional[Dict[str, Any]],
         next_b: Optional[Dict[str, Any]],
     ) -> bool:
         if not isinstance(next_b, dict):
             return False
         next_data = next_b.get("data")
-        if not DataFetcherManager._has_meaningful_payload(next_data):
+        if not cls._has_non_metadata_payload(next_data):
             return False
         prev_data = prev_b.get("data") if isinstance(prev_b, dict) else None
-        if not DataFetcherManager._has_meaningful_payload(prev_data):
+        if not cls._has_non_metadata_payload(prev_data):
             return True
         if isinstance(prev_data, dict) and isinstance(next_data, dict):
             for k, v in next_data.items():
-                if not DataFetcherManager._has_meaningful_payload(v):
+                if k in cls._SUBBLOCK_METADATA_KEYS or not cls._has_non_metadata_payload(v):
                     continue
                 pv = prev_data.get(k)
-                if not DataFetcherManager._has_meaningful_payload(pv):
+                if not cls._has_non_metadata_payload(pv):
                     return True
                 if isinstance(pv, dict) and isinstance(v, dict):
                     for sub_k, sub_v in v.items():
-                        if DataFetcherManager._has_meaningful_payload(sub_v) and not DataFetcherManager._has_meaningful_payload(
+                        if sub_k in cls._SUBBLOCK_METADATA_KEYS:
+                            continue
+                        if cls._has_non_metadata_payload(sub_v) and not cls._has_non_metadata_payload(
                             pv.get(sub_k)
                         ):
                             return True
@@ -4497,6 +4522,7 @@ class StockAnalysisPipeline:
         merged_b = dict(next_b)
         prev_data = prev_b.get("data") if isinstance(prev_b, dict) else None
         next_data = next_b.get("data")
+        combined: Optional[Dict[str, Any]] = None
         if isinstance(prev_data, dict) and isinstance(next_data, dict):
             combined = dict(prev_data)
             for k, v in next_data.items():
@@ -4509,7 +4535,73 @@ class StockAnalysisPipeline:
                 elif DataFetcherManager._has_meaningful_payload(v) or k not in combined:
                     combined[k] = v
             merged_b["data"] = combined
+
+        # Retain unresolved partial-stage errors from prev_b when merged_b is still partial.
+        if str(merged_b.get("status") or "").strip().lower() == "partial" and isinstance(prev_b, dict):
+            prev_errs = prev_b.get("errors") if isinstance(prev_b.get("errors"), list) else []
+            next_errs = list(merged_b.get("errors")) if isinstance(merged_b.get("errors"), list) else []
+            data_view = combined if isinstance(combined, dict) else (next_data if isinstance(next_data, dict) else {})
+            rep = data_view.get("financial_report") if isinstance(data_view.get("financial_report"), dict) else {}
+            div = data_view.get("dividend")
+            for err in prev_errs:
+                if not isinstance(err, str) or err in next_errs:
+                    continue
+                low = err.strip().lower()
+                if low.startswith(("income_stmt:", "quarterly_income_stmt:")):
+                    if (
+                        DataFetcherManager._has_meaningful_payload(rep.get("revenue"))
+                        and DataFetcherManager._has_meaningful_payload(rep.get("net_profit_parent"))
+                    ):
+                        continue
+                elif low.startswith(("cashflow:", "quarterly_cashflow:")):
+                    if DataFetcherManager._has_meaningful_payload(rep.get("operating_cash_flow")):
+                        continue
+                elif low.startswith(("dividends:", "dividend_window:")):
+                    if DataFetcherManager._dividend_contract_has_values(div):
+                        continue
+                next_errs.append(err)
+            merged_b["errors"] = next_errs
         return merged_b
+
+    @classmethod
+    def _is_blanket_synthetic_failed_fundamental_context(cls, ctx: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(ctx, dict):
+            return False
+        if str(ctx.get("status") or "").strip().lower() != "failed":
+            return False
+        non_cf_keys = ("valuation", "growth", "earnings", "institution", "dragon_tiger", "boards")
+        cov = ctx.get("coverage") if isinstance(ctx.get("coverage"), dict) else {}
+        if not all(str(cov.get(k) or "").strip().lower() in {"", "failed"} for k in non_cf_keys):
+            return False
+        cf = ctx.get("capital_flow") if isinstance(ctx.get("capital_flow"), dict) else None
+        cf_st = str((cf or {}).get("status") or cov.get("capital_flow") or "").strip().lower()
+        return not _has_independent_capital_flow_evidence(cf, cf_st)
+
+    def _should_replace_capital_flow_overlay_block(
+        self,
+        *,
+        prev_cf: Optional[Dict[str, Any]],
+        prev_cf_status: str,
+        next_cf: Optional[Dict[str, Any]],
+        next_cf_status: str,
+        is_blanket_prev_fail: bool,
+    ) -> Tuple[bool, str]:
+        prev_has_sf = self._cf_block_has_valid_stock_flow(prev_cf)
+        next_has_sf = self._cf_block_has_valid_stock_flow(next_cf)
+        if prev_has_sf:
+            return False, prev_cf_status
+        if next_has_sf:
+            return True, "ok"
+        if not next_cf_status:
+            return False, prev_cf_status
+        if not prev_cf_status or is_blanket_prev_fail:
+            return True, next_cf_status
+        if prev_cf_status == "not_supported":
+            if next_cf_status == "failed" and _has_independent_capital_flow_evidence(next_cf, next_cf_status):
+                return True, "failed"
+            if next_cf_status in {"partial", "ok", "available"}:
+                return True, next_cf_status
+        return False, prev_cf_status
 
     def _merge_agent_fundamental_context_overlay(
         self,
@@ -4538,11 +4630,7 @@ class StockAnalysisPipeline:
 
         prev_cf = prev_ctx.get("capital_flow") if isinstance(prev_ctx.get("capital_flow"), dict) else None
         prev_cf_status = str((prev_cf or {}).get("status") or prev_cov.get("capital_flow") or "").strip().lower()
-        is_blanket_prev_fail = (
-            prev_overall == "failed"
-            and all(str(prev_cov.get(k) or "").strip().lower() in {"", "failed"} for k in non_cf_keys)
-            and not _has_independent_capital_flow_evidence(prev_cf, prev_cf_status)
-        )
+        is_blanket_prev_fail = self._is_blanket_synthetic_failed_fundamental_context(prev_ctx)
 
         merged = dict(prev_ctx)
         merged_cov = dict(prev_cov)
@@ -4595,26 +4683,19 @@ class StockAnalysisPipeline:
 
         next_cf = next_ctx.get("capital_flow") if isinstance(next_ctx.get("capital_flow"), dict) else None
         next_cf_status = str((next_cf or {}).get("status") or next_cov.get("capital_flow") or "").strip().lower()
-        prev_has_sf = self._cf_block_has_valid_stock_flow(prev_cf)
-        next_has_sf = self._cf_block_has_valid_stock_flow(next_cf)
-
-        if next_has_sf and not prev_has_sf:
+        replace_cf, resolved_cf_cov = self._should_replace_capital_flow_overlay_block(
+            prev_cf=prev_cf,
+            prev_cf_status=prev_cf_status,
+            next_cf=next_cf,
+            next_cf_status=next_cf_status,
+            is_blanket_prev_fail=is_blanket_prev_fail,
+        )
+        if replace_cf:
             if isinstance(next_cf, dict):
                 merged["capital_flow"] = dict(next_cf)
-            merged_cov["capital_flow"] = "ok"
+            if resolved_cf_cov:
+                merged_cov["capital_flow"] = resolved_cf_cov
             changed = True
-        elif not prev_has_sf and (
-            not prev_cf_status
-            or (
-                is_blanket_prev_fail
-                and next_cf_status in {"ok", "available", "not_supported", "partial", "failed"}
-            )
-        ):
-            if isinstance(next_cf, dict):
-                merged["capital_flow"] = dict(next_cf)
-            if next_cf_status:
-                merged_cov["capital_flow"] = next_cf_status
-                changed = True
 
         if not merged.get("belong_boards") and isinstance(next_ctx.get("belong_boards"), list) and next_ctx["belong_boards"]:
             merged["belong_boards"] = list(next_ctx["belong_boards"])
@@ -4729,28 +4810,37 @@ class StockAnalysisPipeline:
                     continue
                 new_has_stock_flow = self._cf_block_has_valid_stock_flow(payload)
                 if isinstance(overlay_fundamental, dict):
+                    existing_cov = (
+                        dict(overlay_fundamental.get("coverage"))
+                        if isinstance(overlay_fundamental.get("coverage"), dict)
+                        else {}
+                    )
                     existing_cf = (
                         overlay_fundamental.get("capital_flow")
                         if isinstance(overlay_fundamental.get("capital_flow"), dict)
-                        else {}
+                        else None
                     )
-                    if self._cf_block_has_valid_stock_flow(existing_cf):
-                        continue
-                    if not existing_cf or new_has_stock_flow:
+                    existing_cf_st = str(
+                        (existing_cf or {}).get("status") or existing_cov.get("capital_flow") or ""
+                    ).strip().lower()
+                    is_blanket_prev = self._is_blanket_synthetic_failed_fundamental_context(overlay_fundamental)
+                    replace_cf, _ = self._should_replace_capital_flow_overlay_block(
+                        prev_cf=existing_cf,
+                        prev_cf_status=existing_cf_st,
+                        next_cf=payload,
+                        next_cf_status=new_cf_status,
+                        is_blanket_prev_fail=is_blanket_prev,
+                    )
+                    if replace_cf:
                         updated_fund = dict(overlay_fundamental)
                         updated_fund["capital_flow"] = dict(payload)
-                        cov = (
-                            dict(updated_fund.get("coverage"))
-                            if isinstance(updated_fund.get("coverage"), dict)
-                            else {}
-                        )
                         effective_cf_cov = (
                             "ok"
                             if new_has_stock_flow
-                            else ("failed" if new_cf_status == "failed" else "partial")
+                            else ("failed" if new_cf_status == "failed" else new_cf_status)
                         )
-                        cov["capital_flow"] = effective_cf_cov
-                        updated_fund["coverage"] = cov
+                        existing_cov["capital_flow"] = effective_cf_cov
+                        updated_fund["coverage"] = existing_cov
                         updated_fund["status"] = self._recompute_fundamental_status_from_coverage(
                             updated_fund,
                             code=code,
@@ -4762,7 +4852,7 @@ class StockAnalysisPipeline:
                     effective_cf_cov = (
                         "ok"
                         if new_has_stock_flow
-                        else ("failed" if new_cf_status == "failed" else "partial")
+                        else ("failed" if new_cf_status == "failed" else new_cf_status)
                     )
                     overlay_fundamental = {
                         "market": market or "cn",

@@ -1548,6 +1548,7 @@ def test_real_futu_fetcher_cooldown_vs_sdk_timeout_and_ret_error():
     from unittest.mock import Mock
     import pandas as pd
     from data_provider.futu_fetcher import FutuFetcher
+    from data_provider.futu_fundamental_adapter import FutuFundamentalAdapter
     from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
 
     fake_futu_mod = SimpleNamespace(RET_OK=0, PeriodType=SimpleNamespace(DAY="DAY"))
@@ -2705,6 +2706,7 @@ def test_or_cor_7fc38dfb_hk_partial_futu_with_yfinance_supplement_timeout_surfac
     from unittest.mock import Mock
     import pandas as pd
     from data_provider.futu_fetcher import FutuFetcher
+    from data_provider.futu_fundamental_adapter import FutuFundamentalAdapter
     from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
 
     fake_futu_mod = SimpleNamespace(RET_OK=0, PeriodType=SimpleNamespace(DAY="DAY"))
@@ -2807,8 +2809,9 @@ def test_or_cor_7fc38dfb_hk_partial_futu_with_yfinance_supplement_timeout_surfac
     with (
         patch.dict(sys.modules, {"futu": fake_futu_mod}),
         patch("src.config.get_config", return_value=fake_hk_cfg),
-        patch(
-            "data_provider.futu_fundamental_adapter.FutuFundamentalAdapter.get_fundamental_bundle",
+        patch.object(
+            FutuFundamentalAdapter,
+            "get_fundamental_bundle",
             return_value={
                 "status": "partial",
                 "growth": {"revenue_yoy": 10.0, "net_profit_yoy": None, "gross_margin": None},
@@ -2820,7 +2823,7 @@ def test_or_cor_7fc38dfb_hk_partial_futu_with_yfinance_supplement_timeout_surfac
                 "errors": [],
             },
         ),
-        patch("data_provider.futu_fetcher.FutuFetcher.has_configured_endpoint", return_value=True),
+        patch.object(FutuFetcher, "has_configured_endpoint", return_value=True),
     ):
         mgr2._futu_fundamental_fetcher = Mock()
         ctx2 = mgr2._build_offshore_fundamental_context(
@@ -3027,8 +3030,11 @@ def test_codex_round3_surgical_edge_cases():
     import time
     from unittest.mock import Mock, PropertyMock
     import pandas as pd
+    from data_provider.futu_fetcher import FutuFetcher
+    from data_provider.futu_fundamental_adapter import FutuFundamentalAdapter
     from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
     from data_provider.yfinance_fundamental_adapter import YfinanceFundamentalAdapter
+    from src.agent.data_evidence import CapturedDataArtifact
     from src.core.pipeline import StockAnalysisPipeline
 
     # 1. Multi-retry & post-timeout freeze isolation (fundamental_retry_max=2):
@@ -3133,18 +3139,15 @@ def test_codex_round3_surgical_edge_cases():
                 time.sleep(0.005)
 
     # 2a. Real YfinanceFundamentalAdapter: growth + dividend succeed while quarterly_income_stmt raises TimeoutError
-    # (no financial_report dict!) -> surfaces 基本面（超时） on both primary yfinance and HK Futu supplement!
+    # (genuinely NO financial_report dict!) -> surfaces 基本面（超时） on both primary yfinance and HK Futu supplement!
     class _FakeTicker:
         def __init__(self, _sym):
             self.info = {
                 "revenueGrowth": 0.15,
                 "earningsGrowth": 0.20,
-                "returnOnEquity": 0.18,
                 "grossMargins": 0.42,
                 "trailingAnnualDividendRate": 1.2,
                 "currentPrice": 100.0,
-                "currency": "HKD",
-                "financialCurrency": "HKD",
             }
             self.dividends = pd.Series(
                 [0.6, 0.6],
@@ -3160,6 +3163,10 @@ def test_codex_round3_surgical_edge_cases():
             return pd.DataFrame()
 
     fake_yf_mod = SimpleNamespace(Ticker=_FakeTicker)
+    with patch.dict(sys.modules, {"yfinance": fake_yf_mod}):
+        raw_yf_bundle = YfinanceFundamentalAdapter().get_fundamental_bundle("AAPL")
+    assert "financial_report" not in raw_yf_bundle["earnings"]
+
     offshore_cfg = SimpleNamespace(
         futu_opend_host="127.0.0.1",
         futu_opend_port=11111,
@@ -3182,8 +3189,9 @@ def test_codex_round3_surgical_edge_cases():
     with (
         patch.dict(sys.modules, {"yfinance": fake_yf_mod}),
         patch("src.config.get_config", return_value=offshore_cfg),
-        patch(
-            "data_provider.futu_fundamental_adapter.FutuFundamentalAdapter.get_fundamental_bundle",
+        patch.object(
+            FutuFundamentalAdapter,
+            "get_fundamental_bundle",
             return_value={
                 "status": "partial",
                 "growth": {},
@@ -3195,7 +3203,7 @@ def test_codex_round3_surgical_edge_cases():
                 "errors": [],
             },
         ),
-        patch("data_provider.futu_fetcher.FutuFetcher.has_configured_endpoint", return_value=True),
+        patch.object(FutuFetcher, "has_configured_endpoint", return_value=True),
     ):
         mgr_yf = DataFetcherManager(fetchers=[])
         mgr_yf._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
@@ -3395,3 +3403,358 @@ def test_codex_round3_surgical_edge_cases():
     )
     assert p5_degraded_cf.data_quality.overall_score == 88
     assert p5_degraded_cf.data_quality.overall_score == p5_baseline_partial.data_quality.overall_score
+
+    # 6. TimeoutError subclass without "timeout" in name or message preserves "TimeoutError(...)" marker
+    class DeadlineExceeded(TimeoutError):
+        pass
+
+    _, err_sub_msg, _ = mgr_empty_to._run_with_timeout(
+        lambda: (_ for _ in ()).throw(DeadlineExceeded("budget exceeded")), 0.5, "bundle"
+    )
+    _, err_sub_empty, _ = mgr_empty_to._run_with_timeout(
+        lambda: (_ for _ in ()).throw(DeadlineExceeded()), 0.5, "bundle"
+    )
+    assert err_sub_msg == "TimeoutError(DeadlineExceeded): budget exceeded"
+    assert err_sub_empty == "TimeoutError(DeadlineExceeded)"
+
+    # 7. on_timeout freezes attempt sink atomically inside _run_with_timeout BEFORE returning to caller
+    freeze_state = {"frozen_at_timeout": False}
+    freeze_release = threading.Event()
+    freeze_workers = []
+
+    def _on_to():
+        freeze_state["frozen_at_timeout"] = True
+
+    def _slow_freeze_task():
+        freeze_workers.append(threading.current_thread())
+        freeze_release.wait(5.0)
+        return "done"
+
+    try:
+        res_fr, err_fr, _ = mgr_empty_to._run_with_timeout(
+            _slow_freeze_task, 0.03, "freeze_probe", on_timeout=_on_to
+        )
+        assert res_fr is None and "timeout" in str(err_fr)
+        assert freeze_state["frozen_at_timeout"] is True
+    finally:
+        freeze_release.set()
+        for w in freeze_workers:
+            w.join(timeout=2.0)
+
+    # 8. Futu confirmed capital_flow TimeoutError() preserved when owner_plate hangs & yfinance fills financials
+    fake_futu_mod = SimpleNamespace(RET_OK=0, PeriodType=SimpleNamespace(DAY="DAY"))
+    release_plate = threading.Event()
+    plate_workers = []
+    fast_hk_cfg = SimpleNamespace(
+        futu_opend_host="127.0.0.1",
+        futu_opend_port=11111,
+        fundamental_stage_timeout_seconds=0.5,
+        fundamental_fetch_timeout_seconds=0.06,
+        fundamental_cache_ttl_seconds=0,
+        fundamental_cache_max_entries=16,
+        fundamental_retry_max=1,
+    )
+
+    def _hang_owner_plate(_codes):
+        plate_workers.append(threading.current_thread())
+        release_plate.wait(5.0)
+        return (0, pd.DataFrame())
+
+    mgr_plate_hang = DataFetcherManager(fetchers=[])
+    mgr_plate_hang._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+    mgr_plate_hang._yfinance_fundamental_adapter = Mock()
+    mgr_plate_hang._yfinance_fundamental_adapter.get_fundamental_bundle.return_value = {
+        "status": "partial",
+        "growth": {"revenue_yoy": 12.0, "net_profit_yoy": 15.0, "gross_margin": 45.0},
+        "earnings": {
+            "financial_report": {"revenue": 1e11, "net_profit_parent": 3e10, "operating_cash_flow": 4e10},
+            "dividend": {"ttm_cash_dividend_per_share": 1.0, "ttm_dividend_yield_pct": 2.0},
+        },
+        "belong_boards": [],
+        "source_chain": [{"provider": "yfinance.info", "result": "ok", "duration_ms": 2}],
+        "errors": [],
+    }
+    try:
+        with (
+            patch.dict(sys.modules, {"futu": fake_futu_mod}),
+            patch("src.config.get_config", return_value=fast_hk_cfg),
+            patch.object(FutuFetcher, "has_configured_endpoint", return_value=True),
+        ):
+            sdk_hang = Mock()
+            sdk_hang.get_stock_basicinfo.return_value = (0, pd.DataFrame())
+            sdk_hang.get_company_profile.return_value = (0, pd.DataFrame())
+            sdk_hang.get_financials_statements.return_value = (0, {"report_list": []})
+            sdk_hang.get_corporate_actions_dividends.return_value = (0, pd.DataFrame())
+            sdk_hang.get_corporate_actions_stock_splits.return_value = (0, pd.DataFrame())
+            sdk_hang.get_capital_flow.side_effect = DeadlineExceeded()
+            sdk_hang.get_owner_plate.side_effect = _hang_owner_plate
+
+            futu_hang = FutuFetcher()
+            futu_hang._available = True
+            futu_hang._ctx = sdk_hang
+            mgr_plate_hang._futu_fundamental_fetcher = futu_hang
+
+            ctx_plate_hang = mgr_plate_hang._build_offshore_fundamental_context(
+                "HK00700", market="hk", realtime_quote=hk_quote
+            )
+
+        assert ctx_plate_hang["capital_flow"]["status"] == "failed"
+        ov_plate_hang = render_analysis_context_pack_overview(
+            AnalysisContextBuilder.build(
+                _base_artifacts(
+                    code="HK00700",
+                    stock_name="腾讯控股",
+                    market="hk",
+                    chip_data=None,
+                    fundamental_context=ctx_plate_hang,
+                    metadata={"query_id": "q-plate-hang", "chip_not_supported": True},
+                )
+            )
+        )
+        assert format_non_news_degraded_dimensions_line(ov_plate_hang, report_language="zh") == (
+            "⚠️ 部分数据维度受限：资金流（超时），以下结论仅基于已获取数据。"
+        )
+    finally:
+        release_plate.set()
+        for w in plate_workers:
+            w.join(timeout=2.0)
+
+    # 9a. HK false-positive prevention: Futu has full growth + financial_report + capital_flow, non-dividend stock,
+    # yfinance dividends empty cleanly, ONLY quarterly_income_stmt times out -> "" (no false 基本面（超时）)
+    mgr_hk_fp = DataFetcherManager(fetchers=[])
+    mgr_hk_fp._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+    mgr_hk_fp._yfinance_fundamental_adapter = Mock()
+    mgr_hk_fp._yfinance_fundamental_adapter.get_fundamental_bundle.return_value = {
+        "status": "not_supported",
+        "growth": {},
+        "earnings": {},
+        "belong_boards": [],
+        "source_chain": [],
+        "errors": ["quarterly_income_stmt:TimeoutError"],
+    }
+    with (
+        patch("src.config.get_config", return_value=offshore_cfg),
+        patch.object(FutuFetcher, "has_configured_endpoint", return_value=True),
+        patch.object(
+            FutuFundamentalAdapter,
+            "get_fundamental_bundle",
+            return_value={
+                "status": "partial",
+                "growth": {"revenue_yoy": 10.0, "net_profit_yoy": 12.0, "gross_margin": 40.0},
+                "earnings": {
+                    "financial_report": {
+                        "revenue": 1e11,
+                        "net_profit_parent": 3e10,
+                        "basic_eps": 3.2,
+                        "gross_profit": 4e10,
+                    },
+                    "dividend": {},
+                },
+                "institution": {},
+                "capital_flow": {"latest": {"main_in_flow": 50.0}},
+                "belong_boards": [],
+                "source_chain": [{"provider": "futu.financials", "result": "ok", "duration_ms": 2}],
+                "errors": [],
+            },
+        ),
+    ):
+        mgr_hk_fp._futu_fundamental_fetcher = Mock()
+        ctx_hk_fp = mgr_hk_fp._build_offshore_fundamental_context(
+            "HK00700", market="hk", realtime_quote=hk_quote
+        )
+    ov_hk_fp = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="HK00700",
+                stock_name="腾讯控股",
+                market="hk",
+                chip_data=None,
+                fundamental_context=ctx_hk_fp,
+                metadata={"query_id": "q-hk-no-fp", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_hk_fp, report_language="zh") == ""
+
+    # 9b. US false-negative prevention: revenue/net_profit_parent/growth/dividend succeed, quarterly_cashflow
+    # raises TimeoutError() with no info.operatingCashflow -> surfaces 基本面（超时）
+    class _CashflowTimeoutTicker:
+        def __init__(self, _sym):
+            self.info = {
+                "revenueGrowth": 0.15,
+                "earningsGrowth": 0.20,
+                "grossMargins": 0.42,
+                "totalRevenue": 1.0e11,
+                "profitMargins": 0.25,
+                "trailingAnnualDividendRate": 1.0,
+                "currentPrice": 100.0,
+            }
+            self.dividends = pd.Series([0.5, 0.5], index=pd.to_datetime(["2026-01-15", "2026-04-15"]))
+
+        @property
+        def quarterly_income_stmt(self):
+            return pd.DataFrame()
+
+        @property
+        def quarterly_cashflow(self):
+            raise TimeoutError()
+
+    with (
+        patch.dict(sys.modules, {"yfinance": SimpleNamespace(Ticker=_CashflowTimeoutTicker)}),
+        patch("src.config.get_config", return_value=offshore_cfg),
+    ):
+        mgr_us_cf_to = DataFetcherManager(fetchers=[])
+        mgr_us_cf_to._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+        mgr_us_cf_to._yfinance_fundamental_adapter = YfinanceFundamentalAdapter()
+        ctx_us_cf_to = mgr_us_cf_to._build_offshore_fundamental_context(
+            "AAPL", market="us", realtime_quote=hk_quote
+        )
+    assert ctx_us_cf_to["earnings"]["status"] == "partial"
+    ov_us_cf_to = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="AAPL",
+                stock_name="Apple",
+                market="us",
+                chip_data=None,
+                fundamental_context=ctx_us_cf_to,
+                metadata={"query_id": "q-us-cashflow-to", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_us_cf_to, report_language="zh") == (
+        "⚠️ 部分数据维度受限：基本面（超时），以下结论仅基于已获取数据。"
+    )
+
+    # 10. Metadata-only addition (currency="USD") on partial block must NOT clear income_stmt:TimeoutError
+    prev_div_only = {
+        "market": "us",
+        "status": "partial",
+        "coverage": {"valuation": "ok", "growth": "ok", "earnings": "partial"},
+        "valuation": {"status": "ok", "data": {"pe_ratio": 25.0}, "errors": []},
+        "growth": {"status": "ok", "data": {"revenue_yoy": 10.0}, "errors": []},
+        "earnings": {
+            "status": "partial",
+            "data": {"dividend": {"ttm_cash_dividend_per_share": 1.0, "ttm_dividend_yield_pct": 1.0}},
+            "errors": ["income_stmt:TimeoutError"],
+        },
+        "errors": ["income_stmt:TimeoutError"],
+    }
+    next_metadata_only = {
+        "market": "us",
+        "status": "partial",
+        "coverage": {"valuation": "ok", "growth": "ok", "earnings": "partial"},
+        "valuation": {"status": "ok", "data": {"pe_ratio": 25.0}, "errors": []},
+        "growth": {"status": "ok", "data": {"revenue_yoy": 10.0}, "errors": []},
+        "earnings": {
+            "status": "partial",
+            "data": {
+                "financial_report": {"currency": "USD"},
+                "dividend": {"ttm_cash_dividend_per_share": 1.0, "ttm_dividend_yield_pct": 1.0},
+            },
+            "errors": [],
+        },
+        "errors": [],
+    }
+    merged_meta, changed_meta = pipeline._merge_agent_fundamental_context_overlay(
+        prev_div_only, next_metadata_only, code="AAPL"
+    )
+    assert changed_meta is False
+    assert "income_stmt:TimeoutError" in merged_meta["earnings"]["errors"]
+
+    # 11a. Standalone capital_flow_block tool path replaces synthetic build_failed_fundamental_context
+    pipeline.query_source = "unit_test"
+    pipeline.config = SimpleNamespace(enable_realtime_quote=True, enable_chip_distribution=False)
+    base_syn_ov = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                fundamental_context=synthetic_prev,
+                chip_data=None,
+                metadata={"query_id": "q-syn-cf-tool", "chip_disabled": True},
+            )
+        )
+    )
+    post_syn_cf_ov = pipeline._build_post_agent_overview_overlay(
+        base_overview=base_syn_ov,
+        captured_artifacts=[
+            CapturedDataArtifact(
+                kind="capital_flow_block",
+                stock_code="600519",
+                query_code="600519",
+                asset_type="stock",
+                payload={
+                    "status": "ok",
+                    "data": {"stock_flow": {}, "sector_rankings": {"top": [{"name": "白酒", "net_inflow": 1e8}]}},
+                    "errors": [],
+                },
+            )
+        ],
+        code="600519",
+        stock_name="贵州茅台",
+        market="cn",
+        phase=None,
+        initial_context={
+            "realtime_quote": {"price": 1880.0},
+            "trend_result": {"trend_status": "多头", "ma5": 1850.0},
+            "fundamental_context": synthetic_prev,
+        },
+        analysis_context={"today": {"close": 1880.0}, "yesterday": {"close": 1860.0}},
+        fundamental_context=synthetic_prev,
+        portfolio_context=None,
+        analysis_target=None,
+        report_language="zh",
+        query_id="q-syn-cf-tool",
+    )
+    assert format_non_news_degraded_dimensions_line(post_syn_cf_ov, report_language="zh") == (
+        "⚠️ 部分数据维度受限：基本面（超时）、资金流（缺失），以下结论仅基于已获取数据。"
+    )
+
+    # 11b. Prefetch HK Futu cooldown (not_supported) upgraded to real capital_flow TimeoutError during Agent run
+    hk_prev_not_sup = {
+        "market": "hk",
+        "status": "ok",
+        "coverage": {
+            "valuation": "ok",
+            "growth": "ok",
+            "earnings": "ok",
+            "institution": "not_supported",
+            "capital_flow": "not_supported",
+            "dragon_tiger": "not_supported",
+            "boards": "not_supported",
+        },
+        "valuation": {"status": "ok", "data": {"pe_ratio": 19.5}, "errors": []},
+        "growth": {"status": "ok", "data": {"revenue_yoy": 12.0}, "errors": []},
+        "earnings": {"status": "ok", "data": {"financial_report": {"revenue": 1e11}}, "errors": []},
+        "capital_flow": {"status": "not_supported", "data": {}, "errors": ["not supported"]},
+        "errors": [],
+    }
+    hk_next_cf_timeout = {
+        **hk_prev_not_sup,
+        "status": "partial",
+        "coverage": {**hk_prev_not_sup["coverage"], "capital_flow": "failed"},
+        "capital_flow": {
+            "status": "failed",
+            "data": {},
+            "source_chain": [{"provider": "futu.capital_flow", "result": "failed", "duration_ms": 10}],
+            "errors": ["capital_flow:TimeoutError:OpenD request timed out"],
+        },
+    }
+    merged_hk_cf, changed_hk_cf = pipeline._merge_agent_fundamental_context_overlay(
+        hk_prev_not_sup, hk_next_cf_timeout, code="HK00700"
+    )
+    assert changed_hk_cf is True
+    ov_hk_cf_up = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="HK00700",
+                stock_name="腾讯控股",
+                market="hk",
+                chip_data=None,
+                fundamental_context=merged_hk_cf,
+                metadata={"query_id": "q-hk-ns-to-fail", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_hk_cf_up, report_language="zh") == (
+        "⚠️ 部分数据维度受限：资金流（超时），以下结论仅基于已获取数据。"
+    )

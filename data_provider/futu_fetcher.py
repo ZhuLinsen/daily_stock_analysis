@@ -436,9 +436,15 @@ class FutuFetcher(BaseFetcher):
             )
             return None
         except Exception as exc:
+            exc_name = type(exc).__name__
+            exc_tag = (
+                f"TimeoutError({exc_name})"
+                if isinstance(exc, TimeoutError) and "timeout" not in exc_name.lower()
+                else exc_name
+            )
             self._set_capital_flow_outcome(
                 attempted=True,
-                error=f"{type(exc).__name__}:{exc}",
+                error=f"{exc_tag}:{exc}",
             )
             logger.warning("[Futu] capital flow failed(%s): %s", symbol, exc)
             return None

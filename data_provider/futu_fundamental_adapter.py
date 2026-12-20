@@ -259,7 +259,12 @@ class FutuFundamentalAdapter:
             result["belong_boards"] = boards
             result["source_chain"].extend(self._source("owner_plate"))
 
-    def get_fundamental_bundle(self, stock_code: str) -> Dict[str, Any]:
+    def get_fundamental_bundle(
+        self,
+        stock_code: str,
+        *,
+        _stage_sink: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         code = self._code(stock_code)
         result: Dict[str, Any] = {
             "status": "not_supported",
@@ -282,7 +287,29 @@ class FutuFundamentalAdapter:
                 step_fn(code, result)
             except Exception as exc:
                 prefix = "capital_flow" if step_name == "capital_flow" else f"futu_adapter:{step_name}"
-                result["errors"].append(f"{prefix}:{type(exc).__name__}:{exc}")
+                exc_name = type(exc).__name__
+                exc_tag = (
+                    f"TimeoutError({exc_name})"
+                    if isinstance(exc, TimeoutError) and "timeout" not in exc_name.lower()
+                    else exc_name
+                )
+                result["errors"].append(f"{prefix}:{exc_tag}:{exc}")
+            if step_name == "capital_flow" and isinstance(_stage_sink, dict):
+                cf_snapshot = (
+                    dict(result["capital_flow"]),
+                    [
+                        str(e)
+                        for e in result["errors"]
+                        if isinstance(e, str) and e.startswith("capital_flow:")
+                    ],
+                )
+                sink_lock = _stage_sink.get("lock")
+                if sink_lock is not None:
+                    with sink_lock:
+                        if not _stage_sink.get("closed"):
+                            _stage_sink["cf_snapshot"] = cf_snapshot
+                elif not _stage_sink.get("closed"):
+                    _stage_sink["cf_snapshot"] = cf_snapshot
         has_content = any(
             result[key]
             for key in ("growth", "earnings", "institution", "capital_flow", "belong_boards")

@@ -519,7 +519,13 @@ class AkshareFundamentalAdapter:
             except Exception as exc:
                 if _is_akshare_empty_payload_error(func_name, exc):
                     continue
-                errors.append(f"{func_name}:{type(exc).__name__}")
+                exc_name = type(exc).__name__
+                exc_tag = (
+                    f"TimeoutError({exc_name})"
+                    if isinstance(exc, TimeoutError) and "timeout" not in exc_name.lower()
+                    else exc_name
+                )
+                errors.append(f"{func_name}:{exc_tag}")
                 continue
         return None, None, errors
 
