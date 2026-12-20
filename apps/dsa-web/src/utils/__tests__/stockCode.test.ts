@@ -240,8 +240,17 @@ describe('asset-aware identity keys (PR #2312)', () => {
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'ss000016.SS')).toBe('sh000016');
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SS.000300')).toBe('sh000300');
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SH.000300')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000300.CSI')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SH000300.CSI')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000905.CSI')).toBe('sh000905');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000922.CSI')).toBe('sh000922');
 
     // Unsupported or stock-degraded forms on backend must return null
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'ss000300.CSI')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sz399300.CSI')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000016.CSI')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sz399001.CSI')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh.000300.CSI')).toBeNull();
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000300.SS')).toBeNull();
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'ss000300.SH')).toBeNull();
     expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'sh000300.SZ')).toBeNull();

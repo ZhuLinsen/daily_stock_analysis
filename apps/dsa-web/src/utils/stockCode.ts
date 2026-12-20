@@ -322,6 +322,10 @@ export function resolveRegisteredIndexCanonical(
     keys.add(`sz${digits}`);
     keys.add(`${digits}.sz`);
   }
+  const shCsiDigits = /^sh(\d{6})\.csi$/.exec(folded)?.[1];
+  if (shCsiDigits) {
+    keys.add(`${shCsiDigits}.csi`);
+  }
   for (const item of index) {
     if (!item || item.assetType !== 'index') continue;
     const candidates = [item.canonicalCode, item.displayCode, ...(item.aliases ?? [])];

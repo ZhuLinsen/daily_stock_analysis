@@ -330,11 +330,17 @@ function buildDeepLinkHistoryQueryCodes(
   if (options.includeCommonLegacyAliases && !options.isIndex) {
     if (/^[A-Z]{1,5}(?:\.[A-Z]{1,2})?$/.test(lookupCode)) {
       addCode(`${lookupCode}.US`);
-    } else if (/^HK0\d{4}$/.test(lookupCode)) {
+      addCode(`US.${lookupCode}`);
+    } else if (/^HK\d{5}$/.test(lookupCode)) {
       const digits = lookupCode.slice(2);
       const unpadded = digits.replace(/^0+/, '');
-      if (unpadded.length > 0 && unpadded.length < 4) {
+      if (digits.startsWith('0') && unpadded.length > 0 && unpadded.length < 4) {
         addCode(`${digits.slice(1)}.HK`);
+        addCode(`HK.${digits.slice(1)}`);
+      }
+      addCode(`HK.${digits}`);
+      if (unpadded.length > 0 && unpadded !== digits) {
+        addCode(`HK.${unpadded}`);
       }
     }
   }
@@ -868,7 +874,7 @@ const HomePage: React.FC = () => {
         if (requestedIndexCanonical) {
           return requestedIndexCanonical === resolvedTargetIndexKey;
         }
-        if (FALLBACK_EXCHANGE_QUALIFIED_CODE_RE.test(requestedCode)) {
+        if (isStockIndexFallback && !targetIndexCanonical && FALLBACK_EXCHANGE_QUALIFIED_CODE_RE.test(requestedCode)) {
           return canonicalizeFallbackIndexCode(requestedCode) === resolvedTargetIndexKey;
         }
         return false;
@@ -1355,9 +1361,12 @@ const HomePage: React.FC = () => {
       setSamplePreviewOpen(false);
       const effectiveSelectionSource = selectionSource ?? 'manual';
       const targetCode = (stockCode ?? query).trim();
+      const resolvedTargetIndexCanonical = targetCode
+        ? resolveRegisteredIndexCanonical(effectiveIndexRegistry, targetCode)
+        : null;
       const targetIsIndex = targetCode
         ? (
-          Boolean(resolveRegisteredIndexCanonical(effectiveIndexRegistry, targetCode))
+          Boolean(resolvedTargetIndexCanonical)
           || FALLBACK_INDEX_ONLY_CODE_RE.test(targetCode)
         )
         : false;
@@ -1375,7 +1384,9 @@ const HomePage: React.FC = () => {
         assetType: targetCode
           ? (targetIsIndex ? 'index' : (isCodeTarget || nameLookup.status === 'unique' ? 'stock' : undefined))
           : undefined,
-        resolvedTargetCode: nameLookup.status === 'unique' ? nameLookup.canonicalCode : undefined,
+        resolvedTargetCode: targetIsIndex
+          ? (resolvedTargetIndexCanonical ?? undefined)
+          : (nameLookup.status === 'unique' ? nameLookup.canonicalCode : undefined),
         isAmbiguousName: nameLookup.status === 'ambiguous',
         originalQuery: originalQueryOverride ?? (query.trim() ? query : (stockCode ?? '')),
         selectionSource: effectiveSelectionSource,
@@ -1630,6 +1641,13 @@ const HomePage: React.FC = () => {
     }
     const excludedIds = fallbackExcludedIdsByTokenRef.current.ids;
 
+    const doesFallbackIndexCandidateMatch = (candidateCode: string): boolean => {
+      const requestedCanonical = resolvedIndexCanonical ?? canonicalizeFallbackIndexCode(rawCode);
+      const candidateCanonical = resolveRegisteredIndexCanonical(effectiveIndexRegistry, candidateCode)
+        ?? canonicalizeFallbackIndexCode(candidateCode);
+      return Boolean(requestedCanonical) && requestedCanonical === candidateCanonical;
+    };
+
     const matchesFallbackCandidate = (
       item: { stockCode: string; reportType?: string | null; assetType?: AssetAwareAssetType | null },
       allowSingleBackendMatch = false,
@@ -1641,12 +1659,11 @@ const HomePage: React.FC = () => {
         return true;
       }
       if (isFallbackIndexOnly) {
-        return item.assetType === 'index'
-          && (item.stockCode.trim().toLowerCase() === rawCode.toLowerCase() || allowSingleBackendMatch);
+        return item.assetType === 'index' && doesFallbackIndexCandidateMatch(item.stockCode);
       }
       if (isFallbackExchangeQualified && !resolvedIndexCanonical) {
         if (item.assetType === 'index') {
-          return item.stockCode.trim().toLowerCase() === rawCode.toLowerCase() || allowSingleBackendMatch;
+          return doesFallbackIndexCandidateMatch(item.stockCode);
         }
         if (allowSingleBackendMatch) {
           return getStockCodeKey(item.stockCode, item.assetType) === getStockCodeKey(normalizedStockLookup, 'stock');
@@ -1828,6 +1845,13 @@ const HomePage: React.FC = () => {
       return undefined;
     }
 
+    const doesFallbackIndexCandidateMatch = (candidateCode: string): boolean => {
+      const requestedCanonical = resolvedIndexCanonical ?? canonicalizeFallbackIndexCode(rawCode);
+      const candidateCanonical = resolveRegisteredIndexCanonical(effectiveIndexRegistry, candidateCode)
+        ?? canonicalizeFallbackIndexCode(candidateCode);
+      return Boolean(requestedCanonical) && requestedCanonical === candidateCanonical;
+    };
+
     const matchesDeepLinkRecord = (
       item: { stockCode: string; reportType?: string | null; assetType?: AssetAwareAssetType | null },
       allowSingleBackendMatch = false,
@@ -1845,11 +1869,11 @@ const HomePage: React.FC = () => {
         if (item.assetType !== 'index') {
           return false;
         }
-        return item.stockCode.trim().toLowerCase() === foldedRawCode || allowSingleBackendMatch;
+        return item.stockCode.trim().toLowerCase() === foldedRawCode || doesFallbackIndexCandidateMatch(item.stockCode);
       }
       if (isFallbackExchangeQualified) {
         if (item.assetType === 'index') {
-          return item.stockCode.trim().toLowerCase() === foldedRawCode || allowSingleBackendMatch;
+          return item.stockCode.trim().toLowerCase() === foldedRawCode || doesFallbackIndexCandidateMatch(item.stockCode);
         }
         if (allowSingleBackendMatch) {
           return getStockCodeKey(item.stockCode, item.assetType) === getStockCodeKey(normalizedStockLookup || rawCode, 'stock');
@@ -1913,7 +1937,12 @@ const HomePage: React.FC = () => {
           : (identity?.assetType === 'index' ? identity.key : (normalizedStockLookup || rawCode))
       );
 
-    if (localMatchedId !== undefined && !stockBarRefreshFailed && lookupCode === rawCode) {
+    const queryCodes = buildDeepLinkHistoryQueryCodes(rawCode, lookupCode, {
+      isIndex: Boolean(resolvedIndexCanonical) || identity?.assetType === 'index',
+      includeCommonLegacyAliases: true,
+    });
+
+    if (localMatchedId !== undefined && !stockBarRefreshFailed && queryCodes.length === 1) {
       commitResolvedCandidate(localMatchedId, false);
       return () => {
         isCanceled = true;
@@ -1921,10 +1950,6 @@ const HomePage: React.FC = () => {
       };
     }
 
-    const queryCodes = buildDeepLinkHistoryQueryCodes(rawCode, lookupCode, {
-      isIndex: Boolean(resolvedIndexCanonical) || identity?.assetType === 'index',
-      includeCommonLegacyAliases: lookupCode !== rawCode,
-    });
     void (async () => {
       const settledResponses = await Promise.allSettled(
         queryCodes.map((code) => historyApi.getList({ stockCode: code, limit: 1 }, { signal: abortController.signal })),
@@ -2043,12 +2068,21 @@ const HomePage: React.FC = () => {
             if (!allowSingleBackendMatch) {
               return false;
             }
+            const doesReportMatchFallbackIndex = () => {
+              if (report.meta.assetType !== 'index') {
+                return false;
+              }
+              const requestedCanonical = resolvedIndexCanonical ?? canonicalizeFallbackIndexCode(rawCode);
+              const candidateCanonical = resolveRegisteredIndexCanonical(effectiveIndexRegistry, report.meta.stockCode)
+                ?? canonicalizeFallbackIndexCode(report.meta.stockCode);
+              return Boolean(requestedCanonical) && requestedCanonical === candidateCanonical;
+            };
             if (isFallbackIndexOnly) {
-              return report.meta.assetType === 'index';
+              return doesReportMatchFallbackIndex();
             }
             if (isFallbackExchangeQualified && !resolvedIndexCanonical) {
               if (report.meta.assetType === 'index') {
-                return true;
+                return doesReportMatchFallbackIndex();
               }
               return getStockCodeKey(report.meta.stockCode, report.meta.assetType)
                 === getStockCodeKey(normalizedStockLookup || rawCode, 'stock');
@@ -2580,6 +2614,7 @@ const HomePage: React.FC = () => {
     let rejectedReasons: string[] = [];
     let confirmedCodeCount = 0;
     let submissionError: ParsedApiError | null = null;
+    const pinToken = useStockPoolStore.getState().captureSubmissionPinToken();
     try {
       for (const chunk of chunkStockCodes(targetCodes)) {
         try {
@@ -2589,6 +2624,28 @@ const HomePage: React.FC = () => {
             notify,
             skills: selectedAnalysisSkills,
           });
+          if ('accepted' in result) {
+            await useStockPoolStore.getState().reconcileSubmissionPinToken(pinToken, [
+              ...result.accepted.map((item) => ({
+                stockCode: item.stockCode,
+                assetType: item.assetType ?? null,
+                taskId: item.taskId,
+              })),
+              ...result.duplicates.map((dup) => ({
+                stockCode: dup.stockCode,
+                taskId: dup.existingTaskId,
+              })),
+            ]);
+          } else if (chunk.length > 0) {
+            const firstIdentity = getWatchlistCodeIdentity(chunk[0]);
+            await useStockPoolStore.getState().reconcileSubmissionPinToken(pinToken, [
+              {
+                stockCode: chunk[0],
+                assetType: firstIdentity.assetType,
+                taskId: result.taskId,
+              },
+            ]);
+          }
           const counts = countBatchAccepted(result);
           acceptedCount += counts.accepted;
           duplicateCount += counts.duplicates;
@@ -2613,6 +2670,9 @@ const HomePage: React.FC = () => {
           }
         } catch (error: unknown) {
           if (error instanceof DuplicateTaskError && chunk.length === 1) {
+            await useStockPoolStore.getState().reconcileSubmissionPinToken(pinToken, [
+              { stockCode: error.stockCode, taskId: error.existingTaskId },
+            ]);
             duplicateCount += 1;
             confirmedCodeCount += 1;
             continue;
@@ -2678,9 +2738,11 @@ const HomePage: React.FC = () => {
         message: parsed.message || t('watchlist.batchFailed'),
       });
     } finally {
+      useStockPoolStore.getState().releaseSubmissionPinToken(pinToken);
       setIsBatchAnalyzingWatchlist(false);
     }
   }, [
+    getWatchlistCodeIdentity,
     getWatchlistCodeKey,
     isStockIndexReady,
     notify,

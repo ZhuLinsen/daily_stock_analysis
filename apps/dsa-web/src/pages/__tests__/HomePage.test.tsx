@@ -7579,4 +7579,342 @@ describe('HomePage', () => {
     ).toBeInTheDocument();
     expect(screen.queryByText('从回测打开的茅台旧精确快照 #101')).not.toBeInTheDocument();
   });
+
+  it('supports sh000300.CSI, canonical-URL legacy alias fallback (AAPL -> AAPL.US, HK00700 -> HK.00700/0700.HK), fallback-index reused-ID isolation, and watchlist batch unpinning', async () => {
+    // 1. sh000300.CSI loads sh000300 exact snapshot while sh000016.CSI rejects index sh000016
+    const csi300Report = {
+      meta: {
+        id: 300,
+        queryId: 'q-csi300',
+        stockCode: 'sh000300',
+        stockName: '沪深300',
+        assetType: 'index' as const,
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-18T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '通过 sh000300.CSI 打开的沪深300精确快照 #300',
+        operationAdvice: '持有',
+        trendPrediction: '震荡',
+        sentimentScore: 70,
+      },
+    };
+    const sse50IndexReport = {
+      meta: {
+        id: 32,
+        queryId: 'q-sse50',
+        stockCode: 'sh000016',
+        stockName: '上证50',
+        assetType: 'index' as const,
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-18T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '绝不应被未注册 .CSI 别名 sh000016.CSI 打开的上证50报告 #32',
+        operationAdvice: '观望',
+        trendPrediction: '震荡',
+        sentimentScore: 60,
+      },
+    };
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 300 ? Promise.resolve(csi300Report) : Promise.resolve(sse50IndexReport)
+    ));
+
+    const { unmount: unmountShCsi } = render(
+      <MemoryRouter initialEntries={['/?stock=sh000300.CSI&recordId=300']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('通过 sh000300.CSI 打开的沪深300精确快照 #300')).toBeInTheDocument();
+    expect(screen.queryByTestId('deep-link-fallback-notice')).not.toBeInTheDocument();
+    unmountShCsi();
+
+    useStockPoolStore.getState().resetDashboardState();
+    const { unmount: unmountBadShCsi } = render(
+      <MemoryRouter initialEntries={['/?stock=sh000016.CSI&recordId=32']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(
+      await screen.findByText('历史报告 #32 的标的与 sh000016.CSI 不匹配（已拦截），且当前暂无 sh000016.CSI 的可用历史报告。'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('绝不应被未注册 .CSI 别名 sh000016.CSI 打开的上证50报告 #32')).not.toBeInTheDocument();
+    unmountBadShCsi();
+
+    // 2. Canonical URL /?stock=AAPL with older AAPL in stockBar and newer AAPL.US on backend, plus /?stock=HK00700&recordId=999 with newer HK.00700
+    useStockPoolStore.getState().resetDashboardState();
+    const olderAapl100 = {
+      meta: {
+        id: 100,
+        queryId: 'q-aapl-100',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-01T10:00:00Z',
+      },
+      summary: {
+        analysisSummary: '侧栏旧 AAPL 报告 #100',
+        operationAdvice: '观望',
+        trendPrediction: '震荡',
+        sentimentScore: 55,
+      },
+    };
+    const newerAaplUs105 = {
+      meta: {
+        id: 105,
+        queryId: 'q-aapl-us-105',
+        stockCode: 'AAPL.US',
+        stockName: 'Apple',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-26T10:00:00Z',
+      },
+      summary: {
+        analysisSummary: '规范 URL /?stock=AAPL 也必须命中的最新 AAPL.US 报告 #105',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 89,
+      },
+    };
+    const newerHkDotReport208 = {
+      meta: {
+        id: 208,
+        queryId: 'q-hk-dot-208',
+        stockCode: 'HK.00700',
+        stockName: '腾讯控股',
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-26T12:00:00Z',
+      },
+      summary: {
+        analysisSummary: '规范 URL /?stock=HK00700&recordId=999 回退命中的最新 HK.00700 报告 #208',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 90,
+      },
+    };
+
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 1,
+      items: [
+        {
+          id: 100,
+          stockCode: 'AAPL',
+          stockName: 'Apple',
+          reportType: 'detailed',
+          sentimentScore: 55,
+          operationAdvice: '观望',
+          analysisCount: 1,
+          lastAnalysisTime: '2026-03-01T10:00:00Z',
+        },
+      ],
+    });
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string; stockCode?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      if (params.stockCode === 'AAPL') {
+        return Promise.resolve({
+          total: 1,
+          page: 1,
+          limit: 20,
+          items: [{ ...historyItem, id: 100, stockCode: 'AAPL', stockName: 'Apple', createdAt: '2026-03-01T10:00:00Z' }],
+        });
+      }
+      if (params.stockCode === 'AAPL.US') {
+        return Promise.resolve({
+          total: 1,
+          page: 1,
+          limit: 20,
+          items: [{ ...historyItem, id: 105, stockCode: 'AAPL.US', stockName: 'Apple', createdAt: '2026-03-26T10:00:00Z' }],
+        });
+      }
+      if (params.stockCode === 'HK00700') {
+        return Promise.resolve({
+          total: 1,
+          page: 1,
+          limit: 20,
+          items: [{ ...historyItem, id: 200, stockCode: 'HK00700', stockName: '腾讯控股', createdAt: '2026-03-01T10:00:00Z' }],
+        });
+      }
+      if (params.stockCode === 'HK.00700') {
+        return Promise.resolve({
+          total: 1,
+          page: 1,
+          limit: 20,
+          items: [{ ...historyItem, id: 208, stockCode: 'HK.00700', stockName: '腾讯控股', createdAt: '2026-03-26T12:00:00Z' }],
+        });
+      }
+      return Promise.resolve({ total: 0, page: 1, limit: 20, items: [] });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 105) return Promise.resolve(newerAaplUs105);
+      if (recordId === 100) return Promise.resolve(olderAapl100);
+      if (recordId === 208) return Promise.resolve(newerHkDotReport208);
+      return Promise.reject({ response: { status: 404, data: { message: 'Not found' } } });
+    });
+
+    const { unmount: unmountCanonicalAapl } = render(
+      <MemoryRouter initialEntries={['/?stock=AAPL']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('规范 URL /?stock=AAPL 也必须命中的最新 AAPL.US 报告 #105')).toBeInTheDocument();
+    unmountCanonicalAapl();
+
+    useStockPoolStore.getState().resetDashboardState();
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    const { unmount: unmountCanonicalHk } = render(
+      <MemoryRouter initialEntries={['/?stock=HK00700&recordId=999']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(
+      await screen.findByText('规范 URL /?stock=HK00700&recordId=999 回退命中的最新 HK.00700 报告 #208'),
+    ).toBeInTheDocument();
+    unmountCanonicalHk();
+
+    // 3. Fallback index mode never silently renders a DIFFERENT index (`sh000300`) when ID #10 of `sz399999.SZ` is reused
+    useStockPoolStore.getState().resetDashboardState();
+    stockIndexItems = [];
+    stockIndexFallback = true;
+    stockIndexLoaded = false;
+
+    vi.mocked(historyApi.getList).mockImplementation((params: { reportType?: string; stockCode?: string } = {}) => {
+      if (params.reportType === 'market_review') {
+        return Promise.resolve({ total: 0, page: 1, limit: 10, items: [] });
+      }
+      if (params.stockCode === 'sz399999.SZ' || params.stockCode === 'sz399999') {
+        return Promise.resolve({
+          total: 1,
+          page: 1,
+          limit: 1,
+          items: [{ ...historyItem, id: 10, stockCode: 'sz399999', stockName: '测试深证指数', assetType: 'index' }],
+        });
+      }
+      return Promise.resolve({ total: 0, page: 1, limit: 20, items: [] });
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 10
+        ? Promise.resolve({
+            ...csi300Report,
+            meta: { ...csi300Report.meta, id: 10 },
+            summary: { ...csi300Report.summary, analysisSummary: '主键复用后的异指数 sh000300（严禁被 sz399999.SZ 误展示）' },
+          })
+        : Promise.reject({ response: { status: 404 } })
+    ));
+
+    const { unmount: unmountFallbackIndexReuse } = render(
+      <MemoryRouter initialEntries={['/?stock=sz399999.SZ']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(10));
+    expect(screen.queryByText('主键复用后的异指数 sh000300（严禁被 sz399999.SZ 误展示）')).not.toBeInTheDocument();
+    unmountFallbackIndexReuse();
+
+    // 4. Watchlist batch analyze unpins matching pinned snapshot #101 (`600519`) so completed task auto-selects #206
+    useStockPoolStore.getState().resetDashboardState();
+    stockIndexFallback = false;
+    stockIndexLoaded = true;
+    const pinnedMoutai101 = {
+      meta: {
+        id: 101,
+        queryId: 'q-101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-10T08:00:00Z',
+      },
+      summary: {
+        analysisSummary: '自选批量分析前的茅台锁定快照 #101',
+        operationAdvice: '买入',
+        trendPrediction: '看多',
+        sentimentScore: 84,
+      },
+    };
+    const batchCompletedMoutai206 = {
+      meta: {
+        id: 206,
+        queryId: 'q-206',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+        reportType: 'detailed' as const,
+        reportLanguage: 'zh' as const,
+        createdAt: '2026-03-26T14:00:00Z',
+      },
+      summary: {
+        analysisSummary: '自选批量分析完成后自动切换的茅台新报告 #206',
+        operationAdvice: '加仓',
+        trendPrediction: '看多',
+        sentimentScore: 91,
+      },
+    };
+    vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue(['600519', 'AAPL']);
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{ ...historyItem, id: 101, stockCode: '600519', stockName: '贵州茅台' }],
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 101 ? Promise.resolve(pinnedMoutai101) : Promise.resolve(batchCompletedMoutai206)
+    ));
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      accepted: [
+        { taskId: 'batch-600519', stockCode: '600519', status: 'pending', assetType: 'stock' },
+        { taskId: 'batch-aapl', stockCode: 'AAPL', status: 'pending', assetType: 'stock' },
+      ],
+      duplicates: [],
+      message: '已提交 2 个任务',
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/?stock=600519&recordId=101']}>
+        <HomePage />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('自选批量分析前的茅台锁定快照 #101')).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole('button', { name: '自选' }));
+    const analyzeAllBtn = await screen.findByRole('button', { name: '分析全部' });
+    await waitFor(() => expect(analyzeAllBtn).not.toBeDisabled());
+    fireEvent.click(analyzeAllBtn);
+
+    await waitFor(() => expect(vi.mocked(analysisApi.analyzeAsync)).toHaveBeenCalled());
+
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 206, stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-26T14:00:00Z' },
+        { ...historyItem, id: 101, stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-10T08:00:00Z' },
+      ],
+    });
+    const batchStreamOptions = vi.mocked(useTaskStream).mock.calls.at(-1)?.[0];
+    await act(async () => {
+      batchStreamOptions?.onTaskCompleted?.({
+        taskId: 'batch-600519',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        status: 'completed',
+        progress: 100,
+        reportType: 'detailed',
+        createdAt: '2026-03-26T14:00:00Z',
+      });
+    });
+
+    expect(await screen.findByText('自选批量分析完成后自动切换的茅台新报告 #206')).toBeInTheDocument();
+  });
 });
