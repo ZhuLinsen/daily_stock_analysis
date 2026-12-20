@@ -278,3 +278,114 @@ def test_comparison_scope_excludes_rejected_switch(message):
     result = decide_chat_object(message, None, *_stock_lookup())
     assert result.kind == "compare"
     assert {item.stock_code for item in result.participants} == {"000858", "600809"}
+
+
+@pytest.mark.parametrize(("message", "kind", "code", "participants"), [
+    # 1) CRLF, trailing spaces before newline, "除非", and mixed EN/CN conditionals
+    ("如果当前没有主标的，\r\n600519现在能买吗？", "clarify", None, ()),
+    ("如果当前没有主标的， \n600519现在能买吗？", "clarify", None, ()),
+    ("除非当前没有主标的，600519现在能买吗？", "clarify", None, ()),
+    ("If there is no active stock, 600519现在能买吗？", "clarify", None, ()),
+    ("如果不分析贵州茅台会怎样？\r\n分析五粮液", "confirm", "000858", ()),
+    # 2) Outer attribution/modal/question scope across 但/但是/不过/而是 & message-wide ASCII quotes
+    ("他说他不分析600519但会分析000858", "clarify", None, ()),
+    ("是否不分析600519但是分析000858？", "clarify", None, ()),
+    ("为什么不分析600519而是分析000858？", "clarify", None, ()),
+    ("他说不分析贵州茅台但是要比较五粮液和山西汾酒", "clarify", None, ()),
+    ('他说:"先观望。分析600519"', "clarify", None, ()),
+    ("他说:'先观望。分析600519'", "clarify", None, ()),
+    ('他说:"先观望。"\n分析600519', "confirm", "600519", ()),
+    # 3) Strict unindexed English display-name validation & multi-sentence rejection
+    ("Please analyze Apple once approved(AAPL) in depth", "maintain", None, ()),
+    ("Please analyze Apple Once Approved(AAPL) in depth", "maintain", None, ()),
+    ("Please analyze Only When Empty(AAPL) in depth", "maintain", None, ()),
+    ("Please analyze 仅在空仓时(AAPL) in depth", "maintain", None, ()),
+    ("Analyze AAPL. Analyze Alphabet(GOOGL) in depth", "clarify", None, ()),
+    ("Please analyze Do something. Analyze Alphabet(GOOGL) in depth", "maintain", None, ()),
+    # 4) "另外" question retention & affirmative + subject-question multi-target ambiguity
+    ("我有两个问题：\n600519现在能买吗？\n另外请问000858现在能买吗？", "clarify", None, ()),
+    ("600519现在能买吗？请分析000858", "clarify", None, ()),
+    ("600519现在能买吗？请分析600519", "confirm", "600519", ()),
+    ("600519现在能买吗？还是换成000858吧", "confirm", "000858", ()),
+    # 5) Denied comparison noun phrase & multi-comparison scoping inside one clause
+    ("不分析600519和000858的对比数据，只分析600809", "confirm", "600809", ()),
+    ("不分析600519和000858的对比数据", "maintain", None, ()),
+    ("分析600519和000858的对比数据", "compare", None, ("600519", "000858")),
+    ("比较600519和000858不要比较600809和300750", "compare", None, ("600519", "000858")),
+    ("不要比较600809和300750直接比较600519和000858", "compare", None, ("600519", "000858")),
+    # 6) English denied/hypothetical comparisons & pseudo-ticker suppression (VS, I, DEPTH)
+    ("Do not compare AAPL vs NVDA", "maintain", None, ()),
+    ("Don't compare AAPL vs NVDA", "maintain", None, ()),
+    ("Do not analyze AAPL vs NVDA", "maintain", None, ()),
+    ("If I compare AAPL vs NVDA, what happens?", "clarify", None, ()),
+    ("Please analyze AAPL vs. TSLA in depth", "compare", None, ("AAPL", "TSLA")),
+    ("Please analyze AAPL VS TSLA in depth", "compare", None, ("AAPL", "TSLA")),
+    ("Please analyze VS in depth", "confirm", "VS", ()),
+    ("Compare AAPL vs NVDA do not compare TSLA vs META", "compare", None, ("AAPL", "NVDA")),
+    # 7) Registered stock "值得买" (300785) vs buy/compare predicates
+    ("600519现在值得买吗？", "confirm", "600519", ()),
+    ("不分析行业走势但仍请比较五粮液和山西汾酒哪个更值得买", "compare", None, ("000858", "600809")),
+    ("五粮液和山西汾酒哪只值得买？", "compare", None, ("000858", "600809")),
+    ("值得买吗？", "maintain", None, ()),
+    ("分析值得买", "confirm", "300785", ()),
+    ("值得买", "confirm", "300785", ()),
+    ("值得买现在能买吗？", "confirm", "300785", ()),
+    ("值得买现在值得买吗？", "confirm", "300785", ()),
+    # 8) Bundled names with inner parentheses & corporate suffixes with commas
+    ("Please analyze ADOBE (NAS)(ADBE) in depth", "confirm", "ADBE", ()),
+    ("Please analyze 香格里拉(亚洲)(HK00069) in depth", "confirm", "HK00069", ()),
+    ("Please analyze Apple, Inc.(AAPL) in depth", "confirm", "AAPL", ()),
+    ("Please analyze Meta Platforms, Inc.(META) in depth", "confirm", "META", ()),
+    ("Please analyze JPMorgan Chase & Co.(JPM) in depth", "confirm", "JPM", ()),
+    ("Please analyze Apple, Inc.(MSFT) in depth", "clarify", None, ()),
+    ("Please analyze Chase Corp(JPM) in depth", "clarify", None, ()),
+    # 9) Sentence-ending period after explicit stock codes
+    ("Analyze AAPL.", "confirm", "AAPL", ()),
+    ("Analyze BRK.B.", "confirm", "BRK.B", ()),
+    ("Analyze 600519.", "confirm", "600519", ()),
+    ("Analyze 600519.SH.", "confirm", "600519", ()),
+    ("Analyze AAPL..", "maintain", None, ()),
+    # 10) Positive-then-denied boundaries & local scoping of "别"/"不要"
+    ("分析000858不分析600519", "confirm", "000858", ()),
+    ("只分析000858不要分析600519", "confirm", "000858", ()),
+    ("分析000858而不分析600519", "confirm", "000858", ()),
+    ("别看600519只分析000858", "confirm", "000858", ()),
+    ("分析600519或者不分析000858", "clarify", None, ()),
+    # 11) "不需要再分析" denial vs double-negation forms
+    ("不需要再分析600519", "maintain", None, ()),
+    ("不可能不分析600519", "confirm", "600519", ()),
+    ("不应该不分析600519", "confirm", "600519", ()),
+    ("没理由不分析600519", "confirm", "600519", ()),
+    ("不应该分析600519", "maintain", None, ()),
+    # 12) Full registered names starting with conditional chars ("若羽臣", "IF Bancorp")
+    ("不分析 若羽臣，分析五粮液", "confirm", "000858", ()),
+    ("若羽臣暂不分析，分析五粮液", "confirm", "000858", ()),
+    ("若羽臣暂不分析但五粮液现在能买吗？", "confirm", "000858", ()),
+    ("分析 IF Bancorp", "confirm", "IROQ", ()),
+])
+def test_pr2859_round2_edge_cases_and_regression_guards(message, kind, code, participants):
+    registry, lookup = _stock_lookup()
+    current = decide_chat_object("分析 MSFT", None, registry, lookup).target.identity
+    result = decide_chat_object(message, current, registry, lookup)
+    assert result.kind == kind
+    assert (result.target.identity.stock_code if result.target else None) == code
+    assert tuple(item.stock_code for item in result.participants) == participants
+
+
+def test_stock_scope_spans_allow_sentence_period_and_exclude_english_compare_noise():
+    from src.agent.stock_scope import extract_stock_code_spans, extract_stock_code_tokens
+
+    assert extract_stock_code_tokens("Analyze AAPL.") == ["AAPL"]
+    assert extract_stock_code_tokens("Analyze BRK.B.") == ["BRK.B"]
+    assert extract_stock_code_tokens("Analyze 600519.") == ["600519"]
+    assert extract_stock_code_tokens("Analyze 600519.SH.") == ["600519.SH"]
+    assert extract_stock_code_tokens("Analyze 600519.FOO") == []
+    assert extract_stock_code_tokens("price is 12345.67") == []
+    assert extract_stock_code_tokens("Do not compare AAPL vs NVDA") == ["AAPL", "NVDA"]
+    assert extract_stock_code_tokens("If I compare AAPL vs NVDA, what happens?") == ["AAPL", "NVDA"]
+    assert extract_stock_code_tokens("Please analyze AAPL vs. TSLA in depth") == ["AAPL", "TSLA"]
+    assert extract_stock_code_tokens("Please analyze aapl vs. tsla in depth") == ["aapl", "tsla"]
+    assert extract_stock_code_tokens("Please analyze VS in depth") == ["VS"]
+    assert [tok for _s, _e, tok in extract_stock_code_spans("Analyze AAPL. Analyze Alphabet(GOOGL) in depth")] == [
+        "AAPL", "GOOGL",
+    ]

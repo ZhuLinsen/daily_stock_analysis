@@ -61,6 +61,7 @@ SWITCH_CLEANUP_KEYS = {
 }
 
 _STRONG_COMPARE_PATTERN = re.compile(r"比较|对比|vs\b|和[^，。,.!?！？]{0,40}比", re.IGNORECASE)
+_CN_STRONG_COMPARE_PATTERN = re.compile(r"比较|对比|和[^，。,.!?！？]{0,40}比")
 _WEAK_COMPARE_HINT_PATTERN = re.compile(r"差异(?!化)|区别|不同|相比|对照|比一比")
 _CHOICE_COMPARE_PATTERN = re.compile(r"哪个|哪只|哪一个|谁更|更值得|更适合|怎么选|选哪|二选一")
 _LINKED_COMPARE_PATTERN = re.compile(
@@ -68,12 +69,31 @@ _LINKED_COMPARE_PATTERN = re.compile(
 )
 _SWITCH_PATTERN = re.compile(r"换成|改看|分析|看看|研究|诊断")
 _LOWERCASE_TICKER_PATTERN = re.compile(r"(?<![a-zA-Z.])([a-z]{2,5}(?:\.[a-z]{1,2})?)(?![a-zA-Z0-9])")
+_VS_OPERAND_PATTERN = re.compile(
+    r"(?:(?<![a-zA-Z0-9_.])(?P<left>[a-z]{2,5}(?:\.[a-z]{1,2})?)[ \t]+)?(?i:vs\.?|versus)"
+    r"(?:[ \t]+(?P<right>[a-z]{2,5}(?:\.[a-z]{1,2})?)(?![a-zA-Z0-9_])(?!\.[a-zA-Z0-9_]))?"
+)
 _EXCHANGE_TOKEN_CANDIDATES = {"SH", "SZ", "BJ", "HK", "SS"}
+_ENGLISH_PROSE_DENIED_TOKENS = {"I", "VERSUS", "DEPTH"}
 _CONTEXTUAL_INDICATOR_TOKENS = {"MA"}
 _INDICATOR_CONTEXT_PATTERN = re.compile(
     r"指标|均线|移动平均|排列|多头|空头|金叉|死叉|支撑|压力|MA\d|SMA|EMA",
     re.IGNORECASE,
 )
+
+
+def _is_vs_connector_span(text: str, start: int, end: int, raw: str) -> bool:
+    """Return True when 'vs'/'VS' acts as a comparison connector, not ticker VS."""
+    if raw.upper() != "VS":
+        return False
+    if raw.islower():
+        return True
+    before = text[:start]
+    after = text[end:]
+    return bool(
+        re.search(r"[A-Z0-9\u4e00-\u9fff][ \t]+$", before)
+        and re.match(r"\.?[ \t]+(?:[A-Z0-9\u4e00-\u9fff]|(?:[sS][hHzZ]|[bB][jJ]|[hH][kK])\d)", after)
+    )
 
 def _has_ascii_token_boundaries(text: str, start: int, end: int) -> bool:
     def _is_word_char(char: str) -> bool:
@@ -201,7 +221,7 @@ def _normalize_stock_code(value: Any, registry: Optional[Any] = None) -> str:
 
 def _is_denied_candidate(candidate: str, text: str = "") -> bool:
     token = candidate.strip().upper()
-    if token in _EXCHANGE_TOKEN_CANDIDATES:
+    if token in _EXCHANGE_TOKEN_CANDIDATES or token in _ENGLISH_PROSE_DENIED_TOKENS:
         return True
     if token in _CONTEXTUAL_INDICATOR_TOKENS and _INDICATOR_CONTEXT_PATTERN.search(text or ""):
         return True
@@ -260,37 +280,64 @@ def extract_stock_codes(text: str, registry: Optional[Any] = None) -> List[str]:
 
     if (
         _SWITCH_PATTERN.search(text)
-        or _STRONG_COMPARE_PATTERN.search(text)
+        or _CN_STRONG_COMPARE_PATTERN.search(text)
         or _WEAK_COMPARE_HINT_PATTERN.search(text)
         or _CHOICE_COMPARE_PATTERN.search(text)
     ):
         for match in _LOWERCASE_TICKER_PATTERN.finditer(text):
-            _append_candidate(candidates, match.group(1), text, registry)
+            raw = match.group(1)
+            if not _is_vs_connector_span(text, match.start(1), match.end(1), raw):
+                _append_candidate(candidates, raw, text, registry)
+    elif _STRONG_COMPARE_PATTERN.search(text):
+        for match in _VS_OPERAND_PATTERN.finditer(text):
+            for group_name in ("left", "right"):
+                raw = match.group(group_name)
+                if raw and not _is_vs_connector_span(
+                    text, match.start(group_name), match.end(group_name), raw
+                ):
+                    _append_candidate(candidates, raw, text, registry)
 
     return candidates
 
 
 def extract_stock_code_spans(text: str) -> List[tuple[int, int, str]]:
     """Actual whole-token occurrences in the supplied text's coordinates."""
+    source = text or ""
     numeric = re.compile(
         r"(?<![a-zA-Z0-9_.])(?:"
         r"(?:sh|sz|bj|csi)\d{6}|hk\d{4,5}|"
         r"\d{1,6}\.(?:SH|SZ|SS|BJ|HK|KS|KQ|TW|T|CSI)|\d{5,6}"
-        r")(?![a-zA-Z0-9_.])", re.IGNORECASE,
+        r")(?![a-zA-Z0-9_])(?!\.[a-zA-Z0-9_])", re.IGNORECASE,
     )
-    ticker = re.compile(r"(?<![a-zA-Z0-9_.])(?:us)?[A-Z]{1,5}(?:\.[A-Z]{1,2})?(?![a-zA-Z0-9_.])")
-    matches = [(match.start(), match.end(), match.group()) for match in numeric.finditer(text or "")]
-    for match in ticker.finditer(text or ""):
+    ticker = re.compile(
+        r"(?<![a-zA-Z0-9_.])(?:us)?[A-Z]{1,5}(?:\.[A-Z]{1,2})?(?![a-zA-Z0-9_])(?!\.[a-zA-Z0-9_])"
+    )
+    matches = [(match.start(), match.end(), match.group()) for match in numeric.finditer(source)]
+    for match in ticker.finditer(source):
         if not any(start <= match.start() and match.end() <= end for start, end, _token in matches):
             matches.append((match.start(), match.end(), match.group()))
-    if (_SWITCH_PATTERN.search(text or "") or _STRONG_COMPARE_PATTERN.search(text or "")
-            or _WEAK_COMPARE_HINT_PATTERN.search(text or "") or _CHOICE_COMPARE_PATTERN.search(text or "")):
-        for match in _LOWERCASE_TICKER_PATTERN.finditer(text or ""):
-            if (_has_ascii_token_boundaries(text, *match.span(1))
+    if (_SWITCH_PATTERN.search(source) or _CN_STRONG_COMPARE_PATTERN.search(source)
+            or _WEAK_COMPARE_HINT_PATTERN.search(source) or _CHOICE_COMPARE_PATTERN.search(source)):
+        for match in _LOWERCASE_TICKER_PATTERN.finditer(source):
+            if (_has_ascii_token_boundaries(source, *match.span(1))
                     and not any(start <= match.start(1) and match.end(1) <= end for start, end, _token in matches)):
                 matches.append((match.start(1), match.end(1), match.group(1)))
-    return [(start, end, token) for start, end, token in sorted(matches)
-            if not _is_denied_candidate(token, text)]
+    elif _STRONG_COMPARE_PATTERN.search(source):
+        for match in _VS_OPERAND_PATTERN.finditer(source):
+            for group_name in ("left", "right"):
+                raw = match.group(group_name)
+                if not raw:
+                    continue
+                span_start, span_end = match.span(group_name)
+                if (_has_ascii_token_boundaries(source, span_start, span_end)
+                        and not any(start <= span_start and span_end <= end for start, end, _token in matches)):
+                    matches.append((span_start, span_end, raw))
+    return [
+        (start, end, token)
+        for start, end, token in sorted(matches)
+        if not _is_denied_candidate(token, source)
+        and not _is_vs_connector_span(source, start, end, token)
+    ]
 
 
 def extract_stock_code_tokens(text: str) -> List[str]:

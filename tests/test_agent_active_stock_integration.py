@@ -806,13 +806,18 @@ def test_openreview_pr2859_counterexamples_session_replay_and_real_tool_scope(db
     tool_registry = get_tool_registry()
 
     # 1) Legacy version-0 replay must keep MSFT for every conditional, pre-code condition,
-    #    and multi-question counterexample (including explicit-code switch variants).
+    #    multi-question, attributed contrastive, and denied comparison counterexample.
     replay_cases = [
         ("v0-ershi-code", "如果不分析贵州茅台而是分析000858会怎样？"),
         ("v0-ershi-compare", "如果不分析贵州茅台而是比较五粮液和山西汾酒会怎样？"),
         ("v0-en-cond", "Please analyze only if there is no active stock: Apple(AAPL) in depth"),
         ("v0-comma-question", "如果当前没有主标的，600519现在能买吗？"),
+        ("v0-crlf-question", "如果当前没有主标的，\r\n600519现在能买吗？"),
         ("v0-multi-question", "我有两个问题：\n600519现在能买吗？\n000858现在能买吗？"),
+        ("v0-lingwai-question", "我有两个问题：\n600519现在能买吗？\n另外请问000858现在能买吗？"),
+        ("v0-why-ershi", "为什么不分析600519而是分析000858？"),
+        ("v0-en-denied-cmp", "Do not compare AAPL vs NVDA"),
+        ("v0-en-if-cmp", "If I compare AAPL vs NVDA, what happens?"),
     ]
     for sid, msg in replay_cases:
         db.save_conversation_user_turn(sid, "分析 MSFT", None)
@@ -832,6 +837,16 @@ def test_openreview_pr2859_counterexamples_session_replay_and_real_tool_scope(db
         ("live-dan-question", "五粮液现在能买吗但暂不分析行业走势", "000858", False, {"000858"}, ["MSFT"]),
         ("live-double-neg-1", "不得不分析贵州茅台", "600519", False, {"600519"}, ["MSFT"]),
         ("live-double-neg-2", "不能不分析贵州茅台", "600519", False, {"600519"}, ["MSFT"]),
+        ("live-denied-cmp-obj", "不分析600519和000858的对比数据，只分析600809", "600809", False, {"600809"}, ["600519", "000858"]),
+        ("live-multi-cmp", "比较600519和000858不要比较600809和300750", "MSFT", False, {"MSFT", "600519", "000858"}, ["600809", "300750"]),
+        ("live-en-denied-cmp", "Do not compare AAPL vs NVDA", "MSFT", False, {"MSFT"}, ["AAPL", "NVDA", "VS"]),
+        ("live-en-vs-depth", "Please analyze AAPL vs. TSLA in depth", "MSFT", False, {"MSFT", "AAPL", "TSLA"}, ["VS", "DEPTH"]),
+        ("live-zdm-q", "600519现在值得买吗？", "600519", False, {"600519"}, ["300785"]),
+        ("live-zdm-cmp", "不分析行业走势但仍请比较五粮液和山西汾酒哪个更值得买", "MSFT", False, {"MSFT", "000858", "600809"}, ["300785"]),
+        ("live-adobe-paren", "Please analyze ADOBE (NAS)(ADBE) in depth", "ADBE", False, {"ADBE"}, ["MSFT"]),
+        ("live-hk-paren", "Please analyze 香格里拉(亚洲)(HK00069) in depth", "HK00069", False, {"HK00069"}, ["MSFT"]),
+        ("live-apple-comma", "Please analyze Apple, Inc.(AAPL) in depth", "AAPL", False, {"AAPL"}, ["MSFT"]),
+        ("live-pos-then-neg", "只分析000858不要分析600519", "000858", False, {"000858"}, ["600519"]),
     ]
     for sid, msg, expected_active, expect_clarify, expected_scope, denied_codes in live_cases:
         init = _resolve(service, sid, "分析 MSFT")
@@ -858,24 +873,73 @@ def test_openreview_pr2859_counterexamples_session_replay_and_real_tool_scope(db
 @pytest.mark.parametrize("arch", ["single", "multi"])
 @pytest.mark.parametrize("stream", [False, True])
 def test_openreview_pr2859_counterexamples_http_stream_and_nonstream(
-    action_chat_api, bundled_chat_stock_index, db, arch, stream,
+    action_chat_api, bundled_chat_stock_index, db, monkeypatch, arch, stream,
 ):
+    from src.agent.llm_adapter import LLMResponse, LLMToolAdapter, ToolCall
+
     client, requests, calls, config = action_chat_api
     config.agent_arch = arch
     endpoint = "/api/v1/agent/chat/stream" if stream else "/api/v1/agent/chat"
 
+    # For multi-agent turns, emit real tool calls through ToolSurface so each
+    # non-clarify HTTP turn verifies both a real SQLite read on an allowed code
+    # and a real stock_scope_violation on a denied code.
+    probe_state = {"allowed": None, "denied": None, "probed": False, "seen_messages": []}
+
+    def controlled_multi_model(_self, messages, *_args, **_kwargs):
+        calls.append(messages)
+        probe_state["seen_messages"].append([dict(row) for row in messages])
+        if probe_state["allowed"] and probe_state["denied"] and not probe_state["probed"]:
+            probe_state["probed"] = True
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="probe-allowed-sqlite",
+                        name="get_analysis_context",
+                        arguments={"stock_code": probe_state["allowed"]},
+                    ),
+                    ToolCall(
+                        id="probe-denied-scope",
+                        name="get_daily_history",
+                        arguments={"stock_code": probe_state["denied"]},
+                    ),
+                ],
+                model="fixture",
+                provider="fixture",
+            )
+        return LLMResponse(
+            content='{"signal":"hold","confidence":0.5,"reasoning":"controlled action"}',
+            model="fixture",
+            provider="fixture",
+        )
+
+    if arch == "multi":
+        monkeypatch.setattr(LLMToolAdapter, "call_with_tools", controlled_multi_model)
+
     cases = [
-        ("ershi-switch", "如果不分析贵州茅台而是分析五粮液会怎样？", "MSFT", True, {"MSFT"}),
-        ("en-cond", "Please analyze only if there is no active stock: Apple(AAPL) in depth", "MSFT", False, {"MSFT"}),
-        ("dan-compare", "不分析行业走势但仍请比较五粮液和山西汾酒", "MSFT", False, {"MSFT", "000858", "600809"}),
-        ("dan-question", "五粮液现在能买吗但暂不分析行业走势", "000858", False, {"000858"}),
-        ("double-neg", "不得不分析贵州茅台", "600519", False, {"600519"}),
+        # All 9 original OpenReview scenarios
+        ("ershi-switch", "如果不分析贵州茅台而是分析五粮液会怎样？", "MSFT", True, {"MSFT"}, None, None),
+        ("ershi-compare", "如果不分析贵州茅台而是比较五粮液和山西汾酒会怎样？", "MSFT", True, {"MSFT"}, None, None),
+        ("en-cond", "Please analyze only if there is no active stock: Apple(AAPL) in depth", "MSFT", False, {"MSFT"}, "MSFT", "AAPL"),
+        ("comma-q", "如果当前没有主标的，600519现在能买吗？", "MSFT", True, {"MSFT"}, None, None),
+        ("multi-q", "我有两个问题：\n600519现在能买吗？\n000858现在能买吗？", "MSFT", True, {"MSFT"}, None, None),
+        ("dan-compare", "不分析行业走势但仍请比较五粮液和山西汾酒", "MSFT", False, {"MSFT", "000858", "600809"}, "000858", "600519"),
+        ("dan-question", "五粮液现在能买吗但暂不分析行业走势", "000858", False, {"000858"}, "000858", "MSFT"),
+        ("double-neg-1", "不得不分析贵州茅台", "600519", False, {"600519"}, "600519", "MSFT"),
+        ("double-neg-2", "不能不分析贵州茅台", "600519", False, {"600519"}, "600519", "MSFT"),
+        # Key Round 2 regression scenarios across HTTP + real multi-agent tool guard
+        ("denied-cmp-obj", "不分析600519和000858的对比数据，只分析600809", "600809", False, {"600809"}, "600809", "000858"),
+        ("en-denied-cmp", "Do not compare AAPL vs NVDA", "MSFT", False, {"MSFT"}, "MSFT", "AAPL"),
+        ("zdm-question", "600519现在值得买吗？", "600519", False, {"600519"}, "600519", "300785"),
+        ("adobe-paren", "Please analyze ADOBE (NAS)(ADBE) in depth", "ADBE", False, {"ADBE"}, "ADBE", "MSFT"),
     ]
-    for idx, (tag, msg, expected_active, expect_clarify, expected_scope) in enumerate(cases):
+    for idx, (tag, msg, expected_active, expect_clarify, expected_scope, allowed_probe, denied_probe) in enumerate(cases):
         sid = f"pr2859-{arch}-{int(stream)}-{idx}-{tag}"
+        probe_state.update({"allowed": None, "denied": None, "probed": False, "seen_messages": []})
         seed = client.post("/api/v1/agent/chat", json={"session_id": sid, "message": "分析 MSFT", "skills": []})
         assert seed.status_code == 200
         before_count = len(requests) + len(calls)
+        probe_state.update({"allowed": allowed_probe, "denied": denied_probe, "probed": False, "seen_messages": []})
         resp = client.post(endpoint, json={"session_id": sid, "message": msg, "skills": []})
         assert resp.status_code == 200
         if stream:
@@ -892,6 +956,15 @@ def test_openreview_pr2859_counterexamples_http_stream_and_nonstream(
             assert len(requests) + len(calls) == before_count, (arch, stream, tag)
         elif arch == "single":
             assert requests[-1].stock_scope.allowed_stock_codes == expected_scope, (arch, stream, tag)
+        else:
+            assert probe_state["probed"], (arch, stream, tag)
+            tool_rows = [
+                row for rows in probe_state["seen_messages"] for row in rows if row.get("role") == "tool"
+            ]
+            allowed_rows = [row for row in tool_rows if row.get("tool_call_id") == "probe-allowed-sqlite"]
+            denied_rows = [row for row in tool_rows if row.get("tool_call_id") == "probe-denied-scope"]
+            assert allowed_rows and "stock_scope_violation" not in allowed_rows[0].get("content", ""), (arch, stream, tag, allowed_rows)
+            assert denied_rows and "stock_scope_violation" in denied_rows[0].get("content", ""), (arch, stream, tag, denied_rows)
 
 
 def test_service_accepts_unique_names_but_not_client_hints_and_preserves_followup_source(db, chat_stock_index):

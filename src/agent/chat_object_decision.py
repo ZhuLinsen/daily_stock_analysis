@@ -152,106 +152,184 @@ def object_mentions(text: str, registry: IndexRegistry, lookup: dict) -> tuple[O
 
 
 _OPERATIONS = re.compile(r"换成|改看|切换到|分析|看看|研究|诊断|看")
-_SWITCHES = {"换成", "改看", "切换到"}
-_SENTENCE = re.compile(r"[。！？!?；;]|(?<![，,:：])\n")
-_CLAUSE = re.compile(r"[，。！？!?；;,\n]|而是|但是|但|不过")
-_ASIDE = re.compile(_CLAUSE.pattern + r"|顺带|顺便|另外|然后|并(?:且)?(?:比较|对比)")
-_CONDITIONAL_MARKER = re.compile(r"如果|假如|假设|倘若|若是|(?:^|[\s，,；;])若")
-_UNCERTAIN_MODAL_MARKER = re.compile(r"是否|要不要|能否|可否")
-_ATTRIBUTION_MARKER = re.compile(r"他说|她说|引用")
-_DIRECT_DENIAL_PREFIX = re.compile(r"(?:不要|别|不想|不必|不用|无需|禁止|不打算|不准备|不考虑)[^，。！？!?；;,\n]*$")
-_DOUBLE_NEGATION_OR_SUGGESTION = re.compile(
-    r"(?:不[得能可敢会愿是要]不|并非不|并不是不|未尝不|无不|莫不|要不|何不)(?:再)?\s*$"
-)
-_ENGLISH_REQUEST = re.compile(
-    r"\s*(?:please[ \t]+)?analyze[ \t]+(?:(?P<label>\S[^()\n]*?)\()?"
-    r"(?P<code>[\w.^-]+?)(?(label)\))(?:[ \t]+in[ \t]+depth)?[.!。]?\s*",
+_COMPARE_OPS = re.compile(r"比较|对比|比一比|(?<![A-Za-z0-9_])compare(?![A-Za-z0-9_])", re.IGNORECASE)
+_ENGLISH_DENIED_OPS = re.compile(
+    r"(?<![A-Za-z0-9_])(?:analyze|check|look[ \t]+at|switch[ \t]+to)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
-_ENGLISH_LABEL_DISALLOWED_PUNCT = re.compile(r"[,，;；!?！？:：\"“”‘’「」\r\n]")
+_PRIOR_OP_BOUNDARY = re.compile(
+    r"换成|改看|切换到|分析|看看|研究|诊断|看|比较|对比|比一比|"
+    r"(?<![A-Za-z0-9_])(?:compare|analyze|check|look[ \t]+at|switch[ \t]+to)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_SWITCHES = {"换成", "改看", "切换到"}
+_SENTENCE_BREAK = re.compile(r"[。！？!?；;\n]")
+_CLAUSE = re.compile(r"[，。！？!?；;,\n]|而是|但是|但|不过")
+_ASIDE = re.compile(_CLAUSE.pattern + r"|顺带|顺便|另外|然后|并(?:且)?(?:比较|对比)")
+_CONDITIONAL_MARKER = re.compile(
+    r"如果|假如|假设|倘若|若是|除非|(?:^|[\s，,；;])若"
+    r"|(?<![A-Za-z0-9_])(?:if|unless|whether|assuming|suppose|supposing)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_UNCERTAIN_MODAL_MARKER = re.compile(r"是否|要不要|能否|可否|为什么")
+_ATTRIBUTION_MARKER = re.compile(
+    r"他说|她说|引用|(?<![A-Za-z0-9_])(?:he|she|they)[ \t]+said(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_DIRECT_DENIAL_PREFIX = re.compile(
+    r"(?:不要|别|不想|不必|不用|无需|不需要|没必要|无须|禁止|不打算|不准备|不考虑|不可能|不应该|不该|暂不|不再)"
+    r"[^，。！？!?；;,\n]*$"
+    r"|(?<![A-Za-z0-9_])(?:do[ \t]+not|don't|dont|never|stop|avoid|no[ \t]+longer|not[ \t]+to|not)"
+    r"(?![A-Za-z0-9_])[^，。！？!?；;,\n]*$",
+    re.IGNORECASE,
+)
+_DOUBLE_NEGATION_OR_SUGGESTION = re.compile(
+    r"(?:不[得能可敢会愿是要]不|不可能不|不应该不|不该不|并非不|并不是不|未尝不|"
+    r"无不|莫不|没有?理由不|要不|何不)(?:再|先|继续)?\s*$"
+)
+_ENGLISH_REQUEST = re.compile(
+    r"\s*(?:please[ \t]+)?analyze[ \t]+"
+    r"(?:(?P<label>\S[^\n]*?)\()?"
+    r"(?P<code>[\w.^-]*[\w^-])(?(label)\))"
+    r"(?:[ \t]+in[ \t]+depth)?[.!。]?\s*",
+    re.IGNORECASE,
+)
+_CORPORATE_SUFFIX = re.compile(
+    r"(?:[ \t]*,[ \t]*|[ \t]+)(?:"
+    r"inc\.?|corp\.?|corporation|ltd\.?|limited|llc|l\.l\.c\.|plc|p\.l\.c\.|"
+    r"co\.?|&\s*co\.?|company|holdings?|group|adr(?:\s+\d+:\d+)?|"
+    r"spn\.?\s*adr(?:\s+\d+:\d+)?|class\s+[a-z]|"
+    r"n\.v\.|nv|s\.a\.|sa|se|ag|l\.p\.|lp"
+    r")\s*$",
+    re.IGNORECASE,
+)
+_INDEX_NAME_TRAILER = re.compile(
+    r"(?:[ \t]+(?:'[a-z]'|[a-z]|\((?:nas|nys|otc|ase|arca|bats)\)))\s*$",
+    re.IGNORECASE,
+)
+_ENGLISH_LABEL_DISALLOWED_PUNCT = re.compile(r"[,，;；!?！？:：\"“”‘’「」()\r\n]")
 _ENGLISH_LABEL_CLAUSE_WORDS = re.compile(
     r"(?:(?<![A-Za-z0-9_])(?:"
     r"if|only|unless|whether|when|while|whenever|assuming|suppose|supposing|"
-    r"provided|should|would|could|might|may|can|not|no|never|don't|dont|"
-    r"without|instead|rather|except|but|however|although|though|because|"
-    r"since|or|vs|versus|compare|switch|change|keep|active|there|is|are|"
-    r"was|were|be|been|do|does|did|my|our|your|his|her|their|me|us|him|them|"
-    r"he|she|they|someone|said|told|asked|ask|quote|quoted|about|want|wants|"
-    r"need|needs|think|thinks|buy|sell|hold|check|why|what|how|where"
+    r"provided|once|approved|after|before|until|during|should|would|could|might|"
+    r"may|can|not|no|never|don't|dont|without|instead|rather|except|but|however|"
+    r"although|though|because|since|or|vs|versus|compare|analyze|switch|change|"
+    r"keep|active|there|is|are|was|were|be|been|do|does|did|my|our|your|his|"
+    r"her|their|me|us|him|them|he|she|they|someone|said|told|asked|ask|quote|"
+    r"quoted|about|want|wants|need|needs|think|thinks|buy|sell|hold|check|why|"
+    r"what|how|where"
     r")(?![A-Za-z0-9_]))"
-    r"|(?:如果|假如|假设|是否|要不要|能否|可否|不要|别|不想|不必|不用|无需|禁止|不分析|暂不|不再|或者|还是|比较|对比|他说|她说|引用)",
+    r"|(?:如果|假如|假设|除非|是否|要不要|能否|可否|不要|别|不想|不必|不用|无需|不需要|禁止|"
+    r"不分析|暂不|不再|或者|还是|比较|对比|他说|她说|引用|仅在|空仓|主标的)",
     re.IGNORECASE,
 )
+_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+_CJK_CLAUSE_CHARS = re.compile(r"[仅只在时当若如否不没无别吗呢的了后前请先再才就也都还把被给和与或但而因为所，。：；？！]")
+_ENGLISH_NAME_CONNECTORS = frozenset({"&", "of", "and", "for", "de", "la", "van", "von", "the"})
 _OBJECT_QUESTION = re.compile(r"\s*(?:现在|目前|当前)?(?:还)?(?:(?:能|可以|适合|值得)(?:买|卖|持有|投资)|(?:有)?什么|怎么样|如何)")
+_SUBJECT_QUESTION_PREFIX = re.compile(r"\s*(?:(?:另外|还有|并且|以及)\s*)?(?:请问\s*)?")
+_PREDICATE_WORTH_PATTERN = re.compile(
+    r"(?:(?:哪个|哪只|哪一个|谁|现在|目前|当前|它|这只|这个|这支|该股)\s*)?"
+    r"(?:(?:还|更|最|不|值不|是否|到底|究竟)\s*)+值得(?:买|卖|持有|投资)"
+    r"|(?:哪个|哪只|哪一个|谁|现在|目前|当前|它|这只|这个|这支|该股)\s*值得(?:买|卖|持有|投资)"
+    r"|(?<![分析看查问换])值得(?:买|卖|持有|投资)[吗呢？?]"
+)
 
 
-def _has_open_ascii_quote(text: str, pos: int, sentence_start: int) -> bool:
-    segment = text[sentence_start:pos]
+def _sentence_start(text: str, pos: int) -> int:
+    for match in reversed(list(_SENTENCE_BREAK.finditer(text[:pos]))):
+        if match.group() == "\n":
+            before = text[:match.start()].rstrip(" \t")
+            if before.endswith(("，", ",", ":", "：")):
+                continue
+        return match.end()
+    return 0
+
+
+def _mask_spans(text: str, start: int, end: int, spans: tuple[tuple[int, int], ...]) -> str:
+    segment = text[start:end]
+    if not segment or not spans:
+        return segment
+    chars = list(segment)
+    for span_start, span_end in spans:
+        overlap_start = max(span_start, start)
+        overlap_end = min(span_end, end)
+        if overlap_start < overlap_end:
+            for idx in range(overlap_start - start, overlap_end - start):
+                chars[idx] = "_"
+    return "".join(chars)
+
+
+def _has_open_ascii_quote(text: str, pos: int) -> bool:
+    segment = text[:pos]
     if segment.count('"') % 2:
         return True
-    # Ignore contractions/possessives like Apple's or don't when counting single quotes.
-    single_quotes = re.findall(r"(?<![A-Za-z])'|'(?![A-Za-z])", segment)
-    return bool(len(single_quotes) % 2)
+    # Track single-quoted spans message-wide while ignoring contractions and
+    # possessives such as Apple's, don't, or investors'.
+    in_single = False
+    for idx, ch in enumerate(segment):
+        if ch != "'":
+            continue
+        prev_ch = segment[idx - 1] if idx > 0 else ""
+        next_ch = segment[idx + 1] if idx + 1 < len(segment) else ""
+        prev_alnum = prev_ch.isascii() and prev_ch.isalnum()
+        next_alnum = next_ch.isascii() and next_ch.isalnum()
+        if not in_single:
+            if not prev_alnum and next_ch and not next_ch.isspace():
+                in_single = True
+        else:
+            if prev_ch and not prev_ch.isspace() and not next_alnum:
+                in_single = False
+    return in_single
 
 
-def _qualification(text: str, operation) -> tuple[str, str]:
+def _qualification(text: str, operation, name_spans: tuple[tuple[int, int], ...] = ()) -> tuple[str, str]:
     pos = operation.start() if callable(getattr(operation, "start", None)) else operation.start
-    sent_boundaries = list(_SENTENCE.finditer(text[:pos]))
-    sentence_start = sent_boundaries[-1].end() if sent_boundaries else 0
-    sentence_prefix = text[sentence_start:pos]
+    sentence_start = _sentence_start(text, pos)
+    masked_sentence_prefix = _mask_spans(text, sentence_start, pos, name_spans)
 
     boundaries = list(_CLAUSE.finditer(text[:pos]))
     left = boundaries[-1].end() if boundaries else 0
     prefix = text[left:pos]
 
-    # Quotation marks and sentence-level conditionals/hypotheticals govern the
-    # entire sentence, including subclauses after commas, "而是", "但", or "不过".
+    # Quotation marks, conditionals, outer attribution, and outer modal/question
+    # scope govern the whole sentence across commas, "而是", "但", and "不过".
     if (
         any(text.rfind(opening, 0, pos) > text.rfind(closing, 0, pos)
             for opening, closing in (("“", "”"), ("「", "」"), ("‘", "’")))
-        or _has_open_ascii_quote(text, pos, sentence_start)
+        or _has_open_ascii_quote(text, pos)
     ):
         return "uncertain", prefix
-    if _CONDITIONAL_MARKER.search(sentence_prefix):
-        return "uncertain", prefix
-
-    # Contrastive "而是" links two halves of one predicate, and ", 还是" continues
-    # an outer modal choice question; propagate outer uncertainty/attribution.
-    if boundaries and (
-        boundaries[-1].group() == "而是"
-        or (boundaries[-1].group() in {",", "，"} and re.match(r"\s*还是", prefix))
-        or (boundaries[-1].group() == "\n" and text[:boundaries[-1].start()].rstrip().endswith((":", "：")))
+    if (
+        _CONDITIONAL_MARKER.search(masked_sentence_prefix)
+        or _UNCERTAIN_MODAL_MARKER.search(masked_sentence_prefix)
+        or _ATTRIBUTION_MARKER.search(masked_sentence_prefix)
     ):
-        prev_idx = len(boundaries) - 2
-        if (
-            boundaries[-1].group() == "而是"
-            and prev_idx >= 0
-            and boundaries[prev_idx].group() in {",", "，"}
-            and not text[boundaries[prev_idx].end():boundaries[-1].start()].strip()
-        ):
-            prev_idx -= 1
-        antecedent_start = boundaries[prev_idx].end() if prev_idx >= 0 else 0
-        antecedent = text[antecedent_start:boundaries[-1].start()]
-        if _UNCERTAIN_MODAL_MARKER.search(antecedent) or (
-            boundaries[-1].group() in {"而是", "\n"} and _ATTRIBUTION_MARKER.search(antecedent)
-        ):
-            return "uncertain", prefix
-
-    if _DIRECT_DENIAL_PREFIX.search(prefix) and not _DOUBLE_NEGATION_OR_SUGGESTION.search(prefix):
-        return "denied", prefix
-    if _UNCERTAIN_MODAL_MARKER.search(prefix) or _ATTRIBUTION_MARKER.search(prefix):
         return "uncertain", prefix
-    if re.search(r"不(?:再)?\s*$", prefix) and not _DOUBLE_NEGATION_OR_SUGGESTION.search(prefix):
+
+    # Scope local denial prefixes to the slice after any earlier operation verb
+    # in the same clause so "别看600519只分析000858" or "不要比较X直接比较Y"
+    # keeps the second operation affirmative.
+    local_start = left
+    for prior in _PRIOR_OP_BOUNDARY.finditer(text, left, pos):
+        if not any(s <= prior.start() and prior.end() <= e for s, e in name_spans):
+            local_start = prior.end()
+    local_prefix = text[local_start:pos]
+
+    if _DIRECT_DENIAL_PREFIX.search(local_prefix) and not _DOUBLE_NEGATION_OR_SUGGESTION.search(local_prefix):
         return "denied", prefix
-    if _STRONG_COMPARE_PATTERN.search(prefix):
+    if re.search(r"不(?:再)?\s*$", local_prefix) and not _DOUBLE_NEGATION_OR_SUGGESTION.search(local_prefix):
+        return "denied", prefix
+    if _STRONG_COMPARE_PATTERN.search(local_prefix):
         return "comparison", prefix
     return "affirmative", prefix
 
 
-def _target(text: str, operation, mentions) -> tuple[Optional[ObjectMention], bool]:
+def _target(text: str, operation, mentions, end_limit: Optional[int] = None) -> tuple[Optional[ObjectMention], bool]:
     start = operation.end()
-    boundary = _ASIDE.search(text, start)
-    end = boundary.start() if boundary else len(text)
+    limit = len(text) if end_limit is None else min(end_limit, len(text))
+    boundary = _ASIDE.search(text, start, limit)
+    end = boundary.start() if boundary else limit
     targets = [item for item in mentions if start <= item.start and item.end <= end]
     if not targets:
         return None, False
@@ -265,6 +343,88 @@ def _target(text: str, operation, mentions) -> tuple[Optional[ObjectMention], bo
     return next((item for item in targets if item.kind == "code"), targets[0]), True
 
 
+def _strip_corporate_suffixes(label: str, *, include_index_trailers: bool = False) -> str:
+    value = label.strip()
+    while value:
+        updated = _CORPORATE_SUFFIX.sub("", value).strip()
+        if include_index_trailers and updated == value:
+            updated = _INDEX_NAME_TRAILER.sub("", value).strip()
+        if updated == value:
+            break
+        value = updated
+    return value
+
+
+def _strip_leading_article(label: str) -> str:
+    return re.sub(r"(?i)^the[ \t]+", "", label.strip()).strip()
+
+
+def _lookup_name_matches_code(
+    name_key: str,
+    code_identity: StockIdentity,
+    registry: IndexRegistry,
+    lookup: dict,
+) -> Optional[bool]:
+    """Return True/False if name_key is in lookup['names'], or None if unindexed."""
+    rows = lookup["names"].get(name_key.casefold(), ())
+    if not rows:
+        return None
+    try:
+        return any(
+            kind == code_identity.asset_type
+            and validate_chat_identity(raw, registry, lookup) == code_identity
+            for raw, _label, kind in rows
+        )
+    except ValueError:
+        return False
+
+
+def _registered_labels_for_code(code: ObjectMention, lookup: dict) -> list[str]:
+    identity = code.identity
+    if identity is None:
+        return []
+    seen: list[str] = []
+    keys = {
+        code.raw.upper(),
+        identity.stock_code.upper(),
+        identity.canonical_id.upper(),
+    }
+    for key in keys:
+        for _raw, reg_label, kind in lookup["codes"].get(key, ()):
+            if kind == identity.asset_type and reg_label and reg_label not in seen:
+                seen.append(reg_label)
+    return seen
+
+
+def _is_valid_ascii_display_name(core: str) -> bool:
+    if not core or _ENGLISH_LABEL_DISALLOWED_PUNCT.search(core):
+        return False
+    # Reject sentence-breaking periods (". " or trailing ".") while allowing
+    # domain-like names ("Amazon.com") or initials ("J.P.").
+    if re.search(r"\.(?:\s|$)", core):
+        return False
+    if _ENGLISH_LABEL_CLAUSE_WORDS.search(core):
+        return False
+    tokens = core.split()
+    if not tokens or len(tokens) > 6:
+        return False
+    for idx, token in enumerate(tokens):
+        lower = token.casefold()
+        if lower in _ENGLISH_NAME_CONNECTORS:
+            if idx == 0 and lower != "the":
+                return False
+            if idx == len(tokens) - 1:
+                return False
+            continue
+        # Proper-noun / brand token: starts with uppercase or digit, or CamelCase
+        # brand like eBay / iPhone; reject plain lowercase prose words.
+        if token[0].islower() and not any(ch.isupper() for ch in token[1:]):
+            return False
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9&'.+/-]*", token):
+            return False
+    return True
+
+
 def _english_request(text: str, mentions, registry: IndexRegistry, lookup: dict) -> Optional[ObjectDecision]:
     """Match a complete code request or the Web report's name(code) form."""
     request = _ENGLISH_REQUEST.fullmatch(text)
@@ -275,57 +435,156 @@ def _english_request(text: str, mentions, registry: IndexRegistry, lookup: dict)
     if not code or not code.identity:
         return None
     if request["label"]:
-        label_raw = request["label"]
-        label = label_raw.strip()
+        label = request["label"].strip()
         if not label:
             return None
-        # Uppercase display names (APPLE, TESLA) can look like tickers. Only
-        # disregard the overlap when the index agrees with the explicit code.
-        rows = lookup["names"].get(label.casefold(), ())
-        if rows:
-            try:
-                matches = any(kind == code.identity.asset_type
-                              and validate_chat_identity(raw, registry, lookup) == code.identity
-                              for raw, _label, kind in rows)
-            except ValueError:
-                matches = False
-            if not matches:
-                return ObjectDecision("clarify")
-        else:
-            # Unindexed text before "(CODE)" must look like a plausible display
-            # name, not a conditional, negation, or prose clause.
-            if (
-                _ENGLISH_LABEL_DISALLOWED_PUNCT.search(label)
-                or _ENGLISH_LABEL_CLAUSE_WORDS.search(label)
-                or len(label.split()) > 6
-            ):
+        # 1) Exact registered name hit (including bundled names with inner
+        #    parentheses like "ADOBE (NAS)" or "香格里拉(亚洲)").
+        exact_match = _lookup_name_matches_code(label, code.identity, registry, lookup)
+        if exact_match is not None:
+            return ObjectDecision("confirm", target=code, changes_target=True) if exact_match else ObjectDecision("clarify")
+
+        # 2) Any conflicting explicit code mention inside the label is ambiguous
+        #    (e.g. "MSFT Corp(AAPL)" or "AAPL. Analyze Alphabet(GOOGL)").
+        label_start, label_end = request.span("label")
+        label_mentions = [
+            m for m in mentions if label_start <= m.start and m.end <= label_end
+        ]
+        if any(m.kind == "code" and m.identity != code.identity for m in label_mentions):
+            return ObjectDecision("clarify")
+
+        # 3) Check corporate-suffix-stripped label against lookup["names"] and
+        #    this code's own registered names (e.g. "Apple, Inc.", "Meta
+        #    Platforms, Inc.", "The Walt Disney Company", "Berkshire Hathaway",
+        #    "JPMorgan Chase & Co.").
+        core = _strip_corporate_suffixes(label)
+        core_no_article = _strip_leading_article(core)
+        for candidate in dict.fromkeys((core, core_no_article)):
+            if candidate and candidate.casefold() != label.casefold():
+                stripped_match = _lookup_name_matches_code(candidate, code.identity, registry, lookup)
+                if stripped_match is not None:
+                    return (
+                        ObjectDecision("confirm", target=code, changes_target=True)
+                        if stripped_match
+                        else ObjectDecision("clarify")
+                    )
+
+        registered_labels = _registered_labels_for_code(code, lookup)
+        registered_cores = {
+            _strip_leading_article(_strip_corporate_suffixes(reg_label, include_index_trailers=True)).casefold()
+            for reg_label in registered_labels
+        }
+        registered_cores.discard("")
+        compact_registered_cores = {re.sub(r"\s+", "", item) for item in registered_cores}
+        if (
+            core_no_article.casefold() in registered_cores
+            or re.sub(r"\s+", "", core_no_article.casefold()) in compact_registered_cores
+        ):
+            return ObjectDecision("confirm", target=code, changes_target=True)
+
+        # 4) Conflicting embedded name mentions in an unindexed label remain ambiguous.
+        if any(m.identity != code.identity for m in label_mentions):
+            return ObjectDecision("clarify")
+
+        # 4) Truly unindexed label: reject prose/conditionals strictly.
+        same_mentions = [m for m in label_mentions if m.identity == code.identity]
+        if same_mentions:
+            before_match = text[label_start:same_mentions[0].start].strip()
+            after_match = text[same_mentions[-1].end:label_end].strip()
+            if before_match.lower() not in ("", "the"):
                 return None
-            label_start, label_end = request.span("label")
-            label_mentions = [
-                m for m in mentions if label_start <= m.start and m.end <= label_end
-            ]
-            if any(m.identity != code.identity for m in label_mentions):
-                return ObjectDecision("clarify")
-            same_mentions = [m for m in label_mentions if m.identity == code.identity]
-            if same_mentions:
-                before_match = text[label_start:same_mentions[0].start].strip()
-                if before_match.lower() not in ("", "the"):
+            if after_match and _strip_corporate_suffixes("X " + after_match) != "X":
+                return None
+
+        if _CJK_CHAR.search(label):
+            # Unindexed CJK text before "(CODE)" is only plausible when the code
+            # has no conflicting registered name and the label has no clause words.
+            if registered_labels or _CJK_CLAUSE_CHARS.search(label) or len(label) > 12:
+                return None
+        else:
+            if not _is_valid_ascii_display_name(core):
+                return None
+            # When the code already has Latin registered names in the index, an
+            # unindexed ASCII label must share at least one meaningful word with
+            # a registered name rather than arbitrary Title-Case prose.
+            latin_reg_words = {
+                word
+                for reg_label in registered_labels
+                if not _CJK_CHAR.search(reg_label)
+                for word in re.findall(r"[a-z0-9]{2,}", reg_label.casefold())
+                if word not in _ENGLISH_NAME_CONNECTORS
+            }
+            if latin_reg_words:
+                core_words = {
+                    word
+                    for word in re.findall(r"[a-z0-9]{2,}", core_no_article.casefold())
+                    if word not in _ENGLISH_NAME_CONNECTORS
+                }
+                if not (core_words & latin_reg_words):
                     return None
     return ObjectDecision("confirm", target=code, changes_target=True)
+
+
+def _filter_predicate_name_mentions(text: str, mentions: tuple[ObjectMention, ...]) -> tuple[ObjectMention, ...]:
+    """Drop name mentions consumed inside Chinese buy/compare predicates (e.g. '值得买')."""
+    if not mentions:
+        return mentions
+    predicate_spans: list[tuple[int, int]] = []
+    for mention in mentions:
+        question = _OBJECT_QUESTION.match(text, mention.end)
+        if question is not None and question.end() > mention.end:
+            predicate_spans.append((mention.end, question.end()))
+    for match in _PREDICATE_WORTH_PATTERN.finditer(text):
+        predicate_spans.append((match.start(), match.end()))
+    if not predicate_spans:
+        return mentions
+    return tuple(
+        mention for mention in mentions
+        if mention.kind != "name"
+        or not any(span_start <= mention.start and mention.end <= span_end for span_start, span_end in predicate_spans)
+    )
 
 
 def decide_chat_object(message: str, current: Optional[StockIdentity], registry: IndexRegistry,
                        lookup: dict) -> ObjectDecision:
     """One mutually exclusive decision; callers apply live/history fact eligibility."""
-    text = unicodedata.normalize("NFKC", message)
-    mentions = object_mentions(text, registry, lookup)
+    text = unicodedata.normalize("NFKC", message).replace("\r\n", "\n").replace("\r", "\n")
+    mentions = _filter_predicate_name_mentions(text, object_mentions(text, registry, lookup))
     english = _english_request(text, mentions, registry, lookup)
     if english:
         return english
+
+    name_spans = tuple((m.start, m.end) for m in mentions if m.kind == "name" and m.identities)
+
+    # Pre-scan all operations (CN operations, standalone comparison verbs, and
+    # denied English verbs) so each operation's target span stops at the next op.
+    op_matches = [
+        op for op in _OPERATIONS.finditer(text)
+        if not any(s <= op.start() and op.end() <= e for s, e in name_spans)
+    ]
+    compare_op_matches = [
+        op for op in _COMPARE_OPS.finditer(text)
+        if not (op.start() > 0 and text[op.start() - 1] in ("的", "之"))
+        and not any(s <= op.start() and op.end() <= e for s, e in name_spans)
+    ]
+    english_denied_ops = []
+    for op in _ENGLISH_DENIED_OPS.finditer(text):
+        if any(s <= op.start() and op.end() <= e for s, e in name_spans):
+            continue
+        qual, _prefix = _qualification(text, op, name_spans)
+        if qual == "denied":
+            english_denied_ops.append(op)
+
+    all_op_starts = sorted(
+        [op.start() for op in op_matches]
+        + [op.start() for op in compare_op_matches]
+        + [op.start() for op in english_denied_ops]
+    )
+
     affirmative, uncertain = [], False
     op_records = []
-    for operation in _OPERATIONS.finditer(text):
-        qualification, prefix = _qualification(text, operation)
+    for operation in op_matches:
+        qualification, prefix = _qualification(text, operation, name_spans)
         op_records.append((operation, qualification, prefix))
         if qualification == "denied":
             continue
@@ -334,7 +593,8 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
             continue
         if qualification == "comparison":
             continue
-        target, has_evidence = _target(text, operation, mentions)
+        end_limit = next((pos for pos in all_op_starts if pos >= operation.end()), len(text))
+        target, has_evidence = _target(text, operation, mentions, end_limit=end_limit)
         switch = operation.group() in _SWITCHES
         if switch or has_evidence:
             affirmative.append((target, switch, "继续" in prefix))
@@ -357,24 +617,25 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
     ends = [m.start() for m in boundaries] + [len(text)]
     for offset, end in zip(starts, ends):
         clause = text[offset:end]
-        comparison = min((match for pattern in (
-            _STRONG_COMPARE_PATTERN, _WEAK_COMPARE_HINT_PATTERN, _CHOICE_COMPARE_PATTERN,
-        ) if (match := pattern.search(text, offset, end))), key=lambda match: match.start(), default=None)
-        comparison_qualification = None
-        if comparison is not None:
-            comparison_qualification, _prefix = _qualification(text, comparison)
-
-        clause_denied_ops = [op for op in denied_ops if offset <= op.start() < end]
+        clause_compare_records = [
+            (op, _qualification(text, op, name_spans)[0])
+            for op in compare_op_matches
+            if offset <= op.start() < end
+        ]
+        clause_denied_ops = sorted(
+            [op for op in denied_ops if offset <= op.start() < end]
+            + [op for op in english_denied_ops if offset <= op.start() < end]
+            + [op for op, qual in clause_compare_records if qual == "denied"],
+            key=lambda item: item.start(),
+        )
+        clause_non_denied_starts = sorted(
+            [pos for pos in non_denied_op_starts if offset <= pos < end]
+            + [op.start() for op, qual in clause_compare_records if qual != "denied"]
+        )
         denied_spans: list[tuple[int, int]] = []
         for op in clause_denied_ops:
-            next_stops = [pos for pos in non_denied_op_starts if op.end() <= pos < end]
-            if (
-                comparison is not None
-                and comparison.start() >= op.end()
-                and comparison_qualification != "denied"
-            ):
-                next_stops.append(comparison.start())
-            denied_spans.append((op.start(), min(next_stops) if next_stops else end))
+            next_stop = next((pos for pos in clause_non_denied_starts if op.end() <= pos < end), end)
+            denied_spans.append((op.start(), next_stop))
 
         local = [
             item for item in mentions
@@ -382,6 +643,53 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
             and not any(span_start <= item.start and item.end <= span_end for span_start, span_end in denied_spans)
         ]
 
+        if clause_compare_records:
+            for idx, (comp_op, comp_qual) in enumerate(clause_compare_records):
+                if comp_qual == "denied":
+                    continue
+                if comp_qual == "uncertain":
+                    uncertain = True
+                    continue
+                seg_start = offset
+                for _span_start, span_end in denied_spans:
+                    if span_end <= comp_op.start() and span_end > seg_start:
+                        seg_start = span_end
+                if idx > 0 and clause_compare_records[idx - 1][0].end() > seg_start:
+                    seg_start = max(seg_start, clause_compare_records[idx - 1][0].end())
+                seg_end = end
+                for span_start, _span_end in denied_spans:
+                    if comp_op.end() <= span_start < seg_end:
+                        seg_end = span_start
+                if idx + 1 < len(clause_compare_records):
+                    next_comp_start = clause_compare_records[idx + 1][0].start()
+                    if comp_op.end() <= next_comp_start < seg_end:
+                        seg_end = next_comp_start
+                compare_clause = text[seg_start:seg_end]
+                compare_local = [item for item in local if seg_start <= item.start and item.end <= seg_end]
+                relevant.extend(compare_local)
+                codes = [item.identity.stock_code for item in compare_local if item.identity]
+                is_explicit_compare = bool(compare_local) and (
+                    _is_compare_message(compare_clause, codes, current.stock_code if current else "", registry)
+                    or comp_op.group().casefold() == "compare"
+                )
+                if is_explicit_compare:
+                    if any(item.identity is None for item in compare_local):
+                        return ObjectDecision("clarify")
+                    participants.extend(item.identity for item in compare_local)
+            continue
+
+        # Implicit / connector-based comparison ("AAPL vs. TSLA", "X和Y哪个好", "X与Y的差异")
+        # only applies outside denied spans.
+        comparison = min(
+            (
+                match
+                for pattern in (_STRONG_COMPARE_PATTERN, _WEAK_COMPARE_HINT_PATTERN, _CHOICE_COMPARE_PATTERN)
+                for match in pattern.finditer(text, offset, end)
+                if not any(span_start <= match.start() and match.end() <= span_end for span_start, span_end in denied_spans)
+            ),
+            key=lambda match: match.start(),
+            default=None,
+        )
         if comparison is None:
             if clause_denied_ops:
                 # Retain only mentions that form an independent subject question
@@ -390,12 +698,14 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
                 local = [
                     item for item in local
                     if item.end <= clause_denied_ops[0].start()
-                    and re.fullmatch(r"\s*(?:请问\s*)?", text[offset:item.start])
+                    and _SUBJECT_QUESTION_PREFIX.fullmatch(text[offset:item.start]) is not None
                     and _OBJECT_QUESTION.match(text, item.end) is not None
                 ]
-            if not re.match(r"\s*(?:顺带|顺便|另外)", clause):
+            if not re.match(r"\s*(?:顺带|顺便)", clause):
                 relevant.extend(local)
             continue
+
+        comparison_qualification, _prefix = _qualification(text, comparison, name_spans)
         if comparison_qualification == "denied":
             continue
         if comparison_qualification == "uncertain":
@@ -405,21 +715,48 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
         for _span_start, span_end in denied_spans:
             if span_end <= comparison.start() and span_end > compare_start:
                 compare_start = span_end
-        compare_clause = text[compare_start:end]
-        compare_local = [item for item in local if compare_start <= item.start]
+        compare_end = end
+        for span_start, _span_end in denied_spans:
+            if comparison.end() <= span_start < compare_end:
+                compare_end = span_start
+        compare_clause = text[compare_start:compare_end]
+        compare_local = [item for item in local if compare_start <= item.start and item.end <= compare_end]
         relevant.extend(compare_local)
         codes = [item.identity.stock_code for item in compare_local if item.identity]
-        if _is_compare_message(compare_clause, codes, current.stock_code if current else "", registry):
+        if compare_local and _is_compare_message(compare_clause, codes, current.stock_code if current else "", registry):
             if any(item.identity is None for item in compare_local):
                 return ObjectDecision("clarify")
             participants.extend(item.identity for item in compare_local)
+
     if participants:
         return ObjectDecision("compare", participants=tuple(dict.fromkeys(participants)))
+
+    # Collect explicit subject questions before returning an ordinary affirmative
+    # action so "600519现在能买吗？请分析000858" clarifies instead of dropping 600519.
+    question_targets = []
+    question_uncertain = False
+    for subject in relevant:
+        start = max(offset for offset in starts if offset <= subject.start)
+        if _SUBJECT_QUESTION_PREFIX.fullmatch(text[start:subject.start]) is None:
+            continue
+        question = _OBJECT_QUESTION.match(text, subject.end)
+        if question is None:
+            continue
+        qualification, _prefix = _qualification(text, subject, name_spans)
+        if qualification == "denied":
+            continue
+        if qualification != "affirmative" or subject.identity is None:
+            question_uncertain = True
+            continue
+        question_targets.append(subject)
+
     if uncertain and not affirmative:
         return ObjectDecision("clarify")
     if affirmative:
-        identities = {item[0].identity if item[0] else None for item in affirmative}
-        if len(identities) != 1 or None in identities:
+        aff_identities = {item[0].identity if item[0] else None for item in affirmative}
+        q_identities = {item.identity for item in question_targets}
+        combined_identities = aff_identities | q_identities
+        if question_uncertain or len(combined_identities) != 1 or None in combined_identities:
             return ObjectDecision("clarify", changes_target=True)
         target, _switch, continuing = affirmative[0]
         if continuing and target.identity == current:
@@ -436,22 +773,6 @@ def decide_chat_object(message: str, current: Optional[StockIdentity], registry:
     # Existing Web asks name/code-subject questions as well as verb-first
     # requests. Collect all subject questions and verify no multi-target
     # ambiguity exists across relevant clauses before confirming.
-    question_targets = []
-    question_uncertain = False
-    for subject in relevant:
-        start = max(offset for offset in starts if offset <= subject.start)
-        if not re.fullmatch(r"\s*(?:请问\s*)?", text[start:subject.start]):
-            continue
-        question = _OBJECT_QUESTION.match(text, subject.end)
-        if question is None:
-            continue
-        qualification, _prefix = _qualification(text, subject)
-        if qualification == "denied":
-            continue
-        if qualification != "affirmative" or subject.identity is None:
-            question_uncertain = True
-            continue
-        question_targets.append(subject)
     relevant_identities = {item.identity for item in relevant if item.identity is not None}
     if question_targets:
         target_identities = {item.identity for item in question_targets}
