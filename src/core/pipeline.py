@@ -1642,6 +1642,11 @@ class StockAnalysisPipeline:
                 'volume_ratio': volume_ratio,
                 'volume_ratio_suppressed': True if volume_ratio_suppressed else None,
                 'volume_ratio_session_date': rt_target_session if volume_ratio_suppressed else None,
+                'target_session_date': (
+                    rt_target_session
+                    if (is_stale_for_session or is_unverified_for_session)
+                    else None
+                ),
                 'volume_ratio_desc': volume_ratio_desc,
                 'turnover_rate': getattr(realtime_quote, 'turnover_rate', None),
                 'pe_ratio': getattr(realtime_quote, 'pe_ratio', None),
@@ -1747,7 +1752,14 @@ class StockAnalysisPipeline:
                     market_tz=market_now.tzinfo,
                 )
                 vr_basis = getattr(trend_result, 'volume_ratio_basis', 'daily_5d')
-                stale_for_existing_today = (
+                rt_marked_ineligible = bool(
+                    isinstance(enhanced.get('realtime'), dict)
+                    and (
+                        enhanced['realtime'].get('is_stale_for_session')
+                        or enhanced['realtime'].get('is_unverified_for_session')
+                    )
+                )
+                stale_for_existing_today = rt_marked_ineligible or (
                     (
                         vr_basis in ('intraday_rvol_5d', 'intraday_unavailable')
                         or (market_code == 'us' and us_session_unclosed_ctx)

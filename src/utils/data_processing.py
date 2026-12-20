@@ -263,9 +263,18 @@ def extract_realtime_detail_fields(context_snapshot: Any) -> Dict[str, Any]:
             phase_ctx = enhanced.get("market_phase_context")
             phase_summary = snapshot_obj.get("market_phase_summary")
             trend_ctx = enhanced.get("trend_analysis") or enhanced.get("trend_result")
+            from src.core.trading_calendar import is_session_daily_bar_unclosed
+
+            trend_vr_basis = trend_ctx.get("volume_ratio_basis") if isinstance(trend_ctx, dict) else None
+            effective_phase_ref = (
+                phase_ctx
+                if isinstance(phase_ctx, dict)
+                else (phase_summary if isinstance(phase_summary, dict) else None)
+            )
             phase_is_closed = (
-                (isinstance(phase_ctx, dict) and phase_ctx.get("is_partial_bar") is False)
-                or (isinstance(phase_summary, dict) and phase_summary.get("is_partial_bar") is False)
+                trend_vr_basis not in ("intraday_rvol_5d", "intraday_unavailable")
+                and isinstance(effective_phase_ref, dict)
+                and not is_session_daily_bar_unclosed(None, phase_context=effective_phase_ref)
             )
             closed_eff_sd = (
                 (phase_ctx.get("effective_daily_bar_date") if isinstance(phase_ctx, dict) else None)
@@ -276,6 +285,9 @@ def extract_realtime_detail_fields(context_snapshot: Any) -> Dict[str, Any]:
                 or (phase_ctx.get("session_date") if isinstance(phase_ctx, dict) else None)
                 or (phase_summary.get("session_date") if isinstance(phase_summary, dict) else None)
                 or (trend_ctx.get("volume_ratio_session_date") if isinstance(trend_ctx, dict) else None)
+                or (realtime.get("target_session_date") if isinstance(realtime, dict) else None)
+                or (enhanced_rt_quote.get("target_session_date") if isinstance(enhanced_rt_quote, dict) else None)
+                or (top_rt_quote.get("target_session_date") if isinstance(top_rt_quote, dict) else None)
                 or ""
             )[:10]
             if isinstance(today, dict) and today.get("close") is not None:

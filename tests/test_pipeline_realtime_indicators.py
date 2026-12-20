@@ -4127,6 +4127,118 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
             self.assertEqual(captured_contexts[-1]["realtime_quote"]["price"], 115.0)
             self.assertEqual(captured_contexts[-1]["realtime_quote"]["volume_ratio"], 1.25)
 
+            # Normal-mode `_enhance_context` + `_build_market_snapshot` + `extract_realtime_detail_fields` on the same
+            # closed/weekend/holiday timestamp must NOT let `obsolete_q` (`100.0`) overwrite cached `valid_qd` close (`115.0`).
+            from src.analyzer import GeminiAnalyzer
+            from src.utils.data_processing import extract_realtime_detail_fields
+
+            closed_phase_dict = build_market_phase_context(market="us", current_time=closed_now).to_dict()
+            with patch("src.core.pipeline.get_market_now", return_value=closed_now), \
+                 patch("src.core.trading_calendar.get_market_now", return_value=closed_now):
+                closed_enh = self.pipeline._enhance_context(
+                    {
+                        "code": "MU",
+                        "date": valid_qd,
+                        "today": {
+                            "date": valid_qd,
+                            "open": 112.0,
+                            "high": 116.0,
+                            "low": 111.0,
+                            "close": 115.0,
+                            "volume": 20_000_000,
+                            "pct_chg": 3.5,
+                        },
+                        "yesterday": {"date": obsolete_qd, "close": 111.11, "volume": 16_000_000},
+                    },
+                    obsolete_q,
+                    None,
+                    TrendAnalysisResult(
+                        code="MU",
+                        current_price=115.0,
+                        ma5=110.0,
+                        ma10=108.0,
+                        ma20=105.0,
+                        volume_status=VolumeStatus.NORMAL,
+                        volume_ratio_5d=1.25,
+                    ),
+                    stock_name="Micron Technology",
+                    fundamental_context={"status": "not_supported"},
+                    market_phase_context=closed_phase_dict,
+                )
+            self.assertTrue(closed_enh["realtime"]["is_stale_for_session"])
+            self.assertEqual(str(closed_enh["today"]["date"]), valid_qd)
+            self.assertEqual(closed_enh["today"]["close"], 115.0)
+            closed_snap = GeminiAnalyzer.__new__(GeminiAnalyzer)._build_market_snapshot(closed_enh)
+            self.assertEqual(closed_snap["price"], "115.00")
+            self.assertEqual(closed_snap["close"], "115.00")
+            closed_detail = extract_realtime_detail_fields(
+                {"enhanced_context": closed_enh, "realtime_quote_raw": obsolete_q.to_dict()}
+            )
+            self.assertEqual(closed_detail["current_price"], 115.0)
+            self.assertAlmostEqual(closed_detail["change_pct"], 3.5, places=2)
+
+        # 8. Manual `analysis_phase="postmarket"` override during live 11:15 ET intraday (`is_partial_bar=False` on
+        # overridden phase dict, while physical session is open) with cached Dec 15 bar (`100.0`) and stale Dec 15 quote
+        # must still return `current_price=None` in `extract_realtime_detail_fields` (never treating Dec 15 as closed today).
+        from src.utils.data_processing import extract_realtime_detail_fields
+
+        forced_post_phase = build_market_phase_context(
+            market="us",
+            current_time=now_intraday,
+            analysis_phase="postmarket",
+        ).to_dict()
+        self.assertIs(forced_post_phase["is_partial_bar"], False)
+        with patch("src.core.pipeline.get_market_now", return_value=now_intraday), \
+             patch("src.core.trading_calendar.get_market_now", return_value=now_intraday):
+            forced_post_enh = self.pipeline._enhance_context(
+                {
+                    "code": "MU",
+                    "date": "2026-12-15",
+                    "today": {
+                        "date": "2026-12-15",
+                        "open": 101.0,
+                        "high": 102.0,
+                        "low": 99.5,
+                        "close": 100.0,
+                        "volume": 44_500_000,
+                        "pct_chg": -1.0,
+                    },
+                    "yesterday": {"date": "2026-12-12", "close": 101.01, "volume": 40_000_000},
+                },
+                prior_day_quote,
+                None,
+                TrendAnalysisResult(
+                    code="MU",
+                    current_price=100.0,
+                    ma5=100.0,
+                    ma10=100.0,
+                    ma20=100.0,
+                    volume_status=VolumeStatus.NORMAL,
+                    volume_ratio_5d=1.0,
+                ),
+                stock_name="Micron Technology",
+                fundamental_context={"status": "not_supported"},
+                market_phase_context=forced_post_phase,
+            )
+        self.assertTrue(forced_post_enh["realtime"]["is_stale_for_session"])
+        from src.market_phase_summary import render_market_phase_summary
+
+        for snap_payload in (
+            {"enhanced_context": forced_post_enh, "realtime_quote_raw": prior_day_quote.to_dict()},
+            {
+                "enhanced_context": forced_post_enh,
+                "market_phase_summary": render_market_phase_summary(forced_post_phase),
+                "realtime_quote_raw": prior_day_quote.to_dict(),
+            },
+            {
+                "enhanced_context": {**forced_post_enh, "market_phase_context": forced_post_phase},
+                "realtime_quote_raw": prior_day_quote.to_dict(),
+            },
+        ):
+            forced_post_detail = extract_realtime_detail_fields(snap_payload)
+            self.assertIsNone(forced_post_detail["current_price"])
+            self.assertIsNone(forced_post_detail["change_pct"])
+
 
 if __name__ == "__main__":
     unittest.main()
