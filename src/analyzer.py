@@ -287,6 +287,7 @@ def _legacy_audit_marker_specs(
     report_language: str,
     news_context: Optional[str],
     analysis_context_pack_summary: Optional[str],
+    analysis_memory_section: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     markers: List[Dict[str, Any]] = []
 
@@ -312,6 +313,7 @@ def _legacy_audit_marker_specs(
     add("cross_asset_context", "## Cross-Asset Context" if report_language in ("en", "ko") else "## 外围环境与跨资产")
     add("market_structure_context", "## Market Structure Context" if report_language in ("en", "ko") else "## 市场结构上下文")
     add("analysis_context_pack", analysis_context_pack_summary)
+    add("analysis_memory", analysis_memory_section)
     english = report_language in ("en", "ko")
     add("quote", "## 📈 Technical Data" if english else "## 📈 技术面数据")
     news_marker = "## 📰 News Intelligence" if english else "## 📰 舆情情报"
@@ -4747,6 +4749,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         progress_callback: Optional[Callable[[int, str], None]] = None,
         stream_progress_callback: Optional[Callable[[int], None]] = None,
         analysis_context_pack_summary: Optional[str] = None,
+        analysis_memory_section: Optional[str] = None,
     ) -> AnalysisResult:
         """
         分析单只股票
@@ -4915,6 +4918,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 news_context,
                 report_language=report_language,
                 analysis_context_pack_summary=analysis_context_pack_summary,
+                analysis_memory_section=analysis_memory_section,
             )
             legacy_audit_context = {
                 "language": report_language,
@@ -4934,6 +4938,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     report_language=report_language,
                     news_context=news_context,
                     analysis_context_pack_summary=analysis_context_pack_summary,
+                    analysis_memory_section=analysis_memory_section,
                 ),
             }
             
@@ -5110,6 +5115,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         news_context: Optional[str] = None,
         report_language: str = "zh",
         analysis_context_pack_summary: Optional[str] = None,
+        analysis_memory_section: Optional[str] = None,
     ) -> str:
         """
         格式化分析提示词（决策仪表盘 v2.0）
@@ -5233,6 +5239,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             prompt += market_structure_section
         if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
             prompt += analysis_context_pack_summary
+        if isinstance(analysis_memory_section, str) and analysis_memory_section.strip():
+            prompt += analysis_memory_section
         if english:
             prompt += f"""
 
