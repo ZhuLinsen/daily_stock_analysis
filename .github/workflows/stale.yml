@@ -7,8 +7,16 @@ on:
   schedule:
     # 每天 UTC 0:00（北京时间 8:00）检查一次
     - cron: '0 0 * * *'
-  # 支持手动触发
   workflow_dispatch:
+    inputs:
+      apply_changes:
+        description: '实际修改 Issue 和 PR（默认仅预览）'
+        type: boolean
+        default: false
+
+concurrency:
+  group: stale-issues-and-prs
+  cancel-in-progress: false
 
 permissions:
   issues: write
@@ -18,6 +26,8 @@ jobs:
   stale:
     name: 🧹 清理过期 Issues/PRs
     runs-on: ubuntu-latest
+    env:
+      STALE_WRITE: ${{ github.event_name == 'schedule' || inputs.apply_changes == true }}
     
     steps:
       - name: 🏷️ 标记并关闭过期 PR
@@ -55,7 +65,7 @@ jobs:
           operations-per-run: 50
           only-labels: ''
           remove-stale-when-updated: true
-          debug-only: false
+          debug-only: ${{ env.STALE_WRITE != 'true' }}
 
       - name: 🧹 标记并关闭过期 Issues（豁免 bug 与关联 Open PR）
         uses: actions/github-script@v8
@@ -73,7 +83,8 @@ jobs:
               'good first issue',
             ]);
             const OPERATIONS_PER_RUN = 50;
-            const DEBUG_ONLY = false;
+            const DEBUG_ONLY = process.env.STALE_WRITE !== 'true';
+            if (DEBUG_ONLY) core.info('Preview only. No issue mutations will be sent.');
             const DAY_MS = 24 * 60 * 60 * 1000;
             const STALE_MESSAGE = [
               '👋 这个 Issue 已经 **30 天** 没有活动了。',
@@ -94,8 +105,9 @@ jobs:
             const fullName = `${owner}/${repo}`.toLowerCase();
             const now = Date.now();
 
-            // Collect issue numbers linked to any open PR (GraphQL closing references + keyword refs).
-            const refPattern = /\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|ref(?:s|erences?)?)\s*:?\s*(?<![/\w.-])#(\d+)\b/gi;
+            // Also protect bare local references (including lists) and same-repo
+            // URLs, without treating another repository's #123 as ours.
+            const refPattern = /(?<![\w./-])(?:(?:https?:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)(?:\/issues\/|#)|#)(\d+)\b/gi;
             const prQuery = `
               query($owner: String!, $repo: String!, $cursor: String) {
                 repository(owner: $owner, name: $repo) {
@@ -131,7 +143,9 @@ jobs:
                   }
                   const text = `${pr.title || ''}\n${pr.body || ''}`;
                   for (const match of text.matchAll(refPattern)) {
-                    result.add(Number(match[1]));
+                    if (!match[1] || match[1].toLowerCase() === fullName) {
+                      result.add(Number(match[2]));
+                    }
                   }
                 }
                 hasNextPage = prs.pageInfo.hasNextPage;
@@ -176,7 +190,8 @@ jobs:
               linkedIssues.has(Number(issueNumber)) ||
               labelNames.some((name) => EXEMPT_LABELS.has(name));
             const getStaleLifecycleState = async (issueNumber) => {
-              const events = await github.paginate(github.rest.issues.listEvents, {
+              // Cross-references are timeline events, not regular issue events.
+              const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
                 owner,
                 repo,
                 issue_number: issueNumber,
@@ -225,8 +240,9 @@ jobs:
               };
             };
             const hasHumanCommentSince = async (issueNumber, staleAddedAt) => {
-              // Floor to whole seconds so second-granularity `since` never drops same-second replies.
-              const sinceIso = new Date(Math.floor(staleAddedAt / 1000) * 1000).toISOString();
+              // The API's since bound is exclusive. Include the label's second
+              // and check exact timestamps locally.
+              const sinceIso = new Date(staleAddedAt - 1000).toISOString();
               const comments = await github.paginate(github.rest.issues.listComments, {
                 owner,
                 repo,

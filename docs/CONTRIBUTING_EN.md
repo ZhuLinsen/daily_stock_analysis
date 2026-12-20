@@ -14,6 +14,13 @@ Thank you for your interest in contributing! All kinds of contributions are welc
 2. Create a new Issue using the **Feature Request** template.
 3. Describe your use case and expected behavior in detail.
 
+### Following up on inactive issues
+
+After 30 days without activity, an issue receives a reminder. It can close automatically 14 days later. Reply or edit a comment to keep it active.
+Issues labeled `bug`, `enhancement`, `help wanted`, `good first issue`, `security` or `pinned` are exempt, as are local issues referenced in an open PR title or body. Include a reference such as `Refs #123` in the PR.
+
+Manual runs of **Stale Issues & PRs** preview changes by default. Select `apply_changes` to write them. Daily scheduled runs apply changes automatically.
+
 ## 🔧 Submitting Code
 
 ### Setting Up the Development Environment

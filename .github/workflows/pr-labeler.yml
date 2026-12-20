@@ -51,18 +51,28 @@ jobs:
 
             const desiredLabels = new Set();
             for (const file of files) {
-              const filename = (file.filename || '').toLowerCase();
+              const path = file.filename || '';
+              const filename = path.toLowerCase();
+              // Match path/name tokens, including AIClient and testAI, without
+              // classifying main, daily, Dockerfile or backtest as topics.
+              const words = new Set(path
+                .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+                .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+                .toLowerCase().split(/[^a-z0-9]+/));
+              const has = (...names) => names.some((name) => words.has(name));
               if (filename.includes('notification') || filename.includes('webhook')) desiredLabels.add('notification');
               if (filename.includes('feishu')) desiredLabels.add('feishu');
               if (filename.includes('data_provider') || filename.includes('fetcher')) desiredLabels.add('data-source');
-              if (filename.includes('analyzer') || filename.includes('ai')) desiredLabels.add('ai');
-              if (filename.endsWith('.md') || filename.includes('doc')) desiredLabels.add('documentation');
-              if (filename.includes('workflow') || filename.includes('.github')) desiredLabels.add('ci/cd');
+              if (has('analyzer', 'analyzers', 'ai', 'openai', 'llm', 'agent', 'agents')) desiredLabels.add('ai');
+              if (filename.endsWith('.md') || has('doc', 'docs', 'documentation')) desiredLabels.add('documentation');
+              if (has('workflow', 'workflows') || filename.startsWith('.github/')) desiredLabels.add('ci/cd');
               if (filename.includes('config')) desiredLabels.add('configuration');
-              if (filename.includes('test')) desiredLabels.add('testing');
+              if (has('test', 'tests', 'spec', 'pytest', 'vitest')) desiredLabels.add('testing');
             }
 
-            const totalChanges = files.reduce(
+            const pr = context.payload.pull_request;
+            const fileListTruncated = files.length >= 3000 || files.length < pr.changed_files;
+            const totalChanges = fileListTruncated ? pr.additions + pr.deletions : files.reduce(
               (sum, file) => sum + (file.additions || 0) + (file.deletions || 0),
               0
             );
@@ -70,7 +80,8 @@ jobs:
             if (totalChanges < 50) sizeLabel = 'size/S';
             else if (totalChanges < 200) sizeLabel = 'size/M';
             else if (totalChanges < 500) sizeLabel = 'size/L';
-            desiredLabels.add(sizeLabel);
+            const sizeKnown = Number.isSafeInteger(totalChanges) && totalChanges >= 0;
+            if (sizeKnown) desiredLabels.add(sizeLabel);
 
             const existingLabels = (
               await github.paginate(github.rest.issues.listLabelsOnIssue, {
@@ -82,8 +93,6 @@ jobs:
             ).map((label) => (typeof label === 'string' ? label : label.name));
             const existingLower = new Set(existingLabels.map((label) => label.toLowerCase()));
             const desiredLower = new Set(Array.from(desiredLabels, (label) => label.toLowerCase()));
-            // Avoid stripping managed topic labels if GitHub truncated pulls.listFiles at 3000 items.
-            const fileListTruncated = files.length >= 3000;
 
             const isSelfBotActor = (actor) =>
               actor?.type === 'Bot' &&
@@ -91,7 +100,7 @@ jobs:
 
             const staleSizeLabels = existingLabels.filter((label) => {
               const lower = label.toLowerCase();
-              return lower.startsWith('size/') && lower !== sizeLabel.toLowerCase();
+              return sizeKnown && lower.startsWith('size/') && lower !== sizeLabel.toLowerCase();
             });
             const candidateTopicLabels = fileListTruncated
               ? []
@@ -111,6 +120,7 @@ jobs:
                 per_page: 100,
               });
               const latestLabelActor = new Map();
+              const ambiguousLabels = new Set();
               for (let idx = 0; idx < events.length; idx += 1) {
                 const ev = events[idx];
                 if (ev.event !== 'labeled') continue;
@@ -120,7 +130,7 @@ jobs:
                 const prev = latestLabelActor.get(labelName);
                 if (!Number.isFinite(ts)) {
                   // Missing/invalid timestamp makes provenance ambiguous; preserve the label.
-                  latestLabelActor.set(labelName, { ts: prev?.ts ?? NaN, idx, actor: null });
+                  ambiguousLabels.add(labelName);
                   continue;
                 }
                 const isNewer =
@@ -134,7 +144,7 @@ jobs:
               }
               for (const label of candidateTopicLabels) {
                 const last = latestLabelActor.get(label.toLowerCase());
-                if (last && isSelfBotActor(last.actor)) {
+                if (last && !ambiguousLabels.has(label.toLowerCase()) && isSelfBotActor(last.actor)) {
                   botOwnedTopicLabels.push(label);
                 } else {
                   preservedManualLabels.push(label);
