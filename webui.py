@@ -12,7 +12,7 @@ WebUI 启动脚本
 
 Usage:
   python webui.py
-  WEBUI_HOST=0.0.0.0 WEBUI_PORT=8000 python webui.py
+  WEBUI_HOST=0.0.0.0 WEBUI_PORT=8000 python webui.py  # API_PORT, if set, takes precedence
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ def main() -> int:
 
         # Explicit process settings, including legacy aliases, precede template defaults.
         env_host = os.getenv("WEBUI_HOST") or os.getenv("API_HOST")
-        env_port = os.getenv("WEBUI_PORT") or os.getenv("API_PORT")
+        env_port = os.getenv("API_PORT") or os.getenv("WEBUI_PORT")
         setup_env()
         setup_logging(log_prefix="web_server")
 

@@ -499,7 +499,7 @@ jobs:
             unset DSA_ENV_FILE
             pairs="$(mktemp)"
             masks="$(mktemp)"
-            trap 'rm -f -- "$pairs" "$masks"' EXIT
+            trap 'rm -f -- "${pairs:-}" "${masks:-}" "${DSA_LITELLM_TMP:-}"' EXIT
             python - "$masks" <<'PY' > "$pairs"
           import os
           import re
@@ -573,6 +573,8 @@ jobs:
           # GitHub Actions 按 cron/workflow_dispatch 单次执行，强制关闭进程内常驻定时循环，
           # 避免 DSA_ENV_FILE 直接粘贴本地/Docker 的 SCHEDULE_ENABLED=true 导致任务挂起超时。
           export SCHEDULE_ENABLED="false"
+          # 同理强制立即执行：迁入 DSA_ENV_FILE 的 RUN_IMMEDIATELY=false 不能让单次运行静默跳过分析。
+          export RUN_IMMEDIATELY="true"
 
           # 解析自选股配置：
           # 1. Repository/Environment secrets 或 Repository variables（STOCK_LIST_CONFIG）
@@ -587,11 +589,13 @@ jobs:
           # 处理 LITELLM YAML 配置文件
           if [ -n "$LITELLM_CONFIG_YAML" ] && [ -n "$LITELLM_CONFIG" ]; then
             echo "📝 使用 GitHub Actions Secrets/Variables 中的 LITELLM_CONFIG_YAML 配置"
-            # 确保目录存在
-            mkdir -p "$(dirname "$LITELLM_CONFIG")"
-            # 写入配置文件（覆盖已有文件）
-            printf '%s\n' "$LITELLM_CONFIG_YAML" > "$LITELLM_CONFIG"
-            echo "✅ LITELLM 配置文件已写入: $LITELLM_CONFIG"
+            # 明文 YAML 只写入 runner 临时文件（不在 reports/ 或 logs/ 等会上传为产物的目录），退出时自动清理。
+            umask 077
+            DSA_LITELLM_TMP="$(mktemp "${RUNNER_TEMP:-/tmp}/dsa_litellm_XXXXXX.yaml")"
+            trap 'rm -f -- "${pairs:-}" "${masks:-}" "${DSA_LITELLM_TMP:-}"' EXIT
+            printf '%s\n' "$LITELLM_CONFIG_YAML" > "$DSA_LITELLM_TMP"
+            export LITELLM_CONFIG="$DSA_LITELLM_TMP"
+            echo "✅ LITELLM 配置文件已写入 runner 临时路径"
           fi
 
           # 判断运行模式

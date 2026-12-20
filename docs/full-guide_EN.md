@@ -41,9 +41,9 @@ daily_stock_analysis/
 
 ## GitHub Actions Configuration
 
-Use the `DSA_ENV_FILE` Actions secret for multiline dotenv settings. Nonempty individual settings take priority. A runner-provided `STOCK_LIST` also takes priority over the file. The workflow applies its defaults last and forces `SCHEDULE_ENABLED=false` so a pasted local schedule setting cannot hang the one-shot job. Use `${NAME}` to reference an earlier setting. Webhook body placeholders are preserved for the notification sender. You can supply both `LITELLM_CONFIG` and quoted multiline `LITELLM_CONFIG_YAML` in that secret. Keep credentials out of Variables.
+Use the `DSA_ENV_FILE` Actions secret for multiline dotenv settings. Nonempty individual settings take priority. A runner-provided `STOCK_LIST` also takes priority over the file. The workflow applies its defaults last and forces `SCHEDULE_ENABLED=false` and `RUN_IMMEDIATELY=true` so a pasted local schedule setting can neither hang nor silently skip the one-shot job. Use `${NAME}` to reference an earlier setting. Webhook body placeholders are preserved for the notification sender. A quoted multiline `LITELLM_CONFIG_YAML` in that secret is written to a runner temp file (never under `reports/` or `logs/`, removed when the step ends) regardless of where `LITELLM_CONFIG` points. Keep credentials out of Variables.
 
-If both ports are set, Docker Compose uses the legacy `API_PORT` for the server, published port and health check. Running `python server.py` reads bind settings from the process environment only and still defaults to all interfaces. Running `python webui.py` prefers process settings over the file and defaults to loopback. Desktop settings retain the bind address.
+If both ports are set, Docker Compose, the health check, `main.py`, `server.py` and `webui.py` all prefer `API_PORT` over `WEBUI_PORT` (default `8000`) for the server and published port. Running `python server.py` reads bind settings from the process environment only and still defaults to all interfaces. Running `python webui.py` prefers process settings over the file and defaults to loopback. Desktop settings retain the bind address.
 
 ### 1. Fork this Repository
 

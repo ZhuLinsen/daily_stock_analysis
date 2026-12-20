@@ -126,10 +126,13 @@ def test_docker_port_backward_compatibility() -> None:
     )
     assert dockerfile_envs.get("WEBUI_HOST") == "0.0.0.0"
 
+    assert 'PORT="${API_PORT:-${WEBUI_PORT:-8000}}"' in dockerfile_text
     for runtime_overrides, expected_port in (
         ({}, 8000),
         ({"API_PORT": "9321"}, 9321),
         ({"WEBUI_PORT": "9456"}, 9456),
+        # Same precedence as Compose/HEALTHCHECK: API_PORT wins when both are set.
+        ({"API_PORT": "9321", "WEBUI_PORT": "8000"}, 9321),
     ):
         with patch.dict(os.environ, {**dockerfile_envs, **runtime_overrides}, clear=True), \
                 patch("src.config.setup_env"), \
@@ -147,6 +150,12 @@ def test_docker_port_backward_compatibility() -> None:
             runpy.run_path(str(ROOT_DIR / "server.py"), run_name="__main__")
             assert serve.call_args.kwargs["host"] == "0.0.0.0"
             assert serve.call_args.kwargs["port"] == expected_port
+
+        from src.config import Config
+
+        with patch.dict(os.environ, {**dockerfile_envs, **runtime_overrides}, clear=True), \
+                patch("src.config.setup_env"):
+            assert Config._load_from_env().webui_port == expected_port
 
 
 def test_daily_analysis_workflow_supports_dsa_env_file() -> None:
@@ -223,8 +232,6 @@ PY
     file_config = (
         'STOCK_LIST=AAPL\nMAX_WORKERS=4\nREPORT_TYPE=full\nLOG_LEVEL=DEBUG\n'
         'GEMINI_MODEL="sample model"\nGEMINI_REQUEST_DELAY=5\nSCHEDULE_ENABLED=true\n'
-        'LITELLM_CONFIG=conf/routes.yaml\n'
-        'LITELLM_CONFIG_YAML=\'model_list:\n  - model_name: example\'\n'
         'REALTIME_SOURCE_PRIORITY=tushare,tencent\nNOTIFICATION_COOLDOWN_SECONDS=45\n'
         'OPENAI_API_KEY=$(touch unexpected)\n'
     )
@@ -244,9 +251,6 @@ PY
     from_file, _ = resolve(DSA_ENV_FILE=file_config)
     assert from_file[:5] == ["AAPL", "4", "full", "DEBUG", "sample model"]
     assert from_file[6:] == ["tushare,tencent", "45", "5", "false", False]
-    assert yaml.safe_load((work_dir / "conf/routes.yaml").read_text(encoding="utf-8")) == {
-        "model_list": [{"model_name": "example"}],
-    }
     references = (
         'REPORT_TYPE=full\nGEMINI_MODEL=${REPORT_TYPE}-sample\n'
         'CUSTOM_WEBHOOK_BODY_TEMPLATE={"content":$${content_json}}\n'
@@ -265,6 +269,58 @@ PY
     )
     assert explicit[:4] == ["TSLA", "2", "full", "ERROR"]
     assert explicit[6:] == ["tencent", "0", "1.5", "false", False]
+
+
+def test_actions_forces_one_shot_run_and_keeps_litellm_yaml_out_of_artifacts(tmp_path):
+    import json
+    import subprocess
+
+    workflow = yaml.safe_load((ROOT_DIR / ".github/workflows/00-daily-analysis.yml").read_text(encoding="utf-8"))
+    step = next(s for s in workflow["jobs"]["analyze"]["steps"] if s["name"] == "执行股票分析")
+    bash, env, work_dir = _prepare_actions_bash_and_env(tmp_path, step["env"])
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir()
+    env["RUNNER_TEMP"] = str(runner_temp)
+    setup = step["run"].split("# 判断运行模式", 1)[0]
+    probe = (
+        "python - <<'PROBE'\n"
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "from src.config import Config\n"
+        "cfg = Config._load_from_env()\n"
+        "path = os.environ.get('LITELLM_CONFIG', '')\n"
+        "print(json.dumps({\n"
+        "    'schedule_enabled': cfg.schedule_enabled,\n"
+        "    'run_immediately': cfg.schedule_run_immediately,\n"
+        "    'litellm_path': path,\n"
+        "    'litellm_text': Path(path).read_text(encoding='utf-8') if path and Path(path).exists() else None,\n"
+        "}))\n"
+        "PROBE\n"
+    )
+    script = setup + "\n" + probe
+    for configured_path in ("logs/litellm.yaml", "reports/litellm.yaml", "conf/routes.yaml"):
+        dsa_env = (
+            "SCHEDULE_ENABLED=true\nRUN_IMMEDIATELY=false\nSCHEDULE_RUN_IMMEDIATELY=false\n"
+            f"LITELLM_CONFIG={configured_path}\n"
+            "LITELLM_CONFIG_YAML='model_list:\\n  - model_name: example\\n    litellm_params:\\n"
+            "      model: openai/x\\n      api_key: yaml-artifact-secret-123'\n"
+        )
+        completed = subprocess.run(
+            [bash, "-e", "-c", script], check=True, cwd=work_dir,
+            env={**env, "DSA_ENV_FILE": dsa_env},
+            capture_output=True, encoding="utf-8", timeout=20,
+        )
+        result = json.loads(completed.stdout.splitlines()[-1])
+        assert result["schedule_enabled"] is False
+        assert result["run_immediately"] is True
+        assert result["litellm_path"].startswith(str(runner_temp))
+        assert "yaml-artifact-secret-123" in result["litellm_text"]
+        # Plaintext YAML is cleaned on exit and never lands in uploaded artifact dirs.
+        assert not Path(result["litellm_path"]).exists()
+        assert list(runner_temp.iterdir()) == []
+        for artifact_dir in ("logs", "reports", "conf"):
+            target = work_dir / artifact_dir
+            assert not target.exists() or not any(target.rglob("*.yaml"))
 
 
 def test_actions_env_file_masks_migrated_webhooks_and_credentials(tmp_path):

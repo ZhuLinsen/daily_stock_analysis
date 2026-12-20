@@ -28,7 +28,7 @@ from src.logging_config import setup_logging
 # Preserve the standalone server bind defaults when an old Web UI template is present.
 if __name__ == "__main__":
     host = os.getenv("WEBUI_HOST") or os.getenv("API_HOST") or "0.0.0.0"
-    port = int(os.getenv("WEBUI_PORT") or os.getenv("API_PORT") or "8000")
+    port = int(os.getenv("API_PORT") or os.getenv("WEBUI_PORT") or "8000")
 
 # 初始化环境变量与日志
 setup_env()
