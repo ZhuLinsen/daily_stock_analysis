@@ -63,15 +63,15 @@ _SERVERCHAN_EMBEDDED_URL_PATTERN = re.compile(
     r"[^\s,;)\]}\"'`<>“”‘’「」『』《》（）【】。，；！？]+",
     re.IGNORECASE,
 )
-_BEARER_PATTERN = re.compile(r"\b(bearer\s+)(?:\"[^\"]*\"|\'[^\']*\'|[^\s,;&\"\')]+)", re.IGNORECASE)
+_BEARER_PATTERN = re.compile(r"\b(bearer\s+)(?:\"[^\"]*\"|\'[^\']*\'|[^\s,;&]+)", re.IGNORECASE)
 _BASIC_AUTH_TOKEN_PATTERN = re.compile(r"\b(Basic\s+)[A-Za-z0-9+/]{8,}={0,2}(?=$|[\s,;&\"')])")
 _AUTHORIZATION_HEADER_PATTERN = re.compile(
     r"\b(authorization|proxy[_-]?authorization)(\s*[:=]\s*)"
-    r"(?:(?:Bearer|Basic|Token|Digest)\s+)?(?:\"[^\"]*\"|\'[^\']*\'|[^\s,;&\"\')]+)",
+    r"(?:(?:Bearer|Basic|Token|Digest)\s+)?(?:\"[^\"]*\"|\'[^\']*\'|[^\s,;&]+)",
     re.IGNORECASE,
 )
 _COOKIE_HEADER_PATTERN = re.compile(
-    r"\b(cookie|set[_-]?cookie)(\s*[:=]\s*)(?:\"[^\"]*\"|\'[^\']*\'|[^\s,;&\"\')]+)",
+    r"\b(cookie|set[_-]?cookie)(\s*[:=]\s*)(?:\"[^\"]*\"|\'[^\']*\'|[^\s,;&]+)",
     re.IGNORECASE,
 )
 _SECRET_ASSIGNMENT_PATTERN = re.compile(
@@ -79,7 +79,7 @@ _SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"x[_-]?api[_-]?key|x[_-]?gotify[_-]?key|api[_-]?key|apikey|api[_-]?token|auth[_-]?token|"
     r"access[_-]?token|refresh[_-]?token|session[_-]?token|license[_-]?key|private[_-]?key|"
     r"secret[_-]?key|webhook[_-]?url|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie)"
-    r"(\s*[=:]\s*)(?:\"[^\"]*\"|\'[^\']*\'|[^\s,;&\"\')]+)",
+    r"(\s*[=:]\s*)(?:\"[^\"]*\"|\'[^\']*\'|[^\s,;&]+)",
     re.IGNORECASE,
 )
 _TOKEN_LIKE_PATTERN = re.compile(

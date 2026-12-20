@@ -770,6 +770,10 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
         ('api_key="exampleKey123456789"', "api_key=[REDACTED]"),
         ("token='exampleKey123456789'", "token=[REDACTED]"),
         ('secret="two words" next', "secret=[REDACTED] next"),
+        ('Cookie: session="sessionABC123456789"', "Cookie: [REDACTED]"),
+        ("password=)MyPass123!", "password=[REDACTED]"),
+        ('api_key="exampleKey123456789', "api_key=[REDACTED]"),
+        ("basic Authorization: Basic dXNlcjpwYXNz next", "basic Authorization: [REDACTED] next"),
     ):
         assert sanitize_decision_signal_text(raw) == expected
         assert sanitize_notification_error(raw) == expected
