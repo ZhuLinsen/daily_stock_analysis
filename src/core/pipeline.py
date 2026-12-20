@@ -96,7 +96,9 @@ from src.services.market_hotspot_service import MarketHotspotService
 from src.services.analysis_context_builder import (
     AnalysisContextBuilder,
     PipelineAnalysisArtifacts,
+    _has_independent_capital_flow_evidence,
     _has_stock_level_capital_flow,
+    _has_timeout_error_marker,
 )
 from src.services.market_structure_service import MarketStructureService
 from src.services.run_diagnostics import (
@@ -4433,11 +4435,11 @@ class StockAnalysisPipeline:
         if not isinstance(cf_block, dict) or not cf_block:
             return False
         cf_status = str(cf_block.get("status") or "").strip().lower()
-        if cf_status not in {"ok", "available"}:
-            return False
         if "data" in cf_block:
+            if cf_status not in {"ok", "available", "partial"}:
+                return False
             return _has_stock_level_capital_flow(cf_block.get("data"))
-        return True
+        return cf_status in {"ok", "available"}
 
     @staticmethod
     def _recompute_fundamental_status_from_coverage(
@@ -4457,6 +4459,125 @@ class StockAnalysisPipeline:
         if _is_etf_code(code) or any(v in {"failed", "partial", "missing"} for v in values):
             return "partial"
         return "ok"
+
+    def _merge_agent_fundamental_context_overlay(
+        self,
+        prev_ctx: Optional[Dict[str, Any]],
+        next_ctx: Dict[str, Any],
+        *,
+        code: str,
+    ) -> Tuple[Dict[str, Any], bool]:
+        """Monotonically merge per-sub-block fundamental quality without clobbering acquired blocks."""
+        if not isinstance(prev_ctx, dict) or not str(prev_ctx.get("status") or "").strip():
+            return dict(next_ctx), True
+
+        subblock_keys = (
+            "valuation",
+            "growth",
+            "earnings",
+            "institution",
+            "capital_flow",
+            "dragon_tiger",
+            "boards",
+        )
+        non_cf_keys = ("valuation", "growth", "earnings", "institution", "dragon_tiger", "boards")
+        prev_overall = str(prev_ctx.get("status") or "").strip().lower()
+        prev_cov = dict(prev_ctx.get("coverage")) if isinstance(prev_ctx.get("coverage"), dict) else {}
+        next_cov = next_ctx.get("coverage") if isinstance(next_ctx.get("coverage"), dict) else {}
+
+        prev_cf = prev_ctx.get("capital_flow") if isinstance(prev_ctx.get("capital_flow"), dict) else None
+        prev_cf_status = str((prev_cf or {}).get("status") or prev_cov.get("capital_flow") or "").strip().lower()
+        is_blanket_prev_fail = (
+            prev_overall == "failed"
+            and all(str(prev_cov.get(k) or "").strip().lower() in {"", "failed"} for k in non_cf_keys)
+            and not _has_independent_capital_flow_evidence(prev_cf, prev_cf_status)
+        )
+
+        merged = dict(prev_ctx)
+        merged_cov = dict(prev_cov)
+        changed = False
+        rank_map = {"ok": 3, "available": 3, "partial": 2, "not_supported": 1}
+
+        for b_key in non_cf_keys:
+            prev_b = prev_ctx.get(b_key) if isinstance(prev_ctx.get(b_key), dict) else None
+            next_b = next_ctx.get(b_key) if isinstance(next_ctx.get(b_key), dict) else None
+            prev_b_st = str(merged_cov.get(b_key) or (prev_b or {}).get("status") or "").strip().lower()
+            next_b_st = str(next_cov.get(b_key) or (next_b or {}).get("status") or "").strip().lower()
+            if not next_b_st:
+                continue
+
+            prev_rank = rank_map.get(prev_b_st, 0)
+            next_rank = rank_map.get(next_b_st, 0)
+            should_upgrade = False
+            if next_b_st == "not_supported":
+                should_upgrade = not prev_b_st or is_blanket_prev_fail
+            elif next_rank > prev_rank:
+                should_upgrade = True
+            elif (
+                prev_b_st == "partial"
+                and next_b_st == "partial"
+                and isinstance(prev_b, dict)
+                and isinstance(next_b, dict)
+                and _has_timeout_error_marker(prev_b.get("errors"))
+                and not _has_timeout_error_marker(next_b.get("errors"))
+            ):
+                should_upgrade = True
+
+            if should_upgrade:
+                if isinstance(next_b, dict):
+                    merged[b_key] = dict(next_b)
+                merged_cov[b_key] = next_b_st
+                changed = True
+
+        next_cf = next_ctx.get("capital_flow") if isinstance(next_ctx.get("capital_flow"), dict) else None
+        next_cf_status = str((next_cf or {}).get("status") or next_cov.get("capital_flow") or "").strip().lower()
+        prev_has_sf = self._cf_block_has_valid_stock_flow(prev_cf)
+        next_has_sf = self._cf_block_has_valid_stock_flow(next_cf)
+
+        if next_has_sf and not prev_has_sf:
+            if isinstance(next_cf, dict):
+                merged["capital_flow"] = dict(next_cf)
+            merged_cov["capital_flow"] = "ok"
+            changed = True
+        elif not prev_has_sf and (
+            not prev_cf_status
+            or (is_blanket_prev_fail and next_cf_status in {"not_supported", "partial", "failed"})
+        ):
+            if isinstance(next_cf, dict):
+                merged["capital_flow"] = dict(next_cf)
+            if next_cf_status:
+                merged_cov["capital_flow"] = next_cf_status
+                changed = True
+
+        if not merged.get("belong_boards") and isinstance(next_ctx.get("belong_boards"), list) and next_ctx["belong_boards"]:
+            merged["belong_boards"] = list(next_ctx["belong_boards"])
+
+        if not changed:
+            return prev_ctx, False
+
+        merged["coverage"] = merged_cov
+        merged["status"] = self._recompute_fundamental_status_from_coverage(merged, code=code)
+        has_any_subblock = any(isinstance(merged.get(b_key), dict) for b_key in subblock_keys)
+        if has_any_subblock:
+            rebuilt_errors: List[Any] = []
+            rebuilt_chain: List[Any] = []
+            for b_key in subblock_keys:
+                b_val = merged.get(b_key)
+                if isinstance(b_val, dict):
+                    if isinstance(b_val.get("errors"), list):
+                        rebuilt_errors.extend(b_val["errors"])
+                    if isinstance(b_val.get("source_chain"), list):
+                        rebuilt_chain.extend(b_val["source_chain"])
+            merged["errors"] = rebuilt_errors
+            if rebuilt_chain:
+                merged["source_chain"] = rebuilt_chain
+        else:
+            merged["errors"] = (
+                list(next_ctx.get("errors") or [])
+                if merged["status"] in {"failed", "partial"}
+                else []
+            )
+        return merged, True
 
     def _build_post_agent_overview_overlay(
         self,
@@ -4526,62 +4647,12 @@ class StockAnalysisPipeline:
                 overlay_daily = dict(payload)
                 refreshed = True
             elif kind == "fundamental_context" and isinstance(payload, dict):
-                prev_status = (
-                    str(overlay_fundamental.get("status") or "").strip().lower()
-                    if isinstance(overlay_fundamental, dict)
-                    else ""
+                merged_fund, fund_changed = self._merge_agent_fundamental_context_overlay(
+                    overlay_fundamental,
+                    payload,
+                    code=code,
                 )
-                next_status = str(payload.get("status") or "").strip().lower()
-                prev_cf = (
-                    overlay_fundamental.get("capital_flow")
-                    if isinstance(overlay_fundamental, dict)
-                    and isinstance(overlay_fundamental.get("capital_flow"), dict)
-                    else None
-                )
-                next_cf = (
-                    payload.get("capital_flow")
-                    if isinstance(payload.get("capital_flow"), dict)
-                    else None
-                )
-                prev_has_stock_flow = self._cf_block_has_valid_stock_flow(prev_cf)
-                next_has_stock_flow = self._cf_block_has_valid_stock_flow(next_cf)
-                if (
-                    not isinstance(overlay_fundamental, dict)
-                    or not prev_status
-                    or (prev_status == "failed" and next_status in {"ok", "partial"})
-                    or (prev_status == "partial" and next_status == "ok")
-                    or (
-                        prev_status == "partial"
-                        and next_status == "partial"
-                        and next_has_stock_flow
-                        and not prev_has_stock_flow
-                    )
-                ):
-                    merged_fund = dict(payload)
-                    if isinstance(overlay_fundamental, dict) and isinstance(prev_cf, dict):
-                        prev_cf_status = str(prev_cf.get("status") or "").strip().lower()
-                        # Preserve valid stock-level flow when incoming payload lacks stock-level flow,
-                        # OR preserve an independently proven capital_flow failure (`prev_status != "failed"`,
-                        # i.e. NOT a synthetic blanket `build_failed_fundamental_context` placeholder)
-                        # unless incoming payload recovered valid stock-level flow.
-                        if (prev_has_stock_flow and not next_has_stock_flow) or (
-                            prev_status != "failed"
-                            and prev_cf_status == "failed"
-                            and not next_has_stock_flow
-                        ):
-                            merged_fund["capital_flow"] = dict(prev_cf)
-                            cov = (
-                                dict(merged_fund.get("coverage"))
-                                if isinstance(merged_fund.get("coverage"), dict)
-                                else {}
-                            )
-                            if prev_cf_status:
-                                cov["capital_flow"] = prev_cf_status
-                            merged_fund["coverage"] = cov
-                            merged_fund["status"] = self._recompute_fundamental_status_from_coverage(
-                                merged_fund,
-                                code=code,
-                            )
+                if fund_changed:
                     overlay_fundamental = merged_fund
                     overlay_initial["fundamental_context"] = overlay_fundamental
                     refreshed = True

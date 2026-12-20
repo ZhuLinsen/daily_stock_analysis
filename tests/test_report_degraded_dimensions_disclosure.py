@@ -2449,3 +2449,568 @@ def test_round2_us_blanket_fail_recovery_sector_cf_preservation_hk_cf_only_and_a
     assert format_non_news_degraded_dimensions_line(ak_sector_only_ov, report_language="zh") == (
         "⚠️ 部分数据维度受限：资金流（缺失），以下结论仅基于已获取数据。"
     )
+
+
+def test_or_cor_3f20e760_real_cn_capital_flow_outer_budget_timeout_distinguishes_stock_vs_sector_stage():
+    import threading
+    import time
+    import pandas as pd
+
+    fake_cfg = SimpleNamespace(
+        fundamental_fetch_timeout_seconds=1.5,
+        fundamental_retry_max=1,
+    )
+
+    def _drain_akshare_cf_workers(mgr: DataFetcherManager) -> None:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with mgr._fundamental_timeout_lock:
+                if not mgr._fundamental_timed_out_workers.get(("akshare", "capital_flow"), 0):
+                    break
+            time.sleep(0.005)
+        assert not mgr._fundamental_timed_out_workers.get(("akshare", "capital_flow"), 0)
+
+    def _overview_for_cf_block(cf_block):
+        ctx = {
+            "market": "cn",
+            "status": "ok" if cf_block.get("status") == "ok" else "partial",
+            "coverage": {
+                "valuation": "ok",
+                "growth": "ok",
+                "earnings": "ok",
+                "institution": "ok",
+                "capital_flow": cf_block.get("status", "failed"),
+                "dragon_tiger": "ok",
+                "boards": "ok",
+            },
+            "capital_flow": cf_block,
+        }
+        return render_analysis_context_pack_overview(
+            AnalysisContextBuilder.build(_base_artifacts(fundamental_context=ctx))
+        )
+
+    # 1. Empty stock_individual_fund_flow (0 errors) + hanging stock_sector_fund_flow_rank -> 资金流（缺失）
+    mgr1 = DataFetcherManager(fetchers=[])
+    release_sector1 = threading.Event()
+
+    def _fake_candidates_empty_stock_slow_sector(candidates):
+        fn_name = candidates[0][0]
+        if fn_name == "stock_individual_fund_flow":
+            return pd.DataFrame(), "akshare", []
+        release_sector1.wait(5.0)
+        return pd.DataFrame(), "akshare", []
+
+    with (
+        patch("src.config.get_config", return_value=fake_cfg),
+        patch.object(
+            mgr1._fundamental_adapter,
+            "_call_df_candidates",
+            side_effect=_fake_candidates_empty_stock_slow_sector,
+        ),
+    ):
+        try:
+            cf_block1 = mgr1.get_capital_flow_context("600519", budget_seconds=0.06)
+            assert cf_block1["status"] == "partial"
+            assert all(
+                str(e).startswith("stock_sector_fund_flow_rank:")
+                for e in cf_block1.get("errors", [])
+            )
+            assert format_non_news_degraded_dimensions_line(
+                _overview_for_cf_block(cf_block1), report_language="zh"
+            ) == "⚠️ 部分数据维度受限：资金流（缺失），以下结论仅基于已获取数据。"
+        finally:
+            release_sector1.set()
+            _drain_akshare_cf_workers(mgr1)
+
+    # 2. Valid stock_individual_fund_flow + hanging stock_sector_fund_flow_rank -> preserved stock flow ("")
+    mgr2 = DataFetcherManager(fetchers=[])
+    release_sector2 = threading.Event()
+
+    def _fake_candidates_valid_stock_slow_sector(candidates):
+        fn_name = candidates[0][0]
+        if fn_name == "stock_individual_fund_flow":
+            return (
+                pd.DataFrame(
+                    [{"日期": "2026-05-24", "主力净流入-净额": 1.8e8, "主力净流入-净占比": 5.2}]
+                ),
+                "akshare",
+                [],
+            )
+        release_sector2.wait(5.0)
+        return pd.DataFrame(), "akshare", []
+
+    with (
+        patch("src.config.get_config", return_value=fake_cfg),
+        patch.object(
+            mgr2._fundamental_adapter,
+            "_call_df_candidates",
+            side_effect=_fake_candidates_valid_stock_slow_sector,
+        ),
+    ):
+        try:
+            cf_block2 = mgr2.get_capital_flow_context("600519", budget_seconds=0.06)
+            assert cf_block2["status"] == "ok"
+            assert cf_block2["data"]["stock_flow"]["main_net_inflow"] == 1.8e8
+            assert format_non_news_degraded_dimensions_line(
+                _overview_for_cf_block(cf_block2), report_language="zh"
+            ) == ""
+        finally:
+            release_sector2.set()
+            _drain_akshare_cf_workers(mgr2)
+
+    # 3. Non-timeout stock_individual_fund_flow error + hanging stock_sector_fund_flow_rank -> 资金流（获取失败）
+    mgr3 = DataFetcherManager(fetchers=[])
+    release_sector3 = threading.Event()
+
+    def _fake_candidates_err_stock_slow_sector(candidates):
+        fn_name = candidates[0][0]
+        if fn_name == "stock_individual_fund_flow":
+            return None, "", ["stock_individual_fund_flow:ValueError:malformed payload"]
+        release_sector3.wait(5.0)
+        return pd.DataFrame(), "akshare", []
+
+    with (
+        patch("src.config.get_config", return_value=fake_cfg),
+        patch.object(
+            mgr3._fundamental_adapter,
+            "_call_df_candidates",
+            side_effect=_fake_candidates_err_stock_slow_sector,
+        ),
+    ):
+        try:
+            cf_block3 = mgr3.get_capital_flow_context("600519", budget_seconds=0.06)
+            assert cf_block3["status"] == "failed"
+            assert format_non_news_degraded_dimensions_line(
+                _overview_for_cf_block(cf_block3), report_language="zh"
+            ) == "⚠️ 部分数据维度受限：资金流（获取失败），以下结论仅基于已获取数据。"
+        finally:
+            release_sector3.set()
+            _drain_akshare_cf_workers(mgr3)
+
+    # 4. Hanging stock_individual_fund_flow itself -> 资金流（超时）
+    mgr4 = DataFetcherManager(fetchers=[])
+    release_stock4 = threading.Event()
+
+    def _fake_candidates_slow_stock(candidates):
+        release_stock4.wait(5.0)
+        return pd.DataFrame(), "akshare", []
+
+    with (
+        patch("src.config.get_config", return_value=fake_cfg),
+        patch.object(
+            mgr4._fundamental_adapter,
+            "_call_df_candidates",
+            side_effect=_fake_candidates_slow_stock,
+        ),
+    ):
+        try:
+            cf_block4 = mgr4.get_capital_flow_context("600519", budget_seconds=0.06)
+            assert cf_block4["status"] == "failed"
+            assert format_non_news_degraded_dimensions_line(
+                _overview_for_cf_block(cf_block4), report_language="zh"
+            ) == "⚠️ 部分数据维度受限：资金流（超时），以下结论仅基于已获取数据。"
+        finally:
+            release_stock4.set()
+            _drain_akshare_cf_workers(mgr4)
+
+
+def test_or_cor_e47c06fc_hk_yfinance_failure_preserves_proven_futu_cf_timeout_without_mislabeling_fundamentals():
+    import sys
+    from unittest.mock import Mock
+    import pandas as pd
+    from data_provider.futu_fetcher import FutuFetcher
+
+    fake_futu_mod = SimpleNamespace(RET_OK=0, PeriodType=SimpleNamespace(DAY="DAY"))
+    fake_hk_cfg = SimpleNamespace(
+        futu_opend_host="127.0.0.1",
+        futu_opend_port=11111,
+        fundamental_stage_timeout_seconds=3.0,
+        fundamental_fetch_timeout_seconds=1.5,
+        fundamental_cache_ttl_seconds=0,
+        fundamental_cache_max_entries=16,
+        fundamental_retry_max=1,
+    )
+    mgr = DataFetcherManager(fetchers=[])
+    mgr._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+    mgr._yfinance_fundamental_adapter = Mock()
+    mgr._yfinance_fundamental_adapter.get_fundamental_bundle.return_value = {
+        "status": "not_supported",
+        "growth": {},
+        "earnings": {},
+        "belong_boards": [],
+        "source_chain": [],
+        "errors": ["info:ConnectionError:upstream reset"],
+    }
+
+    with (
+        patch.dict(sys.modules, {"futu": fake_futu_mod}),
+        patch("src.config.get_config", return_value=fake_hk_cfg),
+    ):
+        sdk_ctx = Mock()
+        sdk_ctx.get_stock_basicinfo.return_value = (0, pd.DataFrame())
+        sdk_ctx.get_company_profile.return_value = (0, pd.DataFrame())
+        sdk_ctx.get_financials_statements.return_value = (0, {"report_list": []})
+        sdk_ctx.get_corporate_actions_dividends.return_value = (0, pd.DataFrame())
+        sdk_ctx.get_corporate_actions_stock_splits.return_value = (0, pd.DataFrame())
+        sdk_ctx.get_capital_flow.side_effect = TimeoutError("OpenD get_capital_flow timed out")
+        sdk_ctx.get_owner_plate.return_value = (0, pd.DataFrame())
+
+        real_futu = FutuFetcher()
+        real_futu._available = True
+        real_futu._ctx = sdk_ctx
+        mgr._futu_fundamental_fetcher = real_futu
+
+        hk_ctx = mgr._build_offshore_fundamental_context(
+            "HK00700",
+            market="hk",
+            realtime_quote=None,
+        )
+
+    assert hk_ctx["status"] == "failed"
+    assert hk_ctx["capital_flow"]["status"] == "failed"
+    hk_ov = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="HK00700",
+                stock_name="腾讯控股",
+                market="hk",
+                realtime_quote=None,
+                chip_data=None,
+                fundamental_context=hk_ctx,
+                metadata={
+                    "query_id": "q-hk-yf-fail-futu-cf-timeout",
+                    "chip_not_supported": True,
+                    "quote_disabled": True,
+                },
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(hk_ov, report_language="zh") == (
+        "⚠️ 部分数据维度受限：基本面（获取失败）、资金流（超时），以下结论仅基于已获取数据。"
+    )
+
+    # Synthetic blanket failed context must still suppress duplicate unverified capital_flow block
+    blanket_failed = mgr.build_failed_fundamental_context("600519", "fundamental stage timeout")
+    blanket_ov = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(_base_artifacts(fundamental_context=blanket_failed))
+    )
+    assert format_non_news_degraded_dimensions_line(blanket_ov, report_language="zh") == (
+        "⚠️ 部分数据维度受限：基本面（超时），以下结论仅基于已获取数据。"
+    )
+
+
+def test_or_cor_7fc38dfb_hk_partial_futu_with_yfinance_supplement_timeout_surfaces_fundamentals_timed_out():
+    import sys
+    import threading
+    from unittest.mock import Mock
+    import pandas as pd
+    from data_provider.futu_fetcher import FutuFetcher
+    from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+
+    fake_futu_mod = SimpleNamespace(RET_OK=0, PeriodType=SimpleNamespace(DAY="DAY"))
+    hk_quote = UnifiedRealtimeQuote(
+        code="HK00700",
+        name="腾讯控股",
+        price=380.0,
+        source=RealtimeSource.TENCENT,
+        pe_ratio=19.5,
+        pb_ratio=3.6,
+        total_mv=3.6e12,
+        circ_mv=3.6e12,
+    )
+    fake_hk_cfg = SimpleNamespace(
+        futu_opend_host="127.0.0.1",
+        futu_opend_port=11111,
+        fundamental_stage_timeout_seconds=0.12,
+        fundamental_fetch_timeout_seconds=0.12,
+        fundamental_cache_ttl_seconds=0,
+        fundamental_cache_max_entries=16,
+        fundamental_retry_max=1,
+    )
+
+    # 1. Outer _run_with_retry timeout on yfinance supplement while Futu returned capital_flow + empty statements
+    mgr1 = DataFetcherManager(fetchers=[])
+    mgr1._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+    release_yf = threading.Event()
+    yf_workers = []
+    try:
+        def _slow_yf_bundle(_code):
+            yf_workers.append(threading.current_thread())
+            release_yf.wait(5.0)
+            return {"status": "not_supported", "growth": {}, "earnings": {}, "errors": []}
+
+        mgr1._yfinance_fundamental_adapter = Mock()
+        mgr1._yfinance_fundamental_adapter.get_fundamental_bundle.side_effect = _slow_yf_bundle
+
+        with (
+            patch.dict(sys.modules, {"futu": fake_futu_mod}),
+            patch("src.config.get_config", return_value=fake_hk_cfg),
+        ):
+            sdk_ctx1 = Mock()
+            sdk_ctx1.get_stock_basicinfo.return_value = (0, pd.DataFrame())
+            sdk_ctx1.get_company_profile.return_value = (0, pd.DataFrame())
+            sdk_ctx1.get_financials_statements.return_value = (0, {"report_list": []})
+            sdk_ctx1.get_corporate_actions_dividends.return_value = (0, pd.DataFrame())
+            sdk_ctx1.get_corporate_actions_stock_splits.return_value = (0, pd.DataFrame())
+            sdk_ctx1.get_capital_flow.return_value = (
+                0,
+                pd.DataFrame([{"capital_flow_item_time": "2026-05-24", "main_in_flow": 50.0, "in_flow": 80.0}]),
+            )
+            sdk_ctx1.get_owner_plate.return_value = (0, pd.DataFrame())
+
+            real_futu1 = FutuFetcher()
+            real_futu1._available = True
+            real_futu1._ctx = sdk_ctx1
+            mgr1._futu_fundamental_fetcher = real_futu1
+
+            ctx1 = mgr1._build_offshore_fundamental_context(
+                "HK00700",
+                market="hk",
+                realtime_quote=hk_quote,
+            )
+
+        assert ctx1["capital_flow"]["status"] == "ok"
+        assert ctx1["growth"]["status"] == "failed"
+        assert ctx1["earnings"]["status"] == "failed"
+        ov1 = render_analysis_context_pack_overview(
+            AnalysisContextBuilder.build(
+                _base_artifacts(
+                    code="HK00700",
+                    stock_name="腾讯控股",
+                    market="hk",
+                    chip_data=None,
+                    fundamental_context=ctx1,
+                    metadata={"query_id": "q-hk-supplement-outer-to", "chip_not_supported": True},
+                )
+            )
+        )
+        assert format_non_news_degraded_dimensions_line(ov1, report_language="zh") == (
+            "⚠️ 部分数据维度受限：基本面（超时），以下结论仅基于已获取数据。"
+        )
+    finally:
+        release_yf.set()
+        for worker in yf_workers:
+            worker.join(timeout=2.0)
+
+    # 2. Partial Futu growth (revenue_yoy present, net_profit_yoy missing) + internal yfinance ReadTimeout
+    mgr2 = DataFetcherManager(fetchers=[])
+    mgr2._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+    mgr2._yfinance_fundamental_adapter = Mock()
+    mgr2._yfinance_fundamental_adapter.get_fundamental_bundle.return_value = {
+        "status": "not_supported",
+        "growth": {},
+        "earnings": {},
+        "belong_boards": [],
+        "source_chain": [],
+        "errors": ["info:ReadTimeout", "income_stmt:ReadTimeout"],
+    }
+    with (
+        patch.dict(sys.modules, {"futu": fake_futu_mod}),
+        patch("src.config.get_config", return_value=fake_hk_cfg),
+        patch(
+            "data_provider.futu_fundamental_adapter.FutuFundamentalAdapter.get_fundamental_bundle",
+            return_value={
+                "status": "partial",
+                "growth": {"revenue_yoy": 10.0, "net_profit_yoy": None, "gross_margin": None},
+                "earnings": {"financial_report": {"revenue": 1.0e11}, "dividend": {}},
+                "institution": {},
+                "capital_flow": {"latest": {"main_in_flow": 50.0}},
+                "belong_boards": [],
+                "source_chain": [{"provider": "futu.financials", "result": "ok", "duration_ms": 2}],
+                "errors": [],
+            },
+        ),
+        patch("data_provider.futu_fetcher.FutuFetcher.has_configured_endpoint", return_value=True),
+    ):
+        mgr2._futu_fundamental_fetcher = Mock()
+        ctx2 = mgr2._build_offshore_fundamental_context(
+            "HK00700",
+            market="hk",
+            realtime_quote=hk_quote,
+        )
+
+    assert ctx2["growth"]["status"] == "partial"
+    assert ctx2["earnings"]["status"] == "partial"
+    ov2 = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="HK00700",
+                stock_name="腾讯控股",
+                market="hk",
+                chip_data=None,
+                fundamental_context=ctx2,
+                metadata={"query_id": "q-hk-supplement-inner-to", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov2, report_language="zh") == (
+        "⚠️ 部分数据维度受限：基本面（超时），以下结论仅基于已获取数据。"
+    )
+
+
+def test_or_cor_93df3d69_agent_partial_to_partial_capital_flow_recovery_preserves_prefetched_fundamentals_and_shared_classifier():
+    import json
+    from unittest.mock import Mock
+    from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+    from src.agent.executor import AgentResult
+    from src.agent.llm_adapter import ToolCall
+    from src.agent.runner import _execute_tools
+    from src.agent.runtime_facts import AgentRuntimeFacts
+    from src.agent.tools import data_tools
+    from src.agent.tools.registry import ToolRegistry
+    from src.config import Config
+    from src.core.pipeline import StockAnalysisPipeline
+    from src.enums import ReportType
+    from src.search_service import SearchResponse
+    from src.services.stock_list_parser import classify_cn_index_or_etf_target
+    from src.stock_analyzer import TrendAnalysisResult
+
+    # Shared structural classifier contract across CN ETF / CN Index / offshore codes
+    assert classify_cn_index_or_etf_target("510300", "cn") == (False, True)
+    assert classify_cn_index_or_etf_target("SH510300", None) == (False, True)
+    assert classify_cn_index_or_etf_target("SH.510300", None) == (False, True)
+    assert classify_cn_index_or_etf_target("510300.SS", None) == (False, True)
+    assert classify_cn_index_or_etf_target("510300.TW", None) == (False, False)
+    assert classify_cn_index_or_etf_target("sh000001", "cn") == (True, False)
+    assert classify_cn_index_or_etf_target("000300.SH", None) == (True, False)
+    assert classify_cn_index_or_etf_target("000905.SS", None) == (True, False)
+    assert classify_cn_index_or_etf_target("399106.SZ", None) == (True, False)
+    assert classify_cn_index_or_etf_target("HK00700", "hk") == (False, False)
+    assert classify_cn_index_or_etf_target("AAPL", "us") == (False, False)
+
+    quote = UnifiedRealtimeQuote(
+        code="600519",
+        name="贵州茅台",
+        price=1880.0,
+        source=RealtimeSource.EFINANCE,
+        pe_ratio=28.5,
+        pb_ratio=8.2,
+    )
+    prefetched_fund = {
+        "market": "cn",
+        "status": "partial",
+        "coverage": {
+            "valuation": "ok",
+            "growth": "ok",
+            "earnings": "ok",
+            "institution": "ok",
+            "capital_flow": "failed",
+            "dragon_tiger": "ok",
+            "boards": "ok",
+        },
+        "valuation": {"status": "ok", "data": {"pe_ratio": 28.5, "pb_ratio": 8.2}, "errors": []},
+        "growth": {"status": "ok", "data": {"revenue_yoy": 15.2, "net_profit_yoy": 16.8}, "errors": []},
+        "earnings": {"status": "ok", "data": {"financial_report": {"net_profit_parent": 7.4e10}}, "errors": []},
+        "institution": {"status": "ok", "data": {"top10_holders": [{"name": "贵州茅台集团"}]}, "errors": []},
+        "capital_flow": {
+            "status": "failed",
+            "data": {},
+            "errors": ["stock_individual_fund_flow:ReadTimeout"],
+        },
+        "dragon_tiger": {"status": "ok", "data": {}, "errors": []},
+        "boards": {"status": "ok", "data": {"boards": [{"name": "白酒"}]}, "errors": []},
+        "errors": ["stock_individual_fund_flow:ReadTimeout"],
+    }
+    agent_partial_cf_recovered_fund = {
+        "market": "cn",
+        "status": "partial",
+        "coverage": {
+            "valuation": "ok",
+            "growth": "failed",
+            "earnings": "failed",
+            "institution": "failed",
+            "capital_flow": "ok",
+            "dragon_tiger": "ok",
+            "boards": "ok",
+        },
+        "valuation": {"status": "ok", "data": {"pe_ratio": 28.5, "pb_ratio": 8.2}, "errors": []},
+        "growth": {"status": "failed", "data": {}, "errors": ["fundamental_bundle timeout (>1.0s)"]},
+        "earnings": {"status": "failed", "data": {}, "errors": ["fundamental_bundle timeout (>1.0s)"]},
+        "institution": {"status": "failed", "data": {}, "errors": ["fundamental_bundle timeout (>1.0s)"]},
+        "capital_flow": {
+            "status": "ok",
+            "data": {"stock_flow": {"main_net_inflow": 1.8e8}, "sector_rankings": {"top": [], "bottom": []}},
+            "errors": [],
+        },
+        "dragon_tiger": {"status": "ok", "data": {}, "errors": []},
+        "boards": {"status": "ok", "data": {"boards": [{"name": "白酒"}]}, "errors": []},
+        "errors": ["fundamental_bundle timeout (>1.0s)"],
+    }
+
+    def _run_agent_recovering_cf_with_bundle_timeout(*args, **kwargs):
+        registry = ToolRegistry()
+        registry.register(data_tools.get_stock_info_tool)
+        trace = []
+        fake_mgr = Mock()
+        fake_mgr.get_fundamental_context.return_value = agent_partial_cf_recovered_fund
+        fake_mgr.get_belong_boards.return_value = [{"name": "白酒"}]
+        with patch.object(data_tools, "_get_fetcher_manager", return_value=fake_mgr):
+            _execute_tools(
+                [ToolCall(id="tc-recover-cf", name="get_stock_info", arguments={"stock_code": "600519"})],
+                registry,
+                1,
+                None,
+                trace,
+            )
+        return AgentResult(
+            success=True,
+            content="{}",
+            tool_calls_log=trace,
+            runtime_facts=AgentRuntimeFacts(),
+            dashboard={
+                "sentiment_score": 82,
+                "trend_prediction": "看多",
+                "operation_advice": "买入",
+                "decision_type": "buy",
+                "confidence_level": "高",
+                "analysis_summary": "资金流恢复且保留预取基本面。",
+            },
+        )
+
+    with (
+        patch("src.core.pipeline.get_db") as mock_db,
+        patch("src.core.pipeline.DataFetcherManager"),
+        patch("src.core.pipeline.GeminiAnalyzer"),
+        patch("src.core.pipeline.NotificationService"),
+        patch("src.core.pipeline.SearchService") as mock_search,
+        patch("src.agent.factory.build_agent_executor") as mock_exec,
+        patch.object(StockAnalysisPipeline, "_ensure_agent_history", return_value=False),
+        patch.object(StockAnalysisPipeline, "_load_persisted_intelligence_context", return_value=None),
+    ):
+        mock_db.return_value.get_analysis_context.return_value = {
+            "today": {"close": 1880.0},
+            "yesterday": {"close": 1860.0},
+            "date": "2026-05-24",
+        }
+        mock_db.return_value.save_analysis_history.return_value = 99
+        mock_search.return_value.is_available = True
+        mock_search.return_value.search_stock_news.return_value = SearchResponse("post-hoc", [], "fixture")
+        mock_exec.return_value.run.side_effect = _run_agent_recovering_cf_with_bundle_timeout
+
+        pipeline = StockAnalysisPipeline(
+            config=Config(report_language="zh", enable_chip_distribution=False, enable_realtime_quote=True)
+        )
+        res = pipeline._analyze_with_agent(
+            code="600519",
+            stock_name="贵州茅台",
+            report_type=ReportType.SIMPLE,
+            query_id="q-or-cor-93df3d69",
+            realtime_quote=quote,
+            chip_data=None,
+            fundamental_context=prefetched_fund,
+            trend_result=TrendAnalysisResult(code="600519", current_price=1880.0, ma5=1860.0),
+        )
+
+    # First-round P5 data_quality guardrail stays untouched ("hold"), while post-run display overview
+    # monotonically merges recovered capital_flow without clobbering pre-fetched ok growth/earnings.
+    assert res is not None and res.decision_type == "hold"
+    assert non_news_degraded_dimensions_disclosure(res, "zh") == ""
+    saved_kwargs = mock_db.return_value.save_analysis_history.call_args.kwargs
+    raw_saved_snapshot = saved_kwargs["context_snapshot"]
+    saved_snapshot = (
+        raw_saved_snapshot
+        if isinstance(raw_saved_snapshot, dict)
+        else json.loads(raw_saved_snapshot)
+    )
+    saved_overview = saved_snapshot["analysis_context_pack_overview"]
+    assert format_non_news_degraded_dimensions_line(saved_overview, report_language="zh") == ""

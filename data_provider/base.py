@@ -36,7 +36,12 @@ from src.data.stock_index_loader import get_index_stock_name
 from src.data.stock_mapping import STOCK_NAME_MAP, is_meaningful_stock_name, lookup_static_stock_name
 from src.services.market_symbol_utils import is_suffix_market_symbol
 from src.services.run_diagnostics import record_provider_run, record_provider_run_started
-from src.services.stock_list_parser import AnalysisTarget, ParseStatus, parse_analysis_target
+from src.services.stock_list_parser import (
+    AnalysisTarget,
+    CN_ETF_PREFIXES,
+    ParseStatus,
+    parse_analysis_target,
+)
 from .fundamental_adapter import AkshareFundamentalAdapter
 from .yfinance_fundamental_adapter import YfinanceFundamentalAdapter
 from .realtime_types import CircuitBreaker
@@ -171,7 +176,7 @@ def normalize_stock_code(stock_code: str) -> str:
     return code
 
 
-ETF_PREFIXES = ("51", "52", "56", "58", "15", "16", "18")
+ETF_PREFIXES = CN_ETF_PREFIXES
 
 
 def _is_us_market(code: str) -> bool:
@@ -4264,6 +4269,14 @@ class DataFetcherManager:
             merged["errors"] = list(futu_payload.get("errors", [])) + list(
                 yfinance_payload.get("errors", [])
             )
+            yf_errors = [
+                err
+                for err in (yfinance_payload.get("errors") or [])
+                if isinstance(err, str) and not err.startswith("import_yfinance:")
+            ]
+            remaining_gaps = _field_gaps(merged)
+            if yf_errors and remaining_gaps:
+                merged["_supplement_gaps"] = remaining_gaps
             has_content = any(
                 merged.get(key)
                 for key in ("growth", "earnings", "institution", "capital_flow", "belong_boards")
@@ -4328,6 +4341,18 @@ class DataFetcherManager:
                         "[futu-fundamental] %s yfinance supplement failed (%s); keeping partial Futu bundle",
                         stock_code,
                         yfinance_err,
+                    )
+                    futu_copy = dict(futu_payload)
+                    futu_copy["_supplement_gaps"] = list(gaps)
+                    return futu_copy, yfinance_err, futu_ms + yfinance_ms, "fundamental_bundle_futu"
+                if gaps and bundle_timeout > 0:
+                    futu_copy = dict(futu_payload)
+                    futu_copy["_supplement_gaps"] = list(gaps)
+                    return (
+                        futu_copy,
+                        "fundamental_bundle_yfinance supplement timeout: budget exhausted",
+                        futu_ms,
+                        "fundamental_bundle_futu",
                     )
                 return futu_payload, None, futu_ms, "fundamental_bundle_futu"
             logger.info(
@@ -4501,18 +4526,35 @@ class DataFetcherManager:
         effective_bundle_status = "failed" if has_financial_bundle_failure else raw_bundle_status
         growth_status = self._infer_block_status(growth_payload, effective_bundle_status)
         earnings_status = self._infer_block_status(earnings_payload, effective_bundle_status)
+        supplement_gaps = (
+            bundle_payload.get("_supplement_gaps")
+            if isinstance(bundle_payload.get("_supplement_gaps"), list)
+            else []
+        )
+        has_supplement_failure = bool(supplement_gaps) and (
+            bool(bundle_err)
+            or any(
+                isinstance(err, str) and not err.startswith("import_yfinance:")
+                for err in non_cf_adapter_errors
+            )
+        )
+        if has_supplement_failure:
+            if any(str(gap).startswith("growth.") for gap in supplement_gaps):
+                growth_status = "partial" if self._has_meaningful_payload(growth_payload) else "failed"
+            if any(str(gap).startswith("earnings.") for gap in supplement_gaps):
+                earnings_status = "partial" if self._earnings_block_has_values(earnings_payload) else "failed"
 
         result_ctx["growth"] = self._build_fundamental_block(
             growth_status,
             growth_payload,
             bundle_chain,
-            list(non_cf_adapter_errors),
+            [] if growth_status == "ok" else list(non_cf_adapter_errors),
         )
         result_ctx["earnings"] = self._build_fundamental_block(
             earnings_status,
             earnings_payload,
             bundle_chain,
-            list(non_cf_adapter_errors),
+            [] if earnings_status == "ok" else list(non_cf_adapter_errors),
         )
 
         # capital_flow / dragon_tiger / boards: Futu fills capital_flow and
@@ -5097,7 +5139,12 @@ class DataFetcherManager:
         for fetcher in eligible_fetchers:
             if remaining <= 0:
                 if isinstance(payload.get("errors"), list):
-                    payload["errors"].append("capital_flow supplement budget exhausted")
+                    exhausted_msg = (
+                        "stock_sector_fund_flow_rank:capital_flow supplement budget exhausted"
+                        if payload.get("_sector_rank_exhausted_budget")
+                        else "capital_flow supplement budget exhausted"
+                    )
+                    payload["errors"].append(exhausted_msg)
                 break
             getter = fetcher.get_capital_flow
             supplemental, sup_err, sup_cost_ms = self._run_with_timeout(
@@ -5159,20 +5206,58 @@ class DataFetcherManager:
         ]
         has_capital_flow_supplement = bool(cn_capital_flow_supplement_fetchers)
         adapter_budget = timeout * 0.6 if (timeout > 0 and has_capital_flow_supplement) else timeout
+        adapter_get_cf = self._fundamental_adapter.get_capital_flow
+        supports_stage_sink = False
+        try:
+            supports_stage_sink = "_stage_sink" in inspect.signature(adapter_get_cf).parameters
+        except (TypeError, ValueError):
+            supports_stage_sink = False
+        attempt_sinks: List[Dict[str, Any]] = []
+
+        def _invoke_capital_flow():
+            if supports_stage_sink:
+                attempt_sink: Dict[str, Any] = {}
+                attempt_sinks.append(attempt_sink)
+                return adapter_get_cf(stock_code, _stage_sink=attempt_sink)
+            return adapter_get_cf(stock_code)
+
         payload, err, cost_ms = self._run_with_retry(
-            lambda: self._fundamental_adapter.get_capital_flow(stock_code),
+            _invoke_capital_flow,
             adapter_budget,
             "capital_flow",
             quarantine_key=("akshare", "capital_flow"),
         )
         if not isinstance(payload, dict):
-            payload = {
-                "status": "failed",
-                "stock_flow": {},
-                "sector_rankings": {"top": [], "bottom": []},
-                "source_chain": [],
-                "errors": [err or "capital_flow failed"],
-            }
+            completed_sinks = [s for s in attempt_sinks if s.get("stock_flow_done") is True]
+            best_sink = next(
+                (s for s in reversed(completed_sinks) if s.get("stock_flow")),
+                completed_sinks[-1] if completed_sinks else None,
+            )
+            if best_sink is not None:
+                recovered_stock_flow = dict(best_sink.get("stock_flow") or {})
+                recovered_stock_errors = list(best_sink.get("stock_errors") or [])
+                sector_err = f"stock_sector_fund_flow_rank:{err or 'capital_flow failed'}"
+                payload = {
+                    "status": (
+                        "partial"
+                        if recovered_stock_flow or not recovered_stock_errors
+                        else "failed"
+                    ),
+                    "stock_flow": recovered_stock_flow,
+                    "sector_rankings": {"top": [], "bottom": []},
+                    "source_chain": list(best_sink.get("stock_source_chain") or []),
+                    "errors": [*recovered_stock_errors, sector_err],
+                    "_sector_rank_exhausted_budget": True,
+                }
+                err = None
+            else:
+                payload = {
+                    "status": "failed",
+                    "stock_flow": {},
+                    "sector_rankings": {"top": [], "bottom": []},
+                    "source_chain": [],
+                    "errors": [err or "capital_flow failed"],
+                }
 
         # 主链路（akshare/东财）未取到个股资金流时，用剩余预算尝试补充数据源（如妙想）
         remaining_budget = max(0.0, timeout - cost_ms / 1000.0)

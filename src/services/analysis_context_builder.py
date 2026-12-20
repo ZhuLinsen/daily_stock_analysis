@@ -17,6 +17,7 @@ from src.schemas.analysis_context_pack import (
     ContextFieldStatus,
     DataQuality,
 )
+from src.services.stock_list_parser import classify_cn_index_or_etf_target
 
 
 _REALTIME_OVERLAY_WARNING = "intraday_realtime_overlay"
@@ -29,7 +30,6 @@ _FUNDAMENTAL_SUBBLOCK_FAILED_WARNING = "fundamental_subblock_failed"
 _CAPITAL_FLOW_TIMEOUT_WARNING = "capital_flow_timeout"
 _CAPITAL_FLOW_ONLY_WARNING = "capital_flow_only_degraded"
 _STRUCTURAL_PARTIAL_ONLY_WARNING = "structural_partial_only"
-_CN_ETF_PREFIXES = ("51", "52", "56", "58", "15", "16", "18")
 _QUALITY_BLOCK_WEIGHTS: Dict[str, int] = {
     "quote": 25,
     "daily_bars": 25,
@@ -406,7 +406,7 @@ def _build_fundamentals_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisC
     session_date = _resolve_analysis_session_date(artifacts)
     upcoming_dividends = _extract_upcoming_dividends(context, reference_date=session_date)
     warnings = _build_upcoming_dividend_warnings(upcoming_dividends)
-    if raw_status == "failed" and _has_timeout_error_marker(context.get("errors")):
+    if raw_status == "failed" and _has_non_capital_flow_timeout_marker(context):
         warnings.append(_FUNDAMENTAL_TIMEOUT_WARNING)
     elif raw_status == "partial":
         if coverage:
@@ -520,6 +520,11 @@ def _has_timeout_error_marker(errors: Any) -> bool:
 
 
 def _has_non_capital_flow_timeout_marker(context: Mapping[str, Any]) -> bool:
+    cf_error_prefixes = (
+        "capital_flow:",
+        "stock_individual_fund_flow:",
+        "stock_sector_fund_flow_rank:",
+    )
     non_cf_keys = ("valuation", "growth", "earnings", "institution", "dragon_tiger", "boards")
     has_sub_blocks = any(isinstance(context.get(key), Mapping) for key in non_cf_keys)
     collected: List[Any] = []
@@ -533,13 +538,13 @@ def _has_non_capital_flow_timeout_marker(context: Mapping[str, Any]) -> bool:
                 collected.extend(
                     err
                     for err in (sub.get("errors") or ())
-                    if not (isinstance(err, str) and err.strip().lower().startswith("capital_flow:"))
+                    if not (isinstance(err, str) and err.strip().lower().startswith(cf_error_prefixes))
                 )
     elif isinstance(context.get("errors"), (list, tuple)):
         collected.extend(
             err
             for err in (context.get("errors") or ())
-            if not (isinstance(err, str) and err.strip().lower().startswith("capital_flow:"))
+            if not (isinstance(err, str) and err.strip().lower().startswith(cf_error_prefixes))
         )
     return _has_timeout_error_marker(collected)
 
@@ -575,25 +580,35 @@ def _has_stock_level_capital_flow(data: Any) -> bool:
 
 
 def _is_cn_etf_artifact(code: str, market: Optional[str]) -> bool:
-    market_key = str(market or "").strip().lower()
-    if market_key and market_key != "cn":
+    _, is_cn_etf = classify_cn_index_or_etf_target(code, market)
+    return is_cn_etf
+
+
+def _has_independent_capital_flow_evidence(
+    cf_mapping: Optional[Mapping[str, Any]],
+    raw_cf_status: str,
+) -> bool:
+    if raw_cf_status in {"ok", "available", "partial"}:
+        return True
+    if raw_cf_status != "failed" or not isinstance(cf_mapping, Mapping):
         return False
-    cleaned = str(code or "").strip().upper()
-    if not cleaned:
-        return False
-    for suffix in (".SH", ".SZ", ".SS"):
-        if cleaned.endswith(suffix):
-            cleaned = cleaned[: -len(suffix)]
-            break
-    if cleaned.startswith(("SH", "SZ")) and len(cleaned) == 8 and cleaned[2:].isdigit():
-        prefix = cleaned[:2]
-        digits = cleaned[2:]
-        if prefix == "SH" and digits.startswith("000"):
-            return False
-        if prefix == "SZ" and digits.startswith("399"):
-            return False
-        cleaned = digits
-    return len(cleaned) == 6 and cleaned.isdigit() and cleaned.startswith(_CN_ETF_PREFIXES)
+    raw_errors = cf_mapping.get("errors")
+    if isinstance(raw_errors, (list, tuple)) and any(
+        isinstance(err, str)
+        and err.strip().lower().startswith(
+            ("capital_flow:", "stock_individual_fund_flow:", "stock_sector_fund_flow_rank:")
+        )
+        for err in raw_errors
+    ):
+        return True
+    raw_chain = cf_mapping.get("source_chain")
+    if isinstance(raw_chain, (list, tuple)) and any(
+        isinstance(step, Mapping)
+        and str(step.get("provider") or "").strip() not in {"", "fundamental_pipeline"}
+        for step in raw_chain
+    ):
+        return True
+    return False
 
 
 def _build_capital_flow_block(
@@ -603,8 +618,6 @@ def _build_capital_flow_block(
     if not context:
         return None
     raw_overall = str(context.get("status") or "").strip().lower()
-    if raw_overall == "failed":
-        return None
 
     cf_payload = context.get("capital_flow")
     cf_mapping = cf_payload if isinstance(cf_payload, Mapping) else None
@@ -618,6 +631,8 @@ def _build_capital_flow_block(
     elif "capital_flow" in coverage:
         raw_cf_status = str(coverage.get("capital_flow") or "").strip().lower()
     if not raw_cf_status:
+        return None
+    if raw_overall == "failed" and not _has_independent_capital_flow_evidence(cf_mapping, raw_cf_status):
         return None
 
     status = _fundamental_status(raw_cf_status)

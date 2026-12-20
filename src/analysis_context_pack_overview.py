@@ -18,11 +18,10 @@ from src.analysis_context_pack_prompt import (
 from src.market_phase_summary import MARKET_PHASE_SUMMARY_KEY
 from src.report_language import SUPPORTED_REPORT_LANGUAGES, normalize_report_language
 from src.schemas.analysis_context_pack import ContextFieldStatus
-from src.services.stock_list_parser import ParseStatus, parse_analysis_target
+from src.services.stock_list_parser import classify_cn_index_or_etf_target
 
 
 ANALYSIS_CONTEXT_PACK_OVERVIEW_KEY = "analysis_context_pack_overview"
-_CN_ETF_PREFIXES = ("51", "52", "56", "58", "15", "16", "18")
 _ALL_STATUSES = tuple(status.value for status in ContextFieldStatus)
 _DATA_QUALITY_BLOCK_KEYS = {"quote", "daily_bars", "technical", "news", "fundamentals", "chip"}
 _DEGRADED_DISPLAY_STATUSES = frozenset({"fetch_failed", "missing", "partial"})
@@ -202,26 +201,7 @@ def _classify_structural_subject(
     subject_market: str,
 ) -> tuple[bool, bool]:
     """Return ``(is_index, is_cn_etf)`` for legacy and current overview subjects."""
-    raw_code = str(subject_code or "").strip()
-    if not raw_code:
-        return False, False
-    try:
-        parsed = parse_analysis_target(raw_code)
-        if parsed.asset_type == ParseStatus.INDEX:
-            return True, False
-    except Exception:
-        pass
-    if subject_market and subject_market != "cn":
-        return False, False
-    cleaned = raw_code.upper()
-    for suffix in (".SH", ".SZ", ".SS"):
-        if cleaned.endswith(suffix):
-            cleaned = cleaned[: -len(suffix)]
-            break
-    if cleaned.startswith(("SH", "SZ")) and len(cleaned) == 8 and cleaned[2:].isdigit():
-        cleaned = cleaned[2:]
-    is_cn_etf = len(cleaned) == 6 and cleaned.isdigit() and cleaned.startswith(_CN_ETF_PREFIXES)
-    return False, is_cn_etf
+    return classify_cn_index_or_etf_target(subject_code, subject_market)
 
 
 def format_non_news_degraded_dimensions_line(
