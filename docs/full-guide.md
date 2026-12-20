@@ -41,7 +41,7 @@ daily_stock_analysis/
 
 ## GitHub Actions 详细配置
 
-可将多行配置保存在 Actions 的 `DSA_ENV_FILE` Secret 中。单独设置的非空变量或 Secret 优先，`STOCK_LIST` 还会优先使用运行器注入的值。其余键从文件读取，最后应用工作流原有默认值。可用 `${NAME}` 引用上方已定义的配置，Webhook 正文模板中的占位符保留给通知程序处理。路由文件路径 `LITELLM_CONFIG` 和带引号的多行 `LITELLM_CONFIG_YAML` 可以一起配置。请勿将密钥放进 Variables。
+可将多行配置保存在 Actions 的 `DSA_ENV_FILE` Secret 中。单独设置的非空变量或 Secret 优先，`STOCK_LIST` 还会优先使用运行器注入的值。其余键从文件读取，最后应用工作流原有默认值（单次运行工作流始终强制 `SCHEDULE_ENABLED=false`，避免粘贴本地定时配置导致任务常驻挂起）。可用 `${NAME}` 引用上方已定义的配置，Webhook 正文模板中的占位符保留给通知程序处理。路由文件路径 `LITELLM_CONFIG` 和带引号的多行 `LITELLM_CONFIG_YAML` 可以一起配置。请勿将密钥放进 Variables。
 
 Docker Compose 兼容旧配置。若同时设置 `API_PORT` 与 `WEBUI_PORT`，服务、端口映射与健康检查统一采用 `API_PORT`。直接运行 `python server.py` 仅从进程读取监听参数，缺省仍监听所有网卡。运行 `python webui.py` 时进程参数先于配置文件，默认仅监听本机。桌面端保留监听地址设置。
 
@@ -1161,7 +1161,7 @@ P5 在不修改 `PACK_VERSION = "1.0"`、不新增数据源和不改变报告 JS
 
 P6 只做文档与配置可见性收口，不新增 pack runtime、不新增 pack enable/disable feature flag、不修改 `PACK_VERSION = "1.0"`、不新增 API 参数、不改变报告 JSON schema，也不做数据库迁移。完整契约、字段状态、低敏摘要可见性、脱敏边界、迁移和回滚说明见 [AnalysisContextPack 专题文档](analysis-context-pack.md)。
 
-`SAVE_CONTEXT_SNAPSHOT` 是既有环境变量，P6 只是把它同步到 `.env.example`、配置注册表和 Web 设置帮助。默认 `true`；设为 `false` 或 CLI 使用 `--no-context-snapshot` 时，新历史记录不再持久化整份 `analysis_history.context_snapshot`，包括 `enhanced_context`、`market_phase_summary`、`analysis_context_pack_overview`、诊断快照和 raw snapshot 字段。该设置不关闭当次 `AnalysisContextPack` 构建，不移除 Prompt 中的低敏 `analysis_context_pack_summary`，也不改变分析结果 JSON schema 或 API 请求参数。
+`SAVE_CONTEXT_SNAPSHOT` 是既有环境变量，P6 只是把它同步到完整环境变量参考模板（`docs/env-reference.md`）、配置注册表和 Web 设置帮助。默认 `true`；设为 `false` 或 CLI 使用 `--no-context-snapshot` 时，新历史记录不再持久化整份 `analysis_history.context_snapshot`，包括 `enhanced_context`、`market_phase_summary`、`analysis_context_pack_overview`、诊断快照和 raw snapshot 字段。该设置不关闭当次 `AnalysisContextPack` 构建，不移除 Prompt 中的低敏 `analysis_context_pack_summary`，也不改变分析结果 JSON schema 或 API 请求参数。
 
 当前没有运行时 pack 总开关；如果需要关闭 P3-P5 的 pack Prompt 摘要、overview 或数据质量接入，只能通过发布回滚或代码回滚完成。旧历史记录没有 `analysis_context_pack_overview` / `data_quality` 时继续返回空字段，报告读取保持兼容。
 

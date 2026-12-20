@@ -108,8 +108,45 @@ def test_docker_port_backward_compatibility() -> None:
     assert server["ports"] == [f"{port}:{port}"]
     assert f"localhost:{port}/api/health" in server["healthcheck"]["test"][1]
     assert "exit(0)" not in server["healthcheck"]["test"][1]
-    assert "ENV WEBUI_PORT=8000" in dockerfile_text
+    assert "ENV WEBUI_PORT=" not in dockerfile_text
+    assert "ENV API_PORT=" not in dockerfile_text
     assert "${API_PORT:-${WEBUI_PORT:-8000}}" in dockerfile_text
+
+    # Standalone container execution inheriting Dockerfile ENV defaults must honor
+    # both -e API_PORT=9321 and -e WEBUI_PORT=9456 without image ENV shadowing.
+    import re
+    import runpy
+    import sys
+    from types import SimpleNamespace
+
+    import webui
+
+    dockerfile_envs = dict(
+        re.findall(r"^ENV\s+([A-Z_][A-Z0-9_]*)=([^\s#]+)", dockerfile_text, flags=re.MULTILINE)
+    )
+    assert dockerfile_envs.get("WEBUI_HOST") == "0.0.0.0"
+
+    for runtime_overrides, expected_port in (
+        ({}, 8000),
+        ({"API_PORT": "9321"}, 9321),
+        ({"WEBUI_PORT": "9456"}, 9456),
+    ):
+        with patch.dict(os.environ, {**dockerfile_envs, **runtime_overrides}, clear=True), \
+                patch("src.config.setup_env"), \
+                patch("src.config.get_config", return_value=SimpleNamespace(log_level="INFO")), \
+                patch("src.logging_config.setup_logging"), patch("uvicorn.run") as serve:
+            webui.main()
+            assert serve.call_args.kwargs["host"] == "0.0.0.0"
+            assert serve.call_args.kwargs["port"] == expected_port
+
+        with patch.dict(os.environ, {**dockerfile_envs, **runtime_overrides}, clear=True), \
+                patch("src.config.setup_env"), \
+                patch("src.config.get_config", return_value=SimpleNamespace(log_level="INFO")), \
+                patch("src.logging_config.setup_logging"), patch("uvicorn.run") as serve, \
+                patch.dict(sys.modules, {"api.app": SimpleNamespace(app=object())}):
+            runpy.run_path(str(ROOT_DIR / "server.py"), run_name="__main__")
+            assert serve.call_args.kwargs["host"] == "0.0.0.0"
+            assert serve.call_args.kwargs["port"] == expected_port
 
 
 def test_daily_analysis_workflow_supports_dsa_env_file() -> None:
@@ -173,17 +210,20 @@ def test_actions_env_file_precedes_defaults_without_executing_dotenv(tmp_path):
     script = setup + """
 python - <<'PY'
 import json, os
+from src.config import Config
+cfg = Config._load_from_env()
 keys = (
     "STOCK_LIST", "MAX_WORKERS", "REPORT_TYPE", "LOG_LEVEL", "GEMINI_MODEL",
     "CUSTOM_WEBHOOK_BODY_TEMPLATE", "REALTIME_SOURCE_PRIORITY", "NOTIFICATION_COOLDOWN_SECONDS",
-    "GEMINI_REQUEST_DELAY",
+    "GEMINI_REQUEST_DELAY", "SCHEDULE_ENABLED",
 )
-print(json.dumps([os.environ.get(k, "") for k in keys]))
+print(json.dumps([os.environ.get(k, "") for k in keys] + [cfg.schedule_enabled]))
 PY
 """
     file_config = (
         'STOCK_LIST=AAPL\nMAX_WORKERS=4\nREPORT_TYPE=full\nLOG_LEVEL=DEBUG\n'
-        'GEMINI_MODEL="sample model"\nGEMINI_REQUEST_DELAY=5\nLITELLM_CONFIG=conf/routes.yaml\n'
+        'GEMINI_MODEL="sample model"\nGEMINI_REQUEST_DELAY=5\nSCHEDULE_ENABLED=true\n'
+        'LITELLM_CONFIG=conf/routes.yaml\n'
         'LITELLM_CONFIG_YAML=\'model_list:\n  - model_name: example\'\n'
         'REALTIME_SOURCE_PRIORITY=tushare,tencent\nNOTIFICATION_COOLDOWN_SECONDS=45\n'
         'OPENAI_API_KEY=$(touch unexpected)\n'
@@ -200,10 +240,10 @@ PY
     defaults, default_lines = resolve()
     assert not any(line.startswith("::add-mask::") for line in default_lines)
     assert defaults[:4] == ["600519", "1", "simple", "INFO"]
-    assert defaults[6:] == ["", "0", "3.0"]
+    assert defaults[6:] == ["", "0", "3.0", "false", False]
     from_file, _ = resolve(DSA_ENV_FILE=file_config)
     assert from_file[:5] == ["AAPL", "4", "full", "DEBUG", "sample model"]
-    assert from_file[6:] == ["tushare,tencent", "45", "5"]
+    assert from_file[6:] == ["tushare,tencent", "45", "5", "false", False]
     assert yaml.safe_load((work_dir / "conf/routes.yaml").read_text(encoding="utf-8")) == {
         "model_list": [{"model_name": "example"}],
     }
@@ -224,7 +264,7 @@ PY
         GEMINI_REQUEST_DELAY="1.5",
     )
     assert explicit[:4] == ["TSLA", "2", "full", "ERROR"]
-    assert explicit[6:] == ["tencent", "0", "1.5"]
+    assert explicit[6:] == ["tencent", "0", "1.5", "false", False]
 
 
 def test_actions_env_file_masks_migrated_webhooks_and_credentials(tmp_path):
@@ -247,6 +287,13 @@ def test_actions_env_file_masks_migrated_webhooks_and_credentials(tmp_path):
         f"WECHAT_WEBHOOK_URL={wechat_url}",
         "LLM_MYRELAY_API_KEY=custom_relay_unmapped_secret_54321",
         "ENCODED_WEBHOOK_URL=https://hooks.example.com/services/T11111111/B22222222/tok%2Bencoded999",
+        "FEISHU_TILDE_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/abc%7Esecret123",
+        "SLASH_SPACE_WEBHOOK_URL='https://hooks.example.com/hook/part%2flower secret'",
+        'LLM_CUSTOM_EXTRA_HEADERS=\'{"X-API-Key":"relay-credential-abcdef"}\'',
+        'LLM_MY_EXTRA_HEADERS=\'{"Authorization":"Basic abcdefghijkl"}\'',
+        'LITELLM_CONFIG_YAML=\'{"model_list":[{"model_name":"demo","litellm_params":{"api_key":"yaml-json-key-999"}}]}\'',
+        "EMAIL_PASSWORD=123456789",
+        "LLM_MY_API_KEY=ab123",
     ])
     completed = subprocess.run(
         [bash, "-e", "-c", setup],
@@ -275,6 +322,16 @@ def test_actions_env_file_masks_migrated_webhooks_and_credentials(tmp_path):
         "sk-proj-secondKey0987654321",
         "custom_relay_unmapped_secret_54321",
         "tok%252Bencoded999",
+        "abc%257Esecret123",
+        "abc~secret123",
+        "/open-apis/bot/v2/hook/abc~secret123",
+        "/hook/part%252Flower%2520secret",
+        "relay-credential-abcdef",
+        "Basic abcdefghijkl",
+        "abcdefghijkl",
+        "yaml-json-key-999",
+        "123456789",
+        "ab123",
     ):
         assert expected_mask in mask_commands
 
@@ -288,9 +345,14 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
 
     import requests
 
+    from src.notification_sender.custom_webhook_sender import CustomWebhookSender
     from src.notification_sender.dingtalk_sender import DingtalkSender
     from src.notification_sender.discord_sender import DiscordSender
     from src.notification_sender.feishu_sender import FeishuSender
+    from src.notification_sender.gotify_sender import GotifySender
+    from src.notification_sender.ntfy_sender import NtfySender
+    from src.notification_sender.pushover_sender import PushoverSender
+    from src.notification_sender.pushplus_sender import PushplusSender
     from src.notification_sender.slack_sender import SlackSender
     from src.notification_sender.telegram_sender import TelegramSender
     from src.notification_sender.wechat_sender import WechatSender
@@ -319,9 +381,32 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
         with patch("src.notification_sender.feishu_sender.requests.post", side_effect=urllib3_like_err):
             assert feishu_sender._post_webhook_payload_status({"msg_type": "text"}, 5) == "ambiguous"
 
+        # Requests URL-normalized (%7E -> ~) and url= prefix exception
+        tilde_sender = FeishuSender(SimpleNamespace(
+            feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/abc%7Esecret123",
+            feishu_webhook_secret="",
+            feishu_webhook_keyword="",
+            feishu_max_bytes=20000,
+            webhook_verify_ssl=True,
+        ))
+        with patch(
+            "src.notification_sender.feishu_sender.requests.post",
+            side_effect=requests.exceptions.RequestException("Failed request url=/open-apis/bot/v2/hook/abc~secret123"),
+        ):
+            assert tilde_sender._post_webhook_payload_status({"msg_type": "text"}, 5) == "ambiguous"
+
+        # Feishu JSON rejection & boundary-straddling non-JSON error body
+        feishu_rejected_resp = SimpleNamespace(
+            status_code=200,
+            text="",
+            json=lambda: {"code": 1, "msg": f"Invalid {feishu_path}"},
+        )
+        with patch("src.notification_sender.feishu_sender.requests.post", return_value=feishu_rejected_resp):
+            assert feishu_sender._post_webhook_payload_status({"msg_type": "text"}, 5) == "rejected"
+
         non_json_resp = SimpleNamespace(
             status_code=200,
-            text=f"<html>Proxy error for {feishu_url}</html>",
+            text=("x" * 185) + f"<html>Proxy error for {feishu_url}</html>",
             json=lambda: (_ for _ in ()).throw(ValueError("not json")),
         )
         with patch("src.notification_sender.feishu_sender.requests.post", return_value=non_json_resp):
@@ -341,6 +426,14 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
             ),
         ):
             assert wecom_sender.send_to_wechat("hello") is False
+        with patch(
+            "src.notification_sender.wechat_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=200,
+                json=lambda: {"errcode": 93000, "errmsg": f"invalid key={wecom_key}"},
+            ),
+        ):
+            assert wecom_sender.send_to_wechat("hello") is False
 
         ding_token = "dingtalk_secret_token_333444"
         ding_sender = DingtalkSender(SimpleNamespace(
@@ -351,6 +444,15 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
             "src.notification_sender.dingtalk_sender.requests.post",
             side_effect=requests.exceptions.ConnectionError(
                 f"Max retries exceeded with url: /robot/send?access_token={ding_token}&sign= leaked_sig_999"
+            ),
+        ):
+            assert ding_sender.send_to_dingtalk("hello") is False
+        with patch(
+            "src.notification_sender.dingtalk_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                json=lambda: {"errcode": 310000, "errmsg": f"bad token {ding_token} sign=dingtalk_sign_secret_555666"},
             ),
         ):
             assert ding_sender.send_to_dingtalk("hello") is False
@@ -370,6 +472,14 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
             ),
         ):
             assert discord_sender.send_to_discord("hello") is False
+        with patch(
+            "src.notification_sender.discord_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=404,
+                text=("p" * 190) + f"Unknown Webhook /api/webhooks/123456789/{discord_tok}",
+            ),
+        ):
+            assert discord_sender.send_to_discord("hello") is False
 
         slack_tok = "slack_secret_hook_tail_999000"
         slack_sender = SlackSender(SimpleNamespace(
@@ -382,6 +492,14 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
             "src.notification_sender.slack_sender.requests.post",
             side_effect=requests.exceptions.ConnectionError(
                 f"Max retries exceeded with url: /services/T11111111/B22222222/{slack_tok}"
+            ),
+        ):
+            assert slack_sender.send_to_slack("hello") is False
+        with patch(
+            "src.notification_sender.slack_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=404,
+                text=("s" * 190) + f"no_service /services/T11111111/B22222222/{slack_tok}",
             ),
         ):
             assert slack_sender.send_to_slack("hello") is False
@@ -399,6 +517,102 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
             ),
         ):
             assert tg_sender.send_to_telegram("hello") is False
+        with patch(
+            "src.notification_sender.telegram_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=404,
+                text=("t" * 185) + f"Cannot POST /bot{tg_tok}/sendMessage",
+                json=lambda: {"ok": False, "description": f"Unauthorized /bot{tg_tok}/sendMessage"},
+            ),
+        ):
+            assert tg_sender.send_to_telegram("hello") is False
+        with patch(
+            "src.notification_sender.telegram_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {"ok": False, "description": f"Rejected token {tg_tok}"},
+            ),
+        ):
+            assert tg_sender.send_to_telegram("hello") is False
+
+        bark_key = "bark_device_secret_key_54321"
+        custom_sender = CustomWebhookSender(SimpleNamespace(
+            custom_webhook_urls=[f"https://api.day.app/{bark_key}/"],
+            custom_webhook_bearer_token="custom_bearer_secret_112233",
+            custom_webhook_body_template="",
+            webhook_verify_ssl=True,
+        ))
+        with patch(
+            "src.notification_sender.custom_webhook_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=500,
+                text=("b" * 185) + f"upstream failed for /{bark_key}/push",
+            ),
+        ):
+            assert custom_sender.send_to_custom("hello") is False
+
+        pushplus_tok = "pushplus_secret_token_889900"
+        pushplus_sender = PushplusSender(SimpleNamespace(
+            pushplus_token=pushplus_tok,
+            pushplus_topic="",
+            pushplus_max_bytes=19500,
+        ))
+        with patch(
+            "src.notification_sender.pushplus_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=200,
+                json=lambda: {"code": 500, "msg": f"invalid token {pushplus_tok}"},
+            ),
+        ):
+            assert pushplus_sender.send_to_pushplus("hello") is False
+
+        pushover_tok = "pushover_secret_api_tok_6677"
+        pushover_user = "pushover_secret_usr_key_4455"
+        pushover_sender = PushoverSender(SimpleNamespace(
+            pushover_user_key=pushover_user,
+            pushover_api_token=pushover_tok,
+        ))
+        with patch(
+            "src.notification_sender.pushover_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=400,
+                text=f"bad request token={pushover_tok} user={pushover_user}",
+                json=lambda: {"status": 0, "errors": [f"invalid {pushover_tok}"]},
+            ),
+        ):
+            assert pushover_sender.send_to_pushover("hello") is False
+
+        ntfy_topic = "ntfy_secret_topic_segment_7788"
+        ntfy_tok = "tk_ntfy_secret_token_3344"
+        ntfy_sender = NtfySender(SimpleNamespace(
+            ntfy_url=f"https://ntfy.sh/{ntfy_topic}",
+            ntfy_token=ntfy_tok,
+            webhook_verify_ssl=True,
+        ))
+        with patch(
+            "src.notification_sender.ntfy_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=403,
+                text=f"forbidden topic /{ntfy_topic} token {ntfy_tok}",
+            ),
+        ):
+            assert ntfy_sender.send_to_ntfy("hello") is False
+
+        gotify_tok = "gotify_app_secret_tok_2211"
+        gotify_sender = GotifySender(SimpleNamespace(
+            gotify_url="https://gotify.example.com/subpath_secret_99",
+            gotify_token=gotify_tok,
+            webhook_verify_ssl=True,
+        ))
+        with patch(
+            "src.notification_sender.gotify_sender.requests.post",
+            return_value=SimpleNamespace(
+                status_code=401,
+                text=f"unauthorized /subpath_secret_99/message?token={gotify_tok}",
+            ),
+        ):
+            assert gotify_sender.send_to_gotify("hello") is False
     finally:
         handler.flush()
         notif_logger.removeHandler(handler)
@@ -411,12 +625,25 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
         feishu_token,
         feishu_path,
         feishu_url,
+        "abc~secret123",
+        "abc%7Esecret123",
         wecom_key,
         ding_token,
         "dingtalk_sign_secret_555666",
+        "leaked_sig_999",
         discord_tok,
         slack_tok,
         tg_tok,
+        "ABCDEF_secret",
+        bark_key,
+        "custom_bearer_secret_112233",
+        pushplus_tok,
+        pushover_tok,
+        pushover_user,
+        ntfy_topic,
+        ntfy_tok,
+        gotify_tok,
+        "subpath_secret_99",
     ):
         assert secret not in archived_log
 

@@ -175,7 +175,7 @@ class SlackSender:
             logger.error(
                 "Slack Webhook send failed: HTTP %s %s",
                 response.status_code,
-                sanitize_notification_error(response.text[:200], self._slack_webhook_url, max_length=200),
+                sanitize_notification_error(response.text, self._slack_webhook_url, max_length=200),
             )
             return False
         except Exception as e:
@@ -222,7 +222,14 @@ class SlackSender:
             if result.get("ok"):
                 logger.info("Slack Bot message sent successfully")
                 return True
-            logger.error(f"Slack Bot send failed: {result.get('error', 'unknown')}")
+            logger.error(
+                "Slack Bot send failed: %s",
+                sanitize_notification_error(
+                    result.get('error', 'unknown'),
+                    self._slack_bot_token,
+                    self._slack_webhook_url,
+                ),
+            )
             return False
         except Exception as e:
             logger.error("Slack Bot send error: %s", sanitize_notification_error(e, self._slack_bot_token))
@@ -258,8 +265,12 @@ class SlackSender:
                 )
                 result1 = resp1.json()
                 if not result1.get("ok"):
-                    logger.error("Slack failed to get upload URL: %s", result1.get('error', 'unknown'))
-                    raise RuntimeError(result1.get('error', 'unknown'))
+                    raw_err1 = result1.get('error', 'unknown')
+                    logger.error(
+                        "Slack failed to get upload URL: %s",
+                        sanitize_notification_error(raw_err1, self._slack_bot_token, self._slack_webhook_url),
+                    )
+                    raise RuntimeError(raw_err1)
 
                 upload_url = result1['upload_url']
                 file_id = result1['file_id']
@@ -289,7 +300,15 @@ class SlackSender:
                 if result3.get("ok"):
                     logger.info("Slack Bot image sent successfully")
                     return True
-                logger.error("Slack failed to complete upload: %s", result3.get('error', 'unknown'))
+                logger.error(
+                    "Slack failed to complete upload: %s",
+                    sanitize_notification_error(
+                        result3.get('error', 'unknown'),
+                        self._slack_bot_token,
+                        self._slack_webhook_url,
+                        upload_url,
+                    ),
+                )
             except Exception as e:
                 logger.error(
                     "Slack Bot image send error: %s",

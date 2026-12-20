@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Iterable, Mapping
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
+
+import requests
+import yaml
 
 
 _REDACTED = "[REDACTED]"
@@ -59,21 +63,22 @@ _SERVERCHAN_EMBEDDED_URL_PATTERN = re.compile(
     r"[^\s,;)\]}\"'`<>“”‘’「」『』《》（）【】。，；！？]+",
     re.IGNORECASE,
 )
-_BEARER_PATTERN = re.compile(r"\b(bearer\s+)[^\s,;&]+", re.IGNORECASE)
+_BEARER_PATTERN = re.compile(r"\b((?:bearer|basic)\s+)[^\s,;&\"']+", re.IGNORECASE)
 _AUTHORIZATION_HEADER_PATTERN = re.compile(
     r"\b(authorization|proxy[_-]?authorization)(\s*[:=]\s*)"
-    r"(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s,;&]+",
+    r"(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s,;&\"']+",
     re.IGNORECASE,
 )
 _COOKIE_HEADER_PATTERN = re.compile(
-    r"\b(cookie|set[_-]?cookie)(\s*[:=]\s*)[^\s,;&]+",
+    r"\b(cookie|set[_-]?cookie)(\s*[:=]\s*)[^\s,;&\"']+",
     re.IGNORECASE,
 )
 _SECRET_ASSIGNMENT_PATTERN = re.compile(
-    r"\b(token|secret|password|sendkey|read[_-]?key|readkey|api[_-]?key|apikey|api[_-]?token|auth[_-]?token|"
+    r"\b(token|secret|password|sendkey|sign|signature|read[_-]?key|readkey|"
+    r"x[_-]?api[_-]?key|x[_-]?gotify[_-]?key|api[_-]?key|apikey|api[_-]?token|auth[_-]?token|"
     r"access[_-]?token|refresh[_-]?token|session[_-]?token|license[_-]?key|private[_-]?key|"
     r"secret[_-]?key|webhook[_-]?url|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie)"
-    r"([=:]\s*)[^\s,;&]+",
+    r"(\s*[=:]\s*)[^\s,;&\"')]+",
     re.IGNORECASE,
 )
 _TOKEN_LIKE_PATTERN = re.compile(
@@ -81,31 +86,61 @@ _TOKEN_LIKE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _URLLIB3_RELATIVE_URL_PATTERN = re.compile(
-    r"(with url:\s*)/[^\s)'\"]+",
+    r"((?:with url:|\burl\s*=)\s*[\"']?)/[^\s)'\"]+",
     re.IGNORECASE,
 )
 _WEBHOOK_RELATIVE_PATH_PATTERNS = (
     re.compile(r"/open-apis/bot/[^/\s)'\"?#,;]+/hook/[^\s)'\"?#,;]+", re.IGNORECASE),
     re.compile(r"/api/webhooks/[0-9]+/[^\s)'\"?#,;]+", re.IGNORECASE),
     re.compile(r"/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[^\s)'\"?#,;]+"),
-    re.compile(r"/bot[0-9]+:[A-Za-z0-9_-]+(?:/[^\s)'\"?#,;]*)?"),
+    re.compile(r"/bot[0-9]+:[A-Za-z0-9_%~.-]+(?:/[^\s)'\"?#,;]*)?"),
 )
 _WEBHOOK_QUERY_PATH_PATTERN = re.compile(
-    r"(/(?:cgi-bin/webhook/send|robot/send)\?)[^\s)'\",;]+",
+    r"(/(?:cgi-bin/webhook/send|robot/send|message)\?)[^\s)'\",;]+",
     re.IGNORECASE,
 )
 _SENSITIVE_URL_QUERY_PARAM_PATTERN = re.compile(
-    r"([?&](?:key|access[_-]?token|api[_-]?key|token|secret|sign|signature|sendkey)=)[^&\s)'\",;]+",
+    r"([?&](?:key|access[_-]?token|api[_-]?key|token|secret|sign|signature|sendkey)\s*=\s*)[^&\s)'\",;]+",
     re.IGNORECASE,
 )
 _INLINE_CREDENTIAL_IN_STRUCTURED_TEXT_PATTERN = re.compile(
-    r"\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|token|secret|password|sendkey)\s*[:=]\s*[\"']?([^\s\"',}#;]+)",
+    r"\b(?:x[_-]?api[_-]?key|x[_-]?gotify[_-]?key|api[_-]?key|apikey|access[_-]?token|"
+    r"auth[_-]?token|token|secret|password|sendkey)\b[\"']?\s*[:=]\s*[\"']?([^\s\"',}#;]+)",
     re.IGNORECASE,
 )
-_INLINE_BEARER_VALUE_PATTERN = re.compile(
-    r"\bbearer\s+([^\s\"',}#;]+)",
+_INLINE_AUTH_SCHEME_VALUE_PATTERN = re.compile(
+    r"\b(?:bearer|basic|token)\s+([^\s\"',}#;]+)",
     re.IGNORECASE,
 )
+_AUTH_SCHEME_PREFIX_PATTERN = re.compile(
+    r"^(?:bearer|basic|token|bot)\s+(.+)$",
+    re.IGNORECASE,
+)
+_TEMPLATE_PLACEHOLDER_PATTERN = re.compile(
+    r"^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|os\.environ/[A-Za-z_][A-Za-z0-9_]*)$"
+)
+_STRUCTURED_SENSITIVE_KEY_PARTS = frozenset({
+    "key",
+    "keys",
+    "token",
+    "tokens",
+    "secret",
+    "secrets",
+    "password",
+    "passwd",
+    "auth",
+    "authorization",
+    "cookie",
+    "sendkey",
+    "sign",
+    "signature",
+    "credential",
+    "credentials",
+})
+_STRUCTURED_NON_SENSITIVE_KEYS = frozenset({
+    "cache_key",
+    "prompt_cache_key",
+})
 _ACTIONS_NON_SECRET_LITERALS = frozenset({
     "true",
     "false",
@@ -185,12 +220,69 @@ _STATIC_URL_PATH_SEGMENTS = frozenset({
 })
 
 
+def _expand_url_variants(raw_url: str) -> list[str]:
+    """Return raw, requests-normalized (PreparedRequest), and percent-decoded URL variants."""
+    clean = raw_url.strip().rstrip(_TRAILING_URL_PUNCTUATION)
+    if not clean:
+        return []
+    variants: list[str] = []
+
+    def _push(candidate: str) -> None:
+        c = candidate.strip()
+        if c and c not in variants:
+            variants.append(c)
+
+    _push(clean)
+    try:
+        prep = requests.models.PreparedRequest()
+        prep.prepare_url(clean, None)
+        if prep.url:
+            _push(prep.url)
+    except Exception:
+        pass
+    try:
+        _push(unquote(clean))
+    except Exception:
+        pass
+    return variants
+
+
+def _iter_query_pairs(query: str) -> list[tuple[str, str]]:
+    """Yield both raw percent-encoded and decoded query (key, value) pairs."""
+    pairs: list[tuple[str, str]] = []
+    for raw_part in query.split("&"):
+        if "=" in raw_part:
+            rk, rv = raw_part.split("=", 1)
+            if rv:
+                pairs.append((rk, rv))
+    try:
+        for dk, dv in parse_qsl(query, keep_blank_values=False):
+            if dv and (dk, dv) not in pairs:
+                pairs.append((dk, dv))
+    except ValueError:
+        pass
+    return pairs
+
+
+def _is_sensitive_structured_key(key: Any) -> bool:
+    key_text = str(key or "").strip()
+    if not key_text:
+        return False
+    parts = _mapping_key_parts(key_text)
+    normalized = "_".join(parts)
+    if normalized in _STRUCTURED_NON_SENSITIVE_KEYS:
+        return False
+    if _is_sensitive_mapping_key(key_text):
+        return True
+    return bool(set(parts) & _STRUCTURED_SENSITIVE_KEY_PARTS)
+
+
 def sanitize_notification_error(
     text: Any,
     *secret_values: Any,
     max_length: int = 300,
 ) -> str:
-    """Redact webhook URLs, relative request paths, query tokens, and secrets from notification errors."""
+    """Redact webhook URLs, relative request paths, query tokens, and secrets before truncating."""
     sanitized = str(text or "").strip()
     if not sanitized:
         return ""
@@ -204,44 +296,53 @@ def sanitize_notification_error(
             if not secret:
                 continue
             if secret.startswith(("http://", "https://")):
-                sanitized = sanitized.replace(secret, "[REDACTED_URL]")
-                try:
-                    parsed = urlsplit(secret)
-                except ValueError:
-                    parsed = None
-                if parsed is not None:
-                    if parsed.password and len(parsed.password) >= 4:
+                for variant in _expand_url_variants(secret):
+                    sanitized = sanitized.replace(variant, "[REDACTED_URL]")
+                    try:
+                        parsed = urlsplit(variant)
+                    except ValueError:
+                        parsed = None
+                    if parsed is None:
+                        continue
+                    if parsed.password and len(parsed.password) >= 3:
                         sanitized = sanitized.replace(parsed.password, _REDACTED)
                     if parsed.path and parsed.path != "/":
                         if parsed.query:
-                            sanitized = sanitized.replace(f"{parsed.path}?{parsed.query}", "[REDACTED_PATH]")
+                            sanitized = sanitized.replace(
+                                f"{parsed.path}?{parsed.query}", "[REDACTED_PATH]"
+                            )
                         segments = [seg for seg in parsed.path.split("/") if seg]
                         has_non_static_segment = any(
                             seg.lower() not in _STATIC_URL_PATH_SEGMENTS for seg in segments
                         )
-                        if has_non_static_segment and len(parsed.path) >= 8:
+                        if has_non_static_segment and len(parsed.path) >= 4:
                             sanitized = sanitized.replace(parsed.path, "[REDACTED_PATH]")
+                            trimmed_path = parsed.path.rstrip("/")
+                            if len(trimmed_path) >= 4:
+                                sanitized = sanitized.replace(trimmed_path, "[REDACTED_PATH]")
                         for seg in segments:
                             if seg.lower() not in _STATIC_URL_PATH_SEGMENTS and (
-                                len(seg) >= 8 or seg.lower().startswith("bot")
+                                len(seg) >= 4 or seg.lower().startswith("bot")
                             ):
                                 sanitized = sanitized.replace(seg, _REDACTED)
                     if parsed.query:
-                        for _qk, qv in parse_qsl(parsed.query, keep_blank_values=False):
-                            if len(qv) >= 6:
+                        for _qk, qv in _iter_query_pairs(parsed.query):
+                            if len(qv) >= 3:
                                 sanitized = sanitized.replace(qv, _REDACTED)
-            elif len(secret) >= 4:
-                sanitized = sanitized.replace(secret, _REDACTED)
+            elif len(secret) >= 3 and secret.lower() not in _ACTIONS_NON_SECRET_LITERALS:
+                for token_variant in {secret, unquote(secret), quote(secret, safe="")}:
+                    if len(token_variant) >= 3:
+                        sanitized = sanitized.replace(token_variant, _REDACTED)
 
-    sanitized = _URLLIB3_RELATIVE_URL_PATTERN.sub(r"\1[REDACTED_PATH]", sanitized)
-    for pattern in _WEBHOOK_RELATIVE_PATH_PATTERNS:
-        sanitized = pattern.sub("[REDACTED_PATH]", sanitized)
-    sanitized = _WEBHOOK_QUERY_PATH_PATTERN.sub(r"\1[REDACTED]", sanitized)
     sanitized = _SENSITIVE_URL_QUERY_PARAM_PATTERN.sub(r"\1[REDACTED]", sanitized)
     sanitized = _AUTHORIZATION_HEADER_PATTERN.sub(r"\1\2[REDACTED]", sanitized)
     sanitized = _COOKIE_HEADER_PATTERN.sub(r"\1\2[REDACTED]", sanitized)
     sanitized = _BEARER_PATTERN.sub(r"\1[REDACTED]", sanitized)
     sanitized = _SECRET_ASSIGNMENT_PATTERN.sub(r"\1\2[REDACTED]", sanitized)
+    sanitized = _URLLIB3_RELATIVE_URL_PATTERN.sub(r"\1[REDACTED_PATH]", sanitized)
+    for pattern in _WEBHOOK_RELATIVE_PATH_PATTERNS:
+        sanitized = pattern.sub("[REDACTED_PATH]", sanitized)
+    sanitized = _WEBHOOK_QUERY_PATH_PATTERN.sub(r"\1[REDACTED]", sanitized)
     sanitized = _TOKEN_LIKE_PATTERN.sub(_REDACTED, sanitized)
     sanitized = re.sub(r"https?://[^\s,;)\\]\"']+", "[REDACTED_URL]", sanitized)
     return " ".join(sanitized.split())[:max_length]
@@ -251,60 +352,96 @@ def collect_actions_env_mask_values(
     values: Mapping[str, Any],
     extra_secret_keys: Iterable[str] = (),
 ) -> list[str]:
-    """Extract single-line credential values and webhook path/token parts for GitHub Actions ::add-mask::."""
+    """Extract single-line credential values and normalized webhook path/token parts for ::add-mask::."""
     secret_key_set = {str(k).strip().upper() for k in extra_secret_keys if str(k).strip()}
     masks: list[str] = []
     seen: set[str] = set()
 
-    def _add_candidate(raw_part: Any) -> None:
-        text = str(raw_part or "")
+    def _add_candidate(raw_part: Any, *, explicit_secret: bool = False) -> None:
+        if isinstance(raw_part, bool) or raw_part is None:
+            return
+        text = str(raw_part)
+        min_len = 3 if explicit_secret else 6
         for line in text.splitlines():
             candidate = line.strip()
-            if not candidate or len(candidate) < 6:
+            if not candidate or len(candidate) < min_len:
                 continue
             if candidate.lower() in _ACTIONS_NON_SECRET_LITERALS:
                 continue
-            if re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", candidate):
+            if _TEMPLATE_PLACEHOLDER_PATTERN.fullmatch(candidate):
+                continue
+            if not explicit_secret and re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", candidate):
                 continue
             if candidate.startswith(("-----BEGIN ", "-----END ")):
                 continue
             if candidate not in seen:
                 seen.add(candidate)
                 masks.append(candidate)
+            scheme_match = _AUTH_SCHEME_PREFIX_PATTERN.match(candidate)
+            if scheme_match:
+                inner = scheme_match.group(1).strip()
+                if inner and len(inner) >= min_len and inner.lower() not in _ACTIONS_NON_SECRET_LITERALS:
+                    if not _TEMPLATE_PLACEHOLDER_PATTERN.fullmatch(inner) and inner not in seen:
+                        seen.add(inner)
+                        masks.append(inner)
 
-    def _add_url_masks(raw_url: str) -> None:
+    def _add_url_masks(raw_url: str, *, explicit_secret: bool = False) -> None:
         clean_url = raw_url.strip().rstrip(_TRAILING_URL_PUNCTUATION)
         if not clean_url or clean_url.lower() in _ACTIONS_NON_SECRET_LITERALS:
             return
-        _add_candidate(clean_url)
-        try:
-            parsed = urlsplit(clean_url)
-        except ValueError:
-            return
-        if parsed.password and len(parsed.password) >= 4:
-            if parsed.password not in seen:
-                seen.add(parsed.password)
-                masks.append(parsed.password)
-        if parsed.path and parsed.path != "/":
+        min_seg_len = 4 if explicit_secret else 8
+        for variant_url in _expand_url_variants(clean_url):
+            if variant_url.lower() in _ACTIONS_NON_SECRET_LITERALS:
+                continue
+            _add_candidate(variant_url, explicit_secret=True)
+            try:
+                parsed = urlsplit(variant_url)
+            except ValueError:
+                continue
+            if parsed.password:
+                _add_candidate(parsed.password, explicit_secret=True)
+            if parsed.path and parsed.path != "/":
+                if parsed.query:
+                    _add_candidate(f"{parsed.path}?{parsed.query}", explicit_secret=True)
+                segments = [seg for seg in parsed.path.split("/") if seg]
+                has_non_static_segment = any(
+                    seg.lower() not in _STATIC_URL_PATH_SEGMENTS for seg in segments
+                )
+                if has_non_static_segment and len(parsed.path) >= min_seg_len:
+                    _add_candidate(parsed.path, explicit_secret=explicit_secret)
+                for seg in segments:
+                    if seg.lower() not in _STATIC_URL_PATH_SEGMENTS and len(seg) >= min_seg_len:
+                        _add_candidate(seg, explicit_secret=explicit_secret)
             if parsed.query:
-                _add_candidate(f"{parsed.path}?{parsed.query}")
-            segments = [seg for seg in parsed.path.split("/") if seg]
-            has_non_static_segment = any(
-                seg.lower() not in _STATIC_URL_PATH_SEGMENTS for seg in segments
-            )
-            if has_non_static_segment and len(parsed.path) >= 8:
-                _add_candidate(parsed.path)
-            for seg in segments:
-                if seg.lower() not in _STATIC_URL_PATH_SEGMENTS and len(seg) >= 8:
-                    _add_candidate(seg)
-        if parsed.query:
-            for qk, qv in parse_qsl(parsed.query, keep_blank_values=False):
-                if (
-                    _is_sensitive_mapping_key(qk)
-                    or qk.lower() in {"key", "sign", "sig", "signature", "code"}
-                    or len(qv) >= 8
-                ):
-                    _add_candidate(qv)
+                for qk, qv in _iter_query_pairs(parsed.query):
+                    if _is_sensitive_mapping_key(qk) or qk.lower() in {
+                        "key",
+                        "sign",
+                        "sig",
+                        "signature",
+                        "code",
+                    }:
+                        _add_candidate(qv, explicit_secret=True)
+                    elif len(qv) >= 8:
+                        _add_candidate(qv, explicit_secret=explicit_secret)
+
+    def _walk_structured(node: Any, *, parent_sensitive: bool = False) -> None:
+        if isinstance(node, Mapping):
+            for k, v in node.items():
+                key_sensitive = parent_sensitive or _is_sensitive_structured_key(k)
+                _walk_structured(v, parent_sensitive=key_sensitive)
+        elif isinstance(node, (list, tuple)):
+            for elem in node:
+                _walk_structured(elem, parent_sensitive=parent_sensitive)
+        elif node is not None and not isinstance(node, bool):
+            scalar_str = str(node).strip()
+            if not scalar_str:
+                return
+            if scalar_str.startswith(("http://", "https://")):
+                if parent_sensitive or _is_sensitive_url(scalar_str.rstrip(_TRAILING_URL_PUNCTUATION)):
+                    _add_url_masks(scalar_str, explicit_secret=parent_sensitive)
+            elif parent_sensitive:
+                _add_candidate(scalar_str, explicit_secret=True)
 
     for key, raw_val in values.items():
         if raw_val is None:
@@ -316,49 +453,96 @@ def collect_actions_env_mask_values(
         is_structured_credential_blob = (
             key_upper == "LITELLM_CONFIG_YAML" or key_upper.endswith("_EXTRA_HEADERS")
         )
-        is_secret_key = (
-            key_upper in secret_key_set
-            or _is_sensitive_mapping_key(key_upper)
-            or key_upper.endswith((
-                "_KEY",
-                "_KEYS",
-                "_TOKEN",
-                "_TOKENS",
-                "_SECRET",
-                "_SECRETS",
-                "_PASSWORD",
-                "_SENDKEY",
-                "_TOKEN_CACHE_B64",
-                "_WEBHOOK_URL",
-                "_WEBHOOK_URLS",
-            ))
-            or key_upper in {"NTFY_URL", "GOTIFY_URL", "ASTRBOT_URL", "FEISHU_APP_ID"}
+        is_url_secret_key = (
+            key_upper.endswith(("_WEBHOOK_URL", "_WEBHOOK_URLS"))
+            or key_upper in {"NTFY_URL", "GOTIFY_URL", "ASTRBOT_URL"}
         )
+        is_non_secret_id_key = key_upper in {
+            "TELEGRAM_CHAT_ID",
+            "TELEGRAM_MESSAGE_THREAD_ID",
+            "DISCORD_MAIN_CHANNEL_ID",
+            "SLACK_CHANNEL_ID",
+            "FEISHU_APP_ID",
+        }
+        is_explicit_secret_key = (
+            not is_non_secret_id_key
+            and not is_url_secret_key
+            and not is_structured_credential_blob
+            and (
+                key_upper in secret_key_set
+                or _is_sensitive_mapping_key(key_upper)
+                or key_upper.endswith((
+                    "_KEY",
+                    "_KEYS",
+                    "_TOKEN",
+                    "_TOKENS",
+                    "_SECRET",
+                    "_SECRETS",
+                    "_PASSWORD",
+                    "_SENDKEY",
+                    "_TOKEN_CACHE_B64",
+                ))
+            )
+        )
+        is_secret_key = is_explicit_secret_key or is_url_secret_key
 
         for match in _URL_PATTERN.finditer(val_str):
             matched_url = match.group(0)
             if is_secret_key or is_structured_credential_blob or _is_sensitive_url(
                 matched_url.rstrip(_TRAILING_URL_PUNCTUATION)
             ):
-                _add_url_masks(matched_url)
+                _add_url_masks(matched_url, explicit_secret=is_secret_key)
 
         for match in _TOKEN_LIKE_PATTERN.finditer(val_str):
-            _add_candidate(match.group(0))
+            _add_candidate(match.group(0), explicit_secret=True)
 
-        if is_structured_credential_blob:
-            for match in _INLINE_CREDENTIAL_IN_STRUCTURED_TEXT_PATTERN.finditer(val_str):
-                _add_candidate(match.group(1))
-            for match in _INLINE_BEARER_VALUE_PATTERN.finditer(val_str):
-                _add_candidate(match.group(1))
-        elif is_secret_key:
-            _add_candidate(val_str)
+        if is_structured_credential_blob or val_str.startswith(("{", "[")):
+            parsed_obj = None
+            if val_str.startswith(("{", "[")):
+                try:
+                    parsed_obj = json.loads(val_str)
+                except Exception:
+                    parsed_obj = None
+            if (
+                parsed_obj is None
+                and is_structured_credential_blob
+                and len(val_str) <= 65536
+                and (val_str.count("{") + val_str.count("[")) <= 256
+            ):
+                try:
+                    parsed_obj = yaml.safe_load(val_str)
+                except Exception:
+                    parsed_obj = None
+            if isinstance(parsed_obj, (Mapping, list, tuple)):
+                _walk_structured(parsed_obj, parent_sensitive=False)
+            elif is_structured_credential_blob and isinstance(parsed_obj, (str, int, float)):
+                _add_candidate(parsed_obj, explicit_secret=True)
+            if is_structured_credential_blob or parsed_obj is None:
+                for match in _INLINE_CREDENTIAL_IN_STRUCTURED_TEXT_PATTERN.finditer(val_str):
+                    _add_candidate(match.group(1), explicit_secret=True)
+                for match in _INLINE_AUTH_SCHEME_VALUE_PATTERN.finditer(val_str):
+                    _add_candidate(match.group(0), explicit_secret=True)
+        elif is_explicit_secret_key:
+            _add_candidate(val_str, explicit_secret=True)
             if "," in val_str or ";" in val_str:
                 for part in re.split(r"[,;]+", val_str):
                     item = part.strip().strip("\"'")
                     if item.startswith(("http://", "https://")):
-                        _add_url_masks(item)
+                        _add_url_masks(item, explicit_secret=True)
                     else:
-                        _add_candidate(item)
+                        _add_candidate(item, explicit_secret=True)
+        elif is_url_secret_key:
+            if "," in val_str or ";" in val_str:
+                for part in re.split(r"[,;]+", val_str):
+                    item = part.strip().strip("\"'")
+                    if item.startswith(("http://", "https://")):
+                        _add_url_masks(item, explicit_secret=True)
+                    else:
+                        _add_candidate(item, explicit_secret=False)
+            elif val_str.startswith(("http://", "https://")):
+                _add_url_masks(val_str, explicit_secret=True)
+            else:
+                _add_candidate(val_str, explicit_secret=False)
 
     return masks
 

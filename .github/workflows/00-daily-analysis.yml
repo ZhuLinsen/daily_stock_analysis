@@ -570,6 +570,9 @@ jobs:
           export LOG_LEVEL="${LOG_LEVEL:-INFO}"
           export MAX_WORKERS="${MAX_WORKERS:-1}"
           export ENABLE_CHIP_DISTRIBUTION="${ENABLE_CHIP_DISTRIBUTION:-false}"
+          # GitHub Actions 按 cron/workflow_dispatch 单次执行，强制关闭进程内常驻定时循环，
+          # 避免 DSA_ENV_FILE 直接粘贴本地/Docker 的 SCHEDULE_ENABLED=true 导致任务挂起超时。
+          export SCHEDULE_ENABLED="false"
 
           # 解析自选股配置：
           # 1. Repository/Environment secrets 或 Repository variables（STOCK_LIST_CONFIG）

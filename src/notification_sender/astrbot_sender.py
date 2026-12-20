@@ -109,7 +109,7 @@ class AstrbotSender:
                     "AstrBot send failed: %s %s",
                     response.status_code,
                     sanitize_notification_error(
-                        response.text[:200],
+                        response.text,
                         self._astrbot_config.get('astrbot_url'),
                         self._astrbot_config.get('astrbot_token'),
                         max_length=200,

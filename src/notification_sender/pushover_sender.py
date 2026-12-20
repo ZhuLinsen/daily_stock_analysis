@@ -144,11 +144,26 @@ class PushoverSender:
                     return True
                 else:
                     errors = result.get('errors', ['unknown error'])
-                    logger.error(f"Pushover returned error: {errors}")
+                    logger.error(
+                        "Pushover returned error: %s",
+                        sanitize_notification_error(
+                            errors,
+                            self._pushover_config.get('api_token'),
+                            self._pushover_config.get('user_key'),
+                        ),
+                    )
                     return False
             else:
-                logger.error(f"Pushover request failed: HTTP {response.status_code}")
-                logger.debug(f"Response body: {response.text}")
+                logger.error("Pushover request failed: HTTP %s", response.status_code)
+                logger.debug(
+                    "Response body: %s",
+                    sanitize_notification_error(
+                        response.text,
+                        self._pushover_config.get('api_token'),
+                        self._pushover_config.get('user_key'),
+                        max_length=200,
+                    ),
+                )
                 return False
                 
         except Exception as e:

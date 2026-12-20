@@ -706,7 +706,7 @@ class FeishuSender:
             except (AttributeError, Exception):
                 log_id = "N/A"
             status = "code=%s, msg=%s, log_id=%s" % (
-                resp.code, resp.msg, log_id,
+                resp.code, self._sanitize_error(resp.msg), log_id,
             )
             last_status = status
             logger.warning(
@@ -888,7 +888,7 @@ class FeishuSender:
                 log_id = "N/A"
             logger.error(
                 "App Bot file upload failed: code=%s, msg=%s, log_id=%s",
-                resp.code, resp.msg, log_id,
+                resp.code, self._sanitize_error(resp.msg), log_id,
             )
             return False
 
@@ -958,7 +958,7 @@ class FeishuSender:
             except (ValueError, AttributeError):
                 logger.error(
                     "Feishu Webhook returned non-JSON response: %s",
-                    self._sanitize_error(response.text[:200], max_length=200),
+                    self._sanitize_error(response.text, max_length=200),
                 )
                 return "ambiguous"
             if not isinstance(result, dict):
@@ -971,7 +971,10 @@ class FeishuSender:
             logger.error(
                 "Feishu Webhook returned error [code=%s]: %s",
                 code,
-                result.get("msg") or result.get("StatusMessage", "Unknown error"),
+                self._sanitize_error(
+                    result.get("msg") or result.get("StatusMessage", "Unknown error"),
+                    max_length=200,
+                ),
             )
             return "rejected"
         logger.error("Feishu Webhook request failed: HTTP %d", response.status_code)

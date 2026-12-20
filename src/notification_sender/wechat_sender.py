@@ -174,7 +174,10 @@ class WechatSender:
                 if result.get("errcode") == 0:
                     logger.info("WeChat Work image sent successfully")
                     return True
-                logger.error("WeChat Work image send failed: %s", result.get("errmsg", ""))
+                logger.error(
+                    "WeChat Work image send failed: %s",
+                    sanitize_notification_error(result.get("errmsg", ""), self._wechat_url),
+                )
             else:
                 logger.error("WeChat Work request failed: HTTP %s", response.status_code)
             return False
@@ -205,7 +208,10 @@ class WechatSender:
                 logger.info("WeChat Work message sent successfully")
                 return True
             else:
-                logger.error(f"WeChat Work returned error: {result}")
+                logger.error(
+                    "WeChat Work returned error: %s",
+                    sanitize_notification_error(result, self._wechat_url),
+                )
                 return False
         else:
             logger.error(f"WeChat Work request failed: {response.status_code}")

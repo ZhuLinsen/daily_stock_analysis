@@ -14,6 +14,7 @@ import requests
 
 from src.config import Config
 from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
+from src.utils.sanitize import sanitize_notification_error
 
 
 logger = logging.getLogger(__name__)
@@ -167,7 +168,17 @@ class NtfySender:
                 return True
 
             logger.error("ntfy request failed: HTTP %s", response.status_code)
-            logger.debug("ntfy response body: %s", response.text)
+            logger.debug(
+                "ntfy response body: %s",
+                sanitize_notification_error(
+                    response.text,
+                    server_url,
+                    self._ntfy_url,
+                    self._ntfy_token,
+                    topic,
+                    max_length=200,
+                ),
+            )
             return False
         except requests.exceptions.Timeout:
             logger.error("Failed to send ntfy message: request timed out")

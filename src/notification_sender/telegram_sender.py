@@ -217,7 +217,10 @@ class TelegramSender:
                     return True
                 else:
                     error_desc = result.get('description', 'unknown error')
-                    logger.error(f"Telegram returned error: {error_desc}")
+                    logger.error(
+                        "Telegram returned error: %s",
+                        sanitize_notification_error(error_desc, api_url, self._telegram_config.get('bot_token')),
+                    )
 
                     # If entity parsing failed, fall back to plain text
                     if self._should_fallback_to_plain_text(error_desc=error_desc):
@@ -249,8 +252,16 @@ class TelegramSender:
                         api_url, payload, fallback_text, timeout_seconds=timeout_seconds
                     ):
                         return True
-                logger.error(f"Telegram request failed: HTTP {response.status_code}")
-                logger.error(f"Response body: {response.text}")
+                logger.error("Telegram request failed: HTTP %s", response.status_code)
+                logger.error(
+                    "Response body: %s",
+                    sanitize_notification_error(
+                        response.text,
+                        api_url,
+                        self._telegram_config.get('bot_token'),
+                        max_length=200,
+                    ),
+                )
                 return False
 
         return False
@@ -316,7 +327,15 @@ class TelegramSender:
                 result = response.json()
             except ValueError:
                 logger.error("Telegram plain-text fallback failed: response is not valid JSON")
-                logger.error(f"Response body: {response.text}")
+                logger.error(
+                    "Response body: %s",
+                    sanitize_notification_error(
+                        response.text,
+                        api_url,
+                        self._telegram_config.get('bot_token'),
+                        max_length=200,
+                    ),
+                )
                 return False
 
             if result.get('ok'):
@@ -324,11 +343,27 @@ class TelegramSender:
                 return True
 
             logger.error("Telegram plain-text fallback failed: Telegram API returned ok=false")
-            logger.error(f"Response body: {response.text}")
+            logger.error(
+                "Response body: %s",
+                sanitize_notification_error(
+                    response.text,
+                    api_url,
+                    self._telegram_config.get('bot_token'),
+                    max_length=200,
+                ),
+            )
             return False
 
-        logger.error(f"Telegram plain-text fallback failed: HTTP {response.status_code}")
-        logger.error(f"Response body: {response.text}")
+        logger.error("Telegram plain-text fallback failed: HTTP %s", response.status_code)
+        logger.error(
+            "Response body: %s",
+            sanitize_notification_error(
+                response.text,
+                api_url,
+                self._telegram_config.get('bot_token'),
+                max_length=200,
+            ),
+        )
         return False
 
     def _send_telegram_chunked(
@@ -437,7 +472,10 @@ class TelegramSender:
             if response.status_code == 200 and response.json().get('ok'):
                 logger.info("Telegram image sent successfully")
                 return True
-            logger.error("Telegram image send failed: %s", response.text[:200])
+            logger.error(
+                "Telegram image send failed: %s",
+                sanitize_notification_error(response.text, api_url, bot_token, max_length=200),
+            )
             return False
         except Exception as e:
             logger.error("Telegram image send exception: %s", sanitize_notification_error(e, api_url, bot_token))

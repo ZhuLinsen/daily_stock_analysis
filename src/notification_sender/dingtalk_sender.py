@@ -177,9 +177,13 @@ class DingtalkSender:
 
                 result = response.json()
                 if result.get("errcode") == 0:
-                    logger.info(f"DingTalk message chunk {index + 1} sent successfully")
+                    logger.info("DingTalk message chunk %d sent successfully", index + 1)
                 else:
-                    logger.error(f"DingTalk message chunk {index + 1} send failed (DingTalk API error): {result}")
+                    logger.error(
+                        "DingTalk message chunk %d send failed (DingTalk API error): %s",
+                        index + 1,
+                        sanitize_notification_error(result, url, self.webhook_url, self.secret),
+                    )
                     all_success = False
             except Exception as e:
                 logger.error(

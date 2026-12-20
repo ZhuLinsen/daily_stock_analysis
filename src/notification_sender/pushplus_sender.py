@@ -168,7 +168,10 @@ class PushplusSender:
                     return True
 
                 error_msg = result.get('msg', 'unknown error') if isinstance(result, dict) else 'invalid JSON response'
-                logger.error(f"PushPlus returned error: {error_msg}")
+                logger.error(
+                    "PushPlus returned error: %s",
+                    sanitize_notification_error(error_msg, self._pushplus_token),
+                )
                 return False
 
             logger.error(f"PushPlus request failed: HTTP {response.status_code}")

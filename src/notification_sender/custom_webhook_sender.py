@@ -475,7 +475,15 @@ class CustomWebhookSender:
                 return False, bool(dingtalk_info["allow_chunk_fallback"]), bool(dingtalk_info["rate_limited"])
             return True, False, False
         logger.error(f"Custom Webhook send failed: HTTP {response.status_code}")
-        logger.debug("Response body: %s", self._sanitize_error_text(getattr(response, "text", "")))
+        logger.debug(
+            "Response body: %s",
+            sanitize_notification_error(
+                self._sanitize_error_text(getattr(response, "text", ""), max_len=1000),
+                url,
+                self._custom_webhook_bearer_token,
+                max_length=200,
+            ),
+        )
         return False, response.status_code != 429, response.status_code == 429
 
     def _post_custom_webhook(self, url: str, payload: dict, timeout: int = 30) -> bool:

@@ -2,7 +2,7 @@
 
 > **快速上手请优先使用根目录的 [.env.example](../.env.example)**（仅保留 5 步最小必需配置，约 94 行）。
 > 本文件汇总全部进阶配置、所有 LLM 渠道示例、多通知渠道、数据源与运维参数；未配置的项均会使用代码内置的合理默认值。
-> **向后兼容说明**：老用户的 .env、GitHub Actions Secrets 和 Docker 配置无需改动即可继续运行；GitHub Actions 可用 `DSA_ENV_FILE` Secret 保存多行配置。非空单项设置优先，自选股还会优先使用 runner 已注入的 `STOCK_LIST`。最后才应用工作流默认值。含密钥时请勿使用 Variables。
+> **向后兼容说明**：老用户的 .env、GitHub Actions Secrets 和 Docker 配置无需改动即可继续运行；GitHub Actions 可用 `DSA_ENV_FILE` Secret 保存多行配置（单次运行工作流会强制 `SCHEDULE_ENABLED=false`，防止本地常驻定时配置挂起 Actions）。非空单项设置优先，自选股还会优先使用 runner 已注入的 `STOCK_LIST`。最后才应用工作流默认值。含密钥时请勿使用 Variables。
 
 Docker Compose 同时设置两个端口时以旧版 `API_PORT` 为准。直接启动 `server.py` 仅使用进程中的 `WEBUI_HOST` 和 `WEBUI_PORT` 或旧版 `API_HOST` 和 `API_PORT`，缺省仍为全网卡监听。启动 `webui.py` 时进程设置优先于配置文件，默认只监听本机。桌面端保留监听地址设置。
 
@@ -424,7 +424,7 @@ MODELFLARE_KEY=
 # Requesty（OpenAI Compatible）
 # 来源：官方 Models API https://docs.requesty.ai/api-reference/endpoint/models-list
 # 示例模型为无斜杠的 managed 模型 ID；任意自定义 OpenAI 兼容中转站（PROTOCOL=openai）填写 vendor/model ID（如 anthropic/claude-sonnet-4-6、Qwen/Qwen3-235B）时会自动补上 openai/ 路由并原样发送到中转站，Web「获取模型」直接保留原始模型 ID（仅 openai/ 开头的重名 ID 补前缀为 openai/openai/<model>）。
-# openai/ 开头的 ID 与路由前缀重名，手动填写时需写成 openai/openai/gpt-4o-mini。
+# openai/ 开头的 ID 与路由前缀重名，手动填写时需写成 openai/openai/gpt-6.2-sol。
 # EU 区域可将 Base URL 改为 https://router.eu.requesty.ai/v1。
 # LLM_CHANNELS=requesty
 # LLM_REQUESTY_PROTOCOL=openai

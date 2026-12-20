@@ -12,6 +12,7 @@ import requests
 
 from src.config import Config
 from src.formatters import markdown_tables_to_key_value_rows, strip_hidden_markdown_metadata
+from src.utils.sanitize import sanitize_notification_error
 
 
 logger = logging.getLogger(__name__)
@@ -113,7 +114,16 @@ class GotifySender:
                 return True
 
             logger.error("Gotify request failed: HTTP %s", response.status_code)
-            logger.debug("Gotify response body: %s", response.text)
+            logger.debug(
+                "Gotify response body: %s",
+                sanitize_notification_error(
+                    response.text,
+                    endpoint,
+                    self._gotify_url,
+                    self._gotify_token,
+                    max_length=200,
+                ),
+            )
             return False
         except requests.exceptions.Timeout:
             logger.error("Failed to send Gotify message: request timed out")

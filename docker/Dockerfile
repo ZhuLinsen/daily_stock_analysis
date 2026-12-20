@@ -87,9 +87,8 @@ RUN case "$(uname -m)" in aarch64|arm64) export OPENBLAS_CORETYPE="${OPENBLAS_CO
 ENV PYTHONUNBUFFERED=1
 ENV LOG_DIR=/app/logs
 ENV DATABASE_PATH=/app/data/stock_analysis.db
-# Web/API service (legacy API_PORT precedes WEBUI_PORT from older templates)
+# Web/API service (do not pre-set WEBUI_PORT/API_PORT in image ENV so runtime -e API_PORT or -e WEBUI_PORT takes precedence)
 ENV WEBUI_HOST=0.0.0.0
-ENV WEBUI_PORT=8000
 
 # 暴露 API 端口
 EXPOSE 8000

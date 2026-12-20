@@ -283,7 +283,13 @@ class DiscordSender:
                 "Discord %s send failed: %s %s",
                 channel_name,
                 response.status_code,
-                response.text,
+                sanitize_notification_error(
+                    response.text,
+                    url,
+                    self._discord_config.get('webhook_url'),
+                    self._discord_config.get('bot_token'),
+                    max_length=200,
+                ),
             )
             return False
 
