@@ -1,0 +1,195 @@
+# 轻量 PR 自动标签（仅调用 GitHub API，不检出或执行任何 fork PR 代码）
+name: PR Labeler
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+
+jobs:
+  labeler:
+    if: github.event.action != 'edited' || github.event.changes.base != null
+    concurrency:
+      group: pr-labeler-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    name: 🏷️ 自动标签
+    runs-on: ubuntu-latest
+    steps:
+      - name: 🏷️ 按改动路径与规模更新标签
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const pullNumber = context.payload.pull_request?.number;
+            if (!Number.isInteger(pullNumber) || pullNumber <= 0) {
+              core.setFailed('A valid PR number is required.');
+              return;
+            }
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: pullNumber,
+              per_page: 100,
+            });
+
+            const MANAGED_TOPIC_LABELS = new Set([
+              'notification',
+              'feishu',
+              'data-source',
+              'ai',
+              'documentation',
+              'ci/cd',
+              'configuration',
+              'testing',
+            ]);
+
+            const desiredLabels = new Set();
+            for (const file of files) {
+              const path = file.filename || '';
+              const filename = path.toLowerCase();
+              // Match path/name tokens, including AIClient and testAI, without
+              // classifying main, daily, Dockerfile or backtest as topics.
+              const words = new Set(path
+                .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+                .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+                .toLowerCase().split(/[^a-z0-9]+/));
+              const has = (...names) => names.some((name) => words.has(name));
+              if (filename.includes('notification') || filename.includes('webhook')) desiredLabels.add('notification');
+              if (filename.includes('feishu')) desiredLabels.add('feishu');
+              if (filename.includes('data_provider') || filename.includes('fetcher')) desiredLabels.add('data-source');
+              if (has('analyzer', 'analyzers', 'ai', 'openai', 'llm', 'agent', 'agents')) desiredLabels.add('ai');
+              if (filename.endsWith('.md') || has('doc', 'docs', 'documentation')) desiredLabels.add('documentation');
+              if (has('workflow', 'workflows') || filename.startsWith('.github/')) desiredLabels.add('ci/cd');
+              if (filename.includes('config')) desiredLabels.add('configuration');
+              if (has('test', 'tests', 'spec', 'pytest', 'vitest')) desiredLabels.add('testing');
+            }
+
+            const pr = context.payload.pull_request;
+            const fileListTruncated = files.length >= 3000 || files.length < pr.changed_files;
+            const totalChanges = fileListTruncated ? pr.additions + pr.deletions : files.reduce(
+              (sum, file) => sum + (file.additions || 0) + (file.deletions || 0),
+              0
+            );
+            let sizeLabel = 'size/XL';
+            if (totalChanges < 50) sizeLabel = 'size/S';
+            else if (totalChanges < 200) sizeLabel = 'size/M';
+            else if (totalChanges < 500) sizeLabel = 'size/L';
+            const sizeKnown = Number.isSafeInteger(totalChanges) && totalChanges >= 0;
+            if (sizeKnown) desiredLabels.add(sizeLabel);
+
+            const existingLabels = (
+              await github.paginate(github.rest.issues.listLabelsOnIssue, {
+                owner,
+                repo,
+                issue_number: pullNumber,
+                per_page: 100,
+              })
+            ).map((label) => (typeof label === 'string' ? label : label.name));
+            const existingLower = new Set(existingLabels.map((label) => label.toLowerCase()));
+            const desiredLower = new Set(Array.from(desiredLabels, (label) => label.toLowerCase()));
+
+            const isSelfBotActor = (actor) =>
+              actor?.type === 'Bot' &&
+              String(actor?.login || '').toLowerCase() === 'github-actions[bot]';
+
+            const staleSizeLabels = existingLabels.filter((label) => {
+              const lower = label.toLowerCase();
+              return sizeKnown && lower.startsWith('size/') && lower !== sizeLabel.toLowerCase();
+            });
+            const candidateTopicLabels = fileListTruncated
+              ? []
+              : existingLabels.filter((label) => {
+                  const lower = label.toLowerCase();
+                  return MANAGED_TOPIC_LABELS.has(lower) && !desiredLower.has(lower);
+                });
+
+            // Only remove a managed topic label when its latest `labeled` event came from this bot.
+            const preservedManualLabels = [];
+            const botOwnedTopicLabels = [];
+            if (candidateTopicLabels.length > 0) {
+              const events = await github.paginate(github.rest.issues.listEvents, {
+                owner,
+                repo,
+                issue_number: pullNumber,
+                per_page: 100,
+              });
+              const latestLabelActor = new Map();
+              const ambiguousLabels = new Set();
+              for (let idx = 0; idx < events.length; idx += 1) {
+                const ev = events[idx];
+                if (ev.event !== 'labeled') continue;
+                const labelName = String(ev.label?.name || '').toLowerCase();
+                if (!labelName) continue;
+                const ts = ev.created_at ? new Date(ev.created_at).getTime() : NaN;
+                const prev = latestLabelActor.get(labelName);
+                if (!Number.isFinite(ts)) {
+                  // Missing/invalid timestamp makes provenance ambiguous; preserve the label.
+                  ambiguousLabels.add(labelName);
+                  continue;
+                }
+                const isNewer =
+                  !prev ||
+                  !Number.isFinite(prev.ts) ||
+                  ts > prev.ts ||
+                  (ts === prev.ts && idx >= prev.idx);
+                if (isNewer) {
+                  latestLabelActor.set(labelName, { ts, idx, actor: ev.actor || null });
+                }
+              }
+              for (const label of candidateTopicLabels) {
+                const last = latestLabelActor.get(label.toLowerCase());
+                if (last && !ambiguousLabels.has(label.toLowerCase()) && isSelfBotActor(last.actor)) {
+                  botOwnedTopicLabels.push(label);
+                } else {
+                  preservedManualLabels.push(label);
+                }
+              }
+            }
+
+            const labelsToRemove = [...staleSizeLabels, ...botOwnedTopicLabels];
+
+            const removedLabels = [];
+            for (const label of labelsToRemove) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: pullNumber,
+                  name: label,
+                });
+                removedLabels.push(label);
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+            }
+
+            const missingLabels = Array.from(desiredLabels).filter(
+              (label) => !existingLower.has(label.toLowerCase())
+            );
+            if (missingLabels.length > 0) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: pullNumber,
+                labels: missingLabels,
+              });
+            }
+
+            if (preservedManualLabels.length > 0) {
+              console.log(`Preserved non-bot topic labels: ${preservedManualLabels.join(', ')}`);
+            }
+            if (removedLabels.length > 0) {
+              console.log(`Removed labels: ${removedLabels.join(', ')}`);
+            }
+            if (missingLabels.length > 0) {
+              console.log(`Added labels: ${missingLabels.join(', ')}`);
+            }
+            if (removedLabels.length === 0 && missingLabels.length === 0) {
+              console.log('Labels already up to date.');
+            }
