@@ -833,6 +833,20 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "validation": {},
         "display_order": 15,
     },
+    "HITHINK_FINANCE_API_KEY": {
+        "title": "HiThink Finance API Key",
+        "description": "Optional key for unadjusted historical daily bars of ordinary A-share stocks. HiThink uses fixed priority 100 and, with default priorities, runs after Tencent. A source priority above 100 runs after HiThink. Indices, ETFs, HK, and US routes stay unchanged. Existing bars from another source are not overwritten.",
+        "category": "data_source",
+        "data_type": "string",
+        "ui_control": "password",
+        "is_sensitive": True,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": None,
+        "options": [],
+        "validation": {},
+        "display_order": 25,
+    },
     "TICKFLOW_PRIORITY": {
         "title": "TickFlow Daily K-line Priority",
         "description": "Priority for TickFlow in the generic A-share daily K-line route. Registered indices use the fixed Tencent -> AkShare -> TickFlow -> YFinance chain and ignore this setting; realtime quote order is controlled separately by REALTIME_SOURCE_PRIORITY.",
@@ -5015,6 +5029,14 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
         "help_key": "settings.data_source.TICKFLOW_API_KEY",
         "examples": [
             "TICKFLOW_API_KEY=your_tickflow_key",
+        ],
+        "docs": _DOC_FULL_GUIDE_DATA_SOURCE,
+        "warning_codes": ["secret_value"],
+    },
+    "HITHINK_FINANCE_API_KEY": {
+        "help_key": "settings.data_source.HITHINK_FINANCE_API_KEY",
+        "examples": [
+            "HITHINK_FINANCE_API_KEY=your_hithink_key",
         ],
         "docs": _DOC_FULL_GUIDE_DATA_SOURCE,
         "warning_codes": ["secret_value"],
