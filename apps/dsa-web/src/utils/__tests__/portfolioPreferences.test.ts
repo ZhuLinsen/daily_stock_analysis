@@ -130,11 +130,9 @@ describe('portfolioPreferences', () => {
     expect(parseStoredPortfolioAccountRaw(serializeStoredPortfolioAccount(fingerprint!))).toEqual(fingerprint);
   });
 
-  it('keeps concurrent explicit selections intact even when written between getItem and setItem (OR-COR-b39a9a6c)', () => {
+  it('only retires a matching selection without overwriting its primary key', () => {
     const acc3 = buildPortfolioAccountFingerprint({ ...SAMPLE_ACCOUNT, id: 3, name: 'To Archive' })!;
-    const acc5 = buildPortfolioAccountFingerprint({ ...SAMPLE_ACCOUNT, id: 5, name: 'Window B Choice' })!;
     const raw3 = serializeStoredPortfolioAccount(acc3);
-    const raw5 = serializeStoredPortfolioAccount(acc5);
 
     // Case 1: Window B already wrote 'all' before Window A checks.
     window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, 'all');
@@ -154,11 +152,14 @@ describe('portfolioPreferences', () => {
       raw: 'all',
       value: 'all',
     });
+    expect(window.localStorage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY)).toBe(raw3);
+  });
 
-    // Case 3 (exact lockless Web Storage race): Window A reads raw3 in getItem, then BEFORE Window A's
-    // setItem executes, Window B in another browser process saves #5 (raw5). Window A's fallback write
-    // finishes afterward and MUST NOT overwrite Window B's #5!
-    window.localStorage.clear();
+  it.each(['getItem', 'setItem'])('preserves a concurrent selection during %s (OR-COR-b39a9a6c)', (step) => {
+    const acc3 = buildPortfolioAccountFingerprint({ ...SAMPLE_ACCOUNT, id: 3, name: 'To Archive' })!;
+    const acc5 = buildPortfolioAccountFingerprint({ ...SAMPLE_ACCOUNT, id: 5, name: 'Window B Choice' })!;
+    const raw3 = serializeStoredPortfolioAccount(acc3);
+    const raw5 = serializeStoredPortfolioAccount(acc5);
     window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, raw3);
 
     let injectedConcurrentWindowBWrite = false;
@@ -169,13 +170,15 @@ describe('portfolioPreferences', () => {
       removeItem: (key: string) => window.localStorage.removeItem(key),
       getItem: (key: string) => {
         const value = window.localStorage.getItem(key);
-        if (key === PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY && !injectedConcurrentWindowBWrite) {
-          return value;
+        if (step === 'getItem' && key === PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY && !injectedConcurrentWindowBWrite) {
+          // A has read #3. B selects #5 before A can resolve the effective snapshot.
+          injectedConcurrentWindowBWrite = true;
+          writeStoredPortfolioAccount(acc5, window.localStorage);
         }
         return value;
       },
       setItem: (key: string, value: string) => {
-        if (!injectedConcurrentWindowBWrite) {
+        if (step === 'setItem' && !injectedConcurrentWindowBWrite) {
           injectedConcurrentWindowBWrite = true;
           // Window B writes #5 right after Window A finished getItem and right before Window A's setItem!
           writeStoredPortfolioAccount(acc5, window.localStorage);
@@ -208,6 +211,14 @@ describe('portfolioPreferences', () => {
     });
     expect(advanced).toEqual({ ok: true, skipped: false, clearedStale: false });
     expect(window.localStorage.getItem(PORTFOLIO_ADVANCED_ACCOUNT_STORAGE_KEY)).toBeTruthy();
+    expect(readStoredPortfolioAccountSnapshot(window.localStorage).value).toEqual(acc2V2);
+
+    // A stale window still sees the original primary key, but the effective scope has advanced.
+    const staleRetirement = writeStoredPortfolioAccount('all', window.localStorage, {
+      expectedRaw: serializeStoredPortfolioAccount(acc2V1),
+      expectedAccount: acc2V1,
+    });
+    expect(staleRetirement.skipped).toBe(true);
     expect(readStoredPortfolioAccountSnapshot(window.localStorage).value).toEqual(acc2V2);
 
     // Retiring acc2V2 afterwards retires both base raw and advanced raw cleanly.

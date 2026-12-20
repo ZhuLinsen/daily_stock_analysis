@@ -293,37 +293,40 @@ export function readStoredPortfolioAccountSnapshot(
     return { raw: null, value: null };
   }
   try {
-    const raw = storage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY);
-    if (!raw) {
-      return { raw: null, value: null };
-    }
-    if (raw === 'all') {
-      return { raw: 'all', value: 'all' };
-    }
-    const retiredTokens = readRetiredAccountTokens(storage);
-    if (retiredTokens.includes(raw)) {
-      return { raw: 'all', value: 'all' };
-    }
-    const baseValue = parseStoredPortfolioAccountRaw(raw);
-    if (!baseValue || baseValue === 'all') {
-      return { raw, value: baseValue };
-    }
-    const advanced = readAdvancedAccountEntry(storage);
-    if (
-      advanced
-      && advanced.baseRaw === raw
-      && isSameAccountStaticIdentity(advanced.fingerprint, baseValue)
-    ) {
-      const advancedRaw = serializeStoredPortfolioAccount(advanced.fingerprint);
-      if (retiredTokens.includes(advancedRaw)) {
-        return { raw: 'all', value: 'all' };
-      }
-      return { raw: advancedRaw, value: advanced.fingerprint };
-    }
-    return { raw, value: baseValue };
+    return resolveAccountSnapshot(storage, storage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY));
   } catch {
     return { raw: null, value: null };
   }
+}
+
+function resolveAccountSnapshot(storage: Storage, raw: string | null): StoredPortfolioAccountSnapshot {
+  if (!raw) {
+    return { raw: null, value: null };
+  }
+  if (raw === 'all') {
+    return { raw: 'all', value: 'all' };
+  }
+  const retiredTokens = readRetiredAccountTokens(storage);
+  if (retiredTokens.includes(raw)) {
+    return { raw: 'all', value: 'all' };
+  }
+  const baseValue = parseStoredPortfolioAccountRaw(raw);
+  if (!baseValue || baseValue === 'all') {
+    return { raw, value: baseValue };
+  }
+  const advanced = readAdvancedAccountEntry(storage);
+  if (
+    advanced
+    && advanced.baseRaw === raw
+    && isSameAccountStaticIdentity(advanced.fingerprint, baseValue)
+  ) {
+    const advancedRaw = serializeStoredPortfolioAccount(advanced.fingerprint);
+    if (retiredTokens.includes(advancedRaw)) {
+      return { raw: 'all', value: 'all' };
+    }
+    return { raw: advancedRaw, value: advanced.fingerprint };
+  }
+  return { raw, value: baseValue };
 }
 
 export function readStoredPortfolioCostMethodSnapshot(
@@ -398,11 +401,12 @@ export function writeStoredPortfolioAccount(
     // they write only to disjoint sidecar keys keyed to the exact retired/base raw token so a
     // concurrent explicit selection written to PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY in another
     // window/process can never be clobbered.
-    let rawSelected: string | null = null;
-    let currentSnapshot: StoredPortfolioAccountSnapshot = { raw: null, value: null };
+    let rawSelected: string | null;
+    let currentSnapshot: StoredPortfolioAccountSnapshot;
     try {
+      // A second primary-key read could pick up another tab's new selection and retire both.
       rawSelected = storage.getItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY);
-      currentSnapshot = readStoredPortfolioAccountSnapshot(storage);
+      currentSnapshot = resolveAccountSnapshot(storage, rawSelected);
     } catch {
       return { ok: false, skipped: false, clearedStale: false };
     }
@@ -410,7 +414,7 @@ export function writeStoredPortfolioAccount(
     const expectedRawMatches = (
       'expectedRaw' in options
       && options.expectedRaw !== undefined
-      && (rawSelected === options.expectedRaw || currentSnapshot.raw === options.expectedRaw)
+      && currentSnapshot.raw === options.expectedRaw
     );
     const expectedAccountMatches = Boolean(
       options.expectedAccount
@@ -426,11 +430,8 @@ export function writeStoredPortfolioAccount(
     }
 
     if (preference === 'all') {
-      const tokensToRetire = [
-        rawSelected,
-        currentSnapshot.raw,
-        options.expectedRaw ?? null,
-      ].filter((token): token is string => typeof token === 'string' && token.length > 0 && token !== 'all');
+      const tokensToRetire = [...new Set([rawSelected, currentSnapshot.raw])]
+        .filter((token): token is string => typeof token === 'string' && token.length > 0 && token !== 'all');
       if (tokensToRetire.length === 0) {
         return { ok: true, skipped: false, clearedStale: false };
       }
