@@ -22,9 +22,11 @@ import re
 from typing import Any, Dict, Iterable, Iterator, Mapping, Optional, Tuple, Union
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from src.llm.bedrock_wire import Route as BedrockRoute, split_api_prefix
 from src.llm.native_types import (
     DeploymentSpec,
     NativeBadRequestError,
+    NativeConfigError,
     Unsupported,
     extract_client_overrides,
     has_header_case_insensitive,
@@ -2350,6 +2352,14 @@ def resolve_deployment(
             endpoint_url = resolve_anthropic_endpoint_url(resolved_base)
         elif protocol == "gemini":
             endpoint_url = resolve_gemini_endpoint_url(resolved_base, wire_model, stream=False)
+        elif effective_provider in BEDROCK_PROVIDERS:
+            route = BedrockRoute(resolved_base, wire_model, responses=protocol == "openai_responses")
+            endpoint_url = route.url(False)
+            if route.api == "responses":
+                # Both configuration styles use the native Responses serializer and decoders.
+                protocol = "openai_responses"
+                eff_surface = "responses"
+                wire_model = route.model
         elif effective_provider in NATIVE_AZURE_WIRE_PROVIDERS:
             endpoint_url = resolve_azure_endpoint_url(
                 resolved_base,
@@ -2365,7 +2375,7 @@ def resolve_deployment(
                 protocol,
                 provider=effective_provider,
             )
-    except ValueError as exc:
+    except (ValueError, NativeConfigError) as exc:
         err_reason = (
             "conflicting_api_version"
             if "Conflicting Azure api-version" in str(exc)
@@ -2703,6 +2713,8 @@ def _infer_entry_wire_protocol(
     if norm_wp is not None and not norm_wp.startswith("__invalid__:"):
         return norm_wp
 
+    if model_prefix in BEDROCK_PROVIDERS and split_api_prefix(raw_model.split("/", 1)[1])[0] == "responses":
+        return "openai_responses"
     if eff_surface == "responses":
         return "openai_responses"
     if eff_surface == "chat_completions":

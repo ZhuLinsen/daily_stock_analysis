@@ -8,7 +8,7 @@ _THINK_WRAPPER = re.compile(r"^<(think|reasoning)>.*?</\1>", re.IGNORECASE | re.
 
 
 def strip_leading_think_wrapper(value: str) -> str:
-    """Remove one leading think or Bedrock Runtime reasoning block.
+    """Remove complete leading think or Bedrock Runtime reasoning blocks.
 
     The match is deliberately anchored at the start of the response.  This
     keeps literal ``<think>`` markup inside a JSON string or ordinary answer
@@ -17,4 +17,6 @@ def strip_leading_think_wrapper(value: str) -> str:
     """
 
     text = str(value or "").strip()
-    return _THINK_WRAPPER.sub("", text, count=1).lstrip()
+    while match := _THINK_WRAPPER.match(text):
+        text = text[match.end():].lstrip()
+    return text

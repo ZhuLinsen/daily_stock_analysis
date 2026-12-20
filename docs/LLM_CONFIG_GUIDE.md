@@ -103,7 +103,8 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   ```
 
   区域优先读取 `AWS_REGION`，其次读取 `AWS_DEFAULT_REGION`。Mantle 使用 `bedrock_mantle/openai.gpt-oss-20b`。请核对目标区域支持的模型 ID 和路径。渠道模式下选择 `openai` 协议，输入带前缀的模型名、渠道密钥和区域地址（如 `https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1` 或 `https://bedrock-mantle.us-west-2.api.aws/v1`）。部分 Mantle 模型使用 `/openai/v1`。Runtime 不支持获取 OpenAI 模型列表，请手动填写模型 ID。
-  Runtime 的 GPT-OSS 模型可能在正文前返回 `<reasoning>` 区块。分析器和渠道测试会在解析结果前移除完整的前置区块。
+  Mantle 的两种区域地址都通过 `/v1/models` 获取模型。保存时请保留返回的 `bedrock_mantle/` 前缀。Claude 模型会带上 `messages/`，使用 Responses 的渠道请只选择支持该接口的模型。
+  Runtime GPT-OSS 的普通和流式回复都会移除开头连续的完整 `<reasoning>` 区块，保留截断的区块和正文中的标签。
 
   使用 API 密钥调用 Chat Completions、Responses 和 Messages 无需额外安装 AWS 依赖。
   使用 IAM 或流式调用 InvokeModel、Converse 时，请先运行 `pip install "botocore>=1.39"`。
@@ -112,6 +113,10 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   `BEDROCK_USE_AWS_CREDENTIALS=true`，不填写 API 密钥。运行时通过 AWS 凭据链
   （环境变量、配置文件、角色等）为每次请求生成 SigV4 签名。API 密钥优先。
   网页中的临时渠道测试不会读取服务器 IAM 凭据。SageMaker 仍需 `LLM_CHANNELS=custom` 网关。
+
+  如需指定 AWS 配置文件，可在启动 DSA 前设置 `AWS_PROFILE=my-profile`。使用 IAM Identity Center 时请先在终端执行 `aws sso login --profile my-profile`。DSA 不会自动启动交互式登录。切换配置文件后请重启 DSA。仅当所有使用者均获准使用该身份调用模型时才启用 IAM。Agent 技能也可使用已授权的角色。
+
+  使用 IAM 时请直接设置 `LITELLM_MODEL`。启用的 Bedrock 渠道需要单独填写渠道密钥。配置接口会隐藏已保存的 `AWS_BEARER_TOKEN_BEDROCK`。生成后端测试会使用草稿中的密钥和区域，不会保存草稿，也不能通过草稿授予使用服务器 IAM 身份的权限。
 
 ### 选择 Bedrock 接口
 
@@ -138,9 +143,11 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
 
 `bedrock/invoke/` 只接受能识别出 Claude 或 Nova 的模型 ID、基础模型 ARN 或系统定义的推理配置文件 ARN。客户端会在发送请求前拒绝其他目标。若使用其他模型，或应用推理配置文件的 ID 无法表明模型系列，可在模型支持 Converse 时将 `bedrock/converse/` 加在模型 ID 或 ARN 前。
 
-请按工具调用和图像输入的需要选择模型。八种接口均支持普通和流式生成。Responses 请求设置 `store=false`。
+请按工具调用和图像输入的需要选择模型。八种接口均支持普通和流式生成。Responses 请求设置 `store=false`。用量统计会保留 Claude 或 Converse 返回的缓存读取和写入数量。
 
-运行 `python main.py --doctor` 可离线检查配置。运行 `python scripts/check_env.py --llm` 会使用已配置的模型发起付费请求。
+两种 Responses 配置方式共用同一套请求和响应处理逻辑，保留调用方的输出上限，并在工具调用历史中保留推理项。支持[结构化输出](https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html)的 Claude 或 Converse 路由可使用 `response_format.type=json_schema` 并提供明确的 JSON Schema。这些路由不接受普通 `json_object` 模式。Nova InvokeModel 不接受结构化输出。选股排序器可回退到提示词中的 JSON 输出要求。
+
+运行 `python main.py --doctor` 可离线检查路由和凭据配置，无法确认 AWS 模型权限。运行 `python scripts/check_env.py --llm` 会按当前模型和回退策略发起**付费**测试分析。该命令无需预先连接 Google，测试失败时返回非零退出码。
 
 ### 本地模型（Ollama / Hermes）
 

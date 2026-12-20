@@ -103,7 +103,8 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   ```
 
   The resolver checks `AWS_REGION` then `AWS_DEFAULT_REGION`. For Mantle use `bedrock_mantle/openai.gpt-oss-20b`. Check the model ID and path in the selected Region. In channel settings choose `openai`, enter the prefixed model and a channel key, and use `https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1` or `https://bedrock-mantle.us-west-2.api.aws/v1`. Some Mantle models require `/openai/v1`. Enter Runtime model IDs manually because Runtime has no OpenAI model list.
-  For Runtime GPT-OSS, the analyzer and channel test remove a complete leading `<reasoning>` block before interpreting the result.
+  Mantle discovery uses `/v1/models` for both base paths. Keep the returned `bedrock_mantle/` prefix when saving. Discovered Claude IDs also include `messages/`. On a Responses channel select compatible models only.
+  For Runtime GPT-OSS, complete leading `<reasoning>` blocks are removed in both reply modes. Incomplete blocks and literal tags later in the answer are preserved.
 
   API-key calls to Chat Completions, Responses and Messages need no AWS packages.
   For IAM or streaming InvokeModel and Converse, run `pip install "botocore>=1.39"`.
@@ -114,6 +115,10 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   (environment, profile or role). API keys take precedence. Unsaved web
   channel tests cannot use ambient IAM credentials. SageMaker still needs
   an OpenAI-compatible relay via `LLM_CHANNELS=custom`.
+
+  For a named profile, start DSA with `AWS_PROFILE=my-profile`. For IAM Identity Center, first run `aws sso login --profile my-profile` in a terminal. DSA does not launch interactive sign-in. Restart DSA after switching profiles. Enable IAM only when everyone using the service may invoke models under that identity. Agent skills can use the same authorized role.
+
+  Use a direct `LITELLM_MODEL` for IAM. An enabled Bedrock channel needs its own key even if the host has credentials. The configuration API masks the saved `AWS_BEARER_TOKEN_BEDROCK`. A generation-backend test uses the draft key and region without saving them. A draft cannot grant access to host IAM.
 
 ### Bedrock API selection
 
@@ -140,9 +145,11 @@ For image input, try `us.openai.gpt-5.4` on Runtime or `openai.gpt-5.4` on Mantl
 
 `bedrock/invoke/` accepts model IDs, foundation model ARNs and system-defined inference profile ARNs that identify Claude or Nova. The client rejects other targets before sending a request. For other model families or application profiles with opaque IDs, use `bedrock/converse/` followed by the model ID or ARN if the model supports Converse.
 
-Use a model that supports the requested tools and image inputs. All eight APIs support regular or streamed generation. Responses requests set `store=false`.
+Use a model that supports the requested tools and image inputs. All eight APIs support regular or streamed generation. Responses requests set `store=false`. Usage telemetry preserves cache reads and writes when reported by Claude or Converse.
 
-Run `python main.py --doctor` to check the configuration offline. Run `python scripts/check_env.py --llm` to send a billable request with the configured model.
+Both Responses configuration styles use the same serializer, preserve caller token limits and replay reasoning items with tool history. For [structured output](https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html) on compatible Claude or Converse routes, use `response_format.type=json_schema` with an explicit schema. These routes reject plain `json_object` mode. Nova InvokeModel rejects structured output. The screening ranker can fall back to its prompt-based JSON instructions.
+
+Run `python main.py --doctor` to check routing and credentials offline. It cannot establish AWS model access. Run `python scripts/check_env.py --llm` for a **billable** test analysis. It uses the configured model and fallback policy, requires no Google connectivity check and exits nonzero on failure.
 
 ### Local Models (Ollama / Hermes)
 

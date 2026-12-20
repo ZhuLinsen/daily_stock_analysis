@@ -814,7 +814,7 @@ def test_bedrock_invoke_rejects_gpt_oss_profile_before_http(monkeypatch, stream)
     transport = NativeUnifiedTransport(
         http_transport=httpx.MockTransport(lambda _: pytest.fail("Unexpected Bedrock request"))
     )
-    with pytest.raises(ValueError, match="Claude or Nova.*Converse"):
+    with pytest.raises(NativeConfigError, match="Claude or Nova.*Converse"):
         result = transport.completion(
             model=f"bedrock/invoke/{profile}",
             messages=[{"role": "user", "content": "Hi"}],
@@ -831,6 +831,8 @@ def test_bedrock_invoke_rejects_gpt_oss_profile_before_http(monkeypatch, stream)
 ])
 def test_bedrock_signs_final_request(monkeypatch, stream, prefix, service, model):
     pytest.importorskip("botocore")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     monkeypatch.setenv("BEDROCK_USE_AWS_CREDENTIALS", "true")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access")
@@ -1063,7 +1065,7 @@ def test_bedrock_tokens_stay_bound_to_the_regional_service(monkeypatch):
     explicit = resolve_deployment(model, api_base="https://bedrock-mantle.us-east-1.api.aws/openai/v1")
     assert isinstance(explicit, DeploymentSpec)
     assert explicit.api_key == "test-aws-token"
-    assert explicit.endpoint_url == "https://bedrock-mantle.us-east-1.api.aws/openai/v1/chat/completions"
+    assert explicit.endpoint_url == "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions"
     other = resolve_deployment(model, api_base="https://bedrock-mantle.us-west-2.api.aws/v1")
     assert isinstance(other, DeploymentSpec) and not other.api_key
     for base in ("https://bedrock-mantle.us-east-1.api.aws.example/v1", "http://bedrock-mantle.us-east-1.api.aws/v1"):

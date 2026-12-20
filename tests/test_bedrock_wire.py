@@ -9,7 +9,12 @@ from zlib import crc32
 import pytest
 
 from src.llm.bedrock_wire import Route, Stream
-from src.llm.native_types import NativeConfigError
+from src.llm.native_types import (
+    NativeBadRequestError,
+    NativeConfigError,
+    NativeIncompleteStreamError,
+    NativeRateLimitError,
+)
 
 RUNTIME = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
 MANTLE = "https://bedrock-mantle.us-east-1.api.aws/v1"
@@ -38,12 +43,10 @@ def test_mantle_selects_the_openai_path_per_model(
     ("base", "api", "suffix"),
     [
         (RUNTIME, "chat", "/chat/completions"),
-        (RUNTIME, "responses", "/responses"),
         (RUNTIME, "messages", "/anthropic/v1/messages"),
         (RUNTIME, "invoke", "/invoke-with-response-stream"),
         (RUNTIME, "converse", "/converse-stream"),
         (MANTLE, "chat", "/chat/completions"),
-        (MANTLE, "responses", "/responses"),
         (MANTLE, "messages", "/anthropic/v1/messages"),
     ],
 )
@@ -99,8 +102,6 @@ def test_multimodal_tool_history(base, api, suffix):
         assert headers["anthropic-version"] == "2023-06-01"
     else:
         assert headers["Authorization"] == "Bearer test-token"
-    if api == "responses":
-        assert payload["store"] is False and payload["max_output_tokens"] == 120
     if api in {"converse", "invoke"}:
         assert "model" not in payload and "stream" not in payload
 
@@ -193,7 +194,7 @@ def _frame(kind, payload):
     return message + struct.pack(">I", crc32(message))
 
 
-@pytest.mark.parametrize("api", ["converse", "invoke", "messages", "responses", "chat"])
+@pytest.mark.parametrize("api", ["converse", "invoke", "messages", "chat"])
 def test_stream_handles_arbitrary_network_boundaries(api):
     if api in {"converse", "invoke"}:
         pytest.importorskip("botocore.eventstream")
@@ -210,17 +211,6 @@ def test_stream_handles_arbitrary_network_boundaries(api):
             {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
             {"type": "message_stop"},
         ]
-        if api == "responses":
-            events = [
-                {"type": "response.output_text.delta", "delta": "你好"},
-                {
-                    "type": "response.completed",
-                    "response": {
-                        "status": "completed",
-                        "usage": {"input_tokens": 1, "output_tokens": 2},
-                    },
-                },
-            ]
         if api == "chat":
             events = [
                 {"choices": [{"delta": {"content": "你好"}, "finish_reason": "stop"}]}
@@ -238,78 +228,122 @@ def test_stream_handles_arbitrary_network_boundaries(api):
                 b"data: " + json.dumps(e, ensure_ascii=False).encode() + b"\r\n\r\n"
                 for e in events
             )
-    decoder = Stream(route)
-    chunks = [
-        json.loads(out[6:])
-        for n in range(len(data))
-        for out in decoder.feed(data[n : n + 1])
-    ]
+    chunks = list(Stream(route).decode(data[n:n + 1] for n in range(len(data))))
     assert chunks[0]["choices"][0]["delta"]["content"] == "你好"
-    assert decoder.end().endswith(b"data: [DONE]\n\n")
-    with pytest.raises(ValueError, match="before its final event"):
-        Stream(route).end()
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    with pytest.raises(NativeIncompleteStreamError, match="before its final event"):
+        list(Stream(route).decode([]))
 
 
-def test_responses_stream_keeps_call_id_and_index():
-    decoder = Stream(Route(MANTLE, "responses/example"))
-    events = [
-        {
-            "type": "response.output_item.added",
-            "item": {"type": "function_call", "name": "lookup", "call_id": "call-a"},
-            "output_index": 2,
-        },
-        {
-            "type": "response.function_call_arguments.delta",
-            "output_index": 2,
-            "delta": "{}",
-        },
-        {"type": "response.completed", "response": {"status": "completed"}},
-    ]
-    calls = [
-        json.loads(out[6:])["choices"][0]["delta"]["tool_calls"][0]
-        for event in events
-        for out in decoder.feed(f"data: {json.dumps(event)}\n\n".encode())
-    ]
-    assert calls[0]["id"] == "call-a"
-    assert calls[0]["index"] == calls[1]["index"] == 0
-    assert calls[1]["function"]["arguments"] == "{}"
-    assert b'"finish_reason": "tool_calls"' in decoder.end()
+def _sse(*events):
+    return [f"data: {json.dumps(event)}\n\n".encode() for event in events]
 
 
-def test_runtime_gpt_oss_reasoning_never_enters_the_answer():
+@pytest.mark.parametrize("answer,expected,finish", [
+    ("<reasoning>partial", "<reasoning>partial", "length"),
+    ("<reasoning>x</reas", "<reasoning>x</reas", "length"),
+    ("<reas", "<reas", "length"),
+    ("<reasoning>one</reasoning> <reasoning>two</reasoning>\nOK <reasoning>literal</reasoning>",
+     "OK <reasoning>literal</reasoning>", "stop"),
+    ("<reasoning>one</reasoning><reasoning>partial", "<reasoning>partial", "length"),
+])
+def test_reasoning_parity_across_complete_and_streamed_chat(answer, expected, finish):
     route = Route(RUNTIME, "chat/openai.gpt-oss-20b-1:0")
-    value = route.completion(
-        {"choices": [{"message": {"content": "<reasoning>fixture</reasoning>answer"}}]}
+    reply = route.completion({"choices": [{"message": {"content": answer}}]})
+    assert reply["choices"][0]["message"]["content"] == expected
+    events = [{"choices": [{"delta": {"content": ch}}]} for ch in answer]
+    with pytest.raises(NativeIncompleteStreamError):
+        list(Stream(route).decode(_sse(*events)))
+    events.append({"choices": [{"delta": {}, "finish_reason": finish}]})
+    choices = [c["choices"][0] for c in Stream(route).decode(_sse(*events))]
+    assert "".join(c["delta"].get("content", "") for c in choices) == expected
+    assert choices[-1]["finish_reason"] == finish
+
+
+def test_multiline_chat_and_typed_stream_error():
+    route = Route(MANTLE, "chat/openai.gpt-oss-20b")
+    lines = [b'data: {"choices":\n', b'data: [{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\n']
+    assert next(Stream(route).decode(lines))["choices"][0]["delta"]["content"] == "OK"
+    with pytest.raises(NativeRateLimitError) as exc:
+        list(Stream(route).decode(_sse({"error": {"type": "rate_limit_error", "message": "key-fixture"}}),
+                                  secrets=["key-fixture"]))
+    assert "key-fixture" not in str(exc.value)
+
+
+def test_stream_tools_require_complete_arguments_and_terminal_event():
+    route = Route(MANTLE, "chat/openai.gpt-oss-20b")
+    def fragment(index, args):
+        return {"choices": [{"delta": {"tool_calls": [{
+            "id": f"id{index}", "index": index, "function": {"name": "lookup", "arguments": args},
+        }]}}]}
+    finish = {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
+    first = fragment(0, '{"n":')
+    with pytest.raises(NativeIncompleteStreamError):
+        list(Stream(route).decode(_sse(first) + [b"data: [DONE]\n\n"]))
+    with pytest.raises(NativeIncompleteStreamError):
+        list(Stream(route).decode(_sse(first, finish)))
+    last = {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "2}"}}]}}]}
+    chunks = list(Stream(route).decode(_sse(first, fragment(1, "{}"), last, finish)))
+    calls = chunks[0]["choices"][0]["delta"]["tool_calls"]
+    assert [(c["index"], c["id"], json.loads(c["function"]["arguments"])) for c in calls] == [
+        (0, "id0", {"n": 2}), (1, "id1", {}),
+    ]
+    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_parameterless_messages_tool_and_cache_accounting():
+    route = Route(MANTLE, "messages/anthropic.claude-haiku-4-5")
+    usage = {"input_tokens": 2, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 4}
+    events = _sse(
+        {"type": "message_start", "message": {"usage": usage}},
+        {"type": "content_block_start", "index": 1,
+         "content_block": {"type": "tool_use", "name": "ping", "id": "a", "input": {}}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 1}},
+        {"type": "message_stop"},
     )
-    assert value["choices"][0]["message"]["content"] == "answer"
-    decoder = Stream(route)
-    chunks = []
-    for text in ["<reas", "oning>fixture</reas", "oning>answer"]:
-        event = {"choices": [{"delta": {"content": text}}]}
-        chunks.extend(decoder.feed(f"data: {json.dumps(event)}\n\n".encode()))
-    assert b"fixture" not in b"".join(chunks) and b"answer" in b"".join(chunks)
+    chunks = list(Stream(route).decode(events))
+    assert chunks[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] == "{}"
+    regular = route.completion({"content": [], "stop_reason": "end_turn", "usage": {**usage, "output_tokens": 1}})
+    assert chunks[-1]["usage"] == regular["usage"]
+    assert regular["usage"]["cache_read_tokens"] == 20
+    assert regular["usage"]["cache_write_tokens"] == 4
+    assert regular["usage"]["total_tokens"] == 27
 
 
-@pytest.mark.parametrize("partial", ["<reasoning>partial", "<reasoning>x</reas", "<reas"])
-def test_truncated_reasoning_is_preserved_in_both_modes(partial):
-    route = Route(RUNTIME, "chat/openai.gpt-oss-20b-1:0")
-    reply = route.completion({"choices": [{"message": {"content": partial}}]})
-    assert reply["choices"][0]["message"]["content"] == partial
+def test_converse_usage_arrives_after_stop():
+    pytest.importorskip("botocore.eventstream")
+    route = Route(RUNTIME, "converse/us.amazon.nova-lite-v1:0")
+    usage = {"inputTokens": 2, "outputTokens": 1, "cacheReadInputTokens": 20, "cacheWriteInputTokens": 4}
+    chunks = list(Stream(route).decode([
+        _frame("messageStop", {"stopReason": "end_turn"}), _frame("metadata", {"usage": usage}),
+    ]))
+    assert chunks[-1]["usage"]["cache_read_tokens"] == 20
+    assert chunks[-1]["usage"]["cache_write_tokens"] == 4
+    assert chunks[-1]["usage"]["total_tokens"] == 27
 
-    decoder = Stream(route)
-    output = []
-    for text in (partial[:3], partial[3:]):
-        event = {"choices": [{"delta": {"content": text}}]}
-        output.extend(decoder.feed(f"data: {json.dumps(event)}\n\n".encode()))
-    output.extend(decoder.feed(b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'))
-    output.append(decoder.end())
-    choices = [
-        json.loads(line[6:])["choices"][0]
-        for line in b"".join(output).splitlines()
-        if line.startswith(b"data: {")
-    ]
-    assert "".join(c["delta"].get("content", "") for c in choices) == partial
-    assert choices[-1]["finish_reason"] == "length"
+
+@pytest.mark.parametrize("target", ["messages/anthropic.claude-haiku-4-5", "invoke/us.anthropic.claude-haiku-4-5",
+                                    "converse/us.anthropic.claude-haiku-4-5", "invoke/us.amazon.nova-lite-v1:0"])
+def test_sampling_and_structured_output(target):
+    route = Route(RUNTIME, target)
+    chat = {"messages": [{"role": "user", "content": "Hi"}], "temperature": 0, "top_p": 0.7}
+    body = route.payload(chat)
+    params = body.get("inferenceConfig", body)
+    assert params["temperature"] == 0
+    assert params.get("topP", params.get("top_p")) == 0.7
+    with pytest.raises(NativeBadRequestError, match="response_format"):
+        route.payload({**chat, "response_format": {"type": "json_object"}})
+    schema = {"type": "object", "properties": {}, "additionalProperties": False}
+    fmt = {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}}
+    if route.nova:
+        with pytest.raises(NativeBadRequestError):
+            route.payload({**chat, "response_format": fmt})
+    elif route.api == "converse":
+        data = route.payload({**chat, "response_format": fmt})["outputConfig"]["textFormat"]["structure"]
+        assert json.loads(data["jsonSchema"]["schema"]) == schema
+    else:
+        assert route.payload({**chat, "response_format": fmt})["output_config"]["format"]["schema"] == schema
 
 
 def test_explicit_responses_rejects_a_conflicting_model_prefix():

@@ -947,7 +947,14 @@ def route_discovered_llm_model(model_id: str, base_url: Optional[str]) -> str:
     ``openai/`` layer ensures both native and LiteLLM transports strip only the
     outer route prefix and send ``openai/gpt-4o-mini`` verbatim.
     """
+    from src.llm.bedrock_wire import MANTLE_BASE
+
     normalized_id = (model_id or "").strip()
+    if normalized_id and MANTLE_BASE.fullmatch((base_url or "").strip().rstrip("/")):
+        if normalized_id.startswith("bedrock_mantle/"):
+            return normalized_id
+        api = "messages/" if normalized_id.startswith("anthropic.claude-") else ""
+        return f"bedrock_mantle/{api}{normalized_id}"
     if not normalized_id or not is_custom_openai_compatible_base_url(base_url):
         return normalized_id
     if "/" in normalized_id and normalized_id.split("/", 1)[0].strip().lower() == "openai":
@@ -3190,6 +3197,14 @@ class Config:
             if not api_keys and channel_allows_empty_api_key(protocol, base_url, models=models):
                 api_keys = [""]
 
+            if not api_keys and any(m.startswith(("bedrock/", "bedrock_mantle/")) for m in models):
+                # Keep the alias bound to its channel. Dropping it would silently
+                # retry as a direct model with the process's region, API and identity.
+                issues.append(HermesConfigIssue(
+                    f"LLM_{ch_upper}_API_KEY", "missing_api_key",
+                    "Bedrock channels require a channel key. For IAM use a direct LITELLM_MODEL.",
+                ))
+                api_keys = [""]
             if not api_keys:
                 _logger.warning(f"LLM channel '{ch_name}': no API key configured, skipped")
                 continue
@@ -3289,7 +3304,7 @@ class Config:
                     litellm_params: Dict[str, Any] = {
                         'model': wire_model,
                     }
-                    if api_key:
+                    if api_key or wire_model.startswith(("bedrock/", "bedrock_mantle/")):
                         litellm_params['api_key'] = api_key
                     if ch['base_url']:
                         litellm_params['api_base'] = ch['base_url']

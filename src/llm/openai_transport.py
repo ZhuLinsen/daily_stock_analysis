@@ -26,6 +26,7 @@ from src.llm.native_types import (
     NativeAPIError,
     NativeChoice,
     NativeCompletionResponse,
+    NativeConfigError,
     NativeFunctionCall,
     NativeIncompleteStreamError,
     NativeMessage,
@@ -2431,6 +2432,11 @@ def prepare_openai_request(
         payload.pop(param, None)
 
     if entry.provider in BEDROCK_PROVIDERS:
+        if entry.auth_mode != "bedrock_sigv4" and not has_header_case_insensitive(headers, "authorization"):
+            raise NativeConfigError(
+                "Provide a Bedrock channel key or configure direct inference with AWS credentials.",
+                provider=entry.provider, error_code="missing_credentials",
+            )
         route = BedrockRoute(entry.api_base, entry.wire_model, responses=entry.protocol == "openai_responses")
         if stream:
             route.stream_decoder()
@@ -2474,14 +2480,15 @@ def parse_openai_response(
     )
 
 
-def _bedrock_events(entry: DeploymentSpec, chunks: Iterable[bytes]) -> Iterator[bytes]:
+def _bedrock_stream_chunks(
+    entry: DeploymentSpec, chunks: Iterable[bytes], secrets: Iterable[str],
+    cancel_check: Optional[Callable[[], None]],
+) -> Iterator[NativeStreamChunk]:
     decoder = BedrockStream(BedrockRoute(entry.api_base, entry.wire_model))
-    try:
-        for chunk in chunks:
-            yield from decoder.feed(chunk)
-        yield decoder.end()
-    except ValueError as exc:
-        raise NativeIncompleteStreamError("Incomplete Bedrock reply", provider=entry.provider) from exc
+    for data in decoder.decode(chunks, secrets=secrets, cancel_check=cancel_check):
+        part = parse_chat_completion_stream_chunk(data, provider=entry.provider, secrets=secrets)
+        if part is not None:
+            yield part
 
 
 def iter_openai_stream_chunks(
@@ -2500,7 +2507,7 @@ def iter_openai_stream_chunks(
             cancel_check=cancel_check,
         )
     if entry.provider in BEDROCK_PROVIDERS:
-        byte_chunks = _bedrock_events(entry, byte_chunks)
+        return _bedrock_stream_chunks(entry, byte_chunks, secrets, cancel_check)
     return _iter_chat_stream_chunks(
         byte_chunks,
         default_model=entry.wire_model,
