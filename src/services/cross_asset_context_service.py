@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Cross-asset context assembly service for Issue #1910 (cross-asset-v1).
+"""Cross-asset context assembly service for Issue #1910 & Issue #2823 (cross-asset-v1).
 
 Boundary rules (maintainer-confirmed):
 
@@ -10,23 +10,25 @@ Boundary rules (maintainer-confirmed):
   (fail-open, same semantics as daily_market_context).
 - ``risk_appetite`` is a deterministic, threshold-constants-driven vote over
   ``status == "ok"`` items in indices/fx/volatility/rates — no LLM involved.
-
-Phase-1 note: ``sector_links`` ("why should this stock watch these external
-assets", including the industry-keyword rules) are deferred to a later PR —
-contexts are built with an empty link list while the contract field stays.
+  Commodities (Issue #2823) provide market evidence only and NEVER vote or
+  alter ``risk_appetite``, ``impact_summary``, or ``risk_tags``.
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import threading
 import time
-from datetime import date
+from collections import OrderedDict
+from concurrent.futures import Future
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.schemas.cross_asset_context import (
     CROSS_ASSET_GROUPS,
+    CrossAssetChangeWindow,
     CrossAssetContext,
     CrossAssetDataQuality,
     CrossAssetGroupQuality,
@@ -52,8 +54,11 @@ RATES_EXTREME_CHANGE_PCT = 1.5
 RATES_SURGE_VOTE = -1
 RATES_RELIEF_VOTE = 1
 
-# In-process cache: one full fetch per (market, trade_date) per process.
+# In-process LRU cache: bounded cardinality with 24h TTL.
 _CACHE_TTL_SECONDS = 24 * 3600.0
+_CACHE_MAX_ENTRIES = 256
+
+CacheKey = Tuple[str, str, str, float, int]
 
 _MARKET_LABELS = {
     "cn": "A股",
@@ -76,20 +81,104 @@ def _is_non_finite(number: Optional[float]) -> bool:
     return number is not None and not math.isfinite(number)
 
 
+def _is_commodity_window_strictly_comparable(
+    window: Optional[CrossAssetChangeWindow],
+    item: CrossAssetItem,
+) -> bool:
+    if window is None or item.status != "ok" or item.stale:
+        return False
+    if item.is_proxy or item.series_type == "continuous":
+        return False
+    if item.symbol and str(item.symbol).strip().upper().endswith("=F"):
+        return False
+    if window.state != "comparable":
+        return False
+    if window.rollover_detected is True:
+        return False
+    if not window.start or not window.end or window.start >= window.end:
+        return False
+    if item.as_of and window.end != item.as_of:
+        return False
+    if (
+        window.start_contract_month
+        and window.end_contract_month
+        and window.start_contract_month != window.end_contract_month
+    ):
+        return False
+    return True
+
+
+def _sanitize_commodity_item(item: CrossAssetItem) -> Tuple[CrossAssetItem, bool]:
+    """Sanitize a commodity item: invalid price fails item; invalid/contradictory pct fails only its window."""
+    if item.status != "ok":
+        return item, False
+
+    if _is_non_finite(item.value):
+        return (
+            item.model_copy(
+                update={
+                    "status": "error",
+                    "error": "non_finite_value",
+                    "value": None,
+                    "change_pct": None,
+                    "change_5d_pct": None,
+                    "window_1d": None,
+                    "window_5d": None,
+                }
+            ),
+            True,
+        )
+
+    updates: Dict[str, Any] = {}
+    limitations = list(item.limitations) if item.limitations else []
+    changed = False
+
+    if _is_non_finite(item.change_pct):
+        updates["change_pct"] = None
+        if item.window_1d is not None:
+            updates["window_1d"] = item.window_1d.model_copy(update={"state": "non_finite_value"})
+        else:
+            updates["window_1d"] = CrossAssetChangeWindow(end=item.as_of, state="non_finite_value")
+        if "1d:non_finite_value" not in limitations:
+            limitations.append("1d:non_finite_value")
+        changed = True
+    elif item.change_pct is not None and not _is_commodity_window_strictly_comparable(item.window_1d, item):
+        updates["change_pct"] = None
+        changed = True
+
+    if _is_non_finite(item.change_5d_pct):
+        updates["change_5d_pct"] = None
+        if item.window_5d is not None:
+            updates["window_5d"] = item.window_5d.model_copy(update={"state": "non_finite_value"})
+        else:
+            updates["window_5d"] = CrossAssetChangeWindow(end=item.as_of, state="non_finite_value")
+        if "5d:non_finite_value" not in limitations:
+            limitations.append("5d:non_finite_value")
+        changed = True
+    elif item.change_5d_pct is not None and not _is_commodity_window_strictly_comparable(item.window_5d, item):
+        updates["change_5d_pct"] = None
+        changed = True
+
+    if not changed:
+        return item, False
+
+    if limitations:
+        updates["limitations"] = limitations
+    return item.model_copy(update=updates), True
+
+
 def sanitize_non_finite_items(
     snapshot: Dict[str, Dict[str, CrossAssetItem]],
 ) -> Dict[str, Dict[str, CrossAssetItem]]:
     """OR-COR-be3a04e3: mark non-finite ok items invalid BEFORE any consumer.
 
     Single entry-point filter applied before voting / summary / quality
-    stats / caching: an ``status="ok"`` item carrying a non-finite ``value``
-    or ``change_pct`` (+/-inf survive ``dropna()``; NaN can leak through
-    ``change_pct`` math) used to cast a valid vote, enter the summary and
-    quality counts and get cached. Such an item is rebuilt as an explicit
-    ``status="error"`` / ``error="non_finite_value"`` item with the numeric
-    fields cleared, so the quality quadruple reports the problem instead of
-    hiding it. Finite items (and error/not_supported items) pass through
-    untouched; the input snapshot is never mutated.
+    stats / caching. For non-commodity groups, non-finite ``value`` or
+    ``change_pct`` rebuilds the item as ``status="error"`` /
+    ``error="non_finite_value"``. For commodities (Issue #2823), non-finite
+    ``value`` invalidates the item while non-finite ``change_pct`` or
+    ``change_5d_pct`` invalidates only the affected window and preserves a
+    valid price level. The input snapshot is never mutated.
     """
 
     sanitized: Dict[str, Dict[str, CrossAssetItem]] = {}
@@ -98,7 +187,12 @@ def sanitize_non_finite_items(
         items = snapshot.get(group) or {}
         cleaned: Dict[str, CrossAssetItem] = {}
         for key, item in items.items():
-            if item.status == "ok" and (
+            if group == "commodities":
+                clean_item, item_changed = _sanitize_commodity_item(item)
+                cleaned[key] = clean_item
+                if item_changed:
+                    replaced = True
+            elif item.status == "ok" and (
                 _is_non_finite(item.value) or _is_non_finite(item.change_pct)
             ):
                 cleaned[key] = item.model_copy(
@@ -137,18 +231,7 @@ def compute_risk_appetite(snapshot: Dict[str, Dict[str, CrossAssetItem]]) -> Tup
 
     Returns ``(risk_appetite, net_votes, effective_votes)``.
     Voting universe: ``status == "ok"`` items in indices/fx/volatility/rates.
-
-    - indices: change_pct > 0 → +1 (risk-on), < 0 → -1 (risk-off)
-    - fx (USD-normalized): USD stronger / local weaker → -1, weaker USD → +1
-    - volatility (VIX): level >= 25 → -2; 20 <= level < 25 → -1;
-      calm declining VIX (level < 16 with change_pct < 0) or sharp vol relief
-      (change_pct <= -5%) → +1
-    - rates (10Y yield): sharp yield surge (change_pct >= +1.5%) → -1;
-      sharp yield drop (change_pct <= -1.5%) when VIX is observed and below
-      stress (< 20) → +1 (unobserved VIX cannot corroborate benign rate relief)
-
-    ``unknown`` when effective votes < MIN_EFFECTIVE_VOTES or both the
-    indices and volatility groups have no ok items.
+    Commodities NEVER participate in voting (Issue #2823).
     """
 
     net = 0
@@ -336,6 +419,39 @@ def build_risk_tags(
     return tags
 
 
+def _collect_commodity_limitations(items: Dict[str, CrossAssetItem]) -> List[str]:
+    """Emit deduplicated controlled limitation codes for commodity comparability/status."""
+    codes: List[str] = []
+    seen: set[str] = set()
+
+    def _add(code: str) -> None:
+        if code not in seen:
+            seen.add(code)
+            codes.append(code)
+
+    for key, item in items.items():
+        if item.status != "ok":
+            err_code = (
+                item.error
+                if item.error in ("timeout", "rate_limited", "permission_denied", "no_data", "calendar_unknown", "future_timestamp_rejected")
+                else "provider_error"
+            )
+            _add(f"commodities:{key}:{err_code}")
+            continue
+        if item.stale:
+            _add(f"commodities:{key}:stale_data")
+        if item.limitations and "missing_latest_session" in item.limitations:
+            _add(f"commodities:{key}:missing_latest_session")
+        if item.series_type == "continuous":
+            _add(f"commodities:{key}:continuous_roll_unknown")
+            continue
+        if item.window_1d is not None and item.window_1d.state not in ("comparable", "stale"):
+            _add(f"commodities:{key}:1d:{item.window_1d.state}")
+        if item.window_5d is not None and item.window_5d.state not in ("comparable", "stale"):
+            _add(f"commodities:{key}:5d:{item.window_5d.state}")
+    return codes
+
+
 def build_data_quality(snapshot: Dict[str, Dict[str, CrossAssetItem]]) -> CrossAssetDataQuality:
     quality = CrossAssetDataQuality()
     limitations: List[str] = []
@@ -368,6 +484,10 @@ def build_data_quality(snapshot: Dict[str, Dict[str, CrossAssetItem]]) -> CrossA
             limitations.append(f"{group}:no_ok_data")
         if group_quality.stale:
             limitations.append(f"{group}:stale_data")
+        if group == "commodities" and items:
+            for code in _collect_commodity_limitations(items):
+                if code not in limitations:
+                    limitations.append(code)
         setattr(quality, group, group_quality)
     quality.limitations = limitations
     return quality
@@ -378,12 +498,10 @@ def build_cross_asset_context(
     market: str,
     trade_date: date,
     snapshot: Dict[str, Dict[str, CrossAssetItem]],
+    cutoff_at: Optional[datetime] = None,
 ) -> CrossAssetContext:
     """Pure rule engine: snapshot -> CrossAssetContext (no I/O)."""
 
-    # OR-COR-be3a04e3: one entry-point filter before voting, summary,
-    # quality stats and the cache — non-finite ok items are marked invalid
-    # here so no downstream consumer ever sees them.
     snapshot = sanitize_non_finite_items(snapshot)
     normalized = normalize_cross_asset_market(market)
     risk_appetite, _net, effective_votes = compute_risk_appetite(snapshot)
@@ -400,6 +518,7 @@ def build_cross_asset_context(
         impact_summary=build_impact_summary(normalized, risk_appetite, snapshot, effective_votes),
         risk_tags=build_risk_tags(risk_appetite, snapshot),
         data_quality=build_data_quality(snapshot),
+        cutoff_at=cutoff_at,
     )
 
 
@@ -408,6 +527,7 @@ def build_minimal_unknown_context(
     market: Any,
     trade_date: Any,
     reason: str,
+    cutoff_at: Optional[datetime] = None,
 ) -> CrossAssetContext:
     """Fail-open minimal context; never raises on bad inputs."""
 
@@ -415,11 +535,19 @@ def build_minimal_unknown_context(
         normalized = normalize_cross_asset_market(market)
     except Exception:
         normalized = "cn"
-    if not isinstance(trade_date, date):
+    if isinstance(trade_date, datetime):
+        trade_date = trade_date.date()
+    elif not isinstance(trade_date, date):
         try:
             trade_date = date.fromisoformat(str(trade_date)[:10])
         except Exception:
             trade_date = date.today()
+    safe_cutoff: Optional[datetime] = None
+    if isinstance(cutoff_at, datetime) and cutoff_at.tzinfo is not None and cutoff_at.utcoffset() is not None:
+        try:
+            safe_cutoff = cutoff_at.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            safe_cutoff = None
     return CrossAssetContext(
         market=normalized,
         trade_date=trade_date.isoformat(),
@@ -427,11 +555,104 @@ def build_minimal_unknown_context(
         impact_summary="跨资产外围数据暂不可用（数据源失败或超时），本次分析不引入跨资产方向参考。",
         risk_tags=["data_limited"],
         data_quality=CrossAssetDataQuality(limitations=[f"cross_asset_context_error:{str(reason)[:120]}"]),
+        cutoff_at=safe_cutoff,
     )
 
 
+def _enforce_snapshot_cutoff(
+    snapshot: Dict[str, Dict[str, CrossAssetItem]],
+    cutoff_at_utc: Optional[datetime],
+) -> Dict[str, Dict[str, CrossAssetItem]]:
+    """Reject any freshly fetched item whose as_of_timestamp exceeds cutoff_at_utc, preserving siblings."""
+    if cutoff_at_utc is None:
+        return snapshot
+    replaced = False
+    cleaned_snapshot: Dict[str, Dict[str, CrossAssetItem]] = {}
+    for group in CROSS_ASSET_GROUPS:
+        items = snapshot.get(group) or {}
+        cleaned_group: Dict[str, CrossAssetItem] = {}
+        for key, item in items.items():
+            if item.as_of_timestamp is not None and item.as_of_timestamp > cutoff_at_utc:
+                existing_lims = list(item.limitations) if item.limitations else []
+                if "future_timestamp_rejected" not in existing_lims:
+                    existing_lims.append("future_timestamp_rejected")
+                cleaned_group[key] = item.model_copy(
+                    update={
+                        "status": "error",
+                        "error": "future_timestamp_rejected",
+                        "value": None,
+                        "change_pct": None,
+                        "change_5d_pct": None,
+                        "as_of": None,
+                        "as_of_timestamp": None,
+                        "window_1d": None,
+                        "window_5d": None,
+                        "limitations": existing_lims if group == "commodities" else None,
+                    }
+                )
+                replaced = True
+            else:
+                cleaned_group[key] = item
+        cleaned_snapshot[group] = cleaned_group
+    return cleaned_snapshot if replaced else snapshot
+
+
+def _context_respects_cutoff(context: CrossAssetContext, cutoff_at_utc: datetime) -> bool:
+    """Defense-in-depth anti-lookahead check: no cached item timestamp may exceed cutoff."""
+    if context.cutoff_at is not None and context.cutoff_at > cutoff_at_utc:
+        return False
+    for group in CROSS_ASSET_GROUPS:
+        items = getattr(context, group, None) or {}
+        for item in items.values():
+            if item.as_of_timestamp is not None and item.as_of_timestamp > cutoff_at_utc:
+                return False
+    return True
+
+
+def _invoke_fetch_market_snapshot(
+    fetcher: Any,
+    market: str,
+    trade_date: date,
+    *,
+    cutoff_at: Optional[datetime],
+) -> Dict[str, Dict[str, CrossAssetItem]]:
+    """Invoke ``fetcher.fetch_market_snapshot`` preserving 2-arg mock compatibility."""
+    fn = fetcher.fetch_market_snapshot
+    if cutoff_at is not None:
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_cutoff = "cutoff_at" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_cutoff = False
+        if accepts_cutoff:
+            return fn(market, trade_date, cutoff_at=cutoff_at)
+    return fn(market, trade_date)
+
+
+def _should_cache_context(context: CrossAssetContext) -> bool:
+    """Avoid caching snapshots degraded only by transient commodity timeouts/rate-limits.
+
+    When a core voting group (indices/volatility/rates/fx) already timed out and
+    exhausted the snapshot budget (e.g., FX stalled), keep caching the snapshot so
+    subsequent stocks do not repeatedly stall on the same slow core ticker.
+    """
+    core_timed_out = any(
+        item.status == "error" and item.error == "timeout"
+        for group in (context.indices, context.volatility, context.rates, context.fx)
+        for item in (group or {}).values()
+    )
+    if core_timed_out:
+        return True
+    for item in (context.commodities or {}).values():
+        if item.status == "error" and item.error in {"timeout", "rate_limited"}:
+            return False
+    return True
+
+
 class CrossAssetContextService:
-    """Assemble one CrossAssetContext per (market, trade_date); fail-open."""
+    """Assemble one CrossAssetContext per (market, trade_date, cutoff); fail-open."""
 
     def __init__(
         self,
@@ -439,6 +660,7 @@ class CrossAssetContextService:
         fetcher: Any = None,
         config: Any = None,
         cache_ttl_seconds: float = _CACHE_TTL_SECONDS,
+        cache_max_entries: int = _CACHE_MAX_ENTRIES,
     ) -> None:
         self._fetcher = fetcher
         # Explicitly injected fetchers (tests / custom wiring) are sticky:
@@ -450,7 +672,9 @@ class CrossAssetContextService:
         self._fetcher_params: Optional[Tuple[float, int]] = None
         self._config = config
         self._cache_ttl_seconds = float(cache_ttl_seconds)
-        self._cache: Dict[Tuple[str, str], Tuple[float, CrossAssetContext]] = {}
+        self._cache_max_entries = max(1, int(cache_max_entries))
+        self._cache: OrderedDict[CacheKey, Tuple[float, CrossAssetContext]] = OrderedDict()
+        self._inflight: Dict[CacheKey, Future[CrossAssetContext]] = {}
         self._lock = threading.Lock()
 
     def get_context(
@@ -461,46 +685,132 @@ class CrossAssetContextService:
         *,
         industry: Optional[str] = None,
         config: Any = None,
+        cutoff_at: Optional[datetime] = None,
     ) -> CrossAssetContext:
         """Return the cross-asset context; NEVER raises.
 
-        Disabled switch / any failure → minimal ``risk_appetite="unknown"``
-        context (fail-open). ``stock_code`` / ``industry`` are accepted for
-        API stability and logged only (industry-driven sector links are
-        deferred to a later PR).
+        Disabled switch / any failure -> minimal ``risk_appetite="unknown"``
+        context (fail-open). Evaluates the enabled switch BEFORE touching the
+        cache so toggling the switch never leaks enabled data when off or
+        poisons the cache with disabled entries when turned back on.
         """
 
         try:
             normalized = normalize_cross_asset_market(market)
-            if not isinstance(trade_date, date):
+            if isinstance(trade_date, datetime):
+                trade_date = trade_date.date()
+            elif not isinstance(trade_date, date):
                 trade_date = date.fromisoformat(str(trade_date)[:10])
-            cache_key = (normalized, trade_date.isoformat())
-            cached = self._cache_get(cache_key)
-            if cached is not None:
-                return cached
 
-            effective_config = config or self._config
+            # 1. Check enabled switch FIRST — never read or write cache when disabled.
+            effective_config = config if config is not None else self._config
             if effective_config is not None and not getattr(
                 effective_config, "cross_asset_context_enabled", True
             ):
-                context = build_minimal_unknown_context(
+                return build_minimal_unknown_context(
                     market=normalized,
                     trade_date=trade_date,
                     reason="cross_asset_context_disabled",
+                    cutoff_at=cutoff_at,
                 )
-                self._cache_set(cache_key, context)
-                return context
 
-            snapshot = self._get_fetcher(effective_config).fetch_market_snapshot(
-                normalized, trade_date
+            # 2. Validate explicit cutoff_at (reject ambiguous naive or out-of-range datetimes).
+            cutoff_utc: Optional[datetime] = None
+            if cutoff_at is not None:
+                if not isinstance(cutoff_at, datetime) or cutoff_at.tzinfo is None or cutoff_at.utcoffset() is None:
+                    return build_minimal_unknown_context(
+                        market=normalized,
+                        trade_date=trade_date,
+                        reason="naive_cutoff_at_rejected",
+                    )
+                try:
+                    cutoff_utc = cutoff_at.astimezone(timezone.utc)
+                except (ValueError, OverflowError):
+                    return build_minimal_unknown_context(
+                        market=normalized,
+                        trade_date=trade_date,
+                        reason="cutoff_at_out_of_range",
+                    )
+
+            timeout_seconds, stale_days = self._resolve_fetcher_params(effective_config)
+            cutoff_token = cutoff_utc.isoformat() if cutoff_utc is not None else "date_only"
+            cache_key: CacheKey = (
+                normalized,
+                trade_date.isoformat(),
+                cutoff_token,
+                timeout_seconds,
+                stale_days,
             )
-            context = build_cross_asset_context(
-                market=normalized,
-                trade_date=trade_date,
-                snapshot=snapshot,
-            )
-            self._cache_set(cache_key, context)
-            return context
+
+            # 3. Check cache and coordinate concurrent in-flight callers on exact key.
+            wait_future: Optional[Future[CrossAssetContext]] = None
+            own_future: Optional[Future[CrossAssetContext]] = None
+            with self._lock:
+                cached = self._cache_get_locked(cache_key, cutoff_utc=cutoff_utc)
+                if cached is not None:
+                    return cached
+                existing_inflight = self._inflight.get(cache_key)
+                if existing_inflight is not None:
+                    wait_future = existing_inflight
+                else:
+                    own_future = Future()
+                    self._inflight[cache_key] = own_future
+
+            if wait_future is not None:
+                wait_timeout = max(2.0, timeout_seconds + 2.0)
+                result = wait_future.result(timeout=wait_timeout)
+                if cutoff_utc is None or _context_respects_cutoff(result, cutoff_utc):
+                    return result
+                return build_minimal_unknown_context(
+                    market=normalized,
+                    trade_date=trade_date,
+                    reason="cutoff_visibility_mismatch",
+                    cutoff_at=cutoff_utc,
+                )
+
+            # 4. First caller executes I/O outside lock and fulfills waiters.
+            assert own_future is not None
+            try:
+                fetcher = self._get_fetcher(effective_config)
+                snapshot = _invoke_fetch_market_snapshot(
+                    fetcher,
+                    normalized,
+                    trade_date,
+                    cutoff_at=cutoff_utc,
+                )
+                snapshot = _enforce_snapshot_cutoff(snapshot, cutoff_utc)
+                context = build_cross_asset_context(
+                    market=normalized,
+                    trade_date=trade_date,
+                    snapshot=snapshot,
+                    cutoff_at=cutoff_utc,
+                )
+                if _should_cache_context(context):
+                    with self._lock:
+                        self._cache_set_locked(cache_key, context)
+                own_future.set_result(context)
+                return context
+            except Exception as exc:
+                logger.warning(
+                    "Cross-asset context assembly failed, falling back to minimal unknown context: %s",
+                    exc,
+                    exc_info=True,
+                )
+                fallback = build_minimal_unknown_context(
+                    market=normalized,
+                    trade_date=trade_date,
+                    reason=f"{type(exc).__name__}: {exc}",
+                    cutoff_at=cutoff_utc,
+                )
+                if not own_future.done():
+                    own_future.set_result(fallback)
+                return fallback
+            finally:
+                if not own_future.done():
+                    own_future.set_exception(RuntimeError("in-flight fetch aborted"))
+                with self._lock:
+                    if self._inflight.get(cache_key) is own_future:
+                        self._inflight.pop(cache_key, None)
         except Exception as exc:
             logger.warning(
                 "Cross-asset context assembly failed, falling back to minimal unknown context: %s",
@@ -511,42 +821,33 @@ class CrossAssetContextService:
                 market=market,
                 trade_date=trade_date if isinstance(trade_date, date) else None,
                 reason=f"{type(exc).__name__}: {exc}",
+                cutoff_at=cutoff_at,
             )
 
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
     def _get_fetcher(self, config: Any) -> Any:
-        if self._fetcher is not None:
-            if self._fetcher_injected:
-                return self._fetcher
-            # Managed fetcher: re-read the timeout/stale settings on every
-            # call so a runtime config reload (Web settings page / schedule
-            # reload) takes effect without a process restart (PR #2428
-            # review). Rebuild only when the effective values actually
-            # changed; the per-(market, day) context cache above keeps
-            # same-day reads untouched either way.
-            if self._fetcher_params == self._resolve_fetcher_params(config):
-                return self._fetcher
-        from data_provider.cross_asset_fetcher import CrossAssetFetcher
+        with self._lock:
+            if self._fetcher is not None:
+                if self._fetcher_injected:
+                    return self._fetcher
+                if self._fetcher_params == self._resolve_fetcher_params(config):
+                    return self._fetcher
+            from data_provider.cross_asset_fetcher import CrossAssetFetcher
 
-        timeout_seconds = getattr(config, "cross_asset_context_timeout_seconds", 8)
-        stale_days = getattr(config, "cross_asset_context_stale_days", 2)
-        self._fetcher = CrossAssetFetcher(
-            timeout_seconds=timeout_seconds,
-            stale_days=stale_days,
-        )
-        self._fetcher_params = self._resolve_fetcher_params(config)
-        return self._fetcher
+            timeout_seconds = getattr(config, "cross_asset_context_timeout_seconds", 8)
+            stale_days = getattr(config, "cross_asset_context_stale_days", 2)
+            self._fetcher = CrossAssetFetcher(
+                timeout_seconds=timeout_seconds,
+                stale_days=stale_days,
+            )
+            self._fetcher_params = self._resolve_fetcher_params(config)
+            return self._fetcher
 
     @staticmethod
     def _resolve_fetcher_params(config: Any) -> Tuple[float, int]:
-        """Normalized (timeout, stale) signature for reload detection.
-
-        Mirrors ``CrossAssetFetcher.__init__`` clamping so equivalent raw
-        values (e.g. ``0`` timeout vs the clamped ``1.0``) do not trigger
-        pointless rebuilds.
-        """
+        """Normalized (timeout, stale) signature for reload detection."""
         timeout_seconds = getattr(config, "cross_asset_context_timeout_seconds", 8)
         stale_days = getattr(config, "cross_asset_context_stale_days", 2)
         try:
@@ -559,28 +860,45 @@ class CrossAssetContextService:
             stale_days = 2
         return timeout_seconds, stale_days
 
-    def _cache_get(self, key: Tuple[str, str]) -> Optional[CrossAssetContext]:
-        with self._lock:
-            entry = self._cache.get(key)
-            if entry is None:
-                return None
-            stored_at, context = entry
-            if (time.time() - stored_at) > self._cache_ttl_seconds:
-                self._cache.pop(key, None)
-                return None
-            return context
+    def _cache_get_locked(
+        self,
+        key: CacheKey,
+        *,
+        cutoff_utc: Optional[datetime] = None,
+    ) -> Optional[CrossAssetContext]:
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        stored_at, context = entry
+        if (time.time() - stored_at) > self._cache_ttl_seconds:
+            self._cache.pop(key, None)
+            return None
+        if cutoff_utc is not None and not _context_respects_cutoff(context, cutoff_utc):
+            return None
+        self._cache.move_to_end(key)
+        return context
 
-    def _cache_set(self, key: Tuple[str, str], context: CrossAssetContext) -> None:
+    def _cache_set_locked(self, key: CacheKey, context: CrossAssetContext) -> None:
         now = time.time()
+        expired = [
+            cached_key
+            for cached_key, (stored_at, _ctx) in self._cache.items()
+            if (now - stored_at) > self._cache_ttl_seconds
+        ]
+        for cached_key in expired:
+            self._cache.pop(cached_key, None)
+        self._cache[key] = (now, context)
+        self._cache.move_to_end(key)
+        while len(self._cache) > self._cache_max_entries:
+            self._cache.popitem(last=False)
+
+    def _cache_get(self, key: CacheKey) -> Optional[CrossAssetContext]:
         with self._lock:
-            expired = [
-                cached_key
-                for cached_key, (stored_at, _ctx) in self._cache.items()
-                if (now - stored_at) > self._cache_ttl_seconds
-            ]
-            for cached_key in expired:
-                self._cache.pop(cached_key, None)
-            self._cache[key] = (now, context)
+            return self._cache_get_locked(key)
+
+    def _cache_set(self, key: CacheKey, context: CrossAssetContext) -> None:
+        with self._lock:
+            self._cache_set_locked(key, context)
 
 
 _default_service: Optional[CrossAssetContextService] = None
@@ -588,7 +906,7 @@ _default_service_lock = threading.Lock()
 
 
 def get_default_cross_asset_context_service() -> CrossAssetContextService:
-    """Process-wide service singleton (one fetch per market-day per process)."""
+    """Process-wide service singleton (one fetch per market-day-cutoff per process)."""
 
     global _default_service
     if _default_service is None:
