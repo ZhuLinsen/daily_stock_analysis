@@ -144,12 +144,16 @@ jobs:
                 const res = await github.graphql(prQuery, { owner, repo, cursor });
                 const { pinnedIssues, pullRequests: prs } = res.repository;
                 if (pinnedIssues.pageInfo.hasNextPage) throw new Error('Incomplete pinned issue list');
-                for (const pin of pinnedIssues.nodes) pinned.add(pin.issue.number);
+                for (const pin of pinnedIssues.nodes) {
+                  if (pin?.issue) pinned.add(pin.issue.number);
+                }
                 for (const pr of prs.nodes) {
+                  if (!pr) continue;
+                  // GitHub can omit closing links even for a PR whose body references issues.
                   let refs = pr.closingIssuesReferences;
-                  while (true) {
-                    for (const ref of refs.nodes) {
-                      if (ref.repository.nameWithOwner.toLowerCase() === fullName) linked.add(ref.number);
+                  while (refs) {
+                    for (const ref of refs.nodes ?? []) {
+                      if (ref?.repository?.nameWithOwner?.toLowerCase() === fullName) linked.add(ref.number);
                     }
                     if (!refs.pageInfo.hasNextPage) break;
                     const next = await github.graphql(`
@@ -164,7 +168,7 @@ jobs:
                         }
                       }
                     `, { owner, repo, number: pr.number, after: refs.pageInfo.endCursor });
-                    refs = next.repository.pullRequest.closingIssuesReferences;
+                    refs = next.repository.pullRequest?.closingIssuesReferences;
                   }
                   const text = `${pr.title || ''}\n${pr.body || ''}`;
                   for (const match of text.matchAll(refPattern)) {

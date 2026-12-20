@@ -9,11 +9,11 @@ import pytest
 from tests.test_issue_pr_automation import workflow
 
 
-def run_dispatches(*cases):
+def run_dispatches(*cases, job="labeler"):
     node = shutil.which("node")
     if not node:
         pytest.skip("GitHub Script tests require Node.js")
-    step = workflow("pr-labeler.yml")["jobs"]["labeler"]["steps"][0]
+    step = workflow("pr-labeler.yml")["jobs"][job]["steps"][0]
     harness = """
     const cases = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     const run = async (github, context, core, console) => {
@@ -80,9 +80,32 @@ def test_dispatch_is_opt_in_and_previews_cannot_cancel_writers():
     job = wf["jobs"]["labeler"]
     group = job["concurrency"]["group"]
     assert "github.event_name == 'workflow_dispatch' && !inputs.apply_changes && 'preview-'" in group
-    assert "github.event.pull_request.number || inputs.pr_number" in group
+    assert "github.event.pull_request.number || (needs.validate_dispatch.result == 'success' && inputs.pr_number)" in group
     assert [s["uses"] for s in job["steps"]] == ["actions/github-script@v8"]
     assert "${{" not in job["steps"][0]["with"]["script"]
+
+
+def test_manual_validation_precedes_the_cancelable_group_and_skips_automatic_events():
+    jobs = workflow("pr-labeler.yml")["jobs"]
+    check = jobs["validate_dispatch"]
+    assert check["if"] == "github.event_name == 'workflow_dispatch'"
+    assert check["permissions"] == {} and "concurrency" not in check
+    assert [s["uses"] for s in check["steps"]] == ["actions/github-script@v8"]
+    assert "${{" not in check["steps"][0]["with"]["script"]
+    labeler = jobs["labeler"]
+    assert labeler["needs"] == "validate_dispatch"
+    condition = " ".join(labeler["if"].split())
+    assert "!cancelled()" in condition
+    assert "(github.event_name == 'pull_request_target' || needs.validate_dispatch.result == 'success')" in condition
+    live = {"apply_changes": "true"}
+    accepted, *rejected = run_dispatches(
+        {"inputs": live},
+        *({"inputs": live, "ref": ref} for ref in ("refs/heads/other", "refs/heads/Trunk", "refs/tags/trunk")),
+        {"inputs": {**live, "pr_number": "42,43"}},
+        job="validate_dispatch",
+    )
+    assert accepted == {"reads": [], "writes": [], "preview": ""}
+    assert all(r["error"] and not r["reads"] and not r["writes"] for r in rejected)
 
 
 def test_live_preview_and_apply_agree_and_preserve_manual_labels():

@@ -21,11 +21,37 @@ permissions:
   issues: write
 
 jobs:
+  # Check manual runs before they can cancel an automatic update. Actions
+  # expressions compare strings case-insensitively, unlike Git branch names.
+  validate_dispatch:
+    if: github.event_name == 'workflow_dispatch'
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 校验手动运行的分支与 PR 编号
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const branch = context.payload.repository?.default_branch;
+            const number = context.payload.inputs?.pr_number;
+            if (!branch || context.ref !== `refs/heads/${branch}`) {
+              core.setFailed('Run PR Labeler from the default branch only.');
+            } else if (!/^[1-9]\d*$/.test(String(number)) || !Number.isSafeInteger(Number(number))) {
+              core.setFailed('A valid PR number is required.');
+            }
+
   labeler:
-    if: github.event.action != 'edited' || github.event.changes.base != null
+    needs: validate_dispatch
+    # Automatic events intentionally skip the manual validation job.
+    if: >-
+      ${{ !cancelled() &&
+          (github.event_name == 'pull_request_target' || needs.validate_dispatch.result == 'success') &&
+          (github.event.action != 'edited' || github.event.changes.base != null) }}
     concurrency:
       # Previews must never cancel a running or pending label update.
-      group: pr-labeler-${{ github.event_name == 'workflow_dispatch' && !inputs.apply_changes && 'preview-' || '' }}${{ github.event.pull_request.number || inputs.pr_number }}
+      group: >-
+        pr-labeler-${{ github.event_name == 'workflow_dispatch' && !inputs.apply_changes && 'preview-' || '' }}${{
+          github.event.pull_request.number || (needs.validate_dispatch.result == 'success' && inputs.pr_number) || 'rejected' }}
       cancel-in-progress: true
     name: 🏷️ 自动标签
     runs-on: ubuntu-latest

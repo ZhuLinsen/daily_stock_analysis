@@ -57,13 +57,17 @@ def run_script(step, scenarios):
           const pageInfo = {hasNextPage:false};
           if (vars.after === 'first-page' && vars.number === 1 && query.includes('closingIssuesReferences')) {
             const nodes = [{number:42,repository:{nameWithOwner:c.nextRepo}}];
-            return {repository:{pullRequest:{closingIssuesReferences:{pageInfo,nodes}}}};
+            const refs = 'nextRefs' in c ? c.nextRefs : {pageInfo,nodes};
+            return {repository:{pullRequest:{closingIssuesReferences:refs}}};
           }
           scans++;
           const nodes = c.pinned || (scans > 1 && c.latePin) ? [{issue:{number:42}}] : [];
-          const refs = {nodes:[],pageInfo:c.nextRepo ? {hasNextPage:true,endCursor:'first-page'} : pageInfo};
+          const refs = 'refs' in c ? c.refs : {
+            nodes:[], pageInfo:c.nextRepo ? {hasNextPage:true,endCursor:'first-page'} : pageInfo,
+          };
+          const pr = {number:1,body:scans > 1 ? c.lateRef : c.ref,closingIssuesReferences:refs};
           return {repository:{pinnedIssues:{nodes,pageInfo},pullRequests:{pageInfo,
-            nodes:[{number:1,body:scans > 1 ? c.lateRef : c.ref,closingIssuesReferences:refs}]}}};
+            nodes:[pr,...(c.extraPRs || [])]}}};
         },
       };
       const context = {repo:{owner:'org',repo:'project'},payload:{pull_request:{number:1,...c.pr}}};
@@ -138,6 +142,25 @@ def test_native_pins_and_paginated_closing_references():
     ]
     assert run_script(step, cases) == [
         [], ["-stale"], ["-stale"], ["-stale"], ["closed", "comment"], [],
+    ]
+
+
+def test_nullable_closing_links_still_protect_text_and_continue_scanning():
+    step = workflow("stale.yml")["jobs"]["stale"]["steps"][1]
+    local = {"number": 42, "repository": {"nameWithOwner": "ORG/project"}}
+    page = {"pageInfo": {"hasNextPage": False}}
+    cases = [
+        {"refs": None, "ref": "Refs #42"},
+        {"refs": None, "lateRef": "Refs #42"},  # ref added during the final check
+        {"refs": {**page, "nodes": [None, local]}},
+        {"refs": {**page, "nodes": None}, "ref": "Refs #42"},
+        {"nextRepo": "other/project", "nextRefs": None, "ref": "Refs #42"},
+        {"refs": None, "extraPRs": [None, {"number": 2, "title": "Refs #42"}]},
+        {"refs": None, "ref": "other/project#42"},
+        {"refs": None, "issue": {"labels": []}},
+    ]
+    assert run_script(step, [{"write": "true", **case} for case in cases]) == [
+        *[["-stale"]] * 6, ["closed", "comment"], ["comment", "stale"],
     ]
 
 
