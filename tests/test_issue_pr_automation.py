@@ -66,8 +66,11 @@ def run_script(step, scenarios):
             nodes:[], pageInfo:c.nextRepo ? {hasNextPage:true,endCursor:'first-page'} : pageInfo,
           };
           const pr = {number:1,body:scans > 1 ? c.lateRef : c.ref,closingIssuesReferences:refs};
-          return {repository:{pinnedIssues:{nodes,pageInfo},pullRequests:{pageInfo,
-            nodes:[pr,...(c.extraPRs || [])]}}};
+          const missing = scans > 1 ? c.lateNull : c.initialNull;
+          return {repository:{
+            pinnedIssues:{pageInfo,nodes:missing === 'pins' ? null : nodes},
+            pullRequests:{pageInfo,nodes:missing === 'prs' ? null : [pr,...(c.extraPRs || [])]},
+          }};
         },
       };
       const context = {repo:{owner:'org',repo:'project'},payload:{pull_request:{number:1,...c.pr}}};
@@ -162,6 +165,18 @@ def test_nullable_closing_links_still_protect_text_and_continue_scanning():
     assert run_script(step, [{"write": "true", **case} for case in cases]) == [
         *[["-stale"]] * 6, ["closed", "comment"], ["comment", "stale"],
     ]
+
+
+def test_nullable_outer_nodes_keep_other_exemptions_on_both_scans():
+    step = workflow("stale.yml")["jobs"]["stale"]["steps"][1]
+    cases = [
+        {"initialNull": "pins", "ref": "Refs #42"},
+        {"initialNull": "prs", "pinned": True},
+        {"lateNull": "pins", "lateRef": "Refs #42"},
+        {"lateNull": "prs", "latePin": True},
+        {"initialNull": "prs", "issue": {"labels": ["stale", "bug"]}},
+    ]
+    assert run_script(step, [{"write": "true", **case} for case in cases]) == [["-stale"]] * len(cases)
 
 
 def test_pr_step_leaves_issue_cleanup_to_the_issue_step():
