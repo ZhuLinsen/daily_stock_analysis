@@ -439,7 +439,7 @@ class CustomWebhookSender:
             sanitized,
         )
         sanitized = re.sub(
-            r"https?://[^\s\"'\\<>\)\],;]+",
+            r"(?i)(?:https?|socks[45][ah]?)://[^\s\"'\\<>\)\],;]+",
             lambda match: cls._mask_url_for_log(match.group(0)),
             sanitized,
         )
@@ -478,12 +478,54 @@ class CustomWebhookSender:
     @staticmethod
     def _expand_secret_variants(secret: str) -> List[str]:
         variants = [secret]
-        if '"' in secret or "\\" in secret:
+
+        def _add(val: str) -> None:
+            if val and val not in variants:
+                variants.append(val)
+
+        if '"' in secret or "\\" in secret or not secret.isascii():
             for ensure_ascii in (False, True):
-                escaped = json.dumps(secret, ensure_ascii=ensure_ascii)[1:-1]
-                if escaped and escaped not in variants:
-                    variants.append(escaped)
+                try:
+                    _add(json.dumps(secret, ensure_ascii=ensure_ascii)[1:-1])
+                except (TypeError, ValueError, UnicodeEncodeError):
+                    pass
+        if "/" in secret:
+            for base in list(variants):
+                _add(base.replace("/", r"\/"))
+        html_escape_chars = {
+            "=": r"\u003d",
+            "<": r"\u003c",
+            ">": r"\u003e",
+            "&": r"\u0026",
+            "+": r"\u002b",
+            "'": r"\u0027",
+        }
+        if any(ch in secret for ch in html_escape_chars):
+            for base in list(variants):
+                lower_escaped = base
+                upper_escaped = base
+                for ch, esc in html_escape_chars.items():
+                    if ch in base:
+                        lower_escaped = lower_escaped.replace(ch, esc)
+                        upper_escaped = upper_escaped.replace(ch, esc[:2] + esc[2:].upper())
+                _add(lower_escaped)
+                _add(upper_escaped)
         return variants
+
+    @staticmethod
+    def _normalize_json_escapes_for_redaction(text: str) -> str:
+        """Unescape JSON ``\\/`` and printable ASCII ``\\u00XX`` (except quote/backslash) for secret matching."""
+        if r"\/" not in text and "\\u00" not in text.lower():
+            return text
+        normalized = text.replace(r"\/", "/")
+
+        def _unescape_ascii(match: re.Match) -> str:
+            code_point = int(match.group(1), 16)
+            if 0x20 <= code_point <= 0x7E and code_point not in (0x22, 0x5C):
+                return chr(code_point)
+            return match.group(0)
+
+        return re.sub(r"(?i)\\u00([2-7][0-9a-f])", _unescape_ascii, normalized)
 
     @staticmethod
     def _collect_response_urls(initial_url: str, response: Any) -> List[str]:
@@ -610,11 +652,9 @@ class CustomWebhookSender:
         details: List[str] = []
         if leaf is not None:
             details.append(f"cause={type(leaf).__name__}")
-            if isinstance(leaf, OSError):
-                if isinstance(leaf.errno, int):
-                    details.append(f"errno={leaf.errno}")
-                if isinstance(leaf.strerror, str) and leaf.strerror.strip():
-                    details.append(leaf.strerror.strip())
+            if isinstance(leaf, OSError) and isinstance(leaf.errno, int) and not isinstance(leaf.errno, bool):
+                # Omit untrusted leaf.strerror because proxy/network wrappers can embed URLs or credentials.
+                details.append(f"errno={leaf.errno}")
         elif isinstance(exc, requests.exceptions.TooManyRedirects):
             details.append("too many redirects")
 
@@ -709,11 +749,22 @@ class CustomWebhookSender:
                         elif len(segment) >= 3 and segment.lower() not in _GENERIC_PATH_SEGMENTS:
                             standalone_secrets.update(cls._expand_secret_variants(segment))
 
-            # Replace longer full path/query targets first before individual tokens.
-            for target in sorted({t for t in path_targets if t and t != "/"}, key=len, reverse=True):
-                text = text.replace(target, "/[REDACTED]")
-            for secret in sorted(standalone_secrets, key=len, reverse=True):
-                text = _replace_secret_token(text, secret, "[REDACTED]")
+            sorted_targets = sorted({t for t in path_targets if t and t != "/"}, key=len, reverse=True)
+            sorted_secrets = sorted(standalone_secrets, key=len, reverse=True)
+
+            def _apply_replacements(value: str) -> str:
+                for variant in url_variants:
+                    value = value.replace(variant, cls._mask_url_for_log(variant))
+                for target in sorted_targets:
+                    value = value.replace(target, "/[REDACTED]")
+                for secret in sorted_secrets:
+                    value = _replace_secret_token(value, secret, "[REDACTED]")
+                return value
+
+            text = _apply_replacements(text)
+            normalized = cls._normalize_json_escapes_for_redaction(text)
+            if normalized != text:
+                text = _apply_replacements(normalized)
         return cls._sanitize_error_text(text, max_len=max_len)
 
     @classmethod
@@ -744,7 +795,8 @@ class CustomWebhookSender:
     @classmethod
     def _inspect_dingtalk_response(cls, url: str, response: Any) -> Optional[Dict[str, Any]]:
         """Inspect DingTalk JSON payloads on HTTP 2xx and classify retryability and chunk fallback."""
-        if not cls._is_dingtalk_api_host(url):
+        related_urls = cls._collect_response_urls(url, response)
+        if not any(cls._is_dingtalk_api_host(candidate) for candidate in related_urls):
             return None
         try:
             data = response.json()
@@ -780,17 +832,22 @@ class CustomWebhookSender:
                 or ("size" in raw_lower and "exceed" in raw_lower)
             )
         )
+        safe_errcode = (
+            str(errcode_int)
+            if errcode_int is not None
+            else (cls._sanitize_error_text_for_urls(related_urls, errcode, max_len=64) or "unknown")
+        )
         safe_errmsg = (
             cls._sanitize_error_text_for_urls(
-                cls._collect_response_urls(url, response),
+                related_urls,
                 raw_errmsg,
                 max_len=200,
             )
             or "unknown error"
         )
         return {
-            "errcode": errcode,
-            "summary": f"errcode={errcode} ({safe_errmsg})",
+            "errcode": errcode_int if errcode_int is not None else safe_errcode,
+            "summary": f"errcode={safe_errcode} ({safe_errmsg})",
             "retryable": retryable,
             "rate_limited": rate_limited,
             "allow_chunk_fallback": allow_chunk_fallback,

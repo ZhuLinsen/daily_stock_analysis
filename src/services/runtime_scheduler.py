@@ -19,7 +19,7 @@ from functools import partial
 from queue import Empty
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
-from urllib.parse import quote, unquote, unquote_plus, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from src.config import Config, get_config
 from src.scheduler import Scheduler, normalize_schedule_times
@@ -197,13 +197,35 @@ _WORKER_CODE_QUERY_PARAM = re.compile(
     r"([?&]code=)(?!\[REDACTED\]|\*\*\*)([^&#\s'\"\)\]]+)",
     re.IGNORECASE,
 )
-_WORKER_STOCK_CODE_VALUE_RE = re.compile(
-    r"^(?:\d{4,6}|[A-Za-z]{1,6}(?:\.[A-Za-z]{1,2})?|(?:sh|sz|bj|hk|us|csi)\.?\d{4,6}|\d{4,6}\.[A-Za-z]{1,4})$",
-    re.IGNORECASE,
+_WORKER_STOCK_CODE_ALLOWLIST_RE = re.compile(
+    r"^(?:"
+    r"\d{4,6}"
+    r"|[01]\.\d{6}"
+    r"|(?:sh|sz|bj|hk|us|csi|SH|SZ|BJ|HK|US|CSI)\.?\d{4,6}"
+    r"|\d{4,6}\.(?:SH|SZ|BJ|SS|HK|T|KS|KQ|TW|TWO|sh|sz|bj|ss|hk|t|ks|kq|tw|two)"
+    r"|[A-Z]{1,5}(?:\.[A-Z]{1,2})?"
+    r"|\^[A-Z0-9]{2,6}"
+    r")$"
 )
 _WORKER_URL_USERINFO_SECRET = re.compile(
-    r"(https?://)([^/\s:@]+:[^/\s@]+)(@)",
+    r"((?:https?|socks[45][ah]?)://)([^/\s@]+)(@)",
     re.IGNORECASE,
+)
+_WORKER_URL_ASSIGN_SECRET = re.compile(
+    r"(\burl=)((?:https?|socks[45][ah]?)://[^\s'\"\)\],;]+)",
+    re.IGNORECASE,
+)
+_WORKER_WITH_URL_SECRET = re.compile(
+    r"(\bwith url:\s*)([^\s'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_SAFE_REDACTED_WITH_URL_RE = re.compile(
+    r"^(?:/\*\*\*|/?\[REDACTED\]"
+    r"|/bot\*\*\*/[A-Za-z][A-Za-z0-9_]*"
+    r"|/open-apis/bot/v\d+/hook/\*\*\*"
+    r"|(?:/api(?:/v\d+)?)?/webhooks/\*\*\*/\*\*\*"
+    r"|/services/\*\*\*/\*\*\*/\*\*\*"
+    r"|(?:/send)?/\*\*\*\.send)$"
 )
 _WORKER_TELEGRAM_BOT_PATH_SECRET = re.compile(
     r"(/bot)(?!\[REDACTED\])([^/\s?#'\"\)\]]+)(?=/[A-Za-z][A-Za-z0-9_]*)",
@@ -252,6 +274,8 @@ _WORKER_SCALAR_SECRET_ATTRS = (
     "feishu_folder_token",
     "feishu_verification_token",
     "feishu_encrypt_key",
+    "dingtalk_secret",
+    "dingtalk_app_secret",
     "discord_bot_token",
     "slack_bot_token",
     "gotify_token",
@@ -286,6 +310,7 @@ _WORKER_LIST_SECRET_ATTRS = (
 _WORKER_URL_SECRET_ATTRS = (
     "wechat_webhook_url",
     "feishu_webhook_url",
+    "dingtalk_webhook_url",
     "discord_webhook_url",
     "slack_webhook_url",
     "ntfy_url",
@@ -320,8 +345,11 @@ def _extract_worker_secret_literals(config: Any) -> Tuple[str, ...]:
         for variant in CustomWebhookSender._expand_secret_variants(cleaned):
             if len(variant) >= min_len:
                 literals.add(variant)
-        encoded = quote(cleaned, safe="")
-        if encoded != cleaned and len(encoded) >= min_len:
+        try:
+            encoded = quote(cleaned, safe="")
+        except (ValueError, UnicodeEncodeError):
+            encoded = ""
+        if encoded and encoded != cleaned and len(encoded) >= min_len:
             literals.add(encoded)
 
     for attr in _WORKER_SCALAR_SECRET_ATTRS:
@@ -358,7 +386,7 @@ def _extract_worker_secret_literals(config: Any) -> Tuple[str, ...]:
         for variant_url in url_variants:
             try:
                 parsed = urlsplit(variant_url)
-            except ValueError:
+            except (ValueError, UnicodeEncodeError):
                 continue
             if parsed.password:
                 _add_secret(parsed.password, min_len=2)
@@ -393,30 +421,36 @@ def _extract_worker_secret_literals(config: Any) -> Tuple[str, ...]:
 
 
 def _redact_worker_code_query_param(match: re.Match) -> str:
-    """Redact Azure-style opaque ``?code=...`` secrets while preserving stock symbol queries."""
-    from src.notification_sender.custom_webhook_sender import CustomWebhookSender
+    """Redact all ``?code=...`` values unless they match the strict stock/index symbol allowlist."""
+    raw_value = match.group(2).strip()
+    if _WORKER_STOCK_CODE_ALLOWLIST_RE.match(raw_value):
+        return match.group(0)
+    if raw_value.upper().startswith("%5E") and _WORKER_STOCK_CODE_ALLOWLIST_RE.match(unquote(raw_value)):
+        return match.group(0)
+    return f"{match.group(1)}***"
 
-    raw_value = match.group(2)
-    for candidate in (raw_value, unquote(raw_value), unquote_plus(raw_value)):
-        cleaned = candidate.strip()
-        if not cleaned or _WORKER_STOCK_CODE_VALUE_RE.match(cleaned):
-            continue
-        if (
-            CustomWebhookSender._is_opaque_query_secret(cleaned)
-            or (
-                len(cleaned) >= 8
-                and any(ch.isdigit() for ch in cleaned)
-                and any(ch.isalpha() for ch in cleaned)
-            )
-            or (len(cleaned) >= 16 and not cleaned.isalpha())
-            or (
-                len(cleaned) >= 20
-                and any(ch.isupper() for ch in cleaned)
-                and any(ch.islower() for ch in cleaned)
-            )
-        ):
-            return f"{match.group(1)}***"
-    return match.group(0)
+
+def _redact_worker_url_assign(match: re.Match) -> str:
+    """Mask urllib3 ``url=http(s)://...`` diagnostic URLs down to scheme and host."""
+    raw_url = match.group(2)
+    try:
+        parsed = urlsplit(raw_url)
+    except (ValueError, UnicodeEncodeError):
+        return f"{match.group(1)}[REDACTED_URL]"
+    if not parsed.scheme or not parsed.netloc:
+        return f"{match.group(1)}[REDACTED_URL]"
+    host = parsed.netloc.rsplit("@", 1)[-1]
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return f"{match.group(1)}{parsed.scheme}://{host}/[REDACTED]"
+    return f"{match.group(1)}{parsed.scheme}://{host}{parsed.path}"
+
+
+def _redact_worker_with_url(match: re.Match) -> str:
+    """Mask raw urllib3 ``with url: <target>`` paths/queries unless already channel-redacted."""
+    target = match.group(2)
+    if _WORKER_SAFE_REDACTED_WITH_URL_RE.match(target):
+        return match.group(0)
+    return f"{match.group(1)}/***"
 
 
 def _sanitize_worker_text(
@@ -433,6 +467,7 @@ def _sanitize_worker_text(
     for secret in secret_literals:
         if secret and secret in redacted:
             redacted = _replace_secret_token(redacted, secret, "***")
+    redacted = _WORKER_URL_ASSIGN_SECRET.sub(_redact_worker_url_assign, redacted)
     redacted = _WORKER_QUERY_SECRET.sub(r"\1***", redacted)
     redacted = _WORKER_CODE_QUERY_PARAM.sub(_redact_worker_code_query_param, redacted)
     redacted = _WORKER_URL_USERINFO_SECRET.sub(r"\1***\3", redacted)
@@ -445,6 +480,7 @@ def _sanitize_worker_text(
     redacted = _WORKER_BARK_URL_SECRET.sub(r"\1***", redacted)
     redacted = _WORKER_BARK_POOL_SECRET.sub(r"\1***", redacted)
     redacted = _WORKER_BARK_DEBUG_HTTP_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_WITH_URL_SECRET.sub(_redact_worker_with_url, redacted)
     redacted = _WORKER_AUTH_HEADER_SECRET.sub(r"\1***", redacted)
     redacted = redact_quoted_credentials(redacted)
     return redact_unquoted_credentials(redacted)

@@ -2959,10 +2959,12 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
 
     def test_redirected_custom_webhook_secrets_never_leak_into_worker_logs(self) -> None:
         from http.server import BaseHTTPRequestHandler, HTTPServer
+        import requests
         import socket
         import urllib3
 
         from src.notification_sender.custom_webhook_sender import CustomWebhookSender
+        from src.notification_sender.feishu_sender import FeishuSender
         from src.services.runtime_scheduler import (
             SCHEDULED_WORKER_LOG_PREFIX,
             _extract_worker_secret_literals,
@@ -2974,37 +2976,113 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         azure_letters_key = "AbCdEfGhIjKlMnOpQrStUvWx"
         redir_bark_key = "RedirBarkSecret777"
         azure_403_key = "AZURE_403_KEY_54321"
+        azure_escaped_key_raw = "CANARYqXYZ%3D%3D"
+        azure_escaped_path_raw = "NormAbc%2FKey888"
         azure_loop_key = "AZURE_LOOP_KEY_11111"
+        dedicated_redir_secret = "CANARYbark123"
+        socks_pwd = "CANARYpwd"
+        ding_redir_tok = "DING_REDIR_SECRET_42"
 
-        # Worker text sanitizer must redact Azure-style ?code= keys while preserving stock symbol queries.
-        self.assertNotIn(
+        # 1. Strict stock-symbol allowlist for ?code=: redact all non-stock values, preserve stock/index codes.
+        for bad_code in (
             azure_dns_key,
-            _sanitize_worker_text(f"GET https://func.example.org/api/notify?code={azure_dns_key} failed"),
-        )
-        self.assertNotIn(
             azure_letters_key,
-            _sanitize_worker_text(f"GET https://func.example.org/api/notify?code={azure_letters_key} failed"),
-        )
+            "abc123",
+            "abc-123",
+            "Ab_23",
+            "abcdef==",
+            "Ab_Cdef-GHi",
+            "longlowercasekey",
+        ):
+            redacted_code_url = _sanitize_worker_text(
+                f"GET https://func.example.org/api/notify?code={bad_code} failed"
+            )
+            self.assertNotIn(bad_code, redacted_code_url, msg=f"leaked ?code={bad_code}")
+            self.assertIn("?code=***", redacted_code_url)
         for stock_url in (
             "https://quote.example.org/api?code=600519",
             "https://quote.example.org/api?code=sh600519",
             "https://quote.example.org/api?code=AAPL",
+            "https://quote.example.org/api?code=BRK.B",
             "https://quote.example.org/api?code=00700.HK",
             "https://quote.example.org/api?code=2330.TW",
+            "https://quote.example.org/api?code=^GSPC",
+            "https://quote.example.org/api?code=%5EGSPC",
         ):
             self.assertEqual(_sanitize_worker_text(stock_url), stock_url)
 
-        # Requests-normalized percent-encoded unreserved/mixed segments must also be extracted for worker filter.
+        # 2. urllib3 WARNING (url=...) and socks5:// userinfo must be redacted in worker text & custom sanitizer.
+        urllib3_warn = (
+            f"Failed to parse headers (url=http://gateway.invalid:80/{dedicated_redir_secret}/push?code=abc123): "
+            "[StartBoundaryNotFoundDefect()]"
+        )
+        redacted_warn = _sanitize_worker_text(urllib3_warn)
+        self.assertNotIn(dedicated_redir_secret, redacted_warn)
+        self.assertNotIn("abc123", redacted_warn)
+        self.assertIn("url=http://gateway.invalid:80/[REDACTED]", redacted_warn)
+
+        socks_err = requests.exceptions.ProxyError(
+            OSError(5, f"proxy connect socks5://user:{socks_pwd}@proxy.invalid:1080")
+        )
+        dummy_sender = CustomWebhookSender(
+            SimpleNamespace(
+                custom_webhook_urls=[],
+                custom_webhook_bearer_token=None,
+                custom_webhook_body_template=None,
+                webhook_verify_ssl=True,
+            )
+        )
+        sanitized_proxy_exc = dummy_sender._sanitize_exception_for_log("https://gateway.example/notify", socks_err)
+        self.assertNotIn(socks_pwd, sanitized_proxy_exc)
+        self.assertEqual(sanitized_proxy_exc, "ProxyError (cause=OSError, errno=5)")
+        self.assertNotIn(
+            socks_pwd,
+            CustomWebhookSender._sanitize_error_text(f"proxy connect socks5h://user:{socks_pwd}@proxy.invalid:1080"),
+        )
+        self.assertNotIn(
+            socks_pwd,
+            _sanitize_worker_text(f"proxy connect socks5://user:{socks_pwd}@proxy.invalid:1080"),
+        )
+
+        # 3. Redirected DingTalk HTTP 200 API error (int errcode=42 and string errcode echoing secret).
+        redir_ding_resp = MagicMock(status_code=200)
+        redir_ding_resp.url = f"https://oapi.dingtalk.com/robot/send?access_token={ding_redir_tok}"
+        redir_ding_resp.history = []
+        redir_ding_resp.headers = {}
+        redir_ding_resp.json.return_value = {"errcode": 42, "errmsg": f"invalid {ding_redir_tok}"}
+        with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=redir_ding_resp):
+            ding_gw_sender = CustomWebhookSender(
+                SimpleNamespace(
+                    custom_webhook_urls=["https://gateway.example/notify"],
+                    custom_webhook_bearer_token=None,
+                    custom_webhook_body_template=None,
+                    webhook_verify_ssl=True,
+                )
+            )
+            self.assertFalse(ding_gw_sender.send_to_custom("Daily report"))
+        str_errcode_resp = MagicMock(status_code=200)
+        str_errcode_resp.url = f"https://oapi.dingtalk.com/robot/send?access_token={ding_redir_tok}"
+        str_errcode_resp.history = []
+        str_errcode_resp.headers = {}
+        str_errcode_resp.json.return_value = {"errcode": f"ERR_{ding_redir_tok}", "errmsg": "bad"}
+        ding_info = CustomWebhookSender._inspect_dingtalk_response("https://gateway.example/notify", str_errcode_resp)
+        self.assertIsNotNone(ding_info)
+        self.assertNotIn(ding_redir_tok, ding_info["summary"])
+
+        # 4. Requests-normalized segments, dingtalk_webhook_url, and unpaired surrogates in malformed config URLs.
         norm_literals = _extract_worker_secret_literals(
             SimpleNamespace(
+                dingtalk_webhook_url=f"https://oapi.dingtalk.com/robot/send?access_token={ding_redir_tok}",
                 custom_webhook_urls=[
                     "https://bark.private.example/Norm%41%62%63Key999/push",
                     "https://bark.private.example/Norm%41%62%63%2FKey888/push",
-                ]
+                    "https://bark.private.example/bad\udcffsurrogate/push",
+                ],
             )
         )
         self.assertIn("NormAbcKey999", norm_literals)
         self.assertIn("NormAbc%2FKey888", norm_literals)
+        self.assertIn(ding_redir_tok, norm_literals)
 
         server_port_holder: list[int] = []
 
@@ -3034,17 +3112,28 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                     self.send_response(307)
                     self.send_header(
                         "Location",
-                        f"http://127.0.0.1:{port}/azure-fn?code={azure_403_key}",
+                        f"http://127.0.0.1:{port}/azure-fn/{azure_escaped_path_raw}?code={azure_403_key}&sig={azure_escaped_key_raw}",
                     )
                     self.end_headers()
                     return
                 if self.path.startswith("/azure-fn"):
-                    payload = f'{{"error":"invalid function key {azure_403_key}"}}'.encode("utf-8")
+                    payload = (
+                        f'{{"error":"invalid function key {azure_403_key} '
+                        r'CANARYqXYZ\u003d\u003d NormAbc\/Key888"}'
+                    ).encode("utf-8")
                     self.send_response(403)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
+                    return
+                if self.path == "/gateway-dedicated-redir":
+                    self.send_response(307)
+                    self.send_header(
+                        "Location",
+                        f"https://bark.private.example/{dedicated_redir_secret}/push?code=abc123",
+                    )
+                    self.end_headers()
                     return
                 if self.path.startswith("/gateway-loop"):
                     self.send_response(307)
@@ -3118,6 +3207,22 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                     ):
                         self.assertFalse(sender.send_to_custom("Daily report"))
 
+                        # Also verify dedicated sender (FeishuSender) redirect + DNS failure redacts `with url:`.
+                        feishu_redir_sender = FeishuSender(
+                            SimpleNamespace(
+                                feishu_webhook_url=f"http://127.0.0.1:{port}/gateway-dedicated-redir",
+                                feishu_app_id=None,
+                                feishu_app_secret=None,
+                                feishu_folder_token=None,
+                                feishu_max_bytes=20000,
+                                webhook_verify_ssl=True,
+                            )
+                        )
+                        self.assertFalse(feishu_redir_sender.send_to_feishu("Daily report"))
+
+                    # Emit urllib3 WARNING-format log line through worker logging handlers.
+                    logging.getLogger("urllib3.connectionpool").warning("%s", urllib3_warn)
+
                 for handler in list(root.handlers):
                     handler.flush()
 
@@ -3137,7 +3242,11 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                         azure_dns_key,
                         redir_bark_key,
                         azure_403_key,
+                        "CANARYqXYZ",
+                        "NormAbc",
                         azure_loop_key,
+                        dedicated_redir_secret,
+                        "abc123",
                         "/api/notify",
                         "/azure-fn",
                     ):
@@ -3147,6 +3256,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                     self.assertIn("Custom Webhook 2 send exception: ConnectionError", text, msg=label)
                     self.assertIn("Custom Webhook 3 send failed", text, msg=label)
                     self.assertIn("Custom Webhook 4 send exception: TooManyRedirects", text, msg=label)
+                    self.assertIn("url=http://gateway.invalid:80/[REDACTED]", text, msg=label)
                 self.assertIn("Response body:", outputs[2][1])
                 self.assertIn("[REDACTED]", outputs[2][1])
         finally:
