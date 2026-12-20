@@ -3615,19 +3615,33 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
                 {
                     "code": "MU",
                     "date": "2026-12-16",
-                    "today": {"date": "2026-12-16", "open": 110.0, "high": 111.0, "low": 109.0, "close": 110.0, "volume": 600},
+                    "today": {"date": "2026-12-16", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 400},
                     "yesterday": {"date": "2026-12-14", "close": 100.0, "volume": 1000},
-                    "price_change_ratio": 10.0,
+                    "price_change_ratio": 0.0,
                 },
-                flat_quote_110,
+                UnifiedRealtimeQuote(
+                    code="MU",
+                    name="Micron Technology",
+                    source=RealtimeSource.LONGBRIDGE,
+                    price=110.0,
+                    pre_close=110.0,
+                    change_pct=0.0,
+                    open_price=110.0,
+                    high=111.0,
+                    low=109.0,
+                    volume=600,
+                    quote_date="2026-12-16",
+                ),
                 None,
                 short_trend,
                 stock_name="Micron Technology",
                 fundamental_context={"status": "not_supported"},
                 market_phase_context=phase_dec16,
             )
+        self.assertEqual(short_enh["today"]["close"], 110.0)
         self.assertAlmostEqual(short_enh["price_change_ratio"], 0.0, places=2)
         short_snap = GeminiAnalyzer.__new__(GeminiAnalyzer)._build_market_snapshot(short_enh)
+        self.assertEqual(short_snap["close"], "110.00")
         self.assertEqual(short_snap["prev_close"], "110.00")
         self.assertEqual(short_snap["change_amount"], "0.00")
         self.assertEqual(short_snap["pct_chg"], "0.00%")

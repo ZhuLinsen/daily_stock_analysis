@@ -1925,6 +1925,7 @@ class StockAnalysisPipeline:
                                     short_skipped = True
                         except Exception:
                             pass
+            short_live_price = None
             short_pre_close = None
             short_pct = None
             if enable_realtime_tech_ctx and realtime_quote and short_today_date == short_session_date:
@@ -1933,6 +1934,20 @@ class StockAnalysisPipeline:
                     session_date=short_session_date,
                     market_tz=ctx_market_now.tzinfo,
                 ):
+                    raw_lp = safe_float(getattr(realtime_quote, 'price', None))
+                    if raw_lp is not None and raw_lp > 0:
+                        short_live_price = raw_lp
+                        short_today['close'] = short_live_price
+                        rt_hi = safe_float(getattr(realtime_quote, 'high', None))
+                        cur_hi = safe_float(short_today.get('high'))
+                        hi_vals = [v for v in (short_live_price, rt_hi, cur_hi) if v is not None and v > 0]
+                        if hi_vals:
+                            short_today['high'] = max(hi_vals)
+                        rt_lo = safe_float(getattr(realtime_quote, 'low', None))
+                        cur_lo = safe_float(short_today.get('low'))
+                        lo_vals = [v for v in (short_live_price, rt_lo, cur_lo) if v is not None and v > 0]
+                        if lo_vals:
+                            short_today['low'] = min(lo_vals)
                     raw_sp = getattr(realtime_quote, 'pre_close', None)
                     if (
                         isinstance(raw_sp, (int, float))
@@ -1944,9 +1959,7 @@ class StockAnalysisPipeline:
                     short_pct = getattr(realtime_quote, 'change_pct', None)
             if short_pre_close is not None:
                 short_today['pre_close'] = short_pre_close
-                t_close = safe_float(short_today.get('close'))
-                if t_close is None:
-                    t_close = safe_float(getattr(realtime_quote, 'price', None))
+                t_close = short_live_price if short_live_price is not None else safe_float(short_today.get('close'))
                 if t_close is not None and t_close > 0:
                     computed_ratio = round((t_close - short_pre_close) / short_pre_close * 100, 2)
                     short_today['pct_chg'] = short_pct if short_pct is not None else computed_ratio
@@ -1960,6 +1973,13 @@ class StockAnalysisPipeline:
                     enhanced['price_change_ratio'] = round(float(short_pct), 2)
                 else:
                     enhanced.pop('price_change_ratio', None)
+                enhanced['today'] = short_today
+            elif short_live_price is not None:
+                yest_c = safe_float(short_yest.get('close'))
+                if yest_c is not None and yest_c > 0:
+                    computed_ratio = round((short_live_price - yest_c) / yest_c * 100, 2)
+                    short_today['pct_chg'] = short_pct if short_pct is not None else computed_ratio
+                    enhanced['price_change_ratio'] = computed_ratio
                 enhanced['today'] = short_today
 
         if ctx_market_code == 'us' and us_session_unclosed_ctx:
