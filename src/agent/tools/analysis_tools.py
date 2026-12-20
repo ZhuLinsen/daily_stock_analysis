@@ -163,7 +163,7 @@ def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: i
     default_periods = [5, 10, 20, 30, 60, 120, 250]
     if periods:
         try:
-            requested = [int(p.strip()) for p in periods.split(",") if p.strip().isdigit()]
+            requested = [int(p.strip()) for p in periods.split(",") if p.strip().isdigit() and int(p.strip()) > 0]
             period_list = sorted(set(requested)) if requested else default_periods
         except Exception:
             period_list = default_periods
@@ -198,7 +198,8 @@ def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: i
     result["above_ma_count"] = above_count
     result["total_ma_count"] = len(ma_values)
     result["ma_alignment"] = (
-        "多头排列" if above_count == len(ma_values)
+        "数据不足" if not ma_values
+        else "多头排列" if above_count == len(ma_values)
         else "空头排列" if above_count == 0
         else f"混合({above_count}/{len(ma_values)}条均线上方)"
     )
@@ -267,7 +268,7 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     vol_ratio_20d = round(latest_vol / avg_vol_20, 2) if avg_vol_20 > 0 else None
 
     # Price direction for each day
-    price_up = close.diff() > 0  # True = up day
+    price_change = close.diff()
 
     # Volume-price correlation (last N days)
     try:
@@ -281,8 +282,9 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
         vp_corr = None
 
     # Detect shrinking volume on up days (bearish divergence) vs expanding on up days (healthy)
-    up_days = df[price_up]
-    down_days = df[~price_up]
+    up_days = df[price_change > 0]
+    down_days = df[price_change < 0]
+    both_directions = not up_days.empty and not down_days.empty
     avg_up_vol = float(up_days["volume"].mean()) if len(up_days) > 0 else 0
     avg_down_vol = float(down_days["volume"].mean()) if len(down_days) > 0 else 0
 
@@ -301,9 +303,9 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
 
     # Volume-price pattern interpretation
     pattern = "未知"
-    if avg_up_vol > avg_down_vol * 1.3:
+    if both_directions and avg_up_vol > avg_down_vol * 1.3:
         pattern = "量价配合良好（上涨放量、下跌缩量）"
-    elif avg_down_vol > avg_up_vol * 1.3:
+    elif both_directions and avg_down_vol > avg_up_vol * 1.3:
         pattern = "量价背离（下跌放量、上涨缩量，偏空）"
     elif vol_ratio_5d and vol_ratio_5d > 1.5:
         pattern = "近期明显放量"

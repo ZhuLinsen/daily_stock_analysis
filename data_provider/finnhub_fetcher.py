@@ -9,8 +9,10 @@ Markets: US only
 
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Dict, Optional
+from urllib.parse import quote
 
 import pandas as pd
 import requests
@@ -22,6 +24,7 @@ from .us_index_mapping import is_us_stock_code
 logger = logging.getLogger(__name__)
 
 _FINNHUB_BASE_URL = "https://finnhub.io/api/v1"
+_SECRET_QUERY_PARAM_RE = re.compile(r'([?&](?:token|apikey)=)[^&\s\'"\)]+', re.IGNORECASE)
 
 
 class FinnhubFetcher(BaseFetcher):
@@ -31,12 +34,49 @@ class FinnhubFetcher(BaseFetcher):
     def __init__(self):
         from src.config import get_config
         config = get_config()
-        self._api_key = getattr(config, 'finnhub_api_key', None) or os.getenv('FINNHUB_API_KEY')
+        raw_key = getattr(config, 'finnhub_api_key', None) or os.getenv('FINNHUB_API_KEY')
+        self._api_key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
         if not self._api_key:
             logger.debug("[Finnhub] API key not configured, fetcher disabled")
 
     def _is_us_stock(self, stock_code: str) -> bool:
         return is_us_stock_code(stock_code)
+
+    def _auth_headers(self) -> Dict[str, str]:
+        """Pass Finnhub token via HTTP header so it never appears in request URLs."""
+        if not self._api_key:
+            return {}
+        return {'X-Finnhub-Token': self._api_key.strip()}
+
+    @staticmethod
+    def _reject_redirect(resp: requests.Response, symbol: str) -> None:
+        """Fail safely on 3xx responses so X-Finnhub-Token is never forwarded across origins."""
+        status_code = getattr(resp, 'status_code', None)
+        if isinstance(status_code, int) and 300 <= status_code < 400:
+            raise DataFetchError(
+                f"[Finnhub] Unexpected HTTP redirect ({status_code}) for {symbol}"
+            )
+
+    def _sanitize_error(self, exc: Exception) -> str:
+        """Redact API key and token query parameters before logging or raising."""
+        if isinstance(exc, requests.exceptions.InvalidHeader):
+            return "InvalidHeader: Finnhub API key contains invalid HTTP header characters"
+        msg = _SECRET_QUERY_PARAM_RE.sub(r'\1***', str(exc))
+        if self._api_key:
+            candidates = [
+                self._api_key,
+                self._api_key.strip(),
+                repr(self._api_key)[1:-1],
+                quote(self._api_key, safe=''),
+                quote(self._api_key.strip(), safe=''),
+            ]
+            for part in self._api_key.splitlines():
+                stripped_part = part.strip()
+                if len(stripped_part) >= 4:
+                    candidates.append(stripped_part)
+            for candidate in sorted({c for c in candidates if c}, key=len, reverse=True):
+                msg = msg.replace(candidate, '***')
+        return msg
 
     def _fetch_raw_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
         if not self._api_key:
@@ -63,16 +103,26 @@ class FinnhubFetcher(BaseFetcher):
             'resolution': 'D',
             'from': start_ts,
             'to': end_ts,
-            'token': self._api_key,
         }
 
         try:
             self.random_sleep(0.3, 0.8)
-            resp = requests.get(url, params=params, timeout=15)
+            resp = requests.get(
+                url,
+                params=params,
+                headers=self._auth_headers(),
+                allow_redirects=False,
+                timeout=15,
+            )
+            self._reject_redirect(resp, symbol)
             resp.raise_for_status()
             data = resp.json()
+        except DataFetchError:
+            raise
         except Exception as e:
-            raise DataFetchError(f"[Finnhub] HTTP request failed for {symbol}: {e}") from e
+            raise DataFetchError(
+                f"[Finnhub] HTTP request failed for {symbol}: {self._sanitize_error(e)}"
+            ) from None
 
         if data.get('s') != 'ok' or not data.get('c'):
             raise DataFetchError(f"[Finnhub] No data returned for {symbol}")
@@ -122,13 +172,18 @@ class FinnhubFetcher(BaseFetcher):
             self.random_sleep(0.3, 0.8)
             resp = requests.get(
                 f"{_FINNHUB_BASE_URL}/quote",
-                params={'symbol': symbol, 'token': self._api_key},
+                params={'symbol': symbol},
+                headers=self._auth_headers(),
+                allow_redirects=False,
                 timeout=15,
             )
+            self._reject_redirect(resp, symbol)
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
-            logger.warning(f"[Finnhub] Realtime quote failed for {symbol}: {e}")
+            logger.warning(
+                f"[Finnhub] Realtime quote failed for {symbol}: {self._sanitize_error(e)}"
+            )
             return None
 
         price = data.get('c')
@@ -171,13 +226,18 @@ class FinnhubFetcher(BaseFetcher):
         try:
             resp = requests.get(
                 f"{_FINNHUB_BASE_URL}/search",
-                params={'q': symbol, 'token': self._api_key},
+                params={'q': symbol},
+                headers=self._auth_headers(),
+                allow_redirects=False,
                 timeout=10,
             )
+            self._reject_redirect(resp, symbol)
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
-            logger.debug(f"[Finnhub] Symbol search failed for {symbol}: {e}")
+            logger.debug(
+                f"[Finnhub] Symbol search failed for {symbol}: {self._sanitize_error(e)}"
+            )
             return None
 
         for item in data.get('result', []):

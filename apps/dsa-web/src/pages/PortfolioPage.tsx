@@ -53,6 +53,29 @@ import type {
 import { areStockCodesEquivalent, normalizeStockCode } from '../utils/stockCode';
 import { parseDecisionSignalDate } from '../utils/decisionSignalTime';
 import { buildDecisionActionLabelMap, getDecisionActionLabel } from '../utils/decisionAction';
+import {
+  buildPortfolioAccountFingerprint,
+  hasDesktopPortfolioPreferencesBridge,
+  matchesPortfolioAccountFingerprint,
+  normalizePortfolioAccountOption,
+  normalizeStoredPortfolioCostMethod,
+  readDesktopPortfolioPreferences,
+  readStoredPortfolioAccountSnapshot,
+  readStoredPortfolioCostMethodSnapshot,
+  serializeStoredPortfolioAccount,
+  subscribeDesktopPortfolioPreferenceWriteOutcome,
+  writeDesktopPortfolioPreferences,
+  writeStoredPortfolioAccount,
+  writeStoredPortfolioCostMethod,
+} from '../utils/portfolioPreferences';
+import type {
+  PortfolioAccountSelection,
+  PortfolioPreferenceWriteResult,
+  StoredPortfolioAccountFingerprint,
+  StoredPortfolioAccountPreference,
+  StoredPortfolioAccountSnapshot,
+  StoredPortfolioCostMethodSnapshot,
+} from '../utils/portfolioPreferences';
 
 const PIE_COLORS = ['#00d4ff', '#00ff88', '#ffaa00', '#ff7a45', '#7f8cff', '#ff4466'];
 const UNCLASSIFIED_SECTOR = 'UNCLASSIFIED';
@@ -72,7 +95,7 @@ function getPnlToneClass(value: number | null | undefined): string {
   return value > 0 ? 'text-price-up' : 'text-price-down';
 }
 
-type AccountOption = 'all' | number;
+type AccountOption = PortfolioAccountSelection;
 type EventType = 'trade' | 'cash' | 'corporate';
 
 type FlatPosition = PortfolioPositionItem & {
@@ -649,6 +672,21 @@ async function loadPortfolioSignalLookup(lookup: PortfolioSignalLookup): Promise
   }
 }
 
+function matchesLiveAccount(
+  previous: PortfolioAccountItem | undefined,
+  current: PortfolioAccountItem | undefined,
+): current is PortfolioAccountItem {
+  if (!previous || !current || current.isActive === false) return false;
+  const expected = buildPortfolioAccountFingerprint(previous);
+  if (expected) return matchesPortfolioAccountFingerprint(current, expected);
+  // Older servers may omit a scope for an explicitly selected account. Never
+  // restore such a selection from storage, or rely on the numeric ID alone.
+  return !previous.ledgerScope && previous.id === current.id
+    && !!previous.createdAt && previous.createdAt === current.createdAt
+    && previous.name === current.name && previous.broker === current.broker
+    && previous.market === current.market && previous.baseCurrency === current.baseCurrency;
+}
+
 const PortfolioPage: React.FC = () => {
   const { language, t } = useUiLanguage();
   const text = PORTFOLIO_TEXT[language];
@@ -660,8 +698,33 @@ const PortfolioPage: React.FC = () => {
     document.title = text.documentTitle;
   }, [text.documentTitle]);
 
+  const hasDesktopPrefsRef = useRef<boolean>(hasDesktopPortfolioPreferencesBridge());
+  const initialAccountSnapshotRef = useRef<StoredPortfolioAccountSnapshot | null>(null);
+  if (initialAccountSnapshotRef.current === null) {
+    initialAccountSnapshotRef.current = hasDesktopPrefsRef.current
+      ? { raw: null, value: null }
+      : readStoredPortfolioAccountSnapshot();
+  }
+  const initialCostSnapshotRef = useRef<StoredPortfolioCostMethodSnapshot | null>(null);
+  if (initialCostSnapshotRef.current === null) {
+    initialCostSnapshotRef.current = hasDesktopPrefsRef.current
+      ? { raw: null, value: null }
+      : readStoredPortfolioCostMethodSnapshot();
+  }
+  const needsInitialAccountRestore = hasDesktopPrefsRef.current
+    || (initialAccountSnapshotRef.current.value !== null && initialAccountSnapshotRef.current.value !== 'all');
+  const initialRestoreDoneRef = useRef<boolean>(!needsInitialAccountRestore);
+  const userModifiedAccountRef = useRef<boolean>(false);
+  const userModifiedCostMethodRef = useRef<boolean>(false);
+
   const [accounts, setAccounts] = useState<PortfolioAccountItem[]>([]);
   const [selectedAccount, setSelectedAccount] = useState<AccountOption>('all');
+  const [accountSelectionReady, setAccountSelectionReady] = useState<boolean>(() => !needsInitialAccountRestore);
+  const [accountsLoading, setAccountsLoading] = useState<boolean>(() => needsInitialAccountRestore);
+  const [accountsLoadError, setAccountsLoadError] = useState<ParsedApiError | null>(null);
+  const [postWriteVerificationFailed, setPostWriteVerificationFailed] = useState(false);
+  const [restoredAccountFallback, setRestoredAccountFallback] = useState(false);
+  const [preferenceSaveFailureKind, setPreferenceSaveFailureKind] = useState<null | 'cleared' | 'readonly'>(null);
   const [showCreateAccount, setShowCreateAccount] = useState(false);
   const [accountCreating, setAccountCreating] = useState(false);
   const [accountCreateError, setAccountCreateError] = useState<string | null>(null);
@@ -672,7 +735,9 @@ const PortfolioPage: React.FC = () => {
     market: 'cn' as PortfolioAccountMarket,
     baseCurrency: 'CNY',
   });
-  const [costMethod, setCostMethod] = useState<PortfolioCostMethod>('fifo');
+  const [costMethod, setCostMethod] = useState<PortfolioCostMethod>(
+    () => initialCostSnapshotRef.current?.value ?? 'fifo',
+  );
   const [snapshot, setSnapshot] = useState<PortfolioSnapshotResponse | null>(null);
   const [risk, setRisk] = useState<PortfolioRiskResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -764,11 +829,13 @@ const PortfolioPage: React.FC = () => {
   const eventsRequestRef = useRef(0);
   const eventsCommittedSeqRef = useRef(0);
   const activeQueryAccountIdRef = useRef<number | undefined>(queryAccountId);
+  const accountsRef = useRef<PortfolioAccountItem[]>(accounts);
   const activeSnapshotScopeKeyRef = useRef(snapshotScopeKey);
   const activeEventsScopeKeyRef = useRef(eventsScopeKey);
   const activeEventPageRef = useRef(eventPage);
   const refreshPortfolioDataRef = useRef<(page?: number) => Promise<void>>(async () => undefined);
   activeQueryAccountIdRef.current = queryAccountId;
+  accountsRef.current = accounts;
   activeSnapshotScopeKeyRef.current = snapshotScopeKey;
   activeEventsScopeKeyRef.current = eventsScopeKey;
   activeEventPageRef.current = eventPage;
@@ -787,14 +854,16 @@ const PortfolioPage: React.FC = () => {
   const analyzingPositionKeysRef = useRef<Set<string>>(new Set());
   const [analyzingPositionKeys, setAnalyzingPositionKeys] = useState<Record<string, boolean>>({});
   const hasAccounts = accounts.length > 0;
-  const writableAccount = selectedAccount === 'all' ? undefined : accounts.find((item) => item.id === selectedAccount);
+  const writableAccount = postWriteVerificationFailed || selectedAccount === 'all'
+    ? undefined
+    : accounts.find((item) => item.id === selectedAccount);
   const writableAccountId = writableAccount?.id;
   const tradeSubmitting = writableAccountId != null && Boolean(tradeSubmittingAccounts[writableAccountId]);
   const cashSubmitting = writableAccountId != null && Boolean(cashSubmittingAccounts[writableAccountId]);
   const corpSubmitting = writableAccountId != null && Boolean(corpSubmittingAccounts[writableAccountId]);
   const csvCommitting = writableAccountId != null && Boolean(csvCommittingAccounts[writableAccountId]);
-  const activeCsvCommitEntry = writableAccountId != null
-    ? (csvCommitResultsByAccount[writableAccountId] ?? null)
+  const activeCsvCommitEntry = queryAccountId != null
+    ? (csvCommitResultsByAccount[queryAccountId] ?? null)
     : null;
   const writeBlocked = !writableAccountId;
   const canDeleteSelectedAccount = Boolean(writableAccountId) && !isLoading && !fxRefreshing && !accountDeleteLoading;
@@ -861,21 +930,204 @@ const PortfolioPage: React.FC = () => {
     );
   };
 
-  const loadAccounts = useCallback(async () => {
+  const applyStorageWriteOutcome = useCallback((result: PortfolioPreferenceWriteResult) => {
+    if (result.ok) {
+      setPreferenceSaveFailureKind(null);
+      return;
+    }
+    setPreferenceSaveFailureKind(result.clearedStale ? 'cleared' : 'readonly');
+  }, []);
+
+  useEffect(() => {
+    if (!hasDesktopPrefsRef.current) {
+      return undefined;
+    }
+    return subscribeDesktopPortfolioPreferenceWriteOutcome((outcome) => {
+      if (!mountedRef.current) return;
+      applyStorageWriteOutcome(outcome);
+    });
+  }, [applyStorageWriteOutcome]);
+
+  const persistSelectedAccountPreference = useCallback((
+    preference: StoredPortfolioAccountPreference,
+    options: {
+      expectedRaw?: string | null;
+      expectedAccount?: StoredPortfolioAccountFingerprint | null;
+      expectedDesktopAccount?: StoredPortfolioAccountPreference | null;
+      expectedLedgerScopes?: string[];
+      isRestoreFallback?: boolean;
+    } = {},
+  ) => {
+    const cleanScopes = Array.isArray(options.expectedLedgerScopes)
+      ? options.expectedLedgerScopes.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+      : [];
+    if (hasDesktopPrefsRef.current) {
+      const payload: {
+        selectedAccount: StoredPortfolioAccountPreference;
+        expectedSelectedAccount?: StoredPortfolioAccountPreference | null;
+        expectedLedgerScopes?: string[];
+      } = { selectedAccount: preference };
+      if ('expectedDesktopAccount' in options) {
+        payload.expectedSelectedAccount = options.expectedDesktopAccount ?? null;
+      }
+      if (cleanScopes.length > 0 && 'expectedDesktopAccount' in options) {
+        payload.expectedLedgerScopes = cleanScopes;
+      }
+      void writeDesktopPortfolioPreferences(
+        payload,
+        { silentOutcome: Boolean(options.isRestoreFallback) },
+      );
+      return;
+    }
+    const localOptions: {
+      expectedRaw?: string | null;
+      expectedAccount?: StoredPortfolioAccountFingerprint | null;
+      expectedLedgerScopes?: string[];
+    } = {};
+    if ('expectedRaw' in options) {
+      localOptions.expectedRaw = options.expectedRaw;
+    }
+    if ('expectedAccount' in options) {
+      localOptions.expectedAccount = options.expectedAccount;
+    }
+    if (cleanScopes.length > 0) {
+      localOptions.expectedLedgerScopes = cleanScopes;
+    }
+    const localWrite = writeStoredPortfolioAccount(
+      preference,
+      undefined,
+      localOptions,
+    );
+    if (options.isRestoreFallback) {
+      return;
+    }
+    applyStorageWriteOutcome(localWrite);
+  }, [applyStorageWriteOutcome]);
+
+  const persistCostMethodPreference = useCallback((nextCostMethod: PortfolioCostMethod) => {
+    if (hasDesktopPrefsRef.current) {
+      void writeDesktopPortfolioPreferences({ costMethod: nextCostMethod });
+      return;
+    }
+    const localWrite = writeStoredPortfolioCostMethod(nextCostMethod);
+    applyStorageWriteOutcome(localWrite);
+  }, [applyStorageWriteOutcome]);
+
+  // A mutation receipt cannot prove ancestry. Only the active account list can
+  // confirm that the previous selection still belongs to this ledger.
+  const loadAccounts = useCallback(async (afterWrite = false) => {
     const requestId = accountsRequestRef.current + 1;
     accountsRequestRef.current = requestId;
+    if (!initialRestoreDoneRef.current) {
+      setAccountsLoading(true);
+    }
+    setAccountsLoadError(null);
     try {
-      const response = await portfolioApi.getAccounts(false);
+      const [response, desktopPrefs] = await Promise.all([
+        portfolioApi.getAccounts(false),
+        !initialRestoreDoneRef.current && hasDesktopPrefsRef.current
+          ? readDesktopPortfolioPreferences()
+          : Promise.resolve(null),
+      ]);
       if (!mountedRef.current || requestId < accountsCommittedSeqRef.current) return;
       accountsCommittedSeqRef.current = requestId;
       const items = response.accounts || [];
+      const previousAccounts = accountsRef.current;
+      accountsRef.current = items;
       setAccounts(items);
-      setSelectedAccount((prev) => {
-        if (items.length === 0) return 'all';
-        if (prev !== 'all' && !items.some((item) => item.id === prev)) return items[0].id;
-        return prev;
-      });
+      setPostWriteVerificationFailed(false);
+      setAccountsLoadError(null);
+
+      if (!initialRestoreDoneRef.current) {
+        initialRestoreDoneRef.current = true;
+        const localAccountSnapshot = initialAccountSnapshotRef.current;
+        const desktopAccountPref = desktopPrefs?.selectedAccount ?? null;
+        const desktopCostMethod = desktopPrefs?.costMethod ?? null;
+
+        if (hasDesktopPrefsRef.current) {
+          if (desktopCostMethod && !userModifiedCostMethodRef.current) {
+            setCostMethod(desktopCostMethod);
+          }
+          if (desktopPrefs?.writeFailed) {
+            setPreferenceSaveFailureKind(desktopPrefs.clearedStale ? 'cleared' : 'readonly');
+          }
+        }
+
+        const candidateAccountPref = hasDesktopPrefsRef.current
+          ? desktopAccountPref
+          : (localAccountSnapshot?.value ?? null);
+        if (!userModifiedAccountRef.current) {
+          if (candidateAccountPref && candidateAccountPref !== 'all') {
+            const matched = items.find((item) => item.isActive !== false && matchesPortfolioAccountFingerprint(item, candidateAccountPref));
+            if (matched) {
+              activeQueryAccountIdRef.current = matched.id;
+              setSelectedAccount(matched.id);
+              setRestoredAccountFallback(false);
+              const matchedFingerprint = buildPortfolioAccountFingerprint(matched);
+              if (matchedFingerprint && matchedFingerprint.ledgerScope !== candidateAccountPref.ledgerScope) {
+                persistSelectedAccountPreference(matchedFingerprint, {
+                  expectedRaw: localAccountSnapshot?.raw ?? null,
+                  expectedAccount: candidateAccountPref,
+                  expectedDesktopAccount: desktopAccountPref,
+                  expectedLedgerScopes: [
+                    candidateAccountPref.ledgerScope,
+                    ...(Array.isArray(matched.previousLedgerScopes) ? matched.previousLedgerScopes : []),
+                  ],
+                  isRestoreFallback: true,
+                });
+              }
+            } else {
+              // Archived, deleted, or cross-DB mismatched account: fall back safely to read-only 'all'.
+              activeQueryAccountIdRef.current = undefined;
+              setSelectedAccount('all');
+              setRestoredAccountFallback(true);
+              persistSelectedAccountPreference('all', {
+                expectedRaw: localAccountSnapshot?.raw ?? null,
+                expectedAccount: candidateAccountPref,
+                expectedDesktopAccount: desktopAccountPref,
+                isRestoreFallback: true,
+              });
+            }
+          } else {
+            activeQueryAccountIdRef.current = undefined;
+            setSelectedAccount('all');
+            setRestoredAccountFallback(false);
+          }
+        }
+        setAccountSelectionReady(true);
+        setAccountsLoading(false);
+      } else {
+        const currentAccountId = activeQueryAccountIdRef.current;
+        if (currentAccountId !== undefined) {
+          const previous = previousAccounts.find((item) => item.id === currentAccountId);
+          const expected = buildPortfolioAccountFingerprint(previous);
+          const current = items.find((item) => item.id === currentAccountId);
+          const next = buildPortfolioAccountFingerprint(current);
+          const guard = expected && {
+            expectedRaw: serializeStoredPortfolioAccount(expected),
+            expectedAccount: expected,
+            expectedDesktopAccount: expected,
+            expectedLedgerScopes: previous?.previousLedgerScopes ?? undefined,
+            isRestoreFallback: true,
+          };
+          if (!matchesLiveAccount(previous, current)) {
+            activeQueryAccountIdRef.current = undefined;
+            setSelectedAccount('all');
+            setRestoredAccountFallback(true);
+            setPendingDelete(null);
+            setPendingAccountDelete(null);
+            setCsvCommitResultsByAccount({});
+            if (guard) persistSelectedAccountPreference('all', guard);
+          } else if (guard && next && next.ledgerScope !== expected.ledgerScope) {
+            persistSelectedAccountPreference(next, guard);
+          }
+        }
+        setAccountSelectionReady(true);
+        setAccountsLoading(false);
+      }
+
       if (items.length === 0) setShowCreateAccount(true);
+      return items;
     } catch (err) {
       if (
         !mountedRef.current
@@ -885,9 +1137,24 @@ const PortfolioPage: React.FC = () => {
         return;
       }
       accountsCommittedSeqRef.current = requestId;
-      setError(getParsedApiError(err));
+      const parsed = getParsedApiError(err);
+      setAccountsLoading(false);
+      setAccountsLoadError(parsed);
+      if (afterWrite) {
+        // The mutation already succeeded. Keep its result and block further writes until retry.
+        setPostWriteVerificationFailed(true);
+      } else {
+        setError(parsed);
+      }
     }
-  }, []);
+  }, [persistSelectedAccountPreference]);
+
+  const verifyWriteTarget = async (accountId: number) => {
+    const items = await loadAccounts();
+    if (!items || !mountedRef.current || activeQueryAccountIdRef.current !== accountId) return;
+    const current = items.find((item) => item.id === accountId);
+    return matchesLiveAccount(writableAccount, current) ? current : undefined;
+  };
 
   const loadBrokers = useCallback(async () => {
     const requestId = brokersRequestRef.current + 1;
@@ -1071,6 +1338,15 @@ const PortfolioPage: React.FC = () => {
   }, [eventPage, loadEventsPage, loadSnapshotAndRisk]);
   refreshPortfolioDataRef.current = refreshPortfolioData;
 
+  const refreshAfterWrite = async (accountId: number, page?: number) => {
+    const activeId = activeQueryAccountIdRef.current;
+    if (!await loadAccounts(true) || !mountedRef.current) return;
+    // A scope switch triggers its own snapshot and event queries.
+    if (activeId === activeQueryAccountIdRef.current && (activeId === accountId || activeId === undefined)) {
+      await refreshPortfolioDataRef.current(page);
+    }
+  };
+
   useEffect(() => {
     const scopeBaselineSeq = snapshotRequestRef.current;
     snapshotCommittedSeqRef.current = scopeBaselineSeq;
@@ -1097,12 +1373,14 @@ const PortfolioPage: React.FC = () => {
   }, [loadAccounts, loadBrokers]);
 
   useEffect(() => {
+    if (!accountSelectionReady) return;
     void loadSnapshotAndRisk();
-  }, [loadSnapshotAndRisk]);
+  }, [accountSelectionReady, loadSnapshotAndRisk]);
 
   useEffect(() => {
+    if (!accountSelectionReady) return;
     void loadEvents();
-  }, [loadEvents]);
+  }, [accountSelectionReady, loadEvents]);
 
   useEffect(() => {
     refreshContextRef.current = {
@@ -1333,6 +1611,7 @@ const PortfolioPage: React.FC = () => {
     setAccountBusy(setTradeSubmittingAccounts, submittedAccountId, true);
     try {
       setWriteWarning(null);
+      if (!await verifyWriteTarget(submittedAccountId)) return;
       await portfolioApi.createTrade({
         accountId: submittedAccountId,
         symbol: submittedSymbol,
@@ -1355,9 +1634,7 @@ const PortfolioPage: React.FC = () => {
           note: '',
         }));
       }
-      if (activeQueryAccountIdRef.current === submittedAccountId || activeQueryAccountIdRef.current === undefined) {
-        await refreshPortfolioDataRef.current();
-      }
+      await refreshAfterWrite(submittedAccountId);
     } catch (err) {
       if (!mountedRef.current) return;
       setError(getParsedApiError(err));
@@ -1383,6 +1660,7 @@ const PortfolioPage: React.FC = () => {
     setAccountBusy(setCashSubmittingAccounts, submittedAccountId, true);
     try {
       setWriteWarning(null);
+      if (!await verifyWriteTarget(submittedAccountId)) return;
       await portfolioApi.createCashLedger({
         accountId: submittedAccountId,
         eventDate: cashForm.eventDate,
@@ -1400,9 +1678,7 @@ const PortfolioPage: React.FC = () => {
           note: '',
         }));
       }
-      if (activeQueryAccountIdRef.current === submittedAccountId || activeQueryAccountIdRef.current === undefined) {
-        await refreshPortfolioDataRef.current();
-      }
+      await refreshAfterWrite(submittedAccountId);
     } catch (err) {
       if (!mountedRef.current) return;
       setError(getParsedApiError(err));
@@ -1429,6 +1705,7 @@ const PortfolioPage: React.FC = () => {
     setAccountBusy(setCorpSubmittingAccounts, submittedAccountId, true);
     try {
       setWriteWarning(null);
+      if (!await verifyWriteTarget(submittedAccountId)) return;
       await portfolioApi.createCorporateAction({
         accountId: submittedAccountId,
         symbol: submittedSymbol,
@@ -1447,9 +1724,7 @@ const PortfolioPage: React.FC = () => {
           note: '',
         }));
       }
-      if (activeQueryAccountIdRef.current === submittedAccountId || activeQueryAccountIdRef.current === undefined) {
-        await refreshPortfolioDataRef.current();
-      }
+      await refreshAfterWrite(submittedAccountId);
     } catch (err) {
       if (!mountedRef.current) return;
       setError(getParsedApiError(err));
@@ -1508,14 +1783,15 @@ const PortfolioPage: React.FC = () => {
     try {
       setWriteWarning(null);
       setAccountBusy(setCsvCommittingAccounts, submittedAccountId, true);
+      if (!submittedDryRun && !await verifyWriteTarget(submittedAccountId)) return;
       const committed = await portfolioApi.commitCsvImport(
         submittedAccountId,
         submittedBroker,
         submittedFile,
         submittedDryRun,
       );
-      if (!mountedRef.current) return;
       const effectiveDryRun = typeof committed.dryRun === 'boolean' ? committed.dryRun : submittedDryRun;
+      if (!mountedRef.current) return;
       const commitSeq = csvCommitSeqRef.current + 1;
       csvCommitSeqRef.current = commitSeq;
       setCsvCommitResultsByAccount((prev) => ({
@@ -1526,12 +1802,7 @@ const PortfolioPage: React.FC = () => {
           seq: commitSeq,
         },
       }));
-      if (
-        !effectiveDryRun
-        && (activeQueryAccountIdRef.current === submittedAccountId || activeQueryAccountIdRef.current === undefined)
-      ) {
-        await refreshPortfolioDataRef.current();
-      }
+      if (!effectiveDryRun) await refreshAfterWrite(submittedAccountId);
     } catch (err) {
       if (!mountedRef.current) return;
       setError(getParsedApiError(err));
@@ -1570,6 +1841,12 @@ const PortfolioPage: React.FC = () => {
       setAccountDeleteLoading(true);
       setWriteWarning(null);
       const deletedAccountId = pendingAccountDelete.accountId;
+      const deletedAccount = await verifyWriteTarget(deletedAccountId);
+      if (!deletedAccount) return;
+      const deletedFingerprint = buildPortfolioAccountFingerprint(deletedAccount);
+      const expectedRaw = deletedFingerprint
+        ? serializeStoredPortfolioAccount(deletedFingerprint)
+        : null;
       await portfolioApi.deleteAccount(deletedAccountId);
       if (!mountedRef.current) return;
       setCsvCommitResultsByAccount((prev) => {
@@ -1578,10 +1855,25 @@ const PortfolioPage: React.FC = () => {
         delete next[deletedAccountId];
         return next;
       });
-      const nextAccount = accounts.find((item) => item.id !== deletedAccountId);
-      setSelectedAccount(nextAccount?.id ?? 'all');
+      const hasRemainingAccounts = accounts.some((item) => item.id !== deletedAccountId);
+      userModifiedAccountRef.current = true;
+      activeQueryAccountIdRef.current = undefined;
+      setSelectedAccount('all');
+      setRestoredAccountFallback(false);
+      if (deletedFingerprint && expectedRaw !== null) {
+        // Fall back to read-only 'all' with lock-free retirement/CAS so we neither auto-enable another
+        // unchosen write target nor clobber a newer explicit selection in another window/tab.
+        persistSelectedAccountPreference('all', {
+          expectedRaw,
+          expectedAccount: deletedFingerprint,
+          expectedDesktopAccount: deletedFingerprint,
+          expectedLedgerScopes: Array.isArray(deletedAccount?.previousLedgerScopes)
+            ? deletedAccount.previousLedgerScopes
+            : undefined,
+        });
+      }
       setPendingAccountDelete(null);
-      setShowCreateAccount(!nextAccount);
+      setShowCreateAccount(!hasRemainingAccounts);
       await loadAccounts();
       if (!mountedRef.current) return;
       activeEventPageRef.current = 1;
@@ -1612,6 +1904,7 @@ const PortfolioPage: React.FC = () => {
     try {
       setDeleteLoading(true);
       setWriteWarning(null);
+      if (!await verifyWriteTarget(submittedAccountId)) return;
       if (pendingDelete.eventType === 'trade') {
         await portfolioApi.deleteTrade(pendingDelete.id);
       } else if (pendingDelete.eventType === 'cash') {
@@ -1625,11 +1918,10 @@ const PortfolioPage: React.FC = () => {
         activeEventPageRef.current = nextPage;
         setEventPage(nextPage);
       }
-      if (activeQueryAccountIdRef.current === submittedAccountId || activeQueryAccountIdRef.current === undefined) {
-        await refreshPortfolioDataRef.current(
-          activeEventsScopeKeyRef.current === submittedEventsScopeKey ? nextPage : undefined,
-        );
-      }
+      await refreshAfterWrite(
+        submittedAccountId,
+        activeEventsScopeKeyRef.current === submittedEventsScopeKey ? nextPage : undefined,
+      );
     } catch (err) {
       if (!mountedRef.current) return;
       setError(getParsedApiError(err));
@@ -1664,8 +1956,19 @@ const PortfolioPage: React.FC = () => {
       if (!mountedRef.current) return;
       accountsRequestRef.current += 1;
       accountsCommittedSeqRef.current = accountsRequestRef.current;
-      setAccounts((prev) => (prev.some((item) => item.id === created.id) ? prev : [...prev, created]));
+      userModifiedAccountRef.current = true;
+      initialRestoreDoneRef.current = true;
+      activeQueryAccountIdRef.current = created.id;
+      const updatedAccounts = [...accountsRef.current.filter((item) => item.id !== created.id), created];
+      accountsRef.current = updatedAccounts;
+      setAccounts(updatedAccounts);
       setSelectedAccount(created.id);
+      setAccountSelectionReady(true);
+      setAccountsLoading(false);
+      setAccountsLoadError(null);
+      setRestoredAccountFallback(false);
+      const createdFingerprint = buildPortfolioAccountFingerprint(created);
+      persistSelectedAccountPreference(createdFingerprint ?? 'all');
       setShowCreateAccount(false);
       setWriteWarning(null);
       setAccountForm({
@@ -1832,6 +2135,30 @@ const PortfolioPage: React.FC = () => {
       .join(language === 'en' ? '; ' : '；')
     : null;
 
+  const handleSelectAccount = (rawValue: string) => {
+    const next = normalizePortfolioAccountOption(rawValue);
+    setPendingDelete(null);
+    setPendingAccountDelete(null);
+    userModifiedAccountRef.current = true;
+    setRestoredAccountFallback(false);
+    activeQueryAccountIdRef.current = next === 'all' ? undefined : next;
+    setSelectedAccount(next);
+    if (next === 'all') {
+      persistSelectedAccountPreference('all');
+      return;
+    }
+    const matched = accounts.find((item) => item.id === next);
+    const fingerprint = buildPortfolioAccountFingerprint(matched);
+    persistSelectedAccountPreference(fingerprint ?? 'all');
+  };
+
+  const handleSelectCostMethod = (rawValue: string) => {
+    const next = normalizeStoredPortfolioCostMethod(rawValue);
+    userModifiedCostMethodRef.current = true;
+    setCostMethod(next);
+    persistCostMethodPreference(next);
+  };
+
   return (
     <div className="portfolio-page min-h-screen space-y-4 p-4 md:p-6">
       <section className="space-y-3">
@@ -1848,7 +2175,7 @@ const PortfolioPage: React.FC = () => {
                 <p className="text-xs text-secondary mb-1">{text.accountView}</p>
                 <select
                   value={String(selectedAccount)}
-                  onChange={(e) => setSelectedAccount(e.target.value === 'all' ? 'all' : Number(e.target.value))}
+                  onChange={(e) => handleSelectAccount(e.target.value)}
                   className={PORTFOLIO_SELECT_CLASS}
                 >
                   <option value="all">{text.allAccounts}</option>
@@ -1863,7 +2190,7 @@ const PortfolioPage: React.FC = () => {
                 <p className="text-xs text-secondary mb-1">{text.costMethod}</p>
                 <select
                   value={costMethod}
-                  onChange={(e) => setCostMethod(e.target.value as PortfolioCostMethod)}
+                  onChange={(e) => handleSelectCostMethod(e.target.value)}
                   className={PORTFOLIO_SELECT_CLASS}
                 >
                   <option value="fifo">{text.fifo}</option>
@@ -1901,6 +2228,22 @@ const PortfolioPage: React.FC = () => {
               </div>
             </div>
           </div>
+        ) : accountsLoadError ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <InlineAlert
+              variant="warning"
+              className="inline-block rounded-lg px-3 py-2 text-xs shadow-none"
+              message={accountsLoadError.message || text.noAccounts}
+            />
+            <button
+              type="button"
+              className="btn-secondary text-xs px-3 py-2"
+              disabled={accountsLoading}
+              onClick={() => void loadAccounts()}
+            >
+              {accountsLoading ? text.refreshing : text.retryLoadAccounts}
+            </button>
+          </div>
         ) : (
           <InlineAlert
             variant="warning"
@@ -1911,6 +2254,27 @@ const PortfolioPage: React.FC = () => {
       </section>
 
       {error ? <ApiErrorAlert error={error} onDismiss={() => setError(null)} /> : null}
+      {postWriteVerificationFailed ? (
+        <InlineAlert variant="warning" message={text.postWriteVerificationFailed} />
+      ) : null}
+      {restoredAccountFallback ? (
+        <InlineAlert
+          variant="warning"
+          title={text.restoredAccountFallbackTitle}
+          message={text.restoredAccountFallbackMessage}
+        />
+      ) : null}
+      {preferenceSaveFailureKind ? (
+        <InlineAlert
+          variant="warning"
+          title={text.preferenceSaveWarningTitle}
+          message={
+            preferenceSaveFailureKind === 'cleared'
+              ? text.preferenceSaveWarningCleared
+              : text.preferenceSaveWarningReadOnly
+          }
+        />
+      ) : null}
       {riskWarning ? (
         <InlineAlert
           variant="warning"
@@ -2130,7 +2494,7 @@ const PortfolioPage: React.FC = () => {
           ) : null}
           {snapshot === null ? (
             <EmptyState
-              title={isLoading ? text.refreshing : riskDashboardText.snapshotUnavailable}
+              title={isLoading || (!accountSelectionReady && accountsLoading) ? text.refreshing : riskDashboardText.snapshotUnavailable}
               description={riskDashboardText.snapshotUnavailableDescription}
               className="border-none bg-transparent px-4 py-8 shadow-none"
             />
@@ -2248,7 +2612,7 @@ const PortfolioPage: React.FC = () => {
         </Card>
       </section>
 
-      {writeBlocked && hasAccounts ? (
+      {writeBlocked && hasAccounts && !postWriteVerificationFailed ? (
         <InlineAlert
           variant="warning"
           className="rounded-lg px-3 py-2 text-xs shadow-none"
@@ -2455,8 +2819,13 @@ const PortfolioPage: React.FC = () => {
                 <option value="cash">资金流水</option>
                 <option value="corporate">公司行为</option>
               </select>
-              <button type="button" className="btn-secondary text-sm" onClick={() => void loadEvents()} disabled={eventLoading}>
-                {eventLoading ? '加载中...' : '刷新流水'}
+              <button
+                type="button"
+                className="btn-secondary text-sm"
+                onClick={() => void loadEvents()}
+                disabled={eventLoading || !accountSelectionReady}
+              >
+                {eventLoading || (!accountSelectionReady && accountsLoading) ? '加载中...' : '刷新流水'}
               </button>
             </div>
             <div className="grid grid-cols-2 gap-2">
@@ -2494,7 +2863,22 @@ const PortfolioPage: React.FC = () => {
               {writeBlocked ? '删除修正仅在单账户视图可用。请先选择具体账户后再删除错误流水。' : '如有错误流水，可直接删除后重新录入。'}
             </div>
             <div className="max-h-64 overflow-auto rounded-lg border border-white/10 p-2">
-              {eventsError ? (
+              {!accountSelectionReady ? (
+                accountsLoading ? (
+                  <EmptyState
+                    title={text.ledgerAwaitingAccountsTitle}
+                    description={text.ledgerAwaitingAccountsDescription}
+                    className="border-none bg-transparent px-3 py-6 shadow-none"
+                  />
+                ) : (
+                  <InlineAlert
+                    variant="warning"
+                    title={text.ledgerAccountsFailedTitle}
+                    message={text.ledgerAccountsFailedMessage}
+                    className="rounded-lg px-3 py-2 text-xs shadow-none"
+                  />
+                )
+              ) : eventsError ? (
                 <InlineAlert
                   variant="danger"
                   title="流水加载失败"

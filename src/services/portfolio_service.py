@@ -117,6 +117,46 @@ class PortfolioService:
     def __init__(self, repo: Optional[PortfolioRepository] = None):
         self.repo = repo or PortfolioRepository()
 
+    def _get_ledger_scope_info(self) -> Tuple[Optional[str], List[str]]:
+        info_getter = getattr(self.repo, "get_ledger_scope_info", None)
+        if callable(info_getter):
+            raw = info_getter()
+            if isinstance(raw, tuple) and len(raw) == 2:
+                scope, ancestors = raw
+                clean_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
+                clean_ancestors = (
+                    [item.strip() for item in ancestors if isinstance(item, str) and item.strip()]
+                    if isinstance(ancestors, list)
+                    else []
+                )
+                return clean_scope, clean_ancestors
+        getter = getattr(self.repo, "get_ledger_scope", None)
+        if callable(getter):
+            value = getter()
+            if isinstance(value, str) and value.strip():
+                return value.strip(), []
+        return None, []
+
+    def _scope_info_after_commit(self) -> Tuple[Optional[str], List[str]]:
+        """Only enrich an already committed response. Never use this for identity checks."""
+        try:
+            return self._get_ledger_scope_info()
+        except Exception as exc:
+            # The write is durable. Reporting failure could prompt a duplicate trade.
+            logger.warning("Optional ledger scope unavailable for portfolio response (%s)", type(exc).__name__)
+            return None, []
+
+    def get_ledger_scope(self) -> Optional[str]:
+        """Return optional scope metadata for a completed write, delete or import."""
+        scope, _ = self._scope_info_after_commit()
+        return scope
+
+    def _with_committed_scope(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        scope = self.get_ledger_scope()
+        if scope:
+            result["ledger_scope"] = scope
+        return result
+
     # ------------------------------------------------------------------
     # Account CRUD
     # ------------------------------------------------------------------
@@ -141,11 +181,24 @@ class PortfolioService:
             base_currency=base_currency_norm,
             owner_id=(owner_id or "").strip() or None,
         )
-        return self._account_to_dict(row)
+        ledger_scope, previous_scopes = self._scope_info_after_commit()
+        return self._account_to_dict(
+            row,
+            ledger_scope=ledger_scope,
+            previous_ledger_scopes=previous_scopes,
+        )
 
     def list_accounts(self, include_inactive: bool = False) -> List[Dict[str, Any]]:
         rows = self.repo.list_accounts(include_inactive=include_inactive)
-        return [self._account_to_dict(r) for r in rows]
+        ledger_scope, previous_scopes = self._get_ledger_scope_info()
+        return [
+            self._account_to_dict(
+                r,
+                ledger_scope=ledger_scope,
+                previous_ledger_scopes=previous_scopes,
+            )
+            for r in rows
+        ]
 
     def update_account(
         self,
@@ -180,7 +233,12 @@ class PortfolioService:
         row = self.repo.update_account(account_id, fields)
         if row is None:
             return None
-        return self._account_to_dict(row)
+        ledger_scope, previous_scopes = self._scope_info_after_commit()
+        return self._account_to_dict(
+            row,
+            ledger_scope=ledger_scope,
+            previous_ledger_scopes=previous_scopes,
+        )
 
     def deactivate_account(self, account_id: int) -> bool:
         return self.repo.deactivate_account(account_id)
@@ -213,9 +271,10 @@ class PortfolioService:
         trade_uid: Optional[str] = None,
         dedup_hash: Optional[str] = None,
         note: Optional[str] = None,
+        include_ledger_scope: bool = True,
     ) -> Dict[str, Any]:
         with self.repo.portfolio_write_session() as session:
-            return self._record_trade_in_session(
+            result = self._record_trade_in_session(
                 session=session,
                 account_id=account_id,
                 symbol=symbol,
@@ -231,6 +290,7 @@ class PortfolioService:
                 dedup_hash=dedup_hash,
                 note=note,
             )
+        return self._with_committed_scope(result) if include_ledger_scope else result
 
     def record_trade_in_session(
         self,
@@ -405,7 +465,7 @@ class PortfolioService:
                     note=(note or "").strip() or None,
                     source_uid=source_uid_norm,
                 )
-                return {"id": int(row.id)}
+                created_id = int(row.id)
         except IntegrityError as exc:
             # The partial UNIQUE index on (account_id, source_uid) is the
             # authoritative guard: a concurrent sync can pass the pre-insert
@@ -420,6 +480,7 @@ class PortfolioService:
                     f"Duplicate cash source_uid for account_id={account_id}: {source_uid_norm}"
                 ) from exc
             raise
+        return self._with_committed_scope({"id": created_id})
 
     def record_corporate_action(
         self,
@@ -475,7 +536,8 @@ class PortfolioService:
                 split_ratio=split_ratio,
                 note=(note or "").strip() or None,
             )
-            return {"id": int(row.id)}
+            created_id = int(row.id)
+        return self._with_committed_scope({"id": created_id})
 
     def delete_trade_event(self, trade_id: int) -> bool:
         with self.repo.portfolio_write_session() as session:
@@ -2094,7 +2156,11 @@ class PortfolioService:
         )
 
     @staticmethod
-    def _account_to_dict(row: Any) -> Dict[str, Any]:
+    def _account_to_dict(
+        row: Any,
+        ledger_scope: Optional[str] = None,
+        previous_ledger_scopes: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         return {
             "id": row.id,
             "owner_id": row.owner_id,
@@ -2105,6 +2171,8 @@ class PortfolioService:
             "is_active": bool(row.is_active),
             "created_at": row.created_at.isoformat() if row.created_at else None,
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            "ledger_scope": ledger_scope,
+            "previous_ledger_scopes": list(previous_ledger_scopes) if previous_ledger_scopes is not None else [],
         }
 
     @staticmethod
