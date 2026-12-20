@@ -1660,7 +1660,12 @@ def test_archive_preserves_fully_delinked_plain_filename_downloads_matrices(
 ) -> None:
     module = _load_release_notes_module()
     changelog = tmp_path / "CHANGELOG.md"
-    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    changelog.write_text(
+        "## [Unreleased]\n\n"
+        "## [1.0.0] - 2026-10-01\n\nInitial.\n\n"
+        "[Unreleased]: https://github.com/owner/project/compare/v1.0.0...HEAD\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr(module, "CHANGELOG", changelog)
 
     marked_delinked_lines_120 = module._downloads_section("v1.2.0", repo="")
@@ -1712,6 +1717,26 @@ def test_archive_preserves_fully_delinked_plain_filename_downloads_matrices(
         ]
     )
 
+    delinked_non_github_lines_124 = module._downloads_section("v1.2.4", repo="")
+    expected_124 = "\n".join(
+        [
+            *delinked_non_github_lines_124[1:-1],
+            "",
+            "## What's Changed",
+            "* Delinked enterprise release inventory (#2876)",
+        ]
+    )
+
+    null_url_delinked_lines_125 = module._downloads_section("v1.2.5", repo="")
+    expected_125 = "\n".join(
+        [
+            *null_url_delinked_lines_125[1:-1],
+            "",
+            "## What's Changed",
+            "* Null release URL with Unreleased footer (#2876)",
+        ]
+    )
+
     payloads = {
         "v1.2.0": {
             "isDraft": False,
@@ -1754,6 +1779,36 @@ def test_archive_preserves_fully_delinked_plain_filename_downloads_matrices(
             ),
             "url": "https://ghe.example.internal/owner/project/releases/tag/v1.2.3",
         },
+        "v1.2.4": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T04:20:00Z",
+            "body": "\n".join(
+                [
+                    "## v1.2.4",
+                    "",
+                    *delinked_non_github_lines_124,
+                    "",
+                    "## What's Changed",
+                    "* Delinked enterprise release inventory (#2876)",
+                ]
+            ),
+            "url": "https://ghe.example.internal/owner/project/releases/tag/v1.2.4",
+        },
+        "v1.2.5": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T04:40:00Z",
+            "body": "\n".join(
+                [
+                    "## v1.2.5",
+                    "",
+                    *null_url_delinked_lines_125,
+                    "",
+                    "## What's Changed",
+                    "* Null release URL with Unreleased footer (#2876)",
+                ]
+            ),
+            "url": None,
+        },
     }
     monkeypatch.setattr(
         module.subprocess,
@@ -1761,7 +1816,7 @@ def test_archive_preserves_fully_delinked_plain_filename_downloads_matrices(
         lambda command, **kw: json.dumps(payloads[command[3]]),
     )
 
-    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2", "v1.2.3"):
+    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2", "v1.2.3", "v1.2.4", "v1.2.5"):
         module.archive_release(rel_tag)
 
     archived = changelog.read_text(encoding="utf-8")
@@ -1769,6 +1824,11 @@ def test_archive_preserves_fully_delinked_plain_filename_downloads_matrices(
     assert module._section_for(archived, "1.2.1") == unmarked_delinked_section_121
     assert module._section_for(archived, "1.2.2") == expected_122
     assert module._section_for(archived, "1.2.3") == expected_123
+    assert module._section_for(archived, "1.2.4") == expected_124
+    assert module._section_for(archived, "1.2.5") == expected_125
+    assert "[Unreleased]: https://ghe.example.internal/owner/project/compare/v1.2.4...HEAD" in archived
+    assert "[1.2.2]:" not in archived
+    assert "[1.2.5]:" not in archived
 
 
 def test_archive_preserves_rollback_downloads_subsections_inside_and_outside_markers(
@@ -1847,17 +1907,17 @@ def test_archive_preserves_rollback_downloads_subsections_inside_and_outside_mar
     unmodified_122_inner = "\n".join(
         module._downloads_section("v1.2.2", repo="owner/project")[1:-1]
     )
-    setext_rollback_subsection_122 = "\n".join(
+    standalone_setext_rollback_122 = "\n".join(
         [
-            "## What's Changed",
-            "* Only rollback reinstall subsection present (#2876)",
-            "",
             "Rollback",
             "--------",
             "",
             "Reinstall packages after restoring `.env`:",
             "",
             unmodified_122_inner,
+            "",
+            "## What's Changed",
+            "* Standalone leading Setext Rollback subsection (#2876)",
         ]
     )
 
@@ -1876,7 +1936,7 @@ def test_archive_preserves_rollback_downloads_subsections_inside_and_outside_mar
     )
 
     unmodified_124_lines = module._downloads_section("v1.2.4", repo="owner/project")
-    h4_child_under_downloads_124 = "\n".join(
+    h4_child_inside_markers_124 = "\n".join(
         [
             "## v1.2.4",
             "",
@@ -1899,6 +1959,117 @@ def test_archive_preserves_rollback_downloads_subsections_inside_and_outside_mar
         "* Keep parent Downloads heading for H4 child note (#2876)"
     )
 
+    unmodified_125_lines = module._downloads_section("v1.2.5", repo="owner/project")
+    top_modified_125_inner = "\n".join(unmodified_125_lines[1:-1]).replace(
+        "Intel Macs",
+        "Intel Macs (use regional mirror if throttled)",
+    )
+    prose_preamble_pair_body_125 = "\n".join(
+        [
+            "## v1.2.5",
+            "",
+            module.DOWNLOADS_START_MARKER,
+            "Verify checksums before installing.",
+            "",
+            top_modified_125_inner,
+            module.DOWNLOADS_END_MARKER,
+            "",
+            "### Rollback",
+            "",
+            "Reinstall from the clean asset list:",
+            "",
+            *unmodified_125_lines,
+        ]
+    )
+    expected_125 = "\n\n".join(
+        [
+            "Verify checksums before installing.",
+            top_modified_125_inner,
+            "### Rollback",
+            "Reinstall from the clean asset list:",
+            "\n".join(unmodified_125_lines),
+        ]
+    )
+
+    unmodified_126_lines = module._downloads_section("v1.2.6", repo="owner/project")
+    top_modified_126_inner = "\n".join(unmodified_126_lines[1:-1]).replace(
+        "Intel Macs",
+        "Intel Macs (mirror paused)",
+    )
+    comment_preamble_pair_body_126 = "\n".join(
+        [
+            "## v1.2.6",
+            "",
+            module.DOWNLOADS_START_MARKER,
+            "<!-- mirror paused -->",
+            "",
+            top_modified_126_inner,
+            module.DOWNLOADS_END_MARKER,
+            "",
+            "### Rollback",
+            "",
+            "Reinstall from the clean asset list:",
+            "",
+            *unmodified_126_lines,
+        ]
+    )
+    expected_126 = "\n\n".join(
+        [
+            "<!-- mirror paused -->",
+            top_modified_126_inner,
+            "### Rollback",
+            "Reinstall from the clean asset list:",
+            "\n".join(unmodified_126_lines),
+        ]
+    )
+
+    unmodified_127_lines = module._downloads_section("v1.2.7", repo="owner/project")
+    h4_outside_end_marker_127 = "\n".join(
+        [
+            "## v1.2.7",
+            "",
+            *unmodified_127_lines,
+            "",
+            "#### Verification",
+            "Check the installer hash.",
+            "",
+            "## What's Changed",
+            "* H4 child note after end marker keeps Downloads heading (#2876)",
+        ]
+    )
+    expected_127 = (
+        "### Downloads\n\n"
+        "#### Verification\n"
+        "Check the installer hash.\n\n"
+        "## What's Changed\n"
+        "* H4 child note after end marker keeps Downloads heading (#2876)"
+    )
+
+    unmodified_128_table = "\n".join(
+        module._downloads_section("v1.2.8", repo="owner/project")[3:-1]
+    )
+    inner_markers_under_heading_128 = "\n".join(
+        [
+            "## v1.2.8",
+            "",
+            "### Downloads",
+            module.DOWNLOADS_START_MARKER,
+            unmodified_128_table,
+            "",
+            "Verify hash.",
+            module.DOWNLOADS_END_MARKER,
+            "",
+            "## What's Changed",
+            "* Inner marker pair removed atomically (#2876)",
+        ]
+    )
+    expected_128 = (
+        "### Downloads\n\n"
+        "Verify hash.\n\n"
+        "## What's Changed\n"
+        "* Inner marker pair removed atomically (#2876)"
+    )
+
     payloads = {
         "v1.2.0": {
             "isDraft": False,
@@ -1915,7 +2086,7 @@ def test_archive_preserves_rollback_downloads_subsections_inside_and_outside_mar
         "v1.2.2": {
             "isDraft": False,
             "publishedAt": "2026-12-21T07:00:00Z",
-            "body": f"## v1.2.2\n\n{setext_rollback_subsection_122}",
+            "body": f"## v1.2.2\n\n{standalone_setext_rollback_122}",
             "url": "https://github.com/owner/project/releases/tag/v1.2.2",
         },
         "v1.2.3": {
@@ -1927,8 +2098,32 @@ def test_archive_preserves_rollback_downloads_subsections_inside_and_outside_mar
         "v1.2.4": {
             "isDraft": False,
             "publishedAt": "2026-12-21T09:00:00Z",
-            "body": h4_child_under_downloads_124,
+            "body": h4_child_inside_markers_124,
             "url": "https://github.com/owner/project/releases/tag/v1.2.4",
+        },
+        "v1.2.5": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T09:15:00Z",
+            "body": prose_preamble_pair_body_125,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.5",
+        },
+        "v1.2.6": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T09:30:00Z",
+            "body": comment_preamble_pair_body_126,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.6",
+        },
+        "v1.2.7": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T09:45:00Z",
+            "body": h4_outside_end_marker_127,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.7",
+        },
+        "v1.2.8": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T09:55:00Z",
+            "body": inner_markers_under_heading_128,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.8",
         },
     }
     monkeypatch.setattr(
@@ -1937,12 +2132,26 @@ def test_archive_preserves_rollback_downloads_subsections_inside_and_outside_mar
         lambda command, **kw: json.dumps(payloads[command[3]]),
     )
 
-    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2", "v1.2.3", "v1.2.4"):
+    for rel_tag in (
+        "v1.2.0",
+        "v1.2.1",
+        "v1.2.2",
+        "v1.2.3",
+        "v1.2.4",
+        "v1.2.5",
+        "v1.2.6",
+        "v1.2.7",
+        "v1.2.8",
+    ):
         module.archive_release(rel_tag)
 
     archived = changelog.read_text(encoding="utf-8")
     assert module._section_for(archived, "1.2.0") == expected_120
     assert module._section_for(archived, "1.2.1") == expected_121
-    assert module._section_for(archived, "1.2.2") == setext_rollback_subsection_122
+    assert module._section_for(archived, "1.2.2") == standalone_setext_rollback_122
     assert module._section_for(archived, "1.2.3") == sibling_h3_rollback_marked_123
     assert module._section_for(archived, "1.2.4") == expected_124
+    assert module._section_for(archived, "1.2.5") == expected_125
+    assert module._section_for(archived, "1.2.6") == expected_126
+    assert module._section_for(archived, "1.2.7") == expected_127
+    assert module._section_for(archived, "1.2.8") == expected_128

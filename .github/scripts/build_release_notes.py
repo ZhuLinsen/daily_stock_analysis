@@ -929,18 +929,25 @@ def _strip_matrix_under_downloads_heading(
     heading_levels: list[int],
     removed: list[bool],
     downloads_idx: int,
-    bound_end: int,
+    pairs: list[tuple[int, int]],
     tag: str | None,
     repo: str | None,
-) -> bool:
+) -> None:
     dl_level = heading_levels[downloads_idx]
+    enclosing_pair = next(
+        ((s, e) for s, e in pairs if s < downloads_idx < e),
+        None,
+    )
+    matrix_bound_end = enclosing_pair[1] if enclosing_pair is not None else len(lines)
+
     first_heading_end = downloads_idx + 1
-    while first_heading_end < bound_end:
+    while first_heading_end < matrix_bound_end:
         if not protected[first_heading_end] and heading_levels[first_heading_end] > 0:
             break
         first_heading_end += 1
 
     matched = False
+    matched_inner_pair: tuple[int, int] | None = None
     cursor = downloads_idx + 1
     while cursor + 7 <= first_heading_end:
         if (
@@ -949,28 +956,74 @@ def _strip_matrix_under_downloads_heading(
             and _MATRIX_HEADER_LINE_RE.match(lines[cursor])
             and _MATRIX_SEPARATOR_LINE_RE.match(lines[cursor + 1])
         ):
+            inner_pair = (
+                next(
+                    ((s, e) for s, e in pairs if downloads_idx < s < cursor and cursor + 7 <= e),
+                    None,
+                )
+                if enclosing_pair is None
+                else None
+            )
             if not removed[cursor] and _is_exact_generated_matrix_at(
                 lines, protected, in_table_body, cursor, tag, repo
             ):
                 for k in range(cursor, cursor + 7):
                     removed[k] = True
                 matched = True
+                matched_inner_pair = inner_pair
+            elif inner_pair is not None and not any(
+                not protected[k] and heading_levels[k] > 0
+                for k in range(inner_pair[0] + 1, inner_pair[1])
+            ):
+                removed[inner_pair[0]] = True
+                removed[inner_pair[1]] = True
             break
         cursor += 1
 
+    if enclosing_pair is not None:
+        p_start, p_end = enclosing_pair
+        has_heading_before_downloads = any(
+            not protected[k] and heading_levels[k] > 0
+            for k in range(p_start + 1, downloads_idx)
+        )
+        if matched or not has_heading_before_downloads:
+            removed[p_start] = True
+            removed[p_end] = True
+    elif matched and matched_inner_pair is not None:
+        removed[matched_inner_pair[0]] = True
+        removed[matched_inner_pair[1]] = True
+
     if matched:
-        section_end = downloads_idx + 1
-        while section_end < bound_end:
-            if not protected[section_end] and 1 <= heading_levels[section_end] <= dl_level:
+        full_section_end = downloads_idx + 1
+        while full_section_end < len(lines):
+            if not protected[full_section_end] and 1 <= heading_levels[full_section_end] <= dl_level:
                 break
-            section_end += 1
+            full_section_end += 1
         if all(
             not lines[k].strip()
-            for k in range(downloads_idx + 1, section_end)
+            for k in range(downloads_idx + 1, full_section_end)
             if not removed[k]
         ):
             removed[downloads_idx] = True
-    return matched
+
+        if enclosing_pair is None and matched_inner_pair is None:
+            for m_idx, m_line in enumerate(lines):
+                if removed[m_idx] or protected[m_idx]:
+                    continue
+                if _START_MARKER_LINE_RE.match(m_line):
+                    next_nonblank = next(
+                        (k for k in range(m_idx + 1, len(lines)) if lines[k].strip()),
+                        None,
+                    )
+                    if next_nonblank is not None and removed[next_nonblank]:
+                        removed[m_idx] = True
+                elif _END_MARKER_LINE_RE.match(m_line):
+                    prev_nonblank = next(
+                        (k for k in range(m_idx - 1, -1, -1) if lines[k].strip()),
+                        None,
+                    )
+                    if prev_nonblank is not None and removed[prev_nonblank]:
+                        removed[m_idx] = True
 
 
 def _splice_removed_lines(lines: list[str], in_fence: list[bool], removed: list[bool]) -> str:
@@ -1041,107 +1094,66 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
             pairs.append((open_start, idx))
             open_start = None
 
-    pair_by_first_idx: dict[int, tuple[int, int, str]] = {}
-    for start_idx, end_idx in pairs:
-        first_idx = next(
-            (k for k in range(start_idx + 1, end_idx) if lines[k].strip()),
-            None,
-        )
-        if first_idx is None or protected[first_idx] or has_non_downloads_ancestor[first_idx]:
-            continue
-        if _DOWNLOADS_HEADING_LINE_RE.match(lines[first_idx]):
-            pair_by_first_idx[first_idx] = (start_idx, end_idx, "heading")
-        elif heading_levels[first_idx] == 0:
-            first_heading_end = first_idx
-            while first_heading_end < end_idx:
-                if not protected[first_heading_end] and heading_levels[first_heading_end] > 0:
-                    break
-                first_heading_end += 1
-            for cursor in range(first_idx, first_heading_end - 6):
-                if (
-                    not protected[cursor]
-                    and not in_table_body[cursor]
-                    and _MATRIX_HEADER_LINE_RE.match(lines[cursor])
-                    and _MATRIX_SEPARATOR_LINE_RE.match(lines[cursor + 1])
-                ):
-                    pair_by_first_idx[first_idx] = (start_idx, end_idx, "headingless_matrix")
-                    break
-
-    for idx, line in enumerate(lines):
-        if idx in pair_by_first_idx:
-            start_idx, end_idx, pair_kind = pair_by_first_idx[idx]
-            if pair_kind == "heading":
-                _strip_matrix_under_downloads_heading(
-                    lines,
-                    protected,
-                    in_table_body,
-                    heading_levels,
-                    removed,
-                    idx,
-                    end_idx,
-                    tag,
-                    repo,
-                )
-                removed[start_idx] = True
-                removed[end_idx] = True
-            else:
-                first_heading_end = idx
-                while first_heading_end < end_idx:
-                    if not protected[first_heading_end] and heading_levels[first_heading_end] > 0:
-                        break
-                    first_heading_end += 1
-                for cursor in range(idx, first_heading_end - 6):
-                    if (
-                        not protected[cursor]
-                        and not in_table_body[cursor]
-                        and _MATRIX_HEADER_LINE_RE.match(lines[cursor])
-                        and _MATRIX_SEPARATOR_LINE_RE.match(lines[cursor + 1])
-                    ):
-                        if _is_exact_generated_matrix_at(
-                            lines, protected, in_table_body, cursor, tag, repo
-                        ):
-                            for k in range(cursor, cursor + 7):
-                                removed[k] = True
-                            removed[start_idx] = True
-                            removed[end_idx] = True
-                        break
-            break
-
-        if (
-            not protected[idx]
+    first_downloads_heading_idx = next(
+        (
+            idx
+            for idx, line in enumerate(lines)
+            if not protected[idx]
             and not has_non_downloads_ancestor[idx]
             and _DOWNLOADS_HEADING_LINE_RE.match(line)
-            and not any(s < idx < e for s, e in pairs)
-        ):
-            if _strip_matrix_under_downloads_heading(
-                lines,
-                protected,
-                in_table_body,
-                heading_levels,
-                removed,
-                idx,
-                len(lines),
-                tag,
-                repo,
+        ),
+        None,
+    )
+
+    first_headingless_pair: tuple[int, int, int] | None = None
+    for start_idx, end_idx in pairs:
+        first_heading_end = start_idx + 1
+        while first_heading_end < end_idx:
+            if not protected[first_heading_end] and heading_levels[first_heading_end] > 0:
+                break
+            first_heading_end += 1
+        for cursor in range(start_idx + 1, first_heading_end - 6):
+            if (
+                not protected[cursor]
+                and not in_table_body[cursor]
+                and not has_non_downloads_ancestor[cursor]
+                and _MATRIX_HEADER_LINE_RE.match(lines[cursor])
+                and _MATRIX_SEPARATOR_LINE_RE.match(lines[cursor + 1])
             ):
-                for m_idx, m_line in enumerate(lines):
-                    if removed[m_idx] or protected[m_idx]:
-                        continue
-                    if _START_MARKER_LINE_RE.match(m_line):
-                        next_nonblank = next(
-                            (k for k in range(m_idx + 1, len(lines)) if lines[k].strip()),
-                            None,
-                        )
-                        if next_nonblank is not None and removed[next_nonblank]:
-                            removed[m_idx] = True
-                    elif _END_MARKER_LINE_RE.match(m_line):
-                        prev_nonblank = next(
-                            (k for k in range(m_idx - 1, -1, -1) if lines[k].strip()),
-                            None,
-                        )
-                        if prev_nonblank is not None and removed[prev_nonblank]:
-                            removed[m_idx] = True
+                first_headingless_pair = (cursor, start_idx, end_idx)
+                break
+        if first_headingless_pair is not None:
             break
+
+    if first_downloads_heading_idx is not None and (
+        first_headingless_pair is None or first_downloads_heading_idx < first_headingless_pair[0]
+    ):
+        _strip_matrix_under_downloads_heading(
+            lines,
+            protected,
+            in_table_body,
+            heading_levels,
+            removed,
+            first_downloads_heading_idx,
+            pairs,
+            tag,
+            repo,
+        )
+    elif first_headingless_pair is not None:
+        matrix_idx, start_idx, end_idx = first_headingless_pair
+        if _is_exact_generated_matrix_at(
+            lines, protected, in_table_body, matrix_idx, tag, repo
+        ):
+            for k in range(matrix_idx, matrix_idx + 7):
+                removed[k] = True
+            removed[start_idx] = True
+            removed[end_idx] = True
+        elif not any(
+            not protected[k] and heading_levels[k] > 0
+            for k in range(start_idx + 1, end_idx)
+        ):
+            removed[start_idx] = True
+            removed[end_idx] = True
 
     return _splice_removed_lines(lines, in_fence, removed)
 
@@ -1196,8 +1208,8 @@ def archive_release(tag: str) -> None:
         raise ValueError(f"{tag} needs published release notes before it can be archived")
     date = release["publishedAt"][:10]
     raw_url = release.get("url")
-    has_release_url = isinstance(raw_url, str) and bool(raw_url.strip())
-    expected_repo = _repo_from_release_url(raw_url) if has_release_url else None
+    release_url = raw_url.strip() if isinstance(raw_url, str) else ""
+    expected_repo = _repo_from_release_url(release_url) if release_url else None
     body = re.sub(r"^(?:[ \t]*\n)+", "", raw_body).rstrip("\n")
     body = re.sub(rf"^ {{0,3}}## {re.escape(tag)}[ \t]*(?:\n|\Z)", "", body)
     body = re.sub(r"^(?:[ \t]*\n)+", "", body)
@@ -1220,12 +1232,13 @@ def archive_release(tag: str) -> None:
             before = before[:pending.start(1)] + (f"\n{kept}\n\n" if kept else "\n") + before[pending.end(1):]
             entry += "### 补充说明\n\n" + "\n".join(carried) + "\n\n"
     after = text[insert_at:]
-    if references:
+    if references and release_url:
         pending_link = references.group()
-        if newest:
-            repo_url = release["url"].rsplit("/releases/tag/", 1)[0]
-            pending_link = f"[Unreleased]: {repo_url}/compare/{tag}...HEAD"
-        after = after.replace(references.group(), f"{pending_link}\n[{tag[1:]}]: {release['url']}", 1)
+        if newest and "/releases/tag/" in release_url:
+            repo_url = release_url.rsplit("/releases/tag/", 1)[0]
+            if repo_url:
+                pending_link = f"[Unreleased]: {repo_url}/compare/{tag}...HEAD"
+        after = after.replace(references.group(), f"{pending_link}\n[{tag[1:]}]: {release_url}", 1)
     CHANGELOG.write_text(before.rstrip("\n") + "\n\n" + entry + after, encoding="utf-8")
     print(f"Archived {tag} in {CHANGELOG}")
 
