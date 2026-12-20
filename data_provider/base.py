@@ -18,7 +18,7 @@ import inspect
 import logging
 import random
 import time
-from threading import BoundedSemaphore, Event, RLock, Thread
+from threading import BoundedSemaphore, Event, Lock, RLock, Thread
 from abc import ABC, abstractmethod
 from contextvars import ContextVar, copy_context
 from datetime import date, datetime, timedelta, timezone
@@ -3868,7 +3868,18 @@ class DataFetcherManager:
                     )
                 return None, f"{task_name} timeout", int((time.monotonic() - start) * 1000)
         if "value" in error_holder:
-            return None, str(error_holder["value"]), int((time.monotonic() - start) * 1000)
+            exc = error_holder["value"]
+            raw_msg = str(exc).strip()
+            exc_name = type(exc).__name__
+            if not raw_msg:
+                err_text = exc_name
+            elif ("timeout" in exc_name.lower() or isinstance(exc, TimeoutError)) and (
+                "timeout" not in raw_msg.lower() and "timed out" not in raw_msg.lower()
+            ):
+                err_text = f"{exc_name}: {raw_msg}"
+            else:
+                err_text = raw_msg
+            return None, err_text, int((time.monotonic() - start) * 1000)
         return result_holder.get("value"), None, int((time.monotonic() - start) * 1000)
 
     def _run_with_retry(
@@ -4193,12 +4204,18 @@ class DataFetcherManager:
                 for field in ("revenue_yoy", "net_profit_yoy", "gross_margin"):
                     if not self._has_meaningful_payload(growth.get(field)):
                         gaps.append(f"growth.{field}")
+            else:
+                for field in ("revenue_yoy", "net_profit_yoy", "gross_margin"):
+                    gaps.append(f"growth.{field}")
             earnings = payload.get("earnings")
             report = earnings.get("financial_report") if isinstance(earnings, dict) else None
             if isinstance(report, dict):
                 for field in ("revenue", "net_profit_parent", "basic_eps", "gross_profit"):
                     if not self._has_meaningful_payload(report.get(field)):
                         gaps.append(f"earnings.financial_report.{field}")
+            else:
+                for field in ("revenue", "net_profit_parent", "basic_eps", "gross_profit"):
+                    gaps.append(f"earnings.financial_report.{field}")
             # Dividend: the repo contract consumes ttm_* fields and/or
             # events[].cash_dividend_per_share / ex_dividend_date. Raw OpenD
             # events (statement/ex_date/record_date) without normalization do
@@ -4531,17 +4548,35 @@ class DataFetcherManager:
             if isinstance(bundle_payload.get("_supplement_gaps"), list)
             else []
         )
-        has_supplement_failure = bool(supplement_gaps) and (
-            bool(bundle_err)
-            or any(
-                isinstance(err, str) and not err.startswith("import_yfinance:")
-                for err in non_cf_adapter_errors
-            )
+        has_real_non_cf_errors = bool(bundle_err) or any(
+            isinstance(err, str) and not err.startswith("import_yfinance:")
+            for err in non_cf_adapter_errors
         )
-        if has_supplement_failure:
+        if supplement_gaps and has_real_non_cf_errors:
             if any(str(gap).startswith("growth.") for gap in supplement_gaps):
                 growth_status = "partial" if self._has_meaningful_payload(growth_payload) else "failed"
             if any(str(gap).startswith("earnings.") for gap in supplement_gaps):
+                earnings_status = "partial" if self._earnings_block_has_values(earnings_payload) else "failed"
+        elif bundle_provider == "fundamental_bundle_yfinance" and has_real_non_cf_errors:
+            has_growth_gap = not isinstance(growth_payload, dict) or any(
+                not self._has_meaningful_payload(growth_payload.get(f))
+                for f in ("revenue_yoy", "net_profit_yoy", "gross_margin")
+            )
+            yf_report = earnings_payload.get("financial_report") if isinstance(earnings_payload, dict) else None
+            yf_dividend = earnings_payload.get("dividend") if isinstance(earnings_payload, dict) else None
+            has_dividend_err = bool(bundle_err) or any(
+                isinstance(err, str) and err.startswith(("dividends:", "dividend_window:"))
+                for err in non_cf_adapter_errors
+            )
+            has_earnings_gap = (
+                not isinstance(yf_report, dict)
+                or not self._has_meaningful_payload(yf_report.get("revenue"))
+                or not self._has_meaningful_payload(yf_report.get("net_profit_parent"))
+                or (has_dividend_err and not self._dividend_contract_has_values(yf_dividend))
+            )
+            if has_growth_gap:
+                growth_status = "partial" if self._has_meaningful_payload(growth_payload) else "failed"
+            if has_earnings_gap:
                 earnings_status = "partial" if self._earnings_block_has_values(earnings_payload) else "failed"
 
         result_ctx["growth"] = self._build_fundamental_block(
@@ -5212,12 +5247,14 @@ class DataFetcherManager:
             supports_stage_sink = "_stage_sink" in inspect.signature(adapter_get_cf).parameters
         except (TypeError, ValueError):
             supports_stage_sink = False
+        sink_lock = Lock()
         attempt_sinks: List[Dict[str, Any]] = []
 
         def _invoke_capital_flow():
             if supports_stage_sink:
-                attempt_sink: Dict[str, Any] = {}
-                attempt_sinks.append(attempt_sink)
+                attempt_sink: Dict[str, Any] = {"lock": sink_lock, "closed": False, "snapshot": None}
+                with sink_lock:
+                    attempt_sinks.append(attempt_sink)
                 return adapter_get_cf(stock_code, _stage_sink=attempt_sink)
             return adapter_get_cf(stock_code)
 
@@ -5228,14 +5265,22 @@ class DataFetcherManager:
             quarantine_key=("akshare", "capital_flow"),
         )
         if not isinstance(payload, dict):
-            completed_sinks = [s for s in attempt_sinks if s.get("stock_flow_done") is True]
-            best_sink = next(
-                (s for s in reversed(completed_sinks) if s.get("stock_flow")),
-                completed_sinks[-1] if completed_sinks else None,
+            with sink_lock:
+                for s in attempt_sinks:
+                    s["closed"] = True
+                attempt_snapshots = [s.get("snapshot") for s in attempt_sinks]
+            prior_valid_snapshot = next(
+                (snap for snap in reversed(attempt_snapshots) if isinstance(snap, tuple) and snap[0]),
+                None,
             )
-            if best_sink is not None:
-                recovered_stock_flow = dict(best_sink.get("stock_flow") or {})
-                recovered_stock_errors = list(best_sink.get("stock_errors") or [])
+            last_attempt_snapshot = (
+                attempt_snapshots[-1]
+                if attempt_snapshots and isinstance(attempt_snapshots[-1], tuple)
+                else None
+            )
+            chosen_snapshot = prior_valid_snapshot or last_attempt_snapshot
+            if chosen_snapshot is not None:
+                recovered_stock_flow, recovered_stock_errors, recovered_chain = chosen_snapshot
                 sector_err = f"stock_sector_fund_flow_rank:{err or 'capital_flow failed'}"
                 payload = {
                     "status": (
@@ -5243,9 +5288,9 @@ class DataFetcherManager:
                         if recovered_stock_flow or not recovered_stock_errors
                         else "failed"
                     ),
-                    "stock_flow": recovered_stock_flow,
+                    "stock_flow": dict(recovered_stock_flow),
                     "sector_rankings": {"top": [], "bottom": []},
-                    "source_chain": list(best_sink.get("stock_source_chain") or []),
+                    "source_chain": list(recovered_chain),
                     "errors": [*recovered_stock_errors, sector_err],
                     "_sector_rank_exhausted_budget": True,
                 }

@@ -1172,13 +1172,27 @@ def parse_stock_list(value: str, registry: Optional[IndexRegistry] = None) -> Li
 def classify_cn_index_or_etf_target(
     code: str,
     market: Optional[str] = None,
+    *,
+    registry: Optional[IndexRegistry] = None,
 ) -> Tuple[bool, bool]:
-    """Return ``(is_index, is_cn_etf)`` using the shared target parser contract."""
+    """Return ``(is_index, is_cn_etf)`` honoring :func:`parse_analysis_target` contracts."""
     raw_code = str(code or "").strip()
     if not raw_code:
         return False, False
+    reg = registry if registry is not None else default_index_registry()
+    registry_loaded = len(reg) > 0
+
+    upper_code = raw_code.upper()
+    parse_probe = raw_code
+    if upper_code.endswith(".SS") and len(upper_code) == 9 and upper_code[:6].isdigit():
+        parse_probe = f"{upper_code[:6]}.SH"
+    elif upper_code.startswith("SS") and len(upper_code) == 8 and upper_code[2:].isdigit():
+        parse_probe = f"sh{upper_code[2:]}"
+    elif upper_code.startswith(("SH.", "SZ.")) and len(upper_code) == 9 and upper_code[3:].isdigit():
+        parse_probe = f"{upper_code[:2].lower()}{upper_code[3:]}"
+
     try:
-        parsed = parse_analysis_target(raw_code)
+        parsed = parse_analysis_target(parse_probe, registry=reg)
         if parsed.asset_type == ParseStatus.INDEX:
             return True, False
     except Exception:
@@ -1188,7 +1202,7 @@ def classify_cn_index_or_etf_target(
     if market_key and market_key != "cn":
         return False, False
 
-    cleaned = raw_code.upper()
+    cleaned = upper_code
     matched_suffix = ""
     for suffix in (".SH", ".SZ", ".SS"):
         if cleaned.endswith(suffix):
@@ -1196,23 +1210,27 @@ def classify_cn_index_or_etf_target(
             cleaned = cleaned[: -len(suffix)]
             break
     if matched_suffix and len(cleaned) == 6 and cleaned.isdigit():
-        if matched_suffix in {".SH", ".SS"} and cleaned.startswith("000"):
-            return True, False
-        if matched_suffix == ".SZ" and cleaned.startswith("399"):
-            return True, False
+        if not registry_loaded:
+            if matched_suffix in {".SH", ".SS"} and cleaned.startswith("000"):
+                return True, False
+            if matched_suffix == ".SZ" and cleaned.startswith("399"):
+                return True, False
     elif cleaned.startswith(("SH.", "SZ.")) and len(cleaned) == 9 and cleaned[3:].isdigit():
         prefix = cleaned[:2]
         digits = cleaned[3:]
-        if (prefix == "SH" and digits.startswith("000")) or (prefix == "SZ" and digits.startswith("399")):
+        if not registry_loaded and (
+            (prefix == "SH" and digits.startswith("000")) or (prefix == "SZ" and digits.startswith("399"))
+        ):
             return True, False
         cleaned = digits
     elif cleaned.startswith(("SH", "SZ", "SS")) and len(cleaned) == 8 and cleaned[2:].isdigit():
         prefix = cleaned[:2]
         digits = cleaned[2:]
-        if prefix in {"SH", "SS"} and digits.startswith("000"):
-            return True, False
-        if prefix == "SZ" and digits.startswith("399"):
-            return True, False
+        if not registry_loaded:
+            if prefix in {"SH", "SS"} and digits.startswith("000"):
+                return True, False
+            if prefix == "SZ" and digits.startswith("399"):
+                return True, False
         cleaned = digits
     elif parsed is not None and parsed.exchange in {None, "SH", "SZ"} and parsed.normalized_code:
         cand = str(parsed.normalized_code).strip()

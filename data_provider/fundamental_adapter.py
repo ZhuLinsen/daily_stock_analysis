@@ -717,8 +717,6 @@ class AkshareFundamentalAdapter:
 
         market = _to_sina_tx_symbol(stock_code)[:2]
         stock_code = _normalize_code(stock_code)
-        if isinstance(_stage_sink, dict):
-            _stage_sink["stage"] = "stock_flow"
         stock_df, stock_source, stock_errors = self._call_df_candidates([
             ("stock_individual_fund_flow", {"stock": stock_code, "market": market}),
         ])
@@ -736,11 +734,18 @@ class AkshareFundamentalAdapter:
                     }
                     result["source_chain"].append(f"capital_stock:{stock_source}")
         if isinstance(_stage_sink, dict):
-            _stage_sink["stock_flow_done"] = True
-            _stage_sink["stock_flow"] = dict(result["stock_flow"])
-            _stage_sink["stock_errors"] = list(stock_errors)
-            _stage_sink["stock_source_chain"] = list(result["source_chain"])
-            _stage_sink["stage"] = "sector_rankings"
+            snapshot = (
+                dict(result["stock_flow"]),
+                list(stock_errors),
+                list(result["source_chain"]),
+            )
+            sink_lock = _stage_sink.get("lock")
+            if sink_lock is not None:
+                with sink_lock:
+                    if not _stage_sink.get("closed"):
+                        _stage_sink["snapshot"] = snapshot
+            elif not _stage_sink.get("closed"):
+                _stage_sink["snapshot"] = snapshot
 
         sector_df, sector_source, sector_errors = self._call_df_candidates([
             ("stock_sector_fund_flow_rank", {}),

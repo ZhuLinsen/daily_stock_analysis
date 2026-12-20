@@ -4460,6 +4460,57 @@ class StockAnalysisPipeline:
             return "partial"
         return "ok"
 
+    @staticmethod
+    def _subblock_adds_meaningful_data(
+        prev_b: Optional[Dict[str, Any]],
+        next_b: Optional[Dict[str, Any]],
+    ) -> bool:
+        if not isinstance(next_b, dict):
+            return False
+        next_data = next_b.get("data")
+        if not DataFetcherManager._has_meaningful_payload(next_data):
+            return False
+        prev_data = prev_b.get("data") if isinstance(prev_b, dict) else None
+        if not DataFetcherManager._has_meaningful_payload(prev_data):
+            return True
+        if isinstance(prev_data, dict) and isinstance(next_data, dict):
+            for k, v in next_data.items():
+                if not DataFetcherManager._has_meaningful_payload(v):
+                    continue
+                pv = prev_data.get(k)
+                if not DataFetcherManager._has_meaningful_payload(pv):
+                    return True
+                if isinstance(pv, dict) and isinstance(v, dict):
+                    for sub_k, sub_v in v.items():
+                        if DataFetcherManager._has_meaningful_payload(sub_v) and not DataFetcherManager._has_meaningful_payload(
+                            pv.get(sub_k)
+                        ):
+                            return True
+            return False
+        return False
+
+    @staticmethod
+    def _merge_subblock_data(
+        prev_b: Optional[Dict[str, Any]],
+        next_b: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        merged_b = dict(next_b)
+        prev_data = prev_b.get("data") if isinstance(prev_b, dict) else None
+        next_data = next_b.get("data")
+        if isinstance(prev_data, dict) and isinstance(next_data, dict):
+            combined = dict(prev_data)
+            for k, v in next_data.items():
+                if isinstance(combined.get(k), dict) and isinstance(v, dict):
+                    sub = dict(combined[k])
+                    for sub_k, sub_v in v.items():
+                        if DataFetcherManager._has_meaningful_payload(sub_v) or sub_k not in sub:
+                            sub[sub_k] = sub_v
+                    combined[k] = sub
+                elif DataFetcherManager._has_meaningful_payload(v) or k not in combined:
+                    combined[k] = v
+            merged_b["data"] = combined
+        return merged_b
+
     def _merge_agent_fundamental_context_overlay(
         self,
         prev_ctx: Optional[Dict[str, Any]],
@@ -4509,23 +4560,36 @@ class StockAnalysisPipeline:
             prev_rank = rank_map.get(prev_b_st, 0)
             next_rank = rank_map.get(next_b_st, 0)
             should_upgrade = False
+            merge_partial_payload = False
             if next_b_st == "not_supported":
                 should_upgrade = not prev_b_st or is_blanket_prev_fail
             elif next_rank > prev_rank:
-                should_upgrade = True
+                # Do not replace a failed block with an empty partial shell that carries zero data
+                # unless prev was also empty (e.g. blanket stage timeout -> verified partial).
+                if next_b_st == "partial" and isinstance(prev_b, dict) and DataFetcherManager._has_meaningful_payload(
+                    prev_b.get("data")
+                ) and not (isinstance(next_b, dict) and DataFetcherManager._has_meaningful_payload(next_b.get("data"))):
+                    should_upgrade = False
+                else:
+                    should_upgrade = True
             elif (
                 prev_b_st == "partial"
                 and next_b_st == "partial"
                 and isinstance(prev_b, dict)
                 and isinstance(next_b, dict)
-                and _has_timeout_error_marker(prev_b.get("errors"))
                 and not _has_timeout_error_marker(next_b.get("errors"))
+                and self._subblock_adds_meaningful_data(prev_b, next_b)
             ):
                 should_upgrade = True
+                merge_partial_payload = True
 
             if should_upgrade:
                 if isinstance(next_b, dict):
-                    merged[b_key] = dict(next_b)
+                    merged[b_key] = (
+                        self._merge_subblock_data(prev_b, next_b)
+                        if merge_partial_payload
+                        else dict(next_b)
+                    )
                 merged_cov[b_key] = next_b_st
                 changed = True
 
@@ -4541,7 +4605,10 @@ class StockAnalysisPipeline:
             changed = True
         elif not prev_has_sf and (
             not prev_cf_status
-            or (is_blanket_prev_fail and next_cf_status in {"not_supported", "partial", "failed"})
+            or (
+                is_blanket_prev_fail
+                and next_cf_status in {"ok", "available", "not_supported", "partial", "failed"}
+            )
         ):
             if isinstance(next_cf, dict):
                 merged["capital_flow"] = dict(next_cf)
