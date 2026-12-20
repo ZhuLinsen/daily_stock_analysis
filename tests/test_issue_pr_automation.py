@@ -49,8 +49,14 @@ def run_script(step, scenarios):
       let scans = 0;
       const github = {
         rest:{issues,pulls}, paginate:(fn,opts) => fn(opts),
-        graphql: () => ({repository:{pullRequests:{pageInfo:{hasNextPage:false},
-          nodes:[{body:++scans > 1 ? c.lateRef : c.ref}]}}}),
+        graphql: (query, vars) => {
+          if (vars.number === 42 && query.includes('lastEditedAt')) {
+            const lastEditedAt = scans > 1 && c.lateEdit ? stamp : c.lastEditedAt ?? null;
+            return {repository:{issue:{lastEditedAt}}};
+          }
+          return {repository:{pullRequests:{pageInfo:{hasNextPage:false},
+            nodes:[{body:++scans > 1 ? c.lateRef : c.ref}]}}};
+        },
       };
       const context = {repo:{owner:'org',repo:'project'},payload:{pull_request:{number:1,...c.pr}}};
       await run(github, context, {env:{STALE_WRITE:c.write}}, {log() {}});
@@ -67,7 +73,12 @@ def run_script(step, scenarios):
 
 
 def test_label_tokens_and_provenance():
-    step = workflow("pr-labeler.yml")["jobs"]["labeler"]["steps"][0]
+    wf = workflow("pr-labeler.yml")
+    job = wf["jobs"]["labeler"]
+    assert "edited" in wf["on"]["pull_request_target"]["types"]
+    assert "github.event.changes.base != null" in job["if"]
+    assert "concurrency" in job and "concurrency" not in wf
+    step = job["steps"][0]
     bot = {"event": "labeled", "label": {"name": "ai"}, "created_at": "2020-01-01",
            "actor": {"type": "Bot", "login": "github-actions[bot]"}}
     cases = [
@@ -103,4 +114,27 @@ def test_stale_preview_link_scope_and_late_activity():
     close = ["closed", "comment"]
     assert run_script(job["steps"][1], cases) == [
         [], [], *[["-stale"]] * 6, close, close, ["comment", "stale"],
+    ]
+
+
+def test_pr_step_leaves_issue_cleanup_to_the_issue_step():
+    pr_step, issue_step = workflow("stale.yml")["jobs"]["stale"]["steps"]
+    options = pr_step["with"]
+    assert options["days-before-issue-stale"] == options["days-before-issue-close"] == "-1"
+    assert options["remove-issue-stale-when-updated"] == "false"
+    assert options["remove-pr-stale-when-updated"] == "true"
+    assert "stale" in options["exempt-issue-labels"].split(",")
+    assert "stale" not in options["exempt-pr-labels"].split(",")
+    # After the PR-only step an old stale Issue is still tagged, even when
+    # updated_at advanced after an unrelated bot label. Only body edits count here.
+    tagged = {"write": "true", "issue": {"labels": ["stale", "triaged"], "updated_at": "2020-02-02"}}
+    cases = [
+        {**tagged, "lastEditedAt": "2020-02-02"},
+        {**tagged, "lateEdit": True},  # arrives as the open PR list is refreshed
+        {**tagged, "lastEditedAt": "2020-01-31"},
+        tagged,
+        {**tagged, "write": "false", "lateEdit": True},
+    ]
+    assert run_script(issue_step, cases) == [
+        ["-stale"], ["-stale"], ["closed", "comment"], ["closed", "comment"], [],
     ]

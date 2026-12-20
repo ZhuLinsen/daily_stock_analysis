@@ -16,7 +16,7 @@
 
 ### Issue 跟进与自动清理
 
-普通 Issue 连续 30 天无活动后会收到提醒，再过 14 天仍无进展才会自动关闭。回复或更新评论可以继续跟进。
+普通 Issue 连续 30 天无活动后会收到提醒，再过 14 天仍无进展才会自动关闭。补充正文、回复或更新评论均可继续跟进。
 带有 `bug`、`enhancement`、`help wanted`、`good first issue`、`security` 或 `pinned` 标签的 Issue，以及开放 PR 在标题或正文中引用的同仓 Issue，均豁免。请在 PR 中写明关联编号，例如 `Refs #123`。
 
 维护者手动运行 **Stale Issues & PRs** 时默认只预览。选中 `apply_changes` 才会写入。每日定时任务会实际执行。

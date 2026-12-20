@@ -3,11 +3,7 @@ name: PR Labeler
 
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review]
-
-concurrency:
-  group: pr-labeler-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+    types: [opened, reopened, synchronize, ready_for_review, edited]
 
 permissions:
   contents: read
@@ -16,6 +12,10 @@ permissions:
 
 jobs:
   labeler:
+    if: github.event.action != 'edited' || github.event.changes.base != null
+    concurrency:
+      group: pr-labeler-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     name: 🏷️ 自动标签
     runs-on: ubuntu-latest
     steps:

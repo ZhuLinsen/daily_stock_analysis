@@ -36,6 +36,9 @@ jobs:
           # ===== Issue 改为下方步骤处理（支持豁免关联 Open PR 的 Issue）=====
           days-before-issue-stale: -1
           days-before-issue-close: -1
+          # v10 can still remove an existing Issue label even with both days set to -1.
+          exempt-issue-labels: 'stale'
+          remove-issue-stale-when-updated: false
 
           # ===== PR 配置 =====
           days-before-pr-stale: 21
@@ -64,7 +67,7 @@ jobs:
           # ===== 其他配置 =====
           operations-per-run: 50
           only-labels: ''
-          remove-stale-when-updated: true
+          remove-pr-stale-when-updated: true
           debug-only: ${{ env.STALE_WRITE != 'true' }}
 
       - name: 🧹 标记并关闭过期 Issues（豁免 bug 与关联 Open PR）
@@ -189,6 +192,24 @@ jobs:
             const isExemptIssue = (issueNumber, labelNames) =>
               linkedIssues.has(Number(issueNumber)) ||
               labelNames.some((name) => EXEMPT_LABELS.has(name));
+            // updated_at also advances on bot comments and label changes. Body
+            // edits have their own timestamp and need not produce timeline events.
+            const bodyEditedSince = async (number, staleAddedAt) => {
+              const { repository } = await github.graphql(`
+                query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    issue(number: $number) { lastEditedAt }
+                  }
+                }
+              `, { owner, repo, number });
+              const lastEdit = repository?.issue?.lastEditedAt;
+              if (lastEdit === null) return false;
+              const timestamp = Date.parse(lastEdit);
+              if (!Number.isFinite(timestamp)) {
+                throw new Error('Cannot verify Issue body edit time. Skipping cleanup.');
+              }
+              return timestamp >= staleAddedAt;
+            };
             const getStaleLifecycleState = async (issueNumber) => {
               // Cross-references are timeline events, not regular issue events.
               const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
@@ -228,6 +249,9 @@ jobs:
                     latestActivity = { event: ev.event, ts, idx };
                   }
                 }
+              }
+              if (staleAddedAt !== null && await bodyEditedSince(issueNumber, staleAddedAt)) {
+                return { staleAddedAt, activityEventAfterStale: 'body edited' };
               }
               const hasActivityAfterStale =
                 staleAddedAt !== null &&
