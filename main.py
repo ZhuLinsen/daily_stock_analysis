@@ -1777,6 +1777,27 @@ _ADDRESS_IN_USE_ERRNOS: frozenset[int] = frozenset(
     if isinstance(code, int)
 )
 
+_SKIPPABLE_MULTI_TARGET_BIND_ERRNOS: frozenset[int] = frozenset(
+    code
+    for code in (
+        getattr(errno, "EADDRNOTAVAIL", None),
+        getattr(errno, "WSAEADDRNOTAVAIL", None),
+        getattr(errno, "EAFNOSUPPORT", None),
+        getattr(errno, "WSAEAFNOSUPPORT", None),
+        getattr(errno, "EPROTONOSUPPORT", None),
+        getattr(errno, "WSAEPROTONOSUPPORT", None),
+        47,
+        49,
+        93,
+        97,
+        99,
+        10043,
+        10047,
+        10049,
+    )
+    if isinstance(code, int)
+)
+
 
 def _is_address_in_use_error(exc: BaseException) -> bool:
     """Return True only when ``exc`` represents an address/port-in-use bind conflict."""
@@ -1794,6 +1815,23 @@ def _is_address_in_use_error(exc: BaseException) -> bool:
         or "eaddrinuse" in message
         or "only one usage of each socket address" in message
     )
+
+
+def _is_skippable_multi_target_bind_error(exc: BaseException) -> bool:
+    """Return True when one resolved family/address is unavailable on a multi-address host."""
+    if (
+        not isinstance(exc, OSError)
+        or isinstance(exc, (socket.gaierror, socket.herror))
+        or _is_address_in_use_error(exc)
+    ):
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if isinstance(winerror, int):
+        return winerror in _SKIPPABLE_MULTI_TARGET_BIND_ERRNOS
+    err_no = getattr(exc, "errno", None)
+    if isinstance(err_no, int):
+        return err_no in _SKIPPABLE_MULTI_TARGET_BIND_ERRNOS
+    return False
 
 
 def _probe_api_server_bind(host: str, port: int) -> None:
@@ -1821,18 +1859,17 @@ def _probe_api_server_bind(host: str, port: int) -> None:
     if not targets:
         raise RuntimeError(f"FastAPI server failed to bind {host}:{port}: no bindable address resolved")
 
-    probes: list[socket.socket] = []
+    bound_probes: list[socket.socket] = []
     last_socket_error: OSError | None = None
     try:
         for af, socktype, sockaddr in targets:
             try:
                 probe = socket.socket(af, socktype)
             except OSError as exc:
-                if len(targets) > 1:
+                if len(targets) > 1 and _is_skippable_multi_target_bind_error(exc):
                     last_socket_error = exc
                     continue
                 raise RuntimeError(f"FastAPI server failed to bind {host}:{port}: {exc}") from exc
-            probes.append(probe)
             if (
                 af == socket.AF_INET6
                 and hasattr(socket, "IPPROTO_IPV6")
@@ -1846,15 +1883,28 @@ def _probe_api_server_bind(host: str, port: int) -> None:
             try:
                 probe.bind(sockaddr)
             except OSError as exc:
+                try:
+                    probe.close()
+                except OSError:
+                    pass
                 if _is_address_in_use_error(exc):
                     raise RuntimeError(f"FastAPI port is not available: {host}:{port}") from exc
+                if len(targets) > 1 and _is_skippable_multi_target_bind_error(exc):
+                    last_socket_error = exc
+                    continue
                 raise RuntimeError(f"FastAPI server failed to bind {host}:{port}: {exc}") from exc
-        if not probes and last_socket_error is not None:
+            bound_probes.append(probe)
+        if not bound_probes:
+            detail = (
+                last_socket_error
+                if last_socket_error is not None
+                else "no bindable address resolved"
+            )
             raise RuntimeError(
-                f"FastAPI server failed to bind {host}:{port}: {last_socket_error}"
+                f"FastAPI server failed to bind {host}:{port}: {detail}"
             ) from last_socket_error
     finally:
-        for probe in probes:
+        for probe in bound_probes:
             try:
                 probe.close()
             except OSError:
@@ -2465,7 +2515,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             failure_message = f"Failed to start FastAPI server: {e}"
             logger.error(failure_message)
             if args.serve_only:
-                if not hasattr(logger.error, "assert_called") and not _has_active_console_error_handler(logger):
+                if not _has_active_console_error_handler(logger):
                     sys.stderr.write(f"ERROR: {failure_message}\n")
                     sys.stderr.flush()
                 return 1

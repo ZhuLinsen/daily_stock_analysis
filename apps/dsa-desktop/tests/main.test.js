@@ -5879,6 +5879,176 @@ test('hasBackendPortConflictOutput matches non-English Windows Errno 10048 while
     ),
     false
   );
+  // Earlier unrelated socket conflict on another port or overridden by terminal non-conflict FastAPI failure must return false.
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      [
+        '[Errno 98] Address already in use (metrics 127.0.0.1:9999)',
+        'Failed to start FastAPI server: FastAPI server failed to bind 127.0.0.1:8000: [Errno 13] Permission denied',
+      ].join('\n'),
+      { port: 8000 }
+    ),
+    false
+  );
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      [
+        '[Errno 98] Address already in use',
+        'Failed to start FastAPI server: FastAPI server failed to bind 127.0.0.1:8000: [Errno 13] Permission denied',
+      ].join('\n')
+    ),
+    false
+  );
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      '[Errno 98] Address already in use (metrics 127.0.0.1:9999)',
+      { port: 8000 }
+    ),
+    false
+  );
+  // Timestamped main.py conflict log with bare IPv6 host:port still correlates port 8000 properly.
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      '2026-12-21 00:38:42 | main | ERROR | main.py:2468 | Failed to start FastAPI server: FastAPI port is not available: ::1:8000',
+      { port: 8000 }
+    ),
+    true
+  );
+});
+
+test('desktop startup does not latch portUnavailable on split-chunk non-conflict errors or unrelated port errors, and preserves conflict context when remaining range is exhausted', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-chunk-precedence-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  let readyCallback = null;
+  let scenario = 'split_non_conflict';
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return false; }
+  }
+
+  const fakeNet = {
+    createConnection: ({ port }) => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        if (scenario === 'exhaust_after_conflict' && (port < 8099 || port === 8100)) {
+          socket.emit('connect');
+        } else {
+          socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+        }
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: () => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      process.nextTick(() => {
+        req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'linux',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args) => {
+        const port = Number(args[args.indexOf('--port') + 1]);
+        spawnedPorts.push(port);
+        const proc = new EventEmitter();
+        proc.pid = 7900 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        process.nextTick(() => {
+          if (scenario === 'split_non_conflict') {
+            // Chunk 1 looks like FastAPI port conflict prefix; Chunk 2 finishes the line with gaierror.
+            proc.stderr.emit('data', Buffer.from('FastAPI port is not available: badhost:8000 '));
+            proc.stderr.emit('data', Buffer.from('([Errno -2] Name or service not known)\n'));
+          } else if (scenario === 'unrelated_then_terminal_non_conflict') {
+            proc.stderr.emit('data', Buffer.from('[Errno 98] Address already in use (metrics 127.0.0.1:9999)\n'));
+            proc.stderr.emit(
+              'data',
+              Buffer.from('Failed to start FastAPI server: FastAPI server failed to bind 127.0.0.1:8000: [Errno 13] Permission denied\n')
+            );
+          } else if (scenario === 'exhaust_after_conflict') {
+            // Also verify EOF without trailing newline still flushes properly on close.
+            proc.stderr.emit('data', Buffer.from('FastAPI port is not available: 127.0.0.1:8099'));
+          }
+          proc.exitCode = 1;
+          proc.emit('exit', 1, null);
+          proc.emit('close', 1, null);
+        });
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  // 1. Split-chunk non-conflict error must fail fast on attempt 1.
+  await readyCallback();
+  assert.deepEqual(spawnedPorts, [8000]);
+
+  // 2. Unrelated [Errno 98] followed by terminal non-conflict FastAPI failure must fail fast on attempt 1.
+  spawnedPorts.length = 0;
+  scenario = 'unrelated_then_terminal_non_conflict';
+  const retryHandler = mainModule.__getIpcMainHandler('desktop:retry-startup');
+  await retryHandler();
+  assert.deepEqual(spawnedPorts, [8000]);
+
+  // 3. Conflict on 8099 followed by occupied 8100 preserves prior conflict attempt & range in diagnostic error.
+  spawnedPorts.length = 0;
+  scenario = 'exhaust_after_conflict';
+  await retryHandler();
+  assert.deepEqual(spawnedPorts, [8099]);
+  const exhaustedState = await mainModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(exhaustedState.stage, mainModule.STARTUP_STAGE.ERROR);
+  assert.match(
+    String(exhaustedState.error || ''),
+    /Backend port conflict persisted after 1 attempt\(s\) \(last port 8099, no available port in remaining range 8100-8100 of 8000-8100\)/
+  );
 });
 
 test('findAvailablePort honors shouldAbort immediately without scanning remaining ports', async (t) => {
@@ -5913,8 +6083,9 @@ test('findAvailablePort honors shouldAbort immediately without scanning remainin
   assert.deepEqual(probedPorts, [8000, 8001]);
 });
 
-test('findAvailablePort fails fast on unassignable or unresolvable bind hosts', async (t) => {
+test('findAvailablePort fails fast on unassignable bind hosts and file descriptor exhaustion', async (t) => {
   const boundPorts = [];
+  let simulatedCode = 'EADDRNOTAVAIL';
   const unassignableNet = {
     createConnection: () => {
       const socket = new EventEmitter();
@@ -5930,8 +6101,7 @@ test('findAvailablePort fails fast on unassignable or unresolvable bind hosts', 
       server.listen = (port, host) => {
         boundPorts.push({ port, host });
         process.nextTick(() => {
-          const code = host === '192.0.2.1' ? 'EADDRNOTAVAIL' : 'ENOTFOUND';
-          server.emit('error', Object.assign(new Error(`bind failed (${code})`), { code }));
+          server.emit('error', Object.assign(new Error(`bind failed (${simulatedCode})`), { code: simulatedCode }));
         });
       };
       server.close = (cb) => { if (cb) cb(); };
@@ -5945,6 +6115,14 @@ test('findAvailablePort fails fast on unassignable or unresolvable bind hosts', 
     /Cannot bind backend host 192\.0\.2\.1/
   );
   assert.deepEqual(boundPorts, [{ port: 8000, host: '192.0.2.1' }]);
+
+  boundPorts.length = 0;
+  simulatedCode = 'EMFILE';
+  await assert.rejects(
+    () => failFastModule.findAvailablePort(8000, 8100, '127.0.0.1'),
+    /Port availability check failed on 127\.0\.0\.1:8000/
+  );
+  assert.deepEqual(boundPorts, [{ port: 8000, host: '127.0.0.1' }]);
 });
 
 function resolveTestPythonBinary() {
@@ -5964,6 +6142,22 @@ function resolveTestPythonBinary() {
     }
   }
   return null;
+}
+
+function canImportRealMainAndUvicorn(pythonBin, repoRoot) {
+  if (!pythonBin) {
+    return false;
+  }
+  try {
+    execFileSync(pythonBin, ['-c', 'import main, uvicorn'], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    return true;
+  } catch (_error) {
+    return false;
+  }
 }
 
 function writeRealPythonBackendHarness(harnessPath) {
@@ -5998,6 +6192,18 @@ function writeRealPythonBackendHarness(harnessPath) {
       '        await send({"type": "http.response.start", "status": 200, "headers": resp_headers})',
       '        await send({"type": "http.response.body", "body": b"{\\"status\\":\\"ok\\"}"})',
       '    return app',
+      '',
+      'def _install_api_app_stubs():',
+      '    api_pkg = types.ModuleType("api")',
+      '    api_app_mod = types.ModuleType("api.app")',
+      '    api_app_mod.app = _build_health_asgi_app()',
+      '    api_mw_pkg = types.ModuleType("api.middlewares")',
+      '    api_sec_mod = types.ModuleType("api.middlewares.security_guard")',
+      '    api_sec_mod.uvicorn_proxy_kwargs = lambda: {}',
+      '    sys.modules["api"] = api_pkg',
+      '    sys.modules["api.app"] = api_app_mod',
+      '    sys.modules["api.middlewares"] = api_mw_pkg',
+      '    sys.modules["api.middlewares.security_guard"] = api_sec_mod',
       '',
       'def _install_stdlib_uvicorn_fallback():',
       '    uv_mod = types.ModuleType("uvicorn")',
@@ -6061,30 +6267,16 @@ function writeRealPythonBackendHarness(harnessPath) {
       '    uv_mod.Server = Server',
       '    sys.modules["uvicorn"] = uv_mod',
       '',
-      'def _load_real_main_functions():',
-      '    if os.environ.get("DSA_TEST_FORCE_STDLIB_UVICORN") == "1":',
-      '        _install_stdlib_uvicorn_fallback()',
-      '    else:',
-      '        try:',
-      '            import uvicorn  # noqa: F401',
-      '        except ImportError:',
-      '            _install_stdlib_uvicorn_fallback()',
-      '    api_pkg = types.ModuleType("api")',
-      '    api_app_mod = types.ModuleType("api.app")',
-      '    api_app_mod.app = _build_health_asgi_app()',
-      '    api_mw_pkg = types.ModuleType("api.middlewares")',
-      '    api_sec_mod = types.ModuleType("api.middlewares.security_guard")',
-      '    api_sec_mod.uvicorn_proxy_kwargs = lambda: {}',
-      '    sys.modules["api"] = api_pkg',
-      '    sys.modules["api.app"] = api_app_mod',
-      '    sys.modules["api.middlewares"] = api_mw_pkg',
-      '    sys.modules["api.middlewares.security_guard"] = api_sec_mod',
+      'def _load_ast_fallback_module():',
+      '    _install_stdlib_uvicorn_fallback()',
+      '    _install_api_app_stubs()',
       '    src_text = (repo_root / "main.py").read_text(encoding="utf-8")',
       '    tree = ast.parse(src_text, filename=str(repo_root / "main.py"))',
-      '    wanted_funcs = {"_is_address_in_use_error", "_probe_api_server_bind", "_has_active_console_error_handler", "start_api_server"}',
+      '    wanted_consts = {"_ADDRESS_IN_USE_ERRNOS", "_SKIPPABLE_MULTI_TARGET_BIND_ERRNOS"}',
+      '    wanted_funcs = {"_is_address_in_use_error", "_is_skippable_multi_target_bind_error", "_probe_api_server_bind", "_has_active_console_error_handler", "start_api_server"}',
       '    selected = []',
       '    for node in tree.body:',
-      '        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "_ADDRESS_IN_USE_ERRNOS":',
+      '        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted_consts:',
       '            selected.append(node)',
       '        elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:',
       '            selected.append(node)',
@@ -6101,12 +6293,12 @@ function writeRealPythonBackendHarness(harnessPath) {
       '    parser.add_argument("--host", default="127.0.0.1")',
       '    parser.add_argument("--port", type=int, required=True)',
       '    args, _ = parser.parse_known_args()',
-      '    logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(levelname)s %(message)s")',
       '    state_path = Path(os.environ["DSA_TEST_STATE_FILE"])',
       '    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"attempt": 0}',
       '    state["attempt"] += 1',
       '    state_path.write_text(json.dumps(state), encoding="utf-8")',
       '    mode = os.environ.get("DSA_TEST_HARNESS_MODE", "conflict_chain")',
+      '    force_stdlib = os.environ.get("DSA_TEST_FORCE_STDLIB_UVICORN") == "1"',
       '    blocker = None',
       '    try:',
       '        target_host = "nonexistent-host.invalid" if mode == "bad_bind_host" else args.host',
@@ -6118,11 +6310,44 @@ function writeRealPythonBackendHarness(harnessPath) {
       '                blocker = candidate',
       '            except OSError:',
       '                candidate.close()',
-      '        dsa_main = _load_real_main_functions()',
+      '        if not force_stdlib:',
+      '            _install_api_app_stubs()',
+      '            import uvicorn  # noqa: F401 - require real installed uvicorn in full CLI test',
+      '            import main as dsa_main',
+      '            dsa_main.prepare_webui_frontend_assets = lambda: True',
+      '            orig_setup = dsa_main._setup_runtime_logging',
+      '            def _setup_with_critical_console(*s_args, **s_kwargs):',
+      '                orig_setup(*s_args, **s_kwargs)',
+      '                if os.environ.get("DSA_TEST_SUPPRESS_CONSOLE_ERROR") == "1":',
+      '                    for handler in logging.getLogger().handlers:',
+      '                        handler.setLevel(logging.CRITICAL)',
+      '            dsa_main._setup_runtime_logging = _setup_with_critical_console',
+      '            if mode == "bad_bind_host":',
+      '                host_idx = sys.argv.index("--host")',
+      '                sys.argv[host_idx + 1] = target_host',
+      '            elif mode == "conflict_chain" and state["attempt"] == 2:',
+      '                orig_probe = dsa_main._probe_api_server_bind',
+      '                def _probe_then_steal(h, p):',
+      '                    nonlocal blocker',
+      '                    orig_probe(h, p)',
+      '                    candidate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)',
+      '                    try:',
+      '                        candidate.bind((h, p))',
+      '                        candidate.listen(1)',
+      '                        blocker = candidate',
+      '                    except OSError:',
+      '                        candidate.close()',
+      '                dsa_main._probe_api_server_bind = _probe_then_steal',
+      '            return dsa_main.main()',
+      '',
+      '        dsa_ast = _load_ast_fallback_module()',
+      '        root_logger = logging.getLogger()',
+      '        root_logger.handlers.clear()',
+      '        root_logger.setLevel(logging.CRITICAL)',
       '        cfg = types.SimpleNamespace(log_level=os.environ.get("LOG_LEVEL", "CRITICAL"))',
       '        if mode == "conflict_chain" and state["attempt"] == 2:',
-      '            orig_probe = dsa_main._probe_api_server_bind',
-      '            def _probe_then_steal(h, p):',
+      '            orig_probe = dsa_ast._probe_api_server_bind',
+      '            def _probe_then_steal_ast(h, p):',
       '                nonlocal blocker',
       '                orig_probe(h, p)',
       '                candidate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)',
@@ -6132,13 +6357,12 @@ function writeRealPythonBackendHarness(harnessPath) {
       '                    blocker = candidate',
       '                except OSError:',
       '                    candidate.close()',
-      '            dsa_main._probe_api_server_bind = _probe_then_steal',
+      '            dsa_ast._probe_api_server_bind = _probe_then_steal_ast',
       '        try:',
-      '            dsa_main.start_api_server(host=target_host, port=args.port, config=cfg)',
+      '            dsa_ast.start_api_server(host=target_host, port=args.port, config=cfg)',
       '        except Exception as exc:',
       '            msg = f"Failed to start FastAPI server: {exc}"',
-      '            logging.getLogger("main").error(msg)',
-      '            if not dsa_main._has_active_console_error_handler(logging.getLogger("main")):',
+      '            if not dsa_ast._has_active_console_error_handler(logging.getLogger("main")):',
       '                sys.stderr.write(f"ERROR: {msg}\\n")',
       '                sys.stderr.flush()',
       '            return 1',
@@ -6155,19 +6379,22 @@ function writeRealPythonBackendHarness(harnessPath) {
   );
 }
 
-test('real Python backend startup retries pre-bind and LOG_LEVEL=CRITICAL Uvicorn secondary bind conflicts', async (t) => {
+test('real main.py CLI + Uvicorn startup retries pre-bind and LOG_LEVEL=CRITICAL secondary bind conflicts via stderr fallback', async (t) => {
   const pythonBin = resolveTestPythonBinary();
-  assert.ok(pythonBin, 'python >= 3.10 is required for real backend port conflict integration test');
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
+  if (!canImportRealMainAndUvicorn(pythonBin, repoRoot)) {
+    t.skip('Full Python backend dependencies (main + uvicorn) are not installed in this Node-only environment');
+    return;
+  }
 
   const realChildProcess = require('node:child_process');
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-real-py-conflict-'));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-real-cli-conflict-'));
   const userDataDir = path.join(tempRoot, 'userData');
   fs.mkdirSync(userDataDir, { recursive: true });
   t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
 
   fs.writeFileSync(path.join(userDataDir, '.env'), 'LOG_LEVEL=CRITICAL\n', 'utf-8');
 
-  const repoRoot = path.resolve(__dirname, '..', '..', '..');
   const stateFile = path.join(tempRoot, 'attempt_state.json');
   const harnessPath = path.join(tempRoot, 'real_backend_harness.py');
   writeRealPythonBackendHarness(harnessPath);
@@ -6204,9 +6431,10 @@ test('real Python backend startup retries pre-bind and LOG_LEVEL=CRITICAL Uvicor
     childProcess: {
       ...realChildProcess,
       spawn: (_cmd, args, options) => {
+        const serveOnlyIdx = args.indexOf('--serve-only');
         const portIdx = args.indexOf('--port');
         conflictSpawnedPorts.push(Number(args[portIdx + 1]));
-        const forwardArgs = ['-X', 'utf8', harnessPath, ...args.slice(portIdx - 2)];
+        const forwardArgs = ['-X', 'utf8', harnessPath, ...args.slice(serveOnlyIdx)];
         return realChildProcess.spawn(pythonBin, forwardArgs, {
           ...options,
           env: {
@@ -6214,6 +6442,7 @@ test('real Python backend startup retries pre-bind and LOG_LEVEL=CRITICAL Uvicor
             DSA_TEST_REPO_ROOT: repoRoot,
             DSA_TEST_STATE_FILE: stateFile,
             DSA_TEST_HARNESS_MODE: 'conflict_chain',
+            DSA_TEST_SUPPRESS_CONSOLE_ERROR: '1',
           },
         });
       },
@@ -6255,19 +6484,22 @@ test('real Python backend startup retries pre-bind and LOG_LEVEL=CRITICAL Uvicor
   await mainModule.stopBackend();
 });
 
-test('real Python backend startup fails fast on address resolution errors without port retries', async (t) => {
+test('real main.py CLI startup fails fast on address resolution errors without port retries', async (t) => {
   const pythonBin = resolveTestPythonBinary();
-  assert.ok(pythonBin, 'python >= 3.10 is required for real backend bad-host integration test');
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
+  if (!canImportRealMainAndUvicorn(pythonBin, repoRoot)) {
+    t.skip('Full Python backend dependencies (main + uvicorn) are not installed in this Node-only environment');
+    return;
+  }
 
   const realChildProcess = require('node:child_process');
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-real-py-badhost-'));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-real-cli-badhost-'));
   const badHostUserData = path.join(tempRoot, 'userDataBadHost');
   fs.mkdirSync(badHostUserData, { recursive: true });
   t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
 
   fs.writeFileSync(path.join(badHostUserData, '.env'), 'LOG_LEVEL=CRITICAL\n', 'utf-8');
 
-  const repoRoot = path.resolve(__dirname, '..', '..', '..');
   const badHostStateFile = path.join(tempRoot, 'bad_host_state.json');
   const harnessPath = path.join(tempRoot, 'real_backend_harness.py');
   writeRealPythonBackendHarness(harnessPath);
@@ -6298,9 +6530,10 @@ test('real Python backend startup fails fast on address resolution errors withou
     childProcess: {
       ...realChildProcess,
       spawn: (_cmd, args, options) => {
+        const serveOnlyIdx = args.indexOf('--serve-only');
         const portIdx = args.indexOf('--port');
         badHostSpawnedPorts.push(Number(args[portIdx + 1]));
-        const forwardArgs = ['-X', 'utf8', harnessPath, ...args.slice(portIdx - 2)];
+        const forwardArgs = ['-X', 'utf8', harnessPath, ...args.slice(serveOnlyIdx)];
         return realChildProcess.spawn(pythonBin, forwardArgs, {
           ...options,
           env: {
@@ -6308,7 +6541,7 @@ test('real Python backend startup fails fast on address resolution errors withou
             DSA_TEST_REPO_ROOT: repoRoot,
             DSA_TEST_STATE_FILE: badHostStateFile,
             DSA_TEST_HARNESS_MODE: 'bad_bind_host',
-            DSA_TEST_FORCE_STDLIB_UVICORN: '1',
+            DSA_TEST_SUPPRESS_CONSOLE_ERROR: '1',
           },
         });
       },
@@ -6334,4 +6567,97 @@ test('real Python backend startup fails fast on address resolution errors withou
   const errorState = await badHostModule.__getIpcMainHandler('desktop:get-startup-state')();
   assert.equal(errorState.stage, badHostModule.STARTUP_STAGE.ERROR);
   assert.doesNotMatch(String(errorState.error || ''), /Backend port conflict persisted/);
+});
+
+test('bare-Python stdlib fallback exercises AST-extracted start_api_server conflicts and bad-host fail-fast for Node-only CI', async (t) => {
+  const pythonBin = resolveTestPythonBinary();
+  assert.ok(pythonBin, 'python >= 3.10 is required for bare-Python stdlib port conflict test');
+
+  const realChildProcess = require('node:child_process');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-bare-py-conflict-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  fs.writeFileSync(path.join(userDataDir, '.env'), 'LOG_LEVEL=CRITICAL\n', 'utf-8');
+
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
+  const stateFile = path.join(tempRoot, 'attempt_state.json');
+  const harnessPath = path.join(tempRoot, 'real_backend_harness.py');
+  writeRealPythonBackendHarness(harnessPath);
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.loadedUrls = [];
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL(url) {
+      this.loadedUrls.push(url);
+      return Promise.resolve();
+    }
+    isDestroyed() { return false; }
+  }
+
+  const conflictSpawnedPorts = [];
+  let readyCallback = null;
+  const mainModule = loadMainModule(t, {
+    platform: process.platform,
+    browserWindow: FakeWindow,
+    childProcess: {
+      ...realChildProcess,
+      spawn: (_cmd, args, options) => {
+        const serveOnlyIdx = args.indexOf('--serve-only');
+        const portIdx = args.indexOf('--port');
+        conflictSpawnedPorts.push(Number(args[portIdx + 1]));
+        const forwardArgs = ['-X', 'utf8', harnessPath, ...args.slice(serveOnlyIdx)];
+        return realChildProcess.spawn(pythonBin, forwardArgs, {
+          ...options,
+          env: {
+            ...options.env,
+            DSA_TEST_REPO_ROOT: repoRoot,
+            DSA_TEST_STATE_FILE: stateFile,
+            DSA_TEST_HARNESS_MODE: 'conflict_chain',
+            DSA_TEST_FORCE_STDLIB_UVICORN: '1',
+          },
+        });
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(async () => {
+    mainModule.__setDesktopUpdateCheckerForTest(null);
+    await mainModule.stopBackend();
+  });
+
+  await readyCallback();
+
+  assert.equal(conflictSpawnedPorts.length, 3);
+  const readyState = await mainModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(readyState.stage, mainModule.STARTUP_STAGE.READY);
+  assert.equal(readyState.port, conflictSpawnedPorts[2]);
+  await mainModule.stopBackend();
 });

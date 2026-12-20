@@ -87,10 +87,14 @@ const DESKTOP_FATAL_BIND_HOST_ERROR_CODES = Object.freeze(
     'ENOTFOUND',
   ])
 );
+const DESKTOP_FATAL_PORT_CHECK_ERROR_CODES = Object.freeze(new Set(['EMFILE', 'ENFILE']));
+const DESKTOP_BACKEND_TERMINAL_NON_CONFLICT_PATTERN =
+  /FastAPI server (?:failed to (?:bind|start:?)|exited during startup:)|Failed to start FastAPI server:(?!\s*FastAPI port is not available:)/i;
 const DESKTOP_BACKEND_NON_CONFLICT_BIND_PATTERN =
-  /\b(?:gaierror|getaddrinfo\s+failed|name or service not known|nodename nor servname provided|temporary failure in name resolution|address family for hostname not supported|cannot assign requested address|eaddrnotavail)\b|(?:winerror|errno)\s*(?:49|99|10049|11001|11002|11004|-2|-3|-5|-8|-9)\b/i;
+  /\b(?:gaierror|getaddrinfo\s+failed|name or service not known|nodename nor servname provided|temporary failure in name resolution|address family for hostname not supported|cannot assign requested address|eaddrnotavail|permission denied|eacces)\b|(?:winerror|errno)\s*(?:13|49|99|10013|10049|11001|11002|11004|-2|-3|-5|-8|-9)\b/i;
+const DESKTOP_BACKEND_EXPLICIT_PORT_CONFLICT_PATTERN = /FastAPI port is not available:/i;
 const DESKTOP_BACKEND_PORT_CONFLICT_PATTERNS = Object.freeze([
-  /FastAPI port is not available:/i,
+  DESKTOP_BACKEND_EXPLICIT_PORT_CONFLICT_PATTERN,
   /\[(?:errno|winerror)\s*(?:48|98|10048)\b\][^\r\n]*error while attempting to bind on address/i,
   /error while attempting to bind on address[^\r\n]*(?:address already in use|(?:winerror|errno)\s*(?:48|98|10048)\b|eaddrinuse|only one usage of each socket address|通常每个套接字地址)/i,
   /\[(?:errno\s*(?:48|98)|(?:errno|winerror)\s*10048)\b\][^\r\n]*(?:address already in use|eaddrinuse|only one usage of each socket address|通常每个套接字地址)/i,
@@ -2222,17 +2226,124 @@ function isLoopbackProbeHost(host) {
   return LOOPBACK_PROBE_HOSTS.has(stripIpv6Brackets(host).toLowerCase());
 }
 
-function hasBackendPortConflictOutput(text) {
+function extractReferencedSocketPorts(line) {
+  const ports = new Set();
+  const patterns = [
+    /FastAPI (?:port is not available:|server failed to (?:bind|start:?)|server exited during startup:)\s*\S+:(\d{1,5})\b/gi,
+    /\(\s*['"][^'"]*['"]\s*,\s*(\d{1,5})\s*[,)]/g,
+    /(?:\b(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-fA-F:%]+\]|\blocalhost):(\d{1,5})\b/gi,
+  ];
+  for (const pattern of patterns) {
+    let match = pattern.exec(line);
+    while (match) {
+      const parsed = Number(match[1]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+        ports.add(parsed);
+      }
+      match = pattern.exec(line);
+    }
+  }
+  return Array.from(ports);
+}
+
+function hasMismatchedReferencedPort(line, expectedPort) {
+  if (!Number.isInteger(expectedPort) || expectedPort <= 0) {
+    return false;
+  }
+  const referencedPorts = extractReferencedSocketPorts(line);
+  return referencedPorts.length > 0 && !referencedPorts.includes(expectedPort);
+}
+
+function createBackendPortConflictTracker({ port = null } = {}) {
+  const expectedPort = Number.isInteger(port) && port > 0 ? port : null;
+  let sawGenericConflict = false;
+  let terminalOutcome = null;
+  const lineBuffers = { stdout: '', stderr: '' };
+
+  const observeLine = (rawLine) => {
+    const line = String(rawLine || '').trim();
+    if (!line) {
+      return;
+    }
+    const mismatchedPort = hasMismatchedReferencedPort(line, expectedPort);
+    if (DESKTOP_BACKEND_TERMINAL_NON_CONFLICT_PATTERN.test(line)) {
+      if (!mismatchedPort) {
+        terminalOutcome = 'non_conflict';
+      }
+      return;
+    }
+    const hasNonConflictMarker = DESKTOP_BACKEND_NON_CONFLICT_BIND_PATTERN.test(line);
+    if (hasNonConflictMarker) {
+      if (
+        !mismatchedPort &&
+        (DESKTOP_BACKEND_EXPLICIT_PORT_CONFLICT_PATTERN.test(line) ||
+          /error while attempting to bind on address/i.test(line))
+      ) {
+        terminalOutcome = 'non_conflict';
+      }
+      return;
+    }
+    if (mismatchedPort) {
+      return;
+    }
+    if (DESKTOP_BACKEND_EXPLICIT_PORT_CONFLICT_PATTERN.test(line)) {
+      terminalOutcome = 'conflict';
+      return;
+    }
+    if (DESKTOP_BACKEND_PORT_CONFLICT_PATTERNS.some((pattern) => pattern.test(line))) {
+      sawGenericConflict = true;
+    }
+  };
+
+  const pushChunk = (chunkText, streamKey = 'stdout') => {
+    if (!chunkText) {
+      return;
+    }
+    const key = streamKey === 'stderr' ? 'stderr' : 'stdout';
+    const combined = `${lineBuffers[key]}${chunkText}`;
+    const parts = combined.split(/\r?\n/);
+    lineBuffers[key] = parts.pop() ?? '';
+    for (const part of parts) {
+      observeLine(part);
+    }
+  };
+
+  const flush = () => {
+    for (const key of ['stdout', 'stderr']) {
+      if (lineBuffers[key]) {
+        const trailing = lineBuffers[key];
+        lineBuffers[key] = '';
+        observeLine(trailing);
+      }
+    }
+  };
+
+  const isPortUnavailable = () => {
+    if (terminalOutcome === 'conflict') {
+      return true;
+    }
+    if (terminalOutcome === 'non_conflict') {
+      return false;
+    }
+    return sawGenericConflict;
+  };
+
+  return {
+    observeLine,
+    pushChunk,
+    flush,
+    isPortUnavailable,
+  };
+}
+
+function hasBackendPortConflictOutput(text, { port = null } = {}) {
   if (!text) {
     return false;
   }
-  const lines = String(text).split(/\r?\n/);
-  return lines.some(
-    (line) =>
-      Boolean(line) &&
-      !DESKTOP_BACKEND_NON_CONFLICT_BIND_PATTERN.test(line) &&
-      DESKTOP_BACKEND_PORT_CONFLICT_PATTERNS.some((pattern) => pattern.test(line))
-  );
+  const tracker = createBackendPortConflictTracker({ port });
+  tracker.pushChunk(String(text), 'stdout');
+  tracker.flush();
+  return tracker.isPortUnavailable();
 }
 
 function resolvePortProbeHosts(bindHost) {
@@ -2317,14 +2428,28 @@ function canBindPort(port, bindHost) {
       }
       resolve(available);
     };
-    server.once('error', (error) => {
+    const buildFatalBindCheckError = (error) => {
       const code = error && typeof error.code === 'string' ? error.code : '';
       if (code && DESKTOP_FATAL_BIND_HOST_ERROR_CODES.has(code)) {
         const hostError = new Error(
           `Cannot bind backend host ${listenHost}: ${error.message || code}`
         );
         hostError.code = code;
-        finish(false, hostError);
+        return hostError;
+      }
+      if (code && DESKTOP_FATAL_PORT_CHECK_ERROR_CODES.has(code)) {
+        const resourceError = new Error(
+          `Port availability check failed on ${listenHost}:${port}: ${error.message || code}`
+        );
+        resourceError.code = code;
+        return resourceError;
+      }
+      return null;
+    };
+    server.once('error', (error) => {
+      const fatalError = buildFatalBindCheckError(error);
+      if (fatalError) {
+        finish(false, fatalError);
         return;
       }
       finish(false);
@@ -2335,13 +2460,9 @@ function canBindPort(port, bindHost) {
     try {
       server.listen(port, listenHost);
     } catch (error) {
-      const code = error && typeof error.code === 'string' ? error.code : '';
-      if (code && DESKTOP_FATAL_BIND_HOST_ERROR_CODES.has(code)) {
-        const hostError = new Error(
-          `Cannot bind backend host ${listenHost}: ${error.message || code}`
-        );
-        hostError.code = code;
-        finish(false, hostError);
+      const fatalError = buildFatalBindCheckError(error);
+      if (fatalError) {
+        finish(false, fatalError);
         return;
       }
       finish(false);
@@ -2631,26 +2752,9 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
     });
   }
 
-  let portUnavailable = false;
-  const maxOutputTailLength = 512;
-  let stdoutTail = '';
-  let stderrTail = '';
-  const trackPortUnavailableOutput = (chunkText, isStderr) => {
-    if (portUnavailable || !chunkText) {
-      return;
-    }
-    const previousTail = isStderr ? stderrTail : stdoutTail;
-    const combined = `${previousTail}${chunkText}`;
-    if (hasBackendPortConflictOutput(combined)) {
-      portUnavailable = true;
-    }
-    const nextTail = combined.slice(-maxOutputTailLength);
-    if (isStderr) {
-      stderrTail = nextTail;
-    } else {
-      stdoutTail = nextTail;
-    }
-  };
+  const portConflictTracker = createBackendPortConflictTracker({ port: Number(port) });
+  let stdoutDecoder = null;
+  let stderrDecoder = null;
 
   let outputDrained = !backendProcess;
   let resolveOutputDrain = null;
@@ -2661,7 +2765,23 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
     }
     resolveOutputDrain = resolve;
   });
+  const flushRemainingDecoders = () => {
+    if (stdoutDecoder) {
+      const tail = stdoutDecoder.decode();
+      if (tail) {
+        portConflictTracker.pushChunk(tail, 'stdout');
+      }
+    }
+    if (stderrDecoder) {
+      const tail = stderrDecoder.decode();
+      if (tail) {
+        portConflictTracker.pushChunk(tail, 'stderr');
+      }
+    }
+    portConflictTracker.flush();
+  };
   const markOutputDrained = () => {
+    flushRemainingDecoders();
     if (outputDrained) {
       return;
     }
@@ -2675,7 +2795,10 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
       return Promise.resolve();
     }
     return new Promise((resolve) => {
-      const timer = setTimeout(resolve, timeoutMs);
+      const timer = setTimeout(() => {
+        portConflictTracker.flush();
+        resolve();
+      }, timeoutMs);
       outputDrainPromise.then(() => {
         clearTimeout(timer);
         resolve();
@@ -2686,8 +2809,8 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
   if (backendProcess) {
     let firstStdoutLogged = false;
     let firstStderrLogged = false;
-    const stdoutDecoder = new TextDecoder('utf-8', { fatal: false });
-    const stderrDecoder = new TextDecoder('utf-8', { fatal: false });
+    stdoutDecoder = new TextDecoder('utf-8', { fatal: false });
+    stderrDecoder = new TextDecoder('utf-8', { fatal: false });
 
     backendProcess.once('spawn', () => {
       logLine(`[backend] spawned pid=${backendProcess.pid} in ${Date.now() - launchStartedAt}ms`);
@@ -2703,7 +2826,7 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
         logLine(`[backend] first stdout after ${Date.now() - launchStartedAt}ms`);
       }
       const rawDecoded = decodeBackendOutputRaw(data, stdoutDecoder);
-      trackPortUnavailableOutput(rawDecoded, false);
+      portConflictTracker.pushChunk(rawDecoded, 'stdout');
       logLine(`[backend] ${rawDecoded.trim()}`);
     });
     backendProcess.stderr.on('data', (data) => {
@@ -2712,7 +2835,7 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
         logLine(`[backend] first stderr after ${Date.now() - launchStartedAt}ms`);
       }
       const rawDecoded = decodeBackendOutputRaw(data, stderrDecoder);
-      trackPortUnavailableOutput(rawDecoded, true);
+      portConflictTracker.pushChunk(rawDecoded, 'stderr');
       logLine(`[backend] ${rawDecoded.trim()}`);
     });
     backendProcess.on('exit', (code, signal) => {
@@ -2730,7 +2853,7 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
     command: launchCommand,
     cwd: launchCwd,
     sessionToken: launchSessionToken,
-    isPortUnavailable: () => portUnavailable,
+    isPortUnavailable: () => portConflictTracker.isPortUnavailable(),
     waitForOutputDrain,
   };
 }
@@ -3689,6 +3812,12 @@ async function runDesktopStartupSequence({
     let port = startPortMin;
     let launchSessionToken = '';
     let healthInfo = null;
+    let lastBackendPortConflict = null;
+
+    const buildExhaustedAfterConflictError = () =>
+      new Error(
+        `Backend port conflict persisted after ${lastBackendPortConflict.attempt} attempt(s) (last port ${lastBackendPortConflict.port}, no available port in remaining range ${nextStartPort}-${startPortMax} of ${startPortMin}-${startPortMax}): ${lastBackendPortConflict.message}`
+      );
 
     for (let portAttempt = 1; portAttempt <= DESKTOP_STARTUP_PORT_RETRY_LIMIT; portAttempt += 1) {
       if (isStartupAborted()) {
@@ -3709,13 +3838,27 @@ async function runDesktopStartupSequence({
       const portFindStartedAt = Date.now();
       desktopBackendOrigin = '';
       desktopSessionToken = '';
-      port = await findAvailablePort(nextStartPort, startPortMax, backendBindHost, {
-        shouldAbort: isStartupAborted,
-      });
+      try {
+        port = await findAvailablePort(nextStartPort, startPortMax, backendBindHost, {
+          shouldAbort: isStartupAborted,
+        });
+      } catch (portFindError) {
+        if (
+          lastBackendPortConflict &&
+          portFindError &&
+          portFindError.message === 'No available port'
+        ) {
+          throw buildExhaustedAfterConflictError();
+        }
+        throw portFindError;
+      }
       if (isStartupAborted()) {
         return desktopStartupState;
       }
       if (!Number.isInteger(port)) {
+        if (lastBackendPortConflict) {
+          throw buildExhaustedAfterConflictError();
+        }
         throw new Error('No available port');
       }
       logStartup(`Using port ${port} (selected in ${Date.now() - portFindStartedAt}ms)`);
@@ -3891,6 +4034,11 @@ async function runDesktopStartupSequence({
           portAttempt < DESKTOP_STARTUP_PORT_RETRY_LIMIT;
 
         if (canRetryNextPort) {
+          lastBackendPortConflict = {
+            attempt: portAttempt,
+            port,
+            message: healthError.message,
+          };
           logStartup(
             `Backend reported port ${port} unavailable; retrying on port >= ${port + 1} (attempt ${portAttempt + 1}/${DESKTOP_STARTUP_PORT_RETRY_LIMIT})`
           );

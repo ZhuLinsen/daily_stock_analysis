@@ -561,6 +561,85 @@ class MainScheduleModeTestCase(unittest.TestCase):
             [(socket.AF_INET6, socket.SOCK_STREAM, ("fd00::2", 8000, 0, 0))],
         )
 
+        # 4. Multi-address host (e.g. localhost in IPv4-only Docker where ::1 raises EADDRNOTAVAIL)
+        # succeeds in either address order when at least one address binds, fails with bind error if
+        # all addresses are unavailable, and still fails immediately on EADDRINUSE or EACCES.
+        dual_targets_v6_first = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 8000, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8000)),
+        ]
+        dual_targets_v4_first = list(reversed(dual_targets_v6_first))
+
+        for addr_order in (dual_targets_v6_first, dual_targets_v4_first):
+            events: list[tuple[str, int, object]] = []
+
+            class _DualStackProbeSocket:
+                def __init__(self, af: int, socktype: int) -> None:
+                    self._af = af
+
+                def setsockopt(self, *args) -> None:
+                    return None
+
+                def bind(self, address) -> None:
+                    if self._af == socket.AF_INET6:
+                        raise OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+                    events.append(("bound", self._af, address))
+
+                def close(self) -> None:
+                    events.append(("closed", self._af, None))
+
+            with patch("socket.getaddrinfo", return_value=addr_order), patch(
+                "socket.socket", side_effect=_DualStackProbeSocket
+            ):
+                main._probe_api_server_bind("localhost", 8000)
+
+            self.assertIn(("bound", socket.AF_INET, ("127.0.0.1", 8000)), events)
+            self.assertEqual(events.count(("closed", socket.AF_INET6, None)), 1)
+            self.assertEqual(events.count(("closed", socket.AF_INET, None)), 1)
+
+        class _AllUnavailableSocket:
+            def __init__(self, af: int, socktype: int) -> None:
+                self._af = af
+
+            def setsockopt(self, *args) -> None:
+                return None
+
+            def bind(self, address) -> None:
+                raise OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+
+            def close(self) -> None:
+                return None
+
+        with patch("socket.getaddrinfo", return_value=dual_targets_v6_first), patch(
+            "socket.socket", side_effect=_AllUnavailableSocket
+        ):
+            with self.assertRaises(RuntimeError) as all_unavail_exc:
+                main._probe_api_server_bind("localhost", 8000)
+        self.assertIn("FastAPI server failed to bind localhost:8000", str(all_unavail_exc.exception))
+        self.assertNotIn("FastAPI port is not available", str(all_unavail_exc.exception))
+
+        class _V6UnavailV4BusySocket:
+            def __init__(self, af: int, socktype: int) -> None:
+                self._af = af
+
+            def setsockopt(self, *args) -> None:
+                return None
+
+            def bind(self, address) -> None:
+                if self._af == socket.AF_INET6:
+                    raise OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+                raise OSError(errno.EADDRINUSE, "Address already in use")
+
+            def close(self) -> None:
+                return None
+
+        with patch("socket.getaddrinfo", return_value=dual_targets_v6_first), patch(
+            "socket.socket", side_effect=_V6UnavailV4BusySocket
+        ):
+            with self.assertRaises(RuntimeError) as busy_exc:
+                main._probe_api_server_bind("localhost", 8000)
+        self.assertEqual(str(busy_exc.exception), "FastAPI port is not available: localhost:8000")
+
     def test_start_api_server_real_uvicorn_conflicts_under_critical_log_level(self) -> None:
         config = self._make_config(log_level="CRITICAL")
 
