@@ -20,12 +20,7 @@ PAGE_MARKER_SAFE_BYTES = 16 # "\n\n📄 9999/9999"
 PAGE_MARKER_SAFE_LEN = 13   # "\n\n📄 9999/9999"
 MIN_MAX_WORDS = 10
 MIN_MAX_BYTES = 40
-FENCED_CODE_BLOCK_RE = re.compile(
-    r"(^ {0,3}(?:(?P<bt>`{3,})[^`\r\n]*|(?P<tilde>~{3,})[^\r\n]*)\r?\n"
-    r"(?:.*?\r?\n)?"
-    r"^ {0,3}(?(bt)(?P=bt)`*|(?P=tilde)~*)[ \t]*\r?$)",
-    re.MULTILINE | re.DOTALL,
-)
+FENCED_CODE_BLOCK_RE = re.compile(r"(^```[^\n]*\n.*?^```[ \t]*$)", re.MULTILINE | re.DOTALL)
 FENCED_CODE_BLOCK_PLACEHOLDER = "@@DSA_FENCED_CODE_BLOCK_{}@@"
 HIDDEN_MARKDOWN_METADATA_RE = re.compile(
     r"^\[dsa-[^\]]+\]:\s+#\s+\([^)\n]*\)\s*$",
@@ -1376,15 +1371,40 @@ def slice_at_max_bytes(text: str, max_bytes: int) -> tuple[str, str]:
     return truncated, text[len(truncated):]
 
 
+def _parse_commonmark_fence_line(line: str) -> Tuple[str, int, bool]:
+    """Return ``(fence_char, fence_len, is_closing)`` for a CommonMark fence line.
+
+    Matches 0-3 leading ASCII spaces followed by 3+ backticks or 3+ tildes.
+    Backtick opening fences cannot contain backticks in their info string.
+    Closing fences allow only optional spaces/tabs after the fence run.
+    Returns ``("", 0, False)`` when ``line`` is not a fence line.
+    """
+    lead = len(line) - len(line.lstrip(" "))
+    if lead > 3 or lead >= len(line):
+        return "", 0, False
+    ch = line[lead]
+    if ch not in ("`", "~"):
+        return "", 0, False
+    rest = line[lead:]
+    fence_len = len(rest) - len(rest.lstrip(ch))
+    if fence_len < 3:
+        return "", 0, False
+    info = rest[fence_len:]
+    if ch == "`" and "`" in info:
+        return "", 0, False
+    is_closing = not info.strip(" \t")
+    return ch, fence_len, is_closing
+
+
 def _format_feishu_markdown_entries_unprotected(
-    content: str,
+    raw_lines: List[str],
     *,
     group_wide_rows: bool = False,
 ) -> List[str]:
     entries: List[str] = []
     table_buffer: List[str] = []
 
-    for raw_line in content.splitlines():
+    for raw_line in raw_lines:
         line = raw_line.rstrip()
 
         # 处理表格行
@@ -1426,33 +1446,79 @@ def _format_feishu_markdown_entries_unprotected(
 
 
 def _format_feishu_markdown_unprotected(content: str) -> str:
-    return "\n".join(_format_feishu_markdown_entries_unprotected(content)).strip()
+    return "\n".join(_format_feishu_markdown_entries_unprotected(content.splitlines())).strip()
 
 
 def format_feishu_markdown_blocks(content: str) -> List[Tuple[str, str]]:
     """Format Feishu Markdown and return atomic ``(separator, block)`` units.
 
-    Each wide-table micro-card record (header + metric lines) and each closed
-    CommonMark fenced code block is emitted as one atomic block using the exact
-    boundaries produced by the formatter, without guessing from post-formatted
-    indentation. Joining ``sep + block`` for all returned pairs matches
+    Uses a single-pass O(n) CommonMark fence scanner (no regex backtracking or
+    placeholder substitution) and formatter-native wide-table grouping so each
+    wide-table micro-card record and each closed fenced code block is emitted
+    as one atomic block. Joining ``sep + block`` matches
     ``format_feishu_markdown(content)`` verbatim.
     """
-    protected, fenced_blocks = _protect_fenced_code_blocks(content)
-    entries = _format_feishu_markdown_entries_unprotected(protected, group_wide_rows=True)
-    restored = [_restore_fenced_code_blocks(entry, fenced_blocks) for entry in entries]
+    raw_lines = content.splitlines()
+    n = len(raw_lines)
+    if n == 0:
+        return []
+
+    parsed = [_parse_commonmark_fence_line(line) for line in raw_lines]
+    # Suffix maxima of closing-fence lengths let us test in O(1) whether an
+    # opening fence has a matching closer ahead, avoiding quadratic scans on
+    # repeated unclosed fences.
+    max_close_bt = [0] * (n + 1)
+    max_close_tilde = [0] * (n + 1)
+    for idx in range(n - 1, -1, -1):
+        ch, fence_len, is_closing = parsed[idx]
+        max_close_bt[idx] = max(max_close_bt[idx + 1], fence_len if is_closing and ch == "`" else 0)
+        max_close_tilde[idx] = max(
+            max_close_tilde[idx + 1], fence_len if is_closing and ch == "~" else 0
+        )
+
+    entries: List[str] = []
+    plain_lines: List[str] = []
+    idx = 0
+    while idx < n:
+        ch, fence_len, _ = parsed[idx]
+        if ch:
+            max_ahead = max_close_bt[idx + 1] if ch == "`" else max_close_tilde[idx + 1]
+            if max_ahead >= fence_len:
+                close_idx = idx + 1
+                while close_idx < n:
+                    c_ch, c_len, c_closing = parsed[close_idx]
+                    if c_closing and c_ch == ch and c_len >= fence_len:
+                        break
+                    close_idx += 1
+                if plain_lines:
+                    entries.extend(
+                        _format_feishu_markdown_entries_unprotected(
+                            plain_lines, group_wide_rows=True,
+                        )
+                    )
+                    plain_lines = []
+                entries.append("\n".join(raw_lines[idx : close_idx + 1]))
+                idx = close_idx + 1
+                continue
+        plain_lines.append(raw_lines[idx])
+        idx += 1
+
+    if plain_lines:
+        entries.extend(
+            _format_feishu_markdown_entries_unprotected(plain_lines, group_wide_rows=True)
+        )
 
     # Trim outer whitespace identically to format_feishu_markdown().strip().
     start = 0
-    end = len(restored)
-    while start < end and not restored[start].strip():
+    end = len(entries)
+    while start < end and not entries[start].strip():
         start += 1
-    while end > start and not restored[end - 1].strip():
+    while end > start and not entries[end - 1].strip():
         end -= 1
     if start >= end:
         return []
 
-    trimmed = restored[start:end]
+    trimmed = entries[start:end]
     trimmed[0] = trimmed[0].lstrip()
     trimmed[-1] = trimmed[-1].rstrip()
 
@@ -1493,10 +1559,7 @@ def format_feishu_markdown(content: str) -> str:
         💬 引用
         • 键：值
     """
-    return _transform_outside_fenced_code_blocks(
-        content,
-        _format_feishu_markdown_unprotected,
-    ).strip()
+    return "".join(f"{sep}{block}" for sep, block in format_feishu_markdown_blocks(content))
 
 
 def _format_telegram_markdown_unprotected(content: str) -> str:

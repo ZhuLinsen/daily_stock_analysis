@@ -473,6 +473,34 @@ class TestNotificationMarkdownFormatters(unittest.TestCase):
         self.assertEqual(block_texts[4], "~~~python\n# keep verbatim\n- keep verbatim\n~~~")
         self.assertEqual(block_texts[5], "  ```python\n  # indented fence\n  ```")
 
+    def test_feishu_fence_scanner_handles_tilde_lengths_literal_placeholders_and_leaves_slack_unchanged(self):
+        from src.formatters import format_feishu_markdown_blocks, format_slack_mrkdwn
+
+        # 1. Slack mrkdwn only recognizes backticks; tilde fences must still escape <!here>.
+        self.assertEqual(
+            format_slack_mrkdwn("~~~\n<!here>\n~~~"),
+            "~~~\n&lt;!here&gt;\n~~~",
+        )
+
+        # 2. A 4-tilde fence is not closed by a 3-tilde line inside it, and an unclosed
+        #    4-tilde fence is not falsely closed by 3 tildes.
+        nested_tilde = "~~~~markdown\n~~~\n# inside\n~~~~"
+        blocks = format_feishu_markdown_blocks(nested_tilde)
+        self.assertEqual(blocks, [("", nested_tilde)])
+        self.assertEqual(format_feishu_markdown(nested_tilde), nested_tilde)
+
+        unclosed_tilde = "~~~~markdown\n~~~\n# outside"
+        self.assertIn("**outside**", format_feishu_markdown(unclosed_tilde))
+
+        # 3. Literal @@DSA_FENCED_CODE_BLOCK_0@@ after a fenced block must stay untouched.
+        literal_marker = "```python\nx = 1\n```\n\n@@DSA_FENCED_CODE_BLOCK_0@@"
+        marker_blocks = format_feishu_markdown_blocks(literal_marker)
+        self.assertEqual(
+            marker_blocks,
+            [("", "```python\nx = 1\n```"), ("\n\n", "@@DSA_FENCED_CODE_BLOCK_0@@")],
+        )
+        self.assertEqual(format_feishu_markdown(literal_marker), literal_marker)
+
     def test_feishu_formatter_preserves_empty_table_cells(self):
         text = (
             "| Header1 | Header2 | Header3 |\n"
