@@ -1,4 +1,4 @@
-<!-- i18n-source: README.md | synced-commit: 38023206 | synced-date: 2026-11-28 -->
+<!-- i18n-source: README.md | synced-commit: 793ab637 | synced-date: 2026-12-21 -->
 <div align="center">
 
 # 📈 AI 주식 자동 분석 시스템 (Daily Stock Analysis)
@@ -9,7 +9,7 @@
 [![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-Ready-2088FF?logo=github-actions&logoColor=white)](https://github.com/features/actions)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)](https://hub.docker.com/r/zhulinsen/daily_stock_analysis)
 
-**한국주식（`.KS`/`.KQ`）・미국주식・홍콩・A주・일본・대만 관심종목을 매일 자동 분석하고 알림을 보내는 AI 주식 분석 시스템**
+**한국주식（`.KS`/`.KQ`）・미국주식・홍콩・A주・일본・대만・호주（ASX） 관심종목을 매일 자동 분석하고 알림을 보내는 AI 주식 분석 시스템**
 
 관심종목 데일리 분석 → 의사결정 대시보드 생성 → Telegram / Discord / Slack / Email / Feishu / WeCom 푸시 알림
 
@@ -35,7 +35,7 @@
 | 기능 | 설명 |
 |---|---|
 | **한국어 AI 의사결정 리포트** | 핵심 결론, 점수, 추세, 매수/손절/목표가, 리스크 경고, 모멘텀, 체크리스트 생성（`REPORT_LANGUAGE=ko` 지원） |
-| **멀티 마켓 지원** | 한국주식（`005930.KS` 등）, 미국주식（`AAPL`）, 홍콩（`hk00700`）, A주（`600519`）, 일본（`7203.T`）, 대만（`2330.TW`）, ETF 지원 |
+| **멀티 마켓 지원** | 한국주식（`005930.KS` 등）, 미국주식（`AAPL`）, 홍콩（`hk00700`）, A주（`600519`）, 일본（`7203.T`）, 대만（`2330.TW`）, 호주（`BHP.AX`）, ETF 지원 |
 | **Web / 데스크톱 워크스페이스** | 수동 분석, 실시간 진행 상황, 리포트 히스토리, 백테스트, 포트폴리오 리스크, 알림 규칙, 다크/라이트 테마 |
 | **Agent 전략 Q&A** | 20종 기본 내장 전략과 커스텀 YAML 스킬 기반의 멀티턴 종목 대화 분석 |
 | **무료 자동화 & 알림** | GitHub Actions / Docker / 로컬 스케줄러 / FastAPI 지원, Telegram・Discord・Slack・Email 등 다채널 알림 |

@@ -83,6 +83,8 @@ jobs:
         with:
           ref: ${{ needs.validate-release.outputs.release_sha }}
 
+      # Keep inline setup here instead of ./.github/actions/setup-backend so
+      # workflow_dispatch can still re-release older tags that predate that action.
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
@@ -112,7 +114,7 @@ jobs:
         env:
           PYTEST_SPLITS: '3'
           PYTEST_GROUP: ${{ matrix.shard }}
-          PYTEST_FIRST_SHARD_OVERHEAD: '33'
+          PYTEST_FIRST_SHARD_OVERHEAD: '23'
         run: |
           if [ "${{ matrix.shard }}" = "1" ]; then
             ./scripts/ci_gate.sh

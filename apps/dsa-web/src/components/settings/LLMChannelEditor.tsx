@@ -24,6 +24,8 @@ import {
   getProviderTemplateOfficialSources,
   getProviderTemplateRegistration,
   isKnownProviderTemplate,
+  matchesProviderDefaultBaseUrl,
+  matchesProviderDefaultModels,
 } from './llmProviderTemplates';
 import { LLM_CHANNEL_EDITOR_TEXT, type LlmChannelEditorLocale } from './llmChannelEditorText';
 import { SettingsHelpButton } from './SettingsHelpButton';
@@ -1801,6 +1803,16 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   const discoveryRequestIdRef = useRef(0);
   const capabilityNonceRef = useRef<Record<string, number>>({});
   const capabilityRequestIdRef = useRef(0);
+  const buildPresetOriginMap = (list: ChannelConfig[]): Record<string, string> => {
+    const origins: Record<string, string> = {};
+    for (const ch of list) {
+      if (isKnownProviderTemplate(ch.name)) {
+        origins[ch.id] = ch.name;
+      }
+    }
+    return origins;
+  };
+  const presetOriginByChannelIdRef = useRef<Record<string, string>>(buildPresetOriginMap(initialChannels));
 
   useEffect(() => {
     if (prevChannelsRef.current === channelsFingerprint
@@ -1835,13 +1847,20 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     pendingSaveFeedbackFingerprintRef.current = null;
     if (isExplicitReset) {
       removedInitialChannelNamesRef.current = new Set();
+      presetOriginByChannelIdRef.current = buildPresetOriginMap(initialChannels);
       setChannels(initialChannels);
       setRuntimeConfig(initialRuntimeConfig);
     } else if (resetAfterSave) {
       removedInitialChannelNamesRef.current = new Set();
+      presetOriginByChannelIdRef.current = buildPresetOriginMap(initialChannels);
       setChannels(initialChannels);
       setRuntimeConfig(initialRuntimeConfig);
     } else {
+      for (const nextInitial of initialChannels) {
+        if (!(nextInitial.id in presetOriginByChannelIdRef.current) && isKnownProviderTemplate(nextInitial.name)) {
+          presetOriginByChannelIdRef.current[nextInitial.id] = nextInitial.name;
+        }
+      }
       setChannels((currentChannels) => {
         const removedInitialChannelNames = removedInitialChannelNamesRef.current;
         const currentChannelNames = new Set(currentChannels.map((channel) => channel.name.toLowerCase()));
@@ -2085,6 +2104,21 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
 
   const updateChannel = (index: number, field: keyof ChannelConfig, value: string | boolean) => {
     const currentChannel = channels[index];
+    let trackedSourcePresetId: string | undefined;
+    if (currentChannel && field === 'name' && typeof value === 'string') {
+      if (isKnownProviderTemplate(currentChannel.name)) {
+        presetOriginByChannelIdRef.current[currentChannel.id] = currentChannel.name;
+      }
+      trackedSourcePresetId = presetOriginByChannelIdRef.current[currentChannel.id];
+      const matchedTarget = getProviderTemplate(value);
+      if (matchedTarget) {
+        if (isKnownProviderTemplate(matchedTarget.channelId)) {
+          presetOriginByChannelIdRef.current[currentChannel.id] = matchedTarget.channelId;
+        } else {
+          delete presetOriginByChannelIdRef.current[currentChannel.id];
+        }
+      }
+    }
     setChannels((previous) => previous.map((channel, rowIndex) => {
       if (rowIndex !== index) return channel;
       const updated = { ...channel, [field]: value };
@@ -2092,13 +2126,14 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       if (field === 'name' && typeof value === 'string') {
         const newPreset = getProviderTemplate(value);
         if (newPreset) {
-          const oldPreset = getProviderTemplate(channel.name);
-          if (!updated.baseUrl || updated.baseUrl === (oldPreset?.baseUrl ?? '')) {
+          const oldPreset = getProviderTemplate(channel.name)
+            ?? (trackedSourcePresetId ? getProviderTemplate(trackedSourcePresetId) : undefined);
+          if (matchesProviderDefaultBaseUrl(updated.baseUrl, oldPreset)) {
             updated.baseUrl = newPreset.baseUrl;
           }
           updated.protocol = newPreset.protocol;
           updated.apiSurface = 'chat_completions';
-          if (!updated.models || updated.models === (oldPreset?.placeholderModels ?? '')) {
+          if (matchesProviderDefaultModels(updated.models, oldPreset)) {
             updated.models = newPreset.placeholderModels;
           }
         }
@@ -2144,6 +2179,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     delete testNonceRef.current[removedChannelId];
     delete discoveryNonceRef.current[removedChannelId];
     delete capabilityNonceRef.current[removedChannelId];
+    delete presetOriginByChannelIdRef.current[removedChannelId];
     setVisibleKeys((previous) => omitChannelStateKey(previous, removedChannelId));
     setTestStates((previous) => omitChannelStateKey(previous, removedChannelId));
     setDiscoveryStates((previous) => omitChannelStateKey(previous, removedChannelId));
@@ -2158,6 +2194,9 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     }
     addChannelIdRef.current += 1;
     const newChannelId = `added:${addChannelIdRef.current}`;
+    if (isKnownProviderTemplate(preset.channelId)) {
+      presetOriginByChannelIdRef.current[newChannelId] = preset.channelId;
+    }
     setChannels((previous) => {
       const existingNames = new Set(previous.map((channel) => channel.name));
       const baseName = addPreset === 'custom' ? 'custom' : addPreset;

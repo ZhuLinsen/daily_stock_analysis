@@ -1,0 +1,47 @@
+# 美股流动性动量策略（DSA 原创策略，仅依赖已完成交易日快照量价数据）
+name: us_liquid_momentum
+display_name: 美股流动性动量
+description: 面向美股高流动性样本池的量价动量与稳定性筛选，按估算美元成交额、量比与单日涨跌幅筛选活跃标的
+version: "1.0"
+category: momentum
+tags: [us, momentum, liquidity, snapshot_only]
+analysis_skills: [bull_trend]
+style:
+  risk_profile: balanced
+  holding_period: swing
+  execution_style: momentum
+  market_regime: [risk_on, trend]
+  capital_profile: high_liquidity
+  ui_badge: 美股动量
+
+screening:
+  enabled: true
+  market_scope: [us]
+  hard_filters:
+    exclude_st: false
+    price_min: 5.0
+    amount_min: 25000000
+    change_pct_min: -5.0
+    change_pct_max: 12.0
+    volume_ratio_min: 0.5
+  factor_weights:
+    momentum: 0.50
+    liquidity: 0.30
+    stability: 0.20
+  scoring_profile:
+    momentum_chase_start_pct: 4.0
+    momentum_chase_penalty_slope: 12.0
+    stability_hot_change_pct: 5.0
+    stability_high_volume_ratio: 3.0
+  risk_profile:
+    chase_change_pct: 6.0
+    breakdown_change_pct: -6.0
+    abnormal_volume_ratio: 3.5
+    low_llm_confidence: 0.45
+  portfolio_profile:
+    concentration_penalty: 0
+  ranking_hints: |
+    美股样本池（非全市场扫描），价格和估算成交额均为美元，口径为最近一个已完成美股交易日收盘数据。
+    优先保留高流动性、量价配合且波动可控的标的，避免盲目追高单日暴涨股。
+    请严格按原美股代码返回，缺失的估值、换手率、市值或行业字段保持未知，不要自行编造。
+  max_output: 5

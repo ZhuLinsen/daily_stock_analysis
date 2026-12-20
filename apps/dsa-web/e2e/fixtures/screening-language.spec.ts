@@ -52,13 +52,14 @@ test('switches language during a screening run and on its completed results', as
   finishRun = true;
   await page.clock.fastForward(2000);
   await expect(page.getByRole('heading', { name: '选股结果' })).toBeVisible();
+  await expect(page.getByText('历史摘要（来源未记录）：数据源提供的摘要', { exact: true })).toBeVisible();
   await expect(page.getByText('1.00 亿', { exact: true })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('stock-screening-zh.png'), animations: 'disabled' });
   await page.getByRole('button', { name: '切换界面语言' }).click();
   await expect(page.getByRole('heading', { name: 'Screening results' })).toBeVisible();
   await expect(page.getByText('100.00 M', { exact: true })).toBeVisible();
   await expect(page.getByRole('cell', { name: '贵州茅台' })).toBeVisible();
-  await expect(page.getByText('数据源提供的摘要', { exact: true })).toBeVisible();
+  await expect(page.getByText('Historical summary (source not recorded): 数据源提供的摘要', { exact: true })).toBeVisible();
   expect(submissions).toBe(1);
   expect(polls).toBe(2);
   expect(statusRequests).toBe(initialStatusRequests);

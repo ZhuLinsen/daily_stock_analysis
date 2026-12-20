@@ -66,3 +66,27 @@ def test_actions_key_only_reaches_tickplus_realtime_and_batch_prefetch(monkeypat
         assert quote.source.value == 'tickplus'
         assert quote.price == 10 and quote.volume_ratio == 1.2
         assert get.call_count == 2  # One stock group and one ETF group; quote hits cache.
+
+
+@pytest.mark.parametrize(
+    'finnhub,expected_finnhub',
+    [
+        ('test-finnhub-key', 'test-finnhub-key'),
+        ('', None),
+    ],
+)
+def test_daily_actions_forwards_finnhub_secret(monkeypatch, finnhub, expected_finnhub):
+    """Daily Actions workflow must forward FINNHUB_API_KEY without breaking unset defaults."""
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))
+    step = next(s for s in workflow['jobs']['analyze']['steps'] if s.get('name') == '执行股票分析')
+    env = step['env']
+    assert env['FINNHUB_API_KEY'] == '${{ secrets.FINNHUB_API_KEY }}'
+
+    monkeypatch.setenv('FINNHUB_API_KEY', finnhub)
+    with (
+        patch('src.config.setup_env'),
+        patch.object(Config, '_parse_litellm_yaml', return_value=[]),
+        patch.object(Config, '_parse_stock_email_groups', return_value=[]),
+    ):
+        config = Config._load_from_env()
+    assert config.finnhub_api_key == expected_finnhub

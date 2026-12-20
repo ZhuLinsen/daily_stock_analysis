@@ -297,7 +297,7 @@ def _is_non_retriable_tool_result(result: Any) -> bool:
     """Return True when a tool result explicitly tells the agent not to retry."""
     return (
         isinstance(result, dict)
-        and bool(result.get("error"))
+        and (bool(result.get("error")) or result.get("success") is False)
         and result.get("retriable") is False
     )
 
@@ -475,6 +475,228 @@ def redact_external_tool_result(result: Any) -> str:
     return redact_diagnostic_value(text, limit=max(len(text), 1))
 
 
+@dataclass(frozen=True)
+class _PreparedToolCall:
+    """Immutable coordinator-validated execution descriptor for one tool call."""
+
+    tool_call: Any
+    tool_registry: ToolRegistry
+    stock_scope: Any
+    guard_result: Optional[Dict[str, Any]]
+    access: Any
+    identity: Any
+    cache_key: Optional[str]
+    registered_param_names: tuple[str, ...]
+    is_side_effecting: bool
+    semantic_tool_name: str = "unknown_tool"
+    is_known_tool: bool = False
+
+
+@dataclass(frozen=True)
+class _ToolExecutionObservation:
+    """Staged worker execution outcome committed solely by the coordinator."""
+
+    tool_call: Any
+    raw_result: Any
+    result_str: str
+    ok: bool
+    duration: float
+    cached: bool
+    guard_result: Optional[Dict[str, Any]]
+    cache_key: Optional[str]
+    is_non_retriable: bool
+    exception_type_name: Optional[str]
+    registered_param_names: tuple[str, ...]
+    resolved_identity: Any
+    is_side_effecting: bool
+    semantic_tool_name: str = "unknown_tool"
+    is_known_tool: bool = False
+
+
+def _is_side_effecting_tool(tool_registry: ToolRegistry, tool_name: str) -> bool:
+    """Return True when a tool declares non-cache write/action side effects or category='action'."""
+    tool_def = tool_registry.resolve(tool_name)
+    if tool_def is None:
+        return False
+    if str(getattr(tool_def, "category", "") or "").strip().lower() == "action":
+        return True
+    policy = getattr(tool_def, "policy", None)
+    if policy is None:
+        return False
+    if getattr(policy, "read_only", True) is False:
+        return True
+    side_effects = getattr(policy, "side_effects", None) or ()
+    allowed_read_effects = {"network_read", "db_read", "db_write_cache"}
+    return any(str(eff) not in allowed_read_effects for eff in side_effects)
+
+
+def _prepare_runner_tool_call(
+    *,
+    tool_call: Any,
+    tool_registry: ToolRegistry,
+    stock_scope: Any = None,
+) -> _PreparedToolCall:
+    """Validate stock scope and resolve canonical exact execution key once before dispatch."""
+    guard_result, access = _resolve_tool_stock_access(
+        tool_registry, tool_call.name, tool_call.arguments, stock_scope,
+    )
+    identity = access.identity if access is not None else None
+    cache_key = (
+        None
+        if guard_result is not None and getattr(stock_scope, "strict", False)
+        else _build_tool_cache_key(
+            tool_call.name,
+            tool_call.arguments,
+            stock_scope=stock_scope,
+            resolved_identity=identity,
+        )
+    )
+    tool_def = tool_registry.resolve(tool_call.name)
+    is_known_tool = tool_def is not None
+    from src.agent.tool_semantics import safe_semantic_tool_name
+
+    semantic_tool_name = safe_semantic_tool_name(
+        tool_def.name if tool_def is not None else tool_call.name,
+        is_known_tool=is_known_tool,
+    )
+    registered_params = (
+        tuple(p.name for p in tool_def.parameters)
+        if tool_def is not None and getattr(tool_def, "parameters", None)
+        else ()
+    )
+    return _PreparedToolCall(
+        tool_call=tool_call,
+        tool_registry=tool_registry,
+        stock_scope=stock_scope,
+        guard_result=guard_result,
+        access=access,
+        identity=identity,
+        cache_key=cache_key,
+        registered_param_names=registered_params,
+        is_side_effecting=_is_side_effecting_tool(tool_registry, tool_call.name),
+        semantic_tool_name=semantic_tool_name,
+        is_known_tool=is_known_tool,
+    )
+
+
+def _execute_prepared_tool_call(
+    prepared: _PreparedToolCall,
+    *,
+    cached_non_retriable_str: Optional[str] = None,
+) -> _ToolExecutionObservation:
+    """Execute one prepared tool call without mutating any shared runner cache or ledger."""
+    t0 = time.time()
+    tc = prepared.tool_call
+
+    if prepared.guard_result is not None:
+        dur = round(time.time() - t0, 2)
+        result_str = serialize_tool_result(prepared.guard_result)
+        logger.warning(
+            "Tool '%s' blocked by stock scope: error=%s",
+            prepared.semantic_tool_name,
+            prepared.guard_result.get("error"),
+        )
+        return _ToolExecutionObservation(
+            tool_call=tc,
+            raw_result=prepared.guard_result,
+            result_str=result_str,
+            ok=False,
+            duration=dur,
+            cached=False,
+            guard_result=prepared.guard_result,
+            cache_key=prepared.cache_key,
+            is_non_retriable=True,
+            exception_type_name=None,
+            registered_param_names=prepared.registered_param_names,
+            resolved_identity=prepared.identity,
+            is_side_effecting=prepared.is_side_effecting,
+            semantic_tool_name=prepared.semantic_tool_name,
+            is_known_tool=prepared.is_known_tool,
+        )
+
+    if cached_non_retriable_str is not None:
+        dur = round(time.time() - t0, 2)
+        logger.info("Tool '%s' skipped via non-retriable cache", prepared.semantic_tool_name)
+        parsed_cached: Any = None
+        try:
+            parsed_cached = json.loads(cached_non_retriable_str)
+        except (TypeError, ValueError):
+            parsed_cached = None
+        return _ToolExecutionObservation(
+            tool_call=tc,
+            raw_result=parsed_cached,
+            result_str=cached_non_retriable_str,
+            ok=False,
+            duration=dur,
+            cached=True,
+            guard_result=None,
+            cache_key=prepared.cache_key,
+            is_non_retriable=True,
+            exception_type_name=None,
+            registered_param_names=prepared.registered_param_names,
+            resolved_identity=prepared.identity,
+            is_side_effecting=prepared.is_side_effecting,
+            semantic_tool_name=prepared.semantic_tool_name,
+            is_known_tool=prepared.is_known_tool,
+        )
+
+    context_token = None
+    arguments = tc.arguments
+    if prepared.identity is not None:
+        arguments = dict(arguments, stock_code=prepared.identity.stock_code)
+        context_token = bind_tool_execution_context(
+            ToolAccessContext(
+                stock_scope=prepared.stock_scope,
+                stock_identity=prepared.identity,
+                analysis_target=prepared.access.target,
+            )
+        )
+    raw_res: Any = None
+    exc_type_name: Optional[str] = None
+    is_non_retriable = False
+    try:
+        raw_res = prepared.tool_registry.execute(tc.name, **arguments)
+        res_str = serialize_tool_result(raw_res)
+        # Handlers can report failure without raising. Empty or partial data
+        # alone does not make a tool call unsuccessful.
+        ok = not (
+            isinstance(raw_res, dict)
+            and (bool(raw_res.get("error")) or raw_res.get("success") is False)
+        )
+        is_non_retriable = _is_non_retriable_tool_result(raw_res)
+    except Exception as e:
+        exc_type_name = type(e).__name__
+        raw_res = {"error": str(e)}
+        res_str = json.dumps(raw_res)
+        ok = False
+        logger.warning(
+            "Tool '%s' failed with exception_type=%s",
+            prepared.semantic_tool_name,
+            exc_type_name,
+        )
+    finally:
+        if context_token is not None:
+            reset_tool_execution_context(context_token)
+    dur = round(time.time() - t0, 2)
+    return _ToolExecutionObservation(
+        tool_call=tc,
+        raw_result=raw_res,
+        result_str=res_str,
+        ok=ok,
+        duration=dur,
+        cached=False,
+        guard_result=None,
+        cache_key=prepared.cache_key,
+        is_non_retriable=is_non_retriable,
+        exception_type_name=exc_type_name,
+        registered_param_names=prepared.registered_param_names,
+        resolved_identity=prepared.identity,
+        is_side_effecting=prepared.is_side_effecting,
+        semantic_tool_name=prepared.semantic_tool_name,
+        is_known_tool=prepared.is_known_tool,
+    )
+
+
 def execute_runner_tool_call(
     *,
     tool_call: Any,
@@ -482,65 +704,26 @@ def execute_runner_tool_call(
     stock_scope: Any = None,
     non_retriable_tool_results: Optional[Dict[str, str]] = None,
 ) -> tuple[Any, str, bool, float, bool, Optional[Dict[str, Any]]]:
-    """Execute a single tool call using the legacy runner semantics."""
-    t0 = time.time()
-    guard_result, access = _resolve_tool_stock_access(
-        tool_registry, tool_call.name, tool_call.arguments, stock_scope,
+    """Execute a single tool call preserving the legacy 6-tuple runner contract."""
+    prepared = _prepare_runner_tool_call(
+        tool_call=tool_call,
+        tool_registry=tool_registry,
+        stock_scope=stock_scope,
     )
-    identity = access.identity if access is not None else None
-    cache_key = (None if guard_result is not None and getattr(stock_scope, "strict", False)
-                 else _build_tool_cache_key(tool_call.name, tool_call.arguments,
-                                            stock_scope=stock_scope, resolved_identity=identity))
-    if guard_result is not None:
-        dur = round(time.time() - t0, 2)
-        result_str = serialize_tool_result(guard_result)
-        if cache_key and non_retriable_tool_results is not None:
-            non_retriable_tool_results[cache_key] = result_str
-        logger.warning(
-            "Tool '%s' blocked by stock scope: requested=%s expected=%s allowed=%s",
-            tool_call.name,
-            guard_result.get("requested_stock_code"),
-            guard_result.get("expected_stock_code"),
-            guard_result.get("allowed_stock_codes"),
-        )
-        return tool_call, result_str, False, dur, False, guard_result
-
-    if cache_key and non_retriable_tool_results is not None and cache_key in non_retriable_tool_results:
-        dur = round(time.time() - t0, 2)
-        logger.info(
-            "Tool '%s' skipped via non-retriable cache for arguments=%s",
-            tool_call.name,
-            tool_call.arguments,
-        )
-        return tool_call, non_retriable_tool_results[cache_key], False, dur, True, None
-
-    context_token = None
-    arguments = tool_call.arguments
-    if identity is not None:
-        arguments = dict(arguments, stock_code=identity.stock_code)
-        context_token = bind_tool_execution_context(ToolAccessContext(
-            stock_scope=stock_scope, stock_identity=identity, analysis_target=access.target,
-        ))
-    try:
-        res = tool_registry.execute(tool_call.name, **arguments)
-        res_str = serialize_tool_result(res)
-        # Handlers can report failure without raising. Empty or partial data
-        # alone does not make a tool call unsuccessful.
-        ok = not (
-            isinstance(res, dict)
-            and (bool(res.get("error")) or res.get("success") is False)
-        )
-        if cache_key and non_retriable_tool_results is not None and _is_non_retriable_tool_result(res):
-            non_retriable_tool_results[cache_key] = res_str
-    except Exception as e:
-        res_str = json.dumps({"error": str(e)})
-        ok = False
-        logger.warning("Tool '%s' failed: %s", tool_call.name, e)
-    finally:
-        if context_token is not None:
-            reset_tool_execution_context(context_token)
-    dur = round(time.time() - t0, 2)
-    return tool_call, res_str, ok, dur, False, None
+    cached_str = (
+        non_retriable_tool_results.get(prepared.cache_key)
+        if prepared.cache_key and non_retriable_tool_results is not None
+        else None
+    )
+    obs = _execute_prepared_tool_call(prepared, cached_non_retriable_str=cached_str)
+    if (
+        not obs.cached
+        and obs.is_non_retriable
+        and obs.cache_key
+        and non_retriable_tool_results is not None
+    ):
+        non_retriable_tool_results[obs.cache_key] = obs.result_str
+    return obs.tool_call, obs.result_str, obs.ok, obs.duration, obs.cached, obs.guard_result
 
 
 def redact_diagnostic_value(value: Any, *, limit: int = _SUMMARY_LIMIT) -> str:

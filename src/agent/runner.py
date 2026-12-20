@@ -24,7 +24,7 @@ import threading
 import contextvars
 from concurrent.futures import FIRST_COMPLETED, wait
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.dashboard_payload import sanitize_agent_dashboard_payload
@@ -38,14 +38,28 @@ from src.agent.stream_events import stream_event
 from src.agent.tools.registry import ToolRegistry
 from src.agent.tools.execution import (
     TOOL_CANCEL_EVENT,
+    _PreparedToolCall,
+    _ToolExecutionObservation,
     _build_tool_cache_key,
+    _execute_prepared_tool_call,
     _guard_tool_stock_scope,
     _is_non_retriable_tool_result,
     _is_stock_scoped_tool,
     _normalize_guard_stock_code,
     _normalize_tool_stock_code,
+    _prepare_runner_tool_call,
     execute_runner_tool_call,
     serialize_tool_result,
+)
+from src.agent.tool_semantics import (
+    ToolFailure,
+    ToolFailureFact,
+    ToolFailureLedger,
+    build_safe_model_tool_result,
+    classify_tool_outcome,
+    inject_advisory_into_call_messages,
+    normalize_task_type,
+    safe_semantic_tool_name,
 )
 from src.agent.stock_scope import StockScope
 from src.core.stock_execution_context import (
@@ -117,6 +131,10 @@ class RunLoopResult:
     finish_reason: Optional[str] = None
     # Raw messages list at the end of the loop (callers may want to persist)
     messages: List[Dict[str, Any]] = field(default_factory=list)
+    # Bounded low-sensitivity tool failure facts (Issue #1655 P5)
+    tool_failures: Tuple[ToolFailureFact, ...] = ()
+    # Full per-run failure records (run-local diagnostics / tests only)
+    failure_records: Tuple[ToolFailure, ...] = ()
 
     @property
     def model(self) -> str:
@@ -454,6 +472,9 @@ def run_agent_loop(
     tool_call_timeout_seconds: Optional[float] = None,
     stock_scope: Optional[StockScope] = None,
     emit_stage_events: bool = True,
+    task_type: Optional[Any] = None,
+    upstream_tool_failures: Sequence[ToolFailureFact] = (),
+    hmac_secret: Optional[bytes] = None,
 ) -> RunLoopResult:
     """Execute the ReAct LLM ↔ tool loop.
 
@@ -488,6 +509,10 @@ def run_agent_loop(
     start_time = time.time()
     tool_calls_log: List[Dict[str, Any]] = []
     non_retriable_tool_results: Dict[str, str] = {}
+    failure_ledger = ToolFailureLedger(
+        task_type=normalize_task_type(task_type),
+        hmac_secret=hmac_secret,
+    )
     total_tokens = 0
     provider_used = ""
     models_used: List[str] = []
@@ -500,6 +525,8 @@ def run_agent_loop(
     _MIN_STEP_BUDGET_S = 8.0
 
     def _finish(result: RunLoopResult) -> RunLoopResult:
+        result.tool_failures = failure_ledger.snapshot_facts()
+        result.failure_records = failure_ledger.snapshot_failures()
         if progress_callback and emit_stage_events:
             progress_callback(
                 stream_event(
@@ -576,8 +603,14 @@ def run_agent_loop(
 
         # --- LLM call ---
         raise_if_stock_cancelled()
+        advisory = failure_ledger.format_advisory(upstream_facts=upstream_tool_failures)
+        call_messages = (
+            inject_advisory_into_call_messages(messages, advisory)
+            if advisory
+            else messages
+        )
         response = llm_adapter.call_with_tools(
-            messages,
+            call_messages,
             tool_decls,
             timeout=remaining_timeout,
         )
@@ -647,10 +680,17 @@ def run_agent_loop(
 
         if response.tool_calls:
             # ---- tool execution branch ----
+            safe_logged_names = [
+                safe_semantic_tool_name(
+                    tool_def.name if (tool_def := tool_registry.resolve(tc.name)) is not None else tc.name,
+                    is_known_tool=(tool_registry.resolve(tc.name) is not None),
+                )
+                for tc in response.tool_calls
+            ]
             logger.info(
                 "Agent requesting %d tool call(s): %s",
                 len(response.tool_calls),
-                [tc.name for tc in response.tool_calls],
+                safe_logged_names,
             )
 
             # Append assistant message (with tool_calls) to history
@@ -690,6 +730,7 @@ def run_agent_loop(
                 tool_call_timeout_seconds=tool_call_timeout_seconds,
                 tool_wait_timeout_seconds=remaining_timeout,
                 stock_scope=stock_scope,
+                failure_ledger=failure_ledger,
             )
 
             # Append tool results preserving original call order
@@ -701,7 +742,7 @@ def run_agent_loop(
                         "role": "tool",
                         "name": tr["tc"].name,
                         "tool_call_id": tr["tc"].id,
-                        "content": tr["result_str"],
+                        "content": tr.get("model_result_str", tr["result_str"]),
                     }
                 )
 
@@ -1017,6 +1058,9 @@ def _build_timeout_result_payload(
     arguments: Dict[str, Any],
     timeout_s: float,
     non_retriable_tool_results: Optional[Dict[str, str]],
+    *,
+    cache_key: Optional[str] = None,
+    stock_scope: Optional[StockScope] = None,
 ) -> str:
     """Build the timeout-shaped result string and record it as non-retriable.
 
@@ -1033,11 +1077,15 @@ def _build_timeout_result_payload(
         "retriable": False,
     })
     if non_retriable_tool_results is not None:
-        cache_key = _build_tool_cache_key(tool_name, arguments)
+        resolved_key = (
+            cache_key
+            if cache_key is not None
+            else _build_tool_cache_key(tool_name, arguments, stock_scope=stock_scope)
+        )
         # Non-dict / missing ``arguments`` yields ``None`` here; skip the write so
         # unrelated no-arg tool calls cannot collide on a shared ``None`` key.
-        if cache_key:
-            non_retriable_tool_results[cache_key] = result_str
+        if resolved_key:
+            non_retriable_tool_results[resolved_key] = result_str
     return result_str
 
 
@@ -1104,53 +1152,34 @@ def _execute_tools(
     tool_call_timeout_seconds: Optional[float] = None,
     tool_wait_timeout_seconds: Optional[float] = None,
     stock_scope: Optional[StockScope] = None,
+    failure_ledger: Optional[ToolFailureLedger] = None,
 ) -> List[Dict[str, Any]]:
     """Execute one or more tool calls, returning ordered result dicts.
 
-    A single tool with no resolved timeout runs inline (no thread); otherwise
-    all tools share one executor whose per-tool timeouts are enforced by a
-    deadline-driven wait loop — there are no per-tool nested pools, so a batch
-    of N tools uses at most ``min(N, 5)`` threads (review: unify the single and
-    parallel timeout wrapping).  ``tool_wait_timeout_seconds`` also caps the
-    whole batch as an outer ceiling.
-
-    ``tool_call_timeout_seconds`` is the caller's explicit per-run override
-    (highest priority, first-wins) and ``tool_wait_timeout_seconds`` the
-    remaining wall-clock budget (outer cap) — both feed
-    :func:`_resolve_per_tool_timeout`.
+    Coordinator-owned mutation invariant (Issue #1655 P5):
+    - Workers execute prepared calls without mutating ``non_retriable_tool_results``
+      or ``failure_ledger``.
+    - Only the coordinator commits accepted completions/timeouts, discarding late
+      completions from abandoned workers.
+    - Each returned dict preserves exact raw ``result_str`` and carries an
+      independently constructed safe ``model_result_str`` for LLM history.
     """
 
-    def _exec_single(tc_item):
+    def _exec_prepared(prepared: _PreparedToolCall) -> _ToolExecutionObservation:
         raise_if_stock_cancelled()
-        return execute_runner_tool_call(
-            tool_call=tc_item,
-            tool_registry=tool_registry,
-            stock_scope=stock_scope,
-            non_retriable_tool_results=non_retriable_tool_results,
-        )
+        return _execute_prepared_tool_call(prepared)
 
-    def _exec_with_deadline(tc_item, per_tool_timeout, deadline_holder):
-        """Run one tool and record its per-tool deadline when the worker actually
-        starts.  The batch pool is capped at ``min(N, 5)`` workers, so calls that
-        queue behind a full pool must not burn their timeout before execution
-        begins (review OR-COM-3d6b61f8) — otherwise a batch larger than five can
-        falsely time out a tool that never got a worker.
-        """
-        if per_tool_timeout and per_tool_timeout > 0:
-            deadline_holder[0] = time.monotonic() + per_tool_timeout
-        return _exec_single(tc_item)
-
-    def _record(tc_item, *, timed_out, timeout_s=None, out=None, guard_result=None):
-        """Emit ``tool_done``, build the log entry, and append to ``results``."""
-        if out is not None:
-            _, result_str, success, dur, cached, guard_result = out
-        else:
-            result_str = _build_timeout_result_payload(
-                tc_item.name, tc_item.arguments, timeout_s, non_retriable_tool_results,
-            )
-            success = False
-            dur = round(timeout_s, 2)
-            cached = False
+    def _emit_tool_done_and_record(
+        tc_item,
+        *,
+        result_str: str,
+        model_result_str: str,
+        success: bool,
+        dur: float,
+        cached: bool,
+        timed_out: bool,
+        guard_result: Optional[Dict[str, Any]],
+    ) -> Tuple[str, str, bool]:
         if progress_callback:
             summary = _summarize_tool_result(
                 tc_item.name,
@@ -1186,45 +1215,280 @@ def _execute_tools(
                 "allowed_stock_codes": guard_result.get("allowed_stock_codes", []),
             })
         tool_calls_log.append(log_entry)
-        results.append({"tc": tc_item, "result_str": result_str})
+        results.append({
+            "tc": tc_item,
+            "result_str": result_str,
+            "model_result_str": model_result_str,
+        })
+        return result_str, model_result_str, success
+
+    def _commit_observation(
+        tc_item,
+        prepared: _PreparedToolCall,
+        *,
+        timed_out: bool,
+        timeout_s: Optional[float] = None,
+        obs: Optional[_ToolExecutionObservation] = None,
+        suppressed_raw_str: Optional[str] = None,
+        suppressed_model_str: Optional[str] = None,
+    ) -> Tuple[str, str, bool]:
+        """Commit one accepted outcome on the coordinator thread."""
+        if suppressed_raw_str is not None:
+            result_str = suppressed_raw_str
+            model_result_str = suppressed_model_str or suppressed_raw_str
+            success = False
+            dur = 0.0
+            cached = True
+            guard_result = None
+            if failure_ledger is not None:
+                failure_ledger.record_suppressed(prepared.cache_key)
+        elif obs is not None:
+            result_str = obs.result_str
+            success = obs.ok
+            dur = obs.duration
+            cached = obs.cached
+            guard_result = obs.guard_result
+            if non_retriable_tool_results is not None and obs.cache_key:
+                if success:
+                    # Keep cache and ledger atomically synchronized on accepted recovery.
+                    non_retriable_tool_results.pop(obs.cache_key, None)
+                elif not cached and obs.is_non_retriable:
+                    non_retriable_tool_results[obs.cache_key] = result_str
+            if failure_ledger is not None:
+                _, model_result_str, _ = failure_ledger.record_outcome(
+                    tool_name=prepared.semantic_tool_name,
+                    arguments=tc_item.arguments,
+                    raw_result=obs.raw_result,
+                    raw_result_str=result_str,
+                    ok=success,
+                    timed_out=False,
+                    cached=cached,
+                    guard_result=guard_result,
+                    exception_type_name=obs.exception_type_name,
+                    cache_key=obs.cache_key,
+                    registered_param_names=obs.registered_param_names,
+                    resolved_identity=obs.resolved_identity,
+                    is_side_effecting=obs.is_side_effecting,
+                    is_known_tool=prepared.is_known_tool,
+                )
+            else:
+                _, err_t, _, _ = classify_tool_outcome(
+                    tool_name=prepared.semantic_tool_name,
+                    raw_result=obs.raw_result,
+                    ok=success,
+                    timed_out=False,
+                    guard_result=guard_result,
+                    exception_type_name=obs.exception_type_name,
+                    is_known_tool=prepared.is_known_tool,
+                )
+                model_result_str = build_safe_model_tool_result(
+                    raw_result=obs.raw_result,
+                    raw_result_str=result_str,
+                    ok=success,
+                    error_type=err_t,
+                    retriable=not obs.is_non_retriable,
+                    timed_out=False,
+                    guard_result=guard_result,
+                )
+        else:
+            effective_timeout_s = float(timeout_s or 0.0)
+            result_str = _build_timeout_result_payload(
+                tc_item.name,
+                tc_item.arguments,
+                effective_timeout_s,
+                non_retriable_tool_results,
+                cache_key=prepared.cache_key,
+                stock_scope=stock_scope,
+            )
+            success = False
+            dur = round(effective_timeout_s, 2)
+            cached = False
+            guard_result = None
+            raw_timeout_obj = {
+                "error": f"Tool execution timed out after {effective_timeout_s:.2f}s",
+                "timeout": True,
+                "retriable": False,
+            }
+            if failure_ledger is not None:
+                _, model_result_str, _ = failure_ledger.record_outcome(
+                    tool_name=prepared.semantic_tool_name,
+                    arguments=tc_item.arguments,
+                    raw_result=raw_timeout_obj,
+                    raw_result_str=result_str,
+                    ok=False,
+                    timed_out=True,
+                    cached=False,
+                    guard_result=None,
+                    exception_type_name=None,
+                    cache_key=prepared.cache_key,
+                    registered_param_names=prepared.registered_param_names,
+                    resolved_identity=prepared.identity,
+                    is_side_effecting=prepared.is_side_effecting,
+                    is_known_tool=prepared.is_known_tool,
+                )
+            else:
+                model_result_str = build_safe_model_tool_result(
+                    raw_result=raw_timeout_obj,
+                    raw_result_str=result_str,
+                    ok=False,
+                    error_type=None,
+                    retriable=False,
+                    timed_out=True,
+                )
+
+        return _emit_tool_done_and_record(
+            tc_item,
+            result_str=result_str,
+            model_result_str=model_result_str,
+            success=success,
+            dur=dur,
+            cached=cached,
+            timed_out=bool(timed_out),
+            guard_result=guard_result,
+        )
 
     results: List[Dict[str, Any]] = []
     if not tool_calls:
         return results
 
-    plan = []
-    for tc in tool_calls:
+    # Coordinator pre-flight: emit tool_start, prepare scope/key once, enforce ledger
+    # admission before legacy cache/guard re-execution, and coalesce duplicate exact keys.
+    eligible_entries: List[Tuple[int, Any, _PreparedToolCall, Optional[float]]] = []
+    in_batch_leaders: Dict[str, int] = {}
+    batch_followers: Dict[int, List[Tuple[Any, _PreparedToolCall]]] = {}
+
+    for idx, tc in enumerate(tool_calls):
         per_tool_timeout = _resolve_per_tool_timeout(
             tc, tool_registry, tool_call_timeout_seconds, tool_wait_timeout_seconds,
         )
-        plan.append((tc, per_tool_timeout))
         if progress_callback:
             progress_callback(stream_event("tool_start", step=step, tool=tc.name))
 
-    # Fast path: a single tool with no resolved timeout runs inline (no thread).
-    if len(plan) == 1 and not (plan[0][1] and plan[0][1] > 0):
-        _record(plan[0][0], timed_out=False, out=_exec_single(plan[0][0]))
+        prepared = _prepare_runner_tool_call(
+            tool_call=tc,
+            tool_registry=tool_registry,
+            stock_scope=stock_scope,
+        )
+
+        # 1. Ledger admission check FIRST (handles terminal failures, duplicate non-strict
+        #    guard hits, retry-budget exhaustion, and cooldown without re-classification).
+        if failure_ledger is not None and prepared.cache_key:
+            allowed, supp_raw, supp_model, _ = failure_ledger.check_admission(prepared.cache_key)
+            if not allowed:
+                _commit_observation(
+                    tc,
+                    prepared,
+                    timed_out=False,
+                    suppressed_raw_str=supp_raw,
+                    suppressed_model_str=supp_model,
+                )
+                continue
+
+        # 2. Scope guard rejection (first occurrence or strict unkeyed guard; never enters pool)
+        if prepared.guard_result is not None:
+            obs = _execute_prepared_tool_call(prepared)
+            _commit_observation(tc, prepared, timed_out=False, obs=obs)
+            continue
+
+        # 3. Legacy non-retriable cache fallback (active when failure_ledger is None or pre-seeded)
+        if (
+            prepared.cache_key
+            and non_retriable_tool_results is not None
+            and prepared.cache_key in non_retriable_tool_results
+        ):
+            obs = _execute_prepared_tool_call(
+                prepared,
+                cached_non_retriable_str=non_retriable_tool_results[prepared.cache_key],
+            )
+            _commit_observation(tc, prepared, timed_out=False, obs=obs)
+            continue
+
+        # 4. In-batch duplicate exact-key coalescing (initial calls and retries alike when
+        #    failure_ledger is active, preventing first-batch duplicates from bypassing budgets).
+        if failure_ledger is not None and prepared.cache_key:
+            if prepared.cache_key in in_batch_leaders:
+                leader_idx = in_batch_leaders[prepared.cache_key]
+                batch_followers.setdefault(leader_idx, []).append((tc, prepared))
+                continue
+            in_batch_leaders[prepared.cache_key] = idx
+
+        eligible_entries.append((idx, tc, prepared, per_tool_timeout))
+
+    if not eligible_entries:
         return results
 
+    def _replay_followers(leader_idx: int, raw_str: str, model_str: str, succeeded: bool) -> None:
+        for follower_tc, follower_prep in batch_followers.get(leader_idx, ()):
+            if succeeded:
+                # Reuse the leader's already-sanitized model_str directly without re-parsing
+                # or re-running failure classification.
+                _emit_tool_done_and_record(
+                    follower_tc,
+                    result_str=raw_str,
+                    model_result_str=model_str,
+                    success=True,
+                    dur=0.0,
+                    cached=True,
+                    timed_out=False,
+                    guard_result=None,
+                )
+            else:
+                _commit_observation(
+                    follower_tc,
+                    follower_prep,
+                    timed_out=False,
+                    suppressed_raw_str=raw_str,
+                    suppressed_model_str=model_str,
+                )
+
+    # Fast path: a single eligible tool with no resolved timeout runs inline (no thread).
+    if len(eligible_entries) == 1 and not (eligible_entries[0][3] and eligible_entries[0][3] > 0):
+        leader_idx, tc, prepared, _ = eligible_entries[0]
+        raw_str, model_str, ok = _commit_observation(
+            tc,
+            prepared,
+            timed_out=False,
+            obs=_exec_prepared(prepared),
+        )
+        _replay_followers(leader_idx, raw_str, model_str, ok)
+        return results
+
+    pool_size = min(len(eligible_entries), 5)
     abandoned_tools = threading.Event()
-    pool = stock_child_thread_pool(min(len(plan), 5), "agent-tool", abandon_workers_when=abandoned_tools)
+    pool = stock_child_thread_pool(pool_size, "agent-tool", abandon_workers_when=abandoned_tools)
     stock_token = get_current_stock_cancellation()
     parent_news_evidence = get_current_news_evidence()
-    futures: Dict[Any, Any] = {}
+    worker_lock = threading.Lock()
+    active_timed_out_workers = [0]
+    futures: Dict[Any, Tuple[int, Any, _PreparedToolCall]] = {}
     cancel_of: Dict[Any, threading.Event] = {}
     staged_news_of: Dict[Any, NewsEvidenceAccumulator] = {}
-    # ``deadline_of`` maps a Future to a single-element holder list; the worker
-    # writes the deadline into it when it *starts* running (see
-    # ``_exec_with_deadline``).  ``None`` until then means "still queued / no
-    # per-tool timeout" and is never treated as expired.
     deadline_of: Dict[Any, List[Optional[float]]] = {}
+    worker_state_of: Dict[Any, Dict[str, bool]] = {}
     timeout_of: Dict[Any, float] = {}
     timeout_triggered = False
+
+    def _exec_with_deadline(
+        prepared_item: _PreparedToolCall,
+        per_tool_timeout: Optional[float],
+        deadline_holder: List[Optional[float]],
+        w_state: Dict[str, bool],
+    ) -> Tuple[_ToolExecutionObservation, float]:
+        with worker_lock:
+            w_state["started"] = True
+        if per_tool_timeout and per_tool_timeout > 0:
+            deadline_holder[0] = time.monotonic() + per_tool_timeout
+        try:
+            obs_item = _exec_prepared(prepared_item)
+            return obs_item, time.monotonic()
+        finally:
+            with worker_lock:
+                w_state["exited"] = True
+                if w_state["abandoned"]:
+                    active_timed_out_workers[0] = max(0, active_timed_out_workers[0] - 1)
+
     try:
-        # One executor for the whole batch.  Each future gets its own cancel
-        # event (keyed by Future, not by tool name, so two parallel calls to the
-        # same tool cannot shadow each other) and its own per-tool deadline.
-        for tc, per_tool_timeout in plan:
+        for leader_idx, tc, prepared, per_tool_timeout in eligible_entries:
             cancel_event = threading.Event()
             ctx = contextvars.copy_context()
             ctx.run(TOOL_CANCEL_EVENT.set, cancel_event)
@@ -1233,17 +1497,24 @@ def _execute_tools(
                 staged_news = NewsEvidenceAccumulator()
                 ctx.run(set_news_evidence_accumulator, staged_news)
             deadline_holder: List[Optional[float]] = [None]
+            w_state = {"started": False, "exited": False, "abandoned": False}
             if stock_token is not None:
-                # A reusable pool thread follows the pool's lifetime. Work
-                # spawned by this call follows the individual tool lifetime.
                 ctx.run(track_stock_worker_abandonment, cancel_event)
-            fut = pool.submit(ctx.run, _exec_with_deadline, tc, per_tool_timeout, deadline_holder)
-            futures[fut] = tc
+            fut = pool.submit(
+                ctx.run,
+                _exec_with_deadline,
+                prepared,
+                per_tool_timeout,
+                deadline_holder,
+                w_state,
+            )
+            futures[fut] = (leader_idx, tc, prepared)
             cancel_of[fut] = cancel_event
             if staged_news is not None:
                 staged_news_of[fut] = staged_news
             timeout_of[fut] = per_tool_timeout or 0.0
             deadline_of[fut] = deadline_holder
+            worker_state_of[fut] = w_state
 
         batch_deadline = (
             time.monotonic() + tool_wait_timeout_seconds
@@ -1251,6 +1522,59 @@ def _execute_tools(
             else None
         )
         pending = set(futures)
+        pool_exhausted_since: Optional[float] = None
+
+        def _is_completion_timely(fut_item: Any, completed_at: float) -> bool:
+            holder = deadline_of.get(fut_item)
+            deadline = holder[0] if holder is not None else None
+            if deadline is not None and completed_at > deadline:
+                return False
+            if batch_deadline is not None and completed_at > batch_deadline:
+                return False
+            return True
+
+        def _commit_timeout_for_future(fut_item: Any) -> None:
+            nonlocal timeout_triggered
+            cancel_of[fut_item].set()
+            timeout_triggered = True
+            fut_item.cancel()
+            w_state = worker_state_of[fut_item]
+            with worker_lock:
+                if w_state["started"] and not w_state["exited"] and not w_state["abandoned"]:
+                    w_state["abandoned"] = True
+                    active_timed_out_workers[0] += 1
+            timeout_s = timeout_of.get(fut_item) or (tool_wait_timeout_seconds or 0.0)
+            leader_idx, tc_item, prep_item = futures[fut_item]
+            logger.warning(
+                "Tool '%s' timed out after %.2fs at step %d",
+                prep_item.semantic_tool_name,
+                timeout_s,
+                step,
+            )
+            raw_str, model_str, ok = _commit_observation(
+                tc_item,
+                prep_item,
+                timed_out=True,
+                timeout_s=timeout_s,
+            )
+            _replay_followers(leader_idx, raw_str, model_str, ok)
+
+        def _commit_completed_future(fut_item: Any) -> None:
+            obs_item, completed_at = fut_item.result()
+            if not _is_completion_timely(fut_item, completed_at):
+                _commit_timeout_for_future(fut_item)
+                return
+            staged_news = staged_news_of.get(fut_item)
+            if parent_news_evidence is not None and staged_news is not None:
+                parent_news_evidence.merge_from(staged_news)
+            leader_idx, tc_item, prep_item = futures[fut_item]
+            raw_str, model_str, ok = _commit_observation(
+                tc_item,
+                prep_item,
+                timed_out=False,
+                obs=obs_item,
+            )
+            _replay_followers(leader_idx, raw_str, model_str, ok)
 
         while pending:
             raise_if_stock_cancelled()
@@ -1262,58 +1586,66 @@ def _execute_tools(
                     deadlines.append(holder[0])
             if batch_deadline is not None:
                 deadlines.append(batch_deadline)
+
+            with worker_lock:
+                wedged_count = active_timed_out_workers[0]
+            has_unstarted = any(
+                deadline_of.get(f, [None])[0] is None and not worker_state_of[f]["started"]
+                for f in pending
+            )
+            if wedged_count >= pool_size and has_unstarted:
+                if pool_exhausted_since is None:
+                    pool_exhausted_since = now
+                max_queued_timeout = max((timeout_of.get(f, 0.0) for f in pending), default=0.0)
+                starvation_grace_s = max(0.5, min(5.0, (max_queued_timeout or 0.5) * 3.0))
+                deadlines.append(pool_exhausted_since + starvation_grace_s)
+            else:
+                pool_exhausted_since = None
+
             next_deadline = min(deadlines) if deadlines else None
             if next_deadline is not None:
                 wait_timeout = max(0.0, next_deadline - now)
             elif any(timeout_of.get(f, 0.0) > 0 for f in pending):
-                # A pending call has a per-tool timeout but its worker has not
-                # started yet (it is queued behind the capped pool).  Poll briefly
-                # so a tool that starts and then hangs still gets its own timeout
-                # (review OR-COM-3d6b61f8) instead of being forgotten.
                 wait_timeout = 0.01
             else:
-                # No deadline and no pending call has a timeout — nothing can time
-                # out, so block until a call completes (efficient for the default
-                # no-timeout path).
                 wait_timeout = None
             if stock_token is not None:
                 wait_timeout = min(wait_timeout, 0.05) if wait_timeout is not None else 0.05
             done, _ = wait(pending, timeout=wait_timeout, return_when=FIRST_COMPLETED)
             raise_if_stock_cancelled()
-            for fut in done:
+            for fut in sorted(done, key=lambda f: futures[f][0]):
                 pending.discard(fut)
-                out = fut.result()
-                staged_news = staged_news_of.get(fut)
-                if parent_news_evidence is not None and staged_news is not None:
-                    parent_news_evidence.merge_from(staged_news)
-                _record(futures[fut], timed_out=False, out=out)
+                _commit_completed_future(fut)
 
             now = time.monotonic()
-            for fut in list(pending):
+            with worker_lock:
+                wedged_count = active_timed_out_workers[0]
+            for fut in sorted(list(pending), key=lambda f: futures[f][0]):
+                if fut.done():
+                    # A worker that finished on time while another callback ran must be evaluated
+                    # against its recorded completion timestamp, not falsely timed out.
+                    pending.discard(fut)
+                    _commit_completed_future(fut)
+                    continue
                 holder = deadline_of.get(fut)
                 deadline = holder[0] if holder is not None else None
                 expired = (deadline is not None and now >= deadline) or (
                     batch_deadline is not None and now >= batch_deadline
                 )
+                if not expired and wedged_count >= pool_size and pool_exhausted_since is not None:
+                    if deadline is None and not worker_state_of[fut]["started"]:
+                        queued_grace = max(0.5, min(5.0, (timeout_of.get(fut, 0.0) or 0.5) * 3.0))
+                        if now >= pool_exhausted_since + queued_grace:
+                            expired = True
                 if not expired:
                     continue
                 pending.discard(fut)
-                cancel_of[fut].set()
-                timeout_triggered = True
-                fut.cancel()
-                timeout_s = timeout_of.get(fut) or (tool_wait_timeout_seconds or 0.0)
-                logger.warning(
-                    "Tool '%s' timed out after %.2fs at step %d",
-                    futures[fut].name, timeout_s, step,
-                )
-                _record(futures[fut], timed_out=True, timeout_s=timeout_s)
+                _commit_timeout_for_future(fut)
     finally:
         for fut, cancel_event in cancel_of.items():
             if not fut.done():
                 cancel_event.set()
                 timeout_triggered = True
-        # Do not wait when a timeout fired — the timed-out handler may still be
-        # running in a worker and would otherwise block this call indefinitely.
         if timeout_triggered:
             abandoned_tools.set()
         pool.shutdown(wait=not timeout_triggered, cancel_futures=True)

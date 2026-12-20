@@ -43,19 +43,42 @@ _SAFE_COLUMN_BACKGROUNDS = frozenset({"grey", "default"})
 
 _FEISHU_CTRL_TAG_RE = re.compile(r"</?(?:at|font|text_tag|a)\b[^>]*>", re.IGNORECASE)
 _FEISHU_FALLBACK_STRIP_RE = re.compile(r"</?(?:font|text_tag)\b[^>]*>", re.IGNORECASE)
+_LINE_BREAK_RE = re.compile(r"[\r\n\u2028\u2029]+")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+
+
+def _strip_ctrl_tags(val: object) -> str:
+    return _FEISHU_CTRL_TAG_RE.sub("", str(val or ""))
 
 
 def _esc_md(val: object) -> str:
     """Escape untrusted free text for Feishu Card 2.0 ``markdown`` elements.
 
     Prevents ``*ST`` stock names from breaking bold syntax, backticks from
-    breaking inline code spans, and ``<at id=all>`` from triggering mentions.
+    opening inline code spans, and ``<at id=all>`` from triggering mentions.
     """
-    text = str(val or "")
-    text = _FEISHU_CTRL_TAG_RE.sub("", text)
+    text = _strip_ctrl_tags(val)
     text = text.replace("<at", "&lt;at").replace("<AT", "&lt;AT")
     text = text.replace("\\", "\\\\").replace("*", r"\*").replace("`", r"\`").replace("~", r"\~")
     return text
+
+
+def _inline_code(val: object) -> str:
+    """Wrap untrusted text as a CommonMark-safe inline code span.
+
+    Strips Feishu control tags and flattens line breaks without backslash-
+    escaping characters inside the span (CommonMark keeps backslashes literal
+    inside code spans). Uses a fence longer than any embedded backtick run and
+    pads with single spaces when the text starts or ends with a backtick.
+    """
+    text = _LINE_BREAK_RE.sub(" ", _strip_ctrl_tags(val)).strip()
+    if not text:
+        return ""
+    longest = max((len(match.group(0)) for match in _BACKTICK_RUN_RE.finditer(text)), default=0)
+    fence = "`" * (longest + 1)
+    if text.startswith("`") or text.endswith("`"):
+        text = f" {text} "
+    return f"{fence}{text}{fence}"
 
 
 def _unicode_bar(pct: int, width: int = 8) -> str:
@@ -202,10 +225,12 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
         px = _esc_md(getattr(s, "current_price", ""))
         chg = _esc_md(getattr(s, "change_pct", ""))
         px_s = f"{px} {chg}".strip()
+        code_span = _inline_code(getattr(s, "code", ""))
+        code_part = f" ({code_span})" if code_span else ""
         elems.append({
             "tag": "markdown",
             "content": (
-                f"**{_esc_md(getattr(s, 'signal_emoji', ''))} {_esc_md(getattr(s, 'name', ''))} (`{_esc_md(getattr(s, 'code', ''))}`)**"
+                f"**{_esc_md(getattr(s, 'signal_emoji', ''))} {_esc_md(getattr(s, 'name', ''))}{code_part}**"
                 f" — **{_esc_md(getattr(s, 'signal_text', ''))}**{score_s}"
                 + (f" ({px_s})" if px_s else "")
             ),
@@ -255,14 +280,14 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
             elems.append(_column_set_row(cells))
 
     # Position & discipline
-    pos_size = _esc_md(getattr(s, "position_size", ""))
+    pos_size = _inline_code(getattr(s, "position_size", ""))
     entry_plan = _esc_md(getattr(s, "entry_plan", ""))
     risk_ctrl = _esc_md(getattr(s, "risk_control", ""))
     pos_no = _esc_md(getattr(s, "position_no", ""))
     pos_has = _esc_md(getattr(s, "position_has", ""))
     pos_lines: List[str] = []
     if pos_size:
-        pos_lines.append(f"**▸ {ui['position']}**：`{pos_size}`")
+        pos_lines.append(f"**▸ {ui['position']}**：{pos_size}")
     elif entry_plan or risk_ctrl or pos_no or pos_has:
         pos_lines.append(f"**▸ {ui['position']}**")
     if entry_plan:
@@ -410,7 +435,9 @@ def _build_market_review_elements(mv: Any, ui: Dict[str, str]) -> List[Dict[str,
                 for m in (getattr(idx, "extras", ()) or ())
                 if m.value
             )
-            line = f"**{_esc_md(idx.name)}**  `{_esc_md(idx.close)}`  {chg_s}"
+            close_span = _inline_code(idx.close)
+            close_part = f"  {close_span}" if close_span else ""
+            line = f"**{_esc_md(idx.name)}**{close_part}  {chg_s}"
             if extras:
                 line += f"\n<font color='grey'>{extras}</font>"
             idx_lines.append(line)
@@ -726,13 +753,17 @@ def build_feishu_cards_v2(
     lang = str(getattr(viewmodel, "report_language", "zh") or "zh").strip().lower()
     ui = _ui(lang)
     is_dashboard = hasattr(viewmodel, "stocks")
+    models_text = ", ".join(
+        escaped for m in (getattr(viewmodel, "models_used", ()) or ()) if (escaped := _esc_md(m).strip())
+    )
     footer_parts = [
-        p for p in (
-            getattr(viewmodel, "generated_at", ""),
-            ", ".join(getattr(viewmodel, "models_used", ()) or ()),
-            getattr(viewmodel, "disclaimer", ""),
+        escaped
+        for escaped in (
+            _esc_md(getattr(viewmodel, "generated_at", "")).strip(),
+            models_text,
+            _esc_md(getattr(viewmodel, "disclaimer", "")).strip(),
         )
-        if p
+        if escaped
     ]
     footer = " · ".join(footer_parts)
 
@@ -776,17 +807,23 @@ def build_feishu_cards_v2(
         cards.extend(mv_pages)
 
     if getattr(viewmodel, "summary_only", False) or not stocks:
-        summary_elems = [
-            {
+        summary_elems: List[Dict[str, Any]] = []
+        for s in stocks:
+            one = _esc_md(getattr(s, "one_sentence", "")).strip()
+            code_span = _inline_code(getattr(s, "code", ""))
+            code_part = f" ({code_span})" if code_span else ""
+            summary_elems.append({
                 "tag": "markdown",
                 "content": (
-                    f"{s.signal_emoji} **{s.name} (`{s.code}`)** · {s.signal_text}"
+                    f"{_esc_md(getattr(s, 'signal_emoji', ''))} "
+                    f"**{_esc_md(getattr(s, 'name', ''))}{code_part}** "
+                    f"· {_esc_md(getattr(s, 'signal_text', ''))}"
                     + (f" · {ui['score']} {s.sentiment_score}" if s.sentiment_score is not None else "")
-                    + (f"\n  <font color='grey'>{s.one_sentence}</font>" if s.one_sentence else "")
+                    + (f"\n  <font color='grey'>{one}</font>" if one else "")
                 ),
-            }
-            for s in stocks
-        ] or [{"tag": "markdown", "content": getattr(viewmodel, "title", "")}]
+            })
+        if not summary_elems:
+            summary_elems = [{"tag": "markdown", "content": _esc_md(getattr(viewmodel, "title", ""))}]
         tmpl = "red" if (getattr(viewmodel, "sell_count", 0) or getattr(viewmodel, "alert_count", 0)) else (
             "green" if getattr(viewmodel, "buy_count", 0) else "orange"
         )

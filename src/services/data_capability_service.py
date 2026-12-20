@@ -127,6 +127,12 @@ _PROVIDER_DEFINITIONS: Sequence[_ProviderDefinition] = (
         },
     ),
     _ProviderDefinition(
+        name="hithink",
+        label="HiThink",
+        fetcher_name="HiThinkFetcher",
+        dataset_markets={"kline.daily": ("cn",)},
+    ),
+    _ProviderDefinition(
         name="longbridge",
         label="Longbridge",
         fetcher_name="LongbridgeFetcher",
@@ -369,6 +375,8 @@ class DataCapabilityService:
             return _truthy(getattr(self.config, "tickplus_api_key", None))
         if name == "tickflow":
             return _truthy(getattr(self.config, "tickflow_api_key", None))
+        if name == "hithink":
+            return _truthy(getattr(self.config, "hithink_finance_api_key", None))
         if name == "futu":
             return _truthy(getattr(self.config, "futu_opend_host", None))
         if name == "longbridge":

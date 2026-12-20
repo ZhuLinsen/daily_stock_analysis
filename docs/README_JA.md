@@ -1,4 +1,4 @@
-<!-- i18n-source: README.md | synced-commit: 38023206 | synced-date: 2026-11-28 -->
+<!-- i18n-source: README.md | synced-commit: 793ab637 | synced-date: 2026-12-21 -->
 <div align="center">
 
 # 📈 AI 株式分析システム (Daily Stock Analysis)
@@ -9,7 +9,7 @@
 [![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-Ready-2088FF?logo=github-actions&logoColor=white)](https://github.com/features/actions)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)](https://hub.docker.com/r/zhulinsen/daily_stock_analysis)
 
-**日本株（`.T`）・米国株・香港株・A株・韓国株・台湾株に対応した LLM ベースの自動株式分析＆通知システム**
+**日本株（`.T`）・米国株・香港株・A株・韓国株・台湾株・豪州株（ASX）に対応した LLM ベースの自動株式分析＆通知システム**
 
 ウォッチリストを毎日自動分析 → 売買判断ダッシュボードを生成 → Telegram / Discord / Slack / Email / 飛書 / 企業微信へ配信
 
@@ -35,7 +35,7 @@
 | 機能 | 概要 |
 |---|---|
 | **AI 意思決定レポート** | 総合判断・スコア・トレンド・エントリー/損切り/利確目安・リスク警告・カタリスト・チェックリストを自動生成 |
-| **マルチマーケット対応** | 日本株（`7203.T` 等）、米国株（`AAPL`）、香港株（`hk00700`）、A株（`600519`）、韓国株（`005930.KS`）、台湾株（`2330.TW`）、ETF に対応 |
+| **マルチマーケット対応** | 日本株（`7203.T` 等）、米国株（`AAPL`）、香港株（`hk00700`）、A株（`600519`）、韓国株（`005930.KS`）、台湾株（`2330.TW`）、豪州株（`BHP.AX`）、ETF に対応 |
 | **Web / デスクトップ UI** | 手動分析、進捗監視、履歴閲覧、バックテスト、ポートフォリオ管理、アラート設定、ダーク/ライトテーマ |
 | **Agent 戦略チャット** | 20 種のビルトイン戦略＋カスタム YAML スキルで個別銘柄を対話的に深掘り |
 | **ゼロサーバー自動配信** | GitHub Actions / Docker / ローカル常駐 / FastAPI に対応し、Telegram・Discord・Slack・Email 等へ定期配信 |
