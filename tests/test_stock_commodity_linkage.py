@@ -2190,7 +2190,10 @@ class TestCodexRound2Regressions:
 
         shared_ctx = _build_shared_context(copper_5d=3.40, silver_5d=2.10)
 
-        # 1. Escaped double quotes and mixed inner single/double quotes in JSON secret values
+        # 1. Escaped double quotes, double/triple-encoded JSON credentials, and mixed quotes in JSON secret values
+        double_encoded_bearer = _json.dumps(_json.dumps({"authorization": "Bearer FAKE_DEMO_TOKEN"}))
+        double_encoded_pwd = _json.dumps(_json.dumps({"password": 'a" DOUBLE_SPACE_SECRET_999'}))
+        triple_encoded_pwd = _json.dumps(double_encoded_pwd)
         escaped_secret_ctx = resolve_stock_commodity_context(
             shared_ctx,
             stock_code="609601",
@@ -2199,7 +2202,8 @@ class TestCodexRound2Regressions:
                     "main_business": (
                         '电力电缆制造 {"password":"a\\"TEST_SECRET_123"} '
                         '{"api_key":"a\'MIXED_SECRET_456"} '
-                        "{'token':'b\\\"SINGLE_QUOTED_789'}"
+                        "{'token':'b\\\"SINGLE_QUOTED_789'} "
+                        f"{double_encoded_bearer} {double_encoded_pwd} {triple_encoded_pwd}"
                     ),
                     "source": "cninfo_2026_interim",
                     "as_of": "2026-06-30",
@@ -2223,6 +2227,8 @@ class TestCodexRound2Regressions:
             assert "TEST_SECRET_123" not in surface, label
             assert "MIXED_SECRET_456" not in surface, label
             assert "SINGLE_QUOTED_789" not in surface, label
+            assert "FAKE_DEMO_TOKEN" not in surface, label
+            assert "DOUBLE_SPACE_SECRET_999" not in surface, label
 
         # 2. Anonymous/undated business_profile must NOT borrow quote/earnings source_chain or earnings report_date
         mixed_fund = {

@@ -58,12 +58,14 @@ _RAW_URL_RE = re.compile(r"https?://[^\s,;)\]}\"'<>]+", re.IGNORECASE)
 _PROTO_REL_URL_RE = re.compile(
     r"(?<![A-Za-z0-9_:])//[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s,;)\]}\"'<>]*)?"
 )
-_SENSITIVE_KV_RE = re.compile(
-    r"""(?i)(?:\\?["'`])?\b(?:api[_-]?key|apikey|api[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|"""
+_SENSITIVE_KEY_PREFIX_RE = re.compile(
+    r"""(?i)(?:\\*["'`])?\b(?:api[_-]?key|apikey|api[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|"""
     r"""session[_-]?token|license[_-]?key|private[_-]?key|secret[_-]?key|read[_-]?key|readkey|client[_-]?secret|"""
     r"""token|secret|password|passwd|pwd|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie|"""
-    r"""send[_-]?key|sendkey|webhook[_-]?url|webhook)\b(?:\\?["'`])?\s*[:=]\s*"""
-    r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s,;}{\]]+)"""
+    r"""send[_-]?key|sendkey|webhook[_-]?url|webhook)\b(?:\\*["'`])?\s*[:=]\s*"""
+)
+_UNQUOTED_SENSITIVE_VAL_RE = re.compile(
+    r"""(?i)(?:\\*["'`])?(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s,;}{\]]+"""
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _COMPACT_TZ_OFFSET_RE = re.compile(r"([+-]\d{2})(\d{2})$")
@@ -1238,6 +1240,49 @@ def _strip_markdown_images_and_links(text: str) -> str:
     return "".join(out)
 
 
+def _redact_sensitive_kv(text: str) -> str:
+    """Redact quoted, escaped-quoted (1x..Nx JSON-encoded), and unquoted credential KV pairs in O(N) time."""
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _SENSITIVE_KEY_PREFIX_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m.start()])
+        vstart = m.end()
+        k = 0
+        while vstart + k < n and text[vstart + k] == "\\":
+            k += 1
+        end_pos = -1
+        if vstart + k < n and text[vstart + k] in ('"', "'", "`"):
+            q = text[vstart + k]
+            i = vstart + k + 1
+            step = 2 * (k + 1)
+            while i < n:
+                if text[i] == q:
+                    run_bs = 0
+                    j = i - 1
+                    while j > vstart + k and text[j] == "\\":
+                        run_bs += 1
+                        j -= 1
+                    if run_bs >= k and (run_bs - k) % step == 0:
+                        end_pos = i + 1
+                        break
+                i += 1
+        if end_pos == -1:
+            um = _UNQUOTED_SENSITIVE_VAL_RE.match(text, vstart)
+            end_pos = um.end() if um else vstart
+        if end_pos > vstart:
+            out.append("[REDACTED]")
+            pos = end_pos
+        else:
+            out.append(text[m.start() : m.end()])
+            pos = m.end()
+    return "".join(out)
+
+
 def sanitize_linkage_text(value: Any, *, max_len: int = _MAX_TEXT_LEN) -> str:
     """Sanitize untrusted external text: strip control chars, images/links/HTML, secrets, sentinels, and bound length."""
     text = _CONTROL_CHARS_RE.sub(" ", str(value or "")).strip()
@@ -1246,11 +1291,11 @@ def sanitize_linkage_text(value: Any, *, max_len: int = _MAX_TEXT_LEN) -> str:
     text = _strip_markdown_images_and_links(text)
     text = _AUTOLINK_RE.sub(" ", text)
     text = _HTML_TAG_RE.sub(" ", text)
-    text = _SENSITIVE_KV_RE.sub("[REDACTED]", text)
+    text = _redact_sensitive_kv(text)
     text = sanitize_decision_signal_text(text)
     text = _RAW_URL_RE.sub("[REDACTED_URL]", text)
     text = _PROTO_REL_URL_RE.sub("[REDACTED_URL]", text)
-    text = _SENSITIVE_KV_RE.sub("[REDACTED]", text)
+    text = _redact_sensitive_kv(text)
     text = text.replace("![", "[")
     for sentinel in _SENTINELS:
         text = text.replace(sentinel, sentinel.replace("_", r"\_"))
