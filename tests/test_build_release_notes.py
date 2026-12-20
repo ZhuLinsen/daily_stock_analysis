@@ -2155,3 +2155,286 @@ def test_archive_preserves_rollback_downloads_subsections_inside_and_outside_mar
     assert module._section_for(archived, "1.2.6") == expected_126
     assert module._section_for(archived, "1.2.7") == expected_127
     assert module._section_for(archived, "1.2.8") == expected_128
+
+
+def test_archive_preserves_subsequent_reinstall_table_after_edited_first_table_or_intro_prose(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    def _mirror_header_table(tag: str) -> str:
+        official_table = "\n".join(
+            module._downloads_section(tag, repo="owner/project")[3:-1]
+        )
+        return official_table.replace(
+            "| Platform | Architecture | Package | Download | Notes |",
+            "| Platform | Architecture | Package | Mirror Download | Notes |",
+            1,
+        ).replace(
+            "https://github.com/owner/project/releases/download/",
+            "https://mirror.example.com/releases/download/",
+        )
+
+    official_table_120 = "\n".join(
+        module._downloads_section("v1.2.0", repo="owner/project")[3:-1]
+    )
+    unmarked_mirror_then_reinstall_120 = "\n\n".join(
+        [
+            "### Downloads",
+            _mirror_header_table("v1.2.0"),
+            "After restoring `.env` and `stock_analysis.db` from backup, reinstall official assets:",
+            official_table_120,
+            "## What's Changed\n* Unmarked Mirror Download + official reinstall list (#2876)",
+        ]
+    )
+
+    official_table_121 = "\n".join(
+        module._downloads_section("v1.2.1", repo="owner/project")[3:-1]
+    )
+    marked_mirror_then_reinstall_inner_121 = "\n\n".join(
+        [
+            "### Downloads",
+            _mirror_header_table("v1.2.1"),
+            "Reinstall official packages if mirror checksums differ:",
+            official_table_121,
+        ]
+    )
+    marked_mirror_then_reinstall_body_121 = "\n".join(
+        [
+            "## v1.2.1",
+            "",
+            module.DOWNLOADS_START_MARKER,
+            marked_mirror_then_reinstall_inner_121,
+            module.DOWNLOADS_END_MARKER,
+            "",
+            "## What's Changed",
+            "* Marked Mirror Download + official reinstall list (#2876)",
+        ]
+    )
+    expected_121 = (
+        f"{marked_mirror_then_reinstall_inner_121}\n\n"
+        "## What's Changed\n* Marked Mirror Download + official reinstall list (#2876)"
+    )
+
+    official_table_122 = "\n".join(
+        module._downloads_section("v1.2.2", repo="owner/project")[3:-1]
+    )
+    intro_prose_before_official_122 = "\n\n".join(
+        [
+            "### Downloads",
+            "Back up `.env` first, then download one of the official packages below:",
+            official_table_122,
+            "## What's Changed\n* Introductory prose before official matrix (#2876)",
+        ]
+    )
+
+    official_table_123 = "\n".join(
+        module._downloads_section("v1.2.3", repo="owner/project")[3:-1]
+    )
+    pure_comment_before_unmodified_123 = "\n".join(
+        [
+            "## v1.2.3",
+            "",
+            "### Downloads",
+            "<!-- internal release build note -->",
+            "",
+            official_table_123,
+            "",
+            "## What's Changed",
+            "* Pure HTML comment before unmodified matrix still strips matrix (#2876)",
+        ]
+    )
+    expected_123 = (
+        "### Downloads\n"
+        "<!-- internal release build note -->\n\n"
+        "## What's Changed\n"
+        "* Pure HTML comment before unmodified matrix still strips matrix (#2876)"
+    )
+
+    official_table_124 = "\n".join(
+        module._downloads_section("v1.2.4", repo="owner/project")[3:-1]
+    )
+    comment_with_trailing_text_124 = "\n\n".join(
+        [
+            "### Downloads\n<!-- note --> Reinstall from the official packages below:",
+            official_table_124,
+            "## What's Changed\n* Visible text after inline comment fails closed (#2876)",
+        ]
+    )
+
+    payloads = {
+        "v1.2.0": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T10:00:00Z",
+            "body": f"## v1.2.0\n\n{unmarked_mirror_then_reinstall_120}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+        },
+        "v1.2.1": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T10:15:00Z",
+            "body": marked_mirror_then_reinstall_body_121,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.1",
+        },
+        "v1.2.2": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T10:30:00Z",
+            "body": f"## v1.2.2\n\n{intro_prose_before_official_122}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.2",
+        },
+        "v1.2.3": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T10:45:00Z",
+            "body": pure_comment_before_unmodified_123,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.3",
+        },
+        "v1.2.4": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T11:00:00Z",
+            "body": f"## v1.2.4\n\n{comment_with_trailing_text_124}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.4",
+        },
+    }
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, **kw: json.dumps(payloads[command[3]]),
+    )
+
+    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2", "v1.2.3", "v1.2.4"):
+        module.archive_release(rel_tag)
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.2.0") == unmarked_mirror_then_reinstall_120
+    assert module._section_for(archived, "1.2.1") == expected_121
+    assert module._section_for(archived, "1.2.2") == intro_prose_before_official_122
+    assert module._section_for(archived, "1.2.3") == expected_123
+    assert module._section_for(archived, "1.2.4") == comment_with_trailing_text_124
+
+
+def test_archive_preserves_downloads_inside_open_details_containers_across_blank_lines(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    unmarked_120 = "\n".join(
+        module._downloads_section("v1.2.0", repo="owner/project")[1:-1]
+    )
+    h3_rollback_details_120 = "\n".join(
+        [
+            "### Rollback",
+            "",
+            "<details>",
+            "<summary>Post-restore reinstall packages</summary>",
+            "",
+            "Restore `.env` and `stock_analysis.db` first, then reinstall from:",
+            "",
+            unmarked_120,
+            "",
+            "</details>",
+            "",
+            "## What's Changed",
+            "* Collapsible rollback Downloads table preserved (#2876)",
+        ]
+    )
+
+    marked_121 = "\n".join(module._downloads_section("v1.2.1", repo="owner/project"))
+    multiline_nested_details_121 = "\n".join(
+        [
+            "### Rollback",
+            "",
+            "<DETAILS",
+            '  open data-title="a > b"',
+            ">",
+            "<summary>Outer collapsible rollback guide</summary>",
+            "",
+            "<details>",
+            "<summary>Inner notes</summary>",
+            "",
+            "Backup verified.",
+            "",
+            "</details>",
+            "",
+            marked_121,
+            "",
+            "</DETAILS>",
+        ]
+    )
+
+    marked_122 = "\n".join(module._downloads_section("v1.2.2", repo="owner/project"))
+    decoy_details_tokens_before_real_matrix_122 = "\n".join(
+        [
+            "### Highlights",
+            "- Added `<details>` collapsible sections and `` `<details open>` `` support",
+            "<!-- <details> commented out tag must not open container -->",
+            r"- Escaped \<details> literal and <details-badge>inline</details-badge>",
+            "",
+            "```html",
+            "<details>",
+            "<summary>Unclosed inside code fence</summary>",
+            "```",
+            "",
+            "<details>",
+            "<summary>Closed details with inner H2</summary>",
+            "",
+            "## Scoped H2 Inside Details",
+            "",
+            "Inner text.",
+            "</details>",
+        ]
+    )
+    body_122 = "\n\n".join(
+        [
+            "## v1.2.2",
+            decoy_details_tokens_before_real_matrix_122,
+            marked_122,
+            "## What's Changed\n* Real top-level matrix after closed/code details stripped (#2876)",
+        ]
+    )
+    expected_122 = "\n\n".join(
+        [
+            decoy_details_tokens_before_real_matrix_122,
+            "## What's Changed\n* Real top-level matrix after closed/code details stripped (#2876)",
+        ]
+    )
+
+    payloads = {
+        "v1.2.0": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T11:15:00Z",
+            "body": f"## v1.2.0\n\n{h3_rollback_details_120}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+        },
+        "v1.2.1": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T11:30:00Z",
+            "body": f"## v1.2.1\n\n{multiline_nested_details_121}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.1",
+        },
+        "v1.2.2": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T11:45:00Z",
+            "body": body_122,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.2",
+        },
+    }
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, **kw: json.dumps(payloads[command[3]]),
+    )
+
+    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2"):
+        module.archive_release(rel_tag)
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.2.0") == h3_rollback_details_120
+    assert module._section_for(archived, "1.2.1") == multiline_nested_details_121
+    assert module._section_for(archived, "1.2.2") == expected_122
