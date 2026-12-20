@@ -3840,6 +3840,83 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertAlmostEqual(v11_gap.simulated_exit_price, 95.0)
         self.assertAlmostEqual(v11_gap.simulated_return_pct, -5.0)
 
+    def test_results_expose_snapshot_identity_distinguishing_reused_sqlite_pk(self) -> None:
+        from src.services.history_service import HistoryService
+
+        with self.db.get_session() as session:
+            history_v1 = AnalysisHistory(
+                query_id="q_pk_reuse_v1",
+                code="600519",
+                name="贵州茅台",
+                report_type="detailed",
+                sentiment_score=85,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="original evaluated snapshot",
+                created_at=datetime(2024, 3, 1, 15, 30, 12, 123456),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 3, 1),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 3, 1),
+                ),
+            )
+            session.add(history_v1)
+            session.add_all([
+                StockDaily(code="600519", date=date(2024, 3, 1), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="600519", date=date(2024, 3, 4), open=102.0, high=105.0, low=101.0, close=104.0),
+            ])
+            session.commit()
+            original_id = history_v1.id
+
+        service = BacktestService(self.db)
+        history_service = HistoryService(self.db)
+        stats = service.run_backtest(code="600519", force=True, eval_window_days=1, min_age_days=0, limit=10)
+        self.assertGreaterEqual(stats["completed"], 1)
+
+        unfiltered = service.get_recent_evaluations(code="600519", eval_window_days=1, page=1, limit=20)
+        phase_filtered = service.get_recent_evaluations(
+            code="600519",
+            eval_window_days=1,
+            page=1,
+            limit=20,
+            analysis_phase="postmarket",
+        )
+        matched_unfiltered = next(item for item in unfiltered["items"] if item["analysis_history_id"] == original_id)
+        matched_phase = next(item for item in phase_filtered["items"] if item["analysis_history_id"] == original_id)
+        detail_v1 = history_service.resolve_and_get_detail(str(original_id))
+        assert detail_v1 is not None
+
+        self.assertEqual(matched_unfiltered["analysis_query_id"], "q_pk_reuse_v1")
+        self.assertEqual(matched_unfiltered["analysis_created_at"], detail_v1["created_at"])
+        self.assertEqual(matched_phase["analysis_query_id"], "q_pk_reuse_v1")
+        self.assertEqual(matched_phase["analysis_created_at"], detail_v1["created_at"])
+
+        # Delete max PK row and insert a new analysis for the SAME stock (SQLite reuses original_id)
+        deleted = self.db.delete_analysis_history_records([original_id])
+        self.assertEqual(deleted, 1)
+        with self.db.get_session() as session:
+            history_v2 = AnalysisHistory(
+                query_id="q_pk_reuse_v2",
+                code="600519",
+                name="贵州茅台",
+                report_type="detailed",
+                sentiment_score=40,
+                operation_advice="卖出",
+                trend_prediction="看空",
+                analysis_summary="replacement report reusing same SQLite PK",
+                created_at=datetime(2024, 3, 2, 15, 30, 12, 654321),
+            )
+            session.add(history_v2)
+            session.commit()
+            reused_id = history_v2.id
+
+        self.assertEqual(reused_id, original_id)
+        detail_v2 = history_service.resolve_and_get_detail(str(reused_id))
+        assert detail_v2 is not None
+        self.assertNotEqual(detail_v2["query_id"], matched_unfiltered["analysis_query_id"])
+        self.assertNotEqual(detail_v2["created_at"], matched_unfiltered["analysis_created_at"])
+
 
 if __name__ == "__main__":
     unittest.main()

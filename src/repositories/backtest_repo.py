@@ -30,6 +30,7 @@ BacktestResultContextRow = Tuple[
     Optional[str],
     Optional[str],
     Optional[int],
+    Optional[str],
 ]
 
 
@@ -217,6 +218,7 @@ class BacktestRepository:
                     AnalysisHistory.raw_result,
                     AnalysisHistory.report_type,
                     AnalysisHistory.sentiment_score,
+                    AnalysisHistory.query_id,
                 )
                 .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
                 .where(where_clause)
@@ -259,6 +261,7 @@ class BacktestRepository:
                     AnalysisHistory.raw_result,
                     AnalysisHistory.report_type,
                     AnalysisHistory.sentiment_score,
+                    AnalysisHistory.query_id,
                 )
                 .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
                 .where(where_clause)

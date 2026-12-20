@@ -1661,4 +1661,103 @@ describe('stockPoolStore', () => {
       expect(useStockPoolStore.getState().duplicateError).toBeNull();
     });
   });
+
+  it('keeps pinned exact historical snapshot when a background same-stock task completes and unpins after explicit user reanalysis (OR-COR-5f9c52a1)', async () => {
+    const pinnedSnapshot = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 101,
+        queryId: 'q-101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+      },
+      summary: {
+        ...historyReport.summary,
+        analysisSummary: '回测锁定的茅台历史快照 #101',
+      },
+    };
+    const newerBackgroundReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 206,
+        queryId: 'q-206',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+      },
+      summary: {
+        ...historyReport.summary,
+        analysisSummary: '后台刚完成的茅台新报告 #206',
+      },
+    };
+
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 101 ? Promise.resolve(pinnedSnapshot) : Promise.resolve(newerBackgroundReport)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 206, queryId: 'q-206', createdAt: '2026-03-25T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(206);
+
+    // Submitting analysis for an unrelated stock keeps the pinned Moutai snapshot protected
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-analyze-aapl',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: 'AAPL',
+      stockName: 'Apple',
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(206);
+
+    // Explicit user reanalysis of the pinned stock unpins the snapshot so the user's new task auto-selects when it completes
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-reanalyze-600519',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      forceRefresh: true,
+    });
+
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-reanalyze-600519',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+  });
 });

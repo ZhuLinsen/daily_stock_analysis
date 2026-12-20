@@ -141,6 +141,113 @@ export interface RegisteredIndexIdentity {
   assetType?: string;
 }
 
+export interface RegisteredStockCodeLookupItem extends RegisteredIndexIdentity {
+  market?: string;
+  active?: boolean;
+}
+
+/**
+ * Bundled fallback snapshot of registered index identities from
+ * `public/stocks.index.json` (used when `/stocks.index.json` fails to load so
+ * cross-exchange registered aliases like `SZ399300` -> `sh000300` still
+ * resolve deterministically without fabricating unregistered canonicals).
+ */
+export const FALLBACK_REGISTERED_INDICES: ReadonlyArray<RegisteredIndexIdentity> = [
+  { canonicalCode: 'csi930606', displayCode: '930606.CSI', aliases: ['930606.CSI'], assetType: 'index' },
+  { canonicalCode: 'csi930955', displayCode: '930955.CSI', aliases: ['930955.CSI'], assetType: 'index' },
+  { canonicalCode: 'csi931052', displayCode: '931052.CSI', aliases: ['931052.CSI'], assetType: 'index' },
+  { canonicalCode: 'csi931446', displayCode: '931446.CSI', aliases: ['931446.CSI'], assetType: 'index' },
+  { canonicalCode: 'csi931643', displayCode: '931643.CSI', aliases: ['931643.CSI'], assetType: 'index' },
+  { canonicalCode: 'csi932365', displayCode: '932365.CSI', aliases: ['932365.CSI'], assetType: 'index' },
+  { canonicalCode: 'csi932366', displayCode: '932366.CSI', aliases: ['932366.CSI'], assetType: 'index' },
+  { canonicalCode: 'sh000001', displayCode: 'sh000001', aliases: ['000001.SH'], assetType: 'index' },
+  { canonicalCode: 'sh000009', displayCode: 'sh000009', aliases: ['000009.SH'], assetType: 'index' },
+  { canonicalCode: 'sh000010', displayCode: 'sh000010', aliases: ['000010.SH'], assetType: 'index' },
+  { canonicalCode: 'sh000015', displayCode: 'sh000015', aliases: ['000015.SH'], assetType: 'index' },
+  { canonicalCode: 'sh000016', displayCode: 'sh000016', aliases: ['000016.SH'], assetType: 'index' },
+  { canonicalCode: 'sh000300', displayCode: 'sh000300', aliases: ['sz399300', '000300.SH', '000300.CSI'], assetType: 'index' },
+  { canonicalCode: 'sh000688', displayCode: 'sh000688', aliases: ['000688.SH'], assetType: 'index' },
+  { canonicalCode: 'sh000852', displayCode: 'sh000852', aliases: ['000852.SH'], assetType: 'index' },
+  { canonicalCode: 'sh000905', displayCode: 'sh000905', aliases: ['sz399905', '000905.SH', '000905.CSI'], assetType: 'index' },
+  { canonicalCode: 'sh000906', displayCode: 'sh000906', aliases: ['000906.SH'], assetType: 'index' },
+  { canonicalCode: 'sh000922', displayCode: 'sh000922', aliases: ['sz399922', '000922.SH', '000922.CSI'], assetType: 'index' },
+  { canonicalCode: 'sh000941', displayCode: 'sh000941', aliases: ['000941.SH'], assetType: 'index' },
+  { canonicalCode: 'sz399001', displayCode: 'sz399001', aliases: ['399001.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399005', displayCode: 'sz399005', aliases: ['399005.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399006', displayCode: 'sz399006', aliases: ['399006.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399296', displayCode: 'sz399296', aliases: ['399296.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399303', displayCode: 'sz399303', aliases: ['399303.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399324', displayCode: 'sz399324', aliases: ['399324.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399330', displayCode: 'sz399330', aliases: ['399330.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399365', displayCode: 'sz399365', aliases: ['399365.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399967', displayCode: 'sz399967', aliases: ['399967.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399975', displayCode: 'sz399975', aliases: ['399975.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399986', displayCode: 'sz399986', aliases: ['399986.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399989', displayCode: 'sz399989', aliases: ['399989.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz399997', displayCode: 'sz399997', aliases: ['399997.SZ'], assetType: 'index' },
+  { canonicalCode: 'sz980092', displayCode: 'sz980092', aliases: ['980092.SZ'], assetType: 'index' },
+];
+
+/**
+ * Bundled fallback map of unambiguous bare JP/KR base codes from
+ * `public/stocks.index.json`, used only when `/stocks.index.json` fails to load
+ * in the browser while the backend still resolves against its bundled disk copy.
+ */
+export const FALLBACK_UNAMBIGUOUS_BARE_JPKR_CODES: Readonly<Record<string, string>> = {
+  '000270': '000270.KS',
+  '000660': '000660.KS',
+  '003550': '003550.KS',
+  '005380': '005380.KS',
+  '005930': '005930.KS',
+  '006400': '006400.KS',
+  '009150': '009150.KS',
+  '010130': '010130.KS',
+  '011200': '011200.KS',
+  '012330': '012330.KS',
+  '017670': '017670.KS',
+  '018260': '018260.KS',
+  '028260': '028260.KS',
+  '032830': '032830.KS',
+  '033780': '033780.KS',
+  '034730': '034730.KS',
+  '035420': '035420.KS',
+  '035720': '035720.KS',
+  '051910': '051910.KS',
+  '055550': '055550.KS',
+  '066570': '066570.KS',
+  '068270': '068270.KS',
+  '086520': '086520.KQ',
+  '086790': '086790.KS',
+  '090430': '090430.KS',
+  '096770': '096770.KS',
+  '105560': '105560.KS',
+  '247540': '247540.KQ',
+  '2914': '2914.T',
+  '373220': '373220.KS',
+  '4063': '4063.T',
+  '4452': '4452.T',
+  '4502': '4502.T',
+  '4568': '4568.T',
+  '6367': '6367.T',
+  '6501': '6501.T',
+  '6758': '6758.T',
+  '6861': '6861.T',
+  '6902': '6902.T',
+  '6954': '6954.T',
+  '7203': '7203.T',
+  '7267': '7267.T',
+  '7741': '7741.T',
+  '7974': '7974.T',
+  '8001': '8001.T',
+  '8058': '8058.T',
+  '8306': '8306.T',
+  '8766': '8766.T',
+  '9432': '9432.T',
+  '9433': '9433.T',
+  '9434': '9434.T',
+  '9984': '9984.T',
+};
+
 /**
  * Fold an already-identified index code into its lowercase identity namespace.
  *
@@ -194,10 +301,23 @@ export function resolveRegisteredIndexCanonical(
   const trimmed = (code ?? '').trim();
   if (!trimmed) return null;
   const folded = trimmed.toLowerCase();
-  const shanghaiCode = /^(\d{6})\.ss$/.exec(folded)?.[1];
-  const keys = shanghaiCode
-    ? new Set([folded, `${shanghaiCode}.sh`, `sh${shanghaiCode}`])
-    : new Set([folded]);
+  const keys = new Set<string>([folded]);
+  const shanghaiDigits = /^(?:(?:sh|ss)\.?(\d{6})|(\d{6})\.(?:sh|ss))$/.exec(folded);
+  if (shanghaiDigits) {
+    const digits = shanghaiDigits[1] ?? shanghaiDigits[2];
+    keys.add(`sh${digits}`);
+    keys.add(`${digits}.sh`);
+  }
+  const shenzhenDigits = /^(?:sz\.?(\d{6})|(\d{6})\.sz)$/.exec(folded);
+  if (shenzhenDigits) {
+    const digits = shenzhenDigits[1] ?? shenzhenDigits[2];
+    keys.add(`sz${digits}`);
+    keys.add(`${digits}.sz`);
+  }
+  const csiDottedDigits = /^csi\.(\d{6})$/.exec(folded)?.[1];
+  if (csiDottedDigits) {
+    keys.add(`csi${csiDottedDigits}`);
+  }
   for (const item of index) {
     if (!item || item.assetType !== 'index') continue;
     const candidates = [item.canonicalCode, item.displayCode, ...(item.aliases ?? [])];
@@ -209,6 +329,111 @@ export function resolveRegisteredIndexCanonical(
     }
   }
   return null;
+}
+
+const stockCodeCandidatesCache = new WeakMap<
+  ReadonlyArray<RegisteredStockCodeLookupItem>,
+  Map<string, Set<string>>
+>();
+
+function detectIndexedStockMarket(code: string): 'cn' | 'hk' | 'jp' | 'kr' | null {
+  const dotIndex = code.lastIndexOf('.');
+  if (dotIndex <= 0) return null;
+  const base = code.slice(0, dotIndex);
+  const suffix = code.slice(dotIndex + 1);
+  if (suffix === 'T' && (/^\d{4,5}$/.test(base) || (/^[A-Z0-9]{4,5}$/.test(base) && /\d/.test(base)))) {
+    return 'jp';
+  }
+  if ((suffix === 'KS' || suffix === 'KQ') && /^\d{6}$/.test(base)) {
+    return 'kr';
+  }
+  if (suffix === 'HK' && /^\d{1,5}$/.test(base)) {
+    return 'hk';
+  }
+  if ((suffix === 'SH' || suffix === 'SS' || suffix === 'SZ' || suffix === 'BJ') && /^\d{5,6}$/.test(base)) {
+    return 'cn';
+  }
+  return null;
+}
+
+function addCandidateLookup(lookup: Map<string, Set<string>>, key: string, canonicalCode: string): void {
+  const normalizedKey = key.trim().toUpperCase();
+  const normalizedCanonical = canonicalCode.trim().toUpperCase();
+  if (!normalizedKey || !normalizedCanonical) return;
+  let bucket = lookup.get(normalizedKey);
+  if (!bucket) {
+    bucket = new Set<string>();
+    lookup.set(normalizedKey, bucket);
+  }
+  bucket.add(normalizedCanonical);
+}
+
+function getIndexedStockCodeCandidatesMap(
+  index: ReadonlyArray<RegisteredStockCodeLookupItem>,
+): Map<string, Set<string>> {
+  const cached = stockCodeCandidatesCache.get(index);
+  if (cached) return cached;
+
+  const candidates = new Map<string, Set<string>>();
+  for (const item of index) {
+    if (!item || item.active === false || item.assetType === 'index') continue;
+    const canonicalCode = (item.canonicalCode ?? '').trim().toUpperCase();
+    const displayCode = (item.displayCode ?? '').trim().toUpperCase();
+    if (!canonicalCode) continue;
+
+    const rawMarket = (item.market ?? '').trim().toLowerCase();
+    const indexedMarket = (rawMarket === 'cn' || rawMarket === 'hk' || rawMarket === 'jp' || rawMarket === 'kr')
+      ? rawMarket
+      : detectIndexedStockMarket(canonicalCode);
+    if (!indexedMarket) continue;
+
+    if (indexedMarket === 'jp' || indexedMarket === 'kr') {
+      addCandidateLookup(candidates, canonicalCode, canonicalCode);
+      if (displayCode) {
+        addCandidateLookup(candidates, displayCode, canonicalCode);
+      }
+      const suffixMarket = detectIndexedStockMarket(canonicalCode);
+      if (suffixMarket === 'jp' || suffixMarket === 'kr') {
+        const base = canonicalCode.slice(0, canonicalCode.lastIndexOf('.'));
+        if (/^\d+$/.test(base)) {
+          addCandidateLookup(candidates, base, canonicalCode);
+        }
+      }
+    } else if (indexedMarket === 'hk') {
+      const base = canonicalCode.endsWith('.HK')
+        ? canonicalCode.slice(0, -3)
+        : (canonicalCode.startsWith('HK') ? canonicalCode.slice(2) : '');
+      if (/^\d+$/.test(base)) {
+        addCandidateLookup(candidates, base.replace(/^0+/, '') || '0', canonicalCode);
+      }
+    } else if (indexedMarket === 'cn') {
+      const base = canonicalCode.split('.')[0];
+      if (/^\d{6}$/.test(base)) {
+        addCandidateLookup(candidates, base, canonicalCode);
+      }
+    }
+  }
+
+  stockCodeCandidatesCache.set(index, candidates);
+  return candidates;
+}
+
+/**
+ * Resolve an unambiguous bare JP/KR stock code against the loaded frontend
+ * stock index (mirrors `src.data.stock_index_loader.resolve_index_stock_code`
+ * in the backend, e.g. `005930` -> `005930.KS`, `7203` -> `7203.T`).
+ */
+export function resolveUnambiguousBareJpKrStockCode(
+  index: ReadonlyArray<RegisteredStockCodeLookupItem>,
+  query: string | null | undefined,
+): string | null {
+  const code = (query ?? '').trim().toUpperCase();
+  if (!code || index.length === 0) return null;
+  const matches = getIndexedStockCodeCandidatesMap(index).get(code);
+  if (!matches || matches.size !== 1) return null;
+  const [candidate] = matches;
+  const suffixMarket = detectIndexedStockMarket(candidate);
+  return suffixMarket === 'jp' || suffixMarket === 'kr' ? candidate : null;
 }
 
 /**

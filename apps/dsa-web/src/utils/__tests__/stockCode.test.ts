@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   areAssetAwareCodesEquivalent,
   areStockCodesEquivalent,
+  FALLBACK_REGISTERED_INDICES,
   findMatchingStockCode,
   includesStockCode,
   normalizeStockCode,
   resolveRegisteredIndexCanonical,
+  resolveUnambiguousBareJpKrStockCode,
   toAssetAwareCodeKey,
 } from '../stockCode';
 
@@ -205,5 +207,38 @@ describe('asset-aware identity keys (PR #2312)', () => {
     } finally {
       String.prototype.toLocaleLowerCase = original;
     }
+  });
+
+  it('resolves legacy cross-exchange registered index aliases via FALLBACK_REGISTERED_INDICES when index fetch fails (OR-COM-7c1034cc)', () => {
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SZ399300')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, '399300.SZ')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SZ.399300')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, '000300.CSI')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SZ399905')).toBe('sh000905');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'SZ399922')).toBe('sh000922');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, '930955.CSI')).toBe('csi930955');
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, '399300')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, '000300')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, '000016')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(FALLBACK_REGISTERED_INDICES, 'csi000300')).toBeNull();
+  });
+
+  it('resolves unambiguous bare JP/KR stock codes against the loaded stock index while rejecting cross-market collisions (OR-COM-e2866dce)', () => {
+    const sampleStockIndex = [
+      { canonicalCode: '005930.KS', displayCode: '005930.KS', market: 'kr', assetType: 'stock', active: true },
+      { canonicalCode: '7203.T', displayCode: '7203.T', market: 'jp', assetType: 'stock', active: true },
+      { canonicalCode: '002460.SZ', displayCode: '002460', market: 'cn', assetType: 'stock', active: true },
+      { canonicalCode: '002460.KS', displayCode: '002460.KS', market: 'kr', assetType: 'stock', active: true },
+      { canonicalCode: '09988.HK', displayCode: '09988', market: 'hk', assetType: 'stock', active: true },
+      { canonicalCode: '9988.T', displayCode: '9988.T', market: 'jp', assetType: 'stock', active: true },
+      { canonicalCode: '600519.SH', displayCode: '600519', market: 'cn', assetType: 'stock', active: true },
+    ];
+
+    expect(resolveUnambiguousBareJpKrStockCode(sampleStockIndex, '005930')).toBe('005930.KS');
+    expect(resolveUnambiguousBareJpKrStockCode(sampleStockIndex, '7203')).toBe('7203.T');
+    expect(resolveUnambiguousBareJpKrStockCode(sampleStockIndex, '002460')).toBeNull();
+    expect(resolveUnambiguousBareJpKrStockCode(sampleStockIndex, '9988')).toBeNull();
+    expect(resolveUnambiguousBareJpKrStockCode(sampleStockIndex, '600519')).toBeNull();
+    expect(resolveUnambiguousBareJpKrStockCode([], '005930')).toBeNull();
   });
 });
