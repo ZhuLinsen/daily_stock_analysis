@@ -134,11 +134,13 @@ For a direct regional endpoint, set `LLM_<CHANNEL>_API_SURFACE=responses` on an 
 
 For a third-party OpenAI-compatible gateway, enter the full ID returned by the gateway, including any `bedrock/` or `bedrock_mantle/` prefix. For example, the gateway model `bedrock/us.amazon.nova-lite-v1:0` has the primary model alias `openai/bedrock/us.amazon.nova-lite-v1:0`. Requests send the original ID and the channel key to the gateway.
 
-For image input on Chat Completions or Responses, try `us.openai.gpt-5.4` on Runtime or `openai.gpt-5.4` on Mantle. Mantle automatically uses `/openai/v1` for hosted GPT-5 and GPT-6 models. GPT-OSS uses `/v1` on Mantle and accepts text only.
+For Chat Completions and Responses, a single Mantle channel can serve both hosted GPT and GPT-OSS models. Whether the channel URL ends in `/v1` or `/openai/v1`, the client selects `/openai/v1` for hosted GPT-5 and GPT-6 models and `/v1` for GPT-OSS on each request.
+
+For image input, try `us.openai.gpt-5.4` on Runtime or `openai.gpt-5.4` on Mantle. GPT-OSS accepts text only. Check the AWS model cards for [GPT-5.4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.html) and [GPT-OSS 20B](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-oss-20b.html) for supported regions, model IDs and API paths.
 
 `bedrock/invoke/` accepts model IDs, foundation model ARNs and system-defined inference profile ARNs that identify Claude or Nova. The client rejects other targets before sending a request. For other model families or application profiles with opaque IDs, use `bedrock/converse/` followed by the model ID or ARN if the model supports Converse.
 
-Use a model that supports the requested tools and image inputs. All eight APIs support regular or streamed generation. Responses requests set `store=false`. An explicit `api_surface=responses` also uses the model's Mantle path, including `/openai/v1/responses` for `openai.gpt-5.4`.
+Use a model that supports the requested tools and image inputs. All eight APIs support regular or streamed generation. Responses requests set `store=false`.
 
 Run `python main.py --doctor` to check the configuration offline. Run `python scripts/check_env.py --llm` to send a billable request with the configured model.
 

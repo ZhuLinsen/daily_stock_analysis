@@ -95,11 +95,12 @@ class Route:
                 action = "converse-stream" if stream else "converse"
             return f"{self.origin}/model/{quote(self.model, safe='')}/{action}"
         base = self.base
-        # Mantle uses /v1 for GPT-OSS and /openai/v1 for hosted GPT.
-        if self.service == "bedrock-mantle" and re.match(
-            r"^openai\.gpt-(?:[56](?:[.-]|$)|daybreak-)", self.model
-        ):
-            base = f"{self.origin}/openai/v1"
+        if self.service == "bedrock-mantle":
+            # A single channel can serve models that require different base paths.
+            if self.model.startswith("openai.gpt-oss-"):
+                base = f"{self.origin}/v1"
+            elif re.match(r"^openai\.gpt-(?:[56](?:[.-]|$)|daybreak-)", self.model):
+                base = f"{self.origin}/openai/v1"
         return f"{base}/" + (
             "responses" if self.api == "responses" else "chat/completions"
         )

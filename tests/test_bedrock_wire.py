@@ -13,16 +13,25 @@ from src.llm.native_types import NativeConfigError
 
 RUNTIME = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
 MANTLE = "https://bedrock-mantle.us-east-1.api.aws/v1"
+MANTLE_OPENAI = "https://bedrock-mantle.us-east-1.api.aws/openai/v1"
 
 
+@pytest.mark.parametrize("base", [MANTLE, MANTLE_OPENAI])
 @pytest.mark.parametrize(
-    "model", ["openai.gpt-5.4", "openai.gpt-6.2-astra", "openai.gpt-oss-20b"]
+    ("model", "expected_base"),
+    [
+        ("openai.gpt-5.4", MANTLE_OPENAI),
+        ("openai.gpt-6.2-astra", MANTLE_OPENAI),
+        ("openai.gpt-oss-20b", MANTLE),
+        ("openai.gpt-oss-120b", MANTLE),
+    ],
 )
-def test_mantle_selects_the_openai_path_per_model(model: str) -> None:
-    prefix = MANTLE if "gpt-oss" in model else MANTLE.replace("/v1", "/openai/v1")
+def test_mantle_selects_the_openai_path_per_model(
+    base: str, model: str, expected_base: str
+) -> None:
     for api, path in [("chat", "chat/completions"), ("responses", "responses")]:
-        route = Route(MANTLE, f"{api}/{model}")
-        assert route.url(False) == route.url(True) == f"{prefix}/{path}"
+        route = Route(base, f"{api}/{model}")
+        assert route.url(False) == route.url(True) == f"{expected_base}/{path}"
 
 
 @pytest.mark.parametrize(
@@ -104,7 +113,7 @@ def test_arn_and_api_selection():
         .endswith("profile%2Fmy-profile%3A0/converse")
     )
     assert (
-        Route(MANTLE.replace("/v1", "/openai/v1"), "responses/model")
+        Route(MANTLE_OPENAI, "responses/model")
         .url(False)
         .endswith("/openai/v1/responses")
     )

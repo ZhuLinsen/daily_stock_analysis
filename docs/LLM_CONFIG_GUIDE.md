@@ -132,11 +132,13 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
 
 使用第三方 OpenAI 兼容网关时，请按网关返回的完整 ID 填写渠道模型名，包括 `bedrock/` 或 `bedrock_mantle/` 前缀。例如，网关模型 `bedrock/us.amazon.nova-lite-v1:0` 对应的主模型别名是 `openai/bedrock/us.amazon.nova-lite-v1:0`。请求会将原始 ID 和渠道密钥发给网关。
 
-使用 Chat Completions 或 Responses 发送图片时，Runtime 可选 `us.openai.gpt-5.4`，Mantle 可选 `openai.gpt-5.4`。Mantle 会为 GPT-5 和 GPT-6 自动选择 `/openai/v1`，GPT-OSS 使用 `/v1` 且只接受文本。
+使用 Chat Completions 或 Responses 时，可以在同一个 Mantle 渠道中配置托管的 GPT 模型和 GPT-OSS。无论渠道地址以 `/v1` 还是 `/openai/v1` 结尾，客户端都会按每次请求的模型选择路径。托管的 GPT-5 和 GPT-6 使用 `/openai/v1`，GPT-OSS 使用 `/v1`。
+
+发送图片时，Runtime 可选 `us.openai.gpt-5.4`，Mantle 可选 `openai.gpt-5.4`。GPT-OSS 仅支持文本。请查阅 AWS 的 [GPT-5.4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.html) 和 [GPT-OSS 20B](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-oss-20b.html) 模型卡，核对可用区域、模型 ID 和接口路径。
 
 `bedrock/invoke/` 只接受能识别出 Claude 或 Nova 的模型 ID、基础模型 ARN 或系统定义的推理配置文件 ARN。客户端会在发送请求前拒绝其他目标。若使用其他模型，或应用推理配置文件的 ID 无法表明模型系列，可在模型支持 Converse 时将 `bedrock/converse/` 加在模型 ID 或 ARN 前。
 
-请按工具调用和图像输入的需要选择模型。八种接口均支持普通和流式生成。Responses 请求设置 `store=false`。显式配置 `api_surface=responses` 时也会按模型选择 Mantle 路径，例如 `openai.gpt-5.4` 使用 `/openai/v1/responses`。
+请按工具调用和图像输入的需要选择模型。八种接口均支持普通和流式生成。Responses 请求设置 `store=false`。
 
 运行 `python main.py --doctor` 可离线检查配置。运行 `python scripts/check_env.py --llm` 会使用已配置的模型发起付费请求。
 
