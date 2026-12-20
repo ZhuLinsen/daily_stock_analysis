@@ -422,6 +422,16 @@ def _extract_worker_secret_literals(config: Any) -> Tuple[str, ...]:
                     _add_secret(base_seg, min_len=3)
                     _add_secret(unquote(base_seg), min_len=3)
 
+    ntfy_url = getattr(config, "ntfy_url", None)
+    if isinstance(ntfy_url, str) and ntfy_url.strip():
+        try:
+            ntfy_segments = [seg for seg in urlsplit(ntfy_url.strip()).path.split("/") if seg]
+        except (ValueError, UnicodeEncodeError):
+            ntfy_segments = []
+        if ntfy_segments:
+            _add_secret(ntfy_segments[-1], min_len=3)
+            _add_secret(unquote(ntfy_segments[-1]), min_len=3)
+
     return tuple(sorted(literals, key=len, reverse=True))
 
 

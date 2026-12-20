@@ -2094,7 +2094,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 for log_file in log_files:
                     content = log_file.read_text(encoding="utf-8")
                     self.assertNotIn(token, content)
-                    self.assertIn("/bot***/sendPhoto", content)
+                    self.assertIn("Telegram image send exception: ConnectionError", content)
         finally:
             for handler in list(root.handlers):
                 root.removeHandler(handler)
@@ -3704,6 +3704,68 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
             with self.assertLogs("src.notification_sender.discord_sender", level="DEBUG") as ctx:
                 self.assertFalse(discord._send_discord_webhook("hi"))
         self.assertNotIn(secret, "\n".join(ctx.output))
+
+
+    def test_ntfy_error_body_echoing_secret_topic_is_redacted_in_all_worker_outputs(self) -> None:
+        import io
+
+        import requests
+
+        from src.notification_sender.gotify_sender import GotifySender
+        from src.notification_sender.ntfy_sender import NtfySender
+        from src.services.runtime_scheduler import SCHEDULED_WORKER_LOG_PREFIX, _initialize_child_worker_logging
+
+        topic = "private-topic-8f3a9c21"
+        gotify_token = "GotifyAppTokenX9"
+        ntfy_url = f"https://ntfy.example.org/{topic}"
+
+        def _resp(status, text, url):
+            resp = requests.Response()
+            resp.status_code = status
+            resp.url = url
+            resp._content = text.encode("utf-8")
+            return resp
+
+        root = logging.getLogger()
+        saved_handlers = list(root.handlers)
+        saved_level = root.level
+        console_buf = io.StringIO()
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                cfg = SimpleNamespace(
+                    log_dir=tmp_dir, log_level="INFO", debug=False,
+                    ntfy_url=ntfy_url, gotify_token=gotify_token,
+                )
+                with patch.object(sys, "stdout", console_buf):
+                    self.assertTrue(_initialize_child_worker_logging(cfg, "ntfy_redact_test"))
+                    ntfy = NtfySender(SimpleNamespace(ntfy_url=ntfy_url, ntfy_token=None, webhook_verify_ssl=True))
+                    bad = _resp(403, json.dumps({"error": f"forbidden topic {topic}", "topic": topic}), "https://ntfy.example.org/")
+                    with patch("src.notification_sender.ntfy_sender.requests.post", return_value=bad):
+                        self.assertFalse(ntfy.send_to_ntfy("hi"))
+                    gotify = GotifySender(SimpleNamespace(
+                        gotify_url="https://gotify.example.org", gotify_token=gotify_token, webhook_verify_ssl=True,
+                    ))
+                    bad_g = _resp(401, f"bad token {gotify_token}", "https://gotify.example.org/message")
+                    with patch("src.notification_sender.gotify_sender.requests.post", return_value=bad_g):
+                        self.assertFalse(gotify.send_to_gotify("hi"))
+                for handler in list(root.handlers):
+                    handler.flush()
+                logs = sorted(Path(tmp_dir).glob(f"{SCHEDULED_WORKER_LOG_PREFIX}_ntfy_redact_test*.log"))
+                self.assertEqual(len(logs), 2)
+                texts = [console_buf.getvalue()] + [p.read_text(encoding="utf-8") for p in logs]
+                for text in texts:
+                    self.assertNotIn(topic, text)
+                    self.assertNotIn(gotify_token, text)
+                debug_text = [t for p, t in zip(logs, texts[1:]) if "_debug_" in p.name][0]
+                self.assertIn("ntfy response body:", debug_text)
+        finally:
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+                if isinstance(handler, logging.FileHandler):
+                    handler.close()
+            for handler in saved_handlers:
+                root.addHandler(handler)
+            root.setLevel(saved_level)
 
 
 if __name__ == "__main__":

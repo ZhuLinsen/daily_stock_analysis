@@ -1367,6 +1367,7 @@ def sanitize_webhook_log_text(
     *,
     response: Any = None,
     exc: Optional[BaseException] = None,
+    extra_secrets: Iterable[Optional[str]] = (),
     max_len: int = 200,
 ) -> str:
     """Redact configured and redirected webhook credentials from dedicated-sender log text.
@@ -1380,4 +1381,9 @@ def sanitize_webhook_log_text(
         urls.extend(CustomWebhookSender._collect_response_urls(url or "", response))
     if exc is not None and isinstance(exc, (requests.exceptions.RequestException, Urllib3HTTPError)):
         raw_text = CustomWebhookSender._summarize_request_exception(exc)
-    return CustomWebhookSender._sanitize_error_text_for_urls(urls, raw_text, max_len=max_len)
+    return CustomWebhookSender._sanitize_error_text_for_urls(
+        urls,
+        raw_text,
+        extra_secrets=[item for item in extra_secrets if isinstance(item, str) and item.strip()],
+        max_len=max_len,
+    )
