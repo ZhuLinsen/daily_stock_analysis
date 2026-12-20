@@ -106,26 +106,7 @@ _HTML_TYPE7_OPEN_TAG_RE = re.compile(
     r"[ \t]*/?>[ \t]*$"
 )
 _HTML_TYPE7_CLOSE_TAG_RE = re.compile(r"^ {0,3}</[A-Za-z][A-Za-z0-9-]*[ \t]*>[ \t]*$")
-_DETAILS_OPEN_COMPLETE_AT_RE = re.compile(
-    r"<details(?=[ \t>/])"
-    r"(?:[ \t]+[^\s\"'=<>`/]+(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
-    r"[ \t]*/?>",
-    re.IGNORECASE,
-)
-_DETAILS_OPEN_INCOMPLETE_AT_RE = re.compile(
-    r"<details(?=[ \t]|$)"
-    r"(?:[ \t]+[^\s\"'=<>`/]+(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
-    r"[ \t]*$",
-    re.IGNORECASE,
-)
-_DETAILS_OPEN_CONT_COMPLETE_RE = re.compile(
-    r"^[ \t]*(?:[^\s\"'=<>`/]+(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?[ \t]*)*"
-    r"/?>",
-)
-_DETAILS_OPEN_CONT_INCOMPLETE_RE = re.compile(
-    r"^[ \t]*(?:[^\s\"'=<>`/]+(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?[ \t]*)*$"
-)
-_DETAILS_CLOSE_TAG_AT_RE = re.compile(r"</details[ \t]*>", re.IGNORECASE)
+_PROTECTED_HTML_CONTAINERS = frozenset({"details", "div", "section", "table"})
 _START_MARKER_LINE_RE = re.compile(rf"^ {{0,3}}{re.escape(DOWNLOADS_START_MARKER)}[ \t]*$")
 _END_MARKER_LINE_RE = re.compile(rf"^ {{0,3}}{re.escape(DOWNLOADS_END_MARKER)}[ \t]*$")
 _DOWNLOADS_HEADING_LINE_RE = re.compile(r"^ {0,3}#{2,3}[ \t]+Downloads(?:[ \t]+#+)?[ \t]*$")
@@ -549,75 +530,183 @@ def _is_lazy_paragraph_continuation(text: str) -> bool:
     return True
 
 
-def _update_details_stack(
-    text: str,
-    details_stack: list[int],
-    container_depth: int,
-    pending_open: int | None,
-) -> tuple[int | None, bool]:
-    touched = bool(details_stack) or pending_open is not None
-    idx = 0
-    length = len(text)
-    if pending_open is not None:
-        cont_done = _DETAILS_OPEN_CONT_COMPLETE_RE.match(text)
-        if cont_done:
-            details_stack.append(pending_open)
-            touched = True
-            pending_open = None
-            idx = cont_done.end()
-        elif _DETAILS_OPEN_CONT_INCOMPLETE_RE.match(text):
-            return pending_open, True
-        else:
-            pending_open = None
+def _is_ascii_alpha(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
 
-    while idx < length:
-        ch = text[idx]
-        if ch == "\\" and idx + 1 < length and text[idx + 1] in ("<", "`", "\\"):
-            idx += 2
-            continue
-        if ch == "`":
-            tick_end = idx
-            while tick_end < length and text[tick_end] == "`":
-                tick_end += 1
-            tick_len = tick_end - idx
-            search_pos = tick_end
-            closed_end: int | None = None
-            while search_pos < length:
-                next_tick = text.find("`", search_pos)
-                if next_tick == -1:
-                    break
-                run_end = next_tick
-                while run_end < length and text[run_end] == "`":
-                    run_end += 1
-                if run_end - next_tick == tick_len:
-                    closed_end = run_end
-                    break
-                search_pos = run_end
-            idx = closed_end if closed_end is not None else tick_end
-            continue
-        if text.startswith("<!--", idx):
-            end_comment = text.find("-->", idx + 4)
-            idx = (end_comment + 3) if end_comment != -1 else (idx + 4)
-            continue
-        if ch == "<":
-            close_match = _DETAILS_CLOSE_TAG_AT_RE.match(text, idx)
-            if close_match:
-                if details_stack:
-                    details_stack.pop()
-                    touched = True
-                idx = close_match.end()
+
+def _is_ascii_alnum_or_hyphen(ch: str) -> bool:
+    return _is_ascii_alpha(ch) or ("0" <= ch <= "9") or ch == "-"
+
+
+class _HtmlContainerScanner:
+    def __init__(self) -> None:
+        self.stack: list[tuple[str, int]] = []
+        self.in_comment = False
+        self.comment_depth = 0
+        self.pending_tag: str | None = None
+        self.pending_is_close = False
+        self.pending_depth = 0
+        self.quote_char: str | None = None
+        self._after_equals = False
+        self._last_non_ws_in_tag = ""
+
+    def in_container(self) -> bool:
+        return bool(self.stack) or (self.pending_tag in _PROTECTED_HTML_CONTAINERS)
+
+    def trim_to_container_depth(self, depth: int) -> None:
+        self.stack = [(tag, d) for tag, d in self.stack if d <= depth]
+        if self.in_comment and self.comment_depth > depth:
+            self.in_comment = False
+        if self.pending_tag is not None and self.pending_depth > depth:
+            self._clear_pending_tag()
+
+    def on_blank_line(self) -> None:
+        self._clear_pending_tag()
+
+    def _clear_pending_tag(self) -> None:
+        self.pending_tag = None
+        self.pending_is_close = False
+        self.quote_char = None
+        self._after_equals = False
+        self._last_non_ws_in_tag = ""
+
+    def scan_line(
+        self,
+        text: str,
+        container_depth: int,
+        *,
+        allow_backticks: bool,
+    ) -> bool:
+        container_touched = self.in_container()
+        length = len(text)
+        idx = 0
+
+        runs_by_len: dict[int, list[int]] | None = None
+        ptr_by_len: dict[int, int] | None = None
+        if allow_backticks and "`" in text:
+            runs_by_len = {}
+            ptr_by_len = {}
+            b_idx = 0
+            while b_idx < length:
+                if text[b_idx] == "`":
+                    b_end = b_idx + 1
+                    while b_end < length and text[b_end] == "`":
+                        b_end += 1
+                    r_len = b_end - b_idx
+                    runs_by_len.setdefault(r_len, []).append(b_idx)
+                    ptr_by_len.setdefault(r_len, 0)
+                    b_idx = b_end
+                else:
+                    b_idx += 1
+
+        while idx < length:
+            if self.in_comment:
+                end_comment = text.find("-->", idx)
+                if end_comment == -1:
+                    return container_touched
+                self.in_comment = False
+                idx = end_comment + 3
                 continue
-            open_match = _DETAILS_OPEN_COMPLETE_AT_RE.match(text, idx)
-            if open_match:
-                details_stack.append(container_depth)
-                touched = True
-                idx = open_match.end()
+
+            if self.pending_tag is not None:
+                ch = text[idx]
+                if self.quote_char is not None:
+                    if ch == self.quote_char:
+                        self.quote_char = None
+                        self._after_equals = False
+                        self._last_non_ws_in_tag = ch
+                    idx += 1
+                    continue
+                if ch == "=" and not self.pending_is_close:
+                    self._after_equals = True
+                    self._last_non_ws_in_tag = "="
+                    idx += 1
+                    continue
+                if ch in ('"', "'") and self._after_equals and not self.pending_is_close:
+                    self.quote_char = ch
+                    self._after_equals = False
+                    self._last_non_ws_in_tag = ch
+                    idx += 1
+                    continue
+                if ch == ">":
+                    tag_name = self.pending_tag
+                    is_close = self.pending_is_close
+                    tag_depth = self.pending_depth
+                    is_self_closing = (not is_close) and (self._last_non_ws_in_tag == "/")
+                    self._clear_pending_tag()
+                    if tag_name in _PROTECTED_HTML_CONTAINERS:
+                        container_touched = True
+                        if is_close:
+                            for pos in range(len(self.stack) - 1, -1, -1):
+                                if self.stack[pos][0] == tag_name:
+                                    del self.stack[pos:]
+                                    break
+                        elif not is_self_closing:
+                            self.stack.append((tag_name, tag_depth))
+                    idx += 1
+                    continue
+                if ch == "<" or (self.pending_is_close and ch not in (" ", "\t")):
+                    self._clear_pending_tag()
+                    continue
+                if ch not in (" ", "\t"):
+                    self._after_equals = False
+                    self._last_non_ws_in_tag = ch
+                idx += 1
                 continue
-            inc_match = _DETAILS_OPEN_INCOMPLETE_AT_RE.match(text, idx)
-            if inc_match:
-                return container_depth, True
-        idx += 1
-    return None, touched
+
+            ch = text[idx]
+            if allow_backticks and ch == "\\" and idx + 1 < length and text[idx + 1] in ("<", "`", "\\"):
+                idx += 2
+                continue
+            if allow_backticks and ch == "`" and runs_by_len is not None and ptr_by_len is not None:
+                tick_end = idx + 1
+                while tick_end < length and text[tick_end] == "`":
+                    tick_end += 1
+                r_len = tick_end - idx
+                positions = runs_by_len[r_len]
+                ptr = ptr_by_len[r_len]
+                while ptr < len(positions) and positions[ptr] <= idx:
+                    ptr += 1
+                if ptr < len(positions):
+                    close_pos = positions[ptr]
+                    ptr_by_len[r_len] = ptr + 1
+                    idx = close_pos + r_len
+                else:
+                    ptr_by_len[r_len] = ptr
+                    idx = tick_end
+                continue
+            if text.startswith("<!--", idx):
+                self.in_comment = True
+                self.comment_depth = container_depth
+                idx += 4
+                continue
+            if ch == "<":
+                cursor = idx + 1
+                is_close = False
+                if cursor < length and text[cursor] == "/":
+                    is_close = True
+                    cursor += 1
+                if cursor < length and _is_ascii_alpha(text[cursor]):
+                    name_end = cursor + 1
+                    while name_end < length and _is_ascii_alnum_or_hyphen(text[name_end]):
+                        name_end += 1
+                    if name_end == length or text[name_end] in (" ", "\t", ">", "/"):
+                        tag_name = text[cursor:name_end].lower()
+                        if is_close and name_end < length and text[name_end] == "/":
+                            idx += 1
+                            continue
+                        self.pending_tag = tag_name
+                        self.pending_is_close = is_close
+                        self.pending_depth = container_depth
+                        self.quote_char = None
+                        self._after_equals = False
+                        self._last_non_ws_in_tag = ""
+                        if tag_name in _PROTECTED_HTML_CONTAINERS and not is_close:
+                            container_touched = True
+                        idx = name_end
+                        continue
+            idx += 1
+        return container_touched or self.in_container()
 
 
 def _markdown_block_line_masks(
@@ -630,8 +719,7 @@ def _markdown_block_line_masks(
     is_pure_comment = [False] * len(lines)
     # Each container entry is [kind, child_indent, awaiting_first_content].
     containers: list[list[object]] = []
-    details_stack: list[int] = []
-    pending_details_open: int | None = None
+    scanner = _HtmlContainerScanner()
     fence: tuple[str, int, int] | None = None
     html_block: tuple[int, int] | None = None
     pure_comment_start_idx: int | None = None
@@ -690,9 +778,7 @@ def _markdown_block_line_masks(
 
         if matched_depth < len(containers):
             containers = containers[:matched_depth]
-            details_stack = [d for d in details_stack if d <= len(containers)]
-            if pending_details_open is not None and pending_details_open > len(containers):
-                pending_details_open = None
+            scanner.trim_to_container_depth(len(containers))
             in_paragraph = False
             paragraph_start_idx = None
             last_paragraph_cols = None
@@ -716,36 +802,55 @@ def _markdown_block_line_masks(
             in_gfm_table = False
             continue
 
+        if scanner.in_comment:
+            protected[idx] = True
+            _mark_containers_non_empty()
+            first_close = rem.find("-->")
+            scanner.scan_line(rem, len(containers), allow_backticks=False)
+            if first_close != -1:
+                trailing = rem[first_close + 3 :]
+                if pure_comment_start_idx is not None:
+                    for k in range(pure_comment_start_idx, idx):
+                        is_pure_comment[k] = True
+                    if not trailing.strip():
+                        is_pure_comment[idx] = True
+                    pure_comment_start_idx = None
+                if html_block is not None and html_block[0] == 2:
+                    html_block = None
+            in_paragraph = False
+            paragraph_start_idx = None
+            last_paragraph_cols = None
+            in_gfm_table = False
+            continue
+
+        if scanner.pending_tag in _PROTECTED_HTML_CONTAINERS:
+            if not rem.strip():
+                scanner.on_blank_line()
+                if html_block is not None and html_block[0] in (6, 7):
+                    html_block = None
+            else:
+                protected[idx] = True
+                _mark_containers_non_empty()
+                scanner.scan_line(rem, len(containers), allow_backticks=False)
+                in_paragraph = False
+                paragraph_start_idx = None
+                last_paragraph_cols = None
+                in_gfm_table = False
+                continue
+
         if html_block is not None:
             hb_type, _ = html_block
             if hb_type in (6, 7) and not rem.strip():
                 html_block = None
-                pending_details_open = None
+                scanner.on_blank_line()
             else:
                 protected[idx] = True
                 _mark_containers_non_empty()
-                if hb_type == 2:
-                    if _html_block_closes_on_line(2, rem):
-                        first_close = rem.find("-->")
-                        trailing = rem[first_close + 3 :] if first_close != -1 else ""
-                        if pure_comment_start_idx is not None:
-                            for k in range(pure_comment_start_idx, idx):
-                                is_pure_comment[k] = True
-                            if not trailing.strip():
-                                is_pure_comment[idx] = True
-                        if trailing.strip():
-                            pending_details_open, _ = _update_details_stack(
-                                trailing, details_stack, len(containers), pending_details_open
-                            )
-                        html_block = None
-                        pure_comment_start_idx = None
-                elif hb_type in (1, 3, 4, 5):
+                if hb_type in (1, 3, 4, 5):
                     if _html_block_closes_on_line(hb_type, rem):
                         html_block = None
                 else:
-                    pending_details_open, _ = _update_details_stack(
-                        rem, details_stack, len(containers), pending_details_open
-                    )
+                    scanner.scan_line(rem, len(containers), allow_backticks=False)
                 in_paragraph = False
                 paragraph_start_idx = None
                 last_paragraph_cols = None
@@ -755,9 +860,7 @@ def _markdown_block_line_masks(
         if lazy_continued:
             protected[idx] = True
             _mark_containers_non_empty()
-            pending_details_open, _ = _update_details_stack(
-                rem, details_stack, len(containers), pending_details_open
-            )
+            scanner.scan_line(rem, len(containers), allow_backticks=True)
             in_paragraph = True
             last_paragraph_cols = _gfm_table_header_cols(rem)
             in_gfm_table = False
@@ -768,10 +871,10 @@ def _markdown_block_line_masks(
                 in_gfm_table = False
             else:
                 in_table_body[idx] = True
-                pending_details_open, details_touched = _update_details_stack(
-                    rem, details_stack, len(containers), pending_details_open
+                container_touched = scanner.scan_line(
+                    rem, len(containers), allow_backticks=True
                 )
-                if containers or details_touched or details_stack:
+                if containers or container_touched or scanner.in_comment:
                     protected[idx] = True
                     if containers:
                         _mark_containers_non_empty()
@@ -806,6 +909,7 @@ def _markdown_block_line_masks(
 
         open_match = _FENCE_OPEN_BACKTICK_RE.match(rem) or _FENCE_OPEN_TILDE_RE.match(rem)
         if open_match:
+            scanner.on_blank_line()
             _mark_containers_non_empty()
             fence = (open_match.group(1)[0], len(open_match.group(1)), len(containers))
             in_fence[idx] = True
@@ -823,8 +927,7 @@ def _markdown_block_line_masks(
         if hb_start is not None:
             if (
                 not containers
-                and not details_stack
-                and pending_details_open is None
+                and not scanner.in_container()
                 and hb_start == 2
                 and (_START_MARKER_LINE_RE.match(rem) or _END_MARKER_LINE_RE.match(rem))
             ):
@@ -834,32 +937,26 @@ def _markdown_block_line_masks(
                 last_paragraph_cols = None
                 in_gfm_table = False
                 continue
-            top_pure_comment_candidate = (
-                not containers and not details_stack and pending_details_open is None
-            )
+            top_pure_comment_candidate = not containers and not scanner.in_container()
             protected[idx] = True
             _mark_containers_non_empty()
             if hb_start == 2:
-                if _html_block_closes_on_line(2, rem):
-                    first_close = rem.find("-->")
-                    trailing = rem[first_close + 3 :] if first_close != -1 else ""
+                first_close = rem.find("-->", rem.find("<!--") + 4)
+                scanner.scan_line(rem, len(containers), allow_backticks=False)
+                if first_close != -1:
+                    trailing = rem[first_close + 3 :]
                     if top_pure_comment_candidate and not trailing.strip():
                         is_pure_comment[idx] = True
-                    if trailing.strip():
-                        pending_details_open, _ = _update_details_stack(
-                            trailing, details_stack, len(containers), pending_details_open
-                        )
                 else:
                     html_block = (2, len(containers))
                     pure_comment_start_idx = idx if top_pure_comment_candidate else None
             elif hb_start in (1, 3, 4, 5):
+                scanner.on_blank_line()
                 if not _html_block_closes_on_line(hb_start, rem):
                     html_block = (hb_start, len(containers))
             else:
                 html_block = (hb_start, len(containers))
-                pending_details_open, _ = _update_details_stack(
-                    rem, details_stack, len(containers), pending_details_open
-                )
+                scanner.scan_line(rem, len(containers), allow_backticks=False)
             in_paragraph = False
             paragraph_start_idx = None
             last_paragraph_cols = None
@@ -867,12 +964,13 @@ def _markdown_block_line_masks(
             continue
 
         if in_paragraph and _SETEXT_UNDERLINE_RE.match(rem):
-            if containers or details_stack or pending_details_open is not None:
+            if containers or scanner.in_container():
                 protected[idx] = True
                 if containers:
                     _mark_containers_non_empty()
             elif paragraph_start_idx is not None:
                 heading_levels[paragraph_start_idx] = 1 if "=" in rem else 2
+            scanner.on_blank_line()
             in_paragraph = False
             paragraph_start_idx = None
             last_paragraph_cols = None
@@ -881,10 +979,11 @@ def _markdown_block_line_masks(
         if in_paragraph and last_paragraph_cols is not None:
             delim_cols = _gfm_table_delimiter_cols(rem)
             if delim_cols is not None and delim_cols == last_paragraph_cols:
-                if containers or details_stack or pending_details_open is not None:
+                if containers or scanner.in_container():
                     protected[idx] = True
                     if containers:
                         _mark_containers_non_empty()
+                scanner.on_blank_line()
                 in_gfm_table = True
                 in_paragraph = False
                 paragraph_start_idx = None
@@ -894,7 +993,7 @@ def _markdown_block_line_masks(
         if containers:
             protected[idx] = True
             if not rem.strip():
-                pending_details_open = None
+                scanner.on_blank_line()
                 in_paragraph = False
                 paragraph_start_idx = None
                 last_paragraph_cols = None
@@ -905,9 +1004,7 @@ def _markdown_block_line_masks(
                     not in_paragraph and not was_awaiting and _leading_indent_columns(rem) >= 4
                 )
                 if not is_container_indented_code:
-                    pending_details_open, _ = _update_details_stack(
-                        rem, details_stack, len(containers), pending_details_open
-                    )
+                    scanner.scan_line(rem, len(containers), allow_backticks=True)
                 if (
                     _ANY_ATX_HEADING_RE.match(rem)
                     or _THEMATIC_BREAK_RE.match(rem)
@@ -925,8 +1022,8 @@ def _markdown_block_line_masks(
             continue
 
         if not rem.strip():
-            pending_details_open = None
-            if details_stack:
+            scanner.on_blank_line()
+            if scanner.in_container():
                 protected[idx] = True
             in_paragraph = False
             paragraph_start_idx = None
@@ -937,14 +1034,12 @@ def _markdown_block_line_masks(
             paragraph_start_idx = None
             last_paragraph_cols = None
         else:
-            pending_details_open, details_touched = _update_details_stack(
-                rem, details_stack, 0, pending_details_open
-            )
-            in_details = details_touched or bool(details_stack)
-            if in_details:
+            container_touched = scanner.scan_line(rem, 0, allow_backticks=True)
+            in_html_container = container_touched or scanner.in_comment
+            if in_html_container:
                 protected[idx] = True
             atx_match = _ANY_ATX_HEADING_RE.match(rem)
-            if atx_match and not in_details:
+            if atx_match and not in_html_container:
                 heading_levels[idx] = len(atx_match.group(1))
             if (
                 atx_match
@@ -1282,7 +1377,7 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
         None,
     )
 
-    first_headingless_pair: tuple[int, int, int] | None = None
+    first_headingless_pair: tuple[int, int, int, int] | None = None
     for start_idx, end_idx in pairs:
         first_heading_end = start_idx + 1
         while first_heading_end < end_idx:
@@ -1297,17 +1392,23 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
             ),
             None,
         )
-        if (
-            first_pair_content_idx is not None
-            and first_pair_content_idx + 2 <= first_heading_end
-            and not protected[first_pair_content_idx]
-            and not in_table_body[first_pair_content_idx]
-            and not has_non_downloads_ancestor[first_pair_content_idx]
-            and _gfm_table_header_cols(lines[first_pair_content_idx]) is not None
-            and _gfm_table_delimiter_cols(lines[first_pair_content_idx + 1])
-            == _gfm_table_header_cols(lines[first_pair_content_idx])
-        ):
-            first_headingless_pair = (first_pair_content_idx, start_idx, end_idx)
+        if first_pair_content_idx is None or has_non_downloads_ancestor[first_pair_content_idx]:
+            continue
+        has_table_before_heading = False
+        for cursor in range(start_idx + 1, first_heading_end - 1):
+            if protected[cursor] or in_table_body[cursor] or has_non_downloads_ancestor[cursor]:
+                continue
+            header_cols = _gfm_table_header_cols(lines[cursor])
+            if header_cols is not None and _gfm_table_delimiter_cols(lines[cursor + 1]) == header_cols:
+                has_table_before_heading = True
+                break
+        if has_table_before_heading or first_heading_end == end_idx:
+            first_headingless_pair = (
+                first_pair_content_idx,
+                first_heading_end,
+                start_idx,
+                end_idx,
+            )
             break
 
     if first_downloads_heading_idx is not None and (
@@ -1326,18 +1427,15 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
             repo,
         )
     elif first_headingless_pair is not None:
-        matrix_idx, start_idx, end_idx = first_headingless_pair
-        if matrix_idx + 7 <= end_idx and _is_exact_generated_matrix_at(
-            lines, protected, in_table_body, matrix_idx, tag, repo
+        first_pair_content_idx, first_heading_end, start_idx, end_idx = first_headingless_pair
+        if first_pair_content_idx + 7 <= first_heading_end and _is_exact_generated_matrix_at(
+            lines, protected, in_table_body, first_pair_content_idx, tag, repo
         ):
-            for k in range(matrix_idx, matrix_idx + 7):
+            for k in range(first_pair_content_idx, first_pair_content_idx + 7):
                 removed[k] = True
             removed[start_idx] = True
             removed[end_idx] = True
-        elif not any(
-            not protected[k] and heading_levels[k] > 0
-            for k in range(start_idx + 1, end_idx)
-        ):
+        elif first_heading_end == end_idx:
             removed[start_idx] = True
             removed[end_idx] = True
 

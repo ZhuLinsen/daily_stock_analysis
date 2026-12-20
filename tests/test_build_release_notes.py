@@ -2266,6 +2266,42 @@ def test_archive_preserves_subsequent_reinstall_table_after_edited_first_table_o
         ]
     )
 
+    edited_table_125 = "\n".join(
+        module._downloads_section("v1.2.5", repo="owner/project")[3:-1]
+    ).replace(
+        "Recommended, auto-update supported",
+        "Recommended; back up local settings first",
+    )
+    official_unmarked_125 = "\n".join(
+        module._downloads_section("v1.2.5", repo="owner/project")[1:-1]
+    )
+    headingless_pair_prose_then_rollback_125 = "\n".join(
+        [
+            "## v1.2.5",
+            "",
+            module.DOWNLOADS_START_MARKER,
+            "Back up first.",
+            "",
+            edited_table_125,
+            module.DOWNLOADS_END_MARKER,
+            "",
+            "### Rollback",
+            "",
+            "Reinstall:",
+            "",
+            official_unmarked_125,
+        ]
+    )
+    expected_125 = "\n\n".join(
+        [
+            "Back up first.",
+            edited_table_125,
+            "### Rollback",
+            "Reinstall:",
+            official_unmarked_125,
+        ]
+    )
+
     payloads = {
         "v1.2.0": {
             "isDraft": False,
@@ -2297,6 +2333,12 @@ def test_archive_preserves_subsequent_reinstall_table_after_edited_first_table_o
             "body": f"## v1.2.4\n\n{comment_with_trailing_text_124}",
             "url": "https://github.com/owner/project/releases/tag/v1.2.4",
         },
+        "v1.2.5": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T11:05:00Z",
+            "body": headingless_pair_prose_then_rollback_125,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.5",
+        },
     }
     monkeypatch.setattr(
         module.subprocess,
@@ -2304,7 +2346,7 @@ def test_archive_preserves_subsequent_reinstall_table_after_edited_first_table_o
         lambda command, **kw: json.dumps(payloads[command[3]]),
     )
 
-    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2", "v1.2.3", "v1.2.4"):
+    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2", "v1.2.3", "v1.2.4", "v1.2.5"):
         module.archive_release(rel_tag)
 
     archived = changelog.read_text(encoding="utf-8")
@@ -2313,12 +2355,15 @@ def test_archive_preserves_subsequent_reinstall_table_after_edited_first_table_o
     assert module._section_for(archived, "1.2.2") == intro_prose_before_official_122
     assert module._section_for(archived, "1.2.3") == expected_123
     assert module._section_for(archived, "1.2.4") == comment_with_trailing_text_124
+    assert module._section_for(archived, "1.2.5") == expected_125
 
 
 def test_archive_preserves_downloads_inside_open_details_containers_across_blank_lines(
     monkeypatch,
     tmp_path,
 ) -> None:
+    import time
+
     module = _load_release_notes_module()
     changelog = tmp_path / "CHANGELOG.md"
     changelog.write_text("## [Unreleased]\n", encoding="utf-8")
@@ -2375,6 +2420,7 @@ def test_archive_preserves_downloads_inside_open_details_containers_across_blank
             "- Added `<details>` collapsible sections and `` `<details open>` `` support",
             "<!-- <details> commented out tag must not open container -->",
             r"- Escaped \<details> literal and <details-badge>inline</details-badge>",
+            '<div class="spacer" />',
             "",
             "```html",
             "<details>",
@@ -2405,6 +2451,36 @@ def test_archive_preserves_downloads_inside_open_details_containers_across_blank
         ]
     )
 
+    unmarked_123 = "\n".join(
+        module._downloads_section("v1.2.3", repo="owner/project")[1:-1]
+    )
+    multiline_comment_and_attrs_details_123 = "\n".join(
+        [
+            '<details title="post-restore',
+            'packages">',
+            "<summary>Backup</summary>",
+            "<!--",
+            "</details>",
+            "-->",
+            "",
+            unmarked_123,
+            "",
+            "</details>",
+        ]
+    )
+
+    unmarked_124 = "\n".join(
+        module._downloads_section("v1.2.4", repo="owner/project")[1:-1]
+    )
+    split_equals_and_html_containers_124 = "\n\n".join(
+        [
+            '<details\n title=\n "a>b">\n\n' + unmarked_124 + "\n\n</details>",
+            '<div align="center">\n\n' + unmarked_124 + "\n\n</div>",
+            "<section>\n\n" + unmarked_124 + "\n\n</section>",
+            "<table><tr><td>\n\n" + unmarked_124 + "\n\n</td></tr></table>",
+        ]
+    )
+
     payloads = {
         "v1.2.0": {
             "isDraft": False,
@@ -2424,6 +2500,18 @@ def test_archive_preserves_downloads_inside_open_details_containers_across_blank
             "body": body_122,
             "url": "https://github.com/owner/project/releases/tag/v1.2.2",
         },
+        "v1.2.3": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T11:50:00Z",
+            "body": f"## v1.2.3\n\n{multiline_comment_and_attrs_details_123}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.3",
+        },
+        "v1.2.4": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T11:55:00Z",
+            "body": f"## v1.2.4\n\n{split_equals_and_html_containers_124}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.4",
+        },
     }
     monkeypatch.setattr(
         module.subprocess,
@@ -2431,10 +2519,27 @@ def test_archive_preserves_downloads_inside_open_details_containers_across_blank
         lambda command, **kw: json.dumps(payloads[command[3]]),
     )
 
-    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2"):
+    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2", "v1.2.3", "v1.2.4"):
         module.archive_release(rel_tag)
 
     archived = changelog.read_text(encoding="utf-8")
     assert module._section_for(archived, "1.2.0") == h3_rollback_details_120
     assert module._section_for(archived, "1.2.1") == multiline_nested_details_121
     assert module._section_for(archived, "1.2.2") == expected_122
+    assert module._section_for(archived, "1.2.3") == multiline_comment_and_attrs_details_123
+    assert module._section_for(archived, "1.2.4") == split_equals_and_html_containers_124
+
+    long_attr = "post-restore-reinstallation-" * 200
+    redos_probe = (
+        f"<details\n  id={long_attr}\n  open>\n\n{unmarked_120}\n\n</details>"
+    )
+    t0 = time.perf_counter()
+    assert (
+        module._strip_downloads_section(
+            redos_probe,
+            tag="v1.2.0",
+            repo="owner/project",
+        )
+        == redos_probe
+    )
+    assert (time.perf_counter() - t0) < 0.2
