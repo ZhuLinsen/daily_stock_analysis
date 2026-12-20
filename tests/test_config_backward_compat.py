@@ -699,6 +699,18 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
     ):
         assert secret not in archived_log
 
+    from src.utils.sanitize import sanitize_decision_signal_text, sanitize_notification_error
+
+    assert sanitize_decision_signal_text("basic Authorization: Basic dXNlcjpwYXNz next") == (
+        "basic Authorization: [REDACTED] next"
+    )
+    assert sanitize_notification_error("basic Authorization: Basic dXNlcjpwYXNz next") == (
+        "basic Authorization: [REDACTED] next"
+    )
+    assert sanitize_notification_error("upstream rejected Basic dXNlcjpwYXNz header") == (
+        "upstream rejected Basic [REDACTED] header"
+    )
+
 
 def test_cli_debug_overrides_configured_console_level():
     import logging

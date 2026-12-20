@@ -63,7 +63,8 @@ _SERVERCHAN_EMBEDDED_URL_PATTERN = re.compile(
     r"[^\s,;)\]}\"'`<>“”‘’「」『』《》（）【】。，；！？]+",
     re.IGNORECASE,
 )
-_BEARER_PATTERN = re.compile(r"\b((?:bearer|basic)\s+)[^\s,;&\"']+", re.IGNORECASE)
+_BEARER_PATTERN = re.compile(r"\b(bearer\s+)[^\s,;&\"']+", re.IGNORECASE)
+_BASIC_AUTH_TOKEN_PATTERN = re.compile(r"\b(Basic\s+)[A-Za-z0-9+/]{8,}={0,2}(?=$|[\s,;&\"')])")
 _AUTHORIZATION_HEADER_PATTERN = re.compile(
     r"\b(authorization|proxy[_-]?authorization)(\s*[:=]\s*)"
     r"(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s,;&\"']+",
@@ -348,6 +349,7 @@ def sanitize_notification_error(
     sanitized = _AUTHORIZATION_HEADER_PATTERN.sub(r"\1\2[REDACTED]", sanitized)
     sanitized = _COOKIE_HEADER_PATTERN.sub(r"\1\2[REDACTED]", sanitized)
     sanitized = _BEARER_PATTERN.sub(r"\1[REDACTED]", sanitized)
+    sanitized = _BASIC_AUTH_TOKEN_PATTERN.sub(r"\1[REDACTED]", sanitized)
     sanitized = _SECRET_ASSIGNMENT_PATTERN.sub(r"\1\2[REDACTED]", sanitized)
     sanitized = _URLLIB3_RELATIVE_URL_PATTERN.sub(r"\1[REDACTED_PATH]", sanitized)
     for pattern in _WEBHOOK_RELATIVE_PATH_PATTERNS:
@@ -639,6 +641,7 @@ def sanitize_decision_signal_text(text: Any) -> str:
     sanitized = _AUTHORIZATION_HEADER_PATTERN.sub(r"\1\2[REDACTED]", sanitized)
     sanitized = _COOKIE_HEADER_PATTERN.sub(r"\1\2[REDACTED]", sanitized)
     sanitized = _BEARER_PATTERN.sub(r"\1[REDACTED]", sanitized)
+    sanitized = _BASIC_AUTH_TOKEN_PATTERN.sub(r"\1[REDACTED]", sanitized)
     sanitized = _SECRET_ASSIGNMENT_PATTERN.sub(r"\1\2[REDACTED]", sanitized)
     sanitized = _TOKEN_LIKE_PATTERN.sub("[REDACTED]", sanitized)
     return " ".join(sanitized.split())
