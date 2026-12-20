@@ -3510,6 +3510,169 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
         finally:
             DatabaseManager.reset_instance()
 
+        # 5. Prior-session partial DB row (`Dec 15` cached at `11:10 ET`, vol=400) when `_XCALS_AVAILABLE=False`
+        # and `enable_realtime_technical_indicators=False` on `Dec 16 11:15 ET` must fail closed in `was_cached_before_close`
+        # and be excluded from trend loading (`1.00` / `量能正常`, never `0.40` / `缩量上涨`).
+        DatabaseManager.reset_instance()
+        no_xcals_prior_db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            with no_xcals_prior_db.get_session() as sess:
+                for ts in pd.bdate_range(end="2026-12-14", periods=30):
+                    d_val = ts.date()
+                    next_day = d_val + timedelta(days=1)
+                    sess.add(
+                        StockDaily(
+                            code="MU",
+                            date=d_val,
+                            open=100.0,
+                            high=101.0,
+                            low=99.0,
+                            close=100.0,
+                            volume=1000,
+                            amount=100_000.0,
+                            pct_chg=0.0,
+                            updated_at=datetime(next_day.year, next_day.month, next_day.day, 10, 0, tzinfo=ny_tz)
+                            .astimezone()
+                            .replace(tzinfo=None),
+                        )
+                    )
+                sess.add(
+                    StockDaily(
+                        code="MU",
+                        date=date(2026, 12, 15),
+                        open=100.0,
+                        high=106.0,
+                        low=99.5,
+                        close=105.0,
+                        volume=400,
+                        amount=42_000.0,
+                        pct_chg=5.0,
+                        updated_at=datetime(2026, 12, 15, 11, 10, tzinfo=ny_tz)
+                        .astimezone()
+                        .replace(tzinfo=None),
+                    )
+                )
+                sess.commit()
+
+            full_pipe.db = no_xcals_prior_db
+            full_pipe.config.enable_realtime_quote = False
+            full_pipe.config.enable_realtime_technical_indicators = False
+            cap_prior_ctx = {}
+
+            def _cap_prior(ctx, *_args, **_kwargs):
+                cap_prior_ctx.update(ctx)
+                return AnalysisResult(
+                    code="MU",
+                    name="Micron Technology",
+                    sentiment_score=60,
+                    trend_prediction="震荡",
+                    operation_advice="观望",
+                    analysis_summary="ok",
+                    success=True,
+                )
+
+            full_pipe.analyzer.analyze.side_effect = _cap_prior
+            with patch("src.core.trading_calendar._XCALS_AVAILABLE", False), \
+                 patch("src.core.pipeline.get_market_now", return_value=now_dec16), \
+                 patch("src.core.trading_calendar.get_market_now", side_effect=lambda mkt, current_time=None: (
+                     current_time.astimezone(ny_tz) if isinstance(current_time, datetime) and current_time.tzinfo else now_dec16
+                 )):
+                res_no_xcals_prior = full_pipe.analyze_stock(
+                    "MU", report_type=ReportType.SIMPLE, query_id="q-no-xcals-prior-partial"
+                )
+            self.assertIsNotNone(res_no_xcals_prior)
+            self.assertAlmostEqual(cap_prior_ctx["trend_analysis"]["volume_ratio_5d"], 1.0, places=2)
+            self.assertEqual(cap_prior_ctx["trend_analysis"]["volume_status"], VolumeStatus.NORMAL.value)
+        finally:
+            full_pipe.analyzer.analyze.side_effect = None
+            DatabaseManager.reset_instance()
+
+        # 6. Short-history (`< 20` bars, `ma5 == 0`) skipped-session flat close (`Dec 14 close=100`, `Dec 15` missing,
+        # cached `Dec 16` partial bar at `110`, verified `Dec 16` quote `price=pre_close=110`) propagates `pre_close=110`.
+        short_days = list(pd.bdate_range(end="2026-12-14", periods=10))
+        short_df = pd.DataFrame(
+            {
+                "date": [ts.date() for ts in short_days] + [date(2026, 12, 16)],
+                "open": [100.0] * 10 + [110.0],
+                "high": [101.0] * 10 + [111.0],
+                "low": [99.0] * 10 + [109.0],
+                "close": [100.0] * 10 + [110.0],
+                "volume": [1000] * 10 + [600],
+                "pre_close": [None] * 10 + [110.0],
+            }
+        )
+        short_df.attrs["intraday_volume_context"] = {
+            "ratio": 0.60,
+            "basis": "intraday_rvol_5d",
+            "window_label": "09:30-11:15 ET",
+            "session_date": "2026-12-16",
+        }
+        short_trend = StockTrendAnalyzer().analyze(short_df, "MU")
+        self.assertEqual(short_trend.ma5, 0.0)
+        self.assertEqual(short_trend.volume_status, VolumeStatus.SHRINK_VOLUME_FLAT)
+        with patch("src.core.pipeline.get_market_now", return_value=now_dec16):
+            short_enh = self.pipeline._enhance_context(
+                {
+                    "code": "MU",
+                    "date": "2026-12-16",
+                    "today": {"date": "2026-12-16", "open": 110.0, "high": 111.0, "low": 109.0, "close": 110.0, "volume": 600},
+                    "yesterday": {"date": "2026-12-14", "close": 100.0, "volume": 1000},
+                    "price_change_ratio": 10.0,
+                },
+                flat_quote_110,
+                None,
+                short_trend,
+                stock_name="Micron Technology",
+                fundamental_context={"status": "not_supported"},
+                market_phase_context=phase_dec16,
+            )
+        self.assertAlmostEqual(short_enh["price_change_ratio"], 0.0, places=2)
+        short_snap = GeminiAnalyzer.__new__(GeminiAnalyzer)._build_market_snapshot(short_enh)
+        self.assertEqual(short_snap["prev_close"], "110.00")
+        self.assertEqual(short_snap["change_amount"], "0.00")
+        self.assertEqual(short_snap["pct_chg"], "0.00%")
+
+        # 7. Matching Agent intraday scope (`latest_bar_date == scoped_session_date`) still drops trailing `pd.NaT` rows
+        # in `get_volume_analysis` so `NaT` rows never become `df.iloc[-1]` after `sort_values`.
+        DatabaseManager.reset_instance()
+        scoped_nat_db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            b25 = list(pd.bdate_range(end="2026-12-15", periods=25))
+            scoped_nat_df = pd.DataFrame(
+                {
+                    "date": [ts.date() for ts in b25] + [date(2026, 12, 16), pd.NaT, pd.NaT],
+                    "open": [100.0] * 25 + [105.0, 100.0, 100.0],
+                    "high": [101.0] * 25 + [111.0, 101.0, 101.0],
+                    "low": [99.0] * 25 + [104.0, 99.0, 99.0],
+                    "close": [100.0 + i * 0.1 for i in range(25)] + [110.0, 112.0, 115.0],
+                    "volume": [1000] * 25 + [400, 10_000, 10_000],
+                }
+            )
+            from src.services.history_loader import agent_volume_scope
+
+            scoped_nat_mgr = MagicMock()
+            scoped_nat_mgr.get_daily_data.return_value = (scoped_nat_df, "YfinanceFetcher")
+            with agent_volume_scope(
+                "MU",
+                unverified=False,
+                intraday_volume_context={
+                    "ratio": 0.91,
+                    "basis": "intraday_rvol_5d",
+                    "window_label": "09:30-11:15 ET",
+                    "session_date": "2026-12-16",
+                },
+            ):
+                with patch("src.storage.get_db", return_value=scoped_nat_db), \
+                     patch("src.services.history_loader._get_fetcher_manager", return_value=scoped_nat_mgr):
+                    scoped_nat_trend = _handle_analyze_trend("MU")
+                    scoped_nat_vol = _handle_get_volume_analysis("MU", days=10)
+            self.assertAlmostEqual(scoped_nat_trend["volume_ratio_5d"], 0.91, places=2)
+            self.assertEqual(scoped_nat_vol["latest_volume"], 400.0)
+            self.assertEqual(scoped_nat_vol["avg_volume_5d"], 1000)
+            self.assertAlmostEqual(scoped_nat_vol["volume_ratio_vs_5d"], 0.91, places=2)
+        finally:
+            DatabaseManager.reset_instance()
+
 
 if __name__ == "__main__":
     unittest.main()

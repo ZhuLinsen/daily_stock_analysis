@@ -52,18 +52,23 @@ def _extract_latest_bar_date(df) -> Optional[date]:
     return extract_latest_daily_bar_date(df)
 
 
+def _drop_invalid_date_rows(df):
+    """Drop rows with missing/NaT dates while preserving DataFrame attrs."""
+    if df is None or getattr(df, "empty", True) or "date" not in df.columns:
+        return df
+    norm_dates = _date_sort_key(df["date"])
+    if bool(norm_dates.notna().all()):
+        return df
+    cleaned = df.loc[norm_dates.notna()].reset_index(drop=True)
+    cleaned.attrs.update(df.attrs)
+    return cleaned
+
+
 def _strip_explicitly_unclosed_rows(df):
     """Drop rows with invalid/NaT dates or explicitly flagged as unclosed/partial while preserving DataFrame attrs."""
-    if df is None or getattr(df, "empty", True):
-        return df
-    work = df
-    if "date" in work.columns:
-        norm_dates = _date_sort_key(work["date"])
-        if not bool(norm_dates.notna().all()):
-            work = work.loc[norm_dates.notna()].reset_index(drop=True)
-            work.attrs.update(df.attrs)
-            if work.empty:
-                return work
+    work = _drop_invalid_date_rows(df)
+    if work is None or getattr(work, "empty", True):
+        return work
     unclosed_cols = ("is_partial", "is_partial_bar", "is_estimated", "is_synthetic", "realtime_augmented")
     if not any(col in work.columns for col in unclosed_cols):
         return work
@@ -133,6 +138,7 @@ def _with_scoped_intraday_volume(stock_code: str, df):
     """Reuse the active session only on its matching history; strip unaligned partial bars otherwise."""
     from src.services.history_loader import agent_intraday_volume_context
 
+    df = _drop_invalid_date_rows(df)
     scoped_ctx = agent_intraday_volume_context(stock_code)
     if scoped_ctx is None:
         return _strip_unaligned_unclosed_bars(stock_code, df), None
@@ -399,6 +405,7 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
         return {"error": f"No historical data for {stock_code}"}
 
     df, scoped_intraday_ctx = _with_scoped_intraday_volume(stock_code, df)
+    df = _drop_invalid_date_rows(df)
     if "date" in df.columns:
         df = df.sort_values("date", key=_date_sort_key).reset_index(drop=True)
     # Select the requested number of completed sessions before computing baselines;

@@ -331,7 +331,10 @@ def was_cached_before_close(code: str, bar_date: date, updated_at: Optional[date
     local = get_market_now(market, current_time=updated_at.astimezone())
     if local.date() != bar_date:
         return local.date() < bar_date
-    return get_effective_trading_date(market, current_time=local) < bar_date
+    return (
+        is_session_daily_bar_unclosed(market, market_now=local)
+        or get_effective_trading_date(market, current_time=local) < bar_date
+    )
 
 
 def resolve_historical_daily_bar_date(

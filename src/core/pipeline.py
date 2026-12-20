@@ -1888,6 +1888,79 @@ class StockAnalysisPipeline:
                         latest_volume = safe_float(vol)
                         if yv and yv > 0 and latest_volume is not None:
                             enhanced['volume_change_ratio'] = round(latest_volume / yv, 2)
+        elif isinstance(enhanced.get('today'), dict):
+            # Short-history (<20 bars, ma5 == 0) or non-overwriting path: propagate verified same-session
+            # pre_close onto today (and guard skipped-session gaps) so price_change_ratio and snapshot match.
+            short_today = dict(enhanced['today'])
+            short_today_date = str(short_today.get('date') or '')[:10]
+            short_session_date = str(
+                ctx_phase_dict.get('session_date')
+                or getattr(trend_result, 'volume_ratio_session_date', None)
+                or ctx_market_now.date().isoformat()
+            )[:10]
+            short_yest = enhanced.get('yesterday') if isinstance(enhanced.get('yesterday'), dict) else {}
+            short_skipped = False
+            if short_yest:
+                if short_yest.get('is_partial_bar') is True or short_yest.get('isPartialBar') is True:
+                    short_skipped = True
+                else:
+                    yd_s = str(short_yest.get('date') or '')[:10]
+                    if len(yd_s) == 10 and len(short_today_date) == 10:
+                        try:
+                            from src.core.trading_calendar import (
+                                _XCALS_AVAILABLE,
+                                get_exchange_sessions_in_range,
+                            )
+
+                            dp = date.fromisoformat(yd_s)
+                            dc = date.fromisoformat(short_today_date)
+                            if dc <= dp:
+                                short_skipped = True
+                            elif _XCALS_AVAILABLE and ctx_market_code and (dc - dp).days > 1:
+                                if get_exchange_sessions_in_range(
+                                    ctx_market_code,
+                                    dp + timedelta(days=1),
+                                    dc - timedelta(days=1),
+                                ):
+                                    short_skipped = True
+                        except Exception:
+                            pass
+            short_pre_close = None
+            short_pct = None
+            if enable_realtime_tech_ctx and realtime_quote and short_today_date == short_session_date:
+                if self._is_realtime_quote_for_session(
+                    realtime_quote,
+                    session_date=short_session_date,
+                    market_tz=ctx_market_now.tzinfo,
+                ):
+                    raw_sp = getattr(realtime_quote, 'pre_close', None)
+                    if (
+                        isinstance(raw_sp, (int, float))
+                        and not isinstance(raw_sp, bool)
+                        and math.isfinite(float(raw_sp))
+                        and float(raw_sp) > 0
+                    ):
+                        short_pre_close = float(raw_sp)
+                    short_pct = getattr(realtime_quote, 'change_pct', None)
+            if short_pre_close is not None:
+                short_today['pre_close'] = short_pre_close
+                t_close = safe_float(short_today.get('close'))
+                if t_close is None:
+                    t_close = safe_float(getattr(realtime_quote, 'price', None))
+                if t_close is not None and t_close > 0:
+                    computed_ratio = round((t_close - short_pre_close) / short_pre_close * 100, 2)
+                    short_today['pct_chg'] = short_pct if short_pct is not None else computed_ratio
+                    enhanced['price_change_ratio'] = computed_ratio
+                enhanced['today'] = short_today
+            elif short_skipped and short_today.get('pre_close') is None:
+                short_today['prev_close_unverified'] = True
+                short_today.pop('pct_chg', None)
+                if short_pct is not None:
+                    short_today['pct_chg'] = short_pct
+                    enhanced['price_change_ratio'] = round(float(short_pct), 2)
+                else:
+                    enhanced.pop('price_change_ratio', None)
+                enhanced['today'] = short_today
 
         if ctx_market_code == 'us' and us_session_unclosed_ctx:
             intraday_ctx_payload = None
