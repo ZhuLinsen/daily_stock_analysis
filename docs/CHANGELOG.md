@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 
+- [新功能] A 股收盘情绪快照新增 opt-in LLM 叙述层（Refs #1939）：`MARKET_SENTIMENT_NARRATIVE_ENABLED=true`（默认关闭、backend-only 键，不暴露 Web 设置页）开启后，`POST /api/v1/market-sentiment/narratives` 手动为已有快照生成 `analysis` / `next_day_watch` / `risk_notes` 叙述字段，复用 202 + 任务 ID 模式；LLM 输入只读规则指标快照、叙述存独立侧表 `market_sentiment_narratives`，任何路径不写规则指标（守护测试验证生成前后快照 payload 逐字节不变），严格 JSON 解析逐字段降级，生成失败字段保持 `null` 且不影响规则快照，重复生成幂等覆盖；详情接口返回可空 `narrative` 对象，叙述语言跟随 `REPORT_LANGUAGE`。
 - [修复] 日线前期均量非正时返回空量比，避免趋势分析误判为缩量，Agent 和 MCP 读取日线时保留有效字段并将非有限指标置空（#2732）。
 - [修复] 统一腾讯实时成交量与东方财富日线的计算单位，避免 A 股报告出现虚假放量（#2790）。
 - [修复] 修复 `/api/v1/stocks/{stock_code}/history` 将合法零成交/平盘误转为 `null`、伪造缺失前收涨跌幅与缺失成交占位零，以及部分缺失日内 OHLC 时错误置位整段 `ohlc_synthesized=true` 的问题。富途缺失涨跌幅入库为空，yfinance 无法核实的零量及估算成交额按缺失处理（#2717、#2719）。
