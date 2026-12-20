@@ -482,6 +482,49 @@ def _handle_get_analysis_context(stock_code: str) -> dict:
     if context is None:
         return {"error": f"No analysis context in DB for {stock_code}"}
 
+    from src.services.history_loader import agent_intraday_volume_context, get_frozen_target_date
+
+    frozen = get_frozen_target_date()
+    if (
+        frozen is not None
+        and agent_intraday_volume_context(stock_code) is None
+        and isinstance(context, dict)
+        and hasattr(db, "get_data_range")
+    ):
+        today_obj = context.get("today")
+        ctx_date = str(
+            (today_obj.get("date") if isinstance(today_obj, dict) else None)
+            or context.get("date")
+            or ""
+        )[:10]
+        if len(ctx_date) == 10 and ctx_date > frozen.isoformat():
+            try:
+                from datetime import timedelta as _td
+
+                closed_rows = db.get_data_range(stock_code, frozen - _td(days=14), frozen)
+                if isinstance(closed_rows, list) and closed_rows:
+                    ordered = sorted(closed_rows, key=lambda r: getattr(r, "date", frozen))
+                    latest_bar = ordered[-1]
+                    prev_bar = ordered[-2] if len(ordered) > 1 else None
+                    rebuilt = {
+                        "code": stock_code,
+                        "date": latest_bar.date.isoformat(),
+                        "today": latest_bar.to_dict(),
+                    }
+                    if prev_bar is not None:
+                        rebuilt["yesterday"] = prev_bar.to_dict()
+                        if prev_bar.volume and prev_bar.volume > 0:
+                            rebuilt["volume_change_ratio"] = round(latest_bar.volume / prev_bar.volume, 2)
+                        if prev_bar.close and prev_bar.close > 0:
+                            rebuilt["price_change_ratio"] = round(
+                                (latest_bar.close - prev_bar.close) / prev_bar.close * 100, 2
+                            )
+                        if hasattr(db, "_analyze_ma_status"):
+                            rebuilt["ma_status"] = db._analyze_ma_status(latest_bar)
+                    context = rebuilt
+            except Exception:
+                logger.debug("get_analysis_context(%s): closed-bar clamp skipped", stock_code, exc_info=True)
+
     # Return safely serializable version (remove raw_data to save tokens)
     safe_context = {}
     for k, v in context.items():

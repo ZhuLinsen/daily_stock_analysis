@@ -1130,6 +1130,68 @@ class YfinanceFetcher(BaseFetcher):
             logger.warning(f"[Yfinance] Failed to fetch {stock_code} realtime quote: {e}")
             return None
 
+    @staticmethod
+    def _extract_intraday_provider_cutoff(ticker: Any) -> Optional[str]:
+        """Read Yahoo chart metadata cutoff timestamp in-memory without extra network requests."""
+        from collections.abc import Mapping
+        from datetime import timezone
+        from zoneinfo import ZoneInfo
+
+        price_history = getattr(ticker, "_price_history", None)
+        meta = getattr(price_history, "_history_metadata", None)
+        if not isinstance(meta, Mapping):
+            raw_meta = getattr(ticker, "_history_metadata", None)
+            meta = raw_meta if isinstance(raw_meta, Mapping) else None
+        if not isinstance(meta, Mapping):
+            return None
+
+        tz_name = meta.get("exchangeTimezoneName")
+        try:
+            target_tz = ZoneInfo(str(tz_name)) if tz_name else ZoneInfo("America/New_York")
+        except Exception:
+            target_tz = ZoneInfo("America/New_York")
+
+        def _coerce_meta_ts(raw: Any) -> Optional[datetime]:
+            if raw is None or isinstance(raw, bool):
+                return None
+            if isinstance(raw, (int, float)):
+                if not math.isfinite(float(raw)) or float(raw) <= 0:
+                    return None
+                return datetime.fromtimestamp(float(raw), tz=timezone.utc).astimezone(target_tz)
+            if isinstance(raw, pd.Timestamp):
+                if pd.isna(raw):
+                    return None
+                dt_val = raw.to_pydatetime()
+                if dt_val.tzinfo is None:
+                    return dt_val.replace(tzinfo=timezone.utc).astimezone(target_tz)
+                return dt_val.astimezone(target_tz)
+            if isinstance(raw, datetime):
+                if raw.tzinfo is None:
+                    return raw.replace(tzinfo=timezone.utc).astimezone(target_tz)
+                return raw.astimezone(target_tz)
+            if isinstance(raw, str) and raw.strip():
+                text = raw.strip()
+                iso_text = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+                try:
+                    dt_val = datetime.fromisoformat(iso_text)
+                except ValueError:
+                    return None
+                if dt_val.tzinfo is None:
+                    return dt_val.replace(tzinfo=timezone.utc).astimezone(target_tz)
+                return dt_val.astimezone(target_tz)
+            return None
+
+        last_trade = meta.get("lastTrade")
+        last_trade_dt = _coerce_meta_ts(last_trade.get("Time")) if isinstance(last_trade, Mapping) else None
+        regular_mkt_dt = _coerce_meta_ts(meta.get("regularMarketTime"))
+
+        if last_trade_dt is not None and regular_mkt_dt is not None:
+            if last_trade_dt.date() == regular_mkt_dt.date():
+                return min(last_trade_dt, regular_mkt_dt).isoformat()
+            return last_trade_dt.isoformat()
+        chosen = last_trade_dt or regular_mkt_dt
+        return chosen.isoformat() if chosen is not None else None
+
     def get_us_intraday_bars(
         self,
         stock_code: str,
@@ -1151,13 +1213,15 @@ class YfinanceFetcher(BaseFetcher):
             import yfinance as yf
 
             symbol = self._convert_stock_code(stock_code)
-            hist = yf.Ticker(symbol).history(
+            ticker = yf.Ticker(symbol)
+            hist = ticker.history(
                 period=period,
                 interval=interval,
                 prepost=False,
                 auto_adjust=False,
             )
             if isinstance(hist, pd.DataFrame) and not hist.empty:
+                provider_cutoff = self._extract_intraday_provider_cutoff(ticker)
                 # yfinance fills missing minute Volume entries with 0 whenever OHLC prices
                 # are present. Mark non-positive volume as NaN so RVOL fails closed rather
                 # than counting unmeasured intervals as zero-volume bars.
@@ -1168,6 +1232,8 @@ class YfinanceFetcher(BaseFetcher):
                     if bool(uncertain.any()):
                         hist = hist.copy()
                         hist[vol_col] = numeric_vol.where(~uncertain, float("nan"))
+                if provider_cutoff is not None:
+                    hist.attrs["provider_cutoff"] = provider_cutoff
                 return hist
         except Exception as e:
             logger.debug(

@@ -393,40 +393,66 @@ class HistoryService:
             # full-day provider value for the same unfinished US session, and
             # never pair today's intraday RVOL with a dated prior-session quote.
             if isinstance(enhanced, dict):
-                from src.core.intraday_volume import extract_quote_session_date
+                from src.core.intraday_volume import _US_TZ, extract_quote_session_date
+
+                phase_ctx = enhanced.get("market_phase_context")
+                phase_summary = snapshot_obj.get("market_phase_summary")
+                tz_name = (
+                    (phase_ctx.get("timezone") if isinstance(phase_ctx, dict) else None)
+                    or (phase_summary.get("timezone") if isinstance(phase_summary, dict) else None)
+                )
+                market_tz = _US_TZ
+                if isinstance(tz_name, str) and tz_name.strip():
+                    try:
+                        market_tz = ZoneInfo(tz_name.strip())
+                    except Exception:
+                        market_tz = _US_TZ
 
                 quote_session_date = None
                 for q_src in (realtime, quote_raw, quote, enhanced.get("realtime_quote")):
                     if isinstance(q_src, dict):
-                        quote_session_date = extract_quote_session_date(q_src)
+                        quote_session_date = extract_quote_session_date(q_src, market_tz=market_tz)
                         if quote_session_date is not None:
                             break
                 expected_session_date = None
-                phase_ctx = enhanced.get("market_phase_context")
                 if isinstance(phase_ctx, dict):
                     expected_session_date = extract_quote_session_date(
-                        {"session_date": phase_ctx.get("session_date")}
+                        {"session_date": phase_ctx.get("session_date")},
+                        market_tz=market_tz,
+                    )
+                if expected_session_date is None and isinstance(phase_summary, dict):
+                    expected_session_date = extract_quote_session_date(
+                        {"session_date": phase_summary.get("session_date")},
+                        market_tz=market_tz,
                     )
                 if expected_session_date is None and isinstance(enhanced.get("today"), dict):
                     expected_session_date = extract_quote_session_date(
-                        {"session_date": enhanced["today"].get("date")}
+                        {"session_date": enhanced["today"].get("date")},
+                        market_tz=market_tz,
                     )
                 if expected_session_date is None:
                     expected_session_date = extract_quote_session_date(
-                        {"session_date": enhanced.get("date")}
+                        {"session_date": enhanced.get("date")},
+                        market_tz=market_tz,
                     )
-                quote_mismatches_session = (
-                    quote_session_date is not None
-                    and expected_session_date is not None
-                    and quote_session_date != expected_session_date
-                )
 
                 for key in ("realtime_quote", "trend_analysis", "trend_result"):
-                    if key != "realtime_quote" and quote_mismatches_session:
-                        continue
                     evidence = enhanced.get(key)
                     if not isinstance(evidence, dict):
                         continue
+                    if key != "realtime_quote" and quote_session_date is not None:
+                        evidence_session_date = (
+                            extract_quote_session_date(
+                                {
+                                    "session_date": evidence.get("volume_ratio_session_date")
+                                    or evidence.get("session_date")
+                                },
+                                market_tz=market_tz,
+                            )
+                            or expected_session_date
+                        )
+                        if evidence_session_date is None or quote_session_date != evidence_session_date:
+                            continue
                     basis = evidence.get("volume_ratio_basis")
                     if basis == "intraday_unavailable":
                         volume_ratio = None

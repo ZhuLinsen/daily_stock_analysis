@@ -1376,14 +1376,32 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
     def test_delayed_5m_feed_aligns_historical_baseline_to_latest_completed_today_bar(self) -> None:
         from src.core.intraday_volume import compute_us_intraday_rvol
 
-        # Wall clock is 11:30 ET (15m ahead), while Yahoo 5m bars for today stop at 11:10 (09:30-11:15).
-        now_et = datetime(2026, 12, 16, 11, 30, tzinfo=ZoneInfo("America/New_York"))
-        bars_5m = _make_us_5m_bars(self.MU_PRIOR_WINDOW_TOTALS, bars_in_window=21)
-        rvol = compute_us_intraday_rvol(bars_5m, market_now=now_et, session_date=date(2026, 12, 16))
+        # Wall clock is 11:30 ET (15m ahead). Verify alignment to 09:30-11:15 ET both when
+        # the delayed feed carries its 11:15+ in-progress bar and when provider_cutoff=11:15 ET.
+        tz = ZoneInfo("America/New_York")
+        now_et = datetime(2026, 12, 16, 11, 30, tzinfo=tz)
+        bars_with_live_slot = _make_us_5m_bars(
+            self.MU_PRIOR_WINDOW_TOTALS,
+            bars_in_window=21,
+            include_in_progress_bar_for_day=date(2026, 12, 16),
+        )
+        rvol = compute_us_intraday_rvol(bars_with_live_slot, market_now=now_et, session_date=date(2026, 12, 16))
         self.assertEqual(rvol.basis, "intraday_rvol_5d")
         self.assertEqual(rvol.window_label, "09:30-11:15 ET")
         self.assertEqual(rvol.bars_used, 21)
         self.assertAlmostEqual(rvol.ratio, 0.9080, places=3)
+
+        bars_at_cutoff = _make_us_5m_bars(self.MU_PRIOR_WINDOW_TOTALS, bars_in_window=21)
+        rvol_meta = compute_us_intraday_rvol(
+            bars_at_cutoff,
+            market_now=now_et,
+            provider_cutoff=datetime(2026, 12, 16, 11, 15, tzinfo=tz),
+            session_date=date(2026, 12, 16),
+        )
+        self.assertEqual(rvol_meta.basis, "intraday_rvol_5d")
+        self.assertEqual(rvol_meta.window_label, "09:30-11:15 ET")
+        self.assertEqual(rvol_meta.bars_used, 21)
+        self.assertAlmostEqual(rvol_meta.ratio, 0.9080, places=3)
 
     def test_opening_minutes_and_missing_minute_data_fail_closed_and_skip_volume_scoring(self) -> None:
         from src.core.intraday_volume import compute_us_intraday_rvol
@@ -1915,6 +1933,90 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
         }
         self.assertEqual(history_svc._extract_history_market_fields(snapshot)["volume_ratio"], 1.00)
 
+        # Case C: Saved Agent history snapshot (where _without_runtime_prompt_context strips market_phase_context
+        # and initial_context lacks today/date) persisted to real in-memory SQLite and read via get_history_list.
+        from src.analyzer import AnalysisResult
+        from src.core.intraday_volume import aligned_quote_fields
+        from src.market_phase_summary import render_market_phase_summary
+        from src.storage import DatabaseManager
+
+        agent_quote = UnifiedRealtimeQuote(
+            code="MU",
+            name="Micron Technology",
+            source=RealtimeSource.FALLBACK,
+            price=100.0,
+            change_pct=-1.0,
+            volume=44_500_000,
+            volume_ratio=1.00,
+            quote_date="2026-12-15",
+        )
+        # Also cover a prior-session post-market UTC timestamp crossing midnight (2026-12-15 19:30 ET == 2026-12-16T00:30:00Z).
+        utc_midnight_prior_quote = UnifiedRealtimeQuote(
+            code="MU",
+            name="Micron Technology",
+            source=RealtimeSource.FALLBACK,
+            price=100.0,
+            change_pct=-1.0,
+            volume=44_500_000,
+            volume_ratio=1.00,
+            provider_timestamp="2026-12-16T00:30:00+00:00",
+        )
+        self.pipeline.analysis_skills = None
+        for q_candidate in (agent_quote, utc_midnight_prior_quote):
+            initial_context = {
+                "stock_code": "MU",
+                "stock_name": "Micron Technology",
+                "report_type": "detailed",
+                "report_language": "zh",
+                "market_phase_context": phase,
+                "realtime_quote": self.pipeline._safe_to_dict(q_candidate),
+                "trend_result": self.pipeline._safe_to_dict(intraday_trend),
+            }
+            initial_context["realtime_quote"] = {
+                **initial_context["realtime_quote"],
+                **aligned_quote_fields(scoped_ctx, quote=initial_context["realtime_quote"]),
+            }
+            for phase_summary in (render_market_phase_summary(phase), None):
+                agent_snapshot = self.pipeline._build_context_snapshot(
+                    enhanced_context={
+                        **self.pipeline._without_runtime_prompt_context(initial_context),
+                        "stock_name": "Micron Technology",
+                    },
+                    news_content=None,
+                    realtime_quote=q_candidate,
+                    chip_data=None,
+                    market_phase_summary=phase_summary,
+                )
+                self.assertNotIn("market_phase_context", agent_snapshot["enhanced_context"])
+                self.assertNotIn("today", agent_snapshot["enhanced_context"])
+                self.assertNotIn("date", agent_snapshot["enhanced_context"])
+
+                DatabaseManager.reset_instance()
+                self.addCleanup(DatabaseManager.reset_instance)
+                mem_db = DatabaseManager("sqlite:///:memory:")
+                saved_id = mem_db.save_analysis_history(
+                    result=AnalysisResult(
+                        code="MU",
+                        name="Micron Technology",
+                        sentiment_score=65,
+                        trend_prediction="看多",
+                        operation_advice="买入",
+                        analysis_summary="Intraday test",
+                    ),
+                    query_id="agent-stale-quote-q1",
+                    report_type="detailed",
+                    news_content=None,
+                    context_snapshot=agent_snapshot,
+                    save_snapshot=True,
+                )
+                self.assertGreater(saved_id, 0)
+                listed = HistoryService(db_manager=mem_db).get_history_list(stock_code="MU", page=1, limit=10)
+                self.assertEqual(len(listed["items"]), 1)
+                row_item = listed["items"][0]
+                self.assertEqual(row_item["current_price"], 100.0)
+                self.assertEqual(row_item["change_pct"], -1.0)
+                self.assertEqual(row_item["volume_ratio"], 1.00)
+
     def test_agent_volume_analysis_excludes_older_cached_partial_bars_from_completed_window(self) -> None:
         from src.agent.tools.analysis_tools import _handle_get_volume_analysis
         from src.services.history_loader import agent_volume_scope, cached_daily_frame
@@ -2006,6 +2108,217 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
         ):
             self.assertEqual(actual[key], expected[key], f"Mismatch on {key}")
         self.assertIn("error", insufficient)
+
+    def test_delayed_feed_excludes_in_progress_trailing_bar_from_same_time_rvol(self) -> None:
+        from data_provider.base import DataFetcherManager
+        from data_provider.yfinance_fetcher import YfinanceFetcher
+        from src.core.intraday_volume import compute_us_intraday_rvol
+        from src.stock_analyzer import VolumeStatus
+
+        tz = ZoneInfo("America/New_York")
+        prior_days = [
+            date(2026, 12, 9),
+            date(2026, 12, 10),
+            date(2026, 12, 11),
+            date(2026, 12, 14),
+            date(2026, 12, 15),
+        ]
+
+        def _build_delayed_feed(today_slots: list[int]) -> pd.DataFrame:
+            rows = []
+            idx = []
+            for d in prior_days:
+                open_dt = datetime(d.year, d.month, d.day, 9, 30, tzinfo=tz)
+                for slot in range(4):
+                    idx.append(open_dt + timedelta(minutes=5 * slot))
+                    rows.append({"Open": 100.0, "High": 101.0, "Low": 99.5, "Close": 100.5, "Volume": 100})
+            today_open = datetime(2026, 12, 16, 9, 30, tzinfo=tz)
+            for slot, vol in enumerate(today_slots):
+                idx.append(today_open + timedelta(minutes=5 * slot))
+                rows.append({"Open": 105.0, "High": 106.0, "Low": 104.5, "Close": 105.8, "Volume": vol})
+            return pd.DataFrame(rows, index=pd.DatetimeIndex(idx))
+
+        # Scenario from OR-COR-b8137d0b:
+        # Analysis clock is 09:52 ET (and also 09:42 ET), delayed feed updated only to 09:37 ET:
+        # 09:30 completed bar has Volume=100; 09:35 in-progress bar has accumulated Volume=20 so far.
+        raw_delayed = _build_delayed_feed([100, 20])
+        feed_cutoff_dt = datetime(2026, 12, 16, 9, 37, 14, tzinfo=tz)
+
+        # 1. Direct in-memory call without provider_cutoff at 09:52 ET and 09:42 ET:
+        for eval_now in (
+            datetime(2026, 12, 16, 9, 52, tzinfo=tz),
+            datetime(2026, 12, 16, 9, 42, tzinfo=tz),
+        ):
+            rvol_raw = compute_us_intraday_rvol(raw_delayed.copy(), market_now=eval_now, session_date=date(2026, 12, 16))
+            self.assertEqual(rvol_raw.basis, "intraday_rvol_5d")
+            self.assertEqual(rvol_raw.window_label, "09:30-09:35 ET")
+            self.assertEqual(rvol_raw.bars_used, 1)
+            self.assertAlmostEqual(rvol_raw.ratio, 1.00, places=4)
+
+        # 2. End-to-end through YfinanceFetcher.get_us_intraday_bars with Yahoo _history_metadata (regularMarketTime + lastTrade):
+        manager = DataFetcherManager.__new__(DataFetcherManager)
+        manager._fetchers = [YfinanceFetcher.__new__(YfinanceFetcher)]
+        for meta in (
+            {"exchangeTimezoneName": "America/New_York", "regularMarketTime": int(feed_cutoff_dt.timestamp())},
+            {
+                "exchangeTimezoneName": "America/New_York",
+                "regularMarketTime": int(feed_cutoff_dt.timestamp()),
+                "lastTrade": {"Price": 105.8, "Time": pd.Timestamp(feed_cutoff_dt)},
+            },
+            # Quote-level regularMarketTime is live (09:51:40 ET) while the 5m bar array is 15-minute delayed:
+            {
+                "exchangeTimezoneName": "America/New_York",
+                "regularMarketTime": int(datetime(2026, 12, 16, 9, 51, 40, tzinfo=tz).timestamp()),
+            },
+        ):
+            fake_ticker = MagicMock()
+            fake_ticker.history.return_value = raw_delayed.copy()
+            fake_ticker._price_history = SimpleNamespace(_history_metadata=meta)
+            with patch("yfinance.Ticker", return_value=fake_ticker):
+                yf_bars = manager.get_intraday_bars("MU")
+            self.assertIsNotNone(yf_bars)
+            self.assertIn("provider_cutoff", yf_bars.attrs)
+
+            for eval_now in (
+                datetime(2026, 12, 16, 9, 52, tzinfo=tz),
+                datetime(2026, 12, 16, 9, 42, tzinfo=tz),
+            ):
+                phase = build_market_phase_context(market="us", current_time=eval_now).to_dict()
+                sessions = self._mu_daily_sessions()
+                hist_df = _make_us_daily_df(sessions[:-1], full_day_volume=10_000, last_day_volume=10_000)
+                quote = UnifiedRealtimeQuote(
+                    code="MU",
+                    name="Micron Technology",
+                    source=RealtimeSource.FALLBACK,
+                    price=float(hist_df.iloc[-1]["close"]) * 1.03,
+                    pre_close=float(hist_df.iloc[-1]["close"]),
+                    volume=120,
+                    change_pct=3.0,
+                    quote_date="2026-12-16",
+                )
+                self.pipeline.fetcher_manager.get_intraday_bars.return_value = yf_bars
+                with patch("src.core.pipeline.get_market_now", return_value=eval_now):
+                    aug = self.pipeline._augment_historical_with_realtime(
+                        hist_df, quote, "MU", market="us", market_phase_context=phase,
+                    )
+                    trend = self.pipeline.trend_analyzer.analyze(aug, "MU")
+                self.assertEqual(trend.volume_ratio_basis, "intraday_rvol_5d")
+                self.assertEqual(trend.volume_ratio_window, "09:30-09:35 ET")
+                self.assertAlmostEqual(trend.volume_ratio_5d, 1.00, places=4)
+                self.assertEqual(trend.volume_status, VolumeStatus.NORMAL)
+                self.assertNotEqual(trend.volume_status, VolumeStatus.SHRINK_VOLUME_UP)
+
+        # 3. Delayed feed at 09:52 ET updated only to 09:33 ET (only in-progress 09:30 bar exists): must fail closed.
+        only_first_partial = _build_delayed_feed([20])
+        rvol_unavail = compute_us_intraday_rvol(
+            only_first_partial,
+            market_now=datetime(2026, 12, 16, 9, 52, tzinfo=tz),
+            session_date=date(2026, 12, 16),
+        )
+        self.assertEqual(rvol_unavail.basis, "intraday_unavailable")
+        self.assertIsNone(rvol_unavail.ratio)
+
+    def test_flat_close_with_heavy_or_shrink_rvol_reports_neutral_flat_status_without_down_bias(self) -> None:
+        from src.report_language import localize_volume_status
+        from src.stock_analyzer import VolumeStatus
+
+        now_et = datetime(2026, 12, 16, 11, 15, tzinfo=ZoneInfo("America/New_York"))
+        phase = build_market_phase_context(market="us", current_time=now_et).to_dict()
+        sessions = self._mu_daily_sessions()
+        hist_df = _make_us_daily_df(sessions[:-1], full_day_volume=44_500_000, last_day_volume=44_500_000)
+        prev_close = float(hist_df.iloc[-1]["close"])
+        prior_avg = sum(v for d, v in self.MU_PRIOR_WINDOW_TOTALS.items() if d < date(2026, 12, 16)) / 5.0
+
+        def _analyze_flat_with_rvol(mult: float):
+            totals = dict(self.MU_PRIOR_WINDOW_TOTALS)
+            totals[date(2026, 12, 16)] = int(round(prior_avg * mult))
+            bars_5m = _make_us_5m_bars(
+                totals,
+                bars_in_window=21,
+                include_in_progress_bar_for_day=date(2026, 12, 16),
+            )
+            self.pipeline.fetcher_manager.get_intraday_bars.return_value = bars_5m
+            flat_quote = UnifiedRealtimeQuote(
+                code="MU",
+                name="Micron Technology",
+                source=RealtimeSource.FALLBACK,
+                price=prev_close,
+                open_price=prev_close,
+                high=prev_close + 1.0,
+                low=prev_close - 1.0,
+                pre_close=prev_close,
+                volume=totals[date(2026, 12, 16)],
+                change_pct=0.0,
+                quote_date="2026-12-16",
+            )
+            with patch("src.core.pipeline.get_market_now", return_value=now_et):
+                aug = self.pipeline._augment_historical_with_realtime(
+                    hist_df, flat_quote, "MU", market="us", market_phase_context=phase,
+                )
+                trend_res = self.pipeline.trend_analyzer.analyze(aug, "MU")
+                enh = self.pipeline._enhance_context(
+                    {
+                        "code": "MU",
+                        "date": "2026-12-15",
+                        "today": hist_df.iloc[-1].to_dict(),
+                        "yesterday": hist_df.iloc[-2].to_dict(),
+                    },
+                    flat_quote,
+                    None,
+                    trend_res,
+                    stock_name="Micron Technology",
+                    fundamental_context={"status": "not_supported"},
+                    market_phase_context=phase,
+                )
+            return trend_res, enh
+
+        trend_heavy, enh_heavy = _analyze_flat_with_rvol(1.60)
+        trend_shrink, enh_shrink = _analyze_flat_with_rvol(0.60)
+        trend_normal, _ = _analyze_flat_with_rvol(1.00)
+
+        self.assertEqual(trend_heavy.volume_status, VolumeStatus.HEAVY_VOLUME_FLAT)
+        self.assertIn("放量平盘", trend_heavy.volume_trend)
+        self.assertNotIn("放量下跌", trend_heavy.volume_trend)
+        self.assertFalse(any("放量下跌" in r for r in trend_heavy.risk_factors))
+
+        self.assertEqual(trend_shrink.volume_status, VolumeStatus.SHRINK_VOLUME_FLAT)
+        self.assertIn("缩量平盘", trend_shrink.volume_trend)
+        self.assertNotIn("缩量回调", trend_shrink.volume_trend)
+        self.assertFalse(any("缩量回调" in r for r in trend_shrink.signal_reasons))
+
+        # Neither flat-close branch may inject opposite directional scores (0 vs 15); both receive neutral 10 pts.
+        self.assertEqual(trend_heavy.signal_score, trend_normal.signal_score)
+        self.assertEqual(trend_shrink.signal_score, trend_normal.signal_score)
+
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        prompt_heavy_zh = analyzer._format_prompt(enh_heavy, "Micron Technology", report_language="zh")
+        prompt_heavy_en = analyzer._format_prompt(enh_heavy, "Micron Technology", report_language="en")
+        self.assertIn("| 量能状态 | 放量平盘 |", prompt_heavy_zh)
+        self.assertIn("| Volume Status | Heavy Volume Flat |", prompt_heavy_en)
+        self.assertNotIn("盘中同期放量下跌", prompt_heavy_zh)
+        self.assertNotIn("⚠️ 放量下跌", prompt_heavy_zh)
+        self.assertNotIn("Heavy Volume Down", prompt_heavy_en)
+
+        prompt_shrink_zh = analyzer._format_prompt(enh_shrink, "Micron Technology", report_language="zh")
+        prompt_shrink_en = analyzer._format_prompt(enh_shrink, "Micron Technology", report_language="en")
+        self.assertIn("| 量能状态 | 缩量平盘 |", prompt_shrink_zh)
+        self.assertIn("| Volume Status | Light Volume Flat |", prompt_shrink_en)
+        self.assertNotIn("盘中同期缩量回调", prompt_shrink_zh)
+        self.assertNotIn("主力洗盘", prompt_shrink_zh)
+        self.assertNotIn("Light Volume Pullback", prompt_shrink_en)
+
+        self.assertEqual(localize_volume_status("放量平盘", "en"), "Heavy Volume Flat")
+        self.assertEqual(localize_volume_status("放量平盘", "ko"), "거래량 증가 보합")
+        self.assertEqual(localize_volume_status("거래량 증가 보합", "en"), "Heavy Volume Flat")
+        self.assertEqual(localize_volume_status("缩量平盘", "en"), "Light Volume Flat")
+        self.assertEqual(localize_volume_status("缩量平盘", "ko"), "거래량 감소 보합")
+        self.assertEqual(localize_volume_status("거래량 감소 보합", "zh"), "缩量平盘")
+
+        from src.stock_analyzer import is_trend_result_populated
+
+        self.assertFalse(
+            is_trend_result_populated({"signal_score": 0, "volume_ratio_session_date": "2026-12-16"})
+        )
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -144,6 +144,31 @@ def _to_us_datetime(value: datetime) -> datetime:
     return value.astimezone(_US_TZ)
 
 
+def _parse_provider_cutoff(raw_cutoff: Any) -> Optional[datetime]:
+    """Parse an optional provider feed cutoff timestamp into ``America/New_York`` time."""
+    if raw_cutoff is None or isinstance(raw_cutoff, bool):
+        return None
+    if isinstance(raw_cutoff, (int, float)):
+        if not math.isfinite(float(raw_cutoff)) or float(raw_cutoff) <= 0:
+            return None
+        return datetime.fromtimestamp(float(raw_cutoff), tz=timezone.utc).astimezone(_US_TZ)
+    if isinstance(raw_cutoff, pd.Timestamp):
+        if pd.isna(raw_cutoff):
+            return None
+        return _to_us_datetime(raw_cutoff.to_pydatetime())
+    if isinstance(raw_cutoff, datetime):
+        return _to_us_datetime(raw_cutoff)
+    if isinstance(raw_cutoff, str) and raw_cutoff.strip():
+        text = raw_cutoff.strip()
+        iso_text = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+        try:
+            parsed = datetime.fromisoformat(iso_text)
+        except ValueError:
+            return None
+        return _to_us_datetime(parsed)
+    return None
+
+
 def _normalize_intraday_frame(intraday_df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
     """Return a US-ET-indexed DataFrame preserving bar timestamps and marking missing/zero volume NaN.
 
@@ -188,6 +213,7 @@ def compute_us_intraday_rvol(
     intraday_df: Optional[pd.DataFrame],
     *,
     market_now: datetime,
+    provider_cutoff: Any = None,
     session_date: Optional[date] = None,
     session_open: Optional[datetime] = None,
     session_close: Optional[datetime] = None,
@@ -199,10 +225,10 @@ def compute_us_intraday_rvol(
 
     Bars are assumed to be labeled by bar start time (Yahoo Finance / standard
     intraday OHLCV convention). A bar starting at ``t`` is completed when
-    ``t + interval_minutes <= clock_cutoff``. Both today and each eligible prior
-    session are aggregated strictly over ``[open, open + effective_offset)`` in
-    ``America/New_York`` time; prior early-close sessions that closed before
-    ``open + effective_offset`` are skipped rather than distorting the baseline.
+    ``t + interval_minutes <= clock_cutoff`` under the effective feed clock.
+    When a delayed feed omits ``provider_cutoff`` and lags behind ``market_now``
+    without emitting a subsequent bar, the trailing bar on ``target_date`` may
+    still be accumulating and is excluded until confirmed complete.
     """
     if interval_minutes <= 0 or lookback_sessions <= 0:
         return _unavailable("invalid_parameters")
@@ -229,7 +255,16 @@ def compute_us_intraday_rvol(
     if close_et <= open_et:
         return _unavailable("invalid_session_window", session_date=target_date)
 
+    raw_cutoff = (
+        provider_cutoff
+        if provider_cutoff is not None
+        else (getattr(intraday_df, "attrs", {}).get("provider_cutoff") if intraday_df is not None else None)
+    )
+    provider_cutoff_et = _parse_provider_cutoff(raw_cutoff)
+
     effective_now = min(now_et, close_et)
+    if provider_cutoff_et is not None:
+        effective_now = min(effective_now, provider_cutoff_et)
     elapsed_minutes = int((effective_now - open_et).total_seconds() // 60)
     clock_completed_minutes = (elapsed_minutes // interval_minutes) * interval_minutes
     if clock_completed_minutes < interval_minutes:
@@ -241,6 +276,25 @@ def compute_us_intraday_rvol(
 
     bar_step = timedelta(minutes=interval_minutes)
     clock_cutoff = open_et + timedelta(minutes=clock_completed_minutes)
+    session_bars = frame[(frame.index >= open_et) & (frame.index < close_et)]
+    if session_bars.empty:
+        return _unavailable("missing_today_intraday_bars", session_date=target_date)
+
+    latest_session_bar_start = session_bars.index.max().to_pydatetime()
+    # A trailing bar is confirmed complete only if a newer bar at/after
+    # clock_cutoff already arrived in the bar stream, or the effective cutoff
+    # lands on an exact bar boundary matching that slot's end. This also
+    # protects delayed 5m bar feeds when quote-level metadata carries a live
+    # regularMarketTime ahead of the delayed bar array.
+    exact_boundary_match = (
+        effective_now == clock_cutoff
+        and latest_session_bar_start == clock_cutoff - bar_step
+    )
+    if latest_session_bar_start < clock_cutoff and not exact_boundary_match:
+        clock_cutoff = min(clock_cutoff, latest_session_bar_start)
+        if int((clock_cutoff - open_et).total_seconds() // 60) < interval_minutes:
+            return _unavailable("opening_window_incomplete", session_date=target_date)
+
     today_bars = frame[(frame.index >= open_et) & (frame.index <= clock_cutoff - bar_step)]
     if today_bars.empty:
         return _unavailable("missing_today_intraday_bars", session_date=target_date)

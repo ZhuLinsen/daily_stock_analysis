@@ -72,6 +72,7 @@ _TREND_ALL_SCHEMA_FIELDS = frozenset(
         "trend_status",
         "volume_status",
         "volume_ratio_basis",
+        "volume_ratio_session_date",
         "buy_signal",
         "macd_status",
         "rsi_status",
@@ -184,8 +185,10 @@ class VolumeStatus(Enum):
     """量能状态枚举"""
     HEAVY_VOLUME_UP = "放量上涨"       # 量价齐升
     HEAVY_VOLUME_DOWN = "放量下跌"     # 放量杀跌
+    HEAVY_VOLUME_FLAT = "放量平盘"     # 放量持平（无涨跌方向）
     SHRINK_VOLUME_UP = "缩量上涨"      # 无量上涨
     SHRINK_VOLUME_DOWN = "缩量回调"    # 缩量回调（好）
+    SHRINK_VOLUME_FLAT = "缩量平盘"    # 缩量持平（无涨跌方向）
     NORMAL = "量能正常"
     UNAVAILABLE = "盘中量能无法判断"
 
@@ -248,6 +251,7 @@ class TrendAnalysisResult:
     volume_trend: str = ""           # 量能趋势描述
     volume_ratio_basis: str = "daily_5d"  # daily_5d | intraday_rvol_5d | intraday_unavailable
     volume_ratio_window: Optional[str] = None  # 例如 "09:30-11:15 ET"
+    volume_ratio_session_date: Optional[str] = None  # 例如 "2026-12-16"（仅盘中口径设置）
     
     # 支撑压力
     support_ma5: bool = False        # MA5 是否构成支撑
@@ -315,6 +319,8 @@ class TrendAnalysisResult:
             payload['volume_ratio_basis'] = self.volume_ratio_basis
         if self.volume_ratio_window:
             payload['volume_ratio_window'] = self.volume_ratio_window
+        if self.volume_ratio_session_date:
+            payload['volume_ratio_session_date'] = self.volume_ratio_session_date
         if self.quant_factors is not None:
             payload['quant_factors'] = self.quant_factors
         if self.candlestick_patterns:
@@ -657,16 +663,43 @@ class StockTrendAnalyzer:
             return
 
         latest = df.iloc[-1]
-        prev_close = df.iloc[-2]['close']
-        price_change = (
-            (float(latest['close']) - float(prev_close)) / float(prev_close) * 100
-            if pd.notna(prev_close) and float(prev_close) > 0 and pd.notna(latest['close'])
-            else 0.0
+        prev_row = df.iloc[-2]
+        prev_unclosed = False
+        if any(
+            col in df.columns
+            for col in ("is_partial", "is_partial_bar", "is_estimated", "is_synthetic", "realtime_augmented")
+        ):
+            from src.core.candlestick_patterns import _is_explicitly_unclosed_row
+
+            prev_unclosed = _is_explicitly_unclosed_row(prev_row.to_dict(), df.columns)
+        prev_close = prev_row['close']
+        has_valid_closes = (
+            not prev_unclosed
+            and pd.notna(prev_close)
+            and pd.notna(latest['close'])
+            and math.isfinite(float(prev_close))
+            and math.isfinite(float(latest['close']))
+            and float(prev_close) > 0
         )
+        price_diff = (float(latest['close']) - float(prev_close)) if has_valid_closes else 0.0
+
+        def _resolve_intraday_session_date(ctx_map: Mapping[str, Any]) -> Optional[str]:
+            raw_sd = ctx_map.get("session_date")
+            if isinstance(raw_sd, str) and len(raw_sd.strip()) >= 10:
+                return raw_sd.strip()[:10]
+            if isinstance(raw_sd, date):
+                return raw_sd.isoformat()[:10]
+            if "date" in df.columns and pd.notna(latest.get("date")):
+                try:
+                    return pd.Timestamp(latest["date"]).date().isoformat()
+                except Exception:
+                    return None
+            return None
 
         intraday_ctx = df.attrs.get("intraday_volume_context")
         if isinstance(intraday_ctx, Mapping):
             basis = str(intraday_ctx.get("basis") or "").strip()
+            resolved_session_date = _resolve_intraday_session_date(intraday_ctx)
             if basis == "intraday_rvol_5d":
                 raw_rvol = intraday_ctx.get("ratio")
                 if (
@@ -679,25 +712,32 @@ class StockTrendAnalyzer:
                     result.volume_ratio_basis = "intraday_rvol_5d"
                     raw_window = intraday_ctx.get("window_label")
                     result.volume_ratio_window = str(raw_window).strip() if raw_window else None
+                    result.volume_ratio_session_date = resolved_session_date
                     window_note = (
                         f"（盘中同期 {result.volume_ratio_window}，相对过去5日同期均量 {result.volume_ratio_5d:.2f} 倍）"
                         if result.volume_ratio_window
                         else f"（盘中同期口径，相对过去5日同期均量 {result.volume_ratio_5d:.2f} 倍）"
                     )
                     if result.volume_ratio_5d >= self.VOLUME_HEAVY_RATIO:
-                        if price_change > 0:
+                        if price_diff > 0:
                             result.volume_status = VolumeStatus.HEAVY_VOLUME_UP
                             result.volume_trend = f"盘中同期放量上涨，多头力量强劲{window_note}"
-                        else:
+                        elif price_diff < 0:
                             result.volume_status = VolumeStatus.HEAVY_VOLUME_DOWN
                             result.volume_trend = f"盘中同期放量下跌，注意风险{window_note}"
+                        else:
+                            result.volume_status = VolumeStatus.HEAVY_VOLUME_FLAT
+                            result.volume_trend = f"盘中同期放量平盘，多空分歧明显{window_note}"
                     elif result.volume_ratio_5d <= self.VOLUME_SHRINK_RATIO:
-                        if price_change > 0:
+                        if price_diff > 0:
                             result.volume_status = VolumeStatus.SHRINK_VOLUME_UP
                             result.volume_trend = f"盘中同期缩量上涨，上攻动能不足{window_note}"
-                        else:
+                        elif price_diff < 0:
                             result.volume_status = VolumeStatus.SHRINK_VOLUME_DOWN
                             result.volume_trend = f"盘中同期缩量回调，洗盘特征明显（好）{window_note}"
+                        else:
+                            result.volume_status = VolumeStatus.SHRINK_VOLUME_FLAT
+                            result.volume_trend = f"盘中同期缩量平盘，市场观望为主{window_note}"
                     else:
                         result.volume_status = VolumeStatus.NORMAL
                         result.volume_trend = f"盘中同期量能正常{window_note}"
@@ -708,6 +748,7 @@ class StockTrendAnalyzer:
                 result.volume_ratio_5d = None
                 result.volume_ratio_basis = "intraday_unavailable"
                 result.volume_ratio_window = None
+                result.volume_ratio_session_date = resolved_session_date
                 result.volume_status = VolumeStatus.UNAVAILABLE
                 result.volume_trend = "盘中量能无法判断（当前为未完成日线且缺少可对齐的历史同期分钟数据）"
                 return
@@ -739,22 +780,29 @@ class StockTrendAnalyzer:
         result.volume_ratio_5d = ratio
         result.volume_ratio_basis = "daily_5d"
         result.volume_ratio_window = None
+        result.volume_ratio_session_date = None
         
         # 量能状态判断
         if result.volume_ratio_5d >= self.VOLUME_HEAVY_RATIO:
-            if price_change > 0:
+            if price_diff > 0:
                 result.volume_status = VolumeStatus.HEAVY_VOLUME_UP
                 result.volume_trend = "放量上涨，多头力量强劲"
-            else:
+            elif price_diff < 0:
                 result.volume_status = VolumeStatus.HEAVY_VOLUME_DOWN
                 result.volume_trend = "放量下跌，注意风险"
+            else:
+                result.volume_status = VolumeStatus.HEAVY_VOLUME_FLAT
+                result.volume_trend = "放量平盘，多空分歧明显"
         elif result.volume_ratio_5d <= self.VOLUME_SHRINK_RATIO:
-            if price_change > 0:
+            if price_diff > 0:
                 result.volume_status = VolumeStatus.SHRINK_VOLUME_UP
                 result.volume_trend = "缩量上涨，上攻动能不足"
-            else:
+            elif price_diff < 0:
                 result.volume_status = VolumeStatus.SHRINK_VOLUME_DOWN
                 result.volume_trend = "缩量回调，洗盘特征明显（好）"
+            else:
+                result.volume_status = VolumeStatus.SHRINK_VOLUME_FLAT
+                result.volume_trend = "缩量平盘，市场观望为主"
         else:
             result.volume_status = VolumeStatus.NORMAL
             result.volume_trend = "量能正常"
@@ -987,6 +1035,8 @@ class StockTrendAnalyzer:
                 VolumeStatus.SHRINK_VOLUME_DOWN: 15,  # 缩量回调最佳
                 VolumeStatus.HEAVY_VOLUME_UP: 12,     # 放量上涨次之
                 VolumeStatus.NORMAL: 10,
+                VolumeStatus.HEAVY_VOLUME_FLAT: 10,   # 平盘无涨跌方向，保持中性基础分
+                VolumeStatus.SHRINK_VOLUME_FLAT: 10,  # 平盘无涨跌方向，保持中性基础分
                 VolumeStatus.SHRINK_VOLUME_UP: 6,     # 无量上涨较差
                 VolumeStatus.HEAVY_VOLUME_DOWN: 0,    # 放量下跌最差
             }

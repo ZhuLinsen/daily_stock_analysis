@@ -943,8 +943,9 @@ class StockAnalysisPipeline:
                 from src.services.history_loader import get_frozen_target_date
                 _mkt = market if market else get_market_for_stock(normalize_stock_code(code))
                 frozen = get_frozen_target_date()
-                enable_realtime_tech = getattr(
-                    self.config, "enable_realtime_technical_indicators", True
+                enable_realtime_tech = bool(
+                    getattr(self.config, "enable_realtime_quote", True)
+                    and getattr(self.config, "enable_realtime_technical_indicators", True)
                 )
                 if (
                     frozen is None
@@ -1134,6 +1135,9 @@ class StockAnalysisPipeline:
             self._emit_progress(58, f"{stock_name}：正在整理分析上下文")
             context = self._get_analysis_context_with_market_fallback(
                 code, analysis_target=analysis_target
+            )
+            context = self._clamp_analysis_context_to_closed_bar(
+                code, context, market_phase_context_dict
             )
 
             if context is None:
@@ -1476,6 +1480,7 @@ class StockAnalysisPipeline:
                     )
                     rt_target_session = str(
                         rt_phase_ctx.get('session_date')
+                        or getattr(trend_result, 'volume_ratio_session_date', None)
                         or rt_market_now.date().isoformat()
                     )[:10]
                     rt_quote_date = self._extract_realtime_quote_session_date(
@@ -1562,6 +1567,8 @@ class StockAnalysisPipeline:
                     enhanced.pop('volume_change_ratio', None)
             if getattr(trend_result, 'volume_ratio_window', None):
                 enhanced['trend_analysis']['volume_ratio_window'] = trend_result.volume_ratio_window
+            if getattr(trend_result, 'volume_ratio_session_date', None):
+                enhanced['trend_analysis']['volume_ratio_session_date'] = trend_result.volume_ratio_session_date
             if getattr(trend_result, 'quant_factors', None):
                 enhanced['trend_analysis']['quant_factors'] = trend_result.quant_factors
             from src.services.candlestick_evidence import normalize_candlestick_patterns
@@ -1591,7 +1598,11 @@ class StockAnalysisPipeline:
                         'intraday', 'lunch_break', 'closing_auction', 'postmarket',
                     )
                 )
-                session_date = str(phase_ctx.get('session_date') or market_today)[:10]
+                session_date = str(
+                    phase_ctx.get('session_date')
+                    or getattr(trend_result, 'volume_ratio_session_date', None)
+                    or market_today
+                )[:10]
                 orig_today_date = str(orig_today.get('date') or '')[:10] if isinstance(orig_today, dict) else ''
                 quote_session_date = self._extract_realtime_quote_session_date(
                     realtime_quote,
@@ -2183,8 +2194,9 @@ class StockAnalysisPipeline:
                     from src.services.history_loader import get_frozen_target_date
 
                     frozen = get_frozen_target_date()
-                    enable_realtime_tech = getattr(
-                        self.config, "enable_realtime_technical_indicators", True
+                    enable_realtime_tech = bool(
+                        getattr(self.config, "enable_realtime_quote", True)
+                        and getattr(self.config, "enable_realtime_technical_indicators", True)
                     )
                     if (
                         frozen is None
@@ -2290,6 +2302,9 @@ class StockAnalysisPipeline:
 
             analysis_context = self._load_agent_analysis_context(
                 code, stock_name, analysis_target=analysis_target
+            )
+            analysis_context = self._clamp_analysis_context_to_closed_bar(
+                code, analysis_context, market_phase_context
             )
             (
                 analysis_context_pack_summary,
@@ -2765,6 +2780,71 @@ class StockAnalysisPipeline:
             "today": {},
             "yesterday": {},
         }
+
+    def _clamp_analysis_context_to_closed_bar(
+        self,
+        code: str,
+        context: Optional[Dict[str, Any]],
+        market_phase_context: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Exclude cached unclosed partial bars from analysis context when realtime indicators are disabled."""
+        if not isinstance(context, dict) or not context:
+            return context
+        cfg = getattr(self, "config", None)
+        if bool(
+            getattr(cfg, "enable_realtime_quote", True)
+            and getattr(cfg, "enable_realtime_technical_indicators", True)
+        ):
+            return context
+        if not isinstance(market_phase_context, dict) or market_phase_context.get("is_partial_bar") is not True:
+            return context
+        eff_date = self._coerce_daily_market_context_date(
+            market_phase_context.get("effective_daily_bar_date")
+        )
+        if eff_date is None:
+            return context
+        today_obj = context.get("today")
+        ctx_date = str(
+            (today_obj.get("date") if isinstance(today_obj, dict) else None)
+            or context.get("date")
+            or ""
+        )[:10]
+        if not ctx_date or ctx_date <= eff_date.isoformat():
+            return context
+        try:
+            closed_bars = self.db.get_data_range(code, eff_date - timedelta(days=14), eff_date)
+            if isinstance(closed_bars, list) and closed_bars:
+                ordered = sorted(closed_bars, key=lambda r: getattr(r, "date", eff_date))
+                latest_bar = ordered[-1]
+                prev_bar = ordered[-2] if len(ordered) > 1 else None
+                latest_date = getattr(latest_bar, "date", eff_date)
+                rebuilt: Dict[str, Any] = {
+                    "code": code,
+                    "date": latest_date.isoformat() if hasattr(latest_date, "isoformat") else str(latest_date),
+                    "today": latest_bar.to_dict() if hasattr(latest_bar, "to_dict") else dict(latest_bar),
+                }
+                if prev_bar is not None:
+                    rebuilt["yesterday"] = (
+                        prev_bar.to_dict() if hasattr(prev_bar, "to_dict") else dict(prev_bar)
+                    )
+                    prev_vol = getattr(prev_bar, "volume", None)
+                    latest_vol = getattr(latest_bar, "volume", None)
+                    if prev_vol and prev_vol > 0 and latest_vol is not None:
+                        rebuilt["volume_change_ratio"] = round(float(latest_vol) / float(prev_vol), 2)
+                    prev_close = getattr(prev_bar, "close", None)
+                    latest_close = getattr(latest_bar, "close", None)
+                    if prev_close and prev_close > 0 and latest_close is not None:
+                        rebuilt["price_change_ratio"] = round(
+                            (float(latest_close) - float(prev_close)) / float(prev_close) * 100, 2
+                        )
+                    if hasattr(self.db, "_analyze_ma_status"):
+                        rebuilt["ma_status"] = self.db._analyze_ma_status(latest_bar)
+                if context.get("stock_name"):
+                    rebuilt["stock_name"] = context["stock_name"]
+                return rebuilt
+        except Exception as exc:
+            logger.debug("[%s] Closed-bar context clamp skipped: %s", code, exc)
+        return context
 
     def _get_analysis_context_with_market_fallback(
         self, code: str, analysis_target: Optional[AnalysisTarget] = None
@@ -3843,7 +3923,11 @@ class StockAnalysisPipeline:
         """Attach US regular-session same-time RVOL (or fail-closed unavailable) when ``df`` ends on a partial bar."""
         if df is None or df.empty or "date" not in df.columns:
             return df
-        if not getattr(getattr(self, "config", None), "enable_realtime_technical_indicators", True):
+        cfg = getattr(self, "config", None)
+        if not (
+            getattr(cfg, "enable_realtime_quote", True)
+            and getattr(cfg, "enable_realtime_technical_indicators", True)
+        ):
             return df
         resolved_market = market if market else get_market_for_stock(normalize_stock_code(code))
         if resolved_market != "us":
@@ -3983,8 +4067,9 @@ class StockAnalysisPipeline:
             return df
 
         # 非交易日可跳过实时补齐；异常情况下保持失败开放。
-        enable_realtime_tech = getattr(
-            self.config, 'enable_realtime_technical_indicators', True
+        enable_realtime_tech = bool(
+            getattr(self.config, 'enable_realtime_quote', True)
+            and getattr(self.config, 'enable_realtime_technical_indicators', True)
         )
         if not enable_realtime_tech:
             return df
