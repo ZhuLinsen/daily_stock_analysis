@@ -176,7 +176,12 @@ class WechatSender:
                 if result.get("errcode") == 0:
                     logger.info("WeChat Work image sent successfully")
                     return True
-                logger.error("WeChat Work image send failed: %s", result.get("errmsg", ""))
+                logger.error(
+                    "WeChat Work image send failed: %s",
+                    sanitize_webhook_log_text(
+                        self._wechat_url, result.get("errmsg", ""), response=response, max_len=300
+                    ),
+                )
             else:
                 logger.error("WeChat Work request failed: HTTP %s", response.status_code)
             return False

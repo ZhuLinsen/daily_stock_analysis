@@ -2210,7 +2210,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                     for secret in (feishu_secret, discord_id, discord_token, slack_team, slack_bot, slack_secret):
                         self.assertNotIn(secret, text)
                     self.assertIn("Feishu Webhook network request exception: ConnectionError", text)
-                    self.assertIn("/api/webhooks/***/***", text)
+                    self.assertIn("Discord Webhook request failed after retries: ConnectionError", text)
                     self.assertIn("Slack Webhook send error: ConnectionError", text)
         finally:
             for handler in list(root.handlers):
@@ -3661,6 +3661,49 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 _extract_worker_secret_literals(SimpleNamespace(dingtalk_webhook_url=ding_url)),
             ),
         )
+
+
+    def test_wechat_image_and_discord_connection_errors_redact_redirected_secrets(self) -> None:
+        import requests
+
+        from src.notification_sender.discord_sender import DiscordSender
+        from src.notification_sender.wechat_sender import WechatSender
+
+        secret = "REDIRECTEDimgsecret5521abc"
+        final_url = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={secret}"
+        resp = requests.Response()
+        resp.status_code = 200
+        resp.url = final_url
+        resp._content = json.dumps({"errcode": 93000, "errmsg": f"invalid key {secret}"}).encode("utf-8")
+        hop = requests.Response()
+        hop.status_code = 307
+        hop.url = "https://gateway.example.org/start"
+        hop.headers["Location"] = final_url
+        resp.history = [hop]
+        wechat = WechatSender(SimpleNamespace(
+            wechat_webhook_url="https://gateway.example.org/start", wechat_msg_type="markdown",
+            wechat_max_bytes=4000, webhook_verify_ssl=True,
+        ))
+        with patch("src.notification_sender.wechat_sender.requests.post", return_value=resp):
+            with self.assertLogs("src.notification_sender.wechat_sender", level="DEBUG") as ctx:
+                self.assertFalse(wechat._send_wechat_image(b"\x89PNG fake"))
+        self.assertNotIn(secret, "\n".join(ctx.output))
+
+        discord = DiscordSender(SimpleNamespace(
+            discord_bot_token=None, discord_main_channel_id=None,
+            discord_webhook_url="https://gateway.example.org/start", discord_max_words=2000,
+            discord_bot_status=None, webhook_verify_ssl=True,
+        ))
+        req = requests.Request("POST", f"https://discord.com/api/webhooks/1/{secret}").prepare()
+        conn_err = requests.exceptions.ConnectionError(
+            f"HTTPSConnectionPool(host='discord.com'): Max retries exceeded with url: /api/webhooks/1/{secret}",
+            request=req,
+        )
+        with patch("src.notification_sender.discord_sender.requests.post", side_effect=conn_err), \
+                patch("src.notification_sender.discord_sender.time.sleep"):
+            with self.assertLogs("src.notification_sender.discord_sender", level="DEBUG") as ctx:
+                self.assertFalse(discord._send_discord_webhook("hi"))
+        self.assertNotIn(secret, "\n".join(ctx.output))
 
 
 if __name__ == "__main__":

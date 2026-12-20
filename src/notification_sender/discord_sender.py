@@ -236,12 +236,16 @@ class DiscordSender:
                         channel_name,
                         attempt,
                         DISCORD_MAX_RETRIES,
-                        e,
+                        sanitize_webhook_log_text(url, e, exc=e, max_len=300),
                         delay,
                     )
                     time.sleep(delay)
                     continue
-                logger.error("Discord %s request failed after retries: %s", channel_name, e)
+                logger.error(
+                    "Discord %s request failed after retries: %s",
+                    channel_name,
+                    sanitize_webhook_log_text(url, e, exc=e, max_len=300),
+                )
                 return False
 
             if response.status_code in success_statuses:

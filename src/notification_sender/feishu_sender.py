@@ -1138,7 +1138,12 @@ class FeishuSender:
                 else:
                     logger.error("Feishu chunk %d/%d send failed", i + 1, total_chunks)
             except Exception as e:
-                logger.error("Feishu chunk %d/%d send exception: %s", i + 1, total_chunks, e)
+                logger.error(
+                    "Feishu chunk %d/%d send exception: %s",
+                    i + 1,
+                    total_chunks,
+                    self._sanitize_webhook_log_text("", exc=e, max_len=300),
+                )
             if i < total_chunks - 1:
                 time.sleep(1)
         return success_count == total_chunks
