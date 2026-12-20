@@ -3446,6 +3446,36 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         self.assertNotIn(hop_secret, followed_info["summary"])
         self.assertNotIn(final_secret, followed_info["summary"])
 
+        # 6. CUSTOM_WEBHOOK_BEARER_TOKEN echoed in DingTalk errcode/errmsg is redacted in both
+        # send_to_custom logs and test_custom_webhooks API responses.
+        bearer_num_tok = "1234567890123456"
+        bearer_echo_resp = _make_response(
+            status_code=200,
+            url=ding_url,
+            body={"errcode": int(bearer_num_tok), "errmsg": f"rejected {bearer_num_tok}"},
+        )
+        with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=bearer_echo_resp):
+            bearer_sender = CustomWebhookSender(
+                SimpleNamespace(
+                    custom_webhook_urls=[ding_url],
+                    custom_webhook_bearer_token=bearer_num_tok,
+                    custom_webhook_body_template=None,
+                    webhook_verify_ssl=True,
+                )
+            )
+            with self.assertLogs("src.notification_sender.custom_webhook_sender", level="ERROR") as log_ctx:
+                self.assertFalse(bearer_sender.send_to_custom("Daily report"))
+            joined_logs = "\n".join(log_ctx.output)
+            self.assertNotIn(bearer_num_tok, joined_logs)
+            self.assertIn("errcode=[REDACTED]", joined_logs)
+
+            attempts = bearer_sender.test_custom_webhooks("Daily report")
+            self.assertEqual(len(attempts), 1)
+            self.assertFalse(attempts[0]["success"])
+            self.assertEqual(attempts[0]["error_code"], "api_error")
+            self.assertNotIn(bearer_num_tok, attempts[0]["message"])
+            self.assertIn("errcode=[REDACTED]", attempts[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -669,11 +669,25 @@ class CustomWebhookSender:
         return " ".join(parts)
 
     @classmethod
-    def _sanitize_error_text_for_urls(cls, urls: Iterable[str], raw_text: Any, *, max_len: int = 300) -> str:
+    def _sanitize_error_text_for_urls(
+        cls,
+        urls: Iterable[str],
+        raw_text: Any,
+        *,
+        extra_secrets: Iterable[str] = (),
+        max_len: int = 300,
+    ) -> str:
         """Redact target/redirected webhook URL paths, params, queries, userinfo, and echoed secrets."""
         text = "" if raw_text is None else str(raw_text)
         url_variants: List[str] = []
         path_targets: List[str] = []
+        standalone_secrets: set[str] = set()
+        for raw_secret in extra_secrets:
+            if isinstance(raw_secret, str):
+                cleaned_secret = raw_secret.strip()
+                if cleaned_secret:
+                    standalone_secrets.update(cls._expand_secret_variants(cleaned_secret))
+
         for raw_url in urls:
             cleaned_url = (raw_url or "").strip() if isinstance(raw_url, str) else ""
             if not cleaned_url:
@@ -694,10 +708,6 @@ class CustomWebhookSender:
                 pass
 
         if url_variants:
-            for variant in url_variants:
-                text = text.replace(variant, cls._mask_url_for_log(variant))
-
-            standalone_secrets: set[str] = set()
             for variant in url_variants:
                 try:
                     parsed = urlsplit(variant)
@@ -755,6 +765,7 @@ class CustomWebhookSender:
                         elif len(segment) >= 3 and segment.lower() not in _GENERIC_PATH_SEGMENTS:
                             standalone_secrets.update(cls._expand_secret_variants(segment))
 
+        if url_variants or standalone_secrets:
             sorted_targets = sorted({t for t in path_targets if t and t != "/"}, key=len, reverse=True)
             sorted_secrets = sorted(standalone_secrets, key=len, reverse=True)
 
@@ -780,11 +791,8 @@ class CustomWebhookSender:
 
     def _sanitize_text_for_urls(self, urls: Iterable[str], raw_text: Any, *, max_len: int = 300) -> str:
         """Redact bearer token and target/redirected webhook URL credentials from log text."""
-        text = "" if raw_text is None else str(raw_text)
-        if self._custom_webhook_bearer_token:
-            for variant in self._expand_secret_variants(self._custom_webhook_bearer_token):
-                text = _replace_secret_token(text, variant, "[REDACTED]")
-        return self._sanitize_error_text_for_urls(urls, text, max_len=max_len)
+        extra = (self._custom_webhook_bearer_token,) if self._custom_webhook_bearer_token else ()
+        return self._sanitize_error_text_for_urls(urls, raw_text, extra_secrets=extra, max_len=max_len)
 
     def _sanitize_text_for_url(self, url: str, raw_text: Any, *, max_len: int = 300) -> str:
         """Redact bearer token and target webhook URL credentials from log text."""
@@ -812,7 +820,13 @@ class CustomWebhookSender:
         return (initial_url or "").strip()
 
     @classmethod
-    def _inspect_dingtalk_response(cls, url: str, response: Any) -> Optional[Dict[str, Any]]:
+    def _inspect_dingtalk_response(
+        cls,
+        url: str,
+        response: Any,
+        *,
+        bearer_token: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         """Inspect DingTalk JSON payloads on HTTP 2xx and classify retryability and chunk fallback."""
         final_url = cls._resolve_final_response_url(url, response)
         if not cls._is_dingtalk_api_host(final_url):
@@ -852,12 +866,22 @@ class CustomWebhookSender:
             )
         )
         related_urls = cls._collect_response_urls(url, response)
+        extra_secrets = (bearer_token,) if bearer_token else ()
         raw_errcode_str = str(errcode)
-        safe_errcode = cls._sanitize_error_text_for_urls(related_urls, raw_errcode_str, max_len=64) or "unknown"
+        safe_errcode = (
+            cls._sanitize_error_text_for_urls(
+                related_urls,
+                raw_errcode_str,
+                extra_secrets=extra_secrets,
+                max_len=64,
+            )
+            or "unknown"
+        )
         safe_errmsg = (
             cls._sanitize_error_text_for_urls(
                 related_urls,
                 raw_errmsg,
+                extra_secrets=extra_secrets,
                 max_len=200,
             )
             or "unknown error"
@@ -871,9 +895,15 @@ class CustomWebhookSender:
         }
 
     @classmethod
-    def _extract_dingtalk_error(cls, url: str, response: Any) -> Optional[str]:
+    def _extract_dingtalk_error(
+        cls,
+        url: str,
+        response: Any,
+        *,
+        bearer_token: Optional[str] = None,
+    ) -> Optional[str]:
         """Inspect DingTalk JSON payloads on HTTP 2xx so API-level errors fail closed."""
-        info = cls._inspect_dingtalk_response(url, response)
+        info = cls._inspect_dingtalk_response(url, response, bearer_token=bearer_token)
         return info["summary"] if info is not None else None
 
     def _post_custom_webhook_with_detail(self, url: str, payload: dict, timeout: int = 30) -> Tuple[bool, bool, bool]:
@@ -888,7 +918,11 @@ class CustomWebhookSender:
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         response = requests.post(url, data=body, headers=headers, timeout=timeout, verify=self._webhook_verify_ssl)
         if 200 <= response.status_code < 300:
-            dingtalk_info = self._inspect_dingtalk_response(url, response)
+            dingtalk_info = self._inspect_dingtalk_response(
+                url,
+                response,
+                bearer_token=self._custom_webhook_bearer_token,
+            )
             if dingtalk_info is not None:
                 logger.error("Custom Webhook DingTalk API error: %s", dingtalk_info["summary"])
                 return False, bool(dingtalk_info["allow_chunk_fallback"]), bool(dingtalk_info["rate_limited"])
@@ -977,7 +1011,11 @@ class CustomWebhookSender:
 
         latency_ms = int((time.perf_counter() - started_at) * 1000)
         if 200 <= response.status_code < 300:
-            dingtalk_info = self._inspect_dingtalk_response(url, response)
+            dingtalk_info = self._inspect_dingtalk_response(
+                url,
+                response,
+                bearer_token=self._custom_webhook_bearer_token,
+            )
             if dingtalk_info is not None:
                 return {
                     "channel": "custom",
