@@ -2211,7 +2211,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                         self.assertNotIn(secret, text)
                     self.assertIn("Feishu Webhook network request exception: ConnectionError", text)
                     self.assertIn("/api/webhooks/***/***", text)
-                    self.assertIn("/services/***/***/***", text)
+                    self.assertIn("Slack Webhook send error: ConnectionError", text)
         finally:
             for handler in list(root.handlers):
                 root.removeHandler(handler)
@@ -3558,6 +3558,109 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
 
         for line in (f"Loaded crumb: {crumb_value}", f"crumb={crumb_value}", f'{{"crumb": "{crumb_value}"}}'):
             self.assertNotIn(crumb_value, _sanitize_worker_text(line))
+
+
+    def test_dedicated_senders_redact_redirected_rejections_and_gateway_dingtalk_errors(self) -> None:
+        import requests
+
+        from src.notification_sender.dingtalk_sender import DingtalkSender
+        from src.notification_sender.discord_sender import DiscordSender
+        from src.notification_sender.feishu_sender import FeishuSender
+        from src.notification_sender.slack_sender import SlackSender
+        from src.notification_sender.wechat_sender import WechatSender
+        from src.services.runtime_scheduler import _extract_worker_secret_literals, _sanitize_worker_text
+
+        secret = "REDIRECTEDsecret8842xyz"
+        gateway_secret = "CANARYdingAbcDE123456"
+
+        def _redirected(status_code, body_text, final_url):
+            resp = requests.Response()
+            resp.status_code = status_code
+            resp.url = final_url
+            resp._content = body_text.encode("utf-8")
+            hop = requests.Response()
+            hop.status_code = 307
+            hop.url = "https://gateway.example.org/start"
+            hop.headers["Location"] = final_url
+            resp.history = [hop]
+            return resp
+
+        def _logs(logger_name, func):
+            with self.assertLogs(logger_name, level="DEBUG") as ctx:
+                func()
+            return "\n".join(ctx.output)
+
+        # Feishu: HTTP 200 where code itself echoes the redirected secret.
+        feishu_url = "https://gateway.example.org/start"
+        feishu = FeishuSender(SimpleNamespace(
+            feishu_webhook_url=feishu_url, feishu_app_id=None, feishu_app_secret=None,
+            feishu_folder_token=None, feishu_max_bytes=20000, webhook_verify_ssl=True,
+        ))
+        feishu_resp = _redirected(
+            200,
+            json.dumps({"code": secret, "msg": f"invalid {secret}"}),
+            f"https://open.feishu.cn/open-apis/bot/v2/hook/{secret}",
+        )
+        with patch("src.notification_sender.feishu_sender.requests.post", return_value=feishu_resp):
+            out = _logs(
+                "src.notification_sender.feishu_sender",
+                lambda: self.assertEqual(feishu._post_webhook_payload_status({"a": 1}, 5), "rejected"),
+            )
+        self.assertNotIn(secret, out)
+
+        # Discord / Slack / WeChat / DingTalk rejection bodies echoing the redirected credential.
+        discord = DiscordSender(SimpleNamespace(
+            discord_bot_token=None, discord_main_channel_id=None,
+            discord_webhook_url="https://gateway.example.org/start", discord_max_words=2000,
+            discord_bot_status=None, webhook_verify_ssl=True,
+        ))
+        discord_resp = _redirected(401, f'{{"message":"bad {secret}"}}', f"https://discord.com/api/webhooks/1/{secret}")
+        discord_resp.headers["Content-Type"] = "application/json"
+        with patch("src.notification_sender.discord_sender.requests.post", return_value=discord_resp):
+            out = _logs("src.notification_sender.discord_sender", lambda: discord._send_discord_webhook("hi"))
+        self.assertNotIn(secret, out)
+
+        slack = SlackSender(SimpleNamespace(
+            slack_webhook_url="https://gateway.example.org/start", slack_bot_token=None,
+            slack_channel_id=None, webhook_verify_ssl=True,
+        ))
+        slack_resp = _redirected(403, f"denied {secret}", f"https://hooks.slack.com/services/T1/B1/{secret}")
+        with patch("src.notification_sender.slack_sender.requests.post", return_value=slack_resp):
+            out = _logs("src.notification_sender.slack_sender", lambda: slack._send_slack_webhook("hi"))
+        self.assertNotIn(secret, out)
+
+        wechat = WechatSender(SimpleNamespace(
+            wechat_webhook_url="https://gateway.example.org/start", wechat_msg_type="markdown",
+            wechat_max_bytes=4000, webhook_verify_ssl=True,
+        ))
+        wechat_resp = _redirected(
+            200,
+            json.dumps({"errcode": 93000, "errmsg": f"invalid webhook url {secret}"}),
+            f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={secret}",
+        )
+        with patch("src.notification_sender.wechat_sender.requests.post", return_value=wechat_resp):
+            out = _logs("src.notification_sender.wechat_sender", lambda: wechat._send_wechat_message("hi"))
+        self.assertNotIn(secret, out)
+
+        # DingTalk: plain HTTP 403 on a gateway-path URL (no redirect, no echo).
+        ding_url = f"https://gateway.example/hooks/notify/{gateway_secret}"
+        ding = DingtalkSender(SimpleNamespace(dingtalk_webhook_url=ding_url, dingtalk_secret=None, webhook_verify_ssl=True))
+        forbidden = requests.Response()
+        forbidden.status_code = 403
+        forbidden.reason = "Forbidden"
+        forbidden.url = ding_url
+        forbidden._content = b"{}"
+        with patch("src.notification_sender.dingtalk_sender.requests.post", return_value=forbidden):
+            out = _logs("src.notification_sender.dingtalk_sender", lambda: ding.send_to_dingtalk("hi"))
+        self.assertNotIn(gateway_secret, out)
+        self.assertIn(gateway_secret, "".join(_extract_worker_secret_literals(SimpleNamespace(dingtalk_webhook_url=ding_url))))
+        self.assertNotIn(
+            gateway_secret,
+            _sanitize_worker_text(
+                f"403 Client Error: Forbidden for url: {ding_url}",
+                _extract_worker_secret_literals(SimpleNamespace(dingtalk_webhook_url=ding_url)),
+            ),
+        )
 
 
 if __name__ == "__main__":

@@ -918,26 +918,13 @@ class FeishuSender:
     # Webhook path
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _summarize_webhook_exception(exc: BaseException) -> str:
-        from src.notification_sender.custom_webhook_sender import CustomWebhookSender
-
-        if isinstance(exc, requests.exceptions.RequestException):
-            return CustomWebhookSender._summarize_request_exception(exc)
-        return str(exc)
-
     def _sanitize_webhook_log_text(
         self, raw_text: Any, *, response: Any = None, exc: Optional[BaseException] = None, max_len: int = 200
     ) -> str:
         """Redact the configured and redirected webhook URL credentials from log text."""
-        from src.notification_sender.custom_webhook_sender import CustomWebhookSender
+        from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
-        urls = [self._feishu_url or ""]
-        if exc is not None:
-            urls = CustomWebhookSender._collect_exception_urls(self._feishu_url or "", exc)
-        if response is not None:
-            urls.extend(CustomWebhookSender._collect_response_urls(self._feishu_url or "", response))
-        return CustomWebhookSender._sanitize_error_text_for_urls(urls, raw_text, max_len=max_len)
+        return sanitize_webhook_log_text(self._feishu_url, raw_text, response=response, exc=exc, max_len=max_len)
 
     def _post_webhook_payload_status(
         self, payload: Dict[str, Any], timeout_seconds: Optional[float]
@@ -963,9 +950,7 @@ class FeishuSender:
         ) as e:
             logger.error(
                 "Feishu Webhook network request exception: %s",
-                self._sanitize_webhook_log_text(
-                    self._summarize_webhook_exception(e), exc=e, max_len=300
-                ),
+                self._sanitize_webhook_log_text("", exc=e, max_len=300),
             )
             return "ambiguous"
         if response.status_code == 200:
@@ -986,7 +971,7 @@ class FeishuSender:
                 return "ok"
             logger.error(
                 "Feishu Webhook returned error [code=%s]: %s",
-                code,
+                self._sanitize_webhook_log_text(code, response=response, max_len=64),
                 self._sanitize_webhook_log_text(
                     result.get("msg") or result.get("StatusMessage", "Unknown error"),
                     response=response,

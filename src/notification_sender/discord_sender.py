@@ -18,6 +18,7 @@ from src.formatters import (
     markdown_tables_to_key_value_rows,
     strip_hidden_markdown_metadata,
 )
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
@@ -276,7 +277,7 @@ class DiscordSender:
                 "Discord %s send failed: %s %s",
                 channel_name,
                 response.status_code,
-                response.text,
+                sanitize_webhook_log_text(url, response.text, response=response, max_len=300),
             )
             return False
 

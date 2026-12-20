@@ -1359,3 +1359,25 @@ class CustomWebhookSender:
             'discord.com/api/webhooks' in url_lower
             or 'discordapp.com/api/webhooks' in url_lower
         )
+
+
+def sanitize_webhook_log_text(
+    url: Optional[str],
+    raw_text: Any,
+    *,
+    response: Any = None,
+    exc: Optional[BaseException] = None,
+    max_len: int = 200,
+) -> str:
+    """Redact configured and redirected webhook credentials from dedicated-sender log text.
+
+    Exceptions from ``requests`` are reduced to a safe summary before redaction.
+    """
+    urls: List[str] = [url or ""]
+    if exc is not None:
+        urls = CustomWebhookSender._collect_exception_urls(url or "", exc)
+    if response is not None:
+        urls.extend(CustomWebhookSender._collect_response_urls(url or "", response))
+    if exc is not None and isinstance(exc, (requests.exceptions.RequestException, Urllib3HTTPError)):
+        raw_text = CustomWebhookSender._summarize_request_exception(exc)
+    return CustomWebhookSender._sanitize_error_text_for_urls(urls, raw_text, max_len=max_len)

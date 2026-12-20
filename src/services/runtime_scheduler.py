@@ -323,6 +323,7 @@ _WORKER_URL_SECRET_ATTRS = (
 )
 _WORKER_WEBHOOK_PATH_URL_ATTRS = frozenset({
     "feishu_webhook_url",
+    "dingtalk_webhook_url",
     "discord_webhook_url",
     "slack_webhook_url",
 })
