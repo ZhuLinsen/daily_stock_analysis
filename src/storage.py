@@ -3773,14 +3773,14 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             else:
                 conditions.append(AnalysisHistory.created_at >= cutoff_date)
 
-            if code:
+            if code is not None:
                 if isinstance(code, (list, tuple, set)):
-                    upper_codes = list(dict.fromkeys(str(c).upper() for c in code if c))
-                    if not upper_codes:
+                    codes = list(dict.fromkeys(str(c) for c in code if c))
+                    if not codes:
                         return []
-                    conditions.append(func.upper(AnalysisHistory.code).in_(upper_codes))
-                else:
-                    conditions.append(func.upper(AnalysisHistory.code) == str(code).upper())
+                    conditions.append(AnalysisHistory.code.in_(codes))
+                elif code:
+                    conditions.append(AnalysisHistory.code == code)
 
             # exclude_query_id only applies when not doing exact lookup (query_id is None)
             if exclude_query_id and not query_id:
@@ -3856,14 +3856,14 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         with self.get_session() as session:
             conditions = []
             
-            if code:
+            if code is not None:
                 if isinstance(code, (list, tuple, set)):
-                    upper_codes = list(dict.fromkeys(str(c).upper() for c in code if c))
-                    if not upper_codes:
+                    codes = list(dict.fromkeys(str(c) for c in code if c))
+                    if not codes:
                         return [], 0
-                    conditions.append(func.upper(AnalysisHistory.code).in_(upper_codes))
-                else:
-                    conditions.append(func.upper(AnalysisHistory.code) == str(code).upper())
+                    conditions.append(AnalysisHistory.code.in_(codes))
+                elif code:
+                    conditions.append(AnalysisHistory.code == code)
             if report_type:
                 conditions.append(AnalysisHistory.report_type == report_type)
             if start_date:
@@ -4002,17 +4002,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         if not code_groups:
             return {}
 
-        upper_expr = func.upper(AnalysisHistory.code)
-        grouped = select(upper_expr, func.count()).group_by(upper_expr)
+        grouped = select(AnalysisHistory.code, func.count()).group_by(AnalysisHistory.code)
         counts_by_code: Dict[str, int] = {}
         with self.get_session() as session:
             if all(code_groups.values()):
-                codes = sorted({str(code).upper() for aliases in code_groups.values() for code in aliases if code})
+                codes = sorted({str(code) for aliases in code_groups.values() for code in aliases if code})
                 # Include legacy SQLite builds with a 999-variable limit.
                 batch_size = 900
                 for offset in range(0, len(codes), batch_size):
                     batch = codes[offset:offset + batch_size]
-                    rows = session.execute(grouped.where(upper_expr.in_(batch)))
+                    rows = session.execute(grouped.where(AnalysisHistory.code.in_(batch)))
                     counts_by_code.update(rows.tuples().all())
             else:
                 # An empty history filter (possible for old blank codes) counts all rows.
@@ -4020,10 +4019,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         total = sum(counts_by_code.values())
         return {
-            display_code: sum(
-                counts_by_code.get(upper_alias, 0)
-                for upper_alias in {str(code).upper() for code in aliases if code}
-            ) if aliases else total
+            display_code: sum(counts_by_code.get(code, 0) for code in set(aliases)) if aliases else total
             for display_code, aliases in code_groups.items()
         }
 

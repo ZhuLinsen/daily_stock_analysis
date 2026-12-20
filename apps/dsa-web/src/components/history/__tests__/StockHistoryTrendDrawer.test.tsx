@@ -1419,5 +1419,39 @@ describe('StockHistoryTrendDrawer', () => {
     );
 
     expect(screen.queryByTestId('stock-history-delta-strip')).not.toBeInTheDocument();
+
+    // Unambiguous 4-digit bare HK 2800 matches HK02800, and sub-millisecond ISO microseconds order deterministically
+    const hk2800Micros: HistoryItem[] = [
+      { id: 71, queryId: 'hk2800-old', stockCode: 'HK02800', assetType: 'stock', sentimentScore: 40, action: 'watch', createdAt: '2026-05-15T08:00:00.123100+08:00' },
+      { id: 73, queryId: 'hk2800-mid', stockCode: '2800', assetType: 'stock', sentimentScore: 62, action: 'hold', createdAt: '2026-05-16T08:00:00.123100+08:00' },
+      { id: 72, queryId: 'hk2800-new', stockCode: 'HK02800', assetType: 'stock', sentimentScore: 70, action: 'buy', createdAt: '2026-05-16T08:00:00.123900+08:00' },
+    ];
+
+    rerender(
+      <UiLanguageProvider>
+        <StockHistoryTrendDrawer
+          report={{
+            ...report,
+            meta: { ...report.meta, id: 72, stockCode: 'HK02800', assetType: 'stock', createdAt: '2026-05-16T08:00:00.123900+08:00' },
+          }}
+          items={hk2800Micros}
+          deltaItems={hk2800Micros}
+          total={3}
+          hasMore={false}
+          isLoading={false}
+          isLoadingMore={false}
+          filters={{ range: 'all', model: 'all', sort: 'desc' }}
+          onClose={vi.fn()}
+          onRangeChange={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelectRecord={vi.fn()}
+          onRetry={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+
+    strip = screen.getByTestId('stock-history-delta-strip');
+    expect(strip).toHaveTextContent('+8');
+    expect(strip).toHaveTextContent('不足 1 天');
   });
 });

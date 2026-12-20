@@ -103,6 +103,7 @@ const isMarketReviewItem = (item: HistoryItem): boolean =>
 interface DatedHistoryEntry {
   item: HistoryItem;
   timestampMs: number;
+  subMsMicros: number;
 }
 
 const getSortedValidEntries = (items: HistoryItem[]): DatedHistoryEntry[] => {
@@ -114,14 +115,23 @@ const getSortedValidEntries = (items: HistoryItem[]): DatedHistoryEntry[] => {
       continue;
     }
     seenIds.add(item.id);
-    const timestampMs = parseCreatedAtMs(item.createdAt);
-    if (timestampMs === null) {
+    const instant = parseCreatedAtInstant(item.createdAt);
+    if (instant === null) {
       continue;
     }
-    validEntries.push({ item, timestampMs });
+    validEntries.push({
+      item,
+      timestampMs: instant.timestampMs,
+      subMsMicros: instant.subMsMicros,
+    });
   }
 
-  validEntries.sort((a, b) => b.timestampMs - a.timestampMs || b.item.id - a.item.id);
+  validEntries.sort(
+    (a, b) =>
+      b.timestampMs - a.timestampMs ||
+      b.subMsMicros - a.subMsMicros ||
+      b.item.id - a.item.id,
+  );
   return validEntries;
 };
 
@@ -144,7 +154,14 @@ const getTargetEntries = (
   );
 };
 
-const parseCreatedAtMs = (value?: string | null): number | null => {
+interface ParsedInstant {
+  timestampMs: number;
+  subMsMicros: number;
+}
+
+const FRACTIONAL_SECONDS_RE = /[T ]\d{2}:\d{2}:\d{2}\.(\d+)/;
+
+const parseCreatedAtInstant = (value?: string | null): ParsedInstant | null => {
   if (typeof value !== 'string') {
     return null;
   }
@@ -166,8 +183,23 @@ const parseCreatedAtMs = (value?: string | null): number | null => {
       return null;
     }
   }
-  const ms = Date.parse(trimmed);
-  return Number.isFinite(ms) ? ms : null;
+  const fracMatch = FRACTIONAL_SECONDS_RE.exec(trimmed);
+  const micros = fracMatch ? Number(fracMatch[1].slice(0, 6).padEnd(6, '0')) : 0;
+  // Normalize fractional digits to 3-digit ms before Date.parse so engines never round >= .xxx500 up by 1ms.
+  const normalizedForParse = fracMatch
+    ? trimmed.replace(
+        /\.\d+/,
+        `.${String(Math.floor(micros / 1000)).padStart(3, '0')}`,
+      )
+    : trimmed;
+  const ms = Date.parse(normalizedForParse);
+  if (!Number.isFinite(ms)) {
+    return null;
+  }
+  return {
+    timestampMs: ms,
+    subMsMicros: micros % 1000,
+  };
 };
 
 interface ComparableAdvice {
@@ -187,9 +219,14 @@ const resolveStandaloneInjectedId = (
   // Standalone fallback when caller omits `deltaItems`: detect the prepended
   // older selected report pattern produced by `includeSelectedReport`.
   if (items.length >= 2 && items[0].id === report.meta.id) {
-    const firstMs = parseCreatedAtMs(items[0].createdAt);
-    const secondMs = parseCreatedAtMs(items[1].createdAt);
-    if (firstMs !== null && secondMs !== null && firstMs < secondMs) {
+    const first = parseCreatedAtInstant(items[0].createdAt);
+    const second = parseCreatedAtInstant(items[1].createdAt);
+    if (
+      first !== null &&
+      second !== null &&
+      (first.timestampMs < second.timestampMs ||
+        (first.timestampMs === second.timestampMs && first.subMsMicros < second.subMsMicros))
+    ) {
       return items[0].id;
     }
   }

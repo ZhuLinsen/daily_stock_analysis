@@ -138,10 +138,13 @@ class HistoryService:
 
         candidates: List[str] = []
 
-        def add(candidate: str) -> None:
-            candidate = str(candidate or "").strip().upper()
+        def add_exact(candidate: str) -> None:
+            candidate = str(candidate or "").strip()
             if candidate and candidate not in candidates:
                 candidates.append(candidate)
+
+        def add(candidate: str) -> None:
+            add_exact(str(candidate or "").strip().upper())
 
         try:
             from data_provider.base import (
@@ -190,20 +193,53 @@ class HistoryService:
                     return True
             return False
 
-        def is_bare_hk_stock_digits(digits_5: str) -> bool:
+        def is_bare_hk_stock_digits(digits_str: str) -> bool:
             if (
-                len(digits_5) != 5
-                or not digits_5.isdigit()
+                len(digits_str) not in (4, 5)
+                or not digits_str.isdigit()
                 or parse_analysis_target is None
                 or ParseStatus is None
             ):
                 return False
-            bare_target = parse_analysis_target(digits_5, registry=registry)
-            return (
-                bare_target.asset_type != ParseStatus.INDEX
-                and bare_target.exchange == "HK"
-                and not has_non_market_index_collision(digits_5, "hk")
-            )
+            bare_target = parse_analysis_target(digits_str, registry=registry)
+            if bare_target.asset_type == ParseStatus.INDEX or bare_target.exchange != "HK":
+                return False
+            if has_non_market_index_collision(digits_str, "hk"):
+                return False
+            if len(digits_str) == 4:
+                unhinted = resolve_daily_stock_identity(digits_str)
+                if unhinted is None or unhinted.market != "hk":
+                    return False
+            return True
+
+        def add_hk_explicit_forms(padded_digits: str) -> None:
+            add_exact(f"HK{padded_digits}")
+            add_exact(f"hk{padded_digits}")
+            add_exact(f"{padded_digits}.HK")
+            add_exact(f"{padded_digits}.hk")
+            add_exact(f"HK.{padded_digits}")
+            add_exact(f"hk.{padded_digits}")
+
+        def add_us_stock_aliases(us_bare: str) -> None:
+            us_upper = str(us_bare or "").strip().upper()
+            if not re.fullmatch(r"[A-Z]{1,5}", us_upper) or is_us_index_code(us_upper):
+                return
+            add_exact(us_upper)
+            add_exact(f"{us_upper}.US")
+            add_exact(f"{us_upper.lower()}.us")
+            add_exact(f"{us_upper}.us")
+            add_exact(f"us{us_upper}")
+
+        def add_offshore_suffix_forms(canonical_suffixed: str) -> None:
+            token = str(canonical_suffixed or "").strip().upper()
+            if not token or "." not in token:
+                add_exact(token)
+                return
+            base_part, sfx_part = token.rsplit(".", 1)
+            add_exact(f"{base_part}.{sfx_part}")
+            add_exact(f"{base_part}.{sfx_part.lower()}")
+            if not base_part.isdigit():
+                add_exact(f"{base_part.lower()}.{sfx_part.lower()}")
 
         def split_explicit_cn_or_hk(token: str) -> Tuple[Optional[str], str]:
             for pfx in ("SH", "SS", "SZ", "BJ", "HK"):
@@ -287,6 +323,11 @@ class HistoryService:
             return index_keys
 
         raw_upper = raw_code.upper()
+        is_mixed_us_prefix = (
+            len(raw_code) > 2
+            and raw_code[:2].lower() == "us"
+            and (not raw_code[:2].isupper() or (raw_code.isalpha() and len(raw_code) > 5))
+        )
         trusted_market = str(market_hint or "").strip().lower()
         if trusted_market:
             if trusted_market == "cn":
@@ -297,9 +338,13 @@ class HistoryService:
                             candidates.append(key)
                     return candidates
                 if not registry_available:
+                    if raw_upper.isdigit() and len(raw_upper) == 6:
+                        if has_non_market_index_collision(raw_upper, "cn"):
+                            return []
+                        add_exact(raw_upper)
+                        return candidates
                     is_cn_token = (
-                        (raw_upper.isdigit() and len(raw_upper) == 6)
-                        or bool(
+                        bool(
                             re.fullmatch(
                                 r"(?:CSI\d+|\d+\.CSI|(?:SH|SS|SZ|BJ)\d{6}\.(?:SH|SS|SZ|BJ))",
                                 raw_upper,
@@ -308,13 +353,35 @@ class HistoryService:
                         or split_explicit_cn_or_hk(raw_upper)[0] in {"SH", "SS", "SZ", "BJ"}
                     )
                     if is_cn_token:
-                        add(raw_upper)
+                        add_exact(raw_upper)
                         return candidates
                     return []
-            identity = resolve_daily_stock_identity(raw_code, market_hint=trusted_market)
+            if trusted_market == "us" and is_us_index_code(raw_upper):
+                yf_idx = US_INDEX_MAPPING[raw_upper][0]
+                add_exact(raw_upper)
+                for alias_key, (mapped_yf, _) in US_INDEX_MAPPING.items():
+                    if mapped_yf == yf_idx:
+                        add_exact(alias_key)
+                return candidates
+            if (
+                trusted_market == "hk"
+                and raw_upper.isdigit()
+                and len(raw_upper) == 5
+                and not is_bare_hk_stock_digits(raw_upper)
+            ):
+                return []
+
+            hint_input = raw_code
+            if trusted_market == "us" and is_mixed_us_prefix and parse_analysis_target is not None:
+                parsed_us = parse_analysis_target(raw_code, registry=registry)
+                if parsed_us.asset_type == ParseStatus.STOCK and parsed_us.exchange == "US":
+                    hint_input = parsed_us.canonical_id
+                    add_exact(raw_code)
+
+            identity = resolve_daily_stock_identity(hint_input, market_hint=trusted_market)
             if identity is None or identity.market != trusted_market:
                 return []
-            raw_is_index = is_index_candidate(raw_code)
+            raw_is_index = is_index_candidate(hint_input)
             for candidate in identity.code_candidates:
                 candidate_text = str(candidate or "").strip()
                 if not raw_is_index and is_index_candidate(candidate_text):
@@ -323,7 +390,6 @@ class HistoryService:
                     trusted_market == "hk"
                     and candidate_text.isdigit()
                     and len(candidate_text) == 5
-                    and candidate_text != raw_upper
                     and not is_bare_hk_stock_digits(candidate_text)
                 ):
                     continue
@@ -332,11 +398,16 @@ class HistoryService:
                     if unhinted_identity is None or unhinted_identity.market != trusted_market:
                         continue
                 add(candidate)
-            if trusted_market == "us" and is_us_index_code(raw_upper):
-                yf_idx = US_INDEX_MAPPING[raw_upper][0]
-                for alias_key, (mapped_yf, _) in US_INDEX_MAPPING.items():
-                    if mapped_yf == yf_idx:
-                        add(alias_key)
+                if trusted_market == "hk" and not candidate_text.isdigit():
+                    exch_hk, hk_digits = split_explicit_cn_or_hk(candidate_text.upper())
+                    if exch_hk == "HK" and hk_digits:
+                        add_hk_explicit_forms(hk_digits)
+                elif trusted_market == "us":
+                    cand_upper = candidate_text.upper()
+                    if re.fullmatch(r"[A-Z]{1,5}", cand_upper) and not is_us_index_code(cand_upper):
+                        add_us_stock_aliases(cand_upper)
+                elif trusted_market in {"jp", "kr", "tw", "au"} and "." in candidate_text:
+                    add_offshore_suffix_forms(candidate_text)
             return candidates
 
         try:
@@ -358,10 +429,20 @@ class HistoryService:
                         candidates.append(key)
                 return candidates
 
-            raw_canonical = canonical_stock_code(raw_code)
+            effective_raw = raw_code
+            if (
+                is_mixed_us_prefix
+                and target.asset_type == ParseStatus.STOCK
+                and target.exchange == "US"
+                and target.canonical_id
+            ):
+                effective_raw = target.canonical_id
+                add_exact(raw_code)
+
+            raw_canonical = canonical_stock_code(effective_raw)
             normalized = canonical_stock_code(normalize_stock_code(raw_canonical))
         except Exception:
-            add(raw_code)
+            add_exact(raw_code)
             return candidates
 
         def add_hk_variants(digits: str) -> None:
@@ -369,28 +450,36 @@ class HistoryService:
                 return
 
             normalized_digits = digits.zfill(5)
-            add(f"HK{normalized_digits}")
-            add(f"{normalized_digits}.HK")
-            add(f"HK.{normalized_digits}")
-            # Keep 5-digit bare legacy HK codes symmetric only when the bare
-            # token itself unambiguously parses as an HK stock.
+            add_hk_explicit_forms(normalized_digits)
+            # Keep 5-digit and unambiguous 4-digit bare legacy HK codes symmetric
+            # only when the bare token itself unambiguously parses as an HK stock.
             if is_bare_hk_stock_digits(normalized_digits):
-                add(normalized_digits)
+                add_exact(normalized_digits)
+            if normalized_digits.startswith("0") and is_bare_hk_stock_digits(normalized_digits[1:]):
+                add_exact(normalized_digits[1:])
 
             unpadded_digits = normalized_digits.lstrip("0")
             if unpadded_digits:
                 for width in range(len(unpadded_digits), 5):
                     padded_digits = unpadded_digits.zfill(width)
-                    add(f"HK{padded_digits}")
-                    add(f"{padded_digits}.HK")
-                    add(f"HK.{padded_digits}")
+                    add_hk_explicit_forms(padded_digits)
 
         def add_stock_alias(candidate: str) -> None:
             # Never leak an index-classified alias (e.g. SZ.399001, 399001.SZ, SZ399001)
             # into stock history reads or DELETE /by-code candidate sets.
             if is_index_candidate(candidate):
                 return
-            add(candidate)
+            add_exact(candidate)
+
+        def add_cn_stock_exchange_aliases(digits_6: str, exch_code: str) -> None:
+            prefixes = ("SH", "SS") if exch_code == "SH" else (exch_code,)
+            for pfx in prefixes:
+                pfx_lower = pfx.lower()
+                add_stock_alias(f"{digits_6}.{pfx}")
+                add_stock_alias(f"{digits_6}.{pfx_lower}")
+                add_stock_alias(f"{pfx}{digits_6}")
+                add_stock_alias(f"{pfx}.{digits_6}")
+                add_stock_alias(f"{pfx_lower}.{digits_6}")
 
         if re.fullmatch(r"(?:CSI\d+|\d+\.CSI)", raw_canonical):
             add(raw_canonical)
@@ -398,9 +487,10 @@ class HistoryService:
 
         explicit_exch, explicit_digits = split_explicit_cn_or_hk(raw_canonical)
         if explicit_exch == "HK":
-            add(raw_canonical)
             if 1 <= len(explicit_digits) <= 5:
                 add_hk_variants(explicit_digits)
+            else:
+                add(raw_canonical)
             return candidates
 
         if explicit_exch in {"SH", "SS", "SZ", "BJ"}:
@@ -423,22 +513,16 @@ class HistoryService:
 
             add(raw_canonical)
             if not has_non_market_index_collision(explicit_digits, "cn"):
-                add(explicit_digits)
-            add_stock_alias(f"{explicit_digits}.{exch}")
-            add_stock_alias(f"{exch}{explicit_digits}")
-            add_stock_alias(f"{exch}.{explicit_digits}")
-            if exch == "SH":
-                add_stock_alias(f"{explicit_digits}.SS")
-                add_stock_alias(f"SS{explicit_digits}")
-                add_stock_alias(f"SS.{explicit_digits}")
+                add_exact(explicit_digits)
+            add_cn_stock_exchange_aliases(explicit_digits, exch)
             return candidates
 
         if is_us_index_code(raw_canonical):
             yf_idx = US_INDEX_MAPPING[raw_canonical][0]
-            add(raw_canonical)
+            add_exact(raw_canonical)
             for alias_key, (mapped_yf, _) in US_INDEX_MAPPING.items():
                 if mapped_yf == yf_idx:
-                    add(alias_key)
+                    add_exact(alias_key)
             return candidates
 
         explicit_offshore_market = get_suffix_market(raw_canonical)
@@ -448,38 +532,43 @@ class HistoryService:
                 resolved_normalized = canonical_stock_code(normalize_stock_code(resolved))
             except Exception:
                 resolved_normalized = resolved
-            resolved_market = get_suffix_market(resolved_normalized) or get_suffix_market(resolved)
-            add(resolved)
-            add(resolved_normalized)
+            resolved_target = resolved_normalized or resolved
+            resolved_market = get_suffix_market(resolved_target) or get_suffix_market(resolved)
+            add_offshore_suffix_forms(resolved)
+            add_offshore_suffix_forms(resolved_normalized)
             if resolved_market in {"jp", "kr", "tw", "au"}:
                 if raw_canonical.isdigit():
                     if (
-                        suffix_base_lookup_allowed(resolved_normalized or resolved)
+                        suffix_base_lookup_allowed(resolved_target)
+                        and resolve_index_stock_code(raw_canonical) == resolved_target
                         and not has_non_market_index_collision(raw_canonical, resolved_market)
                     ):
-                        add(raw_canonical)
+                        add_exact(raw_canonical)
                 else:
-                    add(raw_canonical)
-                    resolved_base = str(resolved_normalized or resolved).split(".", 1)[0]
+                    add_offshore_suffix_forms(raw_canonical)
+                    resolved_base = str(resolved_target).split(".", 1)[0]
                     if (
                         resolved_base.isdigit()
-                        and suffix_base_lookup_allowed(resolved_normalized or resolved)
+                        and resolved_target == raw_canonical
+                        and suffix_base_lookup_allowed(resolved_target)
+                        and resolve_index_stock_code(resolved_base) == resolved_target
                         and not has_non_market_index_collision(resolved_base, resolved_market)
                     ):
-                        add(resolved_base)
+                        add_exact(resolved_base)
                 return candidates
-            resolved_base = str(resolved_normalized or resolved).split(".", 1)[0]
+            resolved_base = str(resolved_target).split(".", 1)[0]
             if resolved_base and resolved_base.isdigit():
-                add(resolved_base)
+                add_exact(resolved_base)
         elif explicit_offshore_market in {"jp", "kr", "tw", "au"}:
-            add(raw_canonical)
+            add_offshore_suffix_forms(raw_canonical)
             base_part = raw_canonical.split(".", 1)[0]
             if (
                 base_part.isdigit()
                 and suffix_base_lookup_allowed(raw_canonical)
+                and resolve_index_stock_code(base_part) == raw_canonical
                 and not has_non_market_index_collision(base_part, explicit_offshore_market)
             ):
-                add(base_part)
+                add_exact(base_part)
             return candidates
 
         add(raw_canonical)
@@ -493,11 +582,11 @@ class HistoryService:
         if re.fullmatch(r"[A-Z]{1,5}\.US", normalized):
             us_bare = normalized[:-3]
             if not is_us_index_code(us_bare):
-                add(us_bare)
+                add_us_stock_aliases(us_bare)
         elif re.fullmatch(r"[A-Z]{1,5}", normalized):
-            add(f"{normalized}.US")
+            add_us_stock_aliases(normalized)
 
-        if normalized.isdigit() and len(normalized) == 5:
+        if normalized.isdigit() and len(normalized) in (4, 5):
             if is_bare_hk_stock_digits(normalized):
                 add_hk_variants(normalized)
         elif normalized.isdigit() and len(normalized) == 6:
@@ -516,13 +605,7 @@ class HistoryService:
                 exchange = "SZ"
 
             if exchange:
-                add_stock_alias(f"{normalized}.{exchange}")
-                add_stock_alias(f"{exchange}{normalized}")
-                add_stock_alias(f"{exchange}.{normalized}")
-                if exchange == "SH":
-                    add_stock_alias(f"{normalized}.SS")
-                    add_stock_alias(f"SS{normalized}")
-                    add_stock_alias(f"SS.{normalized}")
+                add_cn_stock_exchange_aliases(normalized, exchange)
 
         return candidates
     
@@ -693,8 +776,8 @@ class HistoryService:
 
     _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
-    # parser 的港股股票 canonical（``hk00700``，OR-COR-22ed4583）
-    _HK_STOCK_CANONICAL_RE = re.compile(r"^hk\d{5}$")
+    # parser 的港股股票 canonical（``hk00700`` / ``hk2800``，OR-COR-22ed4583）
+    _HK_STOCK_CANONICAL_RE = re.compile(r"^hk\d{4,5}$")
 
     # 美股类别股拼写：字母-分隔符-字母（``BRK-B``/``BRK.B``/``BAC-PL``，
     # OR-COR-e330eb05）。两侧都必须是字母——带数字的 A 股市场标记（``002460.SZ``）
@@ -783,7 +866,20 @@ class HistoryService:
                     target.asset_type == ParseStatus.STOCK
                     and HistoryService._HK_STOCK_CANONICAL_RE.match(canonical)
                 ):
-                    return canonical
+                    if code.isdigit() and len(code) == 4:
+                        unhinted_hk = resolve_daily_stock_identity(code)
+                        if unhinted_hk is None or unhinted_hk.market != "hk":
+                            return normalized_stock_fallback if (normalized_stock_fallback := normalize_stock_code(display_code or "")) else code
+                    return f"hk{canonical[2:].zfill(5)}"
+                if (
+                    target.asset_type == ParseStatus.STOCK
+                    and target.exchange == "US"
+                    and len(code) > 2
+                    and code[:2].lower() == "us"
+                    and (not code[:2].isupper() or (code.isalpha() and len(code) > 5))
+                ):
+                    canon_us = str(target.canonical_id).upper()
+                    return canon_us[:-3] if re.fullmatch(r"[A-Z]{1,5}\.US", canon_us) else canon_us
                 if target.asset_type == ParseStatus.STOCK and is_us_class_share:
                     return str(target.canonical_id)
             elif is_us_class_share:
