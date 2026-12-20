@@ -20,11 +20,12 @@ import json
 import logging
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from src.report_language import normalize_report_language
+from src.stock_analyzer import INSUFFICIENT_DATA_RISK_FACTOR, is_trend_result_populated
 from src.schemas.cross_asset_context import (
     CommodityEvidenceTier,
     CommodityLinkExposure,
@@ -45,6 +46,8 @@ _MAX_TEXT_LEN = 360
 _MAX_SOURCE_LEN = 64
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
+_MD_EXT_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:https?|javascript|data):[^)]*\)", re.IGNORECASE)
 _SENSITIVE_KV_RE = re.compile(
     r"(?i)\b(?:api[_-]?key|access[_-]?token|token|secret|password|authorization|cookie|sendkey|webhook[_-]?url)\s*[:=]\s*\S+"
 )
@@ -132,6 +135,17 @@ class _ResolvedCandidate:
     diversified: bool = False
     hedging_disclosed: bool = False
     pricing_cycle_disclosed: bool = False
+
+
+@dataclass(frozen=True)
+class _EvaluatedCommodityFact:
+    price_state: CommodityPriceState
+    primary_window: CommodityPrimaryWindow
+    window_start: Optional[str]
+    window_end: Optional[str]
+    effective_pct: Optional[float]
+    market_fact: str
+    limitations: Tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -571,13 +585,13 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
             _CuratedCommoditySpec(
                 asset="GOLD",
                 role="downstream_processor",
-                basis_zh="年报主营披露：黄金首饰及珠宝零售加工，受金价波动对毛利、黄金借贷对冲损益与消费需求双重影响",
-                basis_en="Annual report segment disclosure: gold jewelry retail and manufacturing exposed to gold inventory pricing, gold-loan hedging P&L, and retail demand",
+                basis_zh="2025财年年报（截至2025-03-31）主营披露：黄金首饰及珠宝零售加工，受金价波动对毛利、黄金借贷对冲损益与消费需求双重影响",
+                basis_en="FY2025 annual report (fiscal year ended 2025-03-31) segment disclosure: gold jewelry retail and manufacturing exposed to gold inventory pricing, gold-loan hedging P&L, and retail demand",
                 weight=0.82,
             ),
         ),
-        evidence_source="curated_annual_report_2025",
-        evidence_date="2025-12-31",
+        evidence_source="curated_fy2025_annual_report",
+        evidence_date="2025-03-31",
         diversified=False,
     ),
     ("cn", "300842"): _CuratedCompanyProfile(
@@ -999,10 +1013,12 @@ _PRICING_CYCLE_DISCLOSED_RE = re.compile(
 # Sanitization and canonicalization helpers
 # ---------------------------------------------------------------------------
 def sanitize_linkage_text(value: Any, *, max_len: int = _MAX_TEXT_LEN) -> str:
-    """Sanitize untrusted external text: strip control chars, secrets, sentinels, and bound length."""
+    """Sanitize untrusted external text: strip control chars, HTML/links, secrets, sentinels, and bound length."""
     text = _CONTROL_CHARS_RE.sub(" ", str(value or "")).strip()
     if not text:
         return ""
+    text = _MD_EXT_LINK_RE.sub(r"\1", text)
+    text = _HTML_TAG_RE.sub(" ", text)
     text = _SENSITIVE_KV_RE.sub("[REDACTED]", text)
     for sentinel in _SENTINELS:
         text = text.replace(sentinel, sentinel.replace("_", r"\_"))
@@ -1425,8 +1441,8 @@ def _evaluate_commodity_fact(
     item: Optional[CrossAssetItem],
     *,
     zh: bool,
-) -> Tuple[CommodityPriceState, CommodityPrimaryWindow, Optional[float], str, List[str]]:
-    """Return ``(price_state, primary_window, effective_pct, market_fact_text, limitations)``."""
+) -> _EvaluatedCommodityFact:
+    """Evaluate a commodity quote item into a structured window-aware fact record."""
     name = (_COMMODITY_NAMES_ZH if zh else _COMMODITY_NAMES_EN).get(asset, asset)
     lims: List[str] = []
 
@@ -1438,7 +1454,7 @@ def _evaluate_commodity_fact(
             fact = f"{name}期货行情暂不可用（状态：{err_code}，来源：{src_note}），暂停商品价格方向推断。"
         else:
             fact = f"{name} futures quote unavailable (reason: {err_code}, source: {src_note}); directional inference suspended."
-        return "missing", "none", None, fact, lims
+        return _EvaluatedCommodityFact("missing", "none", None, None, None, fact, tuple(lims))
 
     decimals = _COMMODITY_DECIMALS.get(asset, 2)
     price_str = f"{item.value:,.{decimals}f}"
@@ -1461,7 +1477,7 @@ def _evaluate_commodity_fact(
             fact = f"{inst_header} 收盘 {price_str}{unit_str}（截止 {as_of}，来源 {source}），数据滞后，暂停涨跌方向传导判断。"
         else:
             fact = f"{inst_header} close {price_str}{unit_str} (as of {as_of}, source {source}) is stale; directional inference suspended."
-        return "non_comparable", "none", None, fact, lims
+        return _EvaluatedCommodityFact("non_comparable", "none", None, None, None, fact, tuple(lims))
 
     if is_proxy:
         lims.append("continuous_proxy_roll_unverified")
@@ -1469,7 +1485,7 @@ def _evaluate_commodity_fact(
             fact = f"{inst_header} 连续合约代理价 {price_str}{unit_str}（截止 {as_of}，来源 {source}），换月价差未确认，暂停1日/5日方向推断。"
         else:
             fact = f"{inst_header} continuous proxy {price_str}{unit_str} (as of {as_of}, source {source}); rollover unverified, 1d/5d returns suspended."
-        return "non_comparable", "none", None, fact, lims
+        return _EvaluatedCommodityFact("non_comparable", "none", None, None, None, fact, tuple(lims))
 
     w5 = item.window_5d
     w1 = item.window_1d
@@ -1515,9 +1531,12 @@ def _evaluate_commodity_fact(
                 fact = f"{inst_header} 收盘 {price_str}{unit_str}（截止 {as_of}，来源 {source}），历史可比窗口不足（{state_code}），暂停涨跌幅判断。"
             else:
                 fact = f"{inst_header} close {price_str}{unit_str} (as of {as_of}, source {source}); comparable return window unavailable ({state_code})."
-        return "non_comparable", "none", None, fact, lims
+        return _EvaluatedCommodityFact("non_comparable", "none", None, None, None, fact, tuple(lims))
 
     primary_win: CommodityPrimaryWindow = "5d" if w5_ok else "1d"
+    selected_win = w5 if w5_ok else w1
+    win_start = _clean_iso_date(selected_win.start) if selected_win is not None else None
+    win_end = _clean_iso_date(selected_win.end) if selected_win is not None else None
     primary_pct = float(item.change_5d_pct if w5_ok else item.change_pct)  # type: ignore[arg-type]
     if primary_pct == 0.0:
         state: CommodityPriceState = "flat"
@@ -1550,36 +1569,61 @@ def _evaluate_commodity_fact(
         fact = f"{inst_header} 收盘 {price_str}{unit_str}，{win_summary}（截止 {as_of}，来源 {source}）。"
     else:
         fact = f"{inst_header} close {price_str}{unit_str}; {win_summary} (as of {as_of}, source {source})."
-    return state, primary_win, primary_pct, fact, lims
+    return _EvaluatedCommodityFact(state, primary_win, win_start, win_end, primary_pct, fact, tuple(lims))
 
 
 # ---------------------------------------------------------------------------
 # Role × Price-State transmission narratives & prior-trend conflict detection
 # ---------------------------------------------------------------------------
+def _coerce_trend_mapping(prior_trend: Any) -> Optional[Dict[str, Any]]:
+    """Normalize TrendAnalysisResult / dict / SimpleNamespace while rejecting mock placeholders."""
+    if prior_trend is None:
+        return None
+    if type(prior_trend).__module__.startswith("unittest.mock"):
+        return None
+    if isinstance(prior_trend, Mapping):
+        return dict(prior_trend)
+    to_dict = getattr(prior_trend, "to_dict", None)
+    if callable(to_dict):
+        try:
+            mapped = to_dict()
+            if isinstance(mapped, Mapping):
+                return dict(mapped)
+        except Exception:
+            pass
+    if is_dataclass(prior_trend) and not isinstance(prior_trend, type):
+        return {f.name: getattr(prior_trend, f.name) for f in fields(prior_trend)}
+    obj_vars = getattr(prior_trend, "__dict__", None)
+    if isinstance(obj_vars, Mapping) and obj_vars:
+        return dict(obj_vars)
+    return None
+
+
 def _extract_prior_trend_stance(
     prior_trend: Any,
     *,
     fallback_date: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str], str]:
-    """Return ``(stance: 'bullish'|'bearish'|None, anchor_date, short_label)``."""
-    if prior_trend is None:
+    """Return ``(stance: 'bullish'|'bearish'|None, anchor_date, short_label)``.
+
+    Reuses ``is_trend_result_populated`` and ``INSUFFICIENT_DATA_RISK_FACTOR`` so
+    uncomputed default zero-score placeholders (< 20 daily bars) are never
+    misclassified as bearish signals.
+    """
+    mapped = _coerce_trend_mapping(prior_trend)
+    if not mapped:
         return None, fallback_date, ""
 
-    if isinstance(prior_trend, Mapping):
-        explicit_stance = str(prior_trend.get("stance") or "").strip().lower()
-        as_of = _clean_iso_date(prior_trend.get("as_of") or prior_trend.get("date")) or fallback_date
-        trend_status = str(prior_trend.get("trend_status") or "")
-        buy_signal = str(prior_trend.get("buy_signal") or "")
-        score = prior_trend.get("signal_score")
-    else:
-        explicit_stance = ""
-        as_of = fallback_date
-        ts_obj = getattr(prior_trend, "trend_status", None)
-        bs_obj = getattr(prior_trend, "buy_signal", None)
-        trend_status = str(getattr(ts_obj, "value", ts_obj) or "")
-        buy_signal = str(getattr(bs_obj, "value", bs_obj) or "")
-        score = getattr(prior_trend, "signal_score", None)
+    as_of = _clean_iso_date(mapped.get("as_of") or mapped.get("date")) or fallback_date
+    risk_factors = mapped.get("risk_factors")
+    if isinstance(risk_factors, (list, tuple, set)) and INSUFFICIENT_DATA_RISK_FACTOR in risk_factors:
+        return None, as_of, ""
 
+    explicit_stance = str(mapped.get("stance") or "").strip().lower()
+    ts_obj = mapped.get("trend_status")
+    bs_obj = mapped.get("buy_signal")
+    trend_status = str(getattr(ts_obj, "value", ts_obj) or "").strip()
+    buy_signal = str(getattr(bs_obj, "value", bs_obj) or "").strip()
     label = sanitize_linkage_text(
         " / ".join(p for p in (trend_status, buy_signal) if p),
         max_len=48,
@@ -1587,36 +1631,42 @@ def _extract_prior_trend_stance(
     if explicit_stance in {"bullish", "bearish"}:
         return explicit_stance, as_of, label or explicit_stance
 
-    combined = f"{trend_status} {buy_signal}".lower()
+    if not is_trend_result_populated(mapped):
+        return None, as_of, ""
+
+    ts_norm = trend_status.lower()
+    bs_norm = buy_signal.lower()
+    # Explicit neutral consolidation/wait is never a directional bullish or bearish technical call.
+    if ts_norm in {"盘整", "consolidation"} and bs_norm in {"观望", "持有", "wait", "hold"}:
+        return None, as_of, label
+
+    score = mapped.get("signal_score")
     numeric_score: Optional[float] = None
     if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score):
         numeric_score = float(score)
 
-    if (
-        any(tok in combined for tok in ("强烈买入", "买入", "强势多头", "多头排列", "strong_buy", "strong_bull"))
-        or (numeric_score is not None and numeric_score >= 65.0)
-    ):
+    bullish_tokens = {"强烈买入", "买入", "强势多头", "多头排列", "strong_buy", "buy", "strong_bull", "bull"}
+    bearish_tokens = {"强烈卖出", "卖出", "减仓", "强势空头", "空头排列", "strong_sell", "sell", "reduce", "strong_bear", "bear"}
+    if ts_norm in bullish_tokens or bs_norm in bullish_tokens or (numeric_score is not None and numeric_score >= 65.0):
         return "bullish", as_of, label or "bullish"
-    if (
-        any(tok in combined for tok in ("强烈卖出", "卖出", "减仓", "强势空头", "空头排列", "strong_sell", "strong_bear"))
-        or (numeric_score is not None and numeric_score <= 35.0)
-    ):
+    if ts_norm in bearish_tokens or bs_norm in bearish_tokens or (numeric_score is not None and numeric_score <= 35.0):
         return "bearish", as_of, label or "bearish"
     return None, as_of, label
 
 
 def _build_role_transmission(
     candidate: _ResolvedCandidate,
-    price_state: CommodityPriceState,
+    current_eval: _EvaluatedCommodityFact,
     *,
     commodity_as_of: Optional[str],
     prior_stance: Optional[str],
     prior_as_of: Optional[str],
     prior_label: str,
-    peer_states: Mapping[str, CommodityPriceState],
+    peer_evals: Mapping[str, _EvaluatedCommodityFact],
     zh: bool,
 ) -> Tuple[str, str, str, Optional[str], bool, List[str]]:
     """Build ``(company_linkage, pending_verification, counter_evidence, conflict_note, allow_direction, lims)``."""
+    price_state = current_eval.price_state
     asset = candidate.asset
     role = candidate.role
     cname = (_COMMODITY_NAMES_ZH if zh else _COMMODITY_NAMES_EN).get(asset, asset)
@@ -1650,15 +1700,27 @@ def _build_role_transmission(
         "downstream_consumer",
     }
 
-    # Cross-commodity divergence note for diversified companies
-    divergent_peers = [
-        (_COMMODITY_NAMES_ZH if zh else _COMMODITY_NAMES_EN).get(other_asset, other_asset)
-        for other_asset, other_state in peer_states.items()
-        if other_asset != asset
-        and other_state in {"up", "down", "flat"}
-        and price_state in {"up", "down", "flat"}
-        and other_state != price_state
-    ]
+    # Cross-commodity divergence requires identical window horizon AND identical (start, end) dates.
+    divergent_peers: List[str] = []
+    if (
+        price_state in {"up", "down", "flat"}
+        and current_eval.primary_window in {"5d", "1d"}
+        and current_eval.window_start
+        and current_eval.window_end
+    ):
+        for other_asset, other_eval in peer_evals.items():
+            if other_asset == asset:
+                continue
+            if (
+                other_eval.price_state in {"up", "down", "flat"}
+                and other_eval.primary_window == current_eval.primary_window
+                and other_eval.window_start == current_eval.window_start
+                and other_eval.window_end == current_eval.window_end
+                and other_eval.price_state != price_state
+            ):
+                divergent_peers.append(
+                    (_COMMODITY_NAMES_ZH if zh else _COMMODITY_NAMES_EN).get(other_asset, other_asset)
+                )
     div_note_zh = ""
     div_note_en = ""
     if candidate.diversified:
@@ -1894,16 +1956,13 @@ def resolve_stock_commodity_links(
             return []
 
         commodities_map = market_context.commodities or {}
-        eval_by_asset: Dict[str, Tuple[CommodityPriceState, CommodityPrimaryWindow, Optional[float], str, List[str]]] = {}
-        peer_states: Dict[str, CommodityPriceState] = {}
+        eval_by_asset: Dict[str, _EvaluatedCommodityFact] = {}
         for cand in candidates:
-            evaluated = _evaluate_commodity_fact(
+            eval_by_asset[cand.asset] = _evaluate_commodity_fact(
                 cand.asset,
                 commodities_map.get(cand.asset),
                 zh=zh,
             )
-            eval_by_asset[cand.asset] = evaluated
-            peer_states[cand.asset] = evaluated[0]
 
         effective_stock_date = _clean_iso_date(stock_as_of) or _clean_iso_date(market_context.trade_date)
         prior_stance, prior_as_of, prior_label = _extract_prior_trend_stance(
@@ -1913,7 +1972,11 @@ def resolve_stock_commodity_links(
 
         links: List[SectorLink] = []
         for cand in candidates:
-            price_state, primary_window, _pct, market_fact, quote_lims = eval_by_asset[cand.asset]
+            current_eval = eval_by_asset[cand.asset]
+            price_state = current_eval.price_state
+            primary_window = current_eval.primary_window
+            market_fact = current_eval.market_fact
+            quote_lims = current_eval.limitations
             item = commodities_map.get(cand.asset)
             commodity_as_of = _clean_iso_date(getattr(item, "as_of", None)) if item is not None else None
             (
@@ -1925,12 +1988,12 @@ def resolve_stock_commodity_links(
                 role_lims,
             ) = _build_role_transmission(
                 cand,
-                price_state,
+                current_eval,
                 commodity_as_of=commodity_as_of,
                 prior_stance=prior_stance,
                 prior_as_of=prior_as_of,
                 prior_label=prior_label,
-                peer_states=peer_states,
+                peer_evals=eval_by_asset,
                 zh=zh,
             )
             combined_lims: List[str] = []

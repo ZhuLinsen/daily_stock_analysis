@@ -2878,7 +2878,19 @@ class StockAnalysisPipeline:
         if cross_asset_context is None:
             return
         effective_context = cross_asset_context
-        if not cross_asset_context.sector_links and not cross_asset_context.stock_linkage_evaluated:
+        # Preserve caller-supplied manual SectorLink fixtures only when they were
+        # NOT produced by automatic stock_linkage_evaluated pre-resolution and no
+        # explicit runtime stock inputs were passed. Otherwise, always strip any
+        # code-only pre-evaluation from service.get_context and re-resolve with
+        # full fundamental_context, trend_result, is_index_etf, and report_language.
+        preserve_manual_links = (
+            bool(cross_asset_context.sector_links)
+            and not cross_asset_context.stock_linkage_evaluated
+            and stock_code is None
+            and fundamental_context is None
+            and trend_result is None
+        )
+        if not preserve_manual_links:
             eff_code = stock_code if stock_code is not None else target_context.get("code")
             eff_name = stock_name if stock_name is not None else target_context.get("stock_name")
             eff_fund = (
@@ -2892,8 +2904,15 @@ class StockAnalysisPipeline:
             )
             eff_trend = trend_result if trend_result is not None else target_context.get("trend_analysis")
             if eff_code is not None or eff_fund is not None:
+                base_market_context = (
+                    cross_asset_context.model_copy(
+                        update={"sector_links": [], "stock_linkage_evaluated": False}
+                    )
+                    if (cross_asset_context.sector_links or cross_asset_context.stock_linkage_evaluated)
+                    else cross_asset_context
+                )
                 resolved = resolve_stock_commodity_context(
-                    cross_asset_context,
+                    base_market_context,
                     stock_code=str(eff_code) if eff_code is not None else None,
                     stock_name=str(eff_name) if eff_name is not None else None,
                     fundamental_context=eff_fund,

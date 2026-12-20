@@ -897,3 +897,361 @@ class TestPipelineSwitchOffFailOpenAndHistoricalSnapshot:
         assert len(extracted_from_snap) == 1
         assert "+3.40%" in extracted_from_snap[0]["market_fact"]
         assert format_commodity_linkage_markdown_lines([], report_language="zh") == []
+
+
+# ---------------------------------------------------------------------------
+# 6. OpenReview Blocker Regressions (real CrossAssetContextService +
+#    StockTrendAnalyzer + StockAnalysisPipeline + HistoryService)
+# ---------------------------------------------------------------------------
+class TestOpenReviewBlockersRegressions:
+    def test_real_service_pipeline_re_evaluates_tier1_disclosure_english_and_conflict_on_curated_stock(
+        self,
+    ):
+        """OR-COR-de7f0ac4 / OR-COR-0d14919f: Real CrossAssetContextService called by
+        pipeline._load_cross_asset_context(code_only) must NOT lock in a default-zh
+        Tier 2 curated mapping and block pipeline._attach_cross_asset_context from
+        applying Tier 1 fundamental_context disclosures, trend_result conflict
+        review, and report_language='en'.
+        """
+        import pandas as pd
+        from src.stock_analyzer import StockTrendAnalyzer
+
+        class _RealSnapshotFetcher:
+            def fetch_market_snapshot(self, market, trade_date, *, cutoff_at=None):
+                return _shared_four_commodity_snapshot(copper_5d=4.50, copper_1d=1.80)
+
+        pipeline = _make_pipeline(enabled=True, code="603606", name="Orient Cable")
+        pipeline.config.report_language = "en"
+        pipeline.trend_analyzer = StockTrendAnalyzer()
+
+        # 25 steadily rising daily bars -> real bullish TrendAnalysisResult (>= 20 bars)
+        bars_25 = [
+            SimpleNamespace(
+                date=date(2026, 9, 10) + timedelta(days=i),
+                open=40.0 + i * 0.5,
+                high=40.6 + i * 0.5,
+                low=39.8 + i * 0.5,
+                close=40.4 + i * 0.5,
+                volume=1_000_000.0,
+                amount=40_000_000.0,
+                pct_chg=1.1,
+            )
+            for i in range(25)
+        ]
+        df_25 = pd.DataFrame([b.__dict__ for b in bars_25])
+        pipeline.fetcher_manager.get_fundamental_context.return_value = {
+            "belong_boards": [{"name": "电线电缆", "type": "行业"}],
+            "business_profile": {
+                "main_business": "High-voltage submarine power cable manufacturing procuring copper cathode",
+                "source": "cninfo_2026_interim",
+                "as_of": "2026-06-30",
+            },
+        }
+        pipeline.db.get_data_range.return_value = bars_25
+        real_service = CrossAssetContextService(
+            fetcher=_RealSnapshotFetcher(),
+            config=pipeline.config,
+        )
+
+        post_comex_close_phase = SimpleNamespace(
+            effective_daily_bar_date=TRADE_DATE,
+            to_dict=MagicMock(
+                return_value={
+                    "market": "cn",
+                    "phase": "premarket",
+                    "market_local_time": "2026-10-23T08:30:00+08:00",
+                    "session_date": "2026-10-23",
+                    "effective_daily_bar_date": "2026-10-22",
+                    "is_trading_day": True,
+                    "is_market_open_now": False,
+                    "is_partial_bar": False,
+                    "warnings": [],
+                }
+            ),
+        )
+
+        with patch("src.core.pipeline.build_market_phase_context", return_value=post_comex_close_phase), patch(
+            "src.core.pipeline.get_default_cross_asset_context_service",
+            return_value=real_service,
+        ), patch("src.services.history_loader.cached_daily_frame", return_value=df_25):
+            result = pipeline.analyze_stock("603606", ReportType.SIMPLE, "q-or-de7f0ac4")
+
+        assert result is not None and result.success is True
+        assert len(result.commodity_links) == 1
+        link = result.commodity_links[0]
+
+        # Tier 1 disclosure MUST override Tier 2 curated_annual_report_2025!
+        assert link["evidence_tier"] == "business_disclosure"
+        assert link["evidence_source"] == "cninfo_2026_interim"
+        assert link["evidence_date"] == "2026-06-30"
+        # Rendered in English, NOT pre-cached default Chinese curated text!
+        assert "Business/segment disclosure" in link["company_linkage"]
+        assert "年报主营披露" not in link["company_linkage"]
+        # Conflict review vs real bullish trend MUST be populated in English!
+        assert link["conflict_note"] is not None
+        assert "conflicts with recent Copper futures headwind" in link["conflict_note"]
+        assert "Review triggers" in link["conflict_note"]
+
+        # Prompt summary in enhanced_context also carries English linkage & conflict review
+        analyzer_ctx = pipeline.analyzer.analyze.call_args[0][0]
+        summary = analyzer_ctx["cross_asset_context_summary"]
+        assert "[Stock-Commodity Linkage | Copper]" in summary
+        assert "cninfo_2026_interim / 2026-06-30" in summary
+        assert "Assumption Review:" in summary
+        assert "年报主营披露" not in summary
+
+        # Shared market cache inside real_service remains pure
+        cached_entries = list(real_service._cache.values())
+        assert len(cached_entries) == 1
+        assert cached_entries[0][1].sector_links == []
+        assert cached_entries[0][1].stock_linkage_evaluated is False
+
+    def test_multi_commodity_divergence_requires_matching_window_horizon_and_dates(self):
+        """OR-COR-063fcb4b / OR-COR-edcf78a1: Zijin Mining (601899) when Copper 5d
+        is unavailable and 1d is +1.25% while Gold 1d is +1.00% and 5d is -2.10%
+        must NOT report cross-commodity divergence across mismatched 1d vs 5d windows.
+        """
+        mismatched_snapshot = _shared_four_commodity_snapshot()
+        mismatched_snapshot["commodities"]["COPPER"] = _commodity_item(
+            symbol="HGZ26.CMX",
+            exchange="COMEX",
+            unit="lb",
+            value=4.5200,
+            pct_1d=1.25,
+            pct_5d=None,
+            state_1d="comparable",
+            state_5d="insufficient_history",
+        )
+        mismatched_snapshot["commodities"]["GOLD"] = _commodity_item(
+            symbol="GCZ26.CMX",
+            exchange="COMEX",
+            unit="troy_oz",
+            value=2715.50,
+            pct_1d=1.00,
+            pct_5d=-2.10,
+            state_1d="comparable",
+            state_5d="comparable",
+        )
+        ctx = build_cross_asset_context(
+            market="cn",
+            trade_date=TRADE_DATE,
+            snapshot=mismatched_snapshot,
+            cutoff_at=CUTOFF_UTC,
+        )
+        resolved = resolve_stock_commodity_context(ctx, stock_code="601899")
+        assert resolved is not None
+        assert [l.asset for l in resolved.sector_links] == ["COPPER", "GOLD"]
+        assert resolved.sector_links[0].primary_window == "1d"
+        assert resolved.sector_links[1].primary_window == "5d"
+
+        for link in resolved.sector_links:
+            assert "multi_commodity_divergence" not in link.limitations
+            assert "走势分化" not in link.company_linkage
+
+        prompt_text = format_cross_asset_context_prompt_section(resolved, report_language="zh")
+        md_text = "\n".join(
+            format_commodity_linkage_markdown_lines(resolved.sector_links, report_language="zh")
+        )
+        assert "走势分化" not in prompt_text
+        assert "走势分化" not in md_text
+
+        # Staggered 5d window end dates (10-14..10-21 vs 10-15..10-22) must NOT report divergence either
+        staggered_snapshot = _shared_four_commodity_snapshot()
+        staggered_snapshot["commodities"]["COPPER"] = CrossAssetItem(
+            status="ok",
+            value=4.52,
+            change_pct=1.0,
+            change_5d_pct=2.5,
+            source="yfinance",
+            as_of="2026-10-21",
+            symbol="HGZ26.CMX",
+            exchange="COMEX",
+            series_type="contract",
+            contract_month="2026-12",
+            currency="USD",
+            quote_unit="lb",
+            price_basis="close",
+            is_proxy=False,
+            window_1d=CrossAssetChangeWindow(start="2026-10-20", end="2026-10-21", state="comparable"),
+            window_5d=CrossAssetChangeWindow(start="2026-10-14", end="2026-10-21", state="comparable"),
+        )
+        staggered_ctx = build_cross_asset_context(
+            market="cn",
+            trade_date=TRADE_DATE,
+            snapshot=staggered_snapshot,
+            cutoff_at=CUTOFF_UTC,
+        )
+        staggered_links = resolve_stock_commodity_links(staggered_ctx, stock_code="601899")
+        assert all("multi_commodity_divergence" not in l.limitations for l in staggered_links)
+
+        # Conversely, when BOTH fall back to the exact same 1d window (10-21->10-22) and move opposite, divergence IS flagged
+        same_1d_snapshot = _shared_four_commodity_snapshot()
+        same_1d_snapshot["commodities"]["COPPER"] = _commodity_item(
+            symbol="HGZ26.CMX",
+            exchange="COMEX",
+            unit="lb",
+            value=4.52,
+            pct_1d=1.25,
+            pct_5d=None,
+            state_1d="comparable",
+            state_5d="insufficient_history",
+        )
+        same_1d_snapshot["commodities"]["GOLD"] = _commodity_item(
+            symbol="GCZ26.CMX",
+            exchange="COMEX",
+            unit="troy_oz",
+            value=2715.5,
+            pct_1d=-1.10,
+            pct_5d=None,
+            state_1d="comparable",
+            state_5d="insufficient_history",
+        )
+        same_1d_ctx = build_cross_asset_context(
+            market="cn",
+            trade_date=TRADE_DATE,
+            snapshot=same_1d_snapshot,
+            cutoff_at=CUTOFF_UTC,
+        )
+        same_1d_links = resolve_stock_commodity_links(same_1d_ctx, stock_code="601899")
+        assert all("multi_commodity_divergence" in l.limitations for l in same_1d_links)
+
+    def test_insufficient_daily_bars_zero_score_never_misclassified_as_bearish_trend(self):
+        """OR-COR-690f92ff / OR-COR-84fd2ca4: StockTrendAnalyzer.analyze() on < 20
+        bars returns a default zero-score TrendAnalysisResult with
+        INSUFFICIENT_DATA_RISK_FACTOR; it must NEVER be treated as bearish or
+        fabricate a technical conflict note.
+        """
+        import pandas as pd
+        from src.stock_analyzer import INSUFFICIENT_DATA_RISK_FACTOR, StockTrendAnalyzer
+
+        bars_10 = [
+            SimpleNamespace(
+                date=date(2026, 10, 10) + timedelta(days=i),
+                open=16.0,
+                high=16.4,
+                low=15.8,
+                close=16.2,
+                volume=500_000.0,
+                amount=8_000_000.0,
+                pct_chg=0.2,
+            )
+            for i in range(10)
+        ]
+        df_10 = pd.DataFrame([b.__dict__ for b in bars_10])
+        real_placeholder_trend = StockTrendAnalyzer().analyze(df_10, "601168")
+        assert real_placeholder_trend.signal_score == 0
+        assert INSUFFICIENT_DATA_RISK_FACTOR in real_placeholder_trend.risk_factors
+
+        class _CopperUpFetcher:
+            def fetch_market_snapshot(self, market, trade_date, *, cutoff_at=None):
+                return _shared_four_commodity_snapshot(copper_5d=3.40, copper_1d=1.25)
+
+        cfg = SimpleNamespace(cross_asset_context_enabled=True, report_language="zh")
+        real_service = CrossAssetContextService(fetcher=_CopperUpFetcher(), config=cfg)
+
+        # 1) Direct service per-stock call with <20-bar TrendAnalysisResult
+        svc_ctx = real_service.get_context(
+            "cn",
+            TRADE_DATE,
+            "601168",
+            prior_trend=real_placeholder_trend,
+            cutoff_at=CUTOFF_UTC,
+        )
+        assert len(svc_ctx.sector_links) == 1
+        assert svc_ctx.sector_links[0].conflict_note is None
+        assert "prior_trend_conflict_review" not in svc_ctx.sector_links[0].limitations
+
+        # 2) Bare unpopulated dict (even if risk_factors omitted) must also return None conflict
+        bare_links = resolve_stock_commodity_links(
+            _build_shared_context(copper_5d=3.40),
+            stock_code="601168",
+            prior_trend={"trend_status": "盘整", "buy_signal": "观望", "signal_score": 0},
+        )
+        assert bare_links[0].conflict_note is None
+
+        # 3) Full pipeline integration with 10 bars and real StockTrendAnalyzer
+        pipeline = _make_pipeline(enabled=True, code="601168", name="西部矿业")
+        pipeline.trend_analyzer = StockTrendAnalyzer()
+        pipeline.db.get_data_range.return_value = bars_10
+
+        with patch("src.core.pipeline.build_market_phase_context", return_value=_phase_stub()), patch(
+            "src.core.pipeline.get_default_cross_asset_context_service",
+            return_value=real_service,
+        ), patch("src.services.history_loader.cached_daily_frame", return_value=df_10):
+            result = pipeline.analyze_stock("601168", ReportType.SIMPLE, "q-or-690f92ff")
+
+        assert result is not None
+        assert result.commodity_links[0]["conflict_note"] is None
+        analyzer_ctx = pipeline.analyzer.analyze.call_args[0][0]
+        assert "原技术面偏弱" not in analyzer_ctx["cross_asset_context_summary"]
+        assert "冲突复查" not in analyzer_ctx["cross_asset_context_summary"]
+
+    def test_chow_tai_fook_01929_curated_fy2025_annual_report_uses_march_31_fiscal_end(self):
+        """OR-COR-72a37d89 / OR-COR-75c8869f: Chow Tai Fook (01929.HK) FY2025 annual
+        report ended 2025-03-31 (NOT 2025-12-31) across service, prompt, and
+        persisted historical Markdown.
+        """
+
+        class _GoldSnapshotFetcher:
+            def fetch_market_snapshot(self, market, trade_date, *, cutoff_at=None):
+                return _shared_four_commodity_snapshot(gold_5d=2.80)
+
+        pipeline = _make_pipeline(enabled=True, code="HK01929", name="周大福")
+        real_service = CrossAssetContextService(
+            fetcher=_GoldSnapshotFetcher(),
+            config=pipeline.config,
+        )
+        hk_phase = SimpleNamespace(
+            effective_daily_bar_date=TRADE_DATE,
+            to_dict=MagicMock(
+                return_value={
+                    "market": "hk",
+                    "phase": "postmarket",
+                    "market_local_time": "2026-10-22T17:00:00+08:00",
+                    "session_date": "2026-10-22",
+                    "effective_daily_bar_date": "2026-10-22",
+                    "is_trading_day": True,
+                    "is_market_open_now": False,
+                    "is_partial_bar": False,
+                    "warnings": [],
+                }
+            ),
+        )
+
+        with patch("src.core.pipeline.build_market_phase_context", return_value=hk_phase), patch(
+            "src.core.pipeline.get_default_cross_asset_context_service",
+            return_value=real_service,
+        ):
+            result = pipeline.analyze_stock("HK01929", ReportType.SIMPLE, "q-or-01929")
+
+        assert result is not None and len(result.commodity_links) == 1
+        link = result.commodity_links[0]
+        assert link["asset"] == "GOLD"
+        assert link["evidence_source"] == "curated_fy2025_annual_report"
+        assert link["evidence_date"] == "2025-03-31"
+
+        analyzer_ctx = pipeline.analyzer.analyze.call_args[0][0]
+        prompt_summary = analyzer_ctx["cross_asset_context_summary"]
+        assert "curated_fy2025_annual_report / 2025-03-31" in prompt_summary
+        assert "2025-12-31" not in prompt_summary
+
+        save_kwargs = pipeline.db.save_analysis_history.call_args.kwargs
+        history_service = HistoryService.__new__(HistoryService)
+        record = SimpleNamespace(
+            code="HK01929",
+            name="周大福",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="买入",
+            analysis_summary=result.analysis_summary,
+            news_content=None,
+            context_snapshot=save_kwargs["context_snapshot"],
+            created_at=datetime(2026, 10, 22, 17, 5, 0),
+        )
+        rebuilt = history_service._rebuild_analysis_result(
+            save_kwargs["result"].to_dict(),
+            record,
+        )
+        md = history_service._generate_single_stock_markdown(rebuilt, record)
+        assert "curated_fy2025_annual_report / 2025-03-31" in md
+        assert "2025-12-31" not in md

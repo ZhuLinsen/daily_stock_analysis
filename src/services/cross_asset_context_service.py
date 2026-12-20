@@ -695,7 +695,7 @@ class CrossAssetContextService:
         prior_trend: Any = None,
         stock_as_of: Optional[str] = None,
         is_index_etf: bool = False,
-        report_language: str = "zh",
+        report_language: Optional[str] = None,
         config: Any = None,
         cutoff_at: Optional[datetime] = None,
     ) -> CrossAssetContext:
@@ -758,6 +758,12 @@ class CrossAssetContextService:
                 stale_days,
             )
 
+            effective_language = (
+                report_language
+                if report_language is not None
+                else str(getattr(effective_config, "report_language", None) or "zh")
+            )
+
             def _personalize(base_ctx: CrossAssetContext) -> CrossAssetContext:
                 return self._apply_per_stock_linkage(
                     base_ctx,
@@ -769,7 +775,7 @@ class CrossAssetContextService:
                     prior_trend=prior_trend,
                     stock_as_of=stock_as_of,
                     is_index_etf=is_index_etf,
-                    report_language=report_language,
+                    report_language=effective_language,
                 )
 
             # 3. Check cache and coordinate concurrent in-flight callers on exact key.

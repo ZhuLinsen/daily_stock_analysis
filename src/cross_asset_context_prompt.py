@@ -410,7 +410,7 @@ def _asset_summary_lines(
     commodity_lines: List[str] = []
     extra_lines: List[str] = []
     quality = payload.get("data_quality")
-    stock_evaluated = bool(payload.get("stock_linkage_evaluated"))
+    stock_evaluated = payload.get("stock_linkage_evaluated") is True
     allowed_commodities: Optional[frozenset[str]] = None
     if commodity_links:
         allowed_commodities = frozenset(link["asset"] for link in commodity_links)
