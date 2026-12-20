@@ -258,6 +258,7 @@ class HistoryService:
                 return
 
             normalized_digits = digits.zfill(5)
+            add(normalized_digits)
             add(f"HK{normalized_digits}")
             add(f"{normalized_digits}.HK")
             add(f"HK.{normalized_digits}")

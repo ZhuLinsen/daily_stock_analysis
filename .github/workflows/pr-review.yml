@@ -126,68 +126,6 @@ jobs:
           path: ai_review_result.txt
           if-no-files-found: ignore
 
-  # ==================== PR 标签自动分类（仅 GitHub API）====================
-  labeler:
-    name: 🏷️ 自动标签
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-      issues: write
-
-    steps:
-      - name: 🏷️ 添加标签
-        uses: actions/github-script@v8
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
-        with:
-          script: |
-            const pullNumber = Number(process.env.PR_NUMBER);
-            if (!Number.isInteger(pullNumber) || pullNumber <= 0) {
-              core.setFailed('A valid PR number is required.');
-              return;
-            }
-
-            const files = await github.paginate(github.rest.pulls.listFiles, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: pullNumber,
-              per_page: 100
-            });
-            const labels = new Set();
-
-            for (const file of files) {
-              const filename = file.filename.toLowerCase();
-              if (filename.includes('notification') || filename.includes('webhook')) labels.add('notification');
-              if (filename.includes('feishu')) labels.add('feishu');
-              if (filename.includes('data_provider') || filename.includes('fetcher')) labels.add('data-source');
-              if (filename.includes('analyzer') || filename.includes('ai')) labels.add('ai');
-              if (filename.endsWith('.md') || filename.includes('doc')) labels.add('documentation');
-              if (filename.includes('workflow') || filename.includes('.github')) labels.add('ci/cd');
-              if (filename.includes('config')) labels.add('configuration');
-              if (filename.includes('test')) labels.add('testing');
-            }
-
-            const totalChanges = files.reduce((sum, file) => sum + file.additions + file.deletions, 0);
-            if (totalChanges < 50) labels.add('size/S');
-            else if (totalChanges < 200) labels.add('size/M');
-            else if (totalChanges < 500) labels.add('size/L');
-            else labels.add('size/XL');
-
-            if (labels.size > 0) {
-              try {
-                await github.rest.issues.addLabels({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: pullNumber,
-                  labels: Array.from(labels)
-                });
-                console.log(`Added labels: ${Array.from(labels).join(', ')}`);
-              } catch (error) {
-                console.log(`Failed to add labels: ${error.message}`);
-              }
-            }
-
   # ==================== 自动评论检查结果（仅 GitHub API）====================
   comment:
     name: 💬 审查报告
