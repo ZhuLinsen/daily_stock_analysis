@@ -48,11 +48,12 @@ jobs:
           (github.event_name == 'pull_request_target' || needs.validate_dispatch.result == 'success') &&
           (github.event.action != 'edited' || github.event.changes.base != null) }}
     concurrency:
-      # Previews must never cancel a running or pending label update.
+      # Manual dispatches (preview or apply) must never cancel or replace a
+      # running or pending automatic pull_request_target label update.
       group: >-
-        pr-labeler-${{ github.event_name == 'workflow_dispatch' && !inputs.apply_changes && 'preview-' || '' }}${{
+        pr-labeler-${{ github.event_name == 'workflow_dispatch' && (inputs.apply_changes == true && 'manual-' || 'preview-') || '' }}${{
           github.event.pull_request.number || (needs.validate_dispatch.result == 'success' && inputs.pr_number) || 'rejected' }}
-      cancel-in-progress: true
+      cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_changes != true }}
     name: 🏷️ 自动标签
     runs-on: ubuntu-latest
     steps:
@@ -83,13 +84,6 @@ jobs:
               core.setFailed(`PR #${pullNumber} is not open.`);
               return;
             }
-            const files = await github.paginate(github.rest.pulls.listFiles, {
-              owner,
-              repo,
-              pull_number: pullNumber,
-              per_page: 100,
-            });
-
             const MANAGED_TOPIC_LABELS = new Set([
               'notification',
               'feishu',
@@ -100,157 +94,208 @@ jobs:
               'configuration',
               'testing',
             ]);
-
-            const desiredLabels = new Set();
-            for (const file of files) {
-              const path = file.filename || '';
-              const filename = path.toLowerCase();
-              // Match path/name tokens, including AIClient and testAI, without
-              // classifying main, daily, Dockerfile or backtest as topics.
-              const words = new Set(path
-                .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-                .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-                .toLowerCase().split(/[^a-z0-9]+/));
-              const has = (...names) => names.some((name) => words.has(name));
-              if (filename.includes('notification') || filename.includes('webhook')) desiredLabels.add('notification');
-              if (filename.includes('feishu')) desiredLabels.add('feishu');
-              if (filename.includes('data_provider') || filename.includes('fetcher')) desiredLabels.add('data-source');
-              if (has('analyzer', 'analyzers', 'ai', 'openai', 'llm', 'agent', 'agents')) desiredLabels.add('ai');
-              if (filename.endsWith('.md') || has('doc', 'docs', 'documentation')) desiredLabels.add('documentation');
-              if (has('workflow', 'workflows') || filename.startsWith('.github/')) desiredLabels.add('ci/cd');
-              if (filename.includes('config')) desiredLabels.add('configuration');
-              if (has('test', 'tests', 'spec', 'pytest', 'vitest')) desiredLabels.add('testing');
-            }
-
-            const fileListTruncated = files.length >= 3000 || files.length < pr.changed_files;
-            const totalChanges = fileListTruncated ? pr.additions + pr.deletions : files.reduce(
-              (sum, file) => sum + (file.additions || 0) + (file.deletions || 0),
-              0
-            );
-            let sizeLabel = 'size/XL';
-            if (totalChanges < 50) sizeLabel = 'size/S';
-            else if (totalChanges < 200) sizeLabel = 'size/M';
-            else if (totalChanges < 500) sizeLabel = 'size/L';
-            const sizeKnown = Number.isSafeInteger(totalChanges) && totalChanges >= 0;
-            if (sizeKnown) desiredLabels.add(sizeLabel);
-
-            const existingLabels = (
-              await github.paginate(github.rest.issues.listLabelsOnIssue, {
-                owner,
-                repo,
-                issue_number: pullNumber,
-                per_page: 100,
-              })
-            ).map((label) => (typeof label === 'string' ? label : label.name));
-            const existingLower = new Set(existingLabels.map((label) => label.toLowerCase()));
-            const desiredLower = new Set(Array.from(desiredLabels, (label) => label.toLowerCase()));
-
             const isSelfBotActor = (actor) =>
               actor?.type === 'Bot' &&
               String(actor?.login || '').toLowerCase() === 'github-actions[bot]';
+            const prRevisionChanged = (before, after) => Boolean(
+              (before.head?.sha && after.head?.sha && after.head.sha !== before.head.sha) ||
+              (before.base?.ref && after.base?.ref && after.base.ref !== before.base.ref)
+            );
 
-            const staleSizeLabels = existingLabels.filter((label) => {
-              const lower = label.toLowerCase();
-              return sizeKnown && /^size\/(s|m|l|xl)$/.test(lower) && lower !== sizeLabel.toLowerCase();
-            });
-            const candidateTopicLabels = fileListTruncated
-              ? []
-              : existingLabels.filter((label) => {
-                  const lower = label.toLowerCase();
-                  return MANAGED_TOPIC_LABELS.has(lower) && !desiredLower.has(lower);
-                });
-
-            // Only remove a managed topic label when its latest `labeled` event came from this bot.
-            const preservedManualLabels = [];
-            const botOwnedTopicLabels = [];
-            if (candidateTopicLabels.length > 0) {
-              const events = await github.paginate(github.rest.issues.listEvents, {
+            const computeLabelPlan = async (targetPr) => {
+              const files = await github.paginate(github.rest.pulls.listFiles, {
                 owner,
                 repo,
-                issue_number: pullNumber,
+                pull_number: pullNumber,
                 per_page: 100,
               });
-              const latestLabelActor = new Map();
-              const ambiguousLabels = new Set();
-              for (let idx = 0; idx < events.length; idx += 1) {
-                const ev = events[idx];
-                if (ev.event !== 'labeled') continue;
-                const labelName = String(ev.label?.name || '').toLowerCase();
-                if (!labelName) continue;
-                const ts = ev.created_at ? new Date(ev.created_at).getTime() : NaN;
-                const prev = latestLabelActor.get(labelName);
-                if (!Number.isFinite(ts)) {
-                  // Missing/invalid timestamp makes provenance ambiguous; preserve the label.
-                  ambiguousLabels.add(labelName);
-                  continue;
-                }
-                const isNewer =
-                  !prev ||
-                  !Number.isFinite(prev.ts) ||
-                  ts > prev.ts ||
-                  (ts === prev.ts && idx >= prev.idx);
-                if (isNewer) {
-                  latestLabelActor.set(labelName, { ts, idx, actor: ev.actor || null });
-                }
-              }
-              for (const label of candidateTopicLabels) {
-                const last = latestLabelActor.get(label.toLowerCase());
-                if (last && !ambiguousLabels.has(label.toLowerCase()) && isSelfBotActor(last.actor)) {
-                  botOwnedTopicLabels.push(label);
-                } else {
-                  preservedManualLabels.push(label);
-                }
-              }
-            }
 
-            const labelsToRemove = [...staleSizeLabels, ...botOwnedTopicLabels];
-            const missingLabels = Array.from(desiredLabels).filter(
-              (label) => !existingLower.has(label.toLowerCase())
-            );
-            // GitHub's event payload represents workflow_dispatch booleans as strings.
-            if (manual && inputs.apply_changes !== 'true') {
-              const plan = [
-                `Add: ${missingLabels.join(', ') || '(none)'}`,
-                `Remove: ${labelsToRemove.join(', ') || '(none)'}`,
-              ].join('\n');
-              core.info(plan);
-              await core.summary.addHeading(`PR #${pullNumber} label preview`).addCodeBlock(plan).write();
-              return;
-            }
+              const desiredLabels = new Set();
+              for (const file of files) {
+                const path = file.filename || '';
+                const filename = path.toLowerCase();
+                // Match path/name tokens, including AIClient and testAI, without
+                // classifying main, daily, Dockerfile or backtest as topics.
+                const words = new Set(path
+                  .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+                  .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+                  .toLowerCase().split(/[^a-z0-9]+/));
+                const has = (...names) => names.some((name) => words.has(name));
+                if (filename.includes('notification') || filename.includes('webhook')) desiredLabels.add('notification');
+                if (filename.includes('feishu')) desiredLabels.add('feishu');
+                if (filename.includes('data_provider') || filename.includes('fetcher')) desiredLabels.add('data-source');
+                if (has('analyzer', 'analyzers', 'ai', 'openai', 'llm', 'agent', 'agents')) desiredLabels.add('ai');
+                if (filename.endsWith('.md') || has('doc', 'docs', 'documentation')) desiredLabels.add('documentation');
+                if (has('workflow', 'workflows') || filename.startsWith('.github/')) desiredLabels.add('ci/cd');
+                if (filename.includes('config')) desiredLabels.add('configuration');
+                if (has('test', 'tests', 'spec', 'pytest', 'vitest')) desiredLabels.add('testing');
+              }
 
-            const removedLabels = [];
-            for (const label of labelsToRemove) {
-              try {
-                await github.rest.issues.removeLabel({
+              const fileListTruncated = files.length >= 3000 || files.length < targetPr.changed_files;
+              const totalChanges = fileListTruncated ? targetPr.additions + targetPr.deletions : files.reduce(
+                (sum, file) => sum + (file.additions || 0) + (file.deletions || 0),
+                0
+              );
+              let sizeLabel = 'size/XL';
+              if (totalChanges < 50) sizeLabel = 'size/S';
+              else if (totalChanges < 200) sizeLabel = 'size/M';
+              else if (totalChanges < 500) sizeLabel = 'size/L';
+              const sizeKnown = Number.isSafeInteger(totalChanges) && totalChanges >= 0;
+              if (sizeKnown) desiredLabels.add(sizeLabel);
+
+              const existingLabels = (
+                await github.paginate(github.rest.issues.listLabelsOnIssue, {
                   owner,
                   repo,
                   issue_number: pullNumber,
-                  name: label,
+                  per_page: 100,
+                })
+              ).map((label) => (typeof label === 'string' ? label : label.name));
+              const existingLower = new Set(existingLabels.map((label) => label.toLowerCase()));
+              const desiredLower = new Set(Array.from(desiredLabels, (label) => label.toLowerCase()));
+
+              const staleSizeLabels = existingLabels.filter((label) => {
+                const lower = label.toLowerCase();
+                return sizeKnown && /^size\/(s|m|l|xl)$/.test(lower) && lower !== sizeLabel.toLowerCase();
+              });
+              const candidateTopicLabels = fileListTruncated
+                ? []
+                : existingLabels.filter((label) => {
+                    const lower = label.toLowerCase();
+                    return MANAGED_TOPIC_LABELS.has(lower) && !desiredLower.has(lower);
+                  });
+
+              // Only remove a managed topic label when its latest `labeled` event came from this bot.
+              const preservedManualLabels = [];
+              const botOwnedTopicLabels = [];
+              if (candidateTopicLabels.length > 0) {
+                const events = await github.paginate(github.rest.issues.listEvents, {
+                  owner,
+                  repo,
+                  issue_number: pullNumber,
+                  per_page: 100,
                 });
-                removedLabels.push(label);
-              } catch (err) {
-                if (err.status !== 404) throw err;
+                const latestLabelActor = new Map();
+                const ambiguousLabels = new Set();
+                for (let idx = 0; idx < events.length; idx += 1) {
+                  const ev = events[idx];
+                  if (ev.event !== 'labeled') continue;
+                  const labelName = String(ev.label?.name || '').toLowerCase();
+                  if (!labelName) continue;
+                  const ts = ev.created_at ? new Date(ev.created_at).getTime() : NaN;
+                  const prev = latestLabelActor.get(labelName);
+                  if (!Number.isFinite(ts)) {
+                    // Missing/invalid timestamp makes provenance ambiguous; preserve the label.
+                    ambiguousLabels.add(labelName);
+                    continue;
+                  }
+                  const isNewer =
+                    !prev ||
+                    !Number.isFinite(prev.ts) ||
+                    ts > prev.ts ||
+                    (ts === prev.ts && idx >= prev.idx);
+                  if (isNewer) {
+                    latestLabelActor.set(labelName, { ts, idx, actor: ev.actor || null });
+                  }
+                }
+                for (const label of candidateTopicLabels) {
+                  const last = latestLabelActor.get(label.toLowerCase());
+                  if (last && !ambiguousLabels.has(label.toLowerCase()) && isSelfBotActor(last.actor)) {
+                    botOwnedTopicLabels.push(label);
+                  } else {
+                    preservedManualLabels.push(label);
+                  }
+                }
+              }
+
+              const labelsToRemove = [...staleSizeLabels, ...botOwnedTopicLabels];
+              const missingLabels = Array.from(desiredLabels).filter(
+                (label) => !existingLower.has(label.toLowerCase())
+              );
+              return { labelsToRemove, missingLabels, preservedManualLabels };
+            };
+
+            const applyLabelPlan = async (plan) => {
+              const removedLabels = [];
+              for (const label of plan.labelsToRemove) {
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner,
+                    repo,
+                    issue_number: pullNumber,
+                    name: label,
+                  });
+                  removedLabels.push(label);
+                } catch (err) {
+                  if (err.status !== 404) throw err;
+                }
+              }
+
+              if (plan.missingLabels.length > 0) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: pullNumber,
+                  labels: plan.missingLabels,
+                });
+              }
+
+              if (plan.preservedManualLabels.length > 0) {
+                console.log(`Preserved non-bot topic labels: ${plan.preservedManualLabels.join(', ')}`);
+              }
+              if (removedLabels.length > 0) {
+                console.log(`Removed labels: ${removedLabels.join(', ')}`);
+              }
+              if (plan.missingLabels.length > 0) {
+                console.log(`Added labels: ${plan.missingLabels.join(', ')}`);
+              }
+              if (removedLabels.length === 0 && plan.missingLabels.length === 0) {
+                console.log('Labels already up to date.');
+              }
+            };
+
+            let currentPr = pr;
+            let plan = await computeLabelPlan(currentPr);
+            // GitHub's event payload represents workflow_dispatch booleans as strings.
+            if (manual && inputs.apply_changes !== 'true') {
+              const summary = [
+                `Add: ${plan.missingLabels.join(', ') || '(none)'}`,
+                `Remove: ${plan.labelsToRemove.join(', ') || '(none)'}`,
+              ].join('\n');
+              core.info(summary);
+              await core.summary.addHeading(`PR #${pullNumber} label preview`).addCodeBlock(summary).write();
+              return;
+            }
+
+            if (manual && (plan.labelsToRemove.length > 0 || plan.missingLabels.length > 0)) {
+              const latestPr = (await github.rest.pulls.get({ owner, repo, pull_number: pullNumber })).data;
+              if (latestPr.state !== 'open') {
+                core.setFailed(`PR #${pullNumber} is not open.`);
+                return;
+              }
+              if (prRevisionChanged(currentPr, latestPr)) {
+                core.setFailed(`PR #${pullNumber} changed while applying labels; automatic labeling will update it.`);
+                return;
               }
             }
 
-            if (missingLabels.length > 0) {
-              await github.rest.issues.addLabels({
-                owner,
-                repo,
-                issue_number: pullNumber,
-                labels: missingLabels,
-              });
-            }
+            await applyLabelPlan(plan);
 
-            if (preservedManualLabels.length > 0) {
-              console.log(`Preserved non-bot topic labels: ${preservedManualLabels.join(', ')}`);
-            }
-            if (removedLabels.length > 0) {
-              console.log(`Removed labels: ${removedLabels.join(', ')}`);
-            }
-            if (missingLabels.length > 0) {
-              console.log(`Added labels: ${missingLabels.join(', ')}`);
-            }
-            if (removedLabels.length === 0 && missingLabels.length === 0) {
-              console.log('Labels already up to date.');
+            // Because manual apply runs in a separate concurrency group from automatic
+            // pull_request_target updates, re-check the PR revision after mutating and
+            // reconcile up to 2 passes if a newer push/base change landed mid-write.
+            if (manual && (plan.labelsToRemove.length > 0 || plan.missingLabels.length > 0)) {
+              for (let pass = 0; pass < 2; pass += 1) {
+                const afterPr = (await github.rest.pulls.get({ owner, repo, pull_number: pullNumber })).data;
+                if (!prRevisionChanged(currentPr, afterPr)) {
+                  break;
+                }
+                core.info(`PR #${pullNumber} changed during manual label write; reconciling against latest PR revision.`);
+                currentPr = afterPr;
+                plan = await computeLabelPlan(currentPr);
+                await applyLabelPlan(plan);
+                if (plan.labelsToRemove.length === 0 && plan.missingLabels.length === 0) {
+                  break;
+                }
+              }
             }
