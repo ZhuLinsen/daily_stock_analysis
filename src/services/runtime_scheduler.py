@@ -262,6 +262,10 @@ _WORKER_BARK_DEBUG_HTTP_SECRET = re.compile(
     r'(api\.day\.app[^\n]{0,120}?"(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+/)(?!\[REDACTED\])([^/\s?#\'"\)\]]+)',
     re.IGNORECASE,
 )
+_WORKER_CRUMB_SECRET = re.compile(
+    r"(\bcrumb\b['\"]?\s*[:=]\s*['\"]?)(?!\*\*\*|\[REDACTED\])([^\s,'\"&)\]}]+)",
+    re.IGNORECASE,
+)
 _WORKER_AUTH_HEADER_SECRET = re.compile(
     r"((?:authorization|x-gotify-key|x-api-key|x-auth-token)['\"]?\s*[:=]\s*['\"]?(?:(?:bearer|bot|basic)\s+)?|\bBearer\s+)(?!\[REDACTED\])([^\s,'\"}\]\)]+)",
     re.IGNORECASE,
@@ -484,6 +488,7 @@ def _sanitize_worker_text(
     redacted = _WORKER_BARK_DEBUG_HTTP_SECRET.sub(r"\1***", redacted)
     redacted = _WORKER_WITH_URL_SECRET.sub(_redact_worker_with_url, redacted)
     redacted = _WORKER_AUTH_HEADER_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_CRUMB_SECRET.sub(r"\1***", redacted)
     redacted = redact_quoted_credentials(redacted)
     return redact_unquoted_credentials(redacted)
 

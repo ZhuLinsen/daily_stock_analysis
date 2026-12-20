@@ -56,6 +56,8 @@ DEFAULT_QUIET_LOGGERS = [
     'sqlalchemy',
     'google',
     'httpx',
+    'yfinance',
+    'peewee',
 ]
 
 LITELLM_LOGGERS = [

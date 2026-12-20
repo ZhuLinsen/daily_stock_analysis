@@ -2209,7 +2209,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 for text in outputs:
                     for secret in (feishu_secret, discord_id, discord_token, slack_team, slack_bot, slack_secret):
                         self.assertNotIn(secret, text)
-                    self.assertIn("/open-apis/bot/v2/hook/***", text)
+                    self.assertIn("Feishu Webhook network request exception: ConnectionError", text)
                     self.assertIn("/api/webhooks/***/***", text)
                     self.assertIn("/services/***/***/***", text)
         finally:
@@ -3475,6 +3475,89 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
             self.assertEqual(attempts[0]["error_code"], "api_error")
             self.assertNotIn(bearer_num_tok, attempts[0]["message"])
             self.assertIn("errcode=[REDACTED]", attempts[0]["message"])
+
+
+    def test_feishu_redirected_rejection_and_yfinance_crumb_are_redacted_in_worker_logs(self) -> None:
+        import io
+
+        import requests
+
+        from src.notification_sender.feishu_sender import FeishuSender
+        from src.services.runtime_scheduler import (
+            SCHEDULED_WORKER_LOG_PREFIX,
+            _initialize_child_worker_logging,
+            _sanitize_worker_text,
+        )
+
+        configured_secret = "configuredfeishuhook0001"
+        redirected_secret = "redirectedfeishuhook9999"
+        crumb_value = "CRUMBvalue123XYZ"
+
+        def _response(status_code, body, history_url):
+            resp = requests.Response()
+            resp.status_code = status_code
+            resp.url = f"https://open.feishu.cn/open-apis/bot/v2/hook/{redirected_secret}"
+            resp._content = json.dumps(body).encode("utf-8")
+            hop = requests.Response()
+            hop.status_code = 307
+            hop.url = history_url
+            hop.headers["Location"] = resp.url
+            resp.history = [hop]
+            return resp
+
+        configured_url = f"https://gateway.example.org/open-apis/bot/v2/hook/{configured_secret}"
+        responses = [
+            _response(200, {"code": 19001, "msg": f"invalid /open-apis/bot/v2/hook/{redirected_secret}"}, configured_url),
+            _response(200, {"code": 19001, "msg": f"bad {redirected_secret}"}, configured_url),
+        ]
+        non_json = _response(200, {}, configured_url)
+        non_json._content = f"oops {redirected_secret}".encode("utf-8")
+        responses.append(non_json)
+
+        root = logging.getLogger()
+        saved_handlers = list(root.handlers)
+        saved_level = root.level
+        console_buf = io.StringIO()
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                cfg = SimpleNamespace(log_dir=tmp_dir, log_level="INFO", debug=False)
+                with patch.object(sys, "stdout", console_buf):
+                    self.assertTrue(_initialize_child_worker_logging(cfg, "feishu_redirect_test"))
+                    self.assertEqual(logging.getLogger("yfinance").level, logging.WARNING)
+                    sender = FeishuSender(
+                        SimpleNamespace(
+                            feishu_webhook_url=configured_url,
+                            feishu_app_id=None,
+                            feishu_app_secret=None,
+                            feishu_folder_token=None,
+                            feishu_max_bytes=20000,
+                            webhook_verify_ssl=True,
+                        )
+                    )
+                    for resp in responses:
+                        with patch("src.notification_sender.feishu_sender.requests.post", return_value=resp):
+                            self.assertEqual(sender._post_webhook_payload_status({"msg_type": "text"}, 5), "ambiguous" if resp is non_json else "rejected")
+                    logging.getLogger("yfinance").debug("Loaded crumb: %s", crumb_value)
+                    logging.getLogger("src.core.pipeline").warning("session crumb=%s", crumb_value)
+                for handler in list(root.handlers):
+                    handler.flush()
+                logs = sorted(Path(tmp_dir).glob(f"{SCHEDULED_WORKER_LOG_PREFIX}_feishu_redirect_test*.log"))
+                texts = [console_buf.getvalue()] + [p.read_text(encoding="utf-8") for p in logs]
+                for text in texts:
+                    self.assertNotIn(redirected_secret, text)
+                    self.assertNotIn(crumb_value, text)
+                self.assertIn("Feishu Webhook returned error", texts[0])
+        finally:
+            for handler in list(root.handlers):
+                root.removeHandler(handler)
+                if isinstance(handler, logging.FileHandler):
+                    handler.close()
+            for handler in saved_handlers:
+                root.addHandler(handler)
+            root.setLevel(saved_level)
+
+        for line in (f"Loaded crumb: {crumb_value}", f"crumb={crumb_value}", f'{{"crumb": "{crumb_value}"}}'):
+            self.assertNotIn(crumb_value, _sanitize_worker_text(line))
 
 
 if __name__ == "__main__":
