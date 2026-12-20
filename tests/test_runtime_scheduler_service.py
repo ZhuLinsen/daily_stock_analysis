@@ -3295,6 +3295,157 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 root.addHandler(handler)
             root.setLevel(saved_level)
 
+    def test_dingtalk_protocol_detection_and_raw_errcode_classification_compatibility(self) -> None:
+        import requests
+
+        from src.notification_sender.custom_webhook_sender import CustomWebhookSender
+
+        def _make_response(
+            *,
+            status_code: int,
+            url: str,
+            body: dict[str, Any],
+            headers: dict[str, str] | None = None,
+            history: list[requests.Response] | None = None,
+        ) -> requests.Response:
+            resp = requests.Response()
+            resp.status_code = status_code
+            resp.url = url
+            resp._content = json.dumps(body).encode("utf-8")
+            resp.headers["Content-Type"] = "application/json"
+            for key, val in (headers or {}).items():
+                resp.headers[key] = val
+            if history:
+                resp.history = history
+            return resp
+
+        # 1. OR-COR-d06ef9c4: errcode=0.0 succeeds in both send_to_custom and test_custom_webhooks.
+        ding_url = "https://oapi.dingtalk.com/robot/send?access_token=CANARY_DT_TOKEN"
+        ok_float_resp = _make_response(
+            status_code=200,
+            url=ding_url,
+            body={"errcode": 0.0, "errmsg": "ok"},
+        )
+        with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=ok_float_resp):
+            sender = CustomWebhookSender(
+                SimpleNamespace(
+                    custom_webhook_urls=[ding_url],
+                    custom_webhook_bearer_token=None,
+                    custom_webhook_body_template=None,
+                    webhook_verify_ssl=True,
+                )
+            )
+            self.assertTrue(sender.send_to_custom("Daily report"))
+            attempts = sender.test_custom_webhooks("Daily report")
+            self.assertEqual(len(attempts), 1)
+            self.assertTrue(attempts[0]["success"])
+            self.assertIsNone(attempts[0]["error_code"])
+
+        # 2. OR-COR-d06ef9c4: errcode=400002.0 preserves allow_chunk_fallback=True and triggers chunked fallback.
+        oversize_float_resp = _make_response(
+            status_code=200,
+            url=ding_url,
+            body={"errcode": 400002.0, "errmsg": "payload limit"},
+        )
+        oversize_info = CustomWebhookSender._inspect_dingtalk_response(ding_url, oversize_float_resp)
+        self.assertIsNotNone(oversize_info)
+        self.assertTrue(oversize_info["allow_chunk_fallback"])
+        self.assertFalse(oversize_info["rate_limited"])
+        self.assertFalse(oversize_info["retryable"])
+
+        chunk_ok_resp = _make_response(status_code=200, url=ding_url, body={"errcode": 0, "errmsg": "ok"})
+        with patch(
+            "src.notification_sender.custom_webhook_sender.requests.post",
+            side_effect=[oversize_float_resp, chunk_ok_resp],
+        ):
+            templated_sender = CustomWebhookSender(
+                SimpleNamespace(
+                    custom_webhook_urls=[ding_url],
+                    custom_webhook_bearer_token=None,
+                    custom_webhook_body_template='{"msgtype":"text","text":{"content":${content_json}}}',
+                    webhook_verify_ssl=True,
+                )
+            )
+            self.assertTrue(templated_sender.send_to_custom("Short report"))
+
+        # 3. OR-COR-d06ef9c4: numeric URL param (?device=88) colliding with rate-limit errcode=88 keeps
+        # rate_limited=True and retryable=True while still redacting 88 from logs/summary.
+        rate_limit_url = "https://oapi.dingtalk.com/robot/send?access_token=CANARY_DT_TOKEN&device=88"
+        rate_limit_resp = _make_response(
+            status_code=200,
+            url=rate_limit_url,
+            body={"errcode": 88, "errmsg": "busy"},
+        )
+        rl_info = CustomWebhookSender._inspect_dingtalk_response(rate_limit_url, rate_limit_resp)
+        self.assertIsNotNone(rl_info)
+        self.assertTrue(rl_info["rate_limited"])
+        self.assertTrue(rl_info["retryable"])
+        self.assertFalse(rl_info["allow_chunk_fallback"])
+        self.assertNotIn("88", rl_info["summary"])
+        self.assertEqual(rl_info["errcode"], "[REDACTED]")
+        with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=rate_limit_resp):
+            rl_sender = CustomWebhookSender(
+                SimpleNamespace(
+                    custom_webhook_urls=[rate_limit_url],
+                    custom_webhook_bearer_token=None,
+                    custom_webhook_body_template=None,
+                    webhook_verify_ssl=True,
+                )
+            )
+            attempts = rl_sender.test_custom_webhooks("Daily report")
+            self.assertFalse(attempts[0]["success"])
+            self.assertEqual(attempts[0]["error_code"], "api_error")
+            self.assertTrue(attempts[0]["retryable"])
+            self.assertNotIn("88", attempts[0]["message"])
+
+        # 4. OR-COR-2eaf781b: generic 201 Created with unfollowed DingTalk Location header and non-zero
+        # gateway errcode MUST succeed (NOT trigger DingTalk protocol error inspection).
+        gateway_url = "https://gateway.example.org/notify"
+        created_201_resp = _make_response(
+            status_code=201,
+            url=gateway_url,
+            headers={"Location": "https://oapi.dingtalk.com/receipt/12345"},
+            body={"errcode": 1, "errmsg": "queued"},
+        )
+        self.assertFalse(created_201_resp.is_redirect)
+        self.assertIsNone(CustomWebhookSender._inspect_dingtalk_response(gateway_url, created_201_resp))
+        with patch("src.notification_sender.custom_webhook_sender.requests.post", return_value=created_201_resp):
+            gw_sender = CustomWebhookSender(
+                SimpleNamespace(
+                    custom_webhook_urls=[gateway_url],
+                    custom_webhook_bearer_token=None,
+                    custom_webhook_body_template=None,
+                    webhook_verify_ssl=True,
+                )
+            )
+            self.assertTrue(gw_sender.send_to_custom("Daily report"))
+            attempts = gw_sender.test_custom_webhooks("Daily report")
+            self.assertEqual(len(attempts), 1)
+            self.assertTrue(attempts[0]["success"])
+            self.assertEqual(attempts[0]["http_status"], 201)
+            self.assertIsNone(attempts[0]["error_code"])
+
+        # 5. Actual redirect whose final response URL IS DingTalk still fails closed and redacts all hops.
+        hop_secret = "HOP_TOKEN_999"
+        final_secret = "FINAL_DT_SECRET_888"
+        hist_307 = _make_response(
+            status_code=307,
+            url=f"{gateway_url}?token={hop_secret}",
+            headers={"Location": f"https://oapi.dingtalk.com/robot/send?access_token={final_secret}"},
+            body={},
+        )
+        followed_dt_resp = _make_response(
+            status_code=200,
+            url=f"https://oapi.dingtalk.com/robot/send?access_token={final_secret}",
+            history=[hist_307],
+            body={"errcode": 42, "errmsg": f"denied {hop_secret} {final_secret}"},
+        )
+        followed_info = CustomWebhookSender._inspect_dingtalk_response(gateway_url, followed_dt_resp)
+        self.assertIsNotNone(followed_info)
+        self.assertEqual(followed_info["errcode"], 42)
+        self.assertNotIn(hop_secret, followed_info["summary"])
+        self.assertNotIn(final_secret, followed_info["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

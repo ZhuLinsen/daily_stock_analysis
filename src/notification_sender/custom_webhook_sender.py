@@ -798,11 +798,24 @@ class CustomWebhookSender:
             return self._sanitize_text_for_urls(related_urls, summary, max_len=300)
         return self._sanitize_text_for_urls(related_urls, exc, max_len=300)
 
+    @staticmethod
+    def _resolve_final_response_url(initial_url: str, response: Any) -> str:
+        """Return the actual final URL that produced ``response``, falling back to ``initial_url``."""
+        if response is not None:
+            resp_url = getattr(response, "url", None)
+            if isinstance(resp_url, str) and resp_url.strip():
+                return resp_url.strip()
+            req = getattr(response, "request", None)
+            req_url = getattr(req, "url", None) if req is not None else None
+            if isinstance(req_url, str) and req_url.strip():
+                return req_url.strip()
+        return (initial_url or "").strip()
+
     @classmethod
     def _inspect_dingtalk_response(cls, url: str, response: Any) -> Optional[Dict[str, Any]]:
         """Inspect DingTalk JSON payloads on HTTP 2xx and classify retryability and chunk fallback."""
-        related_urls = cls._collect_response_urls(url, response)
-        if not any(cls._is_dingtalk_api_host(candidate) for candidate in related_urls):
+        final_url = cls._resolve_final_response_url(url, response)
+        if not cls._is_dingtalk_api_host(final_url):
             return None
         try:
             data = response.json()
@@ -813,15 +826,14 @@ class CustomWebhookSender:
         errcode = data.get("errcode")
         if errcode is None:
             return None
-        sanitized_errcode = cls._sanitize_error_text_for_urls(related_urls, str(errcode), max_len=64)
         if isinstance(errcode, bool):
             errcode_int = None
         else:
             try:
-                errcode_int = int(sanitized_errcode)
+                errcode_int = int(errcode)
             except (TypeError, ValueError):
                 errcode_int = None
-        if errcode_int == 0 or sanitized_errcode.strip() == "0":
+        if errcode_int == 0 or str(errcode).strip() == "0":
             return None
 
         raw_errmsg = str(data.get("errmsg") or "unknown error")
@@ -839,7 +851,9 @@ class CustomWebhookSender:
                 or ("size" in raw_lower and "exceed" in raw_lower)
             )
         )
-        safe_errcode = str(errcode_int) if errcode_int is not None else (sanitized_errcode or "unknown")
+        related_urls = cls._collect_response_urls(url, response)
+        raw_errcode_str = str(errcode)
+        safe_errcode = cls._sanitize_error_text_for_urls(related_urls, raw_errcode_str, max_len=64) or "unknown"
         safe_errmsg = (
             cls._sanitize_error_text_for_urls(
                 related_urls,
@@ -849,7 +863,7 @@ class CustomWebhookSender:
             or "unknown error"
         )
         return {
-            "errcode": errcode_int if errcode_int is not None else safe_errcode,
+            "errcode": errcode if safe_errcode == raw_errcode_str else safe_errcode,
             "summary": f"errcode={safe_errcode} ({safe_errmsg})",
             "retryable": retryable,
             "rate_limited": rate_limited,
