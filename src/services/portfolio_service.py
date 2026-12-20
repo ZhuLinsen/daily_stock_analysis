@@ -137,13 +137,25 @@ class PortfolioService:
                 return value.strip(), []
         return None, []
 
-    def _get_ledger_scope(self) -> Optional[str]:
-        scope, _ = self._get_ledger_scope_info()
-        return scope
+    def _scope_info_after_commit(self) -> Tuple[Optional[str], List[str]]:
+        """Only enrich an already committed response. Never use this for identity checks."""
+        try:
+            return self._get_ledger_scope_info()
+        except Exception as exc:
+            # The write is durable. Reporting failure could prompt a duplicate trade.
+            logger.warning("Optional ledger scope unavailable for portfolio response (%s)", type(exc).__name__)
+            return None, []
 
     def get_ledger_scope(self) -> Optional[str]:
-        """Return the current opaque ledger scope token."""
-        return self._get_ledger_scope()
+        """Return optional scope metadata for a completed write, delete or import."""
+        scope, _ = self._scope_info_after_commit()
+        return scope
+
+    def _with_committed_scope(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        scope = self.get_ledger_scope()
+        if scope:
+            result["ledger_scope"] = scope
+        return result
 
     # ------------------------------------------------------------------
     # Account CRUD
@@ -169,7 +181,7 @@ class PortfolioService:
             base_currency=base_currency_norm,
             owner_id=(owner_id or "").strip() or None,
         )
-        ledger_scope, previous_scopes = self._get_ledger_scope_info()
+        ledger_scope, previous_scopes = self._scope_info_after_commit()
         return self._account_to_dict(
             row,
             ledger_scope=ledger_scope,
@@ -221,7 +233,7 @@ class PortfolioService:
         row = self.repo.update_account(account_id, fields)
         if row is None:
             return None
-        ledger_scope, previous_scopes = self._get_ledger_scope_info()
+        ledger_scope, previous_scopes = self._scope_info_after_commit()
         return self._account_to_dict(
             row,
             ledger_scope=ledger_scope,
@@ -259,6 +271,7 @@ class PortfolioService:
         trade_uid: Optional[str] = None,
         dedup_hash: Optional[str] = None,
         note: Optional[str] = None,
+        include_ledger_scope: bool = True,
     ) -> Dict[str, Any]:
         with self.repo.portfolio_write_session() as session:
             result = self._record_trade_in_session(
@@ -277,10 +290,7 @@ class PortfolioService:
                 dedup_hash=dedup_hash,
                 note=note,
             )
-        ledger_scope = self._get_ledger_scope()
-        if ledger_scope:
-            result["ledger_scope"] = ledger_scope
-        return result
+        return self._with_committed_scope(result) if include_ledger_scope else result
 
     def record_trade_in_session(
         self,
@@ -456,11 +466,6 @@ class PortfolioService:
                     source_uid=source_uid_norm,
                 )
                 created_id = int(row.id)
-            result: Dict[str, Any] = {"id": created_id}
-            ledger_scope = self._get_ledger_scope()
-            if ledger_scope:
-                result["ledger_scope"] = ledger_scope
-            return result
         except IntegrityError as exc:
             # The partial UNIQUE index on (account_id, source_uid) is the
             # authoritative guard: a concurrent sync can pass the pre-insert
@@ -475,6 +480,7 @@ class PortfolioService:
                     f"Duplicate cash source_uid for account_id={account_id}: {source_uid_norm}"
                 ) from exc
             raise
+        return self._with_committed_scope({"id": created_id})
 
     def record_corporate_action(
         self,
@@ -531,11 +537,7 @@ class PortfolioService:
                 note=(note or "").strip() or None,
             )
             created_id = int(row.id)
-        result: Dict[str, Any] = {"id": created_id}
-        ledger_scope = self._get_ledger_scope()
-        if ledger_scope:
-            result["ledger_scope"] = ledger_scope
-        return result
+        return self._with_committed_scope({"id": created_id})
 
     def delete_trade_event(self, trade_id: int) -> bool:
         with self.repo.portfolio_write_session() as session:

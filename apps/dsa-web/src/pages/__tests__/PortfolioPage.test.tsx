@@ -2454,8 +2454,10 @@ describe('PortfolioPage FX refresh', () => {
   });
 
   it('deactivates the selected account from the account toolbar and reloads accounts', async () => {
+    const beforeArchive = makeAccounts([{ id: 1, name: 'Main' }, { id: 2, name: 'Alt' }]);
     getAccounts
-      .mockResolvedValueOnce(makeAccounts([{ id: 1, name: 'Main' }, { id: 2, name: 'Alt' }]))
+      .mockResolvedValueOnce(beforeArchive)
+      .mockResolvedValueOnce(beforeArchive)
       .mockResolvedValueOnce(makeAccounts([{ id: 2, name: 'Alt' }]));
 
     render(<PortfolioPage />);
@@ -2477,7 +2479,7 @@ describe('PortfolioPage FX refresh', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '确认删除' }));
 
     await waitFor(() => expect(deleteAccount).toHaveBeenCalledWith(1));
-    await waitFor(() => expect(getAccounts).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(getAccounts).toHaveBeenCalledTimes(3));
     await waitFor(() => expect(screen.queryByText('Main (#1)')).not.toBeInTheDocument());
     expect(screen.getByRole('option', { name: 'Alt (#2)' })).toBeInTheDocument();
   });
@@ -2649,7 +2651,7 @@ describe('PortfolioPage FX refresh', () => {
       fireEvent.click(submitTradeButton);
       fireEvent.click(submitTradeButton);
 
-      expect(createTrade).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(createTrade).toHaveBeenCalledTimes(1));
       expect(submitTradeButton).toBeDisabled();
 
       listTrades.mockReturnValueOnce(pendingRefreshTrades.promise);
@@ -2921,7 +2923,7 @@ describe('PortfolioPage FX refresh', () => {
     await waitFor(() => expect(getAccounts).toHaveBeenCalledTimes(3));
 
     await act(async () => {
-      deferredCreateAccounts.resolve(makeAccounts([{ id: 1, name: 'Main' }, { id: 3, name: 'Growth' }]));
+      deferredCreateAccounts.resolve(makeAccounts([{ id: 1, name: 'Main' }, { id: 3, name: 'Growth', market: 'cn' }]));
       await deferredCreateAccounts.promise;
     });
 
@@ -4324,7 +4326,8 @@ describe('PortfolioPage FX refresh', () => {
       expect(JSON.parse(raw!).accountId).toBe(7);
     });
 
-    getAccounts.mockResolvedValue(mainAccounts);
+    getAccounts.mockResolvedValueOnce({ accounts: [...mainAccounts.accounts, createdAccount] })
+      .mockResolvedValue(mainAccounts);
     fireEvent.click(screen.getByRole('button', { name: '删除账户' }));
     const confirmDialog = await screen.findByRole('dialog');
     fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认删除' }));
@@ -4363,6 +4366,7 @@ describe('PortfolioPage FX refresh', () => {
     window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, acc3Raw);
 
     getAccounts
+      .mockResolvedValueOnce(initialAccounts)
       .mockResolvedValueOnce(initialAccounts)
       .mockResolvedValueOnce({
         accounts: [initialAccounts.accounts[0], initialAccounts.accounts[2]],
@@ -4407,6 +4411,7 @@ describe('PortfolioPage FX refresh', () => {
     window.localStorage.setItem(PORTFOLIO_SELECTED_ACCOUNT_STORAGE_KEY, acc3Raw);
 
     getAccounts
+      .mockResolvedValueOnce(initialAccounts)
       .mockResolvedValueOnce(initialAccounts)
       .mockResolvedValueOnce({
         accounts: [initialAccounts.accounts[0], initialAccounts.accounts[2]],
@@ -4572,6 +4577,149 @@ describe('PortfolioPage FX refresh', () => {
     } finally {
       delete (window as { dsaDesktop?: unknown }).dsaDesktop;
     }
+  });
+
+  describe('live ledger verification (OR-COR-caccc78d)', () => {
+    const original = makeAccounts([{ id: 2, name: 'US Margin', ledgerScope: 'scope-0' }]).accounts[0];
+    const fingerprint = buildPortfolioAccountFingerprint(original)!;
+    const diverged = { ...original, ledgerScope: 'other-ledger', previousLedgerScopes: [] };
+
+    async function openRestoredAccount() {
+      writeStoredPortfolioAccount(fingerprint);
+      window.localStorage.setItem(PORTFOLIO_COST_METHOD_STORAGE_KEY, 'avg');
+      getAccounts.mockResolvedValue({ accounts: [original] });
+      const view = render(<PortfolioPage />);
+      await waitForInitialLoad();
+      expect(screen.getAllByRole('combobox')[0]).toHaveValue('2');
+      return view;
+    }
+
+    function submitTrade() {
+      fireEvent.change(screen.getByPlaceholderText('股票代码（例如 600519）'), { target: { value: '600519' } });
+      fireEvent.change(screen.getByPlaceholderText('数量（必填）'), { target: { value: '10' } });
+      fireEvent.change(screen.getByPlaceholderText('成交价（必填）'), { target: { value: '150' } });
+      fireEvent.click(screen.getByRole('button', { name: '提交交易' }));
+    }
+
+    async function expectReadOnly() {
+      expect(await screen.findByText('上次选中的账户已失效')).toBeInTheDocument();
+      expect(screen.getAllByRole('combobox')[0]).toHaveValue('all');
+      expect(screen.getAllByRole('combobox')[1]).toHaveValue('avg');
+      for (const name of ['提交交易', '提交资金流水', '提交企业行为', '提交导入', '删除账户']) {
+        expect(screen.getByRole('button', { name })).toBeDisabled();
+      }
+      expect(readStoredPortfolioAccountSnapshot().value).toBe('all');
+    }
+
+    it.each([
+      ['unrelated ledger', diverged],
+      ['missing scope', { ...original, ledgerScope: null }],
+      ['reused ID', { ...original, createdAt: '2026-11-12T00:00:00Z' }],
+    ])('disables writes on refresh with the same ID but %s', async (_, replacement) => {
+      await openRestoredAccount();
+      const file = new File(['data'], 'trades.csv', { type: 'text/csv' });
+      fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
+      getAccounts.mockResolvedValue({ accounts: [replacement] });
+      fireEvent.click(screen.getByRole('button', { name: '刷新数据' }));
+      await expectReadOnly();
+      expect(getSnapshot).toHaveBeenLastCalledWith(expect.objectContaining({ accountId: undefined }));
+    });
+
+    it('checks the selected account before sending a trade even without an explicit refresh', async () => {
+      await openRestoredAccount();
+      getAccounts.mockResolvedValue({ accounts: [diverged] });
+      submitTrade();
+      await expectReadOnly();
+      expect(createTrade).not.toHaveBeenCalled();
+    });
+
+    it('blocks a real CSV import after a same-ID replacement', async () => {
+      await openRestoredAccount();
+      getAccounts.mockResolvedValue({ accounts: [diverged] });
+      const file = new File(['data'], 'trades.csv', { type: 'text/csv' });
+      fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
+      fireEvent.click(screen.getByLabelText('仅预演（不写入）'));
+      fireEvent.click(screen.getByRole('button', { name: '提交导入' }));
+      await expectReadOnly();
+      expect(commitCsvImport).not.toHaveBeenCalled();
+    });
+
+    it.each(['删除账户', '删除'])('closes %s without deleting a replacement account or trade', async (name) => {
+      listTrades.mockResolvedValueOnce({
+        items: [{ id: 1, accountId: 2, symbol: 'AAPL', tradeDate: '2026-06-18', side: 'buy', quantity: 5, price: 100 }],
+        total: 1, page: 1, pageSize: 20,
+      });
+      await openRestoredAccount();
+      fireEvent.click(screen.getByRole('button', { name }));
+      const dialog = await screen.findByRole('dialog');
+      getAccounts.mockResolvedValue({ accounts: [diverged] });
+      fireEvent.click(within(dialog).getByRole('button', { name: '确认删除' }));
+      await expectReadOnly();
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(deleteAccount).not.toHaveBeenCalled();
+      expect(deleteTrade).not.toHaveBeenCalled();
+    });
+
+    it('does not inherit an unrelated scope from a successful write response', async () => {
+      await openRestoredAccount();
+      createTrade.mockImplementationOnce(async () => {
+        getAccounts.mockResolvedValue({ accounts: [diverged] });
+        return { id: 7, ledgerScope: diverged.ledgerScope };
+      });
+      submitTrade();
+      await expectReadOnly();
+      expect(createTrade).toHaveBeenCalledTimes(1);
+      expect(screen.getByPlaceholderText('股票代码（例如 600519）')).toHaveValue('');
+    });
+
+    it('advances a verified selection even when the receipt omits its optional scope', async () => {
+      await openRestoredAccount();
+      createTrade.mockImplementationOnce(async () => {
+        getAccounts.mockResolvedValue({
+          accounts: [{ ...original, ledgerScope: 'scope-1', previousLedgerScopes: ['scope-0'] }],
+        });
+        return { id: 8 };
+      });
+      submitTrade();
+      await waitFor(() => expect(readStoredPortfolioAccountSnapshot().value).toEqual({
+        ...fingerprint, ledgerScope: 'scope-1',
+      }));
+      expect(screen.getAllByRole('combobox')[0]).toHaveValue('2');
+    });
+
+    it('preserves a committed result and suspends writes when verification fails until refresh', async () => {
+      await openRestoredAccount();
+      createTrade.mockImplementationOnce(async () => {
+        getAccounts.mockRejectedValueOnce(new Error('verification down'));
+        return { id: 9 };
+      });
+      submitTrade();
+      expect(await screen.findByText(/提交已完成/)).toBeInTheDocument();
+      expect(screen.getByPlaceholderText('股票代码（例如 600519）')).toHaveValue('');
+      expect(screen.getByRole('button', { name: '提交交易' })).toBeDisabled();
+      expect(readStoredPortfolioAccountSnapshot().value).toEqual(fingerprint);
+      fireEvent.click(screen.getByRole('button', { name: '刷新数据' }));
+      await waitFor(() => expect(screen.getByRole('button', { name: '提交交易' })).toBeEnabled());
+      expect(createTrade).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([256, 257])('restores only verified ancestry after another client imports %i rows', async (count) => {
+      const first = await openRestoredAccount();
+      first.unmount();
+      vi.clearAllMocks();
+      const previousLedgerScopes = Array.from({ length: 256 }, (_, i) => `scope-${count - 256 + i}`);
+      getAccounts.mockResolvedValue({
+        accounts: [{ ...original, ledgerScope: `scope-${count}`, previousLedgerScopes }],
+      });
+      render(<PortfolioPage />);
+      await waitForInitialLoad();
+      if (count === 256) {
+        expect(screen.getAllByRole('combobox')[0]).toHaveValue('2');
+        expect(readStoredPortfolioAccountSnapshot().value).toEqual({ ...fingerprint, ledgerScope: 'scope-256' });
+      } else {
+        await expectReadOnly();
+      }
+    });
   });
 
   it('restores account across linear tracked ledger mutations via previousLedgerScopes while blocking in-place diverged backup overwrites (OR-COR-a30105fc & OR-COM-61bf8754)', async () => {

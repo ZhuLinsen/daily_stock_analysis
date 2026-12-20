@@ -254,6 +254,8 @@ class PortfolioImportService:
                     trade_uid=trade_uid,
                     dedup_hash=dedup_hash_to_use,
                     note=(record.get("note") or "").strip() or f"csv_import:{broker_norm}",
+                    # Only the final response needs preference metadata, never individual rows.
+                    include_ledger_scope=False,
                 )
                 inserted_count += 1
             except PortfolioConflictError:

@@ -2134,6 +2134,60 @@ class PortfolioServiceTestCase(unittest.TestCase):
         with patch.object(reopened, "_compute_portfolio_ledger_digest", side_effect=AssertionError("not repaired")):
             self.assertEqual(reopened.get_ledger_scope_info(), (current, []))
 
+    @staticmethod
+    def _dump_with_corrected_trade(connection: sqlite3.Connection) -> str:
+        # Logical restores load rows before installing triggers. Alter only the
+        # INSERT in the dump, leaving metadata, revision and triggers intact.
+        lines = list(connection.iterdump())
+        trade = next(i for i, sql in enumerate(lines) if sql.startswith('INSERT INTO "portfolio_trades"'))
+        lines[trade] = lines[trade].replace(",180.0,", ",181.0,", 1)
+        return "\n".join(lines)
+
+    def test_sqlite_logical_restore_at_same_path_rechecks_ledger_once(self) -> None:
+        self._create_account_with_position(market="us", currency="USD", symbol="AAPL", price=180)
+        before = self.db.get_ledger_scope_info()
+        self.assertTrue(before[1])
+        DatabaseManager.reset_instance()
+        with closing(sqlite3.connect(self.db_path)) as source:
+            source.execute("VACUUM")
+            dump = self._dump_with_corrected_trade(source)
+            token = source.execute("SELECT token FROM portfolio_ledger_revision").fetchone()
+        self.assertEqual(DatabaseManager.get_instance().get_ledger_scope_info(), before)
+        DatabaseManager.reset_instance()
+        restored = self.db_path.with_name("restored.db")
+        with closing(sqlite3.connect(restored)) as target:
+            target.executescript(dump)
+            self.assertEqual(target.execute("SELECT price FROM portfolio_trades").fetchone(), (181.0,))
+            self.assertEqual(target.execute("SELECT token FROM portfolio_ledger_revision").fetchone(), token)
+        os.replace(restored, self.db_path)
+        with patch.object(DatabaseManager, "_compute_portfolio_ledger_digest",
+                          wraps=DatabaseManager._compute_portfolio_ledger_digest) as scan:
+            current = DatabaseManager.get_instance().get_ledger_scope_info()
+            self.assertNotEqual(current[0], before[0])
+            self.assertEqual(current[1], [])
+            DatabaseManager.reset_instance()
+            self.assertEqual(DatabaseManager.get_instance().get_ledger_scope_info(), current)
+            self.assertEqual(scan.call_count, 1)
+
+    def test_sqlite_logical_restore_followed_directly_by_write_cannot_extend_old_lineage(self) -> None:
+        aid = self._create_account_with_position(market="us", currency="USD", symbol="AAPL", price=180)
+        old_scope, _ = self.db.get_ledger_scope_info()
+        # Keep the manager alive while replacing the database between connections.
+        self.db._engine.dispose()
+        restored = self.db_path.with_name("restored.db")
+        with closing(sqlite3.connect(self.db_path)) as source, closing(sqlite3.connect(restored)) as target:
+            target.executescript(self._dump_with_corrected_trade(source))
+        os.replace(restored, self.db_path)
+        with patch.object(DatabaseManager, "_compute_portfolio_ledger_digest",
+                          wraps=DatabaseManager._compute_portfolio_ledger_digest) as scan:
+            self.service.record_trade(
+                account_id=aid, symbol="AAPL", trade_date=date(2026, 1, 3), side="buy", quantity=1, price=185,
+            )
+            current, ancestors = self.db.get_ledger_scope_info()
+            self.assertNotEqual(current, old_scope)
+            self.assertEqual(ancestors, [])
+            self.assertEqual(scan.call_count, 1)
+
     def test_account_ledger_scope_distinguishes_backup_clones_and_in_memory_dbs(self) -> None:
         account_a = self.service.create_account(
             name="US Margin",
@@ -2249,7 +2303,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
 
         raw_conn_1 = db_mem_1._engine.raw_connection()
         try:
-            sql_dump = "\n".join(raw_conn_1.driver_connection.iterdump())
+            sql_dump = self._dump_with_corrected_trade(raw_conn_1.driver_connection)
         finally:
             raw_conn_1.close()
 
@@ -2269,11 +2323,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
                 cur.execute(f'DROP TABLE IF EXISTS "{tbl}"')
             raw_conn_2.driver_connection.executescript(sql_dump)
             raw_conn_2.driver_connection.execute("PRAGMA foreign_keys=ON")
-            raw_conn_2.driver_connection.execute(
-                "UPDATE portfolio_trades SET symbol = 'MSFT', price = 410.0 WHERE account_id = ?",
-                (mem_acc_1["id"],),
-            )
-            raw_conn_2.driver_connection.commit()
+            self.assertEqual(cur.execute("SELECT price FROM portfolio_trades").fetchone(), (181.0,))
         finally:
             raw_conn_2.close()
 
@@ -2282,6 +2332,8 @@ class PortfolioServiceTestCase(unittest.TestCase):
             listed_mem_2 = svc_mem_2.list_accounts()
             self.assertNotEqual(listed_mem_2[0]["ledger_scope"], scope_mem_1)
             self.assertEqual(listed_mem_2[0]["previous_ledger_scopes"], [])
+            with patch.object(db_mem_2, "_compute_portfolio_ledger_digest", side_effect=AssertionError("rescan")):
+                self.assertEqual(svc_mem_2.list_accounts(), listed_mem_2)
 
 
 if __name__ == "__main__":

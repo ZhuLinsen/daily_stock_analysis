@@ -672,6 +672,21 @@ async function loadPortfolioSignalLookup(lookup: PortfolioSignalLookup): Promise
   }
 }
 
+function matchesLiveAccount(
+  previous: PortfolioAccountItem | undefined,
+  current: PortfolioAccountItem | undefined,
+): current is PortfolioAccountItem {
+  if (!previous || !current || current.isActive === false) return false;
+  const expected = buildPortfolioAccountFingerprint(previous);
+  if (expected) return matchesPortfolioAccountFingerprint(current, expected);
+  // Older servers may omit a scope for an explicitly selected account. Never
+  // restore such a selection from storage, or rely on the numeric ID alone.
+  return !previous.ledgerScope && previous.id === current.id
+    && !!previous.createdAt && previous.createdAt === current.createdAt
+    && previous.name === current.name && previous.broker === current.broker
+    && previous.market === current.market && previous.baseCurrency === current.baseCurrency;
+}
+
 const PortfolioPage: React.FC = () => {
   const { language, t } = useUiLanguage();
   const text = PORTFOLIO_TEXT[language];
@@ -707,6 +722,7 @@ const PortfolioPage: React.FC = () => {
   const [accountSelectionReady, setAccountSelectionReady] = useState<boolean>(() => !needsInitialAccountRestore);
   const [accountsLoading, setAccountsLoading] = useState<boolean>(() => needsInitialAccountRestore);
   const [accountsLoadError, setAccountsLoadError] = useState<ParsedApiError | null>(null);
+  const [postWriteVerificationFailed, setPostWriteVerificationFailed] = useState(false);
   const [restoredAccountFallback, setRestoredAccountFallback] = useState(false);
   const [preferenceSaveFailureKind, setPreferenceSaveFailureKind] = useState<null | 'cleared' | 'readonly'>(null);
   const [showCreateAccount, setShowCreateAccount] = useState(false);
@@ -838,14 +854,16 @@ const PortfolioPage: React.FC = () => {
   const analyzingPositionKeysRef = useRef<Set<string>>(new Set());
   const [analyzingPositionKeys, setAnalyzingPositionKeys] = useState<Record<string, boolean>>({});
   const hasAccounts = accounts.length > 0;
-  const writableAccount = selectedAccount === 'all' ? undefined : accounts.find((item) => item.id === selectedAccount);
+  const writableAccount = postWriteVerificationFailed || selectedAccount === 'all'
+    ? undefined
+    : accounts.find((item) => item.id === selectedAccount);
   const writableAccountId = writableAccount?.id;
   const tradeSubmitting = writableAccountId != null && Boolean(tradeSubmittingAccounts[writableAccountId]);
   const cashSubmitting = writableAccountId != null && Boolean(cashSubmittingAccounts[writableAccountId]);
   const corpSubmitting = writableAccountId != null && Boolean(corpSubmittingAccounts[writableAccountId]);
   const csvCommitting = writableAccountId != null && Boolean(csvCommittingAccounts[writableAccountId]);
-  const activeCsvCommitEntry = writableAccountId != null
-    ? (csvCommitResultsByAccount[writableAccountId] ?? null)
+  const activeCsvCommitEntry = queryAccountId != null
+    ? (csvCommitResultsByAccount[queryAccountId] ?? null)
     : null;
   const writeBlocked = !writableAccountId;
   const canDeleteSelectedAccount = Boolean(writableAccountId) && !isLoading && !fxRefreshing && !accountDeleteLoading;
@@ -995,55 +1013,9 @@ const PortfolioPage: React.FC = () => {
     applyStorageWriteOutcome(localWrite);
   }, [applyStorageWriteOutcome]);
 
-  const syncLedgerScopeAfterMutation = useCallback((nextLedgerScope?: string | null) => {
-    const cleanScope = typeof nextLedgerScope === 'string' ? nextLedgerScope.trim() : '';
-    if (!cleanScope) return;
-    const prevAccounts = accountsRef.current;
-    if (prevAccounts.length === 0) return;
-
-    const currentSelectedId = activeQueryAccountIdRef.current;
-    const prevSelectedAccount = currentSelectedId !== undefined
-      ? prevAccounts.find((item) => item.id === currentSelectedId)
-      : undefined;
-    const prevFingerprint = buildPortfolioAccountFingerprint(prevSelectedAccount);
-
-    const updatedAccounts = prevAccounts.map((item) => {
-      if (item.ledgerScope === cleanScope) return item;
-      const prevScopes = Array.isArray(item.previousLedgerScopes) ? item.previousLedgerScopes : [];
-      const nextPrevScopes = item.ledgerScope && !prevScopes.includes(item.ledgerScope)
-        ? [...prevScopes, item.ledgerScope]
-        : prevScopes;
-      return {
-        ...item,
-        ledgerScope: cleanScope,
-        previousLedgerScopes: nextPrevScopes,
-      };
-    });
-    accountsRef.current = updatedAccounts;
-    if (mountedRef.current) {
-      setAccounts(updatedAccounts);
-    }
-
-    if (prevSelectedAccount && prevFingerprint && prevFingerprint.ledgerScope !== cleanScope) {
-      const updatedSelected = updatedAccounts.find((item) => item.id === prevSelectedAccount.id);
-      const nextFingerprint = buildPortfolioAccountFingerprint(updatedSelected);
-      if (nextFingerprint) {
-        const allowedScopes = [
-          prevFingerprint.ledgerScope,
-          ...(Array.isArray(prevSelectedAccount.previousLedgerScopes) ? prevSelectedAccount.previousLedgerScopes : []),
-        ];
-        persistSelectedAccountPreference(nextFingerprint, {
-          expectedRaw: serializeStoredPortfolioAccount(prevFingerprint),
-          expectedAccount: prevFingerprint,
-          expectedDesktopAccount: prevFingerprint,
-          expectedLedgerScopes: allowedScopes,
-          isRestoreFallback: true,
-        });
-      }
-    }
-  }, [persistSelectedAccountPreference]);
-
-  const loadAccounts = useCallback(async () => {
+  // A mutation receipt cannot prove ancestry. Only the active account list can
+  // confirm that the previous selection still belongs to this ledger.
+  const loadAccounts = useCallback(async (afterWrite = false) => {
     const requestId = accountsRequestRef.current + 1;
     accountsRequestRef.current = requestId;
     if (!initialRestoreDoneRef.current) {
@@ -1063,6 +1035,7 @@ const PortfolioPage: React.FC = () => {
       const previousAccounts = accountsRef.current;
       accountsRef.current = items;
       setAccounts(items);
+      setPostWriteVerificationFailed(false);
       setAccountsLoadError(null);
 
       if (!initialRestoreDoneRef.current) {
@@ -1085,7 +1058,7 @@ const PortfolioPage: React.FC = () => {
           : (localAccountSnapshot?.value ?? null);
         if (!userModifiedAccountRef.current) {
           if (candidateAccountPref && candidateAccountPref !== 'all') {
-            const matched = items.find((item) => matchesPortfolioAccountFingerprint(item, candidateAccountPref));
+            const matched = items.find((item) => item.isActive !== false && matchesPortfolioAccountFingerprint(item, candidateAccountPref));
             if (matched) {
               activeQueryAccountIdRef.current = matched.id;
               setSelectedAccount(matched.id);
@@ -1125,32 +1098,36 @@ const PortfolioPage: React.FC = () => {
         setAccountsLoading(false);
       } else {
         const currentAccountId = activeQueryAccountIdRef.current;
-        if (currentAccountId !== undefined && !items.some((item) => item.id === currentAccountId)) {
-          const vanishedAccount = previousAccounts.find((item) => item.id === currentAccountId);
-          const vanishedFingerprint = buildPortfolioAccountFingerprint(vanishedAccount);
-          activeQueryAccountIdRef.current = undefined;
-          setSelectedAccount('all');
-          setRestoredAccountFallback(true);
-          if (vanishedFingerprint) {
-            persistSelectedAccountPreference('all', {
-              expectedRaw: serializeStoredPortfolioAccount(vanishedFingerprint),
-              expectedAccount: vanishedFingerprint,
-              expectedDesktopAccount: vanishedFingerprint,
-              expectedLedgerScopes: Array.isArray(vanishedAccount?.previousLedgerScopes)
-                ? vanishedAccount.previousLedgerScopes
-                : undefined,
-              isRestoreFallback: true,
-            });
+        if (currentAccountId !== undefined) {
+          const previous = previousAccounts.find((item) => item.id === currentAccountId);
+          const expected = buildPortfolioAccountFingerprint(previous);
+          const current = items.find((item) => item.id === currentAccountId);
+          const next = buildPortfolioAccountFingerprint(current);
+          const guard = expected && {
+            expectedRaw: serializeStoredPortfolioAccount(expected),
+            expectedAccount: expected,
+            expectedDesktopAccount: expected,
+            expectedLedgerScopes: previous?.previousLedgerScopes ?? undefined,
+            isRestoreFallback: true,
+          };
+          if (!matchesLiveAccount(previous, current)) {
+            activeQueryAccountIdRef.current = undefined;
+            setSelectedAccount('all');
+            setRestoredAccountFallback(true);
+            setPendingDelete(null);
+            setPendingAccountDelete(null);
+            setCsvCommitResultsByAccount({});
+            if (guard) persistSelectedAccountPreference('all', guard);
+          } else if (guard && next && next.ledgerScope !== expected.ledgerScope) {
+            persistSelectedAccountPreference(next, guard);
           }
-        } else if (items.length === 0) {
-          activeQueryAccountIdRef.current = undefined;
-          setSelectedAccount('all');
         }
         setAccountSelectionReady(true);
         setAccountsLoading(false);
       }
 
       if (items.length === 0) setShowCreateAccount(true);
+      return items;
     } catch (err) {
       if (
         !mountedRef.current
@@ -1163,9 +1140,21 @@ const PortfolioPage: React.FC = () => {
       const parsed = getParsedApiError(err);
       setAccountsLoading(false);
       setAccountsLoadError(parsed);
-      setError(parsed);
+      if (afterWrite) {
+        // The mutation already succeeded. Keep its result and block further writes until retry.
+        setPostWriteVerificationFailed(true);
+      } else {
+        setError(parsed);
+      }
     }
   }, [persistSelectedAccountPreference]);
+
+  const verifyWriteTarget = async (accountId: number) => {
+    const items = await loadAccounts();
+    if (!items || !mountedRef.current || activeQueryAccountIdRef.current !== accountId) return;
+    const current = items.find((item) => item.id === accountId);
+    return matchesLiveAccount(writableAccount, current) ? current : undefined;
+  };
 
   const loadBrokers = useCallback(async () => {
     const requestId = brokersRequestRef.current + 1;
@@ -1348,6 +1337,15 @@ const PortfolioPage: React.FC = () => {
     await Promise.all([loadSnapshotAndRisk(), loadEventsPage(page)]);
   }, [eventPage, loadEventsPage, loadSnapshotAndRisk]);
   refreshPortfolioDataRef.current = refreshPortfolioData;
+
+  const refreshAfterWrite = async (accountId: number, page?: number) => {
+    const activeId = activeQueryAccountIdRef.current;
+    if (!await loadAccounts(true) || !mountedRef.current) return;
+    // A scope switch triggers its own snapshot and event queries.
+    if (activeId === activeQueryAccountIdRef.current && (activeId === accountId || activeId === undefined)) {
+      await refreshPortfolioDataRef.current(page);
+    }
+  };
 
   useEffect(() => {
     const scopeBaselineSeq = snapshotRequestRef.current;
@@ -1613,7 +1611,8 @@ const PortfolioPage: React.FC = () => {
     setAccountBusy(setTradeSubmittingAccounts, submittedAccountId, true);
     try {
       setWriteWarning(null);
-      const createdTrade = await portfolioApi.createTrade({
+      if (!await verifyWriteTarget(submittedAccountId)) return;
+      await portfolioApi.createTrade({
         accountId: submittedAccountId,
         symbol: submittedSymbol,
         tradeDate: tradeForm.tradeDate,
@@ -1625,7 +1624,6 @@ const PortfolioPage: React.FC = () => {
         tradeUid: submittedTradeUid || undefined,
         note: submittedNote || undefined,
       });
-      syncLedgerScopeAfterMutation(createdTrade?.ledgerScope);
       if (!mountedRef.current) return;
       if (tradeFormRevisionRef.current === submittedRevision) {
         tradeFormRevisionRef.current += 1;
@@ -1636,9 +1634,7 @@ const PortfolioPage: React.FC = () => {
           note: '',
         }));
       }
-      if (activeQueryAccountIdRef.current === submittedAccountId || activeQueryAccountIdRef.current === undefined) {
-        await refreshPortfolioDataRef.current();
-      }
+      await refreshAfterWrite(submittedAccountId);
     } catch (err) {
       if (!mountedRef.current) return;
       setError(getParsedApiError(err));
@@ -1664,7 +1660,8 @@ const PortfolioPage: React.FC = () => {
     setAccountBusy(setCashSubmittingAccounts, submittedAccountId, true);
     try {
       setWriteWarning(null);
-      const createdCash = await portfolioApi.createCashLedger({
+      if (!await verifyWriteTarget(submittedAccountId)) return;
+      await portfolioApi.createCashLedger({
         accountId: submittedAccountId,
         eventDate: cashForm.eventDate,
         direction: cashForm.direction,
@@ -1672,7 +1669,6 @@ const PortfolioPage: React.FC = () => {
         currency: cashForm.currency || undefined,
         note: submittedNote || undefined,
       });
-      syncLedgerScopeAfterMutation(createdCash?.ledgerScope);
       if (!mountedRef.current) return;
       if (cashFormRevisionRef.current === submittedRevision) {
         cashFormRevisionRef.current += 1;
@@ -1682,9 +1678,7 @@ const PortfolioPage: React.FC = () => {
           note: '',
         }));
       }
-      if (activeQueryAccountIdRef.current === submittedAccountId || activeQueryAccountIdRef.current === undefined) {
-        await refreshPortfolioDataRef.current();
-      }
+      await refreshAfterWrite(submittedAccountId);
     } catch (err) {
       if (!mountedRef.current) return;
       setError(getParsedApiError(err));
@@ -1711,7 +1705,8 @@ const PortfolioPage: React.FC = () => {
     setAccountBusy(setCorpSubmittingAccounts, submittedAccountId, true);
     try {
       setWriteWarning(null);
-      const createdCorp = await portfolioApi.createCorporateAction({
+      if (!await verifyWriteTarget(submittedAccountId)) return;
+      await portfolioApi.createCorporateAction({
         accountId: submittedAccountId,
         symbol: submittedSymbol,
         effectiveDate: corpForm.effectiveDate,
@@ -1720,7 +1715,6 @@ const PortfolioPage: React.FC = () => {
         splitRatio: corpForm.splitRatio ? Number(corpForm.splitRatio) : undefined,
         note: submittedNote || undefined,
       });
-      syncLedgerScopeAfterMutation(createdCorp?.ledgerScope);
       if (!mountedRef.current) return;
       if (corpFormRevisionRef.current === submittedRevision) {
         corpFormRevisionRef.current += 1;
@@ -1730,9 +1724,7 @@ const PortfolioPage: React.FC = () => {
           note: '',
         }));
       }
-      if (activeQueryAccountIdRef.current === submittedAccountId || activeQueryAccountIdRef.current === undefined) {
-        await refreshPortfolioDataRef.current();
-      }
+      await refreshAfterWrite(submittedAccountId);
     } catch (err) {
       if (!mountedRef.current) return;
       setError(getParsedApiError(err));
@@ -1791,6 +1783,7 @@ const PortfolioPage: React.FC = () => {
     try {
       setWriteWarning(null);
       setAccountBusy(setCsvCommittingAccounts, submittedAccountId, true);
+      if (!submittedDryRun && !await verifyWriteTarget(submittedAccountId)) return;
       const committed = await portfolioApi.commitCsvImport(
         submittedAccountId,
         submittedBroker,
@@ -1798,9 +1791,6 @@ const PortfolioPage: React.FC = () => {
         submittedDryRun,
       );
       const effectiveDryRun = typeof committed.dryRun === 'boolean' ? committed.dryRun : submittedDryRun;
-      if (!effectiveDryRun) {
-        syncLedgerScopeAfterMutation(committed?.ledgerScope);
-      }
       if (!mountedRef.current) return;
       const commitSeq = csvCommitSeqRef.current + 1;
       csvCommitSeqRef.current = commitSeq;
@@ -1812,12 +1802,7 @@ const PortfolioPage: React.FC = () => {
           seq: commitSeq,
         },
       }));
-      if (
-        !effectiveDryRun
-        && (activeQueryAccountIdRef.current === submittedAccountId || activeQueryAccountIdRef.current === undefined)
-      ) {
-        await refreshPortfolioDataRef.current();
-      }
+      if (!effectiveDryRun) await refreshAfterWrite(submittedAccountId);
     } catch (err) {
       if (!mountedRef.current) return;
       setError(getParsedApiError(err));
@@ -1856,7 +1841,8 @@ const PortfolioPage: React.FC = () => {
       setAccountDeleteLoading(true);
       setWriteWarning(null);
       const deletedAccountId = pendingAccountDelete.accountId;
-      const deletedAccount = accounts.find((item) => item.id === deletedAccountId);
+      const deletedAccount = await verifyWriteTarget(deletedAccountId);
+      if (!deletedAccount) return;
       const deletedFingerprint = buildPortfolioAccountFingerprint(deletedAccount);
       const expectedRaw = deletedFingerprint
         ? serializeStoredPortfolioAccount(deletedFingerprint)
@@ -1918,26 +1904,24 @@ const PortfolioPage: React.FC = () => {
     try {
       setDeleteLoading(true);
       setWriteWarning(null);
-      let deleteResult;
+      if (!await verifyWriteTarget(submittedAccountId)) return;
       if (pendingDelete.eventType === 'trade') {
-        deleteResult = await portfolioApi.deleteTrade(pendingDelete.id);
+        await portfolioApi.deleteTrade(pendingDelete.id);
       } else if (pendingDelete.eventType === 'cash') {
-        deleteResult = await portfolioApi.deleteCashLedger(pendingDelete.id);
+        await portfolioApi.deleteCashLedger(pendingDelete.id);
       } else {
-        deleteResult = await portfolioApi.deleteCorporateAction(pendingDelete.id);
+        await portfolioApi.deleteCorporateAction(pendingDelete.id);
       }
-      syncLedgerScopeAfterMutation(deleteResult?.ledgerScope);
       if (!mountedRef.current) return;
       setPendingDelete(null);
       if (activeEventsScopeKeyRef.current === submittedEventsScopeKey && nextPage !== eventPage) {
         activeEventPageRef.current = nextPage;
         setEventPage(nextPage);
       }
-      if (activeQueryAccountIdRef.current === submittedAccountId || activeQueryAccountIdRef.current === undefined) {
-        await refreshPortfolioDataRef.current(
-          activeEventsScopeKeyRef.current === submittedEventsScopeKey ? nextPage : undefined,
-        );
-      }
+      await refreshAfterWrite(
+        submittedAccountId,
+        activeEventsScopeKeyRef.current === submittedEventsScopeKey ? nextPage : undefined,
+      );
     } catch (err) {
       if (!mountedRef.current) return;
       setError(getParsedApiError(err));
@@ -1975,7 +1959,9 @@ const PortfolioPage: React.FC = () => {
       userModifiedAccountRef.current = true;
       initialRestoreDoneRef.current = true;
       activeQueryAccountIdRef.current = created.id;
-      setAccounts((prev) => (prev.some((item) => item.id === created.id) ? prev : [...prev, created]));
+      const updatedAccounts = [...accountsRef.current.filter((item) => item.id !== created.id), created];
+      accountsRef.current = updatedAccounts;
+      setAccounts(updatedAccounts);
       setSelectedAccount(created.id);
       setAccountSelectionReady(true);
       setAccountsLoading(false);
@@ -2151,6 +2137,8 @@ const PortfolioPage: React.FC = () => {
 
   const handleSelectAccount = (rawValue: string) => {
     const next = normalizePortfolioAccountOption(rawValue);
+    setPendingDelete(null);
+    setPendingAccountDelete(null);
     userModifiedAccountRef.current = true;
     setRestoredAccountFallback(false);
     activeQueryAccountIdRef.current = next === 'all' ? undefined : next;
@@ -2266,6 +2254,9 @@ const PortfolioPage: React.FC = () => {
       </section>
 
       {error ? <ApiErrorAlert error={error} onDismiss={() => setError(null)} /> : null}
+      {postWriteVerificationFailed ? (
+        <InlineAlert variant="warning" message={text.postWriteVerificationFailed} />
+      ) : null}
       {restoredAccountFallback ? (
         <InlineAlert
           variant="warning"
@@ -2621,7 +2612,7 @@ const PortfolioPage: React.FC = () => {
         </Card>
       </section>
 
-      {writeBlocked && hasAccounts ? (
+      {writeBlocked && hasAccounts && !postWriteVerificationFailed ? (
         <InlineAlert
           variant="warning"
           className="rounded-lg px-3 py-2 text-xs shadow-none"
