@@ -66,6 +66,13 @@ _RELEASE_DOWNLOAD_SPECS: tuple[tuple[str, str, str, str, str], ...] = (
 )
 _FENCE_OPEN_BACKTICK_RE = re.compile(r"^ {0,3}(`{3,})[^`]*$")
 _FENCE_OPEN_TILDE_RE = re.compile(r"^ {0,3}(~{3,}).*$")
+_THEMATIC_BREAK_RE = re.compile(
+    r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"
+)
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+_HTML_COMMENT_LINE_RE = re.compile(r"^ {0,3}<!--.*-->[ \t]*$")
+_LIST_MARKER_RE = re.compile(r"^( {0,3})([-+*]|[0-9]{1,9}[.)])(.*)$")
+_NON_LAZY_BLOCK_START_RE = re.compile(r"^ {0,3}(?:[#<>|]|`{3,}|~{3,})")
 _START_MARKER_LINE_RE = re.compile(rf"^ {{0,3}}{re.escape(DOWNLOADS_START_MARKER)}[ \t]*$")
 _END_MARKER_LINE_RE = re.compile(rf"^ {{0,3}}{re.escape(DOWNLOADS_END_MARKER)}[ \t]*$")
 _DOWNLOADS_HEADING_LINE_RE = re.compile(r"^ {0,3}#{2,3}[ \t]+Downloads[ \t]*$")
@@ -291,23 +298,268 @@ def _repo_from_release_url(url: object) -> str:
     return _normalized_github_repo(match.group(1))
 
 
-def _fenced_line_mask(lines: list[str]) -> list[bool]:
-    mask = [False] * len(lines)
-    fence_char = ""
-    fence_len = 0
-    for idx, line in enumerate(lines):
-        if not fence_char:
-            open_match = _FENCE_OPEN_BACKTICK_RE.match(line) or _FENCE_OPEN_TILDE_RE.match(line)
-            if open_match:
-                fence_char = open_match.group(1)[0]
-                fence_len = len(open_match.group(1))
-                mask[idx] = True
+def _strip_leading_columns(text: str, required_cols: int) -> str | None:
+    col = 0
+    idx = 0
+    while idx < len(text) and col < required_cols:
+        ch = text[idx]
+        if ch == " ":
+            col += 1
+            idx += 1
+        elif ch == "\t":
+            step = 4 - (col % 4)
+            if col + step > required_cols:
+                extra_spaces = (col + step) - required_cols
+                return (" " * extra_spaces) + text[idx + 1 :]
+            col += step
+            idx += 1
         else:
-            mask[idx] = True
-            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
-                fence_char = ""
-                fence_len = 0
-    return mask
+            return None
+    return text[idx:] if col >= required_cols else None
+
+
+def _leading_indent_columns(text: str) -> int:
+    col = 0
+    for ch in text:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            break
+    return col
+
+
+def _strip_blockquote_prefix(text: str) -> str | None:
+    lead = 0
+    while lead < 3 and lead < len(text) and text[lead] == " ":
+        lead += 1
+    if lead >= len(text) or text[lead] != ">":
+        return None
+    idx = lead + 1
+    col = lead + 1
+    if idx < len(text):
+        if text[idx] == " ":
+            return text[idx + 1 :]
+        if text[idx] == "\t":
+            rem_spaces = (4 - (col % 4)) - 1
+            return (" " * rem_spaces) + text[idx + 1 :]
+    return text[idx:]
+
+
+def _parse_list_item_prefix(
+    text: str,
+    *,
+    interrupts_paragraph: bool = False,
+) -> tuple[int, str] | None:
+    if _THEMATIC_BREAK_RE.match(text):
+        return None
+    match = _LIST_MARKER_RE.match(text)
+    if not match:
+        return None
+    lead_spaces, marker, after = match.groups()
+    is_ordered = marker[-1] in (".", ")")
+    if interrupts_paragraph and is_ordered and int(marker[:-1]) != 1:
+        return None
+    base_cols = len(lead_spaces) + len(marker)
+    if after == "":
+        return None if interrupts_paragraph else (base_cols + 1, "")
+    if after[0] not in (" ", "\t"):
+        return None
+    col = base_cols
+    idx = 0
+    while idx < len(after) and after[idx] in (" ", "\t"):
+        if after[idx] == " ":
+            col += 1
+        else:
+            col += 4 - (col % 4)
+        idx += 1
+    ws_cols = col - base_cols
+    rest = after[idx:]
+    if not rest:
+        return None if interrupts_paragraph else (base_cols + 1, "")
+    if 1 <= ws_cols <= 4:
+        return (base_cols + ws_cols, rest)
+    return (base_cols + 1, (" " * (ws_cols - 1)) + rest)
+
+
+def _is_lazy_paragraph_continuation(text: str) -> bool:
+    if not text.strip():
+        return False
+    if _NON_LAZY_BLOCK_START_RE.match(text):
+        return False
+    if _THEMATIC_BREAK_RE.match(text):
+        return False
+    if _parse_list_item_prefix(text, interrupts_paragraph=True) is not None:
+        return False
+    return True
+
+
+def _markdown_protected_line_masks(lines: list[str]) -> tuple[list[bool], list[bool]]:
+    protected = [False] * len(lines)
+    in_fence = [False] * len(lines)
+    # Each container entry is [kind, child_indent, awaiting_first_content].
+    containers: list[list[object]] = []
+    fence: tuple[str, int, int] | None = None
+    in_paragraph = False
+    prev_was_indented_code_or_blank = True
+    in_top_indented_code = False
+
+    def _mark_containers_non_empty() -> None:
+        for entry in containers:
+            entry[2] = False
+
+    for idx, line in enumerate(lines):
+        rem = line
+        matched_depth = 0
+        lazy_continued = False
+        for kind_obj, indent_obj, awaiting_empty_obj in containers:
+            kind = str(kind_obj)
+            indent = int(indent_obj)
+            awaiting_first_content = bool(awaiting_empty_obj)
+            if kind == "blockquote":
+                bq_rest = _strip_blockquote_prefix(rem)
+                if bq_rest is None:
+                    if (
+                        fence is None
+                        and in_paragraph
+                        and _is_lazy_paragraph_continuation(rem)
+                    ):
+                        matched_depth = len(containers)
+                        lazy_continued = True
+                    break
+                rem = bq_rest
+                matched_depth += 1
+            else:
+                if not rem.strip():
+                    if awaiting_first_content:
+                        # CommonMark §5.2: an empty list item closes on the next blank line.
+                        break
+                    rem = ""
+                    matched_depth += 1
+                else:
+                    stripped = _strip_leading_columns(rem, indent)
+                    if stripped is None:
+                        if (
+                            fence is None
+                            and in_paragraph
+                            and _is_lazy_paragraph_continuation(rem)
+                        ):
+                            matched_depth = len(containers)
+                            lazy_continued = True
+                        break
+                    rem = stripped
+                    matched_depth += 1
+
+        if matched_depth < len(containers):
+            containers = containers[:matched_depth]
+            in_paragraph = False
+            if fence is not None and len(containers) < fence[2]:
+                fence = None
+
+        if fence is not None:
+            in_fence[idx] = True
+            protected[idx] = True
+            _mark_containers_non_empty()
+            fence_char, fence_len, _ = fence
+            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", rem):
+                fence = None
+            in_paragraph = False
+            in_top_indented_code = False
+            prev_was_indented_code_or_blank = False
+            continue
+
+        if lazy_continued:
+            protected[idx] = True
+            _mark_containers_non_empty()
+            in_paragraph = True
+            in_top_indented_code = False
+            prev_was_indented_code_or_blank = False
+            continue
+
+        while True:
+            bq_rest = _strip_blockquote_prefix(rem)
+            if bq_rest is not None:
+                containers.append(["blockquote", 0, False])
+                in_paragraph = False
+                rem = bq_rest
+                continue
+            list_parsed = _parse_list_item_prefix(
+                rem,
+                interrupts_paragraph=in_paragraph,
+            )
+            if list_parsed is not None:
+                child_indent, rem = list_parsed
+                containers.append(["list", child_indent, not bool(rem.strip())])
+                in_paragraph = False
+                continue
+            break
+
+        open_match = _FENCE_OPEN_BACKTICK_RE.match(rem) or _FENCE_OPEN_TILDE_RE.match(rem)
+        if open_match:
+            _mark_containers_non_empty()
+            fence = (open_match.group(1)[0], len(open_match.group(1)), len(containers))
+            in_fence[idx] = True
+            protected[idx] = True
+            in_paragraph = False
+            in_top_indented_code = False
+            prev_was_indented_code_or_blank = False
+            continue
+
+        if containers:
+            protected[idx] = True
+            in_top_indented_code = False
+            prev_was_indented_code_or_blank = False
+            if not rem.strip():
+                in_paragraph = False
+            else:
+                was_awaiting = bool(containers[-1][2])
+                _mark_containers_non_empty()
+                if (
+                    _ANY_ATX_HEADING_RE.match(rem)
+                    or _THEMATIC_BREAK_RE.match(rem)
+                    or _HTML_COMMENT_LINE_RE.match(rem)
+                    or (in_paragraph and _SETEXT_UNDERLINE_RE.match(rem))
+                    or (not in_paragraph and not was_awaiting and _leading_indent_columns(rem) >= 4)
+                ):
+                    in_paragraph = False
+                else:
+                    in_paragraph = True
+            continue
+
+        if not rem.strip():
+            if in_top_indented_code:
+                protected[idx] = True
+            in_paragraph = False
+            prev_was_indented_code_or_blank = True
+        elif (
+            not in_paragraph
+            and _leading_indent_columns(rem) >= 4
+            and (in_top_indented_code or prev_was_indented_code_or_blank)
+        ):
+            in_top_indented_code = True
+            protected[idx] = True
+            in_paragraph = False
+            prev_was_indented_code_or_blank = True
+        else:
+            in_top_indented_code = False
+            prev_was_indented_code_or_blank = False
+            if (
+                _ANY_ATX_HEADING_RE.match(rem)
+                or _THEMATIC_BREAK_RE.match(rem)
+                or _HTML_COMMENT_LINE_RE.match(rem)
+                or (in_paragraph and _SETEXT_UNDERLINE_RE.match(rem))
+            ):
+                in_paragraph = False
+            else:
+                in_paragraph = True
+
+    return protected, in_fence
+
+
+def _fenced_line_mask(lines: list[str]) -> list[bool]:
+    _, in_fence = _markdown_protected_line_masks(lines)
+    return in_fence
 
 
 def _split_gfm_five_col_row(line: str) -> list[str] | None:
@@ -472,9 +724,9 @@ def _splice_removed_lines(lines: list[str], in_fence: list[bool], removed: list[
 
     expanded: list[tuple[int, int]] = []
     for start, end in raw_ranges:
-        while start > 0 and not in_fence[start - 1] and not lines[start - 1].strip():
+        while start > 0 and not lines[start - 1].strip():
             start -= 1
-        while end + 1 < total and not in_fence[end + 1] and not lines[end + 1].strip():
+        while end + 1 < total and not lines[end + 1].strip():
             end += 1
         if expanded and start <= expanded[-1][1] + 1:
             expanded[-1] = (expanded[-1][0], max(expanded[-1][1], end))
@@ -501,13 +753,13 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
         _version(tag)
     cleaned = body.replace("\r\n", "\n")
     lines = cleaned.split("\n")
-    in_fence = _fenced_line_mask(lines)
+    protected, in_fence = _markdown_protected_line_masks(lines)
     removed = [False] * len(lines)
 
     pairs: list[tuple[int, int]] = []
     open_start: int | None = None
     for idx, line in enumerate(lines):
-        if in_fence[idx]:
+        if protected[idx]:
             continue
         if _START_MARKER_LINE_RE.match(line):
             # Never cross a nested/second start marker; abandon any unclosed earlier start.
@@ -519,12 +771,12 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
     matched_marked_matrix = False
     for start_idx, end_idx in pairs:
         matched_in_pair = _strip_matrices_in_downloads_sections(
-            lines, in_fence, removed, start_idx + 1, end_idx, tag, repo
+            lines, protected, removed, start_idx + 1, end_idx, tag, repo
         )
         cursor = start_idx + 1
         while cursor + 7 <= end_idx:
             if not removed[cursor] and _is_exact_generated_matrix_at(
-                lines, in_fence, cursor, tag, repo
+                lines, protected, cursor, tag, repo
             ):
                 for k in range(cursor, cursor + 7):
                     removed[k] = True
@@ -533,10 +785,10 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
             else:
                 cursor += 1
         encloses_downloads_heading = any(
-            not in_fence[k] and _DOWNLOADS_HEADING_LINE_RE.match(lines[k])
+            not protected[k] and _DOWNLOADS_HEADING_LINE_RE.match(lines[k])
             for k in range(start_idx + 1, end_idx)
         ) and not any(
-            not in_fence[k]
+            not protected[k]
             and _SECTION_BOUNDARY_HEADING_RE.match(lines[k])
             and not _DOWNLOADS_HEADING_LINE_RE.match(lines[k])
             for k in range(start_idx + 1, end_idx)
@@ -549,10 +801,10 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
 
     if not matched_marked_matrix:
         if _strip_matrices_in_downloads_sections(
-            lines, in_fence, removed, 0, len(lines), tag, repo
+            lines, protected, removed, 0, len(lines), tag, repo
         ):
             for idx, line in enumerate(lines):
-                if removed[idx] or in_fence[idx]:
+                if removed[idx] or protected[idx]:
                     continue
                 if not (_START_MARKER_LINE_RE.match(line) or _END_MARKER_LINE_RE.match(line)):
                     continue

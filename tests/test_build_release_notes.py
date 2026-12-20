@@ -972,3 +972,180 @@ def test_archive_preserves_custom_mirror_mixed_links_and_pipeless_extended_rows(
     assert mirror_section in module._section_for(archived, "1.2.0")
     assert mixed_section in module._section_for(archived, "1.2.1")
     assert pipeless_sixth_row_section in module._section_for(archived, "1.2.2")
+
+
+def test_archive_strips_top_matrix_while_preserving_list_and_blockquote_fenced_examples(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    generated_lines = module._downloads_section("v1.2.0", repo="owner/project")
+    inline_list_fence = "\n".join(
+        [
+            "- ```markdown",
+            *(f"  {line}" if line else "" for line in generated_lines),
+            "  ```",
+        ]
+    )
+    ordered_list_tilde_fence = "\n".join(
+        [
+            "10. Template snippet:",
+            "    ~~~markdown",
+            *(f"    {line}" if line else "" for line in generated_lines),
+            "    ~~~",
+        ]
+    )
+    blockquote_fence = "\n".join(
+        [
+            "> ```markdown",
+            *(f"> {line}" if line else ">" for line in generated_lines),
+            "> ```",
+        ]
+    )
+    release_body = "\n".join(
+        [
+            "## v1.2.0",
+            "",
+            *generated_lines,
+            "",
+            "## What's Changed",
+            "* Added release notes download matrix (#2876):",
+            inline_list_fence,
+            "",
+            ordered_list_tilde_fence,
+            "",
+            blockquote_fence,
+        ]
+    )
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *a, **kw: json.dumps(
+            {
+                "isDraft": False,
+                "publishedAt": "2026-12-20T09:00:00Z",
+                "body": release_body,
+                "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+            }
+        ),
+    )
+
+    module.archive_release("v1.2.0")
+
+    archived = changelog.read_text(encoding="utf-8")
+    section = module._section_for(archived, "1.2.0")
+    expected_section = "\n".join(
+        [
+            "## What's Changed",
+            "* Added release notes download matrix (#2876):",
+            inline_list_fence,
+            "",
+            ordered_list_tilde_fence,
+            "",
+            blockquote_fence,
+        ]
+    )
+    assert section == expected_section
+
+    unclosed_list_fence_before_top_matrix = "\n".join(
+        [
+            "### Highlights",
+            "- ```markdown",
+            "  unclosed snippet inside list item",
+            "",
+            *generated_lines,
+            "",
+            "## What's Changed",
+            "* Top-level matrix after unclosed list fence still stripped (#2876)",
+        ]
+    )
+    assert module._strip_downloads_section(
+        unclosed_list_fence_before_top_matrix,
+        tag="v1.2.0",
+        repo="owner/project",
+    ) == (
+        "### Highlights\n"
+        "- ```markdown\n"
+        "  unclosed snippet inside list item\n\n"
+        "## What's Changed\n"
+        "* Top-level matrix after unclosed list fence still stripped (#2876)"
+    )
+
+
+def test_archive_preserves_fences_after_non_interrupting_or_empty_list_and_nested_lazy_continuation(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    generated_lines = module._downloads_section("v1.2.0", repo="owner/project")
+    non_interrupting_ordered = "\n".join(
+        [
+            "Steps:",
+            "2. Copy the template",
+            "   ```markdown",
+            *generated_lines,
+            "```",
+        ]
+    )
+    empty_item_then_blank = "\n".join(
+        [
+            "-",
+            "",
+            "  ```markdown",
+            *generated_lines,
+            "```",
+        ]
+    )
+    nested_lazy_continuation = "\n".join(
+        [
+            "- > Copy this",
+            "into the release.",
+            "",
+            "    ```markdown",
+            *(f"  {line}" if line else "" for line in generated_lines),
+            "    ```",
+        ]
+    )
+    inline_ordered_tilde = "\n".join(
+        [
+            "10. ~~~markdown",
+            *(f"    {line}" if line else "" for line in generated_lines),
+            "    ~~~",
+        ]
+    )
+    preserved_tail = "\n\n".join(
+        [
+            "## What's Changed",
+            non_interrupting_ordered,
+            empty_item_then_blank,
+            nested_lazy_continuation,
+            inline_ordered_tilde,
+        ]
+    )
+    release_body = "\n".join(["## v1.2.0", "", *generated_lines, "", preserved_tail])
+
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *a, **kw: json.dumps(
+            {
+                "isDraft": False,
+                "publishedAt": "2026-12-20T10:00:00Z",
+                "body": release_body,
+                "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+            }
+        ),
+    )
+
+    module.archive_release("v1.2.0")
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.2.0") == preserved_tail
