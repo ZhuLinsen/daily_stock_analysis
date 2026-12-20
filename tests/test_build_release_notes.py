@@ -1652,3 +1652,297 @@ def test_archive_handles_bare_cr_leading_blank_lines_pipefree_summary_h4_rollbac
     assert module._section_for(archived, "1.2.2") == h4_marked_rollback_122
     assert module._section_for(archived, "1.2.3") == link_ref_def_body_123
     assert "## [1.2.4]" not in archived
+
+
+def test_archive_preserves_fully_delinked_plain_filename_downloads_matrices(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    marked_delinked_lines_120 = module._downloads_section("v1.2.0", repo="")
+    marked_delinked_body_120 = "\n".join(
+        [
+            "## v1.2.0",
+            "",
+            *marked_delinked_lines_120,
+            "",
+            "## What's Changed",
+            "* Paused direct installer hyperlinks (#2876)",
+        ]
+    )
+    expected_120 = "\n".join(
+        [
+            *marked_delinked_lines_120[1:-1],
+            "",
+            "## What's Changed",
+            "* Paused direct installer hyperlinks (#2876)",
+        ]
+    )
+
+    unmarked_delinked_section_121 = "\n".join(
+        [
+            *module._downloads_section("v1.2.1", repo="")[1:-1],
+            "",
+            "## What's Changed",
+            "* Markerless delinked package inventory (#2876)",
+        ]
+    )
+
+    marked_delinked_lines_122 = module._downloads_section("v1.2.2", repo="")
+    expected_122 = "\n".join(
+        [
+            *marked_delinked_lines_122[1:-1],
+            "",
+            "## What's Changed",
+            "* Delinked archive without release URL (#2876)",
+        ]
+    )
+
+    non_github_url_lines_123 = module._downloads_section("v1.2.3", repo="owner/project")
+    expected_123 = "\n".join(
+        [
+            *non_github_url_lines_123[1:-1],
+            "",
+            "## What's Changed",
+            "* Enterprise URL mismatch fails closed (#2876)",
+        ]
+    )
+
+    payloads = {
+        "v1.2.0": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T01:00:00Z",
+            "body": marked_delinked_body_120,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+        },
+        "v1.2.1": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T02:00:00Z",
+            "body": f"## v1.2.1\n\n{unmarked_delinked_section_121}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.1",
+        },
+        "v1.2.2": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T03:00:00Z",
+            "body": "\n".join(
+                [
+                    "## v1.2.2",
+                    "",
+                    *marked_delinked_lines_122,
+                    "",
+                    "## What's Changed",
+                    "* Delinked archive without release URL (#2876)",
+                ]
+            ),
+        },
+        "v1.2.3": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T04:00:00Z",
+            "body": "\n".join(
+                [
+                    "## v1.2.3",
+                    "",
+                    *non_github_url_lines_123,
+                    "",
+                    "## What's Changed",
+                    "* Enterprise URL mismatch fails closed (#2876)",
+                ]
+            ),
+            "url": "https://ghe.example.internal/owner/project/releases/tag/v1.2.3",
+        },
+    }
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, **kw: json.dumps(payloads[command[3]]),
+    )
+
+    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2", "v1.2.3"):
+        module.archive_release(rel_tag)
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.2.0") == expected_120
+    assert module._section_for(archived, "1.2.1") == unmarked_delinked_section_121
+    assert module._section_for(archived, "1.2.2") == expected_122
+    assert module._section_for(archived, "1.2.3") == expected_123
+
+
+def test_archive_preserves_rollback_downloads_subsections_inside_and_outside_markers(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    module = _load_release_notes_module()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [Unreleased]\n", encoding="utf-8")
+    monkeypatch.setattr(module, "CHANGELOG", changelog)
+
+    unmodified_120_lines = module._downloads_section("v1.2.0", repo="owner/project")
+    top_modified_120_inner = "\n".join(unmodified_120_lines[1:-1]).replace(
+        "Recommended, auto-update supported",
+        "Recommended; mirror available during peak hours",
+    )
+    rollback_reinstall_120 = "\n".join(
+        [
+            "## Rollback",
+            "",
+            "Restore `.env` and `stock_analysis.db` from backup, then reinstall from:",
+            "",
+            *unmodified_120_lines[1:-1],
+        ]
+    )
+    enclosed_rollback_body_120 = "\n".join(
+        [
+            "## v1.2.0",
+            "",
+            module.DOWNLOADS_START_MARKER,
+            top_modified_120_inner,
+            "",
+            rollback_reinstall_120,
+            module.DOWNLOADS_END_MARKER,
+            "",
+            "## What's Changed",
+            "* Enclosed rollback Downloads subsection (#2876)",
+        ]
+    )
+    expected_120 = "\n\n".join(
+        [
+            top_modified_120_inner,
+            rollback_reinstall_120,
+            "## What's Changed\n* Enclosed rollback Downloads subsection (#2876)",
+        ]
+    )
+
+    unmodified_121_lines = module._downloads_section("v1.2.1", repo="owner/project")
+    rollback_reinstall_121 = "\n".join(
+        [
+            "## Rollback",
+            "",
+            "After restoring local configuration, reinstall using:",
+            "",
+            *unmodified_121_lines[1:-1],
+        ]
+    )
+    enclosed_unmodified_top_body_121 = "\n".join(
+        [
+            "## v1.2.1",
+            "",
+            *unmodified_121_lines[:-1],
+            "",
+            rollback_reinstall_121,
+            module.DOWNLOADS_END_MARKER,
+            "",
+            "## What's Changed",
+            "* Strip only top matrix when end marker wraps Rollback (#2876)",
+        ]
+    )
+    expected_121 = (
+        f"{rollback_reinstall_121}\n\n"
+        "## What's Changed\n* Strip only top matrix when end marker wraps Rollback (#2876)"
+    )
+
+    unmodified_122_inner = "\n".join(
+        module._downloads_section("v1.2.2", repo="owner/project")[1:-1]
+    )
+    setext_rollback_subsection_122 = "\n".join(
+        [
+            "## What's Changed",
+            "* Only rollback reinstall subsection present (#2876)",
+            "",
+            "Rollback",
+            "--------",
+            "",
+            "Reinstall packages after restoring `.env`:",
+            "",
+            unmodified_122_inner,
+        ]
+    )
+
+    unmodified_123_lines = module._downloads_section("v1.2.3", repo="owner/project")
+    top_modified_unmarked_123 = "\n".join(unmodified_123_lines[1:-1]).replace(
+        "Extract and run",
+        "Extract and run; keep previous portable folder as backup",
+    )
+    sibling_h3_rollback_marked_123 = "\n\n".join(
+        [
+            top_modified_unmarked_123,
+            "### Rollback\n\nReinstall from the clean asset list if needed:",
+            "\n".join(unmodified_123_lines),
+            "## What's Changed\n* Second sibling Downloads section preserved (#2876)",
+        ]
+    )
+
+    unmodified_124_lines = module._downloads_section("v1.2.4", repo="owner/project")
+    h4_child_under_downloads_124 = "\n".join(
+        [
+            "## v1.2.4",
+            "",
+            *unmodified_124_lines[:-1],
+            "",
+            "#### Verification",
+            "",
+            "Run `shasum -a 256` before mounting the disk image.",
+            module.DOWNLOADS_END_MARKER,
+            "",
+            "## What's Changed",
+            "* Keep parent Downloads heading for H4 child note (#2876)",
+        ]
+    )
+    expected_124 = (
+        "### Downloads\n\n"
+        "#### Verification\n\n"
+        "Run `shasum -a 256` before mounting the disk image.\n\n"
+        "## What's Changed\n"
+        "* Keep parent Downloads heading for H4 child note (#2876)"
+    )
+
+    payloads = {
+        "v1.2.0": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T05:00:00Z",
+            "body": enclosed_rollback_body_120,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.0",
+        },
+        "v1.2.1": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T06:00:00Z",
+            "body": enclosed_unmodified_top_body_121,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.1",
+        },
+        "v1.2.2": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T07:00:00Z",
+            "body": f"## v1.2.2\n\n{setext_rollback_subsection_122}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.2",
+        },
+        "v1.2.3": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T08:00:00Z",
+            "body": f"## v1.2.3\n\n{sibling_h3_rollback_marked_123}",
+            "url": "https://github.com/owner/project/releases/tag/v1.2.3",
+        },
+        "v1.2.4": {
+            "isDraft": False,
+            "publishedAt": "2026-12-21T09:00:00Z",
+            "body": h4_child_under_downloads_124,
+            "url": "https://github.com/owner/project/releases/tag/v1.2.4",
+        },
+    }
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, **kw: json.dumps(payloads[command[3]]),
+    )
+
+    for rel_tag in ("v1.2.0", "v1.2.1", "v1.2.2", "v1.2.3", "v1.2.4"):
+        module.archive_release(rel_tag)
+
+    archived = changelog.read_text(encoding="utf-8")
+    assert module._section_for(archived, "1.2.0") == expected_120
+    assert module._section_for(archived, "1.2.1") == expected_121
+    assert module._section_for(archived, "1.2.2") == setext_rollback_subsection_122
+    assert module._section_for(archived, "1.2.3") == sibling_h3_rollback_marked_123
+    assert module._section_for(archived, "1.2.4") == expected_124
