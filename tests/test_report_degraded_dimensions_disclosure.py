@@ -3985,3 +3985,95 @@ def test_codex_round3_surgical_edge_cases():
             query_id=f"q-order-{order_idx}",
         )
         assert format_non_news_degraded_dimensions_line(ov_ord, report_language="zh") == ""
+
+    # 18. Futu financials ReadTimeout preserved when yfinance supplement returns empty not_supported (errors=[])
+    mgr_futu_fin_to = DataFetcherManager(fetchers=[])
+    mgr_futu_fin_to._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+    mgr_futu_fin_to._yfinance_fundamental_adapter = Mock()
+    mgr_futu_fin_to._yfinance_fundamental_adapter.get_fundamental_bundle.return_value = {
+        "status": "not_supported",
+        "growth": {},
+        "earnings": {},
+        "belong_boards": [],
+        "source_chain": [],
+        "errors": [],
+    }
+    with (
+        patch("src.config.get_config", return_value=offshore_cfg),
+        patch.object(FutuFetcher, "has_configured_endpoint", return_value=True),
+        patch.object(
+            FutuFundamentalAdapter,
+            "get_fundamental_bundle",
+            return_value={
+                "status": "partial",
+                "growth": {},
+                "earnings": {},
+                "institution": {},
+                "capital_flow": {"latest": {"main_in_flow": 5.0}},
+                "belong_boards": [],
+                "source_chain": [{"provider": "futu.capital_flow", "result": "ok", "duration_ms": 2}],
+                "errors": ["futu_adapter:financials:ReadTimeout:budget exceeded"],
+            },
+        ),
+    ):
+        mgr_futu_fin_to._futu_fundamental_fetcher = Mock()
+        ctx_futu_fin_to = mgr_futu_fin_to._build_offshore_fundamental_context(
+            "HK00700", market="hk", realtime_quote=hk_quote
+        )
+    assert ctx_futu_fin_to["growth"]["status"] == "failed"
+    assert ctx_futu_fin_to["earnings"]["status"] == "failed"
+    ov_futu_fin_to = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="HK00700",
+                stock_name="腾讯控股",
+                market="hk",
+                chip_data=None,
+                fundamental_context=ctx_futu_fin_to,
+                metadata={"query_id": "q-futu-fin-to", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_futu_fin_to, report_language="zh") == (
+        "⚠️ 部分数据维度受限：基本面（超时），以下结论仅基于已获取数据。"
+    )
+
+    # 19. partial -> ok with only operating_cash_flow=100 (no revenue/net_profit_parent, no dividend)
+    # preserves prior dividend AND keeps partial + unresolved income_stmt:TimeoutError
+    next_ok_ocf_only = {
+        "market": "us",
+        "status": "ok",
+        "coverage": {"valuation": "ok", "growth": "ok", "earnings": "ok"},
+        "valuation": {"status": "ok", "data": {"pe_ratio": 25.0}, "errors": []},
+        "growth": {"status": "ok", "data": {"revenue_yoy": 10.0}, "errors": []},
+        "earnings": {
+            "status": "ok",
+            "data": {"financial_report": {"currency": "USD", "operating_cash_flow": 100.0}},
+            "errors": [],
+        },
+        "errors": [],
+    }
+    merged_ocf, changed_ocf = pipeline._merge_agent_fundamental_context_overlay(
+        prev_div_only, next_ok_ocf_only, code="AAPL"
+    )
+    assert changed_ocf is True
+    assert merged_ocf["coverage"]["earnings"] == "partial"
+    assert merged_ocf["earnings"]["status"] == "partial"
+    assert merged_ocf["earnings"]["data"]["dividend"]["ttm_cash_dividend_per_share"] == 1.0
+    assert merged_ocf["earnings"]["data"]["financial_report"]["operating_cash_flow"] == 100.0
+    assert "income_stmt:TimeoutError" in merged_ocf["earnings"]["errors"]
+    ov_ocf = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="AAPL",
+                stock_name="Apple",
+                market="us",
+                chip_data=None,
+                fundamental_context=merged_ocf,
+                metadata={"query_id": "q-ocf-only", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_ocf, report_language="zh") == (
+        "⚠️ 部分数据维度受限：基本面（超时），以下结论仅基于已获取数据。"
+    )

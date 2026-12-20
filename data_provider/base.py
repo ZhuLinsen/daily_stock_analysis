@@ -4335,8 +4335,6 @@ class DataFetcherManager:
                 if isinstance(err, str) and not err.startswith("import_yfinance:")
             ]
             remaining_gaps = _field_gaps(merged)
-            if yf_errors:
-                merged["_supplement_errors"] = list(yf_errors)
             if yf_errors and remaining_gaps:
                 merged["_supplement_gaps"] = remaining_gaps
             has_content = any(
@@ -4646,40 +4644,31 @@ class DataFetcherManager:
                 else "partial"
             )
         )
-        supplement_gaps = (
-            bundle_payload.get("_supplement_gaps")
-            if isinstance(bundle_payload.get("_supplement_gaps"), list)
-            else []
-        )
-        supplement_errors = (
-            [
-                str(err)
-                for err in bundle_payload.get("_supplement_errors", [])
-                if isinstance(err, str) and not err.startswith("import_yfinance:")
-            ]
-            if isinstance(bundle_payload.get("_supplement_errors"), list)
-            else []
-        )
-        if bundle_provider == "fundamental_bundle_futu":
-            unrecovered_errors: List[str] = []
-            if bundle_err:
-                unrecovered_errors.append(str(bundle_err))
-            unrecovered_errors.extend(supplement_errors)
-        else:
-            unrecovered_errors = [
-                str(err)
-                for err in non_cf_adapter_errors
-                if isinstance(err, str) and not err.startswith("import_yfinance:")
-            ]
+        unrecovered_errors = [
+            str(err)
+            for err in non_cf_adapter_errors
+            if isinstance(err, str) and not err.startswith("import_yfinance:")
+        ]
 
         def _err_category(err_text: str) -> str:
             low = err_text.strip().lower()
-            if low.startswith(("income_stmt:", "quarterly_income_stmt:")):
+            if low.startswith(
+                (
+                    "income_stmt:",
+                    "quarterly_income_stmt:",
+                    "futu_adapter:financials:",
+                    "financials:",
+                    "financials_income:",
+                    "financials_balance:",
+                )
+            ):
                 return "income"
-            if low.startswith(("cashflow:", "quarterly_cashflow:")):
+            if low.startswith(("cashflow:", "quarterly_cashflow:", "financials_cash_flow:")):
                 return "cashflow"
-            if low.startswith(("dividends:", "dividend_window:")):
+            if low.startswith(("dividends:", "dividend_window:", "futu_adapter:dividends_and_splits:")):
                 return "dividend"
+            if low.startswith("splits:"):
+                return "none"
             return "all"
 
         growth_matched_errors: List[str] = []

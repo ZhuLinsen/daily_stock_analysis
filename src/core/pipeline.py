@@ -4514,11 +4514,13 @@ class StockAnalysisPipeline:
             return False
         return False
 
-    @staticmethod
+    @classmethod
     def _merge_subblock_data(
+        cls,
+        b_key: str,
         prev_b: Optional[Dict[str, Any]],
         next_b: Dict[str, Any],
-    ) -> Dict[str, Any]:
+    ) -> Tuple[Dict[str, Any], List[str]]:
         merged_b = dict(next_b)
         prev_data = prev_b.get("data") if isinstance(prev_b, dict) else None
         next_data = next_b.get("data")
@@ -4536,32 +4538,69 @@ class StockAnalysisPipeline:
                     combined[k] = v
             merged_b["data"] = combined
 
-        # Retain unresolved partial-stage errors from prev_b when merged_b is still partial.
-        if str(merged_b.get("status") or "").strip().lower() == "partial" and isinstance(prev_b, dict):
-            prev_errs = prev_b.get("errors") if isinstance(prev_b.get("errors"), list) else []
+        unresolved_prev_errs: List[str] = []
+        if isinstance(prev_b, dict) and isinstance(prev_b.get("errors"), list):
+            next_st = str(next_b.get("status") or "").strip().lower()
             next_errs = list(merged_b.get("errors")) if isinstance(merged_b.get("errors"), list) else []
             data_view = combined if isinstance(combined, dict) else (next_data if isinstance(next_data, dict) else {})
             rep = data_view.get("financial_report") if isinstance(data_view.get("financial_report"), dict) else {}
             div = data_view.get("dividend")
-            for err in prev_errs:
-                if not isinstance(err, str) or err in next_errs:
+            for err in prev_b["errors"]:
+                if not isinstance(err, str):
                     continue
                 low = err.strip().lower()
-                if low.startswith(("income_stmt:", "quarterly_income_stmt:")):
-                    if (
+                if low.startswith(
+                    (
+                        "income_stmt:",
+                        "quarterly_income_stmt:",
+                        "futu_adapter:financials:",
+                        "financials:",
+                        "financials_income:",
+                        "financials_balance:",
+                    )
+                ):
+                    if b_key == "growth":
+                        if all(
+                            DataFetcherManager._has_meaningful_payload(data_view.get(f))
+                            for f in ("revenue_yoy", "net_profit_yoy", "gross_margin")
+                        ):
+                            continue
+                    elif (
                         DataFetcherManager._has_meaningful_payload(rep.get("revenue"))
                         and DataFetcherManager._has_meaningful_payload(rep.get("net_profit_parent"))
                     ):
                         continue
-                elif low.startswith(("cashflow:", "quarterly_cashflow:")):
-                    if DataFetcherManager._has_meaningful_payload(rep.get("operating_cash_flow")):
+                elif low.startswith(("cashflow:", "quarterly_cashflow:", "financials_cash_flow:")):
+                    if (
+                        DataFetcherManager._has_meaningful_payload(rep.get("operating_cash_flow"))
+                        or DataFetcherManager._has_meaningful_payload(rep.get("cashflow"))
+                        or DataFetcherManager._has_meaningful_payload(rep.get("cash_flow"))
+                    ):
                         continue
-                elif low.startswith(("dividends:", "dividend_window:")):
+                elif low.startswith(("dividends:", "dividend_window:", "futu_adapter:dividends_and_splits:")):
                     if DataFetcherManager._dividend_contract_has_values(div):
                         continue
-                next_errs.append(err)
-            merged_b["errors"] = next_errs
-        return merged_b
+                elif next_st in {"ok", "available"}:
+                    if b_key == "earnings":
+                        if (
+                            DataFetcherManager._has_meaningful_payload(rep.get("revenue"))
+                            and DataFetcherManager._has_meaningful_payload(rep.get("net_profit_parent"))
+                        ):
+                            continue
+                    elif b_key == "growth":
+                        if (
+                            DataFetcherManager._has_meaningful_payload(data_view.get("revenue_yoy"))
+                            and DataFetcherManager._has_meaningful_payload(data_view.get("net_profit_yoy"))
+                        ):
+                            continue
+                    elif cls._subblock_adds_meaningful_data(prev_b, next_b):
+                        continue
+                unresolved_prev_errs.append(err)
+                if err not in next_errs:
+                    next_errs.append(err)
+            if unresolved_prev_errs:
+                merged_b["errors"] = next_errs
+        return merged_b, unresolved_prev_errs
 
     @staticmethod
     def _is_synthetic_failed_subblock(
@@ -4665,7 +4704,8 @@ class StockAnalysisPipeline:
             prev_rank = rank_map.get(prev_b_st, 0)
             next_rank = rank_map.get(next_b_st, 0)
             should_upgrade = False
-            merge_partial_payload = False
+            candidate_b: Optional[Dict[str, Any]] = dict(next_b) if isinstance(next_b, dict) else None
+            effective_next_st = next_b_st
             is_synthetic_prev_b = (
                 self._is_synthetic_failed_subblock(prev_b, prev_b_st)
                 if isinstance(prev_b, dict)
@@ -4677,10 +4717,22 @@ class StockAnalysisPipeline:
             )
             if next_b_st == "not_supported":
                 should_upgrade = not prev_b_st or is_synthetic_prev_b
+            elif prev_b_st == "partial" and next_b_st in {"partial", "ok", "available"} and isinstance(prev_b, dict) and isinstance(next_b, dict):
+                merged_cand, unresolved_errs = self._merge_subblock_data(b_key, prev_b, next_b)
+                candidate_b = merged_cand
+                if unresolved_errs:
+                    effective_next_st = "partial"
+                    candidate_b["status"] = "partial"
+                    if not _has_timeout_error_marker(next_b.get("errors")) and self._subblock_adds_meaningful_data(
+                        prev_b, next_b
+                    ):
+                        should_upgrade = True
+                elif next_rank > prev_rank or (
+                    not _has_timeout_error_marker(next_b.get("errors"))
+                    and self._subblock_adds_meaningful_data(prev_b, next_b)
+                ):
+                    should_upgrade = True
             elif next_rank > prev_rank:
-                # Do not replace a populated block with an empty shell, and when upgrading
-                # partial -> ok over a block that had unresolved errors (e.g. dividend + income_stmt timeout),
-                # require actual non-metadata data recovery rather than pure currency/date metadata.
                 if (
                     next_b_st == "partial"
                     and isinstance(prev_b, dict)
@@ -4688,36 +4740,13 @@ class StockAnalysisPipeline:
                     and not (isinstance(next_b, dict) and self._has_non_metadata_payload(next_b.get("data")))
                 ):
                     should_upgrade = False
-                elif (
-                    prev_b_st == "partial"
-                    and next_b_st in {"ok", "available"}
-                    and isinstance(prev_b, dict)
-                    and isinstance(next_b, dict)
-                    and bool(prev_b.get("errors"))
-                    and not self._subblock_adds_meaningful_data(prev_b, next_b)
-                ):
-                    should_upgrade = False
                 else:
                     should_upgrade = True
-            elif (
-                prev_b_st == "partial"
-                and next_b_st == "partial"
-                and isinstance(prev_b, dict)
-                and isinstance(next_b, dict)
-                and not _has_timeout_error_marker(next_b.get("errors"))
-                and self._subblock_adds_meaningful_data(prev_b, next_b)
-            ):
-                should_upgrade = True
-                merge_partial_payload = True
 
             if should_upgrade:
-                if isinstance(next_b, dict):
-                    merged[b_key] = (
-                        self._merge_subblock_data(prev_b, next_b)
-                        if merge_partial_payload
-                        else dict(next_b)
-                    )
-                merged_cov[b_key] = next_b_st
+                if isinstance(candidate_b, dict):
+                    merged[b_key] = candidate_b
+                merged_cov[b_key] = effective_next_st
                 changed = True
 
         next_cf = next_ctx.get("capital_flow") if isinstance(next_ctx.get("capital_flow"), dict) else None
