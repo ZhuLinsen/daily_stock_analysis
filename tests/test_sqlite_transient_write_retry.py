@@ -99,6 +99,15 @@ class SqliteTransientWriteRetryTestCase(unittest.TestCase):
 
         self.assertEqual(mock_sleep.call_count, max_retries)
 
+    def test_sqlite_connection_uses_memory_temp_store(self) -> None:
+        """连接级 temp_store=MEMORY：大 upsert 的 statement journal 不再依赖系统临时目录"""
+        session = self.db.get_session()
+        try:
+            value = session.connection().exec_driver_sql("PRAGMA temp_store").scalar()
+        finally:
+            session.close()
+        self.assertEqual(int(value), 2)  # 2 = SQLITE_TEMP_STORE_MEMORY
+
 
 if __name__ == "__main__":
     unittest.main()

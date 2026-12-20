@@ -2458,6 +2458,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             cursor = dbapi_connection.cursor()
             try:
                 cursor.execute(f"PRAGMA busy_timeout={int(self._sqlite_busy_timeout_ms)}")
+                # Large batched upserts (e.g. stock_daily) use a statement
+                # journal, which with the default FILE temp store is created
+                # under the system temp directory. External file scanners or
+                # restricted temp dirs can block that file creation and
+                # surface as SQLITE_CANTOPEN ("unable to open database file")
+                # even though the database itself opens fine. Keep the temp
+                # store in memory; this workload's temp usage (statement
+                # journals, temp b-trees) is bounded and small.
+                cursor.execute("PRAGMA temp_store=MEMORY")
                 if self._sqlite_file_db and self._sqlite_wal_enabled:
                     cursor.execute("PRAGMA journal_mode=WAL")
             except Exception as exc:
