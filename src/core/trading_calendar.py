@@ -988,8 +988,6 @@ def is_session_daily_bar_unclosed(
         raw_local_time = ctx_map.get("market_local_time")
 
     if ctx_map is not None:
-        if ctx_map.get("is_partial_bar") is True:
-            return True
         if not market:
             raw_mkt = ctx_map.get("market")
             if isinstance(raw_mkt, str) and raw_mkt.strip():
@@ -1000,10 +998,13 @@ def is_session_daily_bar_unclosed(
 
     tz_name = MARKET_TIMEZONE[market]
     effective_dt: Optional[datetime] = None
+    has_explicit_time = False
     if raw_local_time is not None:
         effective_dt = _coerce_market_local_datetime(raw_local_time, tz_name)
+        has_explicit_time = effective_dt is not None
     if effective_dt is None and market_now is not None:
         effective_dt = _coerce_market_local_datetime(market_now, tz_name)
+        has_explicit_time = effective_dt is not None
     if effective_dt is None:
         effective_dt = get_market_now(market)
 
@@ -1032,5 +1033,7 @@ def is_session_daily_bar_unclosed(
         MarketPhase.LUNCH_BREAK,
         MarketPhase.CLOSING_AUCTION,
     }:
+        return True
+    if not has_explicit_time and ctx_map is not None and ctx_map.get("is_partial_bar") is True:
         return True
     return False

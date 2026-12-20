@@ -232,6 +232,11 @@ def _prepare_ohlcv_frame(df: pd.DataFrame) -> pd.DataFrame:
     if "date" in work.columns:
         from src.core.intraday_volume import normalize_daily_bar_dates
 
+        norm_dates = normalize_daily_bar_dates(work["date"])
+        if not bool(norm_dates.notna().all()):
+            work = work.loc[norm_dates.notna()].copy()
+        if work.empty:
+            return pd.DataFrame()
         work = work.sort_values("date", key=normalize_daily_bar_dates).reset_index(drop=True)
 
     work["close"] = pd.to_numeric(work["close"], errors="coerce")

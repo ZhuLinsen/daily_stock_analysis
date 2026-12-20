@@ -393,7 +393,11 @@ class StockTrendAnalyzer:
             from src.core.intraday_volume import normalize_daily_bar_dates
 
             attrs_backup = dict(df.attrs)
-            df = df.sort_values("date", key=normalize_daily_bar_dates).reset_index(drop=True)
+            norm_dates = normalize_daily_bar_dates(df["date"])
+            if not bool(norm_dates.notna().all()):
+                df = df.loc[norm_dates.notna()].copy()
+            if not df.empty:
+                df = df.sort_values("date", key=normalize_daily_bar_dates).reset_index(drop=True)
             df.attrs.update(attrs_backup)
 
         if df is None or df.empty or len(df) < 20:
@@ -639,8 +643,8 @@ class StockTrendAnalyzer:
             result.bias_ma20 = (price - result.ma20) / result.ma20 * 100
     
     @staticmethod
-    def _compute_verified_price_diff(df: pd.DataFrame) -> Tuple[Optional[float], bool]:
-        """Return ``(price_diff, latest_unclosed)`` using only verified closes or same-session ``pre_close``."""
+    def _compute_verified_price_diff(df: pd.DataFrame, *, code: str = "") -> Tuple[Optional[float], bool]:
+        """Return ``(price_diff, latest_unclosed)`` using same-session ``pre_close`` or contiguous verified closes."""
         unclosed_cols = ("is_partial", "is_partial_bar", "is_estimated", "is_synthetic", "realtime_augmented")
         has_marker_cols = any(col in df.columns for col in unclosed_cols)
         latest = df.iloc[-1]
@@ -653,6 +657,17 @@ class StockTrendAnalyzer:
         latest_close = latest.get("close") if hasattr(latest, "get") else None
         if latest_close is None or pd.isna(latest_close) or not math.isfinite(float(latest_close)):
             return None, latest_unclosed
+
+        # Prefer authoritative same-session pre_close whenever present on the latest row so
+        # a missing prior session bar in df never compares today's price against an older bar.
+        raw_pre_close = latest.get("pre_close") if hasattr(latest, "get") else None
+        if (
+            raw_pre_close is not None
+            and pd.notna(raw_pre_close)
+            and math.isfinite(float(raw_pre_close))
+            and float(raw_pre_close) > 0
+        ):
+            return float(latest_close) - float(raw_pre_close), latest_unclosed
 
         if len(df) >= 2:
             prev_row = df.iloc[-2]
@@ -669,16 +684,33 @@ class StockTrendAnalyzer:
                 and math.isfinite(float(prev_close))
                 and float(prev_close) > 0
             ):
-                return float(latest_close) - float(prev_close), latest_unclosed
+                if "date" in df.columns:
+                    from datetime import timedelta
+                    from data_provider.base import normalize_stock_code
+                    from src.core.intraday_volume import normalize_daily_bar_dates
+                    from src.core.trading_calendar import (
+                        _XCALS_AVAILABLE,
+                        get_exchange_sessions_in_range,
+                        get_market_for_stock,
+                    )
 
-        raw_pre_close = latest.get("pre_close") if hasattr(latest, "get") else None
-        if (
-            raw_pre_close is not None
-            and pd.notna(raw_pre_close)
-            and math.isfinite(float(raw_pre_close))
-            and float(raw_pre_close) > 0
-        ):
-            return float(latest_close) - float(raw_pre_close), latest_unclosed
+                    pair_dates = normalize_daily_bar_dates(pd.Series([prev_row.get("date"), latest.get("date")]))
+                    if bool(pair_dates.notna().all()):
+                        prev_d = pair_dates.iloc[0].date()
+                        latest_d = pair_dates.iloc[1].date()
+                        if latest_d <= prev_d:
+                            return None, latest_unclosed
+                        row_code = str(code or latest.get("code") or "").strip()
+                        mkt = get_market_for_stock(normalize_stock_code(row_code)) if row_code else None
+                        if _XCALS_AVAILABLE and mkt and (latest_d - prev_d).days > 1:
+                            between = get_exchange_sessions_in_range(
+                                mkt,
+                                prev_d + timedelta(days=1),
+                                latest_d - timedelta(days=1),
+                            )
+                            if between:
+                                return None, latest_unclosed
+                return float(latest_close) - float(prev_close), latest_unclosed
 
         return None, latest_unclosed
 
@@ -788,7 +820,7 @@ class StockTrendAnalyzer:
             result.volume_ratio_5d = None
             result.volume_trend = "成交量数据无法核实"
             return
-        price_diff, latest_unclosed = self._compute_verified_price_diff(df)
+        price_diff, latest_unclosed = self._compute_verified_price_diff(df, code=result.code)
         self._apply_intraday_or_partial_volume(
             df,
             result,
@@ -807,7 +839,7 @@ class StockTrendAnalyzer:
             result.volume_trend = "成交量数据无法核实"
             return
 
-        price_diff, latest_unclosed = self._compute_verified_price_diff(df)
+        price_diff, latest_unclosed = self._compute_verified_price_diff(df, code=result.code)
         if self._apply_intraday_or_partial_volume(
             df,
             result,

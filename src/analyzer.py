@@ -6077,16 +6077,29 @@ Output the complete Decision Dashboard in JSON format."""
             "amount": self._format_amount(today.get('amount')),
         }
 
-        if realtime and not realtime.get('is_stale_for_session'):
+        rt_ineligible = bool(
+            realtime
+            and (realtime.get('is_stale_for_session') or realtime.get('is_unverified_for_session'))
+        )
+        if realtime and not rt_ineligible:
+            rt_vr = (
+                'N/A'
+                if realtime.get('volume_ratio_suppressed') or realtime.get('volume_ratio') is None
+                else realtime.get('volume_ratio', 'N/A')
+            )
             snapshot.update({
                 "price": self._format_price(realtime.get('price')),
-                "volume_ratio": realtime.get('volume_ratio', 'N/A'),
+                "volume_ratio": rt_vr,
                 "turnover_rate": self._format_percent(realtime.get('turnover_rate')),
                 "source": getattr(realtime.get('source'), 'value', realtime.get('source', 'N/A')),
             })
-        elif realtime and realtime.get('is_stale_for_session'):
+        elif realtime and rt_ineligible:
             trend_ctx = context.get('trend_analysis') if isinstance(context.get('trend_analysis'), dict) else {}
-            aligned_vr = trend_ctx.get('volume_ratio_5d')
+            aligned_vr = (
+                None
+                if trend_ctx.get('volume_ratio_basis') == 'intraday_unavailable'
+                else trend_ctx.get('volume_ratio_5d')
+            )
             snapshot.update({
                 "price": self._format_price(close),
                 "volume_ratio": round(float(aligned_vr), 2) if isinstance(aligned_vr, (int, float)) else 'N/A',

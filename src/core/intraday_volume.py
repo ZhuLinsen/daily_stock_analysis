@@ -126,9 +126,15 @@ def normalize_daily_bar_dates(series: pd.Series) -> pd.Series:
     """
     values = []
     for raw in series:
-        if raw is None or (isinstance(raw, float) and math.isnan(raw)):
+        if raw is None or raw is pd.NaT:
             values.append(pd.NaT)
             continue
+        try:
+            if pd.isna(raw):
+                values.append(pd.NaT)
+                continue
+        except (TypeError, ValueError):
+            pass
         if isinstance(raw, datetime):
             values.append(pd.Timestamp(year=raw.year, month=raw.month, day=raw.day))
             continue
@@ -326,9 +332,48 @@ def clamp_db_analysis_context_to_cutoff(
         if today_dict
         else False
     )
+    yesterday_obj = context.get("yesterday")
+    yesterday_dict = yesterday_obj if isinstance(yesterday_obj, dict) else {}
+    yesterday_explicitly_unclosed = (
+        _is_explicitly_unclosed_row(yesterday_dict, tuple(yesterday_dict.keys()))
+        if yesterday_dict
+        else False
+    )
+
+    # StockDaily.to_dict() omits updated_at / is_partial_bar, so inspect underlying DB rows
+    # via cached_daily_frame before trusting a same-day or post-close cached context row.
+    if not (today_explicitly_unclosed or yesterday_explicitly_unclosed) and hasattr(db, "get_data_range"):
+        try:
+            from src.services.history_loader import cached_daily_frame
+
+            probe_start = ctx_date
+            yest_date_str = extract_quote_session_date({"session_date": yesterday_dict.get("date")})
+            if yest_date_str is not None:
+                try:
+                    probe_start = min(probe_start, date.fromisoformat(yest_date_str))
+                except ValueError:
+                    pass
+            probe_rows = db.get_data_range(code, probe_start, ctx_date)
+            if isinstance(probe_rows, list) and probe_rows:
+                probe_frame = cached_daily_frame(probe_rows)
+                if not probe_frame.empty and "is_partial_bar" in probe_frame.columns:
+                    partial_dates = {
+                        str(d)[:10]
+                        for d, is_part in zip(
+                            probe_frame["date"].tolist(),
+                            probe_frame["is_partial_bar"].fillna(False).astype(bool).tolist(),
+                        )
+                        if is_part
+                    }
+                    if ctx_date.isoformat() in partial_dates:
+                        today_explicitly_unclosed = True
+                    if yest_date_str is not None and yest_date_str in partial_dates:
+                        yesterday_explicitly_unclosed = True
+        except Exception:
+            pass
 
     # Check if a same-day allowed session bar is valid and not from the future relative to max_updated_at.
-    if allow_session_date is not None and ctx_date == allow_session_date:
+    if allow_session_date is not None and ctx_date == allow_session_date and not yesterday_explicitly_unclosed:
         future_stamp = False
         if max_updated_at is not None and hasattr(db, "get_data_range"):
             try:
@@ -341,7 +386,7 @@ def clamp_db_analysis_context_to_cutoff(
                 future_stamp = True
         if not future_stamp:
             return context
-    elif ctx_date <= max_closed_date and not today_explicitly_unclosed:
+    elif ctx_date <= max_closed_date and not today_explicitly_unclosed and not yesterday_explicitly_unclosed:
         return context
 
     if not enforce_strict:
@@ -588,19 +633,32 @@ def compute_us_intraday_rvol(
         return _unavailable("misaligned_today_intraday_bars", session_date=target_date)
 
     latest_grid_bar_start = grid_session_bars.index.max().to_pydatetime()
+    contiguous_grid_end = open_et
+    for grid_ts in grid_session_bars.index:
+        grid_dt = grid_ts.to_pydatetime()
+        if grid_dt == contiguous_grid_end:
+            contiguous_grid_end += bar_step
+        elif grid_dt > contiguous_grid_end:
+            break
+
+    # Any grid bar arriving after a missing grid slot (e.g. 09:30, 09:35, 09:50 with
+    # 09:40/09:45 missing) means today's minute series has a hole; fail closed rather
+    # than letting a gapped bar confirm a partial trailing bar or shorten the window.
+    if latest_grid_bar_start >= contiguous_grid_end:
+        return _unavailable("incomplete_today_intraday_bars", session_date=target_date)
+
     # A grid slot [t, t + interval_minutes) during an active session is confirmed
-    # complete only when a strictly newer grid-aligned bar >= t + interval_minutes
+    # complete only when its contiguous successor grid bar t + interval_minutes
     # has arrived (or an explicit provider cutoff proves regular-session close).
-    # Non-grid standalone ticks cannot advance latest_grid_bar_start, and exact
-    # wall-clock/provider boundary timestamps without a successor bar are rejected
-    # because delayed 5m feeds still carry an accumulating trailing slot at boundary.
     session_closed_by_provider = (
         provider_cutoff_et is not None and provider_cutoff_et >= close_et
     )
-    if not session_closed_by_provider and latest_grid_bar_start < clock_cutoff:
-        clock_cutoff = min(clock_cutoff, latest_grid_bar_start)
-        if int((clock_cutoff - open_et).total_seconds() // 60) < interval_minutes:
-            return _unavailable("opening_window_incomplete", session_date=target_date)
+    if not session_closed_by_provider:
+        contiguous_confirmed_cutoff = contiguous_grid_end - bar_step
+        if contiguous_confirmed_cutoff < clock_cutoff:
+            clock_cutoff = min(clock_cutoff, contiguous_confirmed_cutoff)
+            if int((clock_cutoff - open_et).total_seconds() // 60) < interval_minutes:
+                return _unavailable("opening_window_incomplete", session_date=target_date)
 
     today_bars = frame[(frame.index >= open_et) & (frame.index <= clock_cutoff - bar_step)]
     if today_bars.empty:

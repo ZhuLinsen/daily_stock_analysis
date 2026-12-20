@@ -275,7 +275,9 @@ def _compact_portfolio_risk(risk: dict, top_n: int = 10) -> dict:
 
 def _handle_get_realtime_quote(stock_code: str) -> dict:
     """Get real-time stock quote."""
-    from src.core.intraday_volume import aligned_quote_fields
+    from data_provider.base import normalize_stock_code
+    from src.core.intraday_volume import _US_TZ, aligned_quote_fields, extract_quote_session_date
+    from src.core.trading_calendar import get_market_for_stock, get_market_now, is_session_daily_bar_unclosed
     from src.services.history_loader import agent_intraday_volume_context
 
     manager = _get_fetcher_manager()
@@ -288,6 +290,21 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
             "note": "All data sources unavailable (network or circuit-breaker). Skip this tool and proceed with historical data only.",
         }
 
+    scoped_ctx = agent_intraday_volume_context(stock_code)
+    aligned_fields = aligned_quote_fields(scoped_ctx or {}, quote=quote)
+    if not aligned_fields and scoped_ctx is None:
+        market = get_market_for_stock(normalize_stock_code(stock_code))
+        if market == "us":
+            us_now = get_market_now("us")
+            if is_session_daily_bar_unclosed("us", market_now=us_now):
+                q_date = extract_quote_session_date(quote, market_tz=_US_TZ)
+                if q_date == us_now.date().isoformat():
+                    aligned_fields = {
+                        "volume_ratio": None,
+                        "volume_ratio_basis": "intraday_unavailable",
+                        "volume_ratio_session_date": q_date,
+                    }
+
     return {
         "code": quote.code,
         "name": quote.name,
@@ -297,10 +314,7 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         "volume": quote.volume,
         "amount": quote.amount,
         "volume_ratio": quote.volume_ratio,
-        **aligned_quote_fields(
-            agent_intraday_volume_context(stock_code) or {},
-            quote=quote,
-        ),
+        **aligned_fields,
         "turnover_rate": quote.turnover_rate,
         "amplitude": quote.amplitude,
         "open": quote.open_price,
@@ -490,6 +504,8 @@ def _handle_get_analysis_context(stock_code: str) -> dict:
     )
     from src.services.history_loader import agent_intraday_volume_context, get_frozen_target_date
 
+    from src.storage import DatabaseManager
+
     scoped_intraday_ctx = agent_intraday_volume_context(stock_code)
     frozen = get_frozen_target_date()
     today_obj = context.get("today") if isinstance(context, dict) else None
@@ -498,12 +514,24 @@ def _handle_get_analysis_context(stock_code: str) -> dict:
         and (today_obj.get("is_partial_bar") is True or today_obj.get("isPartialBar") is True)
     )
     if scoped_intraday_ctx is None:
-        if frozen is not None or today_marked_unclosed:
+        unclosed_cutoff = None
+        if frozen is None:
+            from src.agent.tools.analysis_tools import _resolve_unclosed_cutoff_date
+
+            unclosed_cutoff = _resolve_unclosed_cutoff_date(stock_code)
+        max_closed = frozen if frozen is not None else (unclosed_cutoff if unclosed_cutoff is not None else _date.max)
+        strict_clamp = bool(
+            isinstance(db, DatabaseManager)
+            or frozen is not None
+            or unclosed_cutoff is not None
+            or today_marked_unclosed
+        )
+        if strict_clamp:
             context = clamp_db_analysis_context_to_cutoff(
                 db,
                 stock_code,
                 context,
-                max_closed_date=frozen if frozen is not None else _date.max,
+                max_closed_date=max_closed,
                 allow_session_date=None,
                 enforce_strict=True,
             )

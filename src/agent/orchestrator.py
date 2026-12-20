@@ -2436,10 +2436,24 @@ class AgentOrchestrator:
                 if isinstance(realtime_dict, dict)
                 else None
             )
-            rt_session_mismatched = bool(
-                trend_vr_session is not None and rt_quote_session != trend_vr_session
+            rt_suppressed = bool(
+                isinstance(realtime_dict, dict)
+                and (
+                    realtime_dict.get("volume_ratio_suppressed")
+                    or realtime_dict.get("volume_ratio_basis") == "intraday_unavailable"
+                )
             )
-            if trend_vr_basis == "intraday_unavailable":
+            rt_session_mismatched = bool(
+                (trend_vr_session is not None and rt_quote_session != trend_vr_session)
+                or (
+                    isinstance(realtime_dict, dict)
+                    and (
+                        realtime_dict.get("is_stale_for_session")
+                        or realtime_dict.get("is_unverified_for_session")
+                    )
+                )
+            )
+            if trend_vr_basis == "intraday_unavailable" or rt_suppressed:
                 paired_volume_ratio = "N/A"
             elif trend_vr_basis == "intraday_rvol_5d":
                 paired_volume_ratio = (

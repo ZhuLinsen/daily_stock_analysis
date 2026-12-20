@@ -67,13 +67,67 @@ def _strip_explicitly_unclosed_rows(df):
     return filtered
 
 
+def _resolve_unclosed_cutoff_date(stock_code: str) -> Optional[date]:
+    """Return max proven-closed date when the stock's current trading session is unclosed, else ``None``."""
+    from datetime import timedelta
+    from data_provider.base import normalize_stock_code
+    from src.agent.tools.execution import get_tool_analysis_target
+    from src.core.trading_calendar import (
+        build_market_phase_context,
+        get_market_for_stock,
+        get_market_now,
+        is_session_daily_bar_unclosed,
+        resolve_pattern_closed_through,
+    )
+    from src.services.history_loader import get_frozen_target_date
+    from src.services.stock_list_parser import ParseStatus
+
+    target = get_tool_analysis_target(stock_code)
+    if target is not None and getattr(target, "asset_type", None) == ParseStatus.INDEX:
+        market = "cn"
+    else:
+        market = get_market_for_stock(normalize_stock_code(stock_code))
+        if not market and str(stock_code or "").strip().lower().startswith(("sh", "sz", "csi")):
+            market = "cn"
+    if not market:
+        return None
+    mkt_now = get_market_now(market)
+    if not is_session_daily_bar_unclosed(market, market_now=mkt_now):
+        return None
+    max_closed = mkt_now.date() - timedelta(days=1)
+    cal_cutoff = resolve_pattern_closed_through(
+        build_market_phase_context(market=market, current_time=mkt_now),
+        frozen_target=get_frozen_target_date(),
+    )
+    if cal_cutoff is not None and cal_cutoff < max_closed:
+        max_closed = cal_cutoff
+    return max_closed
+
+
+def _strip_unaligned_unclosed_bars(stock_code: str, df):
+    """Strip explicitly flagged partial bars AND live network bars from an active unclosed session."""
+    clean_df = _strip_explicitly_unclosed_rows(df)
+    if clean_df is None or getattr(clean_df, "empty", True) or "date" not in clean_df.columns:
+        return clean_df
+    max_closed = _resolve_unclosed_cutoff_date(stock_code)
+    if max_closed is None:
+        return clean_df
+    norm_dates = _date_sort_key(clean_df["date"])
+    keep_mask = norm_dates.isna() | (norm_dates.dt.date <= max_closed)
+    if bool(keep_mask.all()):
+        return clean_df
+    filtered = clean_df.loc[keep_mask].reset_index(drop=True)
+    filtered.attrs.update(clean_df.attrs)
+    return filtered
+
+
 def _with_scoped_intraday_volume(stock_code: str, df):
     """Reuse the active session only on its matching history; strip unaligned partial bars otherwise."""
     from src.services.history_loader import agent_intraday_volume_context
 
     scoped_ctx = agent_intraday_volume_context(stock_code)
     if scoped_ctx is None:
-        return _strip_explicitly_unclosed_rows(df), None
+        return _strip_unaligned_unclosed_bars(stock_code, df), None
     latest_bar_date = _extract_latest_bar_date(df)
     scoped_session_raw = scoped_ctx.get("session_date")
     scoped_session_date = None
@@ -83,10 +137,10 @@ def _with_scoped_intraday_volume(stock_code: str, df):
         except ValueError:
             scoped_session_date = None
     if scoped_session_date is None or latest_bar_date is None:
-        return _strip_explicitly_unclosed_rows(df), None
+        return _strip_unaligned_unclosed_bars(stock_code, df), None
     if latest_bar_date == scoped_session_date:
         return df, scoped_ctx
-    clean_df = _strip_explicitly_unclosed_rows(df)
+    clean_df = _strip_unaligned_unclosed_bars(stock_code, df)
     clean_latest_date = _extract_latest_bar_date(clean_df)
     partial = scoped_ctx.get("partial_bar")
     if (
@@ -140,7 +194,8 @@ def _handle_analyze_trend(stock_code: str) -> dict:
 
     source = getattr(df, "attrs", {}).get("_history_source")
     latest_bar_date = _extract_latest_bar_date(df)
-    effective_target = get_frozen_target_date() or date.today()
+    unclosed_cutoff = _resolve_unclosed_cutoff_date(stock_code) if scoped_intraday_ctx is None else None
+    effective_target = get_frozen_target_date() or unclosed_cutoff or date.today()
     is_stale = (source == "db_cache_stale") or (
         latest_bar_date is not None
         and source in ("db_cache", "db_cache_stale")

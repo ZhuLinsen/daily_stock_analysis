@@ -2751,6 +2751,471 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
             "2026-12-15",
         )
 
+    def test_codex_round2_adversarial_edge_cases_end_to_end(self):
+        """Regression suite for all 9 Codex Round-2 adversarial findings (#115)."""
+        from src.agent.orchestrator import AgentOrchestrator
+        from src.agent.tools.analysis_tools import (
+            _handle_analyze_trend,
+            _handle_get_volume_analysis,
+        )
+        from src.agent.tools.data_tools import (
+            _handle_get_analysis_context,
+            _handle_get_realtime_quote,
+        )
+        from src.analyzer import AnalysisResult, GeminiAnalyzer
+        from src.core.intraday_volume import compute_us_intraday_rvol, normalize_daily_bar_dates
+        from src.enums import ReportType
+        from src.core.trading_calendar import (
+            build_market_phase_context,
+            is_session_daily_bar_unclosed,
+        )
+        from src.quant_factors import compute_quant_factors
+        from src.services.history_service import HistoryService
+        from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult, VolumeStatus
+        from src.storage import DatabaseManager, StockDaily
+        from tests.test_pipeline_market_phase_context import _make_pipeline
+
+        full_pipe = _make_pipeline(agent_mode=False, save_context_snapshot=True)
+        full_pipe.trend_analyzer = StockTrendAnalyzer()
+        full_pipe.fetcher_manager.get_stock_name.return_value = "Micron Technology"
+
+        ny_tz = ZoneInfo("America/New_York")
+        sessions = self._mu_daily_sessions()
+        prior_sessions = sessions[:-1]
+
+        # 1. Gapped on-grid tick `[09:30=100, 09:35=20, 09:50=5]` at `09:52 ET` (missing 09:40/09:45)
+        # must NEVER let 09:50 confirm the partial 09:35=20 bar across a gap.
+        gapped_rows = []
+        for d in prior_sessions:
+            for idx in range(10):
+                ts = datetime(d.year, d.month, d.day, 9, 30, tzinfo=ny_tz) + timedelta(minutes=5 * idx)
+                gapped_rows.append({"ts": ts, "Volume": 100.0})
+        gapped_rows.extend(
+            [
+                {"ts": datetime(2026, 12, 16, 9, 30, tzinfo=ny_tz), "Volume": 100.0},
+                {"ts": datetime(2026, 12, 16, 9, 35, tzinfo=ny_tz), "Volume": 20.0},
+                {"ts": datetime(2026, 12, 16, 9, 50, tzinfo=ny_tz), "Volume": 5.0},
+            ]
+        )
+        gapped_df = pd.DataFrame(gapped_rows).set_index("ts")
+        rvol_gapped = compute_us_intraday_rvol(
+            gapped_df,
+            market_now=datetime(2026, 12, 16, 9, 52, 0, tzinfo=ny_tz),
+            session_date=date(2026, 12, 16),
+        )
+        self.assertEqual(rvol_gapped.basis, "intraday_unavailable")
+        self.assertIsNone(rvol_gapped.ratio)
+        self.assertEqual(rvol_gapped.reason, "incomplete_today_intraday_bars")
+
+        # 2 & 3. Real SQLite DB with closed bars through 12-15 (close=100, vol=1000) + unclosed
+        # 12-16 row cached at 11:10 ET (close=130, vol=400):
+        #   - Finding #2: `_XCALS_AVAILABLE=False` + `ENABLE_REALTIME_QUOTE=false` at `11:15 ET` clamps to `12-15`.
+        #   - Finding #3: Post-close (`17:15 ET`) reading that `11:10 ET` unclosed `12-16` row clamps `get_analysis_context`
+        #     and `_clamp_analysis_context_to_closed_bar` to `12-15` (`1.00`, not `130` / `0.40`).
+        DatabaseManager.reset_instance()
+        mem_db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            with mem_db.get_session() as sess:
+                b_days = pd.bdate_range(end="2026-12-15", periods=35)
+                for idx, ts in enumerate(b_days):
+                    d_val = ts.date()
+                    c_val = 100.0 if d_val == date(2026, 12, 15) else 95.0 + idx * 0.2
+                    sess.add(
+                        StockDaily(
+                            code="MU",
+                            date=d_val,
+                            open=c_val - 0.5,
+                            high=c_val + 0.5,
+                            low=c_val - 1.0,
+                            close=c_val,
+                            volume=1000,
+                            amount=100_000.0,
+                            pct_chg=0.5,
+                            updated_at=datetime(d_val.year, d_val.month, d_val.day, 17, 0, tzinfo=ny_tz)
+                            .astimezone()
+                            .replace(tzinfo=None),
+                        )
+                    )
+                sess.add(
+                    StockDaily(
+                        code="MU",
+                        date=date(2026, 12, 16),
+                        open=101.0,
+                        high=131.0,
+                        low=100.5,
+                        close=130.0,
+                        volume=400,
+                        amount=52_000.0,
+                        pct_chg=30.0,
+                        updated_at=datetime(2026, 12, 16, 11, 10, tzinfo=ny_tz)
+                        .astimezone()
+                        .replace(tzinfo=None),
+                    )
+                )
+                sess.commit()
+
+            now_1115 = datetime(2026, 12, 16, 11, 15, tzinfo=ny_tz)
+            full_pipe.db = mem_db
+            full_pipe.config.enable_realtime_quote = False
+            full_pipe.config.enable_realtime_technical_indicators = True
+            captured_no_xcals_ctx = {}
+
+            def _capture_no_xcals(ctx, *_args, **_kwargs):
+                captured_no_xcals_ctx.update(ctx)
+                return AnalysisResult(
+                    code="MU",
+                    name="Micron Technology",
+                    sentiment_score=60,
+                    trend_prediction="震荡",
+                    operation_advice="观望",
+                    analysis_summary="ok",
+                    success=True,
+                )
+
+            full_pipe.analyzer.analyze.side_effect = _capture_no_xcals
+            with patch("src.core.trading_calendar._XCALS_AVAILABLE", False), \
+                 patch("src.core.pipeline.get_market_now", return_value=now_1115), \
+                 patch("src.core.trading_calendar.get_market_now", return_value=now_1115), \
+                 patch("src.agent.tools.data_tools._get_db", return_value=mem_db):
+                res_no_xcals = full_pipe.analyze_stock("MU", report_type=ReportType.SIMPLE, query_id="q-no-xcals")
+                tool_ctx_no_xcals = _handle_get_analysis_context("MU")
+            self.assertIsNotNone(res_no_xcals)
+            self.assertEqual(str(captured_no_xcals_ctx["today"]["date"])[:10], "2026-12-15")
+            self.assertEqual(captured_no_xcals_ctx["today"]["close"], 100.0)
+            self.assertAlmostEqual(captured_no_xcals_ctx["trend_analysis"]["volume_ratio_5d"], 1.0, places=2)
+            self.assertEqual(str(tool_ctx_no_xcals["today"]["date"])[:10], "2026-12-15")
+            self.assertEqual(tool_ctx_no_xcals["today"]["close"], 100.0)
+
+            # Finding #3: Post-close (17:15 ET) with _XCALS_AVAILABLE=True reading the 11:10 ET unclosed 12-16 cache row.
+            now_1715 = datetime(2026, 12, 16, 17, 15, tzinfo=ny_tz)
+            phase_1715 = build_market_phase_context(market="us", current_time=now_1715).to_dict()
+            raw_db_ctx = mem_db.get_analysis_context("MU")
+            self.assertEqual(str(raw_db_ctx["today"]["date"])[:10], "2026-12-16")
+            full_pipe.config.enable_realtime_quote = True
+            full_pipe.config.enable_realtime_technical_indicators = True
+            clamped_1715 = full_pipe._clamp_analysis_context_to_closed_bar("MU", raw_db_ctx, phase_1715)
+            self.assertEqual(str(clamped_1715["today"]["date"])[:10], "2026-12-15")
+            self.assertEqual(clamped_1715["today"]["close"], 100.0)
+            self.assertAlmostEqual(clamped_1715["volume_change_ratio"], 1.0, places=2)
+            from src.core.trading_calendar import get_market_now as _real_get_market_now
+            from src.services.history_loader import reset_frozen_target_date, set_frozen_target_date
+
+            with patch(
+                "src.core.trading_calendar.get_market_now",
+                side_effect=lambda mkt, current_time=None: _real_get_market_now(
+                    mkt, current_time=now_1715 if current_time is None else current_time
+                ),
+            ), \
+                 patch("src.agent.tools.data_tools._get_db", return_value=mem_db), \
+                 patch("src.storage.get_db", return_value=mem_db):
+                # Test get_analysis_context standalone (frozen=None) AND inside frozen 2026-12-16 post-close scope.
+                tool_ctx_1715_standalone = _handle_get_analysis_context("MU")
+                tok_1715 = set_frozen_target_date(date(2026, 12, 16))
+                try:
+                    tool_ctx_1715 = _handle_get_analysis_context("MU")
+                    trend_1715 = _handle_analyze_trend("MU")
+                    vol_1715 = _handle_get_volume_analysis("MU", days=10)
+                finally:
+                    reset_frozen_target_date(tok_1715)
+            self.assertEqual(str(tool_ctx_1715_standalone["today"]["date"])[:10], "2026-12-15")
+            self.assertEqual(str(tool_ctx_1715["today"]["date"])[:10], "2026-12-15")
+            self.assertEqual(tool_ctx_1715["today"]["close"], 100.0)
+            self.assertAlmostEqual(tool_ctx_1715["volume_change_ratio"], 1.0, places=2)
+            self.assertEqual(trend_1715["data_date"], "2026-12-15")
+            self.assertAlmostEqual(trend_1715["volume_ratio_5d"], 1.0, places=2)
+            self.assertAlmostEqual(vol_1715["volume_ratio_vs_5d"], 1.0, places=2)
+        finally:
+            self.pipeline.config.enable_realtime_quote = True
+            self.pipeline.config.enable_realtime_technical_indicators = True
+            DatabaseManager.reset_instance()
+
+        # 4. Standalone Agent Chat cold-cache network fallback (no agent_volume_scope, no frozen_target_date)
+        # during live US intraday (`11:15 ET`): live network daily row `12-16` (`vol=400`, no `is_partial_bar` col)
+        # must NEVER produce `0.40`/`0.45` fake shrinkage in `analyze_trend`, `get_volume_analysis`, or `get_realtime_quote`.
+        DatabaseManager.reset_instance()
+        cold_db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            live_dates = list(pd.bdate_range(end="2026-12-15", periods=25)) + [pd.Timestamp("2026-12-16")]
+            live_net_df = pd.DataFrame(
+                {
+                    "date": [ts.date().isoformat() for ts in live_dates],
+                    "open": [100.0 for _ in live_dates],
+                    "high": [102.0 for _ in live_dates[:-1]] + [112.0],
+                    "low": [99.0 for _ in live_dates],
+                    "close": [100.0 for _ in live_dates[:-1]] + [110.0],
+                    "volume": [1000 for _ in live_dates[:-1]] + [400],
+                    "amount": [100_000.0 for _ in live_dates],
+                    "pct_chg": [0.5 for _ in live_dates[:-1]] + [10.0],
+                    "volume_ratio": [1.0 for _ in live_dates[:-1]] + [0.4],
+                }
+            )
+            fake_mgr = MagicMock()
+            fake_mgr.get_daily_data.return_value = (live_net_df.copy(), "YfinanceFetcher")
+            fake_mgr.get_realtime_quote.return_value = UnifiedRealtimeQuote(
+                code="MU",
+                name="Micron Technology",
+                source=RealtimeSource.LONGBRIDGE,
+                price=110.0,
+                change_pct=10.0,
+                volume=400,
+                volume_ratio=0.40,
+                quote_date="2026-12-16",
+            )
+            with patch("src.storage.get_db", return_value=cold_db), \
+                 patch("src.services.history_loader._get_fetcher_manager", return_value=fake_mgr), \
+                 patch("src.agent.tools.data_tools._get_fetcher_manager", return_value=fake_mgr), \
+                 patch("src.core.trading_calendar.get_market_now", return_value=now_1115):
+                cold_trend = _handle_analyze_trend("MU")
+                cold_vol = _handle_get_volume_analysis("MU", days=10)
+                cold_rt = _handle_get_realtime_quote("MU")
+            self.assertEqual(cold_trend["data_date"], "2026-12-15")
+            self.assertFalse(cold_trend["is_stale"])
+            self.assertAlmostEqual(cold_trend["volume_ratio_5d"], 1.0, places=2)
+            self.assertNotEqual(cold_trend["volume_status"], VolumeStatus.SHRINK_VOLUME_UP.value)
+            self.assertAlmostEqual(cold_vol["volume_ratio_vs_5d"], 1.0, places=2)
+            self.assertIsNone(cold_rt["volume_ratio"])
+            self.assertEqual(cold_rt["volume_ratio_basis"], "intraday_unavailable")
+        finally:
+            DatabaseManager.reset_instance()
+
+        # 5 & 6. Dateless quote notification snapshot (`is_unverified_for_session`), stale quote `result.current_price`
+        # isolation, AND `ENABLE_REALTIME_QUOTE=true` + `ENABLE_REALTIME_TECHNICAL_INDICATORS=false` suppression across
+        # Agent dashboard + real SQLite `HistoryService.get_history_list()`.
+        phase_1115 = build_market_phase_context(market="us", current_time=now_1115).to_dict()
+        dateless_quote = UnifiedRealtimeQuote(
+            code="MU",
+            name="Micron Technology",
+            source=RealtimeSource.FALLBACK,
+            price=100.0,
+            change_pct=-1.0,
+            volume_ratio=0.40,
+            quote_date=None,
+            provider_timestamp=None,
+        )
+        dateless_enh = self.pipeline._enhance_context(
+            {
+                "code": "MU",
+                "date": "2026-12-16",
+                "today": {"date": "2026-12-16", "open": 105.0, "high": 131.0, "low": 104.0, "close": 130.0, "volume": 1600, "pct_chg": 5.5},
+                "yesterday": {"date": "2026-12-15", "close": 123.22, "volume": 3000},
+            },
+            dateless_quote,
+            None,
+            TrendAnalysisResult(
+                code="MU",
+                current_price=130.0,
+                ma5=120.0,
+                ma10=118.0,
+                ma20=115.0,
+                volume_status=VolumeStatus.HEAVY_VOLUME_UP,
+                volume_ratio_5d=1.60,
+                volume_ratio_basis="intraday_rvol_5d",
+                volume_ratio_session_date="2026-12-16",
+            ),
+            stock_name="Micron Technology",
+            fundamental_context={"status": "not_supported"},
+            market_phase_context=phase_1115,
+        )
+        self.assertTrue(dateless_enh["realtime"].get("is_unverified_for_session"))
+        dateless_snap = GeminiAnalyzer.__new__(GeminiAnalyzer)._build_market_snapshot(dateless_enh)
+        self.assertEqual(dateless_snap["price"], "130.00")
+        self.assertEqual(dateless_snap["volume_ratio"], 1.6)
+
+        # Explicit stale quote (`12-15`, price=100.0, change_pct=-1.0) when DB only has `12-15` must NOT stamp
+        # `100.0` / `-1.0` onto `result.current_price` / `result.change_pct` during `12-16` intraday.
+        DatabaseManager.reset_instance()
+        stale_db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            with stale_db.get_session() as sess:
+                for idx, ts in enumerate(pd.bdate_range(end="2026-12-15", periods=25)):
+                    d_val = ts.date()
+                    sess.add(
+                        StockDaily(
+                            code="MU",
+                            date=d_val,
+                            open=100.0,
+                            high=101.0,
+                            low=99.0,
+                            close=100.0,
+                            volume=1000,
+                            amount=100_000.0,
+                            pct_chg=0.0,
+                            updated_at=datetime(d_val.year, d_val.month, d_val.day, 17, 0, tzinfo=ny_tz)
+                            .astimezone()
+                            .replace(tzinfo=None),
+                        )
+                    )
+                sess.commit()
+
+            stale_q = UnifiedRealtimeQuote(
+                code="MU",
+                name="Micron Technology",
+                source=RealtimeSource.FALLBACK,
+                price=100.0,
+                change_pct=-1.0,
+                volume_ratio=0.95,
+                quote_date="2026-12-15",
+            )
+            full_pipe.db = stale_db
+            full_pipe.config.enable_realtime_quote = True
+            full_pipe.config.enable_realtime_technical_indicators = True
+            full_pipe.fetcher_manager.get_realtime_quote.return_value = stale_q
+            full_pipe.fetcher_manager.get_stock_name.return_value = "Micron Technology"
+            full_pipe.analyzer.analyze.side_effect = None
+            full_pipe.analyzer.analyze.return_value = AnalysisResult(
+                code="MU",
+                name="Micron Technology",
+                sentiment_score=55,
+                trend_prediction="震荡",
+                operation_advice="观望",
+                analysis_summary="ok",
+                success=True,
+            )
+            with patch("src.core.pipeline.get_market_now", return_value=now_1115), \
+                 patch("src.core.trading_calendar.get_market_now", return_value=now_1115):
+                stale_res = full_pipe.analyze_stock("MU", report_type=ReportType.SIMPLE, query_id="q-stale-price")
+            self.assertIsNotNone(stale_res)
+            self.assertIsNone(stale_res.current_price)
+            self.assertIsNone(stale_res.change_pct)
+
+            # Finding #6: ENABLE_REALTIME_QUOTE=true & ENABLE_REALTIME_TECHNICAL_INDICATORS=false at 11:15 ET
+            today_raw_q = UnifiedRealtimeQuote(
+                code="MU",
+                name="Micron Technology",
+                source=RealtimeSource.LONGBRIDGE,
+                price=130.0,
+                change_pct=30.0,
+                volume=400,
+                volume_ratio=0.40,
+                quote_date="2026-12-16",
+            )
+            full_pipe.config.enable_realtime_quote = True
+            full_pipe.config.enable_realtime_technical_indicators = False
+            full_pipe.fetcher_manager.get_realtime_quote.return_value = today_raw_q
+            with patch("src.core.pipeline.get_market_now", return_value=now_1115), \
+                 patch("src.core.trading_calendar.get_market_now", return_value=now_1115):
+                res_rt_no_tech = full_pipe.analyze_stock(
+                    "MU", report_type=ReportType.SIMPLE, query_id="q-rt-no-tech-normal"
+                )
+            self.assertIsNotNone(res_rt_no_tech)
+            self.assertEqual(res_rt_no_tech.current_price, 130.0)
+
+            from src.agent.protocols import AgentContext
+
+            orch_ctx_no_tech = AgentContext(query="Analyze MU", stock_code="MU", stock_name="Micron")
+            orch_ctx_no_tech.meta["report_language"] = "en"
+            orch_ctx_no_tech.set_data(
+                "trend_result",
+                {
+                    "current_price": 100.0,
+                    "ma5": 100.0,
+                    "ma10": 100.0,
+                    "ma20": 100.0,
+                    "bias_ma5": 0.0,
+                    "volume_status": VolumeStatus.NORMAL.value,
+                    "volume_ratio_5d": 1.0,
+                    "volume_ratio_basis": "daily_5d",
+                },
+            )
+            orch_ctx_no_tech.set_data(
+                "realtime_quote",
+                {
+                    "price": 130.0,
+                    "volume_ratio": None,
+                    "volume_ratio_basis": "intraday_unavailable",
+                    "volume_ratio_session_date": "2026-12-16",
+                    "volume_ratio_suppressed": True,
+                    "quote_date": "2026-12-16",
+                },
+            )
+            orch_rt_no_tech = AgentOrchestrator.__new__(AgentOrchestrator)._build_data_perspective(
+                orch_ctx_no_tech,
+                {},
+            )
+            self.assertEqual(orch_rt_no_tech["volume_analysis"]["volume_ratio"], "N/A")
+            self.assertEqual(orch_rt_no_tech["volume_analysis"]["volume_status"], "Normal Volume")
+
+            hist_svc = HistoryService(db_manager=stale_db)
+            hist_items = hist_svc.get_history_list(stock_code="MU", page=1, limit=10)["items"]
+            by_qid = {item["query_id"]: item for item in hist_items}
+            self.assertIn("q-rt-no-tech-normal", by_qid)
+            self.assertIsNone(by_qid["q-rt-no-tech-normal"]["volume_ratio"])
+        finally:
+            self.pipeline.config.enable_realtime_quote = True
+            self.pipeline.config.enable_realtime_technical_indicators = True
+            DatabaseManager.reset_instance()
+
+        # 7. Missing prior session (`12-15` absent, so `df.iloc[-2]` is `12-14` close=100.0) with verified flat quote
+        # (`price=110.0, pre_close=110.0, change_pct=0.0`) must emit `SHRINK_VOLUME_FLAT` (not `SHRINK_VOLUME_UP`),
+        # and without `pre_close` across the `12-14 -> 12-16` gap must emit direction-neutral `SHRINK_VOLUME`.
+        gapped_sessions = [d for d in sessions if d != date(2026, 12, 15)]
+        gapped_daily_df = pd.DataFrame(
+            {
+                "date": gapped_sessions,
+                "open": [100.0 for _ in gapped_sessions[:-1]] + [110.0],
+                "high": [101.0 for _ in gapped_sessions[:-1]] + [111.0],
+                "low": [99.0 for _ in gapped_sessions[:-1]] + [109.0],
+                "close": [100.0 for _ in gapped_sessions[:-1]] + [110.0],
+                "volume": [1000 for _ in gapped_sessions[:-1]] + [600],
+            }
+        )
+        gapped_with_pre = gapped_daily_df.copy()
+        gapped_with_pre["pre_close"] = [None for _ in gapped_sessions[:-1]] + [110.0]
+        gapped_with_pre.attrs["intraday_volume_context"] = {
+            "ratio": 0.60,
+            "basis": "intraday_rvol_5d",
+            "window_label": "09:30-11:15 ET",
+            "session_date": "2026-12-16",
+        }
+        flat_gap_res = StockTrendAnalyzer().analyze(gapped_with_pre, "MU")
+        self.assertEqual(flat_gap_res.volume_status, VolumeStatus.SHRINK_VOLUME_FLAT)
+
+        gapped_no_pre = gapped_daily_df.copy()
+        gapped_no_pre.attrs["intraday_volume_context"] = {
+            "ratio": 0.60,
+            "basis": "intraday_rvol_5d",
+            "window_label": "09:30-11:15 ET",
+            "session_date": "2026-12-16",
+        }
+        neutral_gap_res = StockTrendAnalyzer().analyze(gapped_no_pre, "MU")
+        self.assertEqual(neutral_gap_res.volume_status, VolumeStatus.SHRINK_VOLUME)
+
+        # 8. Forced manual `analysis_phase="intraday"` at `17:15 ET` (`postmarket`) must recognize physical bar completion.
+        forced_intraday_1715 = build_market_phase_context(
+            market="us",
+            current_time=now_1715,
+            analysis_phase="intraday",
+        ).to_dict()
+        self.assertFalse(is_session_daily_bar_unclosed("us", phase_context=forced_intraday_1715))
+        closed_full_df = _make_us_daily_df(sessions, full_day_volume=1000, last_day_volume=1600)
+        with patch("src.core.pipeline.get_market_now", return_value=now_1715):
+            post_close_df = self.pipeline._apply_us_intraday_volume_context(
+                closed_full_df,
+                "MU",
+                market="us",
+                market_phase_context=forced_intraday_1715,
+            )
+        self.assertNotIn("intraday_volume_context", post_close_df.attrs)
+        post_close_trend = StockTrendAnalyzer().analyze(post_close_df, "MU")
+        self.assertEqual(post_close_trend.volume_ratio_basis, "daily_5d")
+        self.assertAlmostEqual(post_close_trend.volume_ratio_5d, 1.6, places=2)
+
+        # 9. `pd.NaT` in `date` column must not crash `normalize_daily_bar_dates`, `StockTrendAnalyzer`, or `compute_quant_factors`.
+        nat_df = pd.concat(
+            [
+                closed_full_df,
+                pd.DataFrame([{"date": pd.NaT, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.0, "volume": 10}]),
+            ],
+            ignore_index=True,
+        )
+        norm_nat = normalize_daily_bar_dates(nat_df["date"])
+        self.assertTrue(pd.isna(norm_nat.iloc[-1]))
+        nat_trend = StockTrendAnalyzer().analyze(nat_df, "MU")
+        self.assertEqual(nat_trend.current_price, float(closed_full_df.iloc[-1]["close"]))
+        self.assertAlmostEqual(nat_trend.volume_ratio_5d, 1.6, places=2)
+        nat_qf = compute_quant_factors(nat_df, "MU")
+        self.assertTrue(nat_qf.to_dict()["sufficient_data"])
+
 
 if __name__ == "__main__":
     unittest.main()

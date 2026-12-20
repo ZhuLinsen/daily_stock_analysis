@@ -477,10 +477,52 @@ def load_history_df(
         if df is not None and not df.empty:
             fetched_latest_date = date.min
             if "date" in df.columns:
-                parsed_dates = pd.to_datetime(df["date"], errors="coerce").dt.date
-                valid_dates = parsed_dates.dropna()
+                from data_provider.base import normalize_stock_code
+                from src.core.intraday_volume import normalize_daily_bar_dates
+                from src.core.trading_calendar import (
+                    build_market_phase_context,
+                    get_market_for_stock,
+                    get_market_now,
+                    is_session_daily_bar_unclosed,
+                    resolve_pattern_closed_through,
+                )
+                from src.services.stock_list_parser import ParseStatus
+
+                norm_dates = normalize_daily_bar_dates(df["date"])
+                valid_dates = norm_dates.dropna()
                 if not valid_dates.empty:
-                    fetched_latest_date = valid_dates.max()
+                    fetched_latest_date = valid_dates.iloc[-1].date() if len(valid_dates) == 1 else max(ts.date() for ts in valid_dates)
+                if analysis_target is not None and getattr(analysis_target, "asset_type", None) == ParseStatus.INDEX:
+                    mkt = "cn"
+                else:
+                    mkt = get_market_for_stock(normalize_stock_code(stock_code))
+                    if not mkt and str(stock_code or "").strip().lower().startswith(("sh", "sz", "csi")):
+                        mkt = "cn"
+                if mkt:
+                    mkt_now = get_market_now(mkt)
+                    if is_session_daily_bar_unclosed(mkt, market_now=mkt_now):
+                        cal_cutoff = resolve_pattern_closed_through(
+                            build_market_phase_context(market=mkt, current_time=mkt_now),
+                            frozen_target=get_frozen_target_date(),
+                        )
+                        max_closed = mkt_now.date() - timedelta(days=1)
+                        if cal_cutoff is not None and cal_cutoff < max_closed:
+                            max_closed = cal_cutoff
+                        unclosed_mask = norm_dates.notna() & (norm_dates.dt.date > max_closed)
+                        if bool(unclosed_mask.any()):
+                            df = df.copy()
+                            existing_partial = (
+                                df["is_partial_bar"].fillna(False).astype(bool)
+                                if "is_partial_bar" in df.columns
+                                else pd.Series(False, index=df.index)
+                            )
+                            df["is_partial_bar"] = existing_partial | unclosed_mask
+                            if "volume_ratio" in df.columns:
+                                vr_list = [
+                                    None if is_unc else finite_volume_ratio(val)
+                                    for val, is_unc in zip(df["volume_ratio"].tolist(), unclosed_mask.tolist())
+                                ]
+                                df["volume_ratio"] = pd.Series(vr_list, index=df.index, dtype=object)
             if not df.empty and (
                 db_df is None
                 or (fetched_latest_date, len(df)) >= (db_latest_date, len(db_df))
