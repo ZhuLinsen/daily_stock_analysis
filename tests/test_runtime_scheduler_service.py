@@ -3046,6 +3046,15 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 f'{{"error":"socks5h://user:abc;{socks_pwd}@proxy.invalid:1080"}}'
             ),
         )
+        semi_multi_url = CustomWebhookSender._sanitize_error_text(
+            f"https://gateway.invalid/push;https://api.day.app/{dedicated_redir_secret}"
+        )
+        self.assertNotIn(dedicated_redir_secret, semi_multi_url)
+        self.assertIn("https://api.day.app/[REDACTED]", semi_multi_url)
+        semi_multi_warn = _sanitize_worker_text(
+            f"Failed to parse headers (url=http://gateway.invalid:80/push;https://api.day.app/{dedicated_redir_secret})"
+        )
+        self.assertNotIn(dedicated_redir_secret, semi_multi_warn)
         self.assertNotIn(
             socks_pwd,
             _sanitize_worker_text(f"proxy connect socks5://user:abc;{socks_pwd}@proxy.invalid:1080"),

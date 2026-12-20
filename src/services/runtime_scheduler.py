@@ -212,7 +212,7 @@ _WORKER_URL_USERINFO_SECRET = re.compile(
     re.IGNORECASE,
 )
 _WORKER_URL_ASSIGN_SECRET = re.compile(
-    r"(\burl=)((?:https?|socks[45][ah]?)://[^\s'\"\)\],]+)",
+    r"(\burl=)((?:https?|socks[45][ah]?)://(?:(?!;(?:url=)?(?:https?|socks[45][ah]?)://)[^\s'\"\)\],])+)",
     re.IGNORECASE,
 )
 _WORKER_WITH_URL_SECRET = re.compile(

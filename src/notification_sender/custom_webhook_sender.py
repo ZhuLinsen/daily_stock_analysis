@@ -445,7 +445,7 @@ class CustomWebhookSender:
             return f"{cls._mask_url_for_log(stripped)}{trailing}"
 
         sanitized = re.sub(
-            r"(?i)(?:https?|socks[45][ah]?)://[^\s\"'\\<>\)\],]+",
+            r"(?i)(?:https?|socks[45][ah]?)://(?:(?!;(?:https?|socks[45][ah]?)://)[^\s\"'\\<>\)\],])+",
             _mask_url_match,
             sanitized,
         )
