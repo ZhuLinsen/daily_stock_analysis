@@ -885,7 +885,7 @@ def classify_tool_outcome(
     # Freshness (affirmative metadata only)
     explicit_fresh = payload.get("freshness")
     is_stale_flag = any(
-        payload.get(k) is True for k in ("is_stale", "price_stale", "fx_stale", "stale")
+        payload.get(k) is True for k in ("is_stale", "price_stale", "fx_stale", "stale", "is_stale_for_session")
     ) or "stale" in source_lower
     is_fresh_flag = any(
         payload.get(k) is False for k in ("is_stale", "price_stale", "stale")

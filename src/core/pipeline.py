@@ -2588,7 +2588,12 @@ class StockAnalysisPipeline:
             if isinstance(initial_context.get("realtime_quote"), dict) and (
                 intraday_volume_context is not None or agent_us_unclosed
             ):
-                from src.core.intraday_volume import _US_TZ, aligned_quote_fields, extract_quote_session_date
+                from src.core.intraday_volume import (
+                    _US_TZ,
+                    aligned_quote_fields,
+                    extract_quote_session_date,
+                    isolate_ineligible_us_quote_dict,
+                )
 
                 rt_dict = dict(initial_context["realtime_quote"])
                 target_sd = str(
@@ -2604,9 +2609,21 @@ class StockAnalysisPipeline:
                         if aligned_rt.get("volume_ratio") is None:
                             rt_dict["volume_ratio_suppressed"] = True
                     elif rt_q_date is not None and rt_q_date != target_sd:
-                        rt_dict["is_stale_for_session"] = True
+                        rt_dict = isolate_ineligible_us_quote_dict(
+                            rt_dict,
+                            target_session_date=target_sd,
+                            resolved_quote_date=rt_q_date,
+                            is_stale_for_session=True,
+                            is_unverified_for_session=False,
+                        )
                     elif rt_q_date is None:
-                        rt_dict["is_unverified_for_session"] = True
+                        rt_dict = isolate_ineligible_us_quote_dict(
+                            rt_dict,
+                            target_session_date=target_sd,
+                            resolved_quote_date=None,
+                            is_stale_for_session=False,
+                            is_unverified_for_session=True,
+                        )
                 elif agent_us_unclosed:
                     if rt_q_date is not None and rt_q_date == target_sd:
                         rt_dict["volume_ratio"] = None
@@ -2614,9 +2631,21 @@ class StockAnalysisPipeline:
                         rt_dict["volume_ratio_session_date"] = target_sd
                         rt_dict["volume_ratio_suppressed"] = True
                     elif rt_q_date is not None and rt_q_date != target_sd:
-                        rt_dict["is_stale_for_session"] = True
+                        rt_dict = isolate_ineligible_us_quote_dict(
+                            rt_dict,
+                            target_session_date=target_sd,
+                            resolved_quote_date=rt_q_date,
+                            is_stale_for_session=True,
+                            is_unverified_for_session=False,
+                        )
                     else:
-                        rt_dict["is_unverified_for_session"] = True
+                        rt_dict = isolate_ineligible_us_quote_dict(
+                            rt_dict,
+                            target_session_date=target_sd,
+                            resolved_quote_date=None,
+                            is_stale_for_session=False,
+                            is_unverified_for_session=True,
+                        )
                 initial_context["realtime_quote"] = rt_dict
 
             analysis_context = self._load_agent_analysis_context(

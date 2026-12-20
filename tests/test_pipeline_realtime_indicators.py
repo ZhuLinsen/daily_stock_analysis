@@ -1354,18 +1354,32 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
             )
             rt = enhanced["realtime"]
             scoped_payload = {"basis": basis, "ratio": expected, "session_date": "2026-12-16"}
+            ny_tz = ZoneInfo("America/New_York")
+            intraday_now = datetime(2026, 12, 16, 11, 15, tzinfo=ny_tz)
+            postclose_now = datetime(2026, 12, 16, 17, 15, tzinfo=ny_tz)
             with agent_volume_scope("MU", unverified=False, intraday_volume_context=scoped_payload):
                 with patch("src.agent.tools.data_tools._get_fetcher_manager") as manager:
                     manager.return_value.get_realtime_quote.return_value = quote
-                    agent_rt = _handle_get_realtime_quote("MU")
-                    self.assertEqual(agent_rt["volume_ratio"], expected)
-                    self.assertEqual(agent_rt["volume_ratio_basis"], basis)
-                    self.assertEqual(_handle_get_realtime_quote("AAPL")["volume_ratio"], 0.40)
+                    with patch("src.core.trading_calendar.get_market_now", return_value=intraday_now):
+                        agent_rt = _handle_get_realtime_quote("MU")
+                        self.assertEqual(agent_rt["volume_ratio"], expected)
+                        self.assertEqual(agent_rt["volume_ratio_basis"], basis)
+                        self.assertEqual(agent_rt["quote_date"], "2026-12-16")
+                        self.assertEqual(agent_rt["resolved_quote_date"], "2026-12-16")
+                        unscoped_intraday_aapl = _handle_get_realtime_quote("AAPL")
+                        self.assertIsNone(unscoped_intraday_aapl["volume_ratio"])
+                        self.assertEqual(unscoped_intraday_aapl["volume_ratio_basis"], "intraday_unavailable")
+                    with patch("src.core.trading_calendar.get_market_now", return_value=postclose_now):
+                        self.assertEqual(_handle_get_realtime_quote("AAPL")["volume_ratio"], 0.40)
 
-                    # Dateless quote lacks positive same-session proof and must keep its own ratio.
+                    # Dateless quote lacks positive same-session proof and must be isolated as unverified.
                     manager.return_value.get_realtime_quote.return_value = dateless_quote
-                    dateless_agent_rt = _handle_get_realtime_quote("MU")
-                    self.assertEqual(dateless_agent_rt["volume_ratio"], 0.40)
+                    with patch("src.core.trading_calendar.get_market_now", return_value=intraday_now):
+                        dateless_agent_rt = _handle_get_realtime_quote("MU")
+                    self.assertTrue(dateless_agent_rt.get("is_unverified_for_session"))
+                    self.assertTrue(dateless_agent_rt.get("volume_ratio_suppressed"))
+                    self.assertIsNone(dateless_agent_rt["price"])
+                    self.assertIsNone(dateless_agent_rt["volume_ratio"])
                     self.assertNotIn("volume_ratio_basis", dateless_agent_rt)
             history = HistoryService.__new__(HistoryService)
             for saved in (enhanced, {"realtime_quote": agent_rt}):
@@ -1969,11 +1983,34 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
 
         scoped_ctx = recovered_df.attrs["intraday_volume_context"]
         with agent_volume_scope("MU", unverified=False, intraday_volume_context=scoped_ctx):
-            with patch("src.agent.tools.data_tools._get_fetcher_manager") as mock_mgr:
+            with patch("src.agent.tools.data_tools._get_fetcher_manager") as mock_mgr, \
+                 patch("src.core.trading_calendar.get_market_now", return_value=now_et):
                 mock_mgr.return_value.get_realtime_quote.return_value = stale_quote
                 agent_rt = _handle_get_realtime_quote("MU")
-        self.assertEqual(agent_rt["volume_ratio"], 1.00)
+        self.assertTrue(agent_rt.get("is_stale_for_session"))
+        self.assertTrue(agent_rt.get("is_stale"))
+        self.assertEqual(agent_rt.get("quote_date"), "2026-12-15")
+        self.assertEqual(agent_rt.get("resolved_quote_date"), "2026-12-15")
+        self.assertEqual(agent_rt.get("target_session_date"), "2026-12-16")
+        self.assertIsNone(agent_rt["price"])
+        self.assertIsNone(agent_rt["change_pct"])
+        self.assertIsNone(agent_rt["volume_ratio"])
         self.assertNotIn("volume_ratio_basis", agent_rt)
+
+        # Standalone (unscoped) cold-cache Agent call during 2026-12-16 11:15 ET must reject stale quote identically.
+        with patch("src.agent.tools.data_tools._get_fetcher_manager") as mock_mgr, \
+             patch("src.core.trading_calendar.get_market_now", return_value=now_et):
+            mock_mgr.return_value.get_realtime_quote.return_value = stale_quote
+            standalone_stale_rt = _handle_get_realtime_quote("MU")
+        self.assertTrue(standalone_stale_rt.get("is_stale_for_session"))
+        self.assertTrue(standalone_stale_rt.get("is_stale"))
+        self.assertEqual(standalone_stale_rt.get("quote_date"), "2026-12-15")
+        self.assertEqual(standalone_stale_rt.get("resolved_quote_date"), "2026-12-15")
+        self.assertEqual(standalone_stale_rt.get("target_session_date"), "2026-12-16")
+        self.assertIsNone(standalone_stale_rt["price"])
+        self.assertIsNone(standalone_stale_rt["change_pct"])
+        self.assertIsNone(standalone_stale_rt["volume_ratio"])
+        self.assertNotIn("volume_ratio_basis", standalone_stale_rt)
 
         history_svc = HistoryService.__new__(HistoryService)
         snapshot = {
@@ -3686,6 +3723,236 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
             self.assertAlmostEqual(scoped_nat_vol["volume_ratio_vs_5d"], 0.91, places=2)
         finally:
             DatabaseManager.reset_instance()
+
+    def test_standalone_agent_realtime_quote_isolates_prior_session_and_unverified_us_quotes(self) -> None:
+        """Regression for OR-COR-e793a632 across standalone get_realtime_quote, runner summary, semantics, and Agent prompt."""
+        import json
+        from src.agent.executor import AgentExecutor, AgentResult
+        from src.agent.llm_adapter import ToolCall
+        from src.agent.runner import _execute_tools
+        from src.agent.tool_semantics import ConfidenceLevel, DataAvailability, DataFreshness, classify_tool_outcome
+        from src.agent.tools.data_tools import _handle_get_realtime_quote, get_realtime_quote_tool
+        from src.agent.tools.registry import ToolRegistry
+        from src.core.trading_calendar import build_market_phase_context
+        from src.enums import ReportType
+        from src.stock_analyzer import TrendAnalysisResult, VolumeStatus
+        from tests.test_pipeline_market_phase_context import _make_pipeline
+
+        ny_tz = ZoneInfo("America/New_York")
+        now_intraday = datetime(2026, 12, 16, 11, 15, tzinfo=ny_tz)
+        now_postclose = datetime(2026, 12, 16, 17, 15, tzinfo=ny_tz)
+
+        prior_day_quote = UnifiedRealtimeQuote(
+            code="MU",
+            name="Micron Technology",
+            source=RealtimeSource.STOOQ,
+            price=100.0,
+            change_pct=-1.0,
+            change_amount=-1.01,
+            volume=44_500_000,
+            volume_ratio=1.00,
+            open_price=101.0,
+            high=102.0,
+            low=99.5,
+            pre_close=101.01,
+            quote_date="2026-12-15",
+        )
+        utc_midnight_prior_quote = UnifiedRealtimeQuote(
+            code="MU",
+            name="Micron Technology",
+            source=RealtimeSource.FALLBACK,
+            price=100.0,
+            change_pct=-1.0,
+            volume=44_500_000,
+            volume_ratio=1.00,
+            provider_timestamp="2026-12-16T00:30:00+00:00",
+        )
+        dateless_us_quote = UnifiedRealtimeQuote(
+            code="MU",
+            name="Micron Technology",
+            source=RealtimeSource.FALLBACK,
+            price=100.0,
+            change_pct=-1.0,
+            volume=18_000_000,
+            volume_ratio=0.40,
+            quote_date=None,
+            provider_timestamp=None,
+        )
+        same_session_live_quote = UnifiedRealtimeQuote(
+            code="MU",
+            name="Micron Technology",
+            source=RealtimeSource.LONGBRIDGE,
+            price=112.5,
+            change_pct=12.5,
+            volume=20_000_000,
+            volume_ratio=0.45,
+            quote_date="2026-12-16",
+            provider_timestamp="2026-12-16T16:15:00+00:00",
+        )
+
+        # 1. Standalone 11:15 ET call: prior-day quote_date, UTC-midnight prior timestamp, and US ticker aliases.
+        registry = ToolRegistry()
+        registry.register(get_realtime_quote_tool)
+        for alias in ("MU", "mu", "MU.US", "usMU"):
+            for stale_candidate in (prior_day_quote, utc_midnight_prior_quote):
+                events, trace = [], []
+                with patch("src.agent.tools.data_tools._get_fetcher_manager") as mock_mgr, \
+                     patch("src.core.trading_calendar.get_market_now", return_value=now_intraday):
+                    mock_mgr.return_value.get_realtime_quote.return_value = stale_candidate
+                    exec_out = _execute_tools(
+                        [ToolCall(id="q-stale", name="get_realtime_quote", arguments={"stock_code": alias})],
+                        registry,
+                        1,
+                        events.append,
+                        trace,
+                    )
+                self.assertTrue(trace[0]["success"])
+                done_evt = next(e for e in events if e["type"] == "tool_done")
+                self.assertEqual(done_evt["summary"], "[stale] MU")
+                payload = json.loads(exec_out[0]["result_str"])
+                self.assertTrue(payload["is_stale_for_session"])
+                self.assertTrue(payload["is_stale"])
+                self.assertTrue(payload["price_stale"])
+                self.assertTrue(payload["volume_ratio_suppressed"])
+                self.assertEqual(payload["resolved_quote_date"], "2026-12-15")
+                self.assertEqual(payload["target_session_date"], "2026-12-16")
+                self.assertEqual(payload["quote_date"], stale_candidate.quote_date)
+                self.assertEqual(payload["provider_timestamp"], stale_candidate.provider_timestamp)
+                self.assertIsNone(payload["price"])
+                self.assertIsNone(payload["change_pct"])
+                self.assertIsNone(payload["volume_ratio"])
+                self.assertIsNone(payload["pre_close"])
+                self.assertIn("2026-12-15", payload["stale_warning"])
+                self.assertIn("2026-12-16", payload["stale_warning"])
+                dv, failure = classify_tool_outcome(
+                    tool_name="get_realtime_quote",
+                    raw_result=payload,
+                    ok=True,
+                )[:2]
+                self.assertIsNone(failure)
+                self.assertEqual(dv.quality.freshness, DataFreshness.STALE)
+                self.assertEqual(dv.quality.availability, DataAvailability.MISSING)
+                self.assertEqual(dv.quality.confidence_level, ConfidenceLevel.LOW)
+
+        # 2. Standalone 11:15 ET call: dateless US quote is suppressed and marked unverified.
+        events_unv, trace_unv = [], []
+        with patch("src.agent.tools.data_tools._get_fetcher_manager") as mock_mgr, \
+             patch("src.core.trading_calendar.get_market_now", return_value=now_intraday):
+            mock_mgr.return_value.get_realtime_quote.return_value = dateless_us_quote
+            exec_unv = _execute_tools(
+                [ToolCall(id="q-unv", name="get_realtime_quote", arguments={"stock_code": "MU"})],
+                registry,
+                1,
+                events_unv.append,
+                trace_unv,
+            )
+        self.assertTrue(trace_unv[0]["success"])
+        done_unv = next(e for e in events_unv if e["type"] == "tool_done")
+        self.assertEqual(done_unv["summary"], "[unverified] MU")
+        unv_payload = json.loads(exec_unv[0]["result_str"])
+        self.assertTrue(unv_payload["is_unverified_for_session"])
+        self.assertTrue(unv_payload["volume_ratio_suppressed"])
+        self.assertEqual(unv_payload["target_session_date"], "2026-12-16")
+        self.assertIsNone(unv_payload["quote_date"])
+        self.assertIsNone(unv_payload["provider_timestamp"])
+        self.assertIsNone(unv_payload["price"])
+        self.assertIsNone(unv_payload["change_pct"])
+        self.assertIsNone(unv_payload["volume_ratio"])
+        dv_unv, fail_unv = classify_tool_outcome(
+            tool_name="get_realtime_quote",
+            raw_result=unv_payload,
+            ok=True,
+        )[:2]
+        self.assertIsNone(fail_unv)
+        self.assertEqual(dv_unv.quality.availability, DataAvailability.MISSING)
+        self.assertEqual(dv_unv.quality.confidence_level, ConfidenceLevel.LOW)
+
+        # 3. Standalone 11:15 ET call: verified same-session quote keeps live price/change_pct, suppresses unaligned RVOL.
+        with patch("src.agent.tools.data_tools._get_fetcher_manager") as mock_mgr, \
+             patch("src.core.trading_calendar.get_market_now", return_value=now_intraday):
+            mock_mgr.return_value.get_realtime_quote.return_value = same_session_live_quote
+            live_rt = _handle_get_realtime_quote("MU")
+        self.assertEqual(live_rt["price"], 112.5)
+        self.assertEqual(live_rt["change_pct"], 12.5)
+        self.assertIsNone(live_rt["volume_ratio"])
+        self.assertEqual(live_rt["volume_ratio_basis"], "intraday_unavailable")
+        self.assertTrue(live_rt["volume_ratio_suppressed"])
+        self.assertEqual(live_rt["quote_date"], "2026-12-16")
+        self.assertEqual(live_rt["provider_timestamp"], "2026-12-16T16:15:00+00:00")
+        self.assertEqual(live_rt["resolved_quote_date"], "2026-12-16")
+        self.assertNotIn("is_stale_for_session", live_rt)
+        self.assertNotIn("is_unverified_for_session", live_rt)
+
+        # 4. Post-close 17:15 ET standalone call: 2026-12-16 quote keeps full-day ratio; 2026-12-15 fallback still rejected.
+        with patch("src.agent.tools.data_tools._get_fetcher_manager") as mock_mgr, \
+             patch("src.core.trading_calendar.get_market_now", return_value=now_postclose):
+            mock_mgr.return_value.get_realtime_quote.return_value = same_session_live_quote
+            postclose_live = _handle_get_realtime_quote("MU")
+            mock_mgr.return_value.get_realtime_quote.return_value = prior_day_quote
+            postclose_stale = _handle_get_realtime_quote("MU")
+        self.assertEqual(postclose_live["price"], 112.5)
+        self.assertEqual(postclose_live["volume_ratio"], 0.45)
+        self.assertNotIn("is_stale_for_session", postclose_live)
+        self.assertTrue(postclose_stale["is_stale_for_session"])
+        self.assertIsNone(postclose_stale["price"])
+        self.assertIsNone(postclose_stale["volume_ratio"])
+
+        # 5. Pipeline _analyze_with_agent prefetched realtime_quote prompt block also strips stale/unverified values.
+        agent_pipe = _make_pipeline(agent_mode=True, save_context_snapshot=True)
+        captured_contexts = []
+
+        def _capture_run(msg, context=None):
+            captured_contexts.append(dict(context or {}))
+            return AgentResult(
+                success=True,
+                content="{}",
+                dashboard={
+                    "sentiment_score": 50,
+                    "trend_prediction": "震荡",
+                    "operation_advice": "观望",
+                    "decision_type": "hold",
+                    "confidence_level": "中",
+                    "analysis_summary": "test",
+                },
+            )
+
+        phase_intraday = build_market_phase_context(market="us", current_time=now_intraday).to_dict()
+        with patch("src.agent.factory.build_agent_executor") as mock_exec_factory, \
+             patch.object(agent_pipe, "_ensure_agent_history", return_value=True), \
+             patch.object(agent_pipe, "_load_persisted_intelligence_context", return_value=None), \
+             patch("src.core.pipeline.get_market_now", return_value=now_intraday), \
+             patch("src.core.trading_calendar.get_market_now", return_value=now_intraday):
+            mock_exec_factory.return_value.run.side_effect = _capture_run
+            agent_pipe._analyze_with_agent(
+                code="MU",
+                stock_name="Micron Technology",
+                report_type=ReportType.SIMPLE,
+                query_id="q-agent-stale-prefetch",
+                realtime_quote=prior_day_quote,
+                chip_data=None,
+                market_phase_context=phase_intraday,
+                trend_result=TrendAnalysisResult(
+                    code="MU",
+                    current_price=112.5,
+                    ma5=108.0,
+                    volume_status=VolumeStatus.NORMAL,
+                    volume_ratio_5d=1.10,
+                    volume_ratio_basis="intraday_rvol_5d",
+                    volume_ratio_session_date="2026-12-16",
+                ),
+            )
+        self.assertEqual(len(captured_contexts), 1)
+        prefetched_rt = captured_contexts[0]["realtime_quote"]
+        self.assertTrue(prefetched_rt["is_stale_for_session"])
+        self.assertNotIn("price", prefetched_rt)
+        self.assertNotIn("volume_ratio", prefetched_rt)
+        prompt_text = AgentExecutor.__new__(AgentExecutor)._build_user_message(
+            "请分析股票 MU",
+            context=captured_contexts[0],
+        )
+        self.assertIn("is_stale_for_session", prompt_text)
+        self.assertNotIn('"price": 100.0', prompt_text)
+        self.assertNotIn('"volume_ratio": 1.0', prompt_text)
 
 
 if __name__ == "__main__":

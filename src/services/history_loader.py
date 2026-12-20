@@ -233,15 +233,13 @@ def _bar_date(bar: Any) -> date:
 
 def closed_agent_bars(stock_code: str, df: pd.DataFrame) -> pd.DataFrame:
     """Verify the exchange cutoff even when a provider ignores the requested end date."""
-    from data_provider.base import normalize_stock_code
     from src.core.candlestick_patterns import _coerce_bar_date as parse_date, _is_explicitly_unclosed_row
+    from src.core.intraday_volume import resolve_agent_tool_market
     from src.core.trading_calendar import (
-        build_market_phase_context, get_market_for_stock, resolve_pattern_closed_through,
+        build_market_phase_context, resolve_pattern_closed_through,
     )
 
-    market = get_market_for_stock(normalize_stock_code(stock_code))
-    if not market and stock_code.strip().lower().startswith(("sh", "sz", "csi")):
-        market = "cn"
+    market = resolve_agent_tool_market(stock_code)
     if not market or "date" not in df.columns:
         return df.iloc[:0]
     cutoff = resolve_pattern_closed_through(
@@ -477,27 +475,19 @@ def load_history_df(
         if df is not None and not df.empty:
             fetched_latest_date = date.min
             if "date" in df.columns:
-                from data_provider.base import normalize_stock_code
-                from src.core.intraday_volume import normalize_daily_bar_dates
+                from src.core.intraday_volume import normalize_daily_bar_dates, resolve_agent_tool_market
                 from src.core.trading_calendar import (
                     build_market_phase_context,
-                    get_market_for_stock,
                     get_market_now,
                     is_session_daily_bar_unclosed,
                     resolve_pattern_closed_through,
                 )
-                from src.services.stock_list_parser import ParseStatus
 
                 norm_dates = normalize_daily_bar_dates(df["date"])
                 valid_dates = norm_dates.dropna()
                 if not valid_dates.empty:
                     fetched_latest_date = valid_dates.iloc[-1].date() if len(valid_dates) == 1 else max(ts.date() for ts in valid_dates)
-                if analysis_target is not None and getattr(analysis_target, "asset_type", None) == ParseStatus.INDEX:
-                    mkt = "cn"
-                else:
-                    mkt = get_market_for_stock(normalize_stock_code(stock_code))
-                    if not mkt and str(stock_code or "").strip().lower().startswith(("sh", "sz", "csi")):
-                        mkt = "cn"
+                mkt = resolve_agent_tool_market(stock_code, analysis_target=analysis_target)
                 if mkt:
                     mkt_now = get_market_now(mkt)
                     if is_session_daily_bar_unclosed(mkt, market_now=mkt_now):

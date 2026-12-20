@@ -275,9 +275,20 @@ def _compact_portfolio_risk(risk: dict, top_n: int = 10) -> dict:
 
 def _handle_get_realtime_quote(stock_code: str) -> dict:
     """Get real-time stock quote."""
-    from data_provider.base import normalize_stock_code
-    from src.core.intraday_volume import _US_TZ, aligned_quote_fields, extract_quote_session_date
-    from src.core.trading_calendar import get_market_for_stock, get_market_now, is_session_daily_bar_unclosed
+    from zoneinfo import ZoneInfo
+    from src.core.intraday_volume import (
+        _US_TZ,
+        aligned_quote_fields,
+        build_ineligible_us_quote_metadata,
+        extract_quote_session_date,
+        resolve_agent_tool_market,
+    )
+    from src.core.trading_calendar import (
+        MARKET_TIMEZONE,
+        get_effective_trading_date,
+        get_market_now,
+        is_session_daily_bar_unclosed,
+    )
     from src.services.history_loader import agent_intraday_volume_context
 
     manager = _get_fetcher_manager()
@@ -291,19 +302,96 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         }
 
     scoped_ctx = agent_intraday_volume_context(stock_code)
-    aligned_fields = aligned_quote_fields(scoped_ctx or {}, quote=quote)
-    if not aligned_fields and scoped_ctx is None:
-        market = get_market_for_stock(normalize_stock_code(stock_code))
-        if market == "us":
-            us_now = get_market_now("us")
-            if is_session_daily_bar_unclosed("us", market_now=us_now):
-                q_date = extract_quote_session_date(quote, market_tz=_US_TZ)
-                if q_date == us_now.date().isoformat():
-                    aligned_fields = {
-                        "volume_ratio": None,
-                        "volume_ratio_basis": "intraday_unavailable",
-                        "volume_ratio_session_date": q_date,
-                    }
+    scoped_has_intraday_basis = bool(
+        isinstance(scoped_ctx, dict)
+        and scoped_ctx.get("basis") in ("intraday_rvol_5d", "intraday_unavailable")
+    )
+    market = resolve_agent_tool_market(stock_code, analysis_target=target, quote=quote)
+    tz_name = MARKET_TIMEZONE.get(market or "")
+    quote_tz = _US_TZ if (scoped_has_intraday_basis or market == "us") else (ZoneInfo(tz_name) if tz_name else _US_TZ)
+    q_date = extract_quote_session_date(quote, market_tz=quote_tz)
+
+    aligned_fields: Dict[str, Any] = {}
+    is_stale_for_session = False
+    is_unverified_for_session = False
+    target_session_date: Optional[str] = None
+
+    if scoped_has_intraday_basis:
+        target_session_date = extract_quote_session_date(
+            {"session_date": scoped_ctx.get("session_date")},
+            market_tz=_US_TZ,
+        ) or get_market_now("us").date().isoformat()
+        aligned_fields = aligned_quote_fields(scoped_ctx, quote=quote)
+        if aligned_fields:
+            if aligned_fields.get("volume_ratio") is None:
+                aligned_fields["volume_ratio_suppressed"] = True
+        elif q_date is not None and q_date != target_session_date:
+            is_stale_for_session = True
+        else:
+            is_unverified_for_session = True
+    elif market == "us":
+        us_now = get_market_now("us")
+        if is_session_daily_bar_unclosed("us", market_now=us_now):
+            target_session_date = us_now.date().isoformat()
+            if q_date == target_session_date:
+                aligned_fields = {
+                    "volume_ratio": None,
+                    "volume_ratio_basis": "intraday_unavailable",
+                    "volume_ratio_session_date": q_date,
+                    "volume_ratio_suppressed": True,
+                }
+            elif q_date is not None and q_date != target_session_date:
+                is_stale_for_session = True
+            else:
+                is_unverified_for_session = True
+        else:
+            effective_session_date = get_effective_trading_date("us", current_time=us_now).isoformat()
+            if q_date is not None and q_date < effective_session_date:
+                target_session_date = effective_session_date
+                is_stale_for_session = True
+
+    optional_meta: Dict[str, Any] = {}
+    if q_date is not None:
+        optional_meta["resolved_quote_date"] = q_date
+    for meta_attr in ("fetched_at", "is_stale", "stale_seconds", "fallback_from"):
+        meta_val = getattr(quote, meta_attr, None)
+        if meta_val is not None:
+            optional_meta[meta_attr] = meta_val
+
+    source_name = quote.source.value if hasattr(quote.source, "value") else str(quote.source)
+    if is_stale_for_session or is_unverified_for_session:
+        eligibility_meta = build_ineligible_us_quote_metadata(
+            target_session_date=target_session_date,
+            resolved_quote_date=q_date,
+            is_stale_for_session=is_stale_for_session,
+            is_unverified_for_session=is_unverified_for_session,
+        )
+        return {
+            "code": quote.code,
+            "name": quote.name,
+            "price": None,
+            "change_pct": None,
+            "change_amount": None,
+            "volume": None,
+            "amount": None,
+            "volume_ratio": None,
+            "turnover_rate": None,
+            "amplitude": None,
+            "open": None,
+            "high": None,
+            "low": None,
+            "pre_close": None,
+            "pe_ratio": None,
+            "pb_ratio": None,
+            "total_mv": None,
+            "circ_mv": None,
+            "change_60d": None,
+            "quote_date": getattr(quote, "quote_date", None),
+            "provider_timestamp": getattr(quote, "provider_timestamp", None),
+            **optional_meta,
+            **eligibility_meta,
+            "source": source_name,
+        }
 
     return {
         "code": quote.code,
@@ -326,7 +414,10 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         "total_mv": quote.total_mv,
         "circ_mv": quote.circ_mv,
         "change_60d": quote.change_60d,
-        "source": quote.source.value if hasattr(quote.source, 'value') else str(quote.source),
+        "quote_date": getattr(quote, "quote_date", None),
+        "provider_timestamp": getattr(quote, "provider_timestamp", None),
+        **optional_meta,
+        "source": source_name,
     }
 
 

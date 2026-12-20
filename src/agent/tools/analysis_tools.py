@@ -83,25 +83,18 @@ def _strip_explicitly_unclosed_rows(df):
 def _resolve_unclosed_cutoff_date(stock_code: str) -> Optional[date]:
     """Return max proven-closed date when the stock's current trading session is unclosed, else ``None``."""
     from datetime import timedelta
-    from data_provider.base import normalize_stock_code
     from src.agent.tools.execution import get_tool_analysis_target
+    from src.core.intraday_volume import resolve_agent_tool_market
     from src.core.trading_calendar import (
         build_market_phase_context,
-        get_market_for_stock,
         get_market_now,
         is_session_daily_bar_unclosed,
         resolve_pattern_closed_through,
     )
     from src.services.history_loader import get_frozen_target_date
-    from src.services.stock_list_parser import ParseStatus
 
     target = get_tool_analysis_target(stock_code)
-    if target is not None and getattr(target, "asset_type", None) == ParseStatus.INDEX:
-        market = "cn"
-    else:
-        market = get_market_for_stock(normalize_stock_code(stock_code))
-        if not market and str(stock_code or "").strip().lower().startswith(("sh", "sz", "csi")):
-            market = "cn"
+    market = resolve_agent_tool_market(stock_code, analysis_target=target)
     if not market:
         return None
     mkt_now = get_market_now(market)

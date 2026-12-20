@@ -116,6 +116,119 @@ def aligned_quote_fields(
     }
 
 
+_INELIGIBLE_QUOTE_METRIC_KEYS = (
+    "price",
+    "change_pct",
+    "change_amount",
+    "volume",
+    "amount",
+    "volume_ratio",
+    "turnover_rate",
+    "amplitude",
+    "open_price",
+    "open",
+    "high",
+    "low",
+    "pre_close",
+    "pe_ratio",
+    "pb_ratio",
+    "total_mv",
+    "circ_mv",
+    "change_60d",
+    "high_52w",
+    "low_52w",
+)
+
+
+def resolve_agent_tool_market(
+    stock_code: str,
+    *,
+    analysis_target: Any = None,
+    quote: Any = None,
+) -> Optional[str]:
+    """Resolve exchange market key for Agent tool calls across canonical and US-alias tickers."""
+    from data_provider.base import normalize_stock_code
+    from src.core.trading_calendar import get_market_for_stock
+    from src.services.stock_list_parser import ParseStatus, parse_analysis_target
+
+    if analysis_target is not None and getattr(analysis_target, "asset_type", None) == ParseStatus.INDEX:
+        exch = str(getattr(analysis_target, "exchange", "") or "").strip().upper()
+        return "us" if exch == "US" else "cn"
+
+    raw = str(stock_code or "").strip()
+    normalized = normalize_stock_code(raw)
+    market = get_market_for_stock(normalized) or get_market_for_stock(raw)
+    if not market and raw.lower().startswith(("sh", "sz", "csi")):
+        market = "cn"
+    if not market:
+        parsed = analysis_target if analysis_target is not None else (parse_analysis_target(raw) if raw else None)
+        if parsed is not None and str(getattr(parsed, "exchange", "") or "").strip().upper() == "US":
+            market = "us"
+    if not market and quote is not None:
+        market = get_market_for_stock(str(getattr(quote, "code", "") or "").strip())
+        if not market:
+            q_mkt = str(getattr(quote, "market", "") or "").strip().lower()
+            if q_mkt in MARKET_TIMEZONE:
+                market = q_mkt
+    return market
+
+
+def build_ineligible_us_quote_metadata(
+    *,
+    target_session_date: Optional[str],
+    resolved_quote_date: Optional[str],
+    is_stale_for_session: bool,
+    is_unverified_for_session: bool,
+) -> Dict[str, Any]:
+    """Build explicit eligibility and freshness metadata for rejected cross-session or dateless US quotes."""
+    meta: Dict[str, Any] = {
+        "availability": "missing",
+        "volume_ratio_suppressed": True,
+    }
+    if resolved_quote_date is not None:
+        meta["resolved_quote_date"] = resolved_quote_date
+    if target_session_date is not None:
+        meta["target_session_date"] = target_session_date
+    if is_stale_for_session:
+        meta["is_stale_for_session"] = True
+        meta["is_stale"] = True
+        meta["price_stale"] = True
+        meta["stale_warning"] = (
+            f"Quote session date {resolved_quote_date} does not match target US session "
+            f"{target_session_date}; prior-session fallback quote suppressed so it is not used as live market data."
+        )
+    elif is_unverified_for_session:
+        meta["is_unverified_for_session"] = True
+        meta["stale_warning"] = (
+            f"Quote lacks provider session date or timestamp for US session {target_session_date}; "
+            "unverified quote suppressed so it is not used as live intraday market data."
+        )
+    return meta
+
+
+def isolate_ineligible_us_quote_dict(
+    quote_dict: Dict[str, Any],
+    *,
+    target_session_date: Optional[str],
+    resolved_quote_date: Optional[str],
+    is_stale_for_session: bool,
+    is_unverified_for_session: bool,
+) -> Dict[str, Any]:
+    """Strip session-bound market values from an ineligible US quote dict while preserving provenance."""
+    sanitized = dict(quote_dict)
+    for key in _INELIGIBLE_QUOTE_METRIC_KEYS:
+        sanitized.pop(key, None)
+    sanitized.update(
+        build_ineligible_us_quote_metadata(
+            target_session_date=target_session_date,
+            resolved_quote_date=resolved_quote_date,
+            is_stale_for_session=is_stale_for_session,
+            is_unverified_for_session=is_unverified_for_session,
+        )
+    )
+    return sanitized
+
+
 def normalize_daily_bar_dates(series: pd.Series) -> pd.Series:
     """Normalize mixed daily bar ``date`` values to exchange-local naive midnight Timestamps.
 
