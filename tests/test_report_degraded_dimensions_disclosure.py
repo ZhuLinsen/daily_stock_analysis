@@ -815,7 +815,7 @@ def test_hk_futu_opend_capital_flow_failure_surfaces_degraded_while_yfinance_onl
     # 2. Futu OpenD configured, Futu get_capital_flow returns None (all Futu blocks empty -> falls back to yfinance for growth/earnings)
     mgr_futu_fail = _make_hk_manager()
     fake_futu_fetcher = Mock()
-    fake_futu_fetcher.get_financial_report.return_value = None
+    fake_futu_fetcher.get_financials_statements.return_value = None
     fake_futu_fetcher.get_stock_basicinfo.return_value = None
     fake_futu_fetcher.get_company_profile.return_value = None
     fake_futu_fetcher.get_corporate_actions_dividends.return_value = None
@@ -848,6 +848,141 @@ def test_hk_futu_opend_capital_flow_failure_surfaces_degraded_while_yfinance_onl
     )
     assert format_non_news_degraded_dimensions_line(ov_futu_fail, report_language="zh") == (
         "⚠️ 部分数据维度受限：资金流（获取失败），以下结论仅基于已获取数据。"
+    )
+
+    # 3. Whole Futu bundle timeout caused by a non-capital-flow request blocking (OR-COR-b0d8e451):
+    # exercises REAL DataFetcherManager._run_with_retry / _run_with_timeout while yfinance fallback succeeds.
+    import pandas as pd
+    from threading import Event
+
+    release_futu = Event()
+    mgr_bundle_timeout = DataFetcherManager.__new__(DataFetcherManager)
+    mgr_bundle_timeout._fundamental_cache = {}
+    mgr_bundle_timeout._fundamental_cache_lock = threading.Lock()
+    mgr_bundle_timeout._fundamental_timeout_worker_limit = 4
+    mgr_bundle_timeout._fundamental_timeout_slots = threading.BoundedSemaphore(4)
+    mgr_bundle_timeout._get_market_today = lambda market: __import__("datetime").date(2026, 5, 24)
+    mgr_bundle_timeout._prune_fundamental_cache = lambda *args, **kwargs: None
+    mgr_bundle_timeout._yfinance_fundamental_adapter = mgr_no_futu._yfinance_fundamental_adapter
+
+    blocking_futu_fetcher = Mock()
+    blocking_futu_fetcher.get_stock_basicinfo.side_effect = lambda _code: (release_futu.wait(5.0), None)[1]
+    blocking_futu_fetcher.get_capital_flow.return_value = pd.DataFrame(
+        [{"capital_flow_item_time": "2026-05-24", "main_in_flow": 50.0}]
+    )
+    mgr_bundle_timeout._futu_fundamental_fetcher = blocking_futu_fetcher
+
+    short_timeout_cfg = SimpleNamespace(
+        fundamental_stage_timeout_seconds=1.0,
+        fundamental_fetch_timeout_seconds=0.05,
+        fundamental_cache_ttl_seconds=0,
+        fundamental_cache_max_entries=16,
+        fundamental_retry_max=0,
+    )
+    try:
+        with (
+            patch("src.config.get_config", return_value=short_timeout_cfg),
+            patch("data_provider.futu_fetcher.FutuFetcher.has_configured_endpoint", return_value=True),
+        ):
+            ctx_bundle_timeout = mgr_bundle_timeout._build_offshore_fundamental_context(
+                "HK00700",
+                market="hk",
+                realtime_quote=hk_quote,
+            )
+    finally:
+        release_futu.set()
+
+    # get_capital_flow was never even called because get_stock_basicinfo blocked the bundle;
+    # yfinance succeeded for growth/earnings, so capital_flow must stay not_supported (zero false attribution!).
+    assert blocking_futu_fetcher.get_capital_flow.call_count == 0
+    assert ctx_bundle_timeout["growth"]["status"] == "ok"
+    assert ctx_bundle_timeout["capital_flow"]["status"] == "not_supported"
+    ov_bundle_timeout = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="HK00700",
+                stock_name="腾讯控股",
+                market="hk",
+                chip_data=None,
+                fundamental_context=ctx_bundle_timeout,
+                metadata={"query_id": "q-hk-bundle-timeout", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_bundle_timeout, report_language="zh") == ""
+
+    # 4. Non-capital-flow sub-step exception inside FutuFundamentalAdapter does NOT abort or poison capital_flow
+    mgr_non_cf_exc = _make_hk_manager()
+    exc_futu_fetcher = Mock()
+    exc_futu_fetcher.get_stock_basicinfo.side_effect = RuntimeError("static_info parse error")
+    exc_futu_fetcher.get_financials_statements.side_effect = RuntimeError("financials parse error")
+    exc_futu_fetcher.get_corporate_actions_dividends.return_value = {"dividend_list": []}
+    exc_futu_fetcher.get_corporate_actions_stock_splits.return_value = {"split_list": []}
+    exc_futu_fetcher.get_capital_flow.return_value = pd.DataFrame()
+    exc_futu_fetcher.get_owner_plate.return_value = pd.DataFrame()
+    mgr_non_cf_exc._futu_fundamental_fetcher = exc_futu_fetcher
+
+    with (
+        patch("src.config.get_config", return_value=fake_cfg),
+        patch("data_provider.futu_fetcher.FutuFetcher.has_configured_endpoint", return_value=True),
+    ):
+        ctx_non_cf_exc = mgr_non_cf_exc._build_offshore_fundamental_context(
+            "HK00700",
+            market="hk",
+            realtime_quote=hk_quote,
+        )
+    assert exc_futu_fetcher.get_capital_flow.call_count == 1
+    assert ctx_non_cf_exc["capital_flow"]["status"] == "not_supported"
+    ov_non_cf_exc = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="HK00700",
+                stock_name="腾讯控股",
+                market="hk",
+                chip_data=None,
+                fundamental_context=ctx_non_cf_exc,
+                metadata={"query_id": "q-hk-non-cf-exc", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_non_cf_exc, report_language="zh") == ""
+
+    # 5. Explicit exception/timeout raised inside get_capital_flow itself IS surfaced accurately as capital_flow timed out
+    mgr_cf_timeout = _make_hk_manager()
+    cf_timeout_fetcher = Mock()
+    cf_timeout_fetcher.get_stock_basicinfo.return_value = pd.DataFrame()
+    cf_timeout_fetcher.get_company_profile.return_value = pd.DataFrame()
+    cf_timeout_fetcher.get_financials_statements.return_value = {"report_list": []}
+    cf_timeout_fetcher.get_corporate_actions_dividends.return_value = {"dividend_list": []}
+    cf_timeout_fetcher.get_corporate_actions_stock_splits.return_value = {"split_list": []}
+    cf_timeout_fetcher.get_capital_flow.side_effect = TimeoutError("OpenD get_capital_flow timed out")
+    cf_timeout_fetcher.get_owner_plate.return_value = pd.DataFrame()
+    mgr_cf_timeout._futu_fundamental_fetcher = cf_timeout_fetcher
+
+    with (
+        patch("src.config.get_config", return_value=fake_cfg),
+        patch("data_provider.futu_fetcher.FutuFetcher.has_configured_endpoint", return_value=True),
+    ):
+        ctx_cf_timeout = mgr_cf_timeout._build_offshore_fundamental_context(
+            "HK00700",
+            market="hk",
+            realtime_quote=hk_quote,
+        )
+    assert ctx_cf_timeout["capital_flow"]["status"] == "failed"
+    ov_cf_timeout = render_analysis_context_pack_overview(
+        AnalysisContextBuilder.build(
+            _base_artifacts(
+                code="HK00700",
+                stock_name="腾讯控股",
+                market="hk",
+                chip_data=None,
+                fundamental_context=ctx_cf_timeout,
+                metadata={"query_id": "q-hk-cf-timeout", "chip_not_supported": True},
+            )
+        )
+    )
+    assert format_non_news_degraded_dimensions_line(ov_cf_timeout, report_language="zh") == (
+        "⚠️ 部分数据维度受限：资金流（超时），以下结论仅基于已获取数据。"
     )
 
 

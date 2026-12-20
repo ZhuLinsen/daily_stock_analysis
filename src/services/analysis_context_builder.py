@@ -523,9 +523,17 @@ def _has_non_capital_flow_timeout_marker(context: Mapping[str, Any]) -> bool:
                 continue
             sub_status = str(sub.get("status") or "").strip().lower()
             if sub_status in {"failed", "partial"} and isinstance(sub.get("errors"), (list, tuple)):
-                collected.extend(sub.get("errors") or ())
+                collected.extend(
+                    err
+                    for err in (sub.get("errors") or ())
+                    if not (isinstance(err, str) and err.strip().lower().startswith("capital_flow:"))
+                )
     elif isinstance(context.get("errors"), (list, tuple)):
-        collected.extend(context.get("errors") or ())
+        collected.extend(
+            err
+            for err in (context.get("errors") or ())
+            if not (isinstance(err, str) and err.strip().lower().startswith("capital_flow:"))
+        )
     return _has_timeout_error_marker(collected)
 
 

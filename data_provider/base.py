@@ -4281,7 +4281,7 @@ class DataFetcherManager:
                 self._futu_fundamental_fetcher = futu_fetcher
             except Exception as exc:  # noqa: BLE001 - fail open to yfinance
                 logger.warning("[futu-fundamental] fetcher init failed, using yfinance: %s", exc)
-                return _use_yfinance_with_futu_cf_errors([f"capital_flow:futu init failed: {exc}"])
+                return _use_yfinance()
 
         adapter = FutuFundamentalAdapter(futu_fetcher)
         futu_payload, futu_err, futu_ms = self._run_with_retry(
@@ -4323,12 +4323,14 @@ class DataFetcherManager:
             futu_cf_errors = [
                 str(err)
                 for err in (futu_payload.get("errors") or [])
-                if isinstance(err, str)
-                and (err.startswith("capital_flow:") or err.startswith("futu_adapter:"))
+                if isinstance(err, str) and err.startswith("capital_flow:")
             ]
             return _use_yfinance_with_futu_cf_errors(futu_cf_errors)
-        futu_cf_errors = [f"capital_flow:{futu_err}"] if futu_err else []
-        return _use_yfinance_with_futu_cf_errors(futu_cf_errors)
+        # Whole-bundle timeout/failure (`futu_err`) does not prove that the
+        # `capital_flow` sub-request itself failed (e.g., profile/financials may
+        # have blocked before `_capital_flow` ran); do not attribute unverified
+        # bundle errors to `capital_flow` when falling back to yfinance.
+        return _use_yfinance()
 
     def _build_offshore_fundamental_context(
         self,
@@ -4463,17 +4465,22 @@ class DataFetcherManager:
         growth_status = self._infer_block_status(growth_payload, str(bundle_payload.get("status", "not_supported")))
         earnings_status = self._infer_block_status(earnings_payload, str(bundle_payload.get("status", "not_supported")))
 
+        non_cf_adapter_errors = [
+            err
+            for err in adapter_errors
+            if not (isinstance(err, str) and err.startswith("capital_flow:"))
+        ]
         result_ctx["growth"] = self._build_fundamental_block(
             growth_status,
             growth_payload,
             bundle_chain,
-            list(adapter_errors),
+            list(non_cf_adapter_errors),
         )
         result_ctx["earnings"] = self._build_fundamental_block(
             earnings_status,
             earnings_payload,
             bundle_chain,
-            list(adapter_errors),
+            list(non_cf_adapter_errors),
         )
 
         # capital_flow / dragon_tiger / boards: Futu fills capital_flow and
@@ -4493,8 +4500,7 @@ class DataFetcherManager:
                     else ()
                 ),
             )
-            if isinstance(err, str)
-            and (err.startswith("capital_flow:") or err.startswith("futu_adapter:"))
+            if isinstance(err, str) and err.startswith("capital_flow:")
         ]
         if futu_capital_flow:
             result_ctx["capital_flow"] = self._build_fundamental_block(

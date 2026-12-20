@@ -260,14 +260,18 @@ class FutuFundamentalAdapter:
             "source_chain": [],
             "errors": [],
         }
-        try:
-            self._profile(code, result)
-            self._financials(code, result)
-            self._dividends_and_splits(code, result)
-            self._capital_flow(code, result)
-            self._boards(code, result)
-        except Exception as exc:
-            result["errors"].append(f"futu_adapter:{type(exc).__name__}:{exc}")
+        for step_name, step_fn in (
+            ("profile", self._profile),
+            ("financials", self._financials),
+            ("dividends_and_splits", self._dividends_and_splits),
+            ("capital_flow", self._capital_flow),
+            ("owner_plate", self._boards),
+        ):
+            try:
+                step_fn(code, result)
+            except Exception as exc:
+                prefix = "capital_flow" if step_name == "capital_flow" else f"futu_adapter:{step_name}"
+                result["errors"].append(f"{prefix}:{type(exc).__name__}:{exc}")
         has_content = any(
             result[key]
             for key in ("growth", "earnings", "institution", "capital_flow", "belong_boards")
