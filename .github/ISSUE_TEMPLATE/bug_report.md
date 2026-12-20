@@ -8,7 +8,7 @@ assignees: ''
 
 <!--
 中文用户请直接填写下方表单。
-English users: fill in the English fields below (marked with 🌐).
+English users: fill in the English fields below.
 -->
 
 ## ⚠️ 提交前必读 / Before You Submit

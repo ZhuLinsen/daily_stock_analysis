@@ -168,13 +168,14 @@ Go to your forked repo → `Settings` → `Secrets and variables` → `Actions` 
 | `TICKPLUS_API_KEY` | [TickPlus (Recommended)](http://www.tickplus.org/register?reg=5433cf922395) A-share/ETF daily bars, realtime quotes and names; automatic fallback. See [details](tickplus.md) | Recommended |
 | `TICKPLUS_PRIORITY` | Daily bar priority; registered index routes unchanged; default `0` | Optional |
 | `TICKFLOW_API_KEY` | [TickFlow](https://tickflow.org) API key for optional A-share daily K-lines, realtime quotes, stock list/name lookup, and CN market review enhancement; permission or entitlement failures fall back to existing providers | Optional |
+| `HITHINK_FINANCE_API_KEY` | Optional unadjusted historical daily bars for ordinary A-share stocks, fixed priority `100`. With default priorities it runs after Tencent (`5`); a source priority above `100` runs after HiThink. Indices, ETFs, HK, and US routes stay unchanged; an absent key means the source is not registered. Existing bars from another source are not overwritten | Optional |
 | `MX_APIKEY` / `MX_PRIORITY` | MiaoXiang (Eastmoney MX_API) supplementary provider: fills chip distribution and per-stock capital flow when public eastmoney endpoints fail or are rate-limited. **Strictly opt-in third-party capability**: requires a user-provided key (MiaoXiang Skills page); the current free-tier/quota policy may change and long-term free availability is not guaranteed. Not configured = no behavior change. `MX_PRIORITY` defaults to `6`. GitHub Actions requires `MX_APIKEY` in Secrets | Optional |
 
 MiaoXiang chip/flow methods share a network-admission lock across instances in one process. When a query reaches this boundary while another request is running, it is skipped instead of waiting on that lock. Capital-flow timeout quarantine lasts until the actual background worker exits, while other providers remain eligible for fallback. This does not cancel an already dispatched request or change the manager’s existing serialization of chip calls. Capability checks exclude this provider from all daily-data routes, and table selection/row parsing share dictionary/list `nameMap` normalization.
 
 MiaoXiang capital flow uses explicit main net-inflow amount metrics only; closing prices, ratios, and missing amounts are never substituted as currency values. A missing latest-day amount stays unknown, and a 5/10-day window with missing amounts emits no total rather than backfilling earlier dates.
 
-> **GitHub Actions:** The bundled `00-daily-analysis.yml` maps `TUSHARE_TOKEN`, `TICKFLOW_API_KEY` / `TICKFLOW_*`, and the documented `LONGBRIDGE_*` variables into the job environment. Store `TICKFLOW_API_KEY` in **Secrets**; non-sensitive TickFlow priority, adjustment, and batch switches can live in **Variables** or **Secrets**. Longbridge OAuth still requires a client id plus `LONGBRIDGE_OAUTH_TOKEN_CACHE_B64` for headless Actions runs, while the legacy `LONGBRIDGE_APP_KEY` / `LONGBRIDGE_APP_SECRET` / `LONGBRIDGE_ACCESS_TOKEN` triplet remains supported.
+> **GitHub Actions:** The bundled `00-daily-analysis.yml` maps `TUSHARE_TOKEN`, `TICKFLOW_API_KEY` / `TICKFLOW_*`, `HITHINK_FINANCE_API_KEY`, and the documented `LONGBRIDGE_*` variables into the job environment. Store `TICKFLOW_API_KEY` and `HITHINK_FINANCE_API_KEY` in **Secrets**; non-sensitive TickFlow priority, adjustment, and batch switches can live in **Variables** or **Secrets**. Longbridge OAuth still requires a client id plus `LONGBRIDGE_OAUTH_TOKEN_CACHE_B64` for headless Actions runs, while the legacy `LONGBRIDGE_APP_KEY` / `LONGBRIDGE_APP_SECRET` / `LONGBRIDGE_ACCESS_TOKEN` triplet remains supported.
 
 > **`TUSHARE_HTTP_URL` mapping in the daily workflow:** `00-daily-analysis.yml` maps `TUSHARE_HTTP_URL` with `vars.TUSHARE_HTTP_URL || secrets.TUSHARE_HTTP_URL` — the same vars-first precedence used for `TICKFLOW_PRIORITY` and other non-sensitive knobs. The endpoint is an "address" rather than a credential, so **Variables** is preferred for team review and audit visibility. Note that the real precedence is "vars wins when non-empty": a **Secrets** entry with the same name is **not** a tamper fallback that overrides a non-empty Variable — Secrets is only selected when the Variable is empty. Build your threat model on that actual semantics. GitHub exposes Variables and Secrets as two independent write-permission models: anyone (human or automation) with write access to repository Variables can set a non-empty Variable and silently reroute the runtime endpoint — including `TUSHARE_TOKEN` and the full request body to an attacker-controlled URL — without reading or modifying any Secret. Secrets only protect value confidentiality; they do **not** provide "endpoint integrity" or "priority override" guarantees. If you need stronger access control over the endpoint, use GitHub Environment protection rules, CODEOWNERS, branch protection, or a dedicated deployment approval flow — **do not treat "put it in Secrets and leave Variables empty" as a tamper guard**. Leaving it unset or empty preserves the default `http://api.tushare.pro` endpoint — the fetcher does not error when this variable is missing.
 
@@ -389,8 +390,9 @@ A Flex Web Service token can only download pre-configured Flex reports; it canno
 | `TICKPLUS_API_KEY` | [TickPlus (Recommended)](http://www.tickplus.org/register?reg=5433cf922395) A-share/ETF daily bars, realtime quotes and names; automatic fallback. See [details](tickplus.md) | - | Optional |
 | `TICKPLUS_PRIORITY` | Daily bar priority; registered index routes unchanged | `0` | Optional |
 | `TICKFLOW_API_KEY` | TickFlow API key; enables optional A-share daily K-lines, realtime quotes, stock list/name lookup, and CN market review enhancement. Permission failures fall back to existing providers. | - | Optional |
+| `HITHINK_FINANCE_API_KEY` | Optional unadjusted historical daily bars for ordinary A-share stocks, fixed priority `100`. With default priorities it runs after Tencent (`5`); a source priority above `100` runs after HiThink. Indices, ETFs, HK, and US routes stay unchanged; an absent key means the source is not registered. Existing bars from another source are not overwritten | - | Optional |
 | `TICKFLOW_PRIORITY` | TickFlow priority for the generic A-share daily K-line route; lower values are tried earlier. No effect unless `TICKFLOW_API_KEY` is configured. Registered indices use a separate fixed chain and ignore this variable. Realtime quotes are ordered by `REALTIME_SOURCE_PRIORITY`. | `2` | Optional |
-| `TENCENT_PRIORITY` | Tencent direct priority for the generic A-share daily K-line route; lower values are tried earlier and `5` is the default last fallback. Registered indices use a separate fixed chain and ignore this variable. Does not affect realtime quotes. | `5` | Optional |
+| `TENCENT_PRIORITY` | Tencent direct priority for the generic A-share daily K-line route; lower values are tried earlier. Default `5`. Tencent is last among built-in daily sources unless `HITHINK_FINANCE_API_KEY` is set, in which case HiThink uses fixed priority `100` and runs after Tencent by default. Registered indices use a separate fixed chain and ignore this variable. Does not affect realtime quotes. | `5` | Optional |
 | `TICKFLOW_KLINE_ADJUST` | TickFlow daily K-line adjustment mode: `none`, `forward`, `backward`, `forward_additive`, or `backward_additive`. | `none` | Optional |
 | `TICKFLOW_BATCH_DAILY_ENABLED` | Enable TickFlow batch daily K-line prefetch when the current plan supports it; permission failures are negative-cached and fall back to per-stock providers. | `true` | Optional |
 | `TICKFLOW_BATCH_SIZE` | Maximum symbols per TickFlow batch request. | `100` | Optional |
@@ -474,6 +476,7 @@ Implementation: the review prompt asks the LLM to append one ```json structured 
 | `DAILY_MARKET_CONTEXT_ENABLED` | Inject the daily market context into stock-analysis prompts and soften aggressive buy advice in high-risk/risk-off markets; enabled by default, and market review can still run when this is set to `false` | `true` |
 | `MARKET_REVIEW_REGION` | Market review region: cn (A-shares), hk (HK stocks), us (US stocks), jp (JP stocks), kr (KR stocks), tw (Taiwan), au (Australia ASX, `.AX`; see [ASX support](asx_support.md)), both (all seven markets `cn,hk,us,jp,kr,tw,au`); comma-separated subsets such as `cn,tw` are supported | `cn` |
 | `MARKET_REVIEW_COLOR_SCHEME` | Index change color style in market reviews: `green_up` = green gains/red losses (default), `red_up` = red gains/green losses | `green_up` |
+| `MARKET_SENTIMENT_NARRATIVE_ENABLED` | LLM narrative layer for A-share closing sentiment snapshots (issue #1939, backend-only key, not exposed in the Web settings page): when enabled, `POST /api/v1/market-sentiment/narratives` manually generates the `analysis`/`next_day_watch`/`risk_notes` narrative fields for an existing snapshot; enabling alone never calls the LLM — only the manual trigger spends one call's tokens; the LLM only explains rule metrics and never modifies them, see [A-share closing sentiment snapshot](market-sentiment-snapshot.md) | `false` |
 | `SCHEDULE_ENABLED` | Enable scheduled tasks | `false` |
 | `SCHEDULE_TIME` | Scheduled execution time | `18:00` |
 | `SCHEDULE_TIMES` | Multiple scheduled execution times, comma-separated; falls back to `SCHEDULE_TIME` when empty | empty |
@@ -1490,6 +1493,10 @@ This post-processing update only adjusts advisory wording and stability logic an
 Compatibility check result: decision operability and runtime post-processing paths are changed, while model/provider/API configuration and persistence semantics remain unchanged; the compatibility boundary is now in analysis/pipeline/agent intent inference and stabilization mapping.
 Verification trail: the runtime behavior is implemented in `src/analyzer.py`, `src/core/pipeline.py`, `src/core/backtest_engine.py`, `src/report_language.py`, and `src/agent` decision-path modules (with corresponding tests in `tests/test_backtest_engine.py`, `tests/test_analyzer_news_prompt.py`, `tests/test_decision_stability.py`, and `tests/test_agent_pipeline.py`); it does not add/remove runtime config fields or config-cleanup logic in `src/config.py` or persistence code paths.
 
+### Prior Analysis Memory
+
+On the standard generation path (Agent mode not enabled), the analysis pipeline reads the stock's 3 most recent saved analyses from the last 30 days before generating a report and injects only structured fields (date, score, whitelisted action enum, reference buy/stop/target prices) as a Prior Analysis Memory prompt section; the current run's `query_id` is excluded. Previous LLM free text is never injected; the history lookup reuses the history list's code-alias rules (including legacy/alias index codes, A-share exchange prefix/suffix forms, and HK bare/explicit codes) and preserves original ETF price precision; when the index registry is unavailable, explicit-form codes match only the original stored spelling. History is continuity context only, not a buy/sell basis; the prompt neither asks for nor allows describing changes from prior advice in the report body, avoiding conflicts with later guardrail advice rewrites. Explicit or auto-enabled Agent mode depends on the Agent architecture: with `AGENT_ARCH=multi`, `BaseAgent` consumes Agent-side `AgentMemory` (gated by `AGENT_MEMORY_ENABLED`); the default `AGENT_ARCH=single` path uses `AgentExecutor`, which is not wired to BaseAgent memory injection yet and does not read prior history automatically (unified wiring is a separate follow-up). The section is omitted when no history exists or the lookup fails; no new config item or database schema change.
+
 ### Decision Action Taxonomy (#1390 P0)
 
 Single-stock reports now keep the existing free-text `operation_advice` and add optional `action` / `action_label` fields for structured display in Web history, StockBar, same-stock history, and backtest result rows. `decision_type` remains the legacy `buy|hold|sell` statistics contract; an empty `action` does not rewrite the existing `decision_type` inference chain.
@@ -1859,6 +1866,15 @@ A: Check if Actions is enabled, and if cron expression is correct (note it's UTC
 
 The ledger validates a manual or CSV sale against holdings on the trade date and all later sales in the same transaction. A backdated sale that would invalidate an existing later sale is rolled back. The manual API returns `409 portfolio_oversell` and includes the date of the affected sale. CSV counts the rejected row in `failed_count`.
 
+### Portfolio view preference persistence on `/portfolio`
+
+- The selected account view (single account or all accounts) and cost basis method (`fifo` / `avg`) are persisted locally: Web browsers store them in `localStorage` (`dsa.portfolio.selectedAccount`, `dsa.portfolio.costMethod`, plus sidecar markers `dsa.portfolio.retiredAccount` and `dsa.portfolio.advancedAccount`), while Electron Desktop uses `<appDir>/portfolio-preferences.json` via IPC as its single authoritative store so preferences survive restarts across local backend port changes (e.g., `8000` -> `8001`) as well as Windows NSIS in-app auto-upgrades. To reset preferences manually, select All accounts and `FIFO` in the UI, or remove `<appDir>/portfolio-preferences.json` on Desktop (or those `dsa.portfolio.*` `localStorage` keys in Web).
+- Single-account preferences store an account fingerprint bound to the database lineage scope (`ledgerScope`) plus `accountId`, `name`, `broker`, `market`, `baseCurrency`, and `createdAt`. Normal tracked ledger writes and atomic SQLite backup replacements during Desktop upgrades preserve lineage matching via `ledgerScope` / `previousLedgerScopes`, whereas deleted, archived, cross-database, cloned, or externally overwritten diverged backup ledgers fail verification and fall back safely to the read-only All accounts view with an inline warning. Archiving the currently selected account on `/portfolio` likewise falls back to read-only All accounts (never silently enabling or persisting another unchosen account as a write target); Web retirements write to a disjoint tombstone key so lockless cross-window selections are never clobbered, and Desktop serializes reads behind queued writes with CAS guards.
+- If the initial account-list request fails transiently, `/portfolio` preserves the stored preference, renders an in-place "Retry loading accounts" action, and does not show an empty-ledger placeholder until accounts are verified. If browser `localStorage` or the Desktop preference file rejects writes (for example `QuotaExceededError` or permission errors), stale stored state is evicted where permitted, an inline warning is surfaced across navigation (including queued Desktop writes), and the current session keeps the user's latest selection so stale preferences cannot silently revive.
+- The account list is checked on refresh and before recording entries, committing a CSV import or deleting events. Only the last 256 ledger changes are tracked. If an import in another client exceeds that history, the page may return to the read-only **All accounts** view. Verify the ledger and select your account again.
+- A committed entry stays successful if the follow-up preference lookup fails. Refresh the account list and check the entries before retrying to avoid a duplicate.
+- SQLite verifies the ledger once when it installs revision tracking. Subsequent account reads and trade entries only need to check the revision. Back up and restore the entire database, including the `portfolio_ledger_revision` table and triggers. After direct edits by older clients or external tools, select the account again. A logical SQL restore can also require a full check and a new selection. Stop writes before replacing a database file.
+
 ### Portfolio account archive on `/portfolio`
 
 - The `/portfolio` account toolbar can delete a selected single account through the existing `DELETE /api/v1/portfolio/accounts/{account_id}` endpoint.
@@ -1928,7 +1944,7 @@ Technical indicator rules use daily-close edge triggers only. Partial-bar filter
 
 ## Read-Only MCP Stdio Server (Optional)
 
-External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can connect to DSA over an optional read-only stdio MCP server.
+External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can connect to DSA over an optional read-only stdio MCP server for market quotes, persisted reports, async analysis tasks, and built-in strategy resources.
 
 1. Install the optional dependency (kept out of core `requirements.txt`):
 
@@ -1942,10 +1958,27 @@ External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can con
    python -m src.mcp_server
    ```
 
-   Pass `--include-macro` if you also want optional `fxmacrodata_*` tools exposed.
+   Pass `--include-macro` if you also want optional `fxmacrodata_*` tools exposed. Minimal `mcpServers` configuration example:
+
+   ```json
+   {
+     "mcpServers": {
+       "daily-stock-analysis": {
+         "command": "python",
+         "args": ["-m", "src.mcp_server"],
+         "cwd": "/path/to/daily_stock_analysis"
+       }
+     }
+   }
+   ```
+
+Built-in strategy resources (MCP `resources`):
+- Exposes all 20 built-in analysis strategies (`strategies/*.yaml`) via `resources/list` and `resources/read`, sorted alphabetically by strategy name under read-only URIs `dsa://strategies/{name}` (for example `dsa://strategies/dragon_head` and `dsa://strategies/shrink_pullback`) with `application/json` MIME type.
+- Reading a strategy resource returns structured JSON (`uri`, `name`, `display_name`, `description`, `category`, `core_rules`, `required_tools`, `aliases`, `market_regimes`, `instructions`, and `source`) so external agents can directly reuse DSA's strategy methodology.
 
 Default safety boundaries:
 - Exposes only `ToolSurface` tools marked `read_only=True`, plus `resolve_stock` (single `query` or batch `queries`, up to 20 items), `start_stock_analysis`, `get_analysis_status`, and `get_latest_report`.
+- Strategy `resources` strictly perform exact lookups against the in-memory built-in strategy whitelist (`SkillManager.load_builtin_skills()`) and never construct filesystem paths from URIs; custom `AGENT_SKILL_DIR` directories are neither exposed nor allowed to override built-in resources, and unknown or non-canonical URIs (including `../` traversal) are rejected.
 - For batch `resolve_stock` calls (e.g. `{"queries": ["600519", "sh000016", "csi999999"]}`), responses include `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}` even when some entries fail to resolve: top-level `ok` means the batch completed, while per-item status is indicated by each item's `ok` field in `results`.
 - Keeps `get_portfolio_snapshot` and all config-write tools disabled; `start_stock_analysis` defaults to `notify=False` so automated clients do not trigger chat broadcasts.
 - `start_stock_analysis` consumes model-call quota and saves a local report; some quote and search tools may update local caches.

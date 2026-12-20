@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -2066,6 +2068,272 @@ class PortfolioServiceTestCase(unittest.TestCase):
             by_currency = {pos["currency"]: pos for pos in snapshot["accounts"][0]["positions"]}
             self.assertAlmostEqual(by_currency["CNY"]["quantity"], 20.0, places=4)
             self.assertAlmostEqual(by_currency["KRW"]["quantity"], 20.0, places=4)
+
+    def test_sqlite_ledger_hot_path_advances_lineage_without_full_scans(self) -> None:
+        # An accidental scan on any of the read, pre-write or post-write paths
+        # makes recording a single trade linear in all historical events.
+        with patch.object(DatabaseManager, "_compute_portfolio_ledger_digest",
+                          side_effect=AssertionError("unexpected full scan")):
+            account = self.service.create_account(name="Tracked", broker=None, market="us", base_currency="USD")
+            aid = account["id"]
+            day = date(2026, 1, 2)
+            trade = self.service.record_trade(
+                account_id=aid, symbol="AAPL", trade_date=day, side="buy", quantity=1, price=180,
+            )
+            cash = self.service.record_cash_ledger(account_id=aid, event_date=day, direction="in", amount=200)
+            split = self.service.record_corporate_action(
+                account_id=aid, symbol="AAPL", effective_date=day, action_type="split_adjustment", split_ratio=2,
+            )
+            self.assertTrue(self.service.delete_corporate_action_event(split["id"]))
+            after_split = self.db.get_database_fingerprint()
+            self.assertTrue(self.service.delete_cash_ledger_event(cash["id"]))
+            after_cash = self.db.get_database_fingerprint()
+            self.assertTrue(self.service.delete_trade_event(trade["id"]))
+            expected = [x["ledger_scope"] for x in (account, trade, cash, split)] + [after_split, after_cash]
+            current = self.service.list_accounts()[0]
+            self.assertEqual(len(set(expected + [current["ledger_scope"]])), 7)
+            self.assertEqual(current["previous_ledger_scopes"][-6:], expected)
+            DatabaseManager.reset_instance()
+            self.assertEqual(PortfolioService().list_accounts()[0], current)
+
+    def test_external_sqlite_edits_break_lineage_but_rollback_does_not(self) -> None:
+        account = self.service.create_account(name="Primary", broker=None, market="us", base_currency="USD")
+        trade = self.service.record_trade(
+            account_id=account["id"], symbol="AAPL", trade_date=date(2026, 1, 2),
+            side="buy", quantity=10, price=180,
+        )
+        before = self.db.get_ledger_scope_info()
+        with self.assertRaisesRegex(ValueError, "abort"):
+            with self.service.portfolio_write_session() as session:
+                session.connection().exec_driver_sql("UPDATE portfolio_trades SET price = 181")
+                raise ValueError("abort")
+        self.assertEqual(self.db.get_ledger_scope_info(), before)
+
+        # Row counts, keys and metadata stay the same. Only the trade price changes.
+        with closing(sqlite3.connect(self.db_path)) as external:
+            external.execute("UPDATE portfolio_trades SET price = 181")
+            external.commit()
+        current, previous = self.db.get_ledger_scope_info()
+        self.assertNotEqual(current, trade["ledger_scope"])
+        self.assertEqual(previous, [])
+
+    def test_missing_tracking_trigger_fails_closed_and_repairs_on_reopen(self) -> None:
+        account = self.service.create_account(name="Primary", broker=None, market="us", base_currency="USD")
+        with closing(sqlite3.connect(self.db_path)) as external:
+            external.execute("DROP TRIGGER dsa_ledger_portfolio_accounts_update")
+            external.execute("UPDATE portfolio_accounts SET owner_id = 'different'")
+            external.commit()
+        current, previous = self.db.get_ledger_scope_info()
+        self.assertNotEqual(current, account["ledger_scope"])
+        self.assertEqual(previous, [])
+
+        # The full digest computed without a tracker is the legacy storage format.
+        # Installing triggers must seed that exact value and preserve the scope.
+        DatabaseManager.reset_instance()
+        reopened = DatabaseManager.get_instance()
+        with patch.object(reopened, "_compute_portfolio_ledger_digest", side_effect=AssertionError("not repaired")):
+            self.assertEqual(reopened.get_ledger_scope_info(), (current, []))
+
+    @staticmethod
+    def _dump_with_corrected_trade(connection: sqlite3.Connection) -> str:
+        # Logical restores load rows before installing triggers. Alter only the
+        # INSERT in the dump, leaving metadata, revision and triggers intact.
+        lines = list(connection.iterdump())
+        trade = next(i for i, sql in enumerate(lines) if sql.startswith('INSERT INTO "portfolio_trades"'))
+        lines[trade] = lines[trade].replace(",180.0,", ",181.0,", 1)
+        return "\n".join(lines)
+
+    def test_sqlite_logical_restore_at_same_path_rechecks_ledger_once(self) -> None:
+        self._create_account_with_position(market="us", currency="USD", symbol="AAPL", price=180)
+        before = self.db.get_ledger_scope_info()
+        self.assertTrue(before[1])
+        DatabaseManager.reset_instance()
+        with closing(sqlite3.connect(self.db_path)) as source:
+            source.execute("VACUUM")
+            dump = self._dump_with_corrected_trade(source)
+            token = source.execute("SELECT token FROM portfolio_ledger_revision").fetchone()
+        self.assertEqual(DatabaseManager.get_instance().get_ledger_scope_info(), before)
+        DatabaseManager.reset_instance()
+        restored = self.db_path.with_name("restored.db")
+        with closing(sqlite3.connect(restored)) as target:
+            target.executescript(dump)
+            self.assertEqual(target.execute("SELECT price FROM portfolio_trades").fetchone(), (181.0,))
+            self.assertEqual(target.execute("SELECT token FROM portfolio_ledger_revision").fetchone(), token)
+        os.replace(restored, self.db_path)
+        with patch.object(DatabaseManager, "_compute_portfolio_ledger_digest",
+                          wraps=DatabaseManager._compute_portfolio_ledger_digest) as scan:
+            current = DatabaseManager.get_instance().get_ledger_scope_info()
+            self.assertNotEqual(current[0], before[0])
+            self.assertEqual(current[1], [])
+            DatabaseManager.reset_instance()
+            self.assertEqual(DatabaseManager.get_instance().get_ledger_scope_info(), current)
+            self.assertEqual(scan.call_count, 1)
+
+    def test_sqlite_logical_restore_followed_directly_by_write_cannot_extend_old_lineage(self) -> None:
+        aid = self._create_account_with_position(market="us", currency="USD", symbol="AAPL", price=180)
+        old_scope, _ = self.db.get_ledger_scope_info()
+        # Keep the manager alive while replacing the database between connections.
+        self.db._engine.dispose()
+        restored = self.db_path.with_name("restored.db")
+        with closing(sqlite3.connect(self.db_path)) as source, closing(sqlite3.connect(restored)) as target:
+            target.executescript(self._dump_with_corrected_trade(source))
+        os.replace(restored, self.db_path)
+        with patch.object(DatabaseManager, "_compute_portfolio_ledger_digest",
+                          wraps=DatabaseManager._compute_portfolio_ledger_digest) as scan:
+            self.service.record_trade(
+                account_id=aid, symbol="AAPL", trade_date=date(2026, 1, 3), side="buy", quantity=1, price=185,
+            )
+            current, ancestors = self.db.get_ledger_scope_info()
+            self.assertNotEqual(current, old_scope)
+            self.assertEqual(ancestors, [])
+            self.assertEqual(scan.call_count, 1)
+
+    def test_account_ledger_scope_distinguishes_backup_clones_and_in_memory_dbs(self) -> None:
+        account_a = self.service.create_account(
+            name="US Margin",
+            broker="IBKR",
+            market="us",
+            base_currency="USD",
+        )
+        scope_a0 = account_a["ledger_scope"]
+        self.assertIsInstance(scope_a0, str)
+        self.assertTrue(len(scope_a0) >= 32)
+
+        # Tracked trades advance ledger_scope linearly while preserving ancestor lineage
+        # and keeping the post-trade scope stable across restarts and atomic upgrade replacement.
+        trade_res = self.service.record_trade(
+            account_id=account_a["id"],
+            symbol="AAPL",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=180.0,
+            currency="USD",
+        )
+        scope_a1 = trade_res["ledger_scope"]
+        self.assertNotEqual(scope_a1, scope_a0)
+
+        DatabaseManager.reset_instance()
+        reopened_a = PortfolioService()
+        listed_a = reopened_a.list_accounts()
+        self.assertEqual(listed_a[0]["ledger_scope"], scope_a1)
+        self.assertIn(scope_a0, listed_a[0]["previous_ledger_scopes"])
+
+        # Blocker 4 (OR-COM-61bf8754): Windows NSIS auto-upgrade stages a verified SQLite
+        # backup and atomically replaces the target file via rename (new st_ino, same path).
+        # The restored database MUST keep the exact same ledger_scope and ancestor lineage.
+        DatabaseManager.reset_instance()
+        original_ino = os.stat(self.db_path).st_ino
+        staged_upgrade_path = Path(self.temp_dir.name) / "stock_analysis.verified.db"
+        with closing(sqlite3.connect(self.db_path)) as src_conn, closing(sqlite3.connect(staged_upgrade_path)) as dst_conn:
+            src_conn.backup(dst_conn)
+        os.replace(staged_upgrade_path, self.db_path)
+        replaced_ino = os.stat(self.db_path).st_ino
+        self.assertNotEqual(replaced_ino, original_ino)
+
+        reopened_after_upgrade = PortfolioService()
+        listed_after_upgrade = reopened_after_upgrade.list_accounts()
+        self.assertEqual(listed_after_upgrade[0]["ledger_scope"], scope_a1)
+        self.assertIn(scope_a0, listed_after_upgrade[0]["previous_ledger_scopes"])
+
+        # Blocker 1a (OR-COR-a30105fc): Clone ledger A to B, mutate B's trades directly
+        # via raw SQLite (simulating an older version or external tool that leaves
+        # database_instance_meta untouched), then overwrite A's file IN-PLACE preserving inode.
+        legacy_clone_path = Path(self.temp_dir.name) / "portfolio_legacy_clone.db"
+        DatabaseManager.reset_instance()
+        shutil.copyfile(self.db_path, legacy_clone_path)
+        with closing(sqlite3.connect(legacy_clone_path)) as legacy_conn:
+            legacy_conn.execute(
+                """
+                INSERT INTO portfolio_trades
+                    (account_id, symbol, market, currency, trade_date, side, quantity, price, fee, tax, note)
+                VALUES (?, 'NVDA', 'us', 'USD', '2026-01-03', 'buy', 5.0, 900.0, 0.0, 0.0, 'legacy-diverged')
+                """,
+                (account_a["id"],),
+            )
+            legacy_conn.commit()
+
+        ino_before_inplace_overwrite = os.stat(self.db_path).st_ino
+        shutil.copyfile(legacy_clone_path, self.db_path)
+        self.assertEqual(os.stat(self.db_path).st_ino, ino_before_inplace_overwrite)
+
+        DatabaseManager.reset_instance()
+        service_inplace_legacy = PortfolioService()
+        listed_inplace_legacy = service_inplace_legacy.list_accounts()
+        scope_inplace_legacy = listed_inplace_legacy[0]["ledger_scope"]
+        self.assertNotEqual(scope_inplace_legacy, scope_a0)
+        self.assertNotEqual(scope_inplace_legacy, scope_a1)
+        self.assertEqual(listed_inplace_legacy[0]["previous_ledger_scopes"], [])
+
+        # Blocker 1b (OR-COR-a30105fc): Clone opened at a different path also rotates scope
+        # and clears ancestor scopes even before any trades differ.
+        clone_path = Path(self.temp_dir.name) / "portfolio_clone_b.db"
+        DatabaseManager.reset_instance()
+        shutil.copyfile(self.db_path, clone_path)
+
+        os.environ["DATABASE_PATH"] = str(clone_path)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+        service_b = PortfolioService()
+        listed_b = service_b.list_accounts()
+        scope_b = listed_b[0]["ledger_scope"]
+        self.assertEqual(listed_b[0]["id"], account_a["id"])
+        self.assertEqual(listed_b[0]["created_at"], account_a["created_at"])
+        self.assertNotEqual(scope_b, scope_inplace_legacy)
+        self.assertEqual(listed_b[0]["previous_ledger_scopes"], [])
+
+        # Blocker 1c (OR-COR-a30105fc): Two in-memory SQLite replicas with IDENTICAL
+        # database_instance_meta and IDENTICAL target hash but different ledger rows
+        # MUST produce distinct ledger scopes with cleared ancestor lineage on the diverged replica.
+        DatabaseManager.reset_instance()
+        db_mem_1 = DatabaseManager(db_url="sqlite:///:memory:")
+        shared_target_hash = db_mem_1._compute_storage_target_hash()
+        svc_mem_1 = PortfolioService(repo=PortfolioRepository(db_mem_1))
+        mem_acc_1 = svc_mem_1.create_account(name="Same", broker="IBKR", market="us", base_currency="USD")
+        svc_mem_1.record_trade(
+            account_id=mem_acc_1["id"],
+            symbol="AAPL",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=180.0,
+            currency="USD",
+        )
+        scope_mem_1 = svc_mem_1.list_accounts()[0]["ledger_scope"]
+
+        raw_conn_1 = db_mem_1._engine.raw_connection()
+        try:
+            sql_dump = self._dump_with_corrected_trade(raw_conn_1.driver_connection)
+        finally:
+            raw_conn_1.close()
+
+        DatabaseManager.reset_instance()
+        db_mem_2 = DatabaseManager(db_url="sqlite:///:memory:")
+        raw_conn_2 = db_mem_2._engine.raw_connection()
+        try:
+            cur = raw_conn_2.driver_connection.cursor()
+            tables = [
+                r[0]
+                for r in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            ]
+            cur.execute("PRAGMA foreign_keys=OFF")
+            for tbl in tables:
+                cur.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+            raw_conn_2.driver_connection.executescript(sql_dump)
+            raw_conn_2.driver_connection.execute("PRAGMA foreign_keys=ON")
+            self.assertEqual(cur.execute("SELECT price FROM portfolio_trades").fetchone(), (181.0,))
+        finally:
+            raw_conn_2.close()
+
+        with patch.object(db_mem_2, "_compute_storage_target_hash", return_value=shared_target_hash):
+            svc_mem_2 = PortfolioService(repo=PortfolioRepository(db_mem_2))
+            listed_mem_2 = svc_mem_2.list_accounts()
+            self.assertNotEqual(listed_mem_2[0]["ledger_scope"], scope_mem_1)
+            self.assertEqual(listed_mem_2[0]["previous_ledger_scopes"], [])
+            with patch.object(db_mem_2, "_compute_portfolio_ledger_digest", side_effect=AssertionError("rescan")):
+                self.assertEqual(svc_mem_2.list_accounts(), listed_mem_2)
 
 
 if __name__ == "__main__":

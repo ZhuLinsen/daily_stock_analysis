@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -1221,6 +1224,87 @@ class PortfolioApiTestCase(unittest.TestCase):
     def test_event_list_invalid_page_size_returns_422(self) -> None:
         resp = self.client.get("/api/v1/portfolio/trades", params={"page_size": 101})
         self.assertEqual(resp.status_code, 422)
+
+    def test_account_endpoints_expose_stable_ledger_scope_that_changes_for_backup_clone(self) -> None:
+        create_resp = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Primary", "broker": "IBKR", "market": "us", "base_currency": "USD"},
+        )
+        self.assertEqual(create_resp.status_code, 200)
+        created = create_resp.json()
+        self.assertTrue(created.get("ledger_scope"))
+
+        list_resp = self.client.get("/api/v1/portfolio/accounts")
+        self.assertEqual(list_resp.status_code, 200)
+        listed = list_resp.json()["accounts"][0]
+        self.assertEqual(listed["ledger_scope"], created["ledger_scope"])
+
+        update_resp = self.client.put(
+            f"/api/v1/portfolio/accounts/{created['id']}",
+            json={"broker": "Schwab"},
+        )
+        self.assertEqual(update_resp.status_code, 200)
+        self.assertEqual(update_resp.json()["ledger_scope"], created["ledger_scope"])
+
+        trade_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": created["id"],
+                "symbol": "AAPL",
+                "trade_date": "2026-01-02",
+                "side": "buy",
+                "quantity": 10,
+                "price": 185.0,
+            },
+        )
+        self.assertEqual(trade_resp.status_code, 200)
+        post_trade_scope = trade_resp.json()["ledger_scope"]
+        self.assertTrue(post_trade_scope)
+        self.assertNotEqual(post_trade_scope, created["ledger_scope"])
+
+        after_trade_list = self.client.get("/api/v1/portfolio/accounts").json()["accounts"][0]
+        self.assertEqual(after_trade_list["ledger_scope"], post_trade_scope)
+        self.assertIn(created["ledger_scope"], after_trade_list["previous_ledger_scopes"])
+
+        # Pointing the API to a backup clone rotates ledger_scope and clears previous_ledger_scopes.
+        clone_db = self.data_dir / "portfolio_api_clone.db"
+        DatabaseManager.reset_instance()
+        shutil.copyfile(self.db_path, clone_db)
+        os.environ["DATABASE_PATH"] = str(clone_db)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+
+        clone_list_resp = self.client.get("/api/v1/portfolio/accounts")
+        self.assertEqual(clone_list_resp.status_code, 200)
+        clone_account = clone_list_resp.json()["accounts"][0]
+        self.assertEqual(clone_account["id"], created["id"])
+        self.assertEqual(clone_account["created_at"], created["created_at"])
+        self.assertNotEqual(clone_account["ledger_scope"], created["ledger_scope"])
+        self.assertNotEqual(clone_account["ledger_scope"], post_trade_scope)
+        self.assertEqual(clone_account["previous_ledger_scopes"], [])
+
+        # Overwriting the original DB file in-place (preserving inode) with an
+        # independently mutated legacy backup also rotates ledger_scope and clears lineage.
+        os.environ["DATABASE_PATH"] = str(self.db_path)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+        legacy_backup = self.data_dir / "portfolio_api_legacy_backup.db"
+        shutil.copyfile(self.db_path, legacy_backup)
+        with closing(sqlite3.connect(legacy_backup)) as conn:
+            conn.execute(
+                "UPDATE portfolio_trades SET quantity = 99.0 WHERE account_id = ?",
+                (created["id"],),
+            )
+            conn.commit()
+        ino_before = os.stat(self.db_path).st_ino
+        shutil.copyfile(legacy_backup, self.db_path)
+        self.assertEqual(os.stat(self.db_path).st_ino, ino_before)
+        DatabaseManager.reset_instance()
+
+        overwritten_account = self.client.get("/api/v1/portfolio/accounts").json()["accounts"][0]
+        self.assertNotEqual(overwritten_account["ledger_scope"], created["ledger_scope"])
+        self.assertNotEqual(overwritten_account["ledger_scope"], post_trade_scope)
+        self.assertEqual(overwritten_account["previous_ledger_scopes"], [])
 
 
 if __name__ == "__main__":
