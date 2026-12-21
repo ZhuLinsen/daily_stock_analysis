@@ -104,8 +104,9 @@ class AstrbotSender:
                 logger.info("AstrBot message sent successfully")
                 return True
             else:
-                logger.error(f"AstrBot send failed: {response.status_code} {response.text}")
+                # Response bodies and request exceptions can echo private webhook URLs.
+                logger.error("AstrBot send failed: HTTP %s", response.status_code)
                 return False
         except Exception as e:
-            logger.error(f"AstrBot send error: {e}")
+            logger.error("AstrBot send error: %s", type(e).__name__)
             return False
