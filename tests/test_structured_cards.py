@@ -53,6 +53,7 @@ from src.services.report_viewmodel import (
     MetricVM,
     SniperLevelVM,
     StockReportViewModel,
+    split_level_note,
 )
 from src.services.telegram_html_renderer import (
     render_telegram_html_chunks,
@@ -323,6 +324,44 @@ def test_email_card_dark_mode_and_single_stock_pushplus_budget():
     assert 'class="w tint red"' in content
     assert 'class="w tint green"' in content
     assert not re.search(r'style="[^"]*\bcolor:', content)
+
+
+def test_long_execution_levels_preserve_conditions_across_channels():
+    stock = _sample_stock()
+    conditions = "（均线重叠支撑区），等待缩量（量比<0.8）且日线确认企稳"
+    price, note = split_level_note("18.20-18.60" + conditions)
+    levels = (replace(stock.sniper_levels[0], price=price, note=note), *stock.sniper_levels[1:])
+    position = "首次不超过两成，确认后再分批调整，已有仓位保持不变，避免追高"
+    vm = _sample_dashboard(include_market=False, stocks=(replace(stock, sniper_levels=levels, position_size=position),))
+
+    for webview in (False, True):
+        html = render_email_card_html(vm, webview=webview)
+        section = html.split("作战点位", 1)[1].split("仓位与执行纪律", 1)[0]
+        assert section.count('colspan="2"') == 4
+        assert "word-break:keep-all" not in section
+        assert ">18.20-18.60</div>" in section and conditions.replace("<", "&lt;") in section
+        assert re.search(r'<span class="tint blue"[^>]*overflow-wrap:anywhere[^>]*>' + position, html)
+
+    telegram = "\n".join(render_telegram_html_chunks(vm))
+    assert f"<b>{price}</b>{conditions.replace('<', '&lt;')}" in telegram
+    wecom = "\n".join(render_wecom_markdown_chunks(vm))
+    assert f'**{price}**' in wecom and f'<font color="comment">{conditions}</font>' in wecom
+    feishu = json.dumps(build_feishu_cards_v2(vm), ensure_ascii=False)
+    assert f"**{price}**" in feishu and f"<font color='grey'>{conditions}</font>" in feishu
+
+
+def test_email_short_levels_pair_and_unpaired_or_verbose_levels_use_full_width():
+    stock = _sample_stock()
+    for levels, full_rows in (
+        (stock.sniper_levels, 0),
+        (stock.sniper_levels[:3], 1),
+        ((replace(stock.sniper_levels[0], price="MA10/VWAP" * 8), stock.sniper_levels[1]), 2),
+    ):
+        vm = _sample_dashboard(include_market=False, stocks=(replace(stock, sniper_levels=levels),))
+        html = render_email_card_html(vm)
+        section = html.split("作战点位", 1)[1].split("仓位与执行纪律", 1)[0]
+        assert section.count('colspan="2"') == full_rows
+        assert section.count('class="c50') == len(levels) - full_rows
 
 
 def test_email_card_html_escapes_untrusted_text():

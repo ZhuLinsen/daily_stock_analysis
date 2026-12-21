@@ -314,7 +314,9 @@ def _render_stock_block(s: Any, ui: Dict[str, str]) -> str:
         for lv in levels:
             lv_tone = getattr(lv, "tone", "")
             icon = _SNIPER_ICON.get(lv_tone, "•")
-            note_s = f"（{_inline_esc(lv.note)}）" if getattr(lv, "note", "") else ""
+            note_s = _inline_esc(getattr(lv, "note", ""))
+            if note_s and not note_s.startswith(("（", "(")):
+                note_s = f"（{note_s}）"
             if lv_tone == "stop":
                 lines.append(f"{icon} <b>{_inline_esc(lv.label)}：{_inline_esc(lv.price)}</b>{note_s}")
             else:

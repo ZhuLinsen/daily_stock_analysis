@@ -407,7 +407,9 @@ def _build_stock_sections(
             lbl = _clean_text(lv.label)
             price = _clean_text(lv.price)
             note = _clean_text(getattr(lv, "note", ""))
-            note_s = f' <font color="comment">（{note}）</font>' if note else ""
+            if note and not note.startswith(("（", "(")):
+                note = f"（{note}）"
+            note_s = f' <font color="comment">{note}</font>' if note else ""
             if lv_tone == "stop":
                 lv_lines.append(f'{icon} <font color="warning">**{lbl}：{price}**</font>{note_s}')
             elif lv_tone == "buy":

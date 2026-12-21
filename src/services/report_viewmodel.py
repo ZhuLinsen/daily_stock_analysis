@@ -12,7 +12,6 @@ cards, Feishu Card 2.0, Telegram HTML) all show the same semantics.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -215,7 +214,6 @@ class DashboardReportViewModel:
 FundamentalsFn = Callable[[Any, Mapping[str, str]], Tuple[Sequence[MetricVM], Sequence[MetricVM], Sequence[str]]]
 
 _EMPTY = {"", "-", "—", "N/A", "n/a", "None", "null"}
-_NOTE_RE = re.compile(r"^(?P<price>[^（(]+?)\s*[（(](?P<note>.+)[)）]\s*$")
 _SNIPER_KEYS = (
     ("ideal_buy", "ideal_buy_label", "buy"),
     ("secondary_buy", "secondary_buy_label", "secondary"),
@@ -281,11 +279,30 @@ def _format_pct(value: Any, signed: bool = True) -> Tuple[str, str]:
 
 
 def split_level_note(value: str) -> Tuple[str, str]:
-    """Split "23.30元（回踩MA5获得有效支撑）" into ("23.30元", "回踩MA5获得有效支撑")."""
-    match = _NOTE_RE.match(value or "")
-    if not match:
-        return value, ""
-    return match.group("price").strip(), match.group("note").strip()
+    """Strip one enclosing pair only when it surrounds the entire explanation."""
+    text = (value or "").strip()
+    start = None
+    depth = 0
+    for i, char in enumerate(text):
+        if char in "（(":
+            if start is None:
+                start = i
+            depth += 1
+        elif char in "）)" and start is not None:
+            depth -= 1
+            if depth:
+                continue
+            price = text[:start].strip()
+            inner = text[start + 1:i].strip()
+            if not price or not inner:
+                break
+            if i == len(text) - 1:
+                return price, inner
+            # Keep punctuation and all later conditions, including additional targets.
+            if any(c.isdigit() for c in price):
+                return price, text[start:]
+            break
+    return value, ""
 
 
 def _metric(label: str, value: Any, tone: str = "neutral") -> Optional[MetricVM]:
