@@ -26,9 +26,8 @@
 |------|------|------|
 | `/api/v1/analysis/analyze` | POST | 触发分析（主入口） |
 | `/api/v1/analysis/market-review` | POST | 异步大盘复盘 |
-| `/api/v1/analysis/tasks` | GET | 核对近期任务 |
+| `/api/v1/analysis/tasks` | GET | 仅列出当前进程的近期任务 |
 | `/api/v1/history?stock_code=600519` | GET | 按代码查历史，详情用 `/api/v1/history/{record_id}` |
-| `/api/v1/portfolio/snapshot` | GET | 仅在已授权私聊中查询当日持仓，不传历史日期 `as_of`。用 `account_id` 限定账户，省略会查询全部账户 |
 | `/api/v1/analysis/status/{task_id}` | GET | 异步任务状态 |
 | `/api/v1/agent/chat` | POST | Agent 策略问股（需 `AGENT_MODE=true`） |
 | `/api/health` | GET | 健康检查 |
@@ -53,6 +52,16 @@
 
 **注意**：`force_refresh`、`async_mode`、`notify` 为布尔类型，非字符串。
 
+### 多进程部署与 404 恢复
+
+个股分析和大盘复盘的运行中任务保存在受理进程的内存中。建议使用单进程，或让提交与跨轮查询始终路由到同一进程。相同 URL 或同一台主机上的多个 Uvicorn worker 不保证共享队列。无法保证路由时，其他进程只有在报告已保存且可访问同一历史库时，才可能按原 ID 找到结果。
+
+例如进程 A 返回 202，进程 B 在报告落库前收到进度查询。此时 B 可能返回 404，且 B 的任务列表中也没有这条记录。处理方式如下。
+
+1. 对已核验的 `task_id`，仅当状态接口返回 404 且 JSON 的 `error` 为 `not_found` 时，按原间隔继续 GET 同一任务。每次 404 都计入本轮最多 12 次的限额。
+2. 若最后一次仍查不到，保留 ID，告知用户暂时无法确认进度。示例中的 `status=None` 是本地标记。核对原实例、路径、受理进程及任务是否过期，后续可凭同一 ID 再查。不要据此判定失败、取消或自动重新提交。
+3. 路径或代理返回的其他 404、认证失败等应停止本轮查询，先检查配置。未取得任务 ID 时不要猜测或轮询。
+
 ### 提交与恢复
 
 上面的个股请求使用异步模式。大盘复盘改用 `POST /api/v1/analysis/market-review`，请求体如下。复盘始终异步，显式关闭默认推送，省略 `region` 时沿用服务配置。
@@ -67,14 +76,14 @@
 | 批量 202 | 保持 `async_mode: true`、`notify: false`。跟踪 `accepted[].task_id`，说明可选的 `rejected`，不重发整批。对每个 `duplicates[].existing_task_id` 先核验归属，通过后才能保存、返回或轮询该 ID |
 | 个股 409 `duplicate_task` | 先将 `existing_task_id` 与本服务、用户、会话和标的绑定的可信任务记录核对，匹配后才可保存、返回或轮询，原有通知与分析参数不变 |
 | 复盘 409 `duplicate_market_review` | 告知已有复盘运行。没有可确认的 ID 时不轮询，不猜测其他用户的任务 |
-| 提交超时、5xx 或缺 ID | 请求可能已受理。先查任务列表、历史或 Web，禁止自动重发 POST |
+| 提交超时、5xx 或缺 ID | 请求可能已受理。先查受理进程的任务列表、历史或 Web，禁止自动重发 POST |
 
 按响应结构判断任务数量。即使传入数组，去重后只有一个有效代码且无拒绝项时仍走单任务 202 或 409。全部代码被拒绝时会返回 400。共享实例仅接续当前用户有权访问的任务，无法确认归属时停止，不展示任务列表或其他用户的报告。
 
 例如用户先说“分析 600519”，随后问“进度如何”。首次获得任务 ID 后，后续只请求 `GET /api/v1/analysis/status/{task_id}`。不要用 `trace_id` 或历史记录 ID 代替。参考 [Skill 中的 Python 示例](../SKILL.md)，也可直接使用 HTTP 工具。
 
 - `pending`、`processing`、`cancel_requested` 可展示进度。每 5 秒查询一次，单轮最多 12 次。超时或工具即将结束时返回 ID，下次继续 GET。取消请求仍需等待最终状态。
-- `failed`、`cancelled` 立即结束，给出脱敏原因。401/403 先检查会话，404 核对服务和任务记录。未知状态或响应 ID 不符时停止。
+- `failed`、`cancelled` 立即结束，给出脱敏原因。401/403 先检查会话。404 按上面的多进程恢复步骤处理。未知状态或响应 ID 不符时停止。
 - `completed` 后个股读取 `result.report.summary` 和 `result.report.strategy`。优先使用可选的 `action` / `action_label`，旧报告可展示 `operation_advice` 原文。复盘读取顶层 `market_review_report` 或 `market_review_payload`，此时 `result` 可以为空。缺少正文时明确说明，不编造分析。
 
 ### 个股结果示例（异步完成后的 result，或同步响应）

@@ -91,10 +91,11 @@ def test_openclaw_address_mapping_remains_optional_for_local_python():
 @pytest.mark.parametrize("path", [
     "SKILL.md", "plugin/skills/stock_analyzer/SKILL.md", "docs/openclaw-skill-integration.md",
 ])
-def test_portfolio_queries_only_offer_current_snapshot(path):
+def test_skill_and_guide_scope(path):
     source = (ROOT / path).read_text(encoding="utf-8")
-    assert set(re.findall(r"/api/v1/portfolio/[^`\s]+", source)) == {"/api/v1/portfolio/snapshot"}
-    assert "持仓风险" not in source
+    assert "/portfolio/" not in source
+    assert "持仓" not in source
+    assert "同一进程" in source and "404" in source
 
 
 def test_duplicate_responses_through_dsa_router(skill, monkeypatch):
@@ -161,8 +162,53 @@ def test_bounded_poll_and_resume_without_submission(skill, terminal):
     assert requests == ["GET"] * 13
 
 
+def test_poll_recovers_after_worker_miss_then_shared_history(skill, monkeypatch):
+    from api.middlewares.error_handler import add_error_handlers
+    from api.v1.endpoints import analysis
+    from src.storage import DatabaseManager
+
+    app = FastAPI()
+    app.include_router(analysis.router, prefix="/api/v1/analysis")
+    add_error_handlers(app)
+    # This worker never owned the task. The accepting worker saves the report between GETs.
+    queue = Mock()
+    queue.get_task.return_value = None
+    monkeypatch.setattr(analysis, "get_task_queue", lambda: queue)
+    report = SimpleNamespace(report_type="market_review", name="Review", raw_result=None, news_content="Done")
+    db = Mock()
+    db.get_analysis_history.side_effect = [[], [report]]
+    monkeypatch.setattr(DatabaseManager, "get_instance", lambda: db)
+
+    with TestClient(app) as client, patch("time.sleep") as sleep:
+        result = skill["poll"](client, TASK, attempts=2)
+    assert result["status"] == "completed" and result["market_review_report"] == "Done"
+    assert result["task_id"] == TASK
+    assert [c.args for c in queue.get_task.call_args_list] == [(TASK,), (TASK,)]
+    assert [c.kwargs["query_id"] for c in db.get_analysis_history.call_args_list] == [TASK, TASK]
+    sleep.assert_called_once_with(5)
+
+
+def test_repeated_task_misses_keep_id_for_next_turn(skill):
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, str(request.url)))
+        if len(requests) <= 3:
+            return httpx.Response(404, json={"error": "not_found", "message": "Task not found"})
+        return httpx.Response(200, json={"task_id": TASK, "status": "processing", "progress": 42})
+
+    with httpx.Client(base_url=BASE, transport=httpx.MockTransport(respond)) as client, patch("time.sleep") as sleep:
+        first = skill["poll"](client, TASK, attempts=3)
+        assert first == {"task_id": TASK, "status": None}
+        assert sleep.call_count == 2
+        resumed = skill["poll"](client, first["task_id"], attempts=1)
+        assert resumed["status"] == "processing" and resumed["progress"] == 42
+    assert requests == [("GET", BASE + "api/v1/analysis/status/" + TASK)] * 4
+
+
 @pytest.mark.parametrize("status,body", [
     (404, {}),
+    (404, {"detail": "Not Found"}),
     (401, {}),
     (200, {"task_id": TASK, "status": "unknown"}),
     (200, {"task_id": "other", "status": "completed"}),
@@ -172,6 +218,12 @@ def test_poll_stops_on_invalid_response(skill, status, body):
     with httpx.Client(base_url=BASE, transport=transport) as client:
         with pytest.raises(ValueError if status == 200 else httpx.HTTPStatusError):
             skill["poll"](client, TASK)
+
+
+def test_proxy_html_404_is_not_a_task_miss(skill):
+    transport = httpx.MockTransport(lambda _: httpx.Response(404, html="<h1>Not Found</h1>"))
+    with httpx.Client(base_url=BASE, transport=transport) as client, pytest.raises(httpx.HTTPStatusError):
+        skill["poll"](client, TASK)
 
 
 def test_redirect_never_replays_submission(skill):
