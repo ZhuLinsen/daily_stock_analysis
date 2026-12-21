@@ -1799,16 +1799,36 @@ _SKIPPABLE_MULTI_TARGET_BIND_ERRNOS: frozenset[int] = frozenset(
 )
 
 
-def _is_address_in_use_error(exc: BaseException) -> bool:
+def _is_address_in_use_error(exc: BaseException, host: str = "", port: int = 0) -> bool:
     """Return True only when ``exc`` represents an address/port-in-use bind conflict."""
     if not isinstance(exc, OSError) or isinstance(exc, (socket.gaierror, socket.herror)):
         return False
     winerror = getattr(exc, "winerror", None)
-    if isinstance(winerror, int):
-        return winerror in _ADDRESS_IN_USE_ERRNOS
-    err_no = getattr(exc, "errno", None)
-    if isinstance(err_no, int):
-        return err_no in _ADDRESS_IN_USE_ERRNOS
+    code = winerror if isinstance(winerror, int) else exc.errno
+    # Winsock may report an exclusive wildcard listener as WSAEACCES. asyncio
+    # can rewrap this as errno 13. A policy denial alone must never cause retries.
+    if code == 10013 or (sys.platform == "win32" and code == errno.EACCES):
+        import ipaddress
+
+        if not port:
+            return False
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            if host.lower() != "localhost":
+                return False
+            target = host
+        else:
+            if not (addr.is_loopback or addr.is_unspecified):
+                return False
+            target = ("::1" if addr.version == 6 else "127.0.0.1") if addr.is_unspecified else host
+        try:
+            with socket.create_connection((target, port), timeout=0.2):
+                return True
+        except OSError:
+            return False
+    if isinstance(code, int):
+        return code in _ADDRESS_IN_USE_ERRNOS
     message = str(exc).lower()
     return (
         "address already in use" in message
@@ -1834,8 +1854,8 @@ def _is_skippable_multi_target_bind_error(exc: BaseException) -> bool:
     return False
 
 
-def _probe_api_server_bind(host: str, port: int) -> None:
-    """Pre-check that ``host:port`` can be resolved and bound before starting Uvicorn."""
+def _probe_api_server_bind(host: str, port: int) -> list[socket.socket] | None:
+    """Return owned sockets only if resolving the hostname again would retry unusable addresses."""
     try:
         addr_infos = socket.getaddrinfo(
             host or None,
@@ -1887,7 +1907,7 @@ def _probe_api_server_bind(host: str, port: int) -> None:
                     probe.close()
                 except OSError:
                     pass
-                if _is_address_in_use_error(exc):
+                if _is_address_in_use_error(exc, sockaddr[0], port):
                     raise RuntimeError(f"FastAPI port is not available: {host}:{port}") from exc
                 if len(targets) > 1 and _is_skippable_multi_target_bind_error(exc):
                     last_socket_error = exc
@@ -1903,6 +1923,11 @@ def _probe_api_server_bind(host: str, port: int) -> None:
             raise RuntimeError(
                 f"FastAPI server failed to bind {host}:{port}: {detail}"
             ) from last_socket_error
+        if last_socket_error is not None:
+            # Hand every usable address to Uvicorn, including IPv6 scope IDs.
+            usable, bound_probes = bound_probes, []
+            return usable
+        return None
     finally:
         for probe in bound_probes:
             try:
@@ -1945,8 +1970,6 @@ def start_api_server(host: str, port: int, config: Config) -> None:
     """
     import threading
     import uvicorn
-
-    _probe_api_server_bind(host, port)
 
     level_name = (config.log_level or "INFO").lower()
     use_config_signal_handlers = True
@@ -2042,17 +2065,26 @@ def start_api_server(host: str, port: int, config: Config) -> None:
 
         uvicorn_server.startup = _startup_with_bind_capture  # type: ignore[method-assign]
 
+    def close_partial_sockets() -> None:
+        for sock in partial_sockets or ():
+            sock.close()
+
     def run_server():
         try:
-            uvicorn_server.run()
+            if partial_sockets:
+                uvicorn_server.run(sockets=partial_sockets)
+            else:
+                uvicorn_server.run()
         except (Exception, SystemExit) as exc:
             startup_error.append(exc)
+        finally:
+            close_partial_sockets()
 
     def _raise_from_startup_failure() -> None:
         if startup_bind_errors:
             thread.join(timeout=1.0)
             bind_exc = startup_bind_errors[0]
-            if _is_address_in_use_error(bind_exc):
+            if _is_address_in_use_error(bind_exc, host, port):
                 raise RuntimeError(f"FastAPI port is not available: {host}:{port}") from bind_exc
             raise RuntimeError(f"FastAPI server failed to bind {host}:{port}: {bind_exc}") from bind_exc
         if startup_error:
@@ -2063,8 +2095,13 @@ def start_api_server(host: str, port: int, config: Config) -> None:
                 ) from err
             raise RuntimeError(f"FastAPI server failed to start: {host}:{port}; {err}") from err
 
-    thread = threading.Thread(target=run_server, daemon=True)
-    thread.start()
+    partial_sockets = _probe_api_server_bind(host, port)
+    try:
+        thread = threading.Thread(target=run_server, daemon=True)
+        thread.start()
+    except BaseException:
+        close_partial_sockets()
+        raise
 
     timeout_seconds = 3.0
     wait_deadline = time.time() + timeout_seconds

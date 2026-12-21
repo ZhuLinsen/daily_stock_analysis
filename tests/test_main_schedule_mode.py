@@ -591,7 +591,10 @@ class MainScheduleModeTestCase(unittest.TestCase):
             with patch("socket.getaddrinfo", return_value=addr_order), patch(
                 "socket.socket", side_effect=_DualStackProbeSocket
             ):
-                main._probe_api_server_bind("localhost", 8000)
+                retained = main._probe_api_server_bind("localhost", 8000)
+                self.assertEqual(len(retained), 1)
+                self.assertNotIn(("closed", socket.AF_INET, None), events)
+                retained[0].close()
 
             self.assertIn(("bound", socket.AF_INET, ("127.0.0.1", 8000)), events)
             self.assertEqual(events.count(("closed", socket.AF_INET6, None)), 1)
@@ -639,6 +642,82 @@ class MainScheduleModeTestCase(unittest.TestCase):
             with self.assertRaises(RuntimeError) as busy_exc:
                 main._probe_api_server_bind("localhost", 8000)
         self.assertEqual(str(busy_exc.exception), "FastAPI port is not available: localhost:8000")
+
+    def test_partial_resolution_passes_only_bound_sockets_to_real_uvicorn(self) -> None:
+        import threading
+        import uvicorn
+
+        # Reject an unusable address, then let Uvicorn start a real IPv4 listener.
+        # Resolving the original hostname a second time must not be necessary.
+        resolved = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", 0, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+        ]
+        listening = []
+        done = threading.Event()
+
+        class OneShotServer(uvicorn.Server):
+            async def main_loop(self):
+                for server in self.servers:
+                    for sock in server.sockets:
+                        listening.append(sock.getsockname())
+
+            def run(self, sockets=None):
+                try:
+                    super().run(sockets=sockets)
+                finally:
+                    done.set()
+
+        with patch.dict("sys.modules", _api_app_stub_modules()), patch.object(
+            uvicorn, "Server", OneShotServer
+        ), patch("socket.getaddrinfo", side_effect=[resolved]) as resolve:
+            main.start_api_server("dual.invalid", 0, self._make_config(log_level="CRITICAL"))
+            self.assertTrue(done.wait(5))
+        resolve.assert_called_once()
+        self.assertEqual([address[0] for address in listening], ["127.0.0.1"])
+
+    def test_windows_exclusive_listener_requires_evidence_before_retry(self) -> None:
+        denied = OSError(10013, "Access denied")
+        with patch("socket.create_connection", side_effect=ConnectionRefusedError()):
+            self.assertFalse(main._is_address_in_use_error(denied, "127.0.0.1", 8000))
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(5)
+            port = listener.getsockname()[1]
+            self.assertTrue(main._is_address_in_use_error(denied, "127.0.0.1", port))
+            with patch("sys.platform", "win32"):
+                self.assertTrue(main._is_address_in_use_error(PermissionError(errno.EACCES, "wrapped"), "127.0.0.1", port))
+            with patch("sys.platform", "linux"):
+                self.assertFalse(main._is_address_in_use_error(PermissionError(errno.EACCES, "policy"), "127.0.0.1", port))
+
+    @unittest.skipUnless(hasattr(socket, "SO_EXCLUSIVEADDRUSE"), "Winsock exclusive binding")
+    def test_windows_exclusive_wildcard_conflict_before_and_after_probe(self) -> None:
+        for after_probe in (False, True):
+            with self.subTest(after_probe=after_probe), socket.socket() as listener:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                with socket.socket() as free:
+                    free.bind(("127.0.0.1", 0))
+                    port = free.getsockname()[1]
+
+                def occupy():
+                    listener.bind(("0.0.0.0", port))
+                    listener.listen(1)
+
+                probe = main._probe_api_server_bind
+
+                def steal(host, port):
+                    result = probe(host, port)
+                    occupy()
+                    return result
+
+                if not after_probe:
+                    occupy()
+                with patch.dict("sys.modules", _api_app_stub_modules()), patch.object(
+                    main, "_probe_api_server_bind", steal if after_probe else probe
+                ):
+                    with self.assertRaisesRegex(RuntimeError, f"FastAPI port is not available: 127.0.0.1:{port}"):
+                        main.start_api_server("127.0.0.1", port, self._make_config(log_level="CRITICAL"))
 
     def test_start_api_server_real_uvicorn_conflicts_under_critical_log_level(self) -> None:
         config = self._make_config(log_level="CRITICAL")
