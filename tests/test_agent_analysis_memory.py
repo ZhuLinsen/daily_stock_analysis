@@ -183,3 +183,73 @@ def test_pipeline_agent_path_passes_memory_section_into_initial_context():
         assert captured["context"]["analysis_memory_section"] == SECTION
         mock_memory.assert_called_once()
         assert mock_memory.call_args.kwargs["exclude_query_id"] == "q-agent-memory"
+        saved_snapshot = pipeline.db.save_analysis_history.call_args.kwargs["context_snapshot"]
+        assert "analysis_memory_section" not in str(saved_snapshot)
+        assert "历史分析参考" not in str(saved_snapshot)
+
+
+def test_api_snapshot_sanitizer_strips_memory_section():
+    from src.analysis_context_pack_overview import sanitize_context_snapshot_for_api
+
+    snapshot = {
+        "analysis_memory_section": SECTION,
+        "enhanced_context": {
+            "analysis_memory_section": SECTION,
+            "stock_name": "天音控股",
+        },
+    }
+
+    sanitized = sanitize_context_snapshot_for_api(snapshot)
+
+    assert "analysis_memory_section" not in sanitized
+    assert "analysis_memory_section" not in sanitized["enhanced_context"]
+    assert "历史分析参考" not in str(sanitized)
+
+
+def test_chat_api_builder_drops_client_analysis_memory_section():
+    from api.v1.endpoints.agent import ChatRequest, _build_agent_chat_context
+
+    request = ChatRequest(
+        message="分析000829",
+        context={"stock_code": "000829", "analysis_memory_section": SECTION},
+    )
+
+    context = _build_agent_chat_context(request, SimpleNamespace(report_language="zh"), None)
+
+    assert "analysis_memory_section" not in context
+
+
+def test_chat_session_switch_and_same_stock_turn_drop_memory_section(tmp_path):
+    from src.config import Config
+    from src.services.agent_chat_session_service import AgentChatSessionService
+    from src.storage import DatabaseManager
+
+    DatabaseManager.reset_instance()
+    Config.reset_instance()
+    try:
+        db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'chat_memory.db'}")
+        config = Config.get_instance()
+        service = AgentChatSessionService(db)
+        session_id = "chat-memory-switch"
+        service.commit_user_turn(service.prepare_session_turn(config, session_id, "分析000829", []))
+
+        switched = service.prepare_session_turn(
+            config, session_id, "改看600519", [],
+            context={
+                "stock_code": "000829",
+                "canonical_id": "sz000829",
+                "asset_type": "stock",
+                "analysis_memory_section": SECTION,
+            },
+        )
+        assert switched.effective_context["stock_code"] == "600519"
+        assert "analysis_memory_section" not in switched.effective_context
+
+        maintained = service.prepare_session_turn(
+            config, session_id, "风险呢", [],
+            context={"stock_code": "600519", "analysis_memory_section": SECTION},
+        )
+        assert "analysis_memory_section" not in maintained.effective_context
+    finally:
+        DatabaseManager.reset_instance()
+        Config.reset_instance()
