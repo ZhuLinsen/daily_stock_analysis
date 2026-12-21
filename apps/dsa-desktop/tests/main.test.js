@@ -6430,7 +6430,9 @@ test('real main.py CLI + Uvicorn startup retries pre-bind and LOG_LEVEL=CRITICAL
     browserWindow: TrackingWindow,
     childProcess: {
       ...realChildProcess,
-      spawn: (_cmd, args, options) => {
+      spawn: (cmd, args, options) => {
+        // Windows stopBackend also spawns taskkill. Only replace backend launches.
+        if (cmd === 'taskkill') return realChildProcess.spawn(cmd, args, options);
         const serveOnlyIdx = args.indexOf('--serve-only');
         const portIdx = args.indexOf('--port');
         conflictSpawnedPorts.push(Number(args[portIdx + 1]));
@@ -6529,7 +6531,9 @@ test('real main.py CLI startup fails fast on address resolution errors without p
     browserWindow: FakeWindow,
     childProcess: {
       ...realChildProcess,
-      spawn: (_cmd, args, options) => {
+      spawn: (cmd, args, options) => {
+        // Windows stopBackend also spawns taskkill. Only replace backend launches.
+        if (cmd === 'taskkill') return realChildProcess.spawn(cmd, args, options);
         const serveOnlyIdx = args.indexOf('--serve-only');
         const portIdx = args.indexOf('--port');
         badHostSpawnedPorts.push(Number(args[portIdx + 1]));
@@ -6615,7 +6619,9 @@ test('bare-Python stdlib fallback exercises AST-extracted start_api_server confl
     browserWindow: FakeWindow,
     childProcess: {
       ...realChildProcess,
-      spawn: (_cmd, args, options) => {
+      spawn: (cmd, args, options) => {
+        // Windows stopBackend also spawns taskkill. Only replace backend launches.
+        if (cmd === 'taskkill') return realChildProcess.spawn(cmd, args, options);
         const serveOnlyIdx = args.indexOf('--serve-only');
         const portIdx = args.indexOf('--port');
         conflictSpawnedPorts.push(Number(args[portIdx + 1]));
