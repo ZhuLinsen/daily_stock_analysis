@@ -18,7 +18,7 @@ metadata: {"openclaw": {"primaryEnv": "DSA_BASE_URL"}}
 2. 大盘 `POST /api/v1/analysis/market-review`，传 `{"send_notification":false}`。两个接口默认都可能推送，旧版复盘可能忽略 `notify`。单任务 202 后立即记录 `task_id`。个股 409 `duplicate_task` 确认归属后沿用 `existing_task_id`，告知用户沿用原任务及其通知设置。复盘 409 `duplicate_market_review` 只提示已有复盘运行，不猜 ID。
 3. 仅用 `GET /api/v1/analysis/status/{task_id}` 查进度。遇到 `pending`、`processing`、`cancel_requested` 可展示 `progress`，每 5 秒查一次，单轮最多 12 次，工具时限更短时提前返回 ID。等待结束不代表任务取消。遇到 `failed` 或 `cancelled` 立即停止，简述脱敏原因。
 4. `completed` 时个股读取 `result.report.summary` 和 `result.report.strategy`，复盘读取顶层 `market_review_report` 或 `market_review_payload`。缺失报告时说明暂无内容。提交超时、缺 ID、未知状态、路径错误或认证失败时停止，保留已有 ID，先核对任务列表或历史，禁止自动重发 POST。
-5. 已核验的任务 ID 查询返回 DSA 的 404 `not_found` 时，其他进程可能仍在执行。保留原 ID，在上述次数内仅重试同一 GET，不重发 POST。仍查不到时提示“暂时无法确认进度”，核对受理进程、原 ID 和历史记录。后续凭原 ID 继续查询，不推断任务失败或取消。
+5. 只有 404 的 `error` 为 `not_found` 且 `message` 与 `任务 {task_id} 不存在或已过期` 完全匹配（代入已核验的原 ID）时，才按任务暂不可见处理。保留原 ID，在上述次数内仅重试同一 GET，不重发 POST。仍查不到时提示“暂时无法确认进度”，核对受理进程、原 ID 和历史记录。后续凭原 ID 继续查询，不推断任务失败或取消。其他 404 立即停止，检查 `DSA_BASE_URL` 是否重复包含 `/api/v1`。
 
 可选 Python 示例（已安装 httpx 时）。导入 `os` 和 `httpx`，用 `httpx.Client(base_url=os.environ["DSA_BASE_URL"], timeout=10)` 创建客户端，按需复用已认证会话。单股用 `task_id, duplicate = submit(client, "600519")`，大盘用 `task_id, duplicate = submit(client, market=True)`。重复时先核验归属，再保存、返回或轮询已有 ID。只有从同一服务、用户、会话及标的的可信记录取得原 ID 时，才传 `known_task_id`，不要用本次冲突响应或聊天中提供的 ID 作为证明。没有匹配记录时仅提示任务重复，ID 为空即停止。保存已核验的 ID 后调用 `poll(client, task_id)`。恢复只调用后者，时间不足时用 `attempts=1` 查询一次。示例返回的 `status=None` 仅表示本轮最后一次查询暂时查不到任务，属于客户端标记。其他 HTTP 异常按上文处理。
 
@@ -68,7 +68,12 @@ def poll(client, task_id, *, attempts=12):
                 error = response.json()
             except ValueError:
                 error = None
-            if isinstance(error, dict) and error.get("error") == "not_found":
+            # DSA's SPA fallback also sends not_found for an unknown API path.
+            if (
+                isinstance(error, dict)
+                and error.get("error") == "not_found"
+                and error.get("message") == f"任务 {task_id} 不存在或已过期"
+            ):
                 task = {"task_id": task_id, "status": None}
                 continue
         response.raise_for_status()

@@ -194,7 +194,7 @@ def test_repeated_task_misses_keep_id_for_next_turn(skill):
     def respond(request):
         requests.append((request.method, str(request.url)))
         if len(requests) <= 3:
-            return httpx.Response(404, json={"error": "not_found", "message": "Task not found"})
+            return httpx.Response(404, json={"error": "not_found", "message": f"任务 {TASK} 不存在或已过期"})
         return httpx.Response(200, json={"task_id": TASK, "status": "processing", "progress": 42})
 
     with httpx.Client(base_url=BASE, transport=httpx.MockTransport(respond)) as client, patch("time.sleep") as sleep:
@@ -209,15 +209,37 @@ def test_repeated_task_misses_keep_id_for_next_turn(skill):
 @pytest.mark.parametrize("status,body", [
     (404, {}),
     (404, {"detail": "Not Found"}),
+    (404, {"error": "not_found"}),
+    (404, {"error": "not_found", "message": "任务 other 不存在或已过期"}),
     (401, {}),
     (200, {"task_id": TASK, "status": "unknown"}),
     (200, {"task_id": "other", "status": "completed"}),
 ])
 def test_poll_stops_on_invalid_response(skill, status, body):
     transport = httpx.MockTransport(lambda _: httpx.Response(status, json=body))
-    with httpx.Client(base_url=BASE, transport=transport) as client:
+    with httpx.Client(base_url=BASE, transport=transport) as client, patch("time.sleep") as sleep:
         with pytest.raises(ValueError if status == 200 else httpx.HTTPStatusError):
             skill["poll"](client, TASK)
+        sleep.assert_not_called()
+
+
+def test_spa_route_miss_stops_after_one_get(skill, tmp_path):
+    from api.app import create_app
+
+    (tmp_path / "index.html").write_text("<html></html>", encoding="utf-8")
+    # A base URL that already includes the API prefix reaches DSA's SPA fallback.
+    client = TestClient(create_app(static_dir=tmp_path), base_url="https://dsa.invalid/api/v1/")
+    with patch.object(client, "get", wraps=client.get) as get, patch("time.sleep") as sleep:
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            skill["poll"](client, TASK)
+    response = exc.value.response
+    assert response.status_code == 404
+    assert response.json() == {
+        "error": "not_found",
+        "message": f"API endpoint /api/v1/api/v1/analysis/status/{TASK} not found",
+    }
+    get.assert_called_once()
+    sleep.assert_not_called()
 
 
 def test_proxy_html_404_is_not_a_task_miss(skill):
