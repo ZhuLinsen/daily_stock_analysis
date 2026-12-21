@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -1312,6 +1313,21 @@ class RuntimeSchedulerServiceTestCase(unittest.TestCase):
         ])
 
 
+@contextmanager
+def _worker_log_directory():
+    """Close test log files before TemporaryDirectory removes them on Windows."""
+    root = logging.getLogger()
+    original = list(root.handlers)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        try:
+            yield tmp_dir
+        finally:
+            for handler in list(root.handlers):
+                if handler not in original and isinstance(handler, logging.FileHandler):
+                    root.removeHandler(handler)
+                    handler.close()
+
+
 class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
     """OR-COR-a35bdd10: the parent relays deferred wecom reports.
 
@@ -2060,7 +2076,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         result_queue: Queue = Queue()
 
         try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
+            with _worker_log_directory() as tmp_dir:
                 cfg = SimpleNamespace(log_dir=tmp_dir, log_level="INFO", debug=False)
                 with patch.object(sys, "stdout", _BrokenStdout()), patch.object(sys, "stderr", stderr_buf):
                     ok = _initialize_child_worker_logging(cfg, "broken_pipe_test", result_queue=result_queue)
@@ -2144,7 +2160,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         console_buf = io.StringIO()
 
         try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
+            with _worker_log_directory() as tmp_dir:
                 cfg = SimpleNamespace(log_dir=tmp_dir, log_level="INFO", debug=False)
                 with patch.object(sys, "stdout", console_buf):
                     ok = _initialize_child_worker_logging(cfg, "webhook_redact_test")
@@ -2273,7 +2289,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         console_buf = io.StringIO()
 
         try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
+            with _worker_log_directory() as tmp_dir:
                 cfg = SimpleNamespace(log_dir=tmp_dir, log_level="INFO", debug=False)
                 with patch.object(sys, "stdout", console_buf):
                     ok = _initialize_child_worker_logging(cfg, "bark_redact_test")
@@ -2516,7 +2532,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         console_buf = io.StringIO()
 
         try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
+            with _worker_log_directory() as tmp_dir:
                 cfg = SimpleNamespace(log_dir=tmp_dir, log_level="INFO", debug=False)
                 with patch.object(sys, "stdout", console_buf):
                     ok = _initialize_child_worker_logging(cfg, "edge_redact_test")
@@ -2624,7 +2640,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         console_buf = io.StringIO()
 
         try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
+            with _worker_log_directory() as tmp_dir:
                 # Seed only the "bare" secrets in config so the labeled canaries prove structural
                 # redaction works even without config seeding, while bare secrets prove config-seeded redaction.
                 cfg = SimpleNamespace(
@@ -2779,7 +2795,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         console_buf = io.StringIO()
 
         try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
+            with _worker_log_directory() as tmp_dir:
                 cfg = SimpleNamespace(
                     log_dir=tmp_dir,
                     log_level="INFO",
@@ -3206,7 +3222,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 f"http://127.0.0.1:{port}/gateway-http-403",
                 f"http://127.0.0.1:{port}/gateway-loop",
             ]
-            with tempfile.TemporaryDirectory() as tmp_dir, patch.dict(os.environ, proxy_env, clear=False):
+            with _worker_log_directory() as tmp_dir, patch.dict(os.environ, proxy_env, clear=False):
                 # Note: configured gateway URLs hold ZERO secrets; every secret is injected only on HTTP 307 redirect.
                 cfg = SimpleNamespace(
                     log_dir=tmp_dir,
@@ -3519,7 +3535,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         saved_level = root.level
         console_buf = io.StringIO()
         try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
+            with _worker_log_directory() as tmp_dir:
                 cfg = SimpleNamespace(log_dir=tmp_dir, log_level="INFO", debug=False)
                 with patch.object(sys, "stdout", console_buf):
                     self.assertTrue(_initialize_child_worker_logging(cfg, "feishu_redirect_test"))
@@ -3731,7 +3747,7 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
         saved_level = root.level
         console_buf = io.StringIO()
         try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
+            with _worker_log_directory() as tmp_dir:
                 cfg = SimpleNamespace(
                     log_dir=tmp_dir, log_level="INFO", debug=False,
                     ntfy_url=ntfy_url, gotify_token=gotify_token,
