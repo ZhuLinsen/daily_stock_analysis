@@ -295,7 +295,7 @@ analyze_trend_tool = ToolDefinition(
 # calculate_ma — flexible moving average calculator
 # ============================================================
 
-def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: int = 120) -> dict:
+def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: int = 250) -> dict:
     """Calculate moving averages for arbitrary periods from historical K-line data."""
     from src.services.history_loader import load_history_df
 
@@ -373,9 +373,9 @@ calculate_ma_tool = ToolDefinition(
         ToolParameter(
             name="days",
             type="integer",
-            description="Number of trading days to fetch history for (default: 120)",
+            description="Number of trading days to fetch history for (default: 250)",
             required=False,
-            default=120,
+            default=250,
         ),
     ],
     handler=_handle_calculate_ma,
