@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 import pytest
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -74,6 +75,28 @@ def test_submit_and_follow_task(skill, market):
             assert result["result"]["report"]["summary"]["sentiment_score"] == 0
 
 
+def test_openclaw_address_mapping_remains_optional_for_local_python():
+    source = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+    frontmatter = yaml.safe_load(source.split("---", 2)[1])
+    metadata = frontmatter["metadata"]["openclaw"]
+    assert metadata["primaryEnv"] == "DSA_BASE_URL"
+    assert "DSA_BASE_URL" not in metadata.get("requires", {}).get("env", [])
+    guide = (ROOT / "docs/openclaw-skill-integration.md").read_text(encoding="utf-8")
+    config = next(json.loads(b) for b in re.findall(r"```json\n(.*?)\n```", guide, re.S) if '"entries"' in b)
+    entry = config["skills"]["entries"][frontmatter["name"]]
+    assert entry["env"][metadata["primaryEnv"]]
+    assert "skills.entries.daily-stock-analysis.apiKey" in guide
+
+
+@pytest.mark.parametrize("path", [
+    "SKILL.md", "plugin/skills/stock_analyzer/SKILL.md", "docs/openclaw-skill-integration.md",
+])
+def test_portfolio_queries_only_offer_current_snapshot(path):
+    source = (ROOT / path).read_text(encoding="utf-8")
+    assert set(re.findall(r"/api/v1/portfolio/[^`\s]+", source)) == {"/api/v1/portfolio/snapshot"}
+    assert "持仓风险" not in source
+
+
 def test_duplicate_responses_through_dsa_router(skill, monkeypatch):
     from api.middlewares.error_handler import add_error_handlers
     from api.v1.endpoints import analysis
@@ -90,7 +113,10 @@ def test_duplicate_responses_through_dsa_router(skill, monkeypatch):
     monkeypatch.setattr(analysis, "_try_acquire_market_review_lock", lambda config: None)
 
     with TestClient(app) as client:
-        assert skill["submit"](client, "600519") == (TASK, True)
+        assert skill["submit"](client, "600519") == (None, True)
+        assert skill["submit"](client, "600519", known_task_id="other") == (None, True)
+        queue.get_task.assert_not_called()
+        assert skill["submit"](client, "600519", known_task_id=TASK) == (TASK, True)
         assert queue.submit_tasks_batch.call_args.kwargs["notify"] is False
         assert skill["poll"](client, TASK, attempts=1)["status"] == "pending"
         queue.get_task.assert_called_once_with(TASK)

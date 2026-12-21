@@ -16,7 +16,9 @@
 
 ## 安装 Skill
 
-将仓库的 [SKILL.md](../SKILL.md) 保存为 `~/.openclaw/skills/stock_analyzer/SKILL.md`。它与市场插件中的 [同名 Skill](../plugin/skills/stock_analyzer/SKILL.md) 保持一致，任选一个即可。已有旧示例 `daily-stock-analysis` 的用户可更新原文件并保留原 frontmatter 名称和配置键，避免同时启用两个入口。仅 HTTP 调用不需要复制 DSA 源码。
+将仓库的 [SKILL.md](../SKILL.md) 保存为 `~/.openclaw/skills/stock_analyzer/SKILL.md`。它与市场插件中的 [同名 Skill](../plugin/skills/stock_analyzer/SKILL.md) 保持一致，任选一个即可。已有旧示例 `daily-stock-analysis` 的用户可更新原文件并保留原 `name: daily-stock-analysis` 和同名配置键，避免同时启用两个入口。仅 HTTP 调用不需要复制 DSA 源码。
+
+旧版若通过 `skills.entries.daily-stock-analysis.apiKey` 提供服务地址，请保留新版文件头的 `metadata.openclaw.primaryEnv` 映射。它将原地址注入 `DSA_BASE_URL`，无需同时配置两处。也可将原地址迁移到同一条目的 `env.DSA_BASE_URL`。升级后先在实际执行环境确认该变量指向原实例，再凭任务 ID 恢复查询。沙箱需要单独配置该变量，见 [OpenClaw 配置说明](https://docs.openclaw.ai/tools/skills-config#per-skill-entries-skillsentries)。
 
 ## 核心 API 参考
 
@@ -26,7 +28,7 @@
 | `/api/v1/analysis/market-review` | POST | 异步大盘复盘 |
 | `/api/v1/analysis/tasks` | GET | 核对近期任务 |
 | `/api/v1/history?stock_code=600519` | GET | 按代码查历史，详情用 `/api/v1/history/{record_id}` |
-| `/api/v1/portfolio/snapshot`、`/api/v1/portfolio/risk` | GET | 仅限已授权私聊。用 `account_id` 限定账户，省略会查询全部账户 |
+| `/api/v1/portfolio/snapshot` | GET | 仅在已授权私聊中查询当日持仓，不传历史日期 `as_of`。用 `account_id` 限定账户，省略会查询全部账户 |
 | `/api/v1/analysis/status/{task_id}` | GET | 异步任务状态 |
 | `/api/v1/agent/chat` | POST | Agent 策略问股（需 `AGENT_MODE=true`） |
 | `/api/health` | GET | 健康检查 |
@@ -62,8 +64,8 @@
 | 提交结果 | 下一步 |
 |---|---|
 | 单任务 202 | 立即向用户返回 `task_id`，按会话和服务记录。复盘的 `accepted` 表示已受理 |
-| 批量 202 | 保持 `async_mode: true`、`notify: false`。分别跟踪 `accepted[].task_id` 和 `duplicates[].existing_task_id`，说明可选的 `rejected`，不重发整批 |
-| 个股 409 `duplicate_task` | 确认归属后用 `existing_task_id` 查原任务，原有通知与分析参数不变 |
+| 批量 202 | 保持 `async_mode: true`、`notify: false`。跟踪 `accepted[].task_id`，说明可选的 `rejected`，不重发整批。对每个 `duplicates[].existing_task_id` 先核验归属，通过后才能保存、返回或轮询该 ID |
+| 个股 409 `duplicate_task` | 先将 `existing_task_id` 与本服务、用户、会话和标的绑定的可信任务记录核对，匹配后才可保存、返回或轮询，原有通知与分析参数不变 |
 | 复盘 409 `duplicate_market_review` | 告知已有复盘运行。没有可确认的 ID 时不轮询，不猜测其他用户的任务 |
 | 提交超时、5xx 或缺 ID | 请求可能已受理。先查任务列表、历史或 Web，禁止自动重发 POST |
 

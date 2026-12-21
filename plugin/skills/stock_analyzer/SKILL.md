@@ -1,6 +1,7 @@
 ---
 name: "stock_analyzer"
-description: "分析个股或大盘，查询 DSA 异步任务进度、历史报告及持仓风险。"
+description: "分析个股或大盘，查询 DSA 异步任务进度、历史报告及当日持仓快照。"
+metadata: {"openclaw": {"primaryEnv": "DSA_BASE_URL"}}
 ---
 
 # 股票分析器
@@ -11,12 +12,12 @@ description: "分析个股或大盘，查询 DSA 异步任务进度、历史报�
 
 已有可信的 `DSA_BASE_URL` 和 HTTP 工具时，直接走本节，无需本地检出。配置见 [OpenClaw 接入指南](https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/openclaw-skill-integration.md)。仅在用户明确要求新分析或复盘时提交；问进度、断线恢复时只查原任务。先确认调用者有权访问该实例和任务，按服务、用户、会话与标的保存 ID。共享实例中，无法确认归属时不得接续或披露已有任务。不要输出 Cookie 或原始错误响应，勿在公共频道展示私人持仓。
 
-1. 个股 `POST /api/v1/analysis/analyze`，传 `{"stock_code":"600519","async_mode":true,"notify":false}`。多股用 `stock_codes` 数组替代 `stock_code`，保留两个布尔字段。按响应结构处理，去重后可能只剩单任务。批量 202 逐项核对 `accepted[].task_id`、`duplicates[].existing_task_id` 和可选的 `rejected`，不要整批重发。
+1. 个股 `POST /api/v1/analysis/analyze`，传 `{"stock_code":"600519","async_mode":true,"notify":false}`。多股用 `stock_codes` 数组替代 `stock_code`，保留两个布尔字段。按响应结构处理，去重后可能只剩单任务。批量 202 跟踪 `accepted[].task_id` 并说明可选的 `rejected`，不要整批重发。对每个 `duplicates[].existing_task_id` 先核验归属，核验通过后才能保存、返回或轮询该 ID。
 2. 大盘 `POST /api/v1/analysis/market-review`，传 `{"send_notification":false}`。两个接口默认都可能推送，旧版复盘可能忽略 `notify`。单任务 202 后立即记录 `task_id`。个股 409 `duplicate_task` 确认归属后沿用 `existing_task_id`，告知用户沿用原任务及其通知设置。复盘 409 `duplicate_market_review` 只提示已有复盘运行，不猜 ID。
 3. 仅用 `GET /api/v1/analysis/status/{task_id}` 查进度。遇到 `pending`、`processing`、`cancel_requested` 可展示 `progress`，每 5 秒查一次，单轮最多 12 次，工具时限更短时提前返回 ID。等待结束不代表任务取消。遇到 `failed` 或 `cancelled` 立即停止，简述脱敏原因。
 4. `completed` 时个股读取 `result.report.summary` 和 `result.report.strategy`，复盘读取顶层 `market_review_report` 或 `market_review_payload`。缺失报告时说明暂无内容。提交超时、缺 ID、未知状态、404 或认证失败时停止，保留已有 ID，先核对任务列表或历史，禁止自动重发 POST。
 
-可选 Python 示例（已安装 httpx 时）。导入 `os` 和 `httpx`，用 `httpx.Client(base_url=os.environ["DSA_BASE_URL"], timeout=10)` 创建客户端，按需复用已认证会话。单股用 `task_id, duplicate = submit(client, "600519")`，大盘用 `task_id, duplicate = submit(client, market=True)`。重复时先说明情况，ID 为空则停止。保存可用 ID 后再调用 `poll(client, task_id)`。恢复只调用后者，时间不足时用 `attempts=1` 查询一次。HTTP 异常按上文处理。
+可选 Python 示例（已安装 httpx 时）。导入 `os` 和 `httpx`，用 `httpx.Client(base_url=os.environ["DSA_BASE_URL"], timeout=10)` 创建客户端，按需复用已认证会话。单股用 `task_id, duplicate = submit(client, "600519")`，大盘用 `task_id, duplicate = submit(client, market=True)`。重复时先核验归属，再保存、返回或轮询已有 ID。只有从同一服务、用户、会话及标的的可信记录取得原 ID 时，才传 `known_task_id`，不要用本次冲突响应或聊天中提供的 ID 作为证明。没有匹配记录时仅提示任务重复，ID 为空即停止。保存已核验的 ID 后调用 `poll(client, task_id)`。恢复只调用后者，时间不足时用 `attempts=1` 查询一次。HTTP 异常按上文处理。
 
 ```python
 import re
@@ -29,7 +30,7 @@ def checked_id(value):
     return value
 
 
-def submit(client, code=None, *, market=False):
+def submit(client, code=None, *, market=False, known_task_id=None):
     if market and code is None:
         endpoint, body = "market-review", {"send_notification": False}
     elif not market and isinstance(code, str) and code.strip():
@@ -43,7 +44,8 @@ def submit(client, code=None, *, market=False):
         if market and data.get("error") == "duplicate_market_review":
             return None, True
         if not market and data.get("error") == "duplicate_task":
-            return checked_id(data.get("existing_task_id")), True
+            existing = checked_id(data.get("existing_task_id"))
+            return (existing if existing == known_task_id else None), True
     response.raise_for_status()
     if response.status_code != 202:
         raise ValueError("Check existing tasks before submitting again")
@@ -70,7 +72,7 @@ def poll(client, task_id, *, attempts=12):
     return task  # Still active. Keep the ID for the next turn.
 ```
 
-仅查询时可用 `GET /api/v1/history?stock_code=600519` 和 `GET /api/v1/history/{record_id}`。仅在获授权的私密会话中按需查询 `GET /api/v1/portfolio/snapshot` 或 `GET /api/v1/portfolio/risk`。指定账户时必须传 `account_id`，只有明确获准查询全部账户时才可省略。
+仅查询时可用 `GET /api/v1/history?stock_code=600519` 和 `GET /api/v1/history/{record_id}`。仅在获授权的私密会话中查询当日持仓快照 `GET /api/v1/portfolio/snapshot`，不传历史日期 `as_of`。指定账户时必须传 `account_id`，只有明确获准查询全部账户时才可省略。
 
 ## 本地 Python 调用前提
 
