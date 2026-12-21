@@ -6273,7 +6273,7 @@ function writeRealPythonBackendHarness(harnessPath) {
       '    src_text = (repo_root / "main.py").read_text(encoding="utf-8")',
       '    tree = ast.parse(src_text, filename=str(repo_root / "main.py"))',
       '    wanted_consts = {"_ADDRESS_IN_USE_ERRNOS", "_SKIPPABLE_MULTI_TARGET_BIND_ERRNOS"}',
-      '    wanted_funcs = {"_is_address_in_use_error", "_is_skippable_multi_target_bind_error", "_probe_api_server_bind", "_has_active_console_error_handler", "start_api_server"}',
+      '    wanted_funcs = {"_has_local_tcp_listener", "_is_address_in_use_error", "_is_skippable_multi_target_bind_error", "_probe_api_server_bind", "_has_active_console_error_handler", "start_api_server"}',
       '    selected = []',
       '    for node in tree.body:',
       '        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted_consts:',

@@ -1799,7 +1799,41 @@ _SKIPPABLE_MULTI_TARGET_BIND_ERRNOS: frozenset[int] = frozenset(
 )
 
 
-def _is_address_in_use_error(exc: BaseException, host: str = "", port: int = 0) -> bool:
+def _has_local_tcp_listener(host: str, port: int, bind_target: tuple | None) -> bool:
+    """Confirm a listener without probing a remote host, even for a DNS name."""
+    import ipaddress
+
+    if not port:
+        return False
+    if bind_target is not None:
+        targets = [bind_target]
+    else:
+        try:
+            infos = socket.getaddrinfo(host or None, port, socket.AF_UNSPEC, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
+        except OSError:
+            return False
+        targets = [(family, address) for family, _, _, _, address in infos]
+    for family, address in targets:
+        ip = ipaddress.ip_address(address[0])
+        if ip.is_unspecified:
+            address = ("::1" if ip.version == 6 else "127.0.0.1", port)
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.2)
+                if not (ip.is_loopback or ip.is_unspecified):
+                    # Verify ownership of this exact address on an ephemeral port.
+                    # Keep the IPv6 scope ID and connect without resolving again.
+                    probe.bind((address[0], 0, *address[2:]))
+                probe.connect(address)
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_address_in_use_error(
+    exc: BaseException, host: str = "", port: int = 0, *, bind_target: tuple | None = None
+) -> bool:
     """Return True only when ``exc`` represents an address/port-in-use bind conflict."""
     if not isinstance(exc, OSError) or isinstance(exc, (socket.gaierror, socket.herror)):
         return False
@@ -1808,25 +1842,7 @@ def _is_address_in_use_error(exc: BaseException, host: str = "", port: int = 0) 
     # Winsock may report an exclusive wildcard listener as WSAEACCES. asyncio
     # can rewrap this as errno 13. A policy denial alone must never cause retries.
     if code == 10013 or (sys.platform == "win32" and code == errno.EACCES):
-        import ipaddress
-
-        if not port:
-            return False
-        try:
-            addr = ipaddress.ip_address(host)
-        except ValueError:
-            if host.lower() != "localhost":
-                return False
-            target = host
-        else:
-            if not (addr.is_loopback or addr.is_unspecified):
-                return False
-            target = ("::1" if addr.version == 6 else "127.0.0.1") if addr.is_unspecified else host
-        try:
-            with socket.create_connection((target, port), timeout=0.2):
-                return True
-        except OSError:
-            return False
+        return _has_local_tcp_listener(host, port, bind_target)
     if isinstance(code, int):
         return code in _ADDRESS_IN_USE_ERRNOS
     message = str(exc).lower()
@@ -1907,7 +1923,7 @@ def _probe_api_server_bind(host: str, port: int) -> list[socket.socket] | None:
                     probe.close()
                 except OSError:
                     pass
-                if _is_address_in_use_error(exc, sockaddr[0], port):
+                if _is_address_in_use_error(exc, host, port, bind_target=(af, sockaddr)):
                     raise RuntimeError(f"FastAPI port is not available: {host}:{port}") from exc
                 if len(targets) > 1 and _is_skippable_multi_target_bind_error(exc):
                     last_socket_error = exc

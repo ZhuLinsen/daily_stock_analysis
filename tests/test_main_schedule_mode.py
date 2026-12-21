@@ -678,7 +678,7 @@ class MainScheduleModeTestCase(unittest.TestCase):
 
     def test_windows_exclusive_listener_requires_evidence_before_retry(self) -> None:
         denied = OSError(10013, "Access denied")
-        with patch("socket.create_connection", side_effect=ConnectionRefusedError()):
+        with patch("socket.socket.connect", side_effect=ConnectionRefusedError()):
             self.assertFalse(main._is_address_in_use_error(denied, "127.0.0.1", 8000))
 
         with socket.socket() as listener:
@@ -691,13 +691,50 @@ class MainScheduleModeTestCase(unittest.TestCase):
             with patch("sys.platform", "linux"):
                 self.assertFalse(main._is_address_in_use_error(PermissionError(errno.EACCES, "policy"), "127.0.0.1", port))
 
+    def test_exclusive_listener_only_probes_verified_interface_addresses(self) -> None:
+        denied = OSError(10013, "Access denied")
+        addr = ("192.168.1.9", 8000)
+        with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", addr)]), \
+                patch("socket.socket") as factory:
+            probe = factory.return_value.__enter__.return_value
+            probe.bind.side_effect = OSError(errno.EADDRNOTAVAIL, "not local")
+            self.assertFalse(main._is_address_in_use_error(denied, "host.test", 8000))
+            probe.connect.assert_not_called()
+            probe.bind.side_effect = None
+            self.assertTrue(main._is_address_in_use_error(denied, "host.test", 8000))
+            probe.bind.assert_called_with((addr[0], 0))
+            probe.connect.assert_called_once_with(addr)
+            probe.connect.side_effect = ConnectionRefusedError()
+            self.assertFalse(main._is_address_in_use_error(denied, "host.test", 8000))
+
     @unittest.skipUnless(hasattr(socket, "SO_EXCLUSIVEADDRUSE"), "Winsock exclusive binding")
     def test_windows_exclusive_wildcard_conflict_before_and_after_probe(self) -> None:
+        self._check_exclusive_wildcard_conflict("127.0.0.1")
+
+    @unittest.skipUnless(hasattr(socket, "SO_EXCLUSIVEADDRUSE"), "Winsock exclusive binding")
+    def test_windows_exclusive_wildcard_conflict_on_lan_interface(self) -> None:
+        try:
+            addresses = socket.getaddrinfo(socket.gethostname(), 0, socket.AF_INET, socket.SOCK_STREAM)
+        except socket.gaierror:
+            self.skipTest("No local IPv4 hostname")
+        for *_, (address, _) in addresses:
+            if address.startswith("127.") or address == "0.0.0.0":
+                continue
+            with socket.socket() as local:
+                try:
+                    local.bind((address, 0))
+                except OSError:
+                    continue
+            self._check_exclusive_wildcard_conflict(address)
+            return
+        self.skipTest("No non-loopback IPv4 interface")
+
+    def _check_exclusive_wildcard_conflict(self, address: str) -> None:
         for after_probe in (False, True):
             with self.subTest(after_probe=after_probe), socket.socket() as listener:
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 with socket.socket() as free:
-                    free.bind(("127.0.0.1", 0))
+                    free.bind((address, 0))
                     port = free.getsockname()[1]
 
                 def occupy():
@@ -716,8 +753,8 @@ class MainScheduleModeTestCase(unittest.TestCase):
                 with patch.dict("sys.modules", _api_app_stub_modules()), patch.object(
                     main, "_probe_api_server_bind", steal if after_probe else probe
                 ):
-                    with self.assertRaisesRegex(RuntimeError, f"FastAPI port is not available: 127.0.0.1:{port}"):
-                        main.start_api_server("127.0.0.1", port, self._make_config(log_level="CRITICAL"))
+                    with self.assertRaisesRegex(RuntimeError, f"FastAPI port is not available: {address}:{port}"):
+                        main.start_api_server(address, port, self._make_config(log_level="CRITICAL"))
 
     def test_start_api_server_real_uvicorn_conflicts_under_critical_log_level(self) -> None:
         config = self._make_config(log_level="CRITICAL")
