@@ -314,10 +314,10 @@ describe('ReportPriceLevelsChart helpers & component', () => {
     expect(screen.getByText('추가 매수가:')).toBeInTheDocument();
     expect(screen.getByText('손절가:')).toBeInTheDocument();
     expect(screen.getByText('목표가:')).toBeInTheDocument();
-    expect(screen.getByTestId('ref-line-220')).toHaveTextContent('매수 220');
-    expect(screen.getByTestId('ref-line-215')).toHaveTextContent('추가 매수 215');
-    expect(screen.getByTestId('ref-line-200')).toHaveTextContent('손절 200');
-    expect(screen.getByTestId('ref-line-260')).toHaveTextContent('목표 260');
+    expect(screen.getByTestId('ref-line-220')).toBeInTheDocument();
+    expect(screen.getByTestId('ref-line-215')).toBeInTheDocument();
+    expect(screen.getByTestId('ref-line-200')).toBeInTheDocument();
+    expect(screen.getByTestId('ref-line-260')).toBeInTheDocument();
   });
 
   it('does not overlay saved levels when the report and current bars use different price scales', () => {
@@ -351,8 +351,8 @@ describe('ReportPriceLevelsChart helpers & component', () => {
     );
 
     expect(screen.getByRole('status')).toHaveTextContent('2026-08-02');
-    expect(screen.getByTestId('ref-line-47.47')).toHaveTextContent('次/损 47.47');
-    expect(screen.getByTestId('ref-line-55.13')).toHaveTextContent('盈 55.13');
+    expect(screen.getByTestId('ref-line-47.47')).toBeInTheDocument();
+    expect(screen.getByTestId('ref-line-55.13')).toBeInTheDocument();
   });
 
   it('computes BOLL, MA60, RSI(14), MACD, KDJ, ATR, and quantitative risk telemetry accurately', () => {

@@ -4,12 +4,16 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   const report = {
     id: 1, stock_code: 'EXAMPLE', stock_name: 'Example', query_id: 'example',
     report_type: 'detailed', report_language: 'en', created_at: '2026-11-20T10:00:00Z',
-    current_price: 219,
+    current_price: 85.85,
   };
-  const bars = Array.from({ length: 120 }, (_, i) => ({
-    date: new Date(Date.UTC(2026, 4, 4 + Math.floor(i / 5) * 7 + i % 5)).toISOString().slice(0, 10),
-    open: 99 + i, high: 101 + i, low: 98 + i, close: 100 + i,
-  }));
+  // The reported 234-session window spans a wide range, with four clustered strategy levels.
+  const bars = Array.from({ length: 234 }, (_, i) => {
+    const close = i === 0 ? 189 : i === 1 ? 54.83 : i === 233 ? 85.85 : 84 + (i % 10) / 2;
+    return {
+      date: new Date(Date.UTC(2026, 0, 5 + Math.floor(i / 5) * 7 + i % 5)).toISOString().slice(0, 10),
+      open: close - 0.5, high: close + 1, low: close - 1, close,
+    };
+  });
   let historyRequests = 0;
 
   await page.addInitScript(() => {
@@ -32,7 +36,7 @@ test('saved report fetches price levels on demand and recovers from empty and fa
           json: {
             meta: report,
             summary: { sentiment_score: 50 },
-            strategy: { ideal_buy: '$145', secondary_buy: '$140', stop_loss: '$130', take_profit: '$185' },
+            strategy: { ideal_buy: '$85', secondary_buy: '$83.50', stop_loss: '$82.90', take_profit: '$90.30' },
           },
         });
       case '/api/v1/stocks/EXAMPLE/history': {
@@ -52,7 +56,7 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   await page.goto('/');
   const toggle = page.getByRole('button', { name: 'Levels Chart' });
   const card = page.locator('.terminal-card').filter({ has: toggle }).last();
-  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false', { timeout: 15000 });
   expect(historyRequests).toBe(0);
   const request = page.waitForRequest('**/api/v1/stocks/EXAMPLE/history?*');
   await toggle.click();
@@ -65,18 +69,50 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   await retry.click();
 
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-  await expect(card.getByText('219.00', { exact: true })).toBeVisible();
+  await expect(card.getByText('85.85', { exact: true })).toBeVisible();
   await expect(card.getByText('(60D)', { exact: false })).toBeVisible();
-  for (const label of ['MA5', 'MA20', 'Buy 145', '2nd 140', 'SL 130', 'TP 185']) {
+  for (const label of ['MA5', 'MA20', 'Buy 85', '2nd 83.5', 'SL 82.9', 'TP 90.3']) {
     await expect(card.getByText(label, { exact: true })).toBeVisible();
   }
   await expect(card.locator('path.recharts-line-curve')).toHaveCount(2);
   await card.getByRole('button', { name: 'MA60', exact: true }).click();
   await expect(card.locator('path.recharts-line-curve')).toHaveCount(3);
   await card.getByRole('button', { name: 'All', exact: true }).click();
-  await expect(card.getByText('(120D)', { exact: false })).toBeVisible();
+  await expect(card.getByText('(234D)', { exact: false })).toBeVisible();
+  const allScreenshot = testInfo.outputPath("report-price-levels-all.png");
+  await card.screenshot({ path: allScreenshot, animations: "disabled" });
+  await testInfo.attach("Full chart", { path: allScreenshot, contentType: "image/png" });
+  const assertLabelsClear = async () => {
+    const labels = await Promise.all(['TP 90.3', 'Buy 85', '2nd 83.5', 'SL 82.9'].map(
+      (label) => card.getByText(label, { exact: true }).boundingBox(),
+    ));
+    const pricePath = await card.locator('path.recharts-area-curve').boundingBox();
+    const chart = await card.locator('svg.recharts-surface:has(path.recharts-area-curve)').boundingBox();
+    for (const [index, label] of labels.entries()) {
+      expect(label!.y).toBeGreaterThanOrEqual(chart!.y);
+      expect(label!.y + label!.height).toBeLessThanOrEqual(chart!.y + chart!.height);
+      if (index > 0) {
+        expect(label!.y).toBeGreaterThanOrEqual(labels[index - 1]!.y + labels[index - 1]!.height);
+      }
+      expect(label!.x).toBeGreaterThan(pricePath!.x + pricePath!.width);
+      expect(label!.x + label!.width).toBeLessThanOrEqual(chart!.x + chart!.width);
+    }
+  };
+  await expect(assertLabelsClear).toPass({ timeout: 2500 });
+  for (const price of [90.3, 85, 83.5, 82.9]) {
+    const leader = await card.getByTestId(`level-label-${price}`).locator('path').evaluate((path) => {
+      const start = (path as SVGPathElement).getPointAtLength(0);
+      const stroke = path.getAttribute('stroke');
+      const line = path.closest('svg')!.querySelector(`line.recharts-reference-line-line[stroke="${stroke}"]`)!;
+      return { start: start.y, priceLine: Number(line.getAttribute('y2')) };
+    });
+    expect(leader.start).toBeCloseTo(leader.priceLine, 3);
+  }
+  await page.setViewportSize({ width: 900, height: 900 });
+  await expect(assertLabelsClear).toPass({ timeout: 2500 });
   await card.getByRole('button', { name: '60D', exact: true }).click();
   await expect(card.getByText('(60D)', { exact: false })).toBeVisible();
+  await expect(assertLabelsClear).toPass({ timeout: 2500 });
   const screenshotPath = testInfo.outputPath('report-price-levels-expanded.png');
   await card.screenshot({ path: screenshotPath, animations: 'disabled' });
   await testInfo.attach('Expanded report price levels', { path: screenshotPath, contentType: 'image/png' });

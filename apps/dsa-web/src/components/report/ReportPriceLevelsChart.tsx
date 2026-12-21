@@ -12,6 +12,8 @@ import {
   Tooltip,
   XAxis,
   YAxis,
+  usePlotArea,
+  useYAxisScale,
 } from 'recharts';
 import type { StockHistoryResponse, StockKLineItem } from '../../api/stocks';
 import type { ReportLanguage, ReportStrategy } from '../../types/analysis';
@@ -44,7 +46,59 @@ interface MergedReferenceLine {
   stroke: string;
   strokeDasharray: string;
   label: string;
-  position: 'insideTopRight' | 'insideBottomRight' | 'insideTopLeft';
+}
+
+const DEFAULT_RIGHT_MARGIN = 16;
+const LABEL_GAP = 16;
+const LABEL_EDGE = 8;
+const LABEL_LEADER_WIDTH = 16;
+
+function PriceLevelLabels({ lines }: { lines: MergedReferenceLine[] }) {
+  const plot = usePlotArea();
+  const scale = useYAxisScale();
+  if (!plot || !scale) return null;
+
+  const anchors = [...lines].sort((a, b) => b.y - a.y).flatMap((line) => {
+    const anchorY = scale(line.y);
+    return anchorY == null ? [] : [{ ...line, anchorY }];
+  });
+  const top = plot.y + LABEL_EDGE;
+  const bottom = plot.y + plot.height - LABEL_EDGE;
+  if (bottom - top < (anchors.length - 1) * LABEL_GAP) return null;
+
+  const right = plot.x + plot.width;
+  const labels: Array<(typeof anchors)[number] & { labelY: number }> = [];
+  let previousY = top - LABEL_GAP;
+  for (const [index, line] of anchors.entries()) {
+    // Reserve room below; keeping price order also keeps the leaders from crossing.
+    const lastAvailableY = bottom - (anchors.length - 1 - index) * LABEL_GAP;
+    const labelY = Math.min(lastAvailableY, Math.max(line.anchorY, previousY + LABEL_GAP));
+    labels.push({ ...line, labelY });
+    previousY = labelY;
+  }
+
+  return (
+    <g pointerEvents="none">
+      {labels.map(({ label, stroke, y, anchorY, labelY }) => (
+        <g key={y} data-testid={`level-label-${y}`}>
+          <path
+            d={`M ${right} ${anchorY} L ${right + 3} ${anchorY} L ${right + 12} ${labelY} H ${right + LABEL_LEADER_WIDTH - 1}`}
+            fill="none"
+            stroke={stroke}
+          />
+          <text
+            x={right + LABEL_LEADER_WIDTH + 2}
+            y={labelY}
+            dy="0.35em"
+            fill={stroke}
+            fontSize={10}
+          >
+            {label}
+          </text>
+        </g>
+      ))}
+    </g>
+  );
 }
 
 type WindowLimit = 20 | 40 | 60 | 0;
@@ -255,6 +309,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   const [showMa60, setShowMa60] = useState<boolean>(false);
   const [showBoll, setShowBoll] = useState<boolean>(false);
   const [subPanel, setSubPanel] = useState<SubPanelMode>('none');
+  const [chartWidth, setChartWidth] = useState(0);
 
   const text = getReportText(language).priceLevelsChart;
   const qText = getQuantChartText(language);
@@ -302,7 +357,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
       tag: string;
       stroke: string;
       strokeDasharray: string;
-      position: 'insideTopRight' | 'insideBottomRight' | 'insideTopLeft';
       priority: number;
     }> = [];
     if (takeProfit != null) {
@@ -311,7 +365,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         tag: text.takeProfitLine,
         stroke: '#10b981',
         strokeDasharray: '4 4',
-        position: 'insideTopRight',
         priority: 3,
       });
     }
@@ -321,7 +374,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         tag: text.idealBuyLine,
         stroke: '#0ea5e9',
         strokeDasharray: '4 4',
-        position: 'insideBottomRight',
         priority: 2,
       });
     }
@@ -331,7 +383,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         tag: text.secondaryBuyLine,
         stroke: '#f59e0b',
         strokeDasharray: '3 3',
-        position: 'insideTopLeft',
         priority: 1,
       });
     }
@@ -341,7 +392,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         tag: text.stopLossLine,
         stroke: '#f43f5e',
         strokeDasharray: '5 3',
-        position: 'insideBottomRight',
         priority: 4,
       });
     }
@@ -351,7 +401,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
       tags: string[];
       stroke: string;
       strokeDasharray: string;
-      position: 'insideTopRight' | 'insideBottomRight' | 'insideTopLeft';
       priority: number;
     }> = [];
 
@@ -362,7 +411,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         if (item.priority > existing.priority) {
           existing.stroke = item.stroke;
           existing.strokeDasharray = item.strokeDasharray;
-          existing.position = item.position;
           existing.priority = item.priority;
         }
       } else {
@@ -371,7 +419,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
           tags: [item.tag],
           stroke: item.stroke,
           strokeDasharray: item.strokeDasharray,
-          position: item.position,
           priority: item.priority,
         });
       }
@@ -381,10 +428,16 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
       y: g.y,
       stroke: g.stroke,
       strokeDasharray: g.strokeDasharray,
-      position: g.position,
       label: `${g.tags.join('/')} ${g.y}`,
     }));
   }, [idealBuy, secondaryBuy, stopLoss, takeProfit, text]);
+
+  // Budget up to one font-size per character (including CJK), plus leader and edge padding.
+  const labelGutter = Math.max(0, ...referenceLines.map(({ label }) => label.length * 10))
+    + LABEL_LEADER_WIDTH + LABEL_EDGE;
+  // In very narrow charts, keep room for the plot; the existing chips still show every level.
+  const showLevelLabels = referenceLines.length > 0 && chartWidth - labelGutter >= 144;
+  const rightMargin = showLevelLabels ? labelGutter : DEFAULT_RIGHT_MARGIN;
 
   const yDomain = useMemo<[number, number]>(() => {
     const vals: number[] = [];
@@ -723,11 +776,11 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
       ) : null}
 
       <div className="h-[232px] w-full">
-        <ResponsiveContainer width="100%" height="100%">
+        <ResponsiveContainer width="100%" height="100%" onResize={setChartWidth}>
           <ComposedChart
             data={data}
             syncId={subPanel !== 'none' ? syncId : undefined}
-            margin={{ top: 10, right: 16, bottom: 4, left: 2 }}
+            margin={{ top: 10, right: rightMargin, bottom: 4, left: 2 }}
           >
             <defs>
               <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
@@ -843,14 +896,9 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
                 stroke={line.stroke}
                 strokeWidth={1.25}
                 strokeDasharray={line.strokeDasharray}
-                label={{
-                  value: line.label,
-                  position: line.position,
-                  fill: line.stroke,
-                  fontSize: 10,
-                }}
               />
             ))}
+            {showLevelLabels ? <PriceLevelLabels lines={referenceLines} /> : null}
           </ComposedChart>
         </ResponsiveContainer>
       </div>
@@ -879,7 +927,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
             </p>
           ) : (
             <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={data} syncId={syncId} margin={{ top: 6, right: 16, bottom: 2, left: 2 }}>
+              <ComposedChart data={data} syncId={syncId} margin={{ top: 6, right: rightMargin, bottom: 2, left: 2 }}>
                 <CartesianGrid vertical={false} stroke="rgba(148, 163, 184, 0.12)" strokeDasharray="3 3" />
                 <XAxis
                   dataKey="date"
