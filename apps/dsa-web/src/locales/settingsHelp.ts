@@ -308,6 +308,14 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['影响 A 股日线回退链、实时行情、股票名称/列表与大盘复盘数据覆盖度。'],
     notes: ['不要在 issue、日志或截图中暴露真实 Key。'],
   },
+  'settings.data_source.HITHINK_FINANCE_API_KEY': {
+    title: 'HiThink Finance API Key',
+    summary: '可选。固定优先级 100，补普通 A 股股票的不复权历史日 K。默认排在腾讯之后。',
+    usage: '填入 HiThink 的 API Key。未配置时不注册该数据源，分析流程保持原样。',
+    valueNotes: ['没有优先级、复权或批量开关。复权固定为不复权。其他源优先级大于 100 时会排到 HiThink 前面。'],
+    impact: ['只影响普通 A 股股票日 K。指数、ETF、港股和美股仍走原路由，也不提供实时行情。不覆盖库里已有的其他来源日线。'],
+    notes: ['不要在 issue、日志或截图中暴露真实 Key。'],
+  },
   'settings.data_source.MX_APIKEY': {
     title: '妙想（MX_API）API Key',
     summary: '用于启用妙想补充数据源：东财公开接口失败或被限流时，兜底获取筹码分布与个股资金流。',
@@ -1680,6 +1688,14 @@ const settingsHelpEnUS: SettingsHelpMap = {
     valueNotes: ['This key is optional and not required for the main analysis flow.', 'Batch daily K-line, realtime quote, ex-factor, and depth entitlements may differ by TickFlow plan.'],
     impact: ['Affects A-share daily-data fallback, realtime quotes, stock list/name lookup, and market-review coverage.'],
     notes: ['Do not expose real keys in issues, logs, or screenshots.'],
+  },
+  'settings.data_source.HITHINK_FINANCE_API_KEY': {
+    title: 'HiThink Finance API Key',
+    summary: 'Optional unadjusted A-share daily bars at fixed priority 100. With default priorities it runs after Tencent.',
+    usage: 'Paste a HiThink API key. When it is empty, the source is not registered and the analysis flow stays unchanged.',
+    valueNotes: ['There is no priority, adjustment, or batch switch. Adjustment is fixed to none. A source priority above 100 runs after HiThink.'],
+    impact: ['Affects ordinary A-share stock daily bars only. Indices, ETFs, HK, and US routes stay unchanged, and there is no realtime quote. Existing bars from another source are not overwritten.'],
+    notes: ['Do not expose the real key in issues, logs, or screenshots.'],
   },
   'settings.data_source.MX_APIKEY': {
     title: 'MiaoXiang (MX_API) API Key',

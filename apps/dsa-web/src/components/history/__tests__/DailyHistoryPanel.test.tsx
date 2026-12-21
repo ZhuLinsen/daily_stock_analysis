@@ -52,13 +52,14 @@ function dailyResponse(items: unknown[]): DailyHistoryListResponse {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  getDaily.mockReset();
   getDaily.mockResolvedValue(dailyResponse([latestOfStockA, supersededOfStockB]));
 });
 
 describe('DailyHistoryPanel', () => {
   it('renders lightweight rows with name/code/advice prominent and secondary time/trend', async () => {
-    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    // issue #2789：默认态已改为全量视图；钟点等日期视图语义改用受控日期验证
+    render(<DailyHistoryPanel dateKey="2026-05-18" selectedRecordId={null} onSelectRecord={vi.fn()} />);
 
     expect(await screen.findByTestId('daily-history-row-11')).toBeInTheDocument();
     expect(screen.getByText('贵州茅台')).toBeInTheDocument();
@@ -113,15 +114,15 @@ describe('DailyHistoryPanel', () => {
       return Promise.resolve({ total: 101, page: 2, limit: 100, items: pageTwo });
     });
 
-    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    // issue #2789：按日期筛选时保留自动取满当日的语义
+    render(<DailyHistoryPanel dateKey="2026-05-18" selectedRecordId={null} onSelectRecord={vi.fn()} />);
 
-    // 第 21 只起的报告此前不可达：修复后须自动翻页直到取满 total。
-    // 多页加载完成前有一次首页快照重校验（OR-COR-e9d99614 总数恒定的替换竞态），
+    // 第 21 只起的报告此前不可达：修复后须自动翻页直到取满 total。    // 多页加载完成前有一次首页快照重校验（OR-COR-e9d99614 总数恒定的替换竞态），
     // 静态 mock 下签名一致直接通过：2 页翻页 + 1 次重校验 = 3 次请求。
     expect(await screen.findByTestId('daily-history-row-101')).toBeInTheDocument();
     expect(getDaily).toHaveBeenCalledTimes(3);
     expect(getDaily).toHaveBeenLastCalledWith(
-      expect.any(String),
+      expect.anything(),
       expect.objectContaining({ page: 1, limit: 100 }),
     );
   });
@@ -259,7 +260,7 @@ describe('DailyHistoryPanel', () => {
       return requestedPages.length === 2 ? secondRequestGate.then(respond) : Promise.resolve(respond());
     });
 
-    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    render(<DailyHistoryPanel dateKey="2026-05-18" selectedRecordId={null} onSelectRecord={vi.fn()} />);
     await waitFor(() => expect(requestedPages).toEqual([1, 2]));
     newReports = [{ ...latestOfStockA, id: 102, code: '000002', name: '当日新报告' }];
     releaseSecondRequest();
@@ -292,7 +293,7 @@ describe('DailyHistoryPanel', () => {
       return Promise.resolve({ total: 102, page: 2, limit: 100, items: [pageOne[99]] });
     });
 
-    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    render(<DailyHistoryPanel dateKey="2026-05-18" selectedRecordId={null} onSelectRecord={vi.fn()} />);
 
     await waitFor(() => expect(screen.getByTestId('daily-history-list')).toBeInTheDocument());
     const rowIds = screen.getAllByTestId(/^daily-history-row-/).map((row) => row.getAttribute('data-testid'));
@@ -330,7 +331,7 @@ describe('DailyHistoryPanel', () => {
       return page === 2 ? page2Gate.then(respond) : Promise.resolve(respond());
     });
 
-    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    render(<DailyHistoryPanel dateKey="2026-05-18" selectedRecordId={null} onSelectRecord={vi.fn()} />);
     await waitFor(() => expect(requestedPages).toEqual([1, 2]));
 
     // 第 1 页已取回、第 2 页尚未返回：删除一只仍在第 1 页里的股票 + 新增一只
@@ -382,6 +383,53 @@ describe('DailyHistoryPanel', () => {
     getDaily.mockRejectedValue(new Error('boom'));
     fireEvent.change(screen.getByTestId('daily-history-date-input'), { target: { value: '2026-05-20' } });
     expect(await screen.findByTestId('daily-history-load-error')).toBeInTheDocument();
+  });
+
+  it('defaults to all history records without a date filter, newest first (issue #2789)', async () => {
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+
+    // 默认态：不带日期请求全量，且不渲染「清除日期」控件
+    expect(await screen.findByTestId('daily-history-row-11')).toBeInTheDocument();
+    expect(getDaily).toHaveBeenCalledWith(null, expect.anything());
+    expect(screen.queryByTestId('daily-history-date-clear')).not.toBeInTheDocument();
+    // 全量视图跨多天：次级信息展示日期而非仅钟点
+    expect(screen.getAllByText(/^2026-05-18 \d{2}:\d{2}$/)).toHaveLength(2);
+  });
+
+  it('filters by the selected date only when a date is chosen (issue #2789)', async () => {
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    await screen.findByTestId('daily-history-row-11');
+
+    fireEvent.change(screen.getByTestId('daily-history-date-input'), { target: { value: '2026-05-18' } });
+    // 选中日期后按该日期过滤（请求携带 date），并出现「清除日期」控件
+    await waitFor(() => expect(getDaily).toHaveBeenCalledWith('2026-05-18', expect.anything()));
+    expect(screen.getByTestId('daily-history-date-clear')).toBeInTheDocument();
+    // 日期视图恢复行内钟点展示
+    expect(await screen.findByText('09:30')).toBeInTheDocument();
+  });
+
+  it('restores the full list after clearing the date (issue #2789)', async () => {
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    await screen.findByTestId('daily-history-row-11');
+
+    fireEvent.change(screen.getByTestId('daily-history-date-input'), { target: { value: '2026-05-18' } });
+    await waitFor(() => expect(getDaily).toHaveBeenCalledWith('2026-05-18', expect.anything()));
+
+    fireEvent.click(screen.getByTestId('daily-history-date-clear'));
+    await waitFor(() => expect(getDaily).toHaveBeenCalledWith(null, expect.anything()));
+    expect(screen.queryByTestId('daily-history-date-clear')).not.toBeInTheDocument();
+  });
+
+  it('distinguishes an empty archive from an empty date filter (issue #2789)', async () => {
+    getDaily.mockResolvedValue(dailyResponse([]));
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+
+    // 全量视图为空 = 确实没有任何历史
+    expect(await screen.findByText('还没有分析记录')).toBeInTheDocument();
+
+    // 选中日期后为空 = 该日期无记录
+    fireEvent.change(screen.getByTestId('daily-history-date-input'), { target: { value: '2026-05-19' } });
+    expect(await screen.findByText('该日期没有分析记录')).toBeInTheDocument();
   });
 
   it('still renders decision advice badge when sentimentScore is null (OR-COR-6ce8b6d4)', async () => {
@@ -437,5 +485,184 @@ describe('DailyHistoryPanel', () => {
     const emptyAdviceRow = screen.getByTestId('daily-history-row-12');
     expect(emptyAdviceRow.textContent).not.toContain('评分');
     expect(emptyAdviceRow.textContent).not.toContain('null');
+  });
+
+  it('requests only the first archive page until the user loads more (#2789)', async () => {
+    // 51 页 × 100 条，首屏也只应请求一次
+    const totalRows = 51 * 100;
+    const allRows = Array.from({ length: totalRows }, (_, index) => ({
+      ...latestOfStockA,
+      id: totalRows - index,
+      code: `6005${String(index % 100).padStart(2, '0')}`,
+      name: `股票${totalRows - index}`,
+    }));
+    getDaily.mockImplementation((_date: string, options: { page?: number } = {}) => {
+      const page = options.page ?? 1;
+      const offset = (page - 1) * 100;
+      return Promise.resolve({
+        total: totalRows,
+        page,
+        limit: 100,
+        items: allRows.slice(offset, offset + 100),
+      });
+    });
+
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+
+    expect(await screen.findByTestId('daily-history-row-5001')).toBeInTheDocument();
+    expect(screen.getByText('已显示 100 / 5100 条')).toBeInTheDocument();
+    expect(screen.queryByTestId('daily-history-row-5000')).not.toBeInTheDocument();
+    expect(getDaily).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId('daily-history-load-more'));
+    expect(await screen.findByTestId('daily-history-row-4901')).toBeInTheDocument();
+    expect(screen.getByText('已显示 200 / 5100 条')).toBeInTheDocument();
+    expect(screen.getAllByTestId(/^daily-history-row-/)).toHaveLength(200);
+    expect(getDaily.mock.calls.map(([, options]) => options.page)).toEqual([1, 2, 1]);
+  });
+
+  it('replaces the visible report when SQLite reuses a deleted id during paging', async () => {
+    const before = { ...latestOfStockA, id: 2 };
+    const after = { ...before, name: '平安银行', code: '000001' };
+    const page = (item: typeof before) => ({ ...dailyResponse([item]), total: 2 });
+    const more = page({ ...before, id: 1 });
+    getDaily.mockResolvedValueOnce(page(before)).mockResolvedValueOnce(more)
+      .mockResolvedValueOnce(page(after)).mockResolvedValueOnce(page(after))
+      .mockResolvedValueOnce(more).mockResolvedValueOnce(page(after));
+    render(<DailyHistoryPanel onSelectRecord={vi.fn()} />);
+    fireEvent.click(await screen.findByTestId('daily-history-load-more'));
+    await screen.findByTestId('daily-history-row-1');
+    expect(screen.getByTestId('daily-history-row-2')).toHaveTextContent('平安银行');
+  });
+
+  it('blocks a reused id through a resync timeout until a verified snapshot is available', async () => {
+    const onSelect = vi.fn();
+    const before = { ...dailyResponse([latestOfStockA]), total: 2 };
+    const after = { ...dailyResponse([{ ...latestOfStockA, code: '000001', name: '平安银行' }]), total: 2 };
+    const more = { ...dailyResponse([supersededOfStockB]), total: 2 };
+    getDaily.mockResolvedValueOnce(before).mockResolvedValueOnce(more)
+      .mockResolvedValueOnce(after).mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce(after).mockResolvedValueOnce(more).mockResolvedValueOnce(after);
+    render(<DailyHistoryPanel onSelectRecord={onSelect} />);
+    fireEvent.click(await screen.findByTestId('daily-history-load-more'));
+    const retry = await screen.findByTestId('daily-history-retry');
+    const stale = screen.getByTestId('daily-history-row-11');
+    expect(stale).toBeDisabled();
+    fireEvent.click(stale);
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.click(retry);
+    expect(stale).toBeDisabled();
+    await screen.findByText('平安银行');
+    const current = screen.getByTestId('daily-history-row-11');
+    expect(current).toBeEnabled();
+    fireEvent.click(current);
+    expect(onSelect).toHaveBeenCalledWith(11);
+  });
+
+  it('keeps the last visible archive on resync timeout and retries the same range', async () => {
+    const first = { ...dailyResponse([latestOfStockA]), total: 2 };
+    const next = { ...dailyResponse([supersededOfStockB]), total: 2 };
+    getDaily.mockResolvedValueOnce(first).mockResolvedValueOnce(next)
+      .mockResolvedValueOnce({ ...first, total: 3 }).mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce(first).mockResolvedValueOnce(next).mockResolvedValueOnce(first);
+    render(<DailyHistoryPanel onSelectRecord={vi.fn()} />);
+    fireEvent.click(await screen.findByTestId('daily-history-load-more'));
+    await screen.findByTestId('daily-history-retry');
+    expect(screen.queryByTestId('daily-history-row-11')).toBeInTheDocument();
+    expect(screen.queryByTestId('daily-history-row-12')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('daily-history-retry'));
+    await screen.findByTestId('daily-history-row-12');
+    expect(getDaily.mock.calls.map(([, options]) => options.page)).toEqual([1, 2, 1, 1, 1, 2, 1]);
+  });
+
+  it('keeps fetched records when the snapshot recheck times out and retry only re-checks (OR-COR-368b42cb)', async () => {
+    const pageOne = Array.from({ length: 100 }, (_, index) => ({
+      ...latestOfStockA,
+      id: 101 - index,
+      code: `6005${String(index).padStart(2, '0')}`,
+      name: `股票${101 - index}`,
+    }));
+    let calls = 0;
+    getDaily.mockImplementation((_date: string, options: { page?: number } = {}) => {
+      calls += 1;
+      const page = options.page ?? 1;
+      // 第 1 页 + 第 2 页成功，首页快照复查超时
+      if (calls === 3) return Promise.reject(new Error('timeout'));
+      const items = page === 1 ? pageOne : [{ ...latestOfStockA, id: 1, code: '000001', name: '平安银行' }];
+      return Promise.resolve({ total: 101, page, limit: 100, items });
+    });
+
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    fireEvent.click(await screen.findByTestId('daily-history-load-more'));
+
+    // 复查失败不得清空已成功获取的记录：第 1 页 100 条 + 第 2 页 1 条全部保留
+    expect(await screen.findByTestId('daily-history-partial-error')).toBeInTheDocument();
+    expect(screen.getAllByTestId(/^daily-history-row-/)).toHaveLength(101);
+    expect(screen.getByTestId('daily-history-row-1')).toBeInTheDocument();
+    expect(screen.getByText('101条')).toBeInTheDocument();
+
+    // 重试只补拉失败的复查请求，不整批重来
+    fireEvent.click(screen.getByTestId('daily-history-retry'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('daily-history-partial-error')).not.toBeInTheDocument(),
+    );
+    expect(getDaily).toHaveBeenCalledTimes(4);
+    expect(getDaily).toHaveBeenLastCalledWith(
+      null,
+      expect.objectContaining({ page: 1, limit: 100 }),
+    );
+    expect(screen.getAllByTestId(/^daily-history-row-/)).toHaveLength(101);
+  });
+
+  it('keeps page-one records when a later page fails and retry resumes from the failed page (OR-COR-368b42cb)', async () => {
+    const pageOne = Array.from({ length: 100 }, (_, index) => ({
+      ...latestOfStockA,
+      id: 101 - index,
+      code: `6005${String(index).padStart(2, '0')}`,
+      name: `股票${101 - index}`,
+    }));
+    let calls = 0;
+    getDaily.mockImplementation((_date: string, options: { page?: number } = {}) => {
+      calls += 1;
+      const page = options.page ?? 1;
+      // 第 2 页请求超时失败
+      if (page === 2 && calls === 2) return Promise.reject(new Error('timeout'));
+      const items = page === 1 ? pageOne : [{ ...latestOfStockA, id: 1, code: '000001', name: '平安银行' }];
+      return Promise.resolve({ total: 101, page, limit: 100, items });
+    });
+
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+    fireEvent.click(await screen.findByTestId('daily-history-load-more'));
+
+    // 第 2 页失败不得清空第 1 页已取到的 100 条
+    expect(await screen.findByTestId('daily-history-partial-error')).toBeInTheDocument();
+    expect(screen.getAllByTestId(/^daily-history-row-/)).toHaveLength(100);
+
+    // 重试从失败页续拉（第 2 页），随后一次首页复查收尾——不整批重来
+    fireEvent.click(screen.getByTestId('daily-history-retry'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('daily-history-partial-error')).not.toBeInTheDocument(),
+    );
+    expect(getDaily).toHaveBeenCalledTimes(4);
+    expect(getDaily).toHaveBeenNthCalledWith(
+      3,
+      null,
+      expect.objectContaining({ page: 2, limit: 100 }),
+    );
+    expect(screen.getAllByTestId(/^daily-history-row-/)).toHaveLength(101);
+  });
+
+  it('offers retry when the very first request fails (OR-COR-368b42cb)', async () => {
+    getDaily.mockRejectedValueOnce(new Error('boom'));
+    getDaily.mockResolvedValue(dailyResponse([latestOfStockA, supersededOfStockB]));
+
+    render(<DailyHistoryPanel selectedRecordId={null} onSelectRecord={vi.fn()} />);
+
+    expect(await screen.findByTestId('daily-history-load-error')).toBeInTheDocument();
+    expect(screen.getByTestId('daily-history-retry')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('daily-history-retry'));
+    expect(await screen.findByTestId('daily-history-row-11')).toBeInTheDocument();
+    expect(screen.queryByTestId('daily-history-load-error')).not.toBeInTheDocument();
   });
 });

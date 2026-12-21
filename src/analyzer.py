@@ -17,11 +17,12 @@ import logging
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, Iterator, List, Tuple, Callable, Union
 
 from json_repair import repair_json
 
+from data_provider.base import _is_etf_code
 from src.llm.transport import (
     NativeConfigError,
     create_router,
@@ -111,12 +112,14 @@ from src.report_language import (
     localize_confidence_level,
     localize_operation_advice,
     localize_trend_prediction,
+    localize_volume_status,
     normalize_report_language,
 )
 from src.schemas.decision_action import build_action_fields, normalize_decision_action
 from src.schemas.decision_scale import (
     CANONICAL_DECISION_SCALE_PROMPT_EN,
     CANONICAL_DECISION_SCALE_PROMPT_ZH,
+    extract_decision_guardrail_reason,
     score_band_metadata,
 )
 from src.schemas.report_schema import AnalysisReportSchema
@@ -285,6 +288,7 @@ def _legacy_audit_marker_specs(
     report_language: str,
     news_context: Optional[str],
     analysis_context_pack_summary: Optional[str],
+    analysis_memory_section: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     markers: List[Dict[str, Any]] = []
 
@@ -310,6 +314,7 @@ def _legacy_audit_marker_specs(
     add("cross_asset_context", "## Cross-Asset Context" if report_language in ("en", "ko") else "## 外围环境与跨资产")
     add("market_structure_context", "## Market Structure Context" if report_language in ("en", "ko") else "## 市场结构上下文")
     add("analysis_context_pack", analysis_context_pack_summary)
+    add("analysis_memory", analysis_memory_section)
     english = report_language in ("en", "ko")
     add("quote", "## 📈 Technical Data" if english else "## 📈 技术面数据")
     news_marker = "## 📰 News Intelligence" if english else "## 📰 舆情情报"
@@ -681,6 +686,14 @@ _CAPITAL_FLOW_UNAVAILABLE_STATUS = {
     "missing",
 }
 
+_UNCOVERED_CAPITAL_FLOW_MARKETS = {
+    "us",
+    "jp",
+    "kr",
+    "tw",
+    "au",
+}
+
 
 def _is_meaningful_text(value: Any) -> bool:
     text = str(value).strip() if value is not None else ""
@@ -903,7 +916,7 @@ def _format_quant_factors_prompt_section(
     trend_dict = trend if isinstance(trend, dict) else {}
     has_trend_extras = any(
         trend_dict.get(k) is not None for k in ("ma60", "volume_ratio_5d", "rsi_6", "rsi_12", "rsi_24")
-    )
+    ) or trend_dict.get("volume_ratio_basis") in ("intraday_rvol_5d", "intraday_unavailable")
     if not has_qf and not has_trend_extras:
         return ""
 
@@ -961,18 +974,34 @@ def _format_quant_factors_prompt_section(
         else:
             ma60_str = _opt_from(trend_dict, "ma60")
         vr5_str = _opt_from(trend_dict, "volume_ratio_5d")
+        vr_basis = trend_dict.get("volume_ratio_basis", "daily_5d")
+        vr_window = trend_dict.get("volume_ratio_window")
         rsi6_str = _opt_from(trend_dict, "rsi_6")
         rsi12_str = _opt_from(trend_dict, "rsi_12")
         rsi24_str = _opt_from(trend_dict, "rsi_24")
         rsi_status = trend_dict.get("rsi_status", "neutral")
         if english:
+            if vr_basis == "intraday_rvol_5d":
+                window_part = f" ({vr_window})" if vr_window else ""
+                vr_segment = f"intraday_rvol_5d{window_part}={vr5_str}"
+            elif vr_basis == "intraday_unavailable":
+                vr_segment = "intraday_volume_ratio=Unavailable (skipped from technical scoring)"
+            else:
+                vr_segment = f"volume_ratio_5d={vr5_str}"
             lines.append(
-                f"- Trend Complements: MA60={ma60_str} | volume_ratio_5d={vr5_str} | "
+                f"- Trend Complements: MA60={ma60_str} | {vr_segment} | "
                 f"RSI(6/12/24)={rsi6_str} / {rsi12_str} / {rsi24_str} (rsi_status={rsi_status})"
             )
         else:
+            if vr_basis == "intraday_rvol_5d":
+                window_part = f" {vr_window}" if vr_window else ""
+                vr_segment = f"盘中同期五日量比(RVOL at Time{window_part})={vr5_str}"
+            elif vr_basis == "intraday_unavailable":
+                vr_segment = "盘中量比=盘中量能无法判断（已跳过技术量能评分）"
+            else:
+                vr_segment = f"五日量比(volume_ratio_5d)={vr5_str}"
             lines.append(
-                f"- 趋势补充指标: MA60={ma60_str} | 五日量比(volume_ratio_5d)={vr5_str} | "
+                f"- 趋势补充指标: MA60={ma60_str} | {vr_segment} | "
                 f"RSI(6/12/24)={rsi6_str} / {rsi12_str} / {rsi24_str} (rsi_status={rsi_status})"
             )
 
@@ -1043,6 +1072,23 @@ def _sanitize_trend_analysis_for_prompt(
             "down-weight the volume signal and do not treat it mechanically as strong confirmation."
             if english
             else f"成交量较昨日变化约 {parsed_volume_change:.2f} 倍，可能存在异常数据或一次性冲量；量能信号必须降权解读，不能机械视为强确认。"
+        )
+
+    vr_basis = trend_dict.get("volume_ratio_basis")
+    if vr_basis == "intraday_unavailable":
+        prompt_notes.append(
+            "Regular session is in progress with an incomplete daily bar and no aligned historical same-time intraday volume baseline; "
+            "volume is marked unavailable and skipped from technical scoring. Do not conclude shrink-volume rally or weak upside momentum from partial cumulative daily volume."
+            if english
+            else "当前处于美股盘中未完成日线阶段且缺少可对齐的历史同期分钟成交量，已标记「盘中量能无法判断」并跳过技术量能评分；严禁依据未完成日线累计成交量得出「缩量上涨」「上涨动能不足」或「缩量回调」结论。"
+        )
+    elif vr_basis == "intraday_rvol_5d":
+        vr_window = trend_dict.get("volume_ratio_window") or "same-time intraday window"
+        prompt_notes.append(
+            f"Intraday relative volume is aligned to {vr_window} against the prior 5 eligible regular sessions (RVOL at Time); "
+            "interpret volume strictly on this intraday same-time basis rather than comparing partial cumulative volume against full-day averages."
+            if english
+            else f"当前量比为按 {vr_window} 对齐过去 5 个有效交易日同时段的盘中同期相对成交量（RVOL at Time），请按盘中同期口径解读量能，不得与完整日线全天均量混用。"
         )
 
     trend_dict["signal_reasons"] = signal_reasons
@@ -1515,11 +1561,13 @@ def stabilize_decision_with_structure(
         flow_bias, flow_reason = _capital_flow_bias_with_status(fundamental_context)
         if flow_bias == "unavailable":
             if isinstance(fundamental_context, dict) and "capital_flow" in fundamental_context:
-                # Other markets can also use not_supported when a data source is absent.
-                us_flow_unsupported = flow_reason == "not_supported" and (
-                    fundamental_context.get("market") == "us" or detect_market(result.code) == "us"
+                # Only markets/assets without any capital-flow provider skip this guard.
+                flow_not_covered = flow_reason == "not_supported" and (
+                    fundamental_context.get("market") in _UNCOVERED_CAPITAL_FLOW_MARKETS
+                    or detect_market(result.code) in _UNCOVERED_CAPITAL_FLOW_MARKETS
+                    or _is_etf_code(result.code or "")
                 )
-                if not us_flow_unsupported and (decision_type == "buy" or advice_decision_type == "buy"):
+                if not flow_not_covered and (decision_type == "buy" or advice_decision_type == "buy"):
                     _downgrade_buy_without_capital_flow(
                         result,
                         language,
@@ -1536,7 +1584,8 @@ def stabilize_decision_with_structure(
                         support=support,
                         resistance=resistance,
                         flow_status=flow_reason,
-                        record_reason=not us_flow_unsupported,
+                        record_reason=not flow_not_covered,
+                        instrument_unsupported=flow_not_covered,
                     )
             return
 
@@ -1790,10 +1839,19 @@ def _capital_flow_bias_with_status(
     return "neutral", "neutral"
 
 
-def _capital_flow_status_for_stability(reason: str, language: str) -> str:
+def _capital_flow_status_for_stability(
+    reason: str,
+    language: str,
+    *,
+    instrument_unsupported: bool = False,
+) -> str:
     normalized = str(reason or "").strip().lower()
     if normalized == "not_supported":
-        return "市场资金流服务暂不支持" if language == "zh" else "Capital flow source unsupported"
+        if instrument_unsupported:
+            return "当前标的暂不支持资金流" if language == "zh" else "Capital flow unsupported for this instrument"
+        return "市场或当前源暂不支持资金流" if language == "zh" else "Capital flow source unsupported"
+    if normalized == "failed":
+        return "资金流取数失败" if language == "zh" else "Capital flow fetch failed"
     if "empty_stock_flow" in normalized or "missing" in normalized:
         return "资金流数据缺失" if language == "zh" else "capital flow data unavailable"
     return "资金流数据不可用" if language == "zh" else "capital flow unavailable"
@@ -1808,12 +1866,17 @@ def _set_decision_stability_unavailable(
     resistance: Optional[float],
     flow_status: str,
     record_reason: bool = True,
+    instrument_unsupported: bool = False,
 ) -> None:
     dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
     result.dashboard = dashboard
     stability = {
         "applied": False,
-        "capital_flow_status": _capital_flow_status_for_stability(flow_status, language),
+        "capital_flow_status": _capital_flow_status_for_stability(
+            flow_status,
+            language,
+            instrument_unsupported=instrument_unsupported,
+        ),
         "current_price": current_price,
         "support": support,
         "resistance": resistance,
@@ -2234,10 +2297,22 @@ class AnalysisResult:
     # ========== 基本面上下文（仅运行时，用于通知拼装；不持久化到 to_dict）==========
     fundamental_context: Optional[Dict[str, Any]] = None
     market_structure_context: Optional[Dict[str, Any]] = None
+    # ========== 近期已确认 K 线形态证据（确定性引擎产出，不从模型输出反填）==========
+    candlestick_patterns: List[Dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
-        return {
+        from src.services.candlestick_evidence import (
+            normalize_candlestick_patterns,
+            sanitize_candlestick_payload,
+        )
+
+        safe_dashboard = self.dashboard
+        if isinstance(self.dashboard, dict):
+            cleaned_dash = sanitize_candlestick_payload({"dashboard": self.dashboard})
+            safe_dashboard = cleaned_dash.get("dashboard", self.dashboard)
+
+        payload = {
             'code': self.code,
             'name': self.name,
             'sentiment_score': self.sentiment_score,
@@ -2248,7 +2323,7 @@ class AnalysisResult:
             'report_language': self.report_language,
             'action': self.action,
             'action_label': self.action_label,
-            'dashboard': self.dashboard,  # 决策仪表盘数据
+            'dashboard': safe_dashboard,  # 决策仪表盘数据
             'trend_analysis': self.trend_analysis,
             'short_term_outlook': self.short_term_outlook,
             'medium_term_outlook': self.medium_term_outlook,
@@ -2278,6 +2353,10 @@ class AnalysisResult:
             'model_used': self.model_used,
             'market_structure_context': self.market_structure_context,
         }
+        normalized_patterns = normalize_candlestick_patterns(self.candlestick_patterns)
+        if normalized_patterns:
+            payload['candlestick_patterns'] = normalized_patterns
+        return payload
 
     def get_core_conclusion(self) -> str:
         """获取核心结论（一句话）"""
@@ -2376,7 +2455,15 @@ def populate_decision_action_fields(
         report_type=report_type,
         report_language=getattr(result, "report_language", "zh"),
         sentiment_score=getattr(result, "sentiment_score", None),
-        guardrail_reason=getattr(result, "guardrail_reason", None),
+        guardrail_reason=extract_decision_guardrail_reason(
+            {
+                "guardrail_reason": getattr(result, "guardrail_reason", None),
+                "downgrade_reason": getattr(result, "downgrade_reason", None),
+                "decision_score_guardrail_reason": getattr(result, "decision_score_guardrail_reason", None),
+                "dashboard": getattr(result, "dashboard", None),
+                "metadata": getattr(result, "metadata", None),
+            }
+        ),
         align_with_score=align_with_score,
     )
     result.action = fields["action"]
@@ -4696,6 +4783,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         progress_callback: Optional[Callable[[int, str], None]] = None,
         stream_progress_callback: Optional[Callable[[int], None]] = None,
         analysis_context_pack_summary: Optional[str] = None,
+        analysis_memory_section: Optional[str] = None,
     ) -> AnalysisResult:
         """
         分析单只股票
@@ -4864,6 +4952,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 news_context,
                 report_language=report_language,
                 analysis_context_pack_summary=analysis_context_pack_summary,
+                analysis_memory_section=analysis_memory_section,
             )
             legacy_audit_context = {
                 "language": report_language,
@@ -4883,6 +4972,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     report_language=report_language,
                     news_context=news_context,
                     analysis_context_pack_summary=analysis_context_pack_summary,
+                    analysis_memory_section=analysis_memory_section,
                 ),
             }
             
@@ -5059,6 +5149,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         news_context: Optional[str] = None,
         report_language: str = "zh",
         analysis_context_pack_summary: Optional[str] = None,
+        analysis_memory_section: Optional[str] = None,
     ) -> str:
         """
         格式化分析提示词（决策仪表盘 v2.0）
@@ -5182,6 +5273,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             prompt += market_structure_section
         if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
             prompt += analysis_context_pack_summary
+        if isinstance(analysis_memory_section, str) and analysis_memory_section.strip():
+            prompt += analysis_memory_section
         if english:
             prompt += f"""
 
@@ -5222,11 +5315,21 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         # 添加实时行情数据（量比、换手率等）
         if 'realtime' in context and english:
             rt = context['realtime']
+            rt_quote_date = rt.get('quote_date') or rt.get('resolved_quote_date')
+            rt_stale = bool(rt.get('is_stale_for_session'))
+            rt_date_row = ""
+            if rt_quote_date or rt_stale:
+                rt_date_note = (
+                    "Stale prior-session quote; do not mix with current intraday price/volume"
+                    if rt_stale
+                    else "Provider quote session date"
+                )
+                rt_date_row = f"| Quote Date | {rt_quote_date or 'Unverified'} | {rt_date_note} |\n"
             prompt += f"""
 ### Realtime Quote Details
 | Indicator | Value | Interpretation |
 |------|------|------|
-| Quote Currency | {rt.get('currency', 'N/A')} | Provider metadata |
+{rt_date_row}| Quote Currency | {rt.get('currency', 'N/A')} | Provider metadata |
 | Instrument Type | {rt.get('quote_type', 'N/A')} | Provider metadata; do not infer from symbol |
 | Current Price | {rt.get('price', 'N/A')}{price_unit} | |
 | **Volume Ratio** | **{rt.get('volume_ratio', 'N/A')}** | {rt.get('volume_ratio_desc', '')} |
@@ -5239,11 +5342,21 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 """
         elif 'realtime' in context:
             rt = context['realtime']
+            rt_quote_date = rt.get('quote_date') or rt.get('resolved_quote_date')
+            rt_stale = bool(rt.get('is_stale_for_session'))
+            rt_date_row = ""
+            if rt_quote_date or rt_stale:
+                rt_date_note = (
+                    "上一交易日历史回退报价，请勿与今日盘中价量混用"
+                    if rt_stale
+                    else "数据源行情交易日"
+                )
+                rt_date_row = f"| 报价日期 | {rt_quote_date or '未核实'} | {rt_date_note} |\n"
             prompt += f"""
 ### 实时行情增强数据
 | 指标 | 数值 | 解读 |
 |------|------|------|
-| 报价币种 | {rt.get('currency', 'N/A')} | 数据源元数据 |
+{rt_date_row}| 报价币种 | {rt.get('currency', 'N/A')} | 数据源元数据 |
 | 证券类型 | {rt.get('quote_type', 'N/A')} | 数据源元数据，不按代码猜测 |
 | 当前价格 | {rt.get('price', 'N/A')}{price_unit} | |
 | **量比** | **{rt.get('volume_ratio', 'N/A')}** | {rt.get('volume_ratio_desc', '')} |
@@ -5514,6 +5627,11 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     alignment_note = "Judge structure strength with the active skills"
                     bias_label = "Price Position"
                     reasons_label = "Supporting factors"
+                localized_volume_status = (
+                    localize_volume_status(trend.get('volume_status'), 'en')
+                    if trend.get('volume_status')
+                    else unknown_text
+                )
                 prompt += f"""
 ### {trend_title}
 | Indicator | Value | Assessment |
@@ -5523,7 +5641,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | Trend Strength | {trend.get('trend_strength', 0)}/100 | |
 | **{bias_label} (MA5)** | **{trend.get('bias_ma5', 0):+.2f}%** | {bias_warning} |
 | {bias_label} (MA10) | {trend.get('bias_ma10', 0):+.2f}% | |
-| Volume Status | {trend.get('volume_status', unknown_text)} | {trend.get('volume_trend', '')} |
+| Volume Status | {localized_volume_status} | {trend.get('volume_trend', '')} |
 | System Signal | {trend.get('buy_signal', unknown_text)} | |
 | System Score | {trend.get('signal_score', 0)}/100 | |
 
@@ -5607,20 +5725,41 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             )
             if quant_section:
                 prompt += quant_section
+            from src.services.candlestick_evidence import format_candlestick_prompt_section
+
+            pattern_section = format_candlestick_prompt_section(
+                trend.get('candlestick_patterns'),
+                report_language=report_language,
+            )
+            if pattern_section:
+                prompt += pattern_section
         
         # 添加昨日对比数据
         if 'yesterday' in context:
             volume_change = context.get('volume_change_ratio', 'N/A')
+            trend_vr_basis = (
+                (context.get('trend_analysis') or {}).get('volume_ratio_basis')
+                if isinstance(context.get('trend_analysis'), dict)
+                else None
+            )
+            if volume_change == 'N/A' and trend_vr_basis in ('intraday_rvol_5d', 'intraday_unavailable'):
+                volume_change_display = (
+                    "N/A (incomplete US intraday bar; not divided by prior full-day volume)"
+                    if english
+                    else "N/A（美股盘中未完成日线，不直接与昨日全天成交量相除）"
+                )
+            else:
+                volume_change_display = f"{volume_change}x" if english else f"{volume_change}倍"
             if english:
                 prompt += f"""
 ### Volume and Price Change
-- Volume vs. previous day: {volume_change}x
+- Volume vs. previous day: {volume_change_display}
 - Price vs. previous day: {context.get('price_change_ratio', 'N/A')}%
 """
             else:
                 prompt += f"""
 ### 量价变化
-- 成交量较昨日变化：{volume_change}倍
+- 成交量较昨日变化：{volume_change_display}
 - 价格较昨日变化：{context.get('price_change_ratio', 'N/A')}%
 """
             parsed_volume_change = _safe_float(volume_change, default=math.nan)
@@ -5914,7 +6053,19 @@ Output the complete Decision Dashboard in JSON format."""
         realtime = context.get('realtime', {}) or {}
         yesterday = context.get('yesterday', {}) or {}
 
-        prev_close = yesterday.get('close')
+        raw_today_pre = today.get('pre_close')
+        has_verified_today_pre = False
+        if isinstance(raw_today_pre, (int, float)) and not isinstance(raw_today_pre, bool):
+            try:
+                has_verified_today_pre = float(raw_today_pre) > 0 and float(raw_today_pre) == float(raw_today_pre)
+            except (TypeError, ValueError):
+                has_verified_today_pre = False
+        if has_verified_today_pre:
+            prev_close = float(raw_today_pre)
+        elif today.get('prev_close_unverified'):
+            prev_close = None
+        else:
+            prev_close = yesterday.get('close')
         close = today.get('close')
         high = today.get('high')
         low = today.get('low')
@@ -5946,12 +6097,34 @@ Output the complete Decision Dashboard in JSON format."""
             "amount": self._format_amount(today.get('amount')),
         }
 
-        if realtime:
+        rt_ineligible = bool(
+            realtime
+            and (realtime.get('is_stale_for_session') or realtime.get('is_unverified_for_session'))
+        )
+        if realtime and not rt_ineligible:
+            rt_vr = (
+                'N/A'
+                if realtime.get('volume_ratio_suppressed') or realtime.get('volume_ratio') is None
+                else realtime.get('volume_ratio', 'N/A')
+            )
             snapshot.update({
                 "price": self._format_price(realtime.get('price')),
-                "volume_ratio": realtime.get('volume_ratio', 'N/A'),
+                "volume_ratio": rt_vr,
                 "turnover_rate": self._format_percent(realtime.get('turnover_rate')),
                 "source": getattr(realtime.get('source'), 'value', realtime.get('source', 'N/A')),
+            })
+        elif realtime and rt_ineligible:
+            trend_ctx = context.get('trend_analysis') if isinstance(context.get('trend_analysis'), dict) else {}
+            aligned_vr = (
+                None
+                if trend_ctx.get('volume_ratio_basis') == 'intraday_unavailable'
+                else trend_ctx.get('volume_ratio_5d')
+            )
+            snapshot.update({
+                "price": self._format_price(close),
+                "volume_ratio": round(float(aligned_vr), 2) if isinstance(aligned_vr, (int, float)) else 'N/A',
+                "turnover_rate": 'N/A',
+                "source": today.get('data_source', 'N/A'),
             })
 
         return snapshot

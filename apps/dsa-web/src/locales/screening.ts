@@ -2,6 +2,7 @@ import { formatUiText, type UiLanguage, type UiTextParams } from '../i18n/uiText
 
 const zh = {
   marketA: "A 股",
+  marketUS: "美股",
   framework: "综合",
   income: "收益",
   momentum: "动量",
@@ -193,7 +194,8 @@ const zh = {
   whySelected: "为什么入选",
   noSelectionEvidence: "暂无可验证的入选解释",
   overallQuality: "综合质量：",
-  whyNow: "为什么现在",
+  whyNow: "近期动态",
+  outlook: "模型推测",
   noTimingEvidence: "暂无带来源的价格、消息或事件证据",
   summary: "摘要",
   signal: "操作信号",
@@ -250,11 +252,23 @@ const zh = {
   taskProcessing: "选股任务执行中",
   alphaSiftLabel: "AlphaSift 今日榜单",
   alphaSiftTooltip: "AlphaSift：多市场每日自动选股与公开 T+N 纸面跟踪",
-  alphaSiftAria: "AlphaSift 今日榜单：访问多市场每日选股与公开 T+N 纸面跟踪（新窗口打开）"
+  alphaSiftAria: "AlphaSift 今日榜单：访问多市场每日选股与公开 T+N 纸面跟踪（新窗口打开）",
+  usDataNotice: "Yahoo Finance 已收盘行情 · 动量质量按 11 个行业扫描。自定义股票池或行业源不可用时，改用流动性动量。",
+  usSectorPool: "Yahoo 行业扫描（11 个行业）",
+  usStrategyFallback: "已切换到量价筛选，不应用市值门槛和行业上限。",
+  usLiquidStrategy: "美股流动性动量",
+  usEstimatedAmount: "估算成交额（美元）",
+  usSnapshotSummary: "样本来源：{source} · 覆盖 {received}/{requested} · 数据日期 {asOf}",
+  usUniverseDefault: "内置美股样本池",
+  usUniverseEnv: "自定义美股股票池",
+  usUniverseSp500: "S&P 500",
+  usCacheNotice: "使用缓存快照（{hours} 小时前）",
+  incompatibleStrategyHint: "当前策略不支持所选市场，请切换适配策略或输入自定义策略 ID。",
 };
 
 const en: Record<keyof typeof zh, string> = {
   marketA: "A-shares",
+  marketUS: "US stocks",
   framework: "Combined",
   income: "Income",
   momentum: "Momentum",
@@ -446,7 +460,8 @@ const en: Record<keyof typeof zh, string> = {
   whySelected: "Why selected",
   noSelectionEvidence: "No verifiable selection explanation",
   overallQuality: "Overall quality: ",
-  whyNow: "Why now",
+  whyNow: "Recent developments",
+  outlook: "Model outlook",
   noTimingEvidence: "No sourced price, news or event evidence",
   summary: "Summary",
   signal: "Signal",
@@ -503,7 +518,18 @@ const en: Record<keyof typeof zh, string> = {
   taskProcessing: "Screening is in progress",
   alphaSiftLabel: "AlphaSift Daily Picks",
   alphaSiftTooltip: "AlphaSift: multi-market daily screening & public T+N paper track record",
-  alphaSiftAria: "AlphaSift Daily Picks: open multi-market daily stock screener (opens in a new tab)"
+  alphaSiftAria: "AlphaSift Daily Picks: open multi-market daily stock screener (opens in a new tab)",
+  usDataNotice: "Yahoo Finance completed sessions · Momentum Quality scans 11 sectors. Custom pools or unavailable sector quotes use Liquid Momentum.",
+  usSectorPool: "Yahoo Screener (11 sectors)",
+  usStrategyFallback: "Using price and volume only. Market cap and sector limits do not apply.",
+  usLiquidStrategy: "US Liquid Momentum",
+  usEstimatedAmount: "Estimated amount (USD)",
+  usSnapshotSummary: "Source: {source} · Coverage {received}/{requested} · As of {asOf}",
+  usUniverseDefault: "Built-in US sample",
+  usUniverseEnv: "Custom US universe",
+  usUniverseSp500: "S&P 500",
+  usCacheNotice: "Cached snapshot ({hours}h old)",
+  incompatibleStrategyHint: "This strategy does not support the selected market. Choose a compatible strategy or enter a custom strategy ID.",
 };
 
 export type ScreeningTextKey = keyof typeof zh;

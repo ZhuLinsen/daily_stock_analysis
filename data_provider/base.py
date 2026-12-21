@@ -326,12 +326,12 @@ def is_kc_cy_stock(code: str) -> bool:
     """
     Check if the stock is a STAR Market (科创板) or ChiNext (创业板) stock based on its code.
 
-    - STAR Market: Codes starting with 688
-    - ChiNext: Codes starting with 300
+    - STAR Market: Codes starting with 688, and 689 for STAR Market CDRs
+    - ChiNext: Codes starting with 30 (300, 301)
     Both have a ±20% limit.
     """
     c = (code or "").strip().split(".")[0]
-    return c.startswith("688") or c.startswith("30")
+    return c.startswith(("688", "689", "30"))
 
 
 def canonical_stock_code(code: str) -> str:
@@ -356,6 +356,10 @@ class DataFetchError(Exception):
     pass
 
 
+class UnsupportedTargetError(DataFetchError):
+    """The source does not cover this target. This is not a provider outage."""
+
+
 class RateLimitError(DataFetchError):
     """API 速率限制异常"""
     pass
@@ -364,6 +368,52 @@ class RateLimitError(DataFetchError):
 class DataSourceUnavailableError(DataFetchError):
     """数据源不可用异常"""
     pass
+
+
+def collect_missing_pct_chg_dates(
+    dates: Any,
+    raw_pct_chg: pd.Series,
+    closes: Any = None,
+) -> frozenset[str]:
+    """Return ISO date strings where derived ``pct_chg`` lacked a valid prior close."""
+    if dates is None or raw_pct_chg is None or len(raw_pct_chg) == 0:
+        return frozenset()
+    numeric_pct = pd.to_numeric(raw_pct_chg, errors="coerce")
+    missing_mask = numeric_pct.isna() | numeric_pct.isin([float("inf"), float("-inf")])
+    if closes is not None:
+        numeric_close = pd.to_numeric(
+            pd.Series(closes, index=numeric_pct.index),
+            errors="coerce",
+        )
+        valid_close = (
+            numeric_close.notna()
+            & ~numeric_close.isin([float("inf"), float("-inf")])
+            & (numeric_close > 0)
+        )
+        prev_valid_close = valid_close.shift(1, fill_value=False)
+        missing_mask = missing_mask | ~valid_close | ~prev_valid_close
+    if not bool(missing_mask.any()):
+        return frozenset()
+    date_series = pd.Series(dates, index=numeric_pct.index)
+    parsed_dates = pd.to_datetime(date_series.loc[missing_mask], errors="coerce")
+    return frozenset(parsed_dates.dt.strftime("%Y-%m-%d").dropna().tolist())
+
+
+def derive_pct_chg_with_missing_dates(
+    dates: Any,
+    closes: Any,
+) -> Tuple[pd.Series, frozenset[str]]:
+    """Derive ``pct_chg`` (%) from chronological closes without forward-filling invalid bars."""
+    close_series = pd.to_numeric(pd.Series(closes), errors="coerce")
+    valid_close = (
+        close_series.notna()
+        & ~close_series.isin([float("inf"), float("-inf")])
+        & (close_series > 0)
+    )
+    sanitized_close = close_series.where(valid_close)
+    raw_pct_chg = sanitized_close.pct_change(fill_method=None) * 100.0
+    missing_dates = collect_missing_pct_chg_dates(dates, raw_pct_chg, closes=close_series)
+    return raw_pct_chg, missing_dates
 
 
 class BaseFetcher(ABC):
@@ -622,10 +672,12 @@ class BaseFetcher(ABC):
         # 量比：当日成交量 / 5日平均成交量
         # 注意：此处的 volume_ratio 是“日线成交量 / 前5日均量(shift 1)”的相对倍数，
         # 与部分交易软件口径的“分时量比（同一时刻对比）”不同，含义更接近“放量倍数”。
-        # 该行为目前保留（按需求不改逻辑）。
-        avg_volume_5 = df['volume'].rolling(window=5, min_periods=1).mean()
-        df['volume_ratio'] = df['volume'] / avg_volume_5.shift(1)
-        df['volume_ratio'] = df['volume_ratio'].fillna(1.0)
+        prior_avg = df['volume'].rolling(window=5, min_periods=1).mean().shift(1)
+        ratio = df['volume'] / prior_avg.where(prior_avg > 0)
+        # 首根日线沿用 1.0；已知均量非正时无法计算，保留缺失值。
+        df['volume_ratio'] = ratio.replace([float('inf'), float('-inf')], float('nan'))
+        if not df.empty:
+            df.iloc[0, df.columns.get_loc('volume_ratio')] = 1.0
         
         # 保留2位小数
         for col in ['ma5', 'ma10', 'ma20', 'volume_ratio']:
@@ -669,6 +721,8 @@ class DataFetcherManager:
         "TushareFetcher": {"cn", "hk"},
         "TickPlusFetcher": {"cn"},
         "TickFlowFetcher": {"cn"},
+        # 只补普通 A 股日 K；未配置 Key 时不会进入数据源列表
+        "HiThinkFetcher": {"cn"},
         # 妙想为垂直补充数据源（资金流/筹码分布），不提供日线行情
         "MiaoxiangFetcher": set(),
         "PytdxFetcher": {"cn"},
@@ -929,9 +983,9 @@ class DataFetcherManager:
         visited = set()
         while isinstance(current, BaseException) and id(current) not in visited:
             visited.add(id(current))
-            if isinstance(current, TusharePermissionError):
-                # Endpoint permission is not evidence of a provider outage. Preserve
-                # previous network failures and release any half-open probe reservation.
+            if isinstance(current, (TusharePermissionError, UnsupportedTargetError)):
+                # Permission and unsupported-target errors are not provider outages.
+                # Preserve previous network failures and release any half-open probe.
                 cls._daily_source_health.record_inconclusive(key)
                 return
             current = current.__cause__ or current.__context__
@@ -1915,7 +1969,8 @@ class DataFetcherManager:
           2. PytdxFetcher (Priority 2) - 通达信
           3. BaostockFetcher (Priority 3)
           4. YfinanceFetcher (Priority 4)
-          5. TencentFetcher (Priority 5) - A 股最终兜底
+          5. TencentFetcher (Priority 5) - 未配置 HiThink 时，内置 A 股日线源的最后一家
+        - 配置 HITHINK_FINANCE_API_KEY 时，HiThinkFetcher 固定优先级 100，默认排在腾讯之后；其他源优先级大于 100 时排到它前面
         """
         from src.config import get_config
         from .efinance_fetcher import EfinanceFetcher
@@ -2003,6 +2058,13 @@ class DataFetcherManager:
         self._ensure_concurrency_guards()
         with self._fetchers_lock:
             tickplus_key = (getattr(config, "tickplus_api_key", None) or "").strip()
+            hithink_key = (getattr(config, "hithink_finance_api_key", None) or "").strip()
+            hithink_fetchers = []
+            if hithink_key:
+                from .hithink_fetcher import HiThinkFetcher
+                hithink_fetchers.append(HiThinkFetcher(hithink_key))
+            else:
+                logger.debug("[data source init] skip unconfigured HiThinkFetcher")
             self._fetchers = [
                 *([TickPlusFetcher(tickplus_key, getattr(config, "tickplus_priority", 0))] if tickplus_key else []),
                 efinance,
@@ -2012,6 +2074,7 @@ class DataFetcherManager:
                 yfinance,
                 tencent,
                 *optional_fetchers,
+                *hithink_fetchers,
             ]
 
             # 按优先级排序（Tushare 如果配置了 Token 且初始化成功，优先级为 0）
@@ -2038,6 +2101,7 @@ class DataFetcherManager:
         days: int = 30,
         *,
         analysis_target: Optional[AnalysisTarget] = None,
+        daily_validator: Optional[Callable[[pd.DataFrame], None]] = None,
     ) -> Tuple[pd.DataFrame, str]:
         """
         获取日线数据（自动切换数据源）
@@ -2054,6 +2118,8 @@ class DataFetcherManager:
             start_date: 开始日期
             end_date: 结束日期
             days: 获取天数
+            daily_validator: 可选校验回调。拿到非空结果后调用，抛异常视为该数据源
+                不适合本次消费者，继续尝试下一个源（不计入数据源健康度）。
             
         Returns:
             Tuple[DataFrame, str]: (数据, 成功的数据源名称)
@@ -2258,6 +2324,39 @@ class DataFetcherManager:
                 )
                 
                 if df is not None and not df.empty:
+                    if daily_validator is not None:
+                        try:
+                            daily_validator(df)
+                        except Exception as exc:
+                            # A consumer-specific rejection is not a provider
+                            # outage: the provider answered fine, this consumer
+                            # just cannot use the payload. Settle the run and the
+                            # source health as a success, otherwise a rejected
+                            # half-open probe stays half-open and later callers
+                            # skip a source that is actually serving data.
+                            _, error_reason = summarize_exception(exc)
+                            duration_ms = int((time.time() - attempt_start) * 1000)
+                            record_provider_run(
+                                data_type="daily_data",
+                                provider=fetcher.name,
+                                operation="get_daily_data",
+                                success=True,
+                                latency_ms=duration_ms,
+                                fallback_to=fallback_to,
+                                record_count=len(df),
+                            )
+                            self._record_daily_source_success(fetcher, market)
+                            logger.warning(
+                                f"[data source rejected {attempt}/{total_fetchers}] [{fetcher.name}] "
+                                f"{stock_code}: {error_reason}"
+                            )
+                            errors.append(f"[{fetcher.name}] (rejected) {error_reason}")
+                            if attempt < total_fetchers:
+                                next_fetcher = fetchers[attempt]
+                                logger.info(
+                                    f"[data source switch] {stock_code}: [{fetcher.name}] -> [{next_fetcher.name}]"
+                                )
+                            continue
                     duration_ms = int((time.time() - attempt_start) * 1000)
                     record_provider_run(
                         data_type="daily_data",
@@ -2575,6 +2674,32 @@ class DataFetcherManager:
         setattr(quote, "stale_seconds", stale_seconds)
         setattr(quote, "is_stale", stale_seconds > int(ttl))
         return quote
+
+    def get_intraday_bars(
+        self,
+        stock_code: str,
+        *,
+        interval: str = "5m",
+        period: str = "1mo",
+    ) -> Optional[pd.DataFrame]:
+        """Fetch best-effort US intraday minute bars from configured fetchers."""
+        normalized = normalize_stock_code(stock_code)
+        for fetcher in self._fetchers:
+            getter = getattr(fetcher, "get_us_intraday_bars", None)
+            if not callable(getter):
+                continue
+            try:
+                bars = getter(normalized, period=period, interval=interval)
+                if isinstance(bars, pd.DataFrame) and not bars.empty:
+                    return bars
+            except Exception as e:
+                logger.debug(
+                    "[%s] Intraday bars fetch failed for %s: %s",
+                    getattr(fetcher, "name", type(fetcher).__name__),
+                    normalized,
+                    e,
+                )
+        return None
     
     def get_realtime_quote(self, stock_code: str, *, log_final_failure: bool = True,
                            analysis_target: Optional[AnalysisTarget] = None):
@@ -4992,8 +5117,7 @@ class DataFetcherManager:
             "capital_flow",
             quarantine_key=("akshare", "capital_flow"),
         )
-        adapter_failed = not isinstance(payload, dict)
-        if adapter_failed:
+        if not isinstance(payload, dict):
             payload = {
                 "status": "failed",
                 "stock_flow": {},
@@ -5012,15 +5136,18 @@ class DataFetcherManager:
         if isinstance(stock_flow, dict):
             has_stock_flow = any(v is not None for v in stock_flow.values())
         has_sector_rankings = bool(sector_rankings.get("top")) or bool(sector_rankings.get("bottom"))
-        if adapter_failed and not has_stock_flow and not has_sector_rankings:
+        adapter_status = str(payload.get("status", "not_supported"))
+        merged_errors = list(payload.get("errors", []))
+        if err and err not in merged_errors:
+            merged_errors.append(err)
+        if adapter_status == "failed" and not has_stock_flow and not has_sector_rankings:
             # 主适配器失败且无补充数据源可用：保持原 failed 语义
             return self._build_fundamental_block(
                 "failed",
                 {},
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": cost_ms}],
-                list(payload.get("errors", [])),
+                merged_errors,
             )
-        adapter_status = str(payload.get("status", "not_supported"))
         if has_stock_flow or has_sector_rankings:
             capital_flow_status = "ok"
         elif adapter_status == "not_supported":
@@ -5040,7 +5167,7 @@ class DataFetcherManager:
                 capital_flow_status,
                 cost_ms,
             ),
-            list(payload.get("errors", [])) + ([err] if err else []),
+            merged_errors,
         )
 
     def get_dragon_tiger_context(self, stock_code: str, budget_seconds: Optional[float] = None) -> Dict[str, Any]:

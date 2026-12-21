@@ -70,18 +70,33 @@ class AlphaVantageFetcher(BaseFetcher):
             raise DataFetchError(f"[AlphaVantage] No time series data for {symbol}")
 
         rows = []
+        volume_missing_dates: set[str] = set()
         start = datetime.strptime(start_date, '%Y-%m-%d').date()
         end = datetime.strptime(end_date, '%Y-%m-%d').date()
         for date_str, values in data[ts_key].items():
             row_date = datetime.strptime(date_str, '%Y-%m-%d').date()
             if start <= row_date <= end:
+                raw_volume = values.get('5. volume') if isinstance(values, dict) else None
+                parsed_volume: Optional[float] = None
+                if raw_volume not in (None, ''):
+                    try:
+                        candidate_vol = float(raw_volume)
+                        if pd.notna(candidate_vol) and candidate_vol not in (float('inf'), float('-inf')) and candidate_vol >= 0:
+                            parsed_volume = candidate_vol
+                    except (TypeError, ValueError):
+                        parsed_volume = None
+                if parsed_volume is None:
+                    volume_missing_dates.add(row_date.strftime('%Y-%m-%d'))
+                    vol_val = 0.0
+                else:
+                    vol_val = parsed_volume
                 rows.append({
                     'date': date_str,
                     '1. open': float(values.get('1. open', 0)),
                     '2. high': float(values.get('2. high', 0)),
                     '3. low': float(values.get('3. low', 0)),
                     '4. close': float(values.get('4. close', 0)),
-                    '5. volume': float(values.get('5. volume', 0)),
+                    '5. volume': vol_val,
                 })
 
         if not rows:
@@ -90,28 +105,43 @@ class AlphaVantageFetcher(BaseFetcher):
         df = pd.DataFrame(rows)
         df.index = pd.to_datetime(df['date'])
         df.index.name = None  # 避免与 _normalize_data 重新添加的 'date' 列冲突
-        return df.drop(columns=['date'])
+        result_df = df.drop(columns=['date'])
+        if volume_missing_dates:
+            frozen_missing = frozenset(volume_missing_dates)
+            result_df.attrs['volume_missing_dates'] = frozen_missing
+            result_df.attrs['amount_missing_dates'] = frozen_missing
+        return result_df
 
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
         if df.empty:
             return df
 
+        inherited_attrs = dict(getattr(df, 'attrs', {}))
         df = df.copy()
         df['date'] = pd.to_datetime(df.index).date
         df = df.rename(columns={
             '1. open': 'open', '2. high': 'high', '3. low': 'low',
             '4. close': 'close', '5. volume': 'volume',
         })
+        from .base import derive_pct_chg_with_missing_dates
+
         # AlphaVantage returns newest-first; sort ascending before computing pct_chg
         df = df.sort_values('date', ascending=True).reset_index(drop=True)
-        df['pct_chg'] = df['close'].pct_change() * 100
-        df['pct_chg'] = df['pct_chg'].fillna(0).round(2)
+        raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+            df.get('date'),
+            df['close'],
+        )
+        df['pct_chg'] = raw_pct_chg.fillna(0).round(2)
         df['amount'] = df['volume'] * df['close']
         df['code'] = stock_code
 
         keep = ['code'] + STANDARD_COLUMNS
         df = df[[col for col in keep if col in df.columns]]
+        if inherited_attrs:
+            df.attrs.update(inherited_attrs)
         df.attrs['price_adjustment'] = 'unadjusted'
+        if pct_chg_missing_dates:
+            df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
         return df
 
     def get_realtime_quote(self, stock_code: str) -> Optional[UnifiedRealtimeQuote]:

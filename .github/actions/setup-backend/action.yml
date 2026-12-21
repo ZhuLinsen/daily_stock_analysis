@@ -1,0 +1,37 @@
+name: Setup backend CI environment
+description: Install Python, uv, and backend CI dependencies with retry.
+
+inputs:
+  python-version:
+    description: Python version to configure
+    required: false
+    default: '3.11'
+
+runs:
+  using: composite
+  steps:
+    - name: 🐍 Setup Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: ${{ inputs.python-version }}
+    - name: ⚡ Setup uv
+      uses: astral-sh/setup-uv@v6
+      with:
+        enable-cache: true
+        cache-dependency-glob: |
+          requirements.txt
+          .github/requirements-ci.txt
+    - name: 📦 Install dependencies
+      shell: bash
+      run: |
+        for attempt in 1 2 3; do
+          if uv pip install --system -r .github/requirements-ci.txt; then
+            break
+          fi
+          if [ "$attempt" -eq 3 ]; then
+            echo "Dependency install failed after ${attempt} attempts." >&2
+            exit 1
+          fi
+          echo "Dependency install attempt ${attempt} failed, retrying in 15s..." >&2
+          sleep 15
+        done

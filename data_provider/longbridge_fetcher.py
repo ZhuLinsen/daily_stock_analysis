@@ -27,7 +27,7 @@ import logging
 import os
 import time
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime as _real_datetime, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any
 
@@ -838,6 +838,16 @@ class LongbridgeFetcher(BaseFetcher):
                 circ_mv = round(price * circulating, 2)
 
         volume_ratio = self._compute_volume_ratio(symbol, volume)
+        provider_timestamp = None
+        raw_q_ts = getattr(q, "timestamp", None)
+        if isinstance(raw_q_ts, _real_datetime):
+            provider_timestamp = (
+                raw_q_ts.replace(tzinfo=timezone.utc).isoformat()
+                if raw_q_ts.tzinfo is None
+                else raw_q_ts.isoformat()
+            )
+        elif isinstance(raw_q_ts, (int, float)) and not isinstance(raw_q_ts, bool) and raw_q_ts > 0:
+            provider_timestamp = _real_datetime.fromtimestamp(float(raw_q_ts), tz=timezone.utc).isoformat()
 
         quote = UnifiedRealtimeQuote(
             code=stock_code,
@@ -859,6 +869,7 @@ class LongbridgeFetcher(BaseFetcher):
             pb_ratio=pb_ratio,
             total_mv=total_mv,
             circ_mv=circ_mv,
+            provider_timestamp=provider_timestamp,
         )
 
         logger.info(
@@ -917,31 +928,59 @@ class LongbridgeFetcher(BaseFetcher):
             else:
                 dt = datetime.fromtimestamp(int(ts)).date()
 
+            raw_vol = getattr(c, "volume", None)
+            date_str = dt.strftime("%Y-%m-%d")
             rows.append({
-                "date": dt.strftime("%Y-%m-%d"),
+                "date": date_str,
                 "open": safe_float(getattr(c, "open", None)),
                 "high": safe_float(getattr(c, "high", None)),
                 "low": safe_float(getattr(c, "low", None)),
                 "close": safe_float(getattr(c, "close", None)),
-                "volume": int(getattr(c, "volume", 0) or 0),
+                "volume": int(raw_vol) if raw_vol is not None else 0,
                 "turnover": safe_float(getattr(c, "turnover", None)),
+                "_volume_missing": raw_vol is None,
             })
 
-        return pd.DataFrame(rows)
+        out_df = pd.DataFrame(rows)
+        if not out_df.empty and "_volume_missing" in out_df.columns:
+            missing_vol_dates = frozenset(
+                out_df.loc[out_df["_volume_missing"], "date"].astype(str).tolist()
+            )
+            out_df = out_df.drop(columns=["_volume_missing"])
+            if missing_vol_dates:
+                out_df.attrs["volume_missing_dates"] = missing_vol_dates
+        return out_df
 
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
         """Normalize column names to standard format."""
         if df.empty:
             return pd.DataFrame(columns=STANDARD_COLUMNS)
 
+        inherited_attrs = dict(getattr(df, "attrs", {}))
         rename_map = {"turnover": "amount"}
         df = df.rename(columns=rename_map)
+        if "date" in df.columns:
+            df = df.sort_values("date", ascending=True).reset_index(drop=True)
 
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if "pct_chg" not in df.columns and "close" in df.columns:
-            df["pct_chg"] = df["close"].pct_change() * 100
+            from .base import derive_pct_chg_with_missing_dates
+
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                df.get("date"),
+                df["close"],
+            )
+            # Keep missing returns missing for SQLite and Agent consumers, which
+            # cannot reconstruct DataFrame.attrs from the cached daily rows.
+            df["pct_chg"] = raw_pct_chg
 
         for col in STANDARD_COLUMNS:
             if col not in df.columns:
                 df[col] = None
 
-        return df[STANDARD_COLUMNS]
+        result = df[STANDARD_COLUMNS]
+        if inherited_attrs:
+            result.attrs.update(inherited_attrs)
+        if pct_chg_missing_dates:
+            result.attrs["pct_chg_missing_dates"] = pct_chg_missing_dates
+        return result

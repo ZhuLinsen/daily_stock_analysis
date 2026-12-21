@@ -7,11 +7,17 @@ Tools:
 """
 
 from datetime import date
+from decimal import Decimal, DecimalException
 import logging
 import math
 from typing import Optional
 
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
+from src.core.candlestick_patterns import (
+    _is_explicitly_unclosed_row,
+    detect_candlestick_patterns,
+    to_agent_patterns,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,16 +30,136 @@ _ANALYSIS_READ_POLICY = ToolPolicy.declared(
 )
 
 
-def _extract_latest_bar_date(df) -> Optional[date]:
-    """Return the latest valid calendar date present in `df['date']`, or None."""
-    if df is None or getattr(df, "empty", True) or "date" not in df.columns:
-        return None
-    import pandas as pd
+def _date_sort_key(series):
+    """Normalize mixed Timestamp/date/str series to exchange-local naive Timestamps for sorting."""
+    from src.core.intraday_volume import normalize_daily_bar_dates
 
-    parsed = pd.to_datetime(df["date"], errors="coerce").dropna()
-    if parsed.empty:
+    return normalize_daily_bar_dates(series)
+
+
+def _concat_aligned_partial_bar(df, partial: dict):
+    """Append ``partial`` onto ``df`` while keeping ``date`` column dtype homogeneous."""
+    import pandas as pd
+    from src.core.intraday_volume import concat_aligned_daily_frames
+
+    return concat_aligned_daily_frames(df, pd.DataFrame([partial]))
+
+
+def _extract_latest_bar_date(df) -> Optional[date]:
+    """Return the latest valid exchange-local calendar date present in `df['date']`, or None."""
+    from src.core.intraday_volume import extract_latest_daily_bar_date
+
+    return extract_latest_daily_bar_date(df)
+
+
+def _drop_invalid_date_rows(df):
+    """Drop rows with missing/NaT dates while preserving DataFrame attrs."""
+    if df is None or getattr(df, "empty", True) or "date" not in df.columns:
+        return df
+    norm_dates = _date_sort_key(df["date"])
+    if bool(norm_dates.notna().all()):
+        return df
+    cleaned = df.loc[norm_dates.notna()].reset_index(drop=True)
+    cleaned.attrs.update(df.attrs)
+    return cleaned
+
+
+def _strip_explicitly_unclosed_rows(df):
+    """Drop rows with invalid/NaT dates or explicitly flagged as unclosed/partial while preserving DataFrame attrs."""
+    work = _drop_invalid_date_rows(df)
+    if work is None or getattr(work, "empty", True):
+        return work
+    unclosed_cols = ("is_partial", "is_partial_bar", "is_estimated", "is_synthetic", "realtime_augmented")
+    if not any(col in work.columns for col in unclosed_cols):
+        return work
+    keep = [not _is_explicitly_unclosed_row(row, work.columns) for row in work.to_dict(orient="records")]
+    if all(keep):
+        return work
+    filtered = work.loc[keep].reset_index(drop=True)
+    filtered.attrs.update(df.attrs)
+    return filtered
+
+
+def _resolve_unclosed_cutoff_date(stock_code: str) -> Optional[date]:
+    """Return max proven-closed date when the stock's current trading session is unclosed, else ``None``."""
+    from datetime import timedelta
+    from src.agent.tools.execution import get_tool_analysis_target
+    from src.core.intraday_volume import resolve_agent_tool_market
+    from src.core.trading_calendar import (
+        build_market_phase_context,
+        get_market_now,
+        is_session_daily_bar_unclosed,
+        resolve_pattern_closed_through,
+    )
+    from src.services.history_loader import get_frozen_target_date
+
+    target = get_tool_analysis_target(stock_code)
+    market = resolve_agent_tool_market(stock_code, analysis_target=target)
+    if not market:
         return None
-    return parsed.max().date()
+    mkt_now = get_market_now(market)
+    if not is_session_daily_bar_unclosed(market, market_now=mkt_now):
+        return None
+    max_closed = mkt_now.date() - timedelta(days=1)
+    cal_cutoff = resolve_pattern_closed_through(
+        build_market_phase_context(market=market, current_time=mkt_now),
+        frozen_target=get_frozen_target_date(),
+    )
+    if cal_cutoff is not None and cal_cutoff < max_closed:
+        max_closed = cal_cutoff
+    return max_closed
+
+
+def _strip_unaligned_unclosed_bars(stock_code: str, df):
+    """Strip explicitly flagged partial bars AND live network bars from an active unclosed session."""
+    clean_df = _strip_explicitly_unclosed_rows(df)
+    if clean_df is None or getattr(clean_df, "empty", True) or "date" not in clean_df.columns:
+        return clean_df
+    max_closed = _resolve_unclosed_cutoff_date(stock_code)
+    if max_closed is None:
+        return clean_df
+    norm_dates = _date_sort_key(clean_df["date"])
+    keep_mask = norm_dates.isna() | (norm_dates.dt.date <= max_closed)
+    if bool(keep_mask.all()):
+        return clean_df
+    filtered = clean_df.loc[keep_mask].reset_index(drop=True)
+    filtered.attrs.update(clean_df.attrs)
+    return filtered
+
+
+def _with_scoped_intraday_volume(stock_code: str, df):
+    """Reuse the active session only on its matching history; strip unaligned partial bars otherwise."""
+    from src.services.history_loader import agent_intraday_volume_context
+
+    df = _drop_invalid_date_rows(df)
+    scoped_ctx = agent_intraday_volume_context(stock_code)
+    if scoped_ctx is None:
+        return _strip_unaligned_unclosed_bars(stock_code, df), None
+    latest_bar_date = _extract_latest_bar_date(df)
+    scoped_session_raw = scoped_ctx.get("session_date")
+    scoped_session_date = None
+    if isinstance(scoped_session_raw, str) and len(scoped_session_raw) >= 10:
+        try:
+            scoped_session_date = date.fromisoformat(scoped_session_raw[:10])
+        except ValueError:
+            scoped_session_date = None
+    if scoped_session_date is None or latest_bar_date is None:
+        return _strip_unaligned_unclosed_bars(stock_code, df), None
+    if latest_bar_date == scoped_session_date:
+        return df, scoped_ctx
+    clean_df = _strip_unaligned_unclosed_bars(stock_code, df)
+    clean_latest_date = _extract_latest_bar_date(clean_df)
+    partial = scoped_ctx.get("partial_bar")
+    if (
+        clean_latest_date is not None
+        and clean_latest_date < scoped_session_date
+        and clean_latest_date.isoformat() == scoped_ctx.get("previous_date")
+        and isinstance(partial, dict)
+        and str(partial.get("date"))[:10] == scoped_session_date.isoformat()
+    ):
+        augmented = _concat_aligned_partial_bar(clean_df, partial)
+        return augmented, scoped_ctx
+    return clean_df, None
 
 
 def _fetch_trend_data(stock_code: str):
@@ -58,8 +184,13 @@ def _handle_analyze_trend(stock_code: str) -> dict:
     if df is None or df.empty:
         return {"error": f"No historical data available for trend analysis on {stock_code}"}
 
+    df, scoped_intraday_ctx = _with_scoped_intraday_volume(stock_code, df)
     if len(df) < 20:
         return {"error": f"Insufficient data for trend analysis on {stock_code} (need >= 20 days)"}
+
+    if scoped_intraday_ctx is not None and "intraday_volume_context" not in df.attrs:
+        df = df.copy()
+        df.attrs["intraday_volume_context"] = scoped_intraday_ctx
 
     analyzer = StockTrendAnalyzer()
     try:
@@ -70,7 +201,8 @@ def _handle_analyze_trend(stock_code: str) -> dict:
 
     source = getattr(df, "attrs", {}).get("_history_source")
     latest_bar_date = _extract_latest_bar_date(df)
-    effective_target = get_frozen_target_date() or date.today()
+    unclosed_cutoff = _resolve_unclosed_cutoff_date(stock_code) if scoped_intraday_ctx is None else None
+    effective_target = get_frozen_target_date() or unclosed_cutoff or date.today()
     is_stale = (source == "db_cache_stale") or (
         latest_bar_date is not None
         and source in ("db_cache", "db_cache_stale")
@@ -93,6 +225,21 @@ def _handle_analyze_trend(stock_code: str) -> dict:
         "volume_status": result.volume_status.value,
         "volume_ratio_5d": round(result.volume_ratio_5d, 2) if result.volume_ratio_5d is not None else None,
         "volume_trend": result.volume_trend,
+        **(
+            {"volume_ratio_basis": result.volume_ratio_basis}
+            if getattr(result, "volume_ratio_basis", "daily_5d") != "daily_5d"
+            else {}
+        ),
+        **(
+            {"volume_ratio_window": result.volume_ratio_window}
+            if getattr(result, "volume_ratio_window", None)
+            else {}
+        ),
+        **(
+            {"volume_ratio_session_date": result.volume_ratio_session_date}
+            if getattr(result, "volume_ratio_session_date", None)
+            else {}
+        ),
         "support_ma5": result.support_ma5,
         "support_ma10": result.support_ma10,
         "resistance_levels": result.resistance_levels,
@@ -161,7 +308,7 @@ def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: i
     default_periods = [5, 10, 20, 30, 60, 120, 250]
     if periods:
         try:
-            requested = [int(p.strip()) for p in periods.split(",") if p.strip().isdigit()]
+            requested = [int(p.strip()) for p in periods.split(",") if p.strip().isdigit() and int(p.strip()) > 0]
             period_list = sorted(set(requested)) if requested else default_periods
         except Exception:
             period_list = default_periods
@@ -196,7 +343,8 @@ def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: i
     result["above_ma_count"] = above_count
     result["total_ma_count"] = len(ma_values)
     result["ma_alignment"] = (
-        "多头排列" if above_count == len(ma_values)
+        "数据不足" if not ma_values
+        else "多头排列" if above_count == len(ma_values)
         else "空头排列" if above_count == 0
         else f"混合({above_count}/{len(ma_values)}条均线上方)"
     )
@@ -243,42 +391,92 @@ calculate_ma_tool = ToolDefinition(
 def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     """Analyse volume-price patterns over recent trading days."""
     from src.services.history_loader import load_history_df
-    import pandas as pd
 
     df, source = load_history_df(stock_code, days=max(days + 20, 60))
 
     if df is None or df.empty:
         return {"error": f"No historical data for {stock_code}"}
 
-    df = df.tail(days).copy()
-    if len(df) < 5:
-        return {"error": f"Insufficient data for volume analysis (got {len(df)} days, need >= 5)"}
+    df, scoped_intraday_ctx = _with_scoped_intraday_volume(stock_code, df)
+    df = _drop_invalid_date_rows(df)
+    if "date" in df.columns:
+        df = df.sort_values("date", key=_date_sort_key).reset_index(drop=True)
+    # Select the requested number of completed sessions before computing baselines;
+    # exclude both today's active partial session and any older pre-close cached rows.
+    base_df = df.iloc[:-1] if scoped_intraday_ctx is not None else df
+    keep_completed = [
+        not _is_explicitly_unclosed_row(row, base_df.columns)
+        for row in base_df.to_dict(orient="records")
+    ]
+    completed_pool = base_df if all(keep_completed) else base_df.loc[keep_completed]
+    completed_df = completed_pool.tail(days)
+    if len(completed_df) < 5:
+        return {"error": f"Insufficient data for volume analysis (got {len(completed_df)} days, need >= 5)"}
 
-    close = df["close"]
-    volume = df["volume"]
+    close = completed_df["close"]
+    volume = completed_df["volume"]
 
-    # Average volumes
+    # Average volumes (exclude incomplete US intraday bar and stale partial bars from completed-day baselines)
     avg_vol_5 = float(volume.tail(5).mean())
     avg_vol_10 = float(volume.tail(10).mean())
-    avg_vol_20 = float(volume.tail(20).mean()) if len(df) >= 20 else avg_vol_10
-    latest_vol = float(volume.iloc[-1])
-    vol_ratio_5d = round(latest_vol / avg_vol_5, 2) if avg_vol_5 > 0 else None
-    vol_ratio_20d = round(latest_vol / avg_vol_20, 2) if avg_vol_20 > 0 else None
+    avg_vol_20 = float(volume.tail(20).mean()) if len(completed_df) >= 20 else avg_vol_10
+    latest_vol = (
+        float(df["volume"].iloc[-1])
+        if scoped_intraday_ctx is not None
+        else float(completed_df["volume"].iloc[-1])
+    )
+
+    volume_ratio_basis: Optional[str] = None
+    volume_ratio_window: Optional[str] = None
+    volume_ratio_session_date: Optional[str] = None
+    if scoped_intraday_ctx is not None:
+        raw_sd = scoped_intraday_ctx.get("session_date")
+        if isinstance(raw_sd, str) and len(raw_sd.strip()) >= 10:
+            volume_ratio_session_date = raw_sd.strip()[:10]
+        elif isinstance(raw_sd, date):
+            volume_ratio_session_date = raw_sd.isoformat()[:10]
+        basis = scoped_intraday_ctx.get("basis")
+        if basis == "intraday_rvol_5d":
+            raw_ratio = scoped_intraday_ctx.get("ratio")
+            try:
+                parsed_ratio = float(raw_ratio)
+            except (TypeError, ValueError):
+                parsed_ratio = float("nan")
+            if math.isfinite(parsed_ratio) and parsed_ratio >= 0.0:
+                vol_ratio_5d = round(parsed_ratio, 2)
+                volume_ratio_basis = "intraday_rvol_5d"
+                raw_window = scoped_intraday_ctx.get("window_label")
+                if isinstance(raw_window, str) and raw_window.strip():
+                    volume_ratio_window = raw_window.strip()
+            else:
+                vol_ratio_5d = None
+                volume_ratio_basis = "intraday_unavailable"
+        else:
+            vol_ratio_5d = None
+            volume_ratio_basis = "intraday_unavailable"
+        vol_ratio_20d = None
+    else:
+        vol_ratio_5d = round(latest_vol / avg_vol_5, 2) if avg_vol_5 > 0 else None
+        vol_ratio_20d = round(latest_vol / avg_vol_20, 2) if avg_vol_20 > 0 else None
 
     # Price direction for each day
-    price_up = close.diff() > 0  # True = up day
+    price_change = close.diff()
 
     # Volume-price correlation (last N days)
     try:
-        import numpy as np
-        vp_corr = float(pd.Series(volume.values, dtype=float).corr(pd.Series(close.values, dtype=float)))
-        vp_corr = round(vp_corr, 3)
+        pairs = completed_df[["volume", "close"]].astype(float).replace([math.inf, -math.inf], float("nan")).dropna()
+        vp_corr = None
+        # Floating-point centering can give a constant decimal series nonzero variance.
+        if pairs["volume"].nunique() > 1 and pairs["close"].nunique() > 1:
+            corr = float(pairs["volume"].corr(pairs["close"]))
+            vp_corr = round(corr, 3) if math.isfinite(corr) else None
     except Exception:
         vp_corr = None
 
     # Detect shrinking volume on up days (bearish divergence) vs expanding on up days (healthy)
-    up_days = df[price_up]
-    down_days = df[~price_up]
+    up_days = completed_df[price_change > 0]
+    down_days = completed_df[price_change < 0]
+    both_directions = not up_days.empty and not down_days.empty
     avg_up_vol = float(up_days["volume"].mean()) if len(up_days) > 0 else 0
     avg_down_vol = float(down_days["volume"].mean()) if len(down_days) > 0 else 0
 
@@ -297,9 +495,9 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
 
     # Volume-price pattern interpretation
     pattern = "未知"
-    if avg_up_vol > avg_down_vol * 1.3:
+    if both_directions and avg_up_vol > avg_down_vol * 1.3:
         pattern = "量价配合良好（上涨放量、下跌缩量）"
-    elif avg_down_vol > avg_up_vol * 1.3:
+    elif both_directions and avg_down_vol > avg_up_vol * 1.3:
         pattern = "量价背离（下跌放量、上涨缩量，偏空）"
     elif vol_ratio_5d and vol_ratio_5d > 1.5:
         pattern = "近期明显放量"
@@ -311,12 +509,27 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     return {
         "code": stock_code,
         "source": source,
-        "period_days": len(df),
+        "period_days": len(completed_df),
         "latest_volume": latest_vol,
         "avg_volume_5d": round(avg_vol_5, 0),
         "avg_volume_20d": round(avg_vol_20, 0),
         "volume_ratio_vs_5d": vol_ratio_5d,
         "volume_ratio_vs_20d": vol_ratio_20d,
+        **(
+            {"volume_ratio_basis": volume_ratio_basis}
+            if volume_ratio_basis
+            else {}
+        ),
+        **(
+            {"volume_ratio_window": volume_ratio_window}
+            if volume_ratio_window
+            else {}
+        ),
+        **(
+            {"volume_ratio_session_date": volume_ratio_session_date}
+            if volume_ratio_session_date
+            else {}
+        ),
         "avg_up_day_volume": round(avg_up_vol, 0),
         "avg_down_day_volume": round(avg_down_vol, 0),
         "volume_trend": vol_trend,
@@ -359,161 +572,82 @@ get_volume_analysis_tool = ToolDefinition(
 
 def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
     """Detect common candlestick and chart patterns in recent price history."""
-    from src.services.history_loader import load_history_df
+    from src.services.history_loader import agent_volume_unverified, load_history_df
 
     df, source = load_history_df(stock_code, days=max(days, 120))
 
     if df is None or df.empty:
         return {"error": f"No historical data for {stock_code}"}
 
-    history_close = df["close"].values  # everything loaded: the trend before a candle may precede the scan
+    from src.services.history_loader import closed_agent_bars
+    df = closed_agent_bars(stock_code, df)
+    history = df  # full loaded history: pre-trend before a candle may precede the scan window
     df = df.tail(days).copy().reset_index(drop=True)
     if len(df) < 10:
         return {"error": f"Insufficient data for pattern analysis (got {len(df)} days, need >= 10)"}
 
-    o = df["open"].values
     h = df["high"].values
     l = df["low"].values   # noqa: E741
     c = df["close"].values
-    v = df["volume"].values if "volume" in df.columns else None
 
-    patterns_detected = []
     n = len(c)
-
-    # ---- Helpers ----
-    def body(i):
-        return abs(c[i] - o[i])
-
-    def upper_shadow(i):
-        return h[i] - max(c[i], o[i])
-
-    def lower_shadow(i):
-        return min(c[i], o[i]) - l[i]
-
-    def is_bullish(i):
-        return c[i] > o[i]
-
-    def is_bearish(i):
-        return c[i] < o[i]
-
-    avg_body = sum(body(i) for i in range(n)) / n if n > 0 else 1
-
-    # --- Single-candle patterns (last 3 days) ---
-    for i in range(max(0, n - 3), n):
-        bd = body(i)
-        us = upper_shadow(i)
-        ls = lower_shadow(i)
-        # Long-shadow candles are named by the trend before them: MA5 against MA10 on the closes
-        # before the candle, and only when the last of those closes is beyond MA5 the same way
-        # (below it in a decline, above it in an advance). Otherwise, or with fewer than 10 closes,
-        # the trend is unclear and the candle gets no name.
-        end = len(history_close) - n + i
-        falling = rising = False
-        if end >= 10:
-            before = history_close[end - 10:end]
-            ma5, ma10, prev_close = sum(before[5:]) / 5, sum(before) / 10, before[-1]
-            # isclose: values that tie as quoted can differ by float rounding once summed; a tie is no direction.
-            if not (math.isclose(ma5, ma10) or math.isclose(prev_close, ma5)):
-                falling = ma5 < ma10 and prev_close < ma5
-                rising = ma5 > ma10 and prev_close > ma5
-
-        # Doji
-        if bd < avg_body * 0.1 and (us + ls) > bd * 3:
-            patterns_detected.append({
-                "pattern": "十字星 (Doji)", "type": "reversal_signal",
-                "day_offset": -(n - 1 - i),
-                "strength": "弱", "desc": "多空平衡，可能变盘信号"
-            })
-
-        # Hammer after a decline / Hanging Man after an advance
-        if ls > body(i) * 2 and us < body(i) * 0.5 and (falling or rising):
-            label, desc = (
-                ("锤子线 (Hammer)", "下影线长，潜在支撑/反转") if falling
-                else ("上吊线 (Hanging Man)", "下影线长，上涨后的潜在见顶")
+    expected_sessions = None
+    if "date" in history.columns:
+        try:
+            from data_provider.base import normalize_stock_code
+            from src.core.candlestick_patterns import _coerce_bar_date
+            from src.core.trading_calendar import (
+                get_exchange_sessions_in_range,
+                get_market_for_stock,
             )
-            patterns_detected.append({
-                "pattern": label, "type": "reversal_signal",
-                "day_offset": -(n - 1 - i),
-                "strength": "中", "desc": desc
-            })
 
-        # Inverted Hammer after a decline / Shooting Star after an advance
-        if us > body(i) * 2 and ls < body(i) * 0.5 and (falling or rising):
-            label, signal, desc = (
-                ("倒锤子", "reversal_signal", "上影线长，下跌后的潜在反转") if falling
-                else ("流星线 (Shooting Star)", "bearish_signal", "上影线长，潜在压力/反转")
-            )
-            patterns_detected.append({
-                "pattern": label, "type": signal,
-                "day_offset": -(n - 1 - i),
-                "strength": "中", "desc": desc
-            })
+            parsed_dates = [
+                d
+                for d in (_coerce_bar_date(v) for v in history["date"].tolist())
+                if d is not None
+            ]
+            if parsed_dates and len(parsed_dates) == len(history):
+                mkt = get_market_for_stock(normalize_stock_code(stock_code))
+                if not mkt and str(stock_code or "").strip().lower().startswith(("sh", "sz", "csi")):
+                    mkt = "cn"
+                sessions = (
+                    get_exchange_sessions_in_range(mkt, min(parsed_dates), max(parsed_dates))
+                    if mkt
+                    else None
+                )
+                # Only align to the exchange grid when the input actually consists of
+                # real exchange sessions (preserving synthetic calendar-day fixtures).
+                if sessions and set(parsed_dates).issubset(set(sessions)):
+                    expected_sessions = sessions
+        except Exception:
+            expected_sessions = None
+    hits = detect_candlestick_patterns(
+        history,
+        days=days,
+        expected_sessions=expected_sessions,
+    )
+    patterns_detected = to_agent_patterns(hits)
 
-        # Big bullish / bearish candle
-        if bd > avg_body * 2.5:
-            label = "大阳线" if is_bullish(i) else "大阴线"
-            t = "bullish" if is_bullish(i) else "bearish"
-            patterns_detected.append({
-                "pattern": label, "type": t,
-                "day_offset": -(n - 1 - i),
-                "strength": "强", "desc": "实体大，方向明确"
-            })
-
-    # --- Multi-candle patterns (use last 10 days) ---
-    if n >= 3:
-        i = n - 1
-        # Morning Star (早晨之星) — bottom reversal
-        if (is_bearish(i - 2) and body(i - 2) > avg_body * 1.5
-                and body(i - 1) < avg_body * 0.4
-                and is_bullish(i) and body(i) > avg_body * 1.5
-                and c[i] > (o[i - 2] + c[i - 2]) / 2):
-            patterns_detected.append({
-                "pattern": "早晨之星 (Morning Star)", "type": "bullish_reversal",
-                "day_offset": -2, "strength": "强", "desc": "三根K线底部反转形态"
-            })
-
-        # Evening Star (黄昏之星) — top reversal
-        if (is_bullish(i - 2) and body(i - 2) > avg_body * 1.5
-                and body(i - 1) < avg_body * 0.4
-                and is_bearish(i) and body(i) > avg_body * 1.5
-                and c[i] < (o[i - 2] + c[i - 2]) / 2):
-            patterns_detected.append({
-                "pattern": "黄昏之星 (Evening Star)", "type": "bearish_reversal",
-                "day_offset": -2, "strength": "强", "desc": "三根K线顶部反转形态"
-            })
-
-        # Engulfing (吞没形态)
-        if (is_bullish(i) and is_bearish(i - 1)
-                and o[i] < c[i - 1] and c[i] > o[i - 1]):
-            patterns_detected.append({
-                "pattern": "看涨吞没 (Bullish Engulfing)", "type": "bullish_reversal",
-                "day_offset": -1, "strength": "强", "desc": "阳线完全覆盖前一阴线"
-            })
-        elif (is_bearish(i) and is_bullish(i - 1)
-              and o[i] > c[i - 1] and c[i] < o[i - 1]):
-            patterns_detected.append({
-                "pattern": "看跌吞没 (Bearish Engulfing)", "type": "bearish_reversal",
-                "day_offset": -1, "strength": "强", "desc": "阴线完全覆盖前一阳线"
-            })
-
-    # --- Chart patterns over the window ---
-    # Double bottom detection (简化版: 两个相近低点 + 中间高点)
-    recent_lows_idx = sorted(range(n), key=lambda i: l[i])[:5]
-    if len(recent_lows_idx) >= 2:
-        lo1, lo2 = sorted(recent_lows_idx[:2])
-        if lo2 - lo1 >= 5 and abs(l[lo1] - l[lo2]) / max(l[lo1], l[lo2]) < 0.03:
-            mid_high = max(h[lo1:lo2 + 1])
-            if mid_high > l[lo1] * 1.03:
-                patterns_detected.append({
-                    "pattern": "双底 (Double Bottom)", "type": "bullish_reversal",
-                    "day_offset": -(n - 1 - lo2),
-                    "strength": "强", "desc": "两个相近低点，W型底部形态"
-                })
+    def has_breakout_volume():
+        """Require a complete five-day baseline and a valid volume for the breakout day."""
+        if "volume" not in df:
+            return False
+        try:
+            if df.attrs.get("volume_unverified") or agent_volume_unverified(stock_code):
+                return False
+            # Decimal strings reject boolean flags and preserve equality at the 1.5x boundary.
+            volumes = [Decimal(str(value)) for value in df["volume"].tail(6)]
+            if not all(v.is_finite() and v >= 0 for v in volumes):
+                return False
+            avg_5d = sum(volumes[:-1]) / 5
+            return avg_5d > 0 and volumes[-1] > avg_5d * Decimal("1.5")
+        except (DecimalException, TypeError, ValueError):
+            return False
 
     # Upward breakout: closes above 20d high (excluding last day itself)
     if n >= 21:
         high_20d = max(h[n - 21:n - 1])
-        if c[-1] > high_20d and (v is None or v[-1] > sum(v[n - 6:n - 1]) / 5 * 1.5):
+        if c[-1] > high_20d and has_breakout_volume():
             patterns_detected.append({
                 "pattern": "放量突破20日高点", "type": "bullish_breakout",
                 "day_offset": 0, "strength": "强", "desc": "收盘突破近20日最高，量能配合"
@@ -602,9 +736,9 @@ def _handle_calculate_quant_factors(stock_code: str, days: int = 120) -> dict:
     frozen = get_frozen_target_date()
     if "date" in df.columns:
         if frozen is not None:
-            parsed_dates = pd.to_datetime(df["date"], errors="coerce").dt.date
+            parsed_dates = _date_sort_key(df["date"]).dt.date
             df = df[parsed_dates.isna() | (parsed_dates <= frozen)].copy()
-        df = df.sort_values("date").reset_index(drop=True)
+        df = df.sort_values("date", key=_date_sort_key).reset_index(drop=True)
 
     if len(df) > lookback:
         df = df.tail(lookback).reset_index(drop=True)

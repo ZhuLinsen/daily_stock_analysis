@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import threading
 import time
 import types
@@ -14,12 +16,64 @@ import pandas as pd
 
 import src.services.screening.daily as screening_daily
 from data_provider.base import DataFetchError
-from data_provider.baostock_fetcher import BAOSTOCK_SESSION_LOCK, BaostockFetcher
+from data_provider.baostock_fetcher import BAOSTOCK_SESSION_LOCK, BaostockFetcher, baostock_socket_io_guard
+from src.storage import DatabaseManager
 from src.core.stock_execution_context import StockCancellationToken, set_current_stock_cancellation
+
+
+def _empty_second_page(error_code: str = "0", error_msg: str = "success") -> str:
+    """Older SDKs request another page even after a short first page."""
+    import baostock.common.contants as bs_cons
+
+    body = bs_cons.MESSAGE_SPLIT.join([error_code, error_msg, "query_history_k_data_plus", "uid", "2", "1", ""])
+    header = bs_cons.MESSAGE_SPLIT.join([bs_cons.BAOSTOCK_CLIENT_VERSION, "20", str(len(body)).zfill(10)])
+    return f"{header}{body}\n"
 
 
 class TestBaostockFetcher(unittest.TestCase):
     """Cover STAR 689 routing, session locking, retry propagation, normalization, and caches."""
+
+    def test_guard_supports_real_sdk_login_without_network(self) -> None:
+        import baostock as bs
+        import baostock.common.contants as constants
+        import baostock.common.context as context
+        import baostock.util.socketutil as sockets
+
+        original = sockets.SocketUtil.connect
+        with BAOSTOCK_SESSION_LOCK, patch.object(context, "default_socket", None, create=True), \
+                patch.object(context, "user_id", None, create=True), patch.object(context, "apiKey", "0", create=True), \
+                patch.object(sockets.socket, "socket") as factory, patch.object(sockets, "send_msg", return_value=None):
+            with baostock_socket_io_guard(rpc_timeout_seconds=2):
+                bs.login()
+                sock = factory.return_value
+                sock.connect.assert_called_once_with((constants.BAOSTOCK_SERVER_IP, constants.BAOSTOCK_SERVER_PORT))
+                self.assertIs(context.default_socket, sock)
+                self.assertGreater(sock.settimeout.call_args_list[0].args[0], 0)
+                self.assertLessEqual(sock.settimeout.call_args_list[0].args[0], 2)
+            self.assertIs(sockets.SocketUtil.connect, original)
+
+    def test_guard_preserves_legacy_and_keyed_routes_and_cancellation(self) -> None:
+        import baostock.common.contants as constants
+        import baostock.common.context as context
+        import baostock.util.socketutil as sockets
+
+        cancelled = threading.Event()
+        with BAOSTOCK_SESSION_LOCK, patch.object(context, "default_socket", None, create=True), \
+                patch.object(constants, "BAOSTOCK_VIP_SERVER_IP", "vip.invalid", create=True), \
+                patch.object(sockets.socket, "socket") as factory, baostock_socket_io_guard(cancel_event=cancelled):
+            client = sockets.SocketUtil()
+            client.connect()
+            client.connect("0")
+            client.connect("bs-test")
+            client.connect(api_key="bs-test")
+            regular = (constants.BAOSTOCK_SERVER_IP, constants.BAOSTOCK_SERVER_PORT)
+            vip = ("vip.invalid", constants.BAOSTOCK_SERVER_PORT)
+            self.assertEqual([c.args[0] for c in factory.return_value.connect.call_args_list],
+                             [regular, regular, vip, vip])
+            cancelled.set()
+            client.connect("bs-test")
+            self.assertEqual(factory.call_count, 4)
+            self.assertIsNone(context.default_socket)
 
     def test_convert_stock_code_routes_689_star_market_to_sh(self) -> None:
         fetcher = BaostockFetcher()
@@ -145,6 +199,96 @@ class TestBaostockFetcher(unittest.TestCase):
         self.assertEqual(normalized["date"].tolist(), ["2026-03-16", "2026-03-17"])
         self.assertEqual(normalized["close"].tolist(), [10.5, 10.7])
         self.assertEqual(normalized["pct_chg"].tolist(), [5.0, 1.9])
+
+    def test_daily_volume_ratio_survives_sqlite_round_trip(self) -> None:
+        DatabaseManager.reset_instance()
+        self.addCleanup(DatabaseManager.reset_instance)
+        db = DatabaseManager("sqlite:///:memory:")
+        fetcher = BaostockFetcher()
+        for baseline, current, expected in ((0, 20, None), (-10, 20, None), (10, 20, 2.0), (10, 0, 0.0)):
+            with self.subTest(baseline=baseline, current=current):
+                volumes = [baseline] * 5 + [current]
+                raw = pd.DataFrame({
+                    "date": pd.bdate_range("2026-11-16", periods=6).strftime("%Y-%m-%d"),
+                    "open": 10, "high": 10, "low": 10, "close": 10,
+                    "volume": volumes, "amount": [10 * v for v in volumes], "pctChg": 0,
+                })
+                with patch.object(fetcher, "_fetch_raw_data", return_value=raw):
+                    bars = fetcher.get_daily_data("600001", "2026-11-16", "2026-11-23")
+                self.assertEqual(bars.iloc[0]["volume_ratio"], 1.0)
+                db.save_daily_data(bars, "600001", "Baostock")
+                self.assertEqual(db.get_latest_data("600001", days=1)[0].volume_ratio, expected)
+                ratio = db.get_analysis_context("600001")["today"]["volume_ratio"]
+                self.assertEqual(ratio, expected)
+                json.dumps(ratio, allow_nan=False)
+
+    def test_zero_volume_history_exports_null_ratio_and_cache_rebuild_keeps_it(self) -> None:
+        DatabaseManager.reset_instance()
+        self.addCleanup(DatabaseManager.reset_instance)
+        db = DatabaseManager("sqlite:///:memory:")
+        fetcher = BaostockFetcher()
+        periods = 6
+        raw = pd.DataFrame({
+            "date": pd.bdate_range("2026-11-16", periods=periods).strftime("%Y-%m-%d"),
+            "open": 10, "high": 10, "low": 10, "close": 10,
+            "volume": [0] * periods,
+            "amount": [0] * periods,
+            "pctChg": 0,
+        })
+        with patch.object(fetcher, "_fetch_raw_data", return_value=raw):
+            bars = fetcher.get_daily_data("600001", "2026-11-16", "2026-11-23")
+
+        self.assertEqual(len(bars), periods)
+        self.assertEqual(bars.iloc[0]["volume_ratio"], 1.0)
+        self.assertTrue(all(
+            isinstance(value, float) and not math.isfinite(value)
+            for value in bars["volume_ratio"].iloc[1:]
+        ))
+
+        from src.agent.tools.data_tools import _handle_get_daily_history
+        from src.agent.tools.execution import serialize_tool_result
+        from src.services.history_loader import (
+            load_history_df,
+            reset_frozen_target_date,
+            set_frozen_target_date,
+        )
+
+        db.save_daily_data(bars, "600001", "Baostock")
+        with patch("src.services.history_loader.load_history_df", return_value=(bars, "Baostock")):
+            exported = _handle_get_daily_history("600001", days=periods)
+        exported_text = serialize_tool_result(exported)
+        self.assertNotIn("NaN", exported_text)
+        self.assertNotIn("Infinity", exported_text)
+        exported_payload = json.loads(exported_text)
+        self.assertEqual(
+            [row["volume_ratio"] for row in exported_payload["data"]],
+            [1.0, None, None, None, None, None],
+        )
+        json.dumps(exported_payload, allow_nan=False)
+
+        last = bars.iloc[-1]["date"]
+        target = last.date() if hasattr(last, "date") else last
+        token = set_frozen_target_date(target)
+        try:
+            cached, source = load_history_df("600001", days=periods)
+            cached_result = _handle_get_daily_history("600001", days=periods)
+        finally:
+            reset_frozen_target_date(token)
+
+        self.assertEqual(source, "db_cache")
+        cached_ratios = cached["volume_ratio"].tolist()
+        self.assertEqual(cached_ratios, [1.0, None, None, None, None, None])
+        self.assertTrue(all(value is None or math.isfinite(value) for value in cached_ratios))
+        cached_text = serialize_tool_result(cached_result)
+        self.assertNotIn("NaN", cached_text)
+        self.assertNotIn("Infinity", cached_text)
+        cached_payload = json.loads(cached_text)
+        self.assertTrue(cached_payload["cache_hit"])
+        self.assertEqual(
+            [row["volume_ratio"] for row in cached_payload["data"]],
+            [1.0, None, None, None, None, None],
+        )
+        json.dumps(cached_payload, allow_nan=False)
 
     def test_get_stock_name_skips_unsupported_markets_strips_names_and_shares_canonical_cache(self) -> None:
         fetcher = BaostockFetcher()
@@ -692,7 +836,9 @@ class TestBaostockFetcher(unittest.TestCase):
 
         # Case 1: real ResultData with inspect.getsource raising OSError (PyInstaller bytecode-only)
         baostock_fetcher._BAOSTOCK_RESULT_SKIPS_NON_FULL_PAGE.clear()
-        with patch("inspect.getsource", side_effect=OSError("source code not available")), patch.object(
+        with patch("baostock.util.socketutil.send_msg", side_effect=[_empty_second_page()] * 2), patch(
+            "inspect.getsource", side_effect=OSError("source code not available")
+        ), patch.object(
             bs_cons, "BAOSTOCK_PER_PAGE_COUNT", 500
         ), patch.object(fetcher, "_get_baostock", return_value=fake_bs), patch.dict(
             sys.modules, {"baostock": fake_bs_screening}
@@ -792,21 +938,10 @@ class TestBaostockFetcher(unittest.TestCase):
 
     def test_screening_transient_10002007_does_not_permanently_poison_baostock(self) -> None:
         """OR-COR-7abae19d: transient pagination/initial 10002007 errors remain retryable and recoverable."""
-        import json
         import sys
         import baostock.common.contants as bs_cons
         import baostock.util.socketutil as bs_sock
         from baostock.data.resultset import ResultData
-
-        def _encode_page(error_code: str, error_msg: str, page: int, rows: list[list[str]]) -> str:
-            payload = json.dumps({"record": rows}) if rows else ""
-            body = bs_cons.MESSAGE_SPLIT.join(
-                [error_code, error_msg, "query_history_k_data_plus", "uid", str(page), "1", payload]
-            )
-            header = bs_cons.MESSAGE_SPLIT.join(
-                [bs_cons.BAOSTOCK_CLIENT_VERSION, "20", str(len(body)).zfill(10)]
-            )
-            return f"{header}{body}\n"
 
         def _make_page_rs(error_code: str = "0", error_msg: str = "success", row_date: str = "2026-03-16") -> ResultData:
             rs = ResultData()
@@ -830,8 +965,8 @@ class TestBaostockFetcher(unittest.TestCase):
 
             # Case 1: transient pagination 10002007 on attempt 1 recovers on retry attempt 2
             send_responses = [
-                _encode_page("10002007", "网络接收错误", 2, []),
-                _encode_page("0", "success", 2, []),
+                _empty_second_page("10002007", "网络接收错误"),
+                _empty_second_page(),
             ]
             fake_bs_retry = types.SimpleNamespace(
                 login=lambda: types.SimpleNamespace(error_code="0", error_msg="ok"),
@@ -864,8 +999,8 @@ class TestBaostockFetcher(unittest.TestCase):
                 _make_page_rs("0", "success", "2026-03-17"),
             ]
             page2_plan = [
-                _encode_page("10002007", "网络接收错误", 2, []),
-                _encode_page("0", "success", 2, []),
+                _empty_second_page("10002007", "网络接收错误"),
+                _empty_second_page(),
             ]
             fake_bs_multi = types.SimpleNamespace(
                 login=lambda: types.SimpleNamespace(error_code="0", error_msg="ok"),
@@ -978,7 +1113,7 @@ class TestBaostockFetcher(unittest.TestCase):
         )
         with patch.object(bs_cons, "BAOSTOCK_PER_PAGE_COUNT", 500), patch.object(
             fetcher, "_get_baostock", return_value=fake_bs_ok
-        ):
+        ), patch("baostock.util.socketutil.send_msg", side_effect=[_empty_second_page()]):
             df_ok = fetcher._fetch_raw_data("600519", "2026-03-16", "2026-03-18")
         self.assertEqual(len(df_ok), 1)
 

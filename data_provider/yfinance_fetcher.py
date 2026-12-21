@@ -183,9 +183,11 @@ class YfinanceFetcher(BaseFetcher):
             return f"{base}.BJ"
 
         # A股：根据代码前缀判断市场
-        if code.startswith(('600', '601', '603', '688')):
+        # Shanghai: 600/601/603/605 main board, 688 STAR Market, 689 STAR CDRs
+        # Shenzhen: 000/001/002/003 main board, 300/301 ChiNext
+        if code.startswith(('600', '601', '603', '605', '688', '689')):
             return f"{code}.SS"
-        elif code.startswith(('000', '002', '300')):
+        elif code.startswith(('000', '001', '002', '003', '300', '301')):
             return f"{code}.SZ"
         else:
             logger.warning(f"Cannot determine market for stock {code}, defaulting to SZ")
@@ -329,17 +331,31 @@ class YfinanceFetcher(BaseFetcher):
                         df = df.rename(columns={index_col: 'date'})
                         df['date'] = parsed_dates
 
+        if 'date' in df.columns:
+            df = df.sort_values('date', ascending=True).reset_index(drop=True)
+
         # 计算涨跌幅（因为 yfinance 不直接提供）
+        from .base import derive_pct_chg_with_missing_dates
+
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if 'close' in df.columns:
-            df['pct_chg'] = df['close'].pct_change() * 100
-            df['pct_chg'] = df['pct_chg'].fillna(0).round(2)
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                df.get('date'),
+                df['close'],
+            )
+            df['pct_chg'] = raw_pct_chg.fillna(0).round(2)
 
         # 计算成交额（yfinance 不提供，使用估算值）
         # 成交额 ≈ 成交量 * 平均价格
-        if 'volume' in df.columns and 'close' in df.columns:
+        volume_unavailable = 'volume' not in df.columns
+        if volume_unavailable:
+            df['volume'] = 0
+        amount_unavailable = False
+        if not volume_unavailable and 'close' in df.columns:
             df['amount'] = df['volume'] * df['close']
         else:
             df['amount'] = 0
+            amount_unavailable = True
 
         # 添加股票代码列
         df['code'] = stock_code
@@ -348,6 +364,20 @@ class YfinanceFetcher(BaseFetcher):
         keep_cols = ['code'] + STANDARD_COLUMNS
         existing_cols = [col for col in keep_cols if col in df.columns]
         df = df[existing_cols]
+        if pct_chg_missing_dates:
+            df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
+        if volume_unavailable:
+            df.attrs['volume_unavailable'] = True
+        elif 'date' in df.columns:
+            # yfinance fills missing volume with zero. The SDK no longer tells us
+            # which zeros were measured, so neither volume nor turnover is known.
+            uncertain = pd.to_numeric(df['volume'], errors='coerce').fillna(0).eq(0)
+            if uncertain.any():
+                missing = frozenset(pd.to_datetime(df.loc[uncertain, 'date']).dt.strftime('%Y-%m-%d'))
+                df.attrs['volume_missing_dates'] = missing
+                df.attrs['amount_missing_dates'] = missing
+        if amount_unavailable:
+            df.attrs['amount_unavailable'] = True
 
         return df
 
@@ -746,6 +776,7 @@ class YfinanceFetcher(BaseFetcher):
                 pb_ratio=None,
                 total_mv=None,
                 circ_mv=None,
+                quote_date=quote_date.isoformat() if quote_date is not None else None,
             )
             logger.info(f"[Stooq] Fetched US stock {symbol} fallback quote: price={price}")
             return quote
@@ -776,6 +807,8 @@ class YfinanceFetcher(BaseFetcher):
             logger.debug(f"[Yfinance] Fetching US index {user_code} ({yf_symbol}) realtime quote")
             ticker = yf.Ticker(yf_symbol)
 
+            quote_date = None
+            used_fast_info = False
             try:
                 info = ticker.fast_info
                 if info is None:
@@ -786,6 +819,7 @@ class YfinanceFetcher(BaseFetcher):
                 high = getattr(info, 'dayHigh', None) or getattr(info, 'day_high', None)
                 low = getattr(info, 'dayLow', None) or getattr(info, 'day_low', None)
                 volume = getattr(info, 'lastVolume', None) or getattr(info, 'last_volume', None)
+                used_fast_info = True
             except Exception:
                 logger.debug("[Yfinance] fast_info failed, trying history method")
                 hist = ticker.history(period='2d', auto_adjust=False)
@@ -794,12 +828,33 @@ class YfinanceFetcher(BaseFetcher):
                     return None
                 today = hist.iloc[-1]
                 prev = hist.iloc[-2] if len(hist) > 1 else today
+                quote_date = pd.Timestamp(hist.index[-1]).date().isoformat()
                 price = float(today['Close'])
                 prev_close = float(prev['Close'])
                 open_price = float(today['Open'])
                 high = float(today['High'])
                 low = float(today['Low'])
                 volume = int(today['Volume'])
+
+            if used_fast_info:
+                try:
+                    quote_history = ticker.history(period='2d', auto_adjust=False)
+                    if isinstance(quote_history, pd.DataFrame) and len(quote_history) >= 2:
+                        today = quote_history.iloc[-1]
+                        prev = quote_history.iloc[-2]
+                        required_fields = ('Open', 'High', 'Low', 'Close', 'Volume')
+                        values = [today.get(field) for field in required_fields]
+                        previous_close = prev.get('Close')
+                        if not any(pd.isna(value) for value in values) and not pd.isna(previous_close):
+                            price = float(today['Close'])
+                            prev_close = float(previous_close)
+                            open_price = float(today['Open'])
+                            high = float(today['High'])
+                            low = float(today['Low'])
+                            volume = int(today['Volume'])
+                            quote_date = pd.Timestamp(quote_history.index[-1]).date().isoformat()
+                except Exception:
+                    logger.debug("[Yfinance] Failed to read quote date for %s", yf_symbol, exc_info=True)
 
             change_amount = None
             change_pct = None
@@ -852,6 +907,7 @@ class YfinanceFetcher(BaseFetcher):
                 pb_ratio=None,
                 total_mv=None,
                 circ_mv=None,
+                quote_date=quote_date,
             )
             logger.info(f"[Yfinance] Fetched US index {user_code} realtime quote: price={price}")
             return quote
@@ -1073,6 +1129,121 @@ class YfinanceFetcher(BaseFetcher):
                 return self._get_us_stock_quote_from_stooq(stock_code)
             logger.warning(f"[Yfinance] Failed to fetch {stock_code} realtime quote: {e}")
             return None
+
+    @staticmethod
+    def _extract_intraday_provider_cutoff(ticker: Any) -> Optional[str]:
+        """Read Yahoo chart metadata cutoff timestamp in-memory without extra network requests."""
+        from collections.abc import Mapping
+        from datetime import timezone
+        from zoneinfo import ZoneInfo
+
+        price_history = getattr(ticker, "_price_history", None)
+        meta = getattr(price_history, "_history_metadata", None)
+        if not isinstance(meta, Mapping):
+            raw_meta = getattr(ticker, "_history_metadata", None)
+            meta = raw_meta if isinstance(raw_meta, Mapping) else None
+        if not isinstance(meta, Mapping):
+            return None
+
+        tz_name = meta.get("exchangeTimezoneName")
+        try:
+            target_tz = ZoneInfo(str(tz_name)) if tz_name else ZoneInfo("America/New_York")
+        except Exception:
+            target_tz = ZoneInfo("America/New_York")
+
+        def _coerce_meta_ts(raw: Any) -> Optional[datetime]:
+            if raw is None or isinstance(raw, bool):
+                return None
+            if isinstance(raw, (int, float)):
+                if not math.isfinite(float(raw)) or float(raw) <= 0:
+                    return None
+                return datetime.fromtimestamp(float(raw), tz=timezone.utc).astimezone(target_tz)
+            if isinstance(raw, pd.Timestamp):
+                if pd.isna(raw):
+                    return None
+                dt_val = raw.to_pydatetime()
+                if dt_val.tzinfo is None:
+                    return dt_val.replace(tzinfo=timezone.utc).astimezone(target_tz)
+                return dt_val.astimezone(target_tz)
+            if isinstance(raw, datetime):
+                if raw.tzinfo is None:
+                    return raw.replace(tzinfo=timezone.utc).astimezone(target_tz)
+                return raw.astimezone(target_tz)
+            if isinstance(raw, str) and raw.strip():
+                text = raw.strip()
+                iso_text = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+                try:
+                    dt_val = datetime.fromisoformat(iso_text)
+                except ValueError:
+                    return None
+                if dt_val.tzinfo is None:
+                    return dt_val.replace(tzinfo=timezone.utc).astimezone(target_tz)
+                return dt_val.astimezone(target_tz)
+            return None
+
+        last_trade = meta.get("lastTrade")
+        last_trade_dt = _coerce_meta_ts(last_trade.get("Time")) if isinstance(last_trade, Mapping) else None
+        regular_mkt_dt = _coerce_meta_ts(meta.get("regularMarketTime"))
+
+        if last_trade_dt is not None and regular_mkt_dt is not None:
+            if last_trade_dt.date() == regular_mkt_dt.date():
+                return min(last_trade_dt, regular_mkt_dt).isoformat()
+            return last_trade_dt.isoformat()
+        chosen = last_trade_dt or regular_mkt_dt
+        return chosen.isoformat() if chosen is not None else None
+
+    def get_us_intraday_bars(
+        self,
+        stock_code: str,
+        *,
+        period: str = "1mo",
+        interval: str = "5m",
+    ) -> Optional[pd.DataFrame]:
+        """Fetch best-effort US regular-session intraday bars for same-time RVOL."""
+        yf_index_symbol, _ = get_us_index_yf_symbol(stock_code)
+        if not (self._is_us_stock(stock_code) or yf_index_symbol):
+            return None
+
+        from src.core.stock_execution_context import is_current_stock_cancelled
+
+        if is_current_stock_cancelled():
+            return None
+
+        try:
+            import yfinance as yf
+
+            symbol = self._convert_stock_code(stock_code)
+            ticker = yf.Ticker(symbol)
+            hist = ticker.history(
+                period=period,
+                interval=interval,
+                prepost=False,
+                auto_adjust=False,
+            )
+            if isinstance(hist, pd.DataFrame) and not hist.empty:
+                provider_cutoff = self._extract_intraday_provider_cutoff(ticker)
+                # yfinance fills missing minute Volume entries with 0 whenever OHLC prices
+                # are present. Mark non-positive volume as NaN so RVOL fails closed rather
+                # than counting unmeasured intervals as zero-volume bars.
+                vol_col = "Volume" if "Volume" in hist.columns else ("volume" if "volume" in hist.columns else None)
+                if vol_col is not None:
+                    numeric_vol = pd.to_numeric(hist[vol_col], errors="coerce")
+                    uncertain = numeric_vol.isna() | (numeric_vol <= 0)
+                    if bool(uncertain.any()):
+                        hist = hist.copy()
+                        hist[vol_col] = numeric_vol.where(~uncertain, float("nan"))
+                if provider_cutoff is not None:
+                    hist.attrs["provider_cutoff"] = provider_cutoff
+                return hist
+        except Exception as e:
+            logger.debug(
+                "[Yfinance] Failed to fetch %s intraday bars (%s/%s): %s",
+                stock_code,
+                interval,
+                period,
+                e,
+            )
+        return None
 
     def get_stock_name(self, stock_code: str, *, allow_network: bool = True) -> Optional[str]:
         """Resolve display name for supported US, HK, and JP/KR/TW symbols via Yahoo Finance."""
