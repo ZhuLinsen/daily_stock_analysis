@@ -2424,8 +2424,59 @@ class AgentOrchestrator:
                 if volume_status_text
                 else "N/A"
             )
+            from src.core.intraday_volume import _US_TZ, extract_quote_session_date
+
+            trend_vr_basis = trend_dict.get("volume_ratio_basis")
+            trend_vr_session = extract_quote_session_date(
+                {"session_date": trend_dict.get("volume_ratio_session_date")},
+                market_tz=_US_TZ,
+            )
+            rt_quote_session = (
+                extract_quote_session_date(realtime_dict, market_tz=_US_TZ)
+                if isinstance(realtime_dict, dict)
+                else None
+            )
+            rt_suppressed = bool(
+                isinstance(realtime_dict, dict)
+                and (
+                    realtime_dict.get("volume_ratio_suppressed")
+                    or realtime_dict.get("volume_ratio_basis") == "intraday_unavailable"
+                )
+            )
+            rt_session_mismatched = bool(
+                (trend_vr_session is not None and rt_quote_session != trend_vr_session)
+                or (
+                    isinstance(realtime_dict, dict)
+                    and (
+                        realtime_dict.get("is_stale_for_session")
+                        or realtime_dict.get("is_unverified_for_session")
+                    )
+                )
+            )
+            if trend_vr_basis == "intraday_unavailable" or rt_suppressed:
+                paired_volume_ratio = "N/A"
+            elif trend_vr_basis == "intraday_rvol_5d":
+                paired_volume_ratio = (
+                    _clean_metric(_r(trend_dict.get("volume_ratio_5d")))
+                    if trend_dict.get("volume_ratio_5d") is not None
+                    else "N/A"
+                )
+            elif rt_session_mismatched:
+                paired_volume_ratio = (
+                    _clean_metric(_r(trend_dict.get("volume_ratio_5d")))
+                    if trend_dict.get("volume_ratio_5d") is not None
+                    else "N/A"
+                )
+            else:
+                paired_volume_ratio = _clean_metric(realtime_dict.get("volume_ratio", "N/A"))
+            paired_turnover_rate = (
+                "N/A"
+                if rt_session_mismatched
+                else _clean_metric(realtime_dict.get("turnover_rate", "N/A"))
+            )
+            fallback_rt_for_price = {} if rt_session_mismatched else realtime_dict
             data_perspective["price_position"] = {
-                "current_price": _r(_pick(trend_dict, "current_price", realtime_dict, "price")),
+                "current_price": _r(_pick(trend_dict, "current_price", fallback_rt_for_price, "price")),
                 "ma5": _r(_pick(trend_dict, "ma5", tech_raw, "ma5")),
                 "ma10": _r(_pick(trend_dict, "ma10", tech_raw, "ma10")),
                 "ma20": _r(_pick(trend_dict, "ma20", tech_raw, "ma20")),
@@ -2435,8 +2486,8 @@ class AgentOrchestrator:
                 "resistance_level": resistance_val if resistance_val is not None else "N/A",
             }
             data_perspective["volume_analysis"] = {
-                "volume_ratio": _clean_metric(realtime_dict.get("volume_ratio", "N/A")),
-                "turnover_rate": _clean_metric(realtime_dict.get("turnover_rate", "N/A")),
+                "volume_ratio": paired_volume_ratio,
+                "turnover_rate": paired_turnover_rate,
                 "volume_status": localized_volume_status,
                 "volume_meaning": coerce_text(tech_raw.get("reasoning"), default="") if tech_raw else "",
             }

@@ -2674,6 +2674,32 @@ class DataFetcherManager:
         setattr(quote, "stale_seconds", stale_seconds)
         setattr(quote, "is_stale", stale_seconds > int(ttl))
         return quote
+
+    def get_intraday_bars(
+        self,
+        stock_code: str,
+        *,
+        interval: str = "5m",
+        period: str = "1mo",
+    ) -> Optional[pd.DataFrame]:
+        """Fetch best-effort US intraday minute bars from configured fetchers."""
+        normalized = normalize_stock_code(stock_code)
+        for fetcher in self._fetchers:
+            getter = getattr(fetcher, "get_us_intraday_bars", None)
+            if not callable(getter):
+                continue
+            try:
+                bars = getter(normalized, period=period, interval=interval)
+                if isinstance(bars, pd.DataFrame) and not bars.empty:
+                    return bars
+            except Exception as e:
+                logger.debug(
+                    "[%s] Intraday bars fetch failed for %s: %s",
+                    getattr(fetcher, "name", type(fetcher).__name__),
+                    normalized,
+                    e,
+                )
+        return None
     
     def get_realtime_quote(self, stock_code: str, *, log_final_failure: bool = True,
                            analysis_target: Optional[AnalysisTarget] = None):

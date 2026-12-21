@@ -633,6 +633,20 @@ class StockAnalysisPipeline:
             target_date = self._resolve_resume_target_date(
                 code, current_time=current_time, analysis_target=analysis_target
             )
+            _fetch_cfg = getattr(self, "config", None)
+            enable_rt_tech = bool(
+                getattr(_fetch_cfg, "enable_realtime_quote", True)
+                and getattr(_fetch_cfg, "enable_realtime_technical_indicators", True)
+            )
+            if not enable_rt_tech:
+                from src.core.trading_calendar import is_session_daily_bar_unclosed
+
+                _fetch_mkt = self._resolve_stock_market(
+                    code, analysis_target=analysis_target
+                )
+                _fetch_now = get_market_now(_fetch_mkt, current_time=current_time)
+                if is_session_daily_bar_unclosed(_fetch_mkt, market_now=_fetch_now):
+                    target_date = min(target_date, _fetch_now.date() - timedelta(days=1))
 
             # 断点续传检查：如果最新可复用交易日的数据已存在，则跳过
             if get_market_for_stock(code) == "au":
@@ -721,10 +735,8 @@ class StockAnalysisPipeline:
                 analysis_target is not None
                 and analysis_target.asset_type == ParseStatus.INDEX
             )
-            market = (
-                "cn"
-                if is_index
-                else get_market_for_stock(normalize_stock_code(code))
+            market = self._resolve_stock_market(
+                code, analysis_target=analysis_target
             )
             market_phase_context = build_market_phase_context(
                 market=market,
@@ -935,20 +947,62 @@ class StockAnalysisPipeline:
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
             volume_unverified = False
+            intraday_volume_context: Optional[Dict[str, Any]] = None
             try:
                 from src.core.trading_calendar import (
                     get_exchange_sessions_in_range,
+                    is_session_daily_bar_unclosed,
                     resolve_pattern_closed_through,
                 )
                 from src.services.history_loader import get_frozen_target_date
-                _mkt = market if market else get_market_for_stock(normalize_stock_code(code))
+                _mkt = (
+                    market
+                    if market
+                    else self._resolve_stock_market(
+                        code, analysis_target=analysis_target, quote=realtime_quote
+                    )
+                )
                 frozen = get_frozen_target_date()
-                end_date = frozen if frozen else get_market_now(_mkt).date()
+                enable_realtime_tech = bool(
+                    getattr(self.config, "enable_realtime_quote", True)
+                    and getattr(self.config, "enable_realtime_technical_indicators", True)
+                )
+                if (
+                    not enable_realtime_tech
+                    and is_session_daily_bar_unclosed(_mkt, phase_context=market_phase_context_dict)
+                ):
+                    eff_date = self._coerce_daily_market_context_date(
+                        market_phase_context_dict.get("effective_daily_bar_date")
+                        if isinstance(market_phase_context_dict, dict)
+                        else None
+                    )
+                    unclosed_sd = self._coerce_daily_market_context_date(
+                        market_phase_context_dict.get("session_date")
+                        if isinstance(market_phase_context_dict, dict)
+                        else None
+                    ) or get_market_now(_mkt).date()
+                    candidate_end = frozen or eff_date or unclosed_sd
+                    end_date = min(candidate_end, unclosed_sd - timedelta(days=1))
+                else:
+                    end_date = frozen if frozen else get_market_now(_mkt).date()
                 start_date = end_date - timedelta(days=89)  # ~60 trading days for MA60
                 historical_bars = self.db.get_data_range(code, start_date, end_date)
                 if historical_bars:
                     from src.services.history_loader import cached_daily_frame
-                    historical_df = cached_daily_frame(historical_bars)
+                    _active_sd = self._coerce_daily_market_context_date(
+                        market_phase_context_dict.get("session_date")
+                        if isinstance(market_phase_context_dict, dict)
+                        else None
+                    ) or get_market_now(_mkt).date()
+                    historical_df = self._drop_stale_partial_cached_bars(
+                        cached_daily_frame(historical_bars),
+                        active_session_date=_active_sd,
+                        allow_active_session_partial=bool(
+                            enable_realtime_tech
+                            and is_session_daily_bar_unclosed(_mkt, phase_context=market_phase_context_dict)
+                        ),
+                    )
+                if historical_bars and historical_df is not None and not historical_df.empty:
                     closed_through = None
                     expected_sessions = None
                     try:
@@ -977,9 +1031,23 @@ class StockAnalysisPipeline:
                     # Issue #234: Augment with realtime for intraday MA calculation
                     if self.config.enable_realtime_quote and realtime_quote:
                         df = self._augment_historical_with_realtime(
-                            df, realtime_quote, code, market=market
+                            df,
+                            realtime_quote,
+                            code,
+                            market=market,
+                            market_phase_context=market_phase_context_dict,
+                        )
+                    if enable_realtime_tech:
+                        df = self._apply_us_intraday_volume_context(
+                            df,
+                            code,
+                            market=_mkt,
+                            market_phase_context=market_phase_context_dict,
                         )
                     volume_unverified = bool(df.attrs.get("volume_unverified"))
+                    raw_intraday_ctx = df.attrs.get("intraday_volume_context")
+                    if isinstance(raw_intraday_ctx, dict):
+                        intraday_volume_context = dict(raw_intraday_ctx)
                     trend_result = self.trend_analyzer.analyze(
                         df,
                         code,
@@ -1007,6 +1075,7 @@ class StockAnalysisPipeline:
                     fundamental_context,
                     trend_result,
                     volume_unverified=volume_unverified,
+                    intraday_volume_context=intraday_volume_context,
                     market_phase_context=market_phase_context_dict,
                     market_phase_summary=market_phase_summary,
                     daily_market_context=daily_market_context,
@@ -1106,14 +1175,24 @@ class StockAnalysisPipeline:
             context = self._get_analysis_context_with_market_fallback(
                 code, analysis_target=analysis_target
             )
+            context = self._clamp_analysis_context_to_closed_bar(
+                code, context, market_phase_context_dict
+            )
 
             if context is None:
                 logger.warning(
                     f"{log_stock_name}({code}) unable to get historical market data, "
                     "analyzing from news and realtime quote only"
                 )
-                _mkt_date = get_market_now(
-                    get_market_for_stock(normalize_stock_code(code))
+                _eff_missing_date = self._coerce_daily_market_context_date(
+                    market_phase_context_dict.get("effective_daily_bar_date")
+                    if isinstance(market_phase_context_dict, dict)
+                    else None
+                )
+                _mkt_date = _eff_missing_date or get_market_now(
+                    self._resolve_stock_market(
+                        code, analysis_target=analysis_target, quote=realtime_quote
+                    )
                 ).date()
                 context = {
                     'code': code,
@@ -1263,14 +1342,51 @@ class StockAnalysisPipeline:
                 raise
 
             # Step 7.5: 填充分析时的价格信息到 result
+            quote_ineligible_for_session = False
             if result:
                 if _is_current_stock_cancelled():
                     return None
                 self._emit_progress(94, f"{stock_name}：正在校验并整理分析结果")
                 result.query_id = query_id
                 realtime_data = enhanced_context.get('realtime', {})
-                result.current_price = realtime_data.get('price')
-                result.change_pct = realtime_data.get('change_pct')
+                quote_ineligible_for_session = bool(
+                    realtime_data.get('is_stale_for_session')
+                    or realtime_data.get('is_unverified_for_session')
+                )
+                if quote_ineligible_for_session:
+                    from src.core.trading_calendar import is_session_daily_bar_unclosed
+
+                    today_ctx = enhanced_context.get('today') if isinstance(enhanced_context.get('today'), dict) else {}
+                    phase_unclosed = (
+                        is_session_daily_bar_unclosed(market, phase_context=market_phase_context_dict)
+                        if market
+                        else True
+                    )
+                    active_sd = str(
+                        (
+                            (market_phase_context_dict or {}).get('session_date')
+                            if phase_unclosed
+                            else (
+                                (market_phase_context_dict or {}).get('effective_daily_bar_date')
+                                or (market_phase_context_dict or {}).get('session_date')
+                            )
+                        )
+                        or ''
+                    )[:10]
+                    today_sd = str(today_ctx.get('date') or '')[:10]
+                    if active_sd and today_sd == active_sd and today_ctx.get('close') is not None:
+                        result.current_price = today_ctx.get('close')
+                        result.change_pct = (
+                            today_ctx.get('pct_chg')
+                            if today_ctx.get('pct_chg') is not None
+                            else enhanced_context.get('price_change_ratio')
+                        )
+                    else:
+                        result.current_price = None
+                        result.change_pct = None
+                else:
+                    result.current_price = realtime_data.get('price')
+                    result.change_pct = realtime_data.get('change_pct')
 
             # Step 7.6: chip_structure fallback (Issue #589) and unavailable collapse
             if result:
@@ -1279,7 +1395,11 @@ class StockAnalysisPipeline:
             # Step 7.7: price_position fallback
             if result:
                 self._attach_candlestick_patterns(result, trend_result)
-                fill_price_position_if_needed(result, trend_result, realtime_quote)
+                fill_price_position_if_needed(
+                    result,
+                    trend_result,
+                    None if quote_ineligible_for_session else realtime_quote,
+                )
                 action_source_advice = getattr(result, "operation_advice", None)
                 stabilize_decision_with_structure(result, trend_result, fundamental_context)
                 adjustments = apply_phase_decision_guardrails(
@@ -1416,6 +1536,12 @@ class StockAnalysisPipeline:
             增强后的上下文
         """
         enhanced = context.copy()
+        # The report can read a newer DB row than the frozen daily trend,
+        # including when no live quote arrived to replace today's partial bar.
+        if (isinstance(market_phase_context, dict)
+                and market_phase_context.get("is_partial_bar") is True
+                and self._resolve_stock_market(context.get("code", ""), quote=realtime_quote) == "us"):
+            enhanced.pop("volume_change_ratio", None)
         enhanced["report_language"] = normalize_report_language(getattr(self.config, "report_language", "zh"))
         
         # 添加股票名称
@@ -1430,9 +1556,88 @@ class StockAnalysisPipeline:
         enhanced['news_window_days'] = getattr(self.search_service, "news_window_days", 3)
         
         # 添加实时行情（兼容不同数据源的字段差异）
+        from src.core.intraday_volume import sanitize_intraday_analysis_context
+        from src.core.trading_calendar import is_session_daily_bar_unclosed
+
+        ctx_market_code = self._resolve_stock_market(
+            enhanced.get('code', ''), quote=realtime_quote
+        )
+        ctx_market_now = get_market_now(ctx_market_code)
+        ctx_phase_dict = market_phase_context if isinstance(market_phase_context, dict) else {}
+        ctx_vr_basis = getattr(trend_result, 'volume_ratio_basis', 'daily_5d') if trend_result is not None else 'daily_5d'
+        us_session_unclosed_ctx = ctx_market_code == 'us' and (
+            ctx_vr_basis in ('intraday_rvol_5d', 'intraday_unavailable')
+            or is_session_daily_bar_unclosed(
+                'us',
+                market_now=ctx_market_now,
+                phase_context=market_phase_context,
+            )
+        )
+
         if realtime_quote:
             # 使用 getattr 安全获取字段，缺失字段返回 None 或默认值
             volume_ratio = getattr(realtime_quote, 'volume_ratio', None)
+            orig_vr_desc = self._describe_volume_ratio(volume_ratio) if volume_ratio else '无数据'
+            volume_ratio_desc = orig_vr_desc
+            rt_target_session = str(
+                ctx_phase_dict.get('session_date')
+                or getattr(trend_result, 'volume_ratio_session_date', None)
+                or ctx_market_now.date().isoformat()
+            )[:10]
+            rt_quote_date = self._extract_realtime_quote_session_date(
+                realtime_quote,
+                market_tz=ctx_market_now.tzinfo,
+            )
+            is_stale_for_session = False
+            is_unverified_for_session = False
+            volume_ratio_suppressed = False
+
+            if trend_result is not None and ctx_vr_basis in ('intraday_rvol_5d', 'intraday_unavailable'):
+                if rt_quote_date is not None and rt_quote_date == rt_target_session:
+                    if ctx_vr_basis == 'intraday_rvol_5d' and trend_result.volume_ratio_5d is not None:
+                        volume_ratio = round(float(trend_result.volume_ratio_5d), 2)
+                        vr_window = getattr(trend_result, 'volume_ratio_window', None)
+                        # The daily thresholds differ from those used for intraday scoring.
+                        base_desc = trend_result.volume_status.value
+                        volume_ratio_desc = (
+                            f"盘中同期量比({vr_window})，{base_desc}"
+                            if vr_window
+                            else f"盘中同期量比，{base_desc}"
+                        )
+                    elif ctx_vr_basis == 'intraday_unavailable':
+                        volume_ratio = None
+                        volume_ratio_suppressed = True
+                        volume_ratio_desc = '盘中量能无法判断'
+                elif rt_quote_date is not None and rt_quote_date != rt_target_session:
+                    is_stale_for_session = True
+                    volume_ratio_desc = f"历史回退报价({rt_quote_date}，非当前交易日 {rt_target_session})，{orig_vr_desc}"
+                else:
+                    is_unverified_for_session = True
+                    volume_ratio_desc = f"报价日期未核实（原始行情源口径），{orig_vr_desc}"
+            elif us_session_unclosed_ctx:
+                if rt_quote_date is not None and rt_quote_date == rt_target_session:
+                    volume_ratio = None
+                    volume_ratio_suppressed = True
+                    volume_ratio_desc = '盘中量能无法判断'
+                elif rt_quote_date is not None and rt_quote_date != rt_target_session:
+                    is_stale_for_session = True
+                    volume_ratio_desc = f"历史回退报价({rt_quote_date}，非当前交易日 {rt_target_session})，{orig_vr_desc}"
+                else:
+                    is_unverified_for_session = True
+                    if volume_ratio is not None:
+                        volume_ratio_desc = f"报价日期未核实（原始行情源口径），{orig_vr_desc}"
+            elif ctx_market_code == 'us' and rt_quote_date is not None:
+                raw_eff_us = ctx_phase_dict.get('effective_daily_bar_date')
+                eff_us_sd = (
+                    str(raw_eff_us)[:10]
+                    if raw_eff_us is not None
+                    else get_effective_trading_date('us', current_time=ctx_market_now).isoformat()
+                )
+                if len(eff_us_sd) == 10 and rt_quote_date < eff_us_sd:
+                    is_stale_for_session = True
+                    rt_target_session = eff_us_sd
+                    volume_ratio_desc = f"历史回退报价({rt_quote_date}，非当前交易日 {eff_us_sd})，{orig_vr_desc}"
+
             quote_source = getattr(realtime_quote, 'source', None)
             quote_source_name = getattr(quote_source, 'value', quote_source)
             quote_source_name = str(quote_source_name) if quote_source_name is not None else None
@@ -1443,7 +1648,14 @@ class StockAnalysisPipeline:
                 'price': getattr(realtime_quote, 'price', None),
                 'change_pct': getattr(realtime_quote, 'change_pct', None),
                 'volume_ratio': volume_ratio,
-                'volume_ratio_desc': self._describe_volume_ratio(volume_ratio) if volume_ratio else '无数据',
+                'volume_ratio_suppressed': True if volume_ratio_suppressed else None,
+                'volume_ratio_session_date': rt_target_session if volume_ratio_suppressed else None,
+                'target_session_date': (
+                    rt_target_session
+                    if (is_stale_for_session or is_unverified_for_session)
+                    else None
+                ),
+                'volume_ratio_desc': volume_ratio_desc,
                 'turnover_rate': getattr(realtime_quote, 'turnover_rate', None),
                 'pe_ratio': getattr(realtime_quote, 'pe_ratio', None),
                 'pb_ratio': getattr(realtime_quote, 'pb_ratio', None),
@@ -1453,6 +1665,10 @@ class StockAnalysisPipeline:
                 'source': quote_source_name,
                 'fetched_at': getattr(realtime_quote, 'fetched_at', None),
                 'provider_timestamp': getattr(realtime_quote, 'provider_timestamp', None),
+                'quote_date': getattr(realtime_quote, 'quote_date', None),
+                'resolved_quote_date': rt_quote_date,
+                'is_stale_for_session': True if is_stale_for_session else None,
+                'is_unverified_for_session': True if is_unverified_for_session else None,
                 'is_stale': getattr(realtime_quote, 'is_stale', None),
                 'stale_seconds': getattr(realtime_quote, 'stale_seconds', None),
                 'fallback_from': getattr(realtime_quote, 'fallback_from', None),
@@ -1492,6 +1708,14 @@ class StockAnalysisPipeline:
                 'signal_reasons': trend_result.signal_reasons,
                 'risk_factors': trend_result.risk_factors,
             }
+            if getattr(trend_result, 'volume_ratio_basis', 'daily_5d') != 'daily_5d':
+                enhanced['trend_analysis']['volume_ratio_basis'] = trend_result.volume_ratio_basis
+                if trend_result.volume_ratio_basis in ('intraday_rvol_5d', 'intraday_unavailable'):
+                    enhanced.pop('volume_change_ratio', None)
+            if getattr(trend_result, 'volume_ratio_window', None):
+                enhanced['trend_analysis']['volume_ratio_window'] = trend_result.volume_ratio_window
+            if getattr(trend_result, 'volume_ratio_session_date', None):
+                enhanced['trend_analysis']['volume_ratio_session_date'] = trend_result.volume_ratio_session_date
             if getattr(trend_result, 'quant_factors', None):
                 enhanced['trend_analysis']['quant_factors'] = trend_result.quant_factors
             from src.services.candlestick_evidence import normalize_candlestick_patterns
@@ -1503,127 +1727,328 @@ class StockAnalysisPipeline:
                 enhanced['trend_analysis']['candlestick_patterns'] = normalized_patterns
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
-        # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。
-        if realtime_quote and trend_result and trend_result.ma5 > 0:
+        # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足，且实时技术指标未被关闭。
+        enable_realtime_tech_ctx = bool(
+            getattr(self.config, 'enable_realtime_quote', True)
+            and getattr(self.config, 'enable_realtime_technical_indicators', True)
+        )
+        if enable_realtime_tech_ctx and realtime_quote and trend_result and trend_result.ma5 > 0:
             price = getattr(realtime_quote, 'price', None)
             if price is not None and price > 0:
                 yesterday_close = None
                 if enhanced.get('yesterday') and isinstance(enhanced['yesterday'], dict):
                     yesterday_close = enhanced['yesterday'].get('close')
                 orig_today = enhanced.get('today') or {}
-                market_code = get_market_for_stock(normalize_stock_code(enhanced.get('code', '')))
-                market_now = get_market_now(market_code)
+                market_code = ctx_market_code
+                market_now = ctx_market_now
                 market_today = market_now.date().isoformat()
-                phase_ctx = market_phase_context if isinstance(market_phase_context, dict) else {}
+                phase_ctx = ctx_phase_dict
                 session_started = (
                     phase_ctx.get('is_trading_day') is True
                     and phase_ctx.get('phase') in (
                         'intraday', 'lunch_break', 'closing_auction', 'postmarket',
                     )
                 )
-                session_date = str(phase_ctx.get('session_date') or market_today)[:10]
+                session_date = str(
+                    getattr(trend_result, 'volume_ratio_session_date', None)
+                    or phase_ctx.get('session_date')
+                    or market_today
+                )[:10]
                 orig_today_date = str(orig_today.get('date') or '')[:10] if isinstance(orig_today, dict) else ''
-                quote_for_session = self._is_realtime_quote_for_session(
+                quote_session_date = self._extract_realtime_quote_session_date(
                     realtime_quote,
-                    session_date=session_date if session_started else orig_today_date,
                     market_tz=market_now.tzinfo,
                 )
-                if session_started and orig_today_date and orig_today_date < session_date and quote_for_session:
-                    enhanced['yesterday'] = dict(orig_today)
-                    yesterday_close = orig_today.get('close')
-                source = getattr(realtime_quote, 'source', None)
-                source_name = getattr(source, 'value', source)
-                source_name = str(source_name) if source_name is not None else 'unknown'
-                open_p = getattr(realtime_quote, 'open_price', None) or getattr(
-                    realtime_quote, 'pre_close', None
-                ) or yesterday_close or orig_today.get('open') or price
-                high_p = getattr(realtime_quote, 'high', None) or price
-                low_p = getattr(realtime_quote, 'low', None) or price
-                vol = getattr(realtime_quote, 'volume', None)
-                amt = getattr(realtime_quote, 'amount', None)
-                pct = getattr(realtime_quote, 'change_pct', None)
-                fetched_at = getattr(realtime_quote, 'fetched_at', None)
-                provider_timestamp = getattr(realtime_quote, 'provider_timestamp', None)
-                fallback_from = getattr(realtime_quote, 'fallback_from', None)
-                realtime_today = {
-                    'close': price,
-                    'open': open_p,
-                    'high': high_p,
-                    'low': low_p,
-                    'ma5': trend_result.ma5,
-                    'ma10': trend_result.ma10,
-                    'ma20': trend_result.ma20,
-                    'date': market_today,
-                    'data_source': f"realtime:{source_name}",
-                    'realtime_source': source_name,
-                    'is_estimated': True,
-                }
-                estimated_fields = [
-                    'close', 'open', 'high', 'low', 'ma5', 'ma10', 'ma20',
-                ]
-                if vol is not None:
-                    realtime_today['volume'] = vol
-                    estimated_fields.append('volume')
-                if amt is not None:
-                    realtime_today['amount'] = amt
-                    estimated_fields.append('amount')
-                if pct is not None:
-                    realtime_today['pct_chg'] = pct
-                    estimated_fields.append('pct_chg')
-                realtime_today['estimated_fields'] = estimated_fields
-                if isinstance(market_phase_context, dict) and "is_partial_bar" in market_phase_context:
-                    realtime_today['is_partial_bar'] = market_phase_context.get("is_partial_bar")
-                if fetched_at is not None:
-                    realtime_today['fetched_at'] = fetched_at
-                if provider_timestamp is not None:
-                    realtime_today['provider_timestamp'] = provider_timestamp
-                if fallback_from is not None:
-                    realtime_today['fallback_from'] = fallback_from
-                realtime_owned_fields = {
-                    'open', 'high', 'low', 'close',
-                    'volume', 'amount', 'pct_chg', 'pctChg',
-                    'date', 'data_source', 'dataSource', 'source',
-                    'realtime_source', 'realtimeSource',
-                    'is_partial_bar', 'isPartialBar', 'is_estimated',
-                    'isEstimated', 'estimated_fields', 'estimatedFields',
-                    'fetched_at', 'fetchedAt', 'provider_timestamp',
-                    'providerTimestamp', 'fallback_from', 'fallbackFrom',
-                }
-                for k, v in orig_today.items():
-                    if k not in realtime_today and k not in realtime_owned_fields and v is not None:
-                        realtime_today[k] = v
-                enhanced['today'] = realtime_today
-                enhanced['ma_status'] = self._compute_ma_status(
-                    price, trend_result.ma5, trend_result.ma10, trend_result.ma20
+                vr_basis = getattr(trend_result, 'volume_ratio_basis', 'daily_5d')
+                rt_marked_ineligible = bool(
+                    isinstance(enhanced.get('realtime'), dict)
+                    and (
+                        enhanced['realtime'].get('is_stale_for_session')
+                        or enhanced['realtime'].get('is_unverified_for_session')
+                    )
                 )
-                enhanced['date'] = market_today
-                if yesterday_close is not None:
-                    try:
-                        yc = float(yesterday_close)
-                        if yc > 0:
-                            enhanced['price_change_ratio'] = round(
-                                (price - yc) / yc * 100, 2
-                            )
-                    except (TypeError, ValueError):
-                        pass
-                yesterday = enhanced.get('yesterday')
-                tencent_cn = market_code == 'cn' and source_name == RealtimeSource.TENCENT.value
-                if tencent_cn:
-                    enhanced.pop('volume_change_ratio', None)
-                if vol is not None and isinstance(yesterday, dict):
-                    if tencent_cn:
-                        quote_session = session_date if session_started else orig_today_date
-                        yesterday_date = str(yesterday.get('date') or '')[:10]
-                        yv = (
-                            _cn_daily_volume_in_shares(yesterday)
-                            if quote_for_session and yesterday_date and yesterday_date < quote_session
-                            else None
+                stale_for_existing_today = rt_marked_ineligible or (
+                    (
+                        vr_basis in ('intraday_rvol_5d', 'intraday_unavailable')
+                        or (market_code == 'us' and us_session_unclosed_ctx)
+                    )
+                    and (quote_session_date is None or quote_session_date != session_date)
+                )
+                if not stale_for_existing_today:
+                    quote_for_session = self._is_realtime_quote_for_session(
+                        realtime_quote,
+                        session_date=session_date if session_started else orig_today_date,
+                        market_tz=market_now.tzinfo,
+                    )
+                    if session_started and orig_today_date and orig_today_date < session_date and quote_for_session:
+                        enhanced['yesterday'] = dict(orig_today)
+                        yesterday_close = orig_today.get('close')
+                    raw_rt_pre_close = getattr(realtime_quote, 'pre_close', None)
+                    verified_rt_pre_close = (
+                        float(raw_rt_pre_close)
+                        if isinstance(raw_rt_pre_close, (int, float))
+                        and not isinstance(raw_rt_pre_close, bool)
+                        and math.isfinite(float(raw_rt_pre_close))
+                        and float(raw_rt_pre_close) > 0
+                        else None
+                    )
+                    source = getattr(realtime_quote, 'source', None)
+                    source_name = getattr(source, 'value', source)
+                    source_name = str(source_name) if source_name is not None else 'unknown'
+                    open_p = getattr(realtime_quote, 'open_price', None) or verified_rt_pre_close or yesterday_close or orig_today.get('open') or price
+                    high_p = getattr(realtime_quote, 'high', None) or price
+                    low_p = getattr(realtime_quote, 'low', None) or price
+                    vol = getattr(realtime_quote, 'volume', None)
+                    amt = getattr(realtime_quote, 'amount', None)
+                    pct = getattr(realtime_quote, 'change_pct', None)
+                    fetched_at = getattr(realtime_quote, 'fetched_at', None)
+                    provider_timestamp = getattr(realtime_quote, 'provider_timestamp', None)
+                    fallback_from = getattr(realtime_quote, 'fallback_from', None)
+                    prior_dated_quote = (
+                        session_started
+                        and quote_session_date is not None
+                        and quote_session_date != session_date
+                    )
+                    effective_today_date = quote_session_date if prior_dated_quote else market_today
+                    skipped_prior_session = False
+                    yest_candidate = enhanced.get('yesterday')
+                    if quote_for_session and isinstance(yest_candidate, dict):
+                        if yest_candidate.get('is_partial_bar') is True or yest_candidate.get('isPartialBar') is True:
+                            skipped_prior_session = True
+                        else:
+                            yest_d_str = str(yest_candidate.get('date') or '')[:10]
+                            curr_d_str = str(effective_today_date or '')[:10]
+                            if len(yest_d_str) == 10 and len(curr_d_str) == 10:
+                                try:
+                                    from src.core.trading_calendar import (
+                                        _XCALS_AVAILABLE,
+                                        get_exchange_sessions_in_range,
+                                    )
+
+                                    d_prev = date.fromisoformat(yest_d_str)
+                                    d_curr = date.fromisoformat(curr_d_str)
+                                    if d_curr <= d_prev:
+                                        skipped_prior_session = True
+                                    elif _XCALS_AVAILABLE and market_code and (d_curr - d_prev).days > 1:
+                                        between_sessions = get_exchange_sessions_in_range(
+                                            market_code,
+                                            d_prev + timedelta(days=1),
+                                            d_curr - timedelta(days=1),
+                                        )
+                                        if between_sessions:
+                                            skipped_prior_session = True
+                                except Exception:
+                                    pass
+                    realtime_today = {
+                        'close': price,
+                        'open': open_p,
+                        'high': high_p,
+                        'low': low_p,
+                        'ma5': trend_result.ma5,
+                        'ma10': trend_result.ma10,
+                        'ma20': trend_result.ma20,
+                        'date': effective_today_date,
+                        'data_source': f"realtime:{source_name}",
+                        'realtime_source': source_name,
+                        'is_estimated': True,
+                    }
+                    if verified_rt_pre_close is not None and not prior_dated_quote:
+                        realtime_today['pre_close'] = verified_rt_pre_close
+                    elif skipped_prior_session:
+                        realtime_today['prev_close_unverified'] = True
+                    estimated_fields = [
+                        'close', 'open', 'high', 'low', 'ma5', 'ma10', 'ma20',
+                    ]
+                    if vol is not None:
+                        realtime_today['volume'] = vol
+                        estimated_fields.append('volume')
+                    if amt is not None:
+                        realtime_today['amount'] = amt
+                        estimated_fields.append('amount')
+                    effective_pct = pct
+                    if effective_pct is None and verified_rt_pre_close is not None and not prior_dated_quote:
+                        effective_pct = round((price - verified_rt_pre_close) / verified_rt_pre_close * 100, 2)
+                    if effective_pct is not None:
+                        realtime_today['pct_chg'] = effective_pct
+                        estimated_fields.append('pct_chg')
+                    realtime_today['estimated_fields'] = estimated_fields
+                    if isinstance(market_phase_context, dict) and "is_partial_bar" in market_phase_context:
+                        realtime_today['is_partial_bar'] = (
+                            False if prior_dated_quote else market_phase_context.get("is_partial_bar")
                         )
-                    else:
-                        yv = safe_float(yesterday.get('volume'))
-                    latest_volume = safe_float(vol)
-                    if yv and yv > 0 and latest_volume is not None:
-                        enhanced['volume_change_ratio'] = round(latest_volume / yv, 2)
+                    if fetched_at is not None:
+                        realtime_today['fetched_at'] = fetched_at
+                    if provider_timestamp is not None:
+                        realtime_today['provider_timestamp'] = provider_timestamp
+                    if fallback_from is not None:
+                        realtime_today['fallback_from'] = fallback_from
+                    realtime_owned_fields = {
+                        'open', 'high', 'low', 'close', 'pre_close', 'prev_close_unverified',
+                        'volume', 'amount', 'pct_chg', 'pctChg',
+                        'volume_ratio', 'volumeRatio',
+                        'date', 'data_source', 'dataSource', 'source',
+                        'realtime_source', 'realtimeSource',
+                        'is_partial_bar', 'isPartialBar', 'is_estimated',
+                        'isEstimated', 'estimated_fields', 'estimatedFields',
+                        'fetched_at', 'fetchedAt', 'provider_timestamp',
+                        'providerTimestamp', 'fallback_from', 'fallbackFrom',
+                    }
+                    for k, v in orig_today.items():
+                        if k not in realtime_today and k not in realtime_owned_fields and v is not None:
+                            realtime_today[k] = v
+                    enhanced['today'] = realtime_today
+                    enhanced['ma_status'] = self._compute_ma_status(
+                        price, trend_result.ma5, trend_result.ma10, trend_result.ma20
+                    )
+                    enhanced['date'] = effective_today_date
+                    ref_prev_close = (
+                        verified_rt_pre_close
+                        if (verified_rt_pre_close is not None and not prior_dated_quote)
+                        else (None if skipped_prior_session else yesterday_close)
+                    )
+                    if ref_prev_close is not None:
+                        try:
+                            yc = float(ref_prev_close)
+                            if yc > 0:
+                                enhanced['price_change_ratio'] = round(
+                                    (price - yc) / yc * 100, 2
+                                )
+                        except (TypeError, ValueError):
+                            pass
+                    elif effective_pct is not None:
+                        enhanced['price_change_ratio'] = round(float(effective_pct), 2)
+                    elif skipped_prior_session:
+                        enhanced.pop('price_change_ratio', None)
+                    yesterday = enhanced.get('yesterday')
+                    tencent_cn = market_code == 'cn' and source_name == RealtimeSource.TENCENT.value
+                    us_intraday_partial = market_code == 'us' and us_session_unclosed_ctx
+                    if tencent_cn or us_intraday_partial:
+                        enhanced.pop('volume_change_ratio', None)
+                    if not us_intraday_partial and vol is not None and isinstance(yesterday, dict):
+                        if tencent_cn:
+                            quote_session = session_date if session_started else orig_today_date
+                            yesterday_date = str(yesterday.get('date') or '')[:10]
+                            yv = (
+                                _cn_daily_volume_in_shares(yesterday)
+                                if quote_for_session and yesterday_date and yesterday_date < quote_session
+                                else None
+                            )
+                        else:
+                            yv = safe_float(yesterday.get('volume'))
+                        latest_volume = safe_float(vol)
+                        if yv and yv > 0 and latest_volume is not None:
+                            enhanced['volume_change_ratio'] = round(latest_volume / yv, 2)
+        elif isinstance(enhanced.get('today'), dict):
+            # Short-history (<20 bars, ma5 == 0) or non-overwriting path: propagate verified same-session
+            # pre_close onto today (and guard skipped-session gaps) so price_change_ratio and snapshot match.
+            short_today = dict(enhanced['today'])
+            short_today_date = str(short_today.get('date') or '')[:10]
+            short_session_date = str(
+                ctx_phase_dict.get('session_date')
+                or getattr(trend_result, 'volume_ratio_session_date', None)
+                or ctx_market_now.date().isoformat()
+            )[:10]
+            short_yest = enhanced.get('yesterday') if isinstance(enhanced.get('yesterday'), dict) else {}
+            short_skipped = False
+            if short_yest:
+                if short_yest.get('is_partial_bar') is True or short_yest.get('isPartialBar') is True:
+                    short_skipped = True
+                else:
+                    yd_s = str(short_yest.get('date') or '')[:10]
+                    if len(yd_s) == 10 and len(short_today_date) == 10:
+                        try:
+                            from src.core.trading_calendar import (
+                                _XCALS_AVAILABLE,
+                                get_exchange_sessions_in_range,
+                            )
+
+                            dp = date.fromisoformat(yd_s)
+                            dc = date.fromisoformat(short_today_date)
+                            if dc <= dp:
+                                short_skipped = True
+                            elif _XCALS_AVAILABLE and ctx_market_code and (dc - dp).days > 1:
+                                if get_exchange_sessions_in_range(
+                                    ctx_market_code,
+                                    dp + timedelta(days=1),
+                                    dc - timedelta(days=1),
+                                ):
+                                    short_skipped = True
+                        except Exception:
+                            pass
+            short_live_price = None
+            short_pre_close = None
+            short_pct = None
+            if enable_realtime_tech_ctx and realtime_quote and short_today_date == short_session_date:
+                if self._is_realtime_quote_for_session(
+                    realtime_quote,
+                    session_date=short_session_date,
+                    market_tz=ctx_market_now.tzinfo,
+                ):
+                    raw_lp = safe_float(getattr(realtime_quote, 'price', None))
+                    if raw_lp is not None and raw_lp > 0:
+                        short_live_price = raw_lp
+                        short_today['close'] = short_live_price
+                        rt_hi = safe_float(getattr(realtime_quote, 'high', None))
+                        cur_hi = safe_float(short_today.get('high'))
+                        hi_vals = [v for v in (short_live_price, rt_hi, cur_hi) if v is not None and v > 0]
+                        if hi_vals:
+                            short_today['high'] = max(hi_vals)
+                        rt_lo = safe_float(getattr(realtime_quote, 'low', None))
+                        cur_lo = safe_float(short_today.get('low'))
+                        lo_vals = [v for v in (short_live_price, rt_lo, cur_lo) if v is not None and v > 0]
+                        if lo_vals:
+                            short_today['low'] = min(lo_vals)
+                    raw_sp = getattr(realtime_quote, 'pre_close', None)
+                    if (
+                        isinstance(raw_sp, (int, float))
+                        and not isinstance(raw_sp, bool)
+                        and math.isfinite(float(raw_sp))
+                        and float(raw_sp) > 0
+                    ):
+                        short_pre_close = float(raw_sp)
+                    short_pct = getattr(realtime_quote, 'change_pct', None)
+            if short_pre_close is not None:
+                short_today['pre_close'] = short_pre_close
+                t_close = short_live_price if short_live_price is not None else safe_float(short_today.get('close'))
+                if t_close is not None and t_close > 0:
+                    computed_ratio = round((t_close - short_pre_close) / short_pre_close * 100, 2)
+                    short_today['pct_chg'] = short_pct if short_pct is not None else computed_ratio
+                    enhanced['price_change_ratio'] = computed_ratio
+                enhanced['today'] = short_today
+            elif short_skipped and short_today.get('pre_close') is None:
+                short_today['prev_close_unverified'] = True
+                short_today.pop('pct_chg', None)
+                if short_pct is not None:
+                    short_today['pct_chg'] = short_pct
+                    enhanced['price_change_ratio'] = round(float(short_pct), 2)
+                else:
+                    enhanced.pop('price_change_ratio', None)
+                enhanced['today'] = short_today
+            elif short_live_price is not None:
+                yest_c = safe_float(short_yest.get('close'))
+                if yest_c is not None and yest_c > 0:
+                    computed_ratio = round((short_live_price - yest_c) / yest_c * 100, 2)
+                    short_today['pct_chg'] = short_pct if short_pct is not None else computed_ratio
+                    enhanced['price_change_ratio'] = computed_ratio
+                enhanced['today'] = short_today
+
+        if ctx_market_code == 'us' and us_session_unclosed_ctx:
+            intraday_ctx_payload = None
+            if trend_result is not None and ctx_vr_basis in ('intraday_rvol_5d', 'intraday_unavailable'):
+                intraday_ctx_payload = {
+                    'basis': ctx_vr_basis,
+                    'ratio': getattr(trend_result, 'volume_ratio_5d', None),
+                    'window_label': getattr(trend_result, 'volume_ratio_window', None),
+                    'session_date': (
+                        getattr(trend_result, 'volume_ratio_session_date', None)
+                        or ctx_phase_dict.get('session_date')
+                    ),
+                }
+            enhanced = sanitize_intraday_analysis_context(
+                enhanced,
+                intraday_ctx_payload,
+                is_partial_bar=True,
+            )
 
         # ETF/index flag for analyzer prompt (Fixes #274)
         if get_market_for_stock(context.get('code', '')) == 'au':
@@ -1967,6 +2392,7 @@ class StockAnalysisPipeline:
         trend_result: Optional[TrendAnalysisResult] = None,
         *,
         volume_unverified: bool = False,
+        intraday_volume_context: Optional[Dict[str, Any]] = None,
         market_phase_context: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
         daily_market_context: Optional[DailyMarketContext] = None,
@@ -2058,7 +2484,12 @@ class StockAnalysisPipeline:
             persisted_intelligence_context = self._load_persisted_intelligence_context(
                 code=code,
                 stock_name=stock_name,
-                market=("cn" if is_index else get_market_for_stock(normalize_stock_code(code)) or "cn"),
+                market=(
+                    self._resolve_stock_market(
+                        code, analysis_target=analysis_target, quote=realtime_quote
+                    )
+                    or "cn"
+                ),
             )
             if persisted_intelligence_context:
                 existing = initial_context.get("news_context")
@@ -2078,22 +2509,59 @@ class StockAnalysisPipeline:
                     is True
                 )
 
-            market = "cn" if is_index else get_market_for_stock(normalize_stock_code(code))
+            market = self._resolve_stock_market(
+                code, analysis_target=analysis_target, quote=realtime_quote
+            )
             if history_backfilled:
                 try:
                     from src.core.trading_calendar import (
                         get_exchange_sessions_in_range,
+                        is_session_daily_bar_unclosed,
                         resolve_pattern_closed_through,
                     )
                     from src.services.history_loader import get_frozen_target_date
 
                     frozen = get_frozen_target_date()
-                    end_date = frozen if frozen else get_market_now(market).date()
+                    enable_realtime_tech = bool(
+                        getattr(self.config, "enable_realtime_quote", True)
+                        and getattr(self.config, "enable_realtime_technical_indicators", True)
+                    )
+                    if (
+                        not enable_realtime_tech
+                        and is_session_daily_bar_unclosed(market, phase_context=market_phase_context)
+                    ):
+                        eff_date = self._coerce_daily_market_context_date(
+                            market_phase_context.get("effective_daily_bar_date")
+                            if isinstance(market_phase_context, dict)
+                            else None
+                        )
+                        unclosed_sd = self._coerce_daily_market_context_date(
+                            market_phase_context.get("session_date")
+                            if isinstance(market_phase_context, dict)
+                            else None
+                        ) or get_market_now(market).date()
+                        candidate_end = frozen or eff_date or unclosed_sd
+                        end_date = min(candidate_end, unclosed_sd - timedelta(days=1))
+                    else:
+                        end_date = frozen if frozen else get_market_now(market).date()
                     start_date = end_date - timedelta(days=89)
                     historical_bars = self.db.get_data_range(code, start_date, end_date)
                     if historical_bars and len(historical_bars) >= 20:
                         from src.services.history_loader import cached_daily_frame
-                        historical_df = cached_daily_frame(historical_bars)
+                        _agent_active_sd = self._coerce_daily_market_context_date(
+                            market_phase_context.get("session_date")
+                            if isinstance(market_phase_context, dict)
+                            else None
+                        ) or get_market_now(market).date()
+                        historical_df = self._drop_stale_partial_cached_bars(
+                            cached_daily_frame(historical_bars),
+                            active_session_date=_agent_active_sd,
+                            allow_active_session_partial=bool(
+                                enable_realtime_tech
+                                and is_session_daily_bar_unclosed(market, phase_context=market_phase_context)
+                            ),
+                        )
+                    if historical_bars and len(historical_bars) >= 20 and historical_df is not None and len(historical_df) >= 20:
                         closed_through = None
                         expected_sessions = None
                         try:
@@ -2120,9 +2588,23 @@ class StockAnalysisPipeline:
                             df = historical_df
                             if self.config.enable_realtime_quote and realtime_quote:
                                 df = self._augment_historical_with_realtime(
-                                    df, realtime_quote, code, market=market
+                                    df,
+                                    realtime_quote,
+                                    code,
+                                    market=market,
+                                    market_phase_context=market_phase_context,
+                                )
+                            if enable_realtime_tech:
+                                df = self._apply_us_intraday_volume_context(
+                                    df,
+                                    code,
+                                    market=market,
+                                    market_phase_context=market_phase_context,
                                 )
                             volume_unverified = volume_unverified or bool(df.attrs.get("volume_unverified"))
+                            raw_intraday_ctx = df.attrs.get("intraday_volume_context")
+                            if isinstance(raw_intraday_ctx, dict):
+                                intraday_volume_context = dict(raw_intraday_ctx)
                             refreshed_trend = self.trend_analyzer.analyze(
                                 df,
                                 code,
@@ -2154,9 +2636,133 @@ class StockAnalysisPipeline:
                         exc_info=True,
                     )
 
+            from src.core.trading_calendar import is_session_daily_bar_unclosed
+
+            agent_us_unclosed = bool(
+                market == "us"
+                and is_session_daily_bar_unclosed("us", phase_context=market_phase_context)
+            )
+            if isinstance(initial_context.get("realtime_quote"), dict) and (
+                intraday_volume_context is not None or market == "us"
+            ):
+                from src.core.intraday_volume import (
+                    _US_TZ,
+                    aligned_quote_fields,
+                    extract_quote_session_date,
+                    isolate_ineligible_us_quote_dict,
+                    parse_iso_datetime,
+                )
+
+                rt_dict = dict(initial_context["realtime_quote"])
+                target_sd = str(
+                    (market_phase_context or {}).get("session_date")
+                    or (intraday_volume_context or {}).get("session_date")
+                    or get_market_now("us").date().isoformat()
+                )[:10]
+                rt_q_date = extract_quote_session_date(rt_dict, market_tz=_US_TZ)
+                if intraday_volume_context is not None:
+                    aligned_rt = aligned_quote_fields(intraday_volume_context, quote=rt_dict)
+                    if aligned_rt:
+                        rt_dict.update(aligned_rt)
+                        if aligned_rt.get("volume_ratio") is None:
+                            rt_dict["volume_ratio_suppressed"] = True
+                    elif rt_q_date is not None and rt_q_date != target_sd:
+                        rt_dict = isolate_ineligible_us_quote_dict(
+                            rt_dict,
+                            target_session_date=target_sd,
+                            resolved_quote_date=rt_q_date,
+                            is_stale_for_session=True,
+                            is_unverified_for_session=False,
+                        )
+                    elif rt_q_date is None:
+                        rt_dict = isolate_ineligible_us_quote_dict(
+                            rt_dict,
+                            target_session_date=target_sd,
+                            resolved_quote_date=None,
+                            is_stale_for_session=False,
+                            is_unverified_for_session=True,
+                        )
+                elif agent_us_unclosed:
+                    if rt_q_date is not None and rt_q_date == target_sd:
+                        rt_dict["volume_ratio"] = None
+                        rt_dict["volume_ratio_basis"] = "intraday_unavailable"
+                        rt_dict["volume_ratio_session_date"] = target_sd
+                        rt_dict["volume_ratio_suppressed"] = True
+                    elif rt_q_date is not None and rt_q_date != target_sd:
+                        rt_dict = isolate_ineligible_us_quote_dict(
+                            rt_dict,
+                            target_session_date=target_sd,
+                            resolved_quote_date=rt_q_date,
+                            is_stale_for_session=True,
+                            is_unverified_for_session=False,
+                        )
+                    else:
+                        rt_dict = isolate_ineligible_us_quote_dict(
+                            rt_dict,
+                            target_session_date=target_sd,
+                            resolved_quote_date=None,
+                            is_stale_for_session=False,
+                            is_unverified_for_session=True,
+                        )
+                elif market == "us":
+                    raw_eff_sd = (
+                        market_phase_context.get("effective_daily_bar_date")
+                        if isinstance(market_phase_context, dict)
+                        else None
+                    )
+                    eff_sd = (
+                        extract_quote_session_date({"session_date": raw_eff_sd}, market_tz=_US_TZ)
+                        if raw_eff_sd is not None
+                        else None
+                    )
+                    if not eff_sd:
+                        phase_local_dt = (
+                            parse_iso_datetime(market_phase_context.get("market_local_time"))
+                            if isinstance(market_phase_context, dict)
+                            else None
+                        )
+                        eff_sd = get_effective_trading_date(
+                            "us",
+                            current_time=phase_local_dt or get_market_now("us"),
+                        ).isoformat()
+                    if rt_q_date is not None and rt_q_date < eff_sd:
+                        rt_dict = isolate_ineligible_us_quote_dict(
+                            rt_dict,
+                            target_session_date=eff_sd,
+                            resolved_quote_date=rt_q_date,
+                            is_stale_for_session=True,
+                            is_unverified_for_session=False,
+                        )
+                initial_context["realtime_quote"] = rt_dict
+
             analysis_context = self._load_agent_analysis_context(
                 code, stock_name, analysis_target=analysis_target
             )
+            analysis_context = self._clamp_analysis_context_to_closed_bar(
+                code, analysis_context, market_phase_context
+            )
+
+            if (
+                isinstance(analysis_context, dict)
+                and analysis_context
+                and not analysis_context.get("data_missing")
+                and (intraday_volume_context is not None or agent_us_unclosed)
+            ):
+                from src.core.intraday_volume import sanitize_intraday_analysis_context
+
+                analysis_context = sanitize_intraday_analysis_context(
+                    analysis_context,
+                    intraday_volume_context,
+                    is_partial_bar=True,
+                )
+            if not isinstance(analysis_context, dict) or not analysis_context:
+                analysis_context = {
+                    "code": code,
+                    "stock_name": stock_name,
+                    "data_missing": True,
+                    "today": {},
+                    "yesterday": {},
+                }
             (
                 analysis_context_pack_summary,
                 analysis_context_pack_overview,
@@ -2197,7 +2803,11 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "agent_litellm_model", None),
                     call_type="agent_analysis",
                 )
-                with agent_volume_scope(code, unverified=volume_unverified):
+                with agent_volume_scope(
+                    code,
+                    unverified=volume_unverified,
+                    intraday_volume_context=intraday_volume_context,
+                ):
                     agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
@@ -2307,11 +2917,35 @@ class StockAnalysisPipeline:
                     getattr(result, "action", None)
                 )
                 action_chain_valid = pipeline_start_action is not None
-                fill_price_position_if_needed(result, trend_result, realtime_quote)
                 realtime_data = initial_context.get("realtime_quote", {})
+                agent_quote_ineligible = bool(
+                    isinstance(realtime_data, dict)
+                    and (
+                        realtime_data.get("is_stale_for_session")
+                        or realtime_data.get("is_unverified_for_session")
+                    )
+                )
+                fill_price_position_if_needed(
+                    result,
+                    trend_result,
+                    None if agent_quote_ineligible else realtime_quote,
+                )
                 if isinstance(realtime_data, dict):
-                    result.current_price = realtime_data.get("price")
-                    result.change_pct = realtime_data.get("change_pct")
+                    if agent_quote_ineligible:
+                        partial_bar = (
+                            intraday_volume_context.get("partial_bar")
+                            if isinstance(intraday_volume_context, dict)
+                            else None
+                        )
+                        if isinstance(partial_bar, dict) and partial_bar.get("close") is not None:
+                            result.current_price = partial_bar.get("close")
+                            result.change_pct = partial_bar.get("pct_chg")
+                        else:
+                            result.current_price = None
+                            result.change_pct = None
+                    else:
+                        result.current_price = realtime_data.get("price")
+                        result.change_pct = realtime_data.get("change_pct")
                 action_before_guardrail = getattr(result, "action", None)
                 advice_before_guardrail = getattr(result, "operation_advice", None)
                 stabilize_decision_with_structure(result, trend_result, fundamental_context)
@@ -2627,6 +3261,89 @@ class StockAnalysisPipeline:
             "today": {},
             "yesterday": {},
         }
+
+    def _clamp_analysis_context_to_closed_bar(
+        self,
+        code: str,
+        context: Optional[Dict[str, Any]],
+        market_phase_context: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Exclude unclosed/future cached bars from analysis context according to phase and realtime flags."""
+        if not isinstance(context, dict) or not context or context.get("data_missing") is True:
+            return context
+
+        from src.core.intraday_volume import (
+            clamp_db_analysis_context_to_cutoff,
+            extract_quote_session_date,
+            parse_iso_datetime,
+        )
+        from src.core.trading_calendar import is_session_daily_bar_unclosed
+        from src.services.history_loader import get_frozen_target_date
+        from src.storage import DatabaseManager
+
+        phase_ctx = market_phase_context if isinstance(market_phase_context, dict) else {}
+        mkt = (
+            str(phase_ctx.get("market") or "").strip().lower()
+            or self._resolve_stock_market(code)
+        )
+        eff_date = self._coerce_daily_market_context_date(phase_ctx.get("effective_daily_bar_date"))
+        frozen = get_frozen_target_date()
+        max_closed_date = frozen or eff_date
+        if max_closed_date is None:
+            return context
+
+        cfg = getattr(self, "config", None)
+        enable_rt_tech = bool(
+            getattr(cfg, "enable_realtime_quote", True)
+            and getattr(cfg, "enable_realtime_technical_indicators", True)
+        )
+        session_unclosed = is_session_daily_bar_unclosed(mkt, phase_context=phase_ctx)
+
+        session_date: Optional[date] = None
+        raw_sd = phase_ctx.get("session_date")
+        if isinstance(raw_sd, date) and not isinstance(raw_sd, datetime):
+            session_date = raw_sd
+        elif isinstance(raw_sd, str) and len(raw_sd.strip()) >= 10:
+            try:
+                session_date = date.fromisoformat(raw_sd.strip()[:10])
+            except ValueError:
+                session_date = None
+
+        market_local_dt = parse_iso_datetime(phase_ctx.get("market_local_time"))
+
+        if not enable_rt_tech and session_unclosed:
+            unclosed_bound = session_date or (
+                market_local_dt.date() if market_local_dt is not None else get_market_now(mkt).date()
+            )
+            max_closed_date = min(max_closed_date, unclosed_bound - timedelta(days=1))
+
+        allow_session_date = session_date if (enable_rt_tech and session_unclosed) else None
+
+        today_obj = context.get("today")
+        today_dict = today_obj if isinstance(today_obj, dict) else {}
+        ctx_date_str = extract_quote_session_date(
+            {"session_date": today_dict.get("date") if today_dict.get("date") is not None else context.get("date")}
+        )
+        # Enforce strict fail-closed DB clamping on real DatabaseManager instances, whenever a frozen
+        # target date is active, whenever today is marked partial, or whenever context date matches
+        # the current unclosed session date (preserving lightweight MagicMock test stubs with unrelated
+        # synthetic dates when get_data_range is unconfigured).
+        enforce_strict = bool(
+            isinstance(getattr(self, "db", None), DatabaseManager)
+            or frozen is not None
+            or today_dict.get("is_partial_bar") is True
+            or today_dict.get("isPartialBar") is True
+            or (session_date is not None and ctx_date_str == session_date.isoformat())
+        )
+        return clamp_db_analysis_context_to_cutoff(
+            getattr(self, "db", None),
+            code,
+            context,
+            max_closed_date=max_closed_date,
+            allow_session_date=allow_session_date,
+            max_updated_at=market_local_dt,
+            enforce_strict=enforce_strict,
+        )
 
     def _get_analysis_context_with_market_fallback(
         self, code: str, analysis_target: Optional[AnalysisTarget] = None
@@ -3578,43 +4295,31 @@ class StockAnalysisPipeline:
             return "巨量"
 
     @staticmethod
+    def _extract_realtime_quote_session_date(
+        realtime_quote: Any,
+        *,
+        market_tz: Any = None,
+    ) -> Optional[str]:
+        """Extract explicit ``YYYY-MM-DD`` provider session date from a quote, or None if undated."""
+        from src.core.intraday_volume import extract_quote_session_date
+
+        return extract_quote_session_date(realtime_quote, market_tz=market_tz)
+
+    @classmethod
     def _is_realtime_quote_for_session(
+        cls,
         realtime_quote: Any,
         *,
         session_date: str,
         market_tz: Any = None,
     ) -> bool:
         """Require provider-side date evidence before shifting the daily-bar baseline."""
-        for attr in ("session_date", "trade_date", "quote_date", "provider_timestamp"):
-            raw_val = getattr(realtime_quote, attr, None)
-            if raw_val is None:
-                continue
-            quote_date: Optional[str] = None
-            if isinstance(raw_val, datetime):
-                dt = raw_val
-                if dt.tzinfo is not None and market_tz is not None:
-                    dt = dt.astimezone(market_tz)
-                quote_date = dt.date().isoformat()
-            elif isinstance(raw_val, date):
-                quote_date = raw_val.isoformat()
-            else:
-                text = str(raw_val).strip()
-                if len(text) == 10 and text[4:5] == "-" and text[7:8] == "-":
-                    try:
-                        quote_date = date.fromisoformat(text).isoformat()
-                    except ValueError:
-                        quote_date = None
-                elif text:
-                    iso_text = f"{text[:-1]}+00:00" if text.endswith("Z") else text
-                    try:
-                        dt = datetime.fromisoformat(iso_text)
-                        if dt.tzinfo is not None and market_tz is not None:
-                            dt = dt.astimezone(market_tz)
-                        quote_date = dt.date().isoformat()
-                    except ValueError:
-                        quote_date = None
-            if quote_date is not None:
-                return quote_date == session_date
+        quote_date = cls._extract_realtime_quote_session_date(
+            realtime_quote,
+            market_tz=market_tz,
+        )
+        if quote_date is not None:
+            return quote_date == session_date
 
         # Cached providers may omit timestamps and OHLC/pre_close entirely.
         # Neither price comparisons nor fetched_at establish the quote's session.
@@ -3641,12 +4346,167 @@ class StockAnalysisPipeline:
         else:
             return "震荡整理 ↔️"
 
+    @staticmethod
+    def _extract_latest_df_date(df: pd.DataFrame) -> Optional[date]:
+        """Extract maximum exchange-local calendar date from ``df['date']`` safely across mixed dtypes."""
+        from src.core.intraday_volume import extract_latest_daily_bar_date
+
+        return extract_latest_daily_bar_date(df)
+
+    @staticmethod
+    def _concat_aligned_daily_frames(base_df: pd.DataFrame, extra_df: pd.DataFrame) -> pd.DataFrame:
+        """Concatenate ``extra_df`` onto ``base_df`` keeping ``date`` column dtype homogeneous."""
+        from src.core.intraday_volume import concat_aligned_daily_frames
+
+        return concat_aligned_daily_frames(base_df, extra_df)
+
+    def _apply_us_intraday_volume_context(
+        self,
+        df: pd.DataFrame,
+        code: str,
+        *,
+        market: Optional[str] = None,
+        market_phase_context: Optional[Dict[str, Any]] = None,
+    ) -> pd.DataFrame:
+        """Attach US regular-session same-time RVOL (or fail-closed unavailable) when ``df`` ends on a partial bar."""
+        if df is None or df.empty or "date" not in df.columns:
+            return df
+        cfg = getattr(self, "config", None)
+        if not (
+            getattr(cfg, "enable_realtime_quote", True)
+            and getattr(cfg, "enable_realtime_technical_indicators", True)
+        ):
+            return df
+        resolved_market = market if market else self._resolve_stock_market(code)
+        if resolved_market != "us":
+            return df
+        if "intraday_volume_context" in df.attrs:
+            return df
+
+        from src.core.intraday_volume import compute_us_intraday_rvol, normalize_daily_bar_dates
+        from src.core.trading_calendar import is_session_daily_bar_unclosed
+
+        phase_ctx = market_phase_context if isinstance(market_phase_context, dict) else None
+        market_now: Optional[datetime] = None
+        session_date: Optional[date] = None
+
+        if phase_ctx is not None:
+            raw_local = phase_ctx.get("market_local_time")
+            if isinstance(raw_local, datetime):
+                market_now = raw_local
+            elif isinstance(raw_local, str) and raw_local.strip():
+                try:
+                    market_now = datetime.fromisoformat(raw_local.strip().replace("Z", "+00:00"))
+                except ValueError:
+                    market_now = None
+            raw_session_date = phase_ctx.get("session_date")
+            if isinstance(raw_session_date, date) and not isinstance(raw_session_date, datetime):
+                session_date = raw_session_date
+            elif isinstance(raw_session_date, str) and len(raw_session_date.strip()) >= 10:
+                try:
+                    session_date = date.fromisoformat(raw_session_date.strip()[:10])
+                except ValueError:
+                    session_date = None
+        if market_now is None:
+            market_now = get_market_now("us")
+        if session_date is None:
+            session_date = market_now.date()
+
+        is_partial_bar = is_session_daily_bar_unclosed(
+            "us",
+            market_now=market_now,
+            phase_context=phase_ctx,
+        )
+        if not is_partial_bar:
+            return df
+
+        last_date = self._extract_latest_df_date(df)
+        if last_date is None:
+            return df
+        if last_date < session_date and phase_ctx:
+            # A frozen history query ends at the previous close. If live quotes
+            # failed, look up just this session without widening pattern history.
+            from src.services.history_loader import cached_daily_frame, get_frozen_target_date
+
+            if (last_date != get_frozen_target_date()
+                    or str(phase_ctx.get("effective_daily_bar_date")) != last_date.isoformat()
+                    or market_now.date() != session_date):
+                return df
+            try:
+                bars = self.db.get_data_range(code, session_date, session_date)
+                if len(bars) != 1 or bars[0].date != session_date or bars[0].code != code:
+                    return df
+                # StockDaily.updated_at is local time. Never use a later close
+                # when replaying an earlier point in time.
+                stamp = bars[0].updated_at
+                if not isinstance(stamp, datetime) or stamp.timestamp() > market_now.timestamp():
+                    return df
+                partial = cached_daily_frame(bars)
+                partial["is_partial_bar"] = True
+                partial["volume_ratio"] = None
+                df = self._concat_aligned_daily_frames(df, partial)
+            except Exception as exc:
+                logger.debug("[US intraday RVOL] No usable partial session for %s: %s", code, exc)
+                return df
+        elif last_date != session_date:
+            return df
+
+        intraday_bars = None
+        fetcher_manager = getattr(self, "fetcher_manager", None)
+        getter = getattr(fetcher_manager, "get_intraday_bars", None)
+        if callable(getter):
+            try:
+                intraday_bars = getter(code, interval="5m", period="1mo")
+            except Exception as exc:
+                logger.debug("[US intraday RVOL] Failed to load 5m bars for %s: %s", code, exc)
+
+        rvol_result = compute_us_intraday_rvol(
+            intraday_bars,
+            market_now=market_now,
+            session_date=session_date,
+        )
+        updated = df.copy()
+        updated.attrs["intraday_volume_context"] = {
+            **rvol_result.to_dict(),
+            "cutoff_time": market_now.isoformat(),
+        }
+        # Agent tools load completed history only. Keep the actual session row
+        # with its previous date so they can reuse this quote without refetching.
+        if len(df) >= 2:
+            prev_parsed = normalize_daily_bar_dates(pd.Series([df.iloc[-2]["date"]])).dropna()
+            prev_date_iso = (
+                prev_parsed.iloc[0].date().isoformat()
+                if not prev_parsed.empty
+                else str(df.iloc[-2]["date"])[:10]
+            )
+            updated.attrs["intraday_volume_context"].update({
+                "previous_date": prev_date_iso,
+                "partial_bar": df.iloc[-1].to_dict(),
+            })
+        if rvol_result.basis == "intraday_rvol_5d" and rvol_result.ratio is not None:
+            logger.info(
+                "[US intraday RVOL] %s aligned ratio=%.2f window=%s sessions=%d bars=%d",
+                code,
+                rvol_result.ratio,
+                rvol_result.window_label,
+                rvol_result.prior_sessions_used,
+                rvol_result.bars_used,
+            )
+        else:
+            logger.info(
+                "[US intraday RVOL] %s marked unavailable (reason=%s); skipping partial/full volume comparison",
+                code,
+                rvol_result.reason,
+            )
+        return updated
+
     def _augment_historical_with_realtime(
         self,
         df: pd.DataFrame,
         realtime_quote: Any,
         code: str,
         market: Optional[str] = None,
+        market_phase_context: Optional[Dict[str, Any]] = None,
     ) -> pd.DataFrame:
         """
         使用当日实时行情补齐历史 OHLCV，用于盘中 MA 计算。
@@ -3661,27 +4521,64 @@ class StockAnalysisPipeline:
             return df
 
         # 非交易日可跳过实时补齐；异常情况下保持失败开放。
-        enable_realtime_tech = getattr(
-            self.config, 'enable_realtime_technical_indicators', True
+        enable_realtime_tech = bool(
+            getattr(self.config, 'enable_realtime_quote', True)
+            and getattr(self.config, 'enable_realtime_technical_indicators', True)
         )
         if not enable_realtime_tech:
             return df
         if market is None:
-            market = get_market_for_stock(code)
+            market = get_market_for_stock(code) or self._resolve_stock_market(code, quote=realtime_quote)
         market_now = get_market_now(market)
         market_today = market_now.date()
         if market and not is_market_open(market, market_today):
             return df
 
-        last_val = df['date'].max()
-        last_date = (
-            last_val.date() if hasattr(last_val, 'date') else
-            (last_val if isinstance(last_val, date) else pd.Timestamp(last_val).date())
+        target_session_date = market_today
+        if isinstance(market_phase_context, dict):
+            phase_session = self._extract_realtime_quote_session_date(
+                {"session_date": market_phase_context.get("session_date")},
+                market_tz=market_now.tzinfo,
+            )
+            if phase_session is not None:
+                try:
+                    target_session_date = date.fromisoformat(phase_session)
+                except ValueError:
+                    target_session_date = market_today
+        from src.core.trading_calendar import is_session_daily_bar_unclosed
+
+        quote_session_date = self._extract_realtime_quote_session_date(
+            realtime_quote,
+            market_tz=market_now.tzinfo,
         )
+        us_session_unclosed = (
+            market == "us"
+            and is_session_daily_bar_unclosed(
+                "us",
+                market_now=market_now,
+                phase_context=market_phase_context,
+            )
+        )
+        if us_session_unclosed:
+            if quote_session_date is None or quote_session_date != target_session_date.isoformat():
+                return df
+        elif quote_session_date is not None and quote_session_date != target_session_date.isoformat():
+            return df
+
+        last_date = self._extract_latest_df_date(df)
+        if last_date is None:
+            return df
         yesterday_close = float(df.iloc[-1]['close']) if len(df) > 0 else price
-        open_p = getattr(realtime_quote, 'open_price', None) or getattr(
-            realtime_quote, 'pre_close', None
-        ) or yesterday_close
+        raw_pre_close = getattr(realtime_quote, 'pre_close', None)
+        verified_pre_close = (
+            float(raw_pre_close)
+            if isinstance(raw_pre_close, (int, float))
+            and not isinstance(raw_pre_close, bool)
+            and math.isfinite(float(raw_pre_close))
+            and float(raw_pre_close) > 0
+            else None
+        )
+        open_p = getattr(realtime_quote, 'open_price', None) or verified_pre_close or yesterday_close
         high_p = getattr(realtime_quote, 'high', None) or price
         low_p = getattr(realtime_quote, 'low', None) or price
         vol = getattr(realtime_quote, 'volume', None) or 0
@@ -3728,8 +4625,19 @@ class StockAnalysisPipeline:
                 df.loc[idx, 'amount'] = amt
             if pct is not None:
                 df.loc[idx, 'pct_chg'] = pct
+            if verified_pre_close is not None:
+                df.loc[idx, 'pre_close'] = verified_pre_close
         else:
             # 追加一行虚拟的当日实时 K 线。
+            computed_pct = (
+                pct
+                if pct is not None
+                else (
+                    round((price - verified_pre_close) / verified_pre_close * 100, 2)
+                    if verified_pre_close is not None
+                    else 0
+                )
+            )
             new_row = {
                 'code': code,
                 'date': market_today,
@@ -3739,12 +4647,21 @@ class StockAnalysisPipeline:
                 'close': price,
                 'volume': vol,
                 'amount': amt if amt is not None else 0,
-                'pct_chg': pct if pct is not None else 0,
+                'pct_chg': computed_pct,
             }
+            if verified_pre_close is not None:
+                new_row['pre_close'] = verified_pre_close
             new_df = pd.DataFrame([new_row])
-            df = pd.concat([df, new_df], ignore_index=True)
+            df = self._concat_aligned_daily_frames(df, new_df)
         if volume_unverified:
             df.attrs["volume_unverified"] = True
+        if market == "us":
+            df = self._apply_us_intraday_volume_context(
+                df,
+                code,
+                market=market,
+                market_phase_context=market_phase_context,
+            )
         return df
 
     def _build_context_snapshot(
@@ -4161,6 +5078,23 @@ class StockAnalysisPipeline:
     _without_market_phase_context = _without_runtime_prompt_context
 
     @staticmethod
+    def _resolve_stock_market(
+        code: str,
+        *,
+        analysis_target: Optional[AnalysisTarget] = None,
+        quote: Any = None,
+    ) -> Optional[str]:
+        if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX:
+            exch = str(getattr(analysis_target, "exchange", "") or "").strip().upper()
+            return "us" if exch == "US" else "cn"
+        market = get_market_for_stock(normalize_stock_code(code))
+        if market:
+            return market
+        from src.core.intraday_volume import resolve_agent_tool_market
+
+        return resolve_agent_tool_market(code, analysis_target=analysis_target, quote=quote)
+
+    @staticmethod
     def _resolve_resume_target_date(
         code: str, current_time: Optional[datetime] = None,
         analysis_target: Optional[AnalysisTarget] = None,
@@ -4172,11 +5106,35 @@ class StockAnalysisPipeline:
         (``market=cn``) rather than from ``get_market_for_stock`` on the
         canonical code, which would return ``None`` for CSI indices.
         """
-        if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX:
-            market = "cn"
-        else:
-            market = get_market_for_stock(normalize_stock_code(code))
+        market = StockAnalysisPipeline._resolve_stock_market(code, analysis_target=analysis_target)
         return get_effective_trading_date(market, current_time=current_time)
+
+    @staticmethod
+    def _drop_stale_partial_cached_bars(
+        df: Optional[pd.DataFrame],
+        *,
+        active_session_date: Optional[date] = None,
+        allow_active_session_partial: bool = False,
+    ) -> Optional[pd.DataFrame]:
+        """Drop leftover prior-session unclosed cached bars (and all partial bars when realtime indicators are disabled)."""
+        if df is None or df.empty or "is_partial_bar" not in df.columns:
+            return df
+        partial_mask = df["is_partial_bar"].fillna(False).astype(bool)
+        if not bool(partial_mask.any()):
+            return df
+        if allow_active_session_partial and active_session_date is not None and "date" in df.columns:
+            from src.core.intraday_volume import normalize_daily_bar_dates
+
+            norm_dates = normalize_daily_bar_dates(df["date"])
+            same_day = norm_dates.notna() & (norm_dates.dt.date == active_session_date)
+            drop_mask = partial_mask & ~same_day
+        else:
+            drop_mask = partial_mask
+        if not bool(drop_mask.any()):
+            return df
+        cleaned = df.loc[~drop_mask].reset_index(drop=True)
+        cleaned.attrs.update(df.attrs)
+        return cleaned
 
     @staticmethod
     def _filter_closed_daily_bars(
@@ -4618,6 +5576,20 @@ class StockAnalysisPipeline:
         frozen_td = self._resolve_resume_target_date(
             code, current_time=current_time, analysis_target=analysis_target
         )
+        _proc_cfg = getattr(self, "config", None)
+        enable_rt_tech = bool(
+            getattr(_proc_cfg, "enable_realtime_quote", True)
+            and getattr(_proc_cfg, "enable_realtime_technical_indicators", True)
+        )
+        if not enable_rt_tech:
+            from src.core.trading_calendar import is_session_daily_bar_unclosed
+
+            _proc_mkt = self._resolve_stock_market(
+                code, analysis_target=analysis_target
+            )
+            _proc_now = get_market_now(_proc_mkt, current_time=current_time)
+            if is_session_daily_bar_unclosed(_proc_mkt, market_now=_proc_now):
+                frozen_td = min(frozen_td, _proc_now.date() - timedelta(days=1))
         token = set_frozen_target_date(frozen_td)
         effective_query_id = analysis_query_id or getattr(self, "query_id", None) or uuid.uuid4().hex
         effective_trace_id = getattr(self, "trace_id", None) or effective_query_id

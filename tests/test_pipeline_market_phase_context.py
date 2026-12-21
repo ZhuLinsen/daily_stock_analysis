@@ -106,6 +106,400 @@ def _make_pipeline(*, agent_mode: bool = False, save_context_snapshot: bool = Tr
 
 
 class PipelineMarketPhaseContextTestCase(unittest.TestCase):
+    def test_frozen_us_session_uses_only_already_cached_partial_row_when_quote_fails(self):
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+        from src.core.trading_calendar import get_exchange_sessions_in_range
+        from src.stock_analyzer import StockTrendAnalyzer
+        from src.storage import StockDaily
+
+        now = datetime(2026, 12, 16, 11, 15, tzinfo=ZoneInfo("America/New_York"))
+        sessions = get_exchange_sessions_in_range("us", date(2026, 10, 1), now.date())
+        for agent, future in ((False, False), (True, False), (False, True)):
+            with self.subTest(agent=agent, future=future):
+                pipeline = _make_pipeline(agent_mode=agent)
+                pipeline.config.enable_realtime_quote = True
+                pipeline.fetch_and_save_stock_data = MagicMock(return_value=(True, None))
+                pipeline._resolve_local_portfolio_context = MagicMock(return_value=None)
+                pipeline._analyze_with_agent = MagicMock(return_value=_analysis_result())
+                pipeline.fetcher_manager.get_intraday_bars.return_value = None
+                pipeline.trend_analyzer = MagicMock(wraps=StockTrendAnalyzer())
+                bars = [
+                    StockDaily(code="MU", date=d, open=101, high=105, low=100, close=102,
+                               volume=400 if d == now.date() else 1000,
+                               updated_at=now + timedelta(minutes=5 if future else -5))
+                    for d in sessions
+                ]
+                pipeline.db.get_data_range.side_effect = lambda code, start, end: [
+                    row for row in bars if start <= row.date <= end
+                ]
+                pipeline.db.get_analysis_context.return_value = {
+                    "code": "MU", "today": bars[-1].to_dict(), "yesterday": bars[-2].to_dict(),
+                    "volume_change_ratio": 0.4,
+                }
+                result = pipeline.process_single_stock("MU", report_type=ReportType.SIMPLE, current_time=now)
+                self.assertIsNotNone(result)
+                self.assertEqual(pipeline.db.get_data_range.call_args_list[0].args[-1], sessions[-2])
+                analysis = pipeline.trend_analyzer.analyze.call_args
+                self.assertEqual(analysis.kwargs["pattern_bars"]["date"].max(), sessions[-2])
+                if future:
+                    self.assertEqual(analysis.args[0]["date"].max(), sessions[-2])
+                    pipeline.fetcher_manager.get_intraday_bars.assert_not_called()
+                    continue
+                self.assertEqual(analysis.args[0]["date"].max(), now.date())
+                if agent:
+                    scoped = pipeline._analyze_with_agent.call_args.kwargs["intraday_volume_context"]
+                    self.assertEqual(scoped["basis"], "intraday_unavailable")
+                    self.assertEqual(scoped["previous_date"], sessions[-2].isoformat())
+                else:
+                    enhanced = pipeline.analyzer.analyze.call_args.args[0]
+                    self.assertNotIn("volume_change_ratio", enhanced)
+                    self.assertEqual(enhanced["trend_analysis"]["volume_ratio_basis"], "intraday_unavailable")
+                    self.assertIsNone(enhanced["trend_analysis"]["volume_ratio_5d"])
+
+    def test_disable_realtime_technical_indicators_skips_cached_partial_bar_and_intraday_rvol(self):
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+        from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+        from src.core.trading_calendar import get_exchange_sessions_in_range
+        from src.stock_analyzer import StockTrendAnalyzer
+        from src.storage import StockDaily
+
+        now = datetime(2026, 12, 16, 11, 15, tzinfo=ZoneInfo("America/New_York"))
+        sessions = get_exchange_sessions_in_range("us", date(2026, 10, 1), now.date())
+        baseline_bars = [
+            StockDaily(
+                code="MU",
+                date=d,
+                open=99.0,
+                high=101.0,
+                low=98.0,
+                close=100.0,
+                volume=1000,
+                updated_at=datetime(d.year, d.month, d.day, 17, 0, tzinfo=ZoneInfo("America/New_York")),
+            )
+            for d in sessions[:-1]
+        ]
+        partial_today = StockDaily(
+            code="MU",
+            date=now.date(),
+            open=105.0,
+            high=132.0,
+            low=104.0,
+            close=130.0,
+            volume=400,
+            updated_at=now - timedelta(minutes=5),
+        )
+        all_bars = baseline_bars + [partial_today]
+        expected_closed_trend = StockTrendAnalyzer().analyze(
+            pd.DataFrame([b.to_dict() for b in baseline_bars]),
+            "MU",
+        )
+        live_quote = UnifiedRealtimeQuote(
+            code="MU",
+            name="Micron Technology",
+            source=RealtimeSource.FALLBACK,
+            price=130.0,
+            open_price=105.0,
+            high=132.0,
+            low=104.0,
+            pre_close=100.0,
+            volume=400,
+            change_pct=30.0,
+            quote_date="2026-12-16",
+        )
+
+        for agent in (False, True):
+            for quote in (None, live_quote):
+                with self.subTest(agent=agent, has_quote=quote is not None):
+                    pipeline = _make_pipeline(agent_mode=agent)
+                    pipeline.config.enable_realtime_quote = True
+                    pipeline.config.enable_realtime_technical_indicators = False
+                    pipeline.fetch_and_save_stock_data = MagicMock(return_value=(True, None))
+                    pipeline._resolve_local_portfolio_context = MagicMock(return_value=None)
+                    pipeline._analyze_with_agent = MagicMock(return_value=_analysis_result())
+                    pipeline.fetcher_manager.get_realtime_quote.return_value = quote
+                    pipeline.trend_analyzer = MagicMock(wraps=StockTrendAnalyzer())
+                    pipeline.db.get_data_range.side_effect = lambda code, start, end: [
+                        row for row in all_bars if start <= row.date <= end
+                    ]
+                    pipeline.db.get_analysis_context.return_value = {
+                        "code": "MU",
+                        "today": baseline_bars[-1].to_dict(),
+                        "yesterday": baseline_bars[-2].to_dict(),
+                    }
+
+                    result = pipeline.process_single_stock("MU", report_type=ReportType.SIMPLE, current_time=now)
+                    self.assertIsNotNone(result)
+                    analysis = pipeline.trend_analyzer.analyze.call_args
+                    self.assertEqual(analysis.args[0]["date"].max(), sessions[-2])
+                    self.assertEqual(float(analysis.args[0].iloc[-1]["close"]), 100.0)
+                    pipeline.fetcher_manager.get_intraday_bars.assert_not_called()
+                    if agent:
+                        self.assertIsNone(
+                            pipeline._analyze_with_agent.call_args.kwargs["intraday_volume_context"]
+                        )
+                    else:
+                        enh_ctx = pipeline.analyzer.analyze.call_args.args[0]
+                        trend_ctx = enh_ctx["trend_analysis"]
+                        self.assertNotIn("volume_ratio_basis", trend_ctx)
+                        self.assertAlmostEqual(trend_ctx["bias_ma5"], expected_closed_trend.bias_ma5, places=4)
+                        self.assertEqual(trend_ctx["signal_score"], expected_closed_trend.signal_score)
+                        # closed today & ma_status must not be overwritten by live_quote when realtime indicators are disabled.
+                        self.assertEqual(enh_ctx["today"]["close"], 100.0)
+                        if quote is not None:
+                            self.assertEqual(enh_ctx["realtime"]["price"], 130.0)
+
+    def test_disable_realtime_quote_skips_cached_partial_bar_and_intraday_rvol(self):
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+        from src.core.trading_calendar import get_exchange_sessions_in_range
+        from src.services.history_loader import agent_intraday_volume_context
+        from src.stock_analyzer import StockTrendAnalyzer
+        from src.storage import StockDaily
+
+        now = datetime(2026, 12, 16, 11, 15, tzinfo=ZoneInfo("America/New_York"))
+        sessions = get_exchange_sessions_in_range("us", date(2026, 10, 1), now.date())
+        baseline_bars = [
+            StockDaily(
+                code="MU",
+                date=d,
+                open=99.0,
+                high=101.0,
+                low=98.0,
+                close=100.0,
+                volume=1000,
+                updated_at=datetime(d.year, d.month, d.day, 17, 0, tzinfo=ZoneInfo("America/New_York")),
+            )
+            for d in sessions[:-1]
+        ]
+        partial_today = StockDaily(
+            code="MU",
+            date=now.date(),
+            open=105.0,
+            high=132.0,
+            low=104.0,
+            close=130.0,
+            volume=400,
+            updated_at=now - timedelta(minutes=5),
+        )
+        all_bars = baseline_bars + [partial_today]
+        expected_closed_trend = StockTrendAnalyzer().analyze(
+            pd.DataFrame([b.to_dict() for b in baseline_bars]),
+            "MU",
+        )
+
+        # 1. Normal and Agent modes via process_single_stock when ENABLE_REALTIME_QUOTE=false
+        # (with ENABLE_REALTIME_TECHNICAL_INDICATORS=true left at its default).
+        for agent in (False, True):
+            with self.subTest(agent=agent):
+                pipeline = _make_pipeline(agent_mode=agent)
+                pipeline.config.enable_realtime_quote = False
+                pipeline.config.enable_realtime_technical_indicators = True
+                pipeline.fetch_and_save_stock_data = MagicMock(return_value=(True, None))
+                pipeline._resolve_local_portfolio_context = MagicMock(return_value=None)
+                pipeline._analyze_with_agent = MagicMock(return_value=_analysis_result())
+                pipeline.trend_analyzer = MagicMock(wraps=StockTrendAnalyzer())
+                pipeline.db.get_data_range.side_effect = lambda code, start, end: [
+                    row for row in all_bars if start <= row.date <= end
+                ]
+                pipeline.db.get_analysis_context.return_value = {
+                    "code": "MU",
+                    "today": baseline_bars[-1].to_dict(),
+                    "yesterday": baseline_bars[-2].to_dict(),
+                }
+
+                result = pipeline.process_single_stock("MU", report_type=ReportType.SIMPLE, current_time=now)
+                self.assertIsNotNone(result)
+                pipeline.fetcher_manager.get_realtime_quote.assert_not_called()
+                pipeline.fetcher_manager.get_intraday_bars.assert_not_called()
+                analysis = pipeline.trend_analyzer.analyze.call_args
+                self.assertEqual(analysis.args[0]["date"].max(), sessions[-2])
+                self.assertEqual(float(analysis.args[0].iloc[-1]["close"]), 100.0)
+                if agent:
+                    self.assertIsNone(
+                        pipeline._analyze_with_agent.call_args.kwargs["intraday_volume_context"]
+                    )
+                else:
+                    trend_ctx = pipeline.analyzer.analyze.call_args.args[0]["trend_analysis"]
+                    self.assertNotIn("volume_ratio_basis", trend_ctx)
+                    self.assertEqual(trend_ctx["signal_score"], expected_closed_trend.signal_score)
+
+        # 2. Also exercise the real _analyze_with_agent post-backfill trend recomputation path directly.
+        from src.services.history_loader import reset_frozen_target_date, set_frozen_target_date
+
+        agent_pipeline = _make_pipeline(agent_mode=True)
+        agent_pipeline.config.enable_realtime_quote = False
+        agent_pipeline.config.enable_realtime_technical_indicators = True
+        agent_pipeline._ensure_agent_history = MagicMock(return_value=True)
+        agent_pipeline._load_agent_analysis_context = MagicMock(return_value={})
+        agent_pipeline._build_analysis_context_pack_outputs = MagicMock(return_value=("", None))
+        agent_pipeline._load_persisted_intelligence_context = MagicMock(return_value=None)
+        agent_pipeline.social_sentiment_service = None
+        agent_pipeline.trend_analyzer = MagicMock(wraps=StockTrendAnalyzer())
+        agent_pipeline.db.get_data_range.side_effect = lambda code, start, end: [
+            row for row in all_bars if start <= row.date <= end
+        ]
+        captured_scoped_ctx = {}
+
+        def _fake_exec_run(msg, context=None):
+            from src.agent.executor import AgentResult
+
+            captured_scoped_ctx["scoped"] = agent_intraday_volume_context("MU")
+            captured_scoped_ctx["trend_result"] = (context or {}).get("trend_result")
+            return AgentResult(
+                success=True,
+                dashboard={
+                    "stock_name": "Micron Technology",
+                    "sentiment_score": 60,
+                    "trend_prediction": "震荡",
+                    "operation_advice": "观望",
+                    "decision_type": "hold",
+                    "confidence_level": "中",
+                    "analysis_summary": "Closed bar test",
+                },
+                provider="mock",
+                total_steps=1,
+                total_tokens=10,
+                tool_calls_log=[],
+                content="{}",
+            )
+
+        fake_executor = MagicMock()
+        fake_executor.run.side_effect = _fake_exec_run
+        from src.core.trading_calendar import build_market_phase_context
+
+        phase_dict = build_market_phase_context(market="us", current_time=now).to_dict()
+        token = set_frozen_target_date(sessions[-2])
+        try:
+            with patch("src.agent.factory.build_agent_executor", return_value=fake_executor):
+                agent_res = agent_pipeline._analyze_with_agent(
+                    "MU",
+                    ReportType.SIMPLE,
+                    "q-no-rt",
+                    "Micron Technology",
+                    None,
+                    None,
+                    {"status": "not_supported"},
+                    None,
+                    market_phase_context=phase_dict,
+                )
+        finally:
+            reset_frozen_target_date(token)
+
+        self.assertIsNotNone(agent_res)
+        agent_pipeline.fetcher_manager.get_intraday_bars.assert_not_called()
+        self.assertEqual(agent_pipeline.trend_analyzer.analyze.call_args.args[0]["date"].max(), sessions[-2])
+        self.assertIsNone(captured_scoped_ctx["scoped"])
+        self.assertNotIn("volume_ratio_basis", captured_scoped_ctx["trend_result"] or {})
+
+        # 3. Real in-memory SQLite DatabaseManager containing today's cached partial bar:
+        # neither pipeline._clamp_analysis_context_to_closed_bar nor Agent tool get_analysis_context
+        # may leak the unclosed partial bar when enable_realtime_quote=False.
+        from src.agent.tools.data_tools import _handle_get_analysis_context
+        from src.storage import DatabaseManager
+
+        DatabaseManager.reset_instance()
+        self.addCleanup(DatabaseManager.reset_instance)
+        mem_db = DatabaseManager("sqlite:///:memory:")
+        raw_df = pd.DataFrame(
+            [
+                {
+                    "code": "MU",
+                    "date": b.date,
+                    "open": b.open,
+                    "high": b.high,
+                    "low": b.low,
+                    "close": b.close,
+                    "volume": b.volume,
+                    "amount": b.amount,
+                    "pct_chg": b.pct_chg,
+                }
+                for b in all_bars
+            ]
+        )
+        mem_db.save_daily_data(raw_df, "MU", "YfinanceFetcher")
+        self.assertEqual(mem_db.get_analysis_context("MU")["date"], sessions[-1].isoformat())
+
+        sqlite_pipeline = _make_pipeline(agent_mode=False)
+        sqlite_pipeline.config.enable_realtime_quote = False
+        sqlite_pipeline.config.enable_realtime_technical_indicators = True
+        sqlite_pipeline.db = mem_db
+        clamped_ctx = sqlite_pipeline._clamp_analysis_context_to_closed_bar(
+            "MU", mem_db.get_analysis_context("MU"), phase_dict
+        )
+        self.assertEqual(clamped_ctx["date"], sessions[-2].isoformat())
+        self.assertEqual(str(clamped_ctx["today"]["date"]), sessions[-2].isoformat())
+        self.assertEqual(clamped_ctx["today"]["close"], baseline_bars[-1].close)
+
+        token_sql = set_frozen_target_date(sessions[-2])
+        try:
+            with patch("src.agent.tools.data_tools._get_db", return_value=mem_db):
+                tool_ctx = _handle_get_analysis_context("MU")
+        finally:
+            reset_frozen_target_date(token_sql)
+        self.assertEqual(tool_ctx["date"], sessions[-2].isoformat())
+        self.assertEqual(str(tool_ctx["today"]["date"]), sessions[-2].isoformat())
+        self.assertEqual(tool_ctx["today"]["close"], baseline_bars[-1].close)
+
+        # 4. >14-day trading halt (26-day gap) still finds the latest closed bar without 14-day truncation,
+        # while an IPO-only DB (only today's unclosed bar) or DB error fails closed instead of leaking today's bar.
+        DatabaseManager.reset_instance()
+        halt_db = DatabaseManager("sqlite:///:memory:")
+        halt_closed_date = date(2026, 11, 20)
+        halt_df = pd.DataFrame(
+            [
+                {
+                    "code": "IPO",
+                    "date": halt_closed_date,
+                    "open": 88.0,
+                    "high": 90.0,
+                    "low": 87.0,
+                    "close": 89.5,
+                    "volume": 1_000,
+                    "amount": 89_500.0,
+                    "pct_chg": 1.0,
+                },
+                {
+                    "code": "IPO",
+                    "date": now.date(),
+                    "open": 105.0,
+                    "high": 132.0,
+                    "low": 104.0,
+                    "close": 130.0,
+                    "volume": 400,
+                    "amount": 52_000.0,
+                    "pct_chg": 45.25,
+                },
+            ]
+        )
+        halt_db.save_daily_data(halt_df, "IPO", "YfinanceFetcher")
+        sqlite_pipeline.db = halt_db
+        halt_clamped = sqlite_pipeline._clamp_analysis_context_to_closed_bar(
+            "IPO", halt_db.get_analysis_context("IPO"), phase_dict
+        )
+        self.assertIsNotNone(halt_clamped)
+        self.assertEqual(halt_clamped["date"], halt_closed_date.isoformat())
+        self.assertEqual(halt_clamped["today"]["close"], 89.5)
+
+        DatabaseManager.reset_instance()
+        ipo_only_db = DatabaseManager("sqlite:///:memory:")
+        ipo_only_db.save_daily_data(halt_df.iloc[1:], "NEWIPO", "YfinanceFetcher")
+        sqlite_pipeline.db = ipo_only_db
+        self.assertIsNone(
+            sqlite_pipeline._clamp_analysis_context_to_closed_bar(
+                "NEWIPO", ipo_only_db.get_analysis_context("NEWIPO"), phase_dict
+            )
+        )
+        token_ipo = set_frozen_target_date(sessions[-2])
+        try:
+            with patch("src.agent.tools.data_tools._get_db", return_value=ipo_only_db):
+                ipo_tool_ctx = _handle_get_analysis_context("NEWIPO")
+        finally:
+            reset_frozen_target_date(token_ipo)
+        self.assertIn("error", ipo_tool_ctx)
+        self.assertNotIn("today", ipo_tool_ctx)
+
     def test_jp_kr_analysis_context_uses_daily_fetcher_when_db_context_missing(self):
         pipeline = _make_pipeline()
         pipeline.db.get_analysis_context.side_effect = [None, None]
