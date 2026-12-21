@@ -1,0 +1,196 @@
+"""Exercise the HTTP example shipped to OpenClaw against the DSA wire models."""
+
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from api.v1.schemas.analysis import (
+    AnalysisResultResponse,
+    AnalyzeRequest,
+    MarketReviewAccepted,
+    MarketReviewRequest,
+    TaskAccepted,
+    TaskStatus,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = "https://dsa.invalid/prefix/"
+TASK = "task_abc123"
+
+
+@pytest.fixture(scope="module")
+def skill():
+    source = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+    assert source == (ROOT / "plugin/skills/stock_analyzer/SKILL.md").read_text(encoding="utf-8")
+    example, = (block for block in re.findall(r"```python\n(.*?)\n```", source, re.S) if "def poll(" in block)
+    namespace = {}
+    exec(compile(example, "SKILL.md", "exec"), namespace)
+    return namespace
+
+
+@pytest.mark.parametrize("market", [False, True])
+def test_submit_and_follow_task(skill, market):
+    statuses = iter(["pending", "processing", "completed"])
+
+    def respond(request):
+        if request.method == "POST":
+            if market:
+                assert request.url == BASE + "api/v1/analysis/market-review"
+                assert MarketReviewRequest.model_validate_json(request.content).send_notification is False
+                reply = MarketReviewAccepted(task_id=TASK, message="ok", region="cn", send_notification=False)
+            else:
+                assert request.url == BASE + "api/v1/analysis/analyze"
+                body = AnalyzeRequest.model_validate_json(request.content)
+                assert body.stock_code == "600519" and body.async_mode and not body.notify
+                reply = TaskAccepted(task_id=TASK, status="pending")
+            return httpx.Response(202, json=reply.model_dump(mode="json"))
+        assert request.method == "GET" and request.url == BASE + "api/v1/analysis/status/" + TASK
+        reply = TaskStatus(task_id=TASK, status=next(statuses))
+        if reply.status == "completed":
+            if market:
+                reply.market_review_report = "review"
+            else:
+                reply.result = AnalysisResultResponse(
+                    query_id=TASK, stock_code="600519", created_at="2026-01-01T12:00:00",
+                    report={"summary": {"sentiment_score": 0}},
+                )
+        return httpx.Response(200, json=reply.model_dump(mode="json"))
+
+    with httpx.Client(base_url=BASE, transport=httpx.MockTransport(respond)) as client, patch("time.sleep"):
+        task_id, duplicate = skill["submit"](client, market=True) if market else skill["submit"](client, "600519")
+        assert task_id == TASK and not duplicate
+        result = skill["poll"](client, task_id)
+        assert result["status"] == "completed"
+        if market:
+            assert result["market_review_report"] == "review"
+        else:
+            assert result["result"]["report"]["summary"]["sentiment_score"] == 0
+
+
+def test_duplicate_responses_through_dsa_router(skill, monkeypatch):
+    from api.middlewares.error_handler import add_error_handlers
+    from api.v1.endpoints import analysis
+    from src.services.task_queue import DuplicateTaskError, TaskInfo
+
+    app = FastAPI()
+    app.include_router(analysis.router, prefix="/api/v1/analysis")
+    add_error_handlers(app)
+    app.dependency_overrides[analysis.get_config_dep] = lambda: SimpleNamespace(market_review_region="cn")
+    queue = Mock()
+    queue.submit_tasks_batch.return_value = ([], [DuplicateTaskError("600519", TASK)])
+    queue.get_task.return_value = TaskInfo(task_id=TASK, stock_code="600519")
+    monkeypatch.setattr(analysis, "get_task_queue", lambda: queue)
+    monkeypatch.setattr(analysis, "_try_acquire_market_review_lock", lambda config: None)
+
+    with TestClient(app) as client:
+        assert skill["submit"](client, "600519") == (TASK, True)
+        assert queue.submit_tasks_batch.call_args.kwargs["notify"] is False
+        assert skill["poll"](client, TASK, attempts=1)["status"] == "pending"
+        queue.get_task.assert_called_once_with(TASK)
+        assert skill["submit"](client, market=True) == (None, True)
+        queue.submit_background_task.assert_not_called()
+
+        # Duplicate input codes can collapse to a single 202 rather than a batch envelope.
+        queue.submit_tasks_batch.return_value = ([queue.get_task.return_value], [])
+        response = client.post("/api/v1/analysis/analyze", json={
+            "stock_codes": ["600519", "600519"], "async_mode": True, "notify": False,
+        })
+        assert response.status_code == 202 and response.json()["task_id"] == TASK
+
+
+@pytest.mark.parametrize("status", [409, 202, 504])
+def test_uncertain_market_submission_never_reposts(skill, status):
+    requests = []
+
+    def respond(request):
+        requests.append(request.method)
+        return httpx.Response(status, json={"error": "other_conflict"} if status == 409 else {})
+
+    with httpx.Client(base_url=BASE, transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(ValueError if status == 202 else httpx.HTTPStatusError):
+            skill["submit"](client, market=True)
+    assert requests == ["POST"]
+
+
+@pytest.mark.parametrize("terminal", ["cancelled", "failed"])
+def test_bounded_poll_and_resume_without_submission(skill, terminal):
+    requests = []
+
+    def respond(request):
+        requests.append(request.method)
+        status = "cancel_requested" if len(requests) <= 12 else terminal
+        return httpx.Response(200, json={"task_id": TASK, "status": status})
+
+    with httpx.Client(base_url=BASE, transport=httpx.MockTransport(respond)) as client, patch("time.sleep") as sleep:
+        assert skill["poll"](client, TASK)["status"] == "cancel_requested"
+        assert sleep.call_count == 11
+        assert skill["poll"](client, TASK)["status"] == terminal
+    assert requests == ["GET"] * 13
+
+
+@pytest.mark.parametrize("status,body", [
+    (404, {}),
+    (401, {}),
+    (200, {"task_id": TASK, "status": "unknown"}),
+    (200, {"task_id": "other", "status": "completed"}),
+])
+def test_poll_stops_on_invalid_response(skill, status, body):
+    transport = httpx.MockTransport(lambda _: httpx.Response(status, json=body))
+    with httpx.Client(base_url=BASE, transport=transport) as client:
+        with pytest.raises(ValueError if status == 200 else httpx.HTTPStatusError):
+            skill["poll"](client, TASK)
+
+
+def test_redirect_never_replays_submission(skill):
+    requests = []
+
+    def respond(request):
+        requests.append(request.method)
+        return httpx.Response(307, headers={"Location": "/other"})
+
+    with httpx.Client(base_url=BASE, transport=httpx.MockTransport(respond), follow_redirects=True) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            skill["submit"](client, "600519")
+    assert requests == ["POST"]
+
+
+def test_timeout_does_not_repeat_submission(skill):
+    requests = []
+
+    def respond(request):
+        requests.append(request.method)
+        raise httpx.ReadTimeout("Submission may already have succeeded")
+
+    with httpx.Client(base_url=BASE, transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            skill["submit"](client, "600519")
+    assert requests == ["POST"]
+
+
+@pytest.mark.parametrize("task_id", [None, "", "../tasks", "abc?other=1"])
+def test_invalid_resume_id_never_sends_request(skill, task_id):
+    transport = httpx.MockTransport(lambda _: pytest.fail("Unexpected HTTP request"))
+    with httpx.Client(base_url=BASE, transport=transport) as client, pytest.raises(ValueError):
+        skill["poll"](client, task_id)
+
+
+@pytest.mark.parametrize("attempts", [0, 13])
+def test_invalid_poll_limit_does_not_query(skill, attempts):
+    with pytest.raises(ValueError):
+        skill["poll"](None, TASK, attempts=attempts)
+
+
+def test_guide_request_examples_match_schema():
+    guide = (ROOT / "docs/openclaw-skill-integration.md").read_text(encoding="utf-8")
+    examples = [json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", guide, re.S)]
+    stock = AnalyzeRequest.model_validate(next(x for x in examples if "async_mode" in x))
+    review = MarketReviewRequest.model_validate(next(x for x in examples if "send_notification" in x))
+    assert stock.async_mode and not stock.notify
+    assert not review.send_notification
