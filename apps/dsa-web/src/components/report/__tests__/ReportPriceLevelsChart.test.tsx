@@ -6,6 +6,7 @@ import {
   computeQuantTelemetry,
   enrichBarsWithMovingAverages,
   formatChartAxisPrice,
+  formatChartDetailAxisPrice,
   parseStrategyPriceLevel,
 } from '../../../utils/priceChart';
 import { ReportPriceLevelsChart } from '../ReportPriceLevelsChart';
@@ -23,6 +24,8 @@ vi.mock('recharts', async () => {
       </ChartDataContext.Provider>
     ),
     CartesianGrid: () => null,
+    usePlotArea: () => null,
+    useYAxisScale: () => undefined,
     XAxis: ({ dataKey }: { dataKey?: string }) => <div data-testid="chart-xaxis" data-key={dataKey} />,
     YAxis: ({ domain }: { domain?: unknown }) => (
       <div data-testid="chart-yaxis" data-domain={JSON.stringify(domain)} />
@@ -331,6 +334,16 @@ describe('ReportPriceLevelsChart helpers & component', () => {
 
     expect(screen.getByRole('status')).toHaveTextContent('价格口径不一致');
     expect(screen.queryByTestId(/^ref-line-/)).not.toBeInTheDocument();
+  });
+
+  it('formats tight detail domains without changing overview price precision', () => {
+    expect(formatChartDetailAxisPrice(0.0056, [0.005576, 0.005824])).toBe('0.00560');
+    expect(formatChartDetailAxisPrice(0.0057, [0.005576, 0.005824])).toBe('0.00570');
+    expect(formatChartDetailAxisPrice(0.0058, [0.005576, 0.005824])).toBe('0.00580');
+    expect(formatChartDetailAxisPrice(1000.02, [1000, 1000.1])).toBe('1000.02');
+    expect(formatChartDetailAxisPrice(1.2e-16, [1e-16, 1.5e-16])).toBe('1.2000000e-16');
+    expect(formatChartDetailAxisPrice(Number.NaN, [0, 1])).toBe('');
+    expect(formatChartAxisPrice(0.0057)).toBe('0.006');
   });
 
   it('formats axis prices cleanly and merges identical reference lines with historical report notice', () => {

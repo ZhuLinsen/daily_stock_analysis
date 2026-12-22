@@ -22,6 +22,7 @@ import {
   enrichBarsWithMovingAverages,
   formatChartAxisPrice,
   formatChartDisplayPrice,
+  formatChartDetailAxisPrice,
   parseStrategyPriceLevel,
   type PriceChartDatum,
 } from '../../utils/priceChart';
@@ -529,7 +530,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
       y: latest.close,
       stroke: '#64748b',
       strokeDasharray: '',
-      label: `${text.latestClose} ${formatChartDisplayPrice(latest.close)}`,
+      label: `${text.latestClose} ${latest.close}`,
     });
   }
   const detailPrices = detailLines.map(({ y }) => y).sort((a, b) => a - b);
@@ -546,7 +547,15 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   const detailDomain: [number, number] = [Math.max(0, detailMin - detailPad), detailMax + detailPad];
   const detailLabelGutter = Math.max(...detailLines.map(({ label }) => label.length * 10))
     + LABEL_LEADER_WIDTH + LABEL_EDGE;
-  const showDetailLabels = detailChartWidth - detailLabelGutter >= 144;
+  const detailAxisFormatter = (value: number) => formatChartDetailAxisPrice(value, detailDomain);
+  const detailAxisWidth = Math.max(54, ...detailDomain.map((value) => detailAxisFormatter(value).length * 7 + 12));
+  const showDetailLabels = detailChartWidth - detailLabelGutter - detailAxisWidth >= 90;
+  // A compact numbered leader identifies the exact line even without color.
+  // Keep all labels (including merged close/strategy identities) in a wrapping key.
+  const numberedDetailLines = [...detailLines].sort((a, b) => b.y - a.y)
+    .map((line, index) => ({ ...line, number: String(index + 1) }));
+  const compactDetailLines = numberedDetailLines.map((line) => ({ ...line, label: line.number }));
+  const compactDetailGutter = LABEL_LEADER_WIDTH + LABEL_EDGE + 10;
   const historicalHint = isHistoricalBeforeWindow && !priceScaleMismatch && referenceLines.length > 0 && reportDay
     ? text.historicalOverlayHint
       .replace('{date}', reportDay)
@@ -1086,32 +1095,44 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
             </button>
           </div>
           {!detailHidden ? (
-            <div id={`price-detail-${gradientId}`} data-testid="price-level-detail" className="h-[170px] w-full">
-              <ResponsiveContainer width="100%" height="100%" onResize={setDetailChartWidth}>
-                <ComposedChart data={[latest]} margin={{ top: 8, right: showDetailLabels ? detailLabelGutter : DEFAULT_RIGHT_MARGIN, bottom: 8, left: 2 }}>
-                  <CartesianGrid vertical={false} stroke="rgba(148, 163, 184, 0.14)" strokeDasharray="3 3" />
-                  <XAxis hide dataKey="date" />
-                  <YAxis
-                    domain={detailDomain}
-                    allowDataOverflow
-                    tick={{ fontSize: 10, fill: '#94a3b8' }}
-                    tickFormatter={formatChartAxisPrice}
-                    axisLine={false}
-                    tickLine={false}
-                    width={54}
-                  />
-                  {detailLines.map((line) => (
-                    <ReferenceLine
-                      key={line.y}
-                      y={line.y}
-                      stroke={line.stroke}
-                      strokeWidth={line.strokeDasharray ? 1.25 : 2}
-                      strokeDasharray={line.strokeDasharray}
+            <div id={`price-detail-${gradientId}`} className="w-full">
+              <div data-testid="price-level-detail" className="h-[170px] w-full">
+                <ResponsiveContainer width="100%" height="100%" onResize={setDetailChartWidth}>
+                  <ComposedChart data={[latest]} margin={{ top: 8, right: showDetailLabels ? detailLabelGutter : compactDetailGutter, bottom: 8, left: 2 }}>
+                    <CartesianGrid vertical={false} stroke="rgba(148, 163, 184, 0.14)" strokeDasharray="3 3" />
+                    <XAxis hide dataKey="date" />
+                    <YAxis
+                      domain={detailDomain}
+                      allowDataOverflow
+                      tick={{ fontSize: 10, fill: '#94a3b8' }}
+                      tickFormatter={detailAxisFormatter}
+                      axisLine={false}
+                      tickLine={false}
+                      width={detailAxisWidth}
                     />
+                    {detailLines.map((line) => (
+                      <ReferenceLine
+                        key={line.y}
+                        y={line.y}
+                        stroke={line.stroke}
+                        strokeWidth={line.strokeDasharray ? 1.25 : 2}
+                        strokeDasharray={line.strokeDasharray}
+                      />
+                    ))}
+                    <PriceLevelLabels lines={showDetailLabels ? detailLines : compactDetailLines} />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+              {!showDetailLabels ? (
+                <ul data-testid="price-detail-legend" className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-secondary-text">
+                  {numberedDetailLines.map(({ y, number, label }) => (
+                    <li key={y} className="flex min-w-0 items-baseline gap-1">
+                      <span data-testid="detail-marker-number" className="shrink-0 rounded border border-border px-1 font-mono text-foreground">{number}</span>
+                      <span className="break-words">{label}</span>
+                    </li>
                   ))}
-                  {showDetailLabels ? <PriceLevelLabels lines={detailLines} /> : null}
-                </ComposedChart>
-              </ResponsiveContainer>
+                </ul>
+              ) : null}
             </div>
           ) : null}
         </section>

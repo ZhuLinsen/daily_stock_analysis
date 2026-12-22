@@ -166,6 +166,23 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   await page.setViewportSize({ width: 900, height: 900 });
   await expect(assertLabelsClear).toPass({ timeout: 2500 });
   await expect(assertDetailLines).toPass({ timeout: 2500 });
+  await page.setViewportSize({ width: 390, height: 900 });
+  const key = card.getByTestId('price-detail-legend');
+  await expect(key.locator('li')).toHaveCount(5);
+  await expect(key.getByText('Close 85.85', { exact: true })).toBeVisible();
+  for (const [index, price] of [90.3, 85.85, 85, 83.5, 82.9].entries()) {
+    await expect(detail.getByTestId(`level-label-${price}`).locator('text')).toHaveText(String(index + 1));
+  }
+  await card.getByRole('button', { name: 'Full range only', exact: true }).click();
+  await expect(key).toHaveCount(0);
+  await card.getByRole('button', { name: 'Show price detail', exact: true }).click();
+  await expect(key.locator('li')).toHaveCount(5);
+  const narrow234Screenshot = testInfo.outputPath('price-detail-234D-narrow.png');
+  await detail.locator('xpath=../..').screenshot({ path: narrow234Screenshot, animations: 'disabled' });
+  await testInfo.attach('234D narrow price detail', { path: narrow234Screenshot, contentType: 'image/png' });
+  await page.setViewportSize({ width: 900, height: 900 });
+  await expect(key).toHaveCount(0);
+  await expect(assertDetailLines).toPass({ timeout: 2500 });
   await card.getByRole('button', { name: '60D', exact: true }).click();
   await expect(card.getByText('(60D)', { exact: false })).toBeVisible();
   await expect(detail).toHaveCount(0);
@@ -180,3 +197,97 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   await expect(card.getByText('(60D)', { exact: false })).toBeVisible();
   expect(historyRequests).toBe(3);
 });
+
+for (const language of ['en', 'ko'] as const) {
+  test(`price detail keeps distinct sub-cent ticks and identifies narrow lines (${language})`, async ({ page }, testInfo) => {
+    const korean = language === 'ko';
+    const latest = 0.0057;
+    const report = {
+      id: 1, stock_code: 'MICRO', stock_name: 'Micro', query_id: 'micro',
+      report_type: 'detailed', report_language: language, created_at: '2026-11-20T10:00:00Z', current_price: latest,
+    };
+    const bars = Array.from({ length: 234 }, (_, i) => {
+      const close = i === 0 ? 0.02 : i === 1 ? 0.001 : latest;
+      return {
+        date: new Date(Date.UTC(2026, 0, 5 + Math.floor(i / 5) * 7 + i % 5)).toISOString().slice(0, 10),
+        open: close, high: close, low: close, close,
+      };
+    });
+    await page.addInitScript((locale) => {
+      localStorage.setItem('dsa.uiLanguage', locale);
+      localStorage.setItem('theme', 'light');
+    }, language);
+    await page.route('**/api/v1/**', async (route) => {
+      const url = new URL(route.request().url());
+      switch (url.pathname) {
+        case '/api/v1/auth/status':
+          return route.fulfill({ json: { authEnabled: false, loggedIn: true, setupState: 'no_password' } });
+        case '/api/v1/system/config/setup/status':
+          return route.fulfill({ json: { ready: true, checks: [] } });
+        case '/api/v1/history':
+          return route.fulfill({ json: { items: url.searchParams.get('report_type') === 'market_review' ? [] : [report], total: 1, page: 1, limit: 20 } });
+        case '/api/v1/history/1':
+          return route.fulfill({ json: { meta: report, summary: { sentiment_score: 50 },
+            strategy: { ideal_buy: '$0.0056', secondary_buy: korean ? '$0.0056' : '$0.0058', take_profit: '$0.0058', ...(korean ? { stop_loss: '$0.0057' } : {}) } } });
+        case '/api/v1/stocks/MICRO/history':
+          return route.fulfill({ json: { stock_code: 'MICRO', period: 'daily', data: bars } });
+        default:
+          return route.fulfill({ json: { items: [], accounts: [], tasks: [], skills: [], total: 0 } });
+      }
+    });
+    await page.goto('/');
+    const toggle = page.getByRole('button', { name: korean ? '가격대 차트' : 'Levels Chart' });
+    const card = page.locator('.terminal-card').filter({ has: toggle }).last();
+    await toggle.click();
+    await card.getByRole('button', { name: korean ? '전체' : 'All', exact: true }).click();
+    const detail = card.getByTestId('price-level-detail');
+    await expect(detail).toBeVisible();
+    const ticks = detail.locator('.recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value');
+    await expect(async () => {
+      const labels = await ticks.allTextContents();
+      expect(labels.length).toBeGreaterThan(2);
+    }).toPass({ timeout: 2500 });
+    const tickLabels = await ticks.allTextContents();
+    expect.soft(new Set(tickLabels).size, JSON.stringify(tickLabels)).toBe(tickLabels.length);
+    expect.soft(tickLabels.map(Number).every((n) => n >= 0.0055 && n <= 0.0059)).toBe(true);
+    await page.setViewportSize({ width: 390, height: 900 });
+    await expect(async () => {
+      expect((await detail.boundingBox())!.width).toBeLessThan(348);
+      const markerRows = card.getByTestId('price-detail-legend').locator('li');
+      await expect(markerRows).toHaveCount(3);
+      const merged = korean ? '매수/추가 매수 0.0056' : 'Buy 0.0056';
+      await expect(markerRows.filter({ hasText: merged })).toHaveCount(1);
+      await expect(markerRows.filter({ hasText: korean ? '최근 종가/손절 0.0057' : 'Close 0.0057' })).toHaveCount(1);
+      for (const price of [0.0058, 0.0057, 0.0056]) {
+        const label = detail.getByTestId(`level-label-${price}`);
+        const number = await label.locator('text').textContent();
+        expect(number).toMatch(/^[1-3]$/);
+        await expect(markerRows.filter({ hasText: price.toString() }).locator('[data-testid="detail-marker-number"]')).toHaveText(number!);
+        const geometry = await label.locator('path').evaluate((path) => {
+          const start = (path as SVGPathElement).getPointAtLength(0);
+          const end = (path as SVGPathElement).getPointAtLength((path as SVGPathElement).getTotalLength());
+          const stroke = path.getAttribute('stroke');
+          const lines = [...path.closest('svg')!.querySelectorAll(`line.recharts-reference-line-line[stroke="${stroke}"]`)];
+          return { start: start.y, matches: lines.some((line) => Math.abs(Number(line.getAttribute('y2')) - start.y) < 0.01), end: end.x };
+        });
+        expect(geometry.matches).toBe(true);
+        const markerBox = await label.locator('text').boundingBox();
+        const plotBox = await detail.locator('svg.recharts-surface').boundingBox();
+        expect(markerBox!.x + markerBox!.width).toBeLessThanOrEqual(plotBox!.x + plotBox!.width);
+      }
+      const narrowTicks = await ticks.allTextContents();
+      expect(narrowTicks.length).toBeGreaterThan(2);
+      expect(new Set(narrowTicks).size).toBe(narrowTicks.length);
+    }).toPass({ timeout: 4000 });
+    const narrowScreenshot = testInfo.outputPath('price-detail-narrow.png');
+    await detail.locator('xpath=../..').screenshot({ path: narrowScreenshot, animations: 'disabled' });
+    await testInfo.attach('Narrow price detail', { path: narrowScreenshot, contentType: 'image/png' });
+    if (korean) {
+      await page.setViewportSize({ width: 1600, height: 1000 });
+      await expect(card.getByTestId('price-detail-legend')).toHaveCount(0);
+      await expect(detail.getByTestId('level-label-0.0056')).toHaveText('매수/추가 매수 0.0056');
+      await expect(detail.getByTestId('level-label-0.0057')).toHaveText('최근 종가/손절 0.0057');
+      await expect(detail.locator('.recharts-reference-line-line')).toHaveCount(3);
+    }
+  });
+}

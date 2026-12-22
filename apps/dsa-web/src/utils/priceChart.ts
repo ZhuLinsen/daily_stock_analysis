@@ -258,6 +258,20 @@ export function formatChartAxisPrice(value: number): string {
   return value.toFixed(3);
 }
 
+/**
+ * Detail ticks use a much tighter domain than the overview. Choose decimal
+ * precision from that span (with headroom for the chart's five ticks), so
+ * distinct low-price ticks are not rounded to an identical label.
+ */
+export function formatChartDetailAxisPrice(value: number, domain: [number, number]): string {
+  if (!Number.isFinite(value)) return '';
+  const span = domain[1] - domain[0];
+  if (!Number.isFinite(span) || span <= 0) return formatChartAxisPrice(value);
+  const decimals = Math.max(0, Math.ceil(-Math.log10(span / 10)));
+  // For extremely small prices, scientific notation avoids an unbounded gutter.
+  return decimals > 12 ? value.toExponential(7) : value.toFixed(decimals);
+}
+
 export function formatChartDisplayPrice(value: number): string {
   if (!Number.isFinite(value)) {
     return '';
