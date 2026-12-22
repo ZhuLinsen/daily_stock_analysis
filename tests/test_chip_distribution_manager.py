@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from data_provider.base import DataFetcherManager
-from data_provider.realtime_types import ChipDistribution, get_chip_circuit_breaker
+from data_provider.realtime_types import ChipDistribution, CircuitBreaker, get_chip_circuit_breaker
 
 
 class _ChipFetcher:
@@ -155,3 +155,56 @@ def test_manager_records_failed_chip_attempt_and_falls_back_to_next_fetcher():
         "provider_run_started",
         "provider_run",
     ]
+
+
+def test_chip_primary_success_preserves_recovering_backup_probe():
+    """An unused backup must still be able to serve the very next request."""
+    first = ChipDistribution(code="600519", avg_cost=12.3, concentration_90=0.13)
+    second = ChipDistribution(code="600519", avg_cost=12.4, concentration_90=0.12)
+    primary = _ChipFetcher("PrimaryFetcher", 0, first)
+    backup = _ChipFetcher("BackupFetcher", 1, second)
+    manager = DataFetcherManager(fetchers=[primary, backup])
+    breaker = CircuitBreaker(failure_threshold=2, cooldown_seconds=600)
+
+    with (
+        patch("data_provider.realtime_types.get_chip_circuit_breaker", return_value=breaker),
+        patch("data_provider.realtime_types.time") as clock,
+    ):
+        clock.time.return_value = 1000
+        for _ in range(breaker.failure_threshold):
+            breaker.record_failure("backup_chip")
+        clock.time.return_value += breaker.cooldown_seconds
+        chip, diagnostics, _ = _run_with_chip_diagnostics(manager)
+        assert chip is first
+        assert backup.calls == 0
+        assert [run["provider"] for run in diagnostics["provider_runs"]] == ["PrimaryFetcher"]
+
+        primary._result = None
+        clock.time.return_value += 1
+        chip, diagnostics, _ = _run_with_chip_diagnostics(manager)
+        assert chip is second
+        assert backup.calls == 1
+        assert breaker.get_status()["backup_chip"] == CircuitBreaker.CLOSED
+        assert diagnostics["provider_runs"][0]["fallback_to"] == "BackupFetcher"
+
+
+def test_chip_diagnostics_skip_cooling_source_and_record_final_failure():
+    """A skipped source is neither an attempt nor the previous attempt's fallback."""
+    primary = _ChipFetcher("PrimaryFetcher", 0, None)
+    cooling = _ChipFetcher("CoolingFetcher", 1, None)
+    last = _FailingChipFetcher("LastFetcher", 2, RuntimeError("offline"))
+    manager = DataFetcherManager(fetchers=[primary, cooling, last])
+    breaker = CircuitBreaker(failure_threshold=1)
+    breaker.record_failure("cooling_chip")
+
+    with patch("data_provider.realtime_types.get_chip_circuit_breaker", return_value=breaker):
+        chip, diagnostics, events = _run_with_chip_diagnostics(manager)
+
+    assert chip is None
+    assert cooling.calls == 0
+    runs = diagnostics["provider_runs"]
+    assert [run["provider"] for run in runs] == ["PrimaryFetcher", "LastFetcher"]
+    assert runs[0]["fallback_to"] == "LastFetcher"
+    assert runs[1].get("fallback_to") is None
+    assert runs[1]["error_type"] == "RuntimeError"
+    assert [event["type"] for event in events] == ["provider_run_started", "provider_run"] * 2

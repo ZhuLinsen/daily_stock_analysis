@@ -3340,7 +3340,7 @@ class DataFetcherManager:
 
         circuit_breaker = get_chip_circuit_breaker()
 
-        candidate_fetchers = []
+        pending_failure: Optional[Dict[str, Any]] = None
         # 直接遍历管理器已经按 priority 排好序的数据源列表
         for fetcher in self._get_fetchers_snapshot():
             # 只处理实现了筹码分布逻辑的数据源
@@ -3351,19 +3351,16 @@ class DataFetcherManager:
             # 动态生成熔断器的 key，例如 "TushareFetcher" -> "tushare_chip"
             source_key = f"{fetcher_name.replace('Fetcher', '').lower()}_chip"
 
-            # 检查熔断器状态
+            # is_available 会占用半开探测名额，只在轮到该源时调用。
             if not circuit_breaker.is_available(source_key):
                 logger.debug(f"[circuit breaker] {fetcher_name} chip endpoint is open, trying next")
                 continue
 
-            candidate_fetchers.append((fetcher, fetcher_name, source_key))
+            # 此时才知道上一次失败实际回退到哪个源，先结算再发出本次开始事件。
+            if pending_failure is not None:
+                record_provider_run(**pending_failure, fallback_to=fetcher_name)
+                pending_failure = None
 
-        for index, (fetcher, fetcher_name, source_key) in enumerate(candidate_fetchers):
-            fallback_to = (
-                candidate_fetchers[index + 1][1]
-                if index + 1 < len(candidate_fetchers)
-                else None
-            )
             attempt_start = time.time()
             try:
                 record_provider_run_started(
@@ -3386,7 +3383,7 @@ class DataFetcherManager:
                     logger.info(f"[chip distribution] {stock_code} fetched (source: {fetcher_name})")
                     return chip
                 else:
-                    record_provider_run(
+                    pending_failure = dict(
                         data_type="chip",
                         provider=fetcher_name,
                         operation="get_chip_distribution",
@@ -3394,7 +3391,6 @@ class DataFetcherManager:
                         latency_ms=latency_ms,
                         error_type="empty",
                         error_message="empty or incomplete chip distribution",
-                        fallback_to=fallback_to,
                         record_count=0,
                     )
                     if chip is not None:
@@ -3409,7 +3405,7 @@ class DataFetcherManager:
                     circuit_breaker.record_inconclusive(source_key)
                     raise_if_stock_cancelled()
                 error_type, error_reason = summarize_exception(e)
-                record_provider_run(
+                pending_failure = dict(
                     data_type="chip",
                     provider=fetcher_name,
                     operation="get_chip_distribution",
@@ -3417,12 +3413,12 @@ class DataFetcherManager:
                     latency_ms=int((time.time() - attempt_start) * 1000),
                     error_type=error_type,
                     error_message=error_reason,
-                    fallback_to=fallback_to,
                 )
                 logger.warning(f"[chip distribution] {fetcher_name} failed to fetch {stock_code}: {e}")
                 circuit_breaker.record_failure(source_key, str(e))
-                continue
 
+        if pending_failure is not None:
+            record_provider_run(**pending_failure)
         logger.warning(f"[chip distribution] {stock_code} all sources failed")
         return None
 
