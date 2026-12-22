@@ -57,6 +57,7 @@ SWITCH_CLEANUP_KEYS = {
     "portfolio_context",
     "market_structure_context",
     "analysis_context_pack_summary",
+    "analysis_memory_section",
     "market_phase_context",
 }
 

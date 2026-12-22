@@ -1321,6 +1321,10 @@ class AgentExecutor:
             if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
                 parts.append(analysis_context_pack_summary)
 
+            analysis_memory_section = context.get("analysis_memory_section")
+            if isinstance(analysis_memory_section, str) and analysis_memory_section.strip():
+                parts.append(analysis_memory_section)
+
             # Inject pre-fetched context data to avoid redundant fetches.
             # Note: raw ``portfolio_context`` stays strictly inside internal task
             # execution (only low-sensitivity block status enters via
