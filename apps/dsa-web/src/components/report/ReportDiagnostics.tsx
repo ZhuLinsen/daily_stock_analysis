@@ -264,7 +264,8 @@ const getFetchResult = (
   text: (typeof TEXT)[ReportLanguage],
 ): string => {
   if (component.key === 'news') {
-    const recordCount = component.details?.record_count;
+    const details = (component.details || {}) as Record<string, unknown>;
+    const recordCount = details.recordCount ?? details.record_count;
     if (typeof recordCount === 'number' && recordCount > 0) {
       return formatUiText(text.newsCount, { count: recordCount });
     }
@@ -413,8 +414,15 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   const missingRecordCount = components.filter((component) => component.status === 'unknown').length;
   const overviewBlocks = overview?.blocks || [];
   const getAnalysisUsage = (component: RunDiagnosticComponent, blockKey: string) => {
+    const details = (component.details || {}) as Record<string, unknown>;
+    const rawUsed = details.analysisInputUsed ?? details.analysis_input_used;
+    if (typeof rawUsed === 'boolean') {
+      return rawUsed
+        ? { label: text.usage.available, variant: 'success' as BadgeVariant, tone: 'success' as StatusTone }
+        : { label: text.usage.missing, variant: 'warning' as BadgeVariant, tone: 'warning' as StatusTone };
+    }
     const block = overviewBlocks.find((item) => item.key === blockKey);
-    const detailsStatus = component.details?.analysis_input_status;
+    const detailsStatus = details.analysisInputStatus ?? details.analysis_input_status;
     const status = block?.status || (typeof detailsStatus === 'string' ? detailsStatus : undefined);
     return getUsageStyle(status, text);
   };

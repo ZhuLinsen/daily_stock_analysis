@@ -493,8 +493,17 @@ class _StubSearchService:
     两者刻意不同，用来证明披露跟随的是前者。
     """
 
-    def __init__(self, *, intel_counts=None, news_count=0, news_success=True, available=True):
+    def __init__(
+        self,
+        *,
+        intel_counts=None,
+        intel_failures=None,
+        news_count=0,
+        news_success=True,
+        available=True,
+    ):
         self._intel_counts = intel_counts or {}
+        self._intel_failures = set(intel_failures or ())
         self._news_count = news_count
         self._news_success = news_success
         self._available = available
@@ -505,7 +514,10 @@ class _StubSearchService:
 
     def search_comprehensive_intel(self, stock_code, stock_name, max_searches=6):
         return {
-            dimension: _StubSearchResponse(count)
+            dimension: _StubSearchResponse(
+                count,
+                success=dimension not in self._intel_failures,
+            )
             for dimension, count in self._intel_counts.items()
         }
 
@@ -578,6 +590,47 @@ class AgentNewsEvidenceTestCase(unittest.TestCase):
         self.assertEqual(5, len(post_hoc.results))
 
         self.assertEqual(0, self.accumulator.resolve(search_available=True))
+
+    def test_partial_intel_success_zero_hit_resolves_empty_not_failed(self):
+        from src.agent.tools.search_tools import _handle_search_comprehensive_intel
+
+        service = _StubSearchService(
+            intel_counts={"latest_news": 0, "risk_check": 0},
+            intel_failures={"risk_check"},
+        )
+        self._install_service(service)
+
+        _handle_search_comprehensive_intel("600519", "测试标的")
+
+        self.assertEqual(0, self.accumulator.resolve(search_available=True))
+        self.assertEqual("empty", self.accumulator.search_state([], search_available=True))
+        self.assertEqual(
+            "empty",
+            self.accumulator.search_state(
+                [{"tool": "search_comprehensive_intel", "success": True}],
+                search_available=True,
+            ),
+        )
+
+    def test_all_failed_intel_resolves_failed(self):
+        from src.agent.tools.search_tools import _handle_search_comprehensive_intel
+
+        service = _StubSearchService(
+            intel_counts={"latest_news": 0, "risk_check": 0},
+            intel_failures={"latest_news", "risk_check"},
+        )
+        self._install_service(service)
+
+        _handle_search_comprehensive_intel("600519", "测试标的")
+
+        self.assertEqual(0, self.accumulator.resolve(search_available=True))
+        self.assertEqual(
+            "failed",
+            self.accumulator.search_state(
+                [{"tool": "search_comprehensive_intel", "success": False}],
+                search_available=True,
+            ),
+        )
 
     def test_failed_agent_search_records_zero_rather_than_nothing(self):
         """检索发起但失败，是「搜过但没拿到」，不是「未配置渠道」。"""

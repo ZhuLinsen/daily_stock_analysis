@@ -1259,6 +1259,251 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
         self.assertEqual(news["status"], "degraded")
         self.assertEqual(news["message"], "未获取到可用新闻")
 
+    def test_agent_tool_news_results_enter_model_input_and_are_diagnosed_used(self):
+        import json
+        from datetime import datetime as dt
+
+        from src.agent.executor import AgentResult
+        from src.agent.tools import search_tools
+        from src.search_service import SearchResponse, SearchResult
+        from src.services.run_diagnostics import (
+            activate_run_diagnostic_context,
+            build_run_diagnostic_summary,
+            record_notification_run,
+            record_provider_run,
+            reset_run_diagnostic_context,
+        )
+
+        today = dt.now().date().isoformat()
+        results = [
+            SearchResult(
+                title=f"贵州茅台 600519 最新消息 {index}",
+                snippet="公司发布经营数据，稳健增长。",
+                url=f"https://example.invalid/news-{index}",
+                source="财联社",
+                published_date=today,
+            )
+            for index in range(1, 4)
+        ]
+        fake_search = MagicMock()
+        fake_search.is_available = True
+        fake_search.search_stock_news.return_value = SearchResponse(
+            query="贵州茅台 600519 最新消息",
+            results=results,
+            provider="FakeSearch",
+            success=True,
+        )
+
+        pipeline = _make_pipeline(agent_mode=True, save_context_snapshot=True)
+        pipeline._ensure_agent_history = MagicMock(return_value=False)
+        pipeline._load_persisted_intelligence_context = MagicMock(return_value=None)
+        pipeline.search_service = fake_search
+
+        executor = MagicMock()
+
+        def _run_agent(*args, **kwargs):
+            tool_output = search_tools._handle_search_stock_news("600519", "贵州茅台")
+            self.assertTrue(tool_output.get("success"))
+            return AgentResult(
+                success=True,
+                content="{}",
+                dashboard={
+                    "stock_name": "贵州茅台",
+                    "sentiment_score": 66,
+                    "trend_prediction": "震荡",
+                    "operation_advice": "持有",
+                    "decision_type": "hold",
+                },
+                provider="test",
+                model="test-model",
+                tool_calls_log=[{"tool": "search_stock_news", "success": True}],
+                messages=[
+                    {
+                        "role": "tool",
+                        "name": "search_stock_news",
+                        "content": json.dumps(tool_output, ensure_ascii=False),
+                    }
+                ],
+            )
+
+        executor.run.side_effect = _run_agent
+        token = activate_run_diagnostic_context(
+            trace_id="trace-agent-news",
+            query_id="q-agent-news-tool",
+            stock_code="600519",
+            trigger_source="api",
+        )
+        try:
+            record_provider_run(
+                data_type="realtime_quote",
+                provider="QuoteFetcher",
+                operation="get_realtime_quote",
+                success=True,
+            )
+            record_provider_run(
+                data_type="daily_data",
+                provider="DailyFetcher",
+                operation="get_daily_data",
+                success=True,
+                record_count=30,
+            )
+            record_notification_run(channel="report", status="skipped", success=False)
+            with (
+                patch("src.agent.factory.build_agent_executor", return_value=executor),
+                patch.object(search_tools, "_get_search_service", return_value=fake_search),
+                patch.object(search_tools, "_get_db", return_value=pipeline.db),
+            ):
+                result = pipeline._analyze_with_agent(
+                    code="600519",
+                    report_type=ReportType.SIMPLE,
+                    query_id="q-agent-news-tool",
+                    stock_name="贵州茅台",
+                    realtime_quote=None,
+                    chip_data=None,
+                )
+        finally:
+            reset_run_diagnostic_context(token)
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result.news_result_count, 3)
+        self.assertTrue(result.news_evidence_present)
+        context_snapshot = pipeline.db.save_analysis_history.call_args.kwargs["context_snapshot"]
+        self.assertEqual(context_snapshot["news_result_count"], 3)
+        self.assertEqual(context_snapshot["news_search_state"], "retrieved")
+        self.assertIs(context_snapshot["news_evidence_present"], True)
+        self.assertEqual(
+            context_snapshot["analysis_context_pack_overview"]["blocks"][-1]["status"],
+            "missing",
+        )
+
+        summary = build_run_diagnostic_summary(
+            context_snapshot=context_snapshot,
+            raw_result=result.to_dict(),
+            report_saved=True,
+        )
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "ok")
+        self.assertEqual(news["message"], "新闻检索返回 3 条结果")
+        self.assertIs(news["details"]["analysis_input_used"], True)
+        self.assertEqual(news["details"]["analysis_input_source"], "agent_tool_results")
+
+    def test_agent_post_hoc_news_supplement_does_not_pollute_analysis_diagnostics(self):
+        from datetime import datetime as dt
+
+        from src.agent.executor import AgentResult
+        from src.search_service import SearchResponse, SearchResult, SearchService
+        from src.services.run_diagnostics import (
+            activate_run_diagnostic_context,
+            build_run_diagnostic_summary,
+            reset_run_diagnostic_context,
+        )
+
+        pipeline = _make_pipeline(agent_mode=True, save_context_snapshot=True)
+        pipeline._ensure_agent_history = MagicMock(return_value=False)
+        pipeline._load_persisted_intelligence_context = MagicMock(return_value=None)
+        service = SearchService(
+            bocha_keys=["dummy_key"],
+            searxng_public_instances_enabled=False,
+            news_max_age_days=3,
+            news_strategy_profile="short",
+        )
+        today = dt.now().date().isoformat()
+        fresh_results = [
+            SearchResult(
+                title=f"贵州茅台 600519 最新公告 {index}",
+                snippet="经营数据稳健。",
+                url=f"https://example.invalid/post-hoc-{index}",
+                source="财联社",
+                published_date=today,
+            )
+            for index in range(1, 4)
+        ]
+
+        def _agent_zero(_message, context=None):
+            del context
+            return AgentResult(
+                success=True,
+                content="{}",
+                dashboard={
+                    "stock_name": "贵州茅台",
+                    "sentiment_score": 66,
+                    "trend_prediction": "震荡",
+                    "operation_advice": "持有",
+                    "decision_type": "hold",
+                },
+                provider="test",
+                model="test-model",
+                tool_calls_log=[],
+            )
+
+        executor = MagicMock()
+        executor.run.side_effect = _agent_zero
+
+        cases = (
+            (
+                "success",
+                SearchResponse(
+                    query="贵州茅台 600519 最新消息",
+                    results=fresh_results,
+                    provider="Tavily",
+                    success=True,
+                ),
+                None,
+            ),
+            ("timeout", None, TimeoutError("post-hoc provider timed out")),
+        )
+        for name, search_response, search_error in cases:
+            with self.subTest(case=name):
+                provider = SimpleNamespace(is_available=True, name="Tavily")
+                if search_error is not None:
+                    provider.search = MagicMock(side_effect=search_error)
+                else:
+                    provider.search = MagicMock(return_value=search_response)
+                service._providers = [provider]
+                pipeline.search_service = service
+                pipeline.db.save_analysis_history.reset_mock()
+                pipeline.db.save_analysis_history.return_value = MagicMock()
+
+                token = activate_run_diagnostic_context(
+                    trace_id=f"trace-post-hoc-{name}",
+                    query_id=f"q-post-hoc-{name}",
+                    stock_code="600519",
+                    trigger_source="api",
+                )
+                try:
+                    with patch("src.agent.factory.build_agent_executor", return_value=executor):
+                        result = pipeline._analyze_with_agent(
+                            code="600519",
+                            report_type=ReportType.SIMPLE,
+                            query_id=f"q-post-hoc-{name}",
+                            stock_name="贵州茅台",
+                            realtime_quote=None,
+                            chip_data=None,
+                        )
+                finally:
+                    reset_run_diagnostic_context(token)
+
+                self.assertIsNotNone(result)
+                self.assertEqual(result.news_result_count, 0)
+                context_snapshot = pipeline.db.save_analysis_history.call_args.kwargs["context_snapshot"]
+                diagnostics = context_snapshot["diagnostics"]
+                self.assertEqual(
+                    [
+                        run for run in diagnostics["provider_runs"]
+                        if run.get("data_type") == "news_search"
+                    ],
+                    [],
+                )
+                summary = build_run_diagnostic_summary(
+                    context_snapshot=context_snapshot,
+                    raw_result=result.to_dict(),
+                    report_saved=True,
+                )
+                news = summary["components"]["news"]
+                self.assertEqual(news["status"], "degraded")
+                self.assertEqual(news["message"], "未获取到可用新闻")
+                self.assertNotEqual(news["status"], "failed")
+
     def test_decision_signal_helper_uses_saved_history_id(self):
         pipeline = _make_pipeline(agent_mode=False, save_context_snapshot=True)
         pipeline.trace_id = "trace-helper"

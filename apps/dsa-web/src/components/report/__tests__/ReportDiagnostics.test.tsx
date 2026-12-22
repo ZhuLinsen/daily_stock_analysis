@@ -294,7 +294,7 @@ const mergedSummary: RunDiagnosticSummary = {
       label: '新闻搜索',
       status: 'degraded',
       message: '新闻检索返回 3 条结果，但新闻未进入本次分析输入；报告页相关资讯可能来自后续检索或历史持久化',
-      details: { record_count: 3 },
+      details: { recordCount: 3, analysisInputUsed: false },
     },
     llm: {
       key: 'llm',
@@ -417,5 +417,91 @@ describe('ReportDiagnostics merged key-path panel (issue #2894)', () => {
     expect(screen.getByTestId('run-diagnostic-fetch-news')).toHaveTextContent('新闻搜索未记录诊断信息');
     expect(screen.getByTestId('run-diagnostic-usage-news')).toHaveTextContent('未记录');
     expect(screen.getByTestId('run-diagnostic-usage-daily_data')).toHaveTextContent('未记录');
+  });
+
+  it('shows agent tool news as used even when the pre-analysis overview block is missing', () => {
+    const agentSummary: RunDiagnosticSummary = {
+      ...mergedSummary,
+      status: 'normal',
+      statusLabel: '正常',
+      reason: '核心链路未发现异常',
+      components: {
+        ...mergedSummary.components,
+        news: {
+          key: 'news',
+          label: '新闻搜索',
+          status: 'ok',
+          message: '新闻检索返回 3 条结果',
+          details: {
+            recordCount: 3,
+            analysisInputUsed: true,
+            analysisInputSource: 'agent_tool_results',
+            analysisInputStatus: 'missing',
+          },
+        },
+      },
+    };
+
+    render(<ReportDiagnostics summary={agentSummary} overview={mergedOverview} />);
+
+    expect(screen.getByTestId('run-diagnostics-abnormal-count')).toHaveTextContent('异常 0');
+    fireEvent.click(screen.getByText('运行状态'));
+
+    expect(screen.getByTestId('run-diagnostic-fetch-news')).toHaveTextContent('检索到 3 条');
+    expect(screen.getByTestId('run-diagnostic-usage-news')).toHaveTextContent('已进入分析');
+  });
+
+  it('does not treat legacy placeholder news text as used when details mark it unused', () => {
+    const legacySummary: RunDiagnosticSummary = {
+      ...mergedSummary,
+      components: {
+        ...mergedSummary.components,
+        news: {
+          key: 'news',
+          label: '新闻搜索',
+          status: 'degraded',
+          message: '新闻搜索无结果',
+          details: {
+            recordCount: 0,
+            analysisInputUsed: false,
+            analysisInputStatus: 'available',
+          },
+        },
+      },
+    };
+    const legacyOverview: AnalysisContextPackOverview = {
+      ...mergedOverview,
+      blocks: mergedOverview.blocks.map((block) => (
+        block.key === 'news'
+          ? { ...block, status: 'available', source: null, missingReasons: [] }
+          : block
+      )),
+      counts: { ...mergedOverview.counts, available: 3, missing: 0 },
+    };
+
+    render(<ReportDiagnostics summary={legacySummary} overview={legacyOverview} />);
+    fireEvent.click(screen.getByText('运行状态'));
+
+    expect(screen.getByTestId('run-diagnostic-fetch-news')).toHaveTextContent('新闻搜索无结果');
+    expect(screen.getByTestId('run-diagnostic-usage-news')).toHaveTextContent('未进入分析');
+  });
+
+  it('reads camelCase analysisInputStatus details when overview is unavailable', () => {
+    const summaryWithStatus: RunDiagnosticSummary = {
+      ...mergedSummary,
+      components: {
+        ...mergedSummary.components,
+        dailyData: {
+          ...mergedSummary.components.dailyData,
+          details: { analysisInputStatus: 'missing' },
+        },
+      },
+    };
+
+    render(<ReportDiagnostics summary={summaryWithStatus} />);
+    fireEvent.click(screen.getByText('运行状态'));
+
+    expect(screen.getByTestId('run-diagnostic-usage-daily_data')).toHaveTextContent('未进入分析');
+    expect(screen.getByTestId('run-diagnostic-usage-realtime_quote')).toHaveTextContent('未记录');
   });
 });

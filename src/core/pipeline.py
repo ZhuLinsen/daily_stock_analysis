@@ -101,6 +101,7 @@ from src.services.run_diagnostics import (
     record_notification_run,
     reset_run_diagnostic_context,
     sanitize_diagnostic_text,
+    suppress_provider_diagnostics,
 )
 from src.services.decision_signal_extractor import (
     extract_and_persist_from_analysis_result,
@@ -1466,6 +1467,7 @@ class StockAnalysisPipeline:
                         news_content=news_context,
                         news_result_count=news_result_count,
                         news_search_state=news_search_state,
+                        news_evidence_present=getattr(result, "news_evidence_present", None),
                         realtime_quote=realtime_quote,
                         chip_data=chip_data,
                         analysis_context_pack_overview=analysis_context_pack_overview,
@@ -3138,11 +3140,14 @@ class StockAnalysisPipeline:
                 try:
                     if _is_current_stock_cancelled():
                         return None
-                    news_response = self.search_service.search_stock_news(
-                        stock_code=("" if is_index else code),
-                        stock_name=resolved_stock_name,
-                        max_results=5
-                    )
+                    # 补查发生在报告生成之后，只为持久化新闻情报；不写入分析期
+                    # 诊断，避免补查成功/超时被误判成本次分析的检索结果。
+                    with suppress_provider_diagnostics():
+                        news_response = self.search_service.search_stock_news(
+                            stock_code=("" if is_index else code),
+                            stock_name=resolved_stock_name,
+                            max_results=5
+                        )
                     if _is_current_stock_cancelled():
                         return None
                     # 这次补查只为持久化新闻情报（Fixes #396），刻意不写
@@ -3185,6 +3190,7 @@ class StockAnalysisPipeline:
                         news_content=initial_context.get("news_context"),
                         news_result_count=getattr(result, "news_result_count", None),
                         news_search_state=news_search_state,
+                        news_evidence_present=getattr(result, "news_evidence_present", None),
                         realtime_quote=realtime_quote,
                         chip_data=chip_data,
                         analysis_context_pack_overview=analysis_context_pack_overview,
@@ -4692,6 +4698,7 @@ class StockAnalysisPipeline:
         chip_data: Optional[ChipDistribution],
         news_result_count: Optional[int] = None,
         news_search_state: Optional[str] = None,
+        news_evidence_present: Optional[bool] = None,
         analysis_context_pack_overview: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -4713,6 +4720,8 @@ class StockAnalysisPipeline:
             snapshot["news_result_count"] = news_result_count
         if news_search_state:
             snapshot["news_search_state"] = news_search_state
+        if news_evidence_present is not None:
+            snapshot["news_evidence_present"] = news_evidence_present
         if analysis_context_pack_overview is not None:
             snapshot["analysis_context_pack_overview"] = analysis_context_pack_overview
         if market_phase_summary is not None:

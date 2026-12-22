@@ -4190,14 +4190,21 @@ class SearchService:
                         self._put_cache(cache_key, limited)
                         return limited
 
+                provider_failed = not response.success
+                if provider_failed:
+                    topic_error_type = "ProviderError"
+                    topic_error_message = response.error_message or "搜索源返回失败"
+                else:
+                    topic_error_type = "NoUsableNews"
+                    topic_error_message = response.error_message or "过滤后无有效题材新闻"
                 self._record_news_search_run(
                     provider=provider.name,
                     operation="search_topic_news",
                     success=False,
                     latency_ms=self._elapsed_ms(started_at),
                     record_count=0,
-                    error_type="NoUsableNews",
-                    error_message=response.error_message or "过滤后无有效题材新闻",
+                    error_type=topic_error_type,
+                    error_message=topic_error_message,
                 )
 
             return SearchResponse(
@@ -4457,9 +4464,7 @@ class SearchService:
                         latency_ms=self._elapsed_ms(started_at),
                         record_count=admitted_count,
                         error_type=None if admitted_count else "NoUsableNews",
-                        error_message=None if admitted_count else (
-                            response.error_message or "过滤后无有效新闻"
-                        ),
+                        error_message=None if admitted_count else "过滤后无有效新闻",
                     )
                     if not admitted_count:
                         logger.info(
@@ -4525,16 +4530,26 @@ class SearchService:
                         )
                 else:
                     filtered_count = len(filtered_response.results or []) if filtered_response.success else 0
+                    provider_failed = not response.success
+                    if filtered_count:
+                        run_error_type = None
+                        run_error_message = None
+                    elif provider_failed:
+                        # Provider returned a failure response (e.g. quota or
+                        # timeout); do not label it as a successful zero-hit.
+                        run_error_type = "ProviderError"
+                        run_error_message = response.error_message or "搜索源返回失败"
+                    else:
+                        run_error_type = "NoUsableNews"
+                        run_error_message = response.error_message or "过滤后无有效新闻"
                     self._record_news_search_run(
                         provider=provider.name,
                         operation="search_stock_news",
                         success=bool(filtered_response.success and filtered_response.results),
                         latency_ms=self._elapsed_ms(started_at),
                         record_count=filtered_count,
-                        error_type=None if filtered_count else "NoUsableNews",
-                        error_message=None if filtered_count else (
-                            response.error_message or "过滤后无有效新闻"
-                        ),
+                        error_type=run_error_type,
+                        error_message=run_error_message,
                     )
                     if response.success and not filtered_response.results:
                         logger.info(

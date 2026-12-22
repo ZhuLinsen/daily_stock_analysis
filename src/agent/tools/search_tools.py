@@ -177,7 +177,7 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
         record_news_evidence(0, failed=True)
         return {"error": "Stock analysis timed out while persisting news"}
 
-    record_news_evidence(len(response.results))
+    record_news_evidence(len(response.results), succeeded=True)
     record_news_response(
         "latest_news",
         response,
@@ -307,7 +307,11 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
         record_news_evidence(0, failed=True)
         return {"error": "Stock analysis timed out while searching intelligence"}
 
-    record_news_evidence(evidence_count, failed=len(dimensions) < len(intel_results))
+    record_news_evidence(
+        evidence_count,
+        failed=len(dimensions) < len(intel_results),
+        succeeded=bool(dimensions),
+    )
     if not dimensions:
         return {"error": "All intelligence searches failed", "report": report, "dimensions": {}}
     for dim_name, response in captured_for_commit:

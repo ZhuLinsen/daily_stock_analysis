@@ -297,6 +297,7 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         raw_known: bool = True,
         news_block_status: str = "missing",
         snapshot_extra: dict | None = None,
+        raw_extra: dict | None = None,
     ) -> dict:
         snapshot: dict = {
             "diagnostics": _healthy_diagnostic_snapshot(),
@@ -313,6 +314,8 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         if raw_count is not _ABSENT:
             raw_result["news_result_count"] = raw_count
             raw_result["news_result_count_known"] = raw_known
+        if raw_extra:
+            raw_result.update(raw_extra)
         return build_run_diagnostic_summary(
             context_snapshot=snapshot,
             raw_result=raw_result,
@@ -373,6 +376,47 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         self.assertEqual(news["status"], "ok")
         self.assertEqual(news["message"], "新闻检索返回 3 条结果")
         self.assertEqual(summary["status"], "normal")
+        self.assertIs(news["details"]["analysis_input_used"], True)
+        self.assertEqual(news["details"]["analysis_input_source"], "pre_injected_context")
+
+    def test_agent_tool_news_evidence_entering_model_is_not_degraded(self) -> None:
+        summary = self._news_count_summary(
+            snapshot_count=3,
+            raw_count=3,
+            news_block_status="missing",
+            snapshot_extra={
+                "news_search_state": "retrieved",
+                "news_evidence_present": True,
+            },
+            raw_extra={"news_evidence_present": True},
+        )
+
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "ok")
+        self.assertEqual(news["message"], "新闻检索返回 3 条结果")
+        self.assertEqual(news["details"]["record_count"], 3)
+        self.assertIs(news["details"]["analysis_input_used"], True)
+        self.assertEqual(news["details"]["analysis_input_source"], "agent_tool_results")
+        self.assertEqual(summary["status"], "normal")
+
+    def test_legacy_zero_hit_placeholder_text_is_not_reported_as_used(self) -> None:
+        summary = self._news_count_summary(
+            snapshot_count=0,
+            raw_count=0,
+            news_block_status="available",
+            snapshot_extra={
+                "news_search_state": "empty",
+                "news_evidence_present": False,
+            },
+            raw_extra={"news_evidence_present": False},
+        )
+
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "degraded")
+        self.assertEqual(news["message"], "新闻搜索无结果")
+        self.assertIs(news["details"]["analysis_input_used"], False)
+        self.assertEqual(news["details"]["analysis_input_source"], "none")
+        self.assertEqual(summary["status"], "degraded")
 
     def test_agent_zero_without_tool_call_record_does_not_claim_search_result(self) -> None:
         summary = self._news_count_summary(snapshot_count=0, raw_count=0)
@@ -491,6 +535,110 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         self.assertEqual(news["status"], "degraded")
         self.assertEqual(news["message"], "新闻搜索无结果")
         self.assertEqual(news["details"]["search_state"], "empty")
+
+    def test_historical_provider_failure_with_generic_error_label_is_failed(self) -> None:
+        diagnostics = _healthy_diagnostic_snapshot()
+        diagnostics["provider_runs"].append(
+            {
+                "trace_id": "trace-p2",
+                "data_type": "news_search",
+                "provider": "Tavily",
+                "operation": "search_stock_news",
+                "success": False,
+                "error_type": "NoUsableNews",
+                "error_message_sanitized": "API 配额已用尽: quota exceeded",
+            }
+        )
+        summary = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": diagnostics,
+                "news_result_count": 0,
+            },
+            raw_result={
+                "success": True,
+                "model_used": "deepseek-chat",
+                "news_result_count": 0,
+                "news_result_count_known": True,
+            },
+            report_saved=True,
+        )
+
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "failed")
+        self.assertIn("API 配额已用尽", news["message"])
+        self.assertNotIn("新闻搜索无结果", news["message"])
+        self.assertEqual(news["details"]["search_state"], "failed")
+        self.assertEqual(summary["status"], "degraded")
+
+    def test_production_provider_failure_record_is_reported_as_failed(self) -> None:
+        from unittest.mock import MagicMock
+
+        from src.search_service import SearchResponse, SearchService
+        from src.services.run_diagnostics import (
+            activate_run_diagnostic_context,
+            current_diagnostic_snapshot,
+            reset_run_diagnostic_context,
+        )
+
+        service = SearchService(
+            bocha_keys=["dummy_key"],
+            searxng_public_instances_enabled=False,
+            news_max_age_days=3,
+            news_strategy_profile="short",
+        )
+        provider = SimpleNamespace(
+            is_available=True,
+            name="Tavily",
+            search=MagicMock(
+                return_value=SearchResponse(
+                    query="贵州茅台 最新消息",
+                    results=[],
+                    provider="Tavily",
+                    success=False,
+                    error_message="API 配额已用尽: quota exceeded",
+                )
+            ),
+        )
+        service._providers = [provider]
+
+        token = activate_run_diagnostic_context(
+            trace_id="trace-provider-failure",
+            query_id="q-provider-failure",
+            stock_code="600519",
+            trigger_source="api",
+        )
+        try:
+            response = service.search_stock_news("600519", "贵州茅台", max_results=3)
+            diagnostics = current_diagnostic_snapshot()
+        finally:
+            reset_run_diagnostic_context(token)
+
+        self.assertFalse(response.success)
+        provider_runs = [
+            run for run in diagnostics["provider_runs"]
+            if run.get("data_type") == "news_search"
+        ]
+        self.assertEqual(len(provider_runs), 1)
+        self.assertEqual(provider_runs[0]["error_type"], "ProviderError")
+        self.assertIn("API 配额已用尽", provider_runs[0]["error_message_sanitized"])
+
+        summary = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": diagnostics,
+                "news_result_count": 0,
+            },
+            raw_result={
+                "success": True,
+                "model_used": "deepseek-chat",
+                "news_result_count": 0,
+                "news_result_count_known": True,
+            },
+            report_saved=True,
+        )
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "failed")
+        self.assertIn("API 配额已用尽", news["message"])
+        self.assertNotIn("新闻搜索无结果", news["message"])
 
     def test_summary_classifies_provider_fallback_as_degraded_and_copy_text_is_sanitized(self) -> None:
         summary = build_run_diagnostic_summary(

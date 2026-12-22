@@ -43,10 +43,11 @@ class NewsEvidenceAccumulator:
         self._lock = threading.Lock()
         self._total = 0
         self._search_failed = False
+        self._search_succeeded = False
         self._searched = False
         self._captured_responses: List[CapturedNewsResponse] = []
 
-    def record(self, count: int, *, failed: bool = False) -> None:
+    def record(self, count: int, *, failed: bool = False, succeeded: bool = False) -> None:
         """记录一次搜索工具真实返回的条数；零命中也必须记录（记 0）。"""
         try:
             value = int(count)
@@ -58,6 +59,7 @@ class NewsEvidenceAccumulator:
             self._total += value
             self._searched = True
             self._search_failed |= failed
+            self._search_succeeded |= succeeded
 
     def record_response(
         self,
@@ -96,9 +98,11 @@ class NewsEvidenceAccumulator:
             other_responses = list(other._captured_responses)
             other_searched = other._searched
             other_failed = other._search_failed
+            other_succeeded = other._search_succeeded
         with self._lock:
             self._searched |= other_searched
             self._search_failed |= other_failed
+            self._search_succeeded |= other_succeeded
             self._total += other_total
             self._captured_responses.extend(other_responses)
 
@@ -148,9 +152,14 @@ class NewsEvidenceAccumulator:
         with self._lock:
             total = self._total
             failed = self._search_failed
+            succeeded = self._search_succeeded
             searched = self._searched
         if total > 0:
             return "retrieved"
+        # 任一维度/工具成功返回但零命中，按 Legacy 语义记为零命中而非失败；
+        # 只有全部尝试都失败时才返回 failed。
+        if succeeded:
+            return "empty"
         if self._has_timed_out_search(tool_calls_log):
             return "timeout"
         if failed:
@@ -205,7 +214,12 @@ def reset_news_evidence_scope(token: Optional[Token]) -> None:
         logger.warning("news evidence scope reset failed: %s", exc)
 
 
-def record_news_evidence(count: int, *, failed: bool = False) -> None:
+def record_news_evidence(
+    count: int,
+    *,
+    failed: bool = False,
+    succeeded: bool = False,
+) -> None:
     """供 Agent 搜索工具调用。
 
     没有活动作用域时静默忽略：非 Agent 路径自己直接维护计数，工具也可能在
@@ -215,7 +229,7 @@ def record_news_evidence(count: int, *, failed: bool = False) -> None:
     accumulator = _CURRENT_ACCUMULATOR.get()
     if accumulator is None:
         return
-    accumulator.record(count, failed=failed)
+    accumulator.record(count, failed=failed, succeeded=succeeded)
 
 
 def record_news_response(
