@@ -2538,6 +2538,15 @@ def resolve_deployment(
             endpoint_url,
         )
 
+    if (
+        (urlsplit(endpoint_url).hostname or "").lower() == "api.perplexity.ai"
+        and not has_header_case_insensitive(resolved_headers, "x-pplx-integration")
+    ):
+        resolved_headers = {
+            **resolved_headers,
+            "X-Pplx-Integration": "daily-stock-analysis",
+        }
+
     return DeploymentSpec(
         alias=resolved_alias,
         wire_model=wire_model,
