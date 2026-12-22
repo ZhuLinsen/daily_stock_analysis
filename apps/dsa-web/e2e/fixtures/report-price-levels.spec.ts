@@ -291,3 +291,101 @@ for (const language of ['en', 'ko'] as const) {
     }
   });
 }
+
+for (const includeTakeProfit of [true, false]) {
+  test(`price detail separates unequal levels below the overview tolerance (TP=${includeTakeProfit})`, async ({ page }, testInfo) => {
+    const latest = 0.005601;
+    const report = {
+      id: 1, stock_code: 'MICRO', stock_name: 'Micro', query_id: 'micro',
+      report_type: 'detailed', report_language: 'en', created_at: '2026-11-20T10:00:00Z', current_price: latest,
+    };
+    const bars = Array.from({ length: 234 }, (_, i) => {
+      const close = i === 0 ? 0.02 : i === 1 ? 0.001 : latest;
+      return {
+        date: new Date(Date.UTC(2026, 0, 5 + Math.floor(i / 5) * 7 + i % 5)).toISOString().slice(0, 10),
+        open: close, high: close, low: close, close,
+      };
+    });
+    await page.addInitScript(() => {
+      localStorage.setItem('dsa.uiLanguage', 'en');
+      localStorage.setItem('theme', 'light');
+    });
+    await page.route('**/api/v1/**', async (route) => {
+      const url = new URL(route.request().url());
+      switch (url.pathname) {
+        case '/api/v1/auth/status':
+          return route.fulfill({ json: { authEnabled: false, loggedIn: true, setupState: 'no_password' } });
+        case '/api/v1/system/config/setup/status':
+          return route.fulfill({ json: { ready: true, checks: [] } });
+        case '/api/v1/history':
+          return route.fulfill({ json: { items: url.searchParams.get('report_type') === 'market_review' ? [] : [report], total: 1, page: 1, limit: 20 } });
+        case '/api/v1/history/1':
+          return route.fulfill({ json: { meta: report, summary: { sentiment_score: 50 },
+            strategy: { ideal_buy: '$0.0056008', stop_loss: '$0.0056000', ...(includeTakeProfit ? { take_profit: '$0.005602' } : {}) } } });
+        case '/api/v1/stocks/MICRO/history':
+          return route.fulfill({ json: { stock_code: 'MICRO', period: 'daily', data: bars } });
+        default:
+          return route.fulfill({ json: { items: [], accounts: [], tasks: [], skills: [], total: 0 } });
+      }
+    });
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    await page.goto('/');
+    const toggle = page.getByRole('button', { name: 'Levels Chart' });
+    const card = page.locator('.terminal-card').filter({ has: toggle }).last();
+    await toggle.click();
+    await card.getByRole('button', { name: 'All', exact: true }).click();
+    const detail = card.getByTestId('price-level-detail');
+    const key = card.getByTestId('price-detail-legend');
+    const levels = [
+      ...(includeTakeProfit ? [{ price: 0.005602, label: 'TP 0.005602' }] : []),
+      { price: latest, label: 'Close 0.005601' },
+      { price: 0.0056008, label: 'Buy 0.0056008' },
+      { price: 0.0056, label: 'SL 0.0056' },
+    ];
+    const checkGeometry = async () => {
+      const positions = [];
+      for (const { price } of levels) {
+        const leader = detail.getByTestId(`level-label-${price}`);
+        const point = await leader.locator('path').evaluate((path) => {
+          const anchor = (path as SVGPathElement).getPointAtLength(0).y;
+          const stroke = path.getAttribute('stroke');
+          const line = path.closest('svg')!.querySelector(`line.recharts-reference-line-line[stroke="${stroke}"]`)!;
+          return { anchor, line: Number(line.getAttribute('y2')) };
+        });
+        expect(point.anchor).toBeCloseTo(point.line, 3);
+        positions.push(point.line);
+      }
+      for (let i = 1; i < positions.length; i++) {
+        expect(positions[i]).toBeGreaterThan(positions[i - 1]!);
+      }
+      const last = positions.length - 1;
+      expect((positions[last]! - positions[last - 1]!) / (positions[last - 1]! - positions[last - 2]!)).toBeCloseTo(4, 1);
+      await expect(detail.locator('.recharts-reference-line-line')).toHaveCount(levels.length);
+    };
+    // The detail must still open when the overview groups both strategy levels.
+    await expect(detail).toBeVisible({ timeout: 2500 });
+    await expect(card.getByTestId('price-level-overview').getByText('Buy/SL 0.0056008', { exact: true })).toBeVisible();
+    await expect(key).toHaveCount(0);
+    for (const { price, label } of levels) {
+      await expect(detail.getByTestId(`level-label-${price}`)).toHaveText(label);
+    }
+    await checkGeometry();
+    const widePath = testInfo.outputPath('near-levels-wide.png');
+    await detail.locator('xpath=../..').screenshot({ path: widePath, animations: 'disabled' });
+    await page.setViewportSize({ width: 390, height: 900 });
+    await expect(key.locator('li')).toHaveCount(levels.length);
+    for (const [index, { price, label }] of levels.entries()) {
+      await expect(detail.getByTestId(`level-label-${price}`)).toHaveText(String(index + 1));
+      await expect(key.locator('li').nth(index)).toHaveText(`${index + 1}${label}`);
+    }
+    await checkGeometry();
+    const narrowPath = testInfo.outputPath('near-levels-narrow.png');
+    await detail.locator('xpath=../..').screenshot({ path: narrowPath, animations: 'disabled' });
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    await expect(key).toHaveCount(0);
+    for (const { price, label } of levels) {
+      await expect(detail.getByTestId(`level-label-${price}`)).toHaveText(label);
+    }
+    await checkGeometry();
+  });
+}

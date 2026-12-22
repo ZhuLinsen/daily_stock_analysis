@@ -354,7 +354,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
     [data, idealBuy, secondaryBuy, stopLoss, takeProfit, priceAdjustment],
   );
 
-  const referenceLines = useMemo<MergedReferenceLine[]>(() => {
+  const { referenceLines, exactReferenceLines } = useMemo(() => {
     const candidates: Array<{
       y: number;
       tag: string;
@@ -399,40 +399,48 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
       });
     }
 
-    const groups: Array<{
-      y: number;
-      tags: string[];
-      stroke: string;
-      strokeDasharray: string;
-      priority: number;
-    }> = [];
+    const groupLevels = (samePrice: (left: number, right: number) => boolean): MergedReferenceLine[] => {
+      const groups: Array<{
+        y: number;
+        tags: string[];
+        stroke: string;
+        strokeDasharray: string;
+        priority: number;
+      }> = [];
 
-    for (const item of candidates) {
-      const existing = groups.find((g) => Math.abs(g.y - item.y) < 1e-6);
-      if (existing) {
-        existing.tags.push(item.tag);
-        if (item.priority > existing.priority) {
-          existing.stroke = item.stroke;
-          existing.strokeDasharray = item.strokeDasharray;
-          existing.priority = item.priority;
+      for (const item of candidates) {
+        const existing = groups.find((g) => samePrice(g.y, item.y));
+        if (existing) {
+          existing.tags.push(item.tag);
+          if (item.priority > existing.priority) {
+            existing.stroke = item.stroke;
+            existing.strokeDasharray = item.strokeDasharray;
+            existing.priority = item.priority;
+          }
+        } else {
+          groups.push({
+            y: item.y,
+            tags: [item.tag],
+            stroke: item.stroke,
+            strokeDasharray: item.strokeDasharray,
+            priority: item.priority,
+          });
         }
-      } else {
-        groups.push({
-          y: item.y,
-          tags: [item.tag],
-          stroke: item.stroke,
-          strokeDasharray: item.strokeDasharray,
-          priority: item.priority,
-        });
       }
-    }
 
-    return groups.map((g) => ({
-      y: g.y,
-      stroke: g.stroke,
-      strokeDasharray: g.strokeDasharray,
-      label: `${g.tags.join('/')} ${g.y}`,
-    }));
+      return groups.map((g) => ({
+        y: g.y,
+        stroke: g.stroke,
+        strokeDasharray: g.strokeDasharray,
+        label: `${g.tags.join('/')} ${g.y}`,
+      }));
+    };
+
+    return {
+      referenceLines: groupLevels((left, right) => Math.abs(left - right) < 1e-6),
+      // The detail must retain every distinct parsed price, including sub-micro differences.
+      exactReferenceLines: groupLevels((left, right) => left === right),
+    };
   }, [idealBuy, secondaryBuy, stopLoss, takeProfit, text]);
 
   // Budget up to one font-size per character (including CJK), plus leader and edge padding.
@@ -521,7 +529,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   // Keep the historical series and all its indicators on their original axis.
   // A second, linear price scale is useful only when the latest close and levels
   // occupy a small part of that axis and at least two distinct prices are crowded.
-  const detailLines = referenceLines.map((line) => ({ ...line }));
+  const detailLines = exactReferenceLines.map((line) => ({ ...line }));
   const sameClose = detailLines.find((line) => line.y === latest.close);
   if (sameClose) {
     sameClose.label = `${text.latestClose}/${sameClose.label}`;
@@ -541,7 +549,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   const minGap = Math.min(...detailPrices.slice(1).map((price, index) => price - detailPrices[index]));
   // With the 232px overview, a gap below 3.5% of its range is only a few plot pixels.
   // Avoid a second chart unless its range would actually improve separation.
-  const detailAvailable = referenceLines.length >= 2 && detailSpan > 0
+  const detailAvailable = exactReferenceLines.length >= 2 && detailSpan > 0
     && detailSpan <= overviewSpan * 0.35 && minGap <= overviewSpan * 0.035;
   const detailPad = Math.max(detailSpan * 0.12, detailMax * 0.001);
   const detailDomain: [number, number] = [Math.max(0, detailMin - detailPad), detailMax + detailPad];
