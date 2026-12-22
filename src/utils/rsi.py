@@ -46,7 +46,8 @@ def _float_to_rust_decimal(val: float, *, idx: int) -> Decimal:
     """Convert a finite close price using rust_decimal input bounds (fail on underflow to zero)."""
     if val == 0.0:
         return Decimal(0)
-    d = Decimal(str(float(val)))
+    # Of two equally short decimals for a float32 price, fin-primitives took the upper one; str() takes the even one.
+    d = Decimal(float(val)).quantize(Decimal(str(float(val))), rounding=ROUND_HALF_UP)
     overflow_message = (
         f"close[{idx}] = {val!r} is out of the Decimal range (28 decimal places, |x| < 7.9e28)"
     )
@@ -140,7 +141,9 @@ def _wilder_rsi_numpy_fallback(close: pd.Series, period: int) -> pd.Series:
     return pd.Series(out, index=close.index, dtype="float64")
 
 
-def wilder_rsi(close: pd.Series, period: int, *, fill_warmup: bool = True) -> pd.Series:
+def wilder_rsi(
+    close: pd.Series, period: int, *, fill_warmup: bool = True, threshold: float | None = None
+) -> pd.Series:
     """Wilder RSI aligned to ``close``.
 
     Bars where the price has not moved at all yet are ``50.0`` (neutral).
@@ -148,6 +151,7 @@ def wilder_rsi(close: pd.Series, period: int, *, fill_warmup: bool = True) -> pd
     ``50.0`` when ``fill_warmup`` is true (the previous ``fillna(50)``
     behaviour, used for display and scoring) and ``NaN`` otherwise, so edge
     checks such as alert crossings never compare against a placeholder.
+    Pass ``threshold`` when comparing with anything but a whole number.
     """
     close = pd.Series(close, dtype="float64")
     if talib is not None:
@@ -158,8 +162,8 @@ def wilder_rsi(close: pd.Series, period: int, *, fill_warmup: bool = True) -> pd
             bad = int(np.flatnonzero(invalid)[0])
             raise ValueError(f"close[{bad}] = {float(prices[bad])} is not a usable price; drop or fill missing values first")
         values = pd.Series(talib.RSI(prices, timeperiod=period), dtype="float64")
-        # Float noise could put an RSI on the wrong side of a threshold such as 70 or 33.333.
-        near_threshold = (values - values.round(3)).abs() < 1e-6
+        # Float noise could put an RSI on the wrong side of the threshold it is compared with.
+        near_threshold = (values - (values.round() if threshold is None else threshold)).abs() < 1e-4
         if near_threshold.any():
             values = values.mask(near_threshold, _wilder_rsi_numpy_fallback(close, period))
     else:

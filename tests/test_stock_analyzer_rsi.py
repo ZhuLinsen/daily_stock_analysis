@@ -275,6 +275,34 @@ class WilderRsiFallbackTestCase(unittest.TestCase):
                         )
                     self.assertEqual(result.status, "triggered")
 
+    def test_alert_fires_from_an_rsi_equal_to_a_threshold_with_decimals(self) -> None:
+        # OR-COR-0441a17e: RSI(2) is exactly 62.8125, then 65.
+        closes = [60.05] * 20 + [64.07, 62.88, 62.98]
+        start_date = datetime(2026, 1, 1)
+        df = pd.DataFrame({
+            "date": [start_date + timedelta(days=i) for i in range(len(closes))],
+            "close": closes,
+        })
+        params = {"period": 2, "threshold": 62.8125, "direction": "above"}
+        for native in (rsi_utils.talib, None):
+            with self.subTest(native=native is not None), patch.object(rsi_utils, "talib", native):
+                result = evaluate_indicator_alert("rsi_threshold", "600519", params, df, now=datetime(2026, 3, 1))
+                self.assertEqual(result.status, "triggered")
+
+    def test_alert_fires_from_an_rsi_equal_to_the_threshold_on_float32_closes(self) -> None:
+        # Yahoo's adjusted closes are float32 values. RSI(2) is 70, then 43.75.
+        closes = [float(np.float32(price)) for price in [233.81] * 20 + [233.63, 233.84, 233.75]]
+        start_date = datetime(2026, 1, 1)
+        df = pd.DataFrame({
+            "date": [start_date + timedelta(days=i) for i in range(len(closes))],
+            "close": closes,
+        })
+        params = {"period": 2, "threshold": 70.0, "direction": "below"}
+        for native in (rsi_utils.talib, None):
+            with self.subTest(native=native is not None), patch.object(rsi_utils, "talib", native):
+                result = evaluate_indicator_alert("rsi_threshold", "600519", params, df, now=datetime(2026, 3, 1))
+                self.assertEqual(result.status, "triggered")
+
     def test_exact_threshold_on_prices_in_the_thousands(self) -> None:
         cases = [
             ([4961.11] * 3 + [4961.05] * 7 + [4961.19] * 16, 12, 70.0),
