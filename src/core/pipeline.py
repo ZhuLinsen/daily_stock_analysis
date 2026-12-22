@@ -1473,6 +1473,9 @@ class StockAnalysisPipeline:
                         chip_data=chip_data,
                         analysis_context_pack_overview=analysis_context_pack_overview,
                         market_phase_summary=market_phase_summary,
+                        realtime_quote_disabled=not bool(
+                            getattr(getattr(self, "config", None), "enable_realtime_quote", True)
+                        ),
                     )
                     result.diagnostic_context_snapshot = context_snapshot
                     if _is_current_stock_cancelled():
@@ -3196,6 +3199,9 @@ class StockAnalysisPipeline:
                         chip_data=chip_data,
                         analysis_context_pack_overview=analysis_context_pack_overview,
                         market_phase_summary=market_phase_summary,
+                        realtime_quote_disabled=not bool(
+                            getattr(getattr(self, "config", None), "enable_realtime_quote", True)
+                        ),
                     )
                     result.diagnostic_context_snapshot = agent_context_snapshot
                     agent_context_snapshot["stock_name"] = resolved_stock_name
@@ -4702,6 +4708,7 @@ class StockAnalysisPipeline:
         news_evidence_present: Optional[bool] = None,
         analysis_context_pack_overview: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
+        realtime_quote_disabled: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         构建分析上下文快照
@@ -4712,6 +4719,8 @@ class StockAnalysisPipeline:
             "realtime_quote_raw": self._safe_to_dict(realtime_quote),
             "chip_distribution_raw": self._safe_to_dict(chip_data),
         }
+        if realtime_quote_disabled is not None:
+            snapshot["realtime_quote_disabled"] = bool(realtime_quote_disabled)
         market_structure_context = enhanced_context.get("market_structure_context")
         if isinstance(market_structure_context, dict):
             snapshot["market_structure_context"] = market_structure_context

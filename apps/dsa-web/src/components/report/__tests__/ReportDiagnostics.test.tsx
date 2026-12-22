@@ -602,6 +602,84 @@ describe('ReportDiagnostics merged key-path panel (issue #2894)', () => {
     expect(usageCell).not.toHaveTextContent('使用过期数据');
   });
 
+  it('renders normal skipped fetch paths as skipped rows without unknown record counts', () => {
+    const skippedSummary: RunDiagnosticSummary = {
+      ...mergedSummary,
+      status: 'normal',
+      statusLabel: '正常',
+      reason: '核心链路未发现异常',
+      components: {
+        ...mergedSummary.components,
+        realtimeQuote: {
+          key: 'realtime_quote',
+          label: '实时行情',
+          status: 'skipped',
+          message: '实时行情已禁用，未发起抓取',
+          details: {
+            providerRunStatus: 'skipped',
+            providerRunMessage: '实时行情已禁用，未发起抓取',
+            analysisInputUsed: false,
+            analysisInputStatus: 'missing',
+            realtimeQuoteDisabled: true,
+          },
+        },
+        dailyData: {
+          key: 'daily_data',
+          label: '日线数据',
+          status: 'skipped',
+          message: '日线数据使用本地已有数据，未发起外部抓取',
+          details: {
+            providerRunStatus: 'skipped',
+            providerRunMessage: '日线数据使用本地已有数据，未发起外部抓取',
+            analysisInputUsed: true,
+            analysisInputStatus: 'available',
+          },
+        },
+        news: {
+          ...mergedSummary.components.news,
+          status: 'ok',
+          message: '新闻检索返回 3 条结果',
+          details: { recordCount: 3, analysisInputUsed: true },
+        },
+        notification: {
+          ...mergedSummary.components.notification,
+          status: 'skipped',
+          message: '通知未配置或本次跳过',
+        },
+      },
+    };
+    const skippedOverview: AnalysisContextPackOverview = {
+      ...mergedOverview,
+      blocks: mergedOverview.blocks.map((block) => {
+        if (block.key === 'quote') {
+          return {
+            ...block,
+            status: 'missing',
+            source: null,
+            warnings: [],
+            missingReasons: ['realtime_quote_missing'],
+          };
+        }
+        if (block.key === 'news') {
+          return { ...block, status: 'available', missingReasons: [] };
+        }
+        return block;
+      }),
+      counts: { ...mergedOverview.counts, available: 2, missing: 1 },
+      warnings: [],
+    };
+
+    render(<ReportDiagnostics summary={skippedSummary} overview={skippedOverview} />);
+    fireEvent.click(screen.getByText('运行状态'));
+
+    expect(screen.getByTestId('run-diagnostic-fetch-realtime_quote')).toHaveTextContent('实时行情已禁用，未发起抓取');
+    expect(screen.getByTestId('run-diagnostic-usage-realtime_quote')).toHaveTextContent('未进入分析');
+    expect(screen.getByTestId('run-diagnostic-fetch-daily_data')).toHaveTextContent('日线数据使用本地已有数据，未发起外部抓取');
+    expect(screen.getByTestId('run-diagnostic-usage-daily_data')).toHaveTextContent('已进入分析');
+    expect(screen.getByTestId('run-diagnostic-row-realtime_quote')).toHaveTextContent('已跳过');
+    expect(screen.getByTestId('run-diagnostic-row-daily_data')).toHaveTextContent('已跳过');
+  });
+
   it('keeps stale usage label for a real stale quote that entered analysis', () => {
     const staleQuoteSummary: RunDiagnosticSummary = {
       ...mergedSummary,

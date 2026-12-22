@@ -618,6 +618,18 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
                     "error_message_sanitized": "request timed out",
                 },
             ),
+            (
+                "post_hoc_provider_timeout_response",
+                {
+                    "trace_id": "trace-p2",
+                    "data_type": "news_search",
+                    "provider": "Bocha",
+                    "operation": "search_stock_news",
+                    "success": False,
+                    "error_type": "NoUsableNews",
+                    "error_message_sanitized": "请求超时",
+                },
+            ),
         ):
             with self.subTest(case=name):
                 diagnostics = _healthy_diagnostic_snapshot()
@@ -641,14 +653,17 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
                 self.assertNotIn("新闻搜索无结果", news["message"])
                 self.assertNotIn("新闻检索失败", news["message"])
                 self.assertNotIn("TimeoutError", news["message"])
+                self.assertNotIn("请求超时", news["message"])
                 self.assertNotIn("attempts", news["details"])
                 self.assertEqual(news["details"]["search_state"], "unknown")
                 self.assertEqual(summary["status"], "unknown")
 
     def test_historical_generic_no_usable_news_is_unknown_not_zero_hit(self) -> None:
-        for name, error_message in (
-            ("generic_message", "过滤后无有效新闻"),
-            ("empty_message", ""),
+        for name, provider, error_message in (
+            ("generic_message", "MiniMax", "过滤后无有效新闻"),
+            ("empty_message", "MiniMax", ""),
+            ("concrete_quota_message", "Tavily", "API 配额已用尽: quota exceeded"),
+            ("provider_timeout_message", "Bocha", "请求超时"),
         ):
             with self.subTest(case=name):
                 diagnostics = _healthy_diagnostic_snapshot()
@@ -656,7 +671,7 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
                     {
                         "trace_id": "trace-p2",
                         "data_type": "news_search",
-                        "provider": "MiniMax",
+                        "provider": provider,
                         "operation": "search_stock_news",
                         "success": False,
                         "error_type": "NoUsableNews",
@@ -681,9 +696,11 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
                 self.assertIn("无法确认", news["message"])
                 self.assertNotIn("新闻搜索无结果", news["message"])
                 self.assertNotIn("新闻检索失败", news["message"])
+                if error_message:
+                    self.assertNotIn(error_message, news["message"])
                 self.assertEqual(summary["status"], "unknown")
 
-    def test_historical_provider_failure_with_generic_error_label_is_failed(self) -> None:
+    def test_historical_explicit_provider_error_with_message_is_failed(self) -> None:
         diagnostics = _healthy_diagnostic_snapshot()
         diagnostics["provider_runs"].append(
             {
@@ -692,7 +709,7 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
                 "provider": "Tavily",
                 "operation": "search_stock_news",
                 "success": False,
-                "error_type": "NoUsableNews",
+                "error_type": "ProviderError",
                 "error_message_sanitized": "API 配额已用尽: quota exceeded",
             }
         )
@@ -902,6 +919,157 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         self.assertEqual(missing["components"]["notification"]["status"], "unknown")
         self.assertEqual(missing["status"], "unknown")
         self.assertIn("通知结果未记录", missing["reason"])
+
+    def test_daily_cache_hit_without_provider_run_is_skipped_not_unknown(self) -> None:
+        diagnostics = _healthy_diagnostic_snapshot()
+        diagnostics["provider_runs"] = [
+            run for run in diagnostics["provider_runs"]
+            if run.get("data_type") != "daily_data"
+        ]
+        summary = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": diagnostics,
+                "news_result_count": 3,
+                "analysis_context_pack_overview": _analysis_context_overview(
+                    blocks=[
+                        {
+                            "key": "daily_bars",
+                            "label": "日线",
+                            "status": "available",
+                            "source": "storage.get_analysis_context",
+                            "warnings": [],
+                            "missing_reasons": [],
+                        },
+                        {
+                            "key": "news",
+                            "label": "新闻",
+                            "status": "available",
+                            "source": None,
+                            "warnings": [],
+                            "missing_reasons": [],
+                        },
+                    ]
+                ),
+            },
+            raw_result={"success": True, "model_used": "deepseek-chat"},
+            report_saved=True,
+        )
+        daily = summary["components"]["daily_data"]
+        self.assertEqual(daily["status"], "skipped")
+        self.assertIn("本地已有数据", daily["message"])
+        self.assertIs(daily["details"]["analysis_input_used"], True)
+        self.assertEqual(daily["details"]["analysis_input_status"], "available")
+        self.assertEqual(summary["status"], "normal")
+        self.assertEqual(
+            [key for key, component in summary["components"].items() if component["status"] == "unknown"],
+            [],
+        )
+
+    def test_disabled_realtime_quote_without_provider_run_is_skipped_not_unknown(self) -> None:
+        diagnostics = _healthy_diagnostic_snapshot()
+        diagnostics["provider_runs"] = [
+            run for run in diagnostics["provider_runs"]
+            if run.get("data_type") != "realtime_quote"
+        ]
+        summary = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": diagnostics,
+                "realtime_quote_disabled": True,
+                "news_result_count": 3,
+                "analysis_context_pack_overview": _analysis_context_overview(
+                    blocks=[
+                        {
+                            "key": "quote",
+                            "label": "行情",
+                            "status": "missing",
+                            "source": None,
+                            "warnings": [],
+                            "missing_reasons": ["realtime_quote_missing"],
+                        },
+                        {
+                            "key": "daily_bars",
+                            "label": "日线",
+                            "status": "available",
+                            "source": "storage.get_analysis_context",
+                            "warnings": [],
+                            "missing_reasons": [],
+                        },
+                        {
+                            "key": "news",
+                            "label": "新闻",
+                            "status": "available",
+                            "source": None,
+                            "warnings": [],
+                            "missing_reasons": [],
+                        },
+                    ]
+                ),
+            },
+            raw_result={"success": True, "model_used": "deepseek-chat"},
+            report_saved=True,
+        )
+        quote = summary["components"]["realtime_quote"]
+        self.assertEqual(quote["status"], "skipped")
+        self.assertIn("禁用", quote["message"])
+        self.assertIs(quote["details"]["analysis_input_used"], False)
+        self.assertEqual(quote["details"]["analysis_input_status"], "missing")
+        self.assertIs(quote["details"]["realtime_quote_disabled"], True)
+        self.assertEqual(summary["status"], "normal")
+        self.assertEqual(
+            [key for key, component in summary["components"].items() if component["status"] == "unknown"],
+            [],
+        )
+
+    def test_missing_quote_and_daily_without_provider_runs_stay_unknown(self) -> None:
+        diagnostics = _healthy_diagnostic_snapshot()
+        diagnostics["provider_runs"] = []
+        summary = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": diagnostics,
+                "news_result_count": 3,
+                "analysis_context_pack_overview": _analysis_context_overview(
+                    blocks=[
+                        {
+                            "key": "quote",
+                            "label": "行情",
+                            "status": "missing",
+                            "source": None,
+                            "warnings": [],
+                            "missing_reasons": ["realtime_quote_missing"],
+                        },
+                        {
+                            "key": "daily_bars",
+                            "label": "日线",
+                            "status": "missing",
+                            "source": "storage.get_analysis_context",
+                            "warnings": [],
+                            "missing_reasons": ["daily_bars_missing"],
+                        },
+                        {
+                            "key": "news",
+                            "label": "新闻",
+                            "status": "available",
+                            "source": None,
+                            "warnings": [],
+                            "missing_reasons": [],
+                        },
+                    ]
+                ),
+            },
+            raw_result={"success": True, "model_used": "deepseek-chat"},
+            report_saved=True,
+        )
+        self.assertEqual(summary["components"]["realtime_quote"]["status"], "unknown")
+        self.assertEqual(summary["components"]["daily_data"]["status"], "unknown")
+        self.assertEqual(summary["status"], "unknown")
+        self.assertEqual(
+            2,
+            sum(
+                1
+                for component in summary["components"].values()
+                if component["status"] == "unknown"
+            ),
+        )
 
     def test_summary_classifies_provider_fallback_as_degraded_and_copy_text_is_sanitized(self) -> None:
         summary = build_run_diagnostic_summary(

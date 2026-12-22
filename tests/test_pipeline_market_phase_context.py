@@ -652,6 +652,198 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
         self.assertNotIn("daily_market_context_summary", snapshot["enhanced_context"])
         self.assertNotIn("avg_cost", str(snapshot))
 
+    def test_context_snapshot_records_realtime_quote_disabled_flag(self):
+        pipeline = _make_pipeline(agent_mode=False, save_context_snapshot=True)
+
+        snapshot = pipeline._build_context_snapshot(
+            enhanced_context={"code": "600519"},
+            news_content=None,
+            realtime_quote=None,
+            chip_data=None,
+            realtime_quote_disabled=True,
+        )
+        self.assertIs(snapshot["realtime_quote_disabled"], True)
+
+        enabled = pipeline._build_context_snapshot(
+            enhanced_context={"code": "600519"},
+            news_content=None,
+            realtime_quote=None,
+            chip_data=None,
+            realtime_quote_disabled=False,
+        )
+        self.assertIs(enabled["realtime_quote_disabled"], False)
+
+    def _agent_diagnostic_summary(
+        self,
+        *,
+        query_id: str,
+        config_updates: dict,
+        realtime_quote,
+        extra_diagnostic_records=None,
+    ):
+        from src.agent.executor import AgentResult
+        from src.services.run_diagnostics import build_run_diagnostic_summary
+
+        pipeline = _make_pipeline(agent_mode=True, save_context_snapshot=True)
+        for key, value in config_updates.items():
+            setattr(pipeline.config, key, value)
+        pipeline._ensure_agent_history = MagicMock(return_value=False)
+        pipeline.db.get_analysis_context.return_value = {
+            "code": "600519",
+            "stock_name": "贵州茅台",
+            "date": "2026-03-26",
+            "today": {
+                "date": "2026-03-26",
+                "open": 1790.0,
+                "high": 1810.0,
+                "low": 1780.0,
+                "close": 1800.0,
+                "volume": 1000,
+            },
+            "yesterday": {
+                "date": "2026-03-25",
+                "open": 1780.0,
+                "high": 1805.0,
+                "low": 1775.0,
+                "close": 1795.0,
+                "volume": 1200,
+            },
+        }
+        executor = MagicMock()
+        executor.run.return_value = AgentResult(
+            success=True,
+            content="{}",
+            dashboard={
+                "stock_name": "贵州茅台",
+                "sentiment_score": 66,
+                "trend_prediction": "震荡",
+                "operation_advice": "持有",
+                "decision_type": "hold",
+            },
+            provider="test",
+        )
+        token = activate_run_diagnostic_context(
+            trace_id=f"trace-{query_id}",
+            query_id=query_id,
+            stock_code="600519",
+            trigger_source="api",
+        )
+        try:
+            if extra_diagnostic_records:
+                extra_diagnostic_records()
+            with patch("src.agent.factory.build_agent_executor", return_value=executor), \
+                 patch.object(
+                     pipeline,
+                     "_load_persisted_intelligence_context",
+                     return_value="本地资讯：公司公告与行业动态",
+                 ):
+                result = pipeline._analyze_with_agent(
+                    code="600519",
+                    report_type=ReportType.SIMPLE,
+                    query_id=query_id,
+                    stock_name="贵州茅台",
+                    realtime_quote=realtime_quote,
+                    chip_data=None,
+                    market_phase_context=_phase_payload(),
+                )
+            self.assertIsNotNone(result)
+            snapshot = pipeline.db.save_analysis_history.call_args.kwargs["context_snapshot"]
+            summary = build_run_diagnostic_summary(
+                context_snapshot=snapshot,
+                raw_result={
+                    "success": True,
+                    "model_used": "deepseek-chat",
+                    "news_result_count": 3,
+                    "news_result_count_known": True,
+                },
+                report_saved=True,
+            )
+        finally:
+            reset_run_diagnostic_context(token)
+        return snapshot, summary
+
+    def test_daily_cache_hit_without_provider_run_keeps_summary_normal(self):
+        from src.services.run_diagnostics import record_notification_run, record_provider_run
+
+        def _records():
+            record_notification_run(
+                channel="report",
+                status="skipped",
+                success=False,
+                attempts=0,
+            )
+            record_provider_run(
+                data_type="realtime_quote",
+                provider="QuoteFetcher",
+                operation="get_realtime_quote",
+                success=True,
+            )
+
+        snapshot, summary = self._agent_diagnostic_summary(
+            query_id="q-daily-cache-hit",
+            config_updates={"enable_realtime_quote": True},
+            realtime_quote=SimpleNamespace(source="futu", price=1800.0, change_pct=0.5),
+            extra_diagnostic_records=_records,
+        )
+        overview_blocks = {
+            block["key"]: block
+            for block in snapshot["analysis_context_pack_overview"]["blocks"]
+        }
+        self.assertEqual(overview_blocks["daily_bars"]["status"], "available")
+        self.assertNotIn(
+            "daily_data",
+            [
+                run.get("data_type")
+                for run in snapshot["diagnostics"]["provider_runs"]
+            ],
+        )
+        daily = summary["components"]["daily_data"]
+        self.assertEqual(daily["status"], "skipped")
+        self.assertIn("本地已有数据", daily["message"])
+        self.assertIs(daily["details"]["analysis_input_used"], True)
+        self.assertEqual(summary["components"]["realtime_quote"]["status"], "ok")
+        self.assertEqual(summary["status"], "normal")
+        self.assertEqual(
+            [key for key, component in summary["components"].items() if component["status"] == "unknown"],
+            [],
+        )
+
+    def test_disabled_realtime_quote_keeps_summary_normal(self):
+        from src.services.run_diagnostics import record_notification_run, record_provider_run
+
+        def _records():
+            record_notification_run(
+                channel="report",
+                status="skipped",
+                success=False,
+                attempts=0,
+            )
+            record_provider_run(
+                data_type="daily_data",
+                provider="DailyFetcher",
+                operation="get_daily_data",
+                success=True,
+            )
+
+        snapshot, summary = self._agent_diagnostic_summary(
+            query_id="q-quote-disabled",
+            config_updates={"enable_realtime_quote": False},
+            realtime_quote=None,
+            extra_diagnostic_records=_records,
+        )
+        self.assertIs(snapshot["realtime_quote_disabled"], True)
+        quote = summary["components"]["realtime_quote"]
+        self.assertEqual(quote["status"], "skipped")
+        self.assertIn("禁用", quote["message"])
+        self.assertIs(quote["details"]["analysis_input_used"], False)
+        self.assertEqual(quote["details"]["analysis_input_status"], "missing")
+        self.assertEqual(summary["components"]["daily_data"]["status"], "ok")
+        self.assertEqual(summary["status"], "normal")
+        self.assertEqual(
+            [key for key, component in summary["components"].items() if component["status"] == "unknown"],
+            [],
+        )
+
     def test_agent_analysis_artifacts_helper_maps_initial_context_zero_fetch(self):
         pipeline = _make_pipeline(agent_mode=True, save_context_snapshot=True)
         pipeline.query_source = "system"
@@ -1387,6 +1579,142 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
         self.assertEqual(news["message"], "新闻检索返回 3 条结果")
         self.assertIs(news["details"]["analysis_input_used"], True)
         self.assertEqual(news["details"]["analysis_input_source"], "agent_tool_results")
+
+    def test_agent_partial_zero_hit_and_all_failed_align_diagnostics_with_report(self):
+        from src.agent.executor import AgentResult
+        from src.agent.tools import search_tools
+        from src.services.run_diagnostics import (
+            build_run_diagnostic_summary,
+            record_notification_run,
+            record_provider_run,
+        )
+        from tests.test_notification_empty_news_disclosure import (
+            ZERO_HIT_DISCLOSURE,
+            NotificationService,
+            _StubSearchService,
+        )
+
+        for (
+            case_name,
+            intel_failures,
+            expected_state,
+            expected_news_status,
+            expected_limitation,
+        ) in (
+            ("partial_zero_hit", {"risk_check"}, "empty", "degraded", "news: empty"),
+            (
+                "all_failed",
+                {"latest_news", "risk_check"},
+                "failed",
+                "failed",
+                "news: fetch_failed",
+            ),
+        ):
+            with self.subTest(case=case_name):
+                service = _StubSearchService(
+                    intel_counts={"latest_news": 0, "risk_check": 0},
+                    intel_failures=intel_failures,
+                )
+                pipeline = _make_pipeline(agent_mode=True, save_context_snapshot=True)
+                pipeline._ensure_agent_history = MagicMock(return_value=False)
+                pipeline._load_persisted_intelligence_context = MagicMock(return_value=None)
+                pipeline.search_service = service
+                executor = MagicMock()
+
+                def _run_agent(*args, **kwargs):
+                    search_tools._handle_search_comprehensive_intel("600519", "贵州茅台")
+                    return AgentResult(
+                        success=True,
+                        content="{}",
+                        dashboard={
+                            "stock_name": "贵州茅台",
+                            "sentiment_score": 66,
+                            "trend_prediction": "震荡",
+                            "operation_advice": "持有",
+                            "decision_type": "hold",
+                        },
+                        provider="test",
+                        model="test-model",
+                        tool_calls_log=[
+                            {
+                                "tool": "search_comprehensive_intel",
+                                "success": expected_state != "failed",
+                            }
+                        ],
+                    )
+
+                executor.run.side_effect = _run_agent
+                token = activate_run_diagnostic_context(
+                    trace_id=f"trace-{case_name}",
+                    query_id=f"q-{case_name}",
+                    stock_code="600519",
+                    trigger_source="api",
+                )
+                try:
+                    record_provider_run(
+                        data_type="realtime_quote",
+                        provider="QuoteFetcher",
+                        operation="get_realtime_quote",
+                        success=True,
+                    )
+                    record_provider_run(
+                        data_type="daily_data",
+                        provider="DailyFetcher",
+                        operation="get_daily_data",
+                        success=True,
+                    )
+                    record_notification_run(
+                        channel="report",
+                        status="skipped",
+                        success=False,
+                    )
+                    with patch("src.agent.factory.build_agent_executor", return_value=executor), \
+                         patch.object(search_tools, "_get_search_service", return_value=service), \
+                         patch.object(search_tools, "_get_db", return_value=pipeline.db):
+                        result = pipeline._analyze_with_agent(
+                            code="600519",
+                            report_type=ReportType.SIMPLE,
+                            query_id=f"q-{case_name}",
+                            stock_name="贵州茅台",
+                            realtime_quote=None,
+                            chip_data=None,
+                        )
+                finally:
+                    reset_run_diagnostic_context(token)
+
+                self.assertIsNotNone(result)
+                snapshot = pipeline.db.save_analysis_history.call_args.kwargs["context_snapshot"]
+                self.assertEqual(snapshot["news_search_state"], expected_state)
+                summary = build_run_diagnostic_summary(
+                    context_snapshot=snapshot,
+                    raw_result=result.to_dict(),
+                    report_saved=True,
+                )
+                news = summary["components"]["news"]
+                self.assertEqual(news["status"], expected_news_status)
+                self.assertEqual(news["details"]["search_state"], expected_state)
+                if expected_state == "empty":
+                    self.assertEqual(news["message"], "新闻搜索无结果")
+                else:
+                    self.assertIn("新闻检索失败", news["message"])
+
+                report = NotificationService.generate_daily_report(
+                    NotificationService(),
+                    [result],
+                    report_date="2026-08-18",
+                )
+                self.assertIn(ZERO_HIT_DISCLOSURE, report)
+                phase_decision = (result.dashboard or {}).get("phase_decision") or {}
+                self.assertIn(
+                    expected_limitation,
+                    phase_decision.get("data_limitations") or [],
+                )
+                dashboard_report = NotificationService.generate_dashboard_report(
+                    NotificationService(),
+                    [result],
+                    report_date="2026-08-18",
+                )
+                self.assertIn(expected_limitation, dashboard_report)
 
     def test_agent_post_hoc_news_supplement_does_not_pollute_analysis_diagnostics(self):
         from datetime import datetime as dt

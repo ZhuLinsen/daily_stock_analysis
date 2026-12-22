@@ -1193,6 +1193,26 @@ def _reconcile_daily_provider_with_analysis_input(
     context_snapshot: Dict[str, Any],
 ) -> RunDiagnosticComponent:
     input_block = _analysis_input_block(context_snapshot, "daily_bars")
+    input_status = str(input_block.get("status") or "").strip()
+    if component.status == "unknown" and input_status == "available":
+        message = "日线数据使用本地已有数据，未发起外部抓取"
+        details = dict(component.details or {})
+        details.update(
+            {
+                "provider_run_status": "skipped",
+                "provider_run_message": message,
+                "analysis_input_block": "daily_bars",
+                "analysis_input_status": input_status,
+                "analysis_input_source": input_block.get("source"),
+                "analysis_input_missing_reasons": _list_text(
+                    input_block.get("missing_reasons")
+                ),
+                "analysis_input_used": True,
+                "evidence_scope": "analysis_input_only",
+            }
+        )
+        return _component(component.key, component.label, "skipped", message, details)
+
     input_message = _analysis_input_status_message(input_block)
     if not input_message or component.status not in {"ok", "degraded"}:
         return component
@@ -1257,11 +1277,43 @@ def _quote_snapshot_isolated_for_session(context_snapshot: Dict[str, Any]) -> bo
     return False
 
 
+def _realtime_quote_disabled_in_snapshot(context_snapshot: Dict[str, Any]) -> bool:
+    if context_snapshot.get("realtime_quote_disabled") is True:
+        return True
+    for container in (
+        _as_dict(context_snapshot.get("metadata")),
+        _as_dict(context_snapshot.get("enhanced_context")),
+    ):
+        if container.get("realtime_quote_disabled") is True:
+            return True
+    return False
+
+
 def _reconcile_quote_provider_with_analysis_input(
     component: RunDiagnosticComponent,
     context_snapshot: Dict[str, Any],
 ) -> RunDiagnosticComponent:
     input_block = _analysis_input_block(context_snapshot, "quote")
+    disabled = _realtime_quote_disabled_in_snapshot(context_snapshot)
+    if component.status == "unknown" and disabled:
+        message = "实时行情已禁用，未发起抓取"
+        details = dict(component.details or {})
+        details.update(
+            {
+                "provider_run_status": "skipped",
+                "provider_run_message": message,
+                "realtime_quote_disabled": True,
+                "analysis_input_block": "quote",
+                "analysis_input_status": str(input_block.get("status") or "missing"),
+                "analysis_input_source": input_block.get("source"),
+                "analysis_input_missing_reasons": _list_text(
+                    input_block.get("missing_reasons")
+                ),
+                "analysis_input_used": False,
+                "evidence_scope": "analysis_input_only",
+            }
+        )
+        return _component(component.key, component.label, "skipped", message, details)
     if not input_block:
         return component
 
@@ -1436,12 +1488,15 @@ def _news_provider_phase_is_analysis_only(context_snapshot: Dict[str, Any]) -> b
 def _legacy_news_search_failure(
     diagnostics: Dict[str, Any],
 ) -> Optional[Tuple[Dict[str, Any], str]]:
-    """Return a confident old-record failure only when error text identifies it.
+    """Return a confident old-record failure only for explicit ProviderError runs.
 
-    Legacy snapshots have no analysis-phase marker, so a lone ``TimeoutError``
-    or generic ``NoUsableNews`` run may come from the post-analysis persistence
-    query. Only old ``NoUsableNews``/``ProviderError`` runs carrying a concrete
-    provider error message can safely be attributed to a search failure.
+    Legacy snapshots have no analysis-phase marker, so unphased provider runs
+    may come from the post-analysis persistence query. Old writers also used
+    ``NoUsableNews`` for both provider failures and filtered-empty results; any
+    error text on that legacy label only proves the request failed, not that it
+    happened during analysis. Only legacy ``ProviderError`` runs carrying a
+    concrete provider error message can safely be attributed to a search
+    failure.
     """
     runs = _news_search_runs(diagnostics)
     if not runs:
@@ -1453,7 +1508,7 @@ def _legacy_news_search_failure(
         error_type = str(run.get("error_type") or "").strip()
         message = str(run.get("error_message_sanitized") or "").strip()
         if (
-            error_type in (_EMPTY_NEWS_ERROR_TYPES | {"ProviderError"})
+            error_type == "ProviderError"
             and message
             and message not in _EMPTY_NEWS_ERROR_MESSAGES
         ):
