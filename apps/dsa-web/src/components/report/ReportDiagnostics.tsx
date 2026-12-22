@@ -285,7 +285,7 @@ const getFetchResult = (
       return formatUiText(text.newsCount, { count: recordCount });
     }
   }
-  if (component.key === 'daily_data') {
+  if (component.key === 'daily_data' || component.key === 'realtime_quote') {
     const providerRunStatus = details.providerRunStatus ?? details.provider_run_status;
     if (typeof providerRunStatus === 'string' && providerRunStatus.trim()) {
       const providerRunMessage = details.providerRunMessage ?? details.provider_run_message;
@@ -446,14 +446,18 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   const getAnalysisUsage = (component: RunDiagnosticComponent, blockKey: string) => {
     const details = (component.details || {}) as Record<string, unknown>;
     const rawUsed = details.analysisInputUsed ?? details.analysis_input_used;
-    if (typeof rawUsed === 'boolean') {
-      return rawUsed
-        ? { label: text.usage.available, variant: 'success' as BadgeVariant, tone: 'success' as StatusTone }
-        : { label: text.usage.missing, variant: 'warning' as BadgeVariant, tone: 'warning' as StatusTone };
-    }
     const block = overviewBlocks.find((item) => item.key === blockKey);
     const detailsStatus = details.analysisInputStatus ?? details.analysis_input_status;
     const status = block?.status || (typeof detailsStatus === 'string' ? detailsStatus : undefined);
+    if (typeof rawUsed === 'boolean') {
+      if (!rawUsed) {
+        return { label: text.usage.missing, variant: 'warning' as BadgeVariant, tone: 'warning' as StatusTone };
+      }
+      if (status && status !== 'missing') {
+        return getUsageStyle(status, text);
+      }
+      return { label: text.usage.available, variant: 'success' as BadgeVariant, tone: 'success' as StatusTone };
+    }
     return getUsageStyle(status, text);
   };
 

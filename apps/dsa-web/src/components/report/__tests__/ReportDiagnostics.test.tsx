@@ -546,4 +546,101 @@ describe('ReportDiagnostics merged key-path panel (issue #2894)', () => {
     expect(fetchCell).not.toHaveTextContent('未进入本次分析输入');
     expect(screen.getByTestId('run-diagnostic-usage-daily_data')).toHaveTextContent('未进入分析');
   });
+
+  it('treats session-isolated quote metadata as fetch success but analysis usage missing', () => {
+    const isolatedQuoteSummary: RunDiagnosticSummary = {
+      ...mergedSummary,
+      components: {
+        ...mergedSummary.components,
+        realtimeQuote: {
+          key: 'realtime_quote',
+          label: '实时行情',
+          status: 'degraded',
+          message: '实时行情 QuoteFetcher 成功，但实时行情未进入本次分析输入',
+          details: {
+            providerRunStatus: 'ok',
+            providerRunMessage: '实时行情 QuoteFetcher 成功',
+            provider: 'QuoteFetcher',
+            analysisInputUsed: false,
+            analysisInputStatus: 'missing',
+            analysisInputIsolatedForSession: true,
+          },
+        },
+        notification: {
+          ...mergedSummary.components.notification,
+          status: 'ok',
+          message: '通知发送成功',
+        },
+      },
+    };
+    const isolatedQuoteOverview: AnalysisContextPackOverview = {
+      ...mergedOverview,
+      blocks: mergedOverview.blocks.map((block) => (
+        block.key === 'quote'
+          ? {
+              ...block,
+              status: 'missing',
+              source: 'futu',
+              warnings: ['realtime_quote_ineligible_for_session'],
+              missingReasons: ['realtime_quote_missing'],
+            }
+          : block
+      )),
+      counts: { ...mergedOverview.counts, available: 1, missing: 2 },
+      warnings: ['realtime_quote_ineligible_for_session'],
+    };
+
+    render(<ReportDiagnostics summary={isolatedQuoteSummary} overview={isolatedQuoteOverview} />);
+    fireEvent.click(screen.getByText('运行状态'));
+
+    const fetchCell = screen.getByTestId('run-diagnostic-fetch-realtime_quote');
+    expect(fetchCell).toHaveTextContent('实时行情 QuoteFetcher 成功');
+    expect(fetchCell).not.toHaveTextContent('未进入本次分析输入');
+    const usageCell = screen.getByTestId('run-diagnostic-usage-realtime_quote');
+    expect(usageCell).toHaveTextContent('未进入分析');
+    expect(usageCell).not.toHaveTextContent('已进入分析');
+    expect(usageCell).not.toHaveTextContent('使用过期数据');
+  });
+
+  it('keeps stale usage label for a real stale quote that entered analysis', () => {
+    const staleQuoteSummary: RunDiagnosticSummary = {
+      ...mergedSummary,
+      components: {
+        ...mergedSummary.components,
+        realtimeQuote: {
+          key: 'realtime_quote',
+          label: '实时行情',
+          status: 'ok',
+          message: '实时行情 QuoteFetcher 成功',
+          details: {
+            provider: 'QuoteFetcher',
+            analysisInputUsed: true,
+            analysisInputStatus: 'stale',
+          },
+        },
+        notification: {
+          ...mergedSummary.components.notification,
+          status: 'ok',
+          message: '通知发送成功',
+        },
+      },
+    };
+    const staleQuoteOverview: AnalysisContextPackOverview = {
+      ...mergedOverview,
+      blocks: mergedOverview.blocks.map((block) => (
+        block.key === 'quote'
+          ? { ...block, status: 'stale', warnings: ['quote_stale'] }
+          : block
+      )),
+      counts: { ...mergedOverview.counts, available: 1, stale: 1 },
+    };
+
+    render(<ReportDiagnostics summary={staleQuoteSummary} overview={staleQuoteOverview} />);
+    fireEvent.click(screen.getByText('运行状态'));
+
+    expect(screen.getByTestId('run-diagnostic-fetch-realtime_quote')).toHaveTextContent('实时行情 QuoteFetcher 成功');
+    const usageCell = screen.getByTestId('run-diagnostic-usage-realtime_quote');
+    expect(usageCell).toHaveTextContent('使用过期数据');
+    expect(usageCell).not.toHaveTextContent('已进入分析');
+  });
 });

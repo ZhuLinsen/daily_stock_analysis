@@ -117,6 +117,21 @@ class AnalysisContextBuilder:
         return [AnalysisContextBuilder.build(item) for item in items]
 
 
+def _quote_was_isolated_for_session(quote: Dict[str, Any]) -> bool:
+    """Return True when session eligibility stripping removed the quote metrics.
+
+    ``isolate_ineligible_us_quote_dict`` keeps provenance metadata while
+    removing price/change fields. Such a payload must not be treated as an
+    available or stale quote actually consumed by the model.
+    """
+    if (
+        quote.get("is_stale_for_session") is not True
+        and quote.get("is_unverified_for_session") is not True
+    ):
+        return False
+    return not any(quote.get(key) is not None for key in ("price", "change_pct"))
+
+
 def _build_quote_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextBlock:
     quote = _to_dict(artifacts.realtime_quote)
     if not quote:
@@ -131,6 +146,26 @@ def _build_quote_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextB
         )
 
     source = _source_text(quote.get("source"))
+    timestamp = _quote_timestamp(artifacts, quote)
+    if _quote_was_isolated_for_session(quote):
+        warnings = ["realtime_quote_ineligible_for_session"]
+        return AnalysisContextBlock(
+            status=ContextFieldStatus.MISSING,
+            items={
+                "quote": AnalysisContextItem(
+                    status=ContextFieldStatus.MISSING,
+                    missing_reason="realtime_quote_missing",
+                    source=source,
+                    timestamp=timestamp,
+                    warnings=list(warnings),
+                )
+            },
+            source=source,
+            timestamp=timestamp,
+            warnings=warnings,
+            metadata=_quote_metadata(artifacts, quote),
+        )
+
     status = ContextFieldStatus.AVAILABLE
     warnings: List[str] = []
     fallback_from = _metadata_value(
@@ -145,7 +180,6 @@ def _build_quote_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextB
         "realtime_fallback_from",
         "fallback_from",
     )
-    timestamp = _quote_timestamp(artifacts, quote)
     is_fallback = fallback_from is not None or source == "fallback"
 
     if _has_explicit_quote_stale_marker(artifacts, quote):

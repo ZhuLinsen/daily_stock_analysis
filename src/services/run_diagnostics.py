@@ -1221,6 +1221,99 @@ def _reconcile_daily_provider_with_analysis_input(
     )
 
 
+_QUOTE_USED_INPUT_STATUSES = {
+    "available",
+    "fallback",
+    "stale",
+    "estimated",
+    "partial",
+}
+
+
+def _quote_snapshot_payloads(context_snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:
+    payloads: List[Dict[str, Any]] = []
+    enhanced = _as_dict(context_snapshot.get("enhanced_context"))
+    for container in (enhanced, context_snapshot):
+        for key in (
+            "realtime_quote",
+            "realtime_quote_raw",
+            "realtime",
+            "realtimeQuote",
+            "realtimeQuoteRaw",
+        ):
+            value = container.get(key)
+            if isinstance(value, dict):
+                payloads.append(value)
+    return payloads
+
+
+def _quote_snapshot_isolated_for_session(context_snapshot: Dict[str, Any]) -> bool:
+    for quote in _quote_snapshot_payloads(context_snapshot):
+        if (
+            quote.get("is_stale_for_session") is True
+            or quote.get("is_unverified_for_session") is True
+        ) and not any(quote.get(key) is not None for key in ("price", "change_pct")):
+            return True
+    return False
+
+
+def _reconcile_quote_provider_with_analysis_input(
+    component: RunDiagnosticComponent,
+    context_snapshot: Dict[str, Any],
+) -> RunDiagnosticComponent:
+    input_block = _analysis_input_block(context_snapshot, "quote")
+    if not input_block:
+        return component
+
+    input_status = str(input_block.get("status") or "").strip()
+    isolated = _quote_snapshot_isolated_for_session(context_snapshot)
+    used = (not isolated) and input_status in _QUOTE_USED_INPUT_STATUSES
+    resolved_status = "missing" if isolated else input_status
+    input_message = _analysis_input_status_message(
+        {**input_block, "status": resolved_status}
+    )
+    details = dict(component.details or {})
+    details.update(
+        {
+            "analysis_input_block": "quote",
+            "analysis_input_status": resolved_status or None,
+            "analysis_input_source": input_block.get("source"),
+            "analysis_input_missing_reasons": _list_text(
+                input_block.get("missing_reasons")
+            ),
+            "analysis_input_used": used,
+        }
+    )
+    if isolated:
+        details["analysis_input_isolated_for_session"] = True
+    if (
+        component.status in {"ok", "degraded"}
+        and (isolated or input_status in {"missing", "fetch_failed"})
+    ):
+        details.update(
+            {
+                "provider_run_status": component.status,
+                "provider_run_message": component.message,
+                "evidence_scope": "provider_run_vs_analysis_input",
+            }
+        )
+        provider = details.get("provider") or "unknown"
+        return _component(
+            component.key,
+            component.label,
+            "degraded",
+            f"{component.label}{provider} 成功，但{input_message or '未进入本次分析输入'}",
+            details,
+        )
+    return _component(
+        component.key,
+        component.label,
+        component.status,
+        component.message,
+        details,
+    )
+
+
 def _provider_component(
     *,
     key: str,
@@ -1847,12 +1940,16 @@ def build_run_diagnostic_summary(
         data_type="daily_data",
         provider_runs=provider_runs,
     )
+    realtime_quote_component = _provider_component(
+        key="realtime_quote",
+        label="实时行情",
+        data_type="realtime_quote",
+        provider_runs=provider_runs,
+    )
     components = {
-        "realtime_quote": _provider_component(
-            key="realtime_quote",
-            label="实时行情",
-            data_type="realtime_quote",
-            provider_runs=provider_runs,
+        "realtime_quote": _reconcile_quote_provider_with_analysis_input(
+            realtime_quote_component,
+            snapshot,
         ),
         "daily_data": _reconcile_daily_provider_with_analysis_input(
             daily_data_component,

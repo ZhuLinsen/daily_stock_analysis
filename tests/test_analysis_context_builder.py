@@ -147,6 +147,42 @@ def test_quote_block_maps_available_missing_fallback_and_explicit_stale() -> Non
     assert "quote_stale" in stale.warnings
 
 
+def test_quote_block_treats_session_isolated_metadata_as_missing() -> None:
+    stale = AnalysisContextBuilder.build(
+        _artifacts(
+            realtime_quote={
+                "source": "futu",
+                "availability": "missing",
+                "volume_ratio_suppressed": True,
+                "is_stale_for_session": True,
+                "is_stale": True,
+                "price_stale": True,
+                "target_session_date": "2026-12-16",
+                "resolved_quote_date": "2026-12-15",
+                "stale_warning": "prior-session quote suppressed",
+            }
+        )
+    ).blocks["quote"]
+    assert stale.status == ContextFieldStatus.MISSING
+    assert stale.items["quote"].missing_reason == "realtime_quote_missing"
+    assert "realtime_quote_ineligible_for_session" in stale.warnings
+
+    unverified = AnalysisContextBuilder.build(
+        _artifacts(
+            realtime_quote={
+                "source": "futu",
+                "availability": "missing",
+                "volume_ratio_suppressed": True,
+                "is_unverified_for_session": True,
+                "stale_warning": "dateless quote suppressed",
+            }
+        )
+    ).blocks["quote"]
+    assert unverified.status == ContextFieldStatus.MISSING
+    assert unverified.items["quote"].missing_reason == "realtime_quote_missing"
+    assert "realtime_quote_ineligible_for_session" in unverified.warnings
+
+
 def test_quote_block_maps_realtime_metadata_and_status_priority() -> None:
     fallback = AnalysisContextBuilder.build(
         _artifacts(

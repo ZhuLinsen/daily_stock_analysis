@@ -126,6 +126,21 @@ def _news_overview(*, status: str = "missing") -> dict:
     )
 
 
+def _quote_overview(*, status: str = "missing") -> dict:
+    return _analysis_context_overview(
+        blocks=[
+            {
+                "key": "quote",
+                "label": "行情",
+                "status": status,
+                "source": "QuoteFetcher",
+                "warnings": [],
+                "missing_reasons": ["realtime_quote_missing"] if status == "missing" else [],
+            }
+        ]
+    )
+
+
 _ABSENT = object()
 
 
@@ -771,6 +786,122 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         self.assertEqual(news["status"], "failed")
         self.assertIn("API 配额已用尽", news["message"])
         self.assertNotIn("新闻搜索无结果", news["message"])
+
+    def test_quote_reconciliation_marks_isolated_metadata_unused(self) -> None:
+        for name, isolated_quote in (
+            (
+                "stale_session",
+                {
+                    "source": "futu",
+                    "availability": "missing",
+                    "is_stale_for_session": True,
+                    "is_stale": True,
+                    "price_stale": True,
+                    "volume_ratio_suppressed": True,
+                },
+            ),
+            (
+                "unverified_session",
+                {
+                    "source": "futu",
+                    "availability": "missing",
+                    "is_unverified_for_session": True,
+                    "volume_ratio_suppressed": True,
+                },
+            ),
+        ):
+            with self.subTest(case=name):
+                diagnostics = _healthy_diagnostic_snapshot()
+                diagnostics["provider_runs"].insert(
+                    0,
+                    {
+                        "trace_id": "trace-p2",
+                        "data_type": "realtime_quote",
+                        "provider": "QuoteFetcher",
+                        "operation": "get_realtime_quote",
+                        "success": True,
+                    },
+                )
+                summary = build_run_diagnostic_summary(
+                    context_snapshot={
+                        "diagnostics": diagnostics,
+                        "enhanced_context": {"realtime_quote": isolated_quote},
+                        "analysis_context_pack_overview": _quote_overview(
+                            status="stale" if name == "stale_session" else "available"
+                        ),
+                    },
+                    raw_result={"success": True, "model_used": "deepseek-chat"},
+                    report_saved=True,
+                )
+                quote = summary["components"]["realtime_quote"]
+                self.assertEqual(quote["status"], "degraded")
+                self.assertIn("未进入本次分析输入", quote["message"])
+                self.assertIs(quote["details"]["analysis_input_used"], False)
+                self.assertEqual(quote["details"]["analysis_input_status"], "missing")
+                self.assertEqual(quote["details"]["provider_run_status"], "ok")
+                self.assertEqual(quote["details"]["provider_run_message"], "实时行情QuoteFetcher 成功")
+                self.assertEqual(summary["status"], "degraded")
+
+    def test_quote_reconciliation_keeps_real_stale_quote_as_used(self) -> None:
+        summary = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": _healthy_diagnostic_snapshot(),
+                "enhanced_context": {
+                    "realtime_quote": {
+                        "source": "futu",
+                        "price": 100.0,
+                        "change_pct": 1.2,
+                        "is_stale": True,
+                        "price_stale": True,
+                    }
+                },
+                "analysis_context_pack_overview": _quote_overview(status="stale"),
+            },
+            raw_result={"success": True, "model_used": "deepseek-chat"},
+            report_saved=True,
+        )
+        quote = summary["components"]["realtime_quote"]
+        self.assertEqual(quote["status"], "ok")
+        self.assertIs(quote["details"]["analysis_input_used"], True)
+        self.assertEqual(quote["details"]["analysis_input_status"], "stale")
+
+    def test_notification_skipped_counts_as_known_normal_but_missing_stays_unknown(self) -> None:
+        healthy_snapshot = {
+            "diagnostics": _healthy_diagnostic_snapshot(),
+            "news_result_count": 3,
+            "analysis_context_pack_overview": _news_overview(status="available"),
+        }
+        healthy = build_run_diagnostic_summary(
+            context_snapshot=healthy_snapshot,
+            raw_result={"success": True, "model_used": "deepseek-chat"},
+            report_saved=True,
+        )
+        self.assertEqual(healthy["components"]["news"]["status"], "ok")
+        self.assertEqual(healthy["components"]["notification"]["status"], "skipped")
+        self.assertEqual(healthy["status"], "normal")
+        self.assertEqual(
+            sum(
+                1
+                for component in healthy["components"].values()
+                if component["status"] == "unknown"
+            ),
+            0,
+        )
+
+        diagnostics = _healthy_diagnostic_snapshot()
+        diagnostics["notification_runs"] = []
+        missing = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": diagnostics,
+                "news_result_count": 3,
+                "analysis_context_pack_overview": _news_overview(status="available"),
+            },
+            raw_result={"success": True, "model_used": "deepseek-chat"},
+            report_saved=True,
+        )
+        self.assertEqual(missing["components"]["notification"]["status"], "unknown")
+        self.assertEqual(missing["status"], "unknown")
+        self.assertIn("通知结果未记录", missing["reason"])
 
     def test_summary_classifies_provider_fallback_as_degraded_and_copy_text_is_sanitized(self) -> None:
         summary = build_run_diagnostic_summary(

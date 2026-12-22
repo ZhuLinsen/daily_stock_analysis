@@ -5978,6 +5978,23 @@ class StockAnalysisPipeline:
                 self._send_notifications(results, report_type, skip_push=True)
             else:
                 self._send_notifications(results, report_type)
+        elif results and not send_notification and not dry_run:
+            notification_run = self._build_notification_run_snapshot(
+                channel="report",
+                status="skipped",
+                success=False,
+                attempts=0,
+            )
+            record_notification_run(
+                channel="report",
+                status="skipped",
+                success=False,
+                attempts=0,
+            )
+            self._refresh_saved_diagnostic_snapshot(
+                results=results,
+                notification_run=notification_run,
+            )
         
         return results
 

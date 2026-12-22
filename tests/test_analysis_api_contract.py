@@ -2031,6 +2031,214 @@ class AnalysisApiContractTestCase(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(pipeline_cls.call_args.kwargs["analysis_phase"], "postmarket")
 
+    def test_explicit_notify_false_records_skipped_notification_and_keeps_normal(self) -> None:
+        from src.services.run_diagnostics import (
+            record_history_run,
+            record_llm_run,
+            record_provider_run,
+        )
+
+        service = AnalysisService()
+        pipeline_instance = MagicMock()
+
+        def _fake_process_single_stock(**kwargs):
+            record_provider_run(
+                data_type="realtime_quote",
+                provider="QuoteFetcher",
+                operation="get_realtime_quote",
+                success=True,
+            )
+            record_provider_run(
+                data_type="daily_data",
+                provider="DailyFetcher",
+                operation="get_daily_data",
+                success=True,
+            )
+            record_llm_run(
+                success=True,
+                provider="test",
+                model="test-model",
+                call_type="analysis",
+            )
+            record_history_run(
+                report_saved=True,
+                metadata_saved=True,
+                analysis_history_id=1,
+            )
+            return SimpleNamespace(
+                success=True,
+                code="600519",
+                name="贵州茅台",
+                current_price=1234.56,
+                change_pct=1.23,
+                model_used="test-model",
+                analysis_summary="summary",
+                operation_advice="hold",
+                trend_prediction="up",
+                sentiment_score=80,
+                news_summary="news",
+                technical_analysis="tech",
+                fundamental_analysis="fundamental",
+                risk_warning="risk",
+                diagnostic_context_snapshot={
+                    "news_result_count": 3,
+                    "analysis_context_pack_overview": {
+                        "blocks": [
+                            {
+                                "key": "news",
+                                "label": "新闻",
+                                "status": "available",
+                                "source": None,
+                                "warnings": [],
+                                "missing_reasons": [],
+                            }
+                        ]
+                    },
+                },
+                get_sniper_points=lambda: {},
+            )
+
+        pipeline_instance.process_single_stock.side_effect = _fake_process_single_stock
+
+        with patch("src.config.get_config", return_value=SimpleNamespace()), \
+             patch("src.core.pipeline.StockAnalysisPipeline", return_value=pipeline_instance):
+            result = service.analyze_stock(
+                "600519",
+                report_type="detailed",
+                query_id="q-notify-disabled",
+                send_notification=False,
+            )
+
+        self.assertIsNotNone(result)
+        self.assertIs(
+            pipeline_instance.process_single_stock.call_args.kwargs["single_stock_notify"],
+            False,
+        )
+        summary = result["diagnostic_summary"]
+        notification = summary["components"]["notification"]
+        self.assertEqual(notification["status"], "skipped")
+        self.assertEqual(notification["details"]["channels"], ["report"])
+        self.assertEqual(summary["status"], "normal")
+        self.assertEqual(
+            [key for key, component in summary["components"].items() if component["status"] == "unknown"],
+            [],
+        )
+
+    def test_async_task_notify_false_records_skipped_notification_and_keeps_normal(self) -> None:
+        from src.services.run_diagnostics import (
+            record_history_run,
+            record_llm_run,
+            record_provider_run,
+        )
+
+        class _SyncExecutor:
+            def submit(self, fn, *args, **kwargs):
+                future = Future()
+                try:
+                    future.set_result(fn(*args, **kwargs))
+                except Exception as exc:  # pragma: no cover - exercised via assertions below
+                    future.set_exception(exc)
+                return future
+
+        pipeline_instance = MagicMock()
+
+        def _fake_process_single_stock(**kwargs):
+            record_provider_run(
+                data_type="realtime_quote",
+                provider="QuoteFetcher",
+                operation="get_realtime_quote",
+                success=True,
+            )
+            record_provider_run(
+                data_type="daily_data",
+                provider="DailyFetcher",
+                operation="get_daily_data",
+                success=True,
+            )
+            record_llm_run(
+                success=True,
+                provider="test",
+                model="test-model",
+                call_type="analysis",
+            )
+            record_history_run(
+                report_saved=True,
+                metadata_saved=True,
+                analysis_history_id=1,
+            )
+            return SimpleNamespace(
+                success=True,
+                code="600519",
+                name="贵州茅台",
+                current_price=1234.56,
+                change_pct=1.23,
+                model_used="test-model",
+                analysis_summary="summary",
+                operation_advice="hold",
+                trend_prediction="up",
+                sentiment_score=80,
+                news_summary="news",
+                technical_analysis="tech",
+                fundamental_analysis="fundamental",
+                risk_warning="risk",
+                diagnostic_context_snapshot={
+                    "news_result_count": 3,
+                    "analysis_context_pack_overview": {
+                        "blocks": [
+                            {
+                                "key": "news",
+                                "label": "新闻",
+                                "status": "available",
+                                "source": None,
+                                "warnings": [],
+                                "missing_reasons": [],
+                            }
+                        ]
+                    },
+                },
+                get_sniper_points=lambda: {},
+            )
+
+        pipeline_instance.process_single_stock.side_effect = _fake_process_single_stock
+        original_queue_instance = AnalysisTaskQueue._instance
+        try:
+            AnalysisTaskQueue._instance = None
+            queue = AnalysisTaskQueue(max_workers=1)
+            queue._executor = _SyncExecutor()
+            with patch("src.config.get_config", return_value=SimpleNamespace()), \
+                 patch("src.core.pipeline.StockAnalysisPipeline", return_value=pipeline_instance):
+                accepted, duplicates = queue.submit_tasks_batch(
+                    ["600519"],
+                    report_type="detailed",
+                    notify=False,
+                )
+            task = queue.get_task(accepted[0].task_id)
+        finally:
+            AnalysisTaskQueue._instance = original_queue_instance
+
+        self.assertEqual(duplicates, [])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.status, TaskStatus.COMPLETED)
+        self.assertIs(
+            pipeline_instance.process_single_stock.call_args.kwargs["single_stock_notify"],
+            False,
+        )
+        summary = task.result["diagnostic_summary"]
+        self.assertEqual(summary["components"]["notification"]["status"], "skipped")
+        self.assertEqual(summary["status"], "normal")
+        self.assertEqual(
+            [key for key, component in summary["components"].items() if component["status"] == "unknown"],
+            [],
+        )
+        self.assertIn(
+            "skipped",
+            [
+                (event.get("metadata") or {}).get("status")
+                for event in task.flow_events
+                if event.get("type") == "notification_run"
+            ],
+        )
+
     def test_build_analysis_report_extracts_fundamental_fields_from_snapshot(self) -> None:
         if _build_analysis_report is None:
             self.skipTest("analysis endpoint helpers unavailable in this environment")

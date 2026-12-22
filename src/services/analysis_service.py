@@ -31,6 +31,7 @@ from src.services.run_diagnostics import (
     activate_run_diagnostic_context,
     build_run_diagnostic_summary,
     get_current_diagnostic_context,
+    record_notification_run,
     reset_run_diagnostic_context,
 )
 from src.services.empty_news import empty_news_disclosure
@@ -153,7 +154,18 @@ class AnalysisService:
             
             # 确定报告类型 (API: simple/detailed/full/brief -> ReportType)
             rt = ReportType.from_str(report_type)
-            
+
+            # 显式关闭通知属于用户主动跳过，记录 skipped 以区别于「未记录」
+            if not send_notification:
+                diag_context = get_current_diagnostic_context()
+                if diag_context is not None and not diag_context.notification_runs:
+                    record_notification_run(
+                        channel="report",
+                        status="skipped",
+                        success=False,
+                        attempts=0,
+                    )
+
             # 执行分析
             process_kwargs: Dict[str, Any] = {
                 "code": stock_code,

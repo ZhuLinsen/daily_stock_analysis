@@ -3897,7 +3897,10 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
         self.assertIsNone(postclose_stale["price"])
         self.assertIsNone(postclose_stale["volume_ratio"])
 
-        # 5. Pipeline _analyze_with_agent prefetched realtime_quote prompt block also strips stale/unverified values.
+        # 5. Pipeline _analyze_with_agent prefetched realtime_quote prompt block strips stale/unverified values
+        #    and context diagnostics never count isolated metadata as used analysis input.
+        from src.services.run_diagnostics import build_run_diagnostic_summary
+
         agent_pipe = _make_pipeline(agent_mode=True, save_context_snapshot=True)
         agent_pipe.config.enable_realtime_quote = True
         agent_pipe.config.enable_realtime_technical_indicators = True
@@ -3919,42 +3922,87 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
             )
 
         phase_intraday = build_market_phase_context(market="us", current_time=now_intraday).to_dict()
-        with patch("src.agent.factory.build_agent_executor") as mock_exec_factory, \
-             patch.object(agent_pipe, "_ensure_agent_history", return_value=True), \
-             patch.object(agent_pipe, "_load_persisted_intelligence_context", return_value=None), \
-             patch("src.core.pipeline.get_market_now", return_value=now_intraday), \
-             patch("src.core.trading_calendar.get_market_now", return_value=now_intraday):
-            mock_exec_factory.return_value.run.side_effect = _capture_run
-            agent_pipe._analyze_with_agent(
-                code="MU",
-                stock_name="Micron Technology",
-                report_type=ReportType.SIMPLE,
-                query_id="q-agent-stale-prefetch",
-                realtime_quote=prior_day_quote,
-                chip_data=None,
-                market_phase_context=phase_intraday,
-                trend_result=TrendAnalysisResult(
+
+        def _run_agent_quote_case(quote_candidate, *, query_id):
+            case_pipe = _make_pipeline(agent_mode=True, save_context_snapshot=True)
+            case_pipe.config.enable_realtime_quote = True
+            case_pipe.config.enable_realtime_technical_indicators = True
+            case_contexts = []
+
+            def _capture_case_run(msg, context=None):
+                case_contexts.append(dict(context or {}))
+                return _capture_run(msg, context=context)
+
+            with patch("src.agent.factory.build_agent_executor") as mock_exec_factory, \
+                 patch.object(case_pipe, "_ensure_agent_history", return_value=True), \
+                 patch.object(case_pipe, "_load_persisted_intelligence_context", return_value=None), \
+                 patch("src.core.pipeline.get_market_now", return_value=now_intraday), \
+                 patch("src.core.trading_calendar.get_market_now", return_value=now_intraday):
+                mock_exec_factory.return_value.run.side_effect = _capture_case_run
+                agent_result = case_pipe._analyze_with_agent(
                     code="MU",
-                    current_price=112.5,
-                    ma5=108.0,
-                    volume_status=VolumeStatus.NORMAL,
-                    volume_ratio_5d=1.10,
-                    volume_ratio_basis="intraday_rvol_5d",
-                    volume_ratio_session_date="2026-12-16",
-                ),
-            )
-        self.assertEqual(len(captured_contexts), 1)
-        prefetched_rt = captured_contexts[0]["realtime_quote"]
-        self.assertTrue(prefetched_rt["is_stale_for_session"])
-        self.assertNotIn("price", prefetched_rt)
-        self.assertNotIn("volume_ratio", prefetched_rt)
-        prompt_text = AgentExecutor.__new__(AgentExecutor)._build_user_message(
-            "请分析股票 MU",
-            context=captured_contexts[0],
-        )
-        self.assertIn("is_stale_for_session", prompt_text)
-        self.assertNotIn('"price": 100.0', prompt_text)
-        self.assertNotIn('"volume_ratio": 1.0', prompt_text)
+                    stock_name="Micron Technology",
+                    report_type=ReportType.SIMPLE,
+                    query_id=query_id,
+                    realtime_quote=quote_candidate,
+                    chip_data=None,
+                    market_phase_context=phase_intraday,
+                    trend_result=TrendAnalysisResult(
+                        code="MU",
+                        current_price=112.5,
+                        ma5=108.0,
+                        volume_status=VolumeStatus.NORMAL,
+                        volume_ratio_5d=1.10,
+                        volume_ratio_basis="intraday_rvol_5d",
+                        volume_ratio_session_date="2026-12-16",
+                    ),
+                )
+            return case_contexts, agent_result
+
+        for flag_name, quote_candidate in (
+            ("is_stale_for_session", prior_day_quote),
+            ("is_unverified_for_session", dateless_us_quote),
+        ):
+            with self.subTest(quote_shape=flag_name):
+                case_contexts, agent_result = _run_agent_quote_case(
+                    quote_candidate,
+                    query_id=f"q-agent-{flag_name}",
+                )
+                self.assertEqual(len(case_contexts), 1)
+                prefetched_rt = case_contexts[0]["realtime_quote"]
+                self.assertTrue(prefetched_rt[flag_name])
+                self.assertNotIn("price", prefetched_rt)
+                self.assertNotIn("volume_ratio", prefetched_rt)
+                prompt_text = AgentExecutor.__new__(AgentExecutor)._build_user_message(
+                    "请分析股票 MU",
+                    context=case_contexts[0],
+                )
+                self.assertIn(flag_name, prompt_text)
+                self.assertNotIn('"price": 100.0', prompt_text)
+                self.assertNotIn('"volume_ratio": 1.0', prompt_text)
+                self.assertNotIn('"volume_ratio": 0.4', prompt_text)
+
+                self.assertIsNotNone(agent_result)
+                snapshot = agent_result.diagnostic_context_snapshot
+                overview_blocks = snapshot["analysis_context_pack_overview"]["blocks"]
+                quote_block = next(block for block in overview_blocks if block["key"] == "quote")
+                self.assertEqual(quote_block["status"], "missing")
+                self.assertIn("realtime_quote_missing", quote_block["missing_reasons"])
+                self.assertIn(
+                    "realtime_quote_ineligible_for_session",
+                    quote_block["warnings"],
+                )
+                summary = build_run_diagnostic_summary(
+                    context_snapshot=snapshot,
+                    raw_result=(
+                        agent_result.to_dict() if hasattr(agent_result, "to_dict") else None
+                    ),
+                    report_saved=True,
+                )
+                quote_component = summary["components"]["realtime_quote"]
+                self.assertIs(quote_component["details"]["analysis_input_used"], False)
+                self.assertEqual(quote_component["details"]["analysis_input_status"], "missing")
+                self.assertNotIn("使用过期数据", quote_component["message"])
 
         # 6. `SHOP.US`, `CSIQ.US`, `SZLS.US`, `.INX` must resolve to `"us"` (never misclassified as `"cn"` by `sh`/`sz`/`csi`
         # prefixes), while `sh000001`, `sz399001`, `csi930955` remain `"cn"`.
