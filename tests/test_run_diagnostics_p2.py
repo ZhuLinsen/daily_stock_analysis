@@ -142,6 +142,43 @@ def _analysis_context_overview(*, blocks: list[dict]) -> dict:
     }
 
 
+def _clean_diagnostic_snapshot() -> dict:
+    diagnostics = _diagnostic_snapshot()
+    diagnostics["provider_runs"] = [
+        {
+            "trace_id": "trace-p2",
+            "data_type": "realtime_quote",
+            "provider": "QuoteFetcher",
+            "operation": "get_realtime_quote",
+            "success": True,
+        },
+        {
+            "trace_id": "trace-p2",
+            "data_type": "daily_data",
+            "provider": "DailyFetcher",
+            "operation": "get_daily_data",
+            "success": True,
+            "record_count": 30,
+        },
+    ]
+    return diagnostics
+
+
+def _news_missing_overview() -> dict:
+    return _analysis_context_overview(
+        blocks=[
+            {
+                "key": "news",
+                "label": "新闻",
+                "status": "missing",
+                "source": None,
+                "warnings": [],
+                "missing_reasons": ["news_context_missing"],
+            }
+        ]
+    )
+
+
 class _FakeHistoryDb:
     def __init__(self, record: SimpleNamespace | None):
         self.record = record
@@ -350,6 +387,115 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         self.assertEqual(news["details"]["evidence_scope"], "retrieval_vs_analysis_input")
         self.assertIn("新闻检索返回 3 条结果", news["message"])
         self.assertIn("未进入本次分析输入", news["message"])
+
+    def test_news_count_falls_back_to_raw_result_when_snapshot_missing(self) -> None:
+        for raw_count, expected_message in (
+            (0, "新闻搜索无结果"),
+            (3, "新闻检索返回 3 条结果"),
+        ):
+            with self.subTest(raw_count=raw_count):
+                summary = build_run_diagnostic_summary(
+                    context_snapshot={
+                        "diagnostics": _clean_diagnostic_snapshot(),
+                        "analysis_context_pack_overview": _news_missing_overview(),
+                    },
+                    raw_result={
+                        "success": True,
+                        "model_used": "deepseek-chat",
+                        "analysis_summary": "测试摘要",
+                        "news_result_count": raw_count,
+                        "news_result_count_known": True,
+                    },
+                    report_saved=True,
+                )
+
+                news = summary["components"]["news"]
+                self.assertEqual(news["status"], "degraded")
+                self.assertEqual(news["details"]["record_count"], raw_count)
+                self.assertIn(expected_message, news["message"])
+                if raw_count > 0:
+                    self.assertIn("未进入本次分析输入", news["message"])
+                self.assertEqual(summary["status"], "degraded")
+                self.assertEqual(summary["status_label"], "部分降级")
+
+    def test_news_count_snapshot_and_raw_result_agree_on_degraded_state(self) -> None:
+        for count in (0, 3):
+            with self.subTest(count=count):
+                summary = build_run_diagnostic_summary(
+                    context_snapshot={
+                        "diagnostics": _clean_diagnostic_snapshot(),
+                        "news_result_count": count,
+                        "analysis_context_pack_overview": _news_missing_overview(),
+                    },
+                    raw_result={
+                        "success": True,
+                        "model_used": "deepseek-chat",
+                        "analysis_summary": "测试摘要",
+                        "news_result_count": count,
+                        "news_result_count_known": True,
+                    },
+                    report_saved=True,
+                )
+
+                news = summary["components"]["news"]
+                self.assertEqual(news["status"], "degraded")
+                self.assertEqual(news["details"]["record_count"], count)
+                self.assertEqual(summary["status"], "degraded")
+                if count > 0:
+                    self.assertIn("新闻检索返回 3 条结果", news["message"])
+                    self.assertIn("未进入本次分析输入", news["message"])
+                else:
+                    self.assertIn("新闻搜索无结果", news["message"])
+
+    def test_agent_zero_news_count_uses_conservative_message(self) -> None:
+        diagnostics = _clean_diagnostic_snapshot()
+        diagnostics["llm_runs"] = [
+            {
+                "trace_id": "trace-p2",
+                "model": "agent-model",
+                "call_type": "agent_analysis",
+                "success": True,
+            }
+        ]
+        summary = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": diagnostics,
+                "analysis_context_pack_overview": _news_missing_overview(),
+            },
+            raw_result={
+                "success": True,
+                "model_used": "agent-model",
+                "analysis_summary": "测试摘要",
+                "news_result_count": 0,
+                "news_result_count_known": True,
+            },
+            report_saved=True,
+        )
+
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "degraded")
+        self.assertEqual(news["message"], "未获取到可用新闻")
+        self.assertEqual(news["details"]["record_count"], 0)
+        self.assertEqual(summary["status"], "degraded")
+
+    def test_legacy_report_without_news_count_stays_unknown(self) -> None:
+        summary = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": _clean_diagnostic_snapshot(),
+                "analysis_context_pack_overview": _news_missing_overview(),
+            },
+            raw_result={
+                "success": True,
+                "model_used": "deepseek-chat",
+                "analysis_summary": "测试摘要",
+            },
+            report_saved=True,
+        )
+
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "unknown")
+        self.assertIn("未进入本次分析输入", news["message"])
+        self.assertEqual(summary["status"], "normal")
 
     def test_summary_marks_llm_failure_as_failed(self) -> None:
         diagnostics = _diagnostic_snapshot()

@@ -895,6 +895,54 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
         self.assertEqual(result.dashboard["phase_decision"]["phase_context"]["phase"], "intraday")
         self.assertIsInstance(result.dashboard["phase_decision"]["watch_conditions"], list)
 
+    def test_agent_history_snapshot_persists_news_result_count(self):
+        from src.agent.executor import AgentResult
+        from src.agent.news_evidence import record_news_evidence
+
+        for count in (0, 3):
+            with self.subTest(count=count):
+                pipeline = _make_pipeline(agent_mode=True, save_context_snapshot=True)
+                pipeline._ensure_agent_history = MagicMock()
+                pipeline.search_service.is_available = True
+
+                def _fake_run(message, context=None, _count=count):
+                    if _count:
+                        record_news_evidence(_count)
+                    return AgentResult(
+                        success=True,
+                        content="{}",
+                        dashboard={
+                            "stock_name": "贵州茅台",
+                            "sentiment_score": 66,
+                            "trend_prediction": "震荡",
+                            "operation_advice": "持有",
+                            "decision_type": "hold",
+                        },
+                        provider="test",
+                    )
+
+                executor = MagicMock()
+                executor.run.side_effect = _fake_run
+
+                with patch("src.agent.factory.build_agent_executor", return_value=executor):
+                    result = pipeline._analyze_with_agent(
+                        code="600519",
+                        report_type=ReportType.SIMPLE,
+                        query_id=f"q-agent-news-{count}",
+                        stock_name="贵州茅台",
+                        realtime_quote=None,
+                        chip_data=None,
+                        fundamental_context={"market": "cn"},
+                        trend_result=None,
+                        market_phase_context=_phase_payload(),
+                        market_phase_summary=_phase_payload(),
+                    )
+
+                self.assertIsNotNone(result)
+                self.assertEqual(result.news_result_count, count)
+                save_kwargs = pipeline.db.save_analysis_history.call_args.kwargs
+                self.assertEqual(save_kwargs["context_snapshot"]["news_result_count"], count)
+
     def test_agent_pack_summary_uses_prefetched_news_context_when_present(self):
         pipeline = _make_pipeline(agent_mode=True, save_context_snapshot=True)
         pipeline._ensure_agent_history = MagicMock()

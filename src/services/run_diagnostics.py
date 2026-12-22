@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from src.services.empty_news import persisted_news_result_state
+
 logger = logging.getLogger(__name__)
 
 _CURRENT_CONTEXT: ContextVar[Optional["RunDiagnosticContext"]] = ContextVar(
@@ -1254,14 +1256,33 @@ def _provider_component(
     )
 
 
+def _news_result_count_state(
+    context_snapshot: Dict[str, Any],
+    raw_result: Dict[str, Any],
+) -> Tuple[Optional[int], bool]:
+    snapshot_count = context_snapshot.get("news_result_count")
+    if isinstance(snapshot_count, int) and not isinstance(snapshot_count, bool):
+        return snapshot_count, True
+    return persisted_news_result_state(raw_result, context_snapshot)
+
+
 def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]) -> RunDiagnosticComponent:
     label = "新闻搜索"
     input_block = _analysis_input_block(context_snapshot, "news")
     input_message = _analysis_input_status_message(input_block)
     has_retrieval_news = "news_retrieval_content" in context_snapshot
     has_snapshot_news = has_retrieval_news or "news_content" in context_snapshot
-    news_result_count = context_snapshot.get("news_result_count")
-    if isinstance(news_result_count, int):
+    diagnostics = _as_dict(context_snapshot.get("diagnostics"))
+    is_agent_run = any(
+        isinstance(run, dict) and run.get("call_type") == "agent_analysis"
+        for run in _as_list(diagnostics.get("llm_runs"))
+    )
+    news_result_count, count_known = _news_result_count_state(context_snapshot, raw_result)
+    if (
+        count_known
+        and isinstance(news_result_count, int)
+        and not isinstance(news_result_count, bool)
+    ):
         if news_result_count > 0:
             if input_message:
                 return _component(
@@ -1286,7 +1307,8 @@ def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]
                 f"新闻检索返回 {news_result_count} 条结果",
                 {"record_count": news_result_count},
             )
-        return _component("news", label, "degraded", "新闻搜索无结果", {"record_count": 0})
+        message = "未获取到可用新闻" if is_agent_run else "新闻搜索无结果"
+        return _component("news", label, "degraded", message, {"record_count": 0})
     if input_message:
         return _component(
             "news",
