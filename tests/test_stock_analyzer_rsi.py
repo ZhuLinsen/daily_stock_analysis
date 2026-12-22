@@ -275,6 +275,31 @@ class WilderRsiFallbackTestCase(unittest.TestCase):
                         )
                     self.assertEqual(result.status, "triggered")
 
+    def test_rsi_does_not_depend_on_the_index_of_the_closes(self) -> None:
+        # OR-COR-4cec80c4: screening keeps the row labels of the quotes. The last RSI(14) of the first series is exactly 30.
+        on_threshold = [5.00] * 118 + [4.02, 4.41]
+        # No RSI of this one is close to a whole number.
+        ordinary = [round(5.00 + 0.01 * (i * i % 9), 2) for i in range(120)]
+        indexes = {
+            "from 0": range(120),
+            "from 40": range(40, 160),
+            "newest first": range(119, -1, -1),
+            "repeated": [7] * 120,
+            "dates": pd.date_range("2026-01-01", periods=120),
+        }
+        for closes, near in ((on_threshold, True), (ordinary, False)):
+            exact = rsi_utils._wilder_rsi_numpy_fallback(pd.Series(closes), 14)
+            self.assertEqual(bool(((exact - exact.round()).abs() < 1e-3).any()), near)
+            expected = exact.iloc[-1]
+            for native in (rsi_utils.talib, None):
+                for name, index in indexes.items():
+                    with self.subTest(last=closes[-1], native=native is not None, index=name):
+                        series = pd.Series(closes, index=index, dtype="float64")
+                        with patch.object(rsi_utils, "talib", native):
+                            self.assertAlmostEqual(screening_daily._compute_rsi(series, 14), expected, places=9)
+                            self.assertTrue(rsi_utils.wilder_rsi(series, 14).index.equals(series.index))
+        self.assertEqual(screening_daily._compute_rsi(pd.Series(on_threshold, index=range(40, 160)), 14), 30.0)
+
     def test_alert_fires_from_an_rsi_equal_to_a_threshold_with_decimals(self) -> None:
         # OR-COR-0441a17e: RSI(2) is exactly 62.8125, then 65.
         closes = [60.05] * 20 + [64.07, 62.88, 62.98]

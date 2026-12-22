@@ -161,15 +161,14 @@ def wilder_rsi(
         if invalid.any():
             bad = int(np.flatnonzero(invalid)[0])
             raise ValueError(f"close[{bad}] = {float(prices[bad])} is not a usable price; drop or fill missing values first")
-        values = pd.Series(talib.RSI(prices, timeperiod=period), dtype="float64")
+        values = pd.Series(talib.RSI(prices, timeperiod=period), index=close.index, dtype="float64")
         # Float noise could put an RSI on the wrong side of the threshold it is compared with.
         near_threshold = (values - (values.round() if threshold is None else threshold)).abs() < 1e-4
         if near_threshold.any():
-            values = values.mask(near_threshold, _wilder_rsi_numpy_fallback(close, period))
+            values = _wilder_rsi_numpy_fallback(close, period)
     else:
         _warn_fallback_once()
         values = _wilder_rsi_numpy_fallback(close, period)
-    values.index = close.index
     no_move_yet = close.diff().abs().fillna(0).cumsum().eq(0)
     values = values.mask(no_move_yet & values.notna(), NEUTRAL_RSI)
     return values.fillna(NEUTRAL_RSI) if fill_warmup else values
