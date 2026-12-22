@@ -452,7 +452,7 @@ def test_convergence_analysis_family_reads_only_bound_index_cache(db, chat_stock
             {"date": target_date - timedelta(days=i), "close": base + i, "open": base + i,
              "high": base + i + 1, "low": base + i - 1, "volume": 1000 + i,
              "ma5": base + i, "ma10": base + i, "ma20": base + i}
-            for i in range(90)
+            for i in range(250 if tool_name == "calculate_ma" else 90)
         ]), code, "fixture")
     reads = []
     original = db.get_data_range

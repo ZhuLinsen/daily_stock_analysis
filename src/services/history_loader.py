@@ -101,7 +101,7 @@ class _InFlightHistoryFetch:
 
 
 _inflight_lock = Lock()
-_inflight_fetches: Dict[Tuple[str, date, Any], List[_InFlightHistoryFetch]] = {}
+_inflight_fetches: Dict[Tuple[str, date, Any, Optional[int]], List[_InFlightHistoryFetch]] = {}
 
 
 def _get_fetcher_manager():
@@ -323,7 +323,10 @@ def load_history_df(
         end = frozen if frozen else date.today()
 
     # Calendar-day buffer: ~1.8x trading days + margin for long holidays
-    start = end - timedelta(days=int(days * 1.8) + 10)
+    try:
+        start = end - timedelta(days=int(days * 1.8) + 10)
+    except OverflowError:
+        return None, "none"
     db_df: Optional[pd.DataFrame] = None
     db_latest_date = date.min
 
@@ -363,9 +366,12 @@ def load_history_df(
         if identity is not None
         else None
     )
-    flight_key = (normalized_code, end, target_scope)
+    # A request accepting the first short response cannot satisfy a longer MA request.
+    flight_key = (normalized_code, end, target_scope, min_records)
 
     fallback_kwargs = {}
+    if min_records is not None:
+        fallback_kwargs["min_records"] = min(days, min_records)
     if identity is not None:
         fallback_kwargs["analysis_target"] = analysis_target
 

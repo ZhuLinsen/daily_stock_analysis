@@ -699,6 +699,37 @@ class BaseFetcher(ABC):
         time.sleep(sleep_time)
 
 
+class _DailyHistoryCandidates:
+    """Keep one usable response while looking for enough bars, without mixing providers."""
+
+    def __init__(self, min_records: Optional[int], end_date: Optional[str]):
+        self.minimum = min_records or 1
+        self.end_date = end_date
+        self.best: Optional[Tuple[pd.DataFrame, str]] = None
+        self._rank = (date.min, 0)
+
+    def consider(self, df: pd.DataFrame, source: str) -> bool:
+        if self.minimum <= 1:
+            self.best = (df, source)
+            return True
+        latest = date.min
+        if "date" in df.columns:
+            dates = pd.to_datetime(df["date"], errors="coerce").dt.date
+            if self.end_date:
+                dates = dates[dates <= pd.Timestamp(self.end_date).date()]
+            dates = dates.dropna()
+            if not dates.empty:
+                latest = dates.max()
+            count = len(dates)
+        else:
+            count = len(df)
+        # A stale longer series must not displace more recent prices.
+        if (latest, count) > self._rank:
+            self.best = (df, source)
+            self._rank = (latest, count)
+        return self._rank[1] >= self.minimum
+
+
 class DataFetcherManager:
     """
     数据源策略管理器
@@ -1093,7 +1124,9 @@ class DataFetcherManager:
         start_date: Optional[str],
         end_date: Optional[str],
         days: int,
+        min_records: Optional[int] = None,
     ) -> Tuple[pd.DataFrame, str]:
+        candidates = _DailyHistoryCandidates(min_records, end_date)
         source_order = self._CN_INDEX_DAILY_SOURCE_ORDER
         fetchers_by_name = {
             fetcher.name: fetcher for fetcher in self._get_fetchers_snapshot()
@@ -1225,7 +1258,9 @@ class DataFetcherManager:
                         len(df),
                         time.time() - request_start,
                     )
-                    return df, source_name
+                    if candidates.consider(df, source_name):
+                        return df, source_name
+                    continue
 
                 reason = "empty result"
                 record_provider_run(
@@ -1280,6 +1315,8 @@ class DataFetcherManager:
                 )
                 errors.append(f"[{source_name}] ({error_type}) {error_reason}")
 
+        if candidates.best is not None:
+            return candidates.best
         logger.error(
             "[index source exhausted] %s all index daily sources failed: elapsed=%.2fs; %s",
             target.canonical_id,
@@ -2102,6 +2139,7 @@ class DataFetcherManager:
         *,
         analysis_target: Optional[AnalysisTarget] = None,
         daily_validator: Optional[Callable[[pd.DataFrame], None]] = None,
+        min_records: Optional[int] = None,
     ) -> Tuple[pd.DataFrame, str]:
         """
         获取日线数据（自动切换数据源）
@@ -2118,6 +2156,7 @@ class DataFetcherManager:
             start_date: 开始日期
             end_date: 结束日期
             days: 获取天数
+            min_records: 可选日线目标条数，不足时继续尝试其他源，保留最新的可用短历史。
             daily_validator: 可选校验回调。拿到非空结果后调用，抛异常视为该数据源
                 不适合本次消费者，继续尝试下一个源（不计入数据源健康度）。
             
@@ -2145,8 +2184,10 @@ class DataFetcherManager:
                 start_date=start_date,
                 end_date=end_date,
                 days=days,
+                min_records=min_records,
             )
 
+        candidates = _DailyHistoryCandidates(min_records, end_date)
         # Normalize code (strip SH/SZ prefix etc.)
         stock_code = normalize_stock_code(stock_code)
 
@@ -2251,7 +2292,9 @@ class DataFetcherManager:
                                 f"rows={len(df)}, elapsed={elapsed:.2f}s"
                             )
                             self._record_daily_source_success(fetcher, market)
-                            return df, fetcher.name
+                            if candidates.consider(df, fetcher.name):
+                                return df, fetcher.name
+                            break
                         duration_ms = int((time.time() - attempt_start) * 1000)
                         record_provider_run(
                             data_type="daily_data",
@@ -2288,6 +2331,8 @@ class DataFetcherManager:
                         errors.append(error_msg)
                     break
 
+            if candidates.best is not None:
+                return candidates.best
             error_summary = f"{market_label} {stock_code} 获取失败:\n" + "\n".join(errors)
             elapsed = time.time() - request_start
             logger.error(
@@ -2372,7 +2417,9 @@ class DataFetcherManager:
                         f"rows={len(df)}, elapsed={elapsed:.2f}s"
                     )
                     self._record_daily_source_success(fetcher, market)
-                    return df, fetcher.name
+                    if candidates.consider(df, fetcher.name):
+                        return df, fetcher.name
+                    continue
                 duration_ms = int((time.time() - attempt_start) * 1000)
                 record_provider_run(
                     data_type="daily_data",
@@ -2414,6 +2461,8 @@ class DataFetcherManager:
                 # 继续尝试下一个数据源
                 continue
         
+        if candidates.best is not None:
+            return candidates.best
         # 所有数据源都失败
         error_summary = f"所有数据源获取 {stock_code} 失败:\n" + "\n".join(errors)
         elapsed = time.time() - request_start

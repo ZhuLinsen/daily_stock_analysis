@@ -295,14 +295,10 @@ analyze_trend_tool = ToolDefinition(
 # calculate_ma — flexible moving average calculator
 # ============================================================
 
-def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: int = 120) -> dict:
+def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: Optional[int] = None) -> dict:
     """Calculate moving averages for arbitrary periods from historical K-line data."""
+    import pandas as pd
     from src.services.history_loader import load_history_df
-
-    df, source = load_history_df(stock_code, days=days)
-
-    if df is None or df.empty:
-        return {"error": f"No historical data for {stock_code}"}
 
     # Parse requested periods (default: 5,10,20,30,60,120,250)
     default_periods = [5, 10, 20, 30, 60, 120, 250]
@@ -315,7 +311,17 @@ def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: i
     else:
         period_list = default_periods
 
-    close = df["close"]
+    longest = max(period_list)
+    lookback = max(120, longest) if days is None else days
+    if not isinstance(lookback, int) or isinstance(lookback, bool) or lookback < 1:
+        return {"error": "days must be a positive integer"}
+    df, source = load_history_df(stock_code, days=lookback, min_records=min(lookback, longest))
+    if df is None or df.empty:
+        return {"error": f"No historical data for {stock_code}"}
+    df = df.tail(lookback)
+    close = pd.to_numeric(df["close"], errors="coerce")
+    if pd.isna(close.iloc[-1]) or not math.isfinite(close.iloc[-1]):
+        return {"error": f"No valid latest close for {stock_code}"}
     current_price = float(close.iloc[-1])
     result: dict = {
         "code": stock_code,
@@ -330,10 +336,13 @@ def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: i
             result["ma"][f"ma{period}"] = None
             continue
         ma_val = float(close.rolling(window=period).mean().iloc[-1])
+        if not math.isfinite(ma_val):
+            result["ma"][f"ma{period}"] = None
+            continue
         bias = round((current_price - ma_val) / ma_val * 100, 2) if ma_val else None
         result["ma"][f"ma{period}"] = {
             "value": round(ma_val, 2),
-            "bias_pct": bias,
+            "bias_pct": bias if bias is not None and math.isfinite(bias) else None,
             "price_above": current_price > ma_val,
         }
 
@@ -373,9 +382,9 @@ calculate_ma_tool = ToolDefinition(
         ToolParameter(
             name="days",
             type="integer",
-            description="Number of trading days to fetch history for (default: 120)",
+            description="Trading days to request. If omitted, use the longest MA period "
+                        "with a minimum of 120 days (250 for the default periods).",
             required=False,
-            default=120,
         ),
     ],
     handler=_handle_calculate_ma,
