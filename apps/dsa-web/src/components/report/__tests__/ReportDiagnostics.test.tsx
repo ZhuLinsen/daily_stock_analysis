@@ -2,7 +2,7 @@ import { StrictMode } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { historyApi } from '../../../api/history';
-import type { RunDiagnosticSummary } from '../../../types/analysis';
+import type { AnalysisContextPackOverview, RunDiagnosticSummary } from '../../../types/analysis';
 import { ReportDiagnostics } from '../ReportDiagnostics';
 
 vi.mock('../../../api/history', () => ({
@@ -263,5 +263,159 @@ describe('ReportDiagnostics', () => {
 
     expect(execCommand).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
+  });
+});
+
+const mergedSummary: RunDiagnosticSummary = {
+  traceId: 'trace-news-2894',
+  taskId: 'task-news-2894',
+  queryId: 'query-news-2894',
+  stockCode: '600519',
+  triggerSource: 'web',
+  status: 'degraded',
+  statusLabel: '部分降级',
+  reason: '新闻检索返回 3 条结果，但新闻未进入本次分析输入；报告页相关资讯可能来自后续检索或历史持久化',
+  copyText: 'trace_id: trace-news-2894\ndata_status: degraded',
+  components: {
+    realtimeQuote: {
+      key: 'realtime_quote',
+      label: '实时行情',
+      status: 'ok',
+      message: '实时行情 QuoteFetcher 成功',
+    },
+    dailyData: {
+      key: 'daily_data',
+      label: '日线数据',
+      status: 'ok',
+      message: '日线数据 DailyFetcher 成功',
+    },
+    news: {
+      key: 'news',
+      label: '新闻搜索',
+      status: 'degraded',
+      message: '新闻检索返回 3 条结果，但新闻未进入本次分析输入；报告页相关资讯可能来自后续检索或历史持久化',
+      details: { record_count: 3 },
+    },
+    llm: {
+      key: 'llm',
+      label: 'LLM',
+      status: 'ok',
+      message: 'LLM deepseek-chat 成功',
+    },
+    history: {
+      key: 'history',
+      label: '历史保存',
+      status: 'ok',
+      message: '报告历史已保存',
+    },
+    notification: {
+      key: 'notification',
+      label: '通知',
+      status: 'skipped',
+      message: '通知未配置或本次跳过',
+    },
+  },
+};
+
+const mergedOverview: AnalysisContextPackOverview = {
+  packVersion: '1.0',
+  subject: { code: '600519', stockName: '贵州茅台', market: 'cn' },
+  blocks: [
+    {
+      key: 'quote',
+      label: '行情',
+      status: 'available',
+      source: 'QuoteFetcher',
+      warnings: [],
+      missingReasons: [],
+    },
+    {
+      key: 'daily_bars',
+      label: '日线',
+      status: 'available',
+      source: 'DailyFetcher',
+      warnings: [],
+      missingReasons: [],
+    },
+    {
+      key: 'news',
+      label: '新闻',
+      status: 'missing',
+      source: null,
+      warnings: [],
+      missingReasons: ['news_context_missing'],
+    },
+  ],
+  counts: {
+    available: 2,
+    missing: 1,
+    notSupported: 0,
+    fallback: 0,
+    stale: 0,
+    estimated: 0,
+    partial: 0,
+    fetchFailed: 0,
+  },
+  warnings: ['news_context_missing'],
+  metadata: { triggerSource: 'web', newsResultCount: 3 },
+};
+
+describe('ReportDiagnostics merged key-path panel (issue #2894)', () => {
+  it('shows one overall status, issue/missing counts, and per-row fetch vs analysis usage', () => {
+    render(
+      <ReportDiagnostics summary={mergedSummary} overview={mergedOverview} />,
+    );
+
+    expect(screen.getAllByText('部分降级')).toHaveLength(1);
+    expect(screen.getByTestId('run-diagnostics-abnormal-count')).toHaveTextContent('异常 1');
+    expect(screen.getByTestId('run-diagnostics-missing-count')).toHaveTextContent('缺记录 0');
+
+    fireEvent.click(screen.getByText('运行状态'));
+
+    expect(screen.getByText('数据与新闻')).toBeInTheDocument();
+    expect(screen.getByText('生成与通知')).toBeInTheDocument();
+    expect(screen.getByTestId('run-diagnostic-fetch-realtime_quote')).toHaveTextContent('实时行情 QuoteFetcher 成功');
+    expect(screen.getByTestId('run-diagnostic-usage-realtime_quote')).toHaveTextContent('已进入分析');
+    expect(screen.getByTestId('run-diagnostic-fetch-daily_data')).toHaveTextContent('日线数据 DailyFetcher 成功');
+    expect(screen.getByTestId('run-diagnostic-usage-daily_data')).toHaveTextContent('已进入分析');
+    expect(screen.getByTestId('run-diagnostic-fetch-news')).toHaveTextContent('检索到 3 条');
+    expect(screen.getByTestId('run-diagnostic-usage-news')).toHaveTextContent('未进入分析');
+    expect(screen.getByTestId('run-diagnostic-row-llm')).toHaveTextContent('LLM deepseek-chat 成功');
+    expect(screen.getByTestId('run-diagnostic-row-history')).toHaveTextContent('报告历史已保存');
+    expect(screen.getByTestId('run-diagnostic-row-notification')).toHaveTextContent('通知未配置或本次跳过');
+    expect(screen.getByTestId('run-diagnostic-row-notification')).toHaveTextContent('已跳过');
+
+    const tracePanel = screen.getByTestId('run-diagnostics-trace');
+    expect(tracePanel).not.toHaveAttribute('open');
+  });
+
+  it('counts unknown components as missing records and marks usage as unrecorded without overview', () => {
+    const unknownSummary: RunDiagnosticSummary = {
+      ...mergedSummary,
+      status: 'unknown',
+      statusLabel: '未知',
+      reason: '新闻搜索未记录诊断信息',
+      components: {
+        ...mergedSummary.components,
+        news: {
+          key: 'news',
+          label: '新闻搜索',
+          status: 'unknown',
+          message: '新闻搜索未记录诊断信息',
+        },
+      },
+    };
+
+    render(<ReportDiagnostics summary={unknownSummary} />);
+
+    expect(screen.getAllByText('未知')).toHaveLength(2);
+    expect(screen.getByTestId('run-diagnostics-abnormal-count')).toHaveTextContent('异常 0');
+    expect(screen.getByTestId('run-diagnostics-missing-count')).toHaveTextContent('缺记录 1');
+
+    fireEvent.click(screen.getByText('运行状态'));
+
+    expect(screen.getByTestId('run-diagnostic-fetch-news')).toHaveTextContent('新闻搜索未记录诊断信息');
+    expect(screen.getByTestId('run-diagnostic-usage-news')).toHaveTextContent('未记录');
+    expect(screen.getByTestId('run-diagnostic-usage-daily_data')).toHaveTextContent('未记录');
   });
 });

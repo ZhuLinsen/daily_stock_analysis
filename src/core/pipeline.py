@@ -1092,6 +1092,7 @@ class StockAnalysisPipeline:
                 market=market or "cn",
             )
             news_result_count: Optional[int] = None
+            news_search_state: Optional[str] = None
             self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
             if self.search_service is not None and self.search_service.is_available:
                 logger.info(f"{log_stock_name}({code}) starting multi-dimensional intelligence search...")
@@ -1121,6 +1122,12 @@ class StockAnalysisPipeline:
                         len(r.results) for r in intel_results.values() if r.success
                     )
                     news_result_count = total_results
+                    if total_results > 0:
+                        news_search_state = "retrieved"
+                    elif any(getattr(r, "success", False) for r in intel_results.values()):
+                        news_search_state = "empty"
+                    else:
+                        news_search_state = "failed"
                     logger.info(f"{log_stock_name}({code}) intelligence search completed: {total_results} total results")
                     logger.debug(f"{log_stock_name}({code}) intelligence search results:\n{news_context}")
 
@@ -1141,7 +1148,10 @@ class StockAnalysisPipeline:
                                 )
                     except Exception as e:
                         logger.warning(f"{log_stock_name}({code}) failed to save news intelligence: {e}")
+                else:
+                    news_search_state = "failed"
             else:
+                news_search_state = "not_configured"
                 logger.info(f"{log_stock_name}({code}) search service unavailable, skipping intelligence search")
 
             # Step 4.5: Social sentiment intelligence (US stocks only)
@@ -1455,6 +1465,7 @@ class StockAnalysisPipeline:
                         enhanced_context=enhanced_context,
                         news_content=news_context,
                         news_result_count=news_result_count,
+                        news_search_state=news_search_state,
                         realtime_quote=realtime_quote,
                         chip_data=chip_data,
                         analysis_context_pack_overview=analysis_context_pack_overview,
@@ -2839,12 +2850,19 @@ class StockAnalysisPipeline:
             # 三态计数取自 Agent 实际消费的搜索工具结果：渠道不可用为 None（未执行
             # 检索），渠道可用则从 0 起步、拿到多少算多少。
             news_search_limitation = None
+            news_search_state = None
+            news_search_available = bool(
+                self.search_service is not None
+                and self.search_service.is_available
+            )
             if result is not None and news_evidence is not None:
                 result.news_result_count = news_evidence.resolve(
-                    search_available=bool(
-                        self.search_service is not None
-                        and self.search_service.is_available
-                    ),
+                    search_available=news_search_available,
+                )
+                tool_calls_log = getattr(agent_result, "tool_calls_log", None)
+                news_search_state = news_evidence.search_state(
+                    tool_calls_log if isinstance(tool_calls_log, list) else [],
+                    search_available=news_search_available,
                 )
                 # 与普通路径同样按来源逐个登记：Agent 运行期自己搜到的条数、注入的
                 # 社交情绪、注入的本地资讯池。这条路径不经过 format_intel_report()，
@@ -3165,6 +3183,8 @@ class StockAnalysisPipeline:
                             "stock_name": resolved_stock_name,
                         },
                         news_content=initial_context.get("news_context"),
+                        news_result_count=getattr(result, "news_result_count", None),
+                        news_search_state=news_search_state,
                         realtime_quote=realtime_quote,
                         chip_data=chip_data,
                         analysis_context_pack_overview=analysis_context_pack_overview,
@@ -4671,6 +4691,7 @@ class StockAnalysisPipeline:
         realtime_quote: Any,
         chip_data: Optional[ChipDistribution],
         news_result_count: Optional[int] = None,
+        news_search_state: Optional[str] = None,
         analysis_context_pack_overview: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -4690,6 +4711,8 @@ class StockAnalysisPipeline:
             snapshot["news_retrieval_content"] = news_content
         if news_result_count is not None:
             snapshot["news_result_count"] = news_result_count
+        if news_search_state:
+            snapshot["news_search_state"] = news_search_state
         if analysis_context_pack_overview is not None:
             snapshot["analysis_context_pack_overview"] = analysis_context_pack_overview
         if market_phase_summary is not None:

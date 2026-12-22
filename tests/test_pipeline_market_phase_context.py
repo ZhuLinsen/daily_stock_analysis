@@ -1168,6 +1168,97 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
         finally:
             reset_run_diagnostic_context(token)
 
+    def test_agent_history_snapshot_persists_news_count_and_search_state(self):
+        from src.agent.executor import AgentResult
+        from src.agent.news_evidence import record_news_evidence
+
+        pipeline = _make_pipeline(agent_mode=True, save_context_snapshot=True)
+        pipeline._ensure_agent_history = MagicMock()
+        pipeline.search_service.is_available = True
+        executor = MagicMock()
+
+        def _run_agent(*args, **kwargs):
+            record_news_evidence(3)
+            return AgentResult(
+                success=True,
+                content="{}",
+                dashboard={
+                    "stock_name": "贵州茅台",
+                    "sentiment_score": 66,
+                    "trend_prediction": "震荡",
+                    "operation_advice": "持有",
+                    "decision_type": "hold",
+                },
+                provider="test",
+                model="test-model",
+                tool_calls_log=[{"tool": "search_stock_news", "success": True}],
+            )
+
+        executor.run.side_effect = _run_agent
+        with patch("src.agent.factory.build_agent_executor", return_value=executor):
+            result = pipeline._analyze_with_agent(
+                code="600519",
+                report_type=ReportType.SIMPLE,
+                query_id="q-agent-news-count",
+                stock_name="贵州茅台",
+                realtime_quote=None,
+                chip_data=None,
+            )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result.news_result_count, 3)
+        context_snapshot = pipeline.db.save_analysis_history.call_args.kwargs["context_snapshot"]
+        self.assertEqual(context_snapshot["news_result_count"], 3)
+        self.assertEqual(context_snapshot["news_search_state"], "retrieved")
+        self.assertEqual(result.to_dict()["news_result_count"], 3)
+
+    def test_agent_zero_without_tool_call_record_keeps_summary_conservative(self):
+        from src.agent.executor import AgentResult
+        from src.services.run_diagnostics import build_run_diagnostic_summary
+
+        pipeline = _make_pipeline(agent_mode=True, save_context_snapshot=True)
+        pipeline._ensure_agent_history = MagicMock()
+        pipeline.search_service.is_available = True
+        executor = MagicMock()
+        executor.run.return_value = AgentResult(
+            success=True,
+            content="{}",
+            dashboard={
+                "stock_name": "贵州茅台",
+                "sentiment_score": 66,
+                "trend_prediction": "震荡",
+                "operation_advice": "持有",
+                "decision_type": "hold",
+            },
+            provider="test",
+            model="test-model",
+            tool_calls_log=[],
+        )
+        with patch("src.agent.factory.build_agent_executor", return_value=executor):
+            result = pipeline._analyze_with_agent(
+                code="600519",
+                report_type=ReportType.SIMPLE,
+                query_id="q-agent-news-zero",
+                stock_name="贵州茅台",
+                realtime_quote=None,
+                chip_data=None,
+            )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result.news_result_count, 0)
+        context_snapshot = pipeline.db.save_analysis_history.call_args.kwargs["context_snapshot"]
+        self.assertEqual(context_snapshot["news_result_count"], 0)
+        self.assertNotIn("news_search_state", context_snapshot)
+
+        summary = build_run_diagnostic_summary(
+            context_snapshot=context_snapshot,
+            raw_result=result.to_dict(),
+            report_saved=True,
+        )
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "degraded")
+        self.assertEqual(news["message"], "未获取到可用新闻")
+
     def test_decision_signal_helper_uses_saved_history_id(self):
         pipeline = _make_pipeline(agent_mode=False, save_context_snapshot=True)
         pipeline.trace_id = "trace-helper"

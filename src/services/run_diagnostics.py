@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from src.services.empty_news import persisted_news_result_state
+
 logger = logging.getLogger(__name__)
 
 _CURRENT_CONTEXT: ContextVar[Optional["RunDiagnosticContext"]] = ContextVar(
@@ -1254,14 +1256,71 @@ def _provider_component(
     )
 
 
+def _news_result_count(
+    context_snapshot: Dict[str, Any],
+    raw_result: Dict[str, Any],
+) -> Tuple[Optional[int], bool]:
+    """Read the news result count from the snapshot first, then the raw result."""
+    if "news_result_count" in context_snapshot:
+        return context_snapshot.get("news_result_count"), True
+    return persisted_news_result_state(raw_result)
+
+
+def _news_search_runs(diagnostics: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [
+        run
+        for run in _as_list(diagnostics.get("provider_runs"))
+        if isinstance(run, dict) and run.get("data_type") == "news_search"
+    ]
+
+
+def _news_search_execution_state(diagnostics: Dict[str, Any]) -> Optional[str]:
+    """Infer news search execution outcome from recorded provider runs."""
+    runs = _news_search_runs(diagnostics)
+    if not runs:
+        return None
+    if any(run.get("success") is True for run in runs):
+        return "empty"
+    error_types = {
+        str(run.get("error_type") or "").strip()
+        for run in runs
+        if run.get("error_type")
+    }
+    if error_types and error_types <= {"NoUsableNews"}:
+        return "empty"
+    return "failed"
+
+
 def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]) -> RunDiagnosticComponent:
     label = "新闻搜索"
     input_block = _analysis_input_block(context_snapshot, "news")
     input_message = _analysis_input_status_message(input_block)
     has_retrieval_news = "news_retrieval_content" in context_snapshot
     has_snapshot_news = has_retrieval_news or "news_content" in context_snapshot
-    news_result_count = context_snapshot.get("news_result_count")
-    if isinstance(news_result_count, int):
+    diagnostics = _as_dict(context_snapshot.get("diagnostics"))
+    news_runs = _news_search_runs(diagnostics)
+    input_details: Dict[str, Any] = {}
+    if input_block:
+        input_details = {
+            "analysis_input_block": "news",
+            "analysis_input_status": input_block.get("status"),
+            "analysis_input_missing_reasons": _list_text(
+                input_block.get("missing_reasons")
+            ),
+        }
+
+    news_result_count, news_count_known = _news_result_count(
+        context_snapshot,
+        raw_result,
+    )
+    if news_result_count is not None and (
+        isinstance(news_result_count, bool)
+        or not isinstance(news_result_count, int)
+    ):
+        news_result_count = None
+        news_count_known = False
+
+    if news_count_known and news_result_count is not None:
         if news_result_count > 0:
             if input_message:
                 return _component(
@@ -1271,11 +1330,7 @@ def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]
                     f"新闻检索返回 {news_result_count} 条结果，但新闻{input_message}；报告页相关资讯可能来自后续检索或历史持久化",
                     {
                         "record_count": news_result_count,
-                        "analysis_input_block": "news",
-                        "analysis_input_status": input_block.get("status"),
-                        "analysis_input_missing_reasons": _list_text(
-                            input_block.get("missing_reasons")
-                        ),
+                        **input_details,
                         "evidence_scope": "retrieval_vs_analysis_input",
                     },
                 )
@@ -1286,19 +1341,93 @@ def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]
                 f"新闻检索返回 {news_result_count} 条结果",
                 {"record_count": news_result_count},
             )
-        return _component("news", label, "degraded", "新闻搜索无结果", {"record_count": 0})
+
+        search_state = str(context_snapshot.get("news_search_state") or "").strip().lower()
+        if not search_state:
+            search_state = _news_search_execution_state(diagnostics) or ""
+        if search_state in {"failed", "timeout"}:
+            failure = next(
+                (run for run in reversed(news_runs) if run.get("success") is False),
+                None,
+            )
+            if search_state == "timeout":
+                failure_reason = "搜索请求超时"
+            else:
+                failure_reason = None
+                if failure:
+                    failure_reason = (
+                        failure.get("error_type")
+                        or failure.get("error_message_sanitized")
+                    )
+                failure_reason = failure_reason or "所有搜索源尝试失败"
+            details: Dict[str, Any] = {
+                "record_count": 0,
+                "search_state": search_state,
+                **input_details,
+            }
+            if news_runs:
+                details["attempts"] = len(news_runs)
+                if failure and failure.get("error_type"):
+                    details["error_type"] = failure.get("error_type")
+            return _component(
+                "news",
+                label,
+                "failed",
+                f"新闻检索失败：{failure_reason}",
+                details,
+            )
+        if search_state == "empty":
+            return _component(
+                "news",
+                label,
+                "degraded",
+                "新闻搜索无结果",
+                {
+                    "record_count": 0,
+                    "search_state": "empty",
+                    **input_details,
+                },
+            )
+        if search_state == "skipped":
+            return _component(
+                "news",
+                label,
+                "skipped",
+                "未获取到可用新闻",
+                {
+                    "record_count": 0,
+                    "search_state": "skipped",
+                    **input_details,
+                },
+            )
+        # No execution record: e.g. Agent returned 0 without a tool-call record.
+        return _component(
+            "news",
+            label,
+            "degraded",
+            "未获取到可用新闻",
+            {"record_count": 0, **input_details},
+        )
+
+    if news_count_known:
+        message = "未配置搜索渠道，未执行新闻检索"
+        if input_message:
+            message = f"{message}；新闻{input_message}"
+        return _component(
+            "news",
+            label,
+            "not_configured",
+            message,
+            {**input_details},
+        )
     if input_message:
         return _component(
             "news",
             label,
             "unknown",
-            f"新闻{input_message}；报告页相关资讯可能来自后续检索或历史持久化",
+            f"未记录新闻检索证据，新闻{input_message}；报告页相关资讯可能来自后续检索或历史持久化",
             {
-                "analysis_input_block": "news",
-                "analysis_input_status": input_block.get("status"),
-                "analysis_input_missing_reasons": _list_text(
-                    input_block.get("missing_reasons")
-                ),
+                **input_details,
                 "evidence_scope": "analysis_input_only",
             },
         )
@@ -1486,13 +1615,16 @@ def build_run_diagnostic_summary(
 
     has_evidence = bool(snapshot or raw or diagnostics or report_saved is not None)
     has_core_diagnostic_runs = bool(provider_runs or llm_runs)
+    has_unknown_component = any(
+        component.status == "unknown" for component in components.values()
+    )
     if not has_evidence or not diagnostics:
         status = "unknown"
     elif components["llm"].status == "failed" or components["history"].status == "failed":
         status = "failed"
     elif any(component.status in {"failed", "degraded"} for component in components.values()):
         status = "degraded"
-    elif all(component.status == "unknown" for component in components.values()):
+    elif has_unknown_component:
         status = "unknown"
     elif not has_core_diagnostic_runs:
         status = "unknown"
@@ -1500,7 +1632,15 @@ def build_run_diagnostic_summary(
         status = "normal"
 
     if status == "unknown":
-        reason = "旧报告或诊断证据不足，无法判断本次运行状态"
+        reason = next(
+            (
+                component.message
+                for component in components.values()
+                if component.status == "unknown"
+            ),
+            None,
+        ) if has_evidence and diagnostics else None
+        reason = reason or "旧报告或诊断证据不足，无法判断本次运行状态"
     else:
         reason = next(
             (
@@ -1514,7 +1654,11 @@ def build_run_diagnostic_summary(
                     for component in components.values()
                     if component.status == "degraded"
                 ),
-                _SUMMARY_STATUS_LABELS[status],
+                (
+                    "核心链路未发现异常"
+                    if status == "normal"
+                    else _SUMMARY_STATUS_LABELS[status]
+                ),
             ),
         )
 

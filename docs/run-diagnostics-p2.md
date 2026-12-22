@@ -59,6 +59,12 @@ GET /api/v1/history/{record_id}/diagnostics
 - 回归验证：`tests/test_agent_pipeline.py::TestAgentConfig::test_build_agent_executor_does_not_mutate_llm_route_config` 与 `tests/test_agent_pipeline.py::TestAgentConfig::test_build_agent_executor_multi_arch_does_not_mutate_llm_route_config` 明确断言上述字段在 `build_agent_executor` 后保持原值。
 - 回退路径：如需恢复到旧行为，移除本轮相关提交；或将 `diag_*` 字段从 `context_snapshot`/`RunDiagnosticSummary` 的反序列化链路中移除。主链路与模型/provider 配置无需额外迁移或修复。
 
+## 新闻搜索取数与诊断口径（#2894）
+
+- 新闻计数统一从 `context_snapshot.news_result_count` 读取；旧记录快照缺失该字段时，回退 `raw_result` 并通过 `persisted_news_result_state` 恢复，保留显式的 `0`。Agent 分析快照同步写入 `news_result_count` 与 `news_search_state`（`retrieved` / `empty` / `failed` / `timeout` / `skipped` / `not_configured`）。
+- 新闻组件按执行证据区分：未配置、跳过、检索失败、零命中、未获取到可用新闻，以及已检索但未进入分析输入。仅有 `0` 且缺少工具调用记录时显示「未获取到可用新闻」，不推断已搜索或已失败；快照、原始结果和执行记录均无证据时才显示「未知」。
+- 总体状态不再在存在未知组件时返回 `normal`：有失败或降级时为 `degraded`，仅缺少记录时为 `unknown`；正常默认原因改为「核心链路未发现异常」，避免与状态标签重复。
+
 ## 验证建议
 
 ```bash

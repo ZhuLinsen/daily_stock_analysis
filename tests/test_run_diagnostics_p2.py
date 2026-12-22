@@ -80,6 +80,55 @@ def _diagnostic_snapshot() -> dict:
     }
 
 
+def _healthy_diagnostic_snapshot(*, notification_status: str = "skipped") -> dict:
+    diagnostics = _diagnostic_snapshot()
+    diagnostics["provider_runs"] = [
+        {
+            "trace_id": "trace-p2",
+            "data_type": "realtime_quote",
+            "provider": "QuoteFetcher",
+            "operation": "get_realtime_quote",
+            "success": True,
+        },
+        {
+            "trace_id": "trace-p2",
+            "data_type": "daily_data",
+            "provider": "DailyFetcher",
+            "operation": "get_daily_data",
+            "success": True,
+            "record_count": 30,
+        },
+    ]
+    if notification_status == "skipped":
+        diagnostics["notification_runs"] = [
+            {
+                "trace_id": "trace-p2",
+                "channel": "report",
+                "status": "skipped",
+                "success": False,
+            }
+        ]
+    return diagnostics
+
+
+def _news_overview(*, status: str = "missing") -> dict:
+    return _analysis_context_overview(
+        blocks=[
+            {
+                "key": "news",
+                "label": "新闻",
+                "status": status,
+                "source": None,
+                "warnings": [],
+                "missing_reasons": ["news_context_missing"] if status == "missing" else [],
+            }
+        ]
+    )
+
+
+_ABSENT = object()
+
+
 def _history_record(*, context_snapshot: dict | None) -> SimpleNamespace:
     return SimpleNamespace(
         id=1,
@@ -197,7 +246,8 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         )
 
         self.assertEqual(summary["components"]["news"]["status"], "unknown")
-        self.assertEqual(summary["status"], "normal")
+        self.assertEqual(summary["status"], "unknown")
+        self.assertIn("未记录", summary["reason"])
 
     def test_news_summary_string_is_not_treated_as_retrieval_evidence(self) -> None:
         diagnostics = _diagnostic_snapshot()
@@ -238,6 +288,209 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
 
         self.assertEqual(summary["components"]["news"]["status"], "degraded")
         self.assertEqual(summary["components"]["news"]["details"]["record_count"], 0)
+
+    def _news_count_summary(
+        self,
+        *,
+        snapshot_count: object = _ABSENT,
+        raw_count: object = _ABSENT,
+        raw_known: bool = True,
+        news_block_status: str = "missing",
+        snapshot_extra: dict | None = None,
+    ) -> dict:
+        snapshot: dict = {
+            "diagnostics": _healthy_diagnostic_snapshot(),
+            "analysis_context_pack_overview": _news_overview(status=news_block_status),
+        }
+        if snapshot_count is not _ABSENT:
+            snapshot["news_result_count"] = snapshot_count
+        if snapshot_extra:
+            snapshot.update(snapshot_extra)
+        raw_result: dict = {
+            "success": True,
+            "model_used": "deepseek-chat",
+        }
+        if raw_count is not _ABSENT:
+            raw_result["news_result_count"] = raw_count
+            raw_result["news_result_count_known"] = raw_known
+        return build_run_diagnostic_summary(
+            context_snapshot=snapshot,
+            raw_result=raw_result,
+            report_saved=True,
+        )
+
+    def test_news_count_location_produces_consistent_diagnostics(self) -> None:
+        """Issue #2894: the same count from snapshot or raw result must agree."""
+        cases = (
+            ("snapshot_missing_raw_zero", _ABSENT, 0, 0),
+            ("snapshot_missing_raw_three", _ABSENT, 3, 3),
+            ("snapshot_zero_raw_zero", 0, 0, 0),
+            ("snapshot_three_raw_three", 3, 3, 3),
+        )
+        summaries: dict[str, dict] = {}
+        for name, snapshot_count, raw_count, expected_count in cases:
+            with self.subTest(case=name):
+                summary = self._news_count_summary(
+                    snapshot_count=snapshot_count,
+                    raw_count=raw_count,
+                )
+                news = summary["components"]["news"]
+                self.assertEqual(news["status"], "degraded")
+                self.assertEqual(news["details"]["record_count"], expected_count)
+                self.assertEqual(summary["status"], "degraded")
+                self.assertEqual(summary["status_label"], "部分降级")
+                if expected_count == 0:
+                    self.assertEqual(news["message"], "未获取到可用新闻")
+                else:
+                    self.assertIn("新闻检索返回 3 条结果", news["message"])
+                    self.assertIn("未进入本次分析输入", news["message"])
+                summaries[name] = summary
+
+        self.assertEqual(
+            summaries["snapshot_missing_raw_zero"]["components"]["news"],
+            summaries["snapshot_zero_raw_zero"]["components"]["news"],
+        )
+        self.assertEqual(
+            summaries["snapshot_missing_raw_three"]["components"]["news"],
+            summaries["snapshot_three_raw_three"]["components"]["news"],
+        )
+
+    def test_news_count_snapshot_takes_precedence_over_raw_result(self) -> None:
+        summary = self._news_count_summary(snapshot_count=3, raw_count=0)
+
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "degraded")
+        self.assertEqual(news["details"]["record_count"], 3)
+        self.assertIn("新闻检索返回 3 条结果", news["message"])
+
+    def test_raw_news_count_fallback_reports_ok_when_news_entered_input(self) -> None:
+        summary = self._news_count_summary(
+            raw_count=3,
+            news_block_status="available",
+        )
+
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "ok")
+        self.assertEqual(news["message"], "新闻检索返回 3 条结果")
+        self.assertEqual(summary["status"], "normal")
+
+    def test_agent_zero_without_tool_call_record_does_not_claim_search_result(self) -> None:
+        summary = self._news_count_summary(snapshot_count=0, raw_count=0)
+
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "degraded")
+        self.assertEqual(news["message"], "未获取到可用新闻")
+        self.assertNotIn("检索失败", news["message"])
+        self.assertNotIn("无结果", news["message"])
+        self.assertEqual(summary["status"], "degraded")
+
+    def test_legacy_news_without_any_evidence_is_unknown_not_failed(self) -> None:
+        summary = build_run_diagnostic_summary(
+            context_snapshot={"diagnostics": _healthy_diagnostic_snapshot()},
+            raw_result={"success": True, "model_used": "deepseek-chat"},
+            report_saved=True,
+        )
+
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "unknown")
+        self.assertEqual(summary["status"], "unknown")
+        self.assertEqual(summary["status_label"], "未知")
+        self.assertIn("新闻搜索未记录诊断信息", summary["reason"])
+
+    def test_news_execution_evidence_distinguishes_outcomes(self) -> None:
+        with self.subTest(outcome="failed_from_snapshot"):
+            summary = self._news_count_summary(
+                snapshot_count=0,
+                snapshot_extra={"news_search_state": "failed"},
+            )
+            news = summary["components"]["news"]
+            self.assertEqual(news["status"], "failed")
+            self.assertIn("新闻检索失败", news["message"])
+            self.assertEqual(summary["status"], "degraded")
+
+        with self.subTest(outcome="zero_hit_from_snapshot"):
+            summary = self._news_count_summary(
+                snapshot_count=0,
+                snapshot_extra={"news_search_state": "empty"},
+            )
+            news = summary["components"]["news"]
+            self.assertEqual(news["status"], "degraded")
+            self.assertEqual(news["message"], "新闻搜索无结果")
+            self.assertEqual(news["details"]["search_state"], "empty")
+
+        with self.subTest(outcome="skipped_from_snapshot"):
+            summary = self._news_count_summary(
+                snapshot_count=0,
+                snapshot_extra={"news_search_state": "skipped"},
+            )
+            news = summary["components"]["news"]
+            self.assertEqual(news["status"], "skipped")
+            self.assertEqual(news["message"], "未获取到可用新闻")
+            self.assertEqual(news["details"]["search_state"], "skipped")
+            self.assertEqual(summary["status"], "normal")
+
+        with self.subTest(outcome="not_configured"):
+            summary = self._news_count_summary(
+                snapshot_count=None,
+                raw_count=None,
+                raw_known=True,
+            )
+            news = summary["components"]["news"]
+            self.assertEqual(news["status"], "not_configured")
+            self.assertIn("未配置搜索渠道", news["message"])
+            self.assertEqual(summary["status"], "normal")
+
+    def test_news_provider_run_evidence_distinguishes_failure_from_zero_hit(self) -> None:
+        diagnostics = _healthy_diagnostic_snapshot()
+        diagnostics["provider_runs"].append(
+            {
+                "trace_id": "trace-p2",
+                "data_type": "news_search",
+                "provider": "TavilySearchProvider",
+                "operation": "search_stock_news",
+                "success": False,
+                "error_type": "TimeoutError",
+                "error_message_sanitized": "request timed out",
+            }
+        )
+        summary = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": diagnostics,
+                "news_result_count": 0,
+            },
+            raw_result={
+                "success": True,
+                "model_used": "deepseek-chat",
+                "news_result_count": 0,
+                "news_result_count_known": True,
+            },
+            report_saved=True,
+        )
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "failed")
+        self.assertIn("TimeoutError", news["message"])
+        self.assertEqual(news["details"]["attempts"], 1)
+        self.assertEqual(summary["status"], "degraded")
+
+        diagnostics["provider_runs"][-1].update(
+            {
+                "success": False,
+                "error_type": "NoUsableNews",
+                "error_message_sanitized": "过滤后无有效新闻",
+            }
+        )
+        summary = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": diagnostics,
+                "news_result_count": 0,
+            },
+            raw_result={"success": True, "model_used": "deepseek-chat"},
+            report_saved=True,
+        )
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "degraded")
+        self.assertEqual(news["message"], "新闻搜索无结果")
+        self.assertEqual(news["details"]["search_state"], "empty")
 
     def test_summary_classifies_provider_fallback_as_degraded_and_copy_text_is_sanitized(self) -> None:
         summary = build_run_diagnostic_summary(

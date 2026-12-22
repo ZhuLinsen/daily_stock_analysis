@@ -4,6 +4,7 @@ import { Activity, Check, ChevronDown, Copy, TriangleAlert, Workflow } from 'luc
 import { historyApi } from '../../api/history';
 import { formatUiText, UI_TEXT } from '../../i18n/uiText';
 import type {
+  AnalysisContextPackOverview,
   ReportLanguage,
   RunDiagnosticComponent,
   RunDiagnosticComponentStatus,
@@ -17,6 +18,7 @@ import { Badge, Button, Card, StatusDot } from '../common';
 interface ReportDiagnosticsProps {
   recordId?: number;
   summary?: RunDiagnosticSummary;
+  overview?: AnalysisContextPackOverview | null;
   language?: ReportLanguage;
   onOpenRunFlow?: (recordId: number) => void;
 }
@@ -33,6 +35,14 @@ const COMPONENT_ORDER = [
   'history',
 ];
 
+const DATA_LINK_ROWS = [
+  { key: 'realtime_quote', blockKey: 'quote' },
+  { key: 'daily_data', blockKey: 'daily_bars' },
+  { key: 'news', blockKey: 'news' },
+] as const;
+
+const SERVICE_KEYS = ['llm', 'history', 'notification'] as const;
+
 const TEXT = {
   zh: {
     eyebrow: '运行诊断',
@@ -40,7 +50,11 @@ const TEXT = {
     loading: '诊断加载中...',
     unavailable: '运行诊断暂不可用',
     noComponents: '暂无组件诊断',
-    components: '关键链路',
+    dataLinks: '数据与新闻',
+    services: '生成与通知',
+    fetchResult: '抓取结果',
+    analysisUsage: '本次分析是否使用',
+    traceDetails: 'Trace 与排障信息',
     advanced: '高级字段',
     copy: '复制排障信息',
     copied: '已复制',
@@ -64,6 +78,22 @@ const TEXT = {
       not_configured: '未配置',
       skipped: '已跳过',
     },
+    counts: {
+      abnormal: '异常',
+      missing: '缺记录',
+    },
+    usage: {
+      available: '已进入分析',
+      missing: '未进入分析',
+      partial: '部分进入分析',
+      fallback: '使用降级数据',
+      stale: '使用过期数据',
+      estimated: '使用估算数据',
+      fetchFailed: '抓取失败',
+      notSupported: '不支持',
+      unrecorded: '未记录',
+    },
+    newsCount: '检索到 {count} 条',
   },
   en: {
     eyebrow: 'RUN DIAGNOSTICS',
@@ -71,7 +101,11 @@ const TEXT = {
     loading: 'Loading diagnostics...',
     unavailable: 'Diagnostics unavailable',
     noComponents: 'No component diagnostics',
-    components: 'Key Path',
+    dataLinks: 'Data & News',
+    services: 'LLM, Save & Notification',
+    fetchResult: 'Fetch Result',
+    analysisUsage: 'Used in Analysis',
+    traceDetails: 'Trace & diagnostics',
     advanced: 'Advanced Fields',
     copy: 'Copy diagnostics',
     copied: 'Copied',
@@ -95,6 +129,22 @@ const TEXT = {
       not_configured: 'Not configured',
       skipped: 'Skipped',
     },
+    counts: {
+      abnormal: 'Issues',
+      missing: 'Missing records',
+    },
+    usage: {
+      available: 'Used',
+      missing: 'Not used',
+      partial: 'Partially used',
+      fallback: 'Fallback data used',
+      stale: 'Stale data used',
+      estimated: 'Estimated data used',
+      fetchFailed: 'Fetch failed',
+      notSupported: 'Not supported',
+      unrecorded: 'Not recorded',
+    },
+    newsCount: '{count} results',
   },
   ko: {
     eyebrow: '실행 진단',
@@ -102,7 +152,11 @@ const TEXT = {
     loading: '진단 불러오는 중...',
     unavailable: '실행 진단을 사용할 수 없음',
     noComponents: '컴포넌트 진단 없음',
-    components: '핵심 경로',
+    dataLinks: '데이터 및 뉴스',
+    services: 'LLM · 저장 · 알림',
+    fetchResult: '수집 결과',
+    analysisUsage: '이번 분석 사용 여부',
+    traceDetails: 'Trace 및 진단 정보',
     advanced: '고급 필드',
     copy: '진단 정보 복사',
     copied: '복사됨',
@@ -126,6 +180,22 @@ const TEXT = {
       not_configured: '미설정',
       skipped: '건너뜀',
     },
+    counts: {
+      abnormal: '이상',
+      missing: '기록 누락',
+    },
+    usage: {
+      available: '분석에 포함됨',
+      missing: '분석에 미포함',
+      partial: '부분 포함됨',
+      fallback: '대체 데이터 사용',
+      stale: '만료 데이터 사용',
+      estimated: '추정 데이터 사용',
+      fetchFailed: '수집 실패',
+      notSupported: '미지원',
+      unrecorded: '기록 없음',
+    },
+    newsCount: '{count}건 검색됨',
   },
 } as const;
 
@@ -163,12 +233,52 @@ const getOrderedComponents = (
   return [...ordered, ...remaining];
 };
 
+const getUsageStyle = (
+  status: string | undefined,
+  text: (typeof TEXT)[ReportLanguage],
+): { label: string; variant: BadgeVariant; tone: StatusTone } => {
+  switch (status) {
+    case 'available':
+      return { label: text.usage.available, variant: 'success', tone: 'success' };
+    case 'missing':
+      return { label: text.usage.missing, variant: 'warning', tone: 'warning' };
+    case 'partial':
+      return { label: text.usage.partial, variant: 'warning', tone: 'warning' };
+    case 'fallback':
+      return { label: text.usage.fallback, variant: 'warning', tone: 'warning' };
+    case 'stale':
+      return { label: text.usage.stale, variant: 'warning', tone: 'warning' };
+    case 'estimated':
+      return { label: text.usage.estimated, variant: 'info', tone: 'info' };
+    case 'fetch_failed':
+      return { label: text.usage.fetchFailed, variant: 'danger', tone: 'danger' };
+    case 'not_supported':
+      return { label: text.usage.notSupported, variant: 'default', tone: 'neutral' };
+    default:
+      return { label: text.usage.unrecorded, variant: 'default', tone: 'neutral' };
+  }
+};
+
+const getFetchResult = (
+  component: RunDiagnosticComponent,
+  text: (typeof TEXT)[ReportLanguage],
+): string => {
+  if (component.key === 'news') {
+    const recordCount = component.details?.record_count;
+    if (typeof recordCount === 'number' && recordCount > 0) {
+      return formatUiText(text.newsCount, { count: recordCount });
+    }
+  }
+  return component.message;
+};
+
 /**
  * Collapsed report diagnostics for self-hosted troubleshooting.
  */
 export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   recordId,
   summary,
+  overview,
   language = 'zh',
   onOpenRunFlow,
 }) => {
@@ -284,6 +394,31 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   const statusStyle = OVERALL_STATUS_STYLE[visibleSummary.status] || OVERALL_STATUS_STYLE.unknown;
   const statusLabel = text.overall[visibleSummary.status] || visibleSummary.statusLabel;
   const components = getOrderedComponents(visibleSummary.components);
+  const componentByKey = new Map(components.map((component) => [component.key, component]));
+  const dataLinkComponents = DATA_LINK_ROWS
+    .map((row) => ({ row, component: componentByKey.get(row.key) }))
+    .filter((item): item is { row: (typeof DATA_LINK_ROWS)[number]; component: RunDiagnosticComponent } => Boolean(item.component));
+  const serviceComponents = [
+    ...SERVICE_KEYS
+      .map((key) => componentByKey.get(key))
+      .filter((component): component is RunDiagnosticComponent => Boolean(component)),
+    ...components.filter(
+      (component) => !DATA_LINK_ROWS.some((row) => row.key === component.key)
+        && !SERVICE_KEYS.includes(component.key as (typeof SERVICE_KEYS)[number]),
+    ),
+  ];
+  const abnormalCount = components.filter(
+    (component) => component.status === 'failed' || component.status === 'degraded',
+  ).length;
+  const missingRecordCount = components.filter((component) => component.status === 'unknown').length;
+  const overviewBlocks = overview?.blocks || [];
+  const getAnalysisUsage = (component: RunDiagnosticComponent, blockKey: string) => {
+    const block = overviewBlocks.find((item) => item.key === blockKey);
+    const detailsStatus = component.details?.analysis_input_status;
+    const status = block?.status || (typeof detailsStatus === 'string' ? detailsStatus : undefined);
+    return getUsageStyle(status, text);
+  };
+
   const traceId = compactId(visibleSummary.traceId);
   const taskId = compactId(visibleSummary.taskId);
   const queryId = compactId(visibleSummary.queryId);
@@ -311,6 +446,15 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
     || visibleSummary.triggerSource
     || components.some((component) => component.details && Object.keys(component.details).length > 0),
   );
+  const hasTraceContent = Boolean(
+    traceId
+    || taskId
+    || queryId
+    || visibleSummary.triggerSource
+    || hasAdvancedPayload,
+  );
+  const reasonText = visibleSummary.reason?.trim();
+  const showReason = Boolean(reasonText) && reasonText !== statusLabel;
 
   const copyDiagnostics = async () => {
     if (!hasCopyText) {
@@ -371,7 +515,23 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
               <StatusDot tone={statusStyle.tone} className="h-1.5 w-1.5" />
               {statusLabel}
             </Badge>
-            <span className="hidden home-accent-chip px-2 py-0.5 text-xs text-muted-text md:inline-flex">
+            <span
+              className={`home-accent-chip whitespace-nowrap px-2 py-0.5 text-xs ${
+                abnormalCount > 0 ? 'text-danger' : 'text-muted-text'
+              }`}
+              data-testid="run-diagnostics-abnormal-count"
+            >
+              {text.counts.abnormal} {abnormalCount}
+            </span>
+            <span
+              className={`home-accent-chip whitespace-nowrap px-2 py-0.5 text-xs ${
+                missingRecordCount > 0 ? 'text-warning' : 'text-muted-text'
+              }`}
+              data-testid="run-diagnostics-missing-count"
+            >
+              {text.counts.missing} {missingRecordCount}
+            </span>
+            <span className="hidden home-accent-chip px-2 py-0.5 text-xs text-muted-text xl:inline-flex">
               {text.scope}
             </span>
             <ChevronDown className="h-4 w-4 text-muted-text transition-transform group-open:rotate-180" aria-hidden="true" />
@@ -381,31 +541,11 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
         <div className="home-divider space-y-4 border-t px-4 pb-4 pt-3">
           <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
             <div className="min-w-0 space-y-2">
-              <p className="text-sm leading-6 text-foreground">
-                {visibleSummary.reason}
-              </p>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-text">
-                {traceId ? (
-                  <span className="home-accent-chip px-2 py-0.5 font-mono">
-                    {text.trace}: {traceId}
-                  </span>
-                ) : null}
-                {taskId ? (
-                  <span className="home-accent-chip px-2 py-0.5 font-mono">
-                    {text.task}: {taskId}
-                  </span>
-                ) : null}
-                {queryId ? (
-                  <span className="home-accent-chip px-2 py-0.5 font-mono">
-                    {text.query}: {queryId}
-                  </span>
-                ) : null}
-                {visibleSummary.triggerSource ? (
-                  <span className="home-accent-chip px-2 py-0.5">
-                    {text.trigger}: {visibleSummary.triggerSource}
-                  </span>
-                ) : null}
-              </div>
+              {showReason ? (
+                <p className="text-sm leading-6 text-foreground">
+                  {visibleSummary.reason}
+                </p>
+              ) : null}
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
               {recordId !== undefined && onOpenRunFlow ? (
@@ -439,47 +579,141 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
             </div>
           </div>
 
-          <div>
-            <span className="label-uppercase">{text.components}</span>
-            <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
-              {components.length > 0 ? components.map((component) => {
-                const componentStyle = COMPONENT_STATUS_STYLE[component.status] || COMPONENT_STATUS_STYLE.unknown;
-                const componentLabel = text.component[component.status] || component.status;
-                return (
-                  <div key={component.key} className="home-subpanel p-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-foreground">
-                          {component.label}
-                        </p>
-                        <p className="mt-1 text-xs leading-5 text-secondary-text">
-                          {component.message}
-                        </p>
-                      </div>
-                      <Badge variant={componentStyle.variant} className="shrink-0 gap-1.5 shadow-none">
-                        <StatusDot tone={componentStyle.tone} className="h-1.5 w-1.5" />
-                        {componentLabel}
-                      </Badge>
-                    </div>
+          {components.length > 0 ? (
+            <div className="space-y-3">
+              {dataLinkComponents.length > 0 ? (
+                <div>
+                  <span className="label-uppercase">{text.dataLinks}</span>
+                  <div className="mt-2 space-y-2">
+                    {dataLinkComponents.map(({ row, component }) => {
+                      const componentStyle = COMPONENT_STATUS_STYLE[component.status] || COMPONENT_STATUS_STYLE.unknown;
+                      const componentLabel = text.component[component.status] || component.status;
+                      const usage = getAnalysisUsage(component, row.blockKey);
+                      return (
+                        <div
+                          key={component.key}
+                          className="home-subpanel p-3"
+                          data-testid={`run-diagnostic-row-${component.key}`}
+                        >
+                          <div className="grid grid-cols-1 gap-2 md:grid-cols-[minmax(120px,0.8fr)_minmax(0,1.5fr)_minmax(0,1fr)] md:items-start md:gap-3">
+                            <div className="flex items-center justify-between gap-2 md:justify-start">
+                              <p className="text-sm font-medium text-foreground">
+                                {component.label}
+                              </p>
+                              <Badge variant={componentStyle.variant} className="shrink-0 gap-1.5 shadow-none">
+                                <StatusDot tone={componentStyle.tone} className="h-1.5 w-1.5" />
+                                {componentLabel}
+                              </Badge>
+                            </div>
+                            <div className="min-w-0">
+                              <span className="label-uppercase block">{text.fetchResult}</span>
+                              <p
+                                className="mt-0.5 text-xs leading-5 text-secondary-text"
+                                data-testid={`run-diagnostic-fetch-${component.key}`}
+                              >
+                                {getFetchResult(component, text)}
+                              </p>
+                            </div>
+                            <div className="min-w-0">
+                              <span className="label-uppercase block">{text.analysisUsage}</span>
+                              <div className="mt-1" data-testid={`run-diagnostic-usage-${component.key}`}>
+                                <Badge variant={usage.variant} className="gap-1.5 shadow-none">
+                                  <StatusDot tone={usage.tone} className="h-1.5 w-1.5" />
+                                  {usage.label}
+                                </Badge>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                );
-              }) : (
-                <p className="home-subpanel p-3 text-sm text-secondary-text">
-                  {text.noComponents}
-                </p>
-              )}
-            </div>
-          </div>
+                </div>
+              ) : null}
 
-          {hasAdvancedPayload ? (
-            <details className="home-subpanel group/advanced p-3">
+              {serviceComponents.length > 0 ? (
+                <div>
+                  <span className="label-uppercase">{text.services}</span>
+                  <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
+                    {serviceComponents.map((component) => {
+                      const componentStyle = COMPONENT_STATUS_STYLE[component.status] || COMPONENT_STATUS_STYLE.unknown;
+                      const componentLabel = text.component[component.status] || component.status;
+                      return (
+                        <div
+                          key={component.key}
+                          className="home-subpanel p-3"
+                          data-testid={`run-diagnostic-row-${component.key}`}
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-foreground">
+                                {component.label}
+                              </p>
+                              <p className="mt-1 text-xs leading-5 text-secondary-text">
+                                {component.message}
+                              </p>
+                            </div>
+                            <Badge variant={componentStyle.variant} className="shrink-0 gap-1.5 shadow-none">
+                              <StatusDot tone={componentStyle.tone} className="h-1.5 w-1.5" />
+                              {componentLabel}
+                            </Badge>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : (
+            <p className="home-subpanel p-3 text-sm text-secondary-text">
+              {text.noComponents}
+            </p>
+          )}
+
+          {hasTraceContent ? (
+            <details className="home-subpanel group/trace p-3" data-testid="run-diagnostics-trace">
               <summary className="flex cursor-pointer list-none items-center justify-between gap-3">
-                <span className="text-sm font-medium text-foreground">{text.advanced}</span>
-                <ChevronDown className="h-4 w-4 text-muted-text transition-transform group-open/advanced:rotate-180" aria-hidden="true" />
+                <span className="text-sm font-medium text-foreground">{text.traceDetails}</span>
+                <ChevronDown className="h-4 w-4 text-muted-text transition-transform group-open/trace:rotate-180" aria-hidden="true" />
               </summary>
-              <pre className="home-trace-pre home-trace-pre-content mt-3 max-h-80 overflow-auto rounded-lg bg-base p-3 text-left font-mono text-xs text-foreground">
-                {JSON.stringify(advancedPayload, null, 2)}
-              </pre>
+              <div className="mt-3 space-y-3">
+                {traceId || taskId || queryId || visibleSummary.triggerSource ? (
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-text">
+                    {traceId ? (
+                      <span className="home-accent-chip px-2 py-0.5 font-mono">
+                        {text.trace}: {traceId}
+                      </span>
+                    ) : null}
+                    {taskId ? (
+                      <span className="home-accent-chip px-2 py-0.5 font-mono">
+                        {text.task}: {taskId}
+                      </span>
+                    ) : null}
+                    {queryId ? (
+                      <span className="home-accent-chip px-2 py-0.5 font-mono">
+                        {text.query}: {queryId}
+                      </span>
+                    ) : null}
+                    {visibleSummary.triggerSource ? (
+                      <span className="home-accent-chip px-2 py-0.5">
+                        {text.trigger}: {visibleSummary.triggerSource}
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+                {hasAdvancedPayload ? (
+                  <details className="group/advanced">
+                    <summary className="flex cursor-pointer list-none items-center justify-between gap-3">
+                      <span className="text-xs font-medium text-foreground">{text.advanced}</span>
+                      <ChevronDown className="h-4 w-4 text-muted-text transition-transform group-open/advanced:rotate-180" aria-hidden="true" />
+                    </summary>
+                    <pre className="home-trace-pre home-trace-pre-content mt-3 max-h-80 overflow-auto rounded-lg bg-base p-3 text-left font-mono text-xs text-foreground">
+                      {JSON.stringify(advancedPayload, null, 2)}
+                    </pre>
+                  </details>
+                ) : null}
+              </div>
             </details>
           ) : null}
         </div>

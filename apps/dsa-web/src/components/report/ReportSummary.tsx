@@ -96,6 +96,7 @@ export const ReportSummary: React.FC<ReportSummaryProps> = ({
       <ReportDiagnostics
         recordId={recordId}
         summary={diagnosticSummary}
+        overview={details?.analysisContextPackOverview}
         language={reportLanguage}
         onOpenRunFlow={onOpenRunFlow}
       />

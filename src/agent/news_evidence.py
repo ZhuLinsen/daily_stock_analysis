@@ -112,23 +112,54 @@ class NewsEvidenceAccumulator:
         with self._lock:
             return list(self._captured_responses)
 
-    def empty_search_limitation(self, tool_calls_log: List[dict]) -> Optional[str]:
-        """Only label completed zero-hit searches as empty. Timed-out workers never merge."""
-        with self._lock:
-            if self._total:
-                return None
-            failed, searched = self._search_failed, self._searched
+    @staticmethod
+    def _has_timed_out_search(tool_calls_log: List[dict]) -> bool:
         for entry in tool_calls_log:
             if not isinstance(entry, dict) or entry.get("guarded") or entry.get("cached"):
                 continue
             if entry.get("tool") not in ("search_stock_news", "search_comprehensive_intel"):
                 continue
             if entry.get("timeout") is True:
-                return "news: timeout"
+                return True
+        return False
+
+    def empty_search_limitation(self, tool_calls_log: List[dict]) -> Optional[str]:
+        """Only label completed zero-hit searches as empty. Timed-out workers never merge."""
+        with self._lock:
+            if self._total:
+                return None
+            failed, searched = self._search_failed, self._searched
+        if self._has_timed_out_search(tool_calls_log):
+            return "news: timeout"
         # Invalid arguments and policy blocks can fail before a search actually runs.
         if failed:
             return "news: fetch_failed"
         return "news: empty" if searched else None
+
+    def search_state(self, tool_calls_log: List[dict], *, search_available: bool) -> Optional[str]:
+        """Summarize news search execution evidence for diagnostics.
+
+        States: ``not_configured`` / ``retrieved`` / ``timeout`` / ``failed`` /
+        ``empty`` / ``skipped``. ``None`` means no execution record is available,
+        so diagnostics must not claim a search ran or was skipped.
+        """
+        if not search_available:
+            return "not_configured"
+        with self._lock:
+            total = self._total
+            failed = self._search_failed
+            searched = self._searched
+        if total > 0:
+            return "retrieved"
+        if self._has_timed_out_search(tool_calls_log):
+            return "timeout"
+        if failed:
+            return "failed"
+        if searched:
+            return "empty"
+        if not tool_calls_log:
+            return None
+        return "skipped"
 
     def resolve(self, *, search_available: bool) -> Optional[int]:
         """收敛成 `news_result_count` 的三态语义。
