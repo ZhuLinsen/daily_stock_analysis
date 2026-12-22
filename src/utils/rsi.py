@@ -3,9 +3,9 @@
 
 One implementation so the three entry points always classify the same bars the
 same way. Wilder smoothing is seeded with the simple mean of the first
-``period`` changes, as in TA-Lib and common charting tools (computed by
-``fin-primitives`` when installed, with a bit-equivalent pure-NumPy fallback
-so environments missing the compiled extension remain functional).
+``period`` changes, as in common charting tools (computed by TA-Lib when
+installed, with an equivalent pure-NumPy fallback so environments missing the
+compiled extension remain functional).
 """
 
 from __future__ import annotations
@@ -17,12 +17,15 @@ import numpy as np
 import pandas as pd
 
 try:
-    import fin_primitives as fp
+    import talib
 except ImportError:  # pragma: no cover - exercised via fallback tests
-    fp = None
+    talib = None
 
 logger = logging.getLogger(__name__)
 NEUTRAL_RSI = 50.0
+# Drops float noise, which grows with the price, so an RSI of exactly 70 compares
+# equal to a threshold of 70. More decimals miss it on prices in the thousands.
+RSI_DECIMALS = 7
 _FALLBACK_WARNED = False
 # rust_decimal::Decimal max integer mantissa (2**96 - 1) and max fractional scale (28).
 _RUST_DECIMAL_MAX = Decimal("79228162514264337593543950335")
@@ -69,13 +72,13 @@ def _warn_fallback_once() -> None:
         return
     _FALLBACK_WARNED = True
     logger.warning(
-        "fin_primitives is not installed; falling back to pure-NumPy Wilder RSI. "
+        "TA-Lib is not installed; falling back to pure-NumPy Wilder RSI. "
         "Run 'pip install -r requirements.txt' to enable native acceleration."
     )
 
 
 def _wilder_rsi_numpy_fallback(close: pd.Series, period: int) -> pd.Series:
-    """Compute TA-Lib / fin-primitives compatible Wilder RSI without C extension drift."""
+    """Compute TA-Lib compatible Wilder RSI without C extension drift."""
     if isinstance(period, bool) or not isinstance(period, int) or period < 1:
         raise ValueError(f"period must be >= 1, got {period}")
 
@@ -128,7 +131,10 @@ def _wilder_rsi_numpy_fallback(close: pd.Series, period: int) -> pd.Series:
         for i in range(period + 1, n):
             avg_gain = _q(_q(_q(avg_gain * keep) + gains[i - 1]) / dp)
             avg_loss = _q(_q(_q(avg_loss * keep) + losses[i - 1]) / dp)
-            if avg_loss == zero:
+            if deltas[i - 1] == zero:
+                # A flat bar shrinks both averages alike, so the RSI does not move.
+                out[i] = out[i - 1]
+            elif avg_loss == zero:
                 out[i] = 100.0
             else:
                 rs = _q(avg_gain / avg_loss)
@@ -147,11 +153,18 @@ def wilder_rsi(close: pd.Series, period: int, *, fill_warmup: bool = True) -> pd
     checks such as alert crossings never compare against a placeholder.
     """
     close = pd.Series(close, dtype="float64")
-    if fp is not None:
-        values = pd.Series(fp.rsi(close, period), dtype="float64")
+    if talib is not None:
+        prices = close.to_numpy()
+        # Same input limits as the fallback: finite, below 2**96, and not a tiny nonzero price.
+        invalid = ~(np.abs(prices) < 2.0**96) | ((prices != 0) & (np.abs(prices) < 5e-29))
+        if invalid.any():
+            bad = int(np.flatnonzero(invalid)[0])
+            raise ValueError(f"close[{bad}] = {float(prices[bad])} is not a usable price; drop or fill missing values first")
+        values = pd.Series(talib.RSI(prices, timeperiod=period), dtype="float64")
     else:
         _warn_fallback_once()
         values = _wilder_rsi_numpy_fallback(close, period)
+    values = values.round(RSI_DECIMALS)
     values.index = close.index
     no_move_yet = close.diff().abs().fillna(0).cumsum().eq(0)
     values = values.mask(no_move_yet & values.notna(), NEUTRAL_RSI)
