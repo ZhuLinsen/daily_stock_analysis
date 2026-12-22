@@ -33,6 +33,7 @@ except Exception:  # pragma: no cover - optional dependency path
     yf = None
 
 EPS = 1e-8
+SHORTFALL_EPS = 1e-12
 VALID_MARKETS = {"cn", "hk", "us", "jp", "kr", "tw", "au"}
 PARTIAL_VALUATION_MARKETS = {"jp", "kr", "tw", "au"}
 VALID_COST_METHODS = {"fifo", "avg"}
@@ -55,6 +56,11 @@ def _portfolio_limitations_for_market(market: str) -> List[str]:
         "fx_and_cost_basis_partial",
         "sector_and_risk_metrics_limited",
     ]
+
+
+def _shortfall_not_expanded(current: float, baseline: float) -> bool:
+    """Treat a shortfall as allowed only when it is not newly introduced or expanded."""
+    return math.isclose(current, baseline, rel_tol=1e-12, abs_tol=SHORTFALL_EPS)
 
 
 def _merge_portfolio_limitations(*groups: Iterable[str]) -> List[str]:
@@ -1250,8 +1256,8 @@ class PortfolioService:
                 if baseline_shortfalls is not None:
                     base_fifo, base_avg = baseline_shortfalls.get(sell_key, (0.0, 0.0))
                     should_clamp = (
-                        fifo_shortfall <= base_fifo + EPS
-                        and avg_shortfall <= base_avg + EPS
+                        _shortfall_not_expanded(fifo_shortfall, base_fifo)
+                        and _shortfall_not_expanded(avg_shortfall, base_avg)
                     )
                 elif validate_from_key is not None and event_key < validate_from_key:
                     should_clamp = True
@@ -1615,6 +1621,10 @@ class PortfolioService:
             if total_cost > 0 and rounded_total_cost <= 0:
                 rounded_total_cost = total_cost
 
+            rounded_last_price = round(float(last_price), 8)
+            if float(last_price) > 0 and rounded_last_price <= 0:
+                rounded_last_price = float(last_price)
+
             position_rows.append(
                 {
                     "symbol": symbol,
@@ -1623,7 +1633,7 @@ class PortfolioService:
                     "quantity": round(qty, 8),
                     "avg_cost": rounded_avg_cost,
                     "total_cost": rounded_total_cost,
-                    "last_price": round(float(last_price), 8),
+                    "last_price": rounded_last_price,
                     "market_value_base": round(market_base, 8),
                     "unrealized_pnl_base": round(unrealized_base, 8),
                     "unrealized_pnl_pct": round(unrealized_pct, 8) if unrealized_pct is not None else None,

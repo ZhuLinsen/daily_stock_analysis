@@ -1625,6 +1625,33 @@ class StopLossMissingPriceTestCase(unittest.TestCase):
         self.assertEqual(stop_loss["unavailable_count"], 0)
         self.assertEqual([item["symbol"] for item in stop_loss["items"]], ["AAPL"])
 
+    def test_tiny_cost_matching_tiny_price_does_not_misreport_stop_loss(self) -> None:
+        aid = self.service.create_account(name="MicroFlat", broker="Demo", market="us", base_currency="USD")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="AAPL",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=100,
+            price=1e-9,
+            market="us",
+            currency="USD",
+        )
+        df = pd.DataFrame(
+            [{"date": date(2026, 1, 2), "open": 1e-9, "high": 1e-9, "low": 1e-9, "close": 1e-9, "volume": 1.0, "amount": 1e-9, "pct_chg": 0.0}]
+        )
+        self.db.save_daily_data(df, code="AAPL", data_source="test")
+
+        with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+            report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+
+        stop_loss = report["stop_loss"]
+        self.assertFalse(stop_loss["near_alert"])
+        self.assertEqual(stop_loss["triggered_count"], 0)
+        self.assertEqual(stop_loss["evaluated_count"], 1)
+        self.assertEqual(stop_loss["unavailable_count"], 0)
+        self.assertEqual(stop_loss["items"], [])
+
     def test_all_missing_quotes_reports_zero_evaluated_and_unavailable_symbols(self) -> None:
         aid = self.service.create_account(name="NoQuotes", broker="Demo", market="cn", base_currency="CNY")["id"]
         self.service.record_trade(

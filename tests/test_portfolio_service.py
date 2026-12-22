@@ -1766,6 +1766,58 @@ class PortfolioServiceTestCase(unittest.TestCase):
         self.assertTrue(self.service.delete_trade_event(sell["id"]))
         self.assertTrue(self.service.delete_trade_event(buy["id"]))
 
+    def test_delete_tiny_buy_before_tiny_sell_rejects_and_keeps_snapshot_replayable(self) -> None:
+        account = self.service.create_account(name="MicroDelete", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=2e-8,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 5),
+            side="sell",
+            quantity=5e-9,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="avg")
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_trade_event(buy["id"])
+
+        trades = self.service.list_trade_events(account_id=aid, page=1, page_size=20)
+        self.assertEqual(trades["total"], 2)
+        snap = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="avg")
+        self.assertEqual(snap["accounts"][0]["positions"][0]["quantity"], 2e-8)
+
+    def test_empty_account_tiny_sell_rejects_without_creating_unreplayable_ledger(self) -> None:
+        aid = self.service.create_account(name="EmptyMicro", broker="Demo", market="cn", base_currency="CNY")["id"]
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_trade(
+                account_id=aid,
+                symbol="600519",
+                trade_date=date(2026, 1, 2),
+                side="sell",
+                quantity=5e-9,
+                price=110,
+                market="cn",
+                currency="CNY",
+            )
+
+        trades = self.service.list_trade_events(account_id=aid, page=1, page_size=20)
+        self.assertEqual(trades["total"], 0)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2), cost_method="avg")
+
     def test_split_adjustment_timeline_guards_reverse_insert_and_forward_delete(self) -> None:
         account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="USD")
         aid = account["id"]
