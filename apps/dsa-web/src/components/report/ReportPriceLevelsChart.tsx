@@ -310,6 +310,8 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   const [showBoll, setShowBoll] = useState<boolean>(false);
   const [subPanel, setSubPanel] = useState<SubPanelMode>('none');
   const [chartWidth, setChartWidth] = useState(0);
+  const [detailHidden, setDetailHidden] = useState(false);
+  const [detailChartWidth, setDetailChartWidth] = useState(0);
 
   const text = getReportText(language).priceLevelsChart;
   const qText = getQuantChartText(language);
@@ -515,6 +517,36 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   }
 
   const latest = data[data.length - 1];
+  // Keep the historical series and all its indicators on their original axis.
+  // A second, linear price scale is useful only when the latest close and levels
+  // occupy a small part of that axis and at least two distinct prices are crowded.
+  const detailLines = referenceLines.map((line) => ({ ...line }));
+  const sameClose = detailLines.find((line) => line.y === latest.close);
+  if (sameClose) {
+    sameClose.label = `${text.latestClose}/${sameClose.label}`;
+  } else {
+    detailLines.push({
+      y: latest.close,
+      stroke: '#64748b',
+      strokeDasharray: '',
+      label: `${text.latestClose} ${formatChartDisplayPrice(latest.close)}`,
+    });
+  }
+  const detailPrices = detailLines.map(({ y }) => y).sort((a, b) => a - b);
+  const detailMin = detailPrices[0];
+  const detailMax = detailPrices[detailPrices.length - 1];
+  const detailSpan = detailMax - detailMin;
+  const overviewSpan = yDomain[1] - yDomain[0];
+  const minGap = Math.min(...detailPrices.slice(1).map((price, index) => price - detailPrices[index]));
+  // With the 232px overview, a gap below 3.5% of its range is only a few plot pixels.
+  // Avoid a second chart unless its range would actually improve separation.
+  const detailAvailable = referenceLines.length >= 2 && detailSpan > 0
+    && detailSpan <= overviewSpan * 0.35 && minGap <= overviewSpan * 0.035;
+  const detailPad = Math.max(detailSpan * 0.12, detailMax * 0.001);
+  const detailDomain: [number, number] = [Math.max(0, detailMin - detailPad), detailMax + detailPad];
+  const detailLabelGutter = Math.max(...detailLines.map(({ label }) => label.length * 10))
+    + LABEL_LEADER_WIDTH + LABEL_EDGE;
+  const showDetailLabels = detailChartWidth - detailLabelGutter >= 144;
   const historicalHint = isHistoricalBeforeWindow && !priceScaleMismatch && referenceLines.length > 0 && reportDay
     ? text.historicalOverlayHint
       .replace('{date}', reportDay)
@@ -775,7 +807,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         </p>
       ) : null}
 
-      <div className="h-[232px] w-full">
+      <div data-testid="price-level-overview" className="h-[232px] w-full">
         <ResponsiveContainer width="100%" height="100%" onResize={setChartWidth}>
           <ComposedChart
             data={data}
@@ -1038,6 +1070,53 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
           )}
         </div>
       ) : null}
+
+      {detailAvailable ? (
+        <section className="mt-2 rounded-lg border border-border/60 bg-background/30 px-2 py-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+            <span className="font-medium text-secondary-text">{text.detailTitle}</span>
+            <button
+              type="button"
+              aria-expanded={!detailHidden}
+              aria-controls={`price-detail-${gradientId}`}
+              className={toolbarBtnClass(!detailHidden)}
+              onClick={() => setDetailHidden((previous) => !previous)}
+            >
+              {detailHidden ? text.showDetail : text.fullRangeOnly}
+            </button>
+          </div>
+          {!detailHidden ? (
+            <div id={`price-detail-${gradientId}`} data-testid="price-level-detail" className="h-[170px] w-full">
+              <ResponsiveContainer width="100%" height="100%" onResize={setDetailChartWidth}>
+                <ComposedChart data={[latest]} margin={{ top: 8, right: showDetailLabels ? detailLabelGutter : DEFAULT_RIGHT_MARGIN, bottom: 8, left: 2 }}>
+                  <CartesianGrid vertical={false} stroke="rgba(148, 163, 184, 0.14)" strokeDasharray="3 3" />
+                  <XAxis hide dataKey="date" />
+                  <YAxis
+                    domain={detailDomain}
+                    allowDataOverflow
+                    tick={{ fontSize: 10, fill: '#94a3b8' }}
+                    tickFormatter={formatChartAxisPrice}
+                    axisLine={false}
+                    tickLine={false}
+                    width={54}
+                  />
+                  {detailLines.map((line) => (
+                    <ReferenceLine
+                      key={line.y}
+                      y={line.y}
+                      stroke={line.stroke}
+                      strokeWidth={line.strokeDasharray ? 1.25 : 2}
+                      strokeDasharray={line.strokeDasharray}
+                    />
+                  ))}
+                  {showDetailLabels ? <PriceLevelLabels lines={detailLines} /> : null}
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
     </div>
   );
 };

@@ -79,15 +79,16 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   await expect(card.locator('path.recharts-line-curve')).toHaveCount(3);
   await card.getByRole('button', { name: 'All', exact: true }).click();
   await expect(card.getByText('(234D)', { exact: false })).toBeVisible();
+  const overview = card.getByTestId('price-level-overview');
+  const detail = card.getByTestId('price-level-detail');
+  await expect(detail).toBeVisible({ timeout: 2500 });
   const allScreenshot = testInfo.outputPath("report-price-levels-all.png");
-  await card.screenshot({ path: allScreenshot, animations: "disabled" });
-  await testInfo.attach("Full chart", { path: allScreenshot, contentType: "image/png" });
   const assertLabelsClear = async () => {
     const labels = await Promise.all(['TP 90.3', 'Buy 85', '2nd 83.5', 'SL 82.9'].map(
-      (label) => card.getByText(label, { exact: true }).boundingBox(),
+      (label) => overview.getByText(label, { exact: true }).boundingBox(),
     ));
-    const pricePath = await card.locator('path.recharts-area-curve').boundingBox();
-    const chart = await card.locator('svg.recharts-surface:has(path.recharts-area-curve)').boundingBox();
+    const pricePath = await overview.locator('path.recharts-area-curve').boundingBox();
+    const chart = await overview.locator('svg.recharts-surface:has(path.recharts-area-curve)').boundingBox();
     for (const [index, label] of labels.entries()) {
       expect(label!.y).toBeGreaterThanOrEqual(chart!.y);
       expect(label!.y + label!.height).toBeLessThanOrEqual(chart!.y + chart!.height);
@@ -99,19 +100,75 @@ test('saved report fetches price levels on demand and recovers from empty and fa
     }
   };
   await expect(assertLabelsClear).toPass({ timeout: 2500 });
+  const overviewPositions = new Map<number, number>();
   for (const price of [90.3, 85, 83.5, 82.9]) {
-    const leader = await card.getByTestId(`level-label-${price}`).locator('path').evaluate((path) => {
+    const leader = await overview.getByTestId(`level-label-${price}`).locator('path').evaluate((path) => {
       const start = (path as SVGPathElement).getPointAtLength(0);
       const stroke = path.getAttribute('stroke');
       const line = path.closest('svg')!.querySelector(`line.recharts-reference-line-line[stroke="${stroke}"]`)!;
       return { start: start.y, priceLine: Number(line.getAttribute('y2')) };
     });
     expect(leader.start).toBeCloseTo(leader.priceLine, 3);
+    overviewPositions.set(price, leader.priceLine);
   }
+  const assertDetailLines = async () => {
+    const positions = await Promise.all([90.3, 85.85, 85, 83.5, 82.9].map(async (price) => {
+      return detail.getByTestId(`level-label-${price}`).locator('path').evaluate((path) => {
+        const start = (path as SVGPathElement).getPointAtLength(0);
+        const stroke = path.getAttribute('stroke');
+        const line = path.closest('svg')!.querySelector(`line.recharts-reference-line-line[stroke="${stroke}"]`)!;
+        return { anchor: start.y, line: Number(line.getAttribute('y2')) };
+      });
+    }));
+    for (const position of positions) {
+      expect(position.anchor).toBeCloseTo(position.line, 3);
+    }
+    const gap = positions[4].line - positions[3].line;
+    // Check physical separation of the closest pair at true price positions,
+    // not just separation of the displaced labels.
+    expect(gap).toBeGreaterThan(6);
+    expect((positions[3].line - positions[2].line) / gap).toBeCloseTo(1.5 / 0.6, 2);
+    expect(positions[1].line).toBeGreaterThan(positions[0].line);
+    expect(positions[1].line).toBeLessThan(positions[2].line);
+    const labels = await Promise.all([90.3, 85.85, 85, 83.5, 82.9].map(
+      (price) => detail.getByTestId(`level-label-${price}`).locator('text').boundingBox(),
+    ));
+    for (let i = 1; i < labels.length; i++) {
+      expect(labels[i]!.y).toBeGreaterThanOrEqual(labels[i - 1]!.y + labels[i - 1]!.height);
+    }
+    return gap;
+  };
+  await expect(assertDetailLines).toPass({ timeout: 2500 });
+  const detailGap = await assertDetailLines();
+  const overviewGap = overviewPositions.get(82.9)! - overviewPositions.get(83.5)!;
+  expect(detailGap).toBeGreaterThan(overviewGap * 5);
+  const geometry = { overviewGap, detailGap };
+  console.log('234D line separation:', geometry);
+  await testInfo.attach('234D line separation', { body: JSON.stringify(geometry), contentType: 'application/json' });
+  await card.getByRole('button', { name: 'Full range only', exact: true }).click();
+  await expect(detail).toHaveCount(0);
+  await expect(card.getByText('(234D)', { exact: false })).toBeVisible();
+  await card.getByRole('button', { name: 'Show price detail', exact: true }).click();
+  await expect(assertDetailLines).toPass({ timeout: 2500 });
+  // Keep synchronized time-series panels adjacent; the detail scale has no time axis.
+  await card.getByRole('button', { name: 'RSI(14)', exact: true }).click();
+  const rsiPanel = card.getByTestId('quant-subpanel-rsi');
+  await expect(rsiPanel).toBeVisible();
+  expect((await rsiPanel.boundingBox())!.y).toBeLessThan((await detail.boundingBox())!.y);
+  await card.getByRole('button', { name: 'Off', exact: true }).click();
+  await expect(rsiPanel).toHaveCount(0);
+  await page.setViewportSize({ width: 1280, height: 1400 });
+  await card.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+  await expect(assertLabelsClear).toPass({ timeout: 2500 });
+  await expect(assertDetailLines).toPass({ timeout: 2500 });
+  await card.screenshot({ path: allScreenshot, animations: 'disabled' });
+  await testInfo.attach('Full chart and price detail', { path: allScreenshot, contentType: 'image/png' });
   await page.setViewportSize({ width: 900, height: 900 });
   await expect(assertLabelsClear).toPass({ timeout: 2500 });
+  await expect(assertDetailLines).toPass({ timeout: 2500 });
   await card.getByRole('button', { name: '60D', exact: true }).click();
   await expect(card.getByText('(60D)', { exact: false })).toBeVisible();
+  await expect(detail).toHaveCount(0);
   await expect(assertLabelsClear).toPass({ timeout: 2500 });
   const screenshotPath = testInfo.outputPath('report-price-levels-expanded.png');
   await card.screenshot({ path: screenshotPath, animations: 'disabled' });
