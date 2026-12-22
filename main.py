@@ -1799,8 +1799,8 @@ _SKIPPABLE_MULTI_TARGET_BIND_ERRNOS: frozenset[int] = frozenset(
 )
 
 
-def _has_local_tcp_listener(host: str, port: int, bind_target: tuple | None) -> bool:
-    """Confirm a listener without probing a remote host, even for a DNS name."""
+def _has_local_tcp_conflict(host: str, port: int, bind_target: tuple | None) -> bool:
+    """Confirm a listener or an exclusive wildcard bind without contacting remote hosts."""
     import ipaddress
 
     if not port:
@@ -1824,10 +1824,26 @@ def _has_local_tcp_listener(host: str, port: int, bind_target: tuple | None) -> 
                     # Verify ownership of this exact address on an ephemeral port.
                     # Keep the IPv6 scope ID and connect without resolving again.
                     probe.bind((address[0], 0, *address[2:]))
-                probe.connect(address)
-                return True
+                try:
+                    probe.connect(address)
+                    return True
+                except OSError:
+                    pass
         except OSError:
             continue
+        # On Winsock an exclusive wildcard bind rejects a specific bind with
+        # WSAEACCES even before listen(). A matching wildcard bind gives
+        # WSAEADDRINUSE instead. Never listen or enable address reuse here.
+        if sys.platform == "win32" and not ip.is_unspecified:
+            wildcard = "::" if family == socket.AF_INET6 else "0.0.0.0"
+            try:
+                with socket.socket(family, socket.SOCK_STREAM) as check:
+                    if family == socket.AF_INET6:
+                        check.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    check.bind((wildcard, port))
+            except OSError as exc:
+                if (getattr(exc, "winerror", None) or exc.errno) in _ADDRESS_IN_USE_ERRNOS:
+                    return True
     return False
 
 
@@ -1842,7 +1858,7 @@ def _is_address_in_use_error(
     # Winsock may report an exclusive wildcard listener as WSAEACCES. asyncio
     # can rewrap this as errno 13. A policy denial alone must never cause retries.
     if code == 10013 or (sys.platform == "win32" and code == errno.EACCES):
-        return _has_local_tcp_listener(host, port, bind_target)
+        return _has_local_tcp_conflict(host, port, bind_target)
     if isinstance(code, int):
         return code in _ADDRESS_IN_USE_ERRNOS
     message = str(exc).lower()

@@ -678,7 +678,8 @@ class MainScheduleModeTestCase(unittest.TestCase):
 
     def test_windows_exclusive_listener_requires_evidence_before_retry(self) -> None:
         denied = OSError(10013, "Access denied")
-        with patch("socket.socket.connect", side_effect=ConnectionRefusedError()):
+        with patch("socket.socket.connect", side_effect=ConnectionRefusedError()), \
+                patch("socket.socket.bind", side_effect=denied):
             self.assertFalse(main._is_address_in_use_error(denied, "127.0.0.1", 8000))
 
         with socket.socket() as listener:
@@ -712,6 +713,10 @@ class MainScheduleModeTestCase(unittest.TestCase):
         self._check_exclusive_wildcard_conflict("127.0.0.1")
 
     @unittest.skipUnless(hasattr(socket, "SO_EXCLUSIVEADDRUSE"), "Winsock exclusive binding")
+    def test_windows_exclusive_bound_port_before_listen(self) -> None:
+        self._check_exclusive_wildcard_conflict("127.0.0.1", listening=False)
+
+    @unittest.skipUnless(hasattr(socket, "SO_EXCLUSIVEADDRUSE"), "Winsock exclusive binding")
     def test_windows_exclusive_wildcard_conflict_on_lan_interface(self) -> None:
         try:
             addresses = socket.getaddrinfo(socket.gethostname(), 0, socket.AF_INET, socket.SOCK_STREAM)
@@ -726,10 +731,11 @@ class MainScheduleModeTestCase(unittest.TestCase):
                 except OSError:
                     continue
             self._check_exclusive_wildcard_conflict(address)
+            self._check_exclusive_wildcard_conflict(address, listening=False)
             return
         self.skipTest("No non-loopback IPv4 interface")
 
-    def _check_exclusive_wildcard_conflict(self, address: str) -> None:
+    def _check_exclusive_wildcard_conflict(self, address: str, listening: bool = True) -> None:
         for after_probe in (False, True):
             with self.subTest(after_probe=after_probe), socket.socket() as listener:
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -739,7 +745,8 @@ class MainScheduleModeTestCase(unittest.TestCase):
 
                 def occupy():
                     listener.bind(("0.0.0.0", port))
-                    listener.listen(1)
+                    if listening:
+                        listener.listen(1)
 
                 probe = main._probe_api_server_bind
 
