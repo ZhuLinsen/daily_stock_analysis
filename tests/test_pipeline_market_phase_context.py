@@ -1210,6 +1210,7 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
         context_snapshot = pipeline.db.save_analysis_history.call_args.kwargs["context_snapshot"]
         self.assertEqual(context_snapshot["news_result_count"], 3)
         self.assertEqual(context_snapshot["news_search_state"], "retrieved")
+        self.assertEqual(context_snapshot["news_search_provider_phase"], "analysis_only")
         self.assertEqual(result.to_dict()["news_result_count"], 3)
 
     def test_agent_zero_without_tool_call_record_keeps_summary_conservative(self):

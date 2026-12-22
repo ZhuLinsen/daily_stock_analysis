@@ -418,6 +418,45 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         self.assertEqual(news["details"]["analysis_input_source"], "none")
         self.assertEqual(summary["status"], "degraded")
 
+    def test_older_legacy_local_intelligence_is_marked_used_without_evidence_field(self) -> None:
+        summary = self._news_count_summary(
+            snapshot_count=0,
+            raw_count=0,
+            news_block_status="available",
+            snapshot_extra={
+                "news_content": (
+                    "## 本地资讯证据池（贵州茅台/600519）\n"
+                    "1. 公司发布重大合同公告（公告 / 2026-12-01）\n"
+                    "   摘要：合同金额达到披露标准。"
+                ),
+            },
+        )
+
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "degraded")
+        self.assertEqual(news["message"], "未获取到可用新闻")
+        self.assertIs(news["details"]["analysis_input_used"], True)
+        self.assertEqual(news["details"]["analysis_input_source"], "pre_injected_context")
+
+    def test_older_legacy_placeholder_only_content_without_evidence_field_is_not_used(self) -> None:
+        summary = self._news_count_summary(
+            snapshot_count=0,
+            raw_count=0,
+            news_block_status="available",
+            snapshot_extra={
+                "news_content": (
+                    "【贵州茅台 情报搜索结果】\n"
+                    "📰 最新消息 (来源: bocha):\n"
+                    "  未找到相关信息"
+                ),
+            },
+        )
+
+        news = summary["components"]["news"]
+        self.assertEqual(news["status"], "degraded")
+        self.assertIs(news["details"]["analysis_input_used"], False)
+        self.assertEqual(news["details"]["analysis_input_source"], "none")
+
     def test_agent_zero_without_tool_call_record_does_not_claim_search_result(self) -> None:
         summary = self._news_count_summary(snapshot_count=0, raw_count=0)
 
@@ -501,6 +540,7 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
             context_snapshot={
                 "diagnostics": diagnostics,
                 "news_result_count": 0,
+                "news_search_provider_phase": "analysis_only",
             },
             raw_result={
                 "success": True,
@@ -527,6 +567,7 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
             context_snapshot={
                 "diagnostics": diagnostics,
                 "news_result_count": 0,
+                "news_search_provider_phase": "analysis_only",
             },
             raw_result={"success": True, "model_used": "deepseek-chat"},
             report_saved=True,
@@ -535,6 +576,97 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         self.assertEqual(news["status"], "degraded")
         self.assertEqual(news["message"], "新闻搜索无结果")
         self.assertEqual(news["details"]["search_state"], "empty")
+
+    def test_historical_agent_post_hoc_news_runs_are_not_attributed_to_analysis(self) -> None:
+        """Unphased legacy provider runs may come from the post-analysis supplement."""
+        for name, provider_run in (
+            (
+                "post_hoc_success",
+                {
+                    "trace_id": "trace-p2",
+                    "data_type": "news_search",
+                    "provider": "Tavily",
+                    "operation": "search_stock_news",
+                    "success": True,
+                    "record_count": 3,
+                },
+            ),
+            (
+                "post_hoc_timeout",
+                {
+                    "trace_id": "trace-p2",
+                    "data_type": "news_search",
+                    "provider": "Tavily",
+                    "operation": "search_stock_news",
+                    "success": False,
+                    "error_type": "TimeoutError",
+                    "error_message_sanitized": "request timed out",
+                },
+            ),
+        ):
+            with self.subTest(case=name):
+                diagnostics = _healthy_diagnostic_snapshot()
+                diagnostics["provider_runs"].append(provider_run)
+                summary = build_run_diagnostic_summary(
+                    context_snapshot={
+                        "diagnostics": diagnostics,
+                        "news_result_count": 0,
+                    },
+                    raw_result={
+                        "success": True,
+                        "model_used": "deepseek-chat",
+                        "news_result_count": 0,
+                        "news_result_count_known": True,
+                    },
+                    report_saved=True,
+                )
+                news = summary["components"]["news"]
+                self.assertEqual(news["status"], "unknown")
+                self.assertIn("无法确认", news["message"])
+                self.assertNotIn("新闻搜索无结果", news["message"])
+                self.assertNotIn("新闻检索失败", news["message"])
+                self.assertNotIn("TimeoutError", news["message"])
+                self.assertNotIn("attempts", news["details"])
+                self.assertEqual(news["details"]["search_state"], "unknown")
+                self.assertEqual(summary["status"], "unknown")
+
+    def test_historical_generic_no_usable_news_is_unknown_not_zero_hit(self) -> None:
+        for name, error_message in (
+            ("generic_message", "过滤后无有效新闻"),
+            ("empty_message", ""),
+        ):
+            with self.subTest(case=name):
+                diagnostics = _healthy_diagnostic_snapshot()
+                diagnostics["provider_runs"].append(
+                    {
+                        "trace_id": "trace-p2",
+                        "data_type": "news_search",
+                        "provider": "MiniMax",
+                        "operation": "search_stock_news",
+                        "success": False,
+                        "error_type": "NoUsableNews",
+                        "error_message_sanitized": error_message,
+                    }
+                )
+                summary = build_run_diagnostic_summary(
+                    context_snapshot={
+                        "diagnostics": diagnostics,
+                        "news_result_count": 0,
+                    },
+                    raw_result={
+                        "success": True,
+                        "model_used": "deepseek-chat",
+                        "news_result_count": 0,
+                        "news_result_count_known": True,
+                    },
+                    report_saved=True,
+                )
+                news = summary["components"]["news"]
+                self.assertEqual(news["status"], "unknown")
+                self.assertIn("无法确认", news["message"])
+                self.assertNotIn("新闻搜索无结果", news["message"])
+                self.assertNotIn("新闻检索失败", news["message"])
+                self.assertEqual(summary["status"], "unknown")
 
     def test_historical_provider_failure_with_generic_error_label_is_failed(self) -> None:
         diagnostics = _healthy_diagnostic_snapshot()
@@ -693,6 +825,8 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
             daily["details"]["analysis_input_missing_reasons"],
             ["daily_bars_missing"],
         )
+        self.assertEqual(daily["details"]["provider_run_status"], "ok")
+        self.assertEqual(daily["details"]["provider_run_message"], "日线数据DailyFetcher 成功")
 
     def test_news_input_missing_mentions_followup_related_news_scope(self) -> None:
         summary = build_run_diagnostic_summary(

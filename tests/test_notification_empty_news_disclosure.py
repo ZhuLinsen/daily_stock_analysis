@@ -604,6 +604,7 @@ class AgentNewsEvidenceTestCase(unittest.TestCase):
 
         self.assertEqual(0, self.accumulator.resolve(search_available=True))
         self.assertEqual("empty", self.accumulator.search_state([], search_available=True))
+        self.assertEqual("news: empty", self.accumulator.empty_search_limitation([]))
         self.assertEqual(
             "empty",
             self.accumulator.search_state(
@@ -624,6 +625,8 @@ class AgentNewsEvidenceTestCase(unittest.TestCase):
         _handle_search_comprehensive_intel("600519", "测试标的")
 
         self.assertEqual(0, self.accumulator.resolve(search_available=True))
+        self.assertEqual("failed", self.accumulator.search_state([], search_available=True))
+        self.assertEqual("news: fetch_failed", self.accumulator.empty_search_limitation([]))
         self.assertEqual(
             "failed",
             self.accumulator.search_state(

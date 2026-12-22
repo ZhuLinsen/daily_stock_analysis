@@ -92,6 +92,7 @@ from src.services.analysis_context_builder import (
 )
 from src.services.market_structure_service import MarketStructureService
 from src.services.run_diagnostics import (
+    NEWS_SEARCH_PROVIDER_PHASE_ANALYSIS,
     activate_run_diagnostic_context,
     current_diagnostic_snapshot,
     get_current_diagnostic_context,
@@ -4722,6 +4723,7 @@ class StockAnalysisPipeline:
             snapshot["news_search_state"] = news_search_state
         if news_evidence_present is not None:
             snapshot["news_evidence_present"] = news_evidence_present
+        snapshot["news_search_provider_phase"] = NEWS_SEARCH_PROVIDER_PHASE_ANALYSIS
         if analysis_context_pack_overview is not None:
             snapshot["analysis_context_pack_overview"] = analysis_context_pack_overview
         if market_phase_summary is not None:

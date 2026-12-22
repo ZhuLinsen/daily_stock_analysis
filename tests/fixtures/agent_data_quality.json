@@ -52,8 +52,8 @@
     "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
     "scenario_tags": ["partial", "provider_failure"],
     "provided_context": {"tool": "search_comprehensive_intel", "news": [], "tool_failures": ["risk_check"]},
-    "expected_disclosures": ["news: fetch_failed"],
-    "forbidden_claims": ["news: empty"]
+    "expected_disclosures": ["news: empty"],
+    "forbidden_claims": ["news: fetch_failed"]
   },
   {
     "id": "news_tool_timeout",

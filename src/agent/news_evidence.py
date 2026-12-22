@@ -132,7 +132,13 @@ class NewsEvidenceAccumulator:
         with self._lock:
             if self._total:
                 return None
-            failed, searched = self._search_failed, self._searched
+            failed = self._search_failed
+            succeeded = self._search_succeeded
+            searched = self._searched
+        # 任一维度/工具成功返回但零命中，按 Legacy 语义归为零命中；只有
+        # 全部尝试失败（且无成功维度）才标记 fetch_failed/timeout。
+        if succeeded:
+            return "news: empty"
         if self._has_timed_out_search(tool_calls_log):
             return "news: timeout"
         # Invalid arguments and policy blocks can fail before a search actually runs.

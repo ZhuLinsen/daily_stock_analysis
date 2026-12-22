@@ -504,4 +504,46 @@ describe('ReportDiagnostics merged key-path panel (issue #2894)', () => {
     expect(screen.getByTestId('run-diagnostic-usage-daily_data')).toHaveTextContent('未进入分析');
     expect(screen.getByTestId('run-diagnostic-usage-realtime_quote')).toHaveTextContent('未记录');
   });
+
+  it('uses providerRunStatus for the daily fetch column without mixing in analysis usage', () => {
+    const dailySummary: RunDiagnosticSummary = {
+      ...mergedSummary,
+      components: {
+        ...mergedSummary.components,
+        dailyData: {
+          key: 'daily_data',
+          label: '日线数据',
+          status: 'degraded',
+          message: '日线数据 DailyFetcher 成功，但日线未进入本次分析输入',
+          details: {
+            providerRunStatus: 'ok',
+            provider: 'DailyFetcher',
+            analysisInputStatus: 'missing',
+          },
+        },
+        notification: {
+          ...mergedSummary.components.notification,
+          status: 'ok',
+          message: '通知发送成功',
+        },
+      },
+    };
+    const dailyOverview: AnalysisContextPackOverview = {
+      ...mergedOverview,
+      blocks: mergedOverview.blocks.map((block) => (
+        block.key === 'daily_bars'
+          ? { ...block, status: 'missing', source: null, missingReasons: ['daily_bars_missing'] }
+          : block
+      )),
+      counts: { ...mergedOverview.counts, available: 1, missing: 2 },
+    };
+
+    render(<ReportDiagnostics summary={dailySummary} overview={dailyOverview} />);
+    fireEvent.click(screen.getByText('运行状态'));
+
+    const fetchCell = screen.getByTestId('run-diagnostic-fetch-daily_data');
+    expect(fetchCell).toHaveTextContent('日线数据 DailyFetcher 成功');
+    expect(fetchCell).not.toHaveTextContent('未进入本次分析输入');
+    expect(screen.getByTestId('run-diagnostic-usage-daily_data')).toHaveTextContent('未进入分析');
+  });
 });

@@ -22,6 +22,11 @@ from src.services.empty_news import persisted_news_result_state
 
 logger = logging.getLogger(__name__)
 
+# New pipeline snapshots record that post-analysis news persistence queries are
+# excluded from provider diagnostics. Older snapshots lack this phase marker
+# and cannot safely attribute their news_search provider runs to the analysis.
+NEWS_SEARCH_PROVIDER_PHASE_ANALYSIS = "analysis_only"
+
 _CURRENT_CONTEXT: ContextVar[Optional["RunDiagnosticContext"]] = ContextVar(
     "run_diagnostic_context",
     default=None,
@@ -1196,6 +1201,7 @@ def _reconcile_daily_provider_with_analysis_input(
     details.update(
         {
             "provider_run_status": component.status,
+            "provider_run_message": component.message,
             "analysis_input_block": "daily_bars",
             "analysis_input_status": input_block.get("status"),
             "analysis_input_source": input_block.get("source"),
@@ -1318,13 +1324,84 @@ def _is_empty_news_run(run: Dict[str, Any]) -> bool:
 
 
 def _news_search_execution_state(diagnostics: Dict[str, Any]) -> Optional[str]:
-    """Infer news search execution outcome from recorded provider runs."""
+    """Infer news search execution outcome from phase-marked provider runs."""
     runs = _news_search_runs(diagnostics)
     if not runs:
         return None
     if any(run.get("success") is True or _is_empty_news_run(run) for run in runs):
         return "empty"
     return "failed"
+
+
+def _news_provider_phase_is_analysis_only(context_snapshot: Dict[str, Any]) -> bool:
+    return (
+        str(context_snapshot.get("news_search_provider_phase") or "").strip().lower()
+        == NEWS_SEARCH_PROVIDER_PHASE_ANALYSIS
+    )
+
+
+def _legacy_news_search_failure(
+    diagnostics: Dict[str, Any],
+) -> Optional[Tuple[Dict[str, Any], str]]:
+    """Return a confident old-record failure only when error text identifies it.
+
+    Legacy snapshots have no analysis-phase marker, so a lone ``TimeoutError``
+    or generic ``NoUsableNews`` run may come from the post-analysis persistence
+    query. Only old ``NoUsableNews``/``ProviderError`` runs carrying a concrete
+    provider error message can safely be attributed to a search failure.
+    """
+    runs = _news_search_runs(diagnostics)
+    if not runs:
+        return None
+    confident_failures: List[Tuple[Dict[str, Any], str]] = []
+    for run in runs:
+        if run.get("success") is not False:
+            return None
+        error_type = str(run.get("error_type") or "").strip()
+        message = str(run.get("error_message_sanitized") or "").strip()
+        if (
+            error_type in (_EMPTY_NEWS_ERROR_TYPES | {"ProviderError"})
+            and message
+            and message not in _EMPTY_NEWS_ERROR_MESSAGES
+        ):
+            confident_failures.append((run, message))
+        else:
+            return None
+    return confident_failures[-1] if confident_failures else None
+
+
+_NEWS_CONTENT_PLACEHOLDER_MARKERS = (
+    "未找到相关信息",
+    "检索失败，无法判断是否有相关信息",
+)
+
+
+def _news_snapshot_content(context_snapshot: Dict[str, Any]) -> str:
+    for key in ("news_retrieval_content", "news_content"):
+        value = context_snapshot.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _news_snapshot_content_is_placeholder_only(context_snapshot: Dict[str, Any]) -> bool:
+    content = _news_snapshot_content(context_snapshot)
+    if not content:
+        return False
+    if not any(marker in content for marker in _NEWS_CONTENT_PLACEHOLDER_MARKERS):
+        return False
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("【") and "情报搜索结果】" in line:
+            continue
+        if line in _NEWS_CONTENT_PLACEHOLDER_MARKERS:
+            continue
+        if "(来源:" in line or "（来源:" in line:
+            continue
+        return False
+    return True
 
 
 def _explicit_news_evidence_present(
@@ -1344,7 +1421,6 @@ def _news_analysis_usage(
     context_snapshot: Dict[str, Any],
     raw_result: Dict[str, Any],
     news_result_count: Optional[int],
-    news_count_known: bool,
     input_block: Dict[str, Any],
     input_status: str,
     search_state: str,
@@ -1368,13 +1444,12 @@ def _news_analysis_usage(
         ):
             return True, "agent_tool_results"
         return True, "other_news_evidence"
-    if news_count_known and news_result_count is not None:
-        if news_result_count <= 0:
-            return False, "none"
-        if input_block:
-            used = input_status == "available"
-            return used, ("pre_injected_context" if used else "none")
-        return None, "unrecorded"
+    if input_block:
+        if input_status == "available":
+            if _news_snapshot_content_is_placeholder_only(context_snapshot):
+                return False, "none"
+            return True, "pre_injected_context"
+        return False, "none"
     return None, "unrecorded"
 
 
@@ -1417,14 +1492,14 @@ def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]
         news_result_count = None
         news_count_known = False
 
+    phase_marked = _news_provider_phase_is_analysis_only(context_snapshot)
     search_state = str(context_snapshot.get("news_search_state") or "").strip().lower()
-    if not search_state:
+    if not search_state and phase_marked:
         search_state = _news_search_execution_state(diagnostics) or ""
     usage_used, usage_source = _news_analysis_usage(
         context_snapshot=context_snapshot,
         raw_result=raw_result,
         news_result_count=news_result_count if news_count_known else None,
-        news_count_known=news_count_known,
         input_block=input_block,
         input_status=input_status,
         search_state=search_state,
@@ -1460,10 +1535,12 @@ def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]
             )
 
         if search_state in {"failed", "timeout"}:
-            failure = next(
-                (run for run in reversed(news_runs) if run.get("success") is False),
-                None,
-            )
+            failure = None
+            if phase_marked:
+                failure = next(
+                    (run for run in reversed(news_runs) if run.get("success") is False),
+                    None,
+                )
             if search_state == "timeout":
                 failure_reason = "搜索请求超时"
             else:
@@ -1488,7 +1565,7 @@ def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]
                 **input_details,
                 **usage_details,
             }
-            if news_runs:
+            if phase_marked and news_runs:
                 details["attempts"] = len(news_runs)
                 if failure and failure.get("error_type"):
                     details["error_type"] = failure.get("error_type")
@@ -1525,6 +1602,42 @@ def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]
                     **usage_details,
                 },
             )
+        if not phase_marked and not search_state:
+            legacy_failure = _legacy_news_search_failure(diagnostics)
+            if legacy_failure is not None:
+                failure_run, failure_reason = legacy_failure
+                legacy_details: Dict[str, Any] = {
+                    "record_count": 0,
+                    "search_state": "failed",
+                    **input_details,
+                    **usage_details,
+                    "evidence_scope": "legacy_news_search_failure",
+                }
+                if failure_run.get("error_type"):
+                    legacy_details["error_type"] = failure_run.get("error_type")
+                return _component(
+                    "news",
+                    label,
+                    "failed",
+                    f"新闻检索失败：{failure_reason}",
+                    legacy_details,
+                )
+            if news_runs:
+                # Unphased legacy provider runs may include the post-analysis
+                # persistence query; do not attribute them to the analysis.
+                return _component(
+                    "news",
+                    label,
+                    "unknown",
+                    "无法确认新闻检索结果：旧记录缺少分析期检索证据",
+                    {
+                        "record_count": 0,
+                        "search_state": "unknown",
+                        **input_details,
+                        **usage_details,
+                        "evidence_scope": "legacy_unscoped_news_search",
+                    },
+                )
         # No execution record: e.g. Agent returned 0 without a tool-call record.
         return _component(
             "news",

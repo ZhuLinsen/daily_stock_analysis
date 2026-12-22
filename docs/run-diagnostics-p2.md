@@ -62,8 +62,9 @@ GET /api/v1/history/{record_id}/diagnostics
 ## 新闻搜索取数与诊断口径（#2894）
 
 - 新闻计数统一从 `context_snapshot.news_result_count` 读取；旧记录快照缺失该字段时，回退 `raw_result` 并通过 `persisted_news_result_state` 恢复，保留显式的 `0`。Agent 分析快照同步写入 `news_result_count`、`news_search_state`（`retrieved` / `empty` / `failed` / `timeout` / `skipped` / `not_configured`）与 `news_evidence_present`。
-- 新闻组件按执行证据区分：未配置、跳过、检索失败、零命中、未获取到可用新闻，以及已检索但未进入分析输入。仅有 `0` 且缺少工具调用记录时显示「未获取到可用新闻」，不推断已搜索或已失败；快照、原始结果和执行记录均无证据时才显示「未知」。Agent 多维检索任一维度成功且零命中按「零命中」处理，仅全部维度失败才标记「检索失败」。
-- 是否用于本次分析以 `news_evidence_present` 等真实新闻证据为准（details 暴露 `analysis_input_used` / `analysis_input_source`）：Agent 运行期工具返回的新闻（`agent_tool_results`）即使分析前的输入数据块未预注入，也视为已进入模型输入；Legacy 零命中时的占位文本不再判为已使用。单股检索的供应商失败记录使用 `ProviderError`，与成功后过滤为空的 `NoUsableNews` 区分；历史记录的 `NoUsableNews` 若携带真实错误信息，按检索失败处理。
+- 新闻组件按执行证据区分：未配置、跳过、检索失败、零命中、未获取到可用新闻，以及已检索但未进入分析输入。仅有 `0` 且缺少工具调用记录时显示「未获取到可用新闻」，不推断已搜索或已失败；快照、原始结果和执行记录均无证据时才显示「未知」。Agent 多维检索任一维度成功且零命中按「零命中」处理（guardrail 限制标签同为 `news: empty`），仅全部维度失败才标记「检索失败」（`news: fetch_failed` / `news: timeout`）。
+- 新快照写入 `news_search_provider_phase=analysis_only` 标记分析期 provider 记录；没有阶段标记的旧快照不再把 `news_search` 记录推断为分析期结果（旧 Agent 分析后补查成功/超时显示「无法确认新闻检索结果：旧记录缺少分析期检索证据」）。旧记录中带明确错误信息的 `NoUsableNews` / `ProviderError` 仍按检索失败展示；仅有通用「过滤后无有效新闻」或空错误信息的旧 `NoUsableNews` 不再断言零命中（显示无法确认）。
+- 是否用于本次分析以 `news_evidence_present` 等真实新闻证据为准（details 暴露 `analysis_input_used` / `analysis_input_source`）：Agent 运行期工具返回的新闻（`agent_tool_results`）即使分析前的输入数据块未预注入，也视为已进入模型输入；Legacy 零命中时的占位文本不再判为已使用。缺少 `news_evidence_present` 的旧 Legacy 载荷若输入块为 available 且内容不是纯占位文本（如本地资讯/社交情绪），按已进入分析处理。单股检索的供应商失败记录使用 `ProviderError`，与成功后过滤为空的 `NoUsableNews` 区分。
 - Agent 分析结束后的新闻持久化补查不写入分析期 provider 诊断，避免补查成功/超时污染本次分析的新闻状态。
 - 总体状态不再在存在未知组件时返回 `normal`：有失败或降级时为 `degraded`，仅缺少记录时为 `unknown`；正常默认原因改为「核心链路未发现异常」，避免与状态标签重复。
 

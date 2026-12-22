@@ -82,6 +82,11 @@ const TEXT = {
       abnormal: '异常',
       missing: '缺记录',
     },
+    fetchStatus: {
+      ok: '成功',
+      degraded: '降级',
+      failed: '失败',
+    },
     usage: {
       available: '已进入分析',
       missing: '未进入分析',
@@ -133,6 +138,11 @@ const TEXT = {
       abnormal: 'Issues',
       missing: 'Missing records',
     },
+    fetchStatus: {
+      ok: 'Succeeded',
+      degraded: 'Degraded',
+      failed: 'Failed',
+    },
     usage: {
       available: 'Used',
       missing: 'Not used',
@@ -183,6 +193,11 @@ const TEXT = {
     counts: {
       abnormal: '이상',
       missing: '기록 누락',
+    },
+    fetchStatus: {
+      ok: '성공',
+      degraded: '강등',
+      failed: '실패',
     },
     usage: {
       available: '분석에 포함됨',
@@ -263,11 +278,26 @@ const getFetchResult = (
   component: RunDiagnosticComponent,
   text: (typeof TEXT)[ReportLanguage],
 ): string => {
+  const details = (component.details || {}) as Record<string, unknown>;
   if (component.key === 'news') {
-    const details = (component.details || {}) as Record<string, unknown>;
     const recordCount = details.recordCount ?? details.record_count;
     if (typeof recordCount === 'number' && recordCount > 0) {
       return formatUiText(text.newsCount, { count: recordCount });
+    }
+  }
+  if (component.key === 'daily_data') {
+    const providerRunStatus = details.providerRunStatus ?? details.provider_run_status;
+    if (typeof providerRunStatus === 'string' && providerRunStatus.trim()) {
+      const providerRunMessage = details.providerRunMessage ?? details.provider_run_message;
+      if (typeof providerRunMessage === 'string' && providerRunMessage.trim()) {
+        return providerRunMessage;
+      }
+      const provider = details.provider;
+      const statusLabel = (text.fetchStatus as Record<string, string>)[providerRunStatus]
+        ?? providerRunStatus;
+      return typeof provider === 'string' && provider.trim()
+        ? `${component.label} ${provider.trim()} ${statusLabel}`
+        : `${component.label}${statusLabel}`;
     }
   }
   return component.message;
