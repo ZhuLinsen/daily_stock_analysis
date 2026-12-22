@@ -20,6 +20,7 @@ import random
 import time
 from threading import BoundedSemaphore, Event, RLock, Thread
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional, List, Tuple, Dict, Any
@@ -872,24 +873,30 @@ class DataFetcherManager:
                 self._fetcher_call_locks[fetcher_id] = lock
             return lock
 
-    def _call_fetcher_method(self, fetcher: BaseFetcher, method_name: str, *args, **kwargs):
-        """Serialize shared fetcher state access through manager-owned per-instance locks."""
+    @contextmanager
+    def _locked_fetcher_method(self, fetcher: BaseFetcher, method_name: str):
+        """Yield the method only after the per-fetcher lock and cancellation checks."""
         method = getattr(fetcher, method_name)
         lock = self._get_fetcher_call_lock(fetcher)
         if get_current_stock_cancellation() is None:
             with lock:
-                return method(*args, **kwargs)
+                yield method
+            return
 
         raise_if_stock_cancelled()
         while not lock.acquire(timeout=0.05):
             raise_if_stock_cancelled()
         try:
             raise_if_stock_cancelled()
-            result = method(*args, **kwargs)
+            yield method
         finally:
             lock.release()
         raise_if_stock_cancelled()
-        return result
+
+    def _call_fetcher_method(self, fetcher: BaseFetcher, method_name: str, *args, **kwargs):
+        """Serialize shared fetcher state access through manager-owned per-instance locks."""
+        with self._locked_fetcher_method(fetcher, method_name) as method:
+            return method(*args, **kwargs)
 
     @classmethod
     def _filter_daily_fetchers_for_market(
@@ -3351,10 +3358,16 @@ class DataFetcherManager:
             # 动态生成熔断器的 key，例如 "TushareFetcher" -> "tushare_chip"
             source_key = f"{fetcher_name.replace('Fetcher', '').lower()}_chip"
 
-            # is_available 会占用半开探测名额，只在轮到该源时调用。
-            if not circuit_breaker.is_available(source_key):
+            # 取消时先在循环外结算上一源，不能为尚未尝试的备用源占用探测名额。
+            if is_current_stock_cancelled():
+                break
+            probe_token = object()
+            if not circuit_breaker.is_available(source_key, probe_token=probe_token):
                 logger.debug(f"[circuit breaker] {fetcher_name} chip endpoint is open, trying next")
                 continue
+            if is_current_stock_cancelled():
+                circuit_breaker.release_unused_probe(source_key, probe_token)
+                break
 
             # 此时才知道上一次失败实际回退到哪个源，先结算再发出本次开始事件。
             if pending_failure is not None:
@@ -3362,13 +3375,17 @@ class DataFetcherManager:
                 pending_failure = None
 
             attempt_start = time.time()
+            invoked = False
             try:
                 record_provider_run_started(
                     data_type="chip",
                     provider=fetcher_name,
                     operation="get_chip_distribution",
                 )
-                chip = self._call_fetcher_method(fetcher, 'get_chip_distribution', stock_code)
+                with self._locked_fetcher_method(fetcher, 'get_chip_distribution') as fetch_chip:
+                    # 开始事件和等待锁都可能触发取消，只有真正调用后才算已探测。
+                    invoked = True
+                    chip = fetch_chip(stock_code)
                 latency_ms = int((time.time() - attempt_start) * 1000)
                 if _is_meaningful_chip_distribution(chip):
                     record_provider_run(
@@ -3402,7 +3419,15 @@ class DataFetcherManager:
                     circuit_breaker.record_inconclusive(source_key)
             except Exception as e:
                 if is_current_stock_cancelled():
-                    circuit_breaker.record_inconclusive(source_key)
+                    if invoked:
+                        circuit_breaker.record_inconclusive(source_key)
+                    else:
+                        circuit_breaker.release_unused_probe(source_key, probe_token)
+                    record_provider_run(
+                        data_type="chip", provider=fetcher_name, operation="get_chip_distribution",
+                        success=False, latency_ms=int((time.time() - attempt_start) * 1000),
+                        error_type="CancelledError", error_message="Stock analysis cancelled",
+                    )
                     raise_if_stock_cancelled()
                 error_type, error_reason = summarize_exception(e)
                 pending_failure = dict(
@@ -3419,6 +3444,7 @@ class DataFetcherManager:
 
         if pending_failure is not None:
             record_provider_run(**pending_failure)
+        raise_if_stock_cancelled()
         logger.warning(f"[chip distribution] {stock_code} all sources failed")
         return None
 

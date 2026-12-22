@@ -328,14 +328,16 @@ class CircuitBreaker:
                 'state': self.CLOSED,
                 'failures': 0,
                 'last_failure_time': 0.0,
-                'half_open_calls': 0
+                'half_open_calls': 0,
+                'probe_tokens': set(),
             }
         return self._states[source]
     
-    def is_available(self, source: str) -> bool:
+    def is_available(self, source: str, *, probe_token: Optional[object] = None) -> bool:
         """
         检查数据源是否可用
-        
+
+        可取消的请求可传入本次独有的 probe_token，在尚未调用数据源时归还名额。
         返回 True 表示可以尝试请求
         返回 False 表示应跳过该数据源
         """
@@ -362,22 +364,31 @@ class CircuitBreaker:
                     return False
 
             if state['state'] == self.HALF_OPEN:
-                if state['half_open_calls'] < self.half_open_max_calls:
-                    state['half_open_calls'] += 1
-                    return True
-                # 所有探测名额已用完；若冷却时间再次到期仍未收到
-                # record_success/record_failure 回调，重置名额允许重新探测，
-                # 避免永久卡在 HALF_OPEN。
-                time_since_failure = current_time - state['last_failure_time']
-                if time_since_failure >= self.cooldown_seconds:
-                    state['half_open_calls'] = 1
-                    state['last_failure_time'] = current_time
+                if state['half_open_calls'] >= self.half_open_max_calls:
+                    if current_time - state['last_failure_time'] < self.cooldown_seconds:
+                        return False
+                    # 超时重探：过期请求不再拥有新一轮的探测名额。
+                    state['half_open_calls'] = 0
+                    state['probe_tokens'].clear()
                     logger.info(f"[CircuitBreaker] {source} half-open probe timed out, re-probing")
-                    return True
-                return False
+                # 全部名额归还后，下次真正探测应有完整的超时窗口。
+                if state['half_open_calls'] == 0:
+                    state['last_failure_time'] = current_time
+                state['half_open_calls'] += 1
+                if probe_token is not None:
+                    state['probe_tokens'].add(probe_token)
+                return True
 
             return True
-    
+
+    def release_unused_probe(self, source: str, probe_token: object) -> None:
+        """归还本次请求未使用的半开名额，不重置失败计数，也不重新冷却。"""
+        with self._lock:
+            state = self._states.get(source)
+            if state and state['state'] == self.HALF_OPEN and probe_token in state['probe_tokens']:
+                state['probe_tokens'].remove(probe_token)
+                state['half_open_calls'] -= 1
+
     def record_inconclusive(self, source: str) -> None:
         """记录不确定的探测结果（如返回 None）。
 
@@ -389,6 +400,7 @@ class CircuitBreaker:
             if state['state'] == self.HALF_OPEN:
                 state['state'] = self.OPEN
                 state['half_open_calls'] = 0
+                state['probe_tokens'].clear()
                 state['last_failure_time'] = time.time()
                 logger.info(f"[CircuitBreaker] {source} half-open probe inconclusive, re-entering cooldown")
 
@@ -405,6 +417,7 @@ class CircuitBreaker:
             state['state'] = self.CLOSED
             state['failures'] = 0
             state['half_open_calls'] = 0
+            state['probe_tokens'].clear()
     
     def record_failure(self, source: str, error: Optional[str] = None) -> None:
         """记录失败请求"""
@@ -419,6 +432,7 @@ class CircuitBreaker:
                 # 半开状态下失败，继续熔断
                 state['state'] = self.OPEN
                 state['half_open_calls'] = 0
+                state['probe_tokens'].clear()
                 logger.warning(
                     f"[CircuitBreaker] {source} half-open request failed, "
                     f"keeping circuit open for {self.cooldown_seconds}s"

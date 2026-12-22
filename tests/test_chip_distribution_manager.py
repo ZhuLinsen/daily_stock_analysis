@@ -1,11 +1,21 @@
 # -*- coding: utf-8 -*-
 """Regression tests for chip distribution provider fallback."""
 
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from data_provider.base import DataFetcherManager
 from data_provider.realtime_types import ChipDistribution, CircuitBreaker, get_chip_circuit_breaker
+from src.core.stock_execution_context import StockCancellationToken, set_current_stock_cancellation
+from src.services.run_diagnostics import (
+    activate_run_diagnostic_context,
+    current_diagnostic_snapshot,
+    reset_run_diagnostic_context,
+)
 
 
 class _ChipFetcher:
@@ -31,12 +41,6 @@ class _FailingChipFetcher(_ChipFetcher):
 
 
 def _run_with_chip_diagnostics(manager: DataFetcherManager):
-    from src.services.run_diagnostics import (
-        activate_run_diagnostic_context,
-        current_diagnostic_snapshot,
-        reset_run_diagnostic_context,
-    )
-
     flow_events = []
     token = activate_run_diagnostic_context(
         trace_id="trace-chip",
@@ -185,6 +189,7 @@ def test_chip_primary_success_preserves_recovering_backup_probe():
         assert chip is second
         assert backup.calls == 1
         assert breaker.get_status()["backup_chip"] == CircuitBreaker.CLOSED
+        assert [run["provider"] for run in diagnostics["provider_runs"]] == ["PrimaryFetcher", "BackupFetcher"]
         assert diagnostics["provider_runs"][0]["fallback_to"] == "BackupFetcher"
 
 
@@ -208,3 +213,147 @@ def test_chip_diagnostics_skip_cooling_source_and_record_final_failure():
     assert runs[1].get("fallback_to") is None
     assert runs[1]["error_type"] == "RuntimeError"
     assert [event["type"] for event in events] == ["provider_run_started", "provider_run"] * 2
+
+
+@pytest.mark.parametrize("cancel_at", ["placeholder", "primary_result", "backup_start"])
+def test_cancelled_chip_request_preserves_unused_probe_for_next_stock(cancel_at):
+    """B cools down during A's call. Cancelling before B runs must not renew its cooldown."""
+    token = StockCancellationToken()
+    breaker = CircuitBreaker(failure_threshold=2, cooldown_seconds=600)
+    valid = ChipDistribution(code="000001", avg_cost=12.3, concentration_90=0.13)
+    backup = _ChipFetcher("BackupFetcher", 1, valid)
+    events = []
+
+    def on_event(event):
+        events.append(event["type"])
+        provider = event["metadata"]["provider"]
+        if cancel_at == "primary_result" and provider == "PrimaryFetcher" and event["type"] == "provider_run":
+            token.request_cancel()
+        if cancel_at == "backup_start" and provider == "BackupFetcher" and event["type"] == "provider_run_started":
+            token.request_cancel()
+
+    class Placeholder:
+        @property
+        def avg_cost(self):
+            # Validation happens after the fetcher's post-call cancellation check.
+            clock.time.return_value = 1600
+            if cancel_at == "placeholder":
+                token.request_cancel()
+            return 0.0
+
+    primary = _ChipFetcher("PrimaryFetcher", 0, Placeholder())
+    with (
+        patch("data_provider.realtime_types.get_chip_circuit_breaker", return_value=breaker),
+        patch("data_provider.realtime_types.time") as clock,
+        patch("src.config.get_config", return_value=SimpleNamespace(enable_chip_distribution=True)),
+    ):
+        clock.time.return_value = 1000
+        for _ in range(breaker.failure_threshold):
+            breaker.record_failure("backup_chip")
+        clock.time.return_value = 1599
+        context = activate_run_diagnostic_context(stock_code="600519", event_sink=on_event)
+        previous = set_current_stock_cancellation(token)
+        try:
+            with pytest.raises(CancelledError):
+                DataFetcherManager([primary, backup]).get_chip_distribution("600519")
+            runs = current_diagnostic_snapshot()["provider_runs"]
+        finally:
+            set_current_stock_cancellation(previous)
+            reset_run_diagnostic_context(context)
+
+        assert primary.calls == 1 and backup.calls == 0
+        clock.time.return_value = 1601
+        other = DataFetcherManager([_ChipFetcher("PrimaryFetcher", 0, None), backup])
+        assert other.get_chip_distribution("000001") is valid
+        assert backup.calls == 1
+        assert breaker.get_status()["backup_chip"] == CircuitBreaker.CLOSED
+        assert runs[0]["provider"] == "PrimaryFetcher" and runs[0]["error_type"] == "empty"
+        assert events == ["provider_run_started", "provider_run"] * len(runs)
+        if cancel_at == "placeholder":
+            assert len(runs) == 1 and not runs[0].get("fallback_to")
+        else:
+            assert runs[0]["fallback_to"] == "BackupFetcher"
+            assert runs[1]["provider"] == "BackupFetcher" and runs[1]["error_type"] == "CancelledError"
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_cancelled_chip_lock_wait_returns_only_its_own_probe(replaced):
+    """A cancelled waiter releases its slot, never a newer probe after timeout."""
+    token = StockCancellationToken()
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_seconds=600)
+    backup = _ChipFetcher("BackupFetcher", 0, None)
+    manager = DataFetcherManager([backup])
+    lock = manager._get_fetcher_call_lock(backup)
+    waiting = Event()
+
+    class ObservedLock:
+        def acquire(self, timeout):
+            acquired = lock.acquire(timeout=timeout)
+            if not acquired:
+                waiting.set()
+            return acquired
+
+        def release(self):
+            lock.release()
+
+    def worker():
+        previous = set_current_stock_cancellation(token)
+        try:
+            _run_with_chip_diagnostics(manager)
+        finally:
+            set_current_stock_cancellation(previous)
+
+    with (
+        patch("data_provider.realtime_types.get_chip_circuit_breaker", return_value=breaker),
+        patch("data_provider.realtime_types.time") as clock,
+        patch.object(manager, "_get_fetcher_call_lock", return_value=ObservedLock()),
+        ThreadPoolExecutor(max_workers=1) as pool,
+        lock,
+    ):
+        clock.time.return_value = 1000
+        breaker.record_failure("backup_chip")
+        clock.time.return_value = 1600
+        future = pool.submit(worker)
+        assert waiting.wait(timeout=3)
+        assert not breaker.is_available("backup_chip")
+        if replaced:
+            clock.time.return_value = 2200
+            assert breaker.is_available("backup_chip")
+        token.request_cancel()
+        with pytest.raises(CancelledError):
+            future.result(timeout=3)
+        assert backup.calls == 0
+        clock.time.return_value += 1
+        assert breaker.is_available("backup_chip") is not replaced
+        assert breaker.get_status()["backup_chip"] == CircuitBreaker.HALF_OPEN
+        assert not breaker.is_available("backup_chip")
+
+
+def test_cancelled_chip_after_provider_call_keeps_inconclusive_cooldown():
+    """Returning an unused slot must not bypass the cooldown for a real request."""
+    token = StockCancellationToken()
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_seconds=600)
+
+    class CancellingFetcher(_ChipFetcher):
+        def get_chip_distribution(self, stock_code):
+            token.request_cancel()
+            return super().get_chip_distribution(stock_code)
+
+    backup = CancellingFetcher("BackupFetcher", 0, None)
+    with (
+        patch("data_provider.realtime_types.get_chip_circuit_breaker", return_value=breaker),
+        patch("data_provider.realtime_types.time") as clock,
+    ):
+        clock.time.return_value = 1000
+        breaker.record_failure("backup_chip")
+        clock.time.return_value = 1600
+        previous = set_current_stock_cancellation(token)
+        try:
+            with pytest.raises(CancelledError):
+                _run_with_chip_diagnostics(DataFetcherManager([backup]))
+        finally:
+            set_current_stock_cancellation(previous)
+        assert backup.calls == 1
+        assert breaker.get_status()["backup_chip"] == CircuitBreaker.OPEN
+        clock.time.return_value = 1601
+        assert not breaker.is_available("backup_chip")
