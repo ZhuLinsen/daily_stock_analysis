@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from datetime import date, timedelta
 from threading import Lock
@@ -589,6 +590,10 @@ class PortfolioRiskService:
         near_ratio = float(thresholds["stop_loss_near_ratio"])
         near_threshold = stop_loss_pct * near_ratio
 
+        def reaches_threshold(loss: float, threshold: float) -> bool:
+            # Decimal prices can leave the loss a few ULPs below an inclusive threshold.
+            return loss >= threshold or math.isclose(loss, threshold, rel_tol=0.0, abs_tol=1e-12)
+
         warnings: List[Dict[str, Any]] = []
         for account in snapshot.get("accounts", []):
             for pos in account.get("positions", []):
@@ -597,7 +602,7 @@ class PortfolioRiskService:
                 if avg_cost <= 0:
                     continue
                 loss_pct = max(0.0, (avg_cost - last_price) / avg_cost * 100.0)
-                if loss_pct < near_threshold:
+                if not reaches_threshold(loss_pct, near_threshold):
                     continue
                 warnings.append(
                     {
@@ -607,7 +612,7 @@ class PortfolioRiskService:
                         "last_price": round(last_price, 8),
                         "loss_pct": round(loss_pct, 4),
                         "near_threshold_pct": round(near_threshold, 4),
-                        "is_triggered": bool(loss_pct >= stop_loss_pct),
+                        "is_triggered": reaches_threshold(loss_pct, stop_loss_pct),
                     }
                 )
 

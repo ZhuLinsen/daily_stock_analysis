@@ -1923,7 +1923,7 @@ When `AGENT_EVENT_MONITOR_ENABLED=true`, schedule mode runs the alert worker eve
 | `macd_cross` | `bullish_cross` / `bearish_cross` | `fast_period`, `slow_period`, `signal_period` | DIF/DEA edge golden/death cross |
 | `kdj_cross` | `bullish_cross` / `bearish_cross` | `period`, `k_period`, `d_period` | K/D edge golden/death cross |
 | `cci_threshold` | `above` / `below` | `period`, `threshold` | CCI edge-crosses a threshold |
-| `portfolio_stop_loss` | `mode=near|breach` | - | Account-level stop-loss proximity or breach |
+| `portfolio_stop_loss` | `mode=near|breach` | - | Account-level stop loss. The unrounded loss percentage counts toward near at or above the proximity threshold and toward breach at or above the stop-loss threshold. Breaches also count toward near. |
 | `portfolio_concentration` | - | - | Account-level symbol concentration |
 | `portfolio_drawdown` | - | - | Account-level maximum drawdown alert |
 | `portfolio_price_stale` | - | - | Stale or missing portfolio prices |

@@ -451,6 +451,39 @@ class PortfolioApiTestCase(unittest.TestCase):
             self.assertEqual(payload["total"], 0)
             self.assertEqual(payload["items"], [])
 
+    def test_risk_stop_loss_precision_at_breach(self) -> None:
+        day = date(2026, 1, 5)
+        account = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Boundary", "market": "cn", "base_currency": "CNY"},
+        )
+        self.assertEqual(account.status_code, 200, account.text)
+        account_id = account.json()["id"]
+        trade = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id, "symbol": "600519", "trade_date": day.isoformat(),
+                "side": "buy", "quantity": 10, "price": 10.10, "market": "cn", "currency": "CNY",
+            },
+        )
+        self.assertEqual(trade.status_code, 200, trade.text)
+        self._save_close("600519", day, 9.09)
+        with patch.multiple(
+            Config.get_instance(),
+            portfolio_risk_stop_loss_alert_pct=10.0,
+            portfolio_risk_stop_loss_near_ratio=0.8,
+        ), patch("src.services.portfolio_risk_service.PortfolioRiskService._fetch_belong_boards", return_value=[]):
+            response = self.client.get(
+                "/api/v1/portfolio/risk",
+                params={"account_id": account_id, "as_of": day.isoformat(), "include_realtime": False},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        stop_loss = response.json()["stop_loss"]
+        self.assertEqual(stop_loss["near_count"], 1)
+        self.assertEqual(stop_loss["triggered_count"], 1)
+        self.assertTrue(stop_loss["items"][0]["is_triggered"])
+        self.assertEqual(stop_loss["items"][0]["loss_pct"], 10.0)
+
     def test_default_risk_hides_archived_account_snapshot_drawdown(self) -> None:
         create_resp = self.client.post(
             "/api/v1/portfolio/accounts",

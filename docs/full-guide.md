@@ -2085,7 +2085,7 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 | `macd_cross` | `bullish_cross` / `bearish_cross` | `fast_period`、`slow_period`、`signal_period` | DIF/DEA 边缘金叉或死叉 |
 | `kdj_cross` | `bullish_cross` / `bearish_cross` | `period`、`k_period`、`d_period` | K/D 边缘金叉或死叉 |
 | `cci_threshold` | `above` / `below` | `period`、`threshold` | CCI 边缘上穿或下穿阈值 |
-| `portfolio_stop_loss` | `mode=near|breach` | - | 账户级止损接近或触发 |
+| `portfolio_stop_loss` | `mode=near|breach` | - | 账户级止损。按未舍入的跌幅判断，达到接近阈值（含已触发止损）计入 near，达到止损阈值计入 breach |
 | `portfolio_concentration` | - | - | 账户级 symbol 集中度 |
 | `portfolio_drawdown` | - | - | 账户级最大回撤告警 |
 | `portfolio_price_stale` | - | - | 持仓价格 stale 或 missing |

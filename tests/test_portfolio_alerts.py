@@ -14,6 +14,7 @@ from src.services.portfolio_alerts import (
     expand_symbol_targets,
     normalize_portfolio_alert_parameters,
 )
+from src.services.portfolio_risk_service import PortfolioRiskService
 
 
 class FakeRiskService:
@@ -93,6 +94,20 @@ class PortfolioAlertsTestCase(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "near or breach"):
             normalize_portfolio_alert_parameters("portfolio_stop_loss", {"mode": "bad"})
+
+    def test_stop_loss_precision_in_alert_modes(self) -> None:
+        report = _risk_report()
+        for price, breached in [(9.292, False), (9.09, True)]:
+            position = {"symbol": "AAPL", "avg_cost": 10.10, "last_price": price}
+            snapshot = {"accounts": [{"account_id": 1, "positions": [position]}]}
+            report["stop_loss"] = PortfolioRiskService._build_stop_loss(snapshot, report["thresholds"])
+            for mode, expected in [("near", True), ("breach", breached)]:
+                with self.subTest(price=price, mode=mode):
+                    result = evaluate_portfolio_risk_alert(
+                        _risk_rule("portfolio_stop_loss", parameters={"mode": mode}),
+                        risk_service=FakeRiskService(report),
+                    )
+                    self.assertEqual(result["triggered"], expected)
 
     def test_stop_loss_near_and_breach_are_account_level_triggers(self) -> None:
         report = _risk_report()
