@@ -23,9 +23,6 @@ except ImportError:  # pragma: no cover - exercised via fallback tests
 
 logger = logging.getLogger(__name__)
 NEUTRAL_RSI = 50.0
-# Drops float noise, which grows with the price, so an RSI of exactly 70 compares
-# equal to a threshold of 70. More decimals miss it on prices in the thousands.
-RSI_DECIMALS = 7
 _FALLBACK_WARNED = False
 # rust_decimal::Decimal max integer mantissa (2**96 - 1) and max fractional scale (28).
 _RUST_DECIMAL_MAX = Decimal("79228162514264337593543950335")
@@ -161,10 +158,13 @@ def wilder_rsi(close: pd.Series, period: int, *, fill_warmup: bool = True) -> pd
             bad = int(np.flatnonzero(invalid)[0])
             raise ValueError(f"close[{bad}] = {float(prices[bad])} is not a usable price; drop or fill missing values first")
         values = pd.Series(talib.RSI(prices, timeperiod=period), dtype="float64")
+        # Float noise could put an RSI on the wrong side of a threshold such as 70 or 33.333.
+        near_threshold = (values - values.round(3)).abs() < 1e-6
+        if near_threshold.any():
+            values = values.mask(near_threshold, _wilder_rsi_numpy_fallback(close, period))
     else:
         _warn_fallback_once()
         values = _wilder_rsi_numpy_fallback(close, period)
-    values = values.round(RSI_DECIMALS)
     values.index = close.index
     no_move_yet = close.diff().abs().fillna(0).cumsum().eq(0)
     values = values.mask(no_move_yet & values.notna(), NEUTRAL_RSI)

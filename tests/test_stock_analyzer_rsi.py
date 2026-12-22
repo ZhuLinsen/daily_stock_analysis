@@ -241,7 +241,7 @@ class WilderRsiFallbackTestCase(unittest.TestCase):
             with self.subTest(native=native is not None), patch.object(rsi_utils, "talib", native):
                 self.assertTrue((rsi_utils.wilder_rsi(falling, 2).iloc[2:] == 0.0).all())
                 rsi = rsi_utils.wilder_rsi(mixed, 2).iloc[len(REPORT_RSI_CLOSE) - 1:]
-                self.assertEqual(rsi.nunique(), 1)
+                self.assertLess(float(rsi.max() - rsi.min()), 1e-12)
 
     def test_no_alert_while_the_price_is_flat(self) -> None:
         # RSI(2) is exactly 70 on every bar; it used to drift to 69.99999999999983 on the last one.
@@ -256,6 +256,24 @@ class WilderRsiFallbackTestCase(unittest.TestCase):
             with self.subTest(native=native is not None), patch.object(rsi_utils, "talib", native):
                 result = evaluate_indicator_alert("rsi_threshold", "600519", params, df, now=datetime(2026, 3, 1))
                 self.assertEqual(result.status, "not_triggered")
+
+    def test_alert_fires_on_a_crossing_just_past_the_threshold(self) -> None:
+        # OR-COR-d235a637: the last RSI(2) is just above 70, and less so the longer the price was flat.
+        params = {"period": 2, "threshold": 70.0, "direction": "above"}
+        start_date = datetime(2026, 1, 1)
+        for flat_bars in (20, 36, 40):
+            closes = [100.00] + [100.01] * flat_bars + [94.01, 101.01]
+            df = pd.DataFrame({
+                "date": [start_date + timedelta(days=i) for i in range(len(closes))],
+                "close": closes,
+            })
+            for native in (rsi_utils.talib, None):
+                with self.subTest(flat_bars=flat_bars, native=native is not None):
+                    with patch.object(rsi_utils, "talib", native):
+                        result = evaluate_indicator_alert(
+                            "rsi_threshold", "600519", params, df, now=datetime(2026, 3, 1)
+                        )
+                    self.assertEqual(result.status, "triggered")
 
     def test_exact_threshold_on_prices_in_the_thousands(self) -> None:
         cases = [
@@ -363,7 +381,7 @@ class WilderRsiFallbackTestCase(unittest.TestCase):
                 if rsi_utils.talib is not None:
                     native_vals = rsi_utils.wilder_rsi(boundary_series, 2)
                     self.assertTrue(
-                        np.array_equal(fb_vals.to_numpy(), native_vals.to_numpy(), equal_nan=True)
+                        np.allclose(fb_vals.to_numpy(), native_vals.to_numpy(), rtol=0, atol=1e-12, equal_nan=True)
                     )
 
 
