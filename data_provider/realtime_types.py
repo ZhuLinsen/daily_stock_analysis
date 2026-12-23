@@ -15,6 +15,8 @@
 """
 
 import logging
+from contextvars import ContextVar
+from http.client import RemoteDisconnected
 import time
 from threading import RLock
 from dataclasses import dataclass, field
@@ -22,6 +24,38 @@ from typing import Optional, Dict, Any, Union
 from enum import Enum
 
 logger = logging.getLogger(__name__)
+
+
+# Direct callers still receive None. A manager call captures only a bounded reason code.
+_chip_reason = ContextVar("chip_reason", default=None)
+
+
+def chip_unavailable(reason: str) -> None:
+    if _chip_reason.get() is not None:
+        _chip_reason.set(reason)
+
+
+def chip_error_code(error: Exception) -> str:
+    """Classify transport failures without including provider payloads or credentials."""
+    from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout
+
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, (RemoteDisconnected, ConnectionError, RequestsConnectionError, TimeoutError, Timeout)):
+            return "ConnectionFailure"
+        error = error.__cause__ or error.__context__
+    return "ProviderError"
+
+
+def fetch_chip_with_reason(fetch_chip, stock_code: str):
+    token = _chip_reason.set("empty")
+    try:
+        result = fetch_chip(stock_code)
+        return result, _chip_reason.get()
+    finally:
+        _chip_reason.reset(token)
+
 
 
 # ============================================
@@ -209,17 +243,17 @@ class ChipDistribution:
     source: str = "akshare"
     
     # 获利情况
-    profit_ratio: float = 0.0     # 获利比例(0-1)
+    profit_ratio: Optional[float] = 0.0     # 获利比例(0-1)
     avg_cost: float = 0.0         # 平均成本
     
     # 筹码集中度
     cost_90_low: float = 0.0      # 90%筹码成本下限
     cost_90_high: float = 0.0     # 90%筹码成本上限
-    concentration_90: float = 0.0  # 90%筹码集中度（越小越集中）
+    concentration_90: Optional[float] = 0.0  # 90%筹码集中度（越小越集中）
     
     cost_70_low: float = 0.0      # 70%筹码成本下限
     cost_70_high: float = 0.0     # 70%筹码成本上限
-    concentration_70: float = 0.0  # 70%筹码集中度
+    concentration_70: Optional[float] = 0.0  # 70%筹码集中度
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -247,6 +281,9 @@ class ChipDistribution:
         """
         status_parts = []
         
+        if self.profit_ratio is None or self.concentration_90 is None:
+            return "筹码数据不完整"
+
         # 获利比例分析
         if self.profit_ratio >= 0.9:
             status_parts.append("获利盘极高(获利盘>90%)")
@@ -348,7 +385,8 @@ class CircuitBreaker:
             if state['state'] == self.OPEN:
                 # 检查冷却时间
                 time_since_failure = current_time - state['last_failure_time']
-                if time_since_failure >= self.cooldown_seconds:
+                cooldown = state.get('cooldown_seconds', self.cooldown_seconds)
+                if time_since_failure >= cooldown:
                     # 冷却完成，进入半开状态（不预占名额，由 HALF_OPEN 分支统一管理）
                     state['state'] = self.HALF_OPEN
                     state['half_open_calls'] = 0
@@ -356,7 +394,7 @@ class CircuitBreaker:
                     logger.info(f"[CircuitBreaker] {source} cooldown complete, entering half-open state")
                     # Fall through to HALF_OPEN check below
                 else:
-                    remaining = self.cooldown_seconds - time_since_failure
+                    remaining = cooldown - time_since_failure
                     logger.debug(f"[CircuitBreaker] {source} is open, remaining cooldown: {remaining:.0f}s")
                     return False
 
@@ -438,7 +476,8 @@ class CircuitBreaker:
             state['failures'] = 0
             state['half_open_calls'] = 0
 
-    def record_failure(self, source: str, error: Optional[str] = None, *, probe_token: Optional[object] = None) -> None:
+    def record_failure(self, source: str, error: Optional[str] = None, *,
+                       probe_token: Optional[object] = None, cooldown_seconds: Optional[float] = None) -> None:
         """记录失败请求"""
         with self._lock:
             state = self._consume_attempt_locked(source, probe_token)
@@ -446,6 +485,7 @@ class CircuitBreaker:
                 return
             current_time = time.time()
 
+            state['cooldown_seconds'] = self.cooldown_seconds if cooldown_seconds is None else cooldown_seconds
             state['failures'] += 1
             state['last_failure_time'] = current_time
 
@@ -456,7 +496,7 @@ class CircuitBreaker:
                 state['probe_tokens'].clear()
                 logger.warning(
                     f"[CircuitBreaker] {source} half-open request failed, "
-                    f"keeping circuit open for {self.cooldown_seconds}s"
+                    f"keeping circuit open for {state['cooldown_seconds']}s"
                 )
             elif state['failures'] >= self.failure_threshold:
                 # 熔断前放行的在途请求不再有权结算后续探测。
@@ -464,7 +504,7 @@ class CircuitBreaker:
                 state['probe_tokens'].clear()
                 logger.warning(
                     f"[CircuitBreaker] {source} failed {state['failures']} consecutive times, "
-                    f"opening circuit (cooldown {self.cooldown_seconds}s)"
+                    f"opening circuit (cooldown {state['cooldown_seconds']}s)"
                 )
                 if error:
                     logger.warning(f"[CircuitBreaker] Last error: {error}")

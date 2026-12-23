@@ -99,6 +99,17 @@ describe('ReportDiagnostics', () => {
     });
   });
 
+  it('shows provider reasons when chip data is unavailable', () => {
+    const message = 'Tushare 接口权限不足，AkShare 连接中断或超时，东方财富妙想 未配置 MX_APIKEY';
+    render(<ReportDiagnostics summary={{
+      ...diagnosticSummary,
+      components: { chip: { key: 'chip', label: '筹码分布', status: 'degraded', message } },
+    }} />);
+    fireEvent.click(screen.getByText('运行状态'));
+    expect(screen.getByText('筹码分布')).toBeInTheDocument();
+    expect(screen.getByText(message)).toBeInTheDocument();
+  });
+
   it('uses the provided summary without fetching history diagnostics', () => {
     render(<ReportDiagnostics summary={diagnosticSummary} language="en" />);
 
