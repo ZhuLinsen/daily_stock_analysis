@@ -565,6 +565,8 @@ AkShare 优先使用东财行情，缺少有效价格时继续尝试新浪。若
 
 `PER_STOCK_TIMEOUT_SECONDS` 适用于 CLI、每日 GitHub Actions、定时分析及 Bot 批量分析。Web 和桌面的交互式分析请求通过 API 分析队列直接运行单股任务，使用该队列的执行机制。
 
+内置调度器以单线程执行时（`MAX_WORKERS=1`），跳过可选的批量预取，逐只按需取数，避免预取占住唯一的执行槽。若单股请求本身长时间不退出，后续股票仍可能跳过。
+
 同一进程内，单股分析达到单股时限后，槽位要等工作线程及其在途调用退出后才可复用，下一批分析也受此限制。预取数据使用同一个超时上限，所有槽位都忙时跳过预取。已经启动的其他标的各自计时，仍可正常完成。若剩余标的全在排队，等待空闲槽位达到单股时限后跳过这些标的。取消时会清理已启动的本地生成命令，在途请求返回后会再次检查取消状态。设为 `0` 可关闭批量超时隔离。完整撤销点位、新闻和风险摘要的改动需要回滚相关代码。
 
 若 Agent 工具、efinance 或基本面调用先达到自身时限，但个股分析仍按时完成，槽位可立即复用。在途请求可能继续运行到服务端返回或网络超时。历史报告和新闻写入会在取得数据库写锁后、提交前再次检查取消状态。
@@ -1657,8 +1659,12 @@ python main.py --debug
 ```
 
 日志文件位置：
-- 常规日志：`logs/stock_analysis_YYYYMMDD.log`
-- 调试日志：`logs/stock_analysis_debug_YYYYMMDD.log`
+- 常规日志：`logs/stock_analysis_YYYYMMDD.log`（Web / API / Docker 内置定时 worker 独立写入 `logs/stock_analysis_worker_<id>_YYYYMMDD.log`，均匹配 `logs/stock_analysis_*.log`）
+- 调试日志：`logs/stock_analysis_debug_YYYYMMDD.log`（内置定时 worker 对应 `logs/stock_analysis_worker_<id>_debug_YYYYMMDD.log`）
+
+首次调度时才会创建 worker 文件。每个调度器实例使用独立标识，重启服务后请重新匹配文件名。日志中的查询参数密钥、常见 Webhook/Bark/Bot 路径凭据与 Bearer Token 会被遮盖。文件打开、写入或轮转失败时，父进程会提示检查目录权限和磁盘空间，并在调度设置页及 `GET /api/v1/system/scheduler/status` 的内存字段 `last_warning`（下次 worker 启动时清除）展示告警，子进程在有可用控制台时继续输出。
+
+定位定时任务卡点时，在同一份 worker 日志中按股票代码查找 `stage`。批量预取使用 `[batch]`。行情准备、实时行情、新闻、模型和 Agent 等步骤先记录 `event=start`，退出时记录 `event=end elapsed_ms=…`。若任务超时，检查超时前仍未结束的步骤。结束只代表调用已退出，是否成功请结合后续分析结果判断。
 
 调试日志默认保留项目自身 DEBUG 信息（可通过 `LOG_LEVEL=DEBUG` 开启），底层采用原生 HTTPX + SSE 传输层，避免第三方 SDK 产生按 token 的冗余噪音日志。
 

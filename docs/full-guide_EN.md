@@ -490,6 +490,8 @@ Implementation: the review prompt asks the LLM to append one ```json structured 
 
 `PER_STOCK_TIMEOUT_SECONDS` applies to batch runs from the CLI, daily GitHub Actions, scheduled analysis, and Bot batch commands. Interactive Web and Desktop requests run individual analyses through the API task queue.
 
+With one worker (`MAX_WORKERS=1`), the embedded scheduler skips optional batch prefetch and loads data per stock. This keeps the only slot available for analysis. A stalled per-stock request can still prevent later stocks from starting.
+
 Within the same process, a stock analysis that reaches its per-stock time limit holds its slot until its worker and any in-flight calls exit. Later batches share that capacity. Prefetching uses the same time limit and is skipped when all slots are busy. Other running stocks can finish within their own time limits. If all remaining stocks are queued, the batch skips them after waiting one per-stock timeout for a free slot. Cancellation cleans up local generation processes and is checked again after in-flight requests return. Setting `0` disables batch timeout isolation. Revert the corresponding code to undo changes to price checks, news handling, and risk summaries.
 
 If an Agent tool, efinance request, or fundamentals call times out first and the stock analysis still finishes on time, its slot is available for reuse immediately. In-flight requests may continue until the service responds or the network request times out. Report history and news writes check for cancellation again after acquiring the database write lock and before committing.
@@ -1466,8 +1468,12 @@ python main.py --debug
 ```
 
 Log file locations:
-- Regular logs: `logs/stock_analysis_YYYYMMDD.log`
-- Debug logs: `logs/stock_analysis_debug_YYYYMMDD.log`
+- Regular logs: `logs/stock_analysis_YYYYMMDD.log` (the built-in Web / API / Docker scheduled worker writes to `logs/stock_analysis_worker_<id>_YYYYMMDD.log`, so both match `logs/stock_analysis_*.log`)
+- Debug logs: `logs/stock_analysis_debug_YYYYMMDD.log` (the scheduled worker writes to `logs/stock_analysis_worker_<id>_debug_YYYYMMDD.log`)
+
+Worker logs appear on the first scheduled run. Each scheduler instance has its own ID. Refresh the file glob after a service restart. The worker masks query-string secrets, common Webhook/Bark/Bot path credentials, and Bearer tokens. If opening, writing, or rotating the file fails, the parent warns about permissions and disk space, surfaces the warning in Scheduler Settings and the in-memory `last_warning` field of `GET /api/v1/system/scheduler/status` (cleared on the next worker start), and the worker continues writing to an available console stream.
+
+For stalled runs, filter a worker log by stock code or `[batch]` for prefetch. Calls such as history, realtime quotes, news, LLM and Agent execution log `stage` and `event=start` before they run and `event=end elapsed_ms=…` when they exit. Check which calls were still open at timeout. An end record includes failed calls, so check the subsequent analysis result for success.
 
 Debug logs retain the application's own DEBUG messages (`LOG_LEVEL=DEBUG`) over the built-in native HTTPX + SSE transport without third-party SDK token-level log noise.
 
