@@ -598,9 +598,9 @@ class BaseFetcher(ABC):
             # Step 2: 标准化列名
             df = self._normalize_data(raw_df, stock_code)
             preserved_attrs = dict(getattr(df, "attrs", {}))
-            
             # Step 3: 数据清洗
             df = self._clean_data(df)
+            preserved_attrs.update(df.attrs)
             
             # Step 4: 计算技术指标
             df = self._calculate_indicators(df)
@@ -624,6 +624,17 @@ class BaseFetcher(ABC):
             )
             raise DataFetchError(f"[{self.name}] {stock_code}: {error_reason}") from e
     
+    @staticmethod
+    def _remember_close_gaps(df: pd.DataFrame) -> None:
+        """Capture explicit gaps before an adapter drops rows, never infer them from the calendar."""
+        if "date" not in df or "close" not in df:
+            return
+        close = pd.to_numeric(df["close"], errors="coerce")
+        missing = df.loc[~(close.gt(0) & np.isfinite(close)).fillna(False), "date"]
+        if not missing.empty:
+            dates = pd.to_datetime(missing, errors="coerce").dropna().dt.date
+            df.attrs["missing_close_dates"] = frozenset(dates).union(df.attrs.get("missing_close_dates", ()))
+
     def _clean_data(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         数据清洗
@@ -648,10 +659,7 @@ class BaseFetcher(ABC):
         
         # 去除关键列为空的行
         # Keep evidence of provider-reported gaps without persisting incomplete OHLCV rows.
-        if 'date' in df.columns:
-            missing = df.loc[df['close'].isna(), 'date'].dropna()
-            if not missing.empty:
-                df.attrs['missing_close_dates'] = frozenset(missing.dt.date)
+        self._remember_close_gaps(df)
         df = df.dropna(subset=['close', 'volume'])
         
         # 按日期升序排序
@@ -709,32 +717,56 @@ def daily_history_rank(latest: date, count: int, minimum: Optional[int]) -> tupl
     return min(count, minimum or 0), latest, count
 
 
+def restore_close_gaps(frame: pd.DataFrame, end: date) -> pd.DataFrame:
+    """Reinsert reported missing closes only for tools requiring continuous windows."""
+    gaps = frame.attrs.get("missing_close_dates")
+    if not gaps or "date" not in frame:
+        return frame
+    dates = pd.to_datetime(frame["date"], errors="coerce")
+    missing = sorted(day for day in gaps.difference(dates.dt.date) if day <= end)
+    if not missing:
+        return frame
+    restored = pd.concat([frame.assign(date=dates.dt.date), pd.DataFrame({"date": missing})])
+    return restored.sort_values("date", kind="stable").reset_index(drop=True)
+
+
+def usable_daily_count(frame: pd.DataFrame, days: int, end: date, contiguous: bool) -> int:
+    """Quant filters invalid prices. MA needs an unbroken suffix ending at the latest bar."""
+    if contiguous:
+        frame = restore_close_gaps(frame, end)
+    if "date" in frame:
+        dates = pd.to_datetime(frame["date"], errors="coerce").dt.date
+        frame = frame.loc[dates.notna() & (dates <= end)]
+    frame = frame.tail(days)
+    if "close" not in frame:
+        return 0
+    close = pd.to_numeric(frame["close"], errors="coerce")
+    valid = (close.gt(0) & np.isfinite(close)).fillna(False)
+    return int(valid.iloc[::-1].cummin().sum() if contiguous else valid.sum())
+
+
 class _DailyHistoryCandidates:
     """Keep one usable response while looking for enough bars, without mixing providers."""
 
-    def __init__(self, min_records: Optional[int], end_date: Optional[str]):
-        self.minimum = min_records or 1
-        self.end_date = end_date
+    def __init__(self, min_records: Optional[int], end_date: Optional[str], days: int, contiguous: bool):
+        self.minimum = min_records
+        self.end = pd.Timestamp(end_date).date() if end_date else date.max
+        self.days = days
+        self.contiguous = contiguous
         self.best: Optional[Tuple[pd.DataFrame, str]] = None
         self._rank = daily_history_rank(date.min, 0, self.minimum)
 
     def consider(self, df: pd.DataFrame, source: str) -> bool:
-        if self.minimum <= 1:
+        if not self.minimum:
             self.best = (df, source)
             return True
         latest = date.min
         if "date" in df.columns:
-            dates = pd.to_datetime(df["date"], errors="coerce").dt.date
-            if self.end_date:
-                dates = dates[dates <= pd.Timestamp(self.end_date).date()]
-            dates = dates.dropna()
-            if not dates.empty:
-                latest = dates.max()
-            count = len(dates)
-        else:
-            count = len(df)
+            dates = pd.to_datetime(df["date"], errors="coerce").dt.date.dropna()
+            latest = max((day for day in dates if day <= self.end), default=date.min)
+        count = usable_daily_count(df, self.days, self.end, self.contiguous)
         rank = daily_history_rank(latest, count, self.minimum)
-        if rank > self._rank:
+        if self.best is None or rank > self._rank:
             self.best = (df, source)
             self._rank = rank
         return count >= self.minimum
@@ -1142,8 +1174,9 @@ class DataFetcherManager:
         end_date: Optional[str],
         days: int,
         min_records: Optional[int] = None,
+        contiguous: bool = False,
     ) -> Tuple[pd.DataFrame, str]:
-        candidates = _DailyHistoryCandidates(min_records, end_date)
+        candidates = _DailyHistoryCandidates(min_records, end_date, days, contiguous)
         source_order = self._CN_INDEX_DAILY_SOURCE_ORDER
         fetchers_by_name = {
             fetcher.name: fetcher for fetcher in self._get_fetchers_snapshot()
@@ -2157,6 +2190,7 @@ class DataFetcherManager:
         analysis_target: Optional[AnalysisTarget] = None,
         daily_validator: Optional[Callable[[pd.DataFrame], None]] = None,
         min_records: Optional[int] = None,
+        contiguous: bool = False,
     ) -> Tuple[pd.DataFrame, str]:
         """
         获取日线数据（自动切换数据源）
@@ -2174,6 +2208,7 @@ class DataFetcherManager:
             end_date: 结束日期
             days: 获取天数
             min_records: 可选日线目标条数，不足时继续尝试其他源，优先保留覆盖更完整的短历史，同等覆盖时取最新。
+            contiguous: 均线按连续有效收盘价计数，量化因子按窗口内有效收盘价总数计数。
             daily_validator: 可选校验回调。拿到非空结果后调用，抛异常视为该数据源
                 不适合本次消费者，继续尝试下一个源（不计入数据源健康度）。
             
@@ -2202,9 +2237,10 @@ class DataFetcherManager:
                 end_date=end_date,
                 days=days,
                 min_records=min_records,
+                contiguous=contiguous,
             )
 
-        candidates = _DailyHistoryCandidates(min_records, end_date)
+        candidates = _DailyHistoryCandidates(min_records, end_date, days, contiguous)
         # Normalize code (strip SH/SZ prefix etc.)
         stock_code = normalize_stock_code(stock_code)
 

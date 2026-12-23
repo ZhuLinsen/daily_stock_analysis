@@ -298,7 +298,8 @@ analyze_trend_tool = ToolDefinition(
 def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: Optional[int] = None) -> dict:
     """Calculate moving averages for arbitrary periods from historical K-line data."""
     import pandas as pd
-    from src.services.history_loader import load_history_df
+    from data_provider.base import restore_close_gaps
+    from src.services.history_loader import get_frozen_target_date, load_history_df
 
     # Parse requested periods (default: 5,10,20,30,60,120,250)
     default_periods = [5, 10, 20, 30, 60, 120, 250]
@@ -315,23 +316,16 @@ def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: O
     lookback = max(120, longest) if days is None else days
     if not isinstance(lookback, int) or isinstance(lookback, bool) or lookback < 1:
         return {"error": "days must be a positive integer"}
-    df, source = load_history_df(stock_code, days=lookback, min_records=min(lookback, longest))
+    df, source = load_history_df(
+        stock_code, days=lookback, min_records=min(lookback, longest), contiguous=True,
+    )
     if df is None or df.empty:
         return {"error": f"No historical data for {stock_code}"}
-    from src.services.history_loader import get_frozen_target_date
-
     target = get_frozen_target_date() or date.today()
-    # Only reinsert actual provider gaps, never infer missing bars from weekends or halts.
-    gaps = df.attrs.get("missing_close_dates")
-    if gaps and "date" in df.columns:
-        dates = _date_sort_key(df["date"])
-        missing = sorted(day for day in gaps.difference(dates.dt.date) if day <= target)
-        if missing:
-            df = pd.concat([df.assign(date=dates), pd.DataFrame({"date": pd.to_datetime(missing)})])
-            df = df.sort_values("date", kind="stable")
-    df = df.tail(lookback)
+    df = restore_close_gaps(df, target).tail(lookback)
     latest = _extract_latest_bar_date(df)
     close = pd.to_numeric(df["close"], errors="coerce")
+    close = close.where(close.gt(0))
     if pd.isna(close.iloc[-1]) or not math.isfinite(close.iloc[-1]):
         return {"error": f"No valid latest close for {stock_code}"}
     current_price = float(close.iloc[-1])
@@ -779,7 +773,8 @@ def _handle_calculate_quant_factors(stock_code: str, days: int = 120) -> dict:
     if not payload.get("sufficient_data"):
         return {"error": f"Insufficient valid OHLCV bars for quant factor analysis on {stock_code}"}
 
-    latest_bar_date = _extract_latest_bar_date(df)
+    prices = pd.to_numeric(df["close"], errors="coerce")
+    latest_bar_date = _extract_latest_bar_date(df.loc[(prices > 0) & (prices < float("inf"))])
     effective_target = frozen or date.today()
     is_stale = (source == "db_cache_stale") or (
         latest_bar_date is not None
