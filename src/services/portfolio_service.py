@@ -689,6 +689,7 @@ class PortfolioService:
         cost_method: str = "fifo",
         include_realtime: bool = True,
         read_only: bool = False,
+        unrounded_prices: bool = False,
     ) -> Dict[str, Any]:
         """Replay holdings; read-only callers skip live quotes and snapshot writes."""
         as_of_date = as_of or date.today()
@@ -742,7 +743,6 @@ class PortfolioService:
                     valuation_currency=account.base_currency,
                 )
 
-            accounts_payload.append(account_snapshot["public"])
             aggregate["limitations"] = _merge_portfolio_limitations(
                 aggregate["limitations"],
                 account_snapshot["public"].get("limitations", []),
@@ -761,6 +761,11 @@ class PortfolioService:
                 as_of_date=as_of_date,
             )
             account_snapshot["public"]["total_market_value_aggregate"] = round(mv_cny, 6)
+            # Only risk calculations need prices before public snapshot and cache rounding.
+            payload = account_snapshot["public"]
+            if unrounded_prices:
+                payload = {**payload, "positions": account_snapshot["raw_positions"]}
+            accounts_payload.append(payload)
             eq_cny, stale_eq, _ = self._convert_amount(
                 amount=account_snapshot["total_equity"],
                 from_currency=account.base_currency,
@@ -1253,7 +1258,7 @@ class PortfolioService:
                 else:
                     raise ValueError(f"Unsupported corporate action type: {event.action_type}")
 
-        position_rows, lot_rows, market_value_base, total_cost_base, stale_pos = self._build_positions(
+        raw_positions, lot_rows, market_value_base, total_cost_base, stale_pos = self._build_positions(
             account=account,
             as_of_date=as_of_date,
             cost_method=cost_method,
@@ -1261,6 +1266,10 @@ class PortfolioService:
             avg_state=avg_state,
             include_realtime=include_realtime,
         )
+        position_rows = [
+            {**pos, "avg_cost": round(pos["avg_cost"], 8), "last_price": round(pos["last_price"], 8)}
+            for pos in raw_positions
+        ]
         fx_stale = fx_stale or stale_pos
 
         total_cash_base = 0.0
@@ -1311,6 +1320,7 @@ class PortfolioService:
         return {
             "public": account_payload,
             "payload": account_payload,
+            "raw_positions": raw_positions,
             "positions_cache": position_rows,
             "lots_cache": lot_rows,
             "total_cash": float(total_cash_base),
@@ -1435,9 +1445,9 @@ class PortfolioService:
                     "market": market,
                     "currency": currency,
                     "quantity": round(qty, 8),
-                    "avg_cost": round(avg_cost, 8),
+                    "avg_cost": avg_cost,
                     "total_cost": round(total_cost, 8),
-                    "last_price": round(float(last_price), 8),
+                    "last_price": float(last_price),
                     "market_value_base": round(market_base, 8),
                     "unrealized_pnl_base": round(unrealized_base, 8),
                     "unrealized_pnl_pct": round(unrealized_pct, 8) if unrealized_pct is not None else None,

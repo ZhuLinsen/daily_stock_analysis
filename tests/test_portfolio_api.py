@@ -459,30 +459,44 @@ class PortfolioApiTestCase(unittest.TestCase):
         )
         self.assertEqual(account.status_code, 200, account.text)
         account_id = account.json()["id"]
-        trade = self.client.post(
-            "/api/v1/portfolio/trades",
-            json={
-                "account_id": account_id, "symbol": "600519", "trade_date": day.isoformat(),
-                "side": "buy", "quantity": 10, "price": 10.10, "market": "cn", "currency": "CNY",
-            },
-        )
-        self.assertEqual(trade.status_code, 200, trade.text)
+        for symbol, quantity, price in [
+            ("600519", 10, 10.10),
+            ("600520", 10, 10.10),
+            ("600521", 1.0000002, 10.09),
+            ("600521", 1, 10.11),
+        ]:
+            trade = self.client.post(
+                "/api/v1/portfolio/trades",
+                json={
+                    "account_id": account_id, "symbol": symbol, "trade_date": day.isoformat(),
+                    "side": "buy", "quantity": quantity, "price": price, "market": "cn", "currency": "CNY",
+                },
+            )
+            self.assertEqual(trade.status_code, 200, trade.text)
         self._save_close("600519", day, 9.09)
+        self._save_close("600520", day, 9.0900000001)
+        self._save_close("600521", day, 9.09)
+        params = {"account_id": account_id, "as_of": day.isoformat(), "include_realtime": False}
+        snapshot = self.client.get("/api/v1/portfolio/snapshot", params=params)
+        self.assertEqual(snapshot.status_code, 200, snapshot.text)
+        for position in snapshot.json()["accounts"][0]["positions"]:
+            self.assertEqual(position["avg_cost"], 10.10)
+            self.assertEqual(position["last_price"], 9.09)
         with patch.multiple(
             Config.get_instance(),
             portfolio_risk_stop_loss_alert_pct=10.0,
             portfolio_risk_stop_loss_near_ratio=0.8,
         ), patch("src.services.portfolio_risk_service.PortfolioRiskService._fetch_belong_boards", return_value=[]):
-            response = self.client.get(
-                "/api/v1/portfolio/risk",
-                params={"account_id": account_id, "as_of": day.isoformat(), "include_realtime": False},
-            )
+            response = self.client.get("/api/v1/portfolio/risk", params=params)
         self.assertEqual(response.status_code, 200, response.text)
         stop_loss = response.json()["stop_loss"]
-        self.assertEqual(stop_loss["near_count"], 1)
+        self.assertEqual(stop_loss["near_count"], 3)
+        items = {item["symbol"]: item for item in stop_loss["items"]}
+        for symbol, triggered in [("600519", True), ("600520", False), ("600521", False)]:
+            with self.subTest(symbol=symbol):
+                self.assertEqual(items[symbol]["loss_pct"], 10.0)
+                self.assertEqual(items[symbol]["is_triggered"], triggered)
         self.assertEqual(stop_loss["triggered_count"], 1)
-        self.assertTrue(stop_loss["items"][0]["is_triggered"])
-        self.assertEqual(stop_loss["items"][0]["loss_pct"], 10.0)
 
     def test_default_risk_hides_archived_account_snapshot_drawdown(self) -> None:
         create_resp = self.client.post(

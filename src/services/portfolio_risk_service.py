@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import logging
-import math
 import time
 from datetime import date, timedelta
+from decimal import Decimal
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -60,6 +60,7 @@ class PortfolioRiskService:
             as_of=as_of_date,
             cost_method=cost_method,
             include_realtime=include_realtime,
+            unrounded_prices=True,
         )
 
         thresholds = {
@@ -586,13 +587,9 @@ class PortfolioRiskService:
 
     @staticmethod
     def _build_stop_loss(snapshot: Dict[str, Any], thresholds: Dict[str, Any]) -> Dict[str, Any]:
-        stop_loss_pct = float(thresholds["stop_loss_alert_pct"])
-        near_ratio = float(thresholds["stop_loss_near_ratio"])
-        near_threshold = stop_loss_pct * near_ratio
-
-        def reaches_threshold(loss: float, threshold: float) -> bool:
-            # Decimal prices can leave the loss a few ULPs below an inclusive threshold.
-            return loss >= threshold or math.isclose(loss, threshold, rel_tol=0.0, abs_tol=1e-12)
+        # Compare decimal prices without an absolute epsilon that could swallow small thresholds.
+        stop_loss_pct = Decimal(str(thresholds["stop_loss_alert_pct"]))
+        near_threshold = stop_loss_pct * Decimal(str(thresholds["stop_loss_near_ratio"]))
 
         warnings: List[Dict[str, Any]] = []
         for account in snapshot.get("accounts", []):
@@ -601,8 +598,9 @@ class PortfolioRiskService:
                 last_price = float(pos.get("last_price", 0.0) or 0.0)
                 if avg_cost <= 0:
                     continue
-                loss_pct = max(0.0, (avg_cost - last_price) / avg_cost * 100.0)
-                if not reaches_threshold(loss_pct, near_threshold):
+                cost = Decimal(str(avg_cost))
+                loss_pct = max(Decimal(0), (cost - Decimal(str(last_price))) * 100 / cost)
+                if loss_pct < near_threshold:
                     continue
                 warnings.append(
                     {
@@ -610,16 +608,20 @@ class PortfolioRiskService:
                         "symbol": pos.get("symbol"),
                         "avg_cost": round(avg_cost, 8),
                         "last_price": round(last_price, 8),
-                        "loss_pct": round(loss_pct, 4),
-                        "near_threshold_pct": round(near_threshold, 4),
-                        "is_triggered": reaches_threshold(loss_pct, stop_loss_pct),
+                        "loss_pct": loss_pct,
+                        "near_threshold_pct": round(float(near_threshold), 4),
+                        "is_triggered": loss_pct >= stop_loss_pct,
                     }
                 )
 
+        # Rank before rounding so a tied display value cannot displace a breach.
         warnings.sort(key=lambda item: item["loss_pct"], reverse=True)
+        items = warnings[:20]
+        for item in items:
+            item["loss_pct"] = round(float(item["loss_pct"]), 4)
         return {
             "near_alert": len(warnings) > 0,
             "triggered_count": sum(1 for item in warnings if item["is_triggered"]),
             "near_count": len(warnings),
-            "items": warnings[:20],
+            "items": items,
         }
