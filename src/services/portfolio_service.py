@@ -9,9 +9,11 @@ import math
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from numbers import Real
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+import pandas as pd
 from sqlalchemy.exc import IntegrityError
 
 from data_provider.base import canonical_stock_code, normalize_stock_code
@@ -1765,57 +1767,26 @@ class PortfolioService:
         from_currency: str,
         to_currency: str,
         as_of_date: date,
-    ) -> Optional[Tuple[float, bool, str, str]]:
+    ) -> Optional[Tuple[float, bool, str]]:
         """Select the freshest valid cached FX quote across direct and inverse pairs.
 
-        Returns ``(raw_rate, is_stale, method, source)`` where ``method`` is
+        Returns ``(raw_rate, is_stale, method)`` where ``method`` is
         ``"direct_rate"`` (multiply by ``raw_rate``) or ``"inverse_rate"``
         (divide by ``raw_rate``).
         """
-        candidates: List[Tuple[Tuple[bool, date, int], float, bool, str, str]] = []
-
-        direct = self.repo.get_latest_fx_rate(
-            from_currency=from_currency,
-            to_currency=to_currency,
-            as_of=as_of_date,
-        )
-        if direct is not None and float(direct.rate or 0.0) > 0:
-            is_stale = bool(direct.is_stale)
-            rate_date = getattr(direct, "rate_date", None) or date.min
-            candidates.append(
-                (
-                    (not is_stale, rate_date, 1),
-                    float(direct.rate),
-                    is_stale,
-                    "direct_rate",
-                    str(getattr(direct, "source", None) or "cache_fallback"),
-                )
-            )
-
-        inverse = self.repo.get_latest_fx_rate(
-            from_currency=to_currency,
-            to_currency=from_currency,
-            as_of=as_of_date,
-        )
-        if inverse is not None and float(inverse.rate or 0.0) > 0:
-            is_stale = bool(inverse.is_stale)
-            rate_date = getattr(inverse, "rate_date", None) or date.min
-            candidates.append(
-                (
-                    (not is_stale, rate_date, 0),
-                    float(inverse.rate),
-                    is_stale,
-                    "inverse_rate",
-                    str(getattr(inverse, "source", None) or "cache_fallback"),
-                )
-            )
-
-        if not candidates:
-            return None
-
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        _, raw_rate, is_stale, method, source = candidates[0]
-        return raw_rate, is_stale, method, source
+        candidates = []
+        for method, base, target in (
+            ("direct_rate", from_currency, to_currency),
+            ("inverse_rate", to_currency, from_currency),
+        ):
+            row = self.repo.get_latest_fx_rate(from_currency=base, to_currency=target, as_of=as_of_date)
+            if row is None or not 0 < row.rate < math.inf:
+                continue
+            # Keep the original cache-quality priority; age is relative to the valuation day.
+            priority = (not row.is_stale, row.rate_date, method == "direct_rate")
+            stale = bool(row.is_stale) or row.rate_date < as_of_date
+            candidates.append((priority, (float(row.rate), stale, method)))
+        return max(candidates)[1] if candidates else None
 
     def _convert_amount(
         self,
@@ -1838,7 +1809,7 @@ class PortfolioService:
             as_of_date=as_of_date,
         )
         if selected is not None:
-            raw_rate, is_stale, method, _ = selected
+            raw_rate, is_stale, method = selected
             if method == "direct_rate":
                 return float(amount) * raw_rate, is_stale, method
             return float(amount) / raw_rate, is_stale, method
@@ -1949,25 +1920,28 @@ class PortfolioService:
         }
         for from_currency, to_currency in refresh_pairs:
             try:
-                rate = self._fetch_fx_rate_from_yfinance(
+                quote = self._fetch_fx_rate_from_yfinance(
                     from_currency=from_currency,
                     to_currency=to_currency,
                     as_of_date=as_of_date,
                 )
-                if rate is not None and rate > 0:
+                if quote is not None:
+                    quote_date, rate = quote
+                    backfill = quote_date < as_of_date
                     self.repo.save_fx_rate(
                         from_currency=from_currency,
                         to_currency=to_currency,
-                        rate_date=as_of_date,
+                        rate_date=quote_date,
                         rate=rate,
                         source="yfinance",
                         is_stale=False,
+                        preserve_valid=backfill,
                     )
-                    summary["updated_count"] += 1
+                    summary["stale_count" if backfill else "updated_count"] += 1
                     continue
             except Exception as exc:
                 logger.warning(
-                    "FX online fetch failed for %s/%s on %s: %s",
+                    "FX refresh failed for %s/%s on %s: %s",
                     from_currency,
                     to_currency,
                     as_of_date.isoformat(),
@@ -1980,16 +1954,7 @@ class PortfolioService:
                 as_of_date=as_of_date,
             )
             if fallback_quote is not None:
-                raw_rate, _, method, source = fallback_quote
-                effective_rate = raw_rate if method == "direct_rate" else (1.0 / raw_rate)
-                self.repo.save_fx_rate(
-                    from_currency=from_currency,
-                    to_currency=to_currency,
-                    rate_date=as_of_date,
-                    rate=effective_rate,
-                    source=source,
-                    is_stale=True,
-                )
+                # Cache fallback is read-only. Never stamp a prior quote with the request date.
                 summary["stale_count"] += 1
             else:
                 summary["error_count"] += 1
@@ -2001,27 +1966,40 @@ class PortfolioService:
         from_currency: str,
         to_currency: str,
         as_of_date: date,
-    ) -> Optional[float]:
-        """Fetch latest available FX close rate around as_of date."""
+    ) -> Optional[Tuple[date, float]]:
+        """Choose the latest valid close by provider-local daily label, independent of row order."""
         if yf is None:
             return None
-        symbol = f"{from_currency}{to_currency}=X"
-        ticker = yf.Ticker(symbol)
+        start = as_of_date - timedelta(days=7)
+        ticker = yf.Ticker(f"{from_currency}{to_currency}=X")
         history = ticker.history(
-            start=(as_of_date - timedelta(days=7)).isoformat(),
+            start=start.isoformat(),
             end=(as_of_date + timedelta(days=1)).isoformat(),
             interval="1d",
             auto_adjust=False,
         )
-        if history is None or history.empty or "Close" not in history:
+        if not isinstance(history, pd.DataFrame) or history.empty:
             return None
-        close = history["Close"].dropna()
-        if close.empty:
+        closes = history.get("Close")
+        if not isinstance(closes, pd.Series):
             return None
-        value = float(close.iloc[-1])
-        if value <= 0:
-            return None
-        return value
+
+        latest: Optional[Tuple[date, float]] = None
+        for label, value in closes.items():
+            if not isinstance(label, date) or pd.isna(label):
+                continue
+            quote_date = label.date() if isinstance(label, datetime) else label
+            if not start <= quote_date <= as_of_date:
+                continue
+            if isinstance(value, bool) or not isinstance(value, Real):
+                continue
+            try:
+                rate = float(value)
+            except (OverflowError, ValueError):
+                continue
+            if 0 < rate < math.inf and (latest is None or quote_date >= latest[0]):
+                latest = (quote_date, rate)
+        return latest
 
     def _require_active_account(self, account_id: int) -> Any:
         account = self.repo.get_account(account_id, include_inactive=False)

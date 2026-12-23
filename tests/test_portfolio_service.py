@@ -112,6 +112,44 @@ class PortfolioServiceTestCase(unittest.TestCase):
             self._save_close(self.service._normalize_symbol(symbol), close_date or date(2026, 1, 3), close)
         return aid
 
+    def test_fx_history_filters_bad_rows_and_uses_provider_calendar(self) -> None:
+        day = date(2026, 1, 4)
+        friday = pd.Timestamp("2026-01-02 23:00", tz="America/New_York")
+        cases = [
+            (pd.DataFrame({"Close": [7.1, 7.0, 8.0, 7.2]}, index=[
+                friday, date(2026, 1, 1), date(2026, 1, 5), date(2025, 12, 27),
+            ]), (date(2026, 1, 2), 7.1)),
+            (pd.DataFrame({"Close": [7.0]}, index=[date(2025, 12, 28)]), (date(2025, 12, 28), 7.0)),
+            (pd.DataFrame({"Close": [7.0]}, index=[date(2025, 12, 27)]), None),
+            (pd.DataFrame({"Close": [7.0]}, index=[date(2026, 1, 5)]), None),
+            (pd.DataFrame({"Close": [7, 8, 9]}, index=[pd.NaT, "bad", 1]), None),
+            (pd.DataFrame({"Open": [7]}, index=[day]), None),
+            (pd.DataFrame([[7, 8]], columns=["Close", "Close"], index=[day]), None),
+            (pd.DataFrame(), None),
+        ]
+        for bad in (0, -1, None, float("nan"), float("inf"), -float("inf"), True, "bad", pd.NA):
+            cases.append((pd.DataFrame({"Close": [7.1, bad]}, index=[friday, day]), (date(2026, 1, 2), 7.1)))
+        with patch("src.services.portfolio_service.yf") as provider:
+            for history, expected in cases:
+                with self.subTest(history=history):
+                    provider.Ticker.return_value.history.return_value = history
+                    quote = self.service._fetch_fx_rate_from_yfinance(
+                        from_currency="USD", to_currency="CNY", as_of_date=day,
+                    )
+                    self.assertEqual(quote, expected)
+
+    def test_cached_fx_prefers_valid_inverse_then_direct_on_equal_dates(self) -> None:
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        pair = {"from_currency": "USD", "to_currency": "CNY"}
+        self.service.repo.save_fx_rate(**pair, rate_date=friday, rate=7.0)
+        self.service.repo.save_fx_rate(from_currency="CNY", to_currency="USD", rate_date=sunday, rate=0.125)
+        for stale in (True, False):
+            self.service.repo.save_fx_rate(**pair, rate_date=sunday, rate=7.1, is_stale=stale)
+            self.assertEqual(
+                self.service.convert_amount(**pair, amount=1, as_of_date=sunday),
+                (8.0, False, "inverse_rate") if stale else (7.1, False, "direct_rate"),
+            )
+
     def test_event_writes_reject_non_finite_numbers_before_persistence(self) -> None:
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
         aid = account["id"]

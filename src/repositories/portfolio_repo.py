@@ -7,6 +7,7 @@ Provides DB access helpers for portfolio account/events/snapshot tables.
 from __future__ import annotations
 
 import logging
+import math
 from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -813,6 +814,7 @@ class PortfolioRepository:
         rate: float,
         source: str = "manual",
         is_stale: bool = False,
+        preserve_valid: bool = False,
     ) -> None:
         with self.db.get_session() as session:
             existing = session.execute(
@@ -836,6 +838,9 @@ class PortfolioRepository:
                     )
                 )
             else:
+                # A later request can backfill missing history, but must not revise a valid earlier quote.
+                if preserve_valid and not existing.is_stale and 0 < existing.rate < math.inf:
+                    return
                 existing.rate = rate
                 existing.source = source
                 existing.is_stale = is_stale

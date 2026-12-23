@@ -775,10 +775,66 @@ class PortfolioPr2TestCase(unittest.TestCase):
             is_stale=False,
         )
 
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=AssertionError("should not call")):
+        with patch("src.services.portfolio_service.yf") as provider:
             self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 1), cost_method="fifo")
+        provider.Ticker.assert_not_called()
 
-    def test_fx_refresh_fallback_marks_stale(self) -> None:
+    def test_fx_refresh_weekend_keeps_provider_date_in_primary_db(self) -> None:
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        aid = self.service.create_account(name="Weekend", broker="Demo", market="us", base_currency="USD")["id"]
+        self.service.record_cash_ledger(
+            account_id=aid, event_date=friday, direction="in", amount=100, currency="USD",
+        )
+        pair = {"from_currency": "USD", "to_currency": "CNY"}
+        params = {"account_id": aid, "as_of": sunday.isoformat()}
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [7.1]}, index=pd.DatetimeIndex(["2026-01-02"], tz="Asia/Tokyo"),
+            )
+            for _ in range(2):
+                response = self.client.post("/api/v1/portfolio/fx/refresh", params=params)
+                self.assertEqual(response.status_code, 200, response.text)
+                row = self.service.repo.get_latest_fx_rate(**pair, as_of=sunday)
+                self.assertEqual(row.rate_date, friday)
+                self.assertFalse(row.is_stale)
+                self.assertEqual(row.rate, 7.1)
+                result = response.json()
+                self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (0, 1, 0))
+            provider.Ticker.return_value.history.assert_called_with(
+                start="2025-12-28", end="2026-01-05", interval="1d", auto_adjust=False,
+            )
+            for day, stale in [(friday, False), (sunday, True)]:
+                snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=day)
+                self.assertEqual(snapshot["total_equity"], 710)
+                self.assertEqual(snapshot["fx_stale"], stale)
+                risk = self.risk_service.get_risk_report(account_id=aid, as_of=day)
+                self.assertEqual(risk["drawdown"]["fx_stale"], stale)
+                self.assertEqual(risk["drawdown"]["max_drawdown_pct"], 0)
+            self.assertEqual(provider.Ticker.call_count, 2)
+
+    def test_fx_refresh_preserves_valid_quotes_on_timeout_or_late_history(self) -> None:
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        aid = self.service.create_account(name="Cached", broker="Demo", market="us", base_currency="USD")["id"]
+        pair = {"from_currency": "USD", "to_currency": "CNY"}
+        for day, rate in [(friday, 7.0), (sunday, 7.2)]:
+            self.service.repo.save_fx_rate(**pair, rate_date=day, rate=rate, source="manual")
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = [
+                TimeoutError("timeout"),
+                pd.DataFrame({"Close": [6.9]}, index=[friday]),
+                pd.DataFrame({"Close": [7.3]}, index=[sunday]),
+            ]
+            for updated, expected in [(0, 7.2), (0, 7.2), (1, 7.3)]:
+                result = self.service.refresh_fx_rates(account_id=aid, as_of=sunday)
+                row = self.service.repo.get_latest_fx_rate(**pair, as_of=sunday)
+                self.assertFalse(row.is_stale)
+                self.assertEqual(row.rate, expected)
+                self.assertEqual(result["updated_count"], updated)
+                self.assertEqual(result["stale_count"], 1 - updated)
+                self.assertEqual(result["error_count"], 0)
+                self.assertEqual(self.service.repo.get_latest_fx_rate(**pair, as_of=friday).rate, 7.0)
+
+    def test_fx_refresh_fallback_marks_conversion_stale_without_copying_quote(self) -> None:
         account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="CNY")
         aid = account["id"]
         self.service.record_cash_ledger(
@@ -797,7 +853,7 @@ class PortfolioPr2TestCase(unittest.TestCase):
             is_stale=False,
         )
 
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", return_value=None):
+        with patch("src.services.portfolio_service.yf", None):
             summary = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 2))
 
         self.assertEqual(summary["pair_count"], 1)
@@ -809,7 +865,12 @@ class PortfolioPr2TestCase(unittest.TestCase):
             as_of=date(2026, 1, 2),
         )
         self.assertIsNotNone(latest)
-        self.assertTrue(bool(latest.is_stale))
+        self.assertEqual(latest.rate_date, date(2026, 1, 1))
+        self.assertFalse(latest.is_stale)
+        _, stale, _ = self.service.convert_amount(
+            amount=1, from_currency="USD", to_currency="CNY", as_of_date=date(2026, 1, 2),
+        )
+        self.assertTrue(stale)
         self.assertAlmostEqual(float(latest.rate), 7.0, places=6)
 
     def test_fx_refresh_disabled_returns_real_pair_count_without_fetching(self) -> None:
@@ -824,12 +885,13 @@ class PortfolioPr2TestCase(unittest.TestCase):
         )
 
         disabled_config = SimpleNamespace(portfolio_fx_update_enabled=False)
-        with patch("src.services.portfolio_service.get_config", return_value=disabled_config) as get_config_mock, patch.object(
-            PortfolioService,
-            "_fetch_fx_rate_from_yfinance",
-            side_effect=AssertionError("should not call"),
-        ), patch.object(self.service.repo, "save_fx_rate", wraps=self.service.repo.save_fx_rate) as save_fx_rate_mock:
+        with patch(
+            "src.services.portfolio_service.get_config", return_value=disabled_config,
+        ) as get_config_mock, patch("src.services.portfolio_service.yf") as provider, patch.object(
+            self.service.repo, "save_fx_rate", wraps=self.service.repo.save_fx_rate,
+        ) as save_fx_rate_mock:
             summary = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 2))
+        provider.Ticker.assert_not_called()
 
         self.assertFalse(summary["refresh_enabled"])
         self.assertEqual(summary["disabled_reason"], "portfolio_fx_update_disabled")
@@ -855,12 +917,9 @@ class PortfolioPr2TestCase(unittest.TestCase):
             self.service.repo,
             "list_cash_ledger",
             return_value=[],
-        ), patch.object(
-            PortfolioService,
-            "_fetch_fx_rate_from_yfinance",
-            side_effect=AssertionError("should not call"),
-        ):
+        ), patch("src.services.portfolio_service.yf") as provider:
             summary = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 2))
+        provider.Ticker.assert_not_called()
 
         self.assertFalse(summary["refresh_enabled"])
         self.assertEqual(summary["pair_count"], 1)
@@ -880,15 +939,14 @@ class PortfolioPr2TestCase(unittest.TestCase):
         )
 
         disabled_config = SimpleNamespace(portfolio_fx_update_enabled=False)
-        with patch("src.services.portfolio_service.get_config", return_value=disabled_config), patch.object(
-            PortfolioService,
-            "_fetch_fx_rate_from_yfinance",
-            side_effect=AssertionError("should not call"),
-        ):
+        with patch(
+            "src.services.portfolio_service.get_config", return_value=disabled_config,
+        ), patch("src.services.portfolio_service.yf") as provider:
             response = self.client.post(
                 "/api/v1/portfolio/fx/refresh",
                 params={"account_id": account_id, "as_of": "2026-01-02"},
             )
+        provider.Ticker.assert_not_called()
 
         self.assertEqual(response.status_code, 200)
         payload = response.json()
@@ -910,7 +968,7 @@ class PortfolioPr2TestCase(unittest.TestCase):
             currency="USD",
         )
 
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", return_value=None):
+        with patch("src.services.portfolio_service.yf", None):
             response = self.client.post(
                 "/api/v1/portfolio/fx/refresh",
                 params={"account_id": account_id, "as_of": "2026-01-02"},
@@ -987,19 +1045,13 @@ class PortfolioPr2TestCase(unittest.TestCase):
             base_currency="KRW",
         )
 
-        fetched_pairs: list[tuple[str, str]] = []
-
-        def _fake_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
-            del as_of_date
-            fetched_pairs.append((from_currency, to_currency))
-            if (from_currency, to_currency) == ("KRW", "CNY"):
-                return 0.0052
-            return None
-
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_fake_fetch):
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [0.0052]}, index=[date(2026, 1, 3)],
+            )
             summary = self.service.refresh_fx_rates(as_of=date(2026, 1, 3))
 
-        self.assertEqual(fetched_pairs, [("KRW", "CNY")])
+        provider.Ticker.assert_called_once_with("KRWCNY=X")
         self.assertEqual(summary["pair_count"], 1)
         self.assertEqual(summary["updated_count"], 1)
         self.assertEqual(summary["error_count"], 0)
@@ -1085,15 +1137,12 @@ class PortfolioPr2TestCase(unittest.TestCase):
         )
 
         # Day 2: direct USD->CNY and AUD->CNY fail, while inverse CNY->USD (=1/7.1) and CNY->AUD (=1/4.8) succeed.
-        def _day2_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
-            del as_of_date
-            if (from_currency, to_currency) == ("CNY", "USD"):
-                return 1.0 / 7.1
-            if (from_currency, to_currency) == ("CNY", "AUD"):
-                return 1.0 / 4.8
-            return None
+        def ticker(symbol):
+            rates = {"CNYUSD=X": 1.0 / 7.1, "CNYAUD=X": 1.0 / 4.8}
+            history = pd.DataFrame({"Close": [rates.get(symbol)]}, index=[date(2026, 1, 2)])
+            return SimpleNamespace(history=lambda **kwargs: history)
 
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_day2_fetch):
+        with patch("src.services.portfolio_service.yf", Ticker=ticker):
             summary = self.service.refresh_fx_rates(as_of=date(2026, 1, 2))
         self.assertEqual(summary["updated_count"], 2)
         self.assertEqual(summary["stale_count"], 2)
@@ -1129,8 +1178,8 @@ class PortfolioPr2TestCase(unittest.TestCase):
         # Total equity = 1000 USD + 710 CNY (100 USD) = 1100 USD -> 7810 CNY.
         self.assertAlmostEqual(usd_snapshot["total_equity"], 7810.0, places=4)
 
-        # Day 3: if all FX fetches fail, stale fallback carries forward Day 2's fresh 7.1 / 4.8 (not Day 1's 6.8 / 4.5).
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", return_value=None):
+        # Day 3: if all FX fetches fail, read-only fallback uses Day 2's fresh 7.1 / 4.8 (not Day 1's 6.8 / 4.5).
+        with patch("src.services.portfolio_service.yf", None):
             self.service.refresh_fx_rates(as_of=date(2026, 1, 3))
         usd_day3, usd_day3_stale, _ = self.service.convert_amount(
             amount=1000.0,
@@ -1332,19 +1381,13 @@ class PortfolioPr2TestCase(unittest.TestCase):
             cash_dividend_per_share=100.0,
         )
 
-        fetched_pairs: list[tuple[str, str]] = []
-
-        def _fake_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
-            del as_of_date
-            fetched_pairs.append((from_currency, to_currency))
-            if (from_currency, to_currency) == ("KRW", "CNY"):
-                return 0.0052
-            return None
-
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_fake_fetch):
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [0.0052]}, index=[date(2026, 1, 3)],
+            )
             summary = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 3))
 
-        self.assertEqual(fetched_pairs, [("KRW", "CNY")])
+        provider.Ticker.assert_called_once_with("KRWCNY=X")
         self.assertEqual(summary["pair_count"], 1)
         self.assertEqual(summary["updated_count"], 1)
         converted, stale, method = self.service.convert_amount(

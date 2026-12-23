@@ -123,6 +123,20 @@ class PortfolioApiTestCase(unittest.TestCase):
         self._save_close(symbol, date(2026, 1, 3), 110.0)
         return account_id
 
+    def test_fx_refresh_timeout_without_cache_does_not_store_a_rate(self) -> None:
+        service = PortfolioService()
+        aid = service.create_account(name="FX", broker="Demo", market="us", base_currency="USD")["id"]
+        day = date(2026, 1, 4)
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = TimeoutError("timeout")
+            response = self.client.post(
+                "/api/v1/portfolio/fx/refresh", params={"account_id": aid, "as_of": day.isoformat()},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (0, 0, 1))
+        self.assertIsNone(service.repo.get_latest_fx_rate(from_currency="USD", to_currency="CNY", as_of=day))
+
     def test_event_api_rejects_non_finite_numbers_without_writes(self) -> None:
         aid = self._create_position()
         cases = [
