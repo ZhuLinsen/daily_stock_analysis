@@ -2262,7 +2262,8 @@ describe('PortfolioPage FX refresh', () => {
     expect(screen.queryByText('当前范围无可刷新的汇率对。')).not.toBeInTheDocument();
   });
 
-  it('shows warning feedback when FX refresh still falls back to stale rates', async () => {
+  it.each([false, true])('keeps refresh counts separate from snapshot fxStale=%s', async (fxStale) => {
+    getSnapshot.mockResolvedValue(makeSnapshot({ fxStale }));
     refreshFx.mockResolvedValueOnce({
       asOf: '2026-03-19',
       accountCount: 1,
@@ -2278,7 +2279,8 @@ describe('PortfolioPage FX refresh', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '刷新汇率' }));
 
-    expect(await screen.findByText(/stale\/fallback 汇率/)).toBeInTheDocument();
+    expect(await screen.findByText('本次刷新已更新 1 对，1 对有可用报价但未保存查询日汇率，失败 0 对。')).toBeInTheDocument();
+    expect(screen.getByText(fxStale ? '过期' : '最新')).toBeInTheDocument();
   });
 
   it('shows warning feedback when FX refresh returns online errors without stale pairs', async () => {
