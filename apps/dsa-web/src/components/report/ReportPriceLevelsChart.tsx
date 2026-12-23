@@ -13,6 +13,7 @@ import {
   XAxis,
   YAxis,
   usePlotArea,
+  useXAxisScale,
   useYAxisScale,
 } from 'recharts';
 import type { StockHistoryResponse, StockKLineItem } from '../../api/stocks';
@@ -23,6 +24,7 @@ import {
   formatChartAxisPrice,
   formatChartDisplayPrice,
   formatChartDetailAxisPrice,
+  getFocusedPriceDomain,
   parseStrategyPriceLevel,
   type PriceChartDatum,
 } from '../../utils/priceChart';
@@ -146,6 +148,32 @@ function PriceLevelLabels({ lines }: { lines: MergedReferenceLine[] }) {
       ))}
     </g>
   );
+}
+
+interface OffScalePrice {
+  date: string;
+  direction: 'high' | 'low';
+  label: string;
+}
+
+function OffScaleMarkers({ prices }: { prices: OffScalePrice[] }) {
+  const plot = usePlotArea();
+  const xScale = useXAxisScale();
+  if (!plot || !xScale) return null;
+  return <g>
+    {prices.map(({ date, direction, label }) => {
+      const x = xScale(date);
+      if (typeof x !== 'number' || !Number.isFinite(x)) return null;
+      const high = direction === 'high';
+      const y = high ? plot.y : plot.y + plot.height;
+      const baseY = y + (high ? 9 : -9);
+      return <g key={date + direction} data-testid="price-offscale-marker" aria-label={label}>
+        <path d={`M ${x} ${y} L ${x - 4} ${baseY} L ${x + 4} ${baseY} Z`}
+          fill="#f59e0b" stroke="#92400e" strokeWidth={0.75} />
+        <title>{label}</title>
+      </g>;
+    })}
+  </g>;
 }
 
 type WindowLimit = 20 | 40 | 60 | 0;
@@ -358,6 +386,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   const [subPanel, setSubPanel] = useState<SubPanelMode>('none');
   const [chartWidth, setChartWidth] = useState(0);
   const [detailHidden, setDetailHidden] = useState(false);
+  const [fullOverviewRange, setFullOverviewRange] = useState(false);
   const [detailChartWidth, setDetailChartWidth] = useState(0);
 
   const text = getReportText(language).priceLevelsChart;
@@ -486,8 +515,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   const labelGutter = Math.max(0, ...referenceLines.map(({ label }) => label.length * 10))
     + LABEL_LEADER_WIDTH + LABEL_EDGE;
   // In very narrow charts, keep room for the plot; the existing chips still show every level.
-  const showLevelLabels = referenceLines.length > 0 && chartWidth - labelGutter >= 144;
-  const rightMargin = showLevelLabels ? labelGutter : DEFAULT_RIGHT_MARGIN;
 
   const yDomain = useMemo<[number, number]>(() => {
     const vals: number[] = [];
@@ -519,6 +546,35 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
     const upper = Number((maxVal + pad).toFixed(decimals));
     return [lower, upper > lower ? upper : Number((lower + (maxVal < 1 ? 0.0004 : 0.02)).toFixed(decimals))];
   }, [data, idealBuy, secondaryBuy, stopLoss, takeProfit, showMa60, showBoll, isUnadjusted]);
+
+  const focusedDomain = useMemo(
+    () => getFocusedPriceDomain(data, referenceLines.map(line => line.y), yDomain),
+    [data, referenceLines, yDomain],
+  );
+  const isFocused = focusedDomain !== null && !fullOverviewRange;
+  const overviewDomain = isFocused ? focusedDomain : yDomain;
+  const overviewAxisFormatter = isFocused
+    ? (value: number) => formatChartDetailAxisPrice(value, overviewDomain)
+    : formatChartAxisPrice;
+  const overviewAxisWidth = isFocused
+    ? Math.max(54, ...overviewDomain.map(value => overviewAxisFormatter(value).length * 7 + 12))
+    : 54;
+  const showLevelLabels = referenceLines.length > 0 && chartWidth - labelGutter - overviewAxisWidth >= 90;
+  const rightMargin = showLevelLabels ? labelGutter : DEFAULT_RIGHT_MARGIN;
+  // Mark every session with an off-axis close or intraday extreme. The marker
+  // denotes direction, not a clamped price; the key gives original values.
+  const offScalePrices: OffScalePrice[] = isFocused ? data.flatMap(d => {
+    const result: OffScalePrice[] = [];
+    for (const direction of ['high', 'low'] as const) {
+      const boundary = overviewDomain[direction === 'high' ? 1 : 0];
+      const outside = (value: number) => direction === 'high' ? value > boundary : value < boundary;
+      const values: string[] = [];
+      if (d.hasValidRange !== false && outside(d[direction])) values.push(`${direction === 'high' ? text.offScaleHigh : text.offScaleLow} ${d[direction]}`);
+      if (outside(d.close)) values.push(`${text.close} ${d.close}`);
+      if (values.length) result.push({ date: d.date, direction, label: `${d.date}: ${values.join(' · ')}` });
+    }
+    return result;
+  }) : [];
 
   const reportDay = useMemo(() => extractIsoDate(reportDate), [reportDate]);
   const { isHistoricalBeforeWindow, reportMarkerDate } = useMemo(() => {
@@ -866,6 +922,16 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         </p>
       ) : null}
 
+      {focusedDomain ? (
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[10px] text-secondary-text">
+          <span>{isFocused ? text.focusedRangeNotice : text.fullRangeNotice}</span>
+          <button type="button" className={toolbarBtnClass(isFocused)}
+            onClick={() => setFullOverviewRange(isFocused)}>
+            {isFocused ? text.showFullPriceRange : text.focusPriceRange}
+          </button>
+        </div>
+      ) : null}
+
       <div data-testid="price-level-overview" className="h-[232px] w-full">
         <ResponsiveContainer width="100%" height="100%" onResize={setChartWidth}>
           <ComposedChart
@@ -890,12 +956,13 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
               minTickGap={20}
             />
             <YAxis
-              domain={yDomain}
+              domain={overviewDomain}
+              allowDataOverflow={isFocused}
               tick={{ fontSize: 10, fill: '#94a3b8' }}
-              tickFormatter={formatChartAxisPrice}
+              tickFormatter={overviewAxisFormatter}
               axisLine={false}
               tickLine={false}
-              width={54}
+              width={overviewAxisWidth}
             />
             <Tooltip
               content={<LevelsTooltip closeLabel={text.close} highLowLabel={text.highLow} qText={qText} isUnadjusted={isUnadjusted} />}
@@ -982,9 +1049,19 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
             ) : null}
             <PriceReferenceLines lines={referenceLines} />
             {showLevelLabels ? <PriceLevelLabels lines={referenceLines} /> : null}
+            {offScalePrices.length > 0 ? <OffScaleMarkers prices={offScalePrices} /> : null}
           </ComposedChart>
         </ResponsiveContainer>
       </div>
+
+      {offScalePrices.length > 0 ? (
+        <ul data-testid="price-offscale-key" aria-label={text.offScalePrices}
+          className="mb-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] font-mono text-secondary-text">
+          {offScalePrices.map(price => <li key={price.date + price.direction}>
+            <span className="text-amber-500">{price.direction === 'high' ? '▲' : '▼'}</span> {price.label}
+          </li>)}
+        </ul>
+      ) : null}
 
       {subPanel !== 'none' && subPanelMeta ? (
         <div
@@ -1026,7 +1103,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
                   tick={{ fontSize: 9, fill: '#94a3b8' }}
                   axisLine={false}
                   tickLine={false}
-                  width={54}
+                  width={overviewAxisWidth}
                 />
                 <Tooltip content={<QuantSubPanelTooltip subPanel={subPanel} />} />
                 {subPanel === 'rsi' ? (
@@ -1133,7 +1210,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
               className={toolbarBtnClass(!detailHidden)}
               onClick={() => setDetailHidden((previous) => !previous)}
             >
-              {detailHidden ? text.showDetail : text.fullRangeOnly}
+              {detailHidden ? text.showDetail : (isFocused ? text.hideDetail : text.fullRangeOnly)}
             </button>
           </div>
           {!detailHidden ? (

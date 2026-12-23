@@ -82,6 +82,45 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   const overview = card.getByTestId('price-level-overview');
   const detail = card.getByTestId('price-level-detail');
   await expect(detail).toBeVisible({ timeout: 2500 });
+  const curveSpan = () => overview.locator('path.recharts-area-curve').evaluate((node) => {
+    const path = node as SVGPathElement;
+    // Recharts' monotone path begins with M and ends each cubic C segment
+    // at one session's original vertex. Read those actual rendered coordinates,
+    // not the entire path's bounding box (which includes off-scale extremes).
+    const points = (path.getAttribute('d')!.match(/[MLC][^MLC]+/g) ?? []).map(command => {
+      const nums = command.slice(1).match(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi)!.map(Number);
+      return { x: nums[nums.length - 2], y: nums[nums.length - 1] };
+    });
+    const ys = points.slice(2).map(point => point.y);
+    const start = points[0], end = points[points.length - 1];
+    const grid = [...path.closest('svg')!.querySelectorAll('.recharts-cartesian-grid-horizontal line')];
+    const ticks = grid.map(line => Number(line.getAttribute('y1')));
+    return { sessions: points.length, span: Math.max(...ys) - Math.min(...ys), gridHeight: Math.max(...ticks) - Math.min(...ticks), xSpan: end.x - start.x };
+  });
+  const fullAxis = card.getByRole('button', { name: 'Show full price range', exact: true });
+  const adaptiveAxis = card.getByRole('button', { name: 'Focus price range', exact: true });
+  await expect(fullAxis).toBeVisible();
+  const markers = overview.getByTestId('price-offscale-marker');
+  await expect(markers).toHaveCount(2);
+  const offscale = card.getByTestId('price-offscale-key');
+  await expect(offscale).toContainText('190');
+  await expect(offscale).toContainText('189');
+  await expect(offscale).toContainText('53.83');
+  await expect(offscale).toContainText('54.83');
+  const focused = await curveSpan();
+  expect(focused.sessions).toBe(234);
+  expect(focused.span / focused.gridHeight).toBeGreaterThan(0.45);
+  await fullAxis.click();
+  await expect(markers).toHaveCount(0);
+  await expect(offscale).toHaveCount(0);
+  await expect(adaptiveAxis).toBeVisible();
+  const full = await curveSpan();
+  expect(full.sessions).toBe(234);
+  expect(full.span).toBeLessThan(focused.span / 5);
+  expect(full.xSpan).toBeCloseTo(focused.xSpan, 2);
+  await expect(card.getByText('(234D)', { exact: false })).toBeVisible();
+  console.log('234D actual inlier curve span:', { focused, full });
+  await testInfo.attach('234D curve geometry', { body: JSON.stringify({ focused, full }), contentType: 'application/json' });
   const allScreenshot = testInfo.outputPath("report-price-levels-all.png");
   const assertLabelsClear = async () => {
     const labels = await Promise.all(['TP 90.3', 'Buy 85', '2nd 83.5', 'SL 82.9'].map(
@@ -174,6 +213,22 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   await expect(assertDetailLines).toPass({ timeout: 2500 });
   await card.screenshot({ path: allScreenshot, animations: 'disabled' });
   await testInfo.attach('Full chart and price detail', { path: allScreenshot, contentType: 'image/png' });
+  await adaptiveAxis.click();
+  await expect(fullAxis).toBeVisible();
+  await expect(markers).toHaveCount(2);
+  await expect(async () => {
+    const restored = await curveSpan();
+    expect(restored.span / restored.gridHeight).toBeGreaterThan(0.45);
+  }).toPass({ timeout: 2500 });
+  const focusedScreenshot = testInfo.outputPath('report-price-levels-234D-focused.png');
+  await card.screenshot({ path: focusedScreenshot, animations: 'disabled' });
+  await testInfo.attach('Focused upper chart and price detail', { path: focusedScreenshot, contentType: 'image/png' });
+  await page.setViewportSize({ width: 390, height: 900 });
+  await expect(markers).toHaveCount(2);
+  await expect(offscale).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 1400 });
+  await fullAxis.click();
+  await expect(markers).toHaveCount(0);
   await page.setViewportSize({ width: 900, height: 900 });
   await expect(assertLabelsClear).toPass({ timeout: 2500 });
   await expect(assertDetailLines).toPass({ timeout: 2500 });
@@ -197,6 +252,8 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   await card.getByRole('button', { name: '60D', exact: true }).click();
   await expect(card.getByText('(60D)', { exact: false })).toBeVisible();
   await expect(detail).toHaveCount(0);
+  await expect(fullAxis).toHaveCount(0);
+  await expect(adaptiveAxis).toHaveCount(0);
   await expect(assertLabelsClear).toPass({ timeout: 2500 });
   const screenshotPath = testInfo.outputPath('report-price-levels-expanded.png');
   await card.screenshot({ path: screenshotPath, animations: 'disabled' });

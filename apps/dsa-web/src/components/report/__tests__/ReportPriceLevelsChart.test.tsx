@@ -7,6 +7,8 @@ import {
   enrichBarsWithMovingAverages,
   formatChartAxisPrice,
   formatChartDetailAxisPrice,
+  getFocusedPriceDomain,
+  type PriceChartDatum,
   parseStrategyPriceLevel,
 } from '../../../utils/priceChart';
 import { ReportPriceLevelsChart } from '../ReportPriceLevelsChart';
@@ -26,6 +28,7 @@ vi.mock('recharts', async () => {
     CartesianGrid: () => null,
     usePlotArea: () => null,
     useYAxisScale: () => undefined,
+    useXAxisScale: () => undefined,
     XAxis: ({ dataKey }: { dataKey?: string }) => <div data-testid="chart-xaxis" data-key={dataKey} />,
     YAxis: ({ domain }: { domain?: unknown }) => (
       <div data-testid="chart-yaxis" data-domain={JSON.stringify(domain)} />
@@ -59,6 +62,49 @@ vi.mock('recharts', async () => {
       return null;
     },
   };
+});
+
+describe('focused overview price domain', () => {
+  const bars = (count = 234): PriceChartDatum[] => Array.from({ length: count }, (_, i) => {
+    const close = 84 + i % 10 / 2;
+    return { date: String(i), shortDate: String(i), low: close - 1, high: close + 1, close, ma5: null, ma20: null };
+  });
+  const replace = (data: PriceChartDatum[], i: number, close: number) => {
+    data[i] = { ...data[i], close, high: close + 1, low: close - 1 };
+  };
+  it('focuses rare extreme sessions and keeps the latest close and all strategy prices', () => {
+    const data = bars();
+    replace(data, 0, 189);
+    replace(data, 1, 54.83);
+    const before = structuredClone(data);
+    const domain = getFocusedPriceDomain(data, [82.9, 90.3], [42.94, 200.89])!;
+    expect(domain[0]).toBeLessThan(82.9);
+    expect(domain[1]).toBeGreaterThan(90.3);
+    expect(domain[1] - domain[0]).toBeLessThan(10);
+    expect(data).toEqual(before);
+    expect(getFocusedPriceDomain(data, [82.9, 190], [42.94, 200.89])).toBeNull();
+    replace(data, data.length - 1, 250);
+    expect(getFocusedPriceDomain(data, [], [40, 270])).toBeNull();
+  });
+  it('keeps the original scale for ordinary prices, a sustained regime and small improvements', () => {
+    const ordinary = bars();
+    expect(getFocusedPriceDomain(ordinary, [], [80, 100])).toBeNull();
+    const regime = bars();
+    for (let i = 0; i < 40; i++) replace(regime, i, 189);
+    expect(getFocusedPriceDomain(regime, [], [40, 200])).toBeNull();
+    const small = bars();
+    replace(small, 0, 100);
+    expect(getFocusedPriceDomain(small, [], [80, 102])).toBeNull();
+    expect(getFocusedPriceDomain(bars(19), [], [40, 200])).toBeNull();
+  });
+  it('can mark an extreme intraday wick without treating its close as off-scale', () => {
+    const data = bars();
+    data[0].high = 200;
+    const domain = getFocusedPriceDomain(data, [], [40, 210])!;
+    expect(domain[1]).toBeLessThan(200);
+    expect(domain[0]).toBeLessThan(data[0].close);
+    expect(domain[1]).toBeGreaterThan(data[0].close);
+  });
 });
 
 describe('ReportPriceLevelsChart helpers & component', () => {

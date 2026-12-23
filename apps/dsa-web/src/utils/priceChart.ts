@@ -33,6 +33,50 @@ export interface PriceChartDatum {
 export type RsiRegime = 'oversold' | 'overbought' | 'neutral';
 export type MacdSignalState = 'bullish_cross' | 'bearish_cross' | 'bullish' | 'bearish' | 'neutral';
 
+/**
+ * A display-only range for rare, extreme sessions. Keep every date and actual
+ * price in the chart data. Do not suppress sustained trends, ordinary volatility,
+ * the latest close, or any strategy level.
+ */
+export function getFocusedPriceDomain(
+  data: readonly PriceChartDatum[],
+  levels: readonly number[],
+  fullDomain: readonly [number, number],
+): [number, number] | null {
+  if (data.length < 20) return null;
+  const lows = data.map(d => Math.min(d.low, d.close)).sort((a, b) => a - b);
+  const highs = data.map(d => Math.max(d.high, d.close)).sort((a, b) => a - b);
+  const quantile = (sorted: number[], q: number) => {
+    const index = (sorted.length - 1) * q;
+    const lo = Math.floor(index);
+    return sorted[lo] + (sorted[Math.ceil(index)] - sorted[lo]) * (index - lo);
+  };
+  const q1 = quantile(lows, 0.25);
+  const q3 = quantile(highs, 0.75);
+  const spread = q3 - q1;
+  if (!Number.isFinite(spread) || spread <= 0) return null;
+  const inliers = data.filter(d => Math.min(d.low, d.close) >= q1 - 3 * spread
+    && Math.max(d.high, d.close) <= q3 + 3 * spread);
+  const excluded = data.length - inliers.length;
+  // Only isolate a small minority of sessions; a new trading regime should
+  // not look like a handful of anomalous points.
+  if (excluded === 0 || excluded > Math.floor(data.length * 0.05)) return null;
+  const values = [
+    ...inliers.flatMap(d => [d.low, d.high, d.close]),
+    data[data.length - 1].close,
+    ...levels,
+  ];
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = max - min;
+  if (!Number.isFinite(span) || span <= 0) return null;
+  const pad = Math.max(span * 0.08, max * Number.EPSILON);
+  const focused: [number, number] = [Math.max(0, min - pad), max + pad];
+  // Do not alter the presentation without a substantial gain.
+  return focused[1] - focused[0] <= (fullDomain[1] - fullDomain[0]) / 3
+    ? focused : null;
+}
+
 export interface QuantTelemetrySummary {
   riskRewardRatio: number | null;
   upsidePct: number | null;
