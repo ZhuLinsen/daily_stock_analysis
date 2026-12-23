@@ -2405,6 +2405,7 @@ class StockAnalysisPipeline:
         """
         try:
             from src.agent.factory import build_agent_executor
+            from src.agent.tools.data_tools import agent_chip_scope
             from src.services.history_loader import agent_volume_scope
             if _is_current_stock_cancelled():
                 return None
@@ -2815,7 +2816,7 @@ class StockAnalysisPipeline:
                     code,
                     unverified=volume_unverified,
                     intraday_volume_context=intraday_volume_context,
-                ):
+                ), agent_chip_scope(chip_data):
                     agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(

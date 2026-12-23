@@ -702,3 +702,96 @@ def test_chip_started_callback_cannot_authorize_revoked_dispatch():
     assert breaker.get_status()[key] == CircuitBreaker.OPEN
     assert [event["type"] for event in events] == ["provider_run_started", "provider_run"] * len(runs)
     assert [event["node_id"] for event in events[::2]] == [event["node_id"] for event in events[1::2]]
+
+
+def test_chip_provider_diagnostics_and_short_disconnect_backoff(monkeypatch):
+    import sys
+    from http.client import RemoteDisconnected
+    from unittest.mock import Mock
+
+    from data_provider.akshare_fetcher import AkshareFetcher
+    from data_provider.tushare_fetcher import TushareFetcher, TusharePermissionError
+    from src.services.run_diagnostics import build_run_diagnostic_summary, format_copyable_diagnostics
+
+    breaker = CircuitBreaker(failure_threshold=2, cooldown_seconds=600)
+    monkeypatch.setattr("data_provider.realtime_types.get_chip_circuit_breaker", lambda: breaker)
+    tushare = object.__new__(TushareFetcher)
+    tushare._api = Mock()
+    tushare.is_api_denied = Mock(side_effect=[False, True, True, True])
+    tushare.get_trade_time = Mock(return_value="20261221")
+    tushare._call_api_with_rate_limit = Mock(side_effect=TusharePermissionError("cyq_chips", "private-marker"))
+    akshare = object.__new__(AkshareFetcher)
+    akshare._set_random_user_agent = Mock()
+    akshare._enforce_rate_limit = Mock()
+    request = Mock(side_effect=RemoteDisconnected("private-marker"))
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(stock_cyq_em=request))
+    manager = DataFetcherManager([tushare, akshare])
+    _, first, _ = _run_with_chip_diagnostics(manager)
+    assert "private-marker" not in str(first)
+    assert {run["error_type"] for run in first["provider_runs"]} == {"PermissionDenied", "ConnectionFailure"}
+    assert first["chip_skips"] == {"MiaoxiangFetcher": "NotConfigured"}
+    summary = build_run_diagnostic_summary(context_snapshot={"diagnostics": first})
+    assert summary["components"]["chip"]["status"] == "degraded"
+    text = format_copyable_diagnostics(summary)
+    for expected in ("Tushare", "权限不足", "AkShare", "连接中断", "未配置 MX_APIKEY"):
+        assert expected in text
+    _, second, _ = _run_with_chip_diagnostics(manager)
+    assert "PermissionCooldown" in {run["error_type"] for run in second["provider_runs"]}
+    _, third, _ = _run_with_chip_diagnostics(manager)
+    assert third["chip_skips"]["AkshareFetcher"] == "CircuitOpen"
+    assert request.call_count == 2
+    fallback_chip = ChipDistribution(code="600519", date="2026-12-21", source="miaoxiang", avg_cost=11)
+    fallback = _ChipFetcher("MiaoxiangFetcher", 99, fallback_chip)
+    recovered, diagnostics, _ = _run_with_chip_diagnostics(DataFetcherManager([akshare, fallback]))
+    assert recovered is fallback_chip
+    assert request.call_count == 2
+    assert [run["provider"] for run in diagnostics["provider_runs"]] == ["MiaoxiangFetcher"]
+    assert tushare._call_api_with_rate_limit.call_count == 1
+    breaker._states["akshare_chip"]["last_failure_time"] -= 61
+    _run_with_chip_diagnostics(manager)
+    assert request.call_count == 3
+
+
+def test_chip_scope_reuses_only_matching_success_and_resets(monkeypatch):
+    from datetime import date
+    from unittest.mock import Mock
+
+    from src.agent.tools import data_tools
+    from src.services.history_loader import reset_frozen_target_date, set_frozen_target_date
+
+    chip = ChipDistribution(code="600519", date="2026-12-21", source="tushare", avg_cost=15, profit_ratio=0.4)
+    manager = Mock()
+    manager.get_chip_distribution.return_value = None
+    monkeypatch.setattr(data_tools, "_get_fetcher_manager", lambda: manager)
+    token = set_frozen_target_date(date(2026, 12, 21))
+    try:
+        with data_tools.agent_chip_scope(chip):
+            result = data_tools._handle_get_chip_distribution("SH600519")
+            assert result["source"] == "tushare" and result["date"] == chip.date
+            manager.get_chip_distribution.assert_not_called()
+            assert "error" in data_tools._handle_get_chip_distribution("000001")
+            chip.date = "2026-12-18"
+            assert "error" in data_tools._handle_get_chip_distribution("600519")
+        chip.date = "2026-12-21"
+        assert "error" in data_tools._handle_get_chip_distribution("600519")
+        assert manager.get_chip_distribution.call_count == 3
+    finally:
+        reset_frozen_target_date(token)
+
+
+def test_chip_diagnostic_summary_distinguishes_empty_unsupported_and_success():
+    from src.services.run_diagnostics import build_run_diagnostic_summary
+
+    runs = []
+    snapshot = {"diagnostics": {"provider_runs": runs}}
+
+    def components():
+        return build_run_diagnostic_summary(context_snapshot=snapshot)["components"]
+
+    assert "chip" not in components()
+    runs.append(dict(data_type="chip", provider="AkshareFetcher", success=False, error_type="Unsupported"))
+    assert components()["chip"]["status"] == "skipped"
+    runs[0]["error_type"] = "empty"
+    assert "无数据" in components()["chip"]["message"]
+    runs.append(dict(data_type="chip", provider="MiaoxiangFetcher", success=True))
+    assert "东方财富妙想 获取成功" in components()["chip"]["message"]
