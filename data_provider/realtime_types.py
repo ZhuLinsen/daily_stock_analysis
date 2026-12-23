@@ -317,7 +317,7 @@ class CircuitBreaker:
         self.cooldown_seconds = cooldown_seconds
         self.half_open_max_calls = half_open_max_calls
         
-        # 各数据源状态 {source_name: {state, failures, last_failure_time, half_open_calls}}
+        # probe_tokens 只保存当前轮次仍在途、需要核验归属的请求。
         self._states: Dict[str, Dict[str, Any]] = {}
         self._lock = RLock()
     
@@ -337,16 +337,13 @@ class CircuitBreaker:
         """
         检查数据源是否可用
 
-        可取消的请求可传入本次独有的 probe_token，在尚未调用数据源时归还名额。
+        传入每次请求独有的 probe_token 时，归还名额或上报结果必须使用同一标识。
         返回 True 表示可以尝试请求
         返回 False 表示应跳过该数据源
         """
         with self._lock:
             state = self._get_state_locked(source)
             current_time = time.time()
-
-            if state['state'] == self.CLOSED:
-                return True
 
             if state['state'] == self.OPEN:
                 # 检查冷却时间
@@ -375,54 +372,69 @@ class CircuitBreaker:
                 if state['half_open_calls'] == 0:
                     state['last_failure_time'] = current_time
                 state['half_open_calls'] += 1
-                if probe_token is not None:
-                    state['probe_tokens'].add(probe_token)
-                return True
 
+            # CLOSED 请求也可能晚于熔断、恢复甚至下一轮探测才返回。
+            if probe_token is not None:
+                state['probe_tokens'].add(probe_token)
             return True
+
+    def _consume_attempt_locked(self, source: str, probe_token: Optional[object]) -> Optional[Dict[str, Any]]:
+        """在状态更新所持的锁内一次性核销请求；过期或已归还的请求不能再改变状态。"""
+        if probe_token is None:
+            return self._get_state_locked(source)  # 保留未使用请求标识的调用方式。
+        state = self._states.get(source)
+        if state is None or probe_token not in state['probe_tokens']:
+            return None
+        state['probe_tokens'].remove(probe_token)
+        return state
 
     def release_unused_probe(self, source: str, probe_token: object) -> None:
         """归还本次请求未使用的半开名额，不重置失败计数，也不重新冷却。"""
+        if probe_token is None:
+            return
         with self._lock:
-            state = self._states.get(source)
-            if state and state['state'] == self.HALF_OPEN and probe_token in state['probe_tokens']:
-                state['probe_tokens'].remove(probe_token)
+            state = self._consume_attempt_locked(source, probe_token)
+            if state is not None and state['state'] == self.HALF_OPEN:
                 state['half_open_calls'] -= 1
 
-    def record_inconclusive(self, source: str) -> None:
+    def record_inconclusive(self, source: str, *, probe_token: Optional[object] = None) -> None:
         """记录不确定的探测结果（如返回 None）。
 
         仅影响 HALF_OPEN 状态：将其转回 OPEN 以便冷却后重新探测。
         CLOSED 状态下为空操作，不影响失败计数。
         """
         with self._lock:
-            state = self._get_state_locked(source)
-            if state['state'] == self.HALF_OPEN:
+            state = self._consume_attempt_locked(source, probe_token)
+            if state is not None and state['state'] == self.HALF_OPEN and state['half_open_calls'] > 0:
                 state['state'] = self.OPEN
                 state['half_open_calls'] = 0
                 state['probe_tokens'].clear()
                 state['last_failure_time'] = time.time()
                 logger.info(f"[CircuitBreaker] {source} half-open probe inconclusive, re-entering cooldown")
 
-    def record_success(self, source: str) -> None:
+    def record_success(self, source: str, *, probe_token: Optional[object] = None) -> None:
         """记录成功请求"""
         with self._lock:
-            state = self._get_state_locked(source)
+            state = self._consume_attempt_locked(source, probe_token)
+            if state is None:
+                return
 
             if state['state'] == self.HALF_OPEN:
-                # 半开状态下成功，完全恢复
+                # 只有半开恢复才结束整轮探测；正常状态下其他并发请求仍有效。
+                state['probe_tokens'].clear()
                 logger.info(f"[CircuitBreaker] {source} half-open request succeeded, recovered")
 
             # 重置状态
             state['state'] = self.CLOSED
             state['failures'] = 0
             state['half_open_calls'] = 0
-            state['probe_tokens'].clear()
-    
-    def record_failure(self, source: str, error: Optional[str] = None) -> None:
+
+    def record_failure(self, source: str, error: Optional[str] = None, *, probe_token: Optional[object] = None) -> None:
         """记录失败请求"""
         with self._lock:
-            state = self._get_state_locked(source)
+            state = self._consume_attempt_locked(source, probe_token)
+            if state is None:
+                return
             current_time = time.time()
 
             state['failures'] += 1
@@ -438,8 +450,9 @@ class CircuitBreaker:
                     f"keeping circuit open for {self.cooldown_seconds}s"
                 )
             elif state['failures'] >= self.failure_threshold:
-                # 达到阈值，进入熔断
+                # 熔断前放行的在途请求不再有权结算后续探测。
                 state['state'] = self.OPEN
+                state['probe_tokens'].clear()
                 logger.warning(
                     f"[CircuitBreaker] {source} failed {state['failures']} consecutive times, "
                     f"opening circuit (cooldown {self.cooldown_seconds}s)"

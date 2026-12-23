@@ -357,3 +357,119 @@ def test_cancelled_chip_after_provider_call_keeps_inconclusive_cooldown():
         assert breaker.get_status()["backup_chip"] == CircuitBreaker.OPEN
         clock.time.return_value = 1601
         assert not breaker.is_available("backup_chip")
+
+
+@pytest.mark.parametrize("outcome", ["empty", "failure", "success", "cancelled"])
+@pytest.mark.parametrize("reissued", [False, True], ids=["idle", "reissued"])
+def test_late_chip_result_cannot_settle_returned_probe(outcome, reissued):
+    """OR-COR-0318d28a: a pre-trip request finishes after a cancelled fallback."""
+    entered, resume = Event(), Event()
+    breaker = CircuitBreaker(failure_threshold=2, cooldown_seconds=600)
+    cancellation = StockCancellationToken()
+    old_cancellation = StockCancellationToken()
+
+    class SlowBackup(_ChipFetcher):
+        def get_chip_distribution(self, stock_code):
+            entered.set()
+            if not resume.wait(timeout=5):
+                raise TimeoutError("Old chip request was not released")
+            result = super().get_chip_distribution(stock_code)
+            if outcome == "failure":
+                raise RuntimeError("Late provider failure")
+            if outcome == "cancelled":
+                old_cancellation.request_cancel()
+            return result
+
+    def old_request():
+        previous = set_current_stock_cancellation(old_cancellation)
+        try:
+            return DataFetcherManager([slow]).get_chip_distribution("000333")
+        finally:
+            set_current_stock_cancellation(previous)
+
+    def on_event(event):
+        if event["type"] != "provider_run_started":
+            return
+        if event["metadata"]["provider"] == "PrimaryFetcher":
+            clock.time.return_value = 1600  # B cools down while A is running.
+        else:
+            cancellation.request_cancel()  # B admitted, but not invoked.
+
+    old_result = ChipDistribution(code="000333", avg_cost=11.0) if outcome == "success" else None
+    slow = SlowBackup("BackupFetcher", 1, old_result)
+    valid = ChipDistribution(code="000001", avg_cost=12.3, concentration_90=0.13)
+    backup = _ChipFetcher("BackupFetcher", 1, valid)
+    manager = DataFetcherManager([_ChipFetcher("PrimaryFetcher", 0, None), backup])
+    with (
+        patch("data_provider.realtime_types.get_chip_circuit_breaker", return_value=breaker),
+        patch("data_provider.realtime_types.time") as clock,
+        patch("src.config.get_config", return_value=SimpleNamespace(enable_chip_distribution=True)),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        clock.time.return_value = 1000
+        old = pool.submit(old_request)
+        try:
+            assert entered.wait(timeout=3)
+            for _ in range(breaker.failure_threshold):
+                breaker.record_failure("backup_chip")
+            clock.time.return_value = 1599
+            context = activate_run_diagnostic_context(stock_code="600519", event_sink=on_event)
+            previous = set_current_stock_cancellation(cancellation)
+            try:
+                with pytest.raises(CancelledError):
+                    manager.get_chip_distribution("600519")
+            finally:
+                set_current_stock_cancellation(previous)
+                reset_run_diagnostic_context(context)
+            assert backup.calls == 0 and not old.done()
+            assert breaker.get_status()["backup_chip"] == CircuitBreaker.HALF_OPEN
+            if reissued:
+                # A different request can acquire the returned slot before the old result arrives.
+                replacement = object()
+                assert breaker.is_available("backup_chip", probe_token=replacement)
+        finally:
+            resume.set()
+        if outcome == "cancelled":
+            with pytest.raises(CancelledError):
+                old.result(timeout=3)
+        else:
+            assert old.result(timeout=3) is old_result
+        assert slow.calls == 1
+        assert breaker.get_status()["backup_chip"] == CircuitBreaker.HALF_OPEN
+        if reissued:
+            assert not breaker.is_available("backup_chip")
+            breaker.release_unused_probe("backup_chip", replacement)
+        clock.time.return_value = 1601
+        assert manager.get_chip_distribution("000001") is valid
+        assert backup.calls == 1
+        assert breaker.get_status()["backup_chip"] == CircuitBreaker.CLOSED
+
+
+def test_chip_breaker_keeps_concurrent_attempts_until_trip_and_rejects_stale_results():
+    """A normal success must not invalidate peers, but a trip or probe timeout must."""
+    breaker = CircuitBreaker(failure_threshold=2, cooldown_seconds=600)
+    key = "backup_chip"
+    success, first, second, late = object(), object(), object(), object()
+    with patch("data_provider.realtime_types.time") as clock:
+        clock.time.return_value = 1000
+        for token in (success, first, second, late):
+            assert breaker.is_available(key, probe_token=token)
+        breaker.record_success(key, probe_token=success)
+        breaker.record_failure(key, probe_token=first)
+        breaker.record_failure(key, probe_token=first)  # A duplicate result must not count twice.
+        assert breaker.get_status()[key] == CircuitBreaker.CLOSED
+        breaker.record_failure(key, probe_token=second)
+        assert breaker.get_status()[key] == CircuitBreaker.OPEN
+
+        expired, current = object(), object()
+        clock.time.return_value = 1600
+        assert breaker.is_available(key, probe_token=expired)
+        clock.time.return_value = 2200
+        assert breaker.is_available(key, probe_token=current)
+        breaker.record_inconclusive(key, probe_token=expired)
+        assert breaker.get_status()[key] == CircuitBreaker.HALF_OPEN
+        assert not breaker.is_available(key)
+        breaker.record_success(key, probe_token=current)
+        breaker.record_failure(key, probe_token=late)
+        breaker.record_failure(key)  # Only one failure since recovery.
+        assert breaker.get_status()[key] == CircuitBreaker.CLOSED

@@ -3396,7 +3396,7 @@ class DataFetcherManager:
                         latency_ms=latency_ms,
                         record_count=1,
                     )
-                    circuit_breaker.record_success(source_key)
+                    circuit_breaker.record_success(source_key, probe_token=probe_token)
                     logger.info(f"[chip distribution] {stock_code} fetched (source: {fetcher_name})")
                     return chip
                 else:
@@ -3415,12 +3415,12 @@ class DataFetcherManager:
                             "[chip distribution] %s returned incomplete or placeholder fields, trying next source",
                             fetcher_name,
                         )
-                    # 空结果或占位结果：释放 HALF_OPEN 探测名额，避免卡死
-                    circuit_breaker.record_inconclusive(source_key)
+                    # 只有仍持有名额的半开探测返回空结果时，才重新冷却。
+                    circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
             except Exception as e:
                 if is_current_stock_cancelled():
                     if invoked:
-                        circuit_breaker.record_inconclusive(source_key)
+                        circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
                     else:
                         circuit_breaker.release_unused_probe(source_key, probe_token)
                     record_provider_run(
@@ -3440,7 +3440,7 @@ class DataFetcherManager:
                     error_message=error_reason,
                 )
                 logger.warning(f"[chip distribution] {fetcher_name} failed to fetch {stock_code}: {e}")
-                circuit_breaker.record_failure(source_key, str(e))
+                circuit_breaker.record_failure(source_key, str(e), probe_token=probe_token)
 
         if pending_failure is not None:
             record_provider_run(**pending_failure)
