@@ -63,7 +63,7 @@ class BacktestEngine:
             return True
         return normalized not in _LEGACY_PRE_V1_2_VERSIONS
 
-    # Operation advice keywords (Chinese + English)
+    # Operation advice keywords (Chinese + English + Korean)
     _BULLISH_KEYWORDS = (
         "买入",
         "加仓",
@@ -73,6 +73,7 @@ class BacktestEngine:
         "strong buy",
         "buy",
         "add",
+        "매수",
     )
     _BEARISH_KEYWORDS = (
         "卖出",
@@ -82,6 +83,9 @@ class BacktestEngine:
         "strong sell",
         "sell",
         "reduce",
+        "비중축소",
+        "비중 축소",
+        "매도",
     )
     _HOLD_KEYWORDS = (
         "持有",
@@ -92,11 +96,32 @@ class BacktestEngine:
         "range-bound watch",
         "shakeout watch",
         "hold and watch",
+        "보유",
+        "박스권 관망",
+        "흔들기 관찰",
     )
     _WAIT_KEYWORDS = (
         "观望",
         "等待",
         "wait",
+        "관망",
+    )
+
+    # Korean market-state terms that contain an action keyword but are not recommendations.
+    _KOREAN_NON_ACTION_TERMS = (
+        "과매수",
+        "과매도",
+        "매수세",
+        "매도세",
+    )
+
+    # Light verbs/nouns whose negation directly applies to the preceding action.
+    _KOREAN_NEGATION_CARRIERS = (
+        "추천",
+        "권장",
+        "고려",
+        "검토",
+        "주문",
     )
 
     # Negation prefixes (trailing spaces stripped for suffix-matching against prefix text).
@@ -546,15 +571,20 @@ class BacktestEngine:
                             break
                     continue
 
-            # For non-ASCII terms (Chinese), use substring matching to keep
-            # natural language phrasings like "建议买入" effective.
-            if re.search(r"[\u4e00-\u9fff]", keyword):
+            # For non-ASCII terms (Chinese/Korean), use substring matching to keep
+            # natural language phrases like "建议买入"/"분할 매수" effective.
+            if re.search(r"[\u4e00-\u9fff\uac00-\ud7a3]", keyword):
                 start = 0
                 while True:
                     match_idx = text.find(keyword, start)
                     if match_idx < 0:
                         break
-                    if not cls._is_negated(text[:match_idx], keyword):
+                    if cls._is_korean_non_action_term(text, match_idx, keyword):
+                        start = match_idx + len(keyword)
+                        continue
+                    if not cls._is_negated(text[:match_idx], keyword) and not cls._is_negated_after(
+                        text, match_idx, keyword
+                    ):
                         if best_pos is None or match_idx < best_pos:
                             best_pos = match_idx
                         break
@@ -562,6 +592,15 @@ class BacktestEngine:
                 continue
 
         return best_pos
+
+    @classmethod
+    def _is_korean_non_action_term(cls, text: str, match_idx: int, keyword: str) -> bool:
+        """Return whether a keyword occurrence is part of a Korean market-state term."""
+        for term in cls._KOREAN_NON_ACTION_TERMS:
+            offset = term.find(keyword)
+            if offset >= 0 and match_idx >= offset and text.startswith(term, match_idx - offset):
+                return True
+        return False
 
     @classmethod
     def _is_negated(cls, prefix: str, keyword: str) -> bool:
@@ -572,6 +611,10 @@ class BacktestEngine:
             return False
 
         if any(stripped.endswith(neg) for neg in cls._NEGATION_PATTERNS):
+            return True
+
+        if re.search(r"[\uac00-\ud7a3]", target) and re.search(r"(?:^|[^\uac00-\ud7a3])미$", stripped):
+            # Korean prefix negation: 미보유 / 미매수.
             return True
 
         # 限定“否定 + 动作动词”匹配，避免将“条件位否定”误伤核心建议意图。
@@ -603,6 +646,59 @@ class BacktestEngine:
                 return True
 
         return False
+
+    @classmethod
+    def _is_negated_after(cls, text: str, keyword_start: int, keyword: str) -> bool:
+        """Guard direct Korean postfix negation (e.g. ``매수하지 마세요``).
+
+        Only negation attached to the keyword applies, optionally after an
+        object/topic particle, a light verb such as ``추천``, or ``할 수 없``.
+        A marker in a later phrase, e.g. the ``금지`` in
+        ``매수 추천 추격 금지``, must not cancel the earlier action.
+        """
+        if not re.search(r"[\uac00-\ud7a3]", keyword):
+            return False
+        suffix = text[keyword_start + len(keyword): keyword_start + len(keyword) + 16]
+        boundary = re.search(r"[()\[\]{}.,，。;；:：!?！？\n\r]", suffix)
+        if boundary is not None:
+            suffix = suffix[:boundary.start()]
+        compact = re.sub(r"\s+", "", suffix)
+        particles = {"을", "를", "은", "는", "가", "이", "도"}
+        if compact[:1] in particles:
+            compact = compact[1:]
+        for carrier in cls._KOREAN_NEGATION_CARRIERS:
+            if compact.startswith(carrier):
+                compact = compact[len(carrier):]
+                if compact[:1] in particles:
+                    compact = compact[1:]
+                break
+        return compact.startswith(
+            (
+                "말고",
+                "하지마",
+                "하지말",
+                "하지않",
+                "안해",
+                "안하",
+                "안함",
+                "안됨",
+                "안돼",
+                "못해",
+                "못하",
+                "못함",
+                "못됨",
+                "할수없",
+                "불가",
+                "불필요",
+                "금지",
+                "자제",
+                "보류",
+                "중단",
+                "중지",
+                "지양",
+                "철회",
+            )
+        )
 
     @classmethod
     def _contains_keyword(cls, text: str, keyword: str) -> bool:

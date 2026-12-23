@@ -440,6 +440,144 @@ class BacktestEngineTestCase(unittest.TestCase):
             "not_down",
         )
 
+    def test_korean_operation_advice_uses_supported_action_semantics(self):
+        cases = (
+            ("적극 매수", "long", "up"),
+            ("매수", "long", "up"),
+            ("추가 매수", "long", "up"),
+            ("분할 매수", "long", "up"),
+            ("매수 추천", "long", "up"),
+            ("보유", "long", "not_down"),
+            ("보유 관찰", "long", "not_down"),
+            ("박스권 관망", "long", "not_down"),
+            ("흔들기 관찰", "long", "not_down"),
+            ("관망", "cash", "flat"),
+            ("비중축소", "cash", "down"),
+            ("비중 축소", "cash", "down"),
+            ("매도", "cash", "down"),
+            ("적극 매도", "cash", "down"),
+            ("비중축소/매도", "cash", "down"),
+            ("매도 고려", "cash", "down"),
+            # Localized risk-control suffixes must not hide the underlying label.
+            ("매수 (리스크 통제로 하향)", "long", "up"),
+            ("관망 (리스크 통제로 하향)", "cash", "flat"),
+            ("비중축소/매도 (리스크 통제로 하향)", "cash", "down"),
+            # Postfix Korean negation must not create a false signal.
+            ("매수하지 마세요", "cash", "flat"),
+            ("매도하지 마세요", "cash", "flat"),
+            ("매수 금지", "cash", "flat"),
+            ("매수 보류", "cash", "flat"),
+            ("매수 중지", "cash", "flat"),
+            ("매수 지양", "cash", "flat"),
+            ("보유하지 마세요", "cash", "flat"),
+            ("비중축소하지 마세요", "cash", "flat"),
+            ("매수할 수 없어요", "cash", "flat"),
+            ("매수하지 말고 관망", "cash", "flat"),
+            ("관망하지 말고 매수", "long", "up"),
+            ("매도하지 말고 보유", "long", "not_down"),
+            ("관망 후 매수", "cash", "flat"),
+            ("매수 후 관망", "long", "up"),
+            ("매수 말고 관망", "cash", "flat"),
+            ("관망 말고 매수", "long", "up"),
+            ("매수 불가", "cash", "flat"),
+            ("매수 안 함", "cash", "flat"),
+            ("미보유", "cash", "flat"),
+            ("미보유 관망", "cash", "flat"),
+            # A negation in a later parenthesis/clause must not cancel a valid signal.
+            ("매수 (추격 금지)", "long", "up"),
+            ("매수 추천, 추격 자제", "long", "up"),
+            ("보유 중, 매도 금지", "long", "not_down"),
+        )
+        for advice, expected_position, expected_direction in cases:
+            with self.subTest(advice=advice):
+                self.assertEqual(
+                    BacktestEngine.infer_position_recommendation(advice),
+                    expected_position,
+                )
+                self.assertEqual(
+                    BacktestEngine.infer_direction_expected(advice),
+                    expected_direction,
+                )
+
+    def test_korean_buy_advice_simulates_long_trade(self):
+        bars = self._bars(date(2024, 1, 1), [105], highs=[111], lows=[100])
+        result = BacktestEngine.evaluate_single(
+            operation_advice="매수",
+            analysis_date=date(2024, 1, 1),
+            start_price=100,
+            forward_bars=bars,
+            stop_loss=None,
+            take_profit=None,
+            config=EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0),
+        )
+        self.assertEqual(result["position_recommendation"], "long")
+        self.assertEqual(result["direction_expected"], "up")
+        self.assertEqual(result["simulated_entry_price"], 100.0)
+        self.assertAlmostEqual(result["simulated_return_pct"], 5.0)
+
+    def test_korean_negation_scope_is_direct(self):
+        cases = (
+            ("매수 추천 추격 금지", "long", "up"),
+            ("매수 추천 추격 자제", "long", "up"),
+            ("보유 유지 추가 매수 금지", "long", "not_down"),
+            ("매수 추천 손절 철회", "long", "up"),
+        )
+        for advice, expected_position, expected_direction in cases:
+            with self.subTest(advice=advice):
+                self.assertEqual(
+                    BacktestEngine.infer_position_recommendation(advice),
+                    expected_position,
+                )
+                self.assertEqual(
+                    BacktestEngine.infer_direction_expected(advice),
+                    expected_direction,
+                )
+
+        negative_cases = (
+            ("매수 추천하지 않음", "cash", "flat"),
+            ("매수는 추천하지 않음", "cash", "flat"),
+            ("매수 추천 철회", "cash", "flat"),
+        )
+        for advice, expected_position, expected_direction in negative_cases:
+            with self.subTest(advice=advice):
+                self.assertEqual(
+                    BacktestEngine.infer_position_recommendation(advice),
+                    expected_position,
+                )
+                self.assertEqual(
+                    BacktestEngine.infer_direction_expected(advice),
+                    expected_direction,
+                )
+
+    def test_korean_market_terms_are_not_action_signals(self):
+        for advice in ("과매수", "과매도", "매수세", "매도세"):
+            with self.subTest(advice=advice):
+                self.assertEqual(
+                    BacktestEngine.infer_position_recommendation(advice),
+                    "cash",
+                )
+                self.assertEqual(
+                    BacktestEngine.infer_direction_expected(advice),
+                    "flat",
+                )
+
+        cases = (
+            ("과매수 구간, 관망", "cash", "flat"),
+            ("과매도 구간, 매수 고려", "long", "up"),
+            ("매수세 약화, 관망", "cash", "flat"),
+            ("매도세 둔화, 매수 기회", "long", "up"),
+        )
+        for advice, expected_position, expected_direction in cases:
+            with self.subTest(advice=advice):
+                self.assertEqual(
+                    BacktestEngine.infer_position_recommendation(advice),
+                    expected_position,
+                )
+                self.assertEqual(
+                    BacktestEngine.infer_direction_expected(advice),
+                    expected_direction,
+                )
+
     def test_wait_then_buy_classified_as_cash(self):
         # "wait" matches first in priority order → cash
         pos = BacktestEngine.infer_position_recommendation("wait for a dip then buy")
