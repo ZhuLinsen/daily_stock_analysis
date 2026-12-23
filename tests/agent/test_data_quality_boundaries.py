@@ -22,6 +22,7 @@ from src.enums import ReportType
 from src.schemas.report_schema import AnalysisReportSchema
 from src.search_service import SearchResponse, SearchService
 from src.services.report_builder_service import build_analysis_report_payload
+from src.services.run_diagnostics import build_run_diagnostic_summary
 from src.stock_analyzer import TrendAnalysisResult
 
 
@@ -157,6 +158,24 @@ def test_agent_data_quality_boundaries(case):
     assert set(case["expected_disclosures"]) <= labels
     assert labels.isdisjoint(case["forbidden_claims"])
     assert "private provider detail" not in public.model_dump_json()
+
+    if "tool" in context or "search_skipped" in case["scenario_tags"]:
+        expected = {
+            "news: empty": ("degraded", "搜索无结果"),
+            "news: fetch_failed": ("degraded", "检索失败"),
+            "news: timeout": ("degraded", "检索超时"),
+        }
+        status, message = next(
+            (expected[item] for item in case["expected_disclosures"] if item in expected),
+            ("skipped", "未执行"),
+        )
+        assert saved["context_snapshot"]["news_result_count"] == 0
+        for snapshot in (saved["context_snapshot"], None):
+            summary = build_run_diagnostic_summary(context_snapshot=snapshot, raw_result=result.to_dict())
+            news = summary["components"]["news"]
+            assert news["status"] == status and message in news["message"]
+            assert news["details"]["record_count"] == 0
+            assert "private provider detail" not in summary["copy_text"]
 
     if "tool" in context:
         assert "private provider detail" not in messages[0]

@@ -2269,7 +2269,7 @@ class AnalysisResult:
     raw_response: Optional[str] = None  # 原始响应（调试用）
     search_performed: bool = False  # 是否执行了联网搜索
     # 新闻检索实际命中的条数。None 表示未执行检索（如未配置搜索渠道），
-    # 0 表示执行了检索但一条也没拿到；报告会针对两种原因使用不同披露文案。
+    # 0 也可能是 Agent 未调用搜索工具，需结合实际检索状态判断。
     news_result_count: Optional[int] = None
     # 旧历史记录未持久化 news_result_count，重建时必须与明确的 None 区分，
     # 否则会把未知旧数据误报成「未配置搜索渠道」。实时分析默认值始终可信。
@@ -2299,6 +2299,8 @@ class AnalysisResult:
     market_structure_context: Optional[Dict[str, Any]] = None
     # ========== 近期已确认 K 线形态证据（确定性引擎产出，不从模型输出反填）==========
     candlestick_patterns: List[Dict[str, str]] = field(default_factory=list)
+    # 仅在计数为 0 时记录检索状态，关闭上下文快照后仍可诊断。
+    news_search_status: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -2353,6 +2355,8 @@ class AnalysisResult:
             'model_used': self.model_used,
             'market_structure_context': self.market_structure_context,
         }
+        if self.news_search_status is not None:
+            payload['news_search_status'] = self.news_search_status
         normalized_patterns = normalize_candlestick_patterns(self.candlestick_patterns)
         if normalized_patterns:
             payload['candlestick_patterns'] = normalized_patterns
