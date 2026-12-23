@@ -113,9 +113,16 @@ class BacktestService:
         touched_codes: set[str] = set()
 
         results_to_save: List[BacktestResult] = []
+        expected_snapshots: Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]] = {}
 
         for analysis in candidates:
             processed += 1
+            if getattr(analysis, "id", None) is not None:
+                expected_snapshots[int(analysis.id)] = (
+                    getattr(analysis, "code", None),
+                    getattr(analysis, "query_id", None),
+                    getattr(analysis, "created_at", None),
+                )
             normalized_code = self._normalize_summary_code(analysis.code)
             if normalized_code:
                 touched_codes.add(normalized_code)
@@ -264,7 +271,11 @@ class BacktestService:
 
         saved = 0
         if results_to_save:
-            saved = self.repo.save_results_batch(results_to_save, replace_existing=force)
+            saved = self.repo.save_results_batch(
+                results_to_save,
+                replace_existing=force,
+                expected_snapshots=expected_snapshots,
+            )
 
         has_matching_analysis = False
         aligned_existing_result_dates = 0
@@ -712,7 +723,18 @@ class BacktestService:
             **identity_kwargs,
         )
         items = []
-        for result, stock_name, trend_prediction, _created_at, context_snapshot, raw_result, report_type, analysis_sentiment_score in rows:
+        for row_tuple in rows:
+            (
+                result,
+                stock_name,
+                trend_prediction,
+                created_at,
+                context_snapshot,
+                raw_result,
+                report_type,
+                analysis_sentiment_score,
+            ) = row_tuple[:8]
+            analysis_query_id = row_tuple[8] if len(row_tuple) > 8 else None
             summary = extract_market_phase_summary(context_snapshot)
             items.append(
                 self._result_to_dict(
@@ -724,6 +746,8 @@ class BacktestService:
                     raw_result=raw_result,
                     report_type=report_type,
                     analysis_sentiment_score=analysis_sentiment_score,
+                    analysis_created_at=created_at,
+                    analysis_query_id=analysis_query_id,
                 )
             )
         return {"total": total, "page": page, "limit": limit, "items": items}
@@ -904,6 +928,8 @@ class BacktestService:
                 Optional[str],
                 Optional[str],
                 Optional[int],
+                Optional[datetime],
+                Optional[str],
             ]
         ] = []
 
@@ -928,22 +954,35 @@ class BacktestService:
             if scanned > self.MAX_DYNAMIC_SUMMARY_ROWS:
                 raise ValueError("Phase-filtered results match too many rows; narrow the analysis date range or stock code.")
             sql_offset += len(batch)
-            for (
-                result,
-                stock_name,
-                trend_prediction,
-                _created_at,
-                context_snapshot,
-                raw_result,
-                report_type,
-                analysis_sentiment_score,
-            ) in batch:
+            for row_tuple in batch:
+                (
+                    result,
+                    stock_name,
+                    trend_prediction,
+                    created_at,
+                    context_snapshot,
+                    raw_result,
+                    report_type,
+                    analysis_sentiment_score,
+                ) = row_tuple[:8]
+                analysis_query_id = row_tuple[8] if len(row_tuple) > 8 else None
                 summary = extract_market_phase_summary(context_snapshot)
                 bucket = self._phase_bucket_from_summary(summary)
                 if bucket != phase_bucket:
                     continue
                 if matched_total >= page_offset and len(page_rows) < limit:
-                    page_rows.append((result, stock_name, trend_prediction, summary, bucket, raw_result, report_type, analysis_sentiment_score))
+                    page_rows.append((
+                        result,
+                        stock_name,
+                        trend_prediction,
+                        summary,
+                        bucket,
+                        raw_result,
+                        report_type,
+                        analysis_sentiment_score,
+                        created_at,
+                        analysis_query_id,
+                    ))
                 matched_total += 1
             if len(batch) < batch_limit:
                 break
@@ -958,8 +997,21 @@ class BacktestService:
                 raw_result=raw_result,
                 report_type=report_type,
                 analysis_sentiment_score=analysis_sentiment_score,
+                analysis_created_at=created_at,
+                analysis_query_id=analysis_query_id,
             )
-            for result, stock_name, trend_prediction, summary, bucket, raw_result, report_type, analysis_sentiment_score in page_rows
+            for (
+                result,
+                stock_name,
+                trend_prediction,
+                summary,
+                bucket,
+                raw_result,
+                report_type,
+                analysis_sentiment_score,
+                created_at,
+                analysis_query_id,
+            ) in page_rows
         ]
         return {"total": matched_total, "page": page, "limit": limit, "items": items}
 
@@ -1117,9 +1169,21 @@ class BacktestService:
         raw_result: Optional[Any] = None,
         report_type: Optional[str] = None,
         analysis_sentiment_score: Optional[int] = None,
+        analysis_created_at: Optional[datetime] = None,
+        analysis_query_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         parsed_raw_result = parse_json_field(raw_result)
         raw = parsed_raw_result if isinstance(parsed_raw_result, dict) else {}
+        serialized_analysis_created_at = (
+            analysis_created_at.astimezone().isoformat()
+            if isinstance(analysis_created_at, datetime)
+            else None
+        )
+        normalized_analysis_query_id = (
+            str(analysis_query_id).strip() or None
+            if analysis_query_id is not None
+            else None
+        )
         action_fields = build_action_fields(
             operation_advice=raw.get("operation_advice") or row.operation_advice,
             explicit_action=raw.get("action"),
@@ -1135,6 +1199,8 @@ class BacktestService:
         )
         return {
             "analysis_history_id": row.analysis_history_id,
+            "analysis_query_id": normalized_analysis_query_id,
+            "analysis_created_at": serialized_analysis_created_at,
             "code": row.code,
             "stock_name": stock_name,
             "analysis_date": row.analysis_date.isoformat() if row.analysis_date else None,
