@@ -3993,6 +3993,8 @@ class BacktestServiceTestCase(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "two_conn_backtest.db")
+            # Release the fixture database before switching the singleton to another file.
+            DatabaseManager.reset_instance()
             file_db = DatabaseManager(db_url=f"sqlite:///{db_path}")
             try:
                 created_v1 = datetime(2024, 2, 1, 15, 0, 0)
