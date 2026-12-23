@@ -771,6 +771,12 @@ describe('SettingsPage', () => {
     await waitFor(() => expect(setActiveCategory).toHaveBeenCalledWith('system'));
     expect(await screen.findByText('桌面端更新')).toBeInTheDocument();
     await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+    const versionAnchor = document.getElementById('desktop-version-info');
+    expect(versionAnchor?.className).toContain('scroll-mt-20');
+    expect(versionAnchor?.className).toContain('lg:scroll-mt-16');
+    const stickySidebar = document.querySelector('aside');
+    expect(stickySidebar?.className).toContain('lg:top-16');
+    expect(stickySidebar?.className).not.toContain('lg:top-4');
   });
 
   it('keeps first-run setup summary neutral while setup status is loading', async () => {

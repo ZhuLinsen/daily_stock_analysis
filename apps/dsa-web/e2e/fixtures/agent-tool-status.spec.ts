@@ -63,8 +63,15 @@ for (const width of [390, 1280]) {
     const last = page.getByText('观察记录 36', { exact: true });
     await expect(last).toBeInViewport();
     // A trial click performs the hit test without sending a real notification.
-    await page.getByRole('button', { name: '发送到已配置的通知机器人/邮箱' }).click({ trial: true });
+    const utilityBar = page.getByTestId('shell-utility-bar');
+    const sendNotificationButton = page.getByRole('button', { name: '发送到已配置的通知机器人/邮箱' });
+    await sendNotificationButton.click({ trial: true });
     await page.getByRole('button', { name: '导出会话为 Markdown 文件' }).click({ trial: true });
+    const barBox = await utilityBar.boundingBox();
+    const sendBox = await sendNotificationButton.boundingBox();
+    expect(barBox).not.toBeNull();
+    expect(sendBox).not.toBeNull();
+    expect(barBox!.y + barBox!.height).toBeLessThanOrEqual(sendBox!.y + 1);
     const viewport = page.getByTestId('chat-message-scroll');
     await viewport.evaluate((node) => node.scrollTo({ top: 100, behavior: 'instant' }));
     const jump = page.getByRole('button', { name: '回到底部' });

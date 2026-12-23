@@ -1636,7 +1636,7 @@ const SettingsPage: React.FC = () => {
         <SettingsLoading />
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
-          <aside className="lg:sticky lg:top-4 lg:self-start">
+          <aside className="lg:sticky lg:top-16 lg:self-start">
             <SettingsCategoryNav
               categories={categories}
               itemsByCategory={itemsByCategory}
@@ -1775,7 +1775,7 @@ const SettingsPage: React.FC = () => {
               </div>
             ) : null}
             {!trimmedSearchQuery && activeCategory === 'system' ? (
-              <div id="desktop-version-info">
+              <div id="desktop-version-info" className="scroll-mt-20 lg:scroll-mt-16">
               <SettingsSectionCard
                 title={t('settings.versionInfo')}
                 description={t('settings.versionInfoDescription')}
