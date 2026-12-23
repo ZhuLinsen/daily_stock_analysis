@@ -123,6 +123,34 @@ def test_volume_analysis_keeps_other_metrics(call_tool, daily_bars, closes, volu
     assert result["pattern"]
 
 
+def test_volume_analysis_uses_full_twenty_day_baseline_when_request_window_is_shorter(
+    monkeypatch,
+):
+    from src.agent.tools.analysis_tools import _handle_get_volume_analysis
+
+    volumes = [100.0] * 40 + [775.0] * 15 + [100.0] * 5
+    frame = pd.DataFrame(
+        {
+            "date": [d.date() for d in pd.bdate_range("2024-01-01", periods=60)],
+            "open": [10.0] * 60,
+            "high": [11.0] * 60,
+            "low": [9.0] * 60,
+            "close": [10.0 + i * 0.01 for i in range(60)],
+            "volume": volumes,
+        }
+    )
+    monkeypatch.setattr(
+        "src.services.history_loader.load_history_df",
+        lambda *args, **kwargs: (frame.copy(), "test"),
+    )
+
+    result = _handle_get_volume_analysis("600519", days=5)
+
+    baseline = sum(volumes[-20:]) / 20
+    assert result["avg_volume_20d"] == round(baseline, 0)
+    assert result["volume_ratio_vs_20d"] == round(volumes[-1] / baseline, 2)
+
+
 @pytest.mark.parametrize(("prior", "current", "expected"), [
     (0, 20, None), (-1, 20, None), (0, 0, None), (10, 20, 2.0), (10, 0, 0.0),
 ])
