@@ -563,6 +563,31 @@ class PortfolioServiceTestCase(unittest.TestCase):
         self.assertEqual(snapshot["accounts"][0]["total_market_value"], 0.0)
         self.assertEqual(snapshot["accounts"][0]["unrealized_pnl"], 0.0)
 
+    def test_cost_precision_after_fees_split_and_partial_sale(self) -> None:
+        account = self.service.create_account(name="Replay", broker="Demo", market="cn", base_currency="CNY")
+        key = {"account_id": account["id"], "symbol": "600519", "market": "cn", "currency": "CNY"}
+        self.service.record_trade(
+            **key, trade_date=date(2026, 1, 2), side="buy", quantity=3, price=14.19, fee=0.02, tax=0.01,
+        )
+        self.service.record_corporate_action(
+            **key, effective_date=date(2026, 1, 3), action_type="split_adjustment", split_ratio=2,
+        )
+        day = date(2026, 1, 5)
+        self.service.record_trade(**key, trade_date=day, side="sell", quantity=3, price=8)
+        self._save_close("600519", day, 6.39)
+        for method in ("fifo", "avg"):
+            with self.subTest(method=method):
+                snapshot = self.service.get_portfolio_snapshot(
+                    account_id=account["id"], as_of=day, cost_method=method,
+                    include_realtime=False, unrounded_prices=True,
+                )
+                replay = snapshot["accounts"][0]
+                position = replay["positions"][0]
+                self.assertEqual(position["quantity"], 3)
+                self.assertEqual(position["avg_cost"], 7.10)
+                self.assertEqual(position["total_cost"], 21.30)
+                self.assertEqual(replay["realized_pnl"], 2.70)
+
     def test_snapshot_fifo_vs_avg_on_partial_sell(self) -> None:
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
         aid = account["id"]

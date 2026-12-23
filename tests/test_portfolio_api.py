@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 import src.auth as auth
 from api.app import create_app
 from src.config import Config
+from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
 from src.services.portfolio_service import PortfolioBusyError, PortfolioService
 from src.storage import DatabaseManager
 
@@ -450,6 +451,47 @@ class PortfolioApiTestCase(unittest.TestCase):
             payload = list_resp.json()
             self.assertEqual(payload["total"], 0)
             self.assertEqual(payload["items"], [])
+
+    def test_stop_loss_at_exact_threshold_after_cost_replay(self) -> None:
+        day = date.today()
+        account = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Replay", "market": "cn", "base_currency": "CNY"},
+        )
+        self.assertEqual(account.status_code, 200, account.text)
+        account_id = account.json()["id"]
+        trade = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id, "symbol": "600519", "trade_date": day.isoformat(),
+                "side": "buy", "quantity": 3, "price": 7.10, "market": "cn", "currency": "CNY",
+            },
+        )
+        self.assertEqual(trade.status_code, 200, trade.text)
+        self._save_close("600519", day, 6.39)
+        with patch.multiple(
+            Config.get_instance(),
+            portfolio_risk_stop_loss_alert_pct=10.0,
+            portfolio_risk_stop_loss_near_ratio=0.8,
+        ), patch(
+            "src.services.portfolio_risk_service.PortfolioRiskService._fetch_belong_boards", return_value=[]
+        ), patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)):
+            for method in ("fifo", "avg"):
+                with self.subTest(cost_method=method):
+                    response = self.client.get(
+                        "/api/v1/portfolio/risk",
+                        params={"account_id": account_id, "cost_method": method, "include_realtime": False},
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    stop_loss = response.json()["stop_loss"]
+                    self.assertEqual(stop_loss["items"][0]["loss_pct"], 10.0)
+                    self.assertEqual(stop_loss["triggered_count"], 1)
+                    self.assertTrue(stop_loss["items"][0]["is_triggered"])
+            alert = evaluate_portfolio_risk_alert(PortfolioRiskAlert(
+                target_scope="portfolio_account", target=str(account_id),
+                alert_type="portfolio_stop_loss", parameters={"mode": "breach"},
+            ))
+            self.assertTrue(alert["triggered"])
 
     def test_risk_stop_loss_precision_at_breach(self) -> None:
         day = date(2026, 1, 5)

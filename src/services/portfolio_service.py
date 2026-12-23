@@ -10,6 +10,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from sqlalchemy.exc import IntegrityError
@@ -97,8 +98,8 @@ class PortfolioOversellError(ValueError):
 
 @dataclass
 class _AvgState:
-    quantity: float = 0.0
-    total_cost: float = 0.0
+    quantity: Decimal = Decimal(0)
+    total_cost: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -1079,7 +1080,7 @@ class PortfolioService:
                     continue
                 for lot in fifo_lots:
                     lot["remaining_quantity"] *= split_ratio
-                avg_state.quantity *= split_ratio
+                avg_state.quantity *= Decimal(str(split_ratio))
                 continue
 
             qty = float(event.quantity or 0.0)
@@ -1088,7 +1089,7 @@ class PortfolioService:
             side = (event.side or "").strip().lower()
             if side == "buy":
                 fifo_lots.append({"remaining_quantity": qty, "unit_cost": 0.0})
-                avg_state.quantity += qty
+                avg_state.quantity += Decimal(str(qty))
                 continue
             if side != "sell":
                 raise ValueError(f"Unsupported trade side: {event.side}")
@@ -1160,8 +1161,11 @@ class PortfolioService:
                 side = (event.side or "").lower().strip()
                 if side == "buy":
                     cash_balances[key[2]] -= (gross + fee + tax)
+                    # Preserve decimal trade inputs through weighted cost calculation.
+                    bought = Decimal(str(qty))
+                    purchase_cost = bought * Decimal(str(price)) + Decimal(str(fee)) + Decimal(str(tax))
                     if cost_method == "fifo":
-                        unit_cost = (gross + fee + tax) / qty
+                        unit_cost = purchase_cost / bought
                         fifo_lots[key].append(
                             {
                                 "symbol": key[0],
@@ -1175,8 +1179,8 @@ class PortfolioService:
                         )
                     else:
                         state = avg_state[key]
-                        state.quantity += qty
-                        state.total_cost += (gross + fee + tax)
+                        state.quantity += bought
+                        state.total_cost += purchase_cost
                 elif side == "sell":
                     cash_balances[key[2]] += (gross - fee - tax)
                     proceeds_net = gross - fee - tax
@@ -1251,10 +1255,10 @@ class PortfolioService:
                     if cost_method == "fifo":
                         for lot in fifo_lots[key]:
                             lot["remaining_quantity"] *= split_ratio
-                            lot["unit_cost"] /= split_ratio
+                            lot["unit_cost"] /= Decimal(str(split_ratio))
                     else:
                         state = avg_state[key]
-                        state.quantity *= split_ratio
+                        state.quantity *= Decimal(str(split_ratio))
                 else:
                     raise ValueError(f"Unsupported corporate action type: {event.action_type}")
 
@@ -1380,11 +1384,17 @@ class PortfolioService:
 
             if cost_method == "fifo":
                 active_lots = [lot for lot in fifo_lots[key] if lot["remaining_quantity"] > EPS]
-                qty = sum(float(lot["remaining_quantity"]) for lot in active_lots)
-                if qty <= EPS:
+                quantity = Decimal(0)
+                cost = Decimal(0)
+                for lot in active_lots:
+                    remaining = Decimal(str(lot["remaining_quantity"]))
+                    quantity += remaining
+                    cost += remaining * lot["unit_cost"]
+                if quantity <= EPS:
                     continue
-                total_cost = sum(float(lot["remaining_quantity"]) * float(lot["unit_cost"]) for lot in active_lots)
-                avg_cost = total_cost / qty
+                qty = float(quantity)
+                total_cost = float(cost)
+                avg_cost = float(cost / quantity)
                 lot_rows.extend(active_lots)
             else:
                 state = avg_state[key]
@@ -1392,7 +1402,7 @@ class PortfolioService:
                 total_cost = float(state.total_cost)
                 if qty <= EPS:
                     continue
-                avg_cost = total_cost / qty
+                avg_cost = float(state.total_cost / state.quantity)
                 lot_rows.append(
                     {
                         "symbol": symbol,
@@ -1734,12 +1744,12 @@ class PortfolioService:
         symbol: str,
         trade_date: Optional[date] = None,
     ) -> float:
-        if state.quantity + EPS < quantity:
+        if float(state.quantity) + EPS < quantity:
             raise PortfolioOversellError(
                 symbol=symbol,
                 trade_date=trade_date,
                 requested_quantity=quantity,
-                available_quantity=state.quantity,
+                available_quantity=float(state.quantity),
             )
         if state.quantity <= EPS:
             raise PortfolioOversellError(
@@ -1749,13 +1759,14 @@ class PortfolioService:
                 available_quantity=0.0,
             )
         avg_cost = state.total_cost / state.quantity
-        cost_basis = avg_cost * quantity
-        state.quantity -= quantity
+        sold = Decimal(str(quantity))
+        cost_basis = avg_cost * sold
+        state.quantity -= sold
         state.total_cost -= cost_basis
         if state.quantity <= EPS:
-            state.quantity = 0.0
-            state.total_cost = 0.0
-        return cost_basis
+            state.quantity = Decimal(0)
+            state.total_cost = Decimal(0)
+        return float(cost_basis)
 
     @staticmethod
     def _held_quantity(
