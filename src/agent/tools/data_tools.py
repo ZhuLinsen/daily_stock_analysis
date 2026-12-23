@@ -275,6 +275,22 @@ def _compact_portfolio_risk(risk: dict, top_n: int = 10) -> dict:
 
 def _handle_get_realtime_quote(stock_code: str) -> dict:
     """Get real-time stock quote."""
+    from zoneinfo import ZoneInfo
+    from src.core.intraday_volume import (
+        _US_TZ,
+        aligned_quote_fields,
+        build_ineligible_us_quote_metadata,
+        extract_quote_session_date,
+        resolve_agent_tool_market,
+    )
+    from src.core.trading_calendar import (
+        MARKET_TIMEZONE,
+        get_effective_trading_date,
+        get_market_now,
+        is_session_daily_bar_unclosed,
+    )
+    from src.services.history_loader import agent_intraday_volume_context
+
     manager = _get_fetcher_manager()
     target = get_tool_analysis_target(stock_code)
     quote = manager.get_realtime_quote(stock_code, **({"analysis_target": target} if target is not None else {}))
@@ -283,6 +299,98 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
             "error": f"No realtime quote available for {stock_code}",
             "retriable": False,
             "note": "All data sources unavailable (network or circuit-breaker). Skip this tool and proceed with historical data only.",
+        }
+
+    scoped_ctx = agent_intraday_volume_context(stock_code)
+    scoped_has_intraday_basis = bool(
+        isinstance(scoped_ctx, dict)
+        and scoped_ctx.get("basis") in ("intraday_rvol_5d", "intraday_unavailable")
+    )
+    market = resolve_agent_tool_market(stock_code, analysis_target=target, quote=quote)
+    tz_name = MARKET_TIMEZONE.get(market or "")
+    quote_tz = _US_TZ if (scoped_has_intraday_basis or market == "us") else (ZoneInfo(tz_name) if tz_name else _US_TZ)
+    q_date = extract_quote_session_date(quote, market_tz=quote_tz)
+
+    aligned_fields: Dict[str, Any] = {}
+    is_stale_for_session = False
+    is_unverified_for_session = False
+    target_session_date: Optional[str] = None
+
+    if scoped_has_intraday_basis:
+        target_session_date = extract_quote_session_date(
+            {"session_date": scoped_ctx.get("session_date")},
+            market_tz=_US_TZ,
+        ) or get_market_now("us").date().isoformat()
+        aligned_fields = aligned_quote_fields(scoped_ctx, quote=quote)
+        if aligned_fields:
+            if aligned_fields.get("volume_ratio") is None:
+                aligned_fields["volume_ratio_suppressed"] = True
+        elif q_date is not None and q_date != target_session_date:
+            is_stale_for_session = True
+        else:
+            is_unverified_for_session = True
+    elif market == "us":
+        us_now = get_market_now("us")
+        if is_session_daily_bar_unclosed("us", market_now=us_now):
+            target_session_date = us_now.date().isoformat()
+            if q_date == target_session_date:
+                aligned_fields = {
+                    "volume_ratio": None,
+                    "volume_ratio_basis": "intraday_unavailable",
+                    "volume_ratio_session_date": q_date,
+                    "volume_ratio_suppressed": True,
+                }
+            elif q_date is not None and q_date != target_session_date:
+                is_stale_for_session = True
+            else:
+                is_unverified_for_session = True
+        else:
+            effective_session_date = get_effective_trading_date("us", current_time=us_now).isoformat()
+            if q_date is not None and q_date < effective_session_date:
+                target_session_date = effective_session_date
+                is_stale_for_session = True
+
+    optional_meta: Dict[str, Any] = {}
+    if q_date is not None:
+        optional_meta["resolved_quote_date"] = q_date
+    for meta_attr in ("fetched_at", "is_stale", "stale_seconds", "fallback_from"):
+        meta_val = getattr(quote, meta_attr, None)
+        if meta_val is not None:
+            optional_meta[meta_attr] = meta_val
+
+    source_name = quote.source.value if hasattr(quote.source, "value") else str(quote.source)
+    if is_stale_for_session or is_unverified_for_session:
+        eligibility_meta = build_ineligible_us_quote_metadata(
+            target_session_date=target_session_date,
+            resolved_quote_date=q_date,
+            is_stale_for_session=is_stale_for_session,
+            is_unverified_for_session=is_unverified_for_session,
+        )
+        return {
+            "code": quote.code,
+            "name": quote.name,
+            "price": None,
+            "change_pct": None,
+            "change_amount": None,
+            "volume": None,
+            "amount": None,
+            "volume_ratio": None,
+            "turnover_rate": None,
+            "amplitude": None,
+            "open": None,
+            "high": None,
+            "low": None,
+            "pre_close": None,
+            "pe_ratio": None,
+            "pb_ratio": None,
+            "total_mv": None,
+            "circ_mv": None,
+            "change_60d": None,
+            "quote_date": getattr(quote, "quote_date", None),
+            "provider_timestamp": getattr(quote, "provider_timestamp", None),
+            **optional_meta,
+            **eligibility_meta,
+            "source": source_name,
         }
 
     return {
@@ -294,6 +402,7 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         "volume": quote.volume,
         "amount": quote.amount,
         "volume_ratio": quote.volume_ratio,
+        **aligned_fields,
         "turnover_rate": quote.turnover_rate,
         "amplitude": quote.amplitude,
         "open": quote.open_price,
@@ -305,7 +414,10 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         "total_mv": quote.total_mv,
         "circ_mv": quote.circ_mv,
         "change_60d": quote.change_60d,
-        "source": quote.source.value if hasattr(quote.source, 'value') else str(quote.source),
+        "quote_date": getattr(quote, "quote_date", None),
+        "provider_timestamp": getattr(quote, "provider_timestamp", None),
+        **optional_meta,
+        "source": source_name,
     }
 
 
@@ -474,6 +586,70 @@ def _handle_get_analysis_context(stock_code: str) -> dict:
 
     if context is None:
         return {"error": f"No analysis context in DB for {stock_code}"}
+
+    from datetime import date as _date
+    from src.core.intraday_volume import (
+        clamp_db_analysis_context_to_cutoff,
+        parse_iso_datetime,
+        sanitize_intraday_analysis_context,
+    )
+    from src.services.history_loader import agent_intraday_volume_context, get_frozen_target_date
+
+    from src.storage import DatabaseManager
+
+    scoped_intraday_ctx = agent_intraday_volume_context(stock_code)
+    frozen = get_frozen_target_date()
+    today_obj = context.get("today") if isinstance(context, dict) else None
+    today_marked_unclosed = bool(
+        isinstance(today_obj, dict)
+        and (today_obj.get("is_partial_bar") is True or today_obj.get("isPartialBar") is True)
+    )
+    if scoped_intraday_ctx is None:
+        unclosed_cutoff = None
+        if frozen is None:
+            from src.agent.tools.analysis_tools import _resolve_unclosed_cutoff_date
+
+            unclosed_cutoff = _resolve_unclosed_cutoff_date(stock_code)
+        max_closed = frozen if frozen is not None else (unclosed_cutoff if unclosed_cutoff is not None else _date.max)
+        strict_clamp = bool(
+            isinstance(db, DatabaseManager)
+            or frozen is not None
+            or unclosed_cutoff is not None
+            or today_marked_unclosed
+        )
+        if strict_clamp:
+            context = clamp_db_analysis_context_to_cutoff(
+                db,
+                stock_code,
+                context,
+                max_closed_date=max_closed,
+                allow_session_date=None,
+                enforce_strict=True,
+            )
+            if context is None:
+                return {"error": f"No closed analysis context in DB for {stock_code}"}
+    else:
+        allowed_session: Optional[_date] = None
+        raw_sd = scoped_intraday_ctx.get("session_date")
+        if isinstance(raw_sd, str) and len(raw_sd.strip()) >= 10:
+            try:
+                allowed_session = _date.fromisoformat(raw_sd.strip()[:10])
+            except ValueError:
+                allowed_session = None
+        scoped_cutoff = parse_iso_datetime(scoped_intraday_ctx.get("cutoff_time"))
+        if frozen is not None:
+            context = clamp_db_analysis_context_to_cutoff(
+                db,
+                stock_code,
+                context,
+                max_closed_date=frozen,
+                allow_session_date=allowed_session,
+                max_updated_at=scoped_cutoff,
+                enforce_strict=True,
+            )
+            if context is None:
+                return {"error": f"No analysis context in DB for {stock_code}"}
+        context = sanitize_intraday_analysis_context(context, scoped_intraday_ctx)
 
     # Return safely serializable version (remove raw_data to save tokens)
     safe_context = {}

@@ -6,6 +6,10 @@ from src.llm.response_content import strip_leading_think_wrapper
 @pytest.mark.parametrize(
     ("response", "expected"),
     [
+        ('<reasoning>first\nsecond</reasoning>\n{"ok":true}', '{"ok":true}'),
+        ("<reasoning>partial", "<reasoning>partial"),
+        ("<reasoning>one</think>two", "<reasoning>one</think>two"),
+        ('{"a":"<reasoning>text</reasoning>"}', '{"a":"<reasoning>text</reasoning>"}'),
         (
             "<THINK>internal reasoning</THINK>\n{\"status\":\"ok\"}",
             '{"status":"ok"}',

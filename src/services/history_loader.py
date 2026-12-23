@@ -145,16 +145,46 @@ def _history_code_candidates(stock_code: str, stock_identity=None) -> Tuple[List
 _unverified_volume_code: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "_unverified_volume_code", default=None,
 )
+_intraday_volume_scope: contextvars.ContextVar[Optional[Tuple[str, Dict[str, Any]]]] = contextvars.ContextVar(
+    "_intraday_volume_scope", default=None,
+)
 
 
 @contextmanager
-def agent_volume_scope(stock_code: str, *, unverified: bool) -> Iterator[None]:
-    """Limit an overlay's volume warning to the current Agent execution."""
+def agent_volume_scope(
+    stock_code: str,
+    *,
+    unverified: bool,
+    intraday_volume_context: Optional[Dict[str, Any]] = None,
+) -> Iterator[None]:
+    """Limit an overlay's volume warning/intraday context to the current Agent execution."""
     token = _unverified_volume_code.set(stock_code if unverified else None)
+    intraday_token = _intraday_volume_scope.set(
+        (stock_code, dict(intraday_volume_context))
+        if isinstance(intraday_volume_context, dict)
+        else None
+    )
     try:
         yield
     finally:
+        _intraday_volume_scope.reset(intraday_token)
         _unverified_volume_code.reset(token)
+
+
+def agent_intraday_volume_context(stock_code: str) -> Optional[Dict[str, Any]]:
+    """Return scoped intraday volume context when ``stock_code`` matches the active Agent scope."""
+    scoped = _intraday_volume_scope.get()
+    if scoped is None:
+        return None
+    scoped_code, ctx = scoped
+    if scoped_code == stock_code:
+        return dict(ctx)
+    from src.agent.tools.execution import get_tool_stock_identity
+
+    _, current = _history_code_candidates(stock_code, get_tool_stock_identity(stock_code))
+    if current == _history_code_candidates(scoped_code)[1]:
+        return dict(ctx)
+    return None
 
 
 def agent_volume_unverified(stock_code: str) -> bool:
@@ -203,15 +233,13 @@ def _bar_date(bar: Any) -> date:
 
 def closed_agent_bars(stock_code: str, df: pd.DataFrame) -> pd.DataFrame:
     """Verify the exchange cutoff even when a provider ignores the requested end date."""
-    from data_provider.base import normalize_stock_code
     from src.core.candlestick_patterns import _coerce_bar_date as parse_date, _is_explicitly_unclosed_row
+    from src.core.intraday_volume import resolve_agent_tool_market
     from src.core.trading_calendar import (
-        build_market_phase_context, get_market_for_stock, resolve_pattern_closed_through,
+        build_market_phase_context, resolve_pattern_closed_through,
     )
 
-    market = get_market_for_stock(normalize_stock_code(stock_code))
-    if not market and stock_code.strip().lower().startswith(("sh", "sz", "csi")):
-        market = "cn"
+    market = resolve_agent_tool_market(stock_code)
     if not market or "date" not in df.columns:
         return df.iloc[:0]
     cutoff = resolve_pattern_closed_through(
@@ -447,10 +475,44 @@ def load_history_df(
         if df is not None and not df.empty:
             fetched_latest_date = date.min
             if "date" in df.columns:
-                parsed_dates = pd.to_datetime(df["date"], errors="coerce").dt.date
-                valid_dates = parsed_dates.dropna()
+                from src.core.intraday_volume import normalize_daily_bar_dates, resolve_agent_tool_market
+                from src.core.trading_calendar import (
+                    build_market_phase_context,
+                    get_market_now,
+                    is_session_daily_bar_unclosed,
+                    resolve_pattern_closed_through,
+                )
+
+                norm_dates = normalize_daily_bar_dates(df["date"])
+                valid_dates = norm_dates.dropna()
                 if not valid_dates.empty:
-                    fetched_latest_date = valid_dates.max()
+                    fetched_latest_date = valid_dates.iloc[-1].date() if len(valid_dates) == 1 else max(ts.date() for ts in valid_dates)
+                mkt = resolve_agent_tool_market(stock_code, analysis_target=analysis_target)
+                if mkt:
+                    mkt_now = get_market_now(mkt)
+                    if is_session_daily_bar_unclosed(mkt, market_now=mkt_now):
+                        cal_cutoff = resolve_pattern_closed_through(
+                            build_market_phase_context(market=mkt, current_time=mkt_now),
+                            frozen_target=get_frozen_target_date(),
+                        )
+                        max_closed = mkt_now.date() - timedelta(days=1)
+                        if cal_cutoff is not None and cal_cutoff < max_closed:
+                            max_closed = cal_cutoff
+                        unclosed_mask = norm_dates.notna() & (norm_dates.dt.date > max_closed)
+                        if bool(unclosed_mask.any()):
+                            df = df.copy()
+                            existing_partial = (
+                                df["is_partial_bar"].fillna(False).astype(bool)
+                                if "is_partial_bar" in df.columns
+                                else pd.Series(False, index=df.index)
+                            )
+                            df["is_partial_bar"] = existing_partial | unclosed_mask
+                            if "volume_ratio" in df.columns:
+                                vr_list = [
+                                    None if is_unc else finite_volume_ratio(val)
+                                    for val, is_unc in zip(df["volume_ratio"].tolist(), unclosed_mask.tolist())
+                                ]
+                                df["volume_ratio"] = pd.Series(vr_list, index=df.index, dtype=object)
             if not df.empty and (
                 db_df is None
                 or (fetched_latest_date, len(df)) >= (db_latest_date, len(db_df))

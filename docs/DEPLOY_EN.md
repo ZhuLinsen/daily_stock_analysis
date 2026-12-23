@@ -147,7 +147,9 @@ cd /opt/stock-analyzer
 pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
-> **Zero Extra LLM SDK Dependencies**: OpenAI, Anthropic, Gemini, DeepSeek, Azure OpenAI/Foundry, Cohere, Vertex AI Express, Ollama, and arbitrary third-party relays run natively on `httpx` using only `requirements.txt`. Install `pip install google-auth` only if you use Google Vertex AI with GCP ADC / Service Account credentials; for AWS Bedrock / SageMaker, connect through an OpenAI-compatible endpoint or relay (`LLM_CHANNELS=custom`).
+> **LLM dependencies** — Installing `requirements.txt` enables native `httpx` access to OpenAI, Anthropic, Gemini, DeepSeek, Azure OpenAI/Foundry, Cohere, Vertex AI Express, Amazon Bedrock, Ollama and third-party relays. Run `pip install google-auth` if you use Google Vertex AI with GCP ADC or service account credentials.
+>
+> **AWS** — For direct Bedrock Runtime or Mantle access, set `AWS_REGION` and `AWS_BEARER_TOKEN_BEDROCK`. Install `botocore>=1.39` for IAM or streamed InvokeModel and Converse calls. To use IAM SigV4, omit the API key and set `BEDROCK_USE_AWS_CREDENTIALS=true`. SageMaker requires an OpenAI-compatible gateway via `LLM_CHANNELS=custom`.
 
 ### 3. Configure Environment Variables
 
@@ -435,6 +437,21 @@ Add these Secrets:
 | `GEMINI_MODEL` | Model name (default gemini-4-hydrogen) | Optional |
 
 > *Note: Configure at least one notification channel, multiple channels supported for simultaneous push
+
+##### Amazon Bedrock example
+
+The default workflow does not pass `AWS_REGION` or `AWS_BEARER_TOKEN_BEDROCK` to the analysis job. Use the existing `custom` channel. Save the Bedrock API key as a repository **Secret** named `LLM_CUSTOM_API_KEY`. Under **Variables**, add each of the following as a separate repository variable.
+
+```dotenv
+LLM_CHANNELS=custom
+LLM_CUSTOM_PROTOCOL=openai
+LLM_CUSTOM_API_SURFACE=responses
+LLM_CUSTOM_BASE_URL=https://bedrock-mantle.us-east-1.api.aws/v1
+LLM_CUSTOM_MODELS=bedrock_mantle/openai.gpt-5.4
+LITELLM_MODEL=bedrock_mantle/openai.gpt-5.4
+```
+
+This example uses Responses on Mantle. Choose a region and model available to your account and keep `LITELLM_MODEL` identical to the channel model. If you already use other channels, append `custom` to the `LLM_CHANNELS` list.
 
 #### 3. Verify Workflow File
 

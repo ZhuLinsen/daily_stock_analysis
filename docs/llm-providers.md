@@ -26,7 +26,9 @@
 | Azure OpenAI / Foundry | —（环境变量直连） | `azure` / `azure_ai` | `AZURE_API_BASE` | `azure/<deployment>`、`azure_ai/<model>` |
 | Cohere | —（环境变量直连） | `cohere` | 默认官方兼容入口 | `cohere/command-a-03-2025` |
 | Google Vertex AI | —（Express Key 或 ADC） | `vertex_ai` | 自动按区域拼接 | `vertex_ai/gemini-4-hydrogen`、`vertex_ai/claude-sonnet-4-6` |
-| AWS Bedrock / SageMaker | `custom`（网关模式） | `openai` | 填写 OpenAI 兼容网关 `/v1` | 填网关返回的模型 ID（不内置 AWS IAM SigV4） |
+| Amazon Bedrock Runtime | 环境变量直连或自定义渠道 | `openai` | `https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1` | `bedrock/openai.gpt-oss-20b-1:0` |
+| Amazon Bedrock Mantle | 环境变量直连或自定义渠道 | `openai` | `https://bedrock-mantle.us-west-2.api.aws/v1` | `bedrock_mantle/openai.gpt-oss-20b` |
+| Amazon SageMaker | `custom`（网关模式） | `openai` | 填写 OpenAI 兼容网关 `/v1` | 填网关返回的模型 ID |
 | Kimi / Moonshot | `moonshot` | `openai` | `https://api.moonshot.cn/v1` | `kimi-k3.1-pro,kimi-k3` |
 | 通义千问 / DashScope | `dashscope` | `openai` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen3.7-plus,qwen4-max,qwen3.7-flash` |
 | 智谱 GLM | `zhipu` | `openai` | `https://open.bigmodel.cn/api/paas/v4` | `glm-5.4,glm-5.3-flash` |
@@ -89,7 +91,7 @@ LLM_CUSTOM_MODELS=claude-sonnet-4-6,Qwen/Qwen3-235B
 | `hint_code=waf_blocked` | Cloudflare / WAF 拦截（403），非 Key 错误 | 检查代理出口 IP 或联系中转站管理员。 |
 | `hint_code=unknown_model` / `model_access_denied` | 模型 ID 错误、被禁用或当前 Key 无权访问 | 点击「获取模型」核对精确名称，或在控制台开通该模型。 |
 | `hint_code=missing_base_url` | 自定义渠道或兼容协议未填 Base URL | 补齐 Base URL 后重试。 |
-| `hint_code=gateway_required` | 直接配置了 `bedrock/` 或 `sagemaker/` | 改用 OpenAI 兼容端点或中转站并通过 `LLM_CHANNELS=custom` 接入。 |
+| `hint_code=gateway_required` | Bedrock 区域或渠道配置不完整，或尝试直连 SageMaker | Bedrock 支持 [API 密钥或 IAM SigV4](LLM_CONFIG_GUIDE.md#选择-bedrock-接口)。临时渠道测试需填写区域端点和 API 密钥。SageMaker 请通过 `LLM_CHANNELS=custom` 接入兼容网关。 |
 | `hint_code=vertex_auth_dependency_missing` | Vertex AI GCP ADC 缺少可选依赖 `google-auth` | 执行 `pip install google-auth`，或改用 `VERTEXAI_API_KEY`。 |
 | `hint_code=missing_vertex_project` | Vertex AI ADC 模式缺少 `VERTEXAI_PROJECT` | 设置 `VERTEXAI_PROJECT`（或改用 `VERTEXAI_API_KEY`）。 |
 | `capability_unsupported` | 当前模型/网关不支持所勾选的 JSON / tools / stream / vision 探针 | 换用支持对应能力的模型；检测结果不写回 `.env`，也不阻止保存。 |

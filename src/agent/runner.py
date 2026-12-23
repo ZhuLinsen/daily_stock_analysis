@@ -912,10 +912,17 @@ def _summarize_tool_result(
         if tool_name == "get_realtime_quote":
             price = _coerce_summary_float(payload.get("price"))
             chg = _coerce_summary_float(payload.get("change_pct"))
-            is_stale = bool(payload.get("is_stale") or payload.get("price_stale"))
+            is_stale = bool(
+                payload.get("is_stale")
+                or payload.get("price_stale")
+                or payload.get("is_stale_for_session")
+            )
+            is_unverified = bool(payload.get("is_unverified_for_session"))
             parts: List[str] = []
             if is_stale:
                 parts.append("[stale]")
+            elif is_unverified:
+                parts.append("[unverified]")
             if code:
                 parts.append(code)
             if price is not None:
