@@ -409,6 +409,41 @@ class PortfolioServiceTestCase(unittest.TestCase):
                     self.assertEqual(account["positions"][0]["price_stale"], not available)
             self.assertEqual(lookup.call_count, 2)
 
+    def test_exchange_ahead_of_server_detects_missing_close_and_alerts(self) -> None:
+        aid = self._create_account_with_position(
+            symbol="600519", market="cn", currency="CNY", close=110, close_date=date(2026, 1, 9),
+        )
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_price_stale", parameters={},
+        )
+        # Sunday 23:30 in Los Angeles is Monday 15:30 in Shanghai.
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant, patch.object(self.service, "_fetch_realtime_position_price", return_value=(None, None)):
+            clock.today.return_value = date(2026, 1, 11)
+            instant.now.return_value = datetime(2026, 1, 12, 7, 30, tzinfo=timezone.utc)
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, read_only=True)
+            alert = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
+            position = snapshot["accounts"][0]["positions"][0]
+            self.assertEqual((position["price_stale"], alert["triggered"]), (True, True))
+
+    def test_exchange_ahead_preserves_preclose_and_historical_cutoffs(self) -> None:
+        aid = self._create_account_with_position(
+            symbol="600519", market="cn", currency="CNY", close=110, close_date=date(2026, 1, 9),
+        )
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant:
+            clock.today.return_value = date(2026, 1, 11)
+            for hour, as_of, stale in [
+                (6, None, False), (8, date(2026, 1, 11), True), (8, date(2026, 1, 10), False),
+            ]:
+                instant.now.return_value = datetime(2026, 1, 12, hour, tzinfo=timezone.utc)
+                snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=as_of, read_only=True)
+                position = snapshot["accounts"][0]["positions"][0]
+                self.assertEqual(position["price_stale"], stale)
+                self.assertEqual(position["price_date"], "2026-01-09")
+
     def test_close_boundary_triggers_and_recovers_account_alert(self) -> None:
         day = date(2026, 11, 27)
         aid = self._create_account_with_position(
@@ -827,7 +862,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
             account=account,
             as_of_date=date(2026, 1, 3),
             cost_method="avg",
-            completed_session=lambda market: None,
+            is_close_stale=lambda market, close_date: False,
             fifo_lots={},
             avg_state={("AAPL", "us", "USD"): _AvgState(quantity=10.0, total_cost=0.0)},
         )

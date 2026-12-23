@@ -113,6 +113,29 @@ class _ResolvedPositionPrice:
     provider: Optional[str] = None
 
 
+def make_close_staleness_check(
+    as_of: date, *, current_time: datetime, server_day: Optional[date] = None,
+) -> Callable[[str, date], bool]:
+    """Freeze one valuation clock and share its market lookups across quote keys."""
+
+    @lru_cache(maxsize=None)
+    def completed_session(market: str) -> Optional[date]:
+        # A batch can target a session already completed ahead of its reference
+        # timezone. Only explicit historical valuations cap the exchange clock.
+        if server_day is not None and as_of > server_day:
+            return None
+        cutoff = as_of if server_day is not None and as_of < server_day else None
+        return get_completed_trading_date(market, current_time=current_time, as_of=cutoff)
+
+    def is_stale(market: str, close_date: date) -> bool:
+        completed = completed_session(market)
+        if completed is None:
+            return close_date < as_of
+        return close_date < completed or (close_date < as_of and close_date != completed)
+
+    return is_stale
+
+
 class PortfolioService:
     """Business logic for account CRUD, event writes, and snapshot replay."""
 
@@ -691,18 +714,15 @@ class PortfolioService:
         cost_method: str = "fifo",
         include_realtime: bool = True,
         read_only: bool = False,
+        is_close_stale: Optional[Callable[[str, date], bool]] = None,
     ) -> Dict[str, Any]:
         """Replay holdings; read-only callers skip live quotes and snapshot writes."""
         today = date.today()
         as_of_date = as_of or today
-        now = datetime.now(timezone.utc)
-
-        @lru_cache(maxsize=None)
-        def completed_session(market: str) -> Optional[date]:
-            if as_of_date > today:
-                return None
-            return get_completed_trading_date(market, current_time=now, as_of=as_of_date)
-
+        if is_close_stale is None:
+            is_close_stale = make_close_staleness_check(
+                as_of_date, current_time=datetime.now(timezone.utc), server_day=today,
+            )
         method = self._normalize_cost_method(cost_method)
 
         if account_id is not None:
@@ -731,7 +751,7 @@ class PortfolioService:
                 as_of_date=as_of_date,
                 cost_method=method,
                 include_realtime=include_realtime and not read_only,
-                completed_session=completed_session,
+                is_close_stale=is_close_stale,
             )
 
             if not read_only:
@@ -1109,7 +1129,7 @@ class PortfolioService:
         self,
         *,
         account: Any,
-        completed_session: Callable[[str], Optional[date]],
+        is_close_stale: Callable[[str, date], bool],
         as_of_date: date,
         cost_method: str,
         include_realtime: bool,
@@ -1268,7 +1288,7 @@ class PortfolioService:
 
         position_rows, lot_rows, market_value_base, total_cost_base, stale_pos = self._build_positions(
             account=account,
-            completed_session=completed_session,
+            is_close_stale=is_close_stale,
             as_of_date=as_of_date,
             cost_method=cost_method,
             fifo_lots=fifo_lots,
@@ -1341,7 +1361,7 @@ class PortfolioService:
         self,
         *,
         account: Any,
-        completed_session: Callable[[str], Optional[date]],
+        is_close_stale: Callable[[str, date], bool],
         as_of_date: date,
         cost_method: str,
         fifo_lots: Dict[Tuple[str, str, str], List[Dict[str, Any]]],
@@ -1412,7 +1432,7 @@ class PortfolioService:
 
             price_info = self._resolve_position_price(
                 market=market,
-                completed_session=completed_session,
+                is_close_stale=is_close_stale,
                 symbol=symbol,
                 as_of_date=as_of_date,
                 realtime_prices=realtime_prices,
@@ -1479,7 +1499,7 @@ class PortfolioService:
         *,
         symbol: str,
         market: str,
-        completed_session: Callable[[str], Optional[date]],
+        is_close_stale: Callable[[str, date], bool],
         as_of_date: date,
         realtime_prices: Optional[Dict[str, Tuple[Optional[float], Optional[str]]]] = None,
         include_realtime: bool = True,
@@ -1509,7 +1529,7 @@ class PortfolioService:
                     price=float(close_price),
                     source="history_close",
                     price_date=close_date,
-                    is_stale=close_date < as_of_date and close_date != completed_session(market),
+                    is_stale=is_close_stale(market, close_date),
                     is_available=True,
                 )
 

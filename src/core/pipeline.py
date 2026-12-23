@@ -5375,7 +5375,7 @@ class StockAnalysisPipeline:
 
         try:
             from src.repositories.portfolio_repo import PortfolioRepository
-            from src.services.portfolio_service import PortfolioService
+            from src.services.portfolio_service import PortfolioService, make_close_staleness_check
 
             normalized_code = normalize_stock_code(code)
             target_market = (
@@ -5411,22 +5411,20 @@ class StockAnalysisPipeline:
             if trade_count <= 0:
                 return None
 
+            reference_time = current_time or datetime.now().astimezone()
             resume_date = self._resolve_resume_target_date(
                 code,
-                current_time=current_time,
+                current_time=reference_time,
                 analysis_target=analysis_target,
             )
-            reference_date = (
-                current_time.date()
-                if isinstance(current_time, datetime)
-                else date.today()
-            )
-            as_of_date = max(reference_date, resume_date)
+            as_of_date = max(reference_time.date(), resume_date)
+            is_close_stale = make_close_staleness_check(as_of_date, current_time=reference_time)
             snapshot = service.get_portfolio_snapshot(
                 as_of=as_of_date,
                 cost_method="fifo",
                 include_realtime=False,
                 read_only=True,
+                is_close_stale=is_close_stale,
             )
 
             normalized_targets = {
@@ -5518,7 +5516,8 @@ class StockAnalysisPipeline:
                     price_source = "history_close"
                     price_provider = None
                     price_date = close_date.isoformat() if close_date else None
-                    price_stale = bool(close_date < as_of_date) if close_date else True
+                    holding_market = str(position.get("market") or account.get("market") or market).strip().lower()
+                    price_stale = close_date is None or is_close_stale(holding_market, close_date)
                     price_available = True
 
             return {
