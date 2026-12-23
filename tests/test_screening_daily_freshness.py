@@ -305,6 +305,49 @@ def test_failed_refresh_reaches_quality_and_risk_overlay(monkeypatch, tmp_path):
     assert ranked[0].final_score < 80
 
 
+@pytest.mark.parametrize("via_dsa_cache", [False, True])
+def test_daily_quality_counts_missing_prices_before_imputation(monkeypatch, tmp_path, via_dsa_cache):
+    _freeze_time(monkeypatch, "2025-06-06T16:00:00+08:00")
+    history = _history("2025-06-06").drop(columns=["open", "volume"])
+    history["high"] = history["high"].astype(object)
+    history.loc[:32, "high"] = "unavailable"
+    history.loc[0, "close"] = None
+
+    if via_dsa_cache:
+        monkeypatch.setattr(screening_service, "get_dsa_daily_history", lambda *a, **k: (history, "db"))
+        populate_cache = screening_service._build_screening_dsa_daily_history_fetcher()
+        populate_cache("000001", source="tencent", cache_dir=tmp_path)
+        native_fetch = Mock(side_effect=AssertionError("expected cache hit"))
+        monkeypatch.setattr(daily, "_fetch_daily_tencent", native_fetch)
+        history_fetcher = None
+    else:
+        def history_fetcher(code, **kwargs):
+            return history.rename(columns={"high": "最高", "close": "收盘"})
+
+    enriched = daily.enrich_daily_features(
+        pd.DataFrame([{"code": "000001"}]), source="tencent", fetch_retries=0,
+        cache_dir=tmp_path, history_fetcher=history_fetcher,
+    )
+    row = enriched.iloc[0]
+    assert enriched.attrs["daily_success_count"] == 1
+    assert row["daily_data_points"] == 64
+    assert row["ma60"] == 10.0
+    assert pd.isna(row["volume_ratio_20d"])
+    assert set(row["daily_quality_flags"].split(";")) == {
+        "missing_open", "incomplete_high", "incomplete_close", "missing_volume",
+    }
+    assert row["daily_quality_score"] == pytest.approx(47.3846)
+    if via_dsa_cache:
+        assert row["daily_source"] == "dsa:db"
+        native_fetch.assert_not_called()
+
+    ranked, _ = apply_risk_overlay([Pick(
+        rank=1, code="000001", name="Test", screen_score=80, final_score=80,
+        daily_quality_flags=row["daily_quality_flags"], daily_quality_score=row["daily_quality_score"],
+    )])
+    assert "low_daily_quality" in ranked[0].risk_flags
+
+
 @pytest.mark.parametrize("fails", [False, True])
 @pytest.mark.parametrize("explicit_stale", [False, True])
 def test_stale_dsa_history_tries_native_sources_without_overwriting_last_good_cache(

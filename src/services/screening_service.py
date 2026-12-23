@@ -3544,11 +3544,6 @@ def _normalize_dsa_daily_history(raw_df: Any) -> Any:
 
     if "close" not in normalized.columns:
         return pd.DataFrame()
-    for column in ("open", "high", "low"):
-        if column not in normalized.columns:
-            normalized[column] = normalized["close"]
-    if "volume" not in normalized.columns:
-        normalized["volume"] = 0
 
     if "date" in normalized.columns:
         normalized["date"] = normalized["date"].map(_normalize_daily_date_value)
@@ -3556,7 +3551,9 @@ def _normalize_dsa_daily_history(raw_df: Any) -> Any:
     for column in ("open", "high", "low", "close", "volume", "amount"):
         if column in normalized.columns:
             normalized[column] = pd.to_numeric(normalized[column], errors="coerce")
-    normalized = normalized.dropna(subset=["close"])
+    # Keep missing values for screening's quality audit, including cache reads.
+    if normalized["close"].isna().all():
+        return normalized.iloc[:0]
     return normalized.reset_index(drop=True)
 
 

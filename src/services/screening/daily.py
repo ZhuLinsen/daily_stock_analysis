@@ -1105,13 +1105,16 @@ def _to_tencent_code(code: str) -> str:
 
 def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
     """Compute compact trend/reversal features from a daily K-line DataFrame."""
-    df = _normalize_daily_history(hist)
+    observed = _normalize_daily_history(hist)
+    df = observed.dropna(subset=["close"]).copy()
     if df.empty:
         raise RuntimeError("daily history is empty after normalization")
 
-    close = pd.to_numeric(df["close"], errors="coerce").dropna()
-    if close.empty:
-        raise RuntimeError("daily history has no valid close price")
+    close = df["close"]
+    quality = _compute_daily_quality(observed, usable_bars=len(df))
+    # Close-price defaults keep shape features usable on incomplete bars.
+    for col in ("open", "high", "low"):
+        df[col] = df[col].fillna(df["close"]) if col in df.columns else df["close"]
 
     ma5 = close.rolling(5).mean()
     ma20 = close.rolling(20).mean()
@@ -1121,7 +1124,6 @@ def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
     last_ma20 = _last_float(ma20)
     last_ma60 = _last_float(ma60)
     shape = _compute_shape_features(df, last_close=last_close, last_ma20=last_ma20)
-    quality = _compute_daily_quality(hist, df)
 
     lookback_idx = max(0, len(close) - 61)
     base_close = float(close.iloc[lookback_idx])
@@ -1176,42 +1178,36 @@ def _normalize_daily_history(hist: pd.DataFrame) -> pd.DataFrame:
     for col in ("open", "high", "low", "close", "volume"):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df.dropna(subset=["close"]).copy()
-    for col in ("open", "high", "low"):
-        if col not in df.columns:
-            df[col] = df["close"]
-        else:
-            df[col] = df[col].fillna(df["close"])
     return df
 
 
-def _compute_daily_quality(raw: pd.DataFrame, normalized: pd.DataFrame) -> dict[str, object]:
-    """Score daily-history quality and expose compact audit flags."""
+def _compute_daily_quality(observed: pd.DataFrame, *, usable_bars: int) -> dict[str, object]:
+    """Score provider observations before filling prices or discarding rows."""
     score = 100.0
     flags: list[str] = []
-    points = len(normalized)
-    if points < 30:
+    if usable_bars < 30:
         score -= 35
         flags.append("short_history_lt30")
-    elif points < 60:
+    elif usable_bars < 60:
         score -= 15
         flags.append("short_history_lt60")
 
-    for col in ("open", "high", "low", "close"):
-        if col not in normalized.columns:
+    price_columns = ["open", "high", "low", "close"]
+    for col in price_columns:
+        if col not in observed.columns:
             score -= 20
             flags.append(f"missing_{col}")
             continue
-        missing_ratio = float(pd.to_numeric(normalized[col], errors="coerce").isna().mean())
+        missing_ratio = float(observed[col].isna().mean())
         if missing_ratio > 0:
             score -= min(missing_ratio * 40, 20)
             flags.append(f"incomplete_{col}")
 
-    if "volume" not in normalized.columns:
+    if "volume" not in observed.columns:
         score -= 12
         flags.append("missing_volume")
     else:
-        volume = pd.to_numeric(normalized["volume"], errors="coerce")
+        volume = observed["volume"]
         missing_volume_ratio = float(volume.isna().mean())
         if missing_volume_ratio > 0:
             score -= min(missing_volume_ratio * 20, 10)
@@ -1220,24 +1216,21 @@ def _compute_daily_quality(raw: pd.DataFrame, normalized: pd.DataFrame) -> dict[
             score -= 20
             flags.append("negative_volume")
 
-    if {"open", "high", "low", "close"}.issubset(normalized.columns):
-        open_ = pd.to_numeric(normalized["open"], errors="coerce")
-        high = pd.to_numeric(normalized["high"], errors="coerce")
-        low = pd.to_numeric(normalized["low"], errors="coerce")
-        close = pd.to_numeric(normalized["close"], errors="coerce")
-        invalid_ohlc = (high < low) | (high < open_) | (high < close) | (low > open_) | (low > close)
-        if invalid_ohlc.fillna(False).any():
-            score -= 30
-            flags.append("invalid_ohlc")
-        if ((open_ <= 0) | (high <= 0) | (low <= 0) | (close <= 0)).fillna(False).any():
-            score -= 35
-            flags.append("non_positive_price")
+    prices = observed.reindex(columns=price_columns)
+    open_, high, low, close = (prices[col] for col in price_columns)
+    invalid_ohlc = (high < low) | (high < open_) | (high < close) | (low > open_) | (low > close)
+    if invalid_ohlc.fillna(False).any():
+        score -= 30
+        flags.append("invalid_ohlc")
+    if (prices <= 0).any(axis=None):
+        score -= 35
+        flags.append("non_positive_price")
 
-    if bool(raw.attrs.get("daily_stale")):
+    if bool(observed.attrs.get("daily_stale")):
         score -= 25
         flags.append("stale_cache")
 
-    source_errors = list(raw.attrs.get("source_errors", []) or [])
+    source_errors = list(observed.attrs.get("source_errors", []) or [])
     if source_errors:
         score -= min(len(source_errors) * 5, 20)
         flags.append("fallback_errors")
