@@ -274,7 +274,10 @@ def cached_daily_frame(bars: list) -> pd.DataFrame:
     return frame
 
 
-def _select_best_bars(db, stock_code: str, start: date, end: date, stock_identity=None) -> Tuple[Optional[str], list]:
+def _select_best_bars(db, stock_code: str, start: date, end: date, stock_identity=None,
+                      minimum=None) -> Tuple[Optional[str], list]:
+    from data_provider.base import daily_history_rank
+
     candidates, normalized_code = _history_code_candidates(stock_code, stock_identity)
     best_code = None
     best_bars = []
@@ -285,7 +288,7 @@ def _select_best_bars(db, stock_code: str, start: date, end: date, stock_identit
         if not bars:
             continue
         latest_date = max(_bar_date(bar) for bar in bars)
-        key = (latest_date, len(bars), candidate == normalized_code)
+        key = (daily_history_rank(latest_date, len(bars), minimum), candidate == normalized_code)
         if best_key is None or key > best_key:
             best_key = key
             best_code = candidate
@@ -329,11 +332,14 @@ def load_history_df(
         return None, "none"
     db_df: Optional[pd.DataFrame] = None
     db_latest_date = date.min
+    from data_provider.base import daily_history_rank
+
+    minimum = min(days, min_records) if min_records is not None else None
 
     # --- 1. DB lookup (canonical code, then prefix-stripped fallback) ------
     try:
         db = get_db()
-        _code, bars = _select_best_bars(db, stock_code, start, end, identity)
+        _code, bars = _select_best_bars(db, stock_code, start, end, identity, minimum)
         min_threshold = min_records if min_records is not None else _CACHE_MIN_RECORDS
         required_records = max(min(days, min_threshold), 1)
         latest_date = max((_bar_date(bar) for bar in bars), default=date.min)
@@ -521,7 +527,8 @@ def load_history_df(
                                 df["volume_ratio"] = pd.Series(vr_list, index=df.index, dtype=object)
             if not df.empty and (
                 db_df is None
-                or (fetched_latest_date, len(df)) >= (db_latest_date, len(db_df))
+                or daily_history_rank(fetched_latest_date, len(df), minimum)
+                >= daily_history_rank(db_latest_date, len(db_df), minimum)
             ):
                 return df, source
     except CancelledError:

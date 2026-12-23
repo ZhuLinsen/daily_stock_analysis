@@ -648,6 +648,11 @@ class BaseFetcher(ABC):
                 df[col] = pd.to_numeric(df[col], errors='coerce')
         
         # 去除关键列为空的行
+        # Keep evidence of provider-reported gaps without persisting incomplete OHLCV rows.
+        if 'date' in df.columns:
+            missing = df.loc[df['close'].isna(), 'date'].dropna()
+            if not missing.empty:
+                df.attrs['missing_close_dates'] = frozenset(missing.dt.date)
         df = df.dropna(subset=['close', 'volume'])
         
         # 按日期升序排序
@@ -700,6 +705,11 @@ class BaseFetcher(ABC):
         time.sleep(sleep_time)
 
 
+def daily_history_rank(latest: date, count: int, minimum: Optional[int]) -> tuple:
+    """Prefer requested coverage, then freshness. Ordinary reads remain date-first."""
+    return min(count, minimum or 0), latest, count
+
+
 class _DailyHistoryCandidates:
     """Keep one usable response while looking for enough bars, without mixing providers."""
 
@@ -707,7 +717,7 @@ class _DailyHistoryCandidates:
         self.minimum = min_records or 1
         self.end_date = end_date
         self.best: Optional[Tuple[pd.DataFrame, str]] = None
-        self._rank = (date.min, 0)
+        self._rank = daily_history_rank(date.min, 0, self.minimum)
 
     def consider(self, df: pd.DataFrame, source: str) -> bool:
         if self.minimum <= 1:
@@ -724,11 +734,11 @@ class _DailyHistoryCandidates:
             count = len(dates)
         else:
             count = len(df)
-        # A stale longer series must not displace more recent prices.
-        if (latest, count) > self._rank:
+        rank = daily_history_rank(latest, count, self.minimum)
+        if rank > self._rank:
             self.best = (df, source)
-            self._rank = (latest, count)
-        return self._rank[1] >= self.minimum
+            self._rank = rank
+        return count >= self.minimum
 
 
 class DataFetcherManager:
@@ -2164,7 +2174,7 @@ class DataFetcherManager:
             start_date: 开始日期
             end_date: 结束日期
             days: 获取天数
-            min_records: 可选日线目标条数，不足时继续尝试其他源，保留最新的可用短历史。
+            min_records: 可选日线目标条数，不足时继续尝试其他源，优先保留覆盖更完整的短历史，同等覆盖时取最新。
             daily_validator: 可选校验回调。拿到非空结果后调用，抛异常视为该数据源
                 不适合本次消费者，继续尝试下一个源（不计入数据源健康度）。
             

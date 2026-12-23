@@ -318,7 +318,19 @@ def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: O
     df, source = load_history_df(stock_code, days=lookback, min_records=min(lookback, longest))
     if df is None or df.empty:
         return {"error": f"No historical data for {stock_code}"}
+    from src.services.history_loader import get_frozen_target_date
+
+    target = get_frozen_target_date() or date.today()
+    # Only reinsert actual provider gaps, never infer missing bars from weekends or halts.
+    gaps = df.attrs.get("missing_close_dates")
+    if gaps and "date" in df.columns:
+        dates = _date_sort_key(df["date"])
+        missing = sorted(day for day in gaps.difference(dates.dt.date) if day <= target)
+        if missing:
+            df = pd.concat([df.assign(date=dates), pd.DataFrame({"date": pd.to_datetime(missing)})])
+            df = df.sort_values("date", kind="stable")
     df = df.tail(lookback)
+    latest = _extract_latest_bar_date(df)
     close = pd.to_numeric(df["close"], errors="coerce")
     if pd.isna(close.iloc[-1]) or not math.isfinite(close.iloc[-1]):
         return {"error": f"No valid latest close for {stock_code}"}
@@ -327,6 +339,8 @@ def _handle_calculate_ma(stock_code: str, periods: Optional[str] = None, days: O
         "code": stock_code,
         "source": source,
         "current_price": round(current_price, 2),
+        "data_date": latest.isoformat() if latest else None,
+        "is_stale": bool(latest and latest < target),
         "data_points": len(df),
         "ma": {},
     }
@@ -769,7 +783,6 @@ def _handle_calculate_quant_factors(stock_code: str, days: int = 120) -> dict:
     effective_target = frozen or date.today()
     is_stale = (source == "db_cache_stale") or (
         latest_bar_date is not None
-        and source in ("db_cache", "db_cache_stale")
         and latest_bar_date < effective_target
     )
     payload["data_date"] = latest_bar_date.isoformat() if latest_bar_date else None
@@ -778,7 +791,7 @@ def _handle_calculate_quant_factors(stock_code: str, days: int = 120) -> dict:
     if is_stale:
         date_text = latest_bar_date.isoformat() if latest_bar_date else "unknown"
         payload["stale_warning"] = (
-            f"Provider fallback unavailable; computed from cached bars as of {date_text} "
+            f"Computed from {source} bars as of {date_text} "
             f"(target date {effective_target.isoformat()})"
         )
     return payload
