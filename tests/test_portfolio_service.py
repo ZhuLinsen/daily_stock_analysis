@@ -11,6 +11,7 @@ import threading
 import unittest
 from contextlib import closing
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -562,6 +563,25 @@ class PortfolioServiceTestCase(unittest.TestCase):
         self.assertTrue(pos["price_stale"])
         self.assertEqual(snapshot["accounts"][0]["total_market_value"], 0.0)
         self.assertEqual(snapshot["accounts"][0]["unrealized_pnl"], 0.0)
+
+    def test_fifo_fractional_sale_across_split_lots_keeps_exact_balance(self) -> None:
+        account = self.service.create_account(name="Fractional", broker="Demo", market="cn", base_currency="CNY")
+        key = {"account_id": account["id"], "symbol": "600519", "market": "cn", "currency": "CNY"}
+        for qty, price in [(0.15, 210), (0.25, 190)]:
+            self.service.record_trade(**key, trade_date=date(2026, 1, 2), side="buy", quantity=qty, price=price)
+        self.service.record_corporate_action(
+            **key, effective_date=date(2026, 1, 5), action_type="split_adjustment", split_ratio=2,
+        )
+        day = date(2026, 1, 6)
+        self.service.record_trade(**key, trade_date=day, side="sell", quantity=0.7, price=100)
+        lots, _ = self.service._replay_position_quantities(
+            account_id=account["id"], key=("600519", "cn", "CNY"), as_of_date=day,
+        )
+        self.assertEqual([lot["remaining_quantity"] for lot in lots], [Decimal("0.1")])
+        snapshot = self.service.get_portfolio_snapshot(account_id=account["id"], as_of=day, include_realtime=False)
+        position = snapshot["accounts"][0]["positions"][0]
+        self.assertEqual(position["quantity"], 0.1)
+        self.assertEqual(position["avg_cost"], 95.0)
 
     def test_cost_precision_after_fees_split_and_partial_sale(self) -> None:
         account = self.service.create_account(name="Replay", broker="Demo", market="cn", base_currency="CNY")

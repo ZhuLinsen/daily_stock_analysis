@@ -493,6 +493,45 @@ class PortfolioApiTestCase(unittest.TestCase):
             ))
             self.assertTrue(alert["triggered"])
 
+    def test_fifo_partial_sale_stop_loss_at_and_just_below_threshold(self) -> None:
+        service = PortfolioService()
+        aid = service.create_account(name="Fractional", broker="Demo", market="cn", base_currency="CNY")["id"]
+        day = date.today()
+        for side, quantity, price in [("buy", 4.1, 105), ("buy", 0.1, 95), ("sell", 4, 100)]:
+            service.record_trade(
+                account_id=aid, symbol="600519", trade_date=day, side=side,
+                quantity=quantity, price=price, fee=0, tax=0, market="cn", currency="CNY",
+            )
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid),
+            alert_type="portfolio_stop_loss", parameters={"mode": "breach"},
+        )
+        with patch.multiple(
+            Config.get_instance(),
+            portfolio_risk_stop_loss_alert_pct=10.0,
+            portfolio_risk_stop_loss_near_ratio=0.8,
+        ), patch(
+            "src.services.portfolio_risk_service.PortfolioRiskService._fetch_belong_boards", return_value=[]
+        ), patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)):
+            # Both remaining lots hold 0.1 shares. Both losses display as 10%, only one reaches it.
+            for close, expected in [(90.0, True), (90.0000000001, False)]:
+                self._save_close("600519", day, close)
+                with self.subTest(close=close, path="risk"):
+                    response = self.client.get(
+                        "/api/v1/portfolio/risk",
+                        params={"account_id": aid, "cost_method": "fifo", "include_realtime": False},
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    stop = response.json()["stop_loss"]
+                    self.assertEqual(stop["near_count"], 1)
+                    self.assertEqual(stop["items"][0]["avg_cost"], 100.0)
+                    self.assertEqual(stop["items"][0]["loss_pct"], 10.0)
+                    self.assertEqual(stop["items"][0]["is_triggered"], expected)
+                    self.assertEqual(stop["triggered_count"], int(expected))
+                with self.subTest(close=close, path="breach"):
+                    alert = evaluate_portfolio_risk_alert(rule, portfolio_service=service)
+                    self.assertEqual(alert["triggered"], expected)
+
     def test_risk_stop_loss_precision_at_breach(self) -> None:
         day = date(2026, 1, 5)
         account = self.client.post(
