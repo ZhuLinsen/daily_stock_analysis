@@ -891,12 +891,13 @@ class DataFetcherManager:
             yield method
         finally:
             lock.release()
-        raise_if_stock_cancelled()
 
     def _call_fetcher_method(self, fetcher: BaseFetcher, method_name: str, *args, **kwargs):
         """Serialize shared fetcher state access through manager-owned per-instance locks."""
         with self._locked_fetcher_method(fetcher, method_name) as method:
-            return method(*args, **kwargs)
+            result = method(*args, **kwargs)
+        raise_if_stock_cancelled()
+        return result
 
     @classmethod
     def _filter_daily_fetchers_for_market(
@@ -3361,33 +3362,70 @@ class DataFetcherManager:
             # 取消时先在循环外结算上一源，不能为尚未尝试的备用源占用探测名额。
             if is_current_stock_cancelled():
                 break
-            probe_token = object()
-            if not circuit_breaker.is_available(source_key, probe_token=probe_token):
+            reservation_token = object()
+            if not circuit_breaker.is_available(source_key, probe_token=reservation_token):
                 logger.debug(f"[circuit breaker] {fetcher_name} chip endpoint is open, trying next")
                 continue
             if is_current_stock_cancelled():
-                circuit_breaker.release_unused_probe(source_key, probe_token)
+                circuit_breaker.release_unused_probe(source_key, reservation_token)
                 break
 
-            # 此时才知道上一次失败实际回退到哪个源，先结算再发出本次开始事件。
-            if pending_failure is not None:
-                record_provider_run(**pending_failure, fallback_to=fetcher_name)
-                pending_failure = None
-
-            attempt_start = time.time()
-            invoked = False
+            probe_token = reservation_token
+            started = False
+            attempt_start = 0.0
             try:
-                record_provider_run_started(
-                    data_type="chip",
-                    provider=fetcher_name,
-                    operation="get_chip_distribution",
-                )
                 with self._locked_fetcher_method(fetcher, 'get_chip_distribution') as fetch_chip:
-                    # 开始事件和等待锁都可能触发取消，只有真正调用后才算已探测。
-                    invoked = True
-                    chip = fetch_chip(stock_code)
+                    # 排队时的准入不能授权实际调用；等待期间来源可能已换轮次。
+                    probe_token = circuit_breaker.acquire_for_call(source_key, probe_token)
+                    raise_if_stock_cancelled()
+                    if probe_token is None:
+                        # 还没开始调用，不记录这个源，也不改写上一笔的 fallback_to。
+                        continue
+
+                    # 只有真正轮到这个源、并且拿到当前轮次的准入后才开始诊断。
+                    if pending_failure is not None:
+                        record_provider_run(**pending_failure, fallback_to=fetcher_name)
+                        pending_failure = None
+                    attempt_start = time.time()
+                    record_provider_run_started(
+                        data_type="chip",
+                        provider=fetcher_name,
+                        operation="get_chip_distribution",
+                    )
+                    started = True
+
+                    # 同步事件回调也可能取消请求或改变熔断状态；调用前再原子复核一次。
+                    raise_if_stock_cancelled()
+                    probe_token = circuit_breaker.acquire_for_call(source_key, probe_token)
+                    if probe_token is None:
+                        pending_failure = dict(
+                            data_type="chip", provider=fetcher_name, operation="get_chip_distribution",
+                            success=False, latency_ms=int((time.time() - attempt_start) * 1000),
+                            error_type="CircuitOpen", error_message="Chip source unavailable before dispatch",
+                            record_count=0,
+                        )
+                        continue
+                    raise_if_stock_cancelled()
+
+                    # 在释放实例锁前更新熔断状态，让下一个排队者看到本次结果。
+                    # 熔断器的全局锁不覆盖数据源调用。
+                    try:
+                        chip = fetch_chip(stock_code)
+                        raise_if_stock_cancelled()
+                        usable = _is_meaningful_chip_distribution(chip)
+                    except Exception as exc:
+                        if is_current_stock_cancelled():
+                            circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
+                        else:
+                            circuit_breaker.record_failure(source_key, str(exc), probe_token=probe_token)
+                        raise
+                    if usable:
+                        circuit_breaker.record_success(source_key, probe_token=probe_token)
+                    else:
+                        circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
+
                 latency_ms = int((time.time() - attempt_start) * 1000)
-                if _is_meaningful_chip_distribution(chip):
+                if usable:
                     record_provider_run(
                         data_type="chip",
                         provider=fetcher_name,
@@ -3396,7 +3434,6 @@ class DataFetcherManager:
                         latency_ms=latency_ms,
                         record_count=1,
                     )
-                    circuit_breaker.record_success(source_key, probe_token=probe_token)
                     logger.info(f"[chip distribution] {stock_code} fetched (source: {fetcher_name})")
                     return chip
                 else:
@@ -3415,20 +3452,22 @@ class DataFetcherManager:
                             "[chip distribution] %s returned incomplete or placeholder fields, trying next source",
                             fetcher_name,
                         )
-                    # 只有仍持有名额的半开探测返回空结果时，才重新冷却。
-                    circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
             except Exception as e:
+                # 已发出调用的标识在锁内已结算；这里仅归还尚未使用的名额。
+                if probe_token is not None:
+                    circuit_breaker.release_unused_probe(source_key, probe_token)
                 if is_current_stock_cancelled():
-                    if invoked:
-                        circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
-                    else:
-                        circuit_breaker.release_unused_probe(source_key, probe_token)
+                    if not started:
+                        # 等锁时取消：没有开始这个源，只结算上一笔待回退的诊断。
+                        break
                     record_provider_run(
                         data_type="chip", provider=fetcher_name, operation="get_chip_distribution",
                         success=False, latency_ms=int((time.time() - attempt_start) * 1000),
                         error_type="CancelledError", error_message="Stock analysis cancelled",
                     )
                     raise_if_stock_cancelled()
+                if not started:
+                    raise
                 error_type, error_reason = summarize_exception(e)
                 pending_failure = dict(
                     data_type="chip",
@@ -3440,7 +3479,6 @@ class DataFetcherManager:
                     error_message=error_reason,
                 )
                 logger.warning(f"[chip distribution] {fetcher_name} failed to fetch {stock_code}: {e}")
-                circuit_breaker.record_failure(source_key, str(e), probe_token=probe_token)
 
         if pending_failure is not None:
             record_provider_run(**pending_failure)

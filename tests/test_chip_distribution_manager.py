@@ -40,7 +40,7 @@ class _FailingChipFetcher(_ChipFetcher):
         raise self._error
 
 
-def _run_with_chip_diagnostics(manager: DataFetcherManager):
+def _run_with_chip_diagnostics(manager: DataFetcherManager, on_event=None):
     flow_events = []
     token = activate_run_diagnostic_context(
         trace_id="trace-chip",
@@ -48,7 +48,7 @@ def _run_with_chip_diagnostics(manager: DataFetcherManager):
         query_id="query-chip",
         stock_code="600519",
         trigger_source="api",
-        event_sink=flow_events.append,
+        event_sink=on_event or flow_events.append,
     )
     try:
         with patch("src.config.get_config", return_value=SimpleNamespace(enable_chip_distribution=True)):
@@ -285,6 +285,7 @@ def test_cancelled_chip_lock_wait_returns_only_its_own_probe(replaced):
     manager = DataFetcherManager([backup])
     lock = manager._get_fetcher_call_lock(backup)
     waiting = Event()
+    waiting_events = []
 
     class ObservedLock:
         def acquire(self, timeout):
@@ -299,7 +300,7 @@ def test_cancelled_chip_lock_wait_returns_only_its_own_probe(replaced):
     def worker():
         previous = set_current_stock_cancellation(token)
         try:
-            _run_with_chip_diagnostics(manager)
+            _run_with_chip_diagnostics(manager, waiting_events.append)
         finally:
             set_current_stock_cancellation(previous)
 
@@ -322,7 +323,7 @@ def test_cancelled_chip_lock_wait_returns_only_its_own_probe(replaced):
         token.request_cancel()
         with pytest.raises(CancelledError):
             future.result(timeout=3)
-        assert backup.calls == 0
+        assert backup.calls == 0 and waiting_events == []
         clock.time.return_value += 1
         assert breaker.is_available("backup_chip") is not replaced
         assert breaker.get_status()["backup_chip"] == CircuitBreaker.HALF_OPEN
@@ -473,3 +474,231 @@ def test_chip_breaker_keeps_concurrent_attempts_until_trip_and_rejects_stale_res
         breaker.record_failure(key, probe_token=late)
         breaker.record_failure(key)  # Only one failure since recovery.
         assert breaker.get_status()[key] == CircuitBreaker.CLOSED
+
+
+@pytest.mark.parametrize(
+    "state_at_dispatch",
+    ["open", "busy", "probe", "recovered_success", "recovered_failure"],
+)
+def test_chip_waiter_uses_breaker_state_at_dispatch(state_at_dispatch):
+    """OR-COR-7ace988c: a queued request is not an already-issued provider call."""
+    key = "backup_chip"
+    breaker = CircuitBreaker(failure_threshold=2, cooldown_seconds=600)
+    valid = ChipDistribution(code="600519", avg_cost=12.3, concentration_90=0.13)
+    backup = (
+        _FailingChipFetcher("BackupFetcher", 1, RuntimeError("after recovery"))
+        if state_at_dispatch == "recovered_failure" else _ChipFetcher("BackupFetcher", 1, valid)
+    )
+    last = _ChipFetcher("LastFetcher", 2, ChipDistribution(code="600519", avg_cost=10.0))
+    manager = DataFetcherManager([_ChipFetcher("PrimaryFetcher", 0, None), backup, last])
+    real_get_lock = manager._get_fetcher_call_lock
+    lock = real_get_lock(backup)
+    waiting = Event()
+    events = []
+
+    class ObservedLock:
+        def acquire(self, timeout=-1):
+            acquired = lock.acquire(timeout=timeout)
+            if not acquired:
+                waiting.set()
+            return acquired
+
+        def release(self):
+            lock.release()
+
+        def __enter__(self):
+            waiting.set()
+            lock.acquire()
+            return self
+
+        def __exit__(self, *exc_info):
+            lock.release()
+
+    observed_lock = ObservedLock()
+    with (
+        patch("data_provider.realtime_types.get_chip_circuit_breaker", return_value=breaker),
+        patch("data_provider.realtime_types.time") as clock,
+        patch.object(
+            manager, "_get_fetcher_call_lock",
+            side_effect=lambda fetcher: observed_lock if fetcher is backup else real_get_lock(fetcher),
+        ),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        clock.time.return_value = 1000
+        with lock:
+            queued = pool.submit(_run_with_chip_diagnostics, manager, events.append)
+            assert waiting.wait(timeout=3)
+            assert backup.calls == 0 and not queued.done()
+            for _ in range(breaker.failure_threshold):
+                breaker.record_failure(key)
+            if state_at_dispatch != "open":
+                clock.time.return_value += breaker.cooldown_seconds
+            if state_at_dispatch in ("busy", "recovered_success", "recovered_failure"):
+                owner = object()
+                assert breaker.is_available(key, probe_token=owner)
+                if state_at_dispatch.startswith("recovered"):
+                    breaker.record_success(key, probe_token=owner)
+
+        chip, diagnostics, _ = queued.result(timeout=3)
+        runs = diagnostics["provider_runs"]
+        assert [e["type"] for e in events] == ["provider_run_started", "provider_run"] * len(runs)
+        assert [e["node_id"] for e in events[::2]] == [e["node_id"] for e in events[1::2]]
+        if state_at_dispatch in ("probe", "recovered_success"):
+            assert [run["provider"] for run in runs] == ["PrimaryFetcher", backup.name]
+            assert runs[0]["fallback_to"] == backup.name and runs[0]["error_type"] == "empty"
+            assert runs[1]["success"] is True and runs[1].get("error_type") is None
+            assert chip is valid and backup.calls == 1 and last.calls == 0
+            assert breaker.get_status()[key] == CircuitBreaker.CLOSED
+            if state_at_dispatch == "recovered_success":
+                next_chip, _, _ = _run_with_chip_diagnostics(manager)
+                assert next_chip is valid and backup.calls == 2 and last.calls == 0
+            return
+
+        if state_at_dispatch == "recovered_failure":
+            assert [run["provider"] for run in runs] == ["PrimaryFetcher", backup.name, last.name]
+            assert runs[0]["fallback_to"] == backup.name
+            assert runs[1]["fallback_to"] == last.name and runs[1]["error_type"] == "RuntimeError"
+            assert chip is last._result and last.calls == 1
+            assert backup.calls == 1
+            assert breaker.get_status()[key] == CircuitBreaker.CLOSED
+            second_chip, _, _ = _run_with_chip_diagnostics(manager)
+            assert second_chip is last._result
+            assert backup.calls == 2 and breaker.get_status()[key] == CircuitBreaker.OPEN
+            _run_with_chip_diagnostics(manager)
+            assert backup.calls == 2
+            return
+
+        assert [run["provider"] for run in runs] == ["PrimaryFetcher", last.name]
+        assert runs[0]["fallback_to"] == last.name
+        assert chip is last._result and last.calls == 1 and backup.calls == 0
+        if state_at_dispatch == "busy":
+            assert breaker.get_status()[key] == CircuitBreaker.HALF_OPEN
+            assert not breaker.is_available(key)
+            breaker.record_success(key, probe_token=owner)
+            assert breaker.get_status()[key] == CircuitBreaker.CLOSED
+        else:
+            assert breaker.get_status()[key] == CircuitBreaker.OPEN
+            assert not breaker.is_available(key)
+
+
+def test_chip_waiter_gets_full_probe_window_from_actual_dispatch():
+    """A full probe window starts when the queued request actually invokes the source."""
+    key = "backup_chip"
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_seconds=600)
+    entered, resume, waiting = Event(), Event(), Event()
+    valid = ChipDistribution(code="600519", avg_cost=12.3, concentration_90=0.13)
+
+    class BlockingBackup(_ChipFetcher):
+        def get_chip_distribution(self, stock_code):
+            entered.set()
+            if not resume.wait(timeout=3):
+                raise TimeoutError("Blocking chip request was not released")
+            return super().get_chip_distribution(stock_code)
+
+    backup = BlockingBackup("BackupFetcher", 0, valid)
+    manager = DataFetcherManager([backup])
+    lock = manager._get_fetcher_call_lock(backup)
+
+    class ObservedLock:
+        def acquire(self, timeout=-1):
+            acquired = lock.acquire(timeout=timeout)
+            if not acquired:
+                waiting.set()
+            return acquired
+
+        def release(self):
+            lock.release()
+
+        def __enter__(self):
+            waiting.set()
+            lock.acquire()
+            return self
+
+        def __exit__(self, *exc_info):
+            lock.release()
+
+    events = []
+    with (
+        patch("data_provider.realtime_types.get_chip_circuit_breaker", return_value=breaker),
+        patch("data_provider.realtime_types.time") as clock,
+        patch.object(manager, "_get_fetcher_call_lock", return_value=ObservedLock()),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        clock.time.return_value = 1000
+        breaker.record_failure(key)
+        clock.time.return_value = 1600
+        with lock:
+            queued = pool.submit(_run_with_chip_diagnostics, manager, events.append)
+            assert waiting.wait(timeout=3)
+            assert breaker.get_status()[key] == CircuitBreaker.HALF_OPEN
+            clock.time.return_value = 2200  # The waiter's original half-open window has expired.
+
+        assert entered.wait(timeout=3)
+        assert breaker.get_status()[key] == CircuitBreaker.HALF_OPEN
+        other = object()
+        assert not breaker.is_available(key, probe_token=other)
+        clock.time.return_value = 2799
+        assert not breaker.is_available(key, probe_token=other)
+        resume.set()
+        chip, diagnostics, _ = queued.result(timeout=3)
+
+    assert chip is valid and backup.calls == 1
+    assert breaker.get_status()[key] == CircuitBreaker.CLOSED
+    assert [event["type"] for event in events] == ["provider_run_started", "provider_run"]
+    assert events[0]["node_id"] == events[1]["node_id"]
+    assert diagnostics["provider_runs"][0]["success"] is True
+
+
+def test_breaker_reacquire_rejects_reservation_cleared_by_timeout_reprobe():
+    """A timed-out waiter cannot call with its old token or release the new owner."""
+    key = "backup_chip"
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_seconds=600)
+    with patch("data_provider.realtime_types.time") as clock:
+        clock.time.return_value = 1000
+        breaker.record_failure(key)
+        clock.time.return_value = 1600
+        stale = object()
+        assert breaker.is_available(key, probe_token=stale)
+        clock.time.return_value = 2200
+        owner = object()
+        assert breaker.is_available(key, probe_token=owner)
+
+        assert breaker.acquire_for_call(key, stale) is None
+        breaker.release_unused_probe(key, stale)
+        assert breaker.get_status()[key] == CircuitBreaker.HALF_OPEN
+        assert not breaker.is_available(key)
+        breaker.record_success(key, probe_token=owner)
+        assert breaker.get_status()[key] == CircuitBreaker.CLOSED
+
+
+def test_chip_started_callback_cannot_authorize_revoked_dispatch():
+    """A synchronous start callback may trip the breaker, so admission is refreshed again."""
+    key = "backup_chip"
+    breaker = CircuitBreaker(failure_threshold=2, cooldown_seconds=600)
+    valid = ChipDistribution(code="600519", avg_cost=12.3, concentration_90=0.13)
+    backup = _ChipFetcher("BackupFetcher", 1, valid)
+    last = _ChipFetcher("LastFetcher", 2, ChipDistribution(code="600519", avg_cost=10.0))
+    manager = DataFetcherManager([_ChipFetcher("PrimaryFetcher", 0, None), backup, last])
+    events = []
+
+    def on_event(event):
+        events.append(event)
+        if event["type"] == "provider_run_started" and event["metadata"]["provider"] == backup.name:
+            for _ in range(breaker.failure_threshold):
+                breaker.record_failure(key)
+
+    with (
+        patch("data_provider.realtime_types.get_chip_circuit_breaker", return_value=breaker),
+        patch("data_provider.realtime_types.time") as clock,
+    ):
+        clock.time.return_value = 1000
+        chip, diagnostics, _ = _run_with_chip_diagnostics(manager, on_event)
+
+    runs = diagnostics["provider_runs"]
+    assert chip is last._result and last.calls == 1 and backup.calls == 0
+    assert [run["provider"] for run in runs] == ["PrimaryFetcher", backup.name, last.name]
+    assert runs[0]["fallback_to"] == backup.name
+    assert runs[1]["fallback_to"] == last.name and runs[1]["error_type"] == "CircuitOpen"
+    assert breaker.get_status()[key] == CircuitBreaker.OPEN
+    assert [event["type"] for event in events] == ["provider_run_started", "provider_run"] * len(runs)
+    assert [event["node_id"] for event in events[::2]] == [event["node_id"] for event in events[1::2]]

@@ -397,6 +397,15 @@ class CircuitBreaker:
             if state is not None and state['state'] == self.HALF_OPEN:
                 state['half_open_calls'] -= 1
 
+    def acquire_for_call(self, source: str, reservation: object) -> Optional[object]:
+        """拿到调用锁后，原子地将排队名额换成本轮调用标识；未获准则返回 None。"""
+        # 等锁期间可能熔断、恢复或已有其他探测者。只归还自己的旧名额，
+        # 复用原有准入规则；同一把 RLock 保证归还和重新申请之间不会被抢占。
+        with self._lock:
+            self.release_unused_probe(source, reservation)
+            token = object()
+            return token if self.is_available(source, probe_token=token) else None
+
     def record_inconclusive(self, source: str, *, probe_token: Optional[object] = None) -> None:
         """记录不确定的探测结果（如返回 None）。
 
