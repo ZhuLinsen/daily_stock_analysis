@@ -21,9 +21,10 @@ from pathlib import Path
 import uuid
 from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import List, Dict, Any, Optional, Tuple, Callable
+from typing import List, Dict, Any, Optional, Tuple, Callable, Iterator
 
 import pandas as pd
 
@@ -166,6 +167,27 @@ def _cn_daily_volume_in_shares(bar: dict[str, Any]) -> float | None:
     if fits_shares == fits_lots:
         return None
     return volume if fits_shares else volume * _CN_SHARES_PER_LOT
+
+
+@contextmanager
+def _worker_stage(code: str, stage: str) -> Iterator[None]:
+    """Emit a breadcrumb before a potentially blocking call in a scheduled worker."""
+    from src.services.runtime_scheduler import is_runtime_scheduler_child_process
+
+    if not is_runtime_scheduler_child_process():
+        yield
+        return
+
+    started = time.monotonic()
+    logger.info("[%s] stage=%s event=start", code, stage)
+    try:
+        yield
+    finally:
+        # "end" measures elapsed time, including fallback and exception paths.
+        logger.info(
+            "[%s] stage=%s event=end elapsed_ms=%d",
+            code, stage, int((time.monotonic() - started) * 1000),
+        )
 
 
 class _DaemonThreadStockExecutor:
@@ -773,7 +795,8 @@ class StockAnalysisPipeline:
                 )
                 stock_name = index_name or analysis_target.display_code or code
             else:
-                stock_name = self.fetcher_manager.get_stock_name(code, allow_realtime=False)
+                with _worker_stage(code, "name"):
+                    stock_name = self.fetcher_manager.get_stock_name(code, allow_realtime=False)
 
             if _is_current_stock_cancelled():
                 return None
@@ -781,7 +804,8 @@ class StockAnalysisPipeline:
             realtime_quote = None
             try:
                 if self.config.enable_realtime_quote:
-                    realtime_quote = self.fetcher_manager.get_realtime_quote(code, log_final_failure=False)
+                    with _worker_stage(code, "realtime"):
+                        realtime_quote = self.fetcher_manager.get_realtime_quote(code, log_final_failure=False)
                     if realtime_quote:
                         # 股票使用实时行情名称；指数保持注册表中文名为权威显示名。
                         if realtime_quote.name and not is_index:
@@ -826,7 +850,8 @@ class StockAnalysisPipeline:
                 logger.debug(f"{log_stock_name}({code}) skipping chip distribution for index target")
             else:
                 try:
-                    chip_data = self.fetcher_manager.get_chip_distribution(code)
+                    with _worker_stage(code, "chips"):
+                        chip_data = self.fetcher_manager.get_chip_distribution(code)
                     if chip_data:
                         logger.info(
                             f"{log_stock_name}({code}) chip distribution: profit_ratio={chip_data.profit_ratio:.1%}, "
@@ -895,15 +920,16 @@ class StockAnalysisPipeline:
                 )
             else:
                 try:
-                    fundamental_context = self.fetcher_manager.get_fundamental_context(
-                        code,
-                        realtime_quote=realtime_quote,
-                        budget_seconds=getattr(
-                            self.config,
-                            'fundamental_stage_timeout_seconds',
-                            FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT,
-                        ),
-                    )
+                    with _worker_stage(code, "fundamentals"):
+                        fundamental_context = self.fetcher_manager.get_fundamental_context(
+                            code,
+                            realtime_quote=realtime_quote,
+                            budget_seconds=getattr(
+                                self.config,
+                                'fundamental_stage_timeout_seconds',
+                                FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT,
+                            ),
+                        )
                 except Exception as e:
                     logger.warning(f"{log_stock_name}({code}) fundamental aggregation failed: {e}")
                     fundamental_context = self.fetcher_manager.build_failed_fundamental_context(code, str(e))
@@ -1106,11 +1132,12 @@ class StockAnalysisPipeline:
                 # 六码机器码带入查询（Story 1.5 V7）。
                 if _is_current_stock_cancelled():
                     return None
-                intel_results = self.search_service.search_comprehensive_intel(
-                    stock_code=("" if is_index else code),
-                    stock_name=stock_name,
-                    max_searches=5
-                )
+                with _worker_stage(code, "news"):
+                    intel_results = self.search_service.search_comprehensive_intel(
+                        stock_code=("" if is_index else code),
+                        stock_name=stock_name,
+                        max_searches=5
+                    )
                 if _is_current_stock_cancelled():
                     return None
 
@@ -1291,14 +1318,15 @@ class StockAnalysisPipeline:
                     report_language=report_language,
                     exclude_query_id=query_id,
                 )
-                result = self.analyzer.analyze(
-                    enhanced_context,
-                    news_context=news_context,
-                    progress_callback=self._emit_progress,
-                    stream_progress_callback=_on_llm_stream,
-                    analysis_context_pack_summary=analysis_context_pack_summary,
-                    analysis_memory_section=analysis_memory_section or None,
-                )
+                with _worker_stage(code, "llm"):
+                    result = self.analyzer.analyze(
+                        enhanced_context,
+                        news_context=news_context,
+                        progress_callback=self._emit_progress,
+                        stream_progress_callback=_on_llm_stream,
+                        analysis_context_pack_summary=analysis_context_pack_summary,
+                        analysis_memory_section=analysis_memory_section or None,
+                    )
                 if _is_current_stock_cancelled():
                     return None
                 llm_duration_ms = int((time.monotonic() - llm_started_at) * 1000)
@@ -2405,6 +2433,7 @@ class StockAnalysisPipeline:
         """
         try:
             from src.agent.factory import build_agent_executor
+            from src.agent.tools.data_tools import agent_chip_scope
             from src.services.history_loader import agent_volume_scope
             if _is_current_stock_cancelled():
                 return None
@@ -2811,11 +2840,11 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "agent_litellm_model", None),
                     call_type="agent_analysis",
                 )
-                with agent_volume_scope(
+                with _worker_stage(code, "agent"), agent_volume_scope(
                     code,
                     unverified=volume_unverified,
                     intraday_volume_context=intraday_volume_context,
-                ):
+                ), agent_chip_scope(chip_data):
                     agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
@@ -3128,11 +3157,12 @@ class StockAnalysisPipeline:
                 try:
                     if _is_current_stock_cancelled():
                         return None
-                    news_response = self.search_service.search_stock_news(
-                        stock_code=("" if is_index else code),
-                        stock_name=resolved_stock_name,
-                        max_results=5
-                    )
+                    with _worker_stage(code, "agent_news"):
+                        news_response = self.search_service.search_stock_news(
+                            stock_code=("" if is_index else code),
+                            stock_name=resolved_stock_name,
+                            max_results=5
+                        )
                     if _is_current_stock_cancelled():
                         return None
                     # 这次补查只为持久化新闻情报（Fixes #396），刻意不写
@@ -5614,12 +5644,13 @@ class StockAnalysisPipeline:
         try:
             self._emit_progress(12, f"{code}：正在准备分析任务")
             # Step 1: 获取并保存数据
-            success, error = self.fetch_and_save_stock_data(
-                code,
-                force_refresh=force_refresh,
-                current_time=current_time,
-                analysis_target=analysis_target,
-            )
+            with _worker_stage(code, "history"):
+                success, error = self.fetch_and_save_stock_data(
+                    code,
+                    force_refresh=force_refresh,
+                    current_time=current_time,
+                    analysis_target=analysis_target,
+                )
             if _is_current_stock_cancelled():
                 logger.warning("[%s] Cancelled due to timeout, skipping remaining analysis", code)
                 return None
@@ -5666,7 +5697,8 @@ class StockAnalysisPipeline:
                     "portfolio_context",
                 ):
                     analyze_kwargs["portfolio_context"] = hydrated_portfolio_context
-            result = self.analyze_stock(code, report_type, **analyze_kwargs)
+            with _worker_stage(code, "analysis"):
+                result = self.analyze_stock(code, report_type, **analyze_kwargs)
             if _is_current_stock_cancelled():
                 logger.warning("[%s] Cancelled due to timeout, discarding analysis result", code)
                 return None
@@ -5702,7 +5734,8 @@ class StockAnalysisPipeline:
     def _prefetch_batch_data(self, stock_codes: List[str], dry_run: bool) -> None:
         # Small lists are cheaper to fetch individually.
         if len(stock_codes) >= 5:
-            daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(stock_codes, days=30)
+            with _worker_stage("batch", "prefetch_history"):
+                daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(stock_codes, days=30)
             if daily_prefetch_count > 0:
                 logger.info(
                     "[prefetch] component=daily_kline_prefetch action=complete "
@@ -5712,13 +5745,15 @@ class StockAnalysisPipeline:
                 )
             if _is_current_stock_cancelled():
                 return
-            prefetch_count = self.fetcher_manager.prefetch_realtime_quotes(stock_codes)
+            with _worker_stage("batch", "prefetch_quotes"):
+                prefetch_count = self.fetcher_manager.prefetch_realtime_quotes(stock_codes)
             if prefetch_count > 0:
                 logger.info("Batch prefetch enabled: cached %d realtime quotes", prefetch_count)
 
         # Issue #455: Skip name lookup for data-only runs.
         if not dry_run and not _is_current_stock_cancelled():
-            self.fetcher_manager.prefetch_stock_names(stock_codes, use_bulk=False)
+            with _worker_stage("batch", "prefetch_names"):
+                self.fetcher_manager.prefetch_stock_names(stock_codes, use_bulk=False)
 
     def run(
         self,
@@ -5834,7 +5869,12 @@ class StockAnalysisPipeline:
             else ThreadPoolExecutor(max_workers=self.max_workers)
         )
         try:
-            if len(stock_codes) >= 5 or not dry_run:
+            # A timed-out prefetch retains its worker until the provider returns.
+            # Reserve the only scheduled slot for real analyses in serial runs.
+            from src.services.runtime_scheduler import is_runtime_scheduler_child_process
+
+            serial_schedule = self.max_workers == 1 and is_runtime_scheduler_child_process()
+            if not serial_schedule and (len(stock_codes) >= 5 or not dry_run):
                 if isinstance(executor, _DaemonThreadStockExecutor):
                     prefetch = executor.submit_prefetch(
                         lambda _: self._prefetch_batch_data(stock_codes, dry_run)

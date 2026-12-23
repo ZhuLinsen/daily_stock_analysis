@@ -100,6 +100,37 @@ def test_pipeline_run_isolates_hung_work_and_saves_completed_results(
     pipeline._send_notifications.assert_called_once_with(results, ReportType.SIMPLE)
 
 
+def test_serial_scheduled_batch_reserves_its_only_slot_for_stocks(tmp_path, monkeypatch):
+    from src.services.runtime_scheduler import RUNTIME_SCHEDULER_CHILD_ENV
+
+    monkeypatch.setenv(RUNTIME_SCHEDULER_CHILD_ENV, "1")
+    codes = ["600519", "000001", "300750"]
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.config = Config(stock_list=codes, max_workers=1, per_stock_timeout_seconds=1,
+                             analysis_delay=0, database_path=str(tmp_path / "scheduled.db"))
+    pipeline.max_workers = 1
+    pipeline.query_id = "serial-scheduled"
+    pipeline.db = MagicMock()
+    pipeline.db.has_today_data.return_value = False
+    pipeline.fetcher_manager = MagicMock()
+    pipeline.notifier = MagicMock()
+    pipeline.notifier.is_available.return_value = False
+    pipeline.analysis_skills = None
+    pipeline._save_local_report = MagicMock()
+    pipeline._send_notifications = MagicMock()
+    pipeline.process_single_stock = MagicMock(side_effect=lambda code, **kw: SimpleNamespace(
+        code=code, name=code, success=True, sentiment_score=60, operation_advice="hold",
+        trend_prediction="neutral", dashboard={}, error_message=None,
+    ))
+    results = pipeline.run(stock_codes=codes, send_notification=True)
+    pipeline.fetcher_manager.prefetch_stock_names.assert_not_called()
+    pipeline.fetcher_manager.prefetch_realtime_quotes.assert_not_called()
+    assert [call.args[0] for call in pipeline.process_single_stock.call_args_list] == codes
+    assert {r.code for r in results} == set(codes)
+    pipeline._save_local_report.assert_called_once()
+    pipeline._send_notifications.assert_called_once()
+
+
 def test_pipeline_timeout_does_not_overlap_queued_stock(tmp_path) -> None:
     config = Config(
         stock_list=["HUNG", "FAST"],

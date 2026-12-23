@@ -31,7 +31,7 @@ from .base import (
     _is_non_cn_request,
     normalize_stock_code,
 )
-from .realtime_types import ChipDistribution
+from .realtime_types import ChipDistribution, chip_unavailable
 
 logger = logging.getLogger(__name__)
 
@@ -267,7 +267,7 @@ class MiaoxiangFetcher(BaseFetcher):
         stock_code = normalize_stock_code(stock_code)
         if _is_non_cn_request(stock_code) or _is_etf_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is not an A-share stock, no chip distribution data")
-            return None
+            return chip_unavailable('Unsupported')
 
         tables = self._query_tables(
             f"chip:{stock_code}",
@@ -302,12 +302,10 @@ class MiaoxiangFetcher(BaseFetcher):
             source="miaoxiang",
         )
         chip.avg_cost = float(avg_cost)
-        if profit_ratio is not None:
-            chip.profit_ratio = float(profit_ratio)
-        if concentration_90 is not None:
-            chip.concentration_90 = float(concentration_90)
-        if concentration_70 is not None:
-            chip.concentration_70 = float(concentration_70)
+        # A missing ratio is not a measured zero. The manager can try another source.
+        chip.profit_ratio = profit_ratio
+        chip.concentration_90 = concentration_90
+        chip.concentration_70 = concentration_70
         return chip
 
     # ------------------------------------------------------------------

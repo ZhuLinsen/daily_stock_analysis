@@ -238,7 +238,7 @@ def _coerce_chip_metric(value: Any) -> Optional[float]:
         if value is None:
             return None
         numeric = float(value)
-        if np.isnan(numeric):
+        if not np.isfinite(numeric):
             return None
         return numeric
     except (TypeError, ValueError):
@@ -255,10 +255,9 @@ def _is_meaningful_chip_distribution(chip: Any) -> bool:
     return (
         avg_cost is not None
         and avg_cost > 0
-        and (
-            (concentration_90 is not None and concentration_90 >= 0)
-            or (concentration_70 is not None and concentration_70 >= 0)
-        )
+        and _coerce_chip_metric(getattr(chip, "profit_ratio", None)) is not None
+        and concentration_90 is not None and concentration_90 >= 0
+        and concentration_70 is not None and concentration_70 >= 0
     )
 
 
@@ -3395,7 +3394,8 @@ class DataFetcherManager:
         if is_suffix_market_symbol(stock_code, "au"):
             return None
 
-        from .realtime_types import get_chip_circuit_breaker
+        from .realtime_types import chip_error_code, fetch_chip_with_reason, get_chip_circuit_breaker
+        from src.services.run_diagnostics import record_chip_skip
         from src.config import get_config
 
         config = get_config()
@@ -3409,7 +3409,8 @@ class DataFetcherManager:
 
         pending_failure: Optional[Dict[str, Any]] = None
         # 直接遍历管理器已经按 priority 排好序的数据源列表
-        for fetcher in self._get_fetchers_snapshot():
+        providers = self._get_fetchers_snapshot()
+        for fetcher in providers:
             # 只处理实现了筹码分布逻辑的数据源
             if not hasattr(fetcher, 'get_chip_distribution'):
                 continue
@@ -3423,6 +3424,7 @@ class DataFetcherManager:
                 break
             reservation_token = object()
             if not circuit_breaker.is_available(source_key, probe_token=reservation_token):
+                record_chip_skip(fetcher_name, "CircuitOpen")
                 logger.debug(f"[circuit breaker] {fetcher_name} chip endpoint is open, trying next")
                 continue
             if is_current_stock_cancelled():
@@ -3469,17 +3471,23 @@ class DataFetcherManager:
                     # 在释放实例锁前更新熔断状态，让下一个排队者看到本次结果。
                     # 熔断器的全局锁不覆盖数据源调用。
                     try:
-                        chip = fetch_chip(stock_code)
+                        chip, reason = fetch_chip_with_reason(fetch_chip, stock_code)
                         raise_if_stock_cancelled()
                         usable = _is_meaningful_chip_distribution(chip)
                     except Exception as exc:
                         if is_current_stock_cancelled():
                             circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
                         else:
-                            circuit_breaker.record_failure(source_key, str(exc), probe_token=probe_token)
+                            code = chip_error_code(exc)
+                            circuit_breaker.record_failure(
+                                source_key, code, probe_token=probe_token,
+                                cooldown_seconds=60 if code == "ConnectionFailure" else None,
+                            )
                         raise
                     if usable:
                         circuit_breaker.record_success(source_key, probe_token=probe_token)
+                    elif reason == "ConnectionFailure":
+                        circuit_breaker.record_failure(source_key, reason, probe_token=probe_token, cooldown_seconds=60)
                     else:
                         circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
 
@@ -3502,8 +3510,8 @@ class DataFetcherManager:
                         operation="get_chip_distribution",
                         success=False,
                         latency_ms=latency_ms,
-                        error_type="empty",
-                        error_message="empty or incomplete chip distribution",
+                        error_type=reason,
+                        error_message="empty or incomplete chip distribution" if reason == "empty" else reason,
                         record_count=0,
                     )
                     if chip is not None:
@@ -3527,7 +3535,10 @@ class DataFetcherManager:
                     raise_if_stock_cancelled()
                 if not started:
                     raise
-                error_type, error_reason = summarize_exception(e)
+                error_type = type(e).__name__
+                error_reason = chip_error_code(e)
+                if error_reason == "ConnectionFailure":
+                    error_type = error_reason
                 pending_failure = dict(
                     data_type="chip",
                     provider=fetcher_name,
@@ -3537,11 +3548,18 @@ class DataFetcherManager:
                     error_type=error_type,
                     error_message=error_reason,
                 )
-                logger.warning(f"[chip distribution] {fetcher_name} failed to fetch {stock_code}: {e}")
+                logger.warning("Chip provider %s failed for %s (%s)", fetcher_name, stock_code, error_type)
 
         if pending_failure is not None:
             record_provider_run(**pending_failure)
         raise_if_stock_cancelled()
+        mx_key = getattr(config, "mx_apikey", None)
+        if (
+            (not isinstance(mx_key, str) or not mx_key.strip())
+            and not any(provider.name == "MiaoxiangFetcher" for provider in providers)
+            and _market_tag(stock_code) == "cn"
+        ):
+            record_chip_skip("MiaoxiangFetcher", "NotConfigured")
         logger.warning(f"[chip distribution] {stock_code} all sources failed")
         return None
 
