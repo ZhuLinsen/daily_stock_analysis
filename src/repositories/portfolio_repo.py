@@ -12,7 +12,8 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from sqlalchemy import and_, delete, desc, func, select
+from sqlalchemy import and_, delete, desc, func, or_, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from src.storage import (
@@ -816,35 +817,37 @@ class PortfolioRepository:
         is_stale: bool = False,
         preserve_valid: bool = False,
     ) -> None:
+        # Check the committed row at write time, including a concurrent insert.
+        fx = PortfolioFxRate
+        values = dict(rate=rate, source=source, is_stale=is_stale, updated_at=datetime.now())
+        statement = sqlite_insert(fx).values(
+            from_currency=from_currency, to_currency=to_currency, rate_date=rate_date, **values,
+        )
+        replaceable = or_(fx.is_stale.is_(True), fx.rate <= 0, fx.rate >= math.inf)
+        changed = or_(fx.rate != rate, fx.is_stale != is_stale, fx.source != source)
+        statement = statement.on_conflict_do_update(
+            index_elements=[fx.from_currency, fx.to_currency, fx.rate_date],
+            set_=values,
+            where=and_(changed, replaceable) if preserve_valid else changed,
+        )
         with self.db.get_session() as session:
-            existing = session.execute(
-                select(PortfolioFxRate).where(
-                    and_(
-                        PortfolioFxRate.from_currency == from_currency,
-                        PortfolioFxRate.to_currency == to_currency,
-                        PortfolioFxRate.rate_date == rate_date,
+            result = session.execute(statement)
+            if result.rowcount:
+                # Daily equity is cached in account currency. The final conversion
+                # to CNY is live, so only accounts with foreign events need replay.
+                snapshot = PortfolioDailySnapshot
+                for base, foreign in ((to_currency, from_currency), (from_currency, to_currency)):
+                    affected = [
+                        snapshot.account_id.in_(select(model.account_id).where(model.currency == foreign))
+                        for model in (PortfolioTrade, PortfolioCashLedger, PortfolioCorporateAction)
+                    ]
+                    session.execute(
+                        delete(snapshot).where(
+                            snapshot.base_currency == base,
+                            snapshot.snapshot_date >= rate_date,
+                            or_(*affected),
+                        ).execution_options(synchronize_session=False)
                     )
-                ).limit(1)
-            ).scalar_one_or_none()
-            if existing is None:
-                session.add(
-                    PortfolioFxRate(
-                        from_currency=from_currency,
-                        to_currency=to_currency,
-                        rate_date=rate_date,
-                        rate=rate,
-                        source=source,
-                        is_stale=is_stale,
-                    )
-                )
-            else:
-                # A later request can backfill missing history, but must not revise a valid earlier quote.
-                if preserve_valid and not existing.is_stale and 0 < existing.rate < math.inf:
-                    return
-                existing.rate = rate
-                existing.source = source
-                existing.is_stale = is_stale
-                existing.updated_at = datetime.now()
             session.commit()
 
     def get_latest_fx_rate(
@@ -862,9 +865,11 @@ class PortfolioRepository:
                         PortfolioFxRate.from_currency == from_currency,
                         PortfolioFxRate.to_currency == to_currency,
                         PortfolioFxRate.rate_date <= as_of,
+                        PortfolioFxRate.rate > 0,
+                        PortfolioFxRate.rate < math.inf,
                     )
                 )
-                .order_by(desc(PortfolioFxRate.rate_date))
+                .order_by(PortfolioFxRate.is_stale.asc(), desc(PortfolioFxRate.rate_date))
                 .limit(1)
             ).scalar_one_or_none()
             return row

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import date, timedelta
@@ -209,6 +210,15 @@ class PortfolioRiskService:
                 })
         return positions
 
+    @staticmethod
+    def _snapshot_fx_fallback(row: Any) -> Optional[bool]:
+        try:
+            payload = json.loads(row.payload or "{}")
+        except json.JSONDecodeError:
+            return None
+        flag = payload.get("fx_fallback") if isinstance(payload, dict) else None
+        return flag if isinstance(flag, bool) else None
+
     def _ensure_drawdown_snapshot_window(
         self,
         *,
@@ -235,6 +245,12 @@ class PortfolioRiskService:
             account_id=account_id,
             lookback_days=lookback_days,
         )
+        # Rebuild older stale entries once if they predate the distinction
+        # between carrying a real quote and falling back to an unreliable rate.
+        existing_rows = [
+            row for row in existing_rows
+            if not row.fx_stale or row.snapshot_date == as_of_date or self._snapshot_fx_fallback(row) is not None
+        ]
         if account_id is not None:
             existing_dates = {row.snapshot_date for row in existing_rows if int(row.account_id) == int(account_id)}
             current_date = start_date
@@ -243,6 +259,7 @@ class PortfolioRiskService:
                     self.portfolio_service.get_portfolio_snapshot(
                         account_id=account_id,
                         as_of=current_date,
+                        snapshot_only=True,
                         cost_method=cost_method,
                         include_realtime=include_realtime,
                     )
@@ -260,6 +277,7 @@ class PortfolioRiskService:
                 self.portfolio_service.get_portfolio_snapshot(
                     account_id=None,
                     as_of=current_date,
+                    snapshot_only=True,
                     cost_method=cost_method,
                     include_realtime=include_realtime,
                 )
@@ -528,6 +546,7 @@ class PortfolioRiskService:
                 from_currency=from_curr,
                 to_currency="CNY",
                 as_of_date=row.snapshot_date,
+                historical=row.snapshot_date < as_of_date,
             )
             if conv_method not in ("fallback_1_to_1", "zero"):
                 valid_fx_dates_by_currency.setdefault(from_curr, []).append(row.snapshot_date)
@@ -560,7 +579,12 @@ class PortfolioRiskService:
                     converted = backfill_converted
                     stale = True
             grouped[key] = grouped.get(key, 0.0) + converted
-            stale_flag = stale_flag or stale or bool(row.fx_stale)
+            row_stale = bool(row.fx_stale)
+            if row_stale and row.snapshot_date < as_of_date and row.payload:
+                # Prior days can carry forward a genuine quote. Keep legacy rows
+                # conservative when the reason for staleness was not recorded.
+                row_stale = self._snapshot_fx_fallback(row) is not False
+            stale_flag = stale_flag or stale or row_stale
 
         series: List[Tuple[str, float]] = sorted(grouped.items(), key=lambda item: item[0])
         peak = 0.0

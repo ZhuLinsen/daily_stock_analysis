@@ -98,6 +98,13 @@ class PortfolioOversellError(ValueError):
 
 
 @dataclass
+class _FxQuality:
+    """Track unreliable conversions separately from normal quote carry-forward."""
+
+    used_fallback: bool = False
+
+
+@dataclass
 class _AvgState:
     quantity: float = 0.0
     total_cost: float = 0.0
@@ -691,8 +698,9 @@ class PortfolioService:
         cost_method: str = "fifo",
         include_realtime: bool = True,
         read_only: bool = False,
+        snapshot_only: bool = False,
     ) -> Dict[str, Any]:
-        """Replay holdings; read-only callers skip live quotes and snapshot writes."""
+        """Replay holdings. Historical risk backfills must leave current positions and lots intact."""
         as_of_date = as_of or date.today()
         method = self._normalize_cost_method(cost_method)
 
@@ -725,7 +733,7 @@ class PortfolioService:
             )
 
             if not read_only:
-                self.repo.replace_positions_lots_and_snapshot(
+                daily_snapshot = dict(
                     account_id=account.id,
                     snapshot_date=as_of_date,
                     cost_method=method,
@@ -739,10 +747,16 @@ class PortfolioService:
                     tax_total=account_snapshot["tax_total"],
                     fx_stale=account_snapshot["fx_stale"],
                     payload=json.dumps(account_snapshot["payload"], ensure_ascii=False),
-                    positions=account_snapshot["positions_cache"],
-                    lots=account_snapshot["lots_cache"],
-                    valuation_currency=account.base_currency,
                 )
+                if snapshot_only:
+                    self.repo.upsert_daily_snapshot(**daily_snapshot)
+                else:
+                    self.repo.replace_positions_lots_and_snapshot(
+                        **daily_snapshot,
+                        positions=account_snapshot["positions_cache"],
+                        lots=account_snapshot["lots_cache"],
+                        valuation_currency=account.base_currency,
+                    )
 
             accounts_payload.append(account_snapshot["public"])
             aggregate["limitations"] = _merge_portfolio_limitations(
@@ -1124,6 +1138,7 @@ class PortfolioService:
         taxes_total_base = 0.0
         realized_pnl_base = 0.0
         fx_stale = False
+        fx_quality = _FxQuality()
 
         fifo_lots: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
         avg_state: Dict[Tuple[str, str, str], _AvgState] = defaultdict(_AvgState)
@@ -1197,6 +1212,8 @@ class PortfolioService:
                         from_currency=key[2],
                         to_currency=account.base_currency,
                         as_of_date=event_date,
+                        historical=event_date < as_of_date,
+                        quality=fx_quality,
                     )
                     realized_pnl_base += realized_base
                     fx_stale = fx_stale or stale_realized
@@ -1208,12 +1225,16 @@ class PortfolioService:
                     from_currency=key[2],
                     to_currency=account.base_currency,
                     as_of_date=event_date,
+                    historical=event_date < as_of_date,
+                    quality=fx_quality,
                 )
                 tax_base, stale_tax, _ = self._convert_amount(
                     amount=tax,
                     from_currency=key[2],
                     to_currency=account.base_currency,
                     as_of_date=event_date,
+                    historical=event_date < as_of_date,
+                    quality=fx_quality,
                 )
                 fees_total_base += fee_base
                 taxes_total_base += tax_base
@@ -1261,6 +1282,7 @@ class PortfolioService:
             cost_method=cost_method,
             fifo_lots=fifo_lots,
             avg_state=avg_state,
+            fx_quality=fx_quality,
             include_realtime=include_realtime,
         )
         fx_stale = fx_stale or stale_pos
@@ -1272,6 +1294,7 @@ class PortfolioService:
                 from_currency=currency,
                 to_currency=account.base_currency,
                 as_of_date=as_of_date,
+                quality=fx_quality,
             )
             total_cash_base += converted
             fx_stale = fx_stale or stale
@@ -1312,7 +1335,7 @@ class PortfolioService:
 
         return {
             "public": account_payload,
-            "payload": account_payload,
+            "payload": {**account_payload, "fx_fallback": fx_quality.used_fallback},
             "positions_cache": position_rows,
             "lots_cache": lot_rows,
             "total_cash": float(total_cash_base),
@@ -1334,6 +1357,7 @@ class PortfolioService:
         fifo_lots: Dict[Tuple[str, str, str], List[Dict[str, Any]]],
         avg_state: Dict[Tuple[str, str, str], _AvgState],
         include_realtime: bool = True,
+        fx_quality: Optional[_FxQuality] = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], float, float, bool]:
         position_rows: List[Dict[str, Any]] = []
         lot_rows: List[Dict[str, Any]] = []
@@ -1413,12 +1437,14 @@ class PortfolioService:
                     from_currency=currency,
                     to_currency=account.base_currency,
                     as_of_date=as_of_date,
+                    quality=fx_quality,
                 )
                 cost_base, stale_cost, _ = self._convert_amount(
                     amount=total_cost,
                     from_currency=currency,
                     to_currency=account.base_currency,
                     as_of_date=as_of_date,
+                    quality=fx_quality,
                 )
                 unrealized_base = market_base - cost_base
                 fx_stale = fx_stale or stale_market or stale_cost
@@ -1767,10 +1793,10 @@ class PortfolioService:
         from_currency: str,
         to_currency: str,
         as_of_date: date,
-    ) -> Optional[Tuple[float, bool, str]]:
+    ) -> Optional[Tuple[float, bool, str, date]]:
         """Select the freshest valid cached FX quote across direct and inverse pairs.
 
-        Returns ``(raw_rate, is_stale, method)`` where ``method`` is
+        Returns ``(raw_rate, is_stale, method, quote_date)`` where ``method`` is
         ``"direct_rate"`` (multiply by ``raw_rate``) or ``"inverse_rate"``
         (divide by ``raw_rate``).
         """
@@ -1784,8 +1810,7 @@ class PortfolioService:
                 continue
             # Keep the original cache-quality priority; age is relative to the valuation day.
             priority = (not row.is_stale, row.rate_date, method == "direct_rate")
-            stale = bool(row.is_stale) or row.rate_date < as_of_date
-            candidates.append((priority, (float(row.rate), stale, method)))
+            candidates.append((priority, (float(row.rate), bool(row.is_stale), method, row.rate_date)))
         return max(candidates)[1] if candidates else None
 
     def _convert_amount(
@@ -1795,6 +1820,8 @@ class PortfolioService:
         from_currency: str,
         to_currency: str,
         as_of_date: date,
+        historical: bool = False,
+        quality: Optional[_FxQuality] = None,
     ) -> Tuple[float, bool, str]:
         from_norm = self._normalize_currency(from_currency)
         to_norm = self._normalize_currency(to_currency)
@@ -1808,8 +1835,11 @@ class PortfolioService:
             to_currency=to_norm,
             as_of_date=as_of_date,
         )
+        if quality is not None and (selected is None or selected[1]):
+            quality.used_fallback = True
         if selected is not None:
-            raw_rate, is_stale, method = selected
+            raw_rate, unreliable, method, quote_date = selected
+            is_stale = unreliable or (not historical and quote_date < as_of_date)
             if method == "direct_rate":
                 return float(amount) * raw_rate, is_stale, method
             return float(amount) / raw_rate, is_stale, method
@@ -1824,6 +1854,7 @@ class PortfolioService:
         from_currency: str,
         to_currency: str,
         as_of_date: date,
+        historical: bool = False,
     ) -> Tuple[float, bool, str]:
         """Public conversion entry for cross-service consumers."""
         return self._convert_amount(
@@ -1831,6 +1862,7 @@ class PortfolioService:
             from_currency=from_currency,
             to_currency=to_currency,
             as_of_date=as_of_date,
+            historical=historical,
         )
 
     def _list_account_refresh_fx_pairs(
