@@ -766,8 +766,316 @@ def test_vertex_adc_missing_google_auth_gives_clear_install_hint(monkeypatch: py
     reset_transport_cache()
 
 
+@pytest.mark.parametrize(("prefix", "model", "base"), [
+    ("bedrock", "openai.gpt-oss-20b-1:0", "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1"),
+    ("bedrock_mantle", "openai.gpt-oss-20b", "https://bedrock-mantle.us-west-2.api.aws/v1"),
+])
+def test_bedrock_direct_and_settings_probe(monkeypatch, tmp_path, prefix, model, base):
+    from src.core.config_manager import ConfigManager
+    from src.llm.transport import use_transport
+    from src.services.system_config_service import SystemConfigService
+
+    monkeypatch.setenv("AWS_REGION", "us-west-2")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "test-aws-token")
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-key")
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return _openai_chat_ok_response()
+
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(handler))
+    entry = f"{prefix}/{model}"
+    result = transport.completion(
+        model=entry, messages=[{"role": "user", "content": "hi"}], max_tokens=256,
+    )
+    assert result.choices[0].message.content == "OK"
+    assert json.loads(calls[0].content)["max_completion_tokens"] == 256
+    service = SystemConfigService(manager=ConfigManager(env_path=tmp_path / ".env"))
+    with use_transport(transport):
+        probe = service.test_llm_channel(
+            name="primary", protocol="openai", base_url=base, api_key="channel-key", models=[entry],
+        )
+    assert probe["success"], probe
+    assert len(calls) == 2
+    for request, key in zip(calls, ("test-aws-token", "channel-key")):
+        assert str(request.url) == f"{base}/chat/completions"
+        assert request.headers["authorization"] == f"Bearer {key}"
+        body = json.loads(request.content)
+        assert body["model"] == model
+        assert "max_tokens" not in body
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_bedrock_invoke_rejects_gpt_oss_profile_before_http(monkeypatch, stream):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "test-key")
+    profile = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-oss-20b-1:0"
+    transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(lambda _: pytest.fail("Unexpected Bedrock request"))
+    )
+    with pytest.raises(NativeConfigError, match="Claude or Nova.*Converse"):
+        result = transport.completion(
+            model=f"bedrock/invoke/{profile}",
+            messages=[{"role": "user", "content": "Hi"}],
+            stream=stream,
+        )
+        if stream:
+            list(result)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("prefix", "service", "model"), [
+    ("bedrock", "bedrock", "openai.gpt-oss-20b-1:0"),
+    ("bedrock_mantle", "bedrock-mantle", "openai.gpt-oss-20b"),
+])
+def test_bedrock_signs_final_request(monkeypatch, stream, prefix, service, model):
+    pytest.importorskip("botocore")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("BEDROCK_USE_AWS_CREDENTIALS", "true")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "test-session")
+    captured = []
+
+    def handler(request):
+        captured.append(request)
+        if stream:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=(
+                'data: {"choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\n'
+                'data: [DONE]\n\n'
+            ))
+        return _openai_chat_ok_response()
+
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(handler))
+    result = transport.completion(
+        model=f"{prefix}/{model}", messages=[{"role": "user", "content": "你好"}], stream=stream,
+    )
+    if stream:
+        assert list(result)
+    else:
+        assert result.choices[0].message.content == "OK"
+    [request] = captured
+    assert json.loads(request.content)["model"] == model
+    assert request.headers["x-amz-security-token"] == "test-session"
+    auth = request.headers["authorization"]
+    assert auth.startswith("AWS4-HMAC-SHA256 Credential=test-access/")
+    assert f"/us-east-1/{service}/aws4_request" in auth
+    assert "test-secret" not in str(request.headers)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("prefix", ["", "responses/"])
+@pytest.mark.parametrize(("model", "path"), [
+    ("openai.gpt-5.4", "/openai/v1/responses"),
+    ("openai.gpt-oss-20b", "/v1/responses"),
+])
+def test_mantle_explicit_responses_uses_model_route(monkeypatch, stream, prefix, model, path):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        reply = {
+            "id": "resp_1", "model": model, "status": "completed",
+            "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "OK"}]}],
+        }
+        if stream:
+            events = [
+                {"type": "response.output_text.delta", "delta": "OK"},
+                {"type": "response.completed", "response": reply},
+            ]
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+        return httpx.Response(200, json=reply)
+
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(respond))
+    result = transport.completion(
+        model=f"bedrock_mantle/{prefix}{model}", api_surface="responses",
+        messages=[{"role": "user", "content": "hi"}], stream=stream, api_key="fixture",
+    )
+    if stream:
+        assert "".join(c.choices[0].delta.content or "" for c in result if c.choices) == "OK"
+    else:
+        assert result.choices[0].message.content == "OK"
+    [request] = calls
+    assert str(request.url) == f"https://bedrock-mantle.us-east-1.api.aws{path}"
+    payload = json.loads(request.content)
+    assert payload["model"] == model and payload["store"] is False
+    assert "input" in payload and "messages" not in payload
+
+
+@pytest.mark.parametrize(("base", "model", "surface", "path", "wire_model"), [
+    ("https://bedrock-mantle.us-east-1.api.aws/v1", "bedrock_mantle/openai.gpt-5.4",
+     "responses", "/openai/v1/responses", "openai.gpt-5.4"),
+    ("https://bedrock-mantle.us-east-1.api.aws/v1", "bedrock_mantle/responses/openai.gpt-oss-20b",
+     "responses", "/v1/responses", "openai.gpt-oss-20b"),
+    ("https://bedrock-mantle.us-east-1.api.aws/openai/v1", "bedrock_mantle/openai.gpt-oss-20b",
+     "chat_completions", "/v1/chat/completions", "openai.gpt-oss-20b"),
+    ("https://bedrock-mantle.us-east-1.api.aws/openai/v1", "bedrock_mantle/openai.gpt-oss-20b",
+     "responses", "/v1/responses", "openai.gpt-oss-20b"),
+    ("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1", "bedrock/us.openai.gpt-5.4",
+     "responses", "/openai/v1/responses", "us.openai.gpt-5.4"),
+    ("https://relay.example/v1", "bedrock/us.amazon.nova-lite-v1:0",
+     "chat_completions", "/v1/chat/completions", "bedrock/us.amazon.nova-lite-v1:0"),
+    ("https://relay.example/v1", "bedrock_mantle/openai.gpt-5.4",
+     "responses", "/v1/responses", "bedrock_mantle/openai.gpt-5.4"),
+])
+def test_bedrock_channel_validation_probe_and_runtime(tmp_path, base, model, surface, path, wire_model):
+    from src.core.config_manager import ConfigManager
+    from src.llm.transport import use_transport
+    from src.services.system_config_service import SystemConfigService
+
+    env_path = tmp_path / ".env"
+    service = SystemConfigService(manager=ConfigManager(env_path=env_path))
+    alias = f"openai/{model}" if model == wire_model else model
+    channel = {
+        "LLM_CHANNELS": "custom",
+        "LLM_CUSTOM_PROTOCOL": "openai",
+        "LLM_CUSTOM_API_SURFACE": surface,
+        "LLM_CUSTOM_BASE_URL": base,
+        "LLM_CUSTOM_API_KEY": "channel-key",
+        "LLM_CUSTOM_MODELS": model,
+        "LITELLM_MODEL": alias,
+    }
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        if surface == "chat_completions":
+            return _openai_chat_ok_response()
+        return httpx.Response(200, json={
+            "id": "resp_1", "status": "completed", "model": wire_model,
+            "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "OK"}]}],
+        })
+
+    http = httpx.MockTransport(respond)
+    env = {"ENV_FILE": str(env_path), "AWS_REGION": "us-east-1", "AWS_BEARER_TOKEN_BEDROCK": "ambient-key"}
+    with patch.dict(os.environ, env, clear=True), use_transport(NativeUnifiedTransport(http_transport=http)):
+        validation = service.validate(items=[{"key": k, "value": v} for k, v in channel.items()])
+        assert validation["valid"], validation
+        probe = service.test_llm_channel(
+            name="custom", protocol="openai", api_surface=surface, base_url=base,
+            api_key=channel["LLM_CUSTOM_API_KEY"], models=[model],
+        )
+        assert probe["success"], probe
+        os.environ.update(channel)
+        config = Config._load_from_env()
+        assert not config.llm_channel_config_issues
+        assert [entry["model_name"] for entry in config.llm_model_list] == [alias]
+        router = NativeUnifiedRouter(model_list=config.llm_model_list, http_transport=http)
+        result = router.completion(model=config.litellm_model, messages=[{"role": "user", "content": "hi"}])
+        assert result.choices[0].message.content == "OK"
+
+    assert len(calls) == 2
+    for request in calls:
+        assert request.url.host == httpx.URL(base).host
+        assert request.url.path == path
+        assert request.headers["authorization"] == "Bearer channel-key"
+        body = json.loads(request.content)
+        assert body["model"] == wire_model
+        assert ("input" in body) == (surface == "responses")
+
+
+def test_bedrock_responses_channel_rejects_conflicting_api_prefix():
+    from src.config import apply_litellm_api_surface, find_incompatible_llm_channel_models
+
+    model = "bedrock/converse/us.amazon.nova-lite-v1:0"
+    assert find_incompatible_llm_channel_models([model], "openai", "responses") == [model]
+    with pytest.raises(ValueError, match="Responses"):
+        apply_litellm_api_surface(model, "responses")
+
+
+def test_binary_stream_requires_decoder_before_dispatch(monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setitem(sys.modules, "botocore.eventstream", None)
+    transport = NativeUnifiedTransport(
+        http_transport=httpx.MockTransport(lambda _request: pytest.fail("unexpected HTTP request")),
+    )
+    with pytest.raises(NativeConfigError, match="pip install.*botocore"):
+        list(transport.completion(
+            model="bedrock/converse/us.amazon.nova-lite-v1:0", api_key="fixture",
+            messages=[{"role": "user", "content": "hi"}], stream=True,
+        ))
+
+
+def test_bedrock_signing_is_opt_in_and_never_for_an_untrusted_probe(monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    model = "bedrock/openai.gpt-oss-20b-1:0"
+    direct = resolve_deployment(model)
+    assert isinstance(direct, DeploymentSpec) and not direct.auth_mode
+    monkeypatch.setenv("BEDROCK_USE_AWS_CREDENTIALS", "true")
+    for params in (
+        {"_dsa_disable_env_expansion": True},
+        {"api_key": "explicit-api-key"},
+        {"api_base": "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1"},
+    ):
+        resolved = resolve_deployment(model, params=params)
+        assert isinstance(resolved, DeploymentSpec) and not resolved.auth_mode
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    explicit = resolve_deployment(model)
+    assert isinstance(explicit, DeploymentSpec) and explicit.api_key == "env-token"
+    assert explicit.auth_mode != "bedrock_sigv4"
+
+
+def test_bedrock_environment_setup_and_smoke(tmp_path):
+    from src.core.config_manager import ConfigManager
+    from src.llm.transport import use_transport
+    from src.services.system_config_service import SystemConfigService
+
+    env_path = tmp_path / ".env"
+    service = SystemConfigService(manager=ConfigManager(env_path=env_path))
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return _openai_chat_ok_response("DSA_GENERATION_BACKEND_SMOKE_OK")
+
+    env = {
+        "ENV_FILE": str(env_path),
+        "STOCK_LIST": "600519",
+        "AWS_REGION": "us-west-2",
+        "AWS_BEARER_TOKEN_BEDROCK": "offline-test-token",
+        "LITELLM_MODEL": "bedrock/openai.gpt-oss-20b-1:0",
+    }
+    transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(handler))
+    with patch.dict(os.environ, env, clear=True), use_transport(transport):
+        status = service.get_generation_backend_status()
+        assert status["primary"]["available"], status
+        setup = service.get_setup_status()
+        primary = next(check for check in setup["checks"] if check["key"] == "llm_primary")
+        assert primary["status"] == "configured", primary
+        assert not calls
+        smoke = service.test_generation_backend(mode="text")
+        assert smoke["success"], smoke
+    assert len(calls) == 1
+    assert calls[0].headers["authorization"] == "Bearer offline-test-token"
+    assert "offline-test-token" not in repr((setup, status, smoke))
+
+
+def test_bedrock_tokens_stay_bound_to_the_regional_service(monkeypatch):
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "test-aws-token")
+    model = "bedrock_mantle/openai.gpt-oss-20b"
+    explicit = resolve_deployment(model, api_base="https://bedrock-mantle.us-east-1.api.aws/openai/v1")
+    assert isinstance(explicit, DeploymentSpec)
+    assert explicit.api_key == "test-aws-token"
+    assert explicit.endpoint_url == "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions"
+    other = resolve_deployment(model, api_base="https://bedrock-mantle.us-west-2.api.aws/v1")
+    assert isinstance(other, DeploymentSpec) and not other.api_key
+    for base in ("https://bedrock-mantle.us-east-1.api.aws.example/v1", "http://bedrock-mantle.us-east-1.api.aws/v1"):
+        assert isinstance(resolve_deployment(model, api_base=base), Unsupported)
+    monkeypatch.setenv("AWS_REGION", "us-east-1.example/path")
+    assert isinstance(resolve_deployment(model), Unsupported)
+
+
 def test_bedrock_sagemaker_gateway_error_and_per_alias_isolation() -> None:
-    """Bedrock & SageMaker fail with actionable gateway guidance without breaking independent valid aliases."""
+    """Unconfigured Bedrock and SageMaker IAM routes keep gateway guidance."""
     for model, expected_provider in (
         ("bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0", "bedrock"),
         ("bedrock_mantle/openai.gpt-oss-120b-1:0", "bedrock_mantle"),
@@ -1280,6 +1588,14 @@ def test_p1_4_keyless_bedrock_channel_test_and_router_message_length(tmp_path: A
     assert res["success"] is False
     assert res["details"]["reason"] == "unsupported_provider_requires_gateway"
     assert res["details"]["hint_code"] == "gateway_required"
+    assert "API key" in res["error"]
+    assert "BEDROCK_USE_AWS_CREDENTIALS" in res["error"]
+
+    sagemaker = svc.test_llm_channel(
+        name="aws_sagemaker", protocol="sagemaker", base_url="", api_key="", models=["sagemaker/my-endpoint"],
+    )
+    assert sagemaker["details"]["hint_code"] == "gateway_required"
+    assert "LLM_CHANNELS=custom" in sagemaker["error"]
 
     long_alias = "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0"
     router = NativeUnifiedRouter(
