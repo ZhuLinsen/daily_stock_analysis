@@ -328,7 +328,7 @@ P6 将可展示目标与可持久化目标分离：
 
 portfolio diagnostics 必含 `account_id`（或 `all`）、`currency`、`as_of`、`price_stale`、`fx_stale`、`data_available`、`top_affected_symbols`。`portfolio_stop_loss`、`portfolio_concentration`、`portfolio_drawdown` 复用 `PortfolioRiskService.get_risk_report()`；`portfolio_price_stale` 复用 `PortfolioService.get_portfolio_snapshot()` 的 position price metadata。
 
-持仓价格告警按各持仓市场判断。周末、节假日和下次收盘前，最近已完成交易日的收盘价不会仅因跨日触发告警。收盘后仍缺新收盘价且没有可用实时价时，旧价会触发告警。完全缺价仍触发告警。每次评估重新计算，已有触发记录和冷却规则不变。即使服务器仍在前一天，告警也按交易所当地的收盘时点判断。
+持仓价格告警按各持仓市场判断。周末、节假日和下次收盘前，最近已完成交易日的收盘价不会仅因跨日触发告警。收盘后仍缺新收盘价且没有可用实时价时，旧价会触发告警。完全缺价仍触发告警。每次评估重新计算，已有触发记录和冷却规则不变。即使服务器仍在前一天，告警也按交易所当地的收盘时点判断，并读取该次已入库的收盘价。
 
 ### Web 与 cooldown 摘要
 

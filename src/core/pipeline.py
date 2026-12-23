@@ -5375,7 +5375,7 @@ class StockAnalysisPipeline:
 
         try:
             from src.repositories.portfolio_repo import PortfolioRepository
-            from src.services.portfolio_service import PortfolioService, make_close_staleness_check
+            from src.services.portfolio_service import PortfolioService, make_close_lookup
 
             normalized_code = normalize_stock_code(code)
             target_market = (
@@ -5418,13 +5418,13 @@ class StockAnalysisPipeline:
                 analysis_target=analysis_target,
             )
             as_of_date = max(reference_time.date(), resume_date)
-            is_close_stale = make_close_staleness_check(as_of_date, current_time=reference_time)
+            lookup_close = make_close_lookup(repo, as_of_date, current_time=reference_time)
             snapshot = service.get_portfolio_snapshot(
                 as_of=as_of_date,
                 cost_method="fifo",
                 include_realtime=False,
                 read_only=True,
-                is_close_stale=is_close_stale,
+                lookup_close=lookup_close,
             )
 
             normalized_targets = {
@@ -5485,13 +5485,10 @@ class StockAnalysisPipeline:
 
             if not price_available:
                 fallback_symbol = normalize_stock_code(code)
-                close_info = (
-                    repo.get_latest_close_with_date(symbol=fallback_symbol, as_of=as_of_date)
-                    if fallback_symbol
-                    else None
-                )
-                if close_info is not None and close_info[0] > 0:
-                    close_price, close_date = close_info
+                holding_market = str(position.get("market") or account.get("market") or market).strip().lower()
+                close_info = lookup_close(holding_market, fallback_symbol) if fallback_symbol else None
+                if close_info is not None and close_info.is_available:
+                    close_price, close_date = close_info.price, close_info.price_date
                     pos_currency = str(position.get("currency") or account.get("base_currency") or "CNY")
                     base_currency = str(account.get("base_currency") or pos_currency)
                     total_cost_val = float(position.get("total_cost") or 0.0)
@@ -5516,8 +5513,7 @@ class StockAnalysisPipeline:
                     price_source = "history_close"
                     price_provider = None
                     price_date = close_date.isoformat() if close_date else None
-                    holding_market = str(position.get("market") or account.get("market") or market).strip().lower()
-                    price_stale = close_date is None or is_close_stale(holding_market, close_date)
+                    price_stale = close_info.is_stale
                     price_available = True
 
             return {

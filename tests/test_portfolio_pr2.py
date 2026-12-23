@@ -7,7 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -744,6 +744,34 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertIn("decision_signal_risk", payload)
         self.assertEqual(payload["decision_signal_risk"]["total"], 1)
         self.assertEqual(payload["decision_signal_risk"]["items"][0]["signal"]["action"], "sell")
+
+    def test_exchange_ahead_close_does_not_replace_previous_day_drawdown_peak(self) -> None:
+        aid = self.service.create_account(name="Shanghai", broker="Demo", market="cn", base_currency="CNY")["id"]
+        day, following = date(2026, 1, 13), date(2026, 1, 14)
+        self.service.record_cash_ledger(account_id=aid, event_date=day, direction="in", amount=1000, currency="CNY")
+        self.service.record_trade(
+            account_id=aid, symbol="600519", trade_date=day, side="buy", quantity=10, price=100,
+            market="cn", currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid, symbol="000001", trade_date=following, side="buy", quantity=1, price=100,
+            market="cn", currency="CNY",
+        )
+        self._save_close("000001", following, 100)
+        self._save_close("600519", day, 100)
+        self._save_close("600519", following, 80)
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant:
+            clock.today.return_value = day
+            instant.now.return_value = datetime(2026, 1, 14, 7, 30, tzinfo=timezone.utc)
+            live = self.service.get_portfolio_snapshot(account_id=aid, include_realtime=False)
+            self.assertEqual(live["total_equity"], 800)
+            clock.today.return_value = following
+            instant.now.return_value = datetime(2026, 1, 14, 8, 30, tzinfo=timezone.utc)
+            report = self.risk_service.get_risk_report(account_id=aid, as_of=following, include_realtime=False)
+            self.assertEqual(report["drawdown"]["max_drawdown_pct"], 20)
+            self.assertIn(("cn", "000001"), self.service.repo.list_cached_position_identities(account_id=aid))
 
     def test_snapshot_does_not_trigger_online_fx_refresh(self) -> None:
         account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="CNY")

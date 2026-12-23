@@ -259,13 +259,21 @@ class CompletedTradingDateTestCase(unittest.TestCase):
         for market in ("cn", "us"):
             with self.subTest(market=market):
                 self.assertEqual(
-                    trading_calendar.get_completed_trading_date(market, current_time=now, as_of=date(2026, 1, 13)),
+                    trading_calendar.get_completed_trading_date(market, current_time=now),
                     date(2026, 1, 12),
                 )
                 self.assertEqual(
                     trading_calendar.get_completed_trading_date(market, current_time=now, as_of=date(2026, 1, 11)),
                     date(2026, 1, 9),
                 )
+
+    def test_explicit_historical_day_is_independent_of_live_exchange_clock(self):
+        now = datetime(2026, 1, 12, 17, tzinfo=timezone.utc)
+        self.assertEqual(trading_calendar.get_completed_trading_date("us", current_time=now), date(2026, 1, 9))
+        self.assertEqual(
+            trading_calendar.get_completed_trading_date("us", current_time=now, as_of=date(2026, 1, 12)),
+            date(2026, 1, 12),
+        )
 
     def test_unverified_calendar_does_not_exempt_an_old_quote(self):
         now = datetime(2026, 1, 11, 12, tzinfo=timezone.utc)

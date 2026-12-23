@@ -24,7 +24,9 @@ from src.config import Config
 from src.core import trading_calendar
 from src.repositories.portfolio_repo import PortfolioBusyError, PortfolioRepository
 from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
-from src.services.portfolio_service import _AvgState, PortfolioConflictError, PortfolioOversellError, PortfolioService
+from src.services.portfolio_service import (
+    _AvgState, PortfolioConflictError, PortfolioOversellError, PortfolioService, make_close_lookup,
+)
 from src.storage import DatabaseManager, PortfolioDailySnapshot, PortfolioPosition, PortfolioPositionLot, PortfolioTrade
 
 
@@ -426,6 +428,32 @@ class PortfolioServiceTestCase(unittest.TestCase):
             alert = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
             position = snapshot["accounts"][0]["positions"][0]
             self.assertEqual((position["price_stale"], alert["triggered"]), (True, True))
+
+    def test_exchange_ahead_close_updates_value_and_clears_alert(self) -> None:
+        aid = self._create_account_with_position(
+            symbol="600519", market="cn", currency="CNY", close=110, close_date=date(2026, 1, 13),
+        )
+        self._save_close("600519", date(2026, 1, 14), 120)
+        self._save_close("600519", date(2026, 1, 15), 130)
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_price_stale", parameters={},
+        )
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant, patch.object(self.service, "_fetch_realtime_position_price", return_value=(None, None)):
+            clock.today.return_value = date(2026, 1, 13)
+            # Los Angeles is still on Tuesday, Shanghai closes on Wednesday.
+            for hour, expected_day, expected_price in [(6, 13, 110), (7, 14, 120)]:
+                with self.subTest(hour=hour):
+                    instant.now.return_value = datetime(2026, 1, 14, hour, 30, tzinfo=timezone.utc)
+                    snapshot = self.service.get_portfolio_snapshot(account_id=aid, include_realtime=False)
+                    alert = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
+                    pos = snapshot["accounts"][0]["positions"][0]
+                    self.assertEqual(snapshot["as_of"], "2026-01-13")
+                    self.assertEqual(
+                        (pos["price_date"], pos["market_value_base"], pos["price_stale"], alert["triggered"]),
+                        (date(2026, 1, expected_day).isoformat(), expected_price * 10, False, False),
+                    )
 
     def test_exchange_ahead_preserves_preclose_and_historical_cutoffs(self) -> None:
         aid = self._create_account_with_position(
@@ -862,7 +890,9 @@ class PortfolioServiceTestCase(unittest.TestCase):
             account=account,
             as_of_date=date(2026, 1, 3),
             cost_method="avg",
-            is_close_stale=lambda market, close_date: False,
+            lookup_close=make_close_lookup(
+                self.service.repo, date(2026, 1, 3), current_time=datetime(2026, 1, 3, tzinfo=timezone.utc),
+            ),
             fifo_lots={},
             avg_state={("AAPL", "us", "USD"): _AvgState(quantity=10.0, total_cost=0.0)},
         )

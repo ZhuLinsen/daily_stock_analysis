@@ -282,20 +282,21 @@ def get_effective_trading_date(
 def get_completed_trading_date(
     market: Optional[str], *, current_time: datetime, as_of: Optional[date] = None,
 ) -> Optional[date]:
-    """Return the latest completed session through as_of, or None if the calendar cannot verify it."""
+    """Resolve a live instant or an explicit historical market day at local day end."""
     ex = MARKET_EXCHANGE.get(market or "")
     tz_name = MARKET_TIMEZONE.get(market or "")
     if not _XCALS_AVAILABLE or not ex or not tz_name:
         return None
 
     try:
-        market_now = get_market_now(market, current_time=current_time)
         cal = xcals.get_calendar(ex)
-        local_date = market_now.date()
-        if as_of is not None and as_of < local_date:
-            # A historical valuation is at the end of its date, independent of today's clock.
+        if as_of is not None:
+            # The caller identifies historical queries using the server day.
+            # The exchange may still be trading on that historical date.
             return cal.date_to_session(as_of, direction="previous").date()
 
+        market_now = get_market_now(market, current_time=current_time)
+        local_date = market_now.date()
         if not cal.is_session(local_date):
             return cal.date_to_session(local_date, direction="previous").date()
 
