@@ -2973,6 +2973,13 @@ class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
                 root.addHandler(handler)
             root.setLevel(saved_level)
 
+    def test_worker_masks_http_request_target_even_when_child_logger_enables_debug(self) -> None:
+        from src.services.runtime_scheduler import _sanitize_worker_text
+
+        for target in ("/azure-fn/NormAbc%2FKey888?code=secret", "https://gateway.invalid/private/token"):
+            line = f'http://localhost:9000 "POST {target} HTTP/1.1" 403 91'
+            self.assertEqual(_sanitize_worker_text(line), 'http://localhost:9000 "POST /*** HTTP/1.1" 403 91')
+
     def test_redirected_custom_webhook_secrets_never_leak_into_worker_logs(self) -> None:
         from http.server import BaseHTTPRequestHandler, HTTPServer
         import requests

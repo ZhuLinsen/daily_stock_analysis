@@ -258,6 +258,11 @@ _WORKER_BARK_POOL_SECRET = re.compile(
     r"(api\.day\.app[^\n]{0,120}?url:\s*/)(?!\[REDACTED\])([^/\s?#'\"\)\]]+)",
     re.IGNORECASE,
 )
+# Redirect targets can contain unknown credentials even on private gateways.
+_WORKER_HTTP_REQUEST_TARGET = re.compile(
+    r'("(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT|TRACE)\s+)\S+(?=\s+HTTP/[\d.]+")',
+    re.IGNORECASE,
+)
 _WORKER_BARK_DEBUG_HTTP_SECRET = re.compile(
     r'(api\.day\.app[^\n]{0,120}?"(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+/)(?!\[REDACTED\])([^/\s?#\'"\)\]]+)',
     re.IGNORECASE,
@@ -480,7 +485,7 @@ def _sanitize_worker_text(
         redact_unquoted_credentials,
     )
 
-    redacted = text
+    redacted = _WORKER_HTTP_REQUEST_TARGET.sub(r"\1/***", text)
     for secret in secret_literals:
         if secret and secret in redacted:
             redacted = _replace_secret_token(redacted, secret, "***")
