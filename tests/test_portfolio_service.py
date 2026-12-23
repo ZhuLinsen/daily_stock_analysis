@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -21,7 +21,9 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy import select
 
 from src.config import Config
+from src.core import trading_calendar
 from src.repositories.portfolio_repo import PortfolioBusyError, PortfolioRepository
+from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
 from src.services.portfolio_service import _AvgState, PortfolioConflictError, PortfolioOversellError, PortfolioService
 from src.storage import DatabaseManager, PortfolioDailySnapshot, PortfolioPosition, PortfolioPositionLot, PortfolioTrade
 
@@ -368,6 +370,66 @@ class PortfolioServiceTestCase(unittest.TestCase):
         self.assertEqual(pos["price_source"], "history_close")
         self.assertTrue(pos["price_available"])
 
+    def test_market_holiday_is_position_specific_and_read_only(self) -> None:
+        friday = date(2026, 1, 16)
+        aid = self._create_account_with_position(
+            symbol="600519", market="cn", currency="CNY", close=100, close_date=friday,
+        )
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", market="us", currency="USD",
+            trade_date=friday, side="buy", quantity=1, price=100,
+        )
+        self._save_close("AAPL", friday, 110)
+        # Monday is a US holiday but a regular session in Shanghai.
+        with patch.object(self.service, "_prefetch_realtime_position_prices") as fetch, patch.object(
+            self.service.repo, "replace_positions_lots_and_snapshot",
+        ) as write:
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 19), read_only=True)
+        fetch.assert_not_called()
+        write.assert_not_called()
+        positions = {p["symbol"]: p for p in snapshot["accounts"][0]["positions"]}
+        self.assertTrue(positions["600519"]["price_stale"])
+        self.assertFalse(positions["AAPL"]["price_stale"])
+
+    def test_weekend_close_lookup_is_shared_only_within_a_snapshot(self) -> None:
+        friday = date(2026, 1, 9)
+        for symbol in ("600519", "000001"):
+            self._create_account_with_position(
+                symbol=symbol, market="cn", currency="CNY", close=110, close_date=friday,
+            )
+        with patch(
+            "src.services.portfolio_service.get_completed_trading_date",
+            wraps=trading_calendar.get_completed_trading_date,
+        ) as lookup:
+            for available in (True, False):
+                with patch.object(trading_calendar, "_XCALS_AVAILABLE", available):
+                    snapshot = self.service.get_portfolio_snapshot(as_of=date(2026, 1, 11), read_only=True)
+                self.assertEqual(len(snapshot["accounts"]), 2)
+                for account in snapshot["accounts"]:
+                    self.assertEqual(account["positions"][0]["price_stale"], not available)
+            self.assertEqual(lookup.call_count, 2)
+
+    def test_close_boundary_triggers_and_recovers_account_alert(self) -> None:
+        day = date(2026, 11, 27)
+        aid = self._create_account_with_position(
+            symbol="AAPL", market="us", currency="USD", close=110, close_date=date(2026, 11, 25),
+        )
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_price_stale", parameters={},
+        )
+        # Thanksgiving is followed by a 13:00 New York close.
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant, patch.object(self.service, "_fetch_realtime_position_price", return_value=(None, None)):
+            clock.today.return_value = day
+            for hour, minute, stale in [(13, 0, False), (17, 59, False), (18, 0, True)]:
+                with self.subTest(hour=hour, minute=minute):
+                    instant.now.return_value = datetime(2026, 11, 27, hour, minute, tzinfo=timezone.utc)
+                    result = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
+                    self.assertEqual(result["triggered"], stale)
+            self._save_close("AAPL", day, 112)
+            self.assertFalse(evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)["triggered"])
+
     def test_current_snapshot_can_skip_realtime_quote_for_fast_load(self) -> None:
         today = date.today()
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
@@ -382,7 +444,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
             market="cn",
             currency="CNY",
         )
-        self._save_close("600519", today - timedelta(days=1), 118.0)
+        self._save_close("600519", today - timedelta(days=30), 118.0)
 
         with patch.object(
             PortfolioService,
@@ -399,7 +461,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
         pos = snapshot["accounts"][0]["positions"][0]
         self.assertAlmostEqual(pos["last_price"], 118.0, places=6)
         self.assertEqual(pos["price_source"], "history_close")
-        self.assertEqual(pos["price_date"], (today - timedelta(days=1)).isoformat())
+        self.assertEqual(pos["price_date"], (today - timedelta(days=30)).isoformat())
         self.assertTrue(pos["price_stale"])
         self.assertTrue(pos["price_available"])
 
@@ -723,26 +785,26 @@ class PortfolioServiceTestCase(unittest.TestCase):
             currency="CNY",
             symbol="600519",
             close=110,
-            close_date=date(2026, 1, 2),
+            close_date=date(2026, 1, 5),
         )
         self.service.record_trade(
             account_id=aid,
             symbol="000001",
-            trade_date=date(2026, 1, 2),
+            trade_date=date(2026, 1, 5),
             side="buy",
             quantity=5,
             price=20,
             market="cn",
             currency="CNY",
         )
-        self._save_close("600519", date(2026, 1, 2), 110)
+        self._save_close("600519", date(2026, 1, 5), 110)
 
-        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 6), cost_method="fifo")
         positions = {item["symbol"]: item for item in snapshot["accounts"][0]["positions"]}
 
         stale_close = positions["600519"]
         self.assertEqual(stale_close["price_source"], "history_close")
-        self.assertEqual(stale_close["price_date"], "2026-01-02")
+        self.assertEqual(stale_close["price_date"], "2026-01-05")
         self.assertTrue(stale_close["price_stale"])
         self.assertTrue(stale_close["price_available"])
         self.assertAlmostEqual(stale_close["last_price"], 110.0, places=6)
@@ -765,6 +827,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
             account=account,
             as_of_date=date(2026, 1, 3),
             cost_method="avg",
+            completed_session=lambda market: None,
             fifo_lots={},
             avg_state={("AAPL", "us", "USD"): _AvgState(quantity=10.0, total_cost=0.0)},
         )

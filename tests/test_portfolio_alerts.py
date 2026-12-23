@@ -141,6 +141,20 @@ class PortfolioAlertsTestCase(unittest.TestCase):
         self.assertEqual(diagnostics["max_drawdown_pct"], 20.0)
         self.assertTrue(diagnostics["fx_stale"])
 
+    def test_price_stale_respects_fresh_prior_session_close(self) -> None:
+        snapshot = {
+            "as_of": "2026-01-11",
+            "accounts": [{"account_id": 1, "positions": [{
+                "symbol": "AAPL", "price_source": "history_close", "price_date": "2026-01-09",
+                "price_stale": False, "price_available": True,
+            }]}],
+        }
+        result = evaluate_portfolio_risk_alert(
+            _risk_rule("portfolio_price_stale"), portfolio_service=FakePortfolioService(snapshot=snapshot),
+        )
+        self.assertFalse(result["triggered"])
+        self.assertEqual(result["observed_value"], 0)
+
     def test_price_stale_triggers_on_stale_or_missing_position_price(self) -> None:
         snapshot = {
             "as_of": "2026-05-20",

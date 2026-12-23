@@ -9,13 +9,15 @@ import math
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import date, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from sqlalchemy.exc import IntegrityError
 
 from data_provider.base import canonical_stock_code, normalize_stock_code
 from src.config import get_config
+from src.core.trading_calendar import get_completed_trading_date
 from src.repositories.portfolio_repo import (
     DuplicateTradeDedupHashError,
     DuplicateTradeUidError,
@@ -691,7 +693,16 @@ class PortfolioService:
         read_only: bool = False,
     ) -> Dict[str, Any]:
         """Replay holdings; read-only callers skip live quotes and snapshot writes."""
-        as_of_date = as_of or date.today()
+        today = date.today()
+        as_of_date = as_of or today
+        now = datetime.now(timezone.utc)
+
+        @lru_cache(maxsize=None)
+        def completed_session(market: str) -> Optional[date]:
+            if as_of_date > today:
+                return None
+            return get_completed_trading_date(market, current_time=now, as_of=as_of_date)
+
         method = self._normalize_cost_method(cost_method)
 
         if account_id is not None:
@@ -720,6 +731,7 @@ class PortfolioService:
                 as_of_date=as_of_date,
                 cost_method=method,
                 include_realtime=include_realtime and not read_only,
+                completed_session=completed_session,
             )
 
             if not read_only:
@@ -1097,6 +1109,7 @@ class PortfolioService:
         self,
         *,
         account: Any,
+        completed_session: Callable[[str], Optional[date]],
         as_of_date: date,
         cost_method: str,
         include_realtime: bool,
@@ -1255,6 +1268,7 @@ class PortfolioService:
 
         position_rows, lot_rows, market_value_base, total_cost_base, stale_pos = self._build_positions(
             account=account,
+            completed_session=completed_session,
             as_of_date=as_of_date,
             cost_method=cost_method,
             fifo_lots=fifo_lots,
@@ -1327,6 +1341,7 @@ class PortfolioService:
         self,
         *,
         account: Any,
+        completed_session: Callable[[str], Optional[date]],
         as_of_date: date,
         cost_method: str,
         fifo_lots: Dict[Tuple[str, str, str], List[Dict[str, Any]]],
@@ -1396,6 +1411,8 @@ class PortfolioService:
                 )
 
             price_info = self._resolve_position_price(
+                market=market,
+                completed_session=completed_session,
                 symbol=symbol,
                 as_of_date=as_of_date,
                 realtime_prices=realtime_prices,
@@ -1461,6 +1478,8 @@ class PortfolioService:
         self,
         *,
         symbol: str,
+        market: str,
+        completed_session: Callable[[str], Optional[date]],
         as_of_date: date,
         realtime_prices: Optional[Dict[str, Tuple[Optional[float], Optional[str]]]] = None,
         include_realtime: bool = True,
@@ -1490,7 +1509,7 @@ class PortfolioService:
                     price=float(close_price),
                     source="history_close",
                     price_date=close_date,
-                    is_stale=close_date < as_of_date,
+                    is_stale=close_date < as_of_date and close_date != completed_session(market),
                     is_available=True,
                 )
 

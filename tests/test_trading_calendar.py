@@ -240,6 +240,43 @@ class NextTradingDateTestCase(unittest.TestCase):
         self.assertIsNone(trading_calendar.get_next_trading_date("unknown", date(2024, 9, 30)))
 
 
+class CompletedTradingDateTestCase(unittest.TestCase):
+    def test_new_york_close_tracks_dst_and_early_close(self):
+        # UTC boundaries for winter, summer and the Friday after Thanksgiving.
+        for day, previous, hour in [
+            (date(2026, 1, 13), date(2026, 1, 12), 21),
+            (date(2026, 7, 7), date(2026, 7, 6), 20),
+            (date(2026, 11, 27), date(2026, 11, 25), 18),
+        ]:
+            for at, expected in [(time(hour - 1, 59), previous), (time(hour), day)]:
+                with self.subTest(day=day, at=at):
+                    now = datetime.combine(day, at, tzinfo=timezone.utc)
+                    self.assertEqual(trading_calendar.get_completed_trading_date("us", current_time=now), expected)
+
+    def test_historical_cutoff_and_market_date_across_midnight(self):
+        now = datetime(2026, 1, 13, 1, tzinfo=timezone.utc)
+        # Shanghai is before open on Tuesday, New York has already closed on Monday.
+        for market in ("cn", "us"):
+            with self.subTest(market=market):
+                self.assertEqual(
+                    trading_calendar.get_completed_trading_date(market, current_time=now, as_of=date(2026, 1, 13)),
+                    date(2026, 1, 12),
+                )
+                self.assertEqual(
+                    trading_calendar.get_completed_trading_date(market, current_time=now, as_of=date(2026, 1, 11)),
+                    date(2026, 1, 9),
+                )
+
+    def test_unverified_calendar_does_not_exempt_an_old_quote(self):
+        now = datetime(2026, 1, 11, 12, tzinfo=timezone.utc)
+        self.assertIsNone(trading_calendar.get_completed_trading_date("unknown", current_time=now))
+        with patch.object(trading_calendar, "_XCALS_AVAILABLE", False):
+            self.assertIsNone(trading_calendar.get_completed_trading_date("us", current_time=now))
+            self.assertEqual(trading_calendar.get_effective_trading_date("us", current_time=now), now.date())
+        with patch.object(trading_calendar.xcals, "get_calendar", side_effect=ValueError("out of bounds")):
+            self.assertIsNone(trading_calendar.get_completed_trading_date("us", current_time=now))
+
+
 class EffectiveTradingDateTestCase(unittest.TestCase):
     def test_weekend_returns_previous_session(self):
         fake_calendar = _FakeCalendar(

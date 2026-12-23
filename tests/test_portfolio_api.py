@@ -266,6 +266,24 @@ class PortfolioApiTestCase(unittest.TestCase):
                 self.assertEqual(selected["total_market_value"], 700)
                 self.assertEqual(selected["accounts"][0]["total_market_value_aggregate"], 700)
 
+    def test_weekend_close_recomputes_staleness_without_looking_ahead(self) -> None:
+        aid = self._create_position()
+        friday, sunday, monday = date(2026, 1, 9), date(2026, 1, 11), date(2026, 1, 12)
+        self._save_close("600519", friday, 118.0)
+        self._save_close("600519", date(2026, 1, 13), 130.0)
+        for day, stale in [(sunday, False), (monday, True), (sunday, False)]:
+            with self.subTest(day=day):
+                response = self.client.get(
+                    "/api/v1/portfolio/snapshot",
+                    params={"account_id": aid, "as_of": day.isoformat(), "include_realtime": False},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                position = response.json()["accounts"][0]["positions"][0]
+                self.assertEqual(position["price_date"], friday.isoformat())
+                self.assertTrue(position["price_available"])
+                self.assertEqual(position["market_value_base"], 1180.0)
+                self.assertEqual(position["price_stale"], stale)
+
     def test_snapshot_include_realtime_false_skips_realtime_quote(self) -> None:
         today = date.today()
         create_resp = self.client.post(
