@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import date, timedelta
-from decimal import Decimal
+from fractions import Fraction
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -587,26 +587,26 @@ class PortfolioRiskService:
 
     @staticmethod
     def _build_stop_loss(snapshot: Dict[str, Any], thresholds: Dict[str, Any]) -> Dict[str, Any]:
-        # Compare decimal prices without an absolute epsilon that could swallow small thresholds.
-        stop_loss_pct = Decimal(str(thresholds["stop_loss_alert_pct"]))
-        near_threshold = stop_loss_pct * Decimal(str(thresholds["stop_loss_near_ratio"]))
+        # Compare exact ratios before rounding either the unit cost or the loss.
+        stop_loss_pct = Fraction(str(thresholds["stop_loss_alert_pct"]))
+        near_threshold = stop_loss_pct * Fraction(str(thresholds["stop_loss_near_ratio"]))
 
         warnings: List[Dict[str, Any]] = []
         for account in snapshot.get("accounts", []):
             for pos in account.get("positions", []):
-                avg_cost = float(pos.get("avg_cost", 0.0) or 0.0)
+                avg_cost = pos.get("avg_cost") or 0
+                cost = avg_cost if isinstance(avg_cost, Fraction) else Fraction(str(avg_cost))
                 last_price = float(pos.get("last_price", 0.0) or 0.0)
-                if avg_cost <= 0:
+                if cost <= 0:
                     continue
-                cost = Decimal(str(avg_cost))
-                loss_pct = max(Decimal(0), (cost - Decimal(str(last_price))) * 100 / cost)
+                loss_pct = max(Fraction(0), (cost - Fraction(str(last_price))) * 100 / cost)
                 if loss_pct < near_threshold:
                     continue
                 warnings.append(
                     {
                         "account_id": account.get("account_id"),
                         "symbol": pos.get("symbol"),
-                        "avg_cost": round(avg_cost, 8),
+                        "avg_cost": round(float(cost), 8),
                         "last_price": round(last_price, 8),
                         "loss_pct": loss_pct,
                         "near_threshold_pct": round(float(near_threshold), 4),

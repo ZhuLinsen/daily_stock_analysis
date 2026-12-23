@@ -564,6 +564,38 @@ class PortfolioServiceTestCase(unittest.TestCase):
         self.assertEqual(snapshot["accounts"][0]["total_market_value"], 0.0)
         self.assertEqual(snapshot["accounts"][0]["unrealized_pnl"], 0.0)
 
+    def test_fractional_boundary_survives_split_and_sale_validation(self) -> None:
+        aid = self.service.create_account(name="Boundary", broker="Demo", market="cn", base_currency="CNY")["id"]
+        key = {"account_id": aid, "market": "cn", "currency": "CNY", "symbol": "600519"}
+        for day, side, qty in [(1, "buy", 1), (2, "sell", 0.99999999), (3, "buy", 1)]:
+            self.service.record_trade(**key, trade_date=date(2026, 1, day), side=side, quantity=qty, price=10)
+        self.service.record_corporate_action(
+            **key, effective_date=date(2026, 1, 4), action_type="split_adjustment", split_ratio=2,
+        )
+        sale = dict(**key, trade_date=date(2026, 1, 5), side="sell", price=5)
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_trade(**sale, quantity=2.00000004)
+        self.service.record_trade(**sale, quantity=2.00000002)
+        for method in ("fifo", "avg"):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=sale["trade_date"], cost_method=method)
+            self.assertEqual(snapshot["accounts"][0]["positions"], [])
+
+    def test_fractional_boundary_keeps_legacy_currency_and_consumes_last_share(self) -> None:
+        aid = self.service.create_account(name="Legacy", broker="Demo", market="jp", base_currency="JPY")["id"]
+        key = {"account_id": aid, "symbol": "7203.T", "price": 100}
+        self.service.record_trade(
+            **key, trade_date=date(2026, 1, 2), side="buy", quantity=1, currency="CNY",
+        )
+        self.service.record_trade(**key, trade_date=date(2026, 1, 3), side="sell", quantity=0.99999999)
+        for method in ("fifo", "avg"):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method=method)
+            position = snapshot["accounts"][0]["positions"][0]
+            self.assertEqual((position["currency"], position["quantity"], position["avg_cost"]), ("CNY", 1e-8, 100))
+        self.service.record_trade(**key, trade_date=date(2026, 1, 4), side="sell", quantity=1e-8)
+        for method in ("fifo", "avg"):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 4), cost_method=method)
+            self.assertEqual(snapshot["accounts"][0]["positions"], [])
+
     def test_fifo_fractional_sale_across_split_lots_keeps_exact_balance(self) -> None:
         account = self.service.create_account(name="Fractional", broker="Demo", market="cn", base_currency="CNY")
         key = {"account_id": account["id"], "symbol": "600519", "market": "cn", "currency": "CNY"}
@@ -604,7 +636,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
                 replay = snapshot["accounts"][0]
                 position = replay["positions"][0]
                 self.assertEqual(position["quantity"], 3)
-                self.assertEqual(position["avg_cost"], 7.10)
+                self.assertEqual(position["avg_cost"], Decimal("7.10"))
                 self.assertEqual(position["total_cost"], 21.30)
                 self.assertEqual(replay["realized_pnl"], 2.70)
 
@@ -1338,7 +1370,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
                 }
                 self.assertAlmostEqual(positions[("AAPL", "us", "USD")], 3.0)
 
-    def test_backdated_sell_rejects_fifo_eps_pruning_oversell_after_split_for_manual_and_csv(self) -> None:
+    def test_backdated_sell_rejects_oversell_beyond_fractional_balance_after_split_for_manual_and_csv(self) -> None:
         from src.services.portfolio_import_service import PortfolioImportService
 
         account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="USD")
@@ -1351,13 +1383,13 @@ class PortfolioServiceTestCase(unittest.TestCase):
             effective_date=date(2026, 1, 8), action_type="split_adjustment", split_ratio=10.0,
         )
         later_date = date(2026, 1, 10)
-        self.service.record_trade(**trade, trade_date=later_date, side="sell", quantity=100.00000008)
+        self.service.record_trade(**trade, trade_date=later_date, side="sell", quantity=100.00000012)
 
         with self.assertRaises(PortfolioOversellError) as ctx:
             self.service.record_trade(**trade, trade_date=date(2026, 1, 5), side="sell", quantity=1.99999999)
 
         self.assertEqual(ctx.exception.trade_date, later_date)
-        self.assertAlmostEqual(ctx.exception.available_quantity, 100.0)
+        self.assertEqual(ctx.exception.available_quantity, 100.00000010)
 
         import_service = PortfolioImportService(portfolio_service=self.service, repo=self.service.repo)
         commit = import_service.commit_trade_records(
