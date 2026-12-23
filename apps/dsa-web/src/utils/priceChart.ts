@@ -267,9 +267,14 @@ export function formatChartDetailAxisPrice(value: number, domain: [number, numbe
   if (!Number.isFinite(value)) return '';
   const span = domain[1] - domain[0];
   if (!Number.isFinite(span) || span <= 0) return formatChartAxisPrice(value);
-  const decimals = Math.max(0, Math.ceil(-Math.log10(span / 10)));
-  // For extremely small prices, scientific notation avoids an unbounded gutter.
-  return decimals > 12 ? value.toExponential(7) : value.toFixed(decimals);
+  const decimals = Math.max(0, Math.ceil(1 - Math.log10(span)));
+  if (decimals <= 12) return value.toFixed(decimals);
+  // Scientific notation needs enough significant digits for tight *relative*
+  // ranges too; a fixed precision can round several distinct ticks together.
+  if (value === 0) return '0';
+  const exponent = Math.floor(Math.log10(Math.abs(value)));
+  const significantDecimals = Math.min(16, Math.max(7, decimals + exponent));
+  return value.toExponential(significantDecimals);
 }
 
 export function formatChartDisplayPrice(value: number): string {

@@ -342,6 +342,10 @@ describe('ReportPriceLevelsChart helpers & component', () => {
     expect(formatChartDetailAxisPrice(0.0058, [0.005576, 0.005824])).toBe('0.00580');
     expect(formatChartDetailAxisPrice(1000.02, [1000, 1000.1])).toBe('1000.02');
     expect(formatChartDetailAxisPrice(1.2e-16, [1e-16, 1.5e-16])).toBe('1.2000000e-16');
+    const tightSmallDomain: [number, number] = [1e-8, 1.00000004e-8];
+    const ticks = [1e-8, 1.00000001e-8, 1.00000002e-8, 1.00000003e-8, 1.00000004e-8];
+    expect(new Set(ticks.map(tick => formatChartDetailAxisPrice(tick, tightSmallDomain))).size).toBe(ticks.length);
+    expect(formatChartDetailAxisPrice(3000.01, [2999.9976, 3000.0224])).toBe('3000.010');
     expect(formatChartDetailAxisPrice(Number.NaN, [0, 1])).toBe('');
     expect(formatChartAxisPrice(0.0057)).toBe('0.006');
   });

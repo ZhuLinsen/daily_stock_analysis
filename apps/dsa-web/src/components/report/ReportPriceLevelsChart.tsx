@@ -54,6 +54,52 @@ const LABEL_GAP = 16;
 const LABEL_EDGE = 8;
 const LABEL_LEADER_WIDTH = 16;
 
+function PriceReferenceLines({ lines }: { lines: MergedReferenceLine[] }) {
+  const scale = useYAxisScale();
+  // A linear scale can place distinct prices less than one stroke-width apart.
+  // Interleave dashes for physically overlapping strokes instead of moving the
+  // prices or letting whichever line is rendered last hide the other.
+  const groups: Array<Array<{ price: number; pixel: number }>> = [];
+  if (scale) {
+    const positions = lines.flatMap(({ y }) => {
+      const pixel = scale(y);
+      return typeof pixel === 'number' && Number.isFinite(pixel) ? [{ price: y, pixel }] : [];
+    }).sort((left, right) => left.pixel - right.pixel);
+    for (const point of positions) {
+      const last = groups[groups.length - 1];
+      if (last && point.pixel - last[last.length - 1].pixel < 2) last.push(point);
+      else groups.push([point]);
+    }
+  }
+  const dashStyles = new Map<number, { array: string; offset: number }>();
+  for (const group of groups) {
+    if (group.length < 2) continue;
+    group.forEach(({ price }, index) => {
+      // Equal length periods with disjoint 4px painted intervals (and a 1px
+      // gap) keep every color visible along the same true vertical coordinate.
+      dashStyles.set(price, { array: `4 ${group.length * 5 - 4}`, offset: -index * 5 });
+    });
+  }
+  return (
+    <>
+      {lines.map((line) => {
+        const style = dashStyles.get(line.y);
+        return (
+          <ReferenceLine
+            key={line.y}
+            y={line.y}
+            stroke={line.stroke}
+            strokeWidth={line.strokeDasharray ? 1.25 : 2}
+            strokeDasharray={style?.array ?? line.strokeDasharray}
+            strokeDashoffset={style?.offset}
+            strokeLinecap="butt"
+          />
+        );
+      })}
+    </>
+  );
+}
+
 function PriceLevelLabels({ lines }: { lines: MergedReferenceLine[] }) {
   const plot = usePlotArea();
   const scale = useYAxisScale();
@@ -354,7 +400,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
     [data, idealBuy, secondaryBuy, stopLoss, takeProfit, priceAdjustment],
   );
 
-  const { referenceLines, exactReferenceLines } = useMemo(() => {
+  const referenceLines = useMemo<MergedReferenceLine[]>(() => {
     const candidates: Array<{
       y: number;
       tag: string;
@@ -399,48 +445,41 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
       });
     }
 
-    const groupLevels = (samePrice: (left: number, right: number) => boolean): MergedReferenceLine[] => {
-      const groups: Array<{
-        y: number;
-        tags: string[];
-        stroke: string;
-        strokeDasharray: string;
-        priority: number;
-      }> = [];
+    // A near price is not the same price. Keep both charts and their labels exact.
+    const groups: Array<{
+      y: number;
+      tags: string[];
+      stroke: string;
+      strokeDasharray: string;
+      priority: number;
+    }> = [];
 
-      for (const item of candidates) {
-        const existing = groups.find((g) => samePrice(g.y, item.y));
-        if (existing) {
-          existing.tags.push(item.tag);
-          if (item.priority > existing.priority) {
-            existing.stroke = item.stroke;
-            existing.strokeDasharray = item.strokeDasharray;
-            existing.priority = item.priority;
-          }
-        } else {
-          groups.push({
-            y: item.y,
-            tags: [item.tag],
-            stroke: item.stroke,
-            strokeDasharray: item.strokeDasharray,
-            priority: item.priority,
-          });
+    for (const item of candidates) {
+      const existing = groups.find((g) => g.y === item.y);
+      if (existing) {
+        existing.tags.push(item.tag);
+        if (item.priority > existing.priority) {
+          existing.stroke = item.stroke;
+          existing.strokeDasharray = item.strokeDasharray;
+          existing.priority = item.priority;
         }
+      } else {
+        groups.push({
+          y: item.y,
+          tags: [item.tag],
+          stroke: item.stroke,
+          strokeDasharray: item.strokeDasharray,
+          priority: item.priority,
+        });
       }
+    }
 
-      return groups.map((g) => ({
-        y: g.y,
-        stroke: g.stroke,
-        strokeDasharray: g.strokeDasharray,
-        label: `${g.tags.join('/')} ${g.y}`,
-      }));
-    };
-
-    return {
-      referenceLines: groupLevels((left, right) => Math.abs(left - right) < 1e-6),
-      // The detail must retain every distinct parsed price, including sub-micro differences.
-      exactReferenceLines: groupLevels((left, right) => left === right),
-    };
+    return groups.map((g) => ({
+      y: g.y,
+      stroke: g.stroke,
+      strokeDasharray: g.strokeDasharray,
+      label: `${g.tags.join('/')} ${g.y}`,
+    }));
   }, [idealBuy, secondaryBuy, stopLoss, takeProfit, text]);
 
   // Budget up to one font-size per character (including CJK), plus leader and edge padding.
@@ -529,7 +568,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   // Keep the historical series and all its indicators on their original axis.
   // A second, linear price scale is useful only when the latest close and levels
   // occupy a small part of that axis and at least two distinct prices are crowded.
-  const detailLines = exactReferenceLines.map((line) => ({ ...line }));
+  const detailLines = referenceLines.map((line) => ({ ...line }));
   const sameClose = detailLines.find((line) => line.y === latest.close);
   if (sameClose) {
     sameClose.label = `${text.latestClose}/${sameClose.label}`;
@@ -549,9 +588,12 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   const minGap = Math.min(...detailPrices.slice(1).map((price, index) => price - detailPrices[index]));
   // With the 232px overview, a gap below 3.5% of its range is only a few plot pixels.
   // Avoid a second chart unless its range would actually improve separation.
-  const detailAvailable = exactReferenceLines.length >= 2 && detailSpan > 0
+  const detailAvailable = referenceLines.length >= 2 && detailSpan > 0
     && detailSpan <= overviewSpan * 0.35 && minGap <= overviewSpan * 0.035;
-  const detailPad = Math.max(detailSpan * 0.12, detailMax * 0.001);
+  // Pad the cluster, not the absolute asset price: a fixed percentage of the
+  // price can erase the separation between nearby levels. Use only enough
+  // floating-point headroom to keep the outer lines inside the plot.
+  const detailPad = Math.max(detailSpan * 0.12, detailMax * Number.EPSILON, Number.MIN_VALUE);
   const detailDomain: [number, number] = [Math.max(0, detailMin - detailPad), detailMax + detailPad];
   const detailLabelGutter = Math.max(...detailLines.map(({ label }) => label.length * 10))
     + LABEL_LEADER_WIDTH + LABEL_EDGE;
@@ -938,15 +980,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
                 isAnimationActive={false}
               />
             ) : null}
-            {referenceLines.map((line) => (
-              <ReferenceLine
-                key={`${line.y}-${line.label}`}
-                y={line.y}
-                stroke={line.stroke}
-                strokeWidth={1.25}
-                strokeDasharray={line.strokeDasharray}
-              />
-            ))}
+            <PriceReferenceLines lines={referenceLines} />
             {showLevelLabels ? <PriceLevelLabels lines={referenceLines} /> : null}
           </ComposedChart>
         </ResponsiveContainer>
@@ -1118,15 +1152,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
                       tickLine={false}
                       width={detailAxisWidth}
                     />
-                    {detailLines.map((line) => (
-                      <ReferenceLine
-                        key={line.y}
-                        y={line.y}
-                        stroke={line.stroke}
-                        strokeWidth={line.strokeDasharray ? 1.25 : 2}
-                        strokeDasharray={line.strokeDasharray}
-                      />
-                    ))}
+                    <PriceReferenceLines lines={detailLines} />
                     <PriceLevelLabels lines={showDetailLabels ? detailLines : compactDetailLines} />
                   </ComposedChart>
                 </ResponsiveContainer>
