@@ -1775,7 +1775,7 @@ const SettingsPage: React.FC = () => {
               </div>
             ) : null}
             {!trimmedSearchQuery && activeCategory === 'system' ? (
-              <div id="desktop-version-info" className="scroll-mt-20 lg:scroll-mt-16">
+              <div id="desktop-version-info">
               <SettingsSectionCard
                 title={t('settings.versionInfo')}
                 description={t('settings.versionInfoDescription')}
