@@ -693,6 +693,45 @@ class BacktestEngineTestCase(unittest.TestCase):
         )
         self._assert_korean_advice_cases(cases)
 
+    def test_korean_role_scope_and_composition_boundaries(self):
+        cases = (
+            ("보유 유지, 이탈 시 비중축소/매도", "long", "not_down"),
+            ("보유 유지, 이탈 시 비중축소 / 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시 비중축소/분할 매도", "long", "not_down"),
+            ("보유 유지, 지지선 이탈 시: 분할 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시 비중축소/매도 금지", "long", "not_down"),
+            ("이탈 시 비중축소/매도", "cash", "flat"),
+            ("현금 보유, 관망", "cash", "flat"),
+            ("현금 보유", "cash", "flat"),
+            ("현금을 보유, 관망", "cash", "flat"),
+            ("예수금 보유, 관망", "cash", "flat"),
+            ("비현금 보유, 관망", "long", "not_down"),
+            ("비예수금 보유, 관망", "long", "not_down"),
+            ("현금 보유, 매수 고려", "long", "up"),
+            ("매수가 95원 이하라면 매수, 그 전엔 관망", "cash", "flat"),
+            ("매수가 95원 이하라면 매수", "cash", "flat"),
+            ("매도가 95원 이상이면 매도", "cash", "flat"),
+            ("매수가 95원 이하라면 매수하고 장기 보유", "long", "not_down"),
+            ("매도 대신 보유", "long", "not_down"),
+            ("관망 대신 매수", "long", "up"),
+            ("매도하는 대신 보유", "long", "not_down"),
+            ("매도 대신에 보유", "long", "not_down"),
+            ("매수/매도 대신 보유", "long", "not_down"),
+            ("매도 대신 매수", "long", "up"),
+            ("공매도 증가, 보유 유지", "long", "not_down"),
+            ("공매도 증가, 관망", "cash", "flat"),
+            ("공매도 증가, 매수 고려", "long", "up"),
+            ("현금 보유, 이탈 시 비중축소/매도", "cash", "flat"),
+            ("현금 보유, 관망 대신 매수", "long", "up"),
+            ("공매도 증가, 관망 대신 매수", "long", "up"),
+            ("현금 보유, 매수가 95원 이하라면 매수", "cash", "flat"),
+            ("비중축소/매도", "cash", "down"),
+            ("비중축소/매도 금지, 보유 유지", "long", "not_down"),
+            ("보유 유지, 이탈 시 매도", "long", "not_down"),
+            ("현금 보유, 매수", "long", "up"),
+        )
+        self._assert_korean_advice_cases(cases)
+
     def test_wait_then_buy_classified_as_cash(self):
         # "wait" matches first in priority order → cash
         pos = BacktestEngine.infer_position_recommendation("wait for a dip then buy")
