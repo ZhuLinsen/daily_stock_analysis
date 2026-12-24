@@ -1252,6 +1252,33 @@ class AlertApiTestCase(unittest.TestCase):
         self.assertEqual(rows[0].reason, "updated trigger")
         self.assertEqual(rows[0].cooldown_until, datetime(2026, 5, 18, 11, 30, 0))
 
+    def test_rule_create_rejects_non_finite_and_boolean_numeric_thresholds(self) -> None:
+        cases = [
+            ("single_symbol", "600519", "price_cross", {"direction": "above", "price": "NaN"}),
+            ("single_symbol", "600519", "price_cross", {"direction": "above", "price": "Infinity"}),
+            ("single_symbol", "600519", "price_cross", {"direction": "above", "price": True}),
+            ("watchlist", "default", "price_change_percent", {"direction": "up", "change_pct": "Infinity"}),
+            ("single_symbol", "600519", "volume_spike", {"multiplier": "NaN"}),
+            ("single_symbol", "600519", "rsi_threshold", {"direction": "above", "period": 12, "threshold": True}),
+            ("market", "cn", "market_light_score_drop", {"min_drop": "Infinity"}),
+        ]
+        for target_scope, target, alert_type, parameters in cases:
+            with self.subTest(alert_type=alert_type, parameters=parameters):
+                resp = self.client.post(
+                    "/api/v1/alerts/rules",
+                    json={
+                        "target_scope": target_scope,
+                        "target": target,
+                        "alert_type": alert_type,
+                        "parameters": parameters,
+                    },
+                )
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assertEqual(resp.json()["error"], "validation_error")
+
+        _, total = AlertRepository(self.db).list_rules(page=1, page_size=100)
+        self.assertEqual(total, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
