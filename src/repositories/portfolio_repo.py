@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from sqlalchemy import and_, delete, desc, func, or_, select, update
+from sqlalchemy import and_, delete, desc, func, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 
@@ -820,7 +820,6 @@ class PortfolioRepository:
         source: str = "manual",
         is_stale: bool = False,
         preserve_valid: bool = False,
-        requested_date: Optional[date] = None,
     ) -> None:
         # Check the committed row at write time, including a concurrent insert.
         fx = PortfolioFxRate
@@ -840,17 +839,25 @@ class PortfolioRepository:
         )
         with self.db.get_session() as session:
             session.execute(statement)
-            if source == "yfinance_dated" and requested_date is not None and rate_date < requested_date:
-                # Only downgrade legacy rows contradicted by this provider response.
-                # Keep manual and date-verified quotes, including concurrent writes.
-                session.execute(
-                    update(fx).where(
-                        fx.from_currency == from_currency, fx.to_currency == to_currency,
-                        fx.source == "yfinance", fx.rate_date > rate_date,
-                        fx.rate_date <= requested_date, fx.is_stale.is_(False),
-                    ).values(is_stale=True, updated_at=datetime.now())
-                )
             session.commit()
+
+    @staticmethod
+    def _fx_unreliable():
+        # Legacy online rows used the request date. Weekend labels cannot
+        # establish a fresh quote. Missing provider rows prove nothing about
+        # weekdays, so never rewrite a range of cached rates on refresh.
+        fx = PortfolioFxRate
+        return or_(
+            fx.is_stale.is_(True),
+            and_(fx.source == "yfinance", func.strftime("%w", fx.rate_date).in_(("0", "6"))),
+        )
+
+    @contextmanager
+    def drawdown_read_session(self):
+        # Python's SQLite driver does not implicitly begin a transaction on SELECT.
+        with self.db.get_session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            yield session
 
     def get_best_fx_quote(
         self, from_currency: str, to_currency: str, as_of: date, *, session: Any = None,
@@ -862,10 +869,11 @@ class PortfolioRepository:
         fx = PortfolioFxRate
         direct = and_(fx.from_currency == from_currency, fx.to_currency == to_currency)
         inverse = and_(fx.from_currency == to_currency, fx.to_currency == from_currency)
+        unreliable = self._fx_unreliable()
         row = session.execute(
-            select(fx.rate, fx.is_stale, fx.from_currency, fx.rate_date)
+            select(fx.rate, unreliable.label("is_stale"), fx.from_currency, fx.rate_date)
             .where(or_(direct, inverse), fx.rate_date <= as_of, fx.rate > 0, fx.rate < math.inf)
-            .order_by(fx.is_stale.asc(), fx.rate_date.desc(), direct.desc())
+            .order_by(unreliable.asc(), fx.rate_date.desc(), direct.desc())
             .limit(1)
         ).first()
         if row is None:
@@ -902,7 +910,7 @@ class PortfolioRepository:
                         PortfolioFxRate.rate < math.inf,
                     )
                 )
-                .order_by(PortfolioFxRate.is_stale.asc(), desc(PortfolioFxRate.rate_date))
+                .order_by(self._fx_unreliable().asc(), desc(PortfolioFxRate.rate_date))
                 .limit(1)
             ).scalar_one_or_none()
             return row
@@ -914,37 +922,42 @@ class PortfolioRepository:
         cost_method: str,
         account_id: Optional[int] = None,
         lookback_days: int = 180,
+        session: Any = None,
     ) -> List[PortfolioDailySnapshot]:
         """Load snapshot rows in ascending date order for risk monitoring."""
-        with self.db.get_session() as session:
-            query = (
-                select(PortfolioDailySnapshot)
-                .join(
-                    PortfolioAccount,
-                    PortfolioAccount.id == PortfolioDailySnapshot.account_id,
+        if session is None:
+            with self.db.get_session() as local:
+                return self.list_daily_snapshots_for_risk(
+                    as_of=as_of, cost_method=cost_method, account_id=account_id,
+                    lookback_days=lookback_days, session=local,
                 )
-                .where(
-                    and_(
-                        PortfolioDailySnapshot.snapshot_date <= as_of,
-                        PortfolioDailySnapshot.cost_method == cost_method,
-                        PortfolioAccount.is_active.is_(True),
-                    )
+        query = (
+            select(PortfolioDailySnapshot)
+            .join(
+                PortfolioAccount,
+                PortfolioAccount.id == PortfolioDailySnapshot.account_id,
+            )
+            .where(
+                and_(
+                    PortfolioDailySnapshot.snapshot_date <= as_of,
+                    PortfolioDailySnapshot.cost_method == cost_method,
+                    PortfolioAccount.is_active.is_(True),
                 )
             )
-            if account_id is not None:
-                query = query.where(PortfolioDailySnapshot.account_id == account_id)
-            rows = session.execute(
-                query.order_by(
-                    PortfolioDailySnapshot.snapshot_date.asc(),
-                    PortfolioDailySnapshot.account_id.asc(),
-                )
-            ).scalars().all()
-            if lookback_days <= 0:
-                return list(rows)
-            # Keep only the latest N calendar days window for risk calculations.
-            cutoff_ordinal = as_of.toordinal() - lookback_days
-            return [row for row in rows if row.snapshot_date.toordinal() >= cutoff_ordinal]
-
+        )
+        if account_id is not None:
+            query = query.where(PortfolioDailySnapshot.account_id == account_id)
+        rows = session.execute(
+            query.order_by(
+                PortfolioDailySnapshot.snapshot_date.asc(),
+                PortfolioDailySnapshot.account_id.asc(),
+            )
+        ).scalars().all()
+        if lookback_days <= 0:
+            return list(rows)
+        # Keep only the latest N calendar days window for risk calculations.
+        cutoff_ordinal = as_of.toordinal() - lookback_days
+        return [row for row in rows if row.snapshot_date.toordinal() >= cutoff_ordinal]
     def list_cached_position_identities(
         self,
         *,

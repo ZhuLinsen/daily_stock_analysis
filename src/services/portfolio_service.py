@@ -845,6 +845,7 @@ class PortfolioService:
             aggregate["tax_total"] += tax_cny
             aggregate["fx_stale"] = aggregate["fx_stale"] or any(
                 [
+                    account_snapshot["fx_stale"],
                     stale_cash,
                     stale_mv,
                     stale_eq,
@@ -1833,8 +1834,8 @@ class PortfolioService:
             return sum(float(lot["remaining_quantity"]) for lot in fifo_lots.get(key, []))
         return float(avg_state.get(key, _AvgState()).quantity)
 
-    def fx_signature(self, base: str, target: str, day: date) -> Optional[list]:
-        return _FxQuality.signature(self.repo.get_best_fx_quote(base, target, day))
+    def fx_signature(self, base: str, target: str, day: date, *, session: Any = None) -> Optional[list]:
+        return _FxQuality.signature(self.repo.get_best_fx_quote(base, target, day, session=session))
 
     def _convert_amount(
         self,
@@ -1844,6 +1845,7 @@ class PortfolioService:
         to_currency: str,
         as_of_date: date,
         historical: bool = False,
+        session: Any = None,
         quality: Optional[_FxQuality] = None,
     ) -> Tuple[float, bool, str]:
         from_norm = self._normalize_currency(from_currency)
@@ -1857,7 +1859,7 @@ class PortfolioService:
         if quality is not None and key in quality.quotes:
             selected = quality.quotes[key]
         else:
-            selected = self.repo.get_best_fx_quote(*key)
+            selected = self.repo.get_best_fx_quote(*key, session=session)
             if quality is not None:
                 quality.quotes[key] = selected
         if quality is not None and (selected is None or selected[1]):
@@ -1880,6 +1882,7 @@ class PortfolioService:
         to_currency: str,
         as_of_date: date,
         historical: bool = False,
+        session: Any = None,
     ) -> Tuple[float, bool, str]:
         """Public conversion entry for cross-service consumers."""
         return self._convert_amount(
@@ -1888,6 +1891,7 @@ class PortfolioService:
             to_currency=to_currency,
             as_of_date=as_of_date,
             historical=historical,
+            session=session,
         )
 
     def _list_account_refresh_fx_pairs(
@@ -1991,7 +1995,6 @@ class PortfolioService:
                         rate_date=quote_date,
                         rate=rate,
                         source="yfinance_dated",
-                        requested_date=as_of_date,
                         is_stale=False,
                         preserve_valid=backfill,
                     )

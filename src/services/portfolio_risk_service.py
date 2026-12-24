@@ -12,7 +12,7 @@ from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import Config, get_config
-from src.repositories.portfolio_repo import PortfolioRepository
+from src.repositories.portfolio_repo import FxQuoteChanged, PortfolioRepository
 from src.services.decision_signal_service import DecisionSignalService
 from src.services.decision_signal_summary import summarize_decision_signal
 from src.services.portfolio_service import PortfolioService
@@ -81,20 +81,23 @@ class PortfolioRiskService:
             thresholds["concentration_alert_pct"],
             as_of_date=as_of_date,
         )
-        self._ensure_drawdown_snapshot_window(
-            account_id=account_id,
-            as_of_date=as_of_date,
-            cost_method=cost_method,
-            lookback_days=thresholds["lookback_days"],
-            include_realtime=include_realtime,
-        )
-        drawdown = self._build_drawdown(
-            account_id=account_id,
-            as_of_date=as_of_date,
-            cost_method=cost_method,
-            threshold_pct=thresholds["drawdown_alert_pct"],
+        window = dict(
+            account_id=account_id, as_of_date=as_of_date, cost_method=cost_method,
             lookback_days=thresholds["lookback_days"],
         )
+        for attempt in range(2):
+            self._ensure_drawdown_snapshot_window(**window, include_realtime=include_realtime)
+            try:
+                with self.repo.drawdown_read_session() as session:
+                    drawdown = self._build_drawdown(
+                        **window, threshold_pct=thresholds["drawdown_alert_pct"], session=session,
+                    )
+                break
+            except FxQuoteChanged:
+                if attempt:
+                    raise
+                # Refresh changed a previously checked day. Reconcile outside
+                # the read transaction before evaluating the whole window again.
         stop_loss = self._build_stop_loss(snapshot, thresholds)
         decision_signal_risk = self._build_decision_signal_risk(snapshot)
 
@@ -212,13 +215,24 @@ class PortfolioRiskService:
         return positions
 
     @staticmethod
-    def _snapshot_fx_fallback(row: Any) -> Optional[bool]:
+    def _snapshot_payload(row: Any) -> dict:
         try:
             payload = json.loads(row.payload or "{}")
         except json.JSONDecodeError:
-            return None
-        flag = payload.get("fx_fallback") if isinstance(payload, dict) else None
-        return flag if isinstance(flag, bool) else None
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def _fx_input_checker(self, session: Any = None):
+        # Cache only within one pass. The final read must not reuse values
+        # observed before a concurrent refresh or a snapshot rebuild.
+        @lru_cache(maxsize=None)
+        def signature(base: str, target: str, day: str) -> Optional[list]:
+            return self.portfolio_service.fx_signature(base, target, date.fromisoformat(day), session=session)
+
+        def matches(inputs: list) -> bool:
+            return all(signature(base, target, day) == expected for base, target, day, expected in inputs)
+
+        return matches
 
     def _ensure_drawdown_snapshot_window(
         self,
@@ -247,12 +261,7 @@ class PortfolioRiskService:
             lookback_days=lookback_days,
         )
 
-        # A refresh never discards a historical stock price. Validate only
-        # conversions that were actually used, once per pair/day in this report.
-        @lru_cache(maxsize=None)
-        def signature(base: str, target: str, day: str) -> Optional[list]:
-            return self.portfolio_service.fx_signature(base, target, date.fromisoformat(day))
-
+        matches = self._fx_input_checker()
         by_key = {(row.account_id, row.snapshot_date): row for row in existing_rows}
         account_ids = [account_id] if account_id is not None else [
             account.id for account in self.repo.list_accounts(include_inactive=False)
@@ -263,17 +272,11 @@ class PortfolioRiskService:
                 row = by_key.get((aid, current_date))
                 saved_prices = None
                 if row is not None:
-                    try:
-                        payload = json.loads(row.payload or "{}")
-                    except json.JSONDecodeError:
-                        payload = {}
-                    inputs = payload.get("fx_inputs") if isinstance(payload, dict) else None
-                    if inputs is not None and all(
-                        signature(base, target, day) == expected for base, target, day, expected in inputs
-                    ):
+                    payload = self._snapshot_payload(row)
+                    inputs = payload.get("fx_inputs")
+                    if inputs is not None and matches(inputs):
                         continue
-                    if isinstance(payload, dict):
-                        saved_prices = self.portfolio_service.snapshot_prices(payload)
+                    saved_prices = self.portfolio_service.snapshot_prices(payload)
                 self.portfolio_service.get_portfolio_snapshot(
                     account_id=aid,
                     as_of=current_date,
@@ -519,12 +522,14 @@ class PortfolioRiskService:
         cost_method: str,
         threshold_pct: float,
         lookback_days: int,
+        session: Any,
     ) -> Dict[str, Any]:
         rows = self.repo.list_daily_snapshots_for_risk(
             as_of=as_of_date,
             cost_method=cost_method,
             account_id=account_id,
             lookback_days=lookback_days,
+            session=session,
         )
         if not rows:
             return {
@@ -535,9 +540,15 @@ class PortfolioRiskService:
                 "fx_stale": False,
             }
 
+        matches = self._fx_input_checker(session)
         evaluated_rows: List[Tuple[Any, str, float, float, bool, str]] = []
         valid_fx_dates_by_currency: Dict[str, List[date]] = {}
         for row in rows:
+            # Recheck the rows actually used, including days skipped in the
+            # backfill pass. Cross-account conversions use this same read view.
+            payload = self._snapshot_payload(row)
+            if not matches(payload.get("fx_inputs") or []):
+                raise FxQuoteChanged("FX changed during drawdown calculation")
             equity_val = float(row.total_equity or 0.0)
             from_curr = str(row.base_currency or "CNY").strip().upper() or "CNY"
             converted, stale, conv_method = self.portfolio_service.convert_amount(
@@ -546,6 +557,7 @@ class PortfolioRiskService:
                 to_currency="CNY",
                 as_of_date=row.snapshot_date,
                 historical=row.snapshot_date < as_of_date,
+                session=session,
             )
             if conv_method not in ("fallback_1_to_1", "zero"):
                 valid_fx_dates_by_currency.setdefault(from_curr, []).append(row.snapshot_date)
@@ -573,6 +585,7 @@ class PortfolioRiskService:
                     from_currency=from_curr,
                     to_currency="CNY",
                     as_of_date=backfill_date,
+                    session=session,
                 )
                 if backfill_method != "fallback_1_to_1":
                     converted = backfill_converted
@@ -582,7 +595,7 @@ class PortfolioRiskService:
             if row_stale and row.snapshot_date < as_of_date and row.payload:
                 # Prior days can carry forward a genuine quote. Keep legacy rows
                 # conservative when the reason for staleness was not recorded.
-                row_stale = self._snapshot_fx_fallback(row) is not False
+                row_stale = self._snapshot_payload(row).get("fx_fallback") is not False
             stale_flag = stale_flag or stale or row_stale
 
         series: List[Tuple[str, float]] = sorted(grouped.items(), key=lambda item: item[0])
