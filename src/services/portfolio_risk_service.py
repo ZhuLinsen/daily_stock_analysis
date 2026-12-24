@@ -15,7 +15,7 @@ from src.config import Config, get_config
 from src.repositories.portfolio_repo import FxQuoteChanged, PortfolioRepository
 from src.services.decision_signal_service import DecisionSignalService
 from src.services.decision_signal_summary import summarize_decision_signal
-from src.services.portfolio_service import PortfolioService
+from src.services.portfolio_service import FxQuality, PortfolioService
 
 logger = logging.getLogger(__name__)
 
@@ -538,8 +538,12 @@ class PortfolioRiskService:
                 "current_drawdown_pct": 0.0,
                 "alert": False,
                 "fx_stale": False,
+                "fx_fallback": False,
             }
 
+        # Quote age drives the badge. Only unreliable or missing inputs
+        # prevent the Web client from displaying an otherwise valid series.
+        quality = FxQuality()
         matches = self._fx_input_checker(session)
         evaluated_rows: List[Tuple[Any, str, float, float, bool, str]] = []
         valid_fx_dates_by_currency: Dict[str, List[date]] = {}
@@ -549,6 +553,8 @@ class PortfolioRiskService:
             payload = self._snapshot_payload(row)
             if not matches(payload.get("fx_inputs") or []):
                 raise FxQuoteChanged("FX changed during drawdown calculation")
+            if row.fx_stale and payload.get("fx_fallback") is not False:
+                quality.used_fallback = True
             equity_val = float(row.total_equity or 0.0)
             from_curr = str(row.base_currency or "CNY").strip().upper() or "CNY"
             converted, stale, conv_method = self.portfolio_service.convert_amount(
@@ -557,6 +563,7 @@ class PortfolioRiskService:
                 to_currency="CNY",
                 as_of_date=row.snapshot_date,
                 historical=row.snapshot_date < as_of_date,
+                quality=quality,
                 session=session,
             )
             if conv_method not in ("fallback_1_to_1", "zero"):
@@ -617,6 +624,7 @@ class PortfolioRiskService:
             "current_drawdown_pct": round(current_drawdown, 4),
             "alert": bool(max_drawdown >= threshold_pct),
             "fx_stale": stale_flag,
+            "fx_fallback": quality.used_fallback,
         }
 
     @staticmethod

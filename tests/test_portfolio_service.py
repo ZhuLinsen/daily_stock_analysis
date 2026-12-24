@@ -118,25 +118,25 @@ class PortfolioServiceTestCase(unittest.TestCase):
         cases = [
             (pd.DataFrame({"Close": [7.1, 7.0, 8.0, 7.2]}, index=[
                 friday, date(2026, 1, 1), date(2026, 1, 5), date(2025, 12, 27),
-            ]), (date(2026, 1, 2), 7.1)),
-            (pd.DataFrame({"Close": [7.0]}, index=[date(2025, 12, 28)]), (date(2025, 12, 28), 7.0)),
-            (pd.DataFrame({"Close": [7.0]}, index=[date(2025, 12, 27)]), None),
-            (pd.DataFrame({"Close": [7.0]}, index=[date(2026, 1, 5)]), None),
-            (pd.DataFrame({"Close": [7, 8, 9]}, index=[pd.NaT, "bad", 1]), None),
-            (pd.DataFrame({"Open": [7]}, index=[day]), None),
-            (pd.DataFrame([[7, 8]], columns=["Close", "Close"], index=[day]), None),
-            (pd.DataFrame(), None),
+            ]), {date(2026, 1, 2): 7.1, date(2026, 1, 1): 7.0}),
+            (pd.DataFrame({"Close": [7.0]}, index=[date(2025, 12, 28)]), {date(2025, 12, 28): 7.0}),
+            (pd.DataFrame({"Close": [7.0]}, index=[date(2025, 12, 27)]), {}),
+            (pd.DataFrame({"Close": [7.0]}, index=[date(2026, 1, 5)]), {}),
+            (pd.DataFrame({"Close": [7, 8, 9]}, index=[pd.NaT, "bad", 1]), {}),
+            (pd.DataFrame({"Open": [7]}, index=[day]), {}),
+            (pd.DataFrame([[7, 8]], columns=["Close", "Close"], index=[day]), {}),
+            (pd.DataFrame(), {}),
         ]
         for bad in (0, -1, None, float("nan"), float("inf"), -float("inf"), True, "bad", pd.NA):
-            cases.append((pd.DataFrame({"Close": [7.1, bad]}, index=[friday, day]), (date(2026, 1, 2), 7.1)))
+            cases.append((pd.DataFrame({"Close": [7.1, bad]}, index=[friday, day]), {date(2026, 1, 2): 7.1}))
         with patch("src.services.portfolio_service.yf") as provider:
             for history, expected in cases:
                 with self.subTest(history=history):
                     provider.Ticker.return_value.history.return_value = history
-                    quote = self.service._fetch_fx_rate_from_yfinance(
+                    quotes = self.service._fetch_fx_history_from_yfinance(
                         from_currency="USD", to_currency="CNY", as_of_date=day,
                     )
-                    self.assertEqual(quote, expected)
+                    self.assertEqual(quotes, expected)
 
     def test_cached_fx_prefers_valid_inverse_then_direct_on_equal_dates(self) -> None:
         friday, sunday = date(2026, 1, 2), date(2026, 1, 4)

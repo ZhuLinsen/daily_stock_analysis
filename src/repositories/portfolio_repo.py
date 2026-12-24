@@ -821,6 +821,29 @@ class PortfolioRepository:
         is_stale: bool = False,
         preserve_valid: bool = False,
     ) -> None:
+        with self.db.get_session() as session:
+            self._write_fx_rate(
+                session, from_currency, to_currency, rate_date, rate, source, is_stale, preserve_valid=preserve_valid,
+            )
+            session.commit()
+
+    def save_fx_history(
+        self, from_currency: str, to_currency: str, requested: date, quotes: Dict[date, float],
+    ) -> None:
+        """Commit a provider response as one unit without overwriting valid historical rates."""
+        with self.db.get_session() as session:
+            for day, rate in quotes.items():
+                self._write_fx_rate(
+                    session, from_currency, to_currency, day, rate, "yfinance_dated", False,
+                    preserve_valid=day < requested,
+                )
+            session.commit()
+
+    @staticmethod
+    def _write_fx_rate(
+        session: Any, from_currency: str, to_currency: str, rate_date: date, rate: float,
+        source: str, is_stale: bool, *, preserve_valid: bool,
+    ) -> None:
         # Check the committed row at write time, including a concurrent insert.
         fx = PortfolioFxRate
         values = dict(rate=rate, source=source, is_stale=is_stale, updated_at=datetime.now())
@@ -837,9 +860,7 @@ class PortfolioRepository:
             set_=values,
             where=and_(changed, replaceable) if preserve_valid else changed,
         )
-        with self.db.get_session() as session:
-            session.execute(statement)
-            session.commit()
+        session.execute(statement)
 
     @staticmethod
     def _fx_unreliable():
@@ -1108,6 +1129,18 @@ class PortfolioRepository:
             )
         return exc
 
+    @staticmethod
+    def _write_daily_snapshot(session, *, account_id: int, snapshot_date: date, cost_method: str, **values) -> None:
+        # Concurrent drawdown backfills can both observe a missing day. Let
+        # SQLite resolve that race in the write, within the caller's transaction.
+        statement = sqlite_insert(PortfolioDailySnapshot).values(
+            account_id=account_id, snapshot_date=snapshot_date, cost_method=cost_method, **values,
+        )
+        session.execute(statement.on_conflict_do_update(
+            index_elements=["account_id", "snapshot_date", "cost_method"],
+            set_={**values, "updated_at": datetime.now()},
+        ))
+
     def upsert_daily_snapshot(
         self,
         *,
@@ -1127,46 +1160,12 @@ class PortfolioRepository:
         fx_quotes: Optional[dict] = None,
     ) -> None:
         with self.db.get_session() as session:
-            existing = session.execute(
-                select(PortfolioDailySnapshot).where(
-                    and_(
-                        PortfolioDailySnapshot.account_id == account_id,
-                        PortfolioDailySnapshot.snapshot_date == snapshot_date,
-                        PortfolioDailySnapshot.cost_method == cost_method,
-                    )
-                ).limit(1)
-            ).scalar_one_or_none()
-
-            if existing is None:
-                session.add(
-                    PortfolioDailySnapshot(
-                        account_id=account_id,
-                        snapshot_date=snapshot_date,
-                        cost_method=cost_method,
-                        base_currency=base_currency,
-                        total_cash=total_cash,
-                        total_market_value=total_market_value,
-                        total_equity=total_equity,
-                        unrealized_pnl=unrealized_pnl,
-                        realized_pnl=realized_pnl,
-                        fee_total=fee_total,
-                        tax_total=tax_total,
-                        fx_stale=fx_stale,
-                        payload=payload,
-                    )
-                )
-            else:
-                existing.base_currency = base_currency
-                existing.total_cash = total_cash
-                existing.total_market_value = total_market_value
-                existing.total_equity = total_equity
-                existing.unrealized_pnl = unrealized_pnl
-                existing.realized_pnl = realized_pnl
-                existing.fee_total = fee_total
-                existing.tax_total = tax_total
-                existing.fx_stale = fx_stale
-                existing.payload = payload
-                existing.updated_at = datetime.now()
+            self._write_daily_snapshot(
+                session, account_id=account_id, snapshot_date=snapshot_date, cost_method=cost_method,
+                base_currency=base_currency, total_cash=total_cash, total_market_value=total_market_value,
+                total_equity=total_equity, unrealized_pnl=unrealized_pnl, realized_pnl=realized_pnl,
+                fee_total=fee_total, tax_total=tax_total, fx_stale=fx_stale, payload=payload,
+            )
             self._verify_snapshot_quotes(session, fx_quotes)
             session.commit()
 
@@ -1243,46 +1242,11 @@ class PortfolioRepository:
                     )
                 )
 
-            existing = session.execute(
-                select(PortfolioDailySnapshot).where(
-                    and_(
-                        PortfolioDailySnapshot.account_id == account_id,
-                        PortfolioDailySnapshot.snapshot_date == snapshot_date,
-                        PortfolioDailySnapshot.cost_method == cost_method,
-                    )
-                ).limit(1)
-            ).scalar_one_or_none()
-
-            if existing is None:
-                session.add(
-                    PortfolioDailySnapshot(
-                        account_id=account_id,
-                        snapshot_date=snapshot_date,
-                        cost_method=cost_method,
-                        base_currency=base_currency,
-                        total_cash=total_cash,
-                        total_market_value=total_market_value,
-                        total_equity=total_equity,
-                        unrealized_pnl=unrealized_pnl,
-                        realized_pnl=realized_pnl,
-                        fee_total=fee_total,
-                        tax_total=tax_total,
-                        fx_stale=fx_stale,
-                        payload=payload,
-                    )
-                )
-            else:
-                existing.base_currency = base_currency
-                existing.total_cash = total_cash
-                existing.total_market_value = total_market_value
-                existing.total_equity = total_equity
-                existing.unrealized_pnl = unrealized_pnl
-                existing.realized_pnl = realized_pnl
-                existing.fee_total = fee_total
-                existing.tax_total = tax_total
-                existing.fx_stale = fx_stale
-                existing.payload = payload
-                existing.updated_at = datetime.now()
-
+            self._write_daily_snapshot(
+                session, account_id=account_id, snapshot_date=snapshot_date, cost_method=cost_method,
+                base_currency=base_currency, total_cash=total_cash, total_market_value=total_market_value,
+                total_equity=total_equity, unrealized_pnl=unrealized_pnl, realized_pnl=realized_pnl,
+                fee_total=fee_total, tax_total=tax_total, fx_stale=fx_stale, payload=payload,
+            )
             self._verify_snapshot_quotes(session, fx_quotes)
             session.commit()

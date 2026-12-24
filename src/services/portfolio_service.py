@@ -99,7 +99,7 @@ class PortfolioOversellError(ValueError):
 
 
 @dataclass
-class _FxQuality:
+class FxQuality:
     """Track unreliable conversions separately from normal quote carry-forward."""
 
     used_fallback: bool = False
@@ -1182,7 +1182,7 @@ class PortfolioService:
         taxes_total_base = 0.0
         realized_pnl_base = 0.0
         fx_stale = False
-        fx_quality = _FxQuality()
+        fx_quality = FxQuality()
 
         fifo_lots: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
         avg_state: Dict[Tuple[str, str, str], _AvgState] = defaultdict(_AvgState)
@@ -1403,7 +1403,7 @@ class PortfolioService:
         fifo_lots: Dict[Tuple[str, str, str], List[Dict[str, Any]]],
         avg_state: Dict[Tuple[str, str, str], _AvgState],
         include_realtime: bool = True,
-        fx_quality: Optional[_FxQuality] = None,
+        fx_quality: Optional[FxQuality] = None,
         saved_prices: Optional[dict] = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], float, float, bool]:
         position_rows: List[Dict[str, Any]] = []
@@ -1835,7 +1835,7 @@ class PortfolioService:
         return float(avg_state.get(key, _AvgState()).quantity)
 
     def fx_signature(self, base: str, target: str, day: date, *, session: Any = None) -> Optional[list]:
-        return _FxQuality.signature(self.repo.get_best_fx_quote(base, target, day, session=session))
+        return FxQuality.signature(self.repo.get_best_fx_quote(base, target, day, session=session))
 
     def _convert_amount(
         self,
@@ -1846,7 +1846,7 @@ class PortfolioService:
         as_of_date: date,
         historical: bool = False,
         session: Any = None,
-        quality: Optional[_FxQuality] = None,
+        quality: Optional[FxQuality] = None,
     ) -> Tuple[float, bool, str]:
         from_norm = self._normalize_currency(from_currency)
         to_norm = self._normalize_currency(to_currency)
@@ -1883,6 +1883,7 @@ class PortfolioService:
         as_of_date: date,
         historical: bool = False,
         session: Any = None,
+        quality: Optional[FxQuality] = None,
     ) -> Tuple[float, bool, str]:
         """Public conversion entry for cross-service consumers."""
         return self._convert_amount(
@@ -1892,6 +1893,7 @@ class PortfolioService:
             as_of_date=as_of_date,
             historical=historical,
             session=session,
+            quality=quality,
         )
 
     def _list_account_refresh_fx_pairs(
@@ -1981,24 +1983,12 @@ class PortfolioService:
         }
         for from_currency, to_currency in refresh_pairs:
             try:
-                quote = self._fetch_fx_rate_from_yfinance(
-                    from_currency=from_currency,
-                    to_currency=to_currency,
-                    as_of_date=as_of_date,
+                quotes = self._fetch_fx_history_from_yfinance(
+                    from_currency=from_currency, to_currency=to_currency, as_of_date=as_of_date,
                 )
-                if quote is not None:
-                    quote_date, rate = quote
-                    backfill = quote_date < as_of_date
-                    self.repo.save_fx_rate(
-                        from_currency=from_currency,
-                        to_currency=to_currency,
-                        rate_date=quote_date,
-                        rate=rate,
-                        source="yfinance_dated",
-                        is_stale=False,
-                        preserve_valid=backfill,
-                    )
-                    summary["stale_count" if backfill else "updated_count"] += 1
+                if quotes:
+                    self.repo.save_fx_history(from_currency, to_currency, as_of_date, quotes)
+                    summary["updated_count" if as_of_date in quotes else "stale_count"] += 1
                     continue
             except Exception as exc:
                 logger.warning(
@@ -2022,15 +2012,15 @@ class PortfolioService:
         return summary
 
     @staticmethod
-    def _fetch_fx_rate_from_yfinance(
+    def _fetch_fx_history_from_yfinance(
         *,
         from_currency: str,
         to_currency: str,
         as_of_date: date,
-    ) -> Optional[Tuple[date, float]]:
-        """Choose the latest valid close by provider-local daily label, independent of row order."""
+    ) -> Dict[date, float]:
+        """Collect valid daily closes by provider-local date, keeping the last valid duplicate."""
         if yf is None:
-            return None
+            return {}
         start = as_of_date - timedelta(days=7)
         ticker = yf.Ticker(f"{from_currency}{to_currency}=X")
         history = ticker.history(
@@ -2040,12 +2030,12 @@ class PortfolioService:
             auto_adjust=False,
         )
         if not isinstance(history, pd.DataFrame) or history.empty:
-            return None
+            return {}
         closes = history.get("Close")
         if not isinstance(closes, pd.Series):
-            return None
+            return {}
 
-        latest: Optional[Tuple[date, float]] = None
+        quotes: Dict[date, float] = {}
         for label, value in closes.items():
             if not isinstance(label, date) or pd.isna(label):
                 continue
@@ -2058,9 +2048,9 @@ class PortfolioService:
                 rate = float(value)
             except (OverflowError, ValueError):
                 continue
-            if 0 < rate < math.inf and (latest is None or quote_date >= latest[0]):
-                latest = (quote_date, rate)
-        return latest
+            if 0 < rate < math.inf:
+                quotes[quote_date] = rate
+        return quotes
 
     def _require_active_account(self, account_id: int) -> Any:
         account = self.repo.get_account(account_id, include_inactive=False)

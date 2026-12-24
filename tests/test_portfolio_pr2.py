@@ -881,6 +881,99 @@ class PortfolioPr2TestCase(unittest.TestCase):
             saved = session.query(PortfolioDailySnapshot).filter_by(account_id=aid, snapshot_date=friday).one()
             self.assertEqual(saved.total_equity, 1400)
 
+    def test_fx_first_monday_refresh_retains_friday_from_same_batch(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        friday, saturday, monday = date(2026, 1, 2), date(2026, 1, 3), date(2026, 1, 5)
+        pair = dict(from_currency="USD", to_currency="CNY")
+        self.service.repo.save_fx_rate(**pair, rate_date=saturday, rate=9, source="yfinance")
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=saturday)
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [7.5, 7.5]}, index=[monday, friday],
+            )
+            result = self.service.refresh_fx_rates(account_id=aid, as_of=monday)
+        self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (1, 0, 0))
+        drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=monday)["drawdown"]
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=saturday)
+        self.assertEqual((snapshot["total_equity"], drawdown["max_drawdown_pct"], drawdown["alert"]), (750, 0, False))
+        self.assertEqual(self.service.repo.get_latest_fx_rate(**pair, as_of=friday).rate, 7.5)
+
+    def test_fx_history_preserves_existing_quotes_and_rolls_back_a_failed_batch(self) -> None:
+        from sqlalchemy import event
+        from sqlalchemy.exc import IntegrityError
+
+        friday, monday = date(2026, 1, 2), date(2026, 1, 5)
+        pair = dict(from_currency="USD", to_currency="CNY")
+        self._usd_quote(2, 7.1)
+        repo = self.service.repo
+        repo.save_fx_history(**pair, requested=monday, quotes={friday: 6, monday: 7.5})
+        self.assertEqual(repo.get_latest_fx_rate(**pair, as_of=friday).rate, 7.1)
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+
+        def reject_last_write(conn, cursor, statement, parameters, context, executemany):
+            if statement.startswith("INSERT INTO portfolio_fx_rates") and monday.isoformat() in parameters:
+                raise IntegrityError(statement, parameters, ValueError("Rejected quote"))
+
+        event.listen(engine, "before_cursor_execute", reject_last_write)
+        try:
+            with self.assertRaises(IntegrityError):
+                repo.save_fx_history(**pair, requested=monday, quotes={date(2026, 1, 1): 6, monday: 7.6})
+        finally:
+            event.remove(engine, "before_cursor_execute", reject_last_write)
+        self.assertIsNone(repo.get_latest_fx_rate(**pair, as_of=date(2026, 1, 1)))
+        self.assertEqual(repo.get_latest_fx_rate(**pair, as_of=monday).rate, 7.5)
+
+    def test_fx_overlapping_snapshot_writes_keep_risk_available(self) -> None:
+        from sqlalchemy import event, select
+
+        aid = self._fx_cash_account("CNY")
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        self._usd_quote(2, 7.5)
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+        written = False
+
+        def write_before_insert(conn, cursor, statement, parameters, context, executemany):
+            nonlocal written
+            if (not written and statement.startswith("INSERT INTO portfolio_daily_snapshots")
+                    and friday.isoformat() in parameters):
+                written = True
+                self.service.get_portfolio_snapshot(account_id=aid, as_of=friday, include_realtime=False)
+
+        event.listen(engine, "before_cursor_execute", write_before_insert)
+        try:
+            response = self.client.get(
+                "/api/v1/portfolio/risk",
+                params={"account_id": aid, "as_of": sunday.isoformat(), "include_realtime": False},
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", write_before_insert)
+        self.assertTrue(written)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["drawdown"]["series_points"], 3)
+        with self.db.get_session() as session:
+            row = session.execute(select(PortfolioDailySnapshot).where(
+                PortfolioDailySnapshot.account_id == aid, PortfolioDailySnapshot.snapshot_date == friday,
+                PortfolioDailySnapshot.cost_method == "fifo",
+            )).scalar_one()
+            self.assertEqual(row.total_equity, 750)
+
+    def test_fx_weekend_drawdown_distinguishes_valid_carry_from_fallback(self) -> None:
+        for base in ("CNY", "USD"):
+            with self.subTest(base=base):
+                aid = self._fx_cash_account(base)
+                self._usd_quote(2, 7.5, stale=True)
+                params = {"account_id": aid, "as_of": "2026-01-04", "include_realtime": False}
+                for fallback in (True, False):
+                    if not fallback:
+                        self._refresh_usd(aid, 4, 2, 7.5)
+                    response = self.client.get("/api/v1/portfolio/risk", params=params)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    block = response.json()["drawdown"]
+                    self.assertEqual((block["series_points"], block["max_drawdown_pct"], block["fx_stale"]), (3, 0, True))
+                    self.assertEqual(block["fx_fallback"], fallback)
+
     def test_fx_review_monday_refresh_skips_misdated_legacy_weekend(self) -> None:
         aid = self._fx_cash_account("CNY")
         friday, saturday, monday = date(2026, 1, 2), date(2026, 1, 3), date(2026, 1, 5)
