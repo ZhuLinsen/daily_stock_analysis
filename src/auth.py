@@ -67,19 +67,25 @@ def _get_credential_path() -> Path:
 
 
 def _is_auth_enabled_from_env() -> bool:
-    """Read ADMIN_AUTH_ENABLED from the active .env file, then the process environment.
+    """Read ADMIN_AUTH_ENABLED from the active .env file, then the startup environment.
 
-    A value saved in the file wins so the Web toggle keeps working. Docker
-    ``env_file`` / ``-e`` only set process variables and create no ``.env``
-    inside the container, so a missing key must not be treated as disabled.
+    A key present in the file wins, even when empty, so the Web toggle keeps
+    working. Docker ``env_file`` / ``-e`` only set process variables and create
+    no ``.env`` inside the container, so a missing key falls back to the value
+    injected at startup. ``os.environ`` is not used because ``setup_env()``
+    copies file values into it and they outlive their removal from the file.
     """
+    from src.config import Config
+
     _ensure_env_loaded()
     env_file = os.getenv("ENV_FILE")
     env_path = Path(env_file) if env_file else Path(__file__).resolve().parent.parent / ".env"
-    val = dotenv_values(env_path).get("ADMIN_AUTH_ENABLED") if env_path.exists() else None
-    if val is None:
-        val = os.getenv("ADMIN_AUTH_ENABLED", "")
-    return val.strip().lower() in ("true", "1", "yes")
+    values = dotenv_values(env_path) if env_path.exists() else {}
+    if "ADMIN_AUTH_ENABLED" in values:
+        val = values["ADMIN_AUTH_ENABLED"]
+    else:
+        val = Config.get_bootstrap_process_env_value("ADMIN_AUTH_ENABLED")
+    return (val or "").strip().lower() in ("true", "1", "yes")
 
 
 def rotate_session_secret() -> bool:

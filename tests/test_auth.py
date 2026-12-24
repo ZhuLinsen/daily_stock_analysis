@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import src.auth as auth
+from src.config import Config, setup_env
 
 
 def _reset_auth_globals() -> None:
@@ -239,27 +240,60 @@ class AuthSetPasswordTestCase(unittest.TestCase):
             auth._auth_enabled = None
             self.assertTrue(auth._is_auth_enabled_from_env())
 
-    def test_is_auth_enabled_falls_back_to_process_env(self) -> None:
+    def _start_process(self, env_file: Path, content, process_value) -> None:
+        """Simulate a fresh process with the given .env content and injected value."""
+        env_file.unlink(missing_ok=True)
+        if content is not None:
+            env_file.write_text(content, encoding="utf-8")
+        os.environ.pop("ADMIN_AUTH_ENABLED", None)
+        if process_value is not None:
+            os.environ["ADMIN_AUTH_ENABLED"] = process_value
+        Config.reset_instance()
+        setup_env()
+        auth.refresh_auth_state()
+
+    def test_is_auth_enabled_falls_back_to_startup_env(self) -> None:
         """Docker env_file sets process variables without creating a .env file."""
         env_file = self.data_dir / "runtime.env"
         cases = [
-            # (file content or None if missing, process value, expected)
+            # (file content or None if missing, startup value, expected)
             (None, "true", True),
             (None, "false", False),
             (None, None, False),
             ("STOCK_LIST=600519\n", "true", True),
             ("ADMIN_AUTH_ENABLED=false\n", "true", False),
             ("ADMIN_AUTH_ENABLED=true\n", "false", True),
+            ("ADMIN_AUTH_ENABLED=\n", "true", False),
+            ("ADMIN_AUTH_ENABLED\n", "true", False),
         ]
-        for content, process_value, expected in cases:
-            with self.subTest(content=content, process_value=process_value):
-                env_file.unlink(missing_ok=True)
-                if content is not None:
-                    env_file.write_text(content, encoding="utf-8")
-                with patch.dict(os.environ, {"ENV_FILE": str(env_file)}):
-                    os.environ.pop("ADMIN_AUTH_ENABLED", None)
-                    if process_value is not None:
-                        os.environ["ADMIN_AUTH_ENABLED"] = process_value
+        self.addCleanup(Config.reset_instance)
+        with patch.dict(os.environ, {"ENV_FILE": str(env_file)}):
+            for content, startup_value, expected in cases:
+                with self.subTest(content=content, startup_value=startup_value):
+                    self._start_process(env_file, content, startup_value)
+                    self.assertIs(auth.is_auth_enabled(), expected)
+
+    def test_removed_file_value_does_not_linger_in_auth_state(self) -> None:
+        """Removing the file override restores the startup value, not a stale copy."""
+        env_file = self.data_dir / "runtime.env"
+        cases = [
+            # (startup value, value saved in the file, expected after removal)
+            ("true", "false", True),
+            (None, "true", False),
+        ]
+        self.addCleanup(Config.reset_instance)
+        with patch.dict(os.environ, {"ENV_FILE": str(env_file)}):
+            for startup_value, saved_value, expected in cases:
+                with self.subTest(startup_value=startup_value, saved_value=saved_value):
+                    self._start_process(env_file, None, startup_value)
+                    env_file.write_text(f"ADMIN_AUTH_ENABLED={saved_value}\n", encoding="utf-8")
+                    Config.reset_instance(preserve_bootstrap_process_env=True)
+                    setup_env(override=True)
+                    auth.refresh_auth_state()
+                    self.assertIs(auth.is_auth_enabled(), not expected)
+                    self.assertEqual(os.environ["ADMIN_AUTH_ENABLED"], saved_value)
+
+                    env_file.write_text("STOCK_LIST=600519\n", encoding="utf-8")
                     auth.refresh_auth_state()
                     self.assertIs(auth.is_auth_enabled(), expected)
 
