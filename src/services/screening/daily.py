@@ -571,6 +571,11 @@ def _daily_history_cache_path(
     return Path(cache_dir) / f"{safe_code}_{safe_source}_{int(lookback_days)}_{digest}.json"
 
 
+def _finite_daily_values(values: pd.Series) -> pd.Series:
+    """Match the file cache, which serializes non-finite numbers as null."""
+    return pd.to_numeric(values, errors="coerce").replace([float("inf"), float("-inf")], float("nan"))
+
+
 def _latest_daily_bar_date(hist: pd.DataFrame, *, code: str | None = None) -> pd.Timestamp:
     """Return the latest usable close date, validating all sessions when given a code."""
     if code is not None and hist.attrs.get("daily_invalid_session"):
@@ -581,7 +586,7 @@ def _latest_daily_bar_date(hist: pd.DataFrame, *, code: str | None = None) -> pd
     dates = pd.to_datetime(hist[date_column].astype(str).str[:10], format="mixed", errors="coerce")
     close_column = next((column for column in ("close", "收盘") if column in hist.columns), None)
     if close_column is not None:
-        dates = dates[pd.to_numeric(hist[close_column], errors="coerce").notna()]
+        dates = dates[_finite_daily_values(hist[close_column]).notna()]
     latest = dates.max()
     if code is not None and not pd.isna(latest):
         market = get_market_for_stock(code)
@@ -1177,7 +1182,7 @@ def _normalize_daily_history(hist: pd.DataFrame) -> pd.DataFrame:
         raise RuntimeError("daily history has no close column")
     for col in ("open", "high", "low", "close", "volume"):
         if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+            df[col] = _finite_daily_values(df[col])
     return df
 
 

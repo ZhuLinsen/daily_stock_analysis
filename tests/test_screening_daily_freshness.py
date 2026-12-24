@@ -12,11 +12,14 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
+from data_provider.base import DataFetcherManager
+from data_provider.efinance_fetcher import EfinanceFetcher
+from data_provider.yfinance_fetcher import YfinanceFetcher
 from src.core import trading_calendar
 from src.services.screening import daily, snapshot_us
 from src.services.screening.models import Pick
 from src.services.screening.risk import apply_risk_overlay
-from src.services import screening_service
+from src.services import history_loader, screening_service
 
 
 def _freeze_time(monkeypatch, value):
@@ -45,10 +48,10 @@ def _timezone(name):
         time.tzset()
 
 
-def _history(last_date, code="000001"):
+def _history(last_date, code="000001", *, periods=65):
     market = trading_calendar.get_market_for_stock(code)
     calendar = trading_calendar.xcals.get_calendar(trading_calendar.MARKET_EXCHANGE[market])
-    dates = calendar.sessions[calendar.sessions <= pd.Timestamp(last_date)][-65:]
+    dates = calendar.sessions[calendar.sessions <= pd.Timestamp(last_date)][-periods:]
     return pd.DataFrame({
         "date": dates.strftime("%Y-%m-%d"),
         "open": 10.0, "high": 11.0, "low": 9.0, "close": 10.0, "volume": 1000.0,
@@ -346,6 +349,88 @@ def test_daily_quality_counts_missing_prices_before_imputation(monkeypatch, tmp_
         daily_quality_flags=row["daily_quality_flags"], daily_quality_score=row["daily_quality_score"],
     )])
     assert "low_daily_quality" in ranked[0].risk_flags
+
+
+@pytest.mark.parametrize("case, score, flags", [
+    ("synthesized", 68.0, "missing_open;missing_volume"),
+    ("dropped", 66.6667, "incomplete_high;incomplete_close;incomplete_volume"),
+    ("infinite", 60.0, "incomplete_open;incomplete_high"),
+    ("volume_only", 90.0, "incomplete_volume"),
+])
+def test_provider_observations_match_native_and_cached_quality(monkeypatch, tmp_path, case, score, flags):
+    now = _freeze_time(monkeypatch, "2025-06-06T16:00:00+08:00")
+    history = _history("2025-06-06", periods=90 if case == "dropped" else 65)
+    if case == "synthesized":
+        history = history.drop(columns=["open", "volume"])
+    elif case == "dropped":
+        history.loc[:29, ["high", "close", "volume"]] = None
+    elif case == "infinite":
+        history["open"] = float("nan")
+        history.loc[:32, "high"] = float("inf")
+    else:
+        history.loc[:32, "volume"] = None
+
+    raw = history.rename(columns={
+        "date": "日期", "open": "开盘", "close": "收盘", "high": "最高", "low": "最低", "volume": "成交量",
+    })
+    provider = EfinanceFetcher()
+    monkeypatch.setattr(provider, "_fetch_raw_data", Mock(return_value=raw))
+    monkeypatch.setattr(history_loader, "_fetcher_singleton", DataFetcherManager([provider]))
+    monkeypatch.setattr(history_loader, "get_frozen_target_date", lambda: now.date())
+    db = Mock()
+    db.get_data_range.return_value = []
+    monkeypatch.setattr("src.storage.get_db", lambda: db)
+
+    bridge = screening_service._build_screening_dsa_daily_history_fetcher()
+    live = bridge("000001", source="tencent", cache_dir=tmp_path)
+    assert live.attrs["daily_source"] == "dsa:EfinanceFetcher"
+    native = Mock(side_effect=AssertionError("expected cache hit"))
+    monkeypatch.setattr(daily, "_fetch_daily_tencent", native)
+    cached = daily.fetch_daily_history("000001", source="tencent", cache_dir=tmp_path, retries=0)
+    native.assert_not_called()
+    assert cached.attrs["daily_source"] == live.attrs["daily_source"]
+    for frame in (live, cached, history):
+        features = daily.compute_daily_features(frame)
+        assert features["daily_quality_score"] == pytest.approx(score)
+        assert features["daily_quality_flags"] == flags
+        assert features["daily_data_points"] == (60 if case == "dropped" else 65)
+        assert features["ma60"] == 10.0
+
+
+def test_provider_observations_keep_yfinance_volume_gaps(monkeypatch):
+    raw = _history("2025-06-06", "AAPL").set_index("date")
+    raw.index = pd.to_datetime(raw.index)
+    raw.iloc[0, raw.columns.get_loc("volume")] = 0
+    provider = YfinanceFetcher()
+    monkeypatch.setattr(provider, "_fetch_raw_data", Mock(return_value=raw.rename(columns=str.title)))
+    manager = DataFetcherManager([provider])
+    frame, _ = manager.get_daily_data("AAPL", preserve_missing=True)
+    observed = screening_service._normalize_dsa_daily_history(frame)
+    assert pd.isna(observed.iloc[0]["volume"])
+    assert observed.iloc[1]["volume"] == 1000
+    assert daily.compute_daily_features(observed)["daily_quality_flags"] == "incomplete_volume"
+
+
+def test_provider_observations_leave_indicator_consumers_on_clean_rows(monkeypatch):
+    provider = EfinanceFetcher()
+    raw = _history("2025-06-06")
+    raw.loc[0, "volume"] = None
+    raw.loc[1, "close"] = None
+    monkeypatch.setattr(provider, "_fetch_raw_data", Mock(return_value=raw))
+    cleaned = provider.get_daily_data("000001")
+    assert len(cleaned) == 63
+    assert cleaned["ma5"].iloc[-1] == 10.0
+    raw["close"] = float("inf")
+    assert provider.get_daily_data("000001", preserve_missing=True).empty
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+def test_nonfinite_close_cannot_make_history_fresh(monkeypatch, value):
+    _freeze_time(monkeypatch, "2025-06-06T16:00:00+08:00")
+    history = _history("2025-06-06")
+    history.loc[64, "close"] = value
+    assert daily.daily_history_is_stale(history, code="000001")
+    assert daily.compute_daily_features(history)["daily_data_points"] == 64
 
 
 @pytest.mark.parametrize("fails", [False, True])

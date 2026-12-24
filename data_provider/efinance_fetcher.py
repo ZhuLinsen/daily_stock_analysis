@@ -643,12 +643,12 @@ class EfinanceFetcher(BaseFetcher):
         df = df.rename(columns=column_mapping)
         
         # Fallback: if OHLC columns are missing (e.g. very old data path), fill from close
-        ohlc_synthesized = False
+        synthesized_columns = []
         if 'close' in df.columns:
             for col in ('open', 'high', 'low'):
                 if col not in df.columns:
                     df[col] = df['close']
-                    ohlc_synthesized = True
+                    synthesized_columns.append(col)
 
         # Fill volume and amount if missing
         volume_unavailable = False
@@ -670,8 +670,9 @@ class EfinanceFetcher(BaseFetcher):
         existing_cols = [col for col in keep_cols if col in df.columns]
         df = df[existing_cols]
         df.attrs['price_adjustment'] = 'forward'
-        if ohlc_synthesized:
+        if synthesized_columns:
             df.attrs['ohlc_synthesized'] = True
+            df.attrs['synthesized_ohlc_columns'] = tuple(synthesized_columns)
         if volume_unavailable:
             df.attrs['volume_unavailable'] = True
         if amount_unavailable:

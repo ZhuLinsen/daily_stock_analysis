@@ -101,7 +101,7 @@ class _InFlightHistoryFetch:
 
 
 _inflight_lock = Lock()
-_inflight_fetches: Dict[Tuple[str, date, Any], List[_InFlightHistoryFetch]] = {}
+_inflight_fetches: Dict[Tuple[str, date, Any, bool], List[_InFlightHistoryFetch]] = {}
 
 
 def _get_fetcher_manager():
@@ -300,8 +300,12 @@ def load_history_df(
     target_date: Optional[date] = None,
     *,
     min_records: Optional[int] = None,
+    preserve_missing: bool = False,
 ) -> Tuple[Optional[pd.DataFrame], str]:
     """Load K-line history, DB first with DataFetcherManager fallback.
+
+    With ``preserve_missing``, keep incomplete provider rows for screening
+    and omit provider indicators.
 
     Returns ``(df, source)`` where *source* is ``"db_cache"`` on DB hit or the
     actual provider name on network fallback.  Returns ``(None, "none")`` when
@@ -363,9 +367,12 @@ def load_history_df(
         if identity is not None
         else None
     )
-    flight_key = (normalized_code, end, target_scope)
+    # Quality audits and indicator consumers need different provider rows.
+    flight_key = (normalized_code, end, target_scope, preserve_missing)
 
     fallback_kwargs = {}
+    if preserve_missing:
+        fallback_kwargs["preserve_missing"] = True
     if identity is not None:
         fallback_kwargs["analysis_target"] = analysis_target
 
@@ -474,6 +481,8 @@ def load_history_df(
 
         if df is not None and not df.empty:
             fetched_latest_date = date.min
+            usable = df["close"].notna() if preserve_missing and "close" in df else None
+            fetched_count = int(usable.sum()) if usable is not None else len(df)
             if "date" in df.columns:
                 from src.core.intraday_volume import normalize_daily_bar_dates, resolve_agent_tool_market
                 from src.core.trading_calendar import (
@@ -484,7 +493,7 @@ def load_history_df(
                 )
 
                 norm_dates = normalize_daily_bar_dates(df["date"])
-                valid_dates = norm_dates.dropna()
+                valid_dates = (norm_dates[usable] if usable is not None else norm_dates).dropna()
                 if not valid_dates.empty:
                     fetched_latest_date = valid_dates.iloc[-1].date() if len(valid_dates) == 1 else max(ts.date() for ts in valid_dates)
                 mkt = resolve_agent_tool_market(stock_code, analysis_target=analysis_target)
@@ -513,9 +522,9 @@ def load_history_df(
                                     for val, is_unc in zip(df["volume_ratio"].tolist(), unclosed_mask.tolist())
                                 ]
                                 df["volume_ratio"] = pd.Series(vr_list, index=df.index, dtype=object)
-            if not df.empty and (
+            if fetched_count and (
                 db_df is None
-                or (fetched_latest_date, len(df)) >= (db_latest_date, len(db_df))
+                or (fetched_latest_date, fetched_count) >= (db_latest_date, len(db_df))
             ):
                 return df, source
     except CancelledError:
