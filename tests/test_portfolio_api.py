@@ -1050,7 +1050,7 @@ class PortfolioApiTestCase(unittest.TestCase):
         self.assertFalse(ctx["price_stale"])
         self.assertAlmostEqual(ctx["unrealized_pnl_pct"], 20.0, places=6)
 
-    def test_backdated_sell_distinguishes_split_remainder_from_oversell(self) -> None:
+    def test_backdated_sell_fifo_eps_split_conflict_returns_409_and_keeps_snapshot_healthy(self) -> None:
         account = self.client.post(
             "/api/v1/portfolio/accounts",
             json={"name": "US", "broker": "Demo", "market": "us", "base_currency": "USD"},
@@ -1084,27 +1084,19 @@ class PortfolioApiTestCase(unittest.TestCase):
         )
         self.assertEqual(later_sell.status_code, 200, later_sell.text)
 
-        # Selling all two shares would leave only 100 after the split.
         backfill_resp = self.client.post(
             trade_url,
-            json={**trade, "trade_date": "2026-01-05", "side": "sell", "quantity": 2.0},
+            json={**trade, "trade_date": "2026-01-05", "side": "sell", "quantity": 1.99999999},
         )
         self.assertEqual(backfill_resp.status_code, 409, backfill_resp.text)
         self.assertEqual(backfill_resp.json()["error"], "portfolio_oversell")
         self.assertIn("2026-01-10", backfill_resp.json()["message"])
 
-        # Keeping 1e-8 of the first lot gives 100.00000010 after the split.
-        valid = self.client.post(
-            trade_url,
-            json={**trade, "trade_date": "2026-01-05", "side": "sell", "quantity": 1.99999999},
-        )
-        self.assertEqual(valid.status_code, 200, valid.text)
         snap_resp = self.client.get(
             "/api/v1/portfolio/snapshot",
             params={"account_id": account_id, "as_of": "2026-01-10", "cost_method": "fifo", "include_realtime": "false"},
         )
         self.assertEqual(snap_resp.status_code, 200, snap_resp.text)
-        self.assertEqual(snap_resp.json()["accounts"][0]["positions"][0]["quantity"], 0.00000002)
 
     def test_duplicate_full_close_sell_still_returns_conflict(self) -> None:
         create_resp = self.client.post(

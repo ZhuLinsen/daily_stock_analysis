@@ -1713,6 +1713,16 @@ class PortfolioService:
         return values
 
     @staticmethod
+    def _remaining_after_sale(held: Fraction, sold: Fraction) -> Fraction:
+        """Preserve the legacy pruning decision without carrying float error into a split."""
+        balance = held - sold
+        if balance == _QUANTITY_EPS:
+            # Legacy ledgers can fall on either side of EPS at the exact decimal
+            # boundary. Use the old subtraction only to break this tie.
+            return balance if float(held) - float(sold) > EPS else Fraction(0)
+        return balance if balance > _QUANTITY_EPS else Fraction(0)
+
+    @staticmethod
     def _consume_fifo_lots(
         lots: List[Dict[str, Any]],
         quantity: float,
@@ -1723,8 +1733,6 @@ class PortfolioService:
         requested = Fraction(str(quantity))
         remaining = requested
         cost_basis = Fraction(0)
-        # Tolerance applies only to an unfilled tail, never to a positive
-        # balance. Even a tiny remainder can become material after a split.
         while remaining > 0:
             if not lots:
                 if remaining < requested and remaining <= _QUANTITY_EPS:
@@ -1738,7 +1746,7 @@ class PortfolioService:
             head = lots[0]
             take = min(remaining, head["remaining_quantity"])
             cost_basis += take * head["unit_cost"]
-            head["remaining_quantity"] -= take
+            head["remaining_quantity"] = PortfolioService._remaining_after_sale(head["remaining_quantity"], take)
             remaining -= take
             if not head["remaining_quantity"]:
                 lots.pop(0)
@@ -1761,8 +1769,8 @@ class PortfolioService:
             )
         sold = min(requested, state.quantity)
         cost_basis = state.total_cost * sold / state.quantity
-        state.quantity -= sold
-        state.total_cost -= cost_basis
+        state.quantity = PortfolioService._remaining_after_sale(state.quantity, sold)
+        state.total_cost = state.total_cost - cost_basis if state.quantity else Fraction(0)
         return float(cost_basis)
 
     @staticmethod
