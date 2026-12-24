@@ -27,7 +27,9 @@ from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio
 from src.services.portfolio_service import (
     _AvgState, PortfolioConflictError, PortfolioOversellError, PortfolioService, make_close_lookup,
 )
-from src.storage import DatabaseManager, PortfolioDailySnapshot, PortfolioPosition, PortfolioPositionLot, PortfolioTrade
+from src.storage import (
+    DatabaseManager, PortfolioDailySnapshot, PortfolioPosition, PortfolioPositionLot, PortfolioTrade, StockDaily,
+)
 
 
 class PortfolioServiceTestCase(unittest.TestCase):
@@ -428,6 +430,54 @@ class PortfolioServiceTestCase(unittest.TestCase):
             alert = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
             position = snapshot["accounts"][0]["positions"][0]
             self.assertEqual((position["price_stale"], alert["triggered"]), (True, True))
+
+    def test_exchange_ahead_invalid_close_retains_previous_value_and_alerts(self) -> None:
+        day, following = date(2026, 1, 13), date(2026, 1, 14)
+        aid = self._create_account_with_position(
+            symbol="600519", market="cn", currency="CNY", close=100, close_date=day,
+        )
+        self._save_close("600519", following, 60)
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_price_stale", parameters={},
+        )
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant, patch.object(self.service, "_fetch_realtime_position_price", return_value=(None, None)):
+            clock.today.return_value = day
+            instant.now.return_value = datetime(2026, 1, 14, 7, 30, tzinfo=timezone.utc)
+            stale = (day.isoformat(), 1000, True, True)
+            fresh = (following.isoformat(), 1200, False, False)
+            for price, hour, expected in [(60, 5, stale), (None, 7, stale), (0, 7, stale), (120, 7, fresh)]:
+                with self.subTest(price=price):
+                    with self.db.get_session() as session:
+                        row = session.execute(select(StockDaily).where(StockDaily.date == following)).scalar_one()
+                        row.close = price
+                        # Database timestamps are server-local. 05:15 UTC is 13:15 in Shanghai.
+                        written = datetime(2026, 1, 14, hour, 15, tzinfo=timezone.utc)
+                        row.updated_at = written.astimezone().replace(tzinfo=None)
+                        session.commit()
+                    snapshot = self.service.get_portfolio_snapshot(account_id=aid, include_realtime=False)
+                    pos = snapshot["accounts"][0]["positions"][0]
+                    alert = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
+                    self.assertEqual(
+                        (pos["price_date"], pos["market_value_base"], pos["price_stale"], alert["triggered"]),
+                        expected,
+                    )
+
+    def test_same_day_intraday_cache_expires_at_close(self) -> None:
+        day = date(2026, 1, 14)
+        self._create_account_with_position(symbol="600519", market="cn", currency="CNY", close=60, close_date=day)
+        self._save_close("600519", day - timedelta(days=1), 100)
+        written = datetime(2026, 1, 14, 5, tzinfo=timezone.utc)
+        with self.db.get_session() as session:
+            row = session.execute(select(StockDaily).where(StockDaily.date == day)).scalar_one()
+            row.updated_at = written.astimezone().replace(tzinfo=None)
+            session.commit()
+        for hour, expected in [(6, (60, False)), (7, (100, True))]:
+            with self.subTest(hour=hour):
+                lookup = make_close_lookup(self.service.repo, day, current_time=written.replace(hour=hour))
+                quote = lookup("cn", "600519")
+                self.assertEqual((quote.price, quote.is_stale), expected)
 
     def test_exchange_ahead_close_updates_value_and_clears_alert(self) -> None:
         aid = self._create_account_with_position(

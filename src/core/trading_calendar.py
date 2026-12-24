@@ -325,14 +325,16 @@ def get_completed_trading_date(
         return None
 
 
-def was_cached_before_close(code: str, bar_date: date, updated_at: Optional[datetime]) -> bool:
+def was_cached_before_close(
+    code: str, bar_date: date, updated_at: Optional[datetime], *, market: Optional[str] = None,
+) -> bool:
     """Detect legacy daily rows written before the exchange closed (DB uses local datetime.now)."""
     if not isinstance(updated_at, datetime) or not isinstance(bar_date, date):
         return False
     # Multi-day backfills are already safely beyond the latest possible UTC offset.
     if (updated_at.date() - bar_date).days > 2:
         return False
-    market = get_market_for_stock(code)
+    market = market or get_market_for_stock(code)
     if not market:
         return False
     local = get_market_now(market, current_time=updated_at.astimezone())

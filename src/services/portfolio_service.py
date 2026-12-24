@@ -135,7 +135,9 @@ def make_close_lookup(
         # Only a verified close may extend the current price lookup past the
         # server day. Ledger events and FX remain bounded by the snapshot date.
         through = max(as_of, completed) if completed is not None else as_of
-        close = repo.get_latest_close_with_date(symbol=symbol, as_of=through)
+        close = repo.get_latest_close_with_date(
+            symbol=symbol, as_of=through, market=market, completed=completed,
+        )
         if close is not None:
             close_price, close_date = close
             if close_price > 0:

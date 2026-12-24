@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 from fastapi.testclient import TestClient
+from sqlalchemy import event, select
 
 
 import src.auth as auth
@@ -23,7 +24,7 @@ from src.services.decision_signal_service import DecisionSignalService
 from src.services.portfolio_import_service import PortfolioImportService
 from src.services.portfolio_risk_service import PortfolioRiskService
 from src.services.portfolio_service import PortfolioBusyError, PortfolioService
-from src.storage import DatabaseManager
+from src.storage import DatabaseManager, PortfolioDailySnapshot
 
 
 def _reset_auth_globals() -> None:
@@ -744,6 +745,41 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertIn("decision_signal_risk", payload)
         self.assertEqual(payload["decision_signal_risk"]["total"], 1)
         self.assertEqual(payload["decision_signal_risk"]["items"][0]["signal"]["action"], "sell")
+
+    def test_overlapping_drawdown_backfills_share_one_historical_snapshot(self) -> None:
+        aid = self.service.create_account(name="Concurrent", broker="Demo", market="cn", base_currency="CNY")["id"]
+        day, following = date(2026, 1, 13), date(2026, 1, 14)
+        self.service.record_cash_ledger(account_id=aid, event_date=day, direction="in", amount=1000, currency="CNY")
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+        overlapping = []
+
+        def before_insert(conn, cursor, statement, parameters, context, executemany):
+            # Pause the first request just before SQLite writes the missing day.
+            # The second risk calculation acquires its own connection and commits first.
+            if (not overlapping and statement.startswith("INSERT INTO portfolio_daily_snapshots")
+                    and day.isoformat() in parameters):
+                overlapping.append(None)
+                overlapping[0] = self.risk_service.get_risk_report(as_of=following, include_realtime=False)
+
+        event.listen(engine, "before_cursor_execute", before_insert)
+        try:
+            response = self.client.get(
+                "/api/v1/portfolio/risk",
+                params={"account_id": aid, "as_of": following.isoformat(), "include_realtime": False},
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", before_insert)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(overlapping), 1)
+        self.assertEqual(response.json()["drawdown"]["max_drawdown_pct"], 0)
+        self.assertEqual(overlapping[0]["drawdown"]["max_drawdown_pct"], 0)
+        with self.db.get_session() as session:
+            row = session.execute(select(PortfolioDailySnapshot).where(
+                PortfolioDailySnapshot.account_id == aid, PortfolioDailySnapshot.snapshot_date == day,
+                PortfolioDailySnapshot.cost_method == "fifo",
+            )).scalar_one()
+            self.assertEqual(row.total_equity, 1000)
 
     def test_exchange_ahead_close_does_not_replace_previous_day_drawdown_peak(self) -> None:
         aid = self.service.create_account(name="Shanghai", broker="Demo", market="cn", base_currency="CNY")["id"]
