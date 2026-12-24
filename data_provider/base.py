@@ -2579,19 +2579,28 @@ class DataFetcherManager:
             )
             return 0
 
-    def prefetch_daily_klines(self, stock_codes: List[str], days: int = 30) -> int:
+    def prefetch_daily_klines(
+        self,
+        stock_codes: List[str],
+        days: int = 30,
+        *,
+        end_date: Optional[str] = None,
+    ) -> int:
         """Batch-prefetch TickFlow daily K-lines without changing per-stock callers."""
         fetcher = self._get_fetcher_by_name("TickFlowFetcher", capability="daily_data")
         if fetcher is None or not hasattr(fetcher, "prefetch_daily_klines"):
             return 0
 
         try:
+            kwargs: Dict[str, Any] = {"days": days}
+            if end_date is not None:
+                kwargs["end_date"] = end_date
             return int(
                 self._call_fetcher_method(
                     fetcher,
                     "prefetch_daily_klines",
                     stock_codes,
-                    days=days,
+                    **kwargs,
                 )
                 or 0
             )
