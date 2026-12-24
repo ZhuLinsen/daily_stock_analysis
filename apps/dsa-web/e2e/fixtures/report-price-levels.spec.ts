@@ -536,3 +536,96 @@ for (const sample of clusteredPrices) {
     await checkGeometry();
   });
 }
+
+test('focus preserves selected overlay paths and recovers across window and range toggles', async ({ page }, testInfo) => {
+  const report = { id: 1, stock_code: 'OVERLAY', stock_name: 'Overlay', query_id: 'overlay',
+    report_type: 'detailed', report_language: 'en', created_at: '2026-11-20T10:00:00Z', current_price: 100 };
+  // One extreme at the first visible session affects every MA60 in the 60D window.
+  const bars = Array.from({ length: 119 }, (_, i) => {
+    const close = i === 59 ? 400 : i === 118 ? 100 : 100 + ((i % 5) - 2) / 10;
+    return { date: new Date(Date.UTC(2026, 0, 5 + i)).toISOString().slice(0, 10),
+      open: close, high: close + 0.1, low: close - 0.1, close };
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem('dsa.uiLanguage', 'en');
+    localStorage.setItem('theme', 'light');
+  });
+  await page.route('**/api/v1/**', async route => {
+    const url = new URL(route.request().url());
+    switch (url.pathname) {
+      case '/api/v1/auth/status':
+        return route.fulfill({ json: { authEnabled: false, loggedIn: true, setupState: 'no_password' } });
+      case '/api/v1/system/config/setup/status':
+        return route.fulfill({ json: { ready: true, checks: [] } });
+      case '/api/v1/history':
+        return route.fulfill({ json: { items: url.searchParams.get('report_type') === 'market_review' ? [] : [report], total: 1, page: 1, limit: 20 } });
+      case '/api/v1/history/1':
+        return route.fulfill({ json: { meta: report, summary: {sentiment_score:50}, strategy: {ideal_buy:'$99',stop_loss:'$101'} } });
+      case '/api/v1/stocks/OVERLAY/history':
+        return route.fulfill({ json: { stock_code:'OVERLAY', period:'daily', data:bars } });
+      default:
+        return route.fulfill({ json: { items: [], accounts: [], tasks: [], skills: [], total: 0 } });
+    }
+  });
+  await page.goto('/');
+  const toggle = page.getByRole('button', { name: 'Levels Chart' });
+  const card = page.locator('.terminal-card').filter({ has: toggle }).last();
+  await toggle.click();
+  const overview = card.getByTestId('price-level-overview');
+  const ma60 = card.getByRole('button', { name: 'MA60', exact: true });
+  const boll = card.getByRole('button', { name: 'BOLL', exact: true });
+  const full = card.getByRole('button', { name: 'Show full price range', exact: true });
+  const focus = card.getByRole('button', { name: 'Focus price range', exact: true });
+  await expect(full).toBeVisible();
+  const assertOverlayPath = async (stroke: string, count: number) => {
+    await expect(async () => {
+      const geometry = await overview.locator(`path.recharts-line-curve[stroke="${stroke}"]`).evaluateAll(nodes =>
+        nodes.map(node => {
+          const path = node as SVGPathElement;
+          const box = path.getBBox();
+          const clip = path.closest('svg')!.querySelector('clipPath rect') as SVGRectElement;
+          return { top:box.y,bottom:box.y+box.height, plotTop:clip.y.baseVal.value,plotBottom:clip.y.baseVal.value+clip.height.baseVal.value };
+        }));
+      expect(geometry).toHaveLength(count);
+      for (const g of geometry) {
+        expect(g.top, JSON.stringify(g)).toBeGreaterThanOrEqual(g.plotTop - 0.1);
+        expect(g.bottom, JSON.stringify(g)).toBeLessThanOrEqual(g.plotBottom + 0.1);
+      }
+    }).toPass({timeout: 2500});
+  };
+  await assertOverlayPath('#f59e0b', 1);
+  await assertOverlayPath('#a78bfa', 1);
+  await ma60.click();
+  await expect(ma60).toHaveAttribute('aria-pressed','true');
+  await assertOverlayPath('#f472b6', 1);
+  await boll.click();
+  await expect(boll).toHaveAttribute('aria-pressed','true');
+  await assertOverlayPath('#22d3ee', 2);
+  await assertOverlayPath('#f472b6', 1);
+  await page.setViewportSize({width:390,height:900});
+  await assertOverlayPath('#22d3ee', 2);
+  await assertOverlayPath('#f472b6', 1);
+  await boll.click();
+  await assertOverlayPath('#f472b6', 1);
+  await expect(full).toBeVisible();
+  await full.click();
+  await expect(focus).toBeVisible();
+  await assertOverlayPath('#f472b6', 1);
+  await focus.click();
+  await assertOverlayPath('#f472b6', 1);
+  // Recompute for every supported time window, not just the original 60D.
+  await boll.click();
+  for (const name of ['20D','40D','60D','All']) {
+    await card.getByRole('button', { name, exact: true }).click();
+    await assertOverlayPath('#f472b6', 1);
+    await assertOverlayPath('#22d3ee', 2);
+  }
+  await boll.click();
+  await ma60.click();
+  await expect(overview.locator('path.recharts-line-curve[stroke="#f472b6"]')).toHaveCount(0);
+  await page.setViewportSize({width:1280,height:900});
+  await card.getByRole('button', { name: '60D', exact: true }).click();
+  await ma60.click();
+  await assertOverlayPath('#f472b6', 1);
+  await card.screenshot({path:testInfo.outputPath('overlay-range.png'),animations:'disabled'});
+});

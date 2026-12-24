@@ -33,6 +33,11 @@ export interface PriceChartDatum {
 export type RsiRegime = 'oversold' | 'overbought' | 'neutral';
 export type MacdSignalState = 'bullish_cross' | 'bearish_cross' | 'bullish' | 'bearish' | 'neutral';
 
+export interface FocusPriceOverlay {
+  values: readonly number[];
+  preserveAll: boolean;
+}
+
 /**
  * A display-only range for rare, extreme sessions. Keep every date and actual
  * price in the chart data. Do not suppress sustained trends, ordinary volatility,
@@ -42,6 +47,7 @@ export function getFocusedPriceDomain(
   data: readonly PriceChartDatum[],
   levels: readonly number[],
   fullDomain: readonly [number, number],
+  overlays: readonly FocusPriceOverlay[] = [],
 ): [number, number] | null {
   if (data.length < 20) return null;
   const lows = data.map(d => Math.min(d.low, d.close)).sort((a, b) => a - b);
@@ -66,12 +72,31 @@ export function getFocusedPriceDomain(
     data[data.length - 1].close,
     ...levels,
   ];
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const span = max - min;
-  if (!Number.isFinite(span) || span <= 0) return null;
-  const pad = Math.max(span * 0.08, max * Number.EPSILON);
-  const focused: [number, number] = [Math.max(0, min - pad), max + pad];
+  // Explicitly enabled overlays must remain entirely visible. Default overlays
+  // may clip only a rare minority of observations, as with the price series.
+  // Always include their latest value (when available).
+  for (const overlay of overlays) {
+    if (overlay.preserveAll) values.push(...overlay.values);
+    else if (overlay.values.length) values.push(overlay.values[overlay.values.length - 1]);
+  }
+  const paddedDomain = (points: readonly number[]): [number, number] | null => {
+    const min = Math.min(...points);
+    const max = Math.max(...points);
+    const span = max - min;
+    if (!Number.isFinite(span) || span <= 0) return null;
+    const pad = Math.max(span * 0.08, Math.abs(max) * Number.EPSILON);
+    // A Bollinger lower band can be negative even for positive prices.
+    return [min < 0 ? min - pad : Math.max(0, min - pad), max + pad];
+  };
+  const base = paddedDomain(values);
+  if (!base) return null;
+  for (const overlay of overlays) {
+    if (overlay.preserveAll) continue;
+    const clipped = overlay.values.filter(value => value < base[0] || value > base[1]).length;
+    if (clipped > Math.floor(overlay.values.length * 0.05)) values.push(...overlay.values);
+  }
+  const focused = paddedDomain(values);
+  if (!focused) return null;
   // Do not alter the presentation without a substantial gain.
   return focused[1] - focused[0] <= (fullDomain[1] - fullDomain[0]) / 3
     ? focused : null;

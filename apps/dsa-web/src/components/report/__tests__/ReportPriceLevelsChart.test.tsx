@@ -97,6 +97,42 @@ describe('focused overview price domain', () => {
     expect(getFocusedPriceDomain(small, [], [80, 102])).toBeNull();
     expect(getFocusedPriceDomain(bars(19), [], [40, 200])).toBeNull();
   });
+  it('retains selected overlay extrema, including a negative Bollinger band, or uses the full range', () => {
+    const data = bars();
+    replace(data, 0, 1000);
+    const levels = [82.9, 90.3];
+    const selected = [
+      { preserveAll: true, values: [105, 106] },
+      { preserveAll: true, values: [-30, 84, 89] },
+    ];
+    const before = structuredClone(selected);
+    const focused = getFocusedPriceDomain(data, levels, [-50, 1100], selected)!;
+    for (const value of selected.flatMap(overlay => overlay.values)) {
+      expect(value).toBeGreaterThanOrEqual(focused[0]);
+      expect(value).toBeLessThanOrEqual(focused[1]);
+    }
+    expect(selected).toEqual(before);
+    expect(getFocusedPriceDomain(data, levels, [-50, 1100], [
+      { preserveAll: true, values: [-30, 850] },
+    ])).toBeNull();
+  });
+  it('keeps latest and all but rare default MA observations visible', () => {
+    const data = bars();
+    replace(data, 0, 1000);
+    const ordinary = Array(100).fill(85);
+    const rare = [...ordinary.slice(5), ...Array(5).fill(300), 85];
+    const focused = getFocusedPriceDomain(data, [], [0, 1100], [{ preserveAll: false, values: rare }])!;
+    expect(rare.filter(value => value > focused[1] || value < focused[0])).toHaveLength(5);
+    const widespread = [...ordinary.slice(6), ...Array(6).fill(300), 85];
+    const expanded = getFocusedPriceDomain(data, [], [0, 1100], [{ preserveAll: false, values: widespread }])!;
+    expect(expanded[1]).toBeGreaterThan(300);
+    const latest = [...ordinary, 250];
+    const latestIncluded = getFocusedPriceDomain(data, [], [0, 1100], [{ preserveAll: false, values: latest }])!;
+    expect(latestIncluded[1]).toBeGreaterThan(250);
+    const entirelyOutside = Array(60).fill(105);
+    const outsideIncluded = getFocusedPriceDomain(data, [], [0, 1100], [{ preserveAll: false, values: entirelyOutside }])!;
+    expect(outsideIncluded[1]).toBeGreaterThan(105);
+  });
   it('can mark an extreme intraday wick without treating its close as off-scale', () => {
     const data = bars();
     data[0].high = 200;

@@ -516,20 +516,34 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
     + LABEL_LEADER_WIDTH + LABEL_EDGE;
   // In very narrow charts, keep room for the plot; the existing chips still show every level.
 
-  const yDomain = useMemo<[number, number]>(() => {
-    const vals: number[] = [];
-    for (const d of data) {
-      vals.push(d.low, d.high, d.close);
-      if (!isUnadjusted) {
-        if (d.ma5 != null) vals.push(d.ma5);
-        if (d.ma20 != null) vals.push(d.ma20);
-        if (showMa60 && d.ma60 != null) vals.push(d.ma60);
-        if (showBoll) {
-          if (d.bollUpper != null) vals.push(d.bollUpper);
-          if (d.bollLower != null) vals.push(d.bollLower);
-        }
-      }
+  const activeOverlays = useMemo(() => {
+    if (isUnadjusted) return [];
+    // One source of truth for rendering and both Y-axis modes.
+    const overlays: Array<{
+      key: 'ma5' | 'ma20' | 'ma60' | 'bollUpper' | 'bollLower';
+      name: string;
+      preserveAll: boolean;
+      stroke: string;
+      strokeWidth: number;
+      strokeDasharray?: string;
+    }> = [
+      { key: 'ma5', name: 'MA5', preserveAll: false, stroke: '#f59e0b', strokeWidth: 1.35 },
+      { key: 'ma20', name: 'MA20', preserveAll: false, stroke: '#a78bfa', strokeWidth: 1.35 },
+    ];
+    if (showMa60) overlays.push({ key: 'ma60', name: 'MA60', preserveAll: true, stroke: '#f472b6', strokeWidth: 1.35 });
+    if (showBoll) {
+      overlays.push({ key: 'bollUpper', name: qText.bollUpper, preserveAll: true, stroke: '#22d3ee', strokeWidth: 1.1, strokeDasharray: '3 3' });
+      overlays.push({ key: 'bollLower', name: qText.bollLower, preserveAll: true, stroke: '#22d3ee', strokeWidth: 1.1, strokeDasharray: '3 3' });
     }
+    return overlays.map(overlay => ({
+      ...overlay,
+      values: data.map(d => d[overlay.key]).filter((v): v is number => v != null && Number.isFinite(v)),
+    }));
+  }, [data, showMa60, showBoll, isUnadjusted, qText.bollUpper, qText.bollLower]);
+
+  const yDomain = useMemo<[number, number]>(() => {
+    const vals = data.flatMap(d => [d.low, d.high, d.close]);
+    for (const overlay of activeOverlays) vals.push(...overlay.values);
     for (const lvl of [idealBuy, secondaryBuy, stopLoss, takeProfit]) {
       if (lvl != null) vals.push(lvl);
     }
@@ -542,17 +556,24 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
       Math.max(minVal, maxVal) * 0.015,
       maxVal < 1 ? 0.0002 : 0.01,
     );
-    const lower = Math.max(0, Number((minVal - pad).toFixed(decimals)));
+    const paddedLower = Number((minVal - pad).toFixed(decimals));
+    const lower = minVal < 0 ? paddedLower : Math.max(0, paddedLower);
     const upper = Number((maxVal + pad).toFixed(decimals));
     return [lower, upper > lower ? upper : Number((lower + (maxVal < 1 ? 0.0004 : 0.02)).toFixed(decimals))];
-  }, [data, idealBuy, secondaryBuy, stopLoss, takeProfit, showMa60, showBoll, isUnadjusted]);
+  }, [data, idealBuy, secondaryBuy, stopLoss, takeProfit, activeOverlays]);
 
   const focusedDomain = useMemo(
-    () => getFocusedPriceDomain(data, referenceLines.map(line => line.y), yDomain),
-    [data, referenceLines, yDomain],
+    () => getFocusedPriceDomain(data, referenceLines.map(line => line.y), yDomain, activeOverlays),
+    [data, referenceLines, yDomain, activeOverlays],
   );
+  const fullForOverlays = focusedDomain === null && activeOverlays.length > 0
+    && getFocusedPriceDomain(data, referenceLines.map(line => line.y), yDomain) !== null;
   const isFocused = focusedDomain !== null && !fullOverviewRange;
   const overviewDomain = isFocused ? focusedDomain : yDomain;
+  const clippedOverlays = isFocused ? activeOverlays.flatMap(overlay => {
+    const count = overlay.values.filter(value => value < overviewDomain[0] || value > overviewDomain[1]).length;
+    return count > 0 ? [`${overlay.name} (${count}/${overlay.values.length})`] : [];
+  }) : [];
   const overviewAxisFormatter = isFocused
     ? (value: number) => formatChartDetailAxisPrice(value, overviewDomain)
     : formatChartAxisPrice;
@@ -924,12 +945,16 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
 
       {focusedDomain ? (
         <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[10px] text-secondary-text">
-          <span>{isFocused ? text.focusedRangeNotice : text.fullRangeNotice}</span>
+          <span>{isFocused ? text.focusedRangeNotice : text.fullRangeNotice}
+            {clippedOverlays.length > 0 ? ` · ${text.clippedOverlays}: ${clippedOverlays.join(', ')}` : null}
+          </span>
           <button type="button" className={toolbarBtnClass(isFocused)}
             onClick={() => setFullOverviewRange(isFocused)}>
             {isFocused ? text.showFullPriceRange : text.focusPriceRange}
           </button>
         </div>
+      ) : fullForOverlays ? (
+        <p className="mb-1 text-[10px] text-secondary-text">{text.fullRangeForOverlays}</p>
       ) : null}
 
       <div data-testid="price-level-overview" className="h-[232px] w-full">
@@ -985,68 +1010,20 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
               fill={`url(#${gradientId})`}
               isAnimationActive={false}
             />
-            {!isUnadjusted ? (
+            {activeOverlays.map(overlay => (
               <Line
+                key={overlay.key}
                 type="monotone"
-                dataKey="ma5"
-                name="MA5"
-                stroke="#f59e0b"
-                strokeWidth={1.35}
+                dataKey={overlay.key}
+                name={overlay.name}
+                stroke={overlay.stroke}
+                strokeDasharray={overlay.strokeDasharray}
+                strokeWidth={overlay.strokeWidth}
                 dot={false}
                 connectNulls={false}
                 isAnimationActive={false}
               />
-            ) : null}
-            {!isUnadjusted ? (
-              <Line
-                type="monotone"
-                dataKey="ma20"
-                name="MA20"
-                stroke="#a78bfa"
-                strokeWidth={1.35}
-                dot={false}
-                connectNulls={false}
-                isAnimationActive={false}
-              />
-            ) : null}
-            {!isUnadjusted && showMa60 ? (
-              <Line
-                type="monotone"
-                dataKey="ma60"
-                name="MA60"
-                stroke="#f472b6"
-                strokeWidth={1.35}
-                dot={false}
-                connectNulls={false}
-                isAnimationActive={false}
-              />
-            ) : null}
-            {!isUnadjusted && showBoll ? (
-              <Line
-                type="monotone"
-                dataKey="bollUpper"
-                name={qText.bollUpper}
-                stroke="#22d3ee"
-                strokeDasharray="3 3"
-                strokeWidth={1.1}
-                dot={false}
-                connectNulls={false}
-                isAnimationActive={false}
-              />
-            ) : null}
-            {!isUnadjusted && showBoll ? (
-              <Line
-                type="monotone"
-                dataKey="bollLower"
-                name={qText.bollLower}
-                stroke="#22d3ee"
-                strokeDasharray="3 3"
-                strokeWidth={1.1}
-                dot={false}
-                connectNulls={false}
-                isAnimationActive={false}
-              />
-            ) : null}
+            ))}
             <PriceReferenceLines lines={referenceLines} />
             {showLevelLabels ? <PriceLevelLabels lines={referenceLines} /> : null}
             {offScalePrices.length > 0 ? <OffScaleMarkers prices={offScalePrices} /> : null}
