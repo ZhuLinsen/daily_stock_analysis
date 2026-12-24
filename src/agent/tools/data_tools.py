@@ -10,6 +10,8 @@ Tools:
 """
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import date
 from threading import Lock
@@ -532,10 +534,32 @@ get_daily_history_tool = ToolDefinition(
 # get_chip_distribution
 # ============================================================
 
+_prefetched_chip = ContextVar("prefetched_chip", default=None)
+
+
+@contextmanager
+def agent_chip_scope(chip):
+    """Make only this analysis's successful prefetch available to its Agent tools."""
+    token = _prefetched_chip.set(chip)
+    try:
+        yield
+    finally:
+        _prefetched_chip.reset(token)
+
+
 def _handle_get_chip_distribution(stock_code: str) -> dict:
     """Get chip distribution data."""
-    manager = _get_fetcher_manager()
-    chip = manager.get_chip_distribution(stock_code)
+    from data_provider.base import normalize_stock_code
+    from src.services.history_loader import get_frozen_target_date
+
+    chip = _prefetched_chip.get()
+    target = get_frozen_target_date() or date.today()
+    if (
+        chip is None
+        or normalize_stock_code(chip.code) != normalize_stock_code(stock_code)
+        or str(chip.date) != target.isoformat()
+    ):
+        chip = _get_fetcher_manager().get_chip_distribution(stock_code)
 
     if chip is None:
         return {"error": f"No chip distribution data available for {stock_code}"}

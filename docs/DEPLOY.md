@@ -151,7 +151,9 @@ cd /opt/stock-analyzer
 pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
-> **零额外 LLM SDK 依赖**：OpenAI、Anthropic、Gemini、DeepSeek、Azure OpenAI/Foundry、Cohere、Vertex AI Express、Ollama 及任意第三方中转站均通过原生 `httpx` 运行，仅安装 `requirements.txt` 即可。仅当使用 Google Vertex AI 的 GCP ADC / Service Account 认证时，需额外安装 `pip install google-auth`；AWS Bedrock / SageMaker 请通过 OpenAI 兼容端点或中转网关接入（`LLM_CHANNELS=custom`）。
+> **LLM 依赖**：安装 `requirements.txt` 即可通过原生 `httpx` 使用 OpenAI、Anthropic、Gemini、DeepSeek、Azure OpenAI/Foundry、Cohere、Vertex AI Express、Amazon Bedrock、Ollama 及第三方中转站。使用 Google Vertex AI 的 GCP ADC / Service Account 认证时，需额外安装 `pip install google-auth`。
+>
+> **AWS**：Bedrock Runtime 和 Mantle 支持直连。设置 `AWS_REGION` 和 `AWS_BEARER_TOKEN_BEDROCK`。使用 IAM 或流式调用 InvokeModel、Converse 时需先安装 `botocore>=1.39`。若使用 IAM SigV4，请留空 API 密钥并设置 `BEDROCK_USE_AWS_CREDENTIALS=true`。SageMaker 需通过 `LLM_CHANNELS=custom` 接入 OpenAI 兼容网关。
 
 ### 3. 配置环境变量
 
@@ -479,6 +481,21 @@ git push -u origin main
 | `GEMINI_MODEL` | 模型名称（默认 gemini-4-hydrogen） | 可选 |
 
 > *注：通知渠道至少配置一个，支持多渠道同时推送
+
+##### Amazon Bedrock 示例
+
+默认工作流不会将 `AWS_REGION` 和 `AWS_BEARER_TOKEN_BEDROCK` 传给分析任务。可直接使用现有的 `custom` 渠道。将 Bedrock API 密钥保存为仓库 **Secret** `LLM_CUSTOM_API_KEY`，再在 **Variables** 中逐项添加以下仓库变量。
+
+```dotenv
+LLM_CHANNELS=custom
+LLM_CUSTOM_PROTOCOL=openai
+LLM_CUSTOM_API_SURFACE=responses
+LLM_CUSTOM_BASE_URL=https://bedrock-mantle.us-east-1.api.aws/v1
+LLM_CUSTOM_MODELS=bedrock_mantle/openai.gpt-5.4
+LITELLM_MODEL=bedrock_mantle/openai.gpt-5.4
+```
+
+此例通过 Mantle 调用 Responses。请按账号可用的区域和模型调整地址和模型名，并保持 `LITELLM_MODEL` 与渠道中的模型名一致。若已有其他渠道，在 `LLM_CHANNELS` 列表中追加 `custom` 即可。
 
 #### 3. 验证 Workflow 文件
 

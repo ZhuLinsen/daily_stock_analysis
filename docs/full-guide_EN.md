@@ -402,7 +402,7 @@ A Flex Web Service token can only download pre-configured Flex reports; it canno
 | `FUTU_PRIORITY` | Numeric priority for Futu data source (lower tries earlier; default `2`). US daily K-lines and US realtime quotes share the same numeric priority ordering against other `*_PRIORITY` values (default `2` shares the Finnhub tier and runs after Finnhub); when Longbridge is preferred (`LONGBRIDGE_*`), Longbridge remains pinned first for US quotes and Futu runs after it. Raising this value (e.g. `99`) demotes Futu to the end of both US daily and realtime chains. HK realtime is still governed by `FUTU_HK_REALTIME_SOURCE_PRIORITY` and A-share realtime by `REALTIME_SOURCE_PRIORITY` (unaffected by this value). When OpenD is configured it covers HK, SH/SZ A-shares, and US; when unconfigured Futu is skipped with unchanged legacy routing. | `2` | Optional |
 | `ENABLE_REALTIME_QUOTE` | Enable real-time quotes (if disabled, uses historical closing prices for analysis) | `true` | Optional |
 | `ENABLE_REALTIME_TECHNICAL_INDICATORS` | Intraday real-time technicals: Calculate MA5/MA10/MA20 and bull trends using real-time prices when enabled (Issue #234); uses yesterday's close if disabled. | `true` | Optional |
-| `ENABLE_CHIP_DISTRIBUTION` | Enable chip distribution analysis (this API is unstable, recommended to disable for cloud deployment). GitHub Actions users must set `ENABLE_CHIP_DISTRIBUTION=true` in Repository Variables to enable; disabled by default in workflows. | `true` | Optional |
+| `ENABLE_CHIP_DISTRIBUTION` | Enable chip distribution analysis. Run Status shows provider permissions, connection failures, cooldowns, missing configuration and incomplete data. Two consecutive connection failures pause that source for 60 seconds while alternatives remain available. Agent tools reuse a successful prefetch for the same symbol and trading day within one analysis. Disabling this unstable API is recommended for cloud deployment. GitHub Actions users must set `ENABLE_CHIP_DISTRIBUTION=true` in Repository Variables to enable; disabled by default in workflows. | `true` | Optional |
 | `ENABLE_EASTMONEY_PATCH` | Eastmoney API patch: Recommended to set to `true` when Eastmoney APIs fail frequently (e.g., RemoteDisconnected, connection closed). Injects NID tokens and random User-Agents to reduce rate limiting probability. | `false` | Optional |
 | `REALTIME_SOURCE_PRIORITY` | Realtime quote priority (comma-separated). Actions leaves this empty when the Variable is unset, letting runtime select TickPlus / Tushare / free sources from configured keys. Explicit overrides are preserved; add `tickflow` explicitly to use TickFlow realtime quotes | See .env.example | Optional |
 | `ENABLE_FUNDAMENTAL_PIPELINE` | Master switch for fundamental aggregation; when disabled, returns `not_supported` block only, without altering the original analysis pipeline. | `true` | Optional |
@@ -489,6 +489,8 @@ Implementation: the review prompt asks the LLM to append one ```json structured 
 | `SAVE_CONTEXT_SNAPSHOT` | Persist analysis-history `context_snapshot`. When false, new history records do not save enhanced_context, market_phase_summary, AnalysisContextPack overview, or diagnostic snapshots, but current-run prompt summaries remain enabled | `true` |
 
 `PER_STOCK_TIMEOUT_SECONDS` applies to batch runs from the CLI, daily GitHub Actions, scheduled analysis, and Bot batch commands. Interactive Web and Desktop requests run individual analyses through the API task queue.
+
+With one worker (`MAX_WORKERS=1`), the embedded scheduler skips optional batch prefetch and loads data per stock. This keeps the only slot available for analysis. A stalled per-stock request can still prevent later stocks from starting.
 
 Within the same process, a stock analysis that reaches its per-stock time limit holds its slot until its worker and any in-flight calls exit. Later batches share that capacity. Prefetching uses the same time limit and is skipped when all slots are busy. Other running stocks can finish within their own time limits. If all remaining stocks are queued, the batch skips them after waiting one per-stock timeout for a free slot. Cancellation cleans up local generation processes and is checked again after in-flight requests return. Setting `0` disables batch timeout isolation. Revert the corresponding code to undo changes to price checks, news handling, and risk summaries.
 
@@ -1466,8 +1468,12 @@ python main.py --debug
 ```
 
 Log file locations:
-- Regular logs: `logs/stock_analysis_YYYYMMDD.log`
-- Debug logs: `logs/stock_analysis_debug_YYYYMMDD.log`
+- Regular logs: `logs/stock_analysis_YYYYMMDD.log` (the built-in Web / API / Docker scheduled worker writes to `logs/stock_analysis_worker_<id>_YYYYMMDD.log`, so both match `logs/stock_analysis_*.log`)
+- Debug logs: `logs/stock_analysis_debug_YYYYMMDD.log` (the scheduled worker writes to `logs/stock_analysis_worker_<id>_debug_YYYYMMDD.log`)
+
+Worker logs appear on the first scheduled run. Each scheduler instance has its own ID. Refresh the file glob after a service restart. The worker masks query-string secrets, common Webhook/Bark/Bot path credentials, and Bearer tokens. If opening, writing, or rotating the file fails, the parent warns about permissions and disk space, surfaces the warning in Scheduler Settings and the in-memory `last_warning` field of `GET /api/v1/system/scheduler/status` (cleared on the next worker start), and the worker continues writing to an available console stream.
+
+For stalled runs, filter a worker log by stock code or `[batch]` for prefetch. Calls such as history, realtime quotes, news, LLM and Agent execution log `stage` and `event=start` before they run and `event=end elapsed_ms=…` when they exit. Check which calls were still open at timeout. An end record includes failed calls, so check the subsequent analysis result for success.
 
 Debug logs retain the application's own DEBUG messages (`LOG_LEVEL=DEBUG`) over the built-in native HTTPX + SSE transport without third-party SDK token-level log noise.
 
@@ -1671,7 +1677,7 @@ FastAPI provides RESTful API service for configuration management and triggering
 - **Market-position card** - A-share stock reports show a market theme layer and a stock position layer, separating market themes, primary theme, theme phase, stock role, and missing evidence.
 - **Input data-block visibility** - Regular analysis reports expose a low-sensitivity `AnalysisContextPack` overview through history details, sync responses, and completed task status; the Web report page shows the data-block summary collapsed after Strategy and News, with block status, source, missing reasons, and fallback summaries available on expansion.
 - **Ask-stock discussion object** - The server saves an accepted explicit code or a unique indexed name. Follow-ups, reloads, reopening and session switches restore server state. Explicit switches change the main object; comparisons only expand the current turn's scope, and an initial comparison does not select a main object. A report link is a hint, not confirmation. Execution failure or stopping does not undo accepted state.
-- **Backtest Validation** - Evaluate historical analysis accuracy, query direction win rate and simulated returns
+- **Backtest Validation** - Evaluate historical analysis accuracy, query direction win rate and simulated returns, and jump from expanded rows via `/?stock=<code>&recordId=<analysisHistoryId>` (with `queryId`/`createdAt` snapshot identity, or `/?recordId=<id>`) directly to the exact evaluated historical report snapshot while highlighting its row when loaded in the history panel (falling back with a localized notice to the latest valid report for `stock` or the empty state if deleted, replaced via reused primary key, or mismatched)
 - **API Documentation** - Visit `/docs` for Swagger UI
 
 ### Product behavior notes
