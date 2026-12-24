@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from sqlalchemy import and_, delete, desc, func, or_, select
+from sqlalchemy import and_, delete, desc, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 
@@ -42,6 +42,10 @@ class DuplicateTradeDedupHashError(Exception):
 
 class PortfolioBusyError(Exception):
     """Raised when SQLite write serialization cannot acquire the ledger lock."""
+
+
+class FxQuoteChanged(PortfolioBusyError):
+    """A replay raced with a committed FX change and must be retried."""
 
 
 class PortfolioRepository:
@@ -816,6 +820,7 @@ class PortfolioRepository:
         source: str = "manual",
         is_stale: bool = False,
         preserve_valid: bool = False,
+        requested_date: Optional[date] = None,
     ) -> None:
         # Check the committed row at write time, including a concurrent insert.
         fx = PortfolioFxRate
@@ -823,7 +828,10 @@ class PortfolioRepository:
         statement = sqlite_insert(fx).values(
             from_currency=from_currency, to_currency=to_currency, rate_date=rate_date, **values,
         )
+        # Old yfinance rows stored the request date, not a verified quote date.
         replaceable = or_(fx.is_stale.is_(True), fx.rate <= 0, fx.rate >= math.inf)
+        if source == "yfinance_dated":
+            replaceable = or_(replaceable, fx.source == "yfinance")
         changed = or_(fx.rate != rate, fx.is_stale != is_stale, fx.source != source)
         statement = statement.on_conflict_do_update(
             index_elements=[fx.from_currency, fx.to_currency, fx.rate_date],
@@ -831,24 +839,49 @@ class PortfolioRepository:
             where=and_(changed, replaceable) if preserve_valid else changed,
         )
         with self.db.get_session() as session:
-            result = session.execute(statement)
-            if result.rowcount:
-                # Daily equity is cached in account currency. The final conversion
-                # to CNY is live, so only accounts with foreign events need replay.
-                snapshot = PortfolioDailySnapshot
-                for base, foreign in ((to_currency, from_currency), (from_currency, to_currency)):
-                    affected = [
-                        snapshot.account_id.in_(select(model.account_id).where(model.currency == foreign))
-                        for model in (PortfolioTrade, PortfolioCashLedger, PortfolioCorporateAction)
-                    ]
-                    session.execute(
-                        delete(snapshot).where(
-                            snapshot.base_currency == base,
-                            snapshot.snapshot_date >= rate_date,
-                            or_(*affected),
-                        ).execution_options(synchronize_session=False)
-                    )
+            session.execute(statement)
+            if source == "yfinance_dated" and requested_date is not None and rate_date < requested_date:
+                # Only downgrade legacy rows contradicted by this provider response.
+                # Keep manual and date-verified quotes, including concurrent writes.
+                session.execute(
+                    update(fx).where(
+                        fx.from_currency == from_currency, fx.to_currency == to_currency,
+                        fx.source == "yfinance", fx.rate_date > rate_date,
+                        fx.rate_date <= requested_date, fx.is_stale.is_(False),
+                    ).values(is_stale=True, updated_at=datetime.now())
+                )
             session.commit()
+
+    def get_best_fx_quote(
+        self, from_currency: str, to_currency: str, as_of: date, *, session: Any = None,
+    ) -> Optional[Tuple[float, bool, str, date]]:
+        """Select direct and inverse quotes in one consistent database read."""
+        if session is None:
+            with self.db.get_session() as local:
+                return self.get_best_fx_quote(from_currency, to_currency, as_of, session=local)
+        fx = PortfolioFxRate
+        direct = and_(fx.from_currency == from_currency, fx.to_currency == to_currency)
+        inverse = and_(fx.from_currency == to_currency, fx.to_currency == from_currency)
+        row = session.execute(
+            select(fx.rate, fx.is_stale, fx.from_currency, fx.rate_date)
+            .where(or_(direct, inverse), fx.rate_date <= as_of, fx.rate > 0, fx.rate < math.inf)
+            .order_by(fx.is_stale.asc(), fx.rate_date.desc(), direct.desc())
+            .limit(1)
+        ).first()
+        if row is None:
+            return None
+        method = "direct_rate" if row.from_currency == from_currency else "inverse_rate"
+        return float(row.rate), bool(row.is_stale), method, row.rate_date
+
+    def _verify_snapshot_quotes(self, session: Any, quotes: Optional[dict]) -> None:
+        if not quotes:
+            return
+        # Flush first: SQLite now holds the write lock until commit. A concurrent
+        # refresh either precedes this check or is visible on the next risk read.
+        session.flush()
+        for key, expected in quotes.items():
+            if self.get_best_fx_quote(*key, session=session) != expected:
+                raise FxQuoteChanged("FX changed during portfolio replay")
 
     def get_latest_fx_rate(
         self,
@@ -1078,6 +1111,7 @@ class PortfolioRepository:
         tax_total: float,
         fx_stale: bool,
         payload: str,
+        fx_quotes: Optional[dict] = None,
     ) -> None:
         with self.db.get_session() as session:
             existing = session.execute(
@@ -1120,6 +1154,7 @@ class PortfolioRepository:
                 existing.fx_stale = fx_stale
                 existing.payload = payload
                 existing.updated_at = datetime.now()
+            self._verify_snapshot_quotes(session, fx_quotes)
             session.commit()
 
     def replace_positions_lots_and_snapshot(
@@ -1138,6 +1173,7 @@ class PortfolioRepository:
         tax_total: float,
         fx_stale: bool,
         payload: str,
+        fx_quotes: Optional[dict] = None,
         positions: Iterable[Dict[str, Any]],
         lots: Iterable[Dict[str, Any]],
         valuation_currency: str,
@@ -1235,4 +1271,5 @@ class PortfolioRepository:
                 existing.payload = payload
                 existing.updated_at = datetime.now()
 
+            self._verify_snapshot_quotes(session, fx_quotes)
             session.commit()

@@ -799,6 +799,110 @@ class PortfolioPr2TestCase(unittest.TestCase):
             result = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, requested))
             self.assertEqual(result["stale_count" if requested != quoted else "updated_count"], 1)
 
+    def test_fx_race_backfill_between_replay_and_snapshot_write(self) -> None:
+        from sqlalchemy import event
+
+        aid = self._fx_cash_account("CNY")
+        self._usd_quote(1, 8)
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+        for snapshot_only in (False, True):
+            with self.subTest(snapshot_only=snapshot_only):
+                self._usd_quote(2, 8, stale=True)
+                self.assertEqual(self.service.get_portfolio_snapshot(
+                    account_id=aid, as_of=date(2026, 1, 2), read_only=True,
+                )["total_equity"], 800)
+                refreshed = False
+
+                def refresh_before_write(conn, cursor, statement, parameters, context, executemany):
+                    nonlocal refreshed
+                    writes = ("BEGIN IMMEDIATE", "DELETE", "INSERT", "UPDATE")
+                    if refreshed or not statement.lstrip().upper().startswith(writes):
+                        return
+                    refreshed = True
+                    self._refresh_usd(aid, 4, 2, 6.4)
+
+                event.listen(engine, "before_cursor_execute", refresh_before_write)
+                try:
+                    result = self.service.get_portfolio_snapshot(
+                        account_id=aid, as_of=date(2026, 1, 2), snapshot_only=snapshot_only,
+                    )
+                finally:
+                    event.remove(engine, "before_cursor_execute", refresh_before_write)
+                self.assertTrue(refreshed)
+                self.assertEqual(result["total_equity"], 640)
+                with self.db.get_session() as session:
+                    saved = session.query(PortfolioDailySnapshot).filter_by(
+                        account_id=aid, snapshot_date=date(2026, 1, 2),
+                    ).one()
+                    self.assertEqual(saved.total_equity, 640)
+                risk = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 4))
+                self.assertEqual(risk["drawdown"]["max_drawdown_pct"], 0)
+                self.assertFalse(risk["drawdown"]["alert"])
+
+    def test_fx_unused_backfill_preserves_realtime_drawdown_peak(self) -> None:
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        aid = self.service.create_account(name="Peak", broker="Demo", market="us", base_currency="CNY")["id"]
+        self.service.record_cash_ledger(
+            account_id=aid, event_date=friday, direction="in", amount=1000, currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", trade_date=friday, side="buy",
+            quantity=1, price=100, market="us", currency="USD",
+        )
+        self._save_close("AAPL", friday, 100)
+        self._usd_quote(2, 7)
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch.object(
+            self.service, "_fetch_realtime_position_price", return_value=(150, "test"),
+        ):
+            clock.today.return_value = friday
+            peak = self.service.get_portfolio_snapshot(account_id=aid, as_of=friday)
+        self.assertEqual(peak["total_equity"], 1350)
+        self.assertNotIn("fx_inputs", peak["accounts"][0])
+        before = self.risk_service.get_risk_report(account_id=aid, as_of=sunday)["drawdown"]
+        self.assertAlmostEqual(before["max_drawdown_pct"], 25.9259, places=4)
+        self.assertTrue(before["alert"])
+        with self.db.get_session() as session:
+            original = session.query(PortfolioDailySnapshot).filter_by(account_id=aid, snapshot_date=friday).one()
+            timestamp = original.updated_at
+        self._refresh_usd(aid, 4, 1, 7)
+        after = self.risk_service.get_risk_report(account_id=aid, as_of=sunday)["drawdown"]
+        self.assertEqual(after, before)
+        with self.db.get_session() as session:
+            unchanged = session.query(PortfolioDailySnapshot).filter_by(account_id=aid, snapshot_date=friday).one()
+            self.assertEqual(unchanged.updated_at, timestamp)
+
+        # A real correction should reprice the same 150 USD observation, not
+        # substitute the 100 USD close. Equity becomes 1000 + (150 - 100) * 8.
+        self._usd_quote(2, 8)
+        corrected = self.risk_service.get_risk_report(account_id=aid, as_of=sunday)["drawdown"]
+        self.assertAlmostEqual(corrected["max_drawdown_pct"], 28.5714, places=4)
+        with self.db.get_session() as session:
+            saved = session.query(PortfolioDailySnapshot).filter_by(account_id=aid, snapshot_date=friday).one()
+            self.assertEqual(saved.total_equity, 1400)
+
+    def test_fx_legacy_online_request_date_does_not_hide_actual_quote(self) -> None:
+        aid = self._fx_cash_account("USD")
+        self.service.repo.save_fx_rate(
+            from_currency="USD", to_currency="CNY", rate_date=date(2026, 1, 3),
+            rate=6.8, source="yfinance", is_stale=False,
+        )
+        for requested in (4, 3):
+            self._refresh_usd(aid, requested, 2, 7.1)
+            for day in (3, 4):
+                with self.subTest(requested=requested, day=day):
+                    snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, day))
+                    self.assertEqual((snapshot["total_equity"], snapshot["fx_stale"]), (710, True))
+
+    def test_fx_legacy_repair_respects_verified_and_manual_rates(self) -> None:
+        aid = self._fx_cash_account("USD")
+        self._refresh_usd(aid, 3, 3, 7.3)
+        self._usd_quote(4, 7.4)
+        self._refresh_usd(aid, 4, 2, 7.1)
+        for day, value in [(2, 710), (3, 730), (4, 740)]:
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, day))
+            self.assertEqual((snapshot["total_equity"], snapshot["fx_stale"]), (value, False))
+
     def test_fx_legacy_copy_does_not_mask_backfill(self) -> None:
         aid = self._fx_cash_account("USD")
         self._usd_quote(1, 6.8)

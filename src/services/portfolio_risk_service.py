@@ -7,6 +7,7 @@ import json
 import logging
 import time
 from datetime import date, timedelta
+from functools import lru_cache
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -245,44 +246,42 @@ class PortfolioRiskService:
             account_id=account_id,
             lookback_days=lookback_days,
         )
-        # Rebuild older stale entries once if they predate the distinction
-        # between carrying a real quote and falling back to an unreliable rate.
-        existing_rows = [
-            row for row in existing_rows
-            if not row.fx_stale or row.snapshot_date == as_of_date or self._snapshot_fx_fallback(row) is not None
-        ]
-        if account_id is not None:
-            existing_dates = {row.snapshot_date for row in existing_rows if int(row.account_id) == int(account_id)}
-            current_date = start_date
-            while current_date <= as_of_date:
-                if current_date not in existing_dates:
-                    self.portfolio_service.get_portfolio_snapshot(
-                        account_id=account_id,
-                        as_of=current_date,
-                        snapshot_only=True,
-                        cost_method=cost_method,
-                        include_realtime=include_realtime,
-                    )
-                    existing_dates.add(current_date)
-                current_date += timedelta(days=1)
-            return
 
-        account_ids = [int(account.id) for account in self.repo.list_accounts(include_inactive=False)]
-        if not account_ids:
-            return
-        existing_pairs = {(int(row.account_id), row.snapshot_date) for row in existing_rows}
+        # A refresh never discards a historical stock price. Validate only
+        # conversions that were actually used, once per pair/day in this report.
+        @lru_cache(maxsize=None)
+        def signature(base: str, target: str, day: str) -> Optional[list]:
+            return self.portfolio_service.fx_signature(base, target, date.fromisoformat(day))
+
+        by_key = {(row.account_id, row.snapshot_date): row for row in existing_rows}
+        account_ids = [account_id] if account_id is not None else [
+            account.id for account in self.repo.list_accounts(include_inactive=False)
+        ]
         current_date = start_date
         while current_date <= as_of_date:
-            if not all((aid, current_date) in existing_pairs for aid in account_ids):
+            for aid in account_ids:
+                row = by_key.get((aid, current_date))
+                saved_prices = None
+                if row is not None:
+                    try:
+                        payload = json.loads(row.payload or "{}")
+                    except json.JSONDecodeError:
+                        payload = {}
+                    inputs = payload.get("fx_inputs") if isinstance(payload, dict) else None
+                    if inputs is not None and all(
+                        signature(base, target, day) == expected for base, target, day, expected in inputs
+                    ):
+                        continue
+                    if isinstance(payload, dict):
+                        saved_prices = self.portfolio_service.snapshot_prices(payload)
                 self.portfolio_service.get_portfolio_snapshot(
-                    account_id=None,
+                    account_id=aid,
                     as_of=current_date,
                     snapshot_only=True,
+                    saved_prices=saved_prices,
                     cost_method=cost_method,
                     include_realtime=include_realtime,
                 )
-                for aid in account_ids:
-                    existing_pairs.add((aid, current_date))
             current_date += timedelta(days=1)
 
     def _resolve_backfill_start_date(

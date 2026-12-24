@@ -8,7 +8,7 @@ import logging
 import math
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from numbers import Real
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -21,6 +21,7 @@ from src.config import get_config
 from src.repositories.portfolio_repo import (
     DuplicateTradeDedupHashError,
     DuplicateTradeUidError,
+    FxQuoteChanged,
     PortfolioBusyError as RepoPortfolioBusyError,
     PortfolioRepository,
 )
@@ -102,6 +103,20 @@ class _FxQuality:
     """Track unreliable conversions separately from normal quote carry-forward."""
 
     used_fallback: bool = False
+    quotes: Dict[Tuple[str, str, date], Optional[Tuple[float, bool, str, date]]] = field(default_factory=dict)
+
+    def inputs(self) -> list:
+        return [
+            [base, target, day.isoformat(), self.signature(quote)]
+            for (base, target, day), quote in self.quotes.items()
+        ]
+
+    @staticmethod
+    def signature(quote: Optional[Tuple[float, bool, str, date]]) -> Optional[list]:
+        if quote is None:
+            return None
+        rate, stale, method, day = quote
+        return [rate, stale, method, day.isoformat()]
 
 
 @dataclass
@@ -699,6 +714,7 @@ class PortfolioService:
         include_realtime: bool = True,
         read_only: bool = False,
         snapshot_only: bool = False,
+        saved_prices: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """Replay holdings. Historical risk backfills must leave current positions and lots intact."""
         as_of_date = as_of or date.today()
@@ -725,38 +741,50 @@ class PortfolioService:
         }
 
         for account in account_rows:
-            account_snapshot = self._replay_account(
-                account=account,
-                as_of_date=as_of_date,
-                cost_method=method,
-                include_realtime=include_realtime and not read_only,
-            )
-
-            if not read_only:
-                daily_snapshot = dict(
-                    account_id=account.id,
-                    snapshot_date=as_of_date,
+            replay_prices = saved_prices
+            for attempt in range(2):
+                account_snapshot = self._replay_account(
+                    account=account,
+                    as_of_date=as_of_date,
                     cost_method=method,
-                    base_currency=account.base_currency,
-                    total_cash=account_snapshot["total_cash"],
-                    total_market_value=account_snapshot["total_market_value"],
-                    total_equity=account_snapshot["total_equity"],
-                    unrealized_pnl=account_snapshot["unrealized_pnl"],
-                    realized_pnl=account_snapshot["realized_pnl"],
-                    fee_total=account_snapshot["fee_total"],
-                    tax_total=account_snapshot["tax_total"],
-                    fx_stale=account_snapshot["fx_stale"],
-                    payload=json.dumps(account_snapshot["payload"], ensure_ascii=False),
+                    include_realtime=include_realtime and not read_only,
+                    saved_prices=replay_prices,
                 )
-                if snapshot_only:
-                    self.repo.upsert_daily_snapshot(**daily_snapshot)
-                else:
-                    self.repo.replace_positions_lots_and_snapshot(
-                        **daily_snapshot,
-                        positions=account_snapshot["positions_cache"],
-                        lots=account_snapshot["lots_cache"],
-                        valuation_currency=account.base_currency,
+
+                if read_only:
+                    break
+                try:
+                    daily_snapshot = dict(
+                        account_id=account.id,
+                        snapshot_date=as_of_date,
+                        cost_method=method,
+                        base_currency=account.base_currency,
+                        total_cash=account_snapshot["total_cash"],
+                        total_market_value=account_snapshot["total_market_value"],
+                        total_equity=account_snapshot["total_equity"],
+                        unrealized_pnl=account_snapshot["unrealized_pnl"],
+                        realized_pnl=account_snapshot["realized_pnl"],
+                        fee_total=account_snapshot["fee_total"],
+                        tax_total=account_snapshot["tax_total"],
+                        fx_stale=account_snapshot["fx_stale"],
+                        fx_quotes=account_snapshot["fx_quotes"],
+                        payload=json.dumps(account_snapshot["payload"], ensure_ascii=False),
                     )
+                    if snapshot_only:
+                        self.repo.upsert_daily_snapshot(**daily_snapshot)
+                    else:
+                        self.repo.replace_positions_lots_and_snapshot(
+                            **daily_snapshot,
+                            positions=account_snapshot["positions_cache"],
+                            lots=account_snapshot["lots_cache"],
+                            valuation_currency=account.base_currency,
+                        )
+                    break
+                except FxQuoteChanged:
+                    if attempt:
+                        raise
+                    # Retry once with fresh rates and the same observed stock prices.
+                    replay_prices = self.snapshot_prices(account_snapshot["public"])
 
             accounts_payload.append(account_snapshot["public"])
             aggregate["limitations"] = _merge_portfolio_limitations(
@@ -1109,6 +1137,20 @@ class PortfolioService:
 
         return fifo_lots, avg_state
 
+    @staticmethod
+    def snapshot_prices(payload: dict) -> dict:
+        """Retain observed stock prices when only the FX inputs have changed."""
+        return {
+            (pos["symbol"], pos["market"], pos["currency"]): _ResolvedPositionPrice(
+                price=pos["last_price"], source=pos["price_source"],
+                price_date=date.fromisoformat(pos["price_date"]), is_stale=pos["price_stale"],
+                is_available=True, provider=pos.get("price_provider"),
+            )
+            for pos in payload.get("positions", [])
+            if pos.get("price_source") in ("realtime_quote", "history_close")
+            and pos.get("price_available") and pos.get("price_date")
+        }
+
     def _replay_account(
         self,
         *,
@@ -1116,6 +1158,7 @@ class PortfolioService:
         as_of_date: date,
         cost_method: str,
         include_realtime: bool,
+        saved_prices: Optional[dict] = None,
     ) -> Dict[str, Any]:
         trades = self.repo.list_trades(account.id, as_of=as_of_date)
         cash_ledger = self.repo.list_cash_ledger(account.id, as_of=as_of_date)
@@ -1283,6 +1326,7 @@ class PortfolioService:
             fifo_lots=fifo_lots,
             avg_state=avg_state,
             fx_quality=fx_quality,
+            saved_prices=saved_prices,
             include_realtime=include_realtime,
         )
         fx_stale = fx_stale or stale_pos
@@ -1335,7 +1379,8 @@ class PortfolioService:
 
         return {
             "public": account_payload,
-            "payload": {**account_payload, "fx_fallback": fx_quality.used_fallback},
+            "fx_quotes": fx_quality.quotes,
+            "payload": {**account_payload, "fx_fallback": fx_quality.used_fallback, "fx_inputs": fx_quality.inputs()},
             "positions_cache": position_rows,
             "lots_cache": lot_rows,
             "total_cash": float(total_cash_base),
@@ -1358,6 +1403,7 @@ class PortfolioService:
         avg_state: Dict[Tuple[str, str, str], _AvgState],
         include_realtime: bool = True,
         fx_quality: Optional[_FxQuality] = None,
+        saved_prices: Optional[dict] = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], float, float, bool]:
         position_rows: List[Dict[str, Any]] = []
         lot_rows: List[Dict[str, Any]] = []
@@ -1372,7 +1418,7 @@ class PortfolioService:
             keys = list(avg_state.keys())
 
         active_symbols: List[str] = []
-        if include_realtime and as_of_date == date.today():
+        if saved_prices is None and include_realtime and as_of_date == date.today():
             for key in sorted(keys):
                 symbol, _, _ = key
                 if cost_method == "fifo":
@@ -1421,11 +1467,11 @@ class PortfolioService:
                     }
                 )
 
-            price_info = self._resolve_position_price(
+            price_info = (saved_prices or {}).get(key) or self._resolve_position_price(
                 symbol=symbol,
                 as_of_date=as_of_date,
                 realtime_prices=realtime_prices,
-                include_realtime=include_realtime,
+                include_realtime=include_realtime and saved_prices is None,
             )
             last_price = price_info.price
             limitations = _portfolio_limitations_for_market(market)
@@ -1787,31 +1833,8 @@ class PortfolioService:
             return sum(float(lot["remaining_quantity"]) for lot in fifo_lots.get(key, []))
         return float(avg_state.get(key, _AvgState()).quantity)
 
-    def _select_best_fx_quote(
-        self,
-        *,
-        from_currency: str,
-        to_currency: str,
-        as_of_date: date,
-    ) -> Optional[Tuple[float, bool, str, date]]:
-        """Select the freshest valid cached FX quote across direct and inverse pairs.
-
-        Returns ``(raw_rate, is_stale, method, quote_date)`` where ``method`` is
-        ``"direct_rate"`` (multiply by ``raw_rate``) or ``"inverse_rate"``
-        (divide by ``raw_rate``).
-        """
-        candidates = []
-        for method, base, target in (
-            ("direct_rate", from_currency, to_currency),
-            ("inverse_rate", to_currency, from_currency),
-        ):
-            row = self.repo.get_latest_fx_rate(from_currency=base, to_currency=target, as_of=as_of_date)
-            if row is None or not 0 < row.rate < math.inf:
-                continue
-            # Keep the original cache-quality priority; age is relative to the valuation day.
-            priority = (not row.is_stale, row.rate_date, method == "direct_rate")
-            candidates.append((priority, (float(row.rate), bool(row.is_stale), method, row.rate_date)))
-        return max(candidates)[1] if candidates else None
+    def fx_signature(self, base: str, target: str, day: date) -> Optional[list]:
+        return _FxQuality.signature(self.repo.get_best_fx_quote(base, target, day))
 
     def _convert_amount(
         self,
@@ -1830,11 +1853,13 @@ class PortfolioService:
         if from_norm == to_norm:
             return float(amount), False, "identity"
 
-        selected = self._select_best_fx_quote(
-            from_currency=from_norm,
-            to_currency=to_norm,
-            as_of_date=as_of_date,
-        )
+        key = (from_norm, to_norm, as_of_date)
+        if quality is not None and key in quality.quotes:
+            selected = quality.quotes[key]
+        else:
+            selected = self.repo.get_best_fx_quote(*key)
+            if quality is not None:
+                quality.quotes[key] = selected
         if quality is not None and (selected is None or selected[1]):
             quality.used_fallback = True
         if selected is not None:
@@ -1965,7 +1990,8 @@ class PortfolioService:
                         to_currency=to_currency,
                         rate_date=quote_date,
                         rate=rate,
-                        source="yfinance",
+                        source="yfinance_dated",
+                        requested_date=as_of_date,
                         is_stale=False,
                         preserve_valid=backfill,
                     )
@@ -1980,10 +2006,10 @@ class PortfolioService:
                     exc,
                 )
 
-            fallback_quote = self._select_best_fx_quote(
+            fallback_quote = self.repo.get_best_fx_quote(
                 from_currency=from_currency,
                 to_currency=to_currency,
-                as_of_date=as_of_date,
+                as_of=as_of_date,
             )
             if fallback_quote is not None:
                 # Cache fallback is read-only. Never stamp a prior quote with the request date.
