@@ -15,6 +15,8 @@ from typing import Optional
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
 from src.core.candlestick_patterns import (
     _is_explicitly_unclosed_row,
+    _normalize_bars,
+    _parse_positive_finite,
     detect_candlestick_patterns,
     to_agent_patterns,
 )
@@ -581,16 +583,13 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
 
     from src.services.history_loader import closed_agent_bars
     df = closed_agent_bars(stock_code, df)
+    if not df.empty:
+        df = df.sort_values("date", key=_date_sort_key, kind="stable")
     history = df  # full loaded history: pre-trend before a candle may precede the scan window
     df = df.tail(days).copy().reset_index(drop=True)
     if len(df) < 10:
         return {"error": f"Insufficient data for pattern analysis (got {len(df)} days, need >= 10)"}
 
-    h = df["high"].values
-    l = df["low"].values   # noqa: E741
-    c = df["close"].values
-
-    n = len(c)
     expected_sessions = None
     if "date" in history.columns:
         try:
@@ -627,6 +626,10 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
         expected_sessions=expected_sessions,
     )
     patterns_detected = to_agent_patterns(hits)
+    # Keep one extra row so a duplicate of the oldest comparison day is detectable.
+    # Invalid bars and missing sessions must stay in place, never extend the lookback.
+    bars = _normalize_bars(history.tail(22), expected_sessions=expected_sessions)
+    current_price = _parse_positive_finite(df.iloc[-1].get("close"))
 
     def has_breakout_volume():
         """Require a complete five-day baseline and a valid volume for the breakout day."""
@@ -645,19 +648,19 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
             return False
 
     # Upward breakout: closes above 20d high (excluding last day itself)
-    if n >= 21:
-        high_20d = max(h[n - 21:n - 1])
-        if c[-1] > high_20d and has_breakout_volume():
+    if len(df) >= 21 and len(bars) >= 21 and all(bar.valid for bar in bars[-21:]):
+        high_20d = max(bar.high for bar in bars[-21:-1])
+        if bars[-1].close > high_20d and has_breakout_volume():
             patterns_detected.append({
                 "pattern": "放量突破20日高点", "type": "bullish_breakout",
                 "day_offset": 0, "strength": "强", "desc": "收盘突破近20日最高，量能配合"
             })
 
     # Price in consolidation box (box oscillation)
-    if n >= 10:
-        recent_high = max(h[n - 10:])
-        recent_low = min(l[n - 10:])
-        box_range_pct = (recent_high - recent_low) / recent_low * 100 if recent_low > 0 else 0
+    if len(bars) >= 10 and all(bar.valid for bar in bars[-10:]):
+        recent_high = max(bar.high for bar in bars[-10:])
+        recent_low = min(bar.low for bar in bars[-10:])
+        box_range_pct = (recent_high - recent_low) / recent_low * 100
         if box_range_pct < 8:
             patterns_detected.append({
                 "pattern": "箱体震荡", "type": "consolidation",
@@ -678,7 +681,7 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
         "code": stock_code,
         "source": source,
         "period_days": len(df),
-        "current_price": round(float(c[-1]), 2),
+        "current_price": round(current_price, 2) if current_price is not None else None,
         "patterns_count": len(unique_patterns),
         "patterns": unique_patterns,
         "summary": (

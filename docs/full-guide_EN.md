@@ -1993,6 +1993,8 @@ Default safety boundaries:
 
 The Agent and read-only MCP tool `analyze_pattern` reports a volume-confirmed breakout only when the close exceeds the previous 20 trading days' high and volume strictly exceeds 1.5 times the previous five trading days' average. All six volumes must be present, finite and nonnegative, with a positive five-day average. Missing, invalid or unverified volume leaves other patterns available. An Agent run that cannot verify volume during a realtime overlay withholds the breakout for that stock even after reloading daily bars. A standalone read-only MCP call checks only the bars and flags it loads.
 
+A breakout requires 21 consecutive valid daily bars including the latest close. Consolidation requires 10 valid bars with a high-to-low range below 8% of the low. Invalid prices, duplicate dates and known missing sessions suppress only the signals whose windows include them. An invalid latest close is returned as `null`.
+
 ---
 
 For more questions, please [submit an Issue](https://github.com/ZhuLinsen/daily_stock_analysis/issues)
