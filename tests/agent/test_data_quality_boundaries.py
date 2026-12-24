@@ -167,7 +167,7 @@ def test_agent_data_quality_boundaries(case):
         }
         status, message = next(
             (expected[item] for item in case["expected_disclosures"] if item in expected),
-            ("skipped", "未执行"),
+            ("degraded", "未执行"),
         )
         assert saved["context_snapshot"]["news_result_count"] == 0
         for snapshot in (saved["context_snapshot"], None):
@@ -175,6 +175,8 @@ def test_agent_data_quality_boundaries(case):
             news = summary["components"]["news"]
             assert news["status"] == status and message in news["message"]
             assert news["details"]["record_count"] == 0
+            if "search_skipped" in case["scenario_tags"]:
+                assert "新闻未进入本次分析输入" in summary["copy_text"]
             assert "private provider detail" not in summary["copy_text"]
 
     if "tool" in context:

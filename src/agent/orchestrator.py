@@ -44,6 +44,12 @@ from src.agent.disagreement import (
     should_trigger_evidence_debate,
 )
 from src.agent.llm_adapter import LLMToolAdapter
+from src.agent.news_evidence import (
+    NewsEvidenceAccumulator,
+    get_current_news_evidence,
+    reset_news_evidence_scope,
+    set_news_evidence_accumulator,
+)
 from src.core.stock_execution_context import raise_if_stock_cancelled, stock_child_thread_pool
 from src.agent.protocols import (
     AgentContext,
@@ -492,7 +498,19 @@ class AgentOrchestrator:
             and self._agent_run_accepts_timeout(agent.run)
         ):
             run_kwargs["timeout_seconds"] = timeout_seconds
-        return agent.run(ctx, **run_kwargs)
+        parent = get_current_news_evidence()
+        if parent is None:
+            return agent.run(ctx, **run_kwargs)
+        # A non-critical stage can retrieve articles and then fail before its
+        # opinion reaches the decision agent. Keep its hits separate until then.
+        staged = NewsEvidenceAccumulator()
+        token = set_news_evidence_accumulator(staged)
+        try:
+            result = agent.run(ctx, **run_kwargs)
+        finally:
+            reset_news_evidence_scope(token)
+        parent.merge_from(staged, delivered=result.success and result.opinion is not None)
+        return result
 
     # -----------------------------------------------------------------
     # Public interface (mirrors AgentExecutor)

@@ -240,6 +240,16 @@ class TestSearXNGSearchProvider(unittest.TestCase):
         self.assertIn("格式无效", resp.error_message or "")
 
     @patch("src.search_service._get_with_retry")
+    def test_timeout_survives_failed_instance_rotation(self, mock_get):
+        from requests.exceptions import ConnectionError, Timeout
+
+        mock_get.side_effect = [Timeout(), ConnectionError()]
+        provider = self._create_provider(["https://searx-a.example.org", "https://searx-b.example.org"])
+        resp = provider.search("query", max_results=5)
+        self.assertFalse(resp.success)
+        self.assertTrue(resp.timed_out)
+
+    @patch("src.search_service._get_with_retry")
     def test_self_hosted_failover_tries_next_instance_on_timeout(self, mock_get):
         import requests as req_module
 
@@ -254,6 +264,7 @@ class TestSearXNGSearchProvider(unittest.TestCase):
         resp = provider.search("query", max_results=5)
 
         self.assertTrue(resp.success)
+        self.assertFalse(resp.timed_out)
         self.assertEqual(mock_get.call_count, 2)
         self.assertIn("https://searx-a.example.org/search", mock_get.call_args_list[0][0][0])
         self.assertIn("https://searx-b.example.org/search", mock_get.call_args_list[1][0][0])

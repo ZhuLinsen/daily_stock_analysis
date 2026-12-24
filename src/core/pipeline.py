@@ -1150,9 +1150,11 @@ class StockAnalysisPipeline:
                     )
                     news_result_count = total_results
                     if total_results == 0:
-                        news_search_status = (
-                            "empty" if all(r.success for r in intel_results.values()) else "fetch_failed"
-                        )
+                        failures = [r for r in intel_results.values() if not r.success]
+                        if any(getattr(r, "timed_out", False) is True for r in failures):
+                            news_search_status = "timeout"
+                        else:
+                            news_search_status = "fetch_failed" if failures else "empty"
                     logger.info(f"{log_stock_name}({code}) intelligence search completed: {total_results} total results")
                     logger.debug(f"{log_stock_name}({code}) intelligence search results:\n{news_context}")
 
@@ -2889,11 +2891,9 @@ class StockAnalysisPipeline:
                         and self.search_service.is_available
                     ),
                 )
-                # 与普通路径同样按来源逐个登记：Agent 运行期自己搜到的条数、注入的
-                # 社交情绪、注入的本地资讯池。这条路径不经过 format_intel_report()，
-                # 但仍不传拼好的整段，避免以后有人往里加会造占位文本的来源。
+                # 失败阶段的检索仍有命中数，但没有传递给决策 Agent 的观点，不能算作分析输入。
                 result.news_evidence_present = news_evidence_present(
-                    result.news_result_count,
+                    news_evidence.delivered if result.news_result_count is not None else None,
                     social_evidence_context,
                     persisted_intelligence_context,
                 )

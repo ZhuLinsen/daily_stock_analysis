@@ -220,6 +220,22 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
                     self.assertNotIn("未进入本次分析输入", news["message"])
                     self.assertNotIn("搜索无结果", news["message"])
 
+    def test_skipped_search_distinguishes_missing_input_from_other_evidence(self) -> None:
+        diagnostics = _diagnostic_snapshot()
+        diagnostics["provider_runs"].pop(0)
+        diagnostics["llm_runs"][0]["call_type"] = "agent_analysis"
+        for received, status, overall in [(False, "degraded", "degraded"), (True, "skipped", "normal")]:
+            summary = build_run_diagnostic_summary(
+                context_snapshot={"diagnostics": diagnostics},
+                raw_result={"news_result_count": 0, "news_search_status": "skipped", "news_evidence_present": received},
+            )
+            news = summary["components"]["news"]
+            self.assertEqual((news["status"], summary["status"]), (status, overall))
+            for text in (news["message"], summary["copy_text"]):
+                self.assertIn("未执行新闻检索", text)
+                self.assertEqual("新闻未进入本次分析输入" in text, not received)
+                self.assertEqual("已有其他新闻证据" in text, received)
+
     def test_final_news_evidence_survives_missing_agent_trace(self) -> None:
         snapshot = {"analysis_context_pack_overview": {"blocks": {"news": {"status": "missing"}}}}
         for received, status in [(True, "ok"), (False, "degraded")]:

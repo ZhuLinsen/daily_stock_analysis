@@ -42,11 +42,13 @@ class NewsEvidenceAccumulator:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._total = 0
+        self._delivered = 0
         self._search_failed = False
+        self._search_timed_out = False
         self._searched = False
         self._captured_responses: List[CapturedNewsResponse] = []
 
-    def record(self, count: int, *, failed: bool = False) -> None:
+    def record(self, count: int, *, failed: bool = False, timed_out: bool = False) -> None:
         """记录一次搜索工具真实返回的条数；零命中也必须记录（记 0）。"""
         try:
             value = int(count)
@@ -56,8 +58,10 @@ class NewsEvidenceAccumulator:
             value = 0
         with self._lock:
             self._total += value
+            self._delivered += value
             self._searched = True
             self._search_failed |= failed
+            self._search_timed_out |= timed_out
 
     def record_response(
         self,
@@ -89,23 +93,34 @@ class NewsEvidenceAccumulator:
                 )
             )
 
-    def merge_from(self, other: "NewsEvidenceAccumulator") -> None:
-        """Merge staged evidence from a completed, non-timed-out tool call."""
+    def merge_from(self, other: "NewsEvidenceAccumulator", *, delivered: bool = True) -> None:
+        """Keep retrieval counts even if a stage produced no opinion for the decision."""
         with other._lock:
             other_total = other._total
+            other_delivered = other._delivered
             other_responses = list(other._captured_responses)
             other_searched = other._searched
             other_failed = other._search_failed
+            other_timed_out = other._search_timed_out
         with self._lock:
             self._searched |= other_searched
             self._search_failed |= other_failed
+            self._search_timed_out |= other_timed_out
             self._total += other_total
+            if delivered:
+                self._delivered += other_delivered
             self._captured_responses.extend(other_responses)
 
     @property
     def total(self) -> int:
         with self._lock:
             return self._total
+
+    @property
+    def delivered(self) -> int:
+        """Results available to the single agent or passed on by a completed stage."""
+        with self._lock:
+            return self._delivered
 
     @property
     def captured_responses(self) -> List[CapturedNewsResponse]:
@@ -117,6 +132,8 @@ class NewsEvidenceAccumulator:
         with self._lock:
             if self._total:
                 return None
+            if self._search_timed_out:
+                return "news: timeout"
             failed, searched = self._search_failed, self._searched
         for entry in tool_calls_log:
             if not isinstance(entry, dict) or entry.get("guarded") or entry.get("cached"):
@@ -174,7 +191,7 @@ def reset_news_evidence_scope(token: Optional[Token]) -> None:
         logger.warning("news evidence scope reset failed: %s", exc)
 
 
-def record_news_evidence(count: int, *, failed: bool = False) -> None:
+def record_news_evidence(count: int, *, failed: bool = False, timed_out: bool = False) -> None:
     """供 Agent 搜索工具调用。
 
     没有活动作用域时静默忽略：非 Agent 路径自己直接维护计数，工具也可能在
@@ -184,7 +201,7 @@ def record_news_evidence(count: int, *, failed: bool = False) -> None:
     accumulator = _CURRENT_ACCUMULATOR.get()
     if accumulator is None:
         return
-    accumulator.record(count, failed=failed)
+    accumulator.record(count, failed=failed, timed_out=timed_out)
 
 
 def record_news_response(

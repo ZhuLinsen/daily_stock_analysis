@@ -1340,6 +1340,8 @@ def _news_component(
             # Only Agent tools can supply articles after the initial input overview.
             # In standard runs the flag also counts hits before input assembly.
             received = (agent_run and evidence is not False) or (not llm_runs and evidence is True)
+            if evidence is False:
+                input_message = "未进入本次分析输入"
             if input_message and not received:
                 return _component(
                     "news",
@@ -1364,6 +1366,8 @@ def _news_component(
         outcome = _zero_news_outcome(raw_result, agent_run=agent_run)
         details = {"record_count": 0}
         if outcome == "skipped":
+            if evidence is False or (evidence is not True and input_message):
+                return _component("news", label, "degraded", "本次未执行新闻检索，新闻未进入本次分析输入", details)
             return _component("news", label, "skipped", "本次未执行新闻检索" + suffix, details)
         if outcome == "timeout":
             message = "新闻检索超时"
