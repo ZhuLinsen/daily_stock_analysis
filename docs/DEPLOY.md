@@ -127,7 +127,7 @@ Docker 镜像启动入口会自动创建并修复 `./data`、`./logs`、`./repor
    /bin/sh -c 'exec /usr/local/bin/docker-entrypoint.sh python main.py --serve-only --host 0.0.0.0 --port "$PORT"'
    ```
 
-4. 在开放公网访问前，通过私有终端以容器内的 `dsa` 用户编辑持久卷上的 `/app/data/runtime.env`，确认文件中有 `ADMIN_AUTH_ENABLED=true`。认证模块直接读取这个文件，仅设置同名平台变量不会启用认证。保留已有配置，重启服务后以同一用户执行 `python -m src.auth reset_password`，交互设置管理员密码。确认未登录时受保护的接口要求认证，再绑定公网域名。
+4. 在开放公网访问前，通过私有终端以容器内的 `dsa` 用户编辑持久卷上的 `/app/data/runtime.env`，确认文件中有 `ADMIN_AUTH_ENABLED=true`。认证模块优先读取这个文件，文件中没有该项时使用同名平台变量。保留已有配置，重启服务后以同一用户执行 `python -m src.auth reset_password`，交互设置管理员密码。确认未登录时受保护的接口要求认证，再绑定公网域名。
 5. 检查 `/health`、登录和历史记录。重启后确认记录仍在。升级前先备份卷，记录当前镜像摘要，以便恢复匹配的数据和镜像。
 
 ## 🖥️ 方案二：直接部署

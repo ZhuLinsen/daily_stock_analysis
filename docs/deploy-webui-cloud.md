@@ -337,7 +337,9 @@ sudo systemctl reload nginx
 ADMIN_AUTH_ENABLED=true
 ```
 
-重启服务后，第一次访问网页时会要求设置初始密码。设置完成后，每次打开设置页面都需要输入密码，可以防止 API Key 等敏感配置被他人看到。
+Docker Compose 部署修改 `.env` 后，需执行 `docker-compose -f ./docker/docker-compose.yml up -d --force-recreate server` 重建容器，仅 `restart` 不会重新读取 `env_file`。
+
+重启服务后，第一次访问网页时会要求设置初始密码。请在开放公网端口前完成设置，否则最先访问的人可以设置密码。设置完成后，每次打开设置页面都需要输入密码，可以防止 API Key 等敏感配置被他人看到。
 
 > 如果忘了密码，可以在服务器上执行：`python -m src.auth reset_password`
 

@@ -239,6 +239,30 @@ class AuthSetPasswordTestCase(unittest.TestCase):
             auth._auth_enabled = None
             self.assertTrue(auth._is_auth_enabled_from_env())
 
+    def test_is_auth_enabled_falls_back_to_process_env(self) -> None:
+        """Docker env_file sets process variables without creating a .env file."""
+        env_file = self.data_dir / "runtime.env"
+        cases = [
+            # (file content or None if missing, process value, expected)
+            (None, "true", True),
+            (None, "false", False),
+            (None, None, False),
+            ("STOCK_LIST=600519\n", "true", True),
+            ("ADMIN_AUTH_ENABLED=false\n", "true", False),
+            ("ADMIN_AUTH_ENABLED=true\n", "false", True),
+        ]
+        for content, process_value, expected in cases:
+            with self.subTest(content=content, process_value=process_value):
+                env_file.unlink(missing_ok=True)
+                if content is not None:
+                    env_file.write_text(content, encoding="utf-8")
+                with patch.dict(os.environ, {"ENV_FILE": str(env_file)}):
+                    os.environ.pop("ADMIN_AUTH_ENABLED", None)
+                    if process_value is not None:
+                        os.environ["ADMIN_AUTH_ENABLED"] = process_value
+                    auth.refresh_auth_state()
+                    self.assertIs(auth.is_auth_enabled(), expected)
+
     def test_refresh_auth_state_clears_session_secret_cache(self) -> None:
         def run():
             first_secret = auth.create_session()

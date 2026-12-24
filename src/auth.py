@@ -67,15 +67,19 @@ def _get_credential_path() -> Path:
 
 
 def _is_auth_enabled_from_env() -> bool:
-    """Read ADMIN_AUTH_ENABLED from .env file."""
+    """Read ADMIN_AUTH_ENABLED from the active .env file, then the process environment.
+
+    A value saved in the file wins so the Web toggle keeps working. Docker
+    ``env_file`` / ``-e`` only set process variables and create no ``.env``
+    inside the container, so a missing key must not be treated as disabled.
+    """
     _ensure_env_loaded()
     env_file = os.getenv("ENV_FILE")
     env_path = Path(env_file) if env_file else Path(__file__).resolve().parent.parent / ".env"
-    if not env_path.exists():
-        return False
-    values = dotenv_values(env_path)
-    val = (values.get("ADMIN_AUTH_ENABLED") or "").strip().lower()
-    return val in ("true", "1", "yes")
+    val = dotenv_values(env_path).get("ADMIN_AUTH_ENABLED") if env_path.exists() else None
+    if val is None:
+        val = os.getenv("ADMIN_AUTH_ENABLED", "")
+    return val.strip().lower() in ("true", "1", "yes")
 
 
 def rotate_session_secret() -> bool:
@@ -463,7 +467,7 @@ def reset_password_cli() -> int:
     """Interactive CLI to reset password. Returns exit code."""
     _ensure_env_loaded()
     if not _is_auth_enabled_from_env():
-        print("Error: Auth is not enabled. Set ADMIN_AUTH_ENABLED=true in .env", file=sys.stderr)
+        print("Error: Auth is not enabled. Set ADMIN_AUTH_ENABLED=true in .env or the environment", file=sys.stderr)
         return 1
 
     print("Enter new admin password (will not echo):", end=" ")

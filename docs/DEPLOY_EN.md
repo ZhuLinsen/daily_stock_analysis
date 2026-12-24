@@ -123,7 +123,7 @@ If a source build fails because a cache mount lacks an ID or the builder rejects
    /bin/sh -c 'exec /usr/local/bin/docker-entrypoint.sh python main.py --serve-only --host 0.0.0.0 --port "$PORT"'
    ```
 
-4. Before enabling public access, use a private shell as the container's `dsa` user to edit `/app/data/runtime.env` on the volume. Preserve existing settings and ensure the file contains `ADMIN_AUTH_ENABLED=true`. Authentication reads this file directly. The platform variable alone has no effect. Restart the service and run `python -m src.auth reset_password` interactively as the same user. Verify that protected endpoints require authentication before adding a public domain.
+4. Before enabling public access, use a private shell as the container's `dsa` user to edit `/app/data/runtime.env` on the volume. Preserve existing settings and ensure the file contains `ADMIN_AUTH_ENABLED=true`. Authentication reads this file first and falls back to the platform variable when the file does not set the key. Restart the service and run `python -m src.auth reset_password` interactively as the same user. Verify that protected endpoints require authentication before adding a public domain.
 5. Check `/health`, sign in, and verify that history survives a restart. Before upgrading, back up the volume and record the image digest so that you can restore the matching data and image.
 
 ## Option 2: Direct Deployment
