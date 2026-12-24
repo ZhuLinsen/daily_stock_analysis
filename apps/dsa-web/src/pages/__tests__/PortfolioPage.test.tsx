@@ -4644,7 +4644,35 @@ describe('PortfolioPage FX refresh', () => {
       getAccounts.mockResolvedValue({ accounts: [replacement] });
       fireEvent.click(screen.getByRole('button', { name: '刷新数据' }));
       await expectReadOnly();
-      expect(getSnapshot).toHaveBeenLastCalledWith(expect.objectContaining({ accountId: undefined }));
+      // The aggregate snapshot effect can run after the read-only UI commits.
+      await waitFor(() => {
+        expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: undefined, costMethod: 'avg', includeRealtime: false });
+      });
+    });
+
+    it('keeps the aggregate snapshot when the old account responds after ID reuse', async () => {
+      await openRestoredAccount();
+      const pending = deferredPromise<ReturnType<typeof makeSnapshot>>();
+      getAccounts.mockResolvedValue({ accounts: [{ ...original, createdAt: '2026-11-12T00:00:00Z' }] });
+      getSnapshot.mockClear();
+      getSnapshot.mockImplementation(({ accountId }: { accountId?: number }) => (
+        accountId === original.id ? pending.promise : Promise.resolve({ ...makeSnapshot(), totalEquity: 4321 })
+      ));
+      getRisk.mockClear();
+
+      fireEvent.click(screen.getByRole('button', { name: '刷新数据' }));
+      expect(getSnapshot).toHaveBeenLastCalledWith(expect.objectContaining({ accountId: original.id }));
+      await expectReadOnly();
+      expect(await screen.findByText('CNY 4,321.00')).toBeInTheDocument();
+
+      await act(async () => {
+        pending.resolve(makeSnapshot({ accountId: original.id }));
+        await pending.promise;
+      });
+
+      expect(screen.getByText('CNY 4,321.00')).toBeInTheDocument();
+      expect(getRisk).toHaveBeenCalledWith(expect.objectContaining({ accountId: undefined }));
+      expect(getRisk).not.toHaveBeenCalledWith(expect.objectContaining({ accountId: original.id }));
     });
 
     it('checks the selected account before sending a trade even without an explicit refresh', async () => {
